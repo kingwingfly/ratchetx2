@@ -112,6 +112,17 @@ impl<V: VaultStore> Engine<V> {
         let (start, end) = match *range {
             MediaRange::Whole => {
                 if size == 0 {
+                    // R32-P3-7: A zero-byte attachment still has one authenticated chunk (chunk 0).
+                    // Fetch & authenticate it via `stream_chunk` so deleted/missing empty media
+                    // never reports HTTP 200 and intact peer media still emits its download receipt.
+                    let chunk = match self.stream_chunk(token, 0, aborted).await {
+                        Ok(Some(chunk)) => chunk,
+                        Ok(None) => return Err(MediaError::Status(GONE)),
+                        Err(_) => return Err(MediaError::Status(502)),
+                    };
+                    if !chunk.is_empty() {
+                        return Err(MediaError::Status(502));
+                    }
                     let mime = self
                         .media
                         .stream_mime(token)
@@ -172,8 +183,9 @@ impl<V: VaultStore> Engine<V> {
         index: u32,
         aborted: &dyn Fn() -> bool,
     ) -> Result<Option<DecryptedChunk>, String> {
+        let vgen = self.vault_gen();
         let (fetching, clock) = loop {
-            if aborted() {
+            if aborted() || !self.is_live(vgen) {
                 return Ok(None);
             }
             let Some((fetching, clock)) = self.media.stream_fetching_and_clock(token) else {
@@ -199,25 +211,29 @@ impl<V: VaultStore> Engine<V> {
             self.media.finish_loading(&key);
         });
         let loaded = self
-            .load_stream_chunk(token, index, &fetching, aborted)
+            .load_stream_chunk(vgen, token, index, &fetching, aborted)
             .await;
         drop(loading_guard);
         let Some((chunk, fetched)) = loaded? else {
             return Ok(None);
         };
-        if aborted() {
-            return Ok(None);
-        }
+        // R32-P3-8: Once `self.chunk(...)` durably committed the final missing chunk to IndexedDB,
+        // send the peer's download receipt as long as the vault is still live (`is_live(vgen)`),
+        // even if the media player aborted its HTTP range request mid-commit.
         if fetched
             && clock > 0
+            && self.is_live(vgen)
             && self.all_kept(&fetching).await
-            && !aborted()
+            && self.is_live(vgen)
             && let Err(e) = self
                 .downloaded_for_gen(fetching.peer, clock, Some(fetching.conversation_gen))
                 .await
-            && !aborted()
+            && self.is_live(vgen)
         {
             self.ui.link.set(Link::Offline(e));
+        }
+        if aborted() || !self.is_live(vgen) {
+            return Ok(None);
         }
         Ok(Some(chunk))
     }
@@ -232,6 +248,7 @@ impl<V: VaultStore> Engine<V> {
     /// came from the server.
     async fn load_stream_chunk(
         &self,
+        vgen: u64,
         token: &str,
         index: u32,
         fetching: &Fetching,
@@ -283,17 +300,19 @@ impl<V: VaultStore> Engine<V> {
                 }
             }
         };
-        if aborted() {
+        if !self.is_live(vgen) {
             return Ok(None);
         }
         let chunk = Rc::new(Zeroizing::new(plaintext));
-        self.media.cache_decrypted(
-            (fetching.peer, fetching.id, fetching.key_hash, index),
-            chunk.clone(),
-        );
-        // Served from the page's origin: only ever as video or audio.
-        if index == 0 {
-            self.media.sniff_stream_mime(token, fetching, &chunk);
+        if !aborted() {
+            self.media.cache_decrypted(
+                (fetching.peer, fetching.id, fetching.key_hash, index),
+                chunk.clone(),
+            );
+            // Served from the page's origin: only ever as video or audio.
+            if index == 0 {
+                self.media.sniff_stream_mime(token, fetching, &chunk);
+            }
         }
         Ok(Some((chunk, fetched)))
     }

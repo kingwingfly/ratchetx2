@@ -418,6 +418,8 @@ pub enum Body {
 pub struct UploadView {
     pub peer: PublicKey,
     pub id: [u8; 16],
+    /// History entry index associated with this upload, if announced/waiting (`R32-P3-6`).
+    pub history_index: u64,
     pub name: String,
     /// Bytes of the file the server has, or that are on their way, of `size`.
     pub done: u64,

@@ -72,12 +72,20 @@ pub(super) struct UploadRegistry {
     /// the older pass from overwriting a newer `run_upload` cleanup request with `false`.
     uploads_restore_epoch: Cell<u64>,
     uploads_restore_completed: Cell<u64>,
-    /// Whether at least one `UPLOAD_STATE_WAITING` upload was parked for server sign-in and has
-    /// not yet been retried after a subsequent origin auth proof (`R28-P2-2`).
+    /// Whether at least one `UPLOAD_STATE_WAITING` upload (or mid-upload `403`-paused started
+    /// upload, `R32-P2-4`) was parked for server sign-in and has not yet been retried after a
+    /// subsequent origin auth proof (`R28-P2-2`).
     waiting_uploads_wait_sign_in: Cell<bool>,
     /// One-shot flag consumed by `Engine::sync()` / `start_waiting_uploads()` to promote waiting
     /// uploads once cross-tab sign-in is proven by an authenticated RPC (`R28-P2-2`).
     start_waiting_needed: Cell<bool>,
+    /// Started uploads paused by a same-origin `403 SignInRequired` on `PutChunk` while their
+    /// `ChunkSource` remains in memory, resumed automatically once sign-in succeeds (`R32-P2-4`).
+    paused_for_sign_in: RefCell<HashSet<(PublicKey, [u8; 16])>>,
+    /// Waiting uploads that received a definitive non-403 server refusal on `StartUpload` so an
+    /// unrelated transient retry on another upload does not repeat refused RPCs (`R32-P3-5`);
+    /// cleared on explicit interactive Resume, cancellation, or chat deletion.
+    refused_waiting_uploads: RefCell<HashSet<(PublicKey, [u8; 16])>>,
 }
 
 impl UploadRegistry {
@@ -129,6 +137,12 @@ impl UploadRegistry {
 
     pub(super) fn mark_cancelled(&self, id: [u8; 16]) {
         self.cancelled.borrow_mut().insert(id);
+        self.paused_for_sign_in
+            .borrow_mut()
+            .retain(|(_, i)| i != &id);
+        self.refused_waiting_uploads
+            .borrow_mut()
+            .retain(|(_, i)| i != &id);
     }
 
     pub(super) fn insert_pending_cancel_rollback(
@@ -305,6 +319,47 @@ impl UploadRegistry {
         self.start_waiting_needed.replace(false)
     }
 
+    pub(super) fn mark_paused_for_sign_in(&self, peer: PublicKey, id: [u8; 16]) {
+        self.paused_for_sign_in.borrow_mut().insert((peer, id));
+    }
+
+    pub(super) fn clear_paused_for_sign_in(&self, peer: &PublicKey, id: &[u8; 16]) {
+        self.paused_for_sign_in.borrow_mut().remove(&(*peer, *id));
+    }
+
+    pub(super) fn has_paused_for_sign_in(&self) -> bool {
+        !self.paused_for_sign_in.borrow().is_empty()
+    }
+
+    pub(super) fn take_paused_for_sign_in(&self) -> Vec<(PublicKey, [u8; 16])> {
+        self.paused_for_sign_in.borrow_mut().drain().collect()
+    }
+
+    pub(super) fn mark_waiting_refused(&self, peer: PublicKey, id: [u8; 16]) {
+        self.refused_waiting_uploads.borrow_mut().insert((peer, id));
+    }
+
+    pub(super) fn is_waiting_refused(&self, peer: &PublicKey, id: &[u8; 16]) -> bool {
+        self.refused_waiting_uploads
+            .borrow()
+            .contains(&(*peer, *id))
+    }
+
+    pub(super) fn clear_waiting_refused(&self, peer: &PublicKey, id: &[u8; 16]) {
+        self.refused_waiting_uploads
+            .borrow_mut()
+            .remove(&(*peer, *id));
+    }
+
+    pub(super) fn clear_peer_upload_tracking(&self, peer: &PublicKey) {
+        self.paused_for_sign_in
+            .borrow_mut()
+            .retain(|(p, _)| p != peer);
+        self.refused_waiting_uploads
+            .borrow_mut()
+            .retain(|(p, _)| p != peer);
+    }
+
     pub(super) fn clear_on_teardown(&self) {
         self.files.borrow_mut().clear();
         self.running.borrow_mut().clear();
@@ -317,6 +372,8 @@ impl UploadRegistry {
         self.uploads_restore_completed.set(0);
         self.waiting_uploads_wait_sign_in.set(false);
         self.start_waiting_needed.set(false);
+        self.paused_for_sign_in.borrow_mut().clear();
+        self.refused_waiting_uploads.borrow_mut().clear();
     }
 
     #[cfg(all(test, not(target_arch = "wasm32")))]

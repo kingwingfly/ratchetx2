@@ -417,22 +417,50 @@ impl<V: VaultStore> Engine<V> {
                         if let Some(att_id) = waiting_cp
                             && !self.is_cancelled(&att_id)
                         {
-                            match inner.vault.upload(peer, &att_id).await {
+                            // R32-P2-1 + R32-P3-1: Verify BOTH the waiting `PendingUpload` AND its
+                            // placeholder `HistoryEntry` so a missing/corrupt upload record OR
+                            // missing/corrupt placeholder atomically settles the outbox head,
+                            // overwrites any corrupt history row, forgets the upload, evicts
+                            // cached handles, and drops the zombie UI upload card.
+                            let unpromotable = match inner.vault.upload(peer, &att_id).await {
                                 _ if !self.is_live(vgen) => return Ok(false),
-                                Ok(Some(_)) => {}
-                                Ok(None) | Err(crate::vault::Error::Corrupt(_)) => {
+                                Ok(Some(_)) => {
+                                    match inner.vault.entry(peer, outgoing.history_index).await {
+                                        _ if !self.is_live(vgen) => return Ok(false),
+                                        Ok(Some(_)) => None,
+                                        Ok(None) | Err(crate::vault::Error::Corrupt(_)) => {
+                                            Some(Ok(()))
+                                        }
+                                        Err(e) => Some(Err(describe(&e))),
+                                    }
+                                }
+                                Ok(None) | Err(crate::vault::Error::Corrupt(_)) => Some(Ok(())),
+                                Err(e) => Some(Err(describe(&e))),
+                            };
+                            match unpromotable {
+                                None => {}
+                                Some(Ok(())) => {
                                     match self
-                                        .fail_waiting(inner, peer, outgoing.history_index)
+                                        .fail_outbox_and_forget_upload(
+                                            vgen,
+                                            inner,
+                                            peer,
+                                            outgoing.history_index,
+                                            &att_id,
+                                            false,
+                                        )
                                         .await
                                     {
                                         Ok(()) => {
                                             if !self.is_live(vgen) {
                                                 return Ok(false);
                                             }
-                                            let _ = inner.vault.forget_upload(peer, &att_id).await;
-                                            if !self.is_live(vgen) {
-                                                return Ok(false);
-                                            }
+                                            self.uploads.mark_cancelled(att_id);
+                                            self.remove_attachment_caches(peer, &att_id);
+                                            self.ui.uploads.update(|uploads| {
+                                                uploads.retain(|u| u.id != att_id);
+                                            });
+                                            self.reconcile_waiting_upload_flags(inner);
                                             changed = true;
                                             continue;
                                         }
@@ -443,8 +471,8 @@ impl<V: VaultStore> Engine<V> {
                                         }
                                     }
                                 }
-                                Err(e) => {
-                                    result = Err(describe(&e));
+                                Some(Err(e)) => {
+                                    result = Err(e);
                                     step = NextPush::Done;
                                     break;
                                 }
@@ -2747,7 +2775,19 @@ impl<V: VaultStore> Engine<V> {
                         entry.gone = true;
                         hist.push((idx, entry));
                     }
-                    Ok(None) | Err(crate::vault::Error::Corrupt(_)) => {}
+                    Ok(None) => {}
+                    Err(crate::vault::Error::Corrupt(_)) => {
+                        // R32-P2-3: Overwrite the corrupt history row with a minimal failed+gone
+                        // tombstone so `Vault::history` does not abort the page on chat reopen.
+                        let mut entry = HistoryEntry {
+                            outgoing: true,
+                            at: crate::util::now(),
+                            gone: true,
+                            ..HistoryEntry::default()
+                        };
+                        entry.set_delivery(Delivery::Failed);
+                        hist.push((idx, entry));
+                    }
                     Err(e) => return Err(describe(&e)),
                 }
                 if let Some(id) = att_id {

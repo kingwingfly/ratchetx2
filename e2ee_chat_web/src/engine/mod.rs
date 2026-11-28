@@ -3614,6 +3614,7 @@ impl<V: VaultStore> Engine<V> {
         self.uploads.remove_peer_cancel_rollbacks(&peer);
         self.uploads.remove_peer_pending_cancels(&peer);
         self.uploads.remove_peer_pending_gone(&peer);
+        self.uploads.clear_peer_upload_tracking(&peer);
         self.media.remove_peer(&peer);
         if self
             .ui

@@ -838,7 +838,19 @@ fn message_item(
         Delivery::Pending => Some((
             Icon::Pending,
             if ui.held.with(|held| held.contains(&(chat_peer, index))) {
-                "waiting for server sign-in"
+                let waits_file = ui.uploads.with(|uploads| {
+                    uploads
+                        .iter()
+                        .find(|u| u.peer == chat_peer && u.history_index == index)
+                        .is_some_and(|u| {
+                            matches!(&u.state, UploadState::Paused(reason) if !reason.contains("sign in"))
+                        })
+                });
+                if waits_file {
+                    "waiting for file upload"
+                } else {
+                    "waiting for server sign-in"
+                }
             } else if greeting_unsent.get() {
                 "waiting to send chat request"
             } else if greeting_uncertain.get() {
