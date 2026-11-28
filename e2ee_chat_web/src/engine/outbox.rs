@@ -651,8 +651,14 @@ impl<V: VaultStore> Engine<V> {
                                                             // an earlier failed `forget_upload`.
                                                             self.uploads
                                                                 .clear_server_completed(&att_id);
+                                                            self.uploads.clear_paused_for_sign_in(
+                                                                peer, &att_id,
+                                                            );
                                                             self.remove_attachment_caches(
                                                                 peer, &att_id,
+                                                            );
+                                                            self.reconcile_waiting_upload_flags(
+                                                                inner,
                                                             );
                                                             self.ui.uploads.update(|uploads| {
                                                                 uploads.retain(|u| u.id != att_id)
@@ -2832,7 +2838,18 @@ impl<V: VaultStore> Engine<V> {
         }
         if !changed.is_empty() {
             self.show_changes(inner, peer, &changed);
+        } else if self.ui.open.get_untracked() == Some(*peer) {
+            self.ui.messages.with_untracked(|messages| {
+                if let Some(sig) = messages
+                    .iter()
+                    .find(|m| m.index == idx)
+                    .and_then(|m| m.delivery_signal)
+                {
+                    sig.set(Delivery::Failed);
+                }
+            });
         }
+        self.reconcile_waiting_upload_flags(inner);
         self.refresh_contacts(inner);
         Ok(true)
     }
@@ -4660,6 +4677,7 @@ impl<V: VaultStore> Engine<V> {
                 let _ = inner.vault.forget_upload(peer, &att_id).await;
             }
         }
+        self.reconcile_waiting_upload_flags(inner);
     }
 }
 

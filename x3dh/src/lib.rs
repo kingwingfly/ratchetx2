@@ -162,25 +162,34 @@ struct Generation {
     pq_one_time: BTreeMap<PqPrekeyId, PqPrekeySecret>,
 }
 
-/// An older prekey generation evicted during a rotating publish, kept transiently in memory so the
-/// caller can restore it if the new publish is definitively refused before reaching the server.
+/// Older prekey generation(s) evicted during a rotating publish, kept transiently in memory so the
+/// caller can restore them if the new publish is definitively refused before reaching the server.
 ///
-/// All private key material inside the evicted generation is zeroized on drop.
+/// All private key material inside evicted generations is zeroized on drop.
 pub struct EvictedGeneration {
-    generation: Generation,
+    generations: Vec<Generation>,
 }
 
 impl EvictedGeneration {
-    /// Public signed prekey of the evicted generation.
+    /// Public signed prekey of the oldest evicted generation.
     pub fn signed_prekey(&self) -> PublicKey {
-        self.generation.signed_prekey
+        self.generations
+            .first()
+            .expect("EvictedGeneration always contains at least one generation")
+            .signed_prekey
+    }
+
+    /// Public signed prekeys of all evicted generations, oldest first (`R33-P2-1`).
+    pub fn signed_prekeys(&self) -> impl Iterator<Item = PublicKey> + '_ {
+        self.generations.iter().map(|g| g.signed_prekey)
     }
 }
 
 impl core::fmt::Debug for EvictedGeneration {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("EvictedGeneration")
-            .field("signed_prekey", &self.generation.signed_prekey)
+            .field("signed_prekey", &self.signed_prekey())
+            .field("count", &self.generations.len())
             .finish_non_exhaustive()
     }
 }
@@ -712,13 +721,17 @@ impl LocalPrekeys {
                 public_key
             })
             .collect();
-        let mut evicted = None;
+        // R33-P2-1: Preserve ALL evicted generations in order so rollback from a 3-generation
+        // `[A, B, C]` state restores both `A` and `B` without losing retained private prekeys.
+        let mut evicted_list = Vec::new();
         while self.generations.len() >= max_generations {
-            evicted = self
-                .generations
-                .pop_front()
-                .map(|generation| EvictedGeneration { generation });
+            if let Some(generation) = self.generations.pop_front() {
+                evicted_list.push(generation);
+            }
         }
+        let evicted = (!evicted_list.is_empty()).then_some(EvictedGeneration {
+            generations: evicted_list,
+        });
         self.generations.push_back(Generation {
             signed_prekey,
             signed_secret,
@@ -854,13 +867,17 @@ impl LocalPrekeys {
             pq_one_time.insert(id, PqPrekeySecret { suite, ek, seed });
         }
 
-        let mut evicted = None;
+        // R33-P2-1: Preserve ALL evicted generations in order so rollback from a 3-generation
+        // `[A, B, C]` state restores both `A` and `B` without losing retained private prekeys.
+        let mut evicted_list = Vec::new();
         while self.generations.len() >= max_generations {
-            evicted = self
-                .generations
-                .pop_front()
-                .map(|generation| EvictedGeneration { generation });
+            if let Some(generation) = self.generations.pop_front() {
+                evicted_list.push(generation);
+            }
         }
+        let evicted = (!evicted_list.is_empty()).then_some(EvictedGeneration {
+            generations: evicted_list,
+        });
         self.generations.push_back(Generation {
             signed_prekey,
             signed_secret,
@@ -929,14 +946,17 @@ impl LocalPrekeys {
             return false;
         }
         self.generations.pop_back();
-        if let Some(evicted) = evicted
-            && self.generations.len() < MAX_STORED_GENERATIONS
-            && !self
-                .generations
-                .iter()
-                .any(|g| g.signed_prekey == evicted.generation.signed_prekey)
-        {
-            self.generations.push_front(evicted.generation);
+        if let Some(evicted) = evicted {
+            for generation in evicted.generations.into_iter().rev() {
+                if self.generations.len() < MAX_STORED_GENERATIONS
+                    && !self
+                        .generations
+                        .iter()
+                        .any(|g| g.signed_prekey == generation.signed_prekey)
+                {
+                    self.generations.push_front(generation);
+                }
+            }
         }
         true
     }
@@ -2449,6 +2469,50 @@ mod test {
         assert!(serde_json::from_value::<LocalPrekeys>(flood_ek).is_err());
     }
 
+    #[test]
+    fn r33_p2_1_generate_with_rollback_restores_all_evicted_generations() {
+        let alice = XEdDSAPrivateKey::generate();
+        let bob = XEdDSAPrivateKey::generate();
+        let alice_ik = public_key(&alice);
+        let bob_ik = public_key(&bob);
+
+        // Populate MAX_STORED_GENERATIONS (3) generations `[A, B, C]`.
+        let mut prekeys = LocalPrekeys::new();
+        let (gen_a, ev_a) = prekeys.generate_pending(&bob, 1);
+        assert!(ev_a.is_none());
+        let (gen_b, ev_b) = prekeys.generate_pending(&bob, 1);
+        assert!(ev_b.is_none());
+        let (gen_c, ev_c) = prekeys.generate_pending(&bob, 1);
+        assert!(ev_c.is_none());
+        assert_eq!(prekeys.generation_count(), MAX_STORED_GENERATIONS);
+
+        // `generate_with_rollback` prunes to `KEPT_GENERATIONS` (2), evicting BOTH `A` and `B`.
+        let (gen_d, evicted) = prekeys.generate_with_rollback(&bob, 1);
+        assert_eq!(prekeys.generation_count(), KEPT_GENERATIONS);
+        let evicted = evicted.expect("must return evicted generations");
+        assert_eq!(
+            evicted.signed_prekeys().collect::<Vec<_>>(),
+            vec![gen_a.signed_prekey, gen_b.signed_prekey]
+        );
+        assert_eq!(evicted.signed_prekey(), gen_a.signed_prekey);
+
+        // Rolling back `D` MUST restore BOTH `A` and `B` in exact order `[A, B, C]`.
+        assert!(prekeys.rollback_generation(&gen_d.signed_prekey, Some(evicted)));
+        assert_eq!(prekeys.generation_count(), MAX_STORED_GENERATIONS);
+        assert_eq!(prekeys.current_signed_prekey(), Some(gen_c.signed_prekey));
+
+        for gen_pub in [&gen_a, &gen_b, &gen_c] {
+            let bundle = PrekeyBundle {
+                signed_prekey: gen_pub.signed_prekey,
+                signed_prekey_signature: gen_pub.signed_prekey_signature,
+                one_time_prekey: Some(gen_pub.one_time_prekeys[0]),
+            };
+            let (msg, alice_ag) = bundle.initiate(&alice, &bob_ik).unwrap();
+            let (bob_ag, _) = prekeys.accept(&bob, &alice_ik, &msg).unwrap();
+            assert_eq!(*alice_ag.secret_key, *bob_ag.secret_key);
+        }
+    }
+
     #[cfg(any(feature = "ml-kem-1024", feature = "ml-kem-768"))]
     mod pq_tests {
 
@@ -3123,6 +3187,58 @@ mod test {
                     val["generations"][0]["pq_last_resort"][0][1]["seed"][0] =
                         serde_json::json!((s0 ^ 1) as u8);
                     assert!(serde_json::from_value::<LocalPrekeys>(val).is_err());
+                }
+            }
+        }
+
+        #[test]
+        fn r33_p2_1_generate_pq_with_rollback_restores_all_evicted_generations() {
+            for suite in enabled_suites() {
+                let alice = XEdDSAPrivateKey::generate();
+                let bob = XEdDSAPrivateKey::generate();
+                let alice_ik = public_key(&alice);
+                let bob_ik = public_key(&bob);
+
+                let mut prekeys = LocalPrekeys::new();
+                let (gen_a, ev_a) = prekeys.generate_pq_pending(&bob, suite, 1, 1).unwrap();
+                assert!(ev_a.is_none());
+                let (gen_b, ev_b) = prekeys.generate_pq_pending(&bob, suite, 1, 1).unwrap();
+                assert!(ev_b.is_none());
+                let (gen_c, ev_c) = prekeys.generate_pq_pending(&bob, suite, 1, 1).unwrap();
+                assert!(ev_c.is_none());
+                assert_eq!(prekeys.generation_count(), MAX_STORED_GENERATIONS);
+
+                let (gen_d, evicted) = prekeys
+                    .generate_pq_with_rollback(&bob, suite, 1, 1)
+                    .unwrap();
+                assert_eq!(prekeys.generation_count(), KEPT_GENERATIONS);
+                let evicted = evicted.expect("must return evicted PQ generations");
+                assert_eq!(
+                    evicted.signed_prekeys().collect::<Vec<_>>(),
+                    vec![gen_a.classical.signed_prekey, gen_b.classical.signed_prekey]
+                );
+                assert_eq!(evicted.signed_prekey(), gen_a.classical.signed_prekey);
+
+                assert!(prekeys.rollback_generation(&gen_d.classical.signed_prekey, Some(evicted)));
+                assert_eq!(prekeys.generation_count(), MAX_STORED_GENERATIONS);
+                assert_eq!(
+                    prekeys.current_signed_prekey(),
+                    Some(gen_c.classical.signed_prekey)
+                );
+
+                for gen_pub in [&gen_a, &gen_b, &gen_c] {
+                    let bundle = PqPrekeyBundle {
+                        signed_prekey: gen_pub.classical.signed_prekey,
+                        signed_prekey_signature: Some(gen_pub.classical.signed_prekey_signature),
+                        one_time_prekey: Some(gen_pub.classical.one_time_prekeys[0]),
+                        pq_suite: suite,
+                        pq_prekey: gen_pub.pq_one_time_prekeys[0].encapsulation_key.clone(),
+                        pq_prekey_signature: gen_pub.pq_one_time_prekeys[0].signature,
+                        pq_last_resort: false,
+                    };
+                    let (msg, alice_ag) = bundle.initiate_pq(&alice, &bob_ik, None).unwrap();
+                    let (bob_ag, _) = prekeys.accept_pq(&bob, &alice_ik, &msg, None).unwrap();
+                    assert_eq!(*alice_ag.secret_key, *bob_ag.secret_key);
                 }
             }
         }

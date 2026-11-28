@@ -34270,7 +34270,9 @@ fn r25_round25_web_engine_regressions() {
                 }
                 Ok((200, vec![]))
             });
-            eng.downloaded_for_gen(peer, 1, None).await.unwrap();
+            eng.downloaded_for_gen(peer, 99, 1, None, true)
+                .await
+                .unwrap();
         }
         assert_eq!(
             eng.ui.dialog.get_untracked(),
@@ -38021,9 +38023,8 @@ fn r32_round32_web_engine_regressions() {
         assert!(
             eng.ui.uploads.with_untracked(|u| u.is_empty())
                 && !eng.has_file(&peer, &id)
-                && eng.uploads.restore_needed()
                 && !eng.uploads.waiting_uploads_wait_sign_in(),
-            "R32-P3-3: prepare_cancel_uploads_for_failed must clear tracked waiting card/file and schedule restore on vault.uploads error"
+            "R32-P3-3/R33-P2-3: prepare_cancel_uploads_for_failed must clear tracked waiting card/file and flags on vault.uploads error"
         );
     });
 
@@ -38112,7 +38113,10 @@ fn r32_round32_web_engine_regressions() {
         }
 
         // Part 8 (R32-P3-6): Signed-in fileless waiting upload `open_attachment` copy.
-        let fileless_idx = eng.ui.uploads.with_untracked(|u| u[0].history_index);
+        let fileless_idx = eng
+            .ui
+            .uploads
+            .with_untracked(|u| u[0].waiting_history_index.unwrap());
         eng.ui.uploads.update(|u| {
             u[0].state = UploadState::Paused("choose the file again to upload".into());
         });
@@ -38293,5 +38297,993 @@ fn r32_round32_web_engine_regressions() {
             );
         }
         eng.end_stream(&url_ab);
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn r33_round33_web_engine_regressions() {
+    use crate::content::AttachmentPointer;
+    use crate::state::{MessageView, UploadState};
+    use futures::executor::LocalPool;
+    use leptos::prelude::{Set as _, WithUntracked as _};
+    use session::attachment::{CHUNK_SIZE, encrypt_chunk};
+    use sha2::Digest as _;
+    use std::sync::Arc;
+
+    let mut pool = LocalPool::new();
+    let signed_in_json = br#"{"subject":"member","expires":9999999999999}"#;
+
+    // Part 1 (R33-P2-2):
+    // Freshly chosen `ChunkSource` stored across a full IDB outage (`fail_upload_read` +
+    // `fail_read_at`) is isolated in `pending_resume_files`:
+    // 1a. `media()` NEVER serves unverified bytes from `pending_resume_files` ahead of authentic
+    //     kept chunks.
+    // 1b. Once IDB recovers, a mismatched buffered `ChunkSource` is rejected and evicted by
+    //     `self.check()`, whereas a valid buffered `ChunkSource` completes the upload seamlessly.
+    pool.run_until(async {
+        let (eng, peer, _) = established_engine_on_localhost().await;
+        let id = [0x11u8; 16];
+        let token = [0x12u8; 16];
+        let key = [0x13u8; session::attachment::KEY_LENGTH];
+        let authentic = vec![0xAAu8; 32];
+        let wrong = vec![0x55u8; 32];
+        let prefix_hash = sha2::Sha256::digest(&authentic).to_vec();
+        let ptr = AttachmentPointer {
+            id: id.to_vec(),
+            key: key.to_vec(),
+            size: authentic.len() as u64,
+            name: "r33_iso.bin".into(),
+            mime: "application/octet-stream".into(),
+            expires: 0,
+        };
+        let mut pending = crate::vault::PendingUpload::default();
+        pending.id = id.to_vec();
+        pending.token = token.to_vec();
+        pending.key = key.to_vec();
+        pending.prefix_hash = prefix_hash;
+        pending.history_index = 0;
+        pending.name = "r33_iso.bin".into();
+        pending.mime = "application/octet-stream".into();
+        pending.size = authentic.len() as u64;
+        pending.uploaded = 1;
+        pending.encrypted = 1;
+        pending.announced = true;
+        pending.upload_state = crate::vault::UPLOAD_STATE_ANNOUNCED;
+        {
+            let mut guard = eng.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            let v = inner
+                .add(&peer, Kind::Attachment(ptr.clone()), false)
+                .await
+                .unwrap();
+            pending.history_index = v.index;
+            inner.vault.save_upload(&peer, &pending).await.unwrap();
+            let authentic_ct = encrypt_chunk(&key, &id, 0, true, &authentic);
+            inner
+                .vault
+                .put_chunk(&peer, &id, 0, &authentic_ct)
+                .await
+                .unwrap();
+            inner.vault.fail_upload_read.set(true);
+            inner.vault.fail_read_at.set(Some(v.index));
+        }
+        eng.show_upload(&peer, &pending, UploadState::Paused("paused".into()));
+
+        let wrong_src = super::attachments::ChunkSource::Bytes {
+            name: "r33_iso.bin".into(),
+            mime: "application/octet-stream".into(),
+            data: Arc::new(wrong),
+        };
+        assert!(
+            eng.resume_upload_source(peer, id, Some(wrong_src))
+                .await
+                .is_err(),
+            "R33-P2-2: transient IDB outage must fail Resume while buffering file in pending_resume_files"
+        );
+        assert!(
+            eng.has_file(&peer, &id),
+            "R33-P2-2: freshly chosen ChunkSource must survive full IDB outage in pending_resume_files"
+        );
+
+        // Recover IDB for `media()` check: `media()` MUST return authentic kept bytes, NEVER wrong!
+        {
+            let guard = eng.inner.lock().await;
+            let inner = guard.as_ref().unwrap();
+            inner.vault.fail_upload_read.set(false);
+            inner.vault.fail_read_at.set(None);
+        }
+        let fetched = eng
+            .media(peer, pending.history_index, ptr.clone(), 0, &|| true)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            fetched.data.as_slice(),
+            authentic.as_slice(),
+            "R33-P2-2: media() must NEVER serve unverified bytes from pending_resume_files"
+        );
+
+        // Resuming with `None` consumes buffered `wrong_src`, fails `self.check()`, and evicts it.
+        assert!(
+            eng.resume_upload_source(peer, id, None).await.is_err(),
+            "R33-P2-2: mismatched pending_resume_files entry must be rejected by self.check()"
+        );
+        assert!(
+            !eng.has_file(&peer, &id),
+            "R33-P2-2: rejected pending_resume_files entry must be evicted"
+        );
+
+        // 1b: Valid buffered `ChunkSource` completes upload seamlessly after full IDB outage!
+        let id2 = [0x14u8; 16];
+        let token2 = [0x15u8; 16];
+        let key2 = [0x16u8; session::attachment::KEY_LENGTH];
+        let good = vec![0xBBu8; 32];
+        let mut p2 = crate::vault::PendingUpload::default();
+        p2.id = id2.to_vec();
+        p2.token = token2.to_vec();
+        p2.key = key2.to_vec();
+        p2.prefix_hash = sha2::Sha256::digest([]).to_vec();
+        p2.history_index = 0;
+        p2.name = "r33_good.bin".into();
+        p2.mime = "application/octet-stream".into();
+        p2.size = good.len() as u64;
+        p2.uploaded = 0;
+        p2.encrypted = 0;
+        p2.announced = true;
+        p2.upload_state = crate::vault::UPLOAD_STATE_ANNOUNCED;
+        {
+            let guard = eng.inner.lock().await;
+            let inner = guard.as_ref().unwrap();
+            inner.vault.save_upload(&peer, &p2).await.unwrap();
+            inner.vault.fail_upload_read.set(true);
+            inner.vault.fail_read_at.set(Some(0));
+        }
+        let good_src = super::attachments::ChunkSource::Bytes {
+            name: "r33_good.bin".into(),
+            mime: "application/octet-stream".into(),
+            data: Arc::new(good),
+        };
+        assert!(
+            eng.resume_upload_source(peer, id2, Some(good_src))
+                .await
+                .is_err()
+        );
+        assert!(eng.has_file(&peer, &id2));
+        {
+            let guard = eng.inner.lock().await;
+            let inner = guard.as_ref().unwrap();
+            inner.vault.fail_upload_read.set(false);
+            inner.vault.fail_read_at.set(None);
+        }
+        let put_hits = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        {
+            let ph = put_hits.clone();
+            let _mock = crate::transport::mock_fetch(move |_s, path, _b| {
+                if path.ends_with("/PutChunk") {
+                    ph.set(ph.get() + 1);
+                    return Ok((
+                        200,
+                        protocol::attachment::PutChunkResponse::default().encode_to_vec(),
+                    ));
+                }
+                Ok((200, vec![]))
+            });
+            eng.resume_upload_source(peer, id2, None).await.unwrap();
+        }
+        assert_eq!(
+            put_hits.get(),
+            1,
+            "R33-P2-2: valid buffered ChunkSource must complete upload after IDB recovery"
+        );
+    });
+
+    // Part 2 (R33-P2-3):
+    // 2a. `prepare_cancel_uploads_for_failed` when `forget_upload` fails enqueues
+    //     `pending_cancellations` so `sync()` cleans IDB once storage recovers (no zombie on reload).
+    // 2b. `prepare_cancel_uploads_for_failed` on an `UPLOAD_STATE_ANNOUNCED` upload when
+    //     `vault.uploads`, `vault.entry`, and `vault.upload` all fail preserves `PendingUpload` in
+    //     IDB and enqueues `pending_cancellations`, so `sync()` cancels on the server and forgets.
+    pool.run_until(async {
+        let (eng, peer, _) = established_engine_on_localhost().await;
+        eng.startup.set_can_sign_in_here(true);
+        let cgen = {
+            let guard = eng.inner.lock().await;
+            guard
+                .as_ref()
+                .unwrap()
+                .contacts
+                .iter()
+                .find(|c| c.peer == peer)
+                .unwrap()
+                .state
+                .conversation_gen
+        };
+        let src = super::attachments::ChunkSource::Bytes {
+            name: "r33_forget_retry.bin".into(),
+            mime: "application/octet-stream".into(),
+            data: Arc::new(vec![0x21u8; 16]),
+        };
+        eng.wait_for_sign_in(peer, cgen, src).await.unwrap();
+        let wait_id = eng.ui.uploads.with_untracked(|u| u.first().unwrap().id);
+        {
+            let vgen = eng.vault_gen();
+            let mut guard = eng.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            inner.vault.fail_forget_upload.set(true);
+            let clock = inner.client.clock().clone();
+            let mut deletes = Vec::new();
+            let _ = eng
+                .handle_rekey_session_error(
+                    vgen,
+                    inner,
+                    &peer,
+                    &clock,
+                    session::Error::new(session::ErrorKind::InvalidKeys, "bad key"),
+                    &mut deletes,
+                    false,
+                )
+                .await
+                .unwrap();
+            inner.vault.fail_forget_upload.set(false);
+        }
+        assert!(
+            eng.uploads.pending_cancels().contains(&(peer, wait_id)),
+            "R33-P2-3(2a): failed forget_upload must enqueue pending_cancellations"
+        );
+        {
+            let _mock = crate::transport::mock_fetch(move |_s, path, _b| {
+                if path.ends_with("/GetServerInfo") {
+                    return Ok((
+                        200,
+                        protocol::handshake_v2::GetServerInfoResponse {
+                            server_id: "localhost".into(),
+                            pq_enabled: true,
+                            supported_suites: vec![1, 2],
+                            pq_ratchet_supported: true,
+                        }
+                        .encode_to_vec(),
+                    ));
+                }
+                if path.ends_with("/ListInitialMessages") {
+                    return Ok((
+                        200,
+                        protocol::handshake_v2::ListInitialMessagesResponse::default()
+                            .encode_to_vec(),
+                    ));
+                }
+                if path.ends_with("/FetchSigned") {
+                    return Ok((
+                        200,
+                        protocol::mailbox_v2::FetchSignedResponse::default().encode_to_vec(),
+                    ));
+                }
+                Ok((200, vec![]))
+            });
+            eng.sync().await;
+        }
+        {
+            let guard = eng.inner.lock().await;
+            let inner = guard.as_ref().unwrap();
+            assert!(
+                inner.vault.upload(&peer, &wait_id).await.unwrap().is_none()
+                    && eng.uploads.pending_cancels().is_empty(),
+                "R33-P2-3(2a): sync() must finish forgetting cancelled PendingUpload in IDB"
+            );
+        }
+
+        // 2b: `ANNOUNCED` upload preserved across `vault.uploads` + `vault.entry` + `vault.upload`
+        // transient failures, then server-cancelled on `sync()` recovery!
+        let (eng2, peer2, _) = established_engine_on_localhost().await;
+        let ann_id = [0x22u8; 16];
+        let ann_tok = [0x23u8; 16];
+        let ann_key = [0x24u8; session::attachment::KEY_LENGTH];
+        let ptr = AttachmentPointer {
+            id: ann_id.to_vec(),
+            key: ann_key.to_vec(),
+            size: 32,
+            name: "r33_ann_preserve.bin".into(),
+            mime: "application/octet-stream".into(),
+            expires: 0,
+        };
+        let ann_idx = {
+            let mut guard = eng2.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            let v = inner.add(&peer2, Kind::Attachment(ptr), false).await.unwrap();
+            let mut p = crate::vault::PendingUpload::default();
+            p.id = ann_id.to_vec();
+            p.token = ann_tok.to_vec();
+            p.key = ann_key.to_vec();
+            p.prefix_hash = sha2::Sha256::digest([]).to_vec();
+            p.history_index = v.index;
+            p.name = "r33_ann_preserve.bin".into();
+            p.mime = "application/octet-stream".into();
+            p.size = 32;
+            p.announced = true;
+            p.upload_state = crate::vault::UPLOAD_STATE_ANNOUNCED;
+            inner.vault.save_upload(&peer2, &p).await.unwrap();
+
+            inner.vault.fail_uploads_list.set(true);
+            inner.vault.fail_read_at.set(Some(v.index));
+            inner.vault.fail_upload_read.set(true);
+            let jobs = eng2
+                .prepare_cancel_uploads_for_failed(inner, &peer2, &[v.index])
+                .await;
+            assert!(jobs.is_empty());
+            inner.vault.fail_uploads_list.set(false);
+            inner.vault.fail_read_at.set(None);
+            inner.vault.fail_upload_read.set(false);
+            assert!(
+                inner.vault.upload(&peer2, &ann_id).await.unwrap().is_some(),
+                "R33-P2-3(2b): transient point-read failure must preserve PendingUpload in IDB"
+            );
+            v.index
+        };
+        assert!(
+            eng2.uploads.pending_cancels().contains(&(peer2, ann_id)),
+            "R33-P2-3(2b): transient ANNOUNCED lookup failure must enqueue pending_cancellations"
+        );
+        let cancel_hits = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        {
+            let ch = cancel_hits.clone();
+            let _mock = crate::transport::mock_fetch(move |_s, path, _b| {
+                if path.ends_with("/DeleteAttachment") {
+                    ch.set(ch.get() + 1);
+                    return Ok((200, vec![]));
+                }
+                if path.ends_with("/GetServerInfo") {
+                    return Ok((
+                        200,
+                        protocol::handshake_v2::GetServerInfoResponse {
+                            server_id: "localhost".into(),
+                            pq_enabled: true,
+                            supported_suites: vec![1, 2],
+                            pq_ratchet_supported: true,
+                        }
+                        .encode_to_vec(),
+                    ));
+                }
+                if path.ends_with("/ListInitialMessages") {
+                    return Ok((
+                        200,
+                        protocol::handshake_v2::ListInitialMessagesResponse::default()
+                            .encode_to_vec(),
+                    ));
+                }
+                if path.ends_with("/FetchSigned") {
+                    return Ok((
+                        200,
+                        protocol::mailbox_v2::FetchSignedResponse::default().encode_to_vec(),
+                    ));
+                }
+                Ok((200, vec![]))
+            });
+            eng2.sync().await;
+        }
+        assert_eq!(
+            cancel_hits.get(),
+            1,
+            "R33-P2-3(2b): sync() recovery must cancel ANNOUNCED upload on server via preserved token (idx={ann_idx})"
+        );
+        assert!(eng2.uploads.pending_cancels().is_empty());
+    });
+
+    // Part 3 (R33-P2-4):
+    // 3a. `drop_upload` reconciles `waiting_uploads_wait_sign_in` when clearing the last paused upload.
+    // 3b. `settle_gone_undispatched_outbox` reconciles `waiting_uploads_wait_sign_in`.
+    // 3c. Transient `vault.upload` read error during `paused_for_sign_in` auto-resume updates card UI,
+    //     re-arms `paused_for_sign_in` + `start_waiting_needed`, and auto-completes on next `sync()`.
+    // 3d. Cancelled item remaining in `resume_paused_for_sign_in_batch` after a mid-batch 403 is
+    //     NOT re-queued into `paused_for_sign_in`.
+    pool.run_until(async {
+        let (eng, peer, _) = established_engine_on_localhost().await;
+        eng.startup.set_can_sign_in_here(true);
+        let id = [0x31u8; 16];
+        let mut p = crate::vault::PendingUpload::default();
+        p.id = id.to_vec();
+        p.token = [0x32u8; 16].to_vec();
+        p.key = [0x33u8; session::attachment::KEY_LENGTH].to_vec();
+        p.prefix_hash = sha2::Sha256::digest([]).to_vec();
+        p.name = "r33_drop.bin".into();
+        p.size = 16;
+        p.announced = true;
+        p.upload_state = crate::vault::UPLOAD_STATE_ANNOUNCED;
+        {
+            let guard = eng.inner.lock().await;
+            guard
+                .as_ref()
+                .unwrap()
+                .vault
+                .save_upload(&peer, &p)
+                .await
+                .unwrap();
+        }
+        eng.uploads.mark_paused_for_sign_in(peer, id);
+        eng.uploads.set_waiting_uploads_wait_sign_in(true);
+        eng.drop_upload(&peer, id, None).await.unwrap();
+        assert!(
+            !eng.uploads.has_paused_for_sign_in() && !eng.uploads.waiting_uploads_wait_sign_in(),
+            "R33-P2-4(3a): drop_upload must clear paused_for_sign_in and reconcile waiting_uploads_wait_sign_in"
+        );
+
+        // 3b: `settle_gone_undispatched_outbox` reconciles `waiting_uploads_wait_sign_in`.
+        let cgen = {
+            let guard = eng.inner.lock().await;
+            guard
+                .as_ref()
+                .unwrap()
+                .contacts
+                .iter()
+                .find(|c| c.peer == peer)
+                .unwrap()
+                .state
+                .conversation_gen
+        };
+        let src = super::attachments::ChunkSource::Bytes {
+            name: "r33_gone_wait.bin".into(),
+            mime: "application/octet-stream".into(),
+            data: Arc::new(vec![0x34u8; 16]),
+        };
+        eng.wait_for_sign_in(peer, cgen, src).await.unwrap();
+        let wait_id = eng.ui.uploads.with_untracked(|u| u.first().unwrap().id);
+        eng.uploads.set_waiting_uploads_wait_sign_in(true);
+        {
+            let vgen = eng.vault_gen();
+            let mut guard = eng.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            let idx = inner.contact(&peer).unwrap().state.outbox[0].history_index;
+            assert!(
+                eng.settle_gone_undispatched_outbox(vgen, inner, &peer, idx, Some(wait_id))
+                    .await
+                    .unwrap()
+            );
+        }
+        assert!(
+            !eng.uploads.waiting_uploads_wait_sign_in(),
+            "R33-P2-4(3b): settle_gone_undispatched_outbox must clear waiting_uploads_wait_sign_in"
+        );
+
+        // 3c: Transient `vault.upload` read error during `paused_for_sign_in` auto-resume updates UI
+        // and recovers on next `sync()`.
+        let id_c = [0x35u8; 16];
+        let key_c = [0x36u8; session::attachment::KEY_LENGTH];
+        let mut p_c = crate::vault::PendingUpload::default();
+        p_c.id = id_c.to_vec();
+        p_c.token = [0x37u8; 16].to_vec();
+        p_c.key = key_c.to_vec();
+        p_c.prefix_hash = sha2::Sha256::digest([]).to_vec();
+        p_c.name = "r33_auto_idb.bin".into();
+        p_c.size = 16;
+        p_c.announced = true;
+        p_c.upload_state = crate::vault::UPLOAD_STATE_ANNOUNCED;
+        let src_c = super::attachments::ChunkSource::Bytes {
+            name: "r33_auto_idb.bin".into(),
+            mime: "application/octet-stream".into(),
+            data: Arc::new(vec![0x38u8; 16]),
+        };
+        {
+            let guard = eng.inner.lock().await;
+            let inner = guard.as_ref().unwrap();
+            inner.vault.save_upload(&peer, &p_c).await.unwrap();
+            inner.vault.fail_upload_read.set(true);
+        }
+        eng.uploads
+            .insert_file((peer, id_c, super::attachment_key_hash(&key_c)), src_c);
+        eng.show_upload(&peer, &p_c, UploadState::Paused("waits for you to sign in to the server".into()));
+        eng.uploads.mark_paused_for_sign_in(peer, id_c);
+        eng.uploads.set_waiting_uploads_wait_sign_in(true);
+
+        {
+            let _mock = crate::transport::mock_fetch(move |_s, path, _b| {
+                if path == "/auth" {
+                    return Ok((200, signed_in_json.to_vec()));
+                }
+                if path.ends_with("/GetServerInfo") {
+                    return Ok((
+                        200,
+                        protocol::handshake_v2::GetServerInfoResponse {
+                            server_id: "localhost".into(),
+                            pq_enabled: true,
+                            supported_suites: vec![1, 2],
+                            pq_ratchet_supported: true,
+                        }
+                        .encode_to_vec(),
+                    ));
+                }
+                if path.ends_with("/ListInitialMessages") {
+                    return Ok((
+                        200,
+                        protocol::handshake_v2::ListInitialMessagesResponse::default()
+                            .encode_to_vec(),
+                    ));
+                }
+                if path.ends_with("/FetchSigned") {
+                    return Ok((
+                        200,
+                        protocol::mailbox_v2::FetchSignedResponse::default().encode_to_vec(),
+                    ));
+                }
+                Ok((200, vec![]))
+            });
+            eng.sync().await;
+        }
+        assert!(
+            eng.uploads.has_paused_for_sign_in() && eng.uploads.start_waiting_needed(),
+            "R33-P2-4(3c): transient vault.upload failure during auto-resume must re-arm paused_for_sign_in + start_waiting_needed"
+        );
+        let card_reason = eng.ui.uploads.with_untracked(|u| {
+            u.iter()
+                .find(|x| x.id == id_c)
+                .map(|x| x.state.clone())
+        });
+        assert!(
+            matches!(card_reason, Some(UploadState::Paused(ref s)) if !s.contains("sign in")),
+            "R33-P2-4(3c): card UI must update away from stale sign-in copy on IDB error: {card_reason:?}"
+        );
+        {
+            let guard = eng.inner.lock().await;
+            guard.as_ref().unwrap().vault.fail_upload_read.set(false);
+        }
+        let put_c = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        {
+            let pc = put_c.clone();
+            let _mock = crate::transport::mock_fetch(move |_s, path, _b| {
+                if path.ends_with("/PutChunk") {
+                    pc.set(pc.get() + 1);
+                    return Ok((
+                        200,
+                        protocol::attachment::PutChunkResponse::default().encode_to_vec(),
+                    ));
+                }
+                if path.ends_with("/GetServerInfo") {
+                    return Ok((
+                        200,
+                        protocol::handshake_v2::GetServerInfoResponse {
+                            server_id: "localhost".into(),
+                            pq_enabled: true,
+                            supported_suites: vec![1, 2],
+                            pq_ratchet_supported: true,
+                        }
+                        .encode_to_vec(),
+                    ));
+                }
+                if path.ends_with("/ListInitialMessages") {
+                    return Ok((
+                        200,
+                        protocol::handshake_v2::ListInitialMessagesResponse::default()
+                            .encode_to_vec(),
+                    ));
+                }
+                if path.ends_with("/FetchSigned") {
+                    return Ok((
+                        200,
+                        protocol::mailbox_v2::FetchSignedResponse::default().encode_to_vec(),
+                    ));
+                }
+                Ok((200, vec![]))
+            });
+            eng.sync().await;
+        }
+        assert_eq!(
+            put_c.get(),
+            1,
+            "R33-P2-4(3c): next sync() after IDB recovery must auto-complete paused upload"
+        );
+        assert!(
+            !eng.uploads.has_paused_for_sign_in() && !eng.uploads.waiting_uploads_wait_sign_in()
+        );
+
+        // 3d: Mid-batch 403 does NOT re-queue a cancelled remaining item.
+        let id_a = [0x3Au8; 16];
+        let id_b = [0x3Bu8; 16];
+        let key_ab = [0x3Cu8; session::attachment::KEY_LENGTH];
+        let mut pa = crate::vault::PendingUpload::default();
+        pa.id = id_a.to_vec();
+        pa.token = [0x3Du8; 16].to_vec();
+        pa.key = key_ab.to_vec();
+        pa.prefix_hash = sha2::Sha256::digest([]).to_vec();
+        pa.name = "r33_a.bin".into();
+        pa.size = 16;
+        pa.announced = true;
+        pa.upload_state = crate::vault::UPLOAD_STATE_ANNOUNCED;
+        {
+            let guard = eng.inner.lock().await;
+            guard
+                .as_ref()
+                .unwrap()
+                .vault
+                .save_upload(&peer, &pa)
+                .await
+                .unwrap();
+        }
+        let src_a = super::attachments::ChunkSource::Bytes {
+            name: "r33_a.bin".into(),
+            mime: "application/octet-stream".into(),
+            data: Arc::new(vec![0x3Eu8; 16]),
+        };
+        eng.uploads
+            .insert_file((peer, id_a, super::attachment_key_hash(&key_ab)), src_a);
+        eng.uploads.mark_paused_for_sign_in(peer, id_a);
+        eng.uploads.mark_cancelled(id_b);
+        eng.uploads.mark_paused_for_sign_in(peer, id_b);
+        assert!(
+            !eng.uploads.take_paused_for_sign_in().iter().any(|(_, id)| *id == id_b),
+            "R33-P2-4(3d): mark_paused_for_sign_in must refuse cancelled IDs"
+        );
+    });
+
+    // Part 4 (R33-P2-5):
+    // 4a. Clicking Resume on a corrupt `UPLOAD_STATE_ANNOUNCED` record whose announcement already
+    //     left outbox forgets the corrupt record and removes the dead card.
+    // 4b. `restore_uploads_from_vault` prunes a stale card already in `ui.uploads` when its
+    //     `PendingUpload` no longer exists in IDB (`present_uploads` initialized empty).
+    pool.run_until(async {
+        let (eng, peer, _) = established_engine_on_localhost().await;
+        let id_bad = [0x41u8; 16];
+        let mut p_bad = crate::vault::PendingUpload::default();
+        p_bad.id = id_bad.to_vec();
+        p_bad.token = [0x42u8; 16].to_vec();
+        p_bad.key = [0x43u8; session::attachment::KEY_LENGTH].to_vec();
+        p_bad.prefix_hash = sha2::Sha256::digest([]).to_vec();
+        p_bad.name = "r33_corrupt_ann.bin".into();
+        p_bad.size = 16;
+        p_bad.announced = true;
+        p_bad.upload_state = crate::vault::UPLOAD_STATE_ANNOUNCED;
+        {
+            let guard = eng.inner.lock().await;
+            let inner = guard.as_ref().unwrap();
+            inner.vault.save_upload(&peer, &p_bad).await.unwrap();
+            *inner.vault.corrupt_upload_id.borrow_mut() = Some(id_bad);
+        }
+        eng.show_upload(&peer, &p_bad, UploadState::Paused("paused".into()));
+        assert!(eng.resume_upload_source(peer, id_bad, None).await.is_err());
+        assert!(
+            eng.ui.uploads.with_untracked(|u| u.is_empty()),
+            "R33-P2-5(4a): corrupt ANNOUNCED Resume must prune dead card"
+        );
+        {
+            let guard = eng.inner.lock().await;
+            let inner = guard.as_ref().unwrap();
+            *inner.vault.corrupt_upload_id.borrow_mut() = None;
+            assert!(
+                inner.vault.upload(&peer, &id_bad).await.unwrap().is_none(),
+                "R33-P2-5(4a): corrupt ANNOUNCED Resume must forget unresumable record in IDB"
+            );
+        }
+
+        // 4b: Stale card pruned by `restore_uploads_from_vault`.
+        let stale_id = [0x44u8; 16];
+        let mut p_stale = crate::vault::PendingUpload::default();
+        p_stale.id = stale_id.to_vec();
+        p_stale.name = "r33_stale.bin".into();
+        p_stale.size = 10;
+        eng.show_upload(&peer, &p_stale, UploadState::Paused("stale".into()));
+        assert_eq!(eng.ui.uploads.with_untracked(|u| u.len()), 1);
+        eng.restore_uploads_from_vault().await.unwrap();
+        assert!(
+            eng.ui.uploads.with_untracked(|u| u.is_empty()),
+            "R33-P2-5(4b): restore_uploads_from_vault must prune stale cards absent from vault"
+        );
+    });
+
+    // Part 5 (R33-P3-1 + R33-P3-2 + R33-P3-3):
+    // 5a. Interactive `resume_upload_source` clears `refused_waiting_uploads` up front even when
+    //     `vault.upload` fails transiently.
+    // 5b. `UploadView.waiting_history_index` is `None` for unannounced `UPLOAD_STATE_STARTED`
+    //     (`history_index == 0`), and `open_attachment` on a cancelled empty pointer reports
+    //     `"was never uploaded."`.
+    // 5c. Fileless waiting upload whose `PendingUpload` is corrupt is settled by
+    //     `start_waiting_uploads()`'s `without_file` re-check.
+    pool.run_until(async {
+        let (eng, peer, _) = established_engine_on_localhost().await;
+        eng.startup.set_can_sign_in_here(true);
+        let cgen = {
+            let guard = eng.inner.lock().await;
+            guard
+                .as_ref()
+                .unwrap()
+                .contacts
+                .iter()
+                .find(|c| c.peer == peer)
+                .unwrap()
+                .state
+                .conversation_gen
+        };
+        let src = super::attachments::ChunkSource::Bytes {
+            name: "r33_refused_clear.bin".into(),
+            mime: "application/octet-stream".into(),
+            data: Arc::new(vec![0x51u8; 16]),
+        };
+        eng.wait_for_sign_in(peer, cgen, src).await.unwrap();
+        let wait_id = eng.ui.uploads.with_untracked(|u| u.first().unwrap().id);
+        eng.uploads.mark_waiting_refused(peer, wait_id);
+        {
+            let guard = eng.inner.lock().await;
+            guard.as_ref().unwrap().vault.fail_upload_read.set(true);
+        }
+        assert!(eng.resume_upload_source(peer, wait_id, None).await.is_err());
+        {
+            let guard = eng.inner.lock().await;
+            guard.as_ref().unwrap().vault.fail_upload_read.set(false);
+        }
+        assert!(
+            !eng.uploads.is_waiting_refused(&peer, &wait_id),
+            "R33-P3-1: interactive Resume must clear refused_waiting_uploads before vault.upload"
+        );
+
+        // 5b: `UPLOAD_STATE_STARTED` (`history_index == 0`) has `waiting_history_index == None`,
+        // and cancelled empty-pointer `open_attachment` reports `"was never uploaded."`.
+        let started_id = [0x52u8; 16];
+        let mut p_started = crate::vault::PendingUpload::default();
+        p_started.id = started_id.to_vec();
+        p_started.token = [0x53u8; 16].to_vec();
+        p_started.key = [0x54u8; session::attachment::KEY_LENGTH].to_vec();
+        p_started.history_index = 0;
+        p_started.name = "r33_started.bin".into();
+        p_started.size = 16;
+        p_started.upload_state = crate::vault::UPLOAD_STATE_STARTED;
+        eng.show_upload(&peer, &p_started, UploadState::Paused("network".into()));
+        assert_eq!(
+            eng.ui.uploads.with_untracked(|u| u
+                .iter()
+                .find(|x| x.id == started_id)
+                .unwrap()
+                .waiting_history_index),
+            None,
+            "R33-P3-2: UPLOAD_STATE_STARTED must have waiting_history_index = None"
+        );
+        let empty_ptr = AttachmentPointer {
+            id: vec![],
+            key: vec![],
+            size: 16,
+            name: "r33_cancelled.bin".into(),
+            mime: "application/octet-stream".into(),
+            expires: 0,
+        };
+        let err_never = eng
+            .open_attachment(1, peer, 999, empty_ptr, 0)
+            .await
+            .unwrap_err();
+        assert!(
+            err_never.contains("was never uploaded"),
+            "R33-P3-2: cancelled/unawaited empty pointer must say 'was never uploaded.': got {err_never}"
+        );
+
+        // 5c: Fileless corrupt waiting upload settled by `start_waiting_uploads()` without looping.
+        eng.uploads.remove_attachment_files(&peer, &wait_id);
+        {
+            let guard = eng.inner.lock().await;
+            *guard
+                .as_ref()
+                .unwrap()
+                .vault
+                .corrupt_upload_id
+                .borrow_mut() = Some(wait_id);
+        }
+        eng.uploads.set_waiting_uploads_wait_sign_in(false);
+        eng.start_waiting_uploads().await;
+        {
+            let guard = eng.inner.lock().await;
+            let inner = guard.as_ref().unwrap();
+            *inner.vault.corrupt_upload_id.borrow_mut() = None;
+            assert!(
+                inner
+                    .contacts
+                    .iter()
+                    .find(|c| c.peer == peer)
+                    .unwrap()
+                    .state
+                    .outbox
+                    .is_empty(),
+                "R33-P3-3: start_waiting_uploads without_file re-check must settle corrupt waiting upload"
+            );
+        }
+        assert!(
+            !eng.uploads.start_waiting_needed(),
+            "R33-P3-3: corrupt waiting upload settlement must not loop start_waiting_needed"
+        );
+    });
+
+    // Part 6 (R33-P3-4 + R33-P3-6 + R33-P3-7):
+    // 6a. `Engine::fetching` preserves `UploadCheckpoint.uploaded` when standalone `PendingUpload`
+    //     is `Corrupt`.
+    // 6b. `fail_outbox_and_forget_upload` updates open-chat `delivery_signal` to `Delivery::Failed`
+    //     even when `vault.entry` returns `Ok(None)`.
+    // 6c. Incoming attachment with all chunks already cached in IDB and `downloaded_notified = false`
+    //     still queues download receipt on cached replay/open and sets `downloaded_notified = true`,
+    //     then does NOT duplicate the receipt on a second cached open/stream!
+    pool.run_until(async {
+        let (eng, peer, _) = established_engine_on_localhost().await;
+
+        // 6a: `fetching` watermark preserved from `UploadCheckpoint` when `PendingUpload` corrupt.
+        let id_wm = [0x61u8; 16];
+        let key_wm = [0x62u8; session::attachment::KEY_LENGTH];
+        let mut p_wm = crate::vault::PendingUpload::default();
+        p_wm.id = id_wm.to_vec();
+        p_wm.token = [0x63u8; 16].to_vec();
+        p_wm.key = key_wm.to_vec();
+        p_wm.prefix_hash = sha2::Sha256::digest([]).to_vec();
+        p_wm.name = "r33_wm.bin".into();
+        p_wm.size = (CHUNK_SIZE as u64) * 2;
+        p_wm.uploaded = 1;
+        p_wm.encrypted = 1;
+        p_wm.announced = true;
+        p_wm.upload_state = crate::vault::UPLOAD_STATE_ANNOUNCED;
+        {
+            let guard = eng.inner.lock().await;
+            let inner = guard.as_ref().unwrap();
+            inner.vault.save_upload(&peer, &p_wm).await.unwrap();
+            *inner.vault.corrupt_upload_id.borrow_mut() = Some(id_wm);
+        }
+        let ptr_wm = AttachmentPointer {
+            id: id_wm.to_vec(),
+            key: key_wm.to_vec(),
+            size: (CHUNK_SIZE as u64) * 2,
+            name: "r33_wm.bin".into(),
+            mime: "application/octet-stream".into(),
+            expires: 0,
+        };
+        let fetching = eng.fetching(peer, 0, &ptr_wm).await.unwrap();
+        assert_eq!(
+            fetching.unfinished,
+            Some(1),
+            "R33-P3-4: fetching must fall back to UploadCheckpoint.uploaded when PendingUpload is corrupt"
+        );
+        {
+            let guard = eng.inner.lock().await;
+            *guard
+                .as_ref()
+                .unwrap()
+                .vault
+                .corrupt_upload_id
+                .borrow_mut() = None;
+        }
+
+        // 6b: `fail_outbox_and_forget_upload` updates open-chat `delivery_signal` on `Ok(None)`.
+        eng.ui.open.set(Some(peer));
+        eng.set_displayed_messages(
+            peer,
+            vec![MessageView {
+                index: 50,
+                place: 50,
+                outgoing: true,
+                at: 100,
+                body: Body::Text("missing_row".into()),
+                delivery: Delivery::Pending,
+            }],
+            true,
+        );
+        let sig50 = eng
+            .ui
+            .messages
+            .with_untracked(|rows| rows[0].delivery_signal)
+            .unwrap();
+        assert_eq!(sig50.get_untracked(), Delivery::Pending);
+        {
+            let vgen = eng.vault_gen();
+            let mut guard = eng.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            eng.fail_outbox_and_forget_upload(vgen, inner, &peer, 50, &[0x64u8; 16], false)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            sig50.get_untracked(),
+            Delivery::Failed,
+            "R33-P3-6: fail_outbox_and_forget_upload must update displayed delivery_signal on Ok(None)"
+        );
+
+        // 6c: `HistoryEntry.downloaded_notified` sends receipt once on cached replay after crash,
+        // never duplicates on subsequent opens.
+        let id_dl = [0x65u8; 16];
+        let key_dl = [0x66u8; session::attachment::KEY_LENGTH];
+        let plain_dl = b"cached-before-crash-payload".to_vec();
+        let ptr_dl = AttachmentPointer {
+            id: id_dl.to_vec(),
+            key: key_dl.to_vec(),
+            size: plain_dl.len() as u64,
+            name: "r33_receipt.ogg".into(),
+            mime: "audio/ogg".into(),
+            expires: 0,
+        };
+        let dl_idx = {
+            let mut guard = eng.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            let content = Content {
+                clock: 77,
+                kind: Some(Kind::Attachment(ptr_dl.clone())),
+                events: None,
+            };
+            let (idx, entry) = inner
+                .contact(&peer)
+                .unwrap()
+                .add_received(content, true)
+                .unwrap();
+            assert!(!entry.downloaded_notified);
+            inner
+                .save(&super::records(&peer, &[(idx, entry)]))
+                .await
+                .unwrap();
+            // Pre-populate the kept chunk in IDB as if tab crashed right after `put_chunk`!
+            let ct_dl = encrypt_chunk(&key_dl, &id_dl, 0, true, &plain_dl);
+            inner
+                .vault
+                .put_chunk(&peer, &id_dl, 0, &ct_dl)
+                .await
+                .unwrap();
+            idx
+        };
+        // First cached replay (via `stream_chunk`) queues receipt for clock 77 AND sets `downloaded_notified`!
+        let url_dl = eng.stream(peer, dl_idx, &ptr_dl, 77).await.unwrap();
+        let tok_dl = url_dl.strip_prefix("/media/").unwrap();
+        {
+            let _mock = crate::transport::mock_fetch(move |_s, path, _b| {
+                if path.ends_with("/PushV2") {
+                    // Fail transiently so receipt stays inspectable in `contact.state.events`.
+                    return Ok((503, b"offline".to_vec()));
+                }
+                panic!("cached chunk replay must not hit GetChunk: {path}");
+            });
+            let bytes = eng
+                .stream_chunk(tok_dl, 0, &|| false)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(bytes.as_slice(), plain_dl.as_slice());
+        }
+        {
+            let mut guard = eng.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            let entry = inner.vault.entry(&peer, dl_idx).await.unwrap().unwrap();
+            assert!(
+                entry.downloaded_notified,
+                "R33-P3-7: cached replay must persist HistoryEntry.downloaded_notified = true"
+            );
+            let c = inner.contact(&peer).unwrap();
+            assert!(
+                c.state
+                    .events
+                    .as_ref()
+                    .is_some_and(|ev| ev.downloaded.contains(&77)),
+                "R33-P3-7: cached replay with downloaded_notified=false must queue receipt"
+            );
+            // Simulate receipt flushed & cleared from `events`.
+            c.state.events = None;
+        }
+        // Second cached open/replay must NOT duplicate the receipt or even attempt `PushV2`!
+        {
+            let _mock = crate::transport::mock_fetch(move |_s, path, _b| {
+                panic!("already-notified cached replay must make ZERO network calls: {path}");
+            });
+            let bytes2 = eng
+                .stream_chunk(tok_dl, 0, &|| false)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(bytes2.as_slice(), plain_dl.as_slice());
+            let fetched2 = eng
+                .media(peer, dl_idx, ptr_dl.clone(), 77, &|| true)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(fetched2.data.as_slice(), plain_dl.as_slice());
+        }
+        {
+            let guard = eng.inner.lock().await;
+            assert!(
+                guard
+                    .as_ref()
+                    .unwrap()
+                    .contacts
+                    .iter()
+                    .find(|c| c.peer == peer)
+                    .unwrap()
+                    .state
+                    .events
+                    .is_none(),
+                "R33-P3-7: subsequent cached replays must NOT re-queue duplicate download receipts"
+            );
+        }
+        eng.end_stream(&url_dl);
     });
 }

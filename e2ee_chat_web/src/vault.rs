@@ -1783,6 +1783,11 @@ pub struct HistoryEntry {
     /// Whether this entry represents a message whose skipped ratchet key was evicted before arrival.
     #[prost(bool, tag = "10")]
     pub evicted: bool,
+    /// Whether this client has durably queued the `Downloaded` receipt for this incoming attachment
+    /// (`R33-P3-7`), ensuring reload/crash between final `put_chunk` and receipt persistence still
+    /// delivers the receipt on replay/open without repeating receipts once queued.
+    #[prost(bool, tag = "11")]
+    pub downloaded_notified: bool,
 }
 
 impl HistoryEntry {

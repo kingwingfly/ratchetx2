@@ -217,16 +217,23 @@ impl<V: VaultStore> Engine<V> {
         let Some((chunk, fetched)) = loaded? else {
             return Ok(None);
         };
-        // R32-P3-8: Once `self.chunk(...)` durably committed the final missing chunk to IndexedDB,
-        // send the peer's download receipt as long as the vault is still live (`is_live(vgen)`),
-        // even if the media player aborted its HTTP range request mid-commit.
-        if fetched
-            && clock > 0
+        // R32-P3-8 + R33-P3-7: Once all chunks are durably kept in IndexedDB for a peer attachment
+        // (`clock > 0`), ensure the peer's download receipt is durably queued as long as the vault
+        // is still live (`is_live(vgen)`), even if the player aborted its range request mid-commit
+        // or the tab reloaded between `put_chunk` and receipt persistence (`downloaded_notified`
+        // prevents duplicate receipts on subsequent replays).
+        if clock > 0
             && self.is_live(vgen)
             && self.all_kept(&fetching).await
             && self.is_live(vgen)
             && let Err(e) = self
-                .downloaded_for_gen(fetching.peer, clock, Some(fetching.conversation_gen))
+                .downloaded_for_gen(
+                    fetching.peer,
+                    fetching.index,
+                    clock,
+                    Some(fetching.conversation_gen),
+                    fetched,
+                )
                 .await
             && self.is_live(vgen)
         {

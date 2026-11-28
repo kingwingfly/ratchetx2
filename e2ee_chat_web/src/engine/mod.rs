@@ -1825,6 +1825,13 @@ impl Engine<Vault> {
                     }
                     if inner.vault.forget_upload(&cp_peer, &cp_id).await.is_err() {
                         restore_incomplete = true;
+                    } else if self.is_live(vgen) && !cancelled() {
+                        self.uploads.clear_paused_for_sign_in(&cp_peer, &cp_id);
+                        self.remove_attachment_caches(&cp_peer, &cp_id);
+                        self.ui
+                            .uploads
+                            .update(|uploads| uploads.retain(|u| u.id != cp_id));
+                        self.reconcile_waiting_upload_flags(&inner);
                     }
                 }
                 if orphans_settled && self.is_live(vgen) {
@@ -1959,7 +1966,9 @@ impl<V: VaultStore> Engine<V> {
                 .into_iter()
                 .map(|u| (u.peer, u.id))
                 .collect();
-            let mut present_uploads = shown_ids.clone();
+            // R33-P2-5: Do NOT pre-seed `present_uploads` from `shown_ids` so a displayed zombie
+            // card never masks a missing/corrupt `PendingUpload` from orphan checkpoint recovery.
+            let mut present_uploads: HashSet<(PublicKey, [u8; 16])> = HashSet::new();
             let mut restore_incomplete = false;
             for (peer, pending) in uploads {
                 if !self.is_live(vgen) {
@@ -1991,7 +2000,9 @@ impl<V: VaultStore> Engine<V> {
                         // R18-P2-7: Mirror `run_upload` completion cleanup so a paused card and
                         // cached file left behind by an earlier failed `forget_upload` are cleared.
                         self.uploads.clear_server_completed(&id);
+                        self.uploads.clear_paused_for_sign_in(&peer, &id);
                         self.remove_attachment_caches(&peer, &id);
+                        self.reconcile_waiting_upload_flags(inner);
                         if self.is_live(vgen) {
                             self.ui
                                 .uploads
@@ -2034,6 +2045,26 @@ impl<V: VaultStore> Engine<V> {
                     };
                     self.show_upload(&peer, &pending, UploadState::Paused(reason.to_string()));
                 }
+            }
+            // R33-P2-5: Prune any stale non-running UI cards whose `PendingUpload` is no longer
+            // present in IDB (e.g. forgotten, completed, or corrupt-skipped by `vault.uploads`).
+            let stale_cards: Vec<(PublicKey, [u8; 16])> = shown_ids
+                .iter()
+                .copied()
+                .filter(|(p, id)| {
+                    !present_uploads.contains(&(*p, *id)) && !self.uploads.is_running(id)
+                })
+                .collect();
+            if !stale_cards.is_empty() && self.is_live(vgen) {
+                for &(stale_peer, stale_id) in &stale_cards {
+                    self.uploads
+                        .clear_paused_for_sign_in(&stale_peer, &stale_id);
+                    self.remove_attachment_caches(&stale_peer, &stale_id);
+                }
+                self.ui.uploads.update(|uploads| {
+                    uploads.retain(|u| !stale_cards.iter().any(|(_, id)| *id == u.id));
+                });
+                self.reconcile_waiting_upload_flags(inner);
             }
             let mut peers = std::collections::BTreeSet::new();
             for cp in inner.vault.tracked_upload_checkpoints(None) {
@@ -2197,6 +2228,13 @@ impl<V: VaultStore> Engine<V> {
                     }
                     if inner.vault.forget_upload(&cp_peer, &cp_id).await.is_err() {
                         restore_incomplete = true;
+                    } else if self.is_live(vgen) {
+                        self.uploads.clear_paused_for_sign_in(&cp_peer, &cp_id);
+                        self.remove_attachment_caches(&cp_peer, &cp_id);
+                        self.ui
+                            .uploads
+                            .update(|uploads| uploads.retain(|u| u.id != cp_id));
+                        self.reconcile_waiting_upload_flags(inner);
                     }
                 }
                 if orphans_settled && self.is_live(vgen) {

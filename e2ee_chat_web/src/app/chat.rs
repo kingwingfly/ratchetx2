@@ -757,6 +757,11 @@ fn message_item(
     let delivery_signal = message.delivery_signal;
     let remote_body_signal = message.remote_body_signal;
     let time = clock(message.at);
+    let delivery = move || {
+        delivery_signal
+            .and_then(|signal| signal.try_get())
+            .unwrap_or(initial_delivery)
+    };
     let content = match message.body {
         Body::Text(text) => view! { <div class="bubble">{text}</div> }.into_any(),
         // Small inline files keep stable identity; render directly so delivery ticks never remount them.
@@ -816,18 +821,21 @@ fn message_item(
         }
         Body::Unknown => {
             let note = move || {
-                format!(
-                    "{} sent something this client cannot show · {time}",
-                    label.get()
-                )
+                if outgoing {
+                    if delivery() == Delivery::Failed {
+                        format!("An outgoing message could not be sent · {time}")
+                    } else {
+                        format!("You sent something this client cannot show · {time}")
+                    }
+                } else {
+                    format!(
+                        "{} sent something this client cannot show · {time}",
+                        label.get()
+                    )
+                }
             };
             return view! { <div class="note" data-index=index>{note}</div> }.into_any();
         }
-    };
-    let delivery = move || {
-        delivery_signal
-            .and_then(|signal| signal.try_get())
-            .unwrap_or(initial_delivery)
     };
     // How far it got, right of its time, as Telegram shows it: a clock while it waits, one tick
     // once the server has it, two once the peer read it, and three once it downloaded its
@@ -841,9 +849,13 @@ fn message_item(
                 let waits_file = ui.uploads.with(|uploads| {
                     uploads
                         .iter()
-                        .find(|u| u.peer == chat_peer && u.history_index == index)
+                        .find(|u| u.peer == chat_peer && u.waiting_history_index == Some(index))
                         .is_some_and(|u| {
-                            matches!(&u.state, UploadState::Paused(reason) if !reason.contains("sign in"))
+                            matches!(
+                                &u.state,
+                                UploadState::Paused(reason)
+                                    if !reason.contains("sign in") && !reason.contains("sign-in")
+                            )
                         })
                 });
                 if waits_file {

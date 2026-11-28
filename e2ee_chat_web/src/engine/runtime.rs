@@ -86,6 +86,10 @@ pub(super) struct UploadRegistry {
     /// unrelated transient retry on another upload does not repeat refused RPCs (`R32-P3-5`);
     /// cleared on explicit interactive Resume, cancellation, or chat deletion.
     refused_waiting_uploads: RefCell<HashSet<(PublicKey, [u8; 16])>>,
+    /// Freshly selected `ChunkSource` handles retained across transient initial `vault.upload`
+    /// read failures in `resume_upload_source_with_mode`, isolated from `files` so unverified
+    /// bytes can never be read by `fetch_attachment` or `load_stream_chunk` (`R33-P2-2`).
+    pending_resume_files: RefCell<HashMap<(PublicKey, [u8; 16]), ChunkSource>>,
 }
 
 impl UploadRegistry {
@@ -102,16 +106,54 @@ impl UploadRegistry {
             .borrow()
             .keys()
             .any(|(p, i, _)| p == peer && i == id)
+            || self
+                .pending_resume_files
+                .borrow()
+                .contains_key(&(*peer, *id))
+    }
+
+    pub(super) fn insert_pending_resume_file(
+        &self,
+        peer: PublicKey,
+        id: [u8; 16],
+        file: ChunkSource,
+    ) {
+        self.pending_resume_files
+            .borrow_mut()
+            .insert((peer, id), file);
+    }
+
+    pub(super) fn get_pending_resume_file(
+        &self,
+        peer: &PublicKey,
+        id: &[u8; 16],
+    ) -> Option<ChunkSource> {
+        self.pending_resume_files
+            .borrow()
+            .get(&(*peer, *id))
+            .cloned()
+    }
+
+    pub(super) fn take_pending_resume_file(
+        &self,
+        peer: &PublicKey,
+        id: &[u8; 16],
+    ) -> Option<ChunkSource> {
+        self.pending_resume_files.borrow_mut().remove(&(*peer, *id))
     }
 
     pub(super) fn remove_attachment_files(&self, peer: &PublicKey, id: &[u8; 16]) {
         self.files
             .borrow_mut()
             .retain(|(p, i, _), _| !(p == peer && i == id));
+        self.pending_resume_files.borrow_mut().remove(&(*peer, *id));
     }
 
     pub(super) fn remove_peer_files(&self, peer: &PublicKey) {
         self.files.borrow_mut().retain(|(p, _, _), _| p != peer);
+        self.pending_resume_files
+            .borrow_mut()
+            .retain(|(p, _), _| p != peer);
     }
 
     pub(super) fn is_running(&self, id: &[u8; 16]) -> bool {
@@ -143,6 +185,9 @@ impl UploadRegistry {
         self.refused_waiting_uploads
             .borrow_mut()
             .retain(|(_, i)| i != &id);
+        self.pending_resume_files
+            .borrow_mut()
+            .retain(|(_, i), _| i != &id);
     }
 
     pub(super) fn insert_pending_cancel_rollback(
@@ -320,11 +365,13 @@ impl UploadRegistry {
     }
 
     pub(super) fn mark_paused_for_sign_in(&self, peer: PublicKey, id: [u8; 16]) {
-        self.paused_for_sign_in.borrow_mut().insert((peer, id));
+        if !self.cancelled.borrow().contains(&id) {
+            self.paused_for_sign_in.borrow_mut().insert((peer, id));
+        }
     }
 
-    pub(super) fn clear_paused_for_sign_in(&self, peer: &PublicKey, id: &[u8; 16]) {
-        self.paused_for_sign_in.borrow_mut().remove(&(*peer, *id));
+    pub(super) fn clear_paused_for_sign_in(&self, peer: &PublicKey, id: &[u8; 16]) -> bool {
+        self.paused_for_sign_in.borrow_mut().remove(&(*peer, *id))
     }
 
     pub(super) fn has_paused_for_sign_in(&self) -> bool {
@@ -374,6 +421,7 @@ impl UploadRegistry {
         self.start_waiting_needed.set(false);
         self.paused_for_sign_in.borrow_mut().clear();
         self.refused_waiting_uploads.borrow_mut().clear();
+        self.pending_resume_files.borrow_mut().clear();
     }
 
     #[cfg(all(test, not(target_arch = "wasm32")))]

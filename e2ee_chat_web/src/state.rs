@@ -418,8 +418,9 @@ pub enum Body {
 pub struct UploadView {
     pub peer: PublicKey,
     pub id: [u8; 16],
-    /// History entry index associated with this upload, if announced/waiting (`R32-P3-6`).
-    pub history_index: u64,
+    /// History entry index associated with an unstarted `UPLOAD_STATE_WAITING` upload, or `None`
+    /// for `UPLOAD_STATE_STARTED` / `UPLOAD_STATE_ANNOUNCED` uploads (`R32-P3-6`, `R33-P3-2`).
+    pub waiting_history_index: Option<u64>,
     pub name: String,
     /// Bytes of the file the server has, or that are on their way, of `size`.
     pub done: u64,
