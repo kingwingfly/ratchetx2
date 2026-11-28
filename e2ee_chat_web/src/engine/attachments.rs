@@ -144,15 +144,44 @@ impl ChunkSource {
     }
 }
 
+/// Ownership scope captured when a [`ServerDeleteJob`] is scheduled (`R37-P2-6`, `R38-P2-3`).
+/// Prevents stale or orphan jobs from touching a newly created replacement chat while still
+/// allowing isolated/orphan IDB uploads to be cleaned up when their scope remains unchanged.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum DeleteJobTarget {
+    /// Belongs to a live contact in `inner.contacts` at exact `conversation_gen`.
+    LiveContact(u64),
+    /// Belongs to an isolated contact in `inner.isolated_contacts` at exact `conversation_gen`;
+    /// never matches a live contact in `inner.contacts`.
+    IsolatedContact(u64),
+    /// Truly ownerless upload/checkpoint whose peer is in neither `inner.contacts` nor
+    /// `inner.isolated_contacts`; matches only while `peer` remains absent from both.
+    Orphan,
+}
+
+/// Result of [`Engine::started_upload_is_failed_or_gone`], returning any matched failed/gone
+/// `HistoryEntry` so callers can recover its delete key when a malformed `PendingUpload` decodes
+/// without a valid upload token or key (`R38-P2-5`).
+pub(super) enum FailedUploadCheck {
+    Active,
+    FailedOrGone(Option<(u64, Box<crate::vault::HistoryEntry>)>),
+}
+
+impl FailedUploadCheck {
+    pub(super) fn is_failed_or_gone(&self) -> bool {
+        matches!(self, Self::FailedOrGone(_))
+    }
+}
+
 /// Network deletion job prepared under `Engine::inner` and executed outside the lock so slow
 /// server deletes never freeze chat/streaming/UI.
 pub(super) struct ServerDeleteJob {
     server: String,
     pub(super) id: [u8; 16],
     history_index: Option<u64>,
-    /// Conversation incarnation of the contact when this job was scheduled (`R37-P2-6`), preventing
+    /// Contact/orphan scope when this job was scheduled (`R37-P2-6`, `R38-P2-3`), preventing
     /// racing `forget_upload` / `note_gone` / retry re-insertion against deleted or recreated chats.
-    pub(super) conversation_gen: Option<u64>,
+    pub(super) target: DeleteJobTarget,
     pub(super) name: String,
     pub(super) kind: ServerDeleteKind,
     /// When `true`, the local `PendingUpload` / `UploadCheckpoint` was intentionally retained in
@@ -225,7 +254,7 @@ enum PostUploadStop {
 pub(super) fn delete_job_for_failed_pending(
     server: &str,
     pending: &PendingUpload,
-    conversation_gen: Option<u64>,
+    target: DeleteJobTarget,
 ) -> Option<ServerDeleteJob> {
     let id = <[u8; 16]>::try_from(pending.id.as_slice()).ok()?;
     let history_index = pending
@@ -236,7 +265,7 @@ pub(super) fn delete_job_for_failed_pending(
             server: server.to_string(),
             id,
             history_index,
-            conversation_gen,
+            target,
             name: pending.name.clone(),
             kind: ServerDeleteKind::CancelUpload(upload),
             forget_after_delete: true,
@@ -247,7 +276,7 @@ pub(super) fn delete_job_for_failed_pending(
                 server: server.to_string(),
                 id,
                 history_index,
-                conversation_gen,
+                target,
                 name: pending.name.clone(),
                 kind: ServerDeleteKind::DeleteCompleted(key),
                 forget_after_delete: true,
@@ -256,13 +285,13 @@ pub(super) fn delete_job_for_failed_pending(
     }
 }
 
-/// Build a deferred `ServerDeleteJob` from a `HistoryEntry` for an orphaned upload checkpoint
-/// whose standalone `PendingUpload` disappeared or became corrupt (`R35-P2-1`).
+/// Build a deferred `ServerDeleteJob` from a `HistoryEntry` for an orphaned upload checkpoint or
+/// malformed `PendingUpload` whose own credentials are unusable (`R35-P2-1`, `R38-P2-5`).
 pub(super) fn delete_job_for_orphan_entry(
     server: &str,
     id: [u8; 16],
     history_index: u64,
-    conversation_gen: Option<u64>,
+    target: DeleteJobTarget,
     entry: &crate::vault::HistoryEntry,
     only_if_incomplete: bool,
 ) -> Option<ServerDeleteJob> {
@@ -272,12 +301,15 @@ pub(super) fn delete_job_for_orphan_entry(
     let Some(Kind::Attachment(ptr)) = entry.content.as_ref().and_then(|c| c.kind.as_ref()) else {
         return None;
     };
+    if ptr.id.as_slice() != id.as_slice() {
+        return None;
+    }
     let key = copy_zeroizing_array::<{ attachment::KEY_LENGTH }>(&ptr.key)?;
     Some(ServerDeleteJob {
         server: server.to_string(),
         id,
         history_index: Some(history_index),
-        conversation_gen,
+        target,
         name: ptr.name.clone(),
         kind: if only_if_incomplete {
             ServerDeleteKind::DeleteCompletedIfIncomplete(key)
@@ -292,7 +324,7 @@ impl ServerDeleteJob {
     pub(super) fn for_cancelled_pending(
         server: String,
         pending: &PendingUpload,
-        conversation_gen: Option<u64>,
+        target: DeleteJobTarget,
     ) -> Result<Self, String> {
         let id: [u8; 16] = pending
             .id
@@ -304,7 +336,7 @@ impl ServerDeleteJob {
             server,
             id,
             history_index: Some(pending.history_index),
-            conversation_gen,
+            target,
             name: pending.name.clone(),
             kind: ServerDeleteKind::CancelUpload(upload),
             forget_after_delete: false,
@@ -315,7 +347,7 @@ impl ServerDeleteJob {
         server: String,
         id: [u8; 16],
         history_index: Option<u64>,
-        conversation_gen: Option<u64>,
+        target: DeleteJobTarget,
         name: String,
         key: Zeroizing<[u8; attachment::KEY_LENGTH]>,
     ) -> Self {
@@ -323,10 +355,29 @@ impl ServerDeleteJob {
             server,
             id,
             history_index,
-            conversation_gen,
+            target,
             name,
             kind: ServerDeleteKind::DeleteCompleted(key),
             forget_after_delete: true,
+        }
+    }
+
+    pub(super) fn for_durable_pending_delete(
+        server: String,
+        id: [u8; 16],
+        history_index: Option<u64>,
+        target: DeleteJobTarget,
+        key: Zeroizing<[u8; attachment::KEY_LENGTH]>,
+        forget_after_delete: bool,
+    ) -> Self {
+        Self {
+            server,
+            id,
+            history_index,
+            target,
+            name: "attachment".to_string(),
+            kind: ServerDeleteKind::DeleteCompleted(key),
+            forget_after_delete,
         }
     }
 
@@ -1244,7 +1295,10 @@ impl<V: VaultStore> Engine<V> {
                                     engine.resume_paused_for_sign_in_batch(vgen, eligible).await;
                                 made_progress.set(progress);
                             });
-                            started_any = true;
+                            // R38-P2-7: Do NOT report `started_any = true` solely for spawning the
+                            // background batch; `finish_paused_sign_in_batch` wakes `Engine::run`
+                            // only when the batch actually made progress or new paused items
+                            // arrived, preserving polling backoff on persistent IDB failures.
                         } else {
                             self.uploads.end_paused_sign_in_batch();
                         }
@@ -1302,6 +1356,8 @@ impl<V: VaultStore> Engine<V> {
             if any_new_eligible || made_progress {
                 self.wake();
             }
+        } else if made_progress {
+            self.wake();
         }
     }
 
@@ -2315,22 +2371,29 @@ impl<V: VaultStore> Engine<V> {
                 pending: Box::new(pending),
             });
         };
-        let entry_failed = inner
+        let failed_entry = inner
             .vault
             .entry(peer, index)
             .await
             .ok()
             .flatten()
-            .is_some_and(|e| e.delivery() == Delivery::Failed);
+            .filter(|e| e.delivery() == Delivery::Failed);
         if !self.is_live(vgen) {
             return Err(AnnounceError::SaveAfterSend {
                 error: "locked".into(),
                 pending: Box::new(pending),
             });
         }
-        if entry_failed {
+        if let Some(entry) = failed_entry {
+            let extra_att_ids: Vec<[u8; 16]> = id_arr.into_iter().collect();
             let jobs = self
-                .prepare_cancel_uploads_for_failed(inner, peer, &[index])
+                .prepare_cancel_uploads_for_failed_with_entries(
+                    inner,
+                    peer,
+                    &[index],
+                    &[(index, entry)],
+                    &extra_att_ids,
+                )
                 .await;
             drop(guard);
             if self.is_live(vgen) {
@@ -2396,15 +2459,15 @@ impl<V: VaultStore> Engine<V> {
 
     /// Whether a started (`UPLOAD_STATE_STARTED` or `UPLOAD_STATE_ANNOUNCED`) upload's message is
     /// already permanently `Failed` or `gone` (or durably recorded deleted on the contact) and no
-    /// longer in `contact.state.outbox` (`R34-P2-4`, `R37-P2-5`).
+    /// longer in `contact.state.outbox` (`R34-P2-4`, `R37-P2-5`, `R38-P2-5`).
     pub(super) async fn started_upload_is_failed_or_gone(
         &self,
         inner: &Inner<V>,
         peer: &PublicKey,
         pending: &PendingUpload,
-    ) -> crate::vault::Result<bool> {
+    ) -> crate::vault::Result<FailedUploadCheck> {
         if !pending.has_started_state() {
-            return Ok(false);
+            return Ok(FailedUploadCheck::Active);
         }
         let in_outbox = inner.contacts.iter().any(|c| {
             c.peer == *peer
@@ -2416,7 +2479,7 @@ impl<V: VaultStore> Engine<V> {
                 })
         });
         if in_outbox {
-            return Ok(false);
+            return Ok(FailedUploadCheck::Active);
         }
         if let Ok(id) = <[u8; 16]>::try_from(pending.id.as_slice())
             && inner
@@ -2424,7 +2487,7 @@ impl<V: VaultStore> Engine<V> {
                 .iter()
                 .any(|c| c.peer == *peer && c.is_attachment_deleted(&id))
         {
-            return Ok(true);
+            return Ok(FailedUploadCheck::FailedOrGone(None));
         }
         if pending.has_announced_state() {
             match inner.vault.entry(peer, pending.history_index).await {
@@ -2435,16 +2498,23 @@ impl<V: VaultStore> Engine<V> {
                             None => entry.outgoing,
                             Some(_) => false,
                         };
-                    Ok(matches_attachment && (entry.delivery() == Delivery::Failed || entry.gone))
+                    if matches_attachment && (entry.delivery() == Delivery::Failed || entry.gone) {
+                        Ok(FailedUploadCheck::FailedOrGone(Some((
+                            pending.history_index,
+                            Box::new(entry),
+                        ))))
+                    } else {
+                        Ok(FailedUploadCheck::Active)
+                    }
                 }
-                Ok(None) | Err(crate::vault::Error::Corrupt(_)) => Ok(false),
+                Ok(None) | Err(crate::vault::Error::Corrupt(_)) => Ok(FailedUploadCheck::Active),
                 Err(e) => Err(e),
             }
         } else {
             // R37-P2-5: Cover `UPLOAD_STATE_STARTED` rows whose `ANNOUNCED` save failed
             // (`SaveAfterSend`) or whose unresumable outbox failure deferred `forget_upload`
             // across reload. Legitimately unannounced `STARTED` rows have no matching history row
-            // and return `Ok(false)`.
+            // and return `FailedUploadCheck::Active`.
             match inner
                 .find_attachment_entry(peer, None, &pending.id, Some(true))
                 .await
@@ -2454,13 +2524,16 @@ impl<V: VaultStore> Engine<V> {
                         c.peer == *peer
                             && c.state.outbox.iter().any(|o| o.history_index == found_idx)
                     });
-                    if idx_in_outbox {
-                        Ok(false)
+                    if !idx_in_outbox && (entry.delivery() == Delivery::Failed || entry.gone) {
+                        Ok(FailedUploadCheck::FailedOrGone(Some((
+                            found_idx,
+                            Box::new(entry),
+                        ))))
                     } else {
-                        Ok(entry.delivery() == Delivery::Failed || entry.gone)
+                        Ok(FailedUploadCheck::Active)
                     }
                 }
-                Ok(None) | Err(crate::vault::Error::Corrupt(_)) => Ok(false),
+                Ok(None) | Err(crate::vault::Error::Corrupt(_)) => Ok(FailedUploadCheck::Active),
                 Err(e) => Err(e),
             }
         }
@@ -2540,14 +2613,10 @@ impl<V: VaultStore> Engine<V> {
             && entry_found
                 .as_ref()
                 .is_some_and(|(_, e)| e.delivery() == Delivery::Failed);
-        let conv_gen = inner
-            .contacts
-            .iter()
-            .find(|c| c.peer == *peer)
-            .map(|c| c.state.conversation_gen);
+        let target = inner.delete_job_target(peer);
         if entry_failed {
             let delete_job = entry_found.as_ref().and_then(|(idx, entry)| {
-                delete_job_for_orphan_entry(&inner.server, id, *idx, conv_gen, entry, false)
+                delete_job_for_orphan_entry(&inner.server, id, *idx, target, entry, false)
             });
             if delete_job.is_some() {
                 if self.is_live(vgen) {
@@ -2693,7 +2762,7 @@ impl<V: VaultStore> Engine<V> {
         // a conditional `DeleteCompletedIfIncomplete` job and defer `forget_upload` until the
         // server confirms deletion or completeness (`R35-P2-5`).
         let delete_job = entry_found.as_ref().and_then(|(idx, entry)| {
-            delete_job_for_orphan_entry(&inner.server, id, *idx, conv_gen, entry, true)
+            delete_job_for_orphan_entry(&inner.server, id, *idx, target, entry, true)
         });
         if delete_job.is_some() {
             if self.is_live(vgen) {
@@ -2788,27 +2857,33 @@ impl<V: VaultStore> Engine<V> {
                             .started_upload_is_failed_or_gone(inner, &peer, &pending)
                             .await
                         {
-                            Ok(true) => {
+                            Ok(FailedUploadCheck::FailedOrGone(matched_entry)) => {
                                 if !self.is_live(vgen) {
                                     return Ok(());
                                 }
-                                let conv_gen = inner
-                                    .contacts
-                                    .iter()
-                                    .find(|c| c.peer == peer)
-                                    .map(|c| c.state.conversation_gen);
-                                let delete_job = delete_job_for_failed_pending(
-                                    &inner.server,
-                                    &pending,
-                                    conv_gen,
-                                );
+                                let target = inner.delete_job_target(&peer);
+                                let delete_job =
+                                    delete_job_for_failed_pending(&inner.server, &pending, target)
+                                        .or_else(|| {
+                                            matched_entry.as_ref().and_then(|(idx, entry)| {
+                                                delete_job_for_orphan_entry(
+                                                    &inner.server,
+                                                    id,
+                                                    *idx,
+                                                    target,
+                                                    entry,
+                                                    false,
+                                                )
+                                            })
+                                        });
                                 let name = pending.name.clone();
-                                // R36-P2-4 + R37-P2-6: Do NOT mark `cancelled` or route through
-                                // `pending_cancellations` (`cancel_upload` forgets before server
-                                // confirmation and drops 503 retries); keep `cancelled` clear,
-                                // guard `forget_upload` on the contact remaining live at `conv_gen`,
-                                // demote to `DetachedServerDelete` if the contact was deleted mid-RPC,
-                                // and schedule `set_restore_needed(true)` strictly AFTER releasing
+                                // R36-P2-4 + R37-P2-6 + R38-P2-3 + R38-P2-5: Do NOT mark
+                                // `cancelled` or route through `pending_cancellations`; guard
+                                // `forget_upload` on the target scope remaining unchanged, fall
+                                // back to the failed `HistoryEntry` delete key when `PendingUpload`
+                                // lacks valid credentials, demote to `DetachedServerDelete` if the
+                                // contact was deleted mid-RPC, and schedule
+                                // `set_restore_needed(true)` strictly AFTER releasing
                                 // `running_guard`.
                                 self.uploads.clear_server_completed(&id);
                                 self.uploads.clear_paused_for_sign_in(&peer, &id);
@@ -2831,8 +2906,8 @@ impl<V: VaultStore> Engine<V> {
                                 if self.is_live(vgen) {
                                     if confirmed {
                                         if self
-                                            .forget_upload_if_contact_live(
-                                                vgen, &peer, &id, conv_gen,
+                                            .forget_upload_if_target_matches(
+                                                vgen, &peer, &id, target,
                                             )
                                             .await
                                             .is_err()
@@ -2841,7 +2916,7 @@ impl<V: VaultStore> Engine<V> {
                                             needs_restore = true;
                                         }
                                     } else if let Some(job) = delete_job {
-                                        if self.contact_matches_gen(vgen, &peer, conv_gen).await {
+                                        if self.contact_matches_target(vgen, &peer, target).await {
                                             needs_restore = true;
                                         } else if self.is_live(vgen)
                                             && let Some(detached) = job.into_detached()
@@ -2858,7 +2933,7 @@ impl<V: VaultStore> Engine<V> {
                                 }
                                 return Err(format!("{name} failed to send"));
                             }
-                            Ok(false) => {}
+                            Ok(FailedUploadCheck::Active) => {}
                             Err(e) => {
                                 let err = describe(&e);
                                 let mut rearm_paused = false;
@@ -3024,11 +3099,8 @@ impl<V: VaultStore> Engine<V> {
                             if forget_after_delete && self.is_live(vgen) {
                                 if confirmed {
                                     if self
-                                        .forget_upload_if_contact_live(
-                                            vgen,
-                                            &peer,
-                                            &id,
-                                            job.conversation_gen,
+                                        .forget_upload_if_target_matches(
+                                            vgen, &peer, &id, job.target,
                                         )
                                         .await
                                         .is_err()
@@ -3037,9 +3109,7 @@ impl<V: VaultStore> Engine<V> {
                                         needs_restore = true;
                                         wake = true;
                                     }
-                                } else if self
-                                    .contact_matches_gen(vgen, &peer, job.conversation_gen)
-                                    .await
+                                } else if self.contact_matches_target(vgen, &peer, job.target).await
                                 {
                                     needs_restore = true;
                                     wake = true;
@@ -3113,11 +3183,8 @@ impl<V: VaultStore> Engine<V> {
                             if forget_after_delete && self.is_live(vgen) {
                                 if confirmed {
                                     if self
-                                        .forget_upload_if_contact_live(
-                                            vgen,
-                                            &peer,
-                                            &id,
-                                            job.conversation_gen,
+                                        .forget_upload_if_target_matches(
+                                            vgen, &peer, &id, job.target,
                                         )
                                         .await
                                         .is_err()
@@ -3126,9 +3193,7 @@ impl<V: VaultStore> Engine<V> {
                                         needs_restore = true;
                                         wake = true;
                                     }
-                                } else if self
-                                    .contact_matches_gen(vgen, &peer, job.conversation_gen)
-                                    .await
+                                } else if self.contact_matches_target(vgen, &peer, job.target).await
                                 {
                                     needs_restore = true;
                                     wake = true;
@@ -3468,11 +3533,7 @@ impl<V: VaultStore> Engine<V> {
                                     .map(|o| (o.history_index, o.dispatched, o.sealed))
                             });
                         }
-                        let conv_gen = inner
-                            .contacts
-                            .iter()
-                            .find(|c| c.peer == *peer)
-                            .map(|c| c.state.conversation_gen);
+                        let target = inner.delete_job_target(peer);
                         if !entry.gone
                             && let Some(Kind::Attachment(ptr)) =
                                 entry.content.as_ref().and_then(|c| c.kind.as_ref())
@@ -3482,7 +3543,7 @@ impl<V: VaultStore> Engine<V> {
                                 server: inner.server.clone(),
                                 id,
                                 history_index: Some(idx),
-                                conversation_gen: conv_gen,
+                                target,
                                 name: ptr.name.clone(),
                                 kind: ServerDeleteKind::DeleteCompleted(key.into()),
                                 forget_after_delete: false,
@@ -3492,11 +3553,7 @@ impl<V: VaultStore> Engine<V> {
                     Ok(_) | Err(crate::vault::Error::Corrupt(_)) => {}
                     Err(e) => return Err(describe(&e)),
                 }
-                let conv_gen = inner
-                    .contacts
-                    .iter()
-                    .find(|c| c.peer == *peer)
-                    .map(|c| c.state.conversation_gen);
+                let target = inner.delete_job_target(peer);
                 if delete_jobs.is_empty()
                     && let Some((idx, _, false)) = outbox_match
                 {
@@ -3511,7 +3568,7 @@ impl<V: VaultStore> Engine<V> {
                                     server: inner.server.clone(),
                                     id,
                                     history_index: Some(idx),
-                                    conversation_gen: conv_gen,
+                                    target,
                                     name: ptr.name.clone(),
                                     kind: ServerDeleteKind::DeleteCompleted(key.into()),
                                     forget_after_delete: false,
@@ -3529,7 +3586,7 @@ impl<V: VaultStore> Engine<V> {
                         server: inner.server.clone(),
                         id,
                         history_index: outbox_match.map(|(idx, _, _)| idx),
-                        conversation_gen: conv_gen,
+                        target,
                         name,
                         kind: ServerDeleteKind::DeleteCompleted(key.into()),
                         forget_after_delete: false,
@@ -3593,11 +3650,7 @@ impl<V: VaultStore> Engine<V> {
                                 .map(|o| (o.history_index, o.dispatched, o.sealed))
                         });
                     }
-                    let conv_gen = inner
-                        .contacts
-                        .iter()
-                        .find(|c| c.peer == *peer)
-                        .map(|c| c.state.conversation_gen);
+                    let target = inner.delete_job_target(peer);
                     if !entry.gone
                         && let Some(Kind::Attachment(ptr)) =
                             entry.content.as_ref().and_then(|c| c.kind.as_ref())
@@ -3607,7 +3660,7 @@ impl<V: VaultStore> Engine<V> {
                             server: inner.server.clone(),
                             id,
                             history_index: Some(idx),
-                            conversation_gen: conv_gen,
+                            target,
                             name: ptr.name.clone(),
                             kind: ServerDeleteKind::DeleteCompleted(key.into()),
                             forget_after_delete: false,
@@ -3617,11 +3670,7 @@ impl<V: VaultStore> Engine<V> {
                 Ok(_) | Err(crate::vault::Error::Corrupt(_)) => {}
                 Err(e) => return Err(describe(&e)),
             }
-            let conv_gen = inner
-                .contacts
-                .iter()
-                .find(|c| c.peer == *peer)
-                .map(|c| c.state.conversation_gen);
+            let target = inner.delete_job_target(peer);
             if delete_jobs.is_empty()
                 && let Some((idx, _, false)) = outbox_match
             {
@@ -3636,7 +3685,7 @@ impl<V: VaultStore> Engine<V> {
                                 server: inner.server.clone(),
                                 id,
                                 history_index: Some(idx),
-                                conversation_gen: conv_gen,
+                                target,
                                 name: ptr.name.clone(),
                                 kind: ServerDeleteKind::DeleteCompleted(key.into()),
                                 forget_after_delete: false,
@@ -3654,7 +3703,7 @@ impl<V: VaultStore> Engine<V> {
                     server: inner.server.clone(),
                     id,
                     history_index: outbox_match.map(|(idx, _, _)| idx),
-                    conversation_gen: conv_gen,
+                    target,
                     name,
                     kind: ServerDeleteKind::DeleteCompleted(key.into()),
                     forget_after_delete: false,
@@ -3809,16 +3858,12 @@ impl<V: VaultStore> Engine<V> {
                 return Err("locked".into());
             }
         }
-        let conv_gen = inner
-            .contacts
-            .iter()
-            .find(|c| c.peer == *peer)
-            .map(|c| c.state.conversation_gen);
+        let target = inner.delete_job_target(peer);
         let job = ServerDeleteJob {
             server: inner.server.clone(),
             id,
             history_index: announced_index,
-            conversation_gen: conv_gen,
+            target,
             name: pending.name.clone(),
             kind: ServerDeleteKind::CancelUpload(upload),
             forget_after_delete: false,
@@ -4032,9 +4077,16 @@ impl<V: VaultStore> Engine<V> {
                         );
                     }
                     Some(false) => {
-                        self.fail_waiting(inner, &peer, index).await?;
-                        self.prepare_cancel_uploads_for_failed(inner, &peer, &[index])
-                            .await
+                        let (changed, extra_att_ids) =
+                            self.fail_waiting(inner, &peer, index).await?;
+                        self.prepare_cancel_uploads_for_failed_with_entries(
+                            inner,
+                            &peer,
+                            &[index],
+                            &changed,
+                            &extra_att_ids,
+                        )
+                        .await
                     }
                 }
             }
@@ -4065,6 +4117,7 @@ impl<V: VaultStore> Engine<V> {
     /// Cancel local state and forget any unstarted or started uploads associated with permanently
     /// failed or cancelled history entries `failed_indices`, returning any server-side HTTP delete
     /// jobs to run AFTER releasing `self.inner.lock()`.
+    #[cfg(test)]
     pub(super) async fn prepare_cancel_uploads_for_failed(
         &self,
         inner: &mut Inner<V>,
@@ -4090,11 +4143,7 @@ impl<V: VaultStore> Engine<V> {
         if failed_indices.is_empty() && extra_attachment_ids.is_empty() {
             return Vec::new();
         }
-        let conv_gen = inner
-            .contacts
-            .iter()
-            .find(|c| c.peer == *peer)
-            .map(|c| c.state.conversation_gen);
+        let target = inner.delete_job_target(peer);
         struct FailedAttachment {
             index: u64,
             name: String,
@@ -4165,7 +4214,7 @@ impl<V: VaultStore> Engine<V> {
                         server: server.clone(),
                         id,
                         history_index: job_history_index,
-                        conversation_gen: conv_gen,
+                        target,
                         name: pending.name.clone(),
                         kind: ServerDeleteKind::CancelUpload(upload),
                         forget_after_delete: true,
@@ -4182,7 +4231,7 @@ impl<V: VaultStore> Engine<V> {
                         server: server.clone(),
                         id,
                         history_index: job_history_index,
-                        conversation_gen: conv_gen,
+                        target,
                         name: pending.name.clone(),
                         kind: ServerDeleteKind::DeleteCompleted(key),
                         forget_after_delete: true,
@@ -4264,7 +4313,7 @@ impl<V: VaultStore> Engine<V> {
                                 server: server.clone(),
                                 id,
                                 history_index: cp_history_index,
-                                conversation_gen: conv_gen,
+                                target,
                                 name: pending.name.clone(),
                                 kind: ServerDeleteKind::CancelUpload(upload),
                                 forget_after_delete: true,
@@ -4278,7 +4327,7 @@ impl<V: VaultStore> Engine<V> {
                                 server: server.clone(),
                                 id,
                                 history_index: cp_history_index,
-                                conversation_gen: conv_gen,
+                                target,
                                 name: pending.name.clone(),
                                 kind: ServerDeleteKind::DeleteCompleted(key),
                                 forget_after_delete: true,
@@ -4337,7 +4386,7 @@ impl<V: VaultStore> Engine<V> {
                 server: server.clone(),
                 id,
                 history_index: Some(item.index),
-                conversation_gen: conv_gen,
+                target,
                 name: item.name,
                 kind: ServerDeleteKind::DeleteCompleted(key),
                 forget_after_delete,
@@ -4441,12 +4490,60 @@ impl<V: VaultStore> Engine<V> {
                 }
             }
         };
-        if deleted_on_server && self.is_live(vgen) {
+        if deleted_on_server
+            && self.is_live(vgen)
+            && let DeleteJobTarget::LiveContact(conv_gen) = job.target
+        {
             let _ = self
-                .note_gone_by_id_for_gen(peer, job.history_index, &job.id, job.conversation_gen)
+                .note_gone_by_id_for_gen(peer, job.history_index, &job.id, Some(conv_gen))
+                .await;
+        }
+        if confirmed && self.is_live(vgen) {
+            let _ = self
+                .clear_durable_pending_attachment_delete(vgen, &job.id)
                 .await;
         }
         confirmed
+    }
+
+    /// Remove `id` from durable `AppState.pending_attachment_deletes` once relay deletion has
+    /// returned a definitive outcome (`R38-P2-4`). No-op if already removed (e.g. inside
+    /// `note_gone_inner`'s save transaction).
+    pub(super) async fn clear_durable_pending_attachment_delete(
+        &self,
+        vgen: u64,
+        id: &[u8; 16],
+    ) -> Result<(), String> {
+        let mut guard = self.lock_inner().await;
+        if !self.is_live(vgen) {
+            return Ok(());
+        }
+        let Some(inner) = guard.as_mut() else {
+            return Ok(());
+        };
+        if !inner
+            .state
+            .pending_attachment_deletes
+            .iter()
+            .any(|d| d.id.as_slice() == id.as_slice())
+        {
+            return Ok(());
+        }
+        let saved = inner.state.pending_attachment_deletes.clone();
+        for d in &mut inner.state.pending_attachment_deletes {
+            if d.id.as_slice() == id.as_slice() {
+                d.zeroize_secrets();
+            }
+        }
+        inner
+            .state
+            .pending_attachment_deletes
+            .retain(|d| d.id.as_slice() != id.as_slice());
+        if let Err(e) = inner.save_state().await {
+            inner.state.pending_attachment_deletes = saved;
+            return Err(describe(&e));
+        }
+        Ok(())
     }
 
     /// Execute one peerless, filename-free detached relay delete outside `Engine::inner`
@@ -4492,12 +4589,12 @@ impl<V: VaultStore> Engine<V> {
         }
     }
 
-    /// Check under `Engine::inner` whether `peer` still exists at `expected_gen` (`R37-P2-6`).
-    pub(super) async fn contact_matches_gen(
+    /// Check under `Engine::inner` whether `peer` still matches `target` (`R37-P2-6`, `R38-P2-3`).
+    pub(super) async fn contact_matches_target(
         &self,
         vgen: u64,
         peer: &PublicKey,
-        expected_gen: Option<u64>,
+        target: DeleteJobTarget,
     ) -> bool {
         if !self.is_live(vgen) {
             return false;
@@ -4506,21 +4603,19 @@ impl<V: VaultStore> Engine<V> {
         if !self.is_live(vgen) {
             return false;
         }
-        guard.as_ref().is_some_and(|inner| {
-            inner.contacts.iter().any(|c| {
-                c.peer == *peer && expected_gen.is_none_or(|g| c.state.conversation_gen == g)
-            })
-        })
+        guard
+            .as_ref()
+            .is_some_and(|inner| inner.matches_delete_job_target(peer, target))
     }
 
-    /// Forget upload `id` in IDB strictly when `peer` still exists at `expected_gen`, treating a
-    /// deleted or recreated contact as already forgotten with zero vault writes (`R37-P2-6`).
-    pub(super) async fn forget_upload_if_contact_live(
+    /// Forget upload `id` in IDB strictly when `peer` still matches `target`, treating a deleted
+    /// or recreated contact as already forgotten with zero vault writes (`R37-P2-6`, `R38-P2-3`).
+    pub(super) async fn forget_upload_if_target_matches(
         &self,
         vgen: u64,
         peer: &PublicKey,
         id: &[u8; 16],
-        expected_gen: Option<u64>,
+        target: DeleteJobTarget,
     ) -> Result<(), String> {
         let guard = self.lock_inner().await;
         if !self.is_live(vgen) {
@@ -4529,11 +4624,7 @@ impl<V: VaultStore> Engine<V> {
         let Some(inner) = guard.as_ref() else {
             return Ok(());
         };
-        let live_peer = inner
-            .contacts
-            .iter()
-            .any(|c| c.peer == *peer && expected_gen.is_none_or(|g| c.state.conversation_gen == g));
-        if !live_peer {
+        if !inner.matches_delete_job_target(peer, target) {
             return Ok(());
         }
         inner
@@ -4543,9 +4634,9 @@ impl<V: VaultStore> Engine<V> {
             .map_err(|e| describe(&e))
     }
 
-    /// Re-queue a failed `ServerDeleteJob` into `pending_server_deletes` if `peer` is still live
-    /// at `job.conversation_gen`, or demote it into a peerless `DetachedServerDelete` if the chat
-    /// was deleted or recreated while the RPC was in flight (`R37-P2-6`).
+    /// Re-queue a failed `ServerDeleteJob` into `pending_server_deletes` if `peer` still matches
+    /// `job.target`, or demote it into a peerless `DetachedServerDelete` if the chat was deleted
+    /// or recreated while the RPC was in flight (`R37-P2-6`, `R38-P2-3`).
     pub(super) async fn requeue_or_detach_server_delete(
         &self,
         vgen: u64,
@@ -4555,10 +4646,7 @@ impl<V: VaultStore> Engine<V> {
         if !self.is_live(vgen) {
             return;
         }
-        if self
-            .contact_matches_gen(vgen, &peer, job.conversation_gen)
-            .await
-        {
+        if self.contact_matches_target(vgen, &peer, job.target).await {
             if self.is_live(vgen) {
                 self.uploads.insert_pending_server_delete(peer, job);
             }
@@ -4573,7 +4661,7 @@ impl<V: VaultStore> Engine<V> {
     /// confirmed-deleted entries `gone = true` in the vault, forget deferred upload checkpoints
     /// only after server confirmation, and retain any unconfirmed jobs in `pending_server_deletes`
     /// (or peerless `detached_server_deletes` if the chat was deleted concurrently) so
-    /// `Engine::sync()` retries across offline relay windows (`R36-P2-5`, `R37-P2-6`).
+    /// `Engine::sync()` retries across offline relay windows (`R36-P2-5`, `R37-P2-6`, `R38-P2-3`).
     pub(super) async fn finish_server_deletes(&self, peer: &PublicKey, jobs: Vec<ServerDeleteJob>) {
         let vgen = self.vault_gen();
         for mut job in jobs {
@@ -4587,7 +4675,7 @@ impl<V: VaultStore> Engine<V> {
             if confirmed {
                 if job.forget_after_delete {
                     let forgot = self
-                        .forget_upload_if_contact_live(vgen, peer, &job.id, job.conversation_gen)
+                        .forget_upload_if_target_matches(vgen, peer, &job.id, job.target)
                         .await
                         .is_ok();
                     if !forgot && self.is_live(vgen) {
@@ -4989,6 +5077,7 @@ impl<V: VaultStore> Engine<V> {
                     Err(e) => return Err(describe(&e)),
                 }
                 let server_now = inner.client.clock().now();
+                let mut saved_pending_deletes = None;
                 if let Some(contact) = inner.contact(peer) {
                     contact.state.outbox.retain(|o| o.history_index != idx);
                     if !hist.is_empty() {
@@ -4999,7 +5088,39 @@ impl<V: VaultStore> Engine<V> {
                         contact.record_deleted_attachment(id, expires, server_now);
                     }
                 }
-                if forget_upload {
+                if !mark_gone {
+                    let stage_key = hist
+                        .first()
+                        .and_then(|(_, e)| {
+                            if e.gone {
+                                return None;
+                            }
+                            match e.content.as_ref().and_then(|c| c.kind.as_ref()) {
+                                Some(Kind::Attachment(ptr))
+                                    if ptr.id.as_slice() == id.as_slice()
+                                        && ptr.key.len() == attachment::KEY_LENGTH =>
+                                {
+                                    Some(ptr.key.clone())
+                                }
+                                _ => None,
+                            }
+                        })
+                        .or_else(|| {
+                            recovered_pointer
+                                .as_ref()
+                                .filter(|ptr| {
+                                    ptr.id.as_slice() == id.as_slice()
+                                        && ptr.key.len() == attachment::KEY_LENGTH
+                                })
+                                .map(|ptr| ptr.key.clone())
+                        });
+                    if let Some(key) = stage_key {
+                        saved_pending_deletes =
+                            Some(inner.state.pending_attachment_deletes.clone());
+                        inner.stage_pending_attachment_delete(peer, *id, key, Some(idx));
+                    }
+                }
+                let save_res = if forget_upload {
                     inner
                         .promote_upload_with(
                             peer,
@@ -5009,12 +5130,16 @@ impl<V: VaultStore> Engine<V> {
                             &[(*peer, idx, None)],
                         )
                         .await
-                        .map_err(|e| describe(&e))?;
                 } else {
                     inner
                         .save_with(&records(peer, &hist), &[(*peer, idx, None)])
                         .await
-                        .map_err(|e| describe(&e))?;
+                };
+                if let Err(e) = save_res {
+                    if let Some(prev) = saved_pending_deletes {
+                        inner.state.pending_attachment_deletes = prev;
+                    }
+                    return Err(describe(&e));
                 }
                 Ok(hist)
             })
@@ -5382,6 +5507,28 @@ impl<V: VaultStore> Engine<V> {
         {
             recorded_deleted = true;
         }
+        // R38-P2-4: Clear any durable `pending_attachment_deletes` entry for `id` in the same
+        // atomic vault commit so confirmed relay deletions need no extra `save_state()`.
+        let had_durable_delete = inner
+            .state
+            .pending_attachment_deletes
+            .iter()
+            .any(|d| d.id.as_slice() == id.as_slice());
+        let saved_durable_deletes = if had_durable_delete {
+            let prev = inner.state.pending_attachment_deletes.clone();
+            for d in &mut inner.state.pending_attachment_deletes {
+                if d.id.as_slice() == id.as_slice() {
+                    d.zeroize_secrets();
+                }
+            }
+            inner
+                .state
+                .pending_attachment_deletes
+                .retain(|d| d.id.as_slice() != id.as_slice());
+            Some(prev)
+        } else {
+            None
+        };
         // R20-P2-8 + R23-P2-3: Persist `gone = true` durably BEFORE flipping `self.ui.gone` so a
         // transient storage error never hides the delete control while leaving `gone = false` on
         // disk. If saving `HistoryEntry` fails, revert the tombstone's `expires` to `0`
@@ -5389,6 +5536,9 @@ impl<V: VaultStore> Engine<V> {
         // tombstone while `HistoryEntry.gone` is still `false`.
         if !to_save.is_empty() {
             if let Err(e) = inner.save(&records(peer, &to_save)).await {
+                if let Some(prev) = saved_durable_deletes {
+                    inner.state.pending_attachment_deletes = prev;
+                }
                 if let Some(contact) = inner.contact(peer) {
                     contact.clear_deleted_attachment_expiry(id);
                 }
@@ -5401,8 +5551,11 @@ impl<V: VaultStore> Engine<V> {
             if !self.is_live(vgen) {
                 return Err("locked".into());
             }
-        } else if recorded_deleted {
+        } else if recorded_deleted || had_durable_delete {
             if let Err(e) = inner.save_state().await {
+                if let Some(prev) = saved_durable_deletes {
+                    inner.state.pending_attachment_deletes = prev;
+                }
                 inner.unsaved_state = true;
                 return Err(describe(&e));
             }
@@ -6122,10 +6275,10 @@ impl<V: VaultStore> Engine<V> {
                         if let Some(contact) = inner.contact(&peer) {
                             contact.state.events = prev_events;
                         }
-                        if from_server {
-                            self.media
-                                .record_pending_download_receipt(peer, index, clock, conv_gen);
-                        }
+                        // R38-P3-3: `!entry.downloaded_notified` is already proven above, so
+                        // record the pending receipt even on cached playback (`from_server == false`).
+                        self.media
+                            .record_pending_download_receipt(peer, index, clock, conv_gen, true);
                         return Err(describe(&e));
                     }
                     self.media
@@ -6134,11 +6287,12 @@ impl<V: VaultStore> Engine<V> {
                 }
             }
             Ok(Some(_)) | Ok(None) | Err(crate::vault::Error::Corrupt(_)) => {
-                // R35-P3-3: Retry missing/corrupt-row fallback receipts on subsequent cache hits
-                // whenever an earlier `save_state()` failed transiently.
+                // R35-P3-3 + R38-P3-3: Retry missing/corrupt-row fallback receipts only when the
+                // original download came from the server (or a previously proven unnotified row),
+                // preventing duplicate receipts on cached re-opens of missing/corrupt rows.
                 let retry_pending = self
                     .media
-                    .has_pending_download_receipt(&peer, index, clock, conv_gen);
+                    .has_pending_download_receipt_with_fallback(&peer, index, clock, conv_gen);
                 if from_server || retry_pending {
                     let prev_events = inner
                         .contact(&peer)
@@ -6151,8 +6305,9 @@ impl<V: VaultStore> Engine<V> {
                             if let Some(contact) = inner.contact(&peer) {
                                 contact.state.events = prev_events;
                             }
-                            self.media
-                                .record_pending_download_receipt(peer, index, clock, conv_gen);
+                            self.media.record_pending_download_receipt(
+                                peer, index, clock, conv_gen, true,
+                            );
                             return Err(describe(&e));
                         }
                         self.media
@@ -6164,14 +6319,22 @@ impl<V: VaultStore> Engine<V> {
                         Ok(false)
                     }
                 } else {
+                    self.media
+                        .clear_pending_download_receipt(&peer, index, clock, conv_gen);
                     Ok(false)
                 }
             }
             Err(e) => {
-                if from_server {
-                    self.media
-                        .record_pending_download_receipt(peer, index, clock, conv_gen);
-                }
+                // R38-P3-3: Record transient `vault.entry` failures even on cached playback so
+                // `Engine::sync()` checks the row once IDB recovers, while preserving `from_server`
+                // so missing/corrupt rows only trigger fallback receipts when originally fetched.
+                self.media.record_pending_download_receipt(
+                    peer,
+                    index,
+                    clock,
+                    conv_gen,
+                    from_server,
+                );
                 Err(describe(&e))
             }
         }
@@ -6265,14 +6428,13 @@ impl<V: VaultStore> Engine<V> {
                     return Ok(None);
                 }
                 if let Some(inner) = guard.as_ref() {
-                    // R37-P2-7: Fail CLOSED on transient `vault.entry` or `vault.upload` errors
-                    // because incoming messages may carry `clock == 0` (`contact.rs:873`); an
-                    // unreadable lookup must never grant local cache access or evict our active
-                    // outgoing upload `ChunkSource` / `paused_for_sign_in` marker.
+                    // R37-P2-7 + R38-P2-6: Require positive outgoing ownership (`Ok(Some(entry))`
+                    // with `entry.outgoing == true`) before serving local sender plaintext or
+                    // evicting an active upload `ChunkSource`, because incoming messages can also
+                    // carry `clock == 0` (`contact.rs:873`).
                     let outgoing = match inner.vault.entry(&peer, index).await {
                         Ok(Some(entry)) => entry.outgoing,
-                        Ok(None) => clock == 0,
-                        Err(_) => false,
+                        Ok(None) | Err(_) => false,
                     };
                     let pending_matches = if outgoing {
                         match inner.vault.upload(&peer, id).await {
@@ -6390,10 +6552,13 @@ impl<V: VaultStore> Engine<V> {
             .map(|c| (c.state.conversation_gen, c.is_attachment_deleted(&id)))
             .ok_or("no such chat")?;
         let is_expired = expired(pointer, server_now);
+        let _ = clock;
+        // R38-P2-6: Require positive outgoing ownership from the persisted `HistoryEntry` so a
+        // missing row on an incoming `clock == 0` message can never hit the `outgoing = true`
+        // local plaintext cache.
         let (entry_gone_flag, outgoing) = match inner.vault.entry(&peer, index).await {
             Ok(Some(entry)) => (entry.gone, entry.outgoing),
-            Ok(None) => (false, clock == 0),
-            Err(_) => (false, false),
+            Ok(None) | Err(_) => (false, false),
         };
         let entry_gone = deleted_in_state || is_expired || entry_gone_flag;
         let known_gone = deleted_in_state || entry_gone || is_expired;

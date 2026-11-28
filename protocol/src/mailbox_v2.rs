@@ -466,19 +466,38 @@ mod server {
     fn page_envelopes<E: prost::Message>(
         stored: Vec<storage::StoredMessage>,
         max_size: usize,
+        store_has_more: bool,
         build: impl Fn(storage::StoredMessage) -> E,
     ) -> (Vec<E>, bool) {
+        let has_more_overhead = prost::encoding::bool::encoded_len(2, &true);
         let mut messages = Vec::with_capacity(stored.len());
         let mut size = 0usize;
         let mut truncated = false;
         for stored in stored {
             let envelope = build(stored);
-            size = size.saturating_add(prost::encoding::message::encoded_len(1, &envelope));
-            if !messages.is_empty() && size > max_size {
+            let next_size =
+                size.saturating_add(prost::encoding::message::encoded_len(1, &envelope));
+            let budget_size = if store_has_more {
+                next_size.saturating_add(has_more_overhead)
+            } else {
+                next_size
+            };
+            if !messages.is_empty() && budget_size > max_size {
                 truncated = true;
                 break;
             }
+            size = next_size;
             messages.push(envelope);
+        }
+        // If truncation flips `has_more` from `false` to `true`, account for the 2-byte
+        // `has_more = true` field so the encoded `FetchSignedResponse` stays within `max_size`
+        // whenever more than one envelope was accumulated (`R38-P3-4`).
+        if truncated && !store_has_more {
+            while messages.len() > 1 && size.saturating_add(has_more_overhead) > max_size {
+                if let Some(removed) = messages.pop() {
+                    size = size.saturating_sub(prost::encoding::message::encoded_len(1, &removed));
+                }
+            }
         }
         (messages, truncated)
     }
@@ -618,17 +637,19 @@ mod server {
                 .await?;
 
             let (messages, truncated) =
-                page_envelopes(page.messages, max_size, |stored| EnvelopeV2 {
-                    sequence: stored.sequence,
-                    token_hash: Bytes::copy_from_slice(&stored.token_hash),
-                    message: Some(EncryptedMessage {
-                        header: stored.header,
-                        content: stored.content,
-                    }),
-                    initial_message: stored
-                        .initial_message
-                        .as_deref()
-                        .and_then(decode_carried_initial),
+                page_envelopes(page.messages, max_size, page.has_more, |stored| {
+                    EnvelopeV2 {
+                        sequence: stored.sequence,
+                        token_hash: Bytes::copy_from_slice(&stored.token_hash),
+                        message: Some(EncryptedMessage {
+                            header: stored.header,
+                            content: stored.content,
+                        }),
+                        initial_message: stored
+                            .initial_message
+                            .as_deref()
+                            .and_then(decode_carried_initial),
+                    }
                 });
             Ok(FetchSignedResponse {
                 messages,
@@ -1269,9 +1290,42 @@ mod server {
                 .await
                 .unwrap();
             assert!(p1.has_more);
+            assert!(p1.encoded_len() <= 110);
             assert_eq!(p1.messages.len(), 2);
             assert_eq!(p1.messages[0].sequence, 1);
             assert_eq!(p1.messages[1].sequence, 2);
+
+            // R38-P3-4: Requesting an exact two-envelope byte budget while a 3rd message waits
+            // must account for the 2-byte `has_more = true` field so the encoded response never
+            // exceeds `max_size`.
+            let two_envelopes_len = FetchSignedResponse {
+                messages: p1.messages.clone(),
+                has_more: false,
+            }
+            .encoded_len();
+            let tight = server
+                .fetch_signed(
+                    FetchSignedRequest::sign(
+                        &bob,
+                        "relay.example",
+                        0,
+                        10,
+                        two_envelopes_len as u32,
+                        0,
+                        now,
+                    )
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert!(tight.has_more);
+            assert_eq!(tight.messages.len(), 1);
+            assert!(
+                tight.encoded_len() <= two_envelopes_len,
+                "FetchSignedResponse encoded_len ({}) must not exceed requested max_size ({})",
+                tight.encoded_len(),
+                two_envelopes_len
+            );
 
             // Second page returns message 3 (even if a smaller max_size is requested, always >= 1 msg).
             let p2 = server

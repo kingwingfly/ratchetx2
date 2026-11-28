@@ -553,11 +553,9 @@ pub(super) fn insert_detached_server_delete_into(
     map: &RefCell<HashMap<[u8; 16], DetachedServerDelete>>,
     job: DetachedServerDelete,
 ) {
-    const MAX_DETACHED_SERVER_DELETES: usize = 256;
-    let mut map = map.borrow_mut();
-    if map.contains_key(&job.id) || map.len() < MAX_DETACHED_SERVER_DELETES {
-        map.insert(job.id, job);
-    }
+    // R38-P3-2: Never silently drop detached deletes above an arbitrary cap; entries are
+    // deduplicated by attachment ID, removed as soon as the relay confirms, and cleared on lock.
+    map.borrow_mut().insert(job.id, job);
 }
 
 // ---------------------------------------------------------------------------
@@ -571,8 +569,15 @@ type ValidatedAttachmentSize = (PublicKey, u64, [u8; 16], [u8; 32], u64);
 /// Key identifying a deferred peer attachment download receipt `(peer, index, clock, conv_gen)`.
 type PendingDownloadReceiptKey = (PublicKey, u64, u64, u64);
 
+/// Stored retry metadata for a deferred peer attachment download receipt (`R37-P3-3`, `R38-P3-3`).
+#[derive(Clone)]
+struct PendingDownloadReceiptValue {
+    verify_fetching: Option<Rc<Fetching>>,
+    allow_missing_row_fallback: bool,
+}
+
 /// Snapshot entry for retrying a deferred download receipt in `Engine::sync()`.
-pub(super) type PendingDownloadReceipt = (PublicKey, u64, u64, u64, Option<Rc<Fetching>>);
+pub(super) type PendingDownloadReceipt = (PublicKey, u64, u64, u64, Option<Rc<Fetching>>, bool);
 
 /// Active service-worker media streams, bounded LRU plaintext chunk cache (zeroized on eviction or
 /// drop), and single-flight chunk download waiters.
@@ -592,11 +597,10 @@ pub(super) struct MediaStreams {
     /// against `(peer, conversation_gen, id, key_hash, size)` (`R35-P2-6`, `R36-P2-7`,
     /// `R36-P2-9`), avoiding repeated full-chunk decryption on every range request.
     validated_complete_sizes: RefCell<HashSet<ValidatedAttachmentSize>>,
-    /// Peer download receipts whose fallback persistence or `all_kept` verification failed
-    /// transiently, keyed by `(peer, index, clock, conv_gen)`, mapping to `None` when chunk
-    /// completeness is already verified or `Some(Rc<Fetching>)` when `Engine::sync()` must
-    /// verify `all_kept` before queuing the receipt (`R35-P3-3`, `R37-P3-3`).
-    pending_download_receipts: RefCell<HashMap<PendingDownloadReceiptKey, Option<Rc<Fetching>>>>,
+    /// Peer download receipts whose persistence or `all_kept` verification failed transiently,
+    /// keyed by `(peer, index, clock, conv_gen)` (`R35-P3-3`, `R37-P3-3`, `R38-P3-3`).
+    pending_download_receipts:
+        RefCell<HashMap<PendingDownloadReceiptKey, PendingDownloadReceiptValue>>,
 }
 
 impl MediaStreams {
@@ -717,10 +721,20 @@ impl MediaStreams {
         index: u64,
         clock: u64,
         conv_gen: u64,
+        allow_missing_row_fallback: bool,
     ) {
-        self.pending_download_receipts
-            .borrow_mut()
-            .insert((peer, index, clock, conv_gen), None);
+        let mut map = self.pending_download_receipts.borrow_mut();
+        let allow = allow_missing_row_fallback
+            || map
+                .get(&(peer, index, clock, conv_gen))
+                .is_some_and(|v| v.allow_missing_row_fallback);
+        map.insert(
+            (peer, index, clock, conv_gen),
+            PendingDownloadReceiptValue {
+                verify_fetching: None,
+                allow_missing_row_fallback: allow,
+            },
+        );
     }
 
     pub(super) fn record_pending_download_receipt_unverified(
@@ -731,13 +745,18 @@ impl MediaStreams {
         conv_gen: u64,
         fetching: Rc<Fetching>,
     ) {
-        self.pending_download_receipts
-            .borrow_mut()
-            .entry((peer, index, clock, conv_gen))
-            .or_insert(Some(fetching));
+        let mut map = self.pending_download_receipts.borrow_mut();
+        map.entry((peer, index, clock, conv_gen))
+            .and_modify(|existing| {
+                existing.allow_missing_row_fallback = true;
+            })
+            .or_insert(PendingDownloadReceiptValue {
+                verify_fetching: Some(fetching),
+                allow_missing_row_fallback: true,
+            });
     }
 
-    pub(super) fn has_pending_download_receipt(
+    pub(super) fn has_pending_download_receipt_with_fallback(
         &self,
         peer: &PublicKey,
         index: u64,
@@ -746,15 +765,23 @@ impl MediaStreams {
     ) -> bool {
         self.pending_download_receipts
             .borrow()
-            .contains_key(&(*peer, index, clock, conv_gen))
+            .get(&(*peer, index, clock, conv_gen))
+            .is_some_and(|v| v.allow_missing_row_fallback)
     }
 
     pub(super) fn pending_download_receipts(&self) -> Vec<PendingDownloadReceipt> {
         self.pending_download_receipts
             .borrow()
             .iter()
-            .map(|(&(peer, index, clock, conv_gen), fetching)| {
-                (peer, index, clock, conv_gen, fetching.clone())
+            .map(|(&(peer, index, clock, conv_gen), val)| {
+                (
+                    peer,
+                    index,
+                    clock,
+                    conv_gen,
+                    val.verify_fetching.clone(),
+                    val.allow_missing_row_fallback,
+                )
             })
             .collect()
     }

@@ -935,12 +935,7 @@ impl<V: VaultStore> Engine<V> {
             if confirmed {
                 if job.forget_after_delete {
                     let forget_res = self
-                        .forget_upload_if_contact_live(
-                            vgen,
-                            &del_peer,
-                            &job.id,
-                            job.conversation_gen,
-                        )
+                        .forget_upload_if_target_matches(vgen, &del_peer, &job.id, job.target)
                         .await;
                     if !self.is_live(vgen) {
                         return false;
@@ -955,6 +950,107 @@ impl<V: VaultStore> Engine<V> {
             } else {
                 self.requeue_or_detach_server_delete(vgen, del_peer, job)
                     .await;
+            }
+        }
+        if !self.is_live(vgen) {
+            return false;
+        }
+        // R38-P2-4: Flush durable `AppState.pending_attachment_deletes` (staged atomically on
+        // permanent refusal/drop so a relay 503 + reload never strands already-completed blobs
+        // whose `PendingUpload` was already forgotten) outside `Engine::inner`.
+        let durable_deletes: Vec<(PublicKey, super::attachments::ServerDeleteJob)> = {
+            let guard = self.lock_inner().await;
+            if !self.is_live(vgen) {
+                return false;
+            }
+            guard.as_ref().map_or_else(Vec::new, |inner| {
+                inner
+                    .state
+                    .pending_attachment_deletes
+                    .iter()
+                    .filter_map(|del| {
+                        let id = <[u8; 16]>::try_from(del.id.as_slice()).ok()?;
+                        if self.uploads.is_running(&id) {
+                            return None;
+                        }
+                        let key = super::attachments::copy_zeroizing_array::<
+                            { session::attachment::KEY_LENGTH },
+                        >(&del.key)?;
+                        let (peer, target, history_index, forget_after_delete) = if let Ok(peer) =
+                            PublicKey::try_from(del.peer.as_slice())
+                        {
+                            let live_match = inner.contacts.iter().any(|c| {
+                                c.peer == peer && c.state.conversation_gen == del.conversation_gen
+                            });
+                            if live_match {
+                                let has_cp = inner
+                                    .vault
+                                    .tracked_upload_checkpoints(Some(&peer))
+                                    .iter()
+                                    .any(|cp| cp.id.as_slice() == id.as_slice());
+                                (
+                                    peer,
+                                    super::attachments::DeleteJobTarget::LiveContact(
+                                        del.conversation_gen,
+                                    ),
+                                    del.history_index,
+                                    has_cp,
+                                )
+                            } else {
+                                (
+                                    peer,
+                                    super::attachments::DeleteJobTarget::Orphan,
+                                    None,
+                                    false,
+                                )
+                            }
+                        } else {
+                            (
+                                [0u8; 32],
+                                super::attachments::DeleteJobTarget::Orphan,
+                                None,
+                                false,
+                            )
+                        };
+                        Some((
+                            peer,
+                            super::attachments::ServerDeleteJob::for_durable_pending_delete(
+                                inner.server.clone(),
+                                id,
+                                history_index,
+                                target,
+                                key,
+                                forget_after_delete,
+                            ),
+                        ))
+                    })
+                    .collect()
+            })
+        };
+        for (del_peer, job) in durable_deletes {
+            if !self.is_live(vgen) {
+                return false;
+            }
+            if !self.uploads.start_running(job.id) {
+                continue;
+            }
+            let _running = scopeguard::guard(job.id, |id| {
+                self.uploads.stop_running(&id);
+            });
+            let confirmed = self.finish_server_delete_one(&del_peer, &job).await;
+            if !self.is_live(vgen) {
+                return false;
+            }
+            if confirmed
+                && job.forget_after_delete
+                && let Err(err) = self
+                    .forget_upload_if_target_matches(vgen, &del_peer, &job.id, job.target)
+                    .await
+            {
+                failure.get_or_insert(err);
+                if self.is_live(vgen) {
+                    self.uploads.set_restore_needed(true);
+                }
             }
         }
         if !self.is_live(vgen) {
@@ -1000,7 +1096,7 @@ impl<V: VaultStore> Engine<V> {
         // R37-P3-3: Retry any stream/fetch download receipts deferred on transient `all_kept` or
         // IDB errors so closing the player immediately after receiving the final server chunk
         // still verifies chunk completeness and queues the peer receipt before peer flushes below.
-        for (dl_peer, dl_index, dl_clock, dl_conv_gen, verify_fetching) in
+        for (dl_peer, dl_index, dl_clock, dl_conv_gen, verify_fetching, allow_fallback) in
             self.media.pending_download_receipts()
         {
             if !self.is_live(vgen) {
@@ -1030,7 +1126,13 @@ impl<V: VaultStore> Engine<V> {
                 }
             }
             match self
-                .queue_downloaded_for_gen(dl_peer, dl_index, dl_clock, Some(dl_conv_gen), true)
+                .queue_downloaded_for_gen(
+                    dl_peer,
+                    dl_index,
+                    dl_clock,
+                    Some(dl_conv_gen),
+                    allow_fallback,
+                )
                 .await
             {
                 Ok(queued) => {

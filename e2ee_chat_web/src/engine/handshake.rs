@@ -2347,20 +2347,22 @@ impl<V: VaultStore> Engine<V> {
         // Phase 2 outside `self.inner`: transmit signed publish over the network (and handle
         // runtime `PQ_ENABLED="false"` fallback by re-acquiring `self.inner` strictly to prepare
         // and persist the classical-OFF manifest before the second RTT).
-        // R24-P1-1 + R37-P2-2: Suppress the global `REFUSED` sign-in hook so a background/stale
-        // publish 403 cannot hijack an unrelated active `start_chat` or a newly unlocked vault,
-        // and perform a one-shot in-place retry when same-origin auth advances while a pre-cookie
-        // `PublishV2` is in flight (preserving interactive `set_pq_config` and manual `publish(true)`
-        // key rotation without returning a bogus `SignInRequired` error).
+        // R24-P1-1 + R37-P2-2 + R38-P2-1: Suppress the global `REFUSED` sign-in hook so a
+        // background/stale publish 403 cannot hijack an unrelated active `start_chat` or a newly
+        // unlocked vault, and perform a one-shot in-place retry when same-origin auth advances
+        // either while `PublishV2` is in flight OR while awaiting Phase-3 `self.lock_inner()`
+        // (dropping `guard` before retransmitting so Invariant A always holds).
         let signs_in_here = same_server(&server, &origin());
+        let mut active_strict_pq = strict_pq;
+        let mut second_stage_classical_off = false;
+        let mut retried_after_auth = false;
         let mut publish_auth_epoch;
-        let mut retried_first_after_auth = false;
-        let first_outcome = loop {
+        let (mut guard, outcome) = loop {
             publish_auth_epoch = self.startup.origin_auth_epoch();
             let res = session::transmit_publish_v2_with(
                 &Fetch::client_without_refused_hook(&server),
                 &prepared,
-                strict_pq,
+                active_strict_pq,
             )
             .await;
             if !self.is_live(vgen) {
@@ -2369,16 +2371,14 @@ impl<V: VaultStore> Engine<V> {
             if let Err(ref e) = res
                 && e.kind() == ErrorKind::SignInRequired
                 && signs_in_here
-                && !retried_first_after_auth
+                && !retried_after_auth
                 && self.startup.origin_auth_epoch() != publish_auth_epoch
             {
-                retried_first_after_auth = true;
+                retried_after_auth = true;
                 continue;
             }
-            break res;
-        };
-        let outcome = match first_outcome {
-            Ok(PublishV2Outcome::ServerPqDisabled) => {
+            if !second_stage_classical_off && matches!(res, Ok(PublishV2Outcome::ServerPqDisabled))
+            {
                 let off_strict_pq = {
                     let mut guard = self.lock_inner().await;
                     if !self.is_live(vgen) {
@@ -2438,39 +2438,36 @@ impl<V: VaultStore> Engine<V> {
                     }
                     inner.client.pq_config().strict_pq
                 };
-                let mut retried_second_after_auth = false;
-                loop {
-                    publish_auth_epoch = self.startup.origin_auth_epoch();
-                    let res = session::transmit_publish_v2_with(
-                        &Fetch::client_without_refused_hook(&server),
-                        &prepared,
-                        off_strict_pq,
-                    )
-                    .await;
-                    if !self.is_live(vgen) {
-                        return Err(PublishError::locked());
-                    }
-                    if let Err(ref e) = res
-                        && e.kind() == ErrorKind::SignInRequired
-                        && signs_in_here
-                        && !retried_second_after_auth
-                        && self.startup.origin_auth_epoch() != publish_auth_epoch
-                    {
-                        retried_second_after_auth = true;
-                        continue;
-                    }
-                    break res;
-                }
+                active_strict_pq = off_strict_pq;
+                second_stage_classical_off = true;
+                retried_after_auth = false;
+                continue;
             }
-            other => other,
-        };
 
-        // Phase 3 under `self.inner`: commit (pruning superseded generations & rolling digests
-        // now that the relay has confirmed the new manifest) or roll back on definitive refusal.
-        let mut guard = self.lock_inner().await;
-        if !self.is_live(vgen) {
-            return Err(PublishError::locked());
-        }
+            // Phase 3 under `self.inner`: commit (pruning superseded generations & rolling digests
+            // now that the relay has confirmed the new manifest) or roll back on definitive refusal.
+            let guard = self.lock_inner().await;
+            if !self.is_live(vgen) {
+                return Err(PublishError::locked());
+            }
+            if guard.is_none() {
+                return Err(PublishError::locked());
+            }
+            // R38-P2-1: If same-origin sign-in completed while awaiting `self.lock_inner()` above
+            // and the one-shot in-place retry has not been spent yet, release `guard` and
+            // retransmit `prepared` once rather than discarding a manual rotation or settings save.
+            if let Err(ref e) = res
+                && e.kind() == ErrorKind::SignInRequired
+                && signs_in_here
+                && !retried_after_auth
+                && self.startup.origin_auth_epoch() != publish_auth_epoch
+            {
+                drop(guard);
+                retried_after_auth = true;
+                continue;
+            }
+            break (guard, res);
+        };
         let Some(inner) = guard.as_mut() else {
             return Err(PublishError::locked());
         };
@@ -2679,14 +2676,19 @@ impl<V: VaultStore> Engine<V> {
         let live = !self.shutting_down.get() && !crate::glue::lock_released();
         if error.needs_sign_in() {
             if stale_sign_in {
-                // R36-P3-2 + R37-P2-2: Same-origin sign-in succeeded again while this pre-cookie
-                // `PublishV2` was in flight; wake for immediate retry without latching
-                // `publish_waits_sign_in`, re-opening `Dialog::SignIn`, or returning a bogus
-                // `SignInRequired` classification to interactive callers (`set_pq_config`).
+                // R36-P3-2 + R37-P2-2 + R38-P2-1: Same-origin sign-in succeeded again while this
+                // pre-cookie `PublishV2` was in flight; preserve a forced rotation (`now_anyway`)
+                // via `needs_publish = true`, wake for immediate retry without latching
+                // `publish_waits_sign_in` or re-opening `Dialog::SignIn`, and clear only
+                // `definitive_refusal` (retaining `error.kind = Some(...)`) so interactive
+                // `set_pq_config` classifies this as `SavedLocallyPendingPublish` instead of a
+                // fatal error.
+                if now_anyway {
+                    inner.state.needs_publish = true;
+                }
                 if live {
                     self.wake();
                 }
-                error.kind = None;
                 error.definitive_refusal = false;
             } else {
                 self.startup.set_publish_waits_sign_in(true);

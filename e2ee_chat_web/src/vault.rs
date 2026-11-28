@@ -882,6 +882,37 @@ pub struct AppState {
     /// Durable per-suite Unix ms probe cooldown deadlines after stocked relay responses (`R13-P2-4`).
     #[prost(message, repeated, tag = "24")]
     pub pq_fallback_probe_cooldowns: Vec<PqSuiteCooldown>,
+    /// Durable pending relay attachment deletions staged atomically when a live contact's
+    /// attachment message permanently fails or drops (so a relay 503 + page reload never strands
+    /// already-completed blobs whose `PendingUpload` was already forgotten, `R38-P2-4`).
+    #[prost(message, repeated, tag = "25")]
+    pub pending_attachment_deletes: Vec<PendingAttachmentDelete>,
+}
+
+/// Durable pending relay attachment deletion stored in [`AppState`] (`R38-P2-4`).
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct PendingAttachmentDelete {
+    /// 16-byte attachment ID.
+    #[prost(bytes = "vec", tag = "1")]
+    pub id: Vec<u8>,
+    /// 32-byte attachment encryption/delete key.
+    #[prost(bytes = "vec", tag = "2")]
+    pub key: Vec<u8>,
+    /// 32-byte live contact peer public key.
+    #[prost(bytes = "vec", tag = "3")]
+    pub peer: Vec<u8>,
+    /// Conversation generation of `peer` when staged (`0` if unknown).
+    #[prost(uint64, tag = "4")]
+    pub conversation_gen: u64,
+    /// Optional history entry index for marking `entry.gone = true` once relay deletion confirms.
+    #[prost(uint64, optional, tag = "5")]
+    pub history_index: Option<u64>,
+}
+
+impl PendingAttachmentDelete {
+    pub fn zeroize_secrets(&mut self) {
+        self.key.zeroize();
+    }
 }
 
 /// Persisted per-suite fallback OPK probe cooldown deadline (`R13-P2-4`).
@@ -907,6 +938,10 @@ impl AppState {
             cp.prefix_hash.zeroize();
             cp.sealed_chunk_hash.zeroize();
         }
+        for del in &mut self.pending_attachment_deletes {
+            del.zeroize_secrets();
+        }
+        self.pending_attachment_deletes.clear();
         self.deferred_initials_digest.zeroize();
     }
 }
