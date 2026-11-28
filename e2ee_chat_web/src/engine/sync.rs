@@ -920,6 +920,51 @@ impl<V: VaultStore> Engine<V> {
         if !self.is_live(vgen) {
             return false;
         }
+        // R36-P2-5: Retry any deferred server attachment deletions (and post-confirmation
+        // `forget_upload` commits) that hit transient relay/IDB failures so offline windows never
+        // abandon relay blobs or surviving checkpoints.
+        for (del_peer, mut job) in self.uploads.take_pending_server_deletes() {
+            if !self.is_live(vgen) {
+                return false;
+            }
+            let confirmed = self.finish_server_delete_one(&del_peer, &job).await;
+            if !self.is_live(vgen) {
+                return false;
+            }
+            if confirmed {
+                if job.forget_after_delete {
+                    let forget_res = {
+                        let guard = self.lock_inner().await;
+                        if !self.is_live(vgen) {
+                            return false;
+                        }
+                        if let Some(inner) = guard.as_ref() {
+                            if inner.contacts.iter().any(|c| c.peer == del_peer) {
+                                inner
+                                    .vault
+                                    .forget_upload(&del_peer, &job.id)
+                                    .await
+                                    .map_err(|e| describe(&e))
+                            } else {
+                                Ok(())
+                            }
+                        } else {
+                            return false;
+                        }
+                    };
+                    if let Err(err) = forget_res {
+                        failure.get_or_insert(err);
+                        job.kind = super::attachments::ServerDeleteKind::ForgetOnly;
+                        self.uploads.insert_pending_server_delete(del_peer, job);
+                    }
+                }
+            } else {
+                self.uploads.insert_pending_server_delete(del_peer, job);
+            }
+        }
+        if !self.is_live(vgen) {
+            return false;
+        }
         // R20-P2-8 + R21-P2-11: Retry any `HistoryEntry.gone = true` saves that failed transiently
         // after confirmed server deletion so reload + unread requeue never resurrects a deleted
         // pointer, without calling `self.wake()` on persistent write errors so normal polling
@@ -1197,6 +1242,7 @@ impl<V: VaultStore> Engine<V> {
             let (server, signs_in_here, farewell, v2_req) = next;
             // R24-P1-1: Suppress the global `REFUSED` sign-in hook so a background/stale farewell
             // 403 cannot hijack an unrelated active `start_chat` or a newly unlocked vault.
+            let auth_epoch = self.startup.origin_auth_epoch();
             let pushed: session::Result<()> = Fetch::client_without_refused_hook(&server)
                 .push_v2(v2_req)
                 .await
@@ -1209,6 +1255,12 @@ impl<V: VaultStore> Engine<V> {
                 Ok(()) => signs_in_here,
                 // Pushing takes a sign-in: they wait for it, without failing the round.
                 Err(e) if e.kind() == ErrorKind::SignInRequired && signs_in_here => {
+                    // R36-P3-2: If same-origin sign-in succeeded while this pre-cookie farewell
+                    // was in flight, retry immediately instead of re-latching sign-in wait or
+                    // re-opening `Dialog::SignIn`.
+                    if self.startup.origin_auth_epoch() != auth_epoch {
+                        continue;
+                    }
                     let still_queued = {
                         let guard = self.lock_inner().await;
                         self.is_live(vgen)
@@ -1805,6 +1857,7 @@ impl<V: VaultStore> Engine<V> {
             let outgoing_is_pq = req.message.as_ref().is_some_and(|m| m.version >= 2);
             // R20-P2-9: Use `client_without_refused_hook` so a stale background greeting 403 for a
             // superseded or replaced chat never fires the global sign-in refusal hook.
+            let auth_epoch = self.startup.origin_auth_epoch();
             let send_res: session::Result<()> = Fetch::client_without_refused_hook(&server)
                 .send_initial_v2(req)
                 .await
@@ -1949,14 +2002,18 @@ impl<V: VaultStore> Engine<V> {
                                 }
                             }
                         }
-                        // R20-P2-9: Gate peer sign-in wait + dialog strictly on `matches_session`
-                        // so a late 403 for a superseded/replaced greeting never blocks a healthy
-                        // replacement chat.
+                        // R20-P2-9 + R36-P3-2: Gate peer sign-in wait + dialog strictly on
+                        // `matches_session` AND unchanged `origin_auth_epoch` so a stale pre-cookie
+                        // 403 never re-latches sign-in wait or re-opens `Dialog::SignIn`.
                         if e.kind() == ErrorKind::SignInRequired && signs_in_here && matches_session
                         {
-                            self.queue.mark_waits_sign_in(peer);
-                            self.hold_outbox_head_for_sign_in(inner, &peer);
-                            self.ask_sign_in_background();
+                            if self.startup.origin_auth_epoch() != auth_epoch {
+                                self.wake();
+                            } else {
+                                self.queue.mark_waits_sign_in(peer);
+                                self.hold_outbox_head_for_sign_in(inner, &peer);
+                                self.ask_sign_in_background();
+                            }
                             self.refresh_contacts(inner);
                         } else if e.kind() == ErrorKind::SignInRequired && signs_in_here {
                             // Superseded/deleted session: do not block the replacement chat.

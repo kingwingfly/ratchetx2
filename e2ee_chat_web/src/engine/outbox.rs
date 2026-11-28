@@ -1598,6 +1598,7 @@ impl<V: VaultStore> Engine<V> {
                         known_at_dispatch,
                         first_dispatch,
                     } = *prepared;
+                    let push_auth_epoch = self.startup.origin_auth_epoch();
                     let push_res: session::Result<()> = Fetch::client_without_refused_hook(&server)
                         .push_v2(push_req)
                         .await
@@ -2106,6 +2107,7 @@ impl<V: VaultStore> Engine<V> {
                                     if !self.is_live(vgen) {
                                         return Ok(false);
                                     }
+                                    let retry_auth_epoch = self.startup.origin_auth_epoch();
                                     let retry_res = if should_send_initial {
                                         Some(
                                             // R21-P2-12: Suppress global `REFUSED` sign-in hook so
@@ -2261,10 +2263,20 @@ impl<V: VaultStore> Engine<V> {
                                                 if retry_err.kind() == ErrorKind::SignInRequired
                                                     && signs_in_here
                                                 {
-                                                    self.queue.mark_waits_sign_in(*peer);
-                                                    hit_sign_in_required = true;
-                                                    self.hold(peer, outgoing.history_index);
-                                                    self.ask_sign_in_for(background);
+                                                    if self.startup.origin_auth_epoch()
+                                                        != retry_auth_epoch
+                                                    {
+                                                        // R36-P3-2: Same-origin sign-in succeeded
+                                                        // while this pre-cookie `SendInitialV2`
+                                                        // retry was in flight; retry without
+                                                        // latching waits or re-opening sign-in.
+                                                        self.wake();
+                                                    } else {
+                                                        self.queue.mark_waits_sign_in(*peer);
+                                                        hit_sign_in_required = true;
+                                                        self.hold(peer, outgoing.history_index);
+                                                        self.ask_sign_in_for(background);
+                                                    }
                                                     self.refresh_contacts(inner);
                                                 } else if retry_err.kind()
                                                     == ErrorKind::SignInRequired
@@ -2323,7 +2335,13 @@ impl<V: VaultStore> Engine<V> {
                         }
                         // Large enough to cost the server storage, which it keeps only for those
                         // signed in to it: it waits, with those after it, until this browser is.
+                        // R36-P3-2: If same-origin sign-in succeeded while this pre-cookie `PushV2`
+                        // was in flight, immediately retry the flush loop instead of re-latching
+                        // `waits_for_sign_in`, holding the message, or re-opening `Dialog::SignIn`.
                         Err(e) if e.kind() == ErrorKind::SignInRequired && signs_in_here => {
+                            if self.startup.origin_auth_epoch() != push_auth_epoch {
+                                continue;
+                            }
                             self.queue.mark_waits_sign_in(*peer);
                             hit_sign_in_required = true;
                             self.hold(peer, outgoing.history_index);
@@ -2624,8 +2642,20 @@ impl<V: VaultStore> Engine<V> {
                 Err(e) => return Err(describe(&e)),
             }
         }
-        self.fail_outbox_and_forget_upload(vgen, inner, peer, history_index, &att_id, false)
-            .await?;
+        // R36-P2-5: When we recovered a delete key for server cleanup, keep the upload checkpoint
+        // in IndexedDB until `finish_server_delete_one` confirms server deletion so an offline 503
+        // never permanently orphans the relay blob.
+        let forget_now = del_key.is_none();
+        self.fail_outbox_with_upload_forget(
+            vgen,
+            inner,
+            peer,
+            history_index,
+            &att_id,
+            false,
+            forget_now,
+        )
+        .await?;
         if !self.is_live(vgen) {
             return Ok(false);
         }
@@ -2637,7 +2667,7 @@ impl<V: VaultStore> Engine<V> {
             .update(|uploads| uploads.retain(|u| u.id != att_id));
         self.reconcile_waiting_upload_flags(inner);
         if let Some(key) = del_key {
-            server_deletes.push(ServerDeleteJob::for_completed(
+            server_deletes.push(ServerDeleteJob::for_completed_deferred_forget(
                 inner.server.clone(),
                 att_id,
                 Some(history_index),
@@ -3015,6 +3045,7 @@ impl<V: VaultStore> Engine<V> {
     ) -> Result<RekeyOutcome, String> {
         const MAX_CONFIG_RETRIES: usize = 2;
         let mut attempt = 0usize;
+        let mut retried_claim_after_auth = false;
 
         let (server, expected_conversation_gen, new_session_id, outgoing_req) = loop {
             if !self.is_live(vgen) {
@@ -3056,6 +3087,7 @@ impl<V: VaultStore> Engine<V> {
 
             // R22-P2-7: Suppress the global `REFUSED` sign-in hook so a late 403 for a chat
             // deleted or replaced while `ClaimBundle` was suspended cannot open `Dialog::SignIn`.
+            let claim_auth_epoch = self.startup.origin_auth_epoch();
             let claim_res = session::claim_peer_bundle_v2(
                 &Fetch::client_without_refused_hook(&server),
                 &audience,
@@ -3127,6 +3159,18 @@ impl<V: VaultStore> Engine<V> {
 
             let claimed = match claim_res {
                 Ok(claimed) => claimed,
+                Err(e)
+                    if e.kind() == ErrorKind::SignInRequired
+                        && same_server(&inner.server, &origin())
+                        && self.startup.origin_auth_epoch() != claim_auth_epoch =>
+                {
+                    if !retried_claim_after_auth {
+                        retried_claim_after_auth = true;
+                        continue;
+                    }
+                    self.wake();
+                    return Ok(RekeyOutcome::Paused);
+                }
                 Err(e) => {
                     return self
                         .handle_rekey_session_error(
@@ -3319,6 +3363,7 @@ impl<V: VaultStore> Engine<V> {
         // R21-P2-12: Suppress global `REFUSED` sign-in hook so a late 403 for a superseded or
         // deleted chat cannot open `Dialog::SignIn` or back off a recreated chat before validating
         // `matches_session`.
+        let send_auth_epoch = self.startup.origin_auth_epoch();
         let send_res: session::Result<()> = Fetch::client_without_refused_hook(&server)
             .send_initial_v2(outgoing_req)
             .await
@@ -3388,9 +3433,13 @@ impl<V: VaultStore> Engine<V> {
                     }
                 }
                 if e.kind() == ErrorKind::SignInRequired && signs_in_here {
-                    self.queue.mark_waits_sign_in(*peer);
-                    self.hold_outbox_head_for_sign_in(inner, peer);
-                    self.ask_sign_in_for(background);
+                    if self.startup.origin_auth_epoch() != send_auth_epoch {
+                        self.wake();
+                    } else {
+                        self.queue.mark_waits_sign_in(*peer);
+                        self.hold_outbox_head_for_sign_in(inner, peer);
+                        self.ask_sign_in_for(background);
+                    }
                     self.refresh_contacts(inner);
                     return Ok(RekeyOutcome::Paused);
                 }
@@ -3626,6 +3675,7 @@ impl<V: VaultStore> Engine<V> {
         // R22-P2-7: Suppress the global `REFUSED` sign-in hook so a late 403 for a chat deleted or
         // replaced while `PushV2` was suspended cannot open `Dialog::SignIn` or poison the new
         // chat's sign-in wait state.
+        let auth_epoch = self.startup.origin_auth_epoch();
         let push_res: session::Result<_> = Fetch::client_without_refused_hook(&server)
             .push_v2(push_req)
             .await
@@ -3743,6 +3793,13 @@ impl<V: VaultStore> Engine<V> {
             // tries every round, and goes once signed in.
             Err(e) if e.kind() == ErrorKind::SignInRequired => {
                 if !matches_sealed {
+                    return Ok(false);
+                }
+                if signs_in_here && self.startup.origin_auth_epoch() != auth_epoch {
+                    // R36-P3-2: Same-origin sign-in succeeded while this pre-cookie `push_events`
+                    // was in flight; wake for immediate retry without re-latching sign-in waits or
+                    // re-opening `Dialog::SignIn`.
+                    self.wake();
                     return Ok(false);
                 }
                 self.queue.mark_waits_sign_in(*peer);

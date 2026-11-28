@@ -544,9 +544,18 @@ pub async fn sleep(millis: i32) {
 }
 
 /// Instant async yield on non-wasm32 targets so native tests run deterministically without real
-/// wall-clock sleeps.
+/// wall-clock sleeps, with an optional test gate hook so concurrency tests can suspend a task
+/// inside retry backoff until another task finishes (`R36-P3-6`).
 #[cfg(not(target_arch = "wasm32"))]
 pub async fn sleep(_millis: i32) {
+    #[cfg(test)]
+    {
+        let gate = MOCK_SLEEP_GATE.with(|cell| cell.borrow_mut().take());
+        if let Some(rx) = gate {
+            let _ = rx.await;
+            return;
+        }
+    }
     struct YieldOnce(bool);
 
     impl std::future::Future for YieldOnce {
@@ -567,6 +576,34 @@ pub async fn sleep(_millis: i32) {
     }
 
     YieldOnce(false).await;
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+thread_local! {
+    static MOCK_SLEEP_GATE: std::cell::RefCell<Option<futures_channel::oneshot::Receiver<()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) struct SleepGateGuard;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+impl Drop for SleepGateGuard {
+    fn drop(&mut self) {
+        MOCK_SLEEP_GATE.with(|cell| {
+            let _ = cell.borrow_mut().take();
+        });
+    }
+}
+
+/// Suspend the next native `util::sleep` call until `rx` resolves, clearing automatically on drop
+/// (`R36-P3-6`).
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn mock_sleep_gate(rx: futures_channel::oneshot::Receiver<()>) -> SleepGateGuard {
+    MOCK_SLEEP_GATE.with(|cell| {
+        *cell.borrow_mut() = Some(rx);
+    });
+    SleepGateGuard
 }
 
 /// A JavaScript error as text.

@@ -536,6 +536,7 @@ impl<V: VaultStore> Engine<V> {
         };
 
         let mut attempt = 0usize;
+        let mut retried_claim_after_auth = false;
         let (server, new_session_id, outgoing_req) = loop {
             if !self.is_live(vgen) {
                 return Err("locked".into());
@@ -594,6 +595,7 @@ impl<V: VaultStore> Engine<V> {
             // Phase 2 outside `self.inner`: claim peer bundle over the network.
             // R22-P2-7: Suppress the global `REFUSED` sign-in hook so a late 403 for a chat
             // deleted or superseded while `ClaimBundle` was suspended cannot open `Dialog::SignIn`.
+            let claim_auth_epoch = self.startup.origin_auth_epoch();
             let claim_res = session::claim_peer_bundle_v2(
                 &Fetch::client_without_refused_hook(&server),
                 &audience,
@@ -673,11 +675,21 @@ impl<V: VaultStore> Engine<V> {
                     if super::same_server(&inner.server, &super::origin())
                         && e.kind() == ErrorKind::SignInRequired
                     {
-                        if require_approved {
-                            self.queue.mark_waits_sign_in(peer);
-                            self.hold_outbox_head_for_sign_in(inner, &peer);
+                        if self.startup.origin_auth_epoch() != claim_auth_epoch
+                            && !retried_claim_after_auth
+                        {
+                            retried_claim_after_auth = true;
+                            continue;
                         }
-                        self.ask_sign_in_for(require_approved);
+                        if self.startup.origin_auth_epoch() == claim_auth_epoch {
+                            if require_approved {
+                                self.queue.mark_waits_sign_in(peer);
+                                self.hold_outbox_head_for_sign_in(inner, &peer);
+                            }
+                            self.ask_sign_in_for(require_approved);
+                        } else {
+                            self.wake();
+                        }
                     }
                     return Err(self.handle_upgrade_pq_error(vgen, inner, &peer, e).await);
                 }
@@ -975,6 +987,7 @@ impl<V: VaultStore> Engine<V> {
         let signs_in_here = super::same_server(&server, &super::origin());
         // R21-P2-12: Suppress global `REFUSED` sign-in hook so a late 403 for a superseded or
         // deleted chat cannot open `Dialog::SignIn` before validating `matches_session`.
+        let send_auth_epoch = self.startup.origin_auth_epoch();
         let send_res: session::Result<()> = Fetch::client_without_refused_hook(&server)
             .send_initial_v2(outgoing_req)
             .await
@@ -1039,9 +1052,13 @@ impl<V: VaultStore> Engine<V> {
                     }
                 }
                 if e.kind() == ErrorKind::SignInRequired && signs_in_here {
-                    self.queue.mark_waits_sign_in(peer);
-                    self.hold_outbox_head_for_sign_in(inner, &peer);
-                    self.ask_sign_in_for(require_approved);
+                    if self.startup.origin_auth_epoch() != send_auth_epoch {
+                        self.wake();
+                    } else {
+                        self.queue.mark_waits_sign_in(peer);
+                        self.hold_outbox_head_for_sign_in(inner, &peer);
+                        self.ask_sign_in_for(require_approved);
+                    }
                 } else {
                     self.check_send_initial_protocol_error(inner, outgoing_is_pq, &e);
                 }

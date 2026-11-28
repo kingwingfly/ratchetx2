@@ -22,6 +22,15 @@ pub(super) struct Stream {
     pub(super) clock: u64,
 }
 
+/// Outcome of verifying whether all kept chunks for an attachment are intact and match its
+/// cryptographic metadata (`R36-P2-7`, `R36-P3-3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AllKept {
+    Complete,
+    Incomplete,
+    TransientError,
+}
+
 impl<V: VaultStore> Engine<V> {
     /// A URL that plays the attachment `pointer`, in the chat with `peer`, as it is fetched,
     /// through the service worker, see `media-worker.js`: a chunk at a time, as the player asks
@@ -40,7 +49,10 @@ impl<V: VaultStore> Engine<V> {
         if !self.is_live(vgen) || !glue::streaming() {
             return None;
         }
-        let fetching = self.fetching(peer, index, pointer).await.ok()?;
+        let fetching = self
+            .fetching_with_clock(peer, index, pointer, clock)
+            .await
+            .ok()?;
         if !self.is_live(vgen) {
             return None;
         }
@@ -70,7 +82,9 @@ impl<V: VaultStore> Engine<V> {
             return None;
         }
         let token = url.strip_prefix("/media/")?;
-        let aborted = || !self.is_live(vgen);
+        // R36-P2-9: Abort immediately if the stream was removed (e.g. `end_stream` or
+        // `delete_inner` -> `media.remove_peer`) while a local file read was in flight.
+        let aborted = || !self.is_live(vgen) || !self.media.contains_stream(token);
         self.stream_chunk(token, 0, &aborted).await.ok().flatten()
     }
 
@@ -193,6 +207,7 @@ impl<V: VaultStore> Engine<V> {
             };
             let chunk_of = (
                 fetching.peer,
+                fetching.conversation_gen,
                 fetching.id,
                 fetching.key_hash,
                 fetching.size,
@@ -210,13 +225,13 @@ impl<V: VaultStore> Engine<V> {
                 // (avoiding `media-worker.js` 120s HTTP 504 timeouts).
                 if clock > 0
                     && self.is_live(vgen)
-                    && self.all_kept(&fetching).await
+                    && self.all_kept(vgen, &fetching).await == AllKept::Complete
                     && self.is_live(vgen)
                 {
                     self.queue_stream_download_receipt(vgen, &fetching, clock, false)
                         .await;
                 }
-                if aborted() || !self.is_live(vgen) {
+                if aborted() || !self.is_live(vgen) || !self.media.contains_stream(token) {
                     return Ok(None);
                 }
                 return Ok(Some(chunk));
@@ -230,6 +245,7 @@ impl<V: VaultStore> Engine<V> {
         };
         let chunk_of = (
             fetching.peer,
+            fetching.conversation_gen,
             fetching.id,
             fetching.key_hash,
             fetching.size,
@@ -246,15 +262,30 @@ impl<V: VaultStore> Engine<V> {
         let Some((chunk, fetched)) = loaded? else {
             return Ok(None);
         };
-        // R32-P3-8 + R33-P3-7 + R35-P2-7: Once all chunks are durably kept in IndexedDB for a peer
-        // attachment (`clock > 0`), durably queue the peer's download receipt locally and trigger
-        // non-blocking delivery as long as the vault is live (`is_live(vgen)`), even if the player
-        // aborted its range request mid-commit.
-        if clock > 0 && self.is_live(vgen) && self.all_kept(&fetching).await && self.is_live(vgen) {
-            self.queue_stream_download_receipt(vgen, &fetching, clock, fetched)
-                .await;
+        // R32-P3-8 + R33-P3-7 + R35-P2-7 + R36-P3-3: Once all chunks are durably kept in IndexedDB
+        // for a peer attachment (`clock > 0`), durably queue the peer's download receipt locally
+        // and trigger non-blocking delivery as long as the vault is live (`is_live(vgen)`), even if
+        // the player aborted its range request mid-commit. If `all_kept` hits a transient IDB read
+        // failure right after storing a server chunk (`fetched == true`), record a pending receipt
+        // so subsequent cache hits (`from_server == false`) still repair missing/corrupt rows.
+        if clock > 0 && self.is_live(vgen) {
+            match self.all_kept(vgen, &fetching).await {
+                AllKept::Complete if self.is_live(vgen) => {
+                    self.queue_stream_download_receipt(vgen, &fetching, clock, fetched)
+                        .await;
+                }
+                AllKept::TransientError if fetched && self.is_live(vgen) => {
+                    self.media.record_pending_download_receipt(
+                        fetching.peer,
+                        fetching.index,
+                        clock,
+                        fetching.conversation_gen,
+                    );
+                }
+                _ => {}
+            }
         }
-        if aborted() || !self.is_live(vgen) {
+        if aborted() || !self.is_live(vgen) || !self.media.contains_stream(token) {
             return Ok(None);
         }
         Ok(Some(chunk))
@@ -307,9 +338,17 @@ impl<V: VaultStore> Engine<V> {
         fetching: &Fetching,
         aborted: &dyn Fn() -> bool,
     ) -> Result<Option<(DecryptedChunk, bool)>, String> {
-        let cached_chunk = if let Some(file) =
-            self.uploads
-                .get_file(&(fetching.peer, fetching.id, fetching.key_hash))
+        // R36-P2-8: Only read or evict the local outgoing upload file cache for our own outgoing
+        // attachment pointers whose declared size matches any active `PendingUpload`, so a peer
+        // echoing an announced `(id, key)` with a conflicting `pointer.size` can never evict our
+        // valid upload `ChunkSource` or clear `paused_for_sign_in`.
+        let cached_chunk = if fetching.outgoing
+            && fetching
+                .pending_upload_size
+                .is_none_or(|ps| ps == fetching.size)
+            && let Some(file) =
+                self.uploads
+                    .get_file(&(fetching.peer, fetching.id, fetching.key_hash))
         {
             let expected = expected_chunk_len(fetching.size, index, fetching.chunks);
             let valid = if file.size() == fetching.size && expected.is_some() {
@@ -320,6 +359,11 @@ impl<V: VaultStore> Engine<V> {
             } else {
                 None
             };
+            // R36-P2-9: If the vault tore down or the stream/chat was deleted while reading the
+            // local file, abort immediately without evicting or recaching plaintext.
+            if !self.is_live(vgen) || aborted() || !self.media.contains_stream(token) {
+                return Ok(None);
+            }
             if valid.is_none() {
                 // R31-P3-3 + R35-P3-1: Cached handle is unreadable or changed size on disk; evict
                 // it (also clearing any `paused_for_sign_in` marker) and reconcile sign-in wait
@@ -358,10 +402,13 @@ impl<V: VaultStore> Engine<V> {
             return Ok(None);
         }
         let chunk = Rc::new(Zeroizing::new(plaintext));
-        if !aborted() {
+        // R36-P2-9: Require the stream token to still exist before reinserting plaintext into the
+        // LRU cache so chat deletion (`media.remove_peer`) can never be raced by an in-flight read.
+        if !aborted() && self.media.contains_stream(token) {
             self.media.cache_decrypted(
                 (
                     fetching.peer,
+                    fetching.conversation_gen,
                     fetching.id,
                     fetching.key_hash,
                     fetching.size,
@@ -378,61 +425,77 @@ impl<V: VaultStore> Engine<V> {
     }
 
     /// Whether all chunks of `fetching` are kept here AND cryptographically match `fetching.key`,
-    /// `fetching.chunks`, and `fetching.size` (`R35-P2-6`), preventing a second message with the
-    /// same `(peer, id, key)` and a forged smaller declared size from triggering a receipt.
-    pub(super) async fn all_kept(&self, fetching: &Fetching) -> bool {
-        if fetching.chunks == 0 {
-            return false;
+    /// `fetching.chunks`, and `fetching.size` (`R35-P2-6`, `R36-P2-7`, `R36-P3-3`), verifying
+    /// every chunk `0..fetching.chunks` once before caching in `validated_complete_sizes` so
+    /// neither a forged smaller declared size nor a missing/corrupt earlier chunk with its bitmap
+    /// bit set can trigger a premature download receipt.
+    pub(super) async fn all_kept(&self, vgen: u64, fetching: &Fetching) -> AllKept {
+        if fetching.chunks == 0 || !self.is_live(vgen) {
+            return AllKept::Incomplete;
         }
-        let last_idx = fetching.chunks - 1;
-        let Some(expected_last_len) = expected_chunk_len(fetching.size, last_idx, fetching.chunks)
-        else {
-            return false;
-        };
         if self.media.is_complete_size_validated(
             &fetching.peer,
+            fetching.conversation_gen,
             &fetching.id,
             &fetching.key_hash,
             fetching.size,
         ) {
-            return true;
+            return AllKept::Complete;
         }
-        let last_ct = {
+        {
             let guard = self.lock_inner().await;
+            if !self.is_live(vgen) {
+                return AllKept::Incomplete;
+            }
             let Some(inner) = guard.as_ref() else {
-                return false;
+                return AllKept::Incomplete;
             };
-            let Ok(kept) = inner.vault.chunks_kept(&fetching.peer, &fetching.id).await else {
-                return false;
+            match inner.vault.chunks_kept(&fetching.peer, &fetching.id).await {
+                Ok(kept) if kept >= fetching.chunks => {}
+                Ok(_) => return AllKept::Incomplete,
+                Err(crate::vault::Error::Corrupt(_)) => return AllKept::Incomplete,
+                Err(_) => return AllKept::TransientError,
+            }
+        }
+        for idx in 0..fetching.chunks {
+            let Some(expected_len) = expected_chunk_len(fetching.size, idx, fetching.chunks) else {
+                return AllKept::Incomplete;
             };
-            if kept < fetching.chunks {
-                return false;
-            }
-            match inner
-                .vault
-                .chunk(&fetching.peer, &fetching.id, last_idx)
-                .await
-            {
-                Ok(Some(ct)) => ct,
-                _ => return false,
-            }
-        };
-        let Ok(last_plain) =
-            attachment::decrypt_chunk(&fetching.key, &fetching.id, last_idx, true, &last_ct)
+            let ct = {
+                let guard = self.lock_inner().await;
+                if !self.is_live(vgen) {
+                    return AllKept::Incomplete;
+                }
+                let Some(inner) = guard.as_ref() else {
+                    return AllKept::Incomplete;
+                };
+                match inner.vault.chunk(&fetching.peer, &fetching.id, idx).await {
+                    Ok(Some(ct)) => ct,
+                    Ok(None) | Err(crate::vault::Error::Corrupt(_)) => return AllKept::Incomplete,
+                    Err(_) => return AllKept::TransientError,
+                }
+            };
+            let last = idx + 1 == fetching.chunks;
+            let Ok(plain) = attachment::decrypt_chunk(&fetching.key, &fetching.id, idx, last, &ct)
                 .map(Zeroizing::new)
-        else {
-            return false;
-        };
-        if last_plain.len() != expected_last_len {
-            return false;
+            else {
+                return AllKept::Incomplete;
+            };
+            if plain.len() != expected_len {
+                return AllKept::Incomplete;
+            }
+        }
+        if !self.is_live(vgen) {
+            return AllKept::Incomplete;
         }
         self.media.mark_complete_size_validated(
             fetching.peer,
+            fetching.conversation_gen,
             fetching.id,
             fetching.key_hash,
             fetching.size,
         );
-        true
+        AllKept::Complete
     }
 }
 

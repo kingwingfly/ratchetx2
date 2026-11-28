@@ -2349,6 +2349,7 @@ impl<V: VaultStore> Engine<V> {
         // and persist the classical-OFF manifest before the second RTT).
         // R24-P1-1: Suppress the global `REFUSED` sign-in hook so a background/stale publish 403
         // cannot hijack an unrelated active `start_chat` or a newly unlocked vault.
+        let mut publish_auth_epoch = self.startup.origin_auth_epoch();
         let first_outcome = session::transmit_publish_v2_with(
             &Fetch::client_without_refused_hook(&server),
             &prepared,
@@ -2419,6 +2420,7 @@ impl<V: VaultStore> Engine<V> {
                     }
                     inner.client.pq_config().strict_pq
                 };
+                publish_auth_epoch = self.startup.origin_auth_epoch();
                 let second = session::transmit_publish_v2_with(
                     &Fetch::client_without_refused_hook(&server),
                     &prepared,
@@ -2613,8 +2615,11 @@ impl<V: VaultStore> Engine<V> {
                 self.check_protocol_error(ProtocolRpcScope::CoreV2, &e);
                 let error = PublishError::transmitted(e);
                 if error.definitive_refusal {
+                    let stale_sign_in = error.needs_sign_in()
+                        && same_server(&inner.server, &origin())
+                        && self.startup.origin_auth_epoch() != publish_auth_epoch;
                     inner.client.rollback_publish_v2_on_refusal(prepared);
-                    self.finish_publish_rollback(inner, error, now_anyway)
+                    self.finish_publish_rollback_with(inner, error, now_anyway, stale_sign_in)
                         .await
                         .map(|()| PublishFullOutcome::Deferred)
                 } else {
@@ -2627,14 +2632,34 @@ impl<V: VaultStore> Engine<V> {
     pub(super) async fn finish_publish_rollback(
         &self,
         inner: &mut Inner<impl VaultStore>,
+        error: PublishError,
+        now_anyway: bool,
+    ) -> Result<(), PublishError> {
+        self.finish_publish_rollback_with(inner, error, now_anyway, false)
+            .await
+    }
+
+    async fn finish_publish_rollback_with(
+        &self,
+        inner: &mut Inner<impl VaultStore>,
         mut error: PublishError,
         now_anyway: bool,
+        stale_sign_in: bool,
     ) -> Result<(), PublishError> {
         let live = !self.shutting_down.get() && !crate::glue::lock_released();
         if error.needs_sign_in() {
-            self.startup.set_publish_waits_sign_in(true);
-            if live && same_server(&inner.server, &origin()) {
-                self.ask_sign_in_for(!now_anyway);
+            if stale_sign_in {
+                // R36-P3-2: Same-origin sign-in succeeded while this pre-cookie `PublishV2` was
+                // in flight; wake for immediate retry without latching `publish_waits_sign_in` or
+                // re-opening `Dialog::SignIn`.
+                if live {
+                    self.wake();
+                }
+            } else {
+                self.startup.set_publish_waits_sign_in(true);
+                if live && same_server(&inner.server, &origin()) {
+                    self.ask_sign_in_for(!now_anyway);
+                }
             }
         }
         if error.rejects_settings() {
@@ -2809,6 +2834,7 @@ impl<V: VaultStore> Engine<V> {
         // `Unimplemented` when `wants_pq`) without holding `self.inner`.
         // R24-P1-1: Suppress global `REFUSED` sign-in hook so background/stale refill 403s cannot
         // hijack an active `start_chat` or newly unlocked vault.
+        let refill_auth_epoch = self.startup.origin_auth_epoch();
         let refill_res = session::transmit_refill_v2_with(
             &Fetch::client_without_refused_hook(&server),
             &prepared,
@@ -2872,9 +2898,20 @@ impl<V: VaultStore> Engine<V> {
                 inner.client.rollback_refill_v2_on_refusal(prepared);
                 let outcome = match e.kind() {
                     ErrorKind::SignInRequired => {
-                        self.startup.set_publish_waits_sign_in(true);
-                        if self.is_live(vgen) && same_server(&inner.server, &origin()) {
-                            self.ask_sign_in_background();
+                        if same_server(&inner.server, &origin())
+                            && self.startup.origin_auth_epoch() != refill_auth_epoch
+                        {
+                            // R36-P3-2: Same-origin sign-in succeeded while this pre-cookie
+                            // `RefillPrekeys` was in flight; wake for immediate retry instead of
+                            // latching `publish_waits_sign_in` or re-opening `Dialog::SignIn`.
+                            if self.is_live(vgen) {
+                                self.wake();
+                            }
+                        } else {
+                            self.startup.set_publish_waits_sign_in(true);
+                            if self.is_live(vgen) && same_server(&inner.server, &origin()) {
+                                self.ask_sign_in_background();
+                            }
                         }
                         Ok(RefillV2Outcome::Handled)
                     }
@@ -5740,6 +5777,7 @@ impl<V: VaultStore> Engine<V> {
         // R18-P2-3: Suppress the global transport-level `REFUSED` sign-in hook on `SendInitialV2`
         // so Phase 4 validates `created_conv_gen` and submission cancellation BEFORE transitioning
         // `ui.dialog` to `Dialog::SignIn` (preventing a 403 for a deleted chat from hijacking UI).
+        let send_auth_epoch = self.startup.origin_auth_epoch();
         let send_res: session::Result<()> = Fetch::client_without_refused_hook(&server_url)
             .send_initial_v2(outgoing_request.clone())
             .await
@@ -5806,15 +5844,23 @@ impl<V: VaultStore> Engine<V> {
                     && greeting_still_pending
                     && !self.is_submission_cancelled(submission_id)
                 {
-                    // R25-P3-1 + R26-P3-1: Mark peer sign-in wait (and hold any queued outbox head)
-                    // before `self.wake()` so `retry_pending_greetings` does not immediately send a
-                    // duplicate guaranteed-403 `SendInitialV2`.
-                    self.queue.mark_waits_sign_in(peer);
-                    self.hold_outbox_head_for_sign_in(inner, &peer);
-                    let dialog = self
-                        .startup
-                        .on_chat_created_greeting_needs_sign_in(submission_id);
-                    self.show_dialog_if_changed(dialog);
+                    if self.startup.origin_auth_epoch() != send_auth_epoch {
+                        // R36-P3-2: Same-origin sign-in succeeded while this pre-cookie greeting
+                        // was in flight; let `retry_pending_greetings` retry immediately without
+                        // latching sign-in waits or re-opening `Dialog::SignIn`.
+                        self.startup.end_new_chat_submit(submission_id);
+                        self.wake();
+                    } else {
+                        // R25-P3-1 + R26-P3-1: Mark peer sign-in wait (and hold any queued outbox head)
+                        // before `self.wake()` so `retry_pending_greetings` does not immediately send a
+                        // duplicate guaranteed-403 `SendInitialV2`.
+                        self.queue.mark_waits_sign_in(peer);
+                        self.hold_outbox_head_for_sign_in(inner, &peer);
+                        let dialog = self
+                            .startup
+                            .on_chat_created_greeting_needs_sign_in(submission_id);
+                        self.show_dialog_if_changed(dialog);
+                    }
                 } else {
                     self.startup.end_new_chat_submit(submission_id);
                 }

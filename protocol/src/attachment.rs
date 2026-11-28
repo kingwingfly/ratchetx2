@@ -342,9 +342,18 @@ mod server {
                 return Err(ErrorKind::InvalidSignature.into());
             }
             let deleted = if only_if_incomplete {
-                self.store
+                let deleted = self
+                    .store
                     .delete_attachment_if_incomplete(&attachment.id)
-                    .await?
+                    .await?;
+                // R36-P2-1: Re-check existence when conditional delete returns `false` so a
+                // concurrent deletion or expiry between `attachment()` and
+                // `delete_attachment_if_incomplete()` reports `NotFound` instead of falsely
+                // claiming an intact complete copy was preserved.
+                if !deleted && self.store.attachment(&attachment.id).await?.is_none() {
+                    return Err(ErrorKind::NotFound.into());
+                }
+                deleted
             } else {
                 self.store.delete_attachment(&attachment.id).await?;
                 true
@@ -632,11 +641,12 @@ mod server {
             assert!(!del_dbg.contains("token"), "{del_dbg}");
             assert!(!del_dbg.contains("171"), "{del_dbg}");
 
-            // 3. Concurrent delete between metadata check and chunk op returns NotFound.
+            // 3. Concurrent delete between metadata check and chunk/conditional-delete op returns NotFound.
             struct RacingDeleteStore {
                 inner: MemoryStore,
                 delete_on_put: core::sync::atomic::AtomicBool,
                 delete_on_chunk: core::sync::atomic::AtomicBool,
+                delete_on_cond: core::sync::atomic::AtomicBool,
             }
 
             impl LocalAttachmentStore for RacingDeleteStore {
@@ -679,6 +689,12 @@ mod server {
                     &self,
                     id: &[u8; 16],
                 ) -> storage::Result<bool> {
+                    if self
+                        .delete_on_cond
+                        .swap(false, core::sync::atomic::Ordering::SeqCst)
+                    {
+                        storage::AttachmentStore::delete_attachment(&self.inner, id).await?;
+                    }
                     storage::AttachmentStore::delete_attachment_if_incomplete(&self.inner, id).await
                 }
             }
@@ -687,6 +703,7 @@ mod server {
                 inner: MemoryStore::default(),
                 delete_on_put: core::sync::atomic::AtomicBool::new(true),
                 delete_on_chunk: core::sync::atomic::AtomicBool::new(false),
+                delete_on_cond: core::sync::atomic::AtomicBool::new(false),
             });
             let s1 = racing
                 .start_upload(StartUploadRequest {
@@ -713,6 +730,7 @@ mod server {
                 inner: MemoryStore::default(),
                 delete_on_put: core::sync::atomic::AtomicBool::new(false),
                 delete_on_chunk: core::sync::atomic::AtomicBool::new(true),
+                delete_on_cond: core::sync::atomic::AtomicBool::new(false),
             });
             let s2 = racing_get
                 .start_upload(StartUploadRequest {
@@ -726,6 +744,34 @@ mod server {
                     .get_chunk(GetChunkRequest {
                         id: s2.id.clone(),
                         index: 0,
+                    })
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::NotFound
+            );
+
+            // R36-P2-1: Concurrent delete between `attachment()` and
+            // `delete_attachment_if_incomplete()` returns `NotFound` instead of `Ok(deleted=false)`.
+            let racing_cond = AttachmentServer::new(RacingDeleteStore {
+                inner: MemoryStore::default(),
+                delete_on_put: core::sync::atomic::AtomicBool::new(false),
+                delete_on_chunk: core::sync::atomic::AtomicBool::new(false),
+                delete_on_cond: core::sync::atomic::AtomicBool::new(true),
+            });
+            let s3 = racing_cond
+                .start_upload(StartUploadRequest {
+                    chunks: 2,
+                    delete_hash: Bytes::from(Sha256::digest(&delete_token).to_vec()),
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                racing_cond
+                    .delete_attachment(DeleteAttachmentRequest {
+                        id: s3.id.clone(),
+                        token: delete_token.clone(),
+                        only_if_incomplete: true,
                     })
                     .await
                     .unwrap_err()
