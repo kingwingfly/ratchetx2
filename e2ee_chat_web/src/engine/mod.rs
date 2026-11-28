@@ -1591,6 +1591,40 @@ impl Engine<Vault> {
                             }
                             continue;
                         }
+                        // R34-P2-4: If an `ANNOUNCED` upload's message already permanently failed
+                        // (e.g., definitive rekey failure committed `Delivery::Failed` before
+                        // `forget_upload` finished) or is `gone` and no longer in `outbox`, cancel
+                        // it on the server after unlock and forget locally instead of offering Resume.
+                        if pending.has_announced_state() {
+                            match self
+                                .announced_upload_is_failed_or_gone(&inner, &peer, &pending)
+                                .await
+                            {
+                                _ if !self.is_live(vgen) => return false,
+                                Ok(true) => {
+                                    if cancelled() {
+                                        drop(inner);
+                                        self.abort_cancelled_unlock(vgen).await;
+                                        return false;
+                                    }
+                                    if let Some(job) = attachments::delete_job_for_failed_pending(
+                                        &inner.server,
+                                        &pending,
+                                    ) {
+                                        orphan_server_deletes.push((peer, job));
+                                    }
+                                    if inner.vault.forget_upload(&peer, &pending.id).await.is_err()
+                                    {
+                                        restore_incomplete = true;
+                                    }
+                                    continue;
+                                }
+                                Ok(false) => {}
+                                Err(_) => {
+                                    restore_incomplete = true;
+                                }
+                            }
+                        }
                         // R25-P3-3 + R23-P2-2: Incomplete malformed/empty-token `STARTED` /
                         // `ANNOUNCED` rows can never resume (`upload_of` fails). Preserve the
                         // record so `pending.key` stays available for Cancel/Delete (`R23-P2-2`),
@@ -1947,7 +1981,7 @@ impl<V: VaultStore> Engine<V> {
         // R20-P2-7: Snapshot the monotonic restore epoch at entry so a newer `set_restore_needed`
         // request arriving while this pass yields across locks is never overwritten by `false`.
         let started_epoch = self.uploads.restore_epoch();
-        let orphan_peers: (Vec<PublicKey>, bool) = {
+        let orphan_peers: (Vec<PublicKey>, Vec<(PublicKey, ServerDeleteJob)>, bool) = {
             let mut guard = self.lock_inner().await;
             if !self.is_live(vgen) {
                 return Ok(());
@@ -1969,6 +2003,7 @@ impl<V: VaultStore> Engine<V> {
             // R33-P2-5: Do NOT pre-seed `present_uploads` from `shown_ids` so a displayed zombie
             // card never masks a missing/corrupt `PendingUpload` from orphan checkpoint recovery.
             let mut present_uploads: HashSet<(PublicKey, [u8; 16])> = HashSet::new();
+            let mut failed_announced_deletes: Vec<(PublicKey, ServerDeleteJob)> = Vec::new();
             let mut restore_incomplete = false;
             for (peer, pending) in uploads {
                 if !self.is_live(vgen) {
@@ -2009,6 +2044,45 @@ impl<V: VaultStore> Engine<V> {
                                 .update(|uploads| uploads.retain(|upload| upload.id != id));
                         }
                         continue;
+                    }
+                    // R34-P2-4: Clean up incomplete `ANNOUNCED` uploads whose history entry is
+                    // already permanently `Failed` or `gone` (and no longer in `outbox`).
+                    if pending.has_announced_state() {
+                        match self
+                            .announced_upload_is_failed_or_gone(inner, &peer, &pending)
+                            .await
+                        {
+                            _ if !self.is_live(vgen) => return Ok(()),
+                            Ok(true) => {
+                                if let Some(job) = attachments::delete_job_for_failed_pending(
+                                    &inner.server,
+                                    &pending,
+                                ) {
+                                    failed_announced_deletes.push((peer, job));
+                                }
+                                let forgot =
+                                    inner.vault.forget_upload(&peer, &pending.id).await.is_ok();
+                                if !forgot {
+                                    restore_incomplete = true;
+                                    // Keep out of orphan sweep in this same pass while retry stays armed.
+                                    present_uploads.insert((peer, id));
+                                }
+                                self.uploads.clear_server_completed(&id);
+                                self.uploads.clear_paused_for_sign_in(&peer, &id);
+                                self.remove_attachment_caches(&peer, &id);
+                                self.reconcile_waiting_upload_flags(inner);
+                                if self.is_live(vgen) {
+                                    self.ui
+                                        .uploads
+                                        .update(|uploads| uploads.retain(|upload| upload.id != id));
+                                }
+                                continue;
+                            }
+                            Ok(false) => {}
+                            Err(_) => {
+                                restore_incomplete = true;
+                            }
+                        }
                     }
                     // R25-P3-3 + R23-P2-2: Incomplete malformed/empty-token `STARTED` /
                     // `ANNOUNCED` rows can never resume (`upload_of` fails). Preserve the record
@@ -2078,9 +2152,19 @@ impl<V: VaultStore> Engine<V> {
                     peers.insert(cp_peer);
                 }
             }
-            (peers.into_iter().collect::<Vec<_>>(), restore_incomplete)
+            (
+                peers.into_iter().collect::<Vec<_>>(),
+                failed_announced_deletes,
+                restore_incomplete,
+            )
         };
-        let (orphan_peers, mut restore_incomplete) = orphan_peers;
+        let (orphan_peers, failed_announced_deletes, mut restore_incomplete) = orphan_peers;
+        for (del_peer, job) in failed_announced_deletes {
+            if !self.is_live(vgen) {
+                return Ok(());
+            }
+            self.finish_server_deletes(&del_peer, vec![job]).await;
+        }
         for cp_peer in orphan_peers {
             if !self.is_live(vgen) {
                 return Ok(());

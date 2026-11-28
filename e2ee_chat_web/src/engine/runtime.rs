@@ -101,11 +101,18 @@ impl UploadRegistry {
         self.files.borrow().get(key).cloned()
     }
 
-    pub(super) fn has_file(&self, peer: &PublicKey, id: &[u8; 16]) -> bool {
+    /// Whether a verified `ChunkSource` is currently cached in `self.files` (excluding unverified
+    /// `pending_resume_files` candidates, `R34-P2-3`). Used by 0-chunk first-dispatch guards so an
+    /// unverified wrong-size replacement file never permits transmitting a dead attachment pointer.
+    pub(super) fn has_verified_file(&self, peer: &PublicKey, id: &[u8; 16]) -> bool {
         self.files
             .borrow()
             .keys()
             .any(|(p, i, _)| p == peer && i == id)
+    }
+
+    pub(super) fn has_file(&self, peer: &PublicKey, id: &[u8; 16]) -> bool {
+        self.has_verified_file(peer, id)
             || self
                 .pending_resume_files
                 .borrow()

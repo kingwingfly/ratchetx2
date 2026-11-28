@@ -196,6 +196,29 @@ impl<V: VaultStore> Engine<V> {
                 if index == 0 {
                     self.media.sniff_stream_mime(token, &fetching, &chunk);
                 }
+                // R34-P3-2: If an earlier download-receipt save failed after caching plaintext,
+                // reconcile pending receipts on decrypted-cache hits too (`downloaded_notified`
+                // makes already-notified replays a local O(1) no-op with zero network RPCs).
+                if clock > 0
+                    && self.is_live(vgen)
+                    && self.all_kept(&fetching).await
+                    && self.is_live(vgen)
+                    && let Err(e) = self
+                        .downloaded_for_gen(
+                            fetching.peer,
+                            fetching.index,
+                            clock,
+                            Some(fetching.conversation_gen),
+                            false,
+                        )
+                        .await
+                    && self.is_live(vgen)
+                {
+                    self.ui.link.set(Link::Offline(e));
+                }
+                if aborted() || !self.is_live(vgen) {
+                    return Ok(None);
+                }
                 return Ok(Some(chunk));
             }
             let Some(waiting) = self.media.begin_or_wait_loading(chunk_of) else {

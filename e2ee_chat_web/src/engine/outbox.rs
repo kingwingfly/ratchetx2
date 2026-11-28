@@ -601,8 +601,10 @@ impl<V: VaultStore> Engine<V> {
                                     step = NextPush::Done;
                                     break;
                                 }
+                                // R34-P2-3: Require a verified file handle (`has_verified_file`),
+                                // never an unverified `pending_resume_files` candidate.
                                 let need_zero_guard =
-                                    is_zero_chunk && !self.uploads.has_file(peer, &att_id);
+                                    is_zero_chunk && !self.uploads.has_verified_file(peer, &att_id);
                                 let need_upload_check =
                                     need_zero_guard || !self.uploads.is_running(&att_id);
                                 if need_upload_check {
@@ -1244,7 +1246,8 @@ impl<V: VaultStore> Engine<V> {
                     if first_dispatch
                         && let Some(att_id) = first_dispatch_att_id
                         && (self.is_cancelled(&att_id)
-                            || (first_dispatch_needs_file && !self.uploads.has_file(peer, &att_id))
+                            || (first_dispatch_needs_file
+                                && !self.uploads.has_verified_file(peer, &att_id))
                             || inner
                                 .contacts
                                 .iter()
@@ -1434,7 +1437,7 @@ impl<V: VaultStore> Engine<V> {
                             && let Some(att_id) = first_dispatch_att_id
                             && (self.is_cancelled(&att_id)
                                 || (first_dispatch_needs_file
-                                    && !self.uploads.has_file(peer, &att_id)))
+                                    && !self.uploads.has_verified_file(peer, &att_id)))
                         {
                             if let Some(contact) = inner.contact(peer) {
                                 if let Some(head) = contact.state.outbox.first_mut()
