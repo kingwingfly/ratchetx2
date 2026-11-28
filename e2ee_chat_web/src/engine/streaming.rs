@@ -208,6 +208,7 @@ impl<V: VaultStore> Engine<V> {
             let chunk_of = (
                 fetching.peer,
                 fetching.conversation_gen,
+                fetching.outgoing,
                 fetching.id,
                 fetching.key_hash,
                 fetching.size,
@@ -246,6 +247,7 @@ impl<V: VaultStore> Engine<V> {
         let chunk_of = (
             fetching.peer,
             fetching.conversation_gen,
+            fetching.outgoing,
             fetching.id,
             fetching.key_hash,
             fetching.size,
@@ -262,12 +264,13 @@ impl<V: VaultStore> Engine<V> {
         let Some((chunk, fetched)) = loaded? else {
             return Ok(None);
         };
-        // R32-P3-8 + R33-P3-7 + R35-P2-7 + R36-P3-3: Once all chunks are durably kept in IndexedDB
-        // for a peer attachment (`clock > 0`), durably queue the peer's download receipt locally
-        // and trigger non-blocking delivery as long as the vault is live (`is_live(vgen)`), even if
-        // the player aborted its range request mid-commit. If `all_kept` hits a transient IDB read
-        // failure right after storing a server chunk (`fetched == true`), record a pending receipt
-        // so subsequent cache hits (`from_server == false`) still repair missing/corrupt rows.
+        // R32-P3-8 + R33-P3-7 + R35-P2-7 + R36-P3-3 + R37-P3-3: Once all chunks are durably kept
+        // in IndexedDB for a peer attachment (`clock > 0`), durably queue the peer's download
+        // receipt locally and trigger non-blocking delivery as long as the vault is live
+        // (`is_live(vgen)`), even if the player aborted its range request mid-commit. If `all_kept`
+        // hits a transient IDB read failure right after storing a server chunk (`fetched == true`),
+        // record an unverified pending receipt so either a later cache hit OR `Engine::sync()`
+        // verifies `all_kept` and queues the receipt even if the player closes.
         if clock > 0 && self.is_live(vgen) {
             match self.all_kept(vgen, &fetching).await {
                 AllKept::Complete if self.is_live(vgen) => {
@@ -275,11 +278,12 @@ impl<V: VaultStore> Engine<V> {
                         .await;
                 }
                 AllKept::TransientError if fetched && self.is_live(vgen) => {
-                    self.media.record_pending_download_receipt(
+                    self.media.record_pending_download_receipt_unverified(
                         fetching.peer,
                         fetching.index,
                         clock,
                         fetching.conversation_gen,
+                        fetching.clone(),
                     );
                 }
                 _ => {}
@@ -409,6 +413,7 @@ impl<V: VaultStore> Engine<V> {
                 (
                     fetching.peer,
                     fetching.conversation_gen,
+                    fetching.outgoing,
                     fetching.id,
                     fetching.key_hash,
                     fetching.size,

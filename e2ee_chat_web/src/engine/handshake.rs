@@ -2347,18 +2347,36 @@ impl<V: VaultStore> Engine<V> {
         // Phase 2 outside `self.inner`: transmit signed publish over the network (and handle
         // runtime `PQ_ENABLED="false"` fallback by re-acquiring `self.inner` strictly to prepare
         // and persist the classical-OFF manifest before the second RTT).
-        // R24-P1-1: Suppress the global `REFUSED` sign-in hook so a background/stale publish 403
-        // cannot hijack an unrelated active `start_chat` or a newly unlocked vault.
-        let mut publish_auth_epoch = self.startup.origin_auth_epoch();
-        let first_outcome = session::transmit_publish_v2_with(
-            &Fetch::client_without_refused_hook(&server),
-            &prepared,
-            strict_pq,
-        )
-        .await;
-        if !self.is_live(vgen) {
-            return Err(PublishError::locked());
-        }
+        // R24-P1-1 + R37-P2-2: Suppress the global `REFUSED` sign-in hook so a background/stale
+        // publish 403 cannot hijack an unrelated active `start_chat` or a newly unlocked vault,
+        // and perform a one-shot in-place retry when same-origin auth advances while a pre-cookie
+        // `PublishV2` is in flight (preserving interactive `set_pq_config` and manual `publish(true)`
+        // key rotation without returning a bogus `SignInRequired` error).
+        let signs_in_here = same_server(&server, &origin());
+        let mut publish_auth_epoch;
+        let mut retried_first_after_auth = false;
+        let first_outcome = loop {
+            publish_auth_epoch = self.startup.origin_auth_epoch();
+            let res = session::transmit_publish_v2_with(
+                &Fetch::client_without_refused_hook(&server),
+                &prepared,
+                strict_pq,
+            )
+            .await;
+            if !self.is_live(vgen) {
+                return Err(PublishError::locked());
+            }
+            if let Err(ref e) = res
+                && e.kind() == ErrorKind::SignInRequired
+                && signs_in_here
+                && !retried_first_after_auth
+                && self.startup.origin_auth_epoch() != publish_auth_epoch
+            {
+                retried_first_after_auth = true;
+                continue;
+            }
+            break res;
+        };
         let outcome = match first_outcome {
             Ok(PublishV2Outcome::ServerPqDisabled) => {
                 let off_strict_pq = {
@@ -2420,17 +2438,29 @@ impl<V: VaultStore> Engine<V> {
                     }
                     inner.client.pq_config().strict_pq
                 };
-                publish_auth_epoch = self.startup.origin_auth_epoch();
-                let second = session::transmit_publish_v2_with(
-                    &Fetch::client_without_refused_hook(&server),
-                    &prepared,
-                    off_strict_pq,
-                )
-                .await;
-                if !self.is_live(vgen) {
-                    return Err(PublishError::locked());
+                let mut retried_second_after_auth = false;
+                loop {
+                    publish_auth_epoch = self.startup.origin_auth_epoch();
+                    let res = session::transmit_publish_v2_with(
+                        &Fetch::client_without_refused_hook(&server),
+                        &prepared,
+                        off_strict_pq,
+                    )
+                    .await;
+                    if !self.is_live(vgen) {
+                        return Err(PublishError::locked());
+                    }
+                    if let Err(ref e) = res
+                        && e.kind() == ErrorKind::SignInRequired
+                        && signs_in_here
+                        && !retried_second_after_auth
+                        && self.startup.origin_auth_epoch() != publish_auth_epoch
+                    {
+                        retried_second_after_auth = true;
+                        continue;
+                    }
+                    break res;
                 }
-                second
             }
             other => other,
         };
@@ -2649,12 +2679,15 @@ impl<V: VaultStore> Engine<V> {
         let live = !self.shutting_down.get() && !crate::glue::lock_released();
         if error.needs_sign_in() {
             if stale_sign_in {
-                // R36-P3-2: Same-origin sign-in succeeded while this pre-cookie `PublishV2` was
-                // in flight; wake for immediate retry without latching `publish_waits_sign_in` or
-                // re-opening `Dialog::SignIn`.
+                // R36-P3-2 + R37-P2-2: Same-origin sign-in succeeded again while this pre-cookie
+                // `PublishV2` was in flight; wake for immediate retry without latching
+                // `publish_waits_sign_in`, re-opening `Dialog::SignIn`, or returning a bogus
+                // `SignInRequired` classification to interactive callers (`set_pq_config`).
                 if live {
                     self.wake();
                 }
+                error.kind = None;
+                error.definitive_refusal = false;
             } else {
                 self.startup.set_publish_waits_sign_in(true);
                 if live && same_server(&inner.server, &origin()) {
@@ -2733,7 +2766,7 @@ impl<V: VaultStore> Engine<V> {
             } else {
                 return Err(PublishError::storage(e));
             }
-        } else if error.needs_sign_in() && !now_anyway {
+        } else if (error.needs_sign_in() || stale_sign_in) && !now_anyway {
             return Ok(());
         }
         Err(error)
@@ -4767,10 +4800,12 @@ impl<V: VaultStore> Engine<V> {
             peer_state.approve_classical_exception();
         }
 
-        // Phase 1: Lock-free `ClaimBundle` (retrying cleanly if PQ settings change mid-flight).
+        // Phase 1: Lock-free `ClaimBundle` (retrying cleanly if PQ settings change mid-flight or
+        // if same-origin sign-in completes while a pre-cookie `ClaimBundle` is in flight).
         const MAX_PQ_CONFIG_RETRIES: usize = 2;
         let (claimed, server_url, clock, signs_in_here, claimed_pq_config) = {
             let mut attempt = 0usize;
+            let mut retried_claim_after_auth = false;
             loop {
                 let (server_url, audience, pq_config, local_pq_enabled, clock, signs_in_here) = {
                     let inner = guard
@@ -4793,10 +4828,10 @@ impl<V: VaultStore> Engine<V> {
                 };
                 drop(guard);
 
-                // R24-P1-1: Suppress global `REFUSED` hook on `ClaimBundle`; `SignInRequired`
-                // already propagates via `StartChatError::SignInRequired` (gated on `is_live(vgen)`
-                // and `!is_submission_cancelled(submission_id)`) without colliding across
-                // concurrent `start_chat` submissions.
+                // R24-P1-1 + R37-P2-3: Suppress global `REFUSED` hook on `ClaimBundle` and retry
+                // once in-place if same-origin sign-in advances `origin_auth_epoch` while a
+                // pre-cookie `ClaimBundle` is in flight.
+                let claim_auth_epoch = self.startup.origin_auth_epoch();
                 let claim_res = session::claim_peer_bundle_v2(
                     &Fetch::client_without_refused_hook(&server_url),
                     &audience,
@@ -4809,6 +4844,58 @@ impl<V: VaultStore> Engine<V> {
                 let claimed = match claim_res {
                     Ok(claimed) => claimed,
                     Err(e) => {
+                        if signs_in_here
+                            && e.kind() == ErrorKind::SignInRequired
+                            && !retried_claim_after_auth
+                            && self.startup.origin_auth_epoch() != claim_auth_epoch
+                        {
+                            if !self.is_live(vgen) {
+                                return Err(StartChatError::Cancelled);
+                            }
+                            guard = self.lock_inner().await;
+                            if !self.is_live(vgen) || self.is_submission_cancelled(submission_id) {
+                                return Err(StartChatError::Cancelled);
+                            }
+                            {
+                                let inner = guard
+                                    .as_mut()
+                                    .ok_or_else(|| StartChatError::Other("locked".into()))?;
+                                inner.check_outgoing_peer(&peer)?;
+                                if inner.contacts.iter().any(|c| c.peer == peer) {
+                                    if allow_classical
+                                        && super::settings::check_classical_approval(
+                                            inner.client.pq_config(),
+                                        )
+                                        .is_err()
+                                    {
+                                        return Err(StartChatError::PqRequired);
+                                    }
+                                    return self
+                                        .finish_existing_contact_start_chat(
+                                            guard,
+                                            peer_guard,
+                                            vgen,
+                                            submission_id,
+                                            peer,
+                                            name,
+                                            pin_pq,
+                                            allow_classical,
+                                            None,
+                                        )
+                                        .await;
+                                }
+                                if allow_classical
+                                    && super::settings::check_classical_approval(
+                                        inner.client.pq_config(),
+                                    )
+                                    .is_err()
+                                {
+                                    return Err(StartChatError::PqRequired);
+                                }
+                            }
+                            retried_claim_after_auth = true;
+                            continue;
+                        }
                         if signs_in_here
                             && super::outbox::is_post_auth_claim_error(
                                 &e,

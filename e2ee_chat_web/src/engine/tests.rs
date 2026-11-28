@@ -434,7 +434,7 @@ struct MemoryVault {
     uploads: RefCell<HashMap<(PublicKey, Vec<u8>), PendingUpload>>,
     orphan_checkpoints: RefCell<Vec<crate::vault::UploadCheckpoint>>,
     corrupt_upload_id: RefCell<Option<[u8; 16]>>,
-    fail_read_at: Cell<Option<u64>>,
+    fail_read_at: std::rc::Rc<Cell<Option<u64>>>,
     corrupt_read_at: Cell<Option<u64>>,
     fail_history: Cell<bool>,
     fail_outgoing: Cell<bool>,
@@ -4760,6 +4760,7 @@ fn streaming_media_range_and_stream_chunk_decrypt_cache_and_fault_injection() {
                 .decrypted_chunk(&(
                     peer,
                     fetching0.conversation_gen,
+                    fetching0.outgoing,
                     id,
                     key_hash,
                     total_size,
@@ -5552,11 +5553,11 @@ fn engine_delete_cleans_up_peer_and_rolls_back_on_forget_fault() {
             ChunkSource::from_bytes("b.bin", "application/octet-stream", vec![4, 5, 6]),
         );
         engine.media.cache_decrypted(
-            (alice_peer, 1, alice_upload_id, alice_key_hash, 1, 0),
+            (alice_peer, 1, false, alice_upload_id, alice_key_hash, 1, 0),
             Rc::new(zeroize::Zeroizing::new(vec![1])),
         );
         engine.media.cache_decrypted(
-            (bob_peer, 1, bob_upload_id, bob_key_hash, 1, 0),
+            (bob_peer, 1, false, bob_upload_id, bob_key_hash, 1, 0),
             Rc::new(zeroize::Zeroizing::new(vec![2])),
         );
         engine
@@ -42119,8 +42120,16 @@ fn r36_round36_web_engine_regressions() {
             "R36-P2-8: conflicting incoming pointer must never evict outgoing ChunkSource or clear paused_for_sign_in"
         );
 
-        // 4b (R36-P2-9): `stream_head` / `stream_chunk` aborted by `delete(peer)` returns `None`
-        // and leaves `MediaStreams::decrypted` empty for `peer`.
+        // 4b (R36-P2-9 + R37-P3-4): Genuinely suspend `load_stream_chunk` inside `read_chunk`
+        // while `delete(peer)` runs concurrently, then release the local read and verify
+        // `stream_head` returns `None` and leaves zero entries in `MediaStreams::decrypted`.
+        let (gated_src, read_entered, release_read) =
+            super::attachments::ChunkSource::from_gated_bytes(
+                "r36_real_upload.ogg",
+                "audio/ogg",
+                real_data.clone(),
+            );
+        eng.uploads.insert_file((peer, id, key_hash), gated_src);
         let real_ptr = AttachmentPointer {
             id: id.to_vec(),
             key: key.to_vec(),
@@ -42130,14 +42139,24 @@ fn r36_round36_web_engine_regressions() {
             expires: 0,
         };
         let url_own = eng.stream(peer, 51, &real_ptr, 0).await.unwrap();
-        eng.delete(peer).await.unwrap();
+        let eng_head = eng.clone();
+        let url_for_head = url_own.clone();
+        let head_fut = async move { eng_head.stream_head(&url_for_head).await };
+        let delete_fut = async {
+            read_entered
+                .await
+                .expect("stream_head must enter read_chunk");
+            eng.delete(peer).await.unwrap();
+            let _ = release_read.send(());
+        };
+        let (head_res, ()) = futures_util::future::join(head_fut, delete_fut).await;
         assert!(
-            eng.stream_head(&url_own).await.is_none(),
-            "R36-P2-9: stream_head must return None once delete() removes the peer's stream"
+            head_res.is_none(),
+            "R36-P2-9/R37-P3-4: stream_head suspended mid-read across delete() must return None"
         );
         assert!(
             eng.media.decrypted_peers().is_empty(),
-            "R36-P2-9: deleted peer must leave zero plaintext entries in decrypted cache"
+            "R36-P2-9/R37-P3-4: deleted peer must leave zero plaintext entries in decrypted cache"
         );
     });
 
@@ -42267,5 +42286,895 @@ fn r36_round36_web_engine_regressions() {
             1,
             "R36-P3-5: wait_origin_auth_proven must prune dropped receivers before pushing"
         );
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn r37_round37_web_engine_regressions() {
+    use crate::content::AttachmentPointer;
+    use prost::Message;
+    use session::attachment::encrypt_chunk;
+    use sha2::Digest;
+
+    let _owner = leptos::reactive::owner::Owner::new();
+    let mut pool = futures::executor::LocalPool::new();
+
+    // Part 1 (R37-P2-1): Background `start_waiting_uploads` auto-resuming a `paused_for_sign_in`
+    // upload when `save_upload` hits a persistent IDB write failure re-arms `paused_for_sign_in`
+    // + `start_waiting_needed` WITHOUT calling `self.wake()`, preserving `Engine::run` backoff.
+    pool.run_until(async {
+        let (eng, peer, _) = established_engine_on_localhost().await;
+        eng.startup.set_can_sign_in_here(true);
+        let id = [0xB1u8; 16];
+        let key = [0xB2u8; session::attachment::KEY_LENGTH];
+        let data = b"r37-idb-backoff".to_vec();
+        let src = super::attachments::ChunkSource::from_bytes(
+            "r37_backoff.bin",
+            "application/octet-stream",
+            data.clone(),
+        );
+        {
+            let guard = eng.inner.lock().await;
+            let inner = guard.as_ref().unwrap();
+            let mut p = crate::vault::PendingUpload::default();
+            p.id = id.to_vec();
+            p.token = [0xB3u8; 16].to_vec();
+            p.key = key.to_vec();
+            p.prefix_hash = sha2::Sha256::digest([]).to_vec();
+            p.name = "r37_backoff.bin".into();
+            p.size = data.len() as u64;
+            p.encrypted = 0;
+            p.uploaded = 0;
+            p.announced = true;
+            p.history_index = 10;
+            p.upload_state = crate::vault::UPLOAD_STATE_ANNOUNCED;
+            inner.vault.save_upload(&peer, &p).await.unwrap();
+            inner.vault.fail_save.set(true);
+        }
+        eng.uploads
+            .insert_file((peer, id, super::attachment_key_hash(&key)), src);
+        eng.uploads.mark_paused_for_sign_in(peer, id);
+        eng.uploads.mark_start_waiting_needed();
+        let _ = eng.queue.take_wake();
+        {
+            let _mock = crate::transport::mock_fetch(|_s, _p, _b| Ok((200, vec![])));
+            let active = eng.start_waiting_uploads().await;
+            assert!(!active);
+        }
+        assert!(
+            eng.uploads.is_paused_for_sign_in(&peer, &id) && eng.uploads.start_waiting_needed(),
+            "R37-P2-1: failed background IDB write must keep upload queued for next backoff tick"
+        );
+        assert!(
+            !eng.queue.take_wake(),
+            "R37-P2-1: background save_upload failure must NOT call wake() and spin Engine::run"
+        );
+    });
+
+    // Part 2 (R37-P2-2 + R37-P2-3 + R37-P3-1):
+    // 2a. Interactive `publish(true)` hitting a stale pre-cookie `403 SignInRequired` after
+    //     `origin_auth_epoch` advances retries `PublishV2` once in-place and succeeds.
+    // 2b. `start_chat` Phase-1 `ClaimBundle` hitting a stale pre-cookie `403 SignInRequired`
+    //     after `origin_auth_epoch` advances retries `ClaimBundle` once in-place without
+    //     returning `StartChatError::SignInRequired`.
+    // 2c. `say_farewells` hitting a stale `403` whose `origin_auth_epoch` advances WHILE awaiting
+    //     `lock_inner()` retries immediately instead of latching `farewells_wait_sign_in`.
+    pool.run_until(async {
+        let (eng, peer, _) = established_engine_on_localhost().await;
+        eng.startup.set_can_sign_in_here(true);
+
+        // 2a: Interactive `publish(true)` retries in-place on stale pre-cookie 403.
+        let pub_calls = std::rc::Rc::new(Cell::new(0usize));
+        {
+            let pc = pub_calls.clone();
+            let eng_bump = eng.clone();
+            let _mock = crate::transport::mock_fetch(move |_s, path, _b| {
+                if path.ends_with("/PublishV2") {
+                    let n = pc.get() + 1;
+                    pc.set(n);
+                    if n == 1 {
+                        eng_bump.startup.on_resume_after_sign_in();
+                        return Ok((
+                            403,
+                            br#"{"code":"permission_denied","message":"sign in required"}"#
+                                .to_vec(),
+                        ));
+                    }
+                    return Ok((
+                        200,
+                        protocol::handshake_v2::PublishV2Response {}.encode_to_vec(),
+                    ));
+                }
+                Ok((200, vec![]))
+            });
+            eng.publish(true).await.expect(
+                "R37-P2-2: interactive publish(true) must retry stale pre-cookie 403 in-place and succeed",
+            );
+        }
+        assert_eq!(pub_calls.get(), 2);
+        assert!(
+            !eng.startup.publish_waits_sign_in() && eng.ui.dialog.get_untracked().is_none(),
+            "R37-P2-2: stale 403 publish retry must not latch publish_waits_sign_in or open Dialog::SignIn"
+        );
+
+        // 2b: `start_chat` Phase-1 `ClaimBundle` retries once in-place on stale pre-cookie 403.
+        let stranger_pk = Client::new(Fetch::client(LOCAL_SERVER)).identity_key();
+        let stranger_text = crate::util::key_to_text(&stranger_pk);
+        let sub_id = eng.begin_new_chat_submit(crate::state::PendingNewChat {
+            key: stranger_text.clone(),
+            name: "Stranger".into(),
+            server: None,
+            pq_pinned: false,
+            allow_classical: false,
+            auto_start: false,
+        });
+        let claim_calls = std::rc::Rc::new(Cell::new(0usize));
+        {
+            let cc = claim_calls.clone();
+            let eng_bump = eng.clone();
+            let _mock = crate::transport::mock_fetch(move |_s, path, _b| {
+                if path.ends_with("/ClaimBundle") {
+                    let n = cc.get() + 1;
+                    cc.set(n);
+                    if n == 1 {
+                        eng_bump.startup.on_resume_after_sign_in();
+                        return Ok((
+                            403,
+                            br#"{"code":"permission_denied","message":"sign in required"}"#
+                                .to_vec(),
+                        ));
+                    }
+                    return Ok((
+                        404,
+                        br#"{"code":"not_found","message":"no bundle"}"#.to_vec(),
+                    ));
+                }
+                Ok((200, vec![]))
+            });
+            let res = eng
+                .start_chat(sub_id, &stranger_text, "Stranger".into(), None, false, false)
+                .await;
+            assert!(
+                !matches!(res, Err(super::StartChatError::SignInRequired)),
+                "R37-P2-3: stale ClaimBundle 403 must retry once instead of returning SignInRequired, got: {res:?}"
+            );
+        }
+        assert_eq!(
+            claim_calls.get(),
+            2,
+            "R37-P2-3: start_chat must issue a second ClaimBundle after origin_auth_epoch advances"
+        );
+        assert!(
+            eng.ui.dialog.get_untracked().is_none(),
+            "R37-P2-3: stale ClaimBundle 403 must not open Dialog::SignIn"
+        );
+
+        // 2c (R37-P3-1): `say_farewells` checks `origin_auth_epoch` AFTER acquiring `lock_inner()`.
+        {
+            let mut guard = eng.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            let req = protocol::mailbox_v2::PushV2Request {
+                recipient: peer.to_vec().into(),
+                write_token: vec![0x5Au8; 32].into(),
+                message: Some(Default::default()),
+                client_message_id: vec![0x22u8; 16].into(),
+                initial_message: None,
+            };
+            inner.state.farewells.push(crate::vault::Farewell {
+                push_v2: req.encode_to_vec(),
+                allow_classical_initial: false,
+            });
+            inner.save_state().await.unwrap();
+        }
+        let farewell_calls = std::rc::Rc::new(Cell::new(0usize));
+        let (rpc1_entered_tx, rpc1_entered_rx) = futures_channel::oneshot::channel::<()>();
+        let (rpc1_release_tx, rpc1_release_rx) = futures_channel::oneshot::channel::<()>();
+        let entered_cell = std::rc::Rc::new(std::cell::RefCell::new(Some(rpc1_entered_tx)));
+        let release_cell = std::rc::Rc::new(std::cell::RefCell::new(Some(rpc1_release_rx)));
+        {
+            let fc = farewell_calls.clone();
+            let ec = entered_cell.clone();
+            let rc = release_cell.clone();
+            let _mock = crate::transport::mock_fetch_async(move |_s, path, _b| {
+                let path = path.to_string();
+                let fc = fc.clone();
+                let ec = ec.clone();
+                let rc = rc.clone();
+                Box::pin(async move {
+                    if path.ends_with("/PushV2") {
+                        let n = fc.get() + 1;
+                        fc.set(n);
+                        if n == 1 {
+                            let tx = ec.borrow_mut().take();
+                            if let Some(tx) = tx {
+                                let _ = tx.send(());
+                            }
+                            let rx = rc.borrow_mut().take();
+                            if let Some(rx) = rx {
+                                let _ = rx.await;
+                            }
+                            return Ok((
+                                403,
+                                br#"{"code":"permission_denied","message":"sign in required"}"#
+                                    .to_vec(),
+                            ));
+                        }
+                        return Ok((
+                            200,
+                            protocol::mailbox_v2::PushV2Response { sequence: 1 }.encode_to_vec(),
+                        ));
+                    }
+                    Ok((200, vec![]))
+                })
+            });
+            let eng_f = eng.clone();
+            let farewell_fut = async move { eng_f.say_farewells().await };
+            let blocker_fut = async {
+                let _ = rpc1_entered_rx.await;
+                // Hold `inner` BEFORE releasing PushV2 #1 so `say_farewells` passes the pre-lock
+                // epoch check and blocks on `self.lock_inner().await`; bump `origin_auth_epoch`
+                // while it is waiting for `inner`, then release.
+                let guard = eng.inner.lock().await;
+                let _ = rpc1_release_tx.send(());
+                // Yield several polls so `farewell_fut` receives the 403 and parks on `inner.lock()`.
+                for _ in 0..4 {
+                    let mut yielded = false;
+                    futures_util::future::poll_fn(|cx| {
+                        if !yielded {
+                            yielded = true;
+                            cx.waker().wake_by_ref();
+                            std::task::Poll::Pending
+                        } else {
+                            std::task::Poll::Ready(())
+                        }
+                    })
+                    .await;
+                }
+                eng.startup.on_resume_after_sign_in();
+                drop(guard);
+            };
+            let (fres, ()) = futures_util::future::join(farewell_fut, blocker_fut).await;
+            fres.expect("R37-P3-1: say_farewells must retry cleanly");
+        }
+        assert_eq!(farewell_calls.get(), 2);
+        assert!(
+            !eng.startup.farewells_wait_sign_in(),
+            "R37-P3-1: say_farewells must not latch farewells_wait_sign_in after mid-lock auth bump"
+        );
+    });
+
+    // Part 3 (R37-P2-4 + R37-P2-5):
+    // 3a. `commit_outbox_item` with `Step::Refused` uses already-loaded `entries` even if a
+    //     subsequent `vault.entry` read fails transiently, AND cancels `UPLOAD_STATE_STARTED`
+    //     via `outgoing.attachment_id` when `entry_opt` is `None`.
+    // 3b. `fail_unresumable_upload_outbox` with missing `PendingUpload` & missing `HistoryEntry`
+    //     recovers `del_key` from unsealed `OutgoingRecord`, persists a `Delivery::Failed`
+    //     `HistoryEntry` carrying `AttachmentPointer`, deletes `OutgoingRecord`, and retains
+    //     the checkpoint so a post-503 reload (`restore_uploads_from_vault`) still deletes on
+    //     the relay and forgets the checkpoint.
+    // 3c. `UPLOAD_STATE_STARTED` (`!has_announced_state()`) whose history row is `Delivery::Failed`
+    //     is caught by `started_upload_is_failed_or_gone` in `resume_upload_source` and
+    //     `restore_uploads_from_vault` even when all chunks are kept.
+    pool.run_until(async {
+        let (eng, peer, _) = established_engine_on_localhost().await;
+        // 3a: Completed attachment upload whose announcement is refused while `vault.entry` fails
+        // transiently right after `save_with`.
+        let att_id = [0xC1u8; 16];
+        let att_key = [0xC2u8; session::attachment::KEY_LENGTH];
+        let idx = 30u64;
+        let outgoing = crate::vault::Outgoing {
+            history_index: idx,
+            sealed: true,
+            attachment_id: att_id.to_vec(),
+            ..Default::default()
+        };
+        let mut server_deletes = Vec::new();
+        {
+            let mut guard = eng.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            inner
+                .contact(&peer)
+                .unwrap()
+                .state
+                .outbox
+                .push(outgoing.clone());
+            inner.vault.entries.borrow_mut().insert(
+                (peer, idx),
+                HistoryEntry {
+                    outgoing: true,
+                    at: 100,
+                    content: Some(Content {
+                        clock: 0,
+                        kind: Some(Kind::Attachment(AttachmentPointer {
+                            id: att_id.to_vec(),
+                            key: att_key.to_vec(),
+                            size: 16,
+                            name: "r37_completed_refused.bin".into(),
+                            mime: "application/octet-stream".into(),
+                            expires: 0,
+                        })),
+                        events: None,
+                    }),
+                    ..HistoryEntry::default()
+                },
+            );
+            // Allow `commit_outbox_item`'s initial read to succeed, then trip `fail_read_at` right
+            // inside `save_with` via `on_save` so any redundant `vault.entry` reread fails.
+            let fail_read_at = inner.vault.fail_read_at.clone();
+            *inner.vault.on_save.borrow_mut() = Some(Box::new(move || {
+                fail_read_at.set(Some(idx));
+            }));
+            let outcome = eng
+                .commit_outbox_item(
+                    eng.vault_gen(),
+                    inner,
+                    &peer,
+                    &outgoing,
+                    Step::Refused,
+                    0,
+                    false,
+                    &mut server_deletes,
+                )
+                .await
+                .unwrap();
+            *inner.vault.on_save.borrow_mut() = None;
+            inner.vault.fail_read_at.set(None);
+            assert!(matches!(outcome, super::outbox::CommitOutcome::Committed));
+        }
+        assert_eq!(
+            server_deletes.len(),
+            1,
+            "R37-P2-4: commit_outbox_item must reuse already-loaded entry to schedule DeleteCompleted even on transient reread error"
+        );
+        assert_eq!(server_deletes[0].id, att_id);
+
+        // 3b (R37-P2-5 Half A): Missing `PendingUpload` + missing `HistoryEntry`, `del_key`
+        // recovered from unsealed `OutgoingRecord` survives 503 + reload via persisted
+        // `Delivery::Failed` `HistoryEntry`.
+        let orphan_id = [0xC3u8; 16];
+        let orphan_key = [0xC4u8; session::attachment::KEY_LENGTH];
+        let orphan_idx = 31u64;
+        {
+            let mut guard = eng.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            inner
+                .contact(&peer)
+                .unwrap()
+                .state
+                .outbox
+                .push(crate::vault::Outgoing {
+                    history_index: orphan_idx,
+                    sealed: false,
+                    attachment_id: orphan_id.to_vec(),
+                    ..Default::default()
+                });
+            let ptr = AttachmentPointer {
+                id: orphan_id.to_vec(),
+                key: orphan_key.to_vec(),
+                size: 32,
+                name: "r37_orphan_key.bin".into(),
+                mime: "application/octet-stream".into(),
+                expires: 0,
+            };
+            let mut rec = crate::vault::OutgoingRecord::default();
+            rec.content = Kind::Attachment(ptr).to_bytes();
+            inner.vault.outbox.borrow_mut().insert((peer, orphan_idx), rec);
+            inner
+                .vault
+                .orphan_checkpoints
+                .borrow_mut()
+                .push(crate::vault::UploadCheckpoint {
+                    peer: peer.to_vec(),
+                    id: orphan_id.to_vec(),
+                    upload_state: crate::vault::UPLOAD_STATE_ANNOUNCED,
+                    history_index: orphan_idx,
+                    uploaded: 0,
+                    ..Default::default()
+                });
+            let mut dels = Vec::new();
+            eng.fail_unresumable_upload_outbox(
+                eng.vault_gen(),
+                inner,
+                &peer,
+                orphan_idx,
+                false,
+                orphan_id,
+                None,
+                String::new(),
+                &mut dels,
+            )
+            .await
+            .unwrap();
+            assert_eq!(dels.len(), 1);
+            // Simulate 503 + page reload: `OutgoingRecord` is gone, `PendingUpload` is missing,
+            // only durable vault state (`UploadCheckpoint` + persisted failed `HistoryEntry`) remains.
+            assert!(
+                !inner
+                    .vault
+                    .outbox
+                    .borrow()
+                    .contains_key(&(peer, orphan_idx))
+            );
+            let saved_entry = inner
+                .vault
+                .entries
+                .borrow()
+                .get(&(peer, orphan_idx))
+                .cloned()
+                .expect("R37-P2-5: failed HistoryEntry carrying recovered AttachmentPointer must be persisted");
+            assert_eq!(saved_entry.delivery(), Delivery::Failed);
+        }
+        eng.uploads.clear_on_teardown();
+        eng.uploads.set_restore_needed(true);
+        let del_calls = std::rc::Rc::new(Cell::new(0usize));
+        {
+            let dc = del_calls.clone();
+            let _mock = crate::transport::mock_fetch(move |_s, path, _b| {
+                if path.ends_with("/DeleteAttachment") {
+                    dc.set(dc.get() + 1);
+                }
+                Ok((200, vec![]))
+            });
+            eng.restore_uploads_from_vault().await.unwrap();
+        }
+        assert_eq!(
+            del_calls.get(),
+            1,
+            "R37-P2-5: post-reload restore must recover del_key from persisted failed HistoryEntry and delete on relay"
+        );
+        {
+            let guard = eng.inner.lock().await;
+            assert!(
+                !guard
+                    .as_ref()
+                    .unwrap()
+                    .vault
+                    .orphan_checkpoints
+                    .borrow()
+                    .iter()
+                    .any(|cp| cp.id.as_slice() == orphan_id.as_slice()),
+                "R37-P2-5: orphan checkpoint must be forgotten once relay delete confirms"
+            );
+        }
+
+        // 3c (R37-P2-5 Half B): `UPLOAD_STATE_STARTED` (`!has_announced_state()`) whose matching
+        // history entry is `Delivery::Failed` is detected BEFORE chunk completion and deleted on
+        // the server on `restore_uploads_from_vault`.
+        let started_id = [0xC5u8; 16];
+        let started_key = [0xC6u8; session::attachment::KEY_LENGTH];
+        let started_idx = 32u64;
+        {
+            let mut guard = eng.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            let mut p = crate::vault::PendingUpload::default();
+            p.id = started_id.to_vec();
+            p.token = [0xC7u8; 16].to_vec();
+            p.key = started_key.to_vec();
+            p.name = "r37_started_failed.bin".into();
+            p.size = 16;
+            p.uploaded = 1; // already chunk-complete!
+            p.announced = false;
+            p.upload_state = crate::vault::UPLOAD_STATE_STARTED;
+            inner.vault.save_upload(&peer, &p).await.unwrap();
+            let mut entry = HistoryEntry {
+                outgoing: true,
+                at: 200,
+                content: Some(Content {
+                    clock: 0,
+                    kind: Some(Kind::Attachment(AttachmentPointer {
+                        id: started_id.to_vec(),
+                        key: started_key.to_vec(),
+                        size: 16,
+                        name: "r37_started_failed.bin".into(),
+                        mime: "application/octet-stream".into(),
+                        expires: 0,
+                    })),
+                    events: None,
+                }),
+                ..HistoryEntry::default()
+            };
+            entry.set_delivery(Delivery::Failed);
+            inner
+                .vault
+                .entries
+                .borrow_mut()
+                .insert((peer, started_idx), entry);
+            inner.contact(&peer).unwrap().state.history_len = started_idx + 1;
+        }
+        eng.uploads.set_restore_needed(true);
+        let started_del_calls = std::rc::Rc::new(Cell::new(0usize));
+        {
+            let dc = started_del_calls.clone();
+            let _mock = crate::transport::mock_fetch(move |_s, path, _b| {
+                if path.ends_with("/DeleteAttachment") {
+                    dc.set(dc.get() + 1);
+                }
+                Ok((200, vec![]))
+            });
+            eng.restore_uploads_from_vault().await.unwrap();
+        }
+        assert_eq!(
+            started_del_calls.get(),
+            1,
+            "R37-P2-5: failed UPLOAD_STATE_STARTED upload must delete on server before forgetting even when chunk-complete"
+        );
+        {
+            let guard = eng.inner.lock().await;
+            assert!(
+                guard
+                    .as_ref()
+                    .unwrap()
+                    .vault
+                    .upload(&peer, &started_id)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    });
+
+    // Part 4 (R37-P2-6): `delete(peer)` enqueues 503 relay deletes into peerless
+    // `detached_server_deletes` (not `pending_server_deletes`), and subsequent `sync()` retries
+    // and deletes once the relay recovers with zero vault/peer touches.
+    pool.run_until(async {
+        let (eng, peer, _) = established_engine_on_localhost().await;
+        let del_id = [0xD1u8; 16];
+        let del_key = [0xD2u8; session::attachment::KEY_LENGTH];
+        let server = {
+            let guard = eng.inner.lock().await;
+            guard.as_ref().unwrap().server.clone()
+        };
+        eng.uploads.insert_pending_server_delete(
+            peer,
+            super::attachments::ServerDeleteJob::for_completed_deferred_forget(
+                server,
+                del_id,
+                Some(1),
+                Some(0),
+                "r37_deleted_peer.bin".into(),
+                del_key.into(),
+            ),
+        );
+        let del_attempts = std::rc::Rc::new(Cell::new(0usize));
+        {
+            let da = del_attempts.clone();
+            let _mock = crate::transport::mock_fetch(move |_s, path, _b| {
+                if path.ends_with("/DeleteAttachment") {
+                    let n = da.get() + 1;
+                    da.set(n);
+                    if n == 1 {
+                        return Ok((503, b"service unavailable".to_vec()));
+                    }
+                    return Ok((200, vec![]));
+                }
+                Ok((200, vec![]))
+            });
+            eng.delete(peer).await.unwrap();
+            assert_eq!(del_attempts.get(), 1);
+            assert!(
+                eng.uploads.pending_server_delete_peers().is_empty(),
+                "R37-P2-6: deleted peer must not remain in pending_server_deletes"
+            );
+            assert_eq!(
+                eng.uploads.detached_server_delete_count(),
+                1,
+                "R37-P2-6: 503 during delete() must queue peerless detached_server_delete"
+            );
+            eng.sync().await;
+        }
+        assert_eq!(
+            del_attempts.get(),
+            2,
+            "R37-P2-6: sync() must retry detached_server_deletes once relay recovers"
+        );
+        assert_eq!(eng.uploads.detached_server_delete_count(), 0);
+        assert!(eng.uploads.pending_server_delete_peers().is_empty());
+
+        // 4b (R37-P2-6): In-flight `finish_server_deletes` racing `delete(peer)` NEVER
+        // re-inserts the deleted peer into `pending_server_deletes`, demoting 503 retries into
+        // peerless `detached_server_deletes`.
+        let (eng2, peer2, _) = established_engine_on_localhost().await;
+        let race_id = [0xD3u8; 16];
+        let race_key = [0xD4u8; session::attachment::KEY_LENGTH];
+        let (server2, conv_gen2) = {
+            let guard = eng2.inner.lock().await;
+            let inner = guard.as_ref().unwrap();
+            (
+                inner.server.clone(),
+                inner
+                    .contacts
+                    .iter()
+                    .find(|c| c.peer == peer2)
+                    .unwrap()
+                    .state
+                    .conversation_gen,
+            )
+        };
+        let race_job = super::attachments::ServerDeleteJob::for_completed_deferred_forget(
+            server2,
+            race_id,
+            Some(1),
+            Some(conv_gen2),
+            "r37_racing_delete.bin".into(),
+            race_key.into(),
+        );
+        let (del_entered_tx, del_entered_rx) = futures_channel::oneshot::channel::<()>();
+        let (del_release_tx, del_release_rx) = futures_channel::oneshot::channel::<()>();
+        let del_ec = std::rc::Rc::new(std::cell::RefCell::new(Some(del_entered_tx)));
+        let del_rc = std::rc::Rc::new(std::cell::RefCell::new(Some(del_release_rx)));
+        {
+            let ec = del_ec.clone();
+            let rc = del_rc.clone();
+            let _mock = crate::transport::mock_fetch_async(move |_s, path, _b| {
+                let path = path.to_string();
+                let ec = ec.clone();
+                let rc = rc.clone();
+                Box::pin(async move {
+                    if path.ends_with("/DeleteAttachment") {
+                        let tx = ec.borrow_mut().take();
+                        if let Some(tx) = tx {
+                            let _ = tx.send(());
+                        }
+                        let rx = rc.borrow_mut().take();
+                        if let Some(rx) = rx {
+                            let _ = rx.await;
+                        }
+                        return Ok((503, b"unavailable".to_vec()));
+                    }
+                    Ok((200, vec![]))
+                })
+            });
+            let eng2_del = eng2.clone();
+            let finish_fut =
+                async move { eng2_del.finish_server_deletes(&peer2, vec![race_job]).await };
+            let chat_del_fut = async {
+                let _ = del_entered_rx.await;
+                eng2.delete(peer2).await.unwrap();
+                let _ = del_release_tx.send(());
+            };
+            let ((), ()) = futures_util::future::join(finish_fut, chat_del_fut).await;
+        }
+        assert!(
+            eng2.uploads.pending_server_delete_peers().is_empty(),
+            "R37-P2-6: racing finish_server_deletes must NEVER re-insert a deleted peer into pending_server_deletes"
+        );
+        assert_eq!(
+            eng2.uploads.detached_server_delete_count(),
+            1,
+            "R37-P2-6: unconfirmed racing delete for deleted peer must demote into peerless detached_server_deletes"
+        );
+    });
+
+    // Part 5 (R37-P2-7 + R37-P3-2 + R37-P3-3):
+    // 5a. Incoming `clock == 0` pointer with conflicting size when BOTH `vault.entry` AND
+    //     `vault.upload` fail transiently fails CLOSED and does NOT evict outgoing `ChunkSource`
+    //     or clear `paused_for_sign_in`.
+    // 5b. Outgoing local `ChunkSource` stream preview populates `MediaStreams::decrypted` under
+    //     `outgoing = true`; an incoming stream (`outgoing = false`) with identical
+    //     `(peer, conv_gen, id, key, size)` does NOT hit that cache and fetches from server.
+    // 5c. `AllKept::TransientError` after receiving the final server chunk records an unverified
+    //     pending download receipt; closing the player (`end_stream`) and running `sync()` once
+    //     IDB recovers still verifies `all_kept` and queues + flushes the download receipt.
+    pool.run_until(async {
+        let (eng, peer, _) = established_engine_on_localhost().await;
+        let id = [0xE1u8; 16];
+        let key = [0xE2u8; session::attachment::KEY_LENGTH];
+        let key_hash = super::attachment_key_hash(&key);
+        let local_bytes = b"OggS-local-unuploaded-media-bytes".to_vec();
+        let src = super::attachments::ChunkSource::from_bytes(
+            "r37_local.ogg",
+            "audio/ogg",
+            local_bytes.clone(),
+        );
+        {
+            let guard = eng.inner.lock().await;
+            let inner = guard.as_ref().unwrap();
+            let mut p = crate::vault::PendingUpload::default();
+            p.id = id.to_vec();
+            p.token = [0xE3u8; 16].to_vec();
+            p.key = key.to_vec();
+            p.name = "r37_local.ogg".into();
+            p.size = local_bytes.len() as u64;
+            p.announced = true;
+            p.history_index = 40;
+            p.upload_state = crate::vault::UPLOAD_STATE_ANNOUNCED;
+            inner.vault.save_upload(&peer, &p).await.unwrap();
+            inner.vault.entries.borrow_mut().insert(
+                (peer, 40),
+                HistoryEntry {
+                    outgoing: true,
+                    at: 100,
+                    ..HistoryEntry::default()
+                },
+            );
+            inner.vault.entries.borrow_mut().insert(
+                (peer, 41),
+                HistoryEntry {
+                    outgoing: false,
+                    at: 101,
+                    ..HistoryEntry::default()
+                },
+            );
+        }
+        eng.uploads.insert_file((peer, id, key_hash), src);
+        eng.uploads.mark_paused_for_sign_in(peer, id);
+
+        // 5a (R37-P2-7): Incoming `clock == 0` with both `vault.entry` and `vault.upload` failing
+        // transiently must fail CLOSED and preserve outgoing `ChunkSource` + `paused_for_sign_in`.
+        let forged_ptr = AttachmentPointer {
+            id: id.to_vec(),
+            key: key.to_vec(),
+            size: 7,
+            name: "r37_forged.ogg".into(),
+            mime: "audio/ogg".into(),
+            expires: 0,
+        };
+        {
+            let guard = eng.inner.lock().await;
+            let inner = guard.as_ref().unwrap();
+            inner.vault.fail_read_at.set(Some(41));
+            inner.vault.fail_upload_read.set(true);
+        }
+        {
+            let _mock = crate::transport::mock_fetch(|_s, _p, _b| Ok((404, vec![])));
+            let _ = eng.media(peer, 41, forged_ptr, 0, &|| true).await;
+        }
+        {
+            let guard = eng.inner.lock().await;
+            let inner = guard.as_ref().unwrap();
+            inner.vault.fail_read_at.set(None);
+            inner.vault.fail_upload_read.set(false);
+        }
+        assert!(
+            eng.has_file(&peer, &id) && eng.uploads.is_paused_for_sign_in(&peer, &id),
+            "R37-P2-7: transient entry+upload read failures on clock==0 incoming pointer must fail closed"
+        );
+
+        // 5b (R37-P3-2): Previewing outgoing paused file caches under `outgoing = true`, and an
+        // incoming stream (`outgoing = false`) with identical pointer does NOT read it.
+        let same_ptr = AttachmentPointer {
+            id: id.to_vec(),
+            key: key.to_vec(),
+            size: local_bytes.len() as u64,
+            name: "r37_local.ogg".into(),
+            mime: "audio/ogg".into(),
+            expires: 0,
+        };
+        let out_url = eng.stream(peer, 40, &same_ptr, 0).await.unwrap();
+        let out_tok = out_url.strip_prefix("/media/").unwrap();
+        let out_chunk = eng
+            .stream_chunk(out_tok, 0, &|| false)
+            .await
+            .unwrap()
+            .expect("outgoing local preview must succeed");
+        assert_eq!(out_chunk.as_slice(), local_bytes.as_slice());
+
+        let in_url = eng.stream(peer, 41, &same_ptr, 41).await.unwrap();
+        let in_tok = in_url.strip_prefix("/media/").unwrap();
+        let get_chunk_calls = std::rc::Rc::new(Cell::new(0usize));
+        {
+            let gc = get_chunk_calls.clone();
+            let _mock = crate::transport::mock_fetch(move |_s, path, _b| {
+                if path.ends_with("/GetChunk") {
+                    gc.set(gc.get() + 1);
+                    return Ok((404, b"not found".to_vec()));
+                }
+                Ok((200, vec![]))
+            });
+            let in_res = eng.stream_chunk(in_tok, 0, &|| false).await;
+            assert!(
+                in_res.is_err(),
+                "R37-P3-2: incoming stream must not serve un-uploaded outgoing ChunkSource plaintext from decrypted cache"
+            );
+        }
+        assert_eq!(get_chunk_calls.get(), 1);
+        eng.end_stream(&out_url);
+        eng.end_stream(&in_url);
+
+        // 5c (R37-P3-3): `AllKept::TransientError` after storing the final server chunk ->
+        // player closes -> `sync()` verifies `all_kept` and queues + flushes download receipt.
+        let dl_id = [0xE4u8; 16];
+        let dl_key = [0xE5u8; session::attachment::KEY_LENGTH];
+        let dl_plain = b"OggS-r37-sync-download-receipt".to_vec();
+        let dl_ct = encrypt_chunk(&dl_key, &dl_id, 0, true, &dl_plain);
+        let dl_idx = 42u64;
+        let dl_clock = 77u64;
+        let dl_ptr = AttachmentPointer {
+            id: dl_id.to_vec(),
+            key: dl_key.to_vec(),
+            size: dl_plain.len() as u64,
+            name: "r37_dl.ogg".into(),
+            mime: "audio/ogg".into(),
+            expires: 0,
+        };
+        {
+            let guard = eng.inner.lock().await;
+            let inner = guard.as_ref().unwrap();
+            inner.vault.entries.borrow_mut().insert(
+                (peer, dl_idx),
+                HistoryEntry {
+                    outgoing: false,
+                    at: 200,
+                    place: dl_clock,
+                    content: Some(Content {
+                        clock: dl_clock,
+                        kind: Some(Kind::Attachment(dl_ptr.clone())),
+                        events: None,
+                    }),
+                    ..HistoryEntry::default()
+                },
+            );
+        }
+        let dl_url = eng.stream(peer, dl_idx, &dl_ptr, dl_clock).await.unwrap();
+        let dl_tok = dl_url.strip_prefix("/media/").unwrap();
+        {
+            let ct_clone = dl_ct.clone();
+            let eng_hook = eng.clone();
+            let _mock = crate::transport::mock_fetch(move |_s, path, _b| {
+                if path.ends_with("/GetChunk") {
+                    let guard = eng_hook.inner.try_lock().unwrap();
+                    guard.as_ref().unwrap().vault.fail_chunk_read.set(true);
+                    return Ok((
+                        200,
+                        protocol::attachment::GetChunkResponse {
+                            data: ct_clone.clone().into(),
+                            uploaded: true,
+                        }
+                        .encode_to_vec(),
+                    ));
+                }
+                Ok((200, vec![]))
+            });
+            let got = eng
+                .stream_chunk(dl_tok, 0, &|| false)
+                .await
+                .unwrap()
+                .expect("stream chunk must succeed");
+            assert_eq!(got.as_slice(), dl_plain.as_slice());
+        }
+        // Close player immediately without any further reads, recover IDB, and run `sync()`.
+        eng.end_stream(&dl_url);
+        {
+            let guard = eng.inner.lock().await;
+            let inner = guard.as_ref().unwrap();
+            inner.vault.fail_chunk_read.set(false);
+            assert!(
+                !inner
+                    .vault
+                    .entries
+                    .borrow()
+                    .get(&(peer, dl_idx))
+                    .unwrap()
+                    .downloaded_notified,
+                "receipt should still be pending before sync()"
+            );
+        }
+        {
+            let _mock = crate::transport::mock_fetch(|_s, path, _b| {
+                if path.ends_with("/PushV2") {
+                    return Ok((
+                        200,
+                        protocol::mailbox_v2::PushV2Response { sequence: 1 }.encode_to_vec(),
+                    ));
+                }
+                Ok((200, vec![]))
+            });
+            eng.sync().await;
+        }
+        {
+            let guard = eng.inner.lock().await;
+            let inner = guard.as_ref().unwrap();
+            assert!(
+                inner
+                    .vault
+                    .entries
+                    .borrow()
+                    .get(&(peer, dl_idx))
+                    .unwrap()
+                    .downloaded_notified,
+                "R37-P3-3: sync() must verify all_kept and queue pending_download_receipt even after player closed"
+            );
+        }
     });
 }

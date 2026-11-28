@@ -371,6 +371,7 @@ impl<V: VaultStore> Engine<V> {
                                     if let Ok(job) = ServerDeleteJob::for_cancelled_pending(
                                         inner.server.clone(),
                                         &cancel_rb.pending,
+                                        Some(cancel_rb.conversation_gen),
                                     ) {
                                         server_deletes.push(job);
                                     }
@@ -981,10 +982,12 @@ impl<V: VaultStore> Engine<V> {
                             Ok(LocalSealOutcome::CorruptDropped(dropped_index, history)) => {
                                 self.release(peer, dropped_index);
                                 server_deletes.extend(
-                                    self.prepare_cancel_uploads_for_failed(
+                                    self.prepare_cancel_uploads_for_failed_with_entries(
                                         inner,
                                         peer,
                                         &[dropped_index],
+                                        &history,
+                                        &[],
                                     )
                                     .await,
                                 );
@@ -1031,11 +1034,17 @@ impl<V: VaultStore> Engine<V> {
                                 }) => {
                                     self.release(peer, outgoing.history_index);
                                     if !was_dispatched {
+                                        let extra_att_ids: Vec<[u8; 16]> =
+                                            <[u8; 16]>::try_from(outgoing.attachment_id.as_slice())
+                                                .into_iter()
+                                                .collect();
                                         server_deletes.extend(
-                                            self.prepare_cancel_uploads_for_failed(
+                                            self.prepare_cancel_uploads_for_failed_with_entries(
                                                 inner,
                                                 peer,
                                                 &[outgoing.history_index],
+                                                &history,
+                                                &extra_att_ids,
                                             )
                                             .await,
                                         );
@@ -1168,11 +1177,17 @@ impl<V: VaultStore> Engine<V> {
                             }) => {
                                 self.release(peer, outgoing.history_index);
                                 if !was_dispatched {
+                                    let extra_att_ids: Vec<[u8; 16]> =
+                                        <[u8; 16]>::try_from(outgoing.attachment_id.as_slice())
+                                            .into_iter()
+                                            .collect();
                                     server_deletes.extend(
-                                        self.prepare_cancel_uploads_for_failed(
+                                        self.prepare_cancel_uploads_for_failed_with_entries(
                                             inner,
                                             peer,
                                             &[outgoing.history_index],
+                                            &history,
+                                            &extra_att_ids,
                                         )
                                         .await,
                                     );
@@ -2602,6 +2617,7 @@ impl<V: VaultStore> Engine<V> {
         mut name: String,
         server_deletes: &mut Vec<ServerDeleteJob>,
     ) -> Result<bool, String> {
+        let mut recovered_pointer: Option<crate::content::AttachmentPointer> = None;
         if del_key.is_none() || name.is_empty() {
             match inner.vault.entry(peer, history_index).await {
                 _ if !self.is_live(vgen) => return Ok(false),
@@ -2616,6 +2632,11 @@ impl<V: VaultStore> Engine<V> {
                         }
                         if name.is_empty() {
                             name = ptr.name.clone();
+                        }
+                        if ptr.id.as_slice() == att_id.as_slice()
+                            && ptr.key.len() == session::attachment::KEY_LENGTH
+                        {
+                            recovered_pointer = Some(ptr.clone());
                         }
                     }
                 }
@@ -2636,16 +2657,36 @@ impl<V: VaultStore> Engine<V> {
                         if name.is_empty() {
                             name = ptr.name.clone();
                         }
+                        if recovered_pointer.is_none()
+                            && ptr.id.as_slice() == att_id.as_slice()
+                            && ptr.key.len() == session::attachment::KEY_LENGTH
+                        {
+                            recovered_pointer = Some(ptr);
+                        }
                     }
                 }
                 Err(crate::vault::Error::Corrupt(_)) => {}
                 Err(e) => return Err(describe(&e)),
             }
         }
-        // R36-P2-5: When we recovered a delete key for server cleanup, keep the upload checkpoint
-        // in IndexedDB until `finish_server_delete_one` confirms server deletion so an offline 503
-        // never permanently orphans the relay blob.
+        // R36-P2-5 + R37-P2-5: When we recovered a delete key for server cleanup, keep the upload
+        // checkpoint in IndexedDB AND persist the recovered `AttachmentPointer` into the failed
+        // `HistoryEntry` (if missing/corrupt) so deleting `OutgoingRecord` never loses the sole
+        // surviving copy of `del_key` across reload if the relay returns 503.
         let forget_now = del_key.is_none();
+        if !forget_now
+            && recovered_pointer.is_none()
+            && let Some(ref key) = del_key
+        {
+            recovered_pointer = Some(crate::content::AttachmentPointer {
+                id: att_id.to_vec(),
+                key: key.to_vec(),
+                size: 0,
+                name: name.clone(),
+                mime: String::new(),
+                expires: 0,
+            });
+        }
         self.fail_outbox_with_upload_forget(
             vgen,
             inner,
@@ -2654,6 +2695,7 @@ impl<V: VaultStore> Engine<V> {
             &att_id,
             false,
             forget_now,
+            recovered_pointer,
         )
         .await?;
         if !self.is_live(vgen) {
@@ -2666,11 +2708,17 @@ impl<V: VaultStore> Engine<V> {
             .uploads
             .update(|uploads| uploads.retain(|u| u.id != att_id));
         self.reconcile_waiting_upload_flags(inner);
+        let conv_gen = inner
+            .contacts
+            .iter()
+            .find(|c| c.peer == *peer)
+            .map(|c| c.state.conversation_gen);
         if let Some(key) = del_key {
             server_deletes.push(ServerDeleteJob::for_completed_deferred_forget(
                 inner.server.clone(),
                 att_id,
                 Some(history_index),
+                conv_gen,
                 name,
                 key,
             ));
@@ -2774,15 +2822,31 @@ impl<V: VaultStore> Engine<V> {
         if step == Step::Pushed {
             self.refresh_contacts(inner);
         }
-        let refused_indices: Vec<u64> = entries
+        let mut refused_indices: Vec<u64> = entries
             .iter()
             .filter(|(_, entry)| entry.delivery() == Delivery::Failed)
             .map(|(idx, _)| *idx)
             .collect();
-        if !refused_indices.is_empty() {
+        if step == Step::Refused && !refused_indices.contains(&index) {
+            refused_indices.push(index);
+        }
+        let extra_att_ids: Vec<[u8; 16]> = if step == Step::Refused {
+            <[u8; 16]>::try_from(outgoing.attachment_id.as_slice())
+                .into_iter()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if !refused_indices.is_empty() || !extra_att_ids.is_empty() {
             server_deletes.extend(
-                self.prepare_cancel_uploads_for_failed(inner, peer, &refused_indices)
-                    .await,
+                self.prepare_cancel_uploads_for_failed_with_entries(
+                    inner,
+                    peer,
+                    &refused_indices,
+                    &entries,
+                    &extra_att_ids,
+                )
+                .await,
             );
             if !self.is_live(vgen) {
                 return Ok(CommitOutcome::Aborted);

@@ -358,8 +358,9 @@ pub(crate) fn attachment_key_hash(key: &[u8]) -> [u8; 32] {
 pub(crate) type AttachmentKey = (PublicKey, [u8; 16], [u8; 32]);
 
 /// Cache key binding a stream chunk to its exact
-/// `(peer, conversation_gen, attachment_id, key_hash, size, chunk_index)` (`R35-P2-6`, `R36-P2-9`).
-pub(crate) type ChunkOf = (PublicKey, u64, [u8; 16], [u8; 32], u64, u32);
+/// `(peer, conversation_gen, outgoing, attachment_id, key_hash, size, chunk_index)`
+/// (`R35-P2-6`, `R36-P2-9`, `R37-P3-2`).
+pub(crate) type ChunkOf = (PublicKey, u64, bool, [u8; 16], [u8; 32], u64, u32);
 
 /// Shared decrypted stream chunk buffer, zeroized on drop when the last reference clears.
 pub type DecryptedChunk = Rc<Zeroizing<Vec<u8>>>;
@@ -1602,53 +1603,58 @@ impl Engine<Vault> {
                     // retain `uploads_restore_needed = true` so `sync()` retries cleanup.
                     let chunks = attachment::chunk_count(pending.size);
                     if pending.has_started_state() {
-                        // R34-P2-4 + R35-P2-1 + R35-P2-5: Check permanent `Delivery::Failed` /
-                        // `gone` BEFORE checking chunk completion so an already-chunk-complete
+                        // R34-P2-4 + R35-P2-1 + R35-P2-5 + R37-P2-5: Check permanent
+                        // `Delivery::Failed` / `gone` for ALL started (`STARTED` or `ANNOUNCED`)
+                        // uploads BEFORE checking chunk completion so an already-chunk-complete
                         // failed upload still gets cancelled on the server, and defer
                         // `forget_upload` until after the server delete confirms so an offline
                         // relay or transient IDB error never discards cleanup.
-                        if pending.has_announced_state() {
-                            match self
-                                .announced_upload_is_failed_or_gone(&inner, &peer, &pending)
-                                .await
-                            {
-                                _ if !self.is_live(vgen) => return false,
-                                Ok(true) => {
-                                    if cancelled() {
-                                        drop(inner);
-                                        self.abort_cancelled_unlock(vgen).await;
-                                        return false;
-                                    }
-                                    if let (Some(id), Some(job)) = (
-                                        pending_id,
-                                        attachments::delete_job_for_failed_pending(
-                                            &inner.server,
-                                            &pending,
-                                        ),
-                                    ) {
-                                        skip_orphan_uploads.insert((peer, id));
-                                        orphan_server_deletes.push((peer, id, job, true));
-                                    } else if inner
-                                        .vault
-                                        .forget_upload(&peer, &pending.id)
-                                        .await
-                                        .is_err()
-                                    {
-                                        restore_incomplete = true;
-                                        if let Some(id) = pending_id {
-                                            skip_orphan_uploads.insert((peer, id));
-                                        }
-                                    }
-                                    continue;
+                        match self
+                            .started_upload_is_failed_or_gone(&inner, &peer, &pending)
+                            .await
+                        {
+                            _ if !self.is_live(vgen) => return false,
+                            Ok(true) => {
+                                if cancelled() {
+                                    drop(inner);
+                                    self.abort_cancelled_unlock(vgen).await;
+                                    return false;
                                 }
-                                Ok(false) => {}
-                                Err(_) => {
+                                let conv_gen = inner
+                                    .contacts
+                                    .iter()
+                                    .find(|c| c.peer == peer)
+                                    .map(|c| c.state.conversation_gen);
+                                if let (Some(id), Some(job)) = (
+                                    pending_id,
+                                    attachments::delete_job_for_failed_pending(
+                                        &inner.server,
+                                        &pending,
+                                        conv_gen,
+                                    ),
+                                ) {
+                                    skip_orphan_uploads.insert((peer, id));
+                                    orphan_server_deletes.push((peer, id, job, true));
+                                } else if inner
+                                    .vault
+                                    .forget_upload(&peer, &pending.id)
+                                    .await
+                                    .is_err()
+                                {
                                     restore_incomplete = true;
                                     if let Some(id) = pending_id {
                                         skip_orphan_uploads.insert((peer, id));
                                     }
-                                    continue;
                                 }
+                                continue;
+                            }
+                            Ok(false) => {}
+                            Err(_) => {
+                                restore_incomplete = true;
+                                if let Some(id) = pending_id {
+                                    skip_orphan_uploads.insert((peer, id));
+                                }
+                                continue;
                             }
                         }
                         let kept = match inner.vault.chunks_kept(&peer, &pending.id).await {
@@ -1925,12 +1931,18 @@ impl Engine<Vault> {
                             && entry_found.as_ref().is_some_and(|(_, e)| {
                                 e.delivery() == crate::state::Delivery::Failed
                             });
+                        let cp_conv_gen = inner
+                            .contacts
+                            .iter()
+                            .find(|c| c.peer == cp_peer)
+                            .map(|c| c.state.conversation_gen);
                         if entry_failed {
                             if let Some(job) = entry_found.as_ref().and_then(|(idx, entry)| {
                                 attachments::delete_job_for_orphan_entry(
                                     &inner.server,
                                     cp_id,
                                     *idx,
+                                    cp_conv_gen,
                                     entry,
                                     false,
                                 )
@@ -1991,6 +2003,7 @@ impl Engine<Vault> {
                                         &inner.server,
                                         cp_id,
                                         *idx,
+                                        cp_conv_gen,
                                         entry,
                                         true,
                                     )
@@ -2137,33 +2150,45 @@ impl Engine<Vault> {
                         let mut item_needs_restore = false;
                         if forget_after_delete {
                             if confirmed {
-                                let forgot = {
-                                    let guard = engine.lock_inner().await;
-                                    if engine.is_live(vgen)
-                                        && let Some(inner) = guard.as_ref()
-                                    {
-                                        inner.vault.forget_upload(&del_peer, &del_id).await.is_ok()
-                                    } else {
-                                        false
-                                    }
-                                };
+                                let forgot = engine
+                                    .forget_upload_if_contact_live(
+                                        vgen,
+                                        &del_peer,
+                                        &del_id,
+                                        job.conversation_gen,
+                                    )
+                                    .await
+                                    .is_ok();
                                 if !forgot && engine.is_live(vgen) {
                                     if engine.is_cancelled(&del_id) {
                                         job.kind = attachments::ServerDeleteKind::ForgetOnly;
-                                        engine.uploads.insert_pending_server_delete(del_peer, job);
+                                        engine
+                                            .requeue_or_detach_server_delete(vgen, del_peer, job)
+                                            .await;
                                     } else {
                                         item_needs_restore = true;
                                     }
                                 }
                             } else if engine.is_cancelled(&del_id) {
-                                engine.uploads.insert_pending_server_delete(del_peer, job);
-                            } else {
+                                engine
+                                    .requeue_or_detach_server_delete(vgen, del_peer, job)
+                                    .await;
+                            } else if engine
+                                .contact_matches_gen(vgen, &del_peer, job.conversation_gen)
+                                .await
+                            {
                                 item_needs_restore = true;
+                            } else if engine.is_live(vgen)
+                                && let Some(detached) = job.into_detached()
+                            {
+                                engine.uploads.insert_detached_server_delete(detached);
                             }
                             remaining_ids.borrow_mut().retain(|id| *id != del_id);
                             engine.uploads.stop_running(&del_id);
                         } else if !confirmed {
-                            engine.uploads.insert_pending_server_delete(del_peer, job);
+                            engine
+                                .requeue_or_detach_server_delete(vgen, del_peer, job)
+                                .await;
                         }
                         if item_needs_restore {
                             needs_restore = true;
@@ -2196,7 +2221,7 @@ impl<V: VaultStore> Engine<V> {
         // R20-P2-7: Snapshot the monotonic restore epoch at entry so a newer `set_restore_needed`
         // request arriving while this pass yields across locks is never overwritten by `false`.
         let started_epoch = self.uploads.restore_epoch();
-        type FailedAnnouncedCleanup = (PublicKey, [u8; 16], Option<ServerDeleteJob>);
+        type FailedAnnouncedCleanup = (PublicKey, [u8; 16], Option<u64>, Option<ServerDeleteJob>);
         let orphan_peers: (
             Vec<PublicKey>,
             Vec<FailedAnnouncedCleanup>,
@@ -2240,41 +2265,47 @@ impl<V: VaultStore> Engine<V> {
                 }
                 let chunks = attachment::chunk_count(pending.size);
                 if pending.has_started_state() {
-                    // R34-P2-4 + R35-P2-1 + R35-P2-5: Check permanent `Delivery::Failed` / `gone`
-                    // BEFORE checking chunk completion so an already-chunk-complete failed upload
-                    // still deletes on the server, and defer `forget_upload` until after the
-                    // server delete confirms so transient IDB or relay errors never drop cleanup.
-                    if pending.has_announced_state() {
-                        match self
-                            .announced_upload_is_failed_or_gone(inner, &peer, &pending)
-                            .await
-                        {
-                            _ if !self.is_live(vgen) => return Ok(()),
-                            Ok(true) => {
-                                let job = attachments::delete_job_for_failed_pending(
-                                    &inner.server,
-                                    &pending,
-                                );
-                                self.uploads.clear_server_completed(&id);
-                                self.uploads.clear_paused_for_sign_in(&peer, &id);
-                                self.remove_attachment_caches(&peer, &id);
-                                self.reconcile_waiting_upload_flags(inner);
-                                if self.is_live(vgen) {
-                                    self.ui
-                                        .uploads
-                                        .update(|uploads| uploads.retain(|upload| upload.id != id));
-                                }
-                                present_uploads.insert((peer, id));
-                                failed_announced_cleanups.push((peer, id, job));
-                                continue;
+                    // R34-P2-4 + R35-P2-1 + R35-P2-5 + R37-P2-5: Check permanent
+                    // `Delivery::Failed` / `gone` for ALL started (`STARTED` or `ANNOUNCED`)
+                    // uploads BEFORE checking chunk completion so an already-chunk-complete failed
+                    // upload still deletes on the server, and defer `forget_upload` until after
+                    // the server delete confirms so transient IDB or relay errors never drop
+                    // cleanup.
+                    match self
+                        .started_upload_is_failed_or_gone(inner, &peer, &pending)
+                        .await
+                    {
+                        _ if !self.is_live(vgen) => return Ok(()),
+                        Ok(true) => {
+                            let conv_gen = inner
+                                .contacts
+                                .iter()
+                                .find(|c| c.peer == peer)
+                                .map(|c| c.state.conversation_gen);
+                            let job = attachments::delete_job_for_failed_pending(
+                                &inner.server,
+                                &pending,
+                                conv_gen,
+                            );
+                            self.uploads.clear_server_completed(&id);
+                            self.uploads.clear_paused_for_sign_in(&peer, &id);
+                            self.remove_attachment_caches(&peer, &id);
+                            self.reconcile_waiting_upload_flags(inner);
+                            if self.is_live(vgen) {
+                                self.ui
+                                    .uploads
+                                    .update(|uploads| uploads.retain(|upload| upload.id != id));
                             }
-                            Ok(false) => {}
-                            Err(e) => {
-                                first_err.get_or_insert_with(|| describe(&e));
-                                restore_incomplete = true;
-                                present_uploads.insert((peer, id));
-                                continue;
-                            }
+                            present_uploads.insert((peer, id));
+                            failed_announced_cleanups.push((peer, id, conv_gen, job));
+                            continue;
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            first_err.get_or_insert_with(|| describe(&e));
+                            restore_incomplete = true;
+                            present_uploads.insert((peer, id));
+                            continue;
                         }
                     }
                     // R35-P2-5: Mirror `open_inner` — never early-return on a single upload's
@@ -2394,7 +2425,7 @@ impl<V: VaultStore> Engine<V> {
         };
         let (orphan_peers, failed_announced_cleanups, mut restore_incomplete, mut first_err) =
             orphan_peers;
-        for (del_peer, del_id, job) in failed_announced_cleanups {
+        for (del_peer, del_id, del_conv_gen, job) in failed_announced_cleanups {
             if !self.is_live(vgen) {
                 return Ok(());
             }
@@ -2412,24 +2443,23 @@ impl<V: VaultStore> Engine<V> {
                 return Ok(());
             }
             if confirmed {
-                let forget_res = {
-                    let guard = self.lock_inner().await;
-                    if !self.is_live(vgen) {
-                        return Ok(());
-                    }
-                    if let Some(inner) = guard.as_ref() {
-                        inner
-                            .vault
-                            .forget_upload(&del_peer, &del_id)
-                            .await
-                            .map_err(|e| describe(&e))
-                    } else {
-                        return Ok(());
-                    }
-                };
-                if let Err(err) = forget_res {
+                if let Err(err) = self
+                    .forget_upload_if_contact_live(vgen, &del_peer, &del_id, del_conv_gen)
+                    .await
+                {
                     first_err.get_or_insert(err);
                     restore_incomplete = true;
+                }
+            } else if let Some(job) = job {
+                if self
+                    .contact_matches_gen(vgen, &del_peer, del_conv_gen)
+                    .await
+                {
+                    restore_incomplete = true;
+                } else if self.is_live(vgen)
+                    && let Some(detached) = job.into_detached()
+                {
+                    self.uploads.insert_detached_server_delete(detached);
                 }
             } else {
                 restore_incomplete = true;
@@ -2602,12 +2632,18 @@ impl<V: VaultStore> Engine<V> {
                             && entry_found.as_ref().is_some_and(|(_, e)| {
                                 e.delivery() == crate::state::Delivery::Failed
                             });
+                        let cp_conv_gen = inner
+                            .contacts
+                            .iter()
+                            .find(|c| c.peer == cp_peer)
+                            .map(|c| c.state.conversation_gen);
                         if entry_failed {
                             if let Some(job) = entry_found.as_ref().and_then(|(idx, entry)| {
                                 attachments::delete_job_for_orphan_entry(
                                     &inner.server,
                                     cp_id,
                                     *idx,
+                                    cp_conv_gen,
                                     entry,
                                     false,
                                 )
@@ -2680,6 +2716,7 @@ impl<V: VaultStore> Engine<V> {
                                         &inner.server,
                                         cp_id,
                                         *idx,
+                                        cp_conv_gen,
                                         entry,
                                         true,
                                     )
@@ -2732,43 +2769,49 @@ impl<V: VaultStore> Engine<V> {
                         return Ok(());
                     }
                     if confirmed {
-                        let forget_res = {
-                            let guard = self.lock_inner().await;
-                            if !self.is_live(vgen) {
-                                return Ok(());
-                            }
-                            if let Some(inner) = guard.as_ref() {
-                                inner
-                                    .vault
-                                    .forget_upload(&cp_peer, &del_id)
-                                    .await
-                                    .map_err(|e| describe(&e))
-                            } else {
-                                return Ok(());
-                            }
-                        };
+                        let forget_res = self
+                            .forget_upload_if_contact_live(
+                                vgen,
+                                &cp_peer,
+                                &del_id,
+                                job.conversation_gen,
+                            )
+                            .await;
+                        if !self.is_live(vgen) {
+                            return Ok(());
+                        }
                         if let Err(err) = forget_res {
                             first_err.get_or_insert(err);
                             if self.is_cancelled(&del_id) {
                                 job.kind = attachments::ServerDeleteKind::ForgetOnly;
-                                self.uploads.insert_pending_server_delete(cp_peer, job);
+                                self.requeue_or_detach_server_delete(vgen, cp_peer, job)
+                                    .await;
                             } else {
                                 restore_incomplete = true;
                             }
                         }
                     } else if self.is_cancelled(&del_id) {
-                        // R36-P2-5: Cancelled undispatched orphans would be skipped by
+                        // R36-P2-5 + R37-P2-6: Cancelled undispatched orphans would be skipped by
                         // `restore_uploads_from_vault()` on later rounds in the same session;
-                        // enqueue `pending_server_deletes` so `sync()` retries relay deletion
-                        // before forgetting the surviving IDB checkpoint.
-                        self.uploads.insert_pending_server_delete(cp_peer, job);
-                    } else {
+                        // enqueue `pending_server_deletes` (or `detached_server_deletes` if the
+                        // chat was deleted) so `sync()` retries relay deletion.
+                        self.requeue_or_detach_server_delete(vgen, cp_peer, job)
+                            .await;
+                    } else if self
+                        .contact_matches_gen(vgen, &cp_peer, job.conversation_gen)
+                        .await
+                    {
                         restore_incomplete = true;
+                    } else if self.is_live(vgen)
+                        && let Some(detached) = job.into_detached()
+                    {
+                        self.uploads.insert_detached_server_delete(detached);
                     }
                 } else {
                     let confirmed = self.finish_server_delete_one(&cp_peer, &job).await;
                     if !confirmed && self.is_live(vgen) {
-                        self.uploads.insert_pending_server_delete(cp_peer, job);
+                        self.requeue_or_detach_server_delete(vgen, cp_peer, job)
+                            .await;
                     }
                 }
             }
@@ -3704,12 +3747,13 @@ impl<V: VaultStore> Engine<V> {
             }
             let valid_upload = upload_of(&pending).ok();
             let id_pending_cancel = id_arr.is_some_and(|id| seen_pending_cancels.contains(&id));
-            // R36-P2-6: Check permanent `Delivery::Failed` / `gone` BEFORE chunk completion so
-            // deleting a chat while a failed-announcement cleanup is awaiting relay retry still
-            // unconditionally deletes the relay blob even when all chunks were uploaded.
-            let is_failed_announced = if pending.has_announced_state() && !id_pending_cancel {
+            // R36-P2-6 + R37-P2-5: Check permanent `Delivery::Failed` / `gone` BEFORE chunk
+            // completion so deleting a chat while a failed-announcement cleanup is awaiting relay
+            // retry still unconditionally deletes the relay blob even when all chunks were
+            // uploaded.
+            let is_failed_announced = if !id_pending_cancel {
                 match self
-                    .announced_upload_is_failed_or_gone(inner, &peer, &pending)
+                    .started_upload_is_failed_or_gone(inner, &peer, &pending)
                     .await
                 {
                     _ if !self.is_live(vgen) => return Err("locked".into()),
@@ -4306,82 +4350,32 @@ impl<V: VaultStore> Engine<V> {
         let server = inner.server.clone();
         drop(guard);
         if !unfinished.is_empty() || !completed_deletes.is_empty() {
-            let (ui, attachments, live) = (self.ui, Fetch::client(&server), self.live_token(vgen));
+            let ui = self.ui;
+            let live = self.live_token(vgen);
+            let detached = self.uploads.detached_server_deletes_handle();
             #[cfg(target_arch = "wasm32")]
             spawn_local(async move {
-                for (name, upload, only_if_incomplete) in unfinished {
-                    let res = if only_if_incomplete {
-                        upload.cancel_if_incomplete(&attachments).await.map(|_| ())
-                    } else {
-                        upload.cancel(&attachments).await
-                    };
-                    if let Err(e) = res
-                        && live.is_live()
-                    {
-                        ui.log(format!(
-                            "the server keeps what it has of {name} until it expires: {}",
-                            describe(&e)
-                        ));
-                    }
-                }
-                for (name, id, key, only_if_incomplete) in completed_deletes {
-                    let res = if only_if_incomplete {
-                        attachment::delete_if_incomplete(&attachments, &id, &key)
-                            .await
-                            .map(|_| ())
-                    } else {
-                        attachment::delete(&attachments, &id, &key).await
-                    };
-                    match res {
-                        Ok(()) => {}
-                        Err(e) if e.kind() == ErrorKind::NotFound => {}
-                        Err(e) if live.is_live() => {
-                            ui.log(format!(
-                                "the server keeps what it has of {name} until it expires: {}",
-                                describe(&e)
-                            ));
-                        }
-                        Err(_) => {}
-                    }
-                }
+                run_deleted_peer_server_deletes(
+                    ui,
+                    live,
+                    detached,
+                    server,
+                    unfinished,
+                    completed_deletes,
+                )
+                .await;
             });
             #[cfg(not(target_arch = "wasm32"))]
             {
-                for (name, upload, only_if_incomplete) in unfinished {
-                    let res = if only_if_incomplete {
-                        upload.cancel_if_incomplete(&attachments).await.map(|_| ())
-                    } else {
-                        upload.cancel(&attachments).await
-                    };
-                    if let Err(e) = res
-                        && live.is_live()
-                    {
-                        ui.log(format!(
-                            "the server keeps what it has of {name} until it expires: {}",
-                            describe(&e)
-                        ));
-                    }
-                }
-                for (name, id, key, only_if_incomplete) in completed_deletes {
-                    let res = if only_if_incomplete {
-                        attachment::delete_if_incomplete(&attachments, &id, &key)
-                            .await
-                            .map(|_| ())
-                    } else {
-                        attachment::delete(&attachments, &id, &key).await
-                    };
-                    match res {
-                        Ok(()) => {}
-                        Err(e) if e.kind() == ErrorKind::NotFound => {}
-                        Err(e) if live.is_live() => {
-                            ui.log(format!(
-                                "the server keeps what it has of {name} until it expires: {}",
-                                describe(&e)
-                            ));
-                        }
-                        Err(_) => {}
-                    }
-                }
+                run_deleted_peer_server_deletes(
+                    ui,
+                    live,
+                    detached,
+                    server,
+                    unfinished,
+                    completed_deletes,
+                )
+                .await;
             }
         }
         Ok(())
@@ -5694,5 +5688,101 @@ fn forget_invitation() {
     if let (Ok(history), Ok(path)) = (window().history(), location.pathname()) {
         let state = history.state().unwrap_or(wasm_bindgen::JsValue::NULL);
         let _ = history.replace_state_with_url(&state, "", Some(&path));
+    }
+}
+
+type CompletedPeerDelete = (String, [u8; 16], zeroize::Zeroizing<[u8; 32]>, bool);
+
+/// Execute a deleted chat's server attachment cancellations/deletions outside `Engine::inner`,
+/// enqueuing transient relay/network failures into peerless `detached_server_deletes` so
+/// `Engine::sync()` retries them while the tab remains open without retaining any peer identity
+/// or filename (`R37-P2-6`).
+async fn run_deleted_peer_server_deletes(
+    ui: Ui,
+    live: LiveToken,
+    detached: Rc<RefCell<HashMap<[u8; 16], attachments::DetachedServerDelete>>>,
+    server: String,
+    unfinished: Vec<(String, Upload, bool)>,
+    completed_deletes: Vec<CompletedPeerDelete>,
+) {
+    let attachments = Fetch::client(&server);
+    for (name, upload, only_if_incomplete) in unfinished {
+        if !live.is_live() {
+            return;
+        }
+        let res = if only_if_incomplete {
+            upload.cancel_if_incomplete(&attachments).await.map(|_| ())
+        } else {
+            upload.cancel(&attachments).await
+        };
+        match res {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => {
+                let permanent = e.is_server_refusal() && e.kind() == ErrorKind::Protocol;
+                if live.is_live() {
+                    ui.log(format!(
+                        "the server keeps what it has of {name} until it expires: {}",
+                        describe(&e)
+                    ));
+                    if !permanent {
+                        let id = *upload.id();
+                        let kind = if only_if_incomplete {
+                            attachments::DetachedServerDeleteKind::CancelUploadIfIncomplete(upload)
+                        } else {
+                            attachments::DetachedServerDeleteKind::CancelUpload(upload)
+                        };
+                        runtime::insert_detached_server_delete_into(
+                            &detached,
+                            attachments::DetachedServerDelete {
+                                server: server.clone(),
+                                id,
+                                kind,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+    for (name, id, key, only_if_incomplete) in completed_deletes {
+        if !live.is_live() {
+            return;
+        }
+        let res = if only_if_incomplete {
+            attachment::delete_if_incomplete(&attachments, &id, &key)
+                .await
+                .map(|_| ())
+        } else {
+            attachment::delete(&attachments, &id, &key).await
+        };
+        match res {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => {
+                let permanent = e.is_server_refusal() && e.kind() == ErrorKind::Protocol;
+                if live.is_live() {
+                    ui.log(format!(
+                        "the server keeps what it has of {name} until it expires: {}",
+                        describe(&e)
+                    ));
+                    if !permanent {
+                        let kind = if only_if_incomplete {
+                            attachments::DetachedServerDeleteKind::DeleteCompletedIfIncomplete(key)
+                        } else {
+                            attachments::DetachedServerDeleteKind::DeleteCompleted(key)
+                        };
+                        runtime::insert_detached_server_delete_into(
+                            &detached,
+                            attachments::DetachedServerDelete {
+                                server: server.clone(),
+                                id,
+                                kind,
+                            },
+                        );
+                    }
+                }
+            }
+        }
     }
 }

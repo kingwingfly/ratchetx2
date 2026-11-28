@@ -920,9 +920,10 @@ impl<V: VaultStore> Engine<V> {
         if !self.is_live(vgen) {
             return false;
         }
-        // R36-P2-5: Retry any deferred server attachment deletions (and post-confirmation
+        // R36-P2-5 + R37-P2-6: Retry any deferred server attachment deletions (and post-confirmation
         // `forget_upload` commits) that hit transient relay/IDB failures so offline windows never
-        // abandon relay blobs or surviving checkpoints.
+        // abandon relay blobs or surviving checkpoints, demoting jobs for deleted/recreated chats
+        // into peerless `detached_server_deletes`.
         for (del_peer, mut job) in self.uploads.take_pending_server_deletes() {
             if !self.is_live(vgen) {
                 return false;
@@ -933,33 +934,40 @@ impl<V: VaultStore> Engine<V> {
             }
             if confirmed {
                 if job.forget_after_delete {
-                    let forget_res = {
-                        let guard = self.lock_inner().await;
-                        if !self.is_live(vgen) {
-                            return false;
-                        }
-                        if let Some(inner) = guard.as_ref() {
-                            if inner.contacts.iter().any(|c| c.peer == del_peer) {
-                                inner
-                                    .vault
-                                    .forget_upload(&del_peer, &job.id)
-                                    .await
-                                    .map_err(|e| describe(&e))
-                            } else {
-                                Ok(())
-                            }
-                        } else {
-                            return false;
-                        }
-                    };
+                    let forget_res = self
+                        .forget_upload_if_contact_live(
+                            vgen,
+                            &del_peer,
+                            &job.id,
+                            job.conversation_gen,
+                        )
+                        .await;
+                    if !self.is_live(vgen) {
+                        return false;
+                    }
                     if let Err(err) = forget_res {
                         failure.get_or_insert(err);
                         job.kind = super::attachments::ServerDeleteKind::ForgetOnly;
-                        self.uploads.insert_pending_server_delete(del_peer, job);
+                        self.requeue_or_detach_server_delete(vgen, del_peer, job)
+                            .await;
                     }
                 }
             } else {
-                self.uploads.insert_pending_server_delete(del_peer, job);
+                self.requeue_or_detach_server_delete(vgen, del_peer, job)
+                    .await;
+            }
+        }
+        if !self.is_live(vgen) {
+            return false;
+        }
+        // R37-P2-6: Retry any peerless relay attachment deletes left over from deleted chats while
+        // the tab remains open, outside `Engine::inner` with zero vault or peer touches.
+        for detached in self.uploads.take_detached_server_deletes() {
+            if !self.is_live(vgen) {
+                return false;
+            }
+            if !self.finish_detached_server_delete(&detached).await && self.is_live(vgen) {
+                self.uploads.insert_detached_server_delete(detached);
             }
         }
         if !self.is_live(vgen) {
@@ -984,6 +992,55 @@ impl<V: VaultStore> Engine<V> {
                 .await
             {
                 failure.get_or_insert(e);
+            }
+        }
+        if !self.is_live(vgen) {
+            return false;
+        }
+        // R37-P3-3: Retry any stream/fetch download receipts deferred on transient `all_kept` or
+        // IDB errors so closing the player immediately after receiving the final server chunk
+        // still verifies chunk completeness and queues the peer receipt before peer flushes below.
+        for (dl_peer, dl_index, dl_clock, dl_conv_gen, verify_fetching) in
+            self.media.pending_download_receipts()
+        {
+            if !self.is_live(vgen) {
+                return false;
+            }
+            if let Some(fetching) = verify_fetching {
+                match self.all_kept(vgen, &fetching).await {
+                    super::streaming::AllKept::Complete => {}
+                    super::streaming::AllKept::Incomplete => {
+                        self.media.clear_pending_download_receipt(
+                            &dl_peer,
+                            dl_index,
+                            dl_clock,
+                            dl_conv_gen,
+                        );
+                        continue;
+                    }
+                    super::streaming::AllKept::TransientError => {
+                        failure.get_or_insert_with(|| {
+                            "could not verify downloaded attachment chunks".to_string()
+                        });
+                        continue;
+                    }
+                }
+                if !self.is_live(vgen) {
+                    return false;
+                }
+            }
+            match self
+                .queue_downloaded_for_gen(dl_peer, dl_index, dl_clock, Some(dl_conv_gen), true)
+                .await
+            {
+                Ok(queued) => {
+                    active |= queued;
+                }
+                Err(e) => {
+                    if e != "no such chat" {
+                        failure.get_or_insert(e);
+                    }
+                }
             }
         }
         if !self.is_live(vgen) {
@@ -1255,14 +1312,18 @@ impl<V: VaultStore> Engine<V> {
                 Ok(()) => signs_in_here,
                 // Pushing takes a sign-in: they wait for it, without failing the round.
                 Err(e) if e.kind() == ErrorKind::SignInRequired && signs_in_here => {
-                    // R36-P3-2: If same-origin sign-in succeeded while this pre-cookie farewell
-                    // was in flight, retry immediately instead of re-latching sign-in wait or
-                    // re-opening `Dialog::SignIn`.
+                    // R36-P3-2 + R37-P3-1: If same-origin sign-in succeeded while this pre-cookie
+                    // farewell was in flight (or while awaiting `lock_inner()`), retry immediately
+                    // instead of re-latching sign-in wait or re-opening `Dialog::SignIn`.
                     if self.startup.origin_auth_epoch() != auth_epoch {
                         continue;
                     }
                     let still_queued = {
                         let guard = self.lock_inner().await;
+                        if self.is_live(vgen) && self.startup.origin_auth_epoch() != auth_epoch {
+                            drop(guard);
+                            continue;
+                        }
                         self.is_live(vgen)
                             && guard.as_ref().is_some_and(|inner| {
                                 inner
@@ -1273,6 +1334,9 @@ impl<V: VaultStore> Engine<V> {
                             })
                     };
                     if still_queued && self.is_live(vgen) {
+                        if self.startup.origin_auth_epoch() != auth_epoch {
+                            continue;
+                        }
                         self.startup.set_farewells_wait_sign_in(true);
                         self.ask_sign_in_background();
                     }
