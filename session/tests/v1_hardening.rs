@@ -73,15 +73,22 @@ async fn next_timestamp_uses_server_clock_and_enforces_max_safe_integer() {
     alice.clock().observe(protocol::MAX_SAFE_INTEGER + 10);
     assert!(alice.clock().now().abs_diff(server_now) < 5_000);
 
-    // Observing exact MAX_SAFE_INTEGER lets one refill succeed at MAX_SAFE_INTEGER, and the
-    // monotonic increment to MAX_SAFE_INTEGER + 1 fails cleanly with Protocol.
+    // Observing exact MAX_SAFE_INTEGER lets at most one refill succeed at MAX_SAFE_INTEGER (if the
+    // wall clock has not already ticked +1 ms), and the subsequent monotonic increment to
+    // MAX_SAFE_INTEGER + 1 fails cleanly with Protocol.
     alice.clock().observe(protocol::MAX_SAFE_INTEGER);
-    let at_max = alice.prepare_refill_v2(AUDIENCE, 1, 0).unwrap();
-    assert_eq!(at_max.request.timestamp, protocol::MAX_SAFE_INTEGER);
-    assert_eq!(
-        alice.prepare_refill_v2(AUDIENCE, 1, 0).unwrap_err().kind(),
-        ErrorKind::Protocol
-    );
+    match alice.prepare_refill_v2(AUDIENCE, 1, 0) {
+        Ok(at_max) => {
+            assert_eq!(at_max.request.timestamp, protocol::MAX_SAFE_INTEGER);
+            assert_eq!(
+                alice.prepare_refill_v2(AUDIENCE, 1, 0).unwrap_err().kind(),
+                ErrorKind::Protocol
+            );
+        }
+        Err(err) => {
+            assert_eq!(err.kind(), ErrorKind::Protocol);
+        }
+    }
 }
 
 #[tokio::test]

@@ -351,19 +351,20 @@ impl Upload {
         Ok(())
     }
 
-    /// Cancel the upload only if the relay has not already received all of its chunks.
+    /// Cancel the upload only if the relay has not already received all of its chunks, returning
+    /// whether the relay deleted it (`false` when all chunks were already uploaded and preserved).
     ///
     /// Preserves a completed upload whose final `PutChunk` committed on the relay while its HTTP
-    /// response was delayed past local teardown (`R22-P2-8`).
-    pub async fn cancel_if_incomplete(&self, attachments: &impl LocalAttachments) -> Result<()> {
-        attachments
+    /// response was delayed past local teardown (`R22-P2-8`, `R35-P2-4`).
+    pub async fn cancel_if_incomplete(&self, attachments: &impl LocalAttachments) -> Result<bool> {
+        let resp = attachments
             .delete_attachment(DeleteAttachmentRequest {
                 id: Bytes::copy_from_slice(&self.id),
                 token: Bytes::copy_from_slice(self.token.as_slice()),
                 only_if_incomplete: true,
             })
             .await?;
-        Ok(())
+        Ok(resp.deleted)
     }
 }
 
@@ -440,21 +441,22 @@ pub async fn delete(
 }
 
 /// Delete the attachment `id`, whose key is `key`, only if not all of its chunks have been
-/// uploaded yet (`R22-P2-8`).
+/// uploaded yet (`R22-P2-8`, `R35-P2-4`), returning whether the server deleted it (`false` if the
+/// server already held all chunks and preserved the completed object).
 pub async fn delete_if_incomplete(
     attachments: &impl LocalAttachments,
     id: &[u8; ID_LENGTH],
     key: &[u8; KEY_LENGTH],
-) -> Result<()> {
+) -> Result<bool> {
     let token = delete_token(key);
-    attachments
+    let resp = attachments
         .delete_attachment(DeleteAttachmentRequest {
             id: Bytes::copy_from_slice(id),
             token: Bytes::copy_from_slice(token.as_slice()),
             only_if_incomplete: true,
         })
         .await?;
-    Ok(())
+    Ok(resp.deleted)
 }
 
 /// A new random key, returning an error if the OS RNG fails.
@@ -644,6 +646,68 @@ mod test {
             .unwrap_err()
             .kind(),
             ErrorKind::InvalidResponse
+        );
+    }
+
+    #[tokio::test]
+    async fn conditional_delete_helpers_propagate_deleted_outcome() {
+        struct MockDelete(bool);
+        impl LocalAttachments for MockDelete {
+            async fn start_upload(
+                &self,
+                _: protocol::attachment::StartUploadRequest,
+            ) -> protocol::Result<protocol::attachment::StartUploadResponse> {
+                unreachable!()
+            }
+            async fn put_chunk(
+                &self,
+                _: PutChunkRequest,
+            ) -> protocol::Result<protocol::attachment::PutChunkResponse> {
+                unreachable!()
+            }
+            async fn get_chunk(
+                &self,
+                _: GetChunkRequest,
+            ) -> protocol::Result<protocol::attachment::GetChunkResponse> {
+                unreachable!()
+            }
+            async fn delete_attachment(
+                &self,
+                req: DeleteAttachmentRequest,
+            ) -> protocol::Result<protocol::attachment::DeleteAttachmentResponse> {
+                assert!(req.only_if_incomplete);
+                Ok(protocol::attachment::DeleteAttachmentResponse { deleted: self.0 })
+            }
+        }
+        let key = generate_key();
+        let upload = Upload::new(
+            [0x33; ID_LENGTH],
+            Zeroizing::new([0x44; TOKEN_LENGTH]),
+            Key::new(*key),
+            2,
+            None,
+        );
+        assert!(
+            delete_if_incomplete(&MockDelete(true), &[0x33; ID_LENGTH], &key)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !delete_if_incomplete(&MockDelete(false), &[0x33; ID_LENGTH], &key)
+                .await
+                .unwrap()
+        );
+        assert!(
+            upload
+                .cancel_if_incomplete(&MockDelete(true))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !upload
+                .cancel_if_incomplete(&MockDelete(false))
+                .await
+                .unwrap()
         );
     }
 }

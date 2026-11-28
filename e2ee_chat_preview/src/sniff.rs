@@ -290,7 +290,11 @@ pub fn sniff_raster_image(data: &[u8]) -> Option<&'static str> {
     if let Some(mime) = sniff_cover_image(data) {
         return Some(mime);
     }
-    if infer::image::is_ico(infer_prefix(data)) && data.get(4).is_some_and(|&count| count > 0) {
+    if infer::image::is_ico(infer_prefix(data))
+        && data
+            .get(4..6)
+            .is_some_and(|count| u16::from_le_bytes([count[0], count[1]]) > 0)
+    {
         return Some("image/x-icon");
     }
     None
@@ -507,7 +511,16 @@ mod tests {
         let ico = b"\x00\x00\x01\x00\x01\x00\x10\x10";
         assert_eq!(sniff_cover_image(ico), None);
         assert_eq!(sniff_raster_image(ico), Some("image/x-icon"));
+        // R35-P3-6: 256-image ICO has little-endian count `0x0100` (low byte 0, high byte 1).
+        let ico_256 = b"\x00\x00\x01\x00\x00\x01\x10\x10";
+        assert_eq!(sniff_cover_image(ico_256), None);
+        assert_eq!(sniff_raster_image(ico_256), Some("image/x-icon"));
+        assert_eq!(
+            sniff_raster_image(b"\x00\x00\x01\x00\x00\x00\x10\x10"),
+            None
+        );
         assert_eq!(sniff_raster_image(b"\x00\x00\x01\x00\x00\x00"), None);
+        assert_eq!(sniff_raster_image(b"\x00\x00\x01\x00\x01"), None);
 
         // SVG MUST NEVER be classified as a raster/basic/cover image.
         let svg = b"<?xml version=\"1.0\"?><svg xmlns=\"http://www.w3.org/2000/svg\"></svg>";

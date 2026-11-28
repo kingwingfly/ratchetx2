@@ -78,7 +78,11 @@ message DeleteAttachmentRequest {
 }
 
 // Reply to `DeleteAttachmentRequest`.
-message DeleteAttachmentResponse {}
+message DeleteAttachmentResponse {
+  // Whether the attachment was deleted (`false` when `only_if_incomplete` was true and all chunks
+  // were already uploaded, so the completed attachment was preserved).
+  bool deleted = 1;
+}
 
 // The attachment service.
 service AttachmentService {

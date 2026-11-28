@@ -2494,6 +2494,7 @@ impl<V: VaultStore> Engine<V> {
         if !self.is_live(vgen) {
             return false;
         }
+        self.startup.bump_origin_auth_epoch();
         let cleared_peers = self.queue.clear_all_sign_in_waits();
         let cleared_publish = self.startup.set_publish_waits_sign_in(false);
         let cleared_farewells = self.startup.set_farewells_wait_sign_in(false);

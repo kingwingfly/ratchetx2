@@ -80,8 +80,13 @@ pub(super) struct UploadRegistry {
     /// uploads once cross-tab sign-in is proven by an authenticated RPC (`R28-P2-2`).
     start_waiting_needed: Cell<bool>,
     /// Started uploads paused by a same-origin `403 SignInRequired` on `PutChunk` while their
-    /// `ChunkSource` remains in memory, resumed automatically once sign-in succeeds (`R32-P2-4`).
-    paused_for_sign_in: RefCell<HashSet<(PublicKey, [u8; 16])>>,
+    /// `ChunkSource` remains in memory, resumed automatically once sign-in succeeds (`R32-P2-4`),
+    /// preserved in deterministic FIFO insertion order (`R35-P3-5`). Entries remain present until
+    /// claimed by a caller acquiring `start_running` (`R35-P2-3`).
+    paused_for_sign_in: RefCell<Vec<(PublicKey, [u8; 16])>>,
+    /// Single-flight guard preventing overlapping `resume_paused_for_sign_in_batch` workers on
+    /// `wasm32` while markers remain in `paused_for_sign_in` (`R35-P2-3`).
+    paused_sign_in_batch_running: Cell<bool>,
     /// Waiting uploads that received a definitive non-403 server refusal on `StartUpload` so an
     /// unrelated transient retry on another upload does not repeat refused RPCs (`R32-P3-5`);
     /// cleared on explicit interactive Resume, cancellation, or chat deletion.
@@ -154,6 +159,11 @@ impl UploadRegistry {
             .borrow_mut()
             .retain(|(p, i, _), _| !(p == peer && i == id));
         self.pending_resume_files.borrow_mut().remove(&(*peer, *id));
+        // R35-P3-1: Once no local plaintext file handle remains for `(peer, id)`, it can no longer
+        // auto-resume after sign-in; clear any stale `paused_for_sign_in` marker immediately.
+        self.paused_for_sign_in
+            .borrow_mut()
+            .retain(|(p, i)| !(p == peer && i == id));
     }
 
     pub(super) fn remove_peer_files(&self, peer: &PublicKey) {
@@ -161,6 +171,9 @@ impl UploadRegistry {
         self.pending_resume_files
             .borrow_mut()
             .retain(|(p, _), _| p != peer);
+        self.paused_for_sign_in
+            .borrow_mut()
+            .retain(|(p, _)| p != peer);
     }
 
     pub(super) fn is_running(&self, id: &[u8; 16]) -> bool {
@@ -342,7 +355,9 @@ impl UploadRegistry {
     }
 
     pub(super) fn finish_restore(&self, started_epoch: u64, incomplete: bool) {
-        if !incomplete && self.uploads_restore_epoch.get() == started_epoch {
+        if incomplete {
+            self.set_restore_needed(true);
+        } else if self.uploads_restore_epoch.get() == started_epoch {
             self.uploads_restore_completed.set(started_epoch);
         }
     }
@@ -373,20 +388,44 @@ impl UploadRegistry {
 
     pub(super) fn mark_paused_for_sign_in(&self, peer: PublicKey, id: [u8; 16]) {
         if !self.cancelled.borrow().contains(&id) {
-            self.paused_for_sign_in.borrow_mut().insert((peer, id));
+            let mut list = self.paused_for_sign_in.borrow_mut();
+            if !list.contains(&(peer, id)) {
+                list.push((peer, id));
+            }
         }
     }
 
     pub(super) fn clear_paused_for_sign_in(&self, peer: &PublicKey, id: &[u8; 16]) -> bool {
-        self.paused_for_sign_in.borrow_mut().remove(&(*peer, *id))
+        let mut list = self.paused_for_sign_in.borrow_mut();
+        if let Some(pos) = list.iter().position(|(p, i)| p == peer && i == id) {
+            list.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn is_paused_for_sign_in(&self, peer: &PublicKey, id: &[u8; 16]) -> bool {
+        self.paused_for_sign_in.borrow().contains(&(*peer, *id))
     }
 
     pub(super) fn has_paused_for_sign_in(&self) -> bool {
         !self.paused_for_sign_in.borrow().is_empty()
     }
 
-    pub(super) fn take_paused_for_sign_in(&self) -> Vec<(PublicKey, [u8; 16])> {
-        self.paused_for_sign_in.borrow_mut().drain().collect()
+    /// Snapshot currently sign-in-paused uploads in deterministic insertion order without
+    /// draining them, so each entry stays owned until a caller actually acquires `start_running`
+    /// (`R35-P2-3`, `R35-P3-5`).
+    pub(super) fn snapshot_paused_for_sign_in(&self) -> Vec<(PublicKey, [u8; 16])> {
+        self.paused_for_sign_in.borrow().clone()
+    }
+
+    pub(super) fn try_begin_paused_sign_in_batch(&self) -> bool {
+        !self.paused_sign_in_batch_running.replace(true)
+    }
+
+    pub(super) fn end_paused_sign_in_batch(&self) {
+        self.paused_sign_in_batch_running.set(false);
     }
 
     pub(super) fn mark_waiting_refused(&self, peer: PublicKey, id: [u8; 16]) {
@@ -427,6 +466,7 @@ impl UploadRegistry {
         self.waiting_uploads_wait_sign_in.set(false);
         self.start_waiting_needed.set(false);
         self.paused_for_sign_in.borrow_mut().clear();
+        self.paused_sign_in_batch_running.set(false);
         self.refused_waiting_uploads.borrow_mut().clear();
         self.pending_resume_files.borrow_mut().clear();
     }
@@ -441,17 +481,30 @@ impl UploadRegistry {
 // 2. MediaStreams
 // ---------------------------------------------------------------------------
 
+/// Validated complete attachment key `(peer, id, key_hash, size)` (`R35-P2-6`).
+type ValidatedAttachmentSize = (PublicKey, [u8; 16], [u8; 32], u64);
+
 /// Active service-worker media streams, bounded LRU plaintext chunk cache (zeroized on eviction or
 /// drop), and single-flight chunk download waiters.
 #[derive(Default)]
 pub(super) struct MediaStreams {
     /// Attachments playing as they are fetched, keyed by their `/media/<token>` URL token.
     streams: RefCell<HashMap<String, Stream>>,
-    /// Recently decrypted stream chunks, keyed by `(peer, id, key_hash, index)`, oldest first;
-    /// shared only across streams with matching peer, attachment ID, and key; zeroized on drop.
+    /// Recently decrypted stream chunks, keyed by `(peer, id, key_hash, size, index)`, oldest
+    /// first; shared only across streams with matching peer, attachment ID, key, and validated
+    /// declared size; zeroized on drop (`R35-P2-6`).
     decrypted: RefCell<VecDeque<(ChunkOf, DecryptedChunk)>>,
     /// Chunks currently being fetched by a stream, with waiters notified once loading finishes.
     loading: RefCell<HashMap<ChunkOf, Vec<oneshot::Sender<()>>>>,
+    /// Attachments whose complete kept chunk set has already been cryptographically verified
+    /// against `(peer, id, key_hash, size)` (`R35-P2-6`), avoiding repeated last-chunk decryption
+    /// on every range request.
+    validated_complete_sizes: RefCell<HashSet<ValidatedAttachmentSize>>,
+    /// Peer download receipts whose fallback persistence failed when the history entry was
+    /// missing, corrupt, or transiently unreadable, keyed by `(peer, index, clock, conv_gen)`,
+    /// retained until durably queued so subsequent decrypted-cache hits still repair them
+    /// (`R35-P3-3`).
+    pending_download_receipts: RefCell<HashSet<(PublicKey, u64, u64, u64)>>,
 }
 
 impl MediaStreams {
@@ -540,16 +593,85 @@ impl MediaStreams {
         self.loading.borrow_mut().remove(chunk_of);
     }
 
+    pub(super) fn is_complete_size_validated(
+        &self,
+        peer: &PublicKey,
+        id: &[u8; 16],
+        key_hash: &[u8; 32],
+        size: u64,
+    ) -> bool {
+        self.validated_complete_sizes
+            .borrow()
+            .contains(&(*peer, *id, *key_hash, size))
+    }
+
+    pub(super) fn mark_complete_size_validated(
+        &self,
+        peer: PublicKey,
+        id: [u8; 16],
+        key_hash: [u8; 32],
+        size: u64,
+    ) {
+        self.validated_complete_sizes
+            .borrow_mut()
+            .insert((peer, id, key_hash, size));
+    }
+
+    pub(super) fn record_pending_download_receipt(
+        &self,
+        peer: PublicKey,
+        index: u64,
+        clock: u64,
+        conv_gen: u64,
+    ) {
+        self.pending_download_receipts
+            .borrow_mut()
+            .insert((peer, index, clock, conv_gen));
+    }
+
+    pub(super) fn has_pending_download_receipt(
+        &self,
+        peer: &PublicKey,
+        index: u64,
+        clock: u64,
+        conv_gen: u64,
+    ) -> bool {
+        self.pending_download_receipts
+            .borrow()
+            .contains(&(*peer, index, clock, conv_gen))
+    }
+
+    pub(super) fn clear_pending_download_receipt(
+        &self,
+        peer: &PublicKey,
+        index: u64,
+        clock: u64,
+        conv_gen: u64,
+    ) {
+        self.pending_download_receipts
+            .borrow_mut()
+            .remove(&(*peer, index, clock, conv_gen));
+    }
+
     pub(super) fn remove_attachment_chunks(&self, peer: &PublicKey, id: &[u8; 16]) {
         self.decrypted
             .borrow_mut()
-            .retain(|((p, i, _, _), _)| !(p == peer && i == id));
+            .retain(|((p, i, _, _, _), _)| !(p == peer && i == id));
+        self.validated_complete_sizes
+            .borrow_mut()
+            .retain(|(p, i, _, _)| !(p == peer && i == id));
     }
 
     pub(super) fn remove_peer(&self, peer: &PublicKey) {
         self.decrypted
             .borrow_mut()
-            .retain(|((p, _, _, _), _)| p != peer);
+            .retain(|((p, _, _, _, _), _)| p != peer);
+        self.validated_complete_sizes
+            .borrow_mut()
+            .retain(|(p, _, _, _)| p != peer);
+        self.pending_download_receipts
+            .borrow_mut()
+            .retain(|(p, _, _, _)| p != peer);
         self.streams
             .borrow_mut()
             .retain(|_, stream| stream.fetching.peer != *peer);
@@ -559,6 +681,8 @@ impl MediaStreams {
         self.streams.borrow_mut().clear();
         self.decrypted.borrow_mut().clear();
         self.loading.borrow_mut().clear();
+        self.validated_complete_sizes.borrow_mut().clear();
+        self.pending_download_receipts.borrow_mut().clear();
     }
 
     #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -579,7 +703,7 @@ impl MediaStreams {
         self.decrypted
             .borrow()
             .iter()
-            .map(|((p, _, _, _), _)| *p)
+            .map(|((p, _, _, _, _), _)| *p)
             .collect()
     }
 
@@ -891,6 +1015,14 @@ pub(super) struct StartupFlow {
     /// `peer` (`R20-P2-2`), retained monotonically across the `"Allow classical"` consent dialog
     /// so the follow-up `ClaimBundle` rejects rolled-back or equivocating manifests.
     pending_new_chat_off_pins: RefCell<HashMap<PublicKey, (u64, [u8; 32])>>,
+    /// Monotonic epoch bumped whenever same-origin sign-in succeeds or an authenticated same-origin
+    /// RPC proves the session cookie (`R35-P2-9`), preventing stale pre-sign-in `403` responses
+    /// from re-latching sign-in waits or re-opening `Dialog::SignIn`.
+    origin_auth_epoch: Cell<u64>,
+    /// One-shot waiters notified immediately when `origin_auth_epoch` advances (`R35-P3-2`),
+    /// allowing paused-upload batches to launch remaining uploads on the first authenticated
+    /// `PushV2` during pre-upload outbox flush.
+    auth_probe_waiters: RefCell<Vec<oneshot::Sender<()>>>,
 }
 
 impl StartupFlow {
@@ -958,10 +1090,30 @@ impl StartupFlow {
         self.clock_skew_warned.set(false);
     }
 
+    pub(super) fn origin_auth_epoch(&self) -> u64 {
+        self.origin_auth_epoch.get()
+    }
+
+    pub(super) fn bump_origin_auth_epoch(&self) -> u64 {
+        let next = self.origin_auth_epoch.get().wrapping_add(1);
+        self.origin_auth_epoch.set(next);
+        for tx in self.auth_probe_waiters.borrow_mut().drain(..) {
+            let _ = tx.send(());
+        }
+        next
+    }
+
+    pub(super) fn wait_origin_auth_proven(&self) -> oneshot::Receiver<()> {
+        let (tx, rx) = oneshot::channel();
+        self.auth_probe_waiters.borrow_mut().push(tx);
+        rx
+    }
+
     pub(super) fn on_resume_after_sign_in(&self) {
         self.sign_in_flow.borrow_mut().reset_declined();
         self.publish_waits_sign_in.set(false);
         self.farewells_wait_sign_in.set(false);
+        self.bump_origin_auth_epoch();
     }
 
     pub(super) fn on_ask_sign_in(&self, current_dialog: Option<&Dialog>) -> Option<Dialog> {
@@ -1261,6 +1413,7 @@ impl StartupFlow {
         self.clock_skew_warned.set(false);
         *self.new_chat_feedback.borrow_mut() = None;
         self.pending_new_chat_off_pins.borrow_mut().clear();
+        self.auth_probe_waiters.borrow_mut().clear();
         self.cancel_active_submissions();
         // R25-P2-2: Drop any stale `in_flight_start_chat` from a locked/torn-down vault generation
         // so it cannot suppress `on_ask_sign_in_background` after a new vault unlocks.
@@ -1753,26 +1906,26 @@ mod tests {
         // Fill LRU cache up to CHUNKS_DECRYPTED_KEPT, touch index 0 so index 1 becomes oldest.
         for idx in 0..CHUNKS_DECRYPTED_KEPT as u32 {
             media.cache_decrypted(
-                (peer, id, hash, idx),
+                (peer, id, hash, 1024, idx),
                 Rc::new(Zeroizing::new(vec![idx as u8])),
             );
         }
         assert_eq!(
             media
-                .get_decrypted(&(peer, id, hash, 0))
+                .get_decrypted(&(peer, id, hash, 1024, 0))
                 .map(|c| c.as_slice().to_vec()),
             Some(vec![0])
         );
         // Inserting one more chunk evicts index 1 (not index 0, which was promoted to MRU).
         media.cache_decrypted(
-            (peer, id, hash, CHUNKS_DECRYPTED_KEPT as u32),
+            (peer, id, hash, 1024, CHUNKS_DECRYPTED_KEPT as u32),
             Rc::new(Zeroizing::new(vec![99])),
         );
-        assert!(media.get_decrypted(&(peer, id, hash, 0)).is_some());
-        assert!(media.get_decrypted(&(peer, id, hash, 1)).is_none());
+        assert!(media.get_decrypted(&(peer, id, hash, 1024, 0)).is_some());
+        assert!(media.get_decrypted(&(peer, id, hash, 1024, 1)).is_none());
 
         // Single-flight loading: first caller owns load, second waits and wakes on finish_loading.
-        let key = (peer, id, hash, 7);
+        let key = (peer, id, hash, 1024, 7);
         assert!(media.begin_or_wait_loading(key).is_none());
         let mut waiter = media
             .begin_or_wait_loading(key)
@@ -1785,11 +1938,11 @@ mod tests {
         );
 
         // Teardown clears cache and wakes any inflight waiters.
-        let key2 = (peer, id, hash, 8);
+        let key2 = (peer, id, hash, 1024, 8);
         assert!(media.begin_or_wait_loading(key2).is_none());
         let mut waiter2 = media.begin_or_wait_loading(key2).expect("waiter");
         media.clear_on_teardown();
-        assert!(media.get_decrypted(&(peer, id, hash, 0)).is_none());
+        assert!(media.get_decrypted(&(peer, id, hash, 1024, 0)).is_none());
         assert!(waiter2.try_recv().is_err());
     }
 

@@ -341,15 +341,15 @@ mod server {
             if !bool::from(matches) {
                 return Err(ErrorKind::InvalidSignature.into());
             }
-            if only_if_incomplete {
-                let _deleted = self
-                    .store
+            let deleted = if only_if_incomplete {
+                self.store
                     .delete_attachment_if_incomplete(&attachment.id)
-                    .await?;
+                    .await?
             } else {
                 self.store.delete_attachment(&attachment.id).await?;
-            }
-            Ok(DeleteAttachmentResponse {})
+                true
+            };
+            Ok(DeleteAttachmentResponse { deleted })
         }
     }
 
@@ -484,10 +484,11 @@ mod server {
                     .kind(),
                 ErrorKind::InvalidSignature
             );
-            server
+            let resp = server
                 .delete_attachment(delete(&delete_token))
                 .await
                 .unwrap();
+            assert!(resp.deleted);
             assert_eq!(
                 server.get_chunk(get(1)).await.unwrap_err().kind(),
                 ErrorKind::NotFound
@@ -508,7 +509,7 @@ mod server {
                 token: started.upload_token.clone(),
                 only_if_incomplete: false,
             };
-            server.delete_attachment(delete).await.unwrap();
+            assert!(server.delete_attachment(delete).await.unwrap().deleted);
 
             // R22-P2-8: `only_if_incomplete = true` preserves a completed attachment and deletes
             // an incomplete one, while still rejecting unauthorized tokens.
@@ -534,7 +535,7 @@ mod server {
                     .kind(),
                 ErrorKind::InvalidSignature
             );
-            server
+            let complete_resp = server
                 .delete_attachment(DeleteAttachmentRequest {
                     id: started_complete.id.clone(),
                     token: started_complete.upload_token.clone(),
@@ -542,6 +543,10 @@ mod server {
                 })
                 .await
                 .unwrap();
+            assert!(
+                !complete_resp.deleted,
+                "R35-P2-4: preserved complete attachment must report deleted = false"
+            );
             let got = server
                 .get_chunk(GetChunkRequest {
                     id: started_complete.id.clone(),
@@ -562,7 +567,7 @@ mod server {
                 })
                 .await
                 .unwrap();
-            server
+            let incomplete_resp = server
                 .delete_attachment(DeleteAttachmentRequest {
                     id: started_incomplete.id.clone(),
                     token: started_incomplete.upload_token.clone(),
@@ -570,6 +575,10 @@ mod server {
                 })
                 .await
                 .unwrap();
+            assert!(
+                incomplete_resp.deleted,
+                "R35-P2-4: deleted incomplete attachment must report deleted = true"
+            );
             assert_eq!(
                 server
                     .get_chunk(GetChunkRequest {

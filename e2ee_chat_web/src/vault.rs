@@ -1848,15 +1848,69 @@ fn upsert_upload_checkpoint(
     peer: &PublicKey,
     upload: &PendingUpload,
     revision: u64,
-) {
+) -> Result<()> {
     let cp = UploadCheckpoint::from_upload(peer, upload, revision);
     if let Some(existing) = checkpoints
         .iter_mut()
         .find(|c| c.peer.as_slice() == peer.as_slice() && c.id == upload.id)
     {
+        // R35-P1-1: Never allow a racing or stale save to roll back an upload's durable
+        // encryption or upload watermark, which could otherwise permit AES-GCM nonce reuse after
+        // reload.
+        if upload.encrypted < existing.encrypted || upload.uploaded < existing.uploaded {
+            return Err(Error::Corrupt(
+                "refused to roll back upload encryption checkpoint".into(),
+            ));
+        }
         *existing = cp;
     } else {
         checkpoints.push(cp);
+    }
+    Ok(())
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod upload_checkpoint_monotonic_tests {
+    use super::*;
+
+    #[test]
+    fn upsert_upload_checkpoint_rejects_encrypted_or_uploaded_rollback() {
+        let peer = PublicKey::from([0x11u8; 32]);
+        let mut checkpoints = Vec::new();
+        let mut upload = PendingUpload::default();
+        upload.id = vec![0x22u8; 16];
+        upload.upload_state = UPLOAD_STATE_ANNOUNCED;
+        upload.encrypted = 3;
+        upload.uploaded = 2;
+        upsert_upload_checkpoint(&mut checkpoints, &peer, &upload, 1).unwrap();
+        assert_eq!(checkpoints.len(), 1);
+        assert_eq!(checkpoints[0].encrypted, 3);
+        assert_eq!(checkpoints[0].uploaded, 2);
+
+        // Equal or advancing watermarks succeed.
+        upload.uploaded = 3;
+        upsert_upload_checkpoint(&mut checkpoints, &peer, &upload, 2).unwrap();
+        assert_eq!(checkpoints[0].uploaded, 3);
+        assert_eq!(checkpoints[0].revision, 2);
+
+        // Rolling back `encrypted` MUST be rejected without mutating existing checkpoint.
+        let mut stale_enc = upload.clone();
+        stale_enc.encrypted = 2;
+        assert!(matches!(
+            upsert_upload_checkpoint(&mut checkpoints, &peer, &stale_enc, 3),
+            Err(Error::Corrupt(_))
+        ));
+        assert_eq!(checkpoints[0].encrypted, 3);
+        assert_eq!(checkpoints[0].revision, 2);
+
+        // Rolling back `uploaded` MUST also be rejected.
+        let mut stale_up = upload.clone();
+        stale_up.uploaded = 2;
+        assert!(matches!(
+            upsert_upload_checkpoint(&mut checkpoints, &peer, &stale_up, 4),
+            Err(Error::Corrupt(_))
+        ));
+        assert_eq!(checkpoints[0].uploaded, 3);
     }
 }
 
@@ -2848,13 +2902,16 @@ impl Vault {
         }
         let mut next_checkpoints = self.upload_checkpoints.borrow().clone();
         remove_upload_checkpoint(&mut next_checkpoints, peer, old_id);
-        if let Some(new_upload) = new_upload {
-            upsert_upload_checkpoint(
+        if let Some(new_upload) = new_upload
+            && let Err(e) = upsert_upload_checkpoint(
                 &mut next_checkpoints,
                 peer,
                 new_upload,
                 next_header.revision,
-            );
+            )
+        {
+            let _ = transaction.abort();
+            return Err(e);
         }
 
         let sealed_state = match self.prepare_state_for_commit(
@@ -2963,7 +3020,7 @@ impl Vault {
             let mut next_checkpoints = self.upload_checkpoints.borrow().clone();
             let sealed_upload = match upload {
                 Some(pending) => {
-                    upsert_upload_checkpoint(&mut next_checkpoints, peer, pending, next.revision);
+                    upsert_upload_checkpoint(&mut next_checkpoints, peer, pending, next.revision)?;
                     Some(self.seal_record(
                         &upload_aad(peer, &pending.id, self.record_epoch, next.revision),
                         pending,
