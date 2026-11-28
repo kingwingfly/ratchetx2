@@ -962,10 +962,12 @@ impl<V: VaultStore> Engine<V> {
                 return false;
             }
         }
-        // R28-P2-2: Promote `UPLOAD_STATE_WAITING` uploads once cross-tab sign-in is proven by an
-        // authenticated RPC (or `GET /auth` above) so waiting uploads and messages queued behind
-        // them unblock without requiring an explicit in-tab `sign_in()` / `signed_in()` call.
-        if self.uploads.start_waiting_needed() {
+        // R28-P2-2 + R31-P2-1: Promote `UPLOAD_STATE_WAITING` uploads once cross-tab sign-in is
+        // proven by an authenticated RPC (or `GET /auth` above), and ONLY when no sign-in wait
+        // remains latched (`!waiting_uploads_wait_sign_in`), so transient offline/IDB failures
+        // during signed-out interactive Resume never send redundant 403s or rewrite post-reload
+        // waiting cards before sign-in succeeds.
+        if self.uploads.start_waiting_needed() && !self.uploads.waiting_uploads_wait_sign_in() {
             active |= self.start_waiting_uploads().await;
             if !self.is_live(vgen) {
                 return false;

@@ -36887,3 +36887,520 @@ fn r30_round30_web_engine_regressions() {
         );
     });
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn r31_round31_web_engine_regressions() {
+    use super::WAITS_SIGN_IN;
+    use crate::content::AttachmentPointer;
+    use crate::glue::MediaRange;
+    use crate::state::UploadState;
+    use leptos::prelude::WithUntracked;
+    use prost::Message as _;
+    use session::attachment::encrypt_chunk;
+    use std::sync::Arc;
+
+    let _guard = crate::transport::mock_fetch(|_s, _p, _b| Ok((200, vec![])));
+    let mut pool = futures::executor::LocalPool::new();
+    let signed_in_json = br#"{"subject":"member","expires":9999999999999}"#;
+
+    // Part 1 (R31-P2-1):
+    // When `waiting_uploads_wait_sign_in` AND `start_waiting_needed` are both true (e.g. user
+    // clicked Resume while signed out & offline/IDB-errored):
+    // 1a. `Engine::sync()` checks `GET /auth`, sees signed-out `{}`, and must NOT invoke
+    //     `start_waiting_uploads()`, must NOT send `StartUpload`, must keep
+    //     `waiting_uploads_wait_sign_in == true`, and must NOT rewrite post-reload waiting cards.
+    // 1b. Direct `start_waiting_uploads()` on transient `vault.uploads(None)` failure preserves
+    //     prior `waiting_uploads_wait_sign_in == true` alongside `start_waiting_needed == true`.
+    // 1c. Once cross-tab sign-in succeeds (`GET /auth` returns valid `SignIn`), the very next
+    //     `sync()` clears `waiting_uploads_wait_sign_in`, runs `start_waiting_uploads()`, and
+    //     updates the post-reload waiting card to `"choose the file again to upload"`.
+    pool.run_until(async {
+        let (eng, peer, _) = established_engine_on_localhost().await;
+        eng.startup.set_can_sign_in_here(true);
+        let id_mem = [0x11u8; 16];
+        let id_reloaded = [0x22u8; 16];
+        let src_mem = super::attachments::ChunkSource::Bytes {
+            name: "r31_mem.bin".into(),
+            mime: "application/octet-stream".into(),
+            data: Arc::new(vec![0x33u8; 32]),
+        };
+        let (p_mem, p_reloaded) = {
+            let mut guard = eng.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            let make_waiting = |id: [u8; 16], name: &str, hist_idx: u64| {
+                let mut p = crate::vault::PendingUpload::default();
+                p.id = id.to_vec();
+                p.name = name.into();
+                p.mime = "application/octet-stream".into();
+                p.size = 32;
+                p.history_index = hist_idx;
+                p.upload_state = crate::vault::UPLOAD_STATE_WAITING;
+                p
+            };
+            let h1 = inner.contact(&peer).unwrap().state.history_len;
+            let p1 = make_waiting(id_mem, "r31_mem.bin", h1);
+            let ptr1 = AttachmentPointer {
+                id: vec![],
+                key: vec![],
+                size: p1.size,
+                name: p1.name.clone(),
+                mime: p1.mime.clone(),
+                expires: 0,
+            };
+            inner.add_waiting_upload(&peer, ptr1, &p1).await.unwrap();
+            let h2 = inner.contact(&peer).unwrap().state.history_len;
+            let p2 = make_waiting(id_reloaded, "r31_reloaded.bin", h2);
+            let ptr2 = AttachmentPointer {
+                id: vec![],
+                key: vec![],
+                size: p2.size,
+                name: p2.name.clone(),
+                mime: p2.mime.clone(),
+                expires: 0,
+            };
+            inner.add_waiting_upload(&peer, ptr2, &p2).await.unwrap();
+            (p1, p2)
+        };
+        eng.uploads.insert_file(
+            (peer, id_mem, super::attachment_key_hash(&[])),
+            src_mem,
+        );
+        eng.show_upload(&peer, &p_mem, UploadState::Paused(WAITS_SIGN_IN.to_string()));
+        eng.show_upload(
+            &peer,
+            &p_reloaded,
+            UploadState::Paused("choose the file again, then sign in to the server".into()),
+        );
+        eng.uploads.set_waiting_uploads_wait_sign_in(true);
+        eng.uploads.mark_start_waiting_needed();
+
+        // 1a: Signed-out `sync()` must NOT call `start_waiting_uploads()` / `StartUpload`.
+        let start_hits = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        {
+            let sh = start_hits.clone();
+            let _mock = crate::transport::mock_fetch(move |_s, path, _b| {
+                if path == "/auth" {
+                    return Ok((200, b"{}".to_vec()));
+                }
+                if path.ends_with("/StartUpload") {
+                    sh.set(sh.get() + 1);
+                    return Ok((403, br#"{"code":"permission_denied"}"#.to_vec()));
+                }
+                if path.ends_with("/GetServerInfo") {
+                    return Ok((
+                        200,
+                        protocol::handshake_v2::GetServerInfoResponse {
+                            server_id: "localhost".into(),
+                            pq_enabled: true,
+                            supported_suites: vec![1, 2],
+                            pq_ratchet_supported: true,
+                        }
+                        .encode_to_vec(),
+                    ));
+                }
+                if path.ends_with("/ListInitialMessages") {
+                    return Ok((
+                        200,
+                        protocol::handshake_v2::ListInitialMessagesResponse::default()
+                            .encode_to_vec(),
+                    ));
+                }
+                if path.ends_with("/FetchSigned") {
+                    return Ok((
+                        200,
+                        protocol::mailbox_v2::FetchSignedResponse::default().encode_to_vec(),
+                    ));
+                }
+                Ok((403, br#"{"code":"permission_denied"}"#.to_vec()))
+            });
+            eng.sync().await;
+        }
+        assert_eq!(
+            start_hits.get(),
+            0,
+            "R31-P2-1: sync() must not call StartUpload while waiting_uploads_wait_sign_in is still latched"
+        );
+        assert!(
+            eng.uploads.waiting_uploads_wait_sign_in() && eng.has_latched_sign_in_wait(),
+            "R31-P2-1: waiting_uploads_wait_sign_in must remain latched after signed-out sync()"
+        );
+        let reloaded_card = eng.ui.uploads.with_untracked(|u| {
+            u.iter()
+                .find(|item| item.id == id_reloaded)
+                .map(|item| item.state.clone())
+        });
+        assert_eq!(
+            reloaded_card,
+            Some(UploadState::Paused(
+                "choose the file again, then sign in to the server".into()
+            )),
+            "R31-P2-1: signed-out sync() must not rewrite post-reload waiting card"
+        );
+
+        // 1b: Direct `start_waiting_uploads()` failing on `vault.uploads(None)` preserves
+        // `waiting_uploads_wait_sign_in == true` alongside `start_waiting_needed == true`.
+        {
+            let guard = eng.inner.lock().await;
+            guard.as_ref().unwrap().vault.fail_uploads_list.set(true);
+        }
+        assert!(!eng.start_waiting_uploads().await);
+        {
+            let guard = eng.inner.lock().await;
+            guard.as_ref().unwrap().vault.fail_uploads_list.set(false);
+        }
+        assert!(
+            eng.uploads.waiting_uploads_wait_sign_in() && eng.uploads.start_waiting_needed(),
+            "R31-P2-1: vault.uploads(None) failure must preserve prior waiting_uploads_wait_sign_in"
+        );
+
+        // 1c: Cross-tab sign-in via `GET /auth` unlatches and runs `start_waiting_uploads()`.
+        let start_hits_after = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        {
+            let sh = start_hits_after.clone();
+            let _mock = crate::transport::mock_fetch(move |_s, path, _b| {
+                if path == "/auth" {
+                    return Ok((200, signed_in_json.to_vec()));
+                }
+                if path.ends_with("/StartUpload") {
+                    sh.set(sh.get() + 1);
+                    return Ok((
+                        429,
+                        br#"{"code":"resource_exhausted","message":"quota full"}"#.to_vec(),
+                    ));
+                }
+                if path.ends_with("/GetServerInfo") {
+                    return Ok((
+                        200,
+                        protocol::handshake_v2::GetServerInfoResponse {
+                            server_id: "localhost".into(),
+                            pq_enabled: true,
+                            supported_suites: vec![1, 2],
+                            pq_ratchet_supported: true,
+                        }
+                        .encode_to_vec(),
+                    ));
+                }
+                if path.ends_with("/ListInitialMessages") {
+                    return Ok((
+                        200,
+                        protocol::handshake_v2::ListInitialMessagesResponse::default()
+                            .encode_to_vec(),
+                    ));
+                }
+                if path.ends_with("/FetchSigned") {
+                    return Ok((
+                        200,
+                        protocol::mailbox_v2::FetchSignedResponse::default().encode_to_vec(),
+                    ));
+                }
+                Ok((200, vec![]))
+            });
+            eng.sync().await;
+        }
+        assert_eq!(start_hits_after.get(), 1);
+        assert!(!eng.uploads.waiting_uploads_wait_sign_in());
+        let reloaded_after = eng.ui.uploads.with_untracked(|u| {
+            u.iter()
+                .find(|item| item.id == id_reloaded)
+                .map(|item| item.state.clone())
+        });
+        assert_eq!(
+            reloaded_after,
+            Some(UploadState::Paused("choose the file again to upload".into())),
+            "R31-P2-1: post-reload waiting card must transition once cross-tab sign-in succeeds"
+        );
+    });
+
+    // Part 2 (R31-P3-1):
+    // Removing the last `awaits_upload` outbox item via `Engine::fail_waiting` or
+    // `Engine::handle_rekey_session_error` reconciles `waiting_uploads_wait_sign_in` and
+    // `start_waiting_needed` so `has_latched_sign_in_wait()` returns `false`.
+    pool.run_until(async {
+        let (eng, peer, _) = established_engine_on_localhost().await;
+        eng.startup.set_can_sign_in_here(true);
+        let cgen = {
+            let guard = eng.inner.lock().await;
+            guard
+                .as_ref()
+                .unwrap()
+                .contacts
+                .iter()
+                .find(|c| c.peer == peer)
+                .unwrap()
+                .state
+                .conversation_gen
+        };
+        let src = super::attachments::ChunkSource::Bytes {
+            name: "r31_fail_waiting.bin".into(),
+            mime: "application/octet-stream".into(),
+            data: Arc::new(vec![0x44u8; 16]),
+        };
+        eng.wait_for_sign_in(peer, cgen, src.clone()).await.unwrap();
+        eng.uploads.mark_start_waiting_needed();
+        assert!(eng.uploads.waiting_uploads_wait_sign_in());
+        {
+            let mut guard = eng.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            let idx = inner.contact(&peer).unwrap().state.outbox[0].history_index;
+            eng.fail_waiting(inner, &peer, idx).await.unwrap();
+        }
+        assert!(
+            !eng.uploads.waiting_uploads_wait_sign_in()
+                && !eng.uploads.start_waiting_needed()
+                && !eng.has_latched_sign_in_wait(),
+            "R31-P3-1: Engine::fail_waiting on last awaits_upload item must clear waiting upload flags"
+        );
+
+        // Now verify `handle_rekey_session_error` with `InvalidKeys` clears latched flags too.
+        eng.wait_for_sign_in(peer, cgen, src).await.unwrap();
+        eng.uploads.mark_start_waiting_needed();
+        assert!(eng.uploads.waiting_uploads_wait_sign_in());
+        {
+            let vgen = eng.vault_gen();
+            let mut guard = eng.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            let clock = inner.client.clock().clone();
+            let mut deletes = Vec::new();
+            let _ = eng
+                .handle_rekey_session_error(
+                    vgen,
+                    inner,
+                    &peer,
+                    &clock,
+                    session::Error::new(session::ErrorKind::InvalidKeys, "bad peer key"),
+                    &mut deletes,
+                    false,
+                )
+                .await
+                .unwrap();
+        }
+        assert!(
+            !eng.uploads.waiting_uploads_wait_sign_in()
+                && !eng.uploads.start_waiting_needed()
+                && !eng.has_latched_sign_in_wait(),
+            "R31-P3-1: handle_rekey_session_error must reconcile waiting upload flags after failing awaits_upload items"
+        );
+    });
+
+    // Part 3 (R31-P3-2):
+    // Permanent `Error::Corrupt` on `vault.upload` or `vault.entry` — as well as missing
+    // (`Ok(None)`) placeholder `HistoryEntry` — inside `start_waiting` settles the `awaits_upload`
+    // outbox item, forgets the broken upload, removes its card, clears waiting-upload flags, and
+    // NEVER arms `start_waiting_needed`.
+    pool.run_until(async {
+        let (eng, peer, _) = established_engine_on_localhost().await;
+        eng.startup.set_can_sign_in_here(true);
+        let cgen = {
+            let guard = eng.inner.lock().await;
+            guard
+                .as_ref()
+                .unwrap()
+                .contacts
+                .iter()
+                .find(|c| c.peer == peer)
+                .unwrap()
+                .state
+                .conversation_gen
+        };
+        let src = super::attachments::ChunkSource::Bytes {
+            name: "r31_corrupt.bin".into(),
+            mime: "application/octet-stream".into(),
+            data: Arc::new(vec![0x55u8; 24]),
+        };
+
+        // 3a: Corrupt `PendingUpload` record.
+        eng.wait_for_sign_in(peer, cgen, src.clone()).await.unwrap();
+        let id_a = eng.ui.uploads.with_untracked(|u| u.first().unwrap().id);
+        {
+            let guard = eng.inner.lock().await;
+            *guard
+                .as_ref()
+                .unwrap()
+                .vault
+                .corrupt_upload_id
+                .borrow_mut() = Some(id_a);
+        }
+        assert!(eng.start_waiting(peer, id_a, src.clone()).await.is_err());
+        {
+            let guard = eng.inner.lock().await;
+            *guard
+                .as_ref()
+                .unwrap()
+                .vault
+                .corrupt_upload_id
+                .borrow_mut() = None;
+            assert!(
+                guard
+                    .as_ref()
+                    .unwrap()
+                    .contacts
+                    .iter()
+                    .find(|c| c.peer == peer)
+                    .unwrap()
+                    .state
+                    .outbox
+                    .is_empty(),
+                "R31-P3-2(3a): corrupt PendingUpload must settle awaits_upload outbox head"
+            );
+        }
+        assert!(
+            !eng.uploads.start_waiting_needed()
+                && !eng.uploads.waiting_uploads_wait_sign_in()
+                && eng.ui.uploads.with_untracked(|u| u.is_empty()),
+            "R31-P3-2(3a): corrupt PendingUpload must remove card and must NOT arm start_waiting_needed"
+        );
+
+        // 3b: Corrupt placeholder `HistoryEntry`.
+        eng.wait_for_sign_in(peer, cgen, src.clone()).await.unwrap();
+        let id_b = eng.ui.uploads.with_untracked(|u| u.first().unwrap().id);
+        let hist_b = {
+            let guard = eng.inner.lock().await;
+            let inner = guard.as_ref().unwrap();
+            let idx = inner
+                .contacts
+                .iter()
+                .find(|c| c.peer == peer)
+                .unwrap()
+                .state
+                .outbox[0]
+                .history_index;
+            inner.vault.corrupt_read_at.set(Some(idx));
+            idx
+        };
+        assert!(eng.start_waiting(peer, id_b, src.clone()).await.is_err());
+        {
+            let guard = eng.inner.lock().await;
+            let inner = guard.as_ref().unwrap();
+            inner.vault.corrupt_read_at.set(None);
+            assert!(
+                inner
+                    .contacts
+                    .iter()
+                    .find(|c| c.peer == peer)
+                    .unwrap()
+                    .state
+                    .outbox
+                    .is_empty(),
+                "R31-P3-2(3b): corrupt HistoryEntry #{hist_b} must settle awaits_upload outbox head"
+            );
+        }
+        assert!(
+            !eng.uploads.start_waiting_needed()
+                && !eng.uploads.waiting_uploads_wait_sign_in()
+                && eng.ui.uploads.with_untracked(|u| u.is_empty()),
+            "R31-P3-2(3b): corrupt HistoryEntry must remove card and must NOT arm start_waiting_needed"
+        );
+
+        // 3c: Missing (`Ok(None)`) placeholder `HistoryEntry`.
+        eng.wait_for_sign_in(peer, cgen, src.clone()).await.unwrap();
+        let id_c = eng.ui.uploads.with_untracked(|u| u.first().unwrap().id);
+        {
+            let guard = eng.inner.lock().await;
+            let inner = guard.as_ref().unwrap();
+            let idx = inner
+                .contacts
+                .iter()
+                .find(|c| c.peer == peer)
+                .unwrap()
+                .state
+                .outbox[0]
+                .history_index;
+            inner.vault.entries.borrow_mut().remove(&(peer, idx));
+        }
+        assert!(eng.start_waiting(peer, id_c, src).await.is_err());
+        {
+            let guard = eng.inner.lock().await;
+            let inner = guard.as_ref().unwrap();
+            assert!(
+                inner
+                    .contacts
+                    .iter()
+                    .find(|c| c.peer == peer)
+                    .unwrap()
+                    .state
+                    .outbox
+                    .is_empty(),
+                "R31-P3-2(3c): missing HistoryEntry must settle awaits_upload outbox head"
+            );
+        }
+        assert!(
+            !eng.uploads.start_waiting_needed()
+                && !eng.uploads.waiting_uploads_wait_sign_in()
+                && eng.ui.uploads.with_untracked(|u| u.is_empty()),
+            "R31-P3-2(3c): missing HistoryEntry must remove card and must NOT arm start_waiting_needed"
+        );
+    });
+
+    // Part 4 (R31-P3-3):
+    // Cached `ChunkSource` preview (`fetch_attachment`/`media`) and streaming (`load_stream_chunk`/
+    // `media_range`) validate size / `expected_chunk_len`, evict stale/changed handles, and fall
+    // back cleanly to kept vault chunks.
+    pool.run_until(async {
+        let (eng, peer, _) = established_engine_on_localhost().await;
+        let id = [0xABu8; 16];
+        let key = [0xCDu8; session::attachment::KEY_LENGTH];
+        let mut plain = b"OggS".to_vec();
+        plain.extend_from_slice(&[0x77u8; 28]);
+        assert_eq!(plain.len(), 32);
+        let ct0 = encrypt_chunk(&key, &id, 0, true, &plain);
+        {
+            let guard = eng.inner.lock().await;
+            guard
+                .as_ref()
+                .unwrap()
+                .vault
+                .chunks
+                .borrow_mut()
+                .insert((peer, id.to_vec(), 0), ct0);
+        }
+        let pointer = AttachmentPointer {
+            id: id.to_vec(),
+            key: key.to_vec(),
+            size: plain.len() as u64,
+            name: "r31_fallback.ogg".into(),
+            mime: "audio/ogg".into(),
+            expires: 0,
+        };
+        let key_hash = super::attachment_key_hash(&key);
+        let truncated_src = super::attachments::ChunkSource::Bytes {
+            name: "r31_fallback.ogg".into(),
+            mime: "audio/ogg".into(),
+            data: Arc::new(b"short".to_vec()),
+        };
+
+        // 4a: `media` (`fetch_attachment`) detects size mismatch, evicts stale handle, and falls
+        // back to kept vault chunk.
+        eng.uploads
+            .insert_file((peer, id, key_hash), truncated_src.clone());
+        assert!(eng.has_file(&peer, &id));
+        let fetched = eng
+            .media(peer, 1, pointer.clone(), 0, &|| true)
+            .await
+            .expect("R31-P3-3(4a): media must fall back to kept vault chunk")
+            .expect("R31-P3-3(4a): media must return attachment");
+        assert_eq!(fetched.data.as_slice(), plain.as_slice());
+        assert!(
+            !eng.has_file(&peer, &id),
+            "R31-P3-3(4a): fetch_attachment must evict stale mismatched ChunkSource"
+        );
+
+        // 4b: `media_range` (`load_stream_chunk`) detects size mismatch, evicts stale handle, and
+        // falls back to kept vault chunk without caching truncated bytes or returning HTTP 502.
+        eng.uploads.insert_file((peer, id, key_hash), truncated_src);
+        assert!(eng.has_file(&peer, &id));
+        let url = eng.stream(peer, 1, &pointer, 0).await.unwrap();
+        let tok = url.strip_prefix("/media/").unwrap();
+        let (_, _, _, streamed) = eng
+            .media_range(tok, &MediaRange::Whole, &|| false)
+            .await
+            .ok()
+            .expect("R31-P3-3(4b): media_range must fall back to kept vault chunk");
+        assert_eq!(streamed, plain);
+        assert!(
+            !eng.has_file(&peer, &id),
+            "R31-P3-3(4b): load_stream_chunk must evict stale mismatched ChunkSource"
+        );
+        eng.end_stream(&url);
+    });
+}

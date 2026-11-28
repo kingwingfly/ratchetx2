@@ -2801,7 +2801,7 @@ impl<V: VaultStore> Engine<V> {
     /// during outbox rekey into [`RekeyOutcome`] while holding `inner` (after rolling back any
     /// in-memory mutations).
     #[allow(clippy::too_many_arguments)]
-    async fn handle_rekey_session_error(
+    pub(super) async fn handle_rekey_session_error(
         &self,
         vgen: u64,
         inner: &mut Inner<V>,
@@ -2827,6 +2827,7 @@ impl<V: VaultStore> Engine<V> {
             if !self.is_live(vgen) {
                 return Ok(RekeyOutcome::Aborted);
             }
+            self.reconcile_waiting_upload_flags(inner);
             if !failed_indices.is_empty() {
                 self.ui
                     .notify(format!("messages could not be sent: {reason}"));
@@ -3765,6 +3766,7 @@ impl<V: VaultStore> Engine<V> {
             })
             .await?;
         self.release(peer, index);
+        self.reconcile_waiting_upload_flags(inner);
         self.show_changes(inner, peer, &changed);
         Ok(())
     }

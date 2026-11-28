@@ -1,6 +1,6 @@
 //! Range requests and decrypted chunk caching for streaming media.
 
-use super::attachments::{FetchError, Fetching, Waiter, read_chunk};
+use super::attachments::{FetchError, Fetching, Waiter, expected_chunk_len, read_chunk};
 use super::{ChunkOf, DecryptedChunk, Engine, VaultStore};
 use crate::content::AttachmentPointer;
 use crate::glue::{self, MediaError, MediaRange, MediaRequest};
@@ -237,11 +237,32 @@ impl<V: VaultStore> Engine<V> {
         fetching: &Fetching,
         aborted: &dyn Fn() -> bool,
     ) -> Result<Option<(DecryptedChunk, bool)>, String> {
-        let file = self
-            .uploads
-            .get_file(&(fetching.peer, fetching.id, fetching.key_hash));
-        let (plaintext, fetched) = match file {
-            Some(file) => (read_chunk(&file, index, fetching.size).await?, false),
+        let cached_chunk = if let Some(file) =
+            self.uploads
+                .get_file(&(fetching.peer, fetching.id, fetching.key_hash))
+        {
+            let expected = expected_chunk_len(fetching.size, index, fetching.chunks);
+            let valid = if file.size() == fetching.size && expected.is_some() {
+                read_chunk(&file, index, fetching.size)
+                    .await
+                    .ok()
+                    .filter(|bytes| Some(bytes.len()) == expected)
+            } else {
+                None
+            };
+            if valid.is_none() {
+                // R31-P3-3: Cached handle is unreadable or changed size on disk; evict it and fall
+                // back to kept vault/server chunks instead of returning HTTP 502 or caching a
+                // short chunk in `self.media`.
+                self.uploads
+                    .remove_attachment_files(&fetching.peer, &fetching.id);
+            }
+            valid
+        } else {
+            None
+        };
+        let (plaintext, fetched) = match cached_chunk {
+            Some(plaintext) => (plaintext, false),
             None => {
                 let plays = || !aborted() && self.media.contains_stream(token);
                 match self.chunk(fetching, index, Waiter::Chat(&plays)).await {

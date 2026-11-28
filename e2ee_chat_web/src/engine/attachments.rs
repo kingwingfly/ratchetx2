@@ -677,7 +677,7 @@ impl<V: VaultStore> Engine<V> {
     pub(super) async fn start_waiting_uploads(self: &Rc<Self>) -> bool {
         let vgen = self.vault_gen();
         let _ = self.uploads.take_start_waiting_needed();
-        self.uploads.set_waiting_uploads_wait_sign_in(false);
+        let had_wait = self.uploads.set_waiting_uploads_wait_sign_in(false);
         let waiting = {
             let guard = self.lock_inner().await;
             if !self.is_live(vgen) {
@@ -689,10 +689,13 @@ impl<V: VaultStore> Engine<V> {
             match inner.vault.uploads(None).await {
                 Ok(uploads) => uploads,
                 Err(e) => {
-                    // R29-P2-1: Always re-arm `start_waiting_needed` on transient IDB read failure
-                    // (even for direct `sign_in()` / `signed_in()` callers) so future `sync()`
-                    // rounds retry without waking in a tight loop.
+                    // R29-P2-1 + R31-P2-1: Re-arm `start_waiting_needed` (and preserve any prior
+                    // `waiting_uploads_wait_sign_in` latch) on transient IDB read failure so future
+                    // `sync()` rounds retry without dropping sign-in gating.
                     if self.is_live(vgen) {
+                        if had_wait {
+                            self.uploads.set_waiting_uploads_wait_sign_in(true);
+                        }
                         self.uploads.mark_start_waiting_needed();
                         self.ui.notify(describe(&e));
                     }
@@ -778,10 +781,12 @@ impl<V: VaultStore> Engine<V> {
                                         })
                                 })
                         }),
-                        Err(_) => {
-                            // R30-P3-1: Re-arm `start_waiting_needed` on transient IDB read error
-                            // so post-reload waiting cards still transition once IDB recovers.
-                            if self.is_live(vgen) {
+                        Err(e) => {
+                            // R30-P3-1 + R31-P3-2: Re-arm `start_waiting_needed` on transient IDB
+                            // read error (excluding permanent corruption) so post-reload waiting
+                            // cards still transition once IDB recovers without spinning on corrupt
+                            // records.
+                            if self.is_live(vgen) && !matches!(e, crate::vault::Error::Corrupt(_)) {
                                 self.uploads.mark_start_waiting_needed();
                             }
                             false
@@ -814,6 +819,38 @@ impl<V: VaultStore> Engine<V> {
             .map(|_| ())
     }
 
+    /// Settle a `UPLOAD_STATE_WAITING` upload whose placeholder `HistoryEntry` is missing or
+    /// permanently corrupt so it neither loops `start_waiting_needed` nor wedges the peer's outbox
+    /// and upload card on `WAITS_SIGN_IN` (`R31-P3-2`).
+    async fn settle_unpromotable_waiting_upload_locked(
+        &self,
+        vgen: u64,
+        inner: &mut Inner<V>,
+        peer: &PublicKey,
+        kept: &PendingUpload,
+        waiting: [u8; 16],
+        err: &str,
+    ) -> bool {
+        let settled = self
+            .fail_outbox_and_forget_upload(vgen, inner, peer, kept.history_index, &waiting, false)
+            .await
+            .is_ok();
+        if self.is_live(vgen) {
+            self.uploads.remove_attachment_files(peer, &waiting);
+            if settled {
+                self.uploads.mark_cancelled(waiting);
+                self.remove_attachment_caches(peer, &waiting);
+                self.ui
+                    .uploads
+                    .update(|uploads| uploads.retain(|u| u.id != waiting));
+                self.reconcile_waiting_upload_flags(inner);
+            } else if !self.is_cancelled(&waiting) {
+                self.show_upload(peer, kept, UploadState::Paused(err.to_string()));
+            }
+        }
+        settled
+    }
+
     async fn start_waiting_with_mode(
         self: &Rc<Self>,
         peer: PublicKey,
@@ -832,10 +869,73 @@ impl<V: VaultStore> Engine<V> {
                 Ok(Some(pending)) if !pending.has_started_state() => pending,
                 Ok(_) => return Ok(false),
                 Err(e) => {
-                    // R30-P3-2: Update any matching waiting card away from stale `WAITS_SIGN_IN`,
-                    // retain `file` for seamless retry, and unconditionally re-arm
-                    // `start_waiting_needed` so future `sync()` rounds retry on IDB recovery.
                     let err = describe(&e);
+                    if matches!(e, crate::vault::Error::Corrupt(_)) {
+                        // R31-P3-2: Permanent upload record corruption cannot succeed on retry;
+                        // settle any matching `awaits_upload` outbox head + forget the corrupt
+                        // record without arming `start_waiting_needed`.
+                        let cp_idx = inner
+                            .vault
+                            .tracked_upload_checkpoints(Some(&peer))
+                            .into_iter()
+                            .find_map(|cp| {
+                                (cp.id.as_slice() == waiting.as_slice()).then_some(cp.history_index)
+                            });
+                        let matching_idx = inner.contact(&peer).and_then(|c| {
+                            let by_att = c.state.outbox.iter().find_map(|o| {
+                                (o.awaits_upload
+                                    && o.attachment_id.as_slice() == waiting.as_slice())
+                                .then_some(o.history_index)
+                            });
+                            by_att.or_else(|| {
+                                let cp_idx = cp_idx?;
+                                c.state.outbox.iter().find_map(|o| {
+                                    (o.awaits_upload && o.history_index == cp_idx)
+                                        .then_some(o.history_index)
+                                })
+                            })
+                        });
+                        let settled = if let Some(history_index) = matching_idx {
+                            self.fail_outbox_and_forget_upload(
+                                vgen,
+                                inner,
+                                &peer,
+                                history_index,
+                                &waiting,
+                                false,
+                            )
+                            .await
+                            .is_ok()
+                        } else {
+                            inner.vault.forget_upload(&peer, &waiting).await.is_ok()
+                        };
+                        if self.is_live(vgen) {
+                            self.uploads.remove_attachment_files(&peer, &waiting);
+                            if settled {
+                                self.uploads.mark_cancelled(waiting);
+                                self.remove_attachment_caches(&peer, &waiting);
+                                self.ui
+                                    .uploads
+                                    .update(|uploads| uploads.retain(|u| u.id != waiting));
+                                self.reconcile_waiting_upload_flags(inner);
+                                drop(guard);
+                                self.wake();
+                            } else if !self.is_cancelled(&waiting) {
+                                self.ui.uploads.update(|uploads| {
+                                    if let Some(u) = uploads
+                                        .iter_mut()
+                                        .find(|u| u.peer == peer && u.id == waiting)
+                                    {
+                                        u.state = UploadState::Paused(err.clone());
+                                    }
+                                });
+                            }
+                        }
+                        return Err(err);
+                    }
+                    // R30-P3-2: Update any matching waiting card away from stale `WAITS_SIGN_IN`,
+                    // retain `file` for seamless retry, and re-arm `start_waiting_needed` on
+                    // transient storage errors so future `sync()` rounds retry on IDB recovery.
                     if self.is_live(vgen) && !self.is_cancelled(&waiting) {
                         self.uploads
                             .insert_file((peer, waiting, attachment_key_hash(&[])), file);
@@ -884,9 +984,36 @@ impl<V: VaultStore> Engine<V> {
                     .map_err(|e| describe(&e));
             }
             // Validate the waiting message and contact BEFORE allocating a server upload so a
-            // missing history entry cannot orphan a server upload or a `started = true` record.
-            let entry_exists = match inner.vault.entry(&peer, kept.history_index).await {
-                Ok(opt) => opt.is_some(),
+            // missing or permanently corrupt history entry cannot orphan a server upload, wedge
+            // the outbox, or loop `start_waiting_needed` (`R31-P3-2`).
+            match inner.vault.entry(&peer, kept.history_index).await {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    let err = "its message is gone".to_string();
+                    let settled = self
+                        .settle_unpromotable_waiting_upload_locked(
+                            vgen, inner, &peer, &kept, waiting, &err,
+                        )
+                        .await;
+                    drop(guard);
+                    if settled && self.is_live(vgen) {
+                        self.wake();
+                    }
+                    return Err(err);
+                }
+                Err(e) if matches!(e, crate::vault::Error::Corrupt(_)) => {
+                    let err = describe(&e);
+                    let settled = self
+                        .settle_unpromotable_waiting_upload_locked(
+                            vgen, inner, &peer, &kept, waiting, &err,
+                        )
+                        .await;
+                    drop(guard);
+                    if settled && self.is_live(vgen) {
+                        self.wake();
+                    }
+                    return Err(err);
+                }
                 Err(e) => {
                     let err = describe(&e);
                     if self.is_live(vgen) && !self.is_cancelled(&waiting) {
@@ -897,9 +1024,6 @@ impl<V: VaultStore> Engine<V> {
                     }
                     return Err(err);
                 }
-            };
-            if !entry_exists {
-                return Err("its message is gone".into());
             }
             let Some(contact) = inner.contact(&peer) else {
                 return Err("no such chat".into());
@@ -1005,29 +1129,53 @@ impl<V: VaultStore> Engine<V> {
                     outgoing.history_index == kept.history_index && outgoing.awaits_upload
                 })
         });
-        let entry_opt = if still_awaited {
-            match inner.vault.entry(&peer, kept.history_index).await {
-                Ok(entry) => entry,
-                Err(e) => {
-                    drop(guard);
-                    let _ = upload.cancel(&Fetch::client(&server)).await;
-                    let err = describe(&e);
-                    if self.is_live(vgen) && !self.is_cancelled(&waiting) {
-                        self.uploads
-                            .insert_file((peer, waiting, attachment_key_hash(&kept.key)), file);
-                        self.show_upload(&peer, &kept, UploadState::Paused(err.clone()));
-                        self.uploads.mark_start_waiting_needed();
-                    }
-                    return Err(err);
-                }
-            }
-        } else {
-            None
-        };
-        let Some(mut entry) = entry_opt else {
+        if !still_awaited {
             drop(guard);
             let _ = upload.cancel(&Fetch::client(&server)).await;
             return Ok(false);
+        }
+        let mut entry = match inner.vault.entry(&peer, kept.history_index).await {
+            Ok(Some(entry)) => entry,
+            Ok(None) => {
+                let err = "its message is gone".to_string();
+                let settled = self
+                    .settle_unpromotable_waiting_upload_locked(
+                        vgen, inner, &peer, &kept, waiting, &err,
+                    )
+                    .await;
+                drop(guard);
+                let _ = upload.cancel(&Fetch::client(&server)).await;
+                if settled && self.is_live(vgen) {
+                    self.wake();
+                }
+                return Err(err);
+            }
+            Err(e) if matches!(e, crate::vault::Error::Corrupt(_)) => {
+                let err = describe(&e);
+                let settled = self
+                    .settle_unpromotable_waiting_upload_locked(
+                        vgen, inner, &peer, &kept, waiting, &err,
+                    )
+                    .await;
+                drop(guard);
+                let _ = upload.cancel(&Fetch::client(&server)).await;
+                if settled && self.is_live(vgen) {
+                    self.wake();
+                }
+                return Err(err);
+            }
+            Err(e) => {
+                drop(guard);
+                let _ = upload.cancel(&Fetch::client(&server)).await;
+                let err = describe(&e);
+                if self.is_live(vgen) && !self.is_cancelled(&waiting) {
+                    self.uploads
+                        .insert_file((peer, waiting, attachment_key_hash(&kept.key)), file);
+                    self.show_upload(&peer, &kept, UploadState::Paused(err.clone()));
+                    self.uploads.mark_start_waiting_needed();
+                }
+                return Err(err);
+            }
         };
         if !self.is_live(vgen) || self.is_cancelled(&waiting) {
             drop(guard);
@@ -1161,6 +1309,7 @@ impl<V: VaultStore> Engine<V> {
                 self.remove_attachment_caches(&peer, upload.id());
                 if reverted.is_ok() {
                     self.release(&peer, kept.history_index);
+                    self.reconcile_waiting_upload_flags(inner);
                     self.show_changes(inner, &peer, &changed);
                 } else {
                     // R11-P2-1: Atomic rollback failed transiently. Block `Engine::flush` from
@@ -2414,6 +2563,7 @@ impl<V: VaultStore> Engine<V> {
                 kind: ServerDeleteKind::DeleteCompleted(key),
             });
         }
+        self.reconcile_waiting_upload_flags(inner);
         jobs
     }
 
@@ -2699,6 +2849,7 @@ impl<V: VaultStore> Engine<V> {
         if !changed.is_empty() {
             self.show_changes(inner, peer, &changed);
         }
+        self.reconcile_waiting_upload_flags(inner);
         Ok(())
     }
 
@@ -3615,15 +3766,26 @@ impl<V: VaultStore> Engine<V> {
         // The sender's own, while on the page that chose it: keyed by `(peer, id, key_hash)` so
         // another peer or mismatched key can never read a cached plaintext file (M-13).
         let key_hash = attachment_key_hash(&pointer.key);
-        let file = self.uploads.get_file(&(peer, *id, key_hash));
-        if let Some(file) = file {
-            let data = file.read_all().await.map_err(FetchError::Other)?;
-            let attachment = Attachment {
-                name: std::mem::take(&mut pointer.name),
-                mime: std::mem::take(&mut pointer.mime),
-                data: Arc::new(data),
+        if let Some(file) = self.uploads.get_file(&(peer, *id, key_hash)) {
+            let cached = if file.size() == pointer.size {
+                file.read_all()
+                    .await
+                    .ok()
+                    .filter(|data| data.len() as u64 == pointer.size)
+            } else {
+                None
             };
-            return Ok(Some((attachment, false, None)));
+            if let Some(data) = cached {
+                let attachment = Attachment {
+                    name: std::mem::take(&mut pointer.name),
+                    mime: std::mem::take(&mut pointer.mime),
+                    data: Arc::new(data),
+                };
+                return Ok(Some((attachment, false, None)));
+            }
+            // R31-P3-3: Cached handle is unreadable or changed size on disk; evict it and fall
+            // back to kept vault/server chunks so preview/download still works when chunks exist.
+            self.uploads.remove_attachment_files(&peer, id);
         }
         let fetching = self
             .fetching(peer, index, &pointer)
