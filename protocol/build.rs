@@ -39,6 +39,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ".content.v1.Hello",
             "#[derive(::zeroize::Zeroize, ::zeroize::ZeroizeOnDrop)]",
         )
+        .message_attribute(
+            ".content.v1.Contact",
+            "#[derive(::zeroize::Zeroize, ::zeroize::ZeroizeOnDrop)]",
+        )
         .type_attribute(".", SERDE);
     #[cfg(feature = "protox")]
     config.compile_fds(protox::compile(PROTOS, INCLUDES)?)?;

@@ -74,6 +74,11 @@ pub(super) struct UploadRegistry {
     /// Uploads cancelled, or whose chat was deleted, on this page: running tasks stop before their
     /// next chunk and are never persisted to the vault again.
     cancelled: RefCell<HashSet<[u8; 16]>>,
+    /// Peer-scoped upload cancellations (`R52-P2-4`), used for conditional (`only_if_incomplete`)
+    /// chat-deletion cleanups so deleting Peer A immediately aborts Peer A's in-flight upload task
+    /// without marking the shared attachment ID globally cancelled and blocking Peer B's
+    /// already-completed announcement.
+    peer_cancelled: RefCell<HashSet<(PublicKey, [u8; 16])>>,
     /// Promoted uploads cancelled after promotion whose rollback transaction failed transiently.
     pending_cancel_rollbacks: RefCell<HashMap<(PublicKey, u64), PendingCancelRollback>>,
     /// Cancellations requested on this page whose local vault settlement failed transiently
@@ -250,6 +255,23 @@ impl UploadRegistry {
 
     pub(super) fn is_cancelled(&self, id: &[u8; 16]) -> bool {
         self.cancelled.borrow().contains(id)
+    }
+
+    pub(super) fn is_cancelled_for_peer(&self, peer: &PublicKey, id: &[u8; 16]) -> bool {
+        self.cancelled.borrow().contains(id) || self.peer_cancelled.borrow().contains(&(*peer, *id))
+    }
+
+    pub(super) fn mark_peer_cancelled(&self, peer: PublicKey, id: [u8; 16]) {
+        self.peer_cancelled.borrow_mut().insert((peer, id));
+        self.paused_for_sign_in
+            .borrow_mut()
+            .retain(|(p, i)| !(p == &peer && i == &id));
+        self.refused_waiting_uploads
+            .borrow_mut()
+            .retain(|(p, i)| !(p == &peer && i == &id));
+        self.pending_resume_files
+            .borrow_mut()
+            .retain(|(p, i), _| !(p == &peer && i == &id));
     }
 
     pub(super) fn mark_cancelled(&self, id: [u8; 16]) {
@@ -504,7 +526,7 @@ impl UploadRegistry {
     }
 
     pub(super) fn mark_paused_for_sign_in(&self, peer: PublicKey, id: [u8; 16]) {
-        if !self.cancelled.borrow().contains(&id) {
+        if !self.is_cancelled_for_peer(&peer, &id) {
             let mut list = self.paused_for_sign_in.borrow_mut();
             if !list.contains(&(peer, id)) {
                 list.push((peer, id));
@@ -628,6 +650,50 @@ impl UploadRegistry {
             }
         }
         true
+    }
+
+    /// Upgrade EVERY queued job in `pending_server_deletes` whose ID was confirmed deleted on the
+    /// relay (`R51-P3-4`, `R52-P2-6`), including rowless/orphan jobs that have no durable tag-25
+    /// row, deriving `is_live_or_iso` directly from `job.target` before `sync()` discards its
+    /// `ServerDeleteBatchReport`.
+    pub(super) fn upgrade_all_pending_server_deletes_for_confirmed_deleted(
+        &self,
+        confirmed_deleted_ids: &HashSet<[u8; 16]>,
+    ) {
+        if confirmed_deleted_ids.is_empty() {
+            return;
+        }
+        let mut map = self.pending_server_deletes.borrow_mut();
+        for ((_, id), job) in map.iter_mut() {
+            if !confirmed_deleted_ids.contains(id) {
+                continue;
+            }
+            let is_live_or_iso = matches!(
+                job.target,
+                super::attachments::DeleteJobTarget::LiveContact(_)
+                    | super::attachments::DeleteJobTarget::IsolatedContact(_)
+            );
+            match &mut job.kind {
+                super::attachments::ServerDeleteKind::DropLocalOnly {
+                    clear_scope,
+                    needs_note_gone,
+                    relay_deleted,
+                } => {
+                    if !*relay_deleted && is_live_or_iso {
+                        *needs_note_gone = true;
+                    }
+                    *clear_scope = super::attachments::DurableClearScope::All;
+                    *relay_deleted = true;
+                }
+                _ => {
+                    job.kind = super::attachments::ServerDeleteKind::DropLocalOnly {
+                        clear_scope: super::attachments::DurableClearScope::All,
+                        needs_note_gone: is_live_or_iso,
+                        relay_deleted: true,
+                    };
+                }
+            }
+        }
     }
 
     pub(super) fn pending_server_deletes_handle(&self) -> PendingServerDeletesHandle {
@@ -783,6 +849,7 @@ impl UploadRegistry {
         self.files.borrow_mut().clear();
         self.running.borrow_mut().clear();
         self.cancelled.borrow_mut().clear();
+        self.peer_cancelled.borrow_mut().clear();
         self.pending_cancel_rollbacks.borrow_mut().clear();
         self.pending_cancellations.borrow_mut().clear();
         self.server_completed.borrow_mut().clear();

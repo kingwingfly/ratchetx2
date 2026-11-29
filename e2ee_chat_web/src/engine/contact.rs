@@ -969,7 +969,7 @@ impl Contact {
                         gone,
                     })
                 }
-                Some(Kind::Contact(contact)) => match contact.key.try_into() {
+                Some(Kind::Contact(contact)) => match contact.key.as_slice().try_into() {
                     Ok(key) => Body::Contact(crate::state::SharedContact {
                         key,
                         name: super::sanitize_shared_name(&contact.name),

@@ -1788,12 +1788,18 @@ impl<V: VaultStore> Engine<V> {
         if !self.is_live(vgen) {
             return false;
         }
-        // R49-P2-6 + R50-P2-1 + R50-P2-4 + R51-P2-1 + R51-P3-4: Re-enumerate
-        // `AppState.pending_attachment_deletes` freshly after Loops 1–3 so EVERY surviving durable
-        // tag-25 row whose ID was confirmed deleted (or conditional row confirmed
-        // preserved-complete when NO unconditional row exists for that ID) settles locally in this
-        // same `sync()` pass — also upgrading any already-queued Loop-1 `pending_server_deletes`
-        // entry for `confirmed_deleted_ids` before `delete_report` is discarded.
+        // R49-P2-6 + R50-P2-1 + R50-P2-4 + R51-P2-1 + R51-P3-4 + R52-P2-6: First upgrade EVERY
+        // queued `pending_server_deletes` entry whose ID was confirmed deleted (including rowless
+        // orphan cleanups that have no durable tag-25 row), then freshly re-enumerate
+        // `AppState.pending_attachment_deletes` after Loops 1–3 so EVERY surviving durable tag-25
+        // row whose ID was confirmed deleted (or conditional row confirmed preserved-complete when
+        // NO unconditional row exists for that ID) settles locally in this same `sync()` pass.
+        if !delete_report.confirmed_deleted_ids.is_empty() {
+            self.uploads
+                .upgrade_all_pending_server_deletes_for_confirmed_deleted(
+                    &delete_report.confirmed_deleted_ids,
+                );
+        }
         if !delete_report.confirmed_deleted_ids.is_empty()
             || !delete_report.confirmed_preserved_complete_ids.is_empty()
         {
@@ -2120,7 +2126,13 @@ impl<V: VaultStore> Engine<V> {
             if !self.is_live(vgen) {
                 return false;
             }
-            match self.flush_background(&peer).await {
+            // R52-P3-1: Share `delete_report` with final per-peer background flushes so any
+            // deferred server deletes discovered on flush consult already-attempted/confirmed IDs
+            // from Loops 1–3 instead of firing duplicate relay RPCs in the same `sync()` pass.
+            match self
+                .flush_background_with_delete_report(&peer, &mut delete_report)
+                .await
+            {
                 Ok(pushed) => active |= pushed,
                 Err(e) => {
                     failure.get_or_insert(e);
