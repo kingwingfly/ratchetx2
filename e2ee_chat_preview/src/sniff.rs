@@ -491,12 +491,17 @@ fn isobmff_audio_only(data: &[u8]) -> bool {
                         continue;
                     }
                     let hdlr = &mdia[d_start..d_end];
-                    // ISO/IEC 14496-12 HandlerBox: 4B version+flags, 4B pre_defined, 4B handler_type.
-                    // Fail closed (`false` -> `video/mp4`) on truncated `hdlr` payloads (< 12 bytes, `R49-P3-4`).
-                    match hdlr.get(8..12) {
-                        Some(b"soun") => has_audio = true,
-                        Some(b"vide") | Some(b"pict") | None => return false,
-                        Some(_) => {}
+                    // ISO/IEC 14496-12 HandlerBox: 4B version+flags, 4B pre_defined,
+                    // 4B handler_type, 12B reserved[3] (= 24B fixed payload before name).
+                    // Fail closed (`false` -> `video/mp4`) on truncated `hdlr` payloads
+                    // (< 24 bytes, `R49-P3-4`, `R50-P3-2`).
+                    if hdlr.len() < 24 {
+                        return false;
+                    }
+                    match &hdlr[8..12] {
+                        b"soun" => has_audio = true,
+                        b"vide" | b"pict" => return false,
+                        _ => {}
                     }
                 }
                 if mdia_off != mdia.len() {
@@ -1566,6 +1571,22 @@ mod tests {
         truncated_hdlr_mp4.extend_from_slice(&mp4_box(b"moov", &moov_payload));
         assert_eq!(
             sniff_media("truncated_hdlr.mp4", &truncated_hdlr_mp4, TEST_SVG_MAX),
+            Some(MediaKind::Video("video/mp4"))
+        );
+
+        // 4. R50-P3-2: A 16-byte truncated `hdlr` carrying `soun` at bytes `8..12` (missing part
+        //    of the 12-byte reserved[3] words required by the 24-byte HandlerBox fixed payload)
+        //    MUST also fail closed to `video/mp4`.
+        let mut short_soun_hdlr = vec![0u8; 16];
+        short_soun_hdlr[8..12].copy_from_slice(b"soun");
+        let short_soun_trak = mp4_box(
+            b"trak",
+            &mp4_box(b"mdia", &mp4_box(b"hdlr", &short_soun_hdlr)),
+        );
+        let mut short_soun_mp4 = mp4_box(b"ftyp", &ftyp_r49);
+        short_soun_mp4.extend_from_slice(&mp4_box(b"moov", &short_soun_trak));
+        assert_eq!(
+            sniff_media("short_soun_hdlr.mp4", &short_soun_mp4, TEST_SVG_MAX),
             Some(MediaKind::Video("video/mp4"))
         );
     }

@@ -331,6 +331,17 @@ impl ZeroizingHistoryEntry {
         Self(Some(entry))
     }
 
+    /// Decode a [`HistoryEntry`] into an already-guarded [`ZeroizingHistoryEntry`] via
+    /// [`prost::Message::merge`] so partially decoded plaintext/key fields are wiped on decode
+    /// errors (`R50-P3-1`).
+    pub fn decode(bytes: &[u8]) -> std::result::Result<Self, prost::DecodeError> {
+        let mut guard = Self(Some(HistoryEntry::default()));
+        if let Some(entry) = guard.0.as_mut() {
+            entry.merge(bytes)?;
+        }
+        Ok(guard)
+    }
+
     pub fn as_ref(&self) -> Option<&HistoryEntry> {
         self.0.as_ref()
     }
@@ -2877,9 +2888,9 @@ impl Vault {
             &sealed,
         )
         .ok_or_else(|| Error::Corrupt(format!("history entry {index} does not decrypt")))?;
-        HistoryEntry::decode(entry.as_slice())
-            .map(Some)
-            .map_err(|e| Error::Corrupt(e.to_string()))
+        let mut decoded = ZeroizingHistoryEntry::decode(entry.as_slice())
+            .map_err(|e| Error::Corrupt(e.to_string()))?;
+        Ok(decoded.take())
     }
 
     /// The record of the message waiting to be pushed that is the history entry `index` of the
@@ -2941,9 +2952,9 @@ impl Vault {
                 &sealed,
             )
             .ok_or_else(|| Error::Corrupt(format!("history entry {index} does not decrypt")))?;
-            let entry = HistoryEntry::decode(plain.as_slice())
+            let entry = ZeroizingHistoryEntry::decode(plain.as_slice())
                 .map_err(|e| Error::Corrupt(e.to_string()))?;
-            entries.push((index, ZeroizingHistoryEntry::new(entry)));
+            entries.push((index, entry));
         }
         Ok(entries
             .into_iter()

@@ -49,12 +49,17 @@ type PendingGoneKey = (PublicKey, u64, [u8; 16]);
 pub(super) type PendingServerDeletesHandle =
     Rc<RefCell<HashMap<(PublicKey, [u8; 16]), ServerDeleteJob>>>;
 
-pub(super) type PeekedPeerServerDelete = (
-    [u8; 16],
-    Vec<zeroize::Zeroizing<[u8; session::attachment::KEY_LENGTH]>>,
-    Vec<zeroize::Zeroizing<[u8; session::attachment::TOKEN_LENGTH]>>,
-    bool,
-);
+/// Credential + scope snapshot of a pending or in-flight relay delete job (`R49-P2-1`, `R50-P2-2`,
+/// `R50-P2-3`), used by `delete_inner` to pre-resolve fallback keys and durably persist peerless
+/// tag-25 rows inside `forget_peer` even while `sync()` Loop 1 is concurrently awaiting RPCs.
+#[derive(Clone)]
+pub(super) struct PeekedPeerServerDelete {
+    pub(super) id: [u8; 16],
+    pub(super) history_index: Option<u64>,
+    pub(super) keys: Vec<zeroize::Zeroizing<[u8; session::attachment::KEY_LENGTH]>>,
+    pub(super) tokens: Vec<zeroize::Zeroizing<[u8; session::attachment::TOKEN_LENGTH]>>,
+    pub(super) only_if_incomplete: bool,
+}
 
 /// Deferred server attachment deletions (and post-confirmation `forget_upload` retries)
 /// retained across offline / 5xx relay windows so `Engine::sync()` completes cleanup and
@@ -121,6 +126,11 @@ pub(super) struct UploadRegistry {
     /// retained across offline / 5xx relay windows so `Engine::sync()` completes cleanup and
     /// never strands relay blobs or IDB checkpoints (`R36-P2-5`, `R49-P3-3`).
     pending_server_deletes: PendingServerDeletesHandle,
+    /// Relay-RPC delete snapshots currently drained by `sync()` Loop 1 while awaiting network or
+    /// IDB I/O (`R50-P2-2`), kept visible to `peek_peer_pending_server_deletes` so concurrent
+    /// `delete_inner` / `forget_peer` never loses memory-only relay deletes across reload.
+    in_flight_pending_server_deletes:
+        RefCell<HashMap<(PublicKey, [u8; 16]), PeekedPeerServerDelete>>,
     /// Peerless, filename-free in-memory relay deletion retries for already-deleted (or
     /// deleted-and-recreated) chats (`R37-P2-6`), keyed strictly by attachment ID so retries
     /// execute outside `Engine::inner` with zero vault/peer touches and wipe on teardown.
@@ -586,70 +596,43 @@ impl UploadRegistry {
         self.pending_server_deletes.clone()
     }
 
-    /// Snapshot credentials and conditional flag of every relay-RPC `pending_server_deletes` job
-    /// for `peer` WITHOUT removing them (so `delete_inner` can persist them atomically into
-    /// peerless tag-25 rows inside `forget_peer` while preserving them on `forget_peer` rollback,
-    /// `R49-P2-1`).
+    /// Snapshot credentials, `history_index`, and conditional flag of every relay-RPC
+    /// `pending_server_deletes` AND currently drained Loop-1 `in_flight_pending_server_deletes`
+    /// job for `peer` WITHOUT removing them (so `delete_inner` can pre-resolve fallback keys and
+    /// persist them atomically into peerless tag-25 rows inside `forget_peer` while preserving
+    /// them on `forget_peer` rollback, `R49-P2-1`, `R50-P2-2`, `R50-P2-3`).
     pub(super) fn peek_peer_pending_server_deletes(
         &self,
         peer: &PublicKey,
     ) -> Vec<PeekedPeerServerDelete> {
-        use super::attachments::ServerDeleteKind;
-        let map = self.pending_server_deletes.borrow();
-        let mut out = Vec::new();
-        for ((p, _), job) in map.iter() {
-            if p != peer {
-                continue;
+        let mut by_id: HashMap<[u8; 16], PeekedPeerServerDelete> = HashMap::new();
+        let mut merge_entry = |entry: PeekedPeerServerDelete| {
+            if let Some(existing) = by_id.get_mut(&entry.id) {
+                existing.history_index = existing.history_index.or(entry.history_index);
+                existing.only_if_incomplete &= entry.only_if_incomplete;
+                for k in entry.keys {
+                    super::attachments::push_unique_delete_key(&mut existing.keys, k);
+                }
+                for tok in entry.tokens {
+                    super::attachments::push_unique_upload_token(&mut existing.tokens, tok);
+                }
+            } else {
+                by_id.insert(entry.id, entry);
             }
-            let mut keys = Vec::new();
-            let mut tokens = Vec::new();
-            let only_if_incomplete = match &job.kind {
-                ServerDeleteKind::CancelUpload(u) => {
-                    super::attachments::push_unique_upload_token(
-                        &mut tokens,
-                        zeroize::Zeroizing::new(*u.token()),
-                    );
-                    super::attachments::push_unique_delete_key(
-                        &mut keys,
-                        zeroize::Zeroizing::new(*u.key()),
-                    );
-                    false
-                }
-                ServerDeleteKind::CancelUploadToken(u) => {
-                    super::attachments::push_unique_upload_token(
-                        &mut tokens,
-                        zeroize::Zeroizing::new(*u.token()),
-                    );
-                    false
-                }
-                ServerDeleteKind::CancelUploadTokenIfIncomplete(u) => {
-                    super::attachments::push_unique_upload_token(
-                        &mut tokens,
-                        zeroize::Zeroizing::new(*u.token()),
-                    );
-                    true
-                }
-                ServerDeleteKind::DeleteCompleted(k) => {
-                    super::attachments::push_unique_delete_key(&mut keys, k.clone());
-                    false
-                }
-                ServerDeleteKind::DeleteCompletedIfIncomplete(k) => {
-                    super::attachments::push_unique_delete_key(&mut keys, k.clone());
-                    true
-                }
-                ServerDeleteKind::ForgetOnly | ServerDeleteKind::DropLocalOnly { .. } => continue,
-            };
-            for k in &job.fallback_delete_keys {
-                super::attachments::push_unique_delete_key(&mut keys, k.clone());
-            }
-            for tok in &job.fallback_upload_tokens {
-                super::attachments::push_unique_upload_token(&mut tokens, tok.clone());
-            }
-            if !keys.is_empty() || !tokens.is_empty() {
-                out.push((job.id, keys, tokens, only_if_incomplete));
+        };
+        for ((p, _), job) in self.pending_server_deletes.borrow().iter() {
+            if p == peer
+                && let Some(snap) = extract_peeked_server_delete(job)
+            {
+                merge_entry(snap);
             }
         }
-        out
+        for ((p, _), snap) in self.in_flight_pending_server_deletes.borrow().iter() {
+            if p == peer {
+                merge_entry(snap.clone());
+            }
+        }
+        by_id.into_values().collect()
     }
 
     pub(super) fn take_pending_server_deletes(&self) -> Vec<(PublicKey, ServerDeleteJob)> {
@@ -658,6 +641,40 @@ impl UploadRegistry {
             .drain()
             .map(|((peer, _), job)| (peer, job))
             .collect()
+    }
+
+    /// Drain `pending_server_deletes` for `sync()` Loop 1 while recording every relay-RPC job in
+    /// `in_flight_pending_server_deletes` until Loop 1 finishes processing each item (`R50-P2-2`).
+    pub(super) fn take_pending_server_deletes_tracked(&self) -> Vec<(PublicKey, ServerDeleteJob)> {
+        let drained = self.take_pending_server_deletes();
+        let mut in_flight = self.in_flight_pending_server_deletes.borrow_mut();
+        for (peer, job) in &drained {
+            if let Some(snap) = extract_peeked_server_delete(job) {
+                if let Some(existing) = in_flight.get_mut(&(*peer, snap.id)) {
+                    existing.history_index = existing.history_index.or(snap.history_index);
+                    existing.only_if_incomplete &= snap.only_if_incomplete;
+                    for k in snap.keys {
+                        super::attachments::push_unique_delete_key(&mut existing.keys, k);
+                    }
+                    for tok in snap.tokens {
+                        super::attachments::push_unique_upload_token(&mut existing.tokens, tok);
+                    }
+                } else {
+                    in_flight.insert((*peer, snap.id), snap);
+                }
+            }
+        }
+        drained
+    }
+
+    pub(super) fn finish_in_flight_pending_server_delete(&self, peer: &PublicKey, id: &[u8; 16]) {
+        self.in_flight_pending_server_deletes
+            .borrow_mut()
+            .remove(&(*peer, *id));
+    }
+
+    pub(super) fn clear_in_flight_pending_server_deletes(&self) {
+        self.in_flight_pending_server_deletes.borrow_mut().clear();
     }
 
     pub(super) fn take_peer_pending_server_deletes(
@@ -741,6 +758,7 @@ impl UploadRegistry {
         self.refused_waiting_uploads.borrow_mut().clear();
         self.pending_resume_files.borrow_mut().clear();
         self.pending_server_deletes.borrow_mut().clear();
+        self.in_flight_pending_server_deletes.borrow_mut().clear();
         self.detached_server_deletes.borrow_mut().clear();
         self.active_server_deletes.borrow_mut().clear();
     }
@@ -749,6 +767,64 @@ impl UploadRegistry {
     pub(super) fn file_peers(&self) -> Vec<PublicKey> {
         self.files.borrow().keys().map(|(p, _, _)| *p).collect()
     }
+}
+
+fn extract_peeked_server_delete(job: &ServerDeleteJob) -> Option<PeekedPeerServerDelete> {
+    use super::attachments::ServerDeleteKind;
+    let mut keys = Vec::new();
+    let mut tokens = Vec::new();
+    let only_if_incomplete = match &job.kind {
+        ServerDeleteKind::CancelUpload(u) => {
+            super::attachments::push_unique_upload_token(
+                &mut tokens,
+                zeroize::Zeroizing::new(*u.token()),
+            );
+            super::attachments::push_unique_delete_key(
+                &mut keys,
+                zeroize::Zeroizing::new(*u.key()),
+            );
+            false
+        }
+        ServerDeleteKind::CancelUploadToken(u) => {
+            super::attachments::push_unique_upload_token(
+                &mut tokens,
+                zeroize::Zeroizing::new(*u.token()),
+            );
+            false
+        }
+        ServerDeleteKind::CancelUploadTokenIfIncomplete(u) => {
+            super::attachments::push_unique_upload_token(
+                &mut tokens,
+                zeroize::Zeroizing::new(*u.token()),
+            );
+            true
+        }
+        ServerDeleteKind::DeleteCompleted(k) => {
+            super::attachments::push_unique_delete_key(&mut keys, k.clone());
+            false
+        }
+        ServerDeleteKind::DeleteCompletedIfIncomplete(k) => {
+            super::attachments::push_unique_delete_key(&mut keys, k.clone());
+            true
+        }
+        ServerDeleteKind::ForgetOnly | ServerDeleteKind::DropLocalOnly { .. } => return None,
+    };
+    for k in &job.fallback_delete_keys {
+        super::attachments::push_unique_delete_key(&mut keys, k.clone());
+    }
+    for tok in &job.fallback_upload_tokens {
+        super::attachments::push_unique_upload_token(&mut tokens, tok.clone());
+    }
+    if keys.is_empty() && tokens.is_empty() {
+        return None;
+    }
+    Some(PeekedPeerServerDelete {
+        id: job.id,
+        history_index: job.history_index,
+        keys,
+        tokens,
+        only_if_incomplete,
+    })
 }
 
 pub(super) fn insert_pending_server_delete_into(
@@ -828,20 +904,22 @@ pub(super) fn insert_pending_server_delete_into(
         } else {
             if let (
                 ServerDeleteKind::DropLocalOnly {
-                    clear_durable: prev_clear,
+                    clear_scope: prev_clear,
                     needs_note_gone: prev_gone,
-                    only_conditional: prev_cond,
+                    relay_deleted: prev_deleted,
                 },
                 ServerDeleteKind::DropLocalOnly {
-                    clear_durable,
+                    clear_scope,
                     needs_note_gone,
-                    only_conditional,
+                    relay_deleted,
                 },
             ) = (&prev.kind, &mut job.kind)
             {
-                *clear_durable |= *prev_clear;
+                // R50-P2-1: Monotonically merge `DurableClearScope` (`None < ConditionalOnly < All`)
+                // so a passive `None` retry merged with `ConditionalOnly` never escalates to `All`.
+                *clear_scope = (*clear_scope).max(*prev_clear);
                 *needs_note_gone |= *prev_gone;
-                *only_conditional &= *prev_cond;
+                *relay_deleted |= *prev_deleted;
             }
             absorb_kind_credentials(
                 prev.kind,

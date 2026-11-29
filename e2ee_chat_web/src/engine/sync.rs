@@ -897,16 +897,17 @@ impl<V: VaultStore> Engine<V> {
         if !self.is_live(vgen) {
             return false;
         }
-        // R16-P2-9 + R39-P3-2 + R40-P3-1 + R41-P3-2: Track server-delete IDs attempted during this
-        // `sync()` pass BEFORE `restore_uploads_from_vault` and `pending_cancellations` so a 503
-        // inside restore or `cancel_upload` is not retried a second time in the same pass.
-        let mut attempted_server_deletes: std::collections::HashSet<[u8; 16]> =
-            std::collections::HashSet::new();
+        // R16-P2-9 + R39-P3-2 + R40-P3-1 + R41-P3-2 + R50-P2-1 + R50-P2-4 + R50-P2-5: Track
+        // server-delete outcomes across restore, pending cancellations, and Loops 1–3 so 503s are
+        // not retried twice in the same pass while confirmed deletions, conditional
+        // already-complete confirmations, and permanently refused credentials propagate across
+        // every pass and peer.
+        let mut delete_report = super::attachments::ServerDeleteBatchReport::default();
         // R16-P2-10: If unlock's initial `vault.uploads(None)` failed transiently, retry restoring
         // paused upload cards (including started 0-chunk uploads) and settling orphan checkpoints.
         if self.uploads.restore_needed() {
             if let Err(e) = self
-                .restore_uploads_from_vault_recording(&mut attempted_server_deletes)
+                .restore_uploads_from_vault_recording(&mut delete_report)
                 .await
             {
                 failure.get_or_insert(e);
@@ -919,7 +920,7 @@ impl<V: VaultStore> Engine<V> {
             if !self.is_live(vgen) {
                 return false;
             }
-            if attempted_server_deletes.contains(&cancel_id)
+            if delete_report.attempted_ids.contains(&cancel_id)
                 || !self.uploads.has_pending_cancel(&cancel_peer, &cancel_id)
                 || self
                     .uploads
@@ -931,8 +932,8 @@ impl<V: VaultStore> Engine<V> {
                 .cancel_upload_returning_attempted(cancel_peer, cancel_id)
                 .await
             {
-                Ok(attempted_ids) => {
-                    attempted_server_deletes.extend(attempted_ids);
+                Ok(batch_report) => {
+                    delete_report.merge(batch_report);
                 }
                 Err(e) => {
                     failure.get_or_insert(e);
@@ -942,23 +943,13 @@ impl<V: VaultStore> Engine<V> {
         if !self.is_live(vgen) {
             return false;
         }
-        // R36-P2-5 + R37-P2-6 + R39-P3-2 + R46-P3-4: Retry any deferred server attachment
-        // deletions (and post-confirmation `forget_upload` commits) that hit transient relay/IDB
-        // failures so offline windows never abandon relay blobs or surviving checkpoints, demoting
-        // jobs for deleted/recreated chats into peerless `detached_server_deletes`, while sharing
-        // `confirmed_deleted_ids` across Loop 1 and Loop 2 so cross-peer tag-25 rows finish local
-        // cleanup via `DropLocalOnly` with zero extra relay RPCs.
-        let mut confirmed_deleted_ids: std::collections::HashSet<[u8; 16]> =
-            std::collections::HashSet::new();
-        // R48-P2-10: Track per-ID credentials permanently refused with `ErrorKind::Protocol` in
-        // Loops 1–2 so Loop 3 drops matching `detached_server_deletes` whose credentials were all
-        // already refused instead of re-sending them on the next sync pass.
-        type RefusedCredLists = (
-            Vec<zeroize::Zeroizing<[u8; session::attachment::KEY_LENGTH]>>,
-            Vec<zeroize::Zeroizing<[u8; session::attachment::TOKEN_LENGTH]>>,
-        );
-        let mut refused_creds_by_id: std::collections::HashMap<[u8; 16], RefusedCredLists> =
-            std::collections::HashMap::new();
+        // R36-P2-5 + R37-P2-6 + R39-P3-2 + R46-P3-4 + R50-P2-1 + R50-P2-2 + R50-P2-4 + R50-P2-5:
+        // Retry any deferred server attachment deletions (and post-confirmation local commits)
+        // outside `Engine::inner`, keeping drained Loop-1 jobs visible to concurrent `delete()` via
+        // `in_flight_pending_server_deletes`, ordering unconditional relay RPCs ahead of
+        // conditional relay RPCs and local-only retries, and propagating confirmed deletions,
+        // conditional already-complete confirmations, and `Protocol`-refused credentials across
+        // Loops 1–3 and the post-Loop-3 authoritative tag-25 re-scan.
         let is_local_only_kind = |kind: &super::attachments::ServerDeleteKind| {
             matches!(
                 kind,
@@ -966,42 +957,78 @@ impl<V: VaultStore> Engine<V> {
                     | super::attachments::ServerDeleteKind::ForgetOnly
             )
         };
-        // R47-P3-3 + R48-P3-2: Run relay-RPC delete jobs deterministically BEFORE local-only jobs
-        // (`DropLocalOnly` and `ForgetOnly`) so confirmed deletions immediately upgrade cross-peer
-        // local-only jobs and `ForgetOnly` retries never suppress real relay deletes in Loops 2–3.
-        let mut pending_server_deletes = self.uploads.take_pending_server_deletes();
-        pending_server_deletes.sort_by_key(|(_, job)| is_local_only_kind(&job.kind));
+        let is_conditional_kind = |kind: &super::attachments::ServerDeleteKind| {
+            matches!(
+                kind,
+                super::attachments::ServerDeleteKind::DeleteCompletedIfIncomplete(_)
+                    | super::attachments::ServerDeleteKind::CancelUploadTokenIfIncomplete(_)
+            )
+        };
+        let mut pending_server_deletes = self.uploads.take_pending_server_deletes_tracked();
+        let _in_flight_deletes_guard = scopeguard::guard((), |()| {
+            self.uploads.clear_in_flight_pending_server_deletes();
+        });
+        pending_server_deletes.sort_by_key(|(_, job)| {
+            (
+                is_local_only_kind(&job.kind),
+                is_conditional_kind(&job.kind),
+            )
+        });
         for (del_peer, mut job) in pending_server_deletes {
+            let _item_in_flight = scopeguard::guard((del_peer, job.id), |(p, id)| {
+                self.uploads.finish_in_flight_pending_server_delete(&p, &id);
+            });
             if !self.is_live(vgen) {
                 return false;
             }
-            // R47-P3-3: Check `confirmed_deleted_ids` independently of `DropLocalOnly` so a
-            // cross-peer `DropLocalOnly` job upgrades `clear_durable = true` (preserving
-            // `needs_note_gone`) and executes immediately instead of falling through into
-            // `attempted_server_deletes` and requeuing without executing.
-            if confirmed_deleted_ids.contains(&job.id) {
+            // R47-P3-3 + R50-P2-1: Check `confirmed_deleted_ids` FIRST (upgrading even a prior
+            // conditional `DropLocalOnly` with `relay_deleted: false` to `clear_scope = All`,
+            // `relay_deleted = true`, and `needs_note_gone = true` for live/isolated targets),
+            // then check `confirmed_preserved_complete_ids` for conditional relay-RPC jobs.
+            if delete_report.confirmed_deleted_ids.contains(&job.id) {
                 match &mut job.kind {
                     super::attachments::ServerDeleteKind::DropLocalOnly {
-                        clear_durable,
-                        only_conditional,
-                        ..
+                        clear_scope,
+                        needs_note_gone,
+                        relay_deleted,
                     } => {
-                        *clear_durable = true;
-                        *only_conditional = false;
+                        if !*relay_deleted
+                            && matches!(
+                                job.target,
+                                super::attachments::DeleteJobTarget::LiveContact(_)
+                                    | super::attachments::DeleteJobTarget::IsolatedContact(_)
+                            )
+                        {
+                            *needs_note_gone = true;
+                        }
+                        *clear_scope = super::attachments::DurableClearScope::All;
+                        *relay_deleted = true;
                     }
                     _ => {
                         job.kind = super::attachments::ServerDeleteKind::DropLocalOnly {
-                            clear_durable: true,
+                            clear_scope: super::attachments::DurableClearScope::All,
                             needs_note_gone: matches!(
                                 job.target,
                                 super::attachments::DeleteJobTarget::LiveContact(_)
                                     | super::attachments::DeleteJobTarget::IsolatedContact(_)
                             ),
-                            only_conditional: false,
+                            relay_deleted: true,
                         };
                     }
                 }
-            } else if !is_local_only_kind(&job.kind) && attempted_server_deletes.contains(&job.id) {
+            } else if is_conditional_kind(&job.kind)
+                && delete_report
+                    .confirmed_preserved_complete_ids
+                    .contains(&job.id)
+            {
+                job.kind = super::attachments::ServerDeleteKind::DropLocalOnly {
+                    clear_scope: super::attachments::DurableClearScope::ConditionalOnly,
+                    needs_note_gone: false,
+                    relay_deleted: false,
+                };
+            } else if !is_local_only_kind(&job.kind)
+                && delete_report.attempted_ids.contains(&job.id)
+            {
                 self.requeue_or_detach_server_delete(vgen, del_peer, job)
                     .await;
                 continue;
@@ -1011,21 +1038,29 @@ impl<V: VaultStore> Engine<V> {
                     .await;
                 continue;
             }
-            if !is_local_only_kind(&job.kind) {
-                attempted_server_deletes.insert(job.id);
+            let is_local_only = is_local_only_kind(&job.kind);
+            if !is_local_only {
+                delete_report.attempted_ids.insert(job.id);
             }
             let _del_guard = scopeguard::guard(job.id, |id| {
                 self.uploads.end_server_delete(&id);
             });
             let authorized_cross_peer_delete = !matches!(
                 job.kind,
-                super::attachments::ServerDeleteKind::DropLocalOnly {
-                    clear_durable: false,
-                    ..
-                } | super::attachments::ServerDeleteKind::DropLocalOnly {
-                    only_conditional: true,
-                    ..
-                }
+                super::attachments::ServerDeleteKind::ForgetOnly
+                    | super::attachments::ServerDeleteKind::DropLocalOnly {
+                        clear_scope: super::attachments::DurableClearScope::None
+                            | super::attachments::DurableClearScope::ConditionalOnly,
+                        ..
+                    }
+            );
+            let authorized_cross_peer_preserved = !matches!(
+                job.kind,
+                super::attachments::ServerDeleteKind::ForgetOnly
+                    | super::attachments::ServerDeleteKind::DropLocalOnly {
+                        clear_scope: super::attachments::DurableClearScope::None,
+                        ..
+                    }
             );
             let (res, local_res) = self
                 .finish_server_delete_with_local_cleanup(vgen, &del_peer, &job, false)
@@ -1033,26 +1068,23 @@ impl<V: VaultStore> Engine<V> {
             if !self.is_live(vgen) {
                 return false;
             }
+            if !res.deleted_on_server
+                && !is_local_only
+                && (!res.rejected_keys.is_empty() || !res.rejected_upload_tokens.is_empty())
+            {
+                delete_report.record_refused(
+                    job.id,
+                    &res.rejected_keys,
+                    &res.rejected_upload_tokens,
+                );
+            }
             if res.confirmed {
                 if res.deleted_on_server && authorized_cross_peer_delete {
-                    confirmed_deleted_ids.insert(job.id);
-                } else if !res.deleted_on_server
-                    && local_res.is_ok()
-                    && !matches!(
-                        job.kind,
-                        super::attachments::ServerDeleteKind::ForgetOnly
-                            | super::attachments::ServerDeleteKind::DropLocalOnly { .. }
-                    )
-                    && (!res.rejected_keys.is_empty() || !res.rejected_upload_tokens.is_empty())
-                {
-                    let (refused_keys, refused_tokens) =
-                        refused_creds_by_id.entry(job.id).or_default();
-                    for k in &res.rejected_keys {
-                        super::attachments::push_unique_delete_key(refused_keys, k.clone());
-                    }
-                    for t in &res.rejected_upload_tokens {
-                        super::attachments::push_unique_upload_token(refused_tokens, t.clone());
-                    }
+                    delete_report.confirmed_deleted_ids.insert(job.id);
+                } else if res.preserved_complete && authorized_cross_peer_preserved {
+                    delete_report
+                        .confirmed_preserved_complete_ids
+                        .insert(job.id);
                 }
                 let local_failed = match local_res {
                     Ok(()) => false,
@@ -1061,84 +1093,94 @@ impl<V: VaultStore> Engine<V> {
                         true
                     }
                 };
-                // R46-P2-3 + R49-P2-1: Requeue `DropLocalOnly` on ANY local cleanup failure
-                // (`note_gone`, upload forget, OR tag-25 clear) after confirmed server deletion
-                // OR conditional already-complete confirmation (`res.preserved_complete`),
-                // preserving `clear_durable` and `only_conditional` authorization on existing
-                // `DropLocalOnly` jobs.
+                // R46-P2-3 + R49-P2-1 + R50-P2-1: Requeue `DropLocalOnly` on ANY local cleanup
+                // failure (`note_gone`, upload forget, OR tag-25 clear) after confirmed server
+                // deletion OR conditional already-complete confirmation (`res.preserved_complete`),
+                // preserving any narrower `clear_scope` authorization on existing `DropLocalOnly`
+                // jobs.
                 if (job.forget_after_delete && (local_failed || !res.note_gone_ok))
                     || (!job.forget_after_delete
                         && (res.deleted_on_server || res.preserved_complete)
                         && (local_failed || !res.note_gone_ok))
                 {
-                    if res.deleted_on_server {
-                        let clear_durable = match job.kind {
-                            super::attachments::ServerDeleteKind::DropLocalOnly {
-                                clear_durable,
-                                ..
-                            } => clear_durable,
-                            _ => true,
-                        };
-                        job.kind = super::attachments::ServerDeleteKind::DropLocalOnly {
-                            clear_durable,
-                            needs_note_gone: !res.note_gone_ok
-                                && matches!(
-                                    job.target,
-                                    super::attachments::DeleteJobTarget::LiveContact(_)
-                                        | super::attachments::DeleteJobTarget::IsolatedContact(_)
-                                ),
-                            only_conditional: false,
-                        };
-                    } else if res.preserved_complete {
-                        let clear_durable = match job.kind {
-                            super::attachments::ServerDeleteKind::DropLocalOnly {
-                                clear_durable,
-                                ..
-                            } => clear_durable,
-                            _ => true,
-                        };
-                        job.kind = super::attachments::ServerDeleteKind::DropLocalOnly {
-                            clear_durable,
-                            needs_note_gone: false,
-                            only_conditional: true,
-                        };
-                    } else if matches!(
-                        job.kind,
-                        super::attachments::ServerDeleteKind::DeleteCompletedIfIncomplete(_)
-                            | super::attachments::ServerDeleteKind::CancelUploadTokenIfIncomplete(
-                                _
-                            )
-                            | super::attachments::ServerDeleteKind::ForgetOnly
-                    ) {
+                    if !super::attachments::convert_job_for_confirmed_local_retry(&mut job, &res)
+                        && matches!(
+                            job.kind,
+                            super::attachments::ServerDeleteKind::DeleteCompletedIfIncomplete(_)
+                                | super::attachments::ServerDeleteKind::CancelUploadTokenIfIncomplete(
+                                    _
+                                )
+                                | super::attachments::ServerDeleteKind::ForgetOnly
+                        )
+                    {
                         job.kind = super::attachments::ServerDeleteKind::ForgetOnly;
                     }
                     self.requeue_or_detach_server_delete(vgen, del_peer, job)
                         .await;
                 }
             } else {
+                super::attachments::trim_server_delete_job_past_rejected(&mut job, &res);
                 self.requeue_or_detach_server_delete(vgen, del_peer, job)
                     .await;
             }
         }
+        drop(_in_flight_deletes_guard);
         if !self.is_live(vgen) {
             return false;
         }
         // R38-P2-4 + R42-P2-11 + R42-P3-1 + R42-P3-4 + R43-P2-9 + R44-P2-6 + R44-P2-11 +
-        // R48-P2-5 + R48-P2-10 + R49-P2-1 + R49-P2-5 + R49-P2-6: Flush durable
-        // `AppState.pending_attachment_deletes` outside `Engine::inner`, resolving peer/target
-        // and harvesting `PendingUpload`, `HistoryEntry`, AND unsealed `OutgoingRecord`
-        // credentials BEFORE deciding whether a row has runnable credentials; retain
-        // credentialless rows so a cross-peer confirmation later in Loop 2 or Loop 3 still settles
-        // them locally via `DropLocalOnly` in the same `sync()` pass.
+        // R48-P2-5 + R48-P2-10 + R49-P2-1 + R49-P2-5 + R49-P2-6 + R50-P2-4 + R50-P2-6: Flush
+        // durable `AppState.pending_attachment_deletes` outside `Engine::inner`, pooling
+        // credentials and unconditional intent per ID across all tag-25 rows so a conditional
+        // peerless row never clears the sole working key while another peer holds an
+        // unconditional row, passing the tracked checkpoint to unsealed `OutgoingRecord`
+        // harvesting, and letting a fresh post-Loop-3 tag-25 re-scan settle any remaining rows
+        // for confirmed IDs even if credential reads failed transiently.
         type PeerDeleteJobs = Vec<(PublicKey, super::attachments::ServerDeleteJob)>;
-        let (durable_deletes, credentialless_durable_deletes): (PeerDeleteJobs, PeerDeleteJobs) = {
+        type PooledCredsMap = std::collections::HashMap<
+            [u8; 16],
+            (
+                Vec<zeroize::Zeroizing<[u8; session::attachment::TOKEN_LENGTH]>>,
+                Vec<zeroize::Zeroizing<[u8; session::attachment::KEY_LENGTH]>>,
+            ),
+        >;
+        let mut durable_deletes: PeerDeleteJobs = {
             let guard = self.lock_inner().await;
             if !self.is_live(vgen) {
                 return false;
             }
             let mut out = Vec::new();
-            let mut credentialless = Vec::new();
             if let Some(inner) = guard.as_ref() {
+                let mut has_unconditional_id: std::collections::HashSet<[u8; 16]> =
+                    std::collections::HashSet::new();
+                let mut pooled_creds_by_id: PooledCredsMap = std::collections::HashMap::new();
+                for del in &inner.state.pending_attachment_deletes {
+                    let Ok(id) = <[u8; 16]>::try_from(del.id.as_slice()) else {
+                        continue;
+                    };
+                    if !del.only_if_incomplete {
+                        has_unconditional_id.insert(id);
+                    }
+                    let (pooled_tokens, pooled_keys) = pooled_creds_by_id.entry(id).or_default();
+                    for raw_tok in
+                        std::iter::once(&del.upload_token).chain(del.extra_upload_tokens.iter())
+                    {
+                        if let Some(tok) = super::attachments::copy_zeroizing_array::<
+                            { session::attachment::TOKEN_LENGTH },
+                        >(raw_tok)
+                        {
+                            super::attachments::push_unique_upload_token(pooled_tokens, tok);
+                        }
+                    }
+                    for raw_key in std::iter::once(&del.key).chain(del.extra_keys.iter()) {
+                        if let Some(k) = super::attachments::copy_zeroizing_array::<
+                            { session::attachment::KEY_LENGTH },
+                        >(raw_key)
+                        {
+                            super::attachments::push_unique_delete_key(pooled_keys, k);
+                        }
+                    }
+                }
                 let raw_entries: Vec<_> = inner
                     .state
                     .pending_attachment_deletes
@@ -1152,11 +1194,15 @@ impl<V: VaultStore> Engine<V> {
                             PublicKey::try_from(del.peer.as_slice()).unwrap_or([0u8; 32]);
                         let already_queued_for_peer =
                             self.uploads.has_pending_server_delete(&del_peer_key, &id);
-                        // R46-P3-4: Do NOT skip an ID confirmed deleted in Loop 1 when another
-                        // peer still holds a tag-25 row (and has no Loop-1 requeue pending) so
-                        // Loop 2 immediately finishes that peer's local cleanup via `DropLocalOnly`.
-                        if (attempted_server_deletes.contains(&id)
-                            && !confirmed_deleted_ids.contains(&id))
+                        let effective_only_if_incomplete =
+                            del.only_if_incomplete && !has_unconditional_id.contains(&id);
+                        let confirmed_for_row = delete_report.confirmed_deleted_ids.contains(&id)
+                            || (effective_only_if_incomplete
+                                && delete_report.confirmed_preserved_complete_ids.contains(&id));
+                        // R46-P3-4 + R50-P2-1 + R50-P2-4: Do NOT skip a row whose ID was already
+                        // confirmed deleted (or conditional-preserved) in restore/cancel/Loop 1
+                        // when another peer still holds a tag-25 row without a Loop-1 requeue.
+                        if (delete_report.attempted_ids.contains(&id) && !confirmed_for_row)
                             || already_queued_for_peer
                             || self.uploads.is_running(&id)
                             || self.uploads.is_server_delete_active(&id)
@@ -1183,11 +1229,11 @@ impl<V: VaultStore> Engine<V> {
                                 super::attachments::push_unique_upload_token(&mut all_tokens, tok);
                             }
                         }
-                        // R45-P2-8 + R48-P2-5: Match both `contacts` and `isolated_contacts`
-                        // BEFORE skipping rows whose tag-25 keys/tokens are malformed so we can
-                        // harvest valid credentials from `vault.upload`, `HistoryEntry`, and
-                        // unsealed `OutgoingRecord` below.
-                        let (peer, target, history_index, target_has_cp) = if let Ok(peer) =
+                        // R45-P2-8 + R48-P2-5 + R50-P2-6: Match both `contacts` and
+                        // `isolated_contacts` BEFORE skipping rows whose tag-25 keys/tokens are
+                        // malformed, capturing any tracked checkpoint so `OutgoingRecord` key
+                        // harvesting can match empty-ID outbox rows too.
+                        let (peer, target, history_index, tracked_cp) = if let Ok(peer) =
                             PublicKey::try_from(del.peer.as_slice())
                         {
                             if let Some(contact) = inner.contacts.iter().find(|c| {
@@ -1195,43 +1241,43 @@ impl<V: VaultStore> Engine<V> {
                                     && (del.conversation_gen == 0
                                         || c.state.conversation_gen == del.conversation_gen)
                             }) {
-                                let has_cp = inner
+                                let tracked_cp = inner
                                     .vault
                                     .tracked_upload_checkpoints(Some(&peer))
-                                    .iter()
-                                    .any(|cp| cp.id.as_slice() == id.as_slice());
+                                    .into_iter()
+                                    .find(|cp| cp.id.as_slice() == id.as_slice());
                                 (
                                     peer,
                                     super::attachments::DeleteJobTarget::LiveContact(
                                         contact.state.conversation_gen,
                                     ),
                                     del.history_index,
-                                    has_cp,
+                                    tracked_cp,
                                 )
                             } else if let Some(iso) = inner.isolated_contacts.iter().find(|iso| {
                                 iso.peer.as_slice() == peer.as_slice()
                                     && (del.conversation_gen == 0
                                         || iso.conversation_gen == del.conversation_gen)
                             }) {
-                                let has_cp = inner
+                                let tracked_cp = inner
                                     .vault
                                     .tracked_upload_checkpoints(Some(&peer))
-                                    .iter()
-                                    .any(|cp| cp.id.as_slice() == id.as_slice());
+                                    .into_iter()
+                                    .find(|cp| cp.id.as_slice() == id.as_slice());
                                 (
                                     peer,
                                     super::attachments::DeleteJobTarget::IsolatedContact(
                                         iso.conversation_gen,
                                     ),
                                     del.history_index,
-                                    has_cp,
+                                    tracked_cp,
                                 )
                             } else {
                                 (
                                     peer,
                                     super::attachments::DeleteJobTarget::Orphan,
                                     None,
-                                    false,
+                                    None,
                                 )
                             }
                         } else {
@@ -1239,7 +1285,7 @@ impl<V: VaultStore> Engine<V> {
                                 [0u8; 32],
                                 super::attachments::DeleteJobTarget::Orphan,
                                 None,
-                                false,
+                                None,
                             )
                         };
                         Some((
@@ -1247,25 +1293,67 @@ impl<V: VaultStore> Engine<V> {
                             id,
                             target,
                             history_index,
-                            target_has_cp,
+                            tracked_cp,
                             del.only_if_incomplete,
+                            effective_only_if_incomplete,
                             all_tokens,
                             all_keys,
                         ))
                     })
                     .collect();
+                let mut harvested_rows = Vec::with_capacity(raw_entries.len());
                 for (
                     peer,
                     id,
                     target,
                     history_index,
-                    target_has_cp,
-                    only_if_incomplete,
+                    tracked_cp,
+                    raw_only_if_incomplete,
+                    effective_only_if_incomplete,
                     mut all_tokens,
                     mut all_keys,
                 ) in raw_entries
                 {
-                    if target_has_cp {
+                    let is_live_or_iso = matches!(
+                        target,
+                        super::attachments::DeleteJobTarget::LiveContact(_)
+                            | super::attachments::DeleteJobTarget::IsolatedContact(_)
+                    );
+                    if delete_report.confirmed_deleted_ids.contains(&id) {
+                        out.push((
+                            peer,
+                            super::attachments::ServerDeleteJob::for_drop_local_only(
+                                inner.server.clone(),
+                                id,
+                                history_index,
+                                target,
+                                super::attachments::DurableClearScope::All,
+                                is_live_or_iso,
+                                true,
+                                is_live_or_iso,
+                            ),
+                        ));
+                        continue;
+                    }
+                    if effective_only_if_incomplete
+                        && delete_report.confirmed_preserved_complete_ids.contains(&id)
+                    {
+                        out.push((
+                            peer,
+                            super::attachments::ServerDeleteJob::for_drop_local_only(
+                                inner.server.clone(),
+                                id,
+                                history_index,
+                                target,
+                                super::attachments::DurableClearScope::ConditionalOnly,
+                                false,
+                                false,
+                                is_live_or_iso,
+                            ),
+                        ));
+                        continue;
+                    }
+                    if tracked_cp.is_some() {
                         match inner.vault.upload(&peer, &id).await {
                             _ if !self.is_live(vgen) => return false,
                             Ok(Some(pending)) if pending.has_started_state() => {
@@ -1292,18 +1380,12 @@ impl<V: VaultStore> Engine<V> {
                             }
                         }
                     }
-                    // R48-P2-5 + R49-P2-5: When tag 25 carried no valid-length credentials (e.g.
-                    // a malformed stored key), harvest every matching incoming/outgoing
-                    // `HistoryEntry` key AND every unsealed `OutgoingRecord` key for live or
+                    // R48-P2-5 + R49-P2-5 + R50-P2-6: When tag 25 carried no valid-length
+                    // credentials (e.g. a malformed stored key), harvest every matching
+                    // incoming/outgoing `HistoryEntry` key AND every unsealed `OutgoingRecord` key
+                    // (including empty-ID outbox rows matched via `tracked_cp`) for live or
                     // isolated targets before deciding whether the job has runnable credentials.
-                    if all_tokens.is_empty()
-                        && all_keys.is_empty()
-                        && matches!(
-                            target,
-                            super::attachments::DeleteJobTarget::LiveContact(_)
-                                | super::attachments::DeleteJobTarget::IsolatedContact(_)
-                        )
-                    {
+                    if all_tokens.is_empty() && all_keys.is_empty() && is_live_or_iso {
                         match inner
                             .find_all_attachment_entries(&peer, history_index, &id)
                             .await
@@ -1335,7 +1417,12 @@ impl<V: VaultStore> Engine<V> {
                             }
                         }
                         match inner
-                            .harvest_unsealed_outgoing_delete_keys(&peer, &id, history_index, None)
+                            .harvest_unsealed_outgoing_delete_keys(
+                                &peer,
+                                &id,
+                                history_index,
+                                tracked_cp.as_ref(),
+                            )
                             .await
                         {
                             _ if !self.is_live(vgen) => return false,
@@ -1353,6 +1440,51 @@ impl<V: VaultStore> Engine<V> {
                     if !self.is_live(vgen) {
                         return false;
                     }
+                    let (pooled_tokens, pooled_keys) = pooled_creds_by_id.entry(id).or_default();
+                    for tok in &all_tokens {
+                        super::attachments::push_unique_upload_token(pooled_tokens, tok.clone());
+                    }
+                    for k in &all_keys {
+                        super::attachments::push_unique_delete_key(pooled_keys, k.clone());
+                    }
+                    harvested_rows.push((
+                        peer,
+                        id,
+                        target,
+                        history_index,
+                        raw_only_if_incomplete,
+                        effective_only_if_incomplete,
+                        all_tokens,
+                        all_keys,
+                    ));
+                }
+                // R50-P2-4: Run rows that were natively unconditional ahead of conditional rows,
+                // enriching every row with pooled credentials across all tag-25 rows sharing `id`
+                // and upgrading `effective_only_if_incomplete` to `false` whenever ANY tag-25 row
+                // for `id` requests unconditional deletion.
+                harvested_rows.sort_by_key(|row| row.4);
+                for (
+                    peer,
+                    id,
+                    target,
+                    history_index,
+                    _raw_only_if_incomplete,
+                    effective_only_if_incomplete,
+                    mut all_tokens,
+                    mut all_keys,
+                ) in harvested_rows
+                {
+                    if let Some((pooled_tokens, pooled_keys)) = pooled_creds_by_id.get(&id) {
+                        for tok in pooled_tokens {
+                            super::attachments::push_unique_upload_token(
+                                &mut all_tokens,
+                                tok.clone(),
+                            );
+                        }
+                        for k in pooled_keys {
+                            super::attachments::push_unique_delete_key(&mut all_keys, k.clone());
+                        }
+                    }
                     let forget_after_delete = matches!(
                         target,
                         super::attachments::DeleteJobTarget::LiveContact(_)
@@ -1369,7 +1501,7 @@ impl<V: VaultStore> Engine<V> {
                                 primary_tok,
                                 all_keys,
                                 forget_after_delete,
-                                only_if_incomplete,
+                                effective_only_if_incomplete,
                             );
                         job.fallback_upload_tokens = all_tokens;
                         out.push((peer, job));
@@ -1383,53 +1515,87 @@ impl<V: VaultStore> Engine<V> {
                                 target,
                                 primary,
                                 forget_after_delete,
-                                only_if_incomplete,
+                                effective_only_if_incomplete,
                             );
                         job.fallback_delete_keys = all_keys;
                         out.push((peer, job));
-                    } else {
-                        // R49-P2-6: Retain credentialless tag-25 rows so if another peer or a
-                        // detached delete confirms server deletion of `id` in Loop 1, Loop 2, or
-                        // Loop 3, local cleanup + tag-25 removal still runs in the same `sync()`.
-                        credentialless.push((
-                            peer,
-                            super::attachments::ServerDeleteJob::for_drop_local_only(
-                                inner.server.clone(),
-                                id,
-                                history_index,
-                                target,
-                                true,
-                                forget_after_delete,
-                                false,
-                                forget_after_delete,
-                            ),
-                        ));
                     }
                 }
             }
-            (out, credentialless)
+            out
         };
+        durable_deletes.sort_by_key(|(_, job)| {
+            (
+                is_local_only_kind(&job.kind),
+                is_conditional_kind(&job.kind),
+            )
+        });
         let mut loop2_attempted_ids: std::collections::HashSet<[u8; 16]> =
             std::collections::HashSet::new();
         for (del_peer, mut job) in durable_deletes {
             if !self.is_live(vgen) {
                 return false;
             }
-            // R45-P3-1 + R46-P3-4: Deduplicate against `loop2_attempted_ids` and
-            // `attempted_server_deletes`; if an earlier row in Loop 1 OR Loop 2 already confirmed
-            // deletion on the relay (`confirmed_deleted_ids`), convert this peer's cleanup
-            // directly to `DropLocalOnly` so local history/checkpoint/tag-25 cleanup finishes
-            // with zero extra relay RPCs (even while offline).
-            if confirmed_deleted_ids.contains(&job.id) {
+            // R45-P3-1 + R46-P3-4 + R50-P2-1: Deduplicate against `loop2_attempted_ids` and
+            // `delete_report.attempted_ids`; if an earlier pass already confirmed deletion
+            // (`confirmed_deleted_ids`) OR conditional already-complete preservation
+            // (`confirmed_preserved_complete_ids`), convert this peer's cleanup directly to
+            // `DropLocalOnly` so local cleanup finishes with zero extra relay RPCs.
+            let run_local_only = if delete_report.confirmed_deleted_ids.contains(&job.id) {
+                match &mut job.kind {
+                    super::attachments::ServerDeleteKind::DropLocalOnly {
+                        clear_scope,
+                        needs_note_gone,
+                        relay_deleted,
+                    } => {
+                        if !*relay_deleted
+                            && matches!(
+                                job.target,
+                                super::attachments::DeleteJobTarget::LiveContact(_)
+                                    | super::attachments::DeleteJobTarget::IsolatedContact(_)
+                            )
+                        {
+                            *needs_note_gone = true;
+                        }
+                        *clear_scope = super::attachments::DurableClearScope::All;
+                        *relay_deleted = true;
+                    }
+                    _ => {
+                        job.kind = super::attachments::ServerDeleteKind::DropLocalOnly {
+                            clear_scope: super::attachments::DurableClearScope::All,
+                            needs_note_gone: matches!(
+                                job.target,
+                                super::attachments::DeleteJobTarget::LiveContact(_)
+                                    | super::attachments::DeleteJobTarget::IsolatedContact(_)
+                            ),
+                            relay_deleted: true,
+                        };
+                    }
+                }
+                true
+            } else if (is_conditional_kind(&job.kind)
+                || matches!(
+                    job.kind,
+                    super::attachments::ServerDeleteKind::DropLocalOnly {
+                        clear_scope: super::attachments::DurableClearScope::ConditionalOnly,
+                        relay_deleted: false,
+                        ..
+                    }
+                ))
+                && delete_report
+                    .confirmed_preserved_complete_ids
+                    .contains(&job.id)
+            {
                 job.kind = super::attachments::ServerDeleteKind::DropLocalOnly {
-                    clear_durable: true,
-                    needs_note_gone: matches!(
-                        job.target,
-                        super::attachments::DeleteJobTarget::LiveContact(_)
-                            | super::attachments::DeleteJobTarget::IsolatedContact(_)
-                    ),
-                    only_conditional: false,
+                    clear_scope: super::attachments::DurableClearScope::ConditionalOnly,
+                    needs_note_gone: false,
+                    relay_deleted: false,
                 };
+                true
+            } else {
+                false
+            };
+            if run_local_only {
                 if !self.uploads.try_begin_server_delete(job.id) {
                     self.requeue_or_detach_server_delete(vgen, del_peer, job)
                         .await;
@@ -1448,22 +1614,14 @@ impl<V: VaultStore> Engine<V> {
                     if let Err(err) = local_res {
                         failure.get_or_insert(err);
                     }
-                    job.kind = super::attachments::ServerDeleteKind::DropLocalOnly {
-                        clear_durable: true,
-                        needs_note_gone: !res.note_gone_ok
-                            && matches!(
-                                job.target,
-                                super::attachments::DeleteJobTarget::LiveContact(_)
-                                    | super::attachments::DeleteJobTarget::IsolatedContact(_)
-                            ),
-                        only_conditional: false,
-                    };
+                    let _ =
+                        super::attachments::convert_job_for_confirmed_local_retry(&mut job, &res);
                     self.requeue_or_detach_server_delete(vgen, del_peer, job)
                         .await;
                 }
                 continue;
             }
-            if attempted_server_deletes.contains(&job.id)
+            if delete_report.attempted_ids.contains(&job.id)
                 || loop2_attempted_ids.contains(&job.id)
                 || !self.uploads.try_begin_server_delete(job.id)
             {
@@ -1485,20 +1643,22 @@ impl<V: VaultStore> Engine<V> {
             if !self.is_live(vgen) {
                 return false;
             }
+            if !res.deleted_on_server
+                && (!res.rejected_keys.is_empty() || !res.rejected_upload_tokens.is_empty())
+            {
+                delete_report.record_refused(
+                    job.id,
+                    &res.rejected_keys,
+                    &res.rejected_upload_tokens,
+                );
+            }
             if res.confirmed {
                 if res.deleted_on_server {
-                    confirmed_deleted_ids.insert(job.id);
-                } else if local_res.is_ok()
-                    && (!res.rejected_keys.is_empty() || !res.rejected_upload_tokens.is_empty())
-                {
-                    let (refused_keys, refused_tokens) =
-                        refused_creds_by_id.entry(job.id).or_default();
-                    for k in &res.rejected_keys {
-                        super::attachments::push_unique_delete_key(refused_keys, k.clone());
-                    }
-                    for t in &res.rejected_upload_tokens {
-                        super::attachments::push_unique_upload_token(refused_tokens, t.clone());
-                    }
+                    delete_report.confirmed_deleted_ids.insert(job.id);
+                } else if res.preserved_complete {
+                    delete_report
+                        .confirmed_preserved_complete_ids
+                        .insert(job.id);
                 }
                 let local_failed = match local_res {
                     Ok(()) => false,
@@ -1508,25 +1668,7 @@ impl<V: VaultStore> Engine<V> {
                     }
                 };
                 if local_failed || !res.note_gone_ok {
-                    if res.deleted_on_server {
-                        job.kind = super::attachments::ServerDeleteKind::DropLocalOnly {
-                            clear_durable: true,
-                            needs_note_gone: !res.note_gone_ok
-                                && matches!(
-                                    job.target,
-                                    super::attachments::DeleteJobTarget::LiveContact(_)
-                                        | super::attachments::DeleteJobTarget::IsolatedContact(_)
-                                ),
-                            only_conditional: false,
-                        };
-                        self.requeue_or_detach_server_delete(vgen, del_peer, job)
-                            .await;
-                    } else if res.preserved_complete {
-                        job.kind = super::attachments::ServerDeleteKind::DropLocalOnly {
-                            clear_durable: true,
-                            needs_note_gone: false,
-                            only_conditional: true,
-                        };
+                    if super::attachments::convert_job_for_confirmed_local_retry(&mut job, &res) {
                         self.requeue_or_detach_server_delete(vgen, del_peer, job)
                             .await;
                     } else if self.is_live(vgen) {
@@ -1535,18 +1677,20 @@ impl<V: VaultStore> Engine<V> {
                 }
             }
         }
-        attempted_server_deletes.extend(loop2_attempted_ids);
+        delete_report.attempted_ids.extend(loop2_attempted_ids);
         if !self.is_live(vgen) {
             return false;
         }
-        // R37-P2-6 + R39-P3-2 + R48-P2-10 + R49-P3-2: Retry any peerless relay attachment deletes
-        // left over from deleted chats while the tab remains open, outside `Engine::inner`,
-        // dropping entries already confirmed deleted OR whose credentials were all permanently
-        // refused in Loops 1–2, and advancing `detached` past permanently refused credentials on
-        // transient fallback failure.
+        // R37-P2-6 + R39-P3-2 + R48-P2-10 + R49-P3-2 + R50-P2-1: Retry any peerless relay
+        // attachment deletes left over from deleted chats while the tab remains open, outside
+        // `Engine::inner`, dropping entries already confirmed deleted, conditional entries whose
+        // blob was already confirmed complete, OR entries whose credentials were all permanently
+        // refused in prior passes.
         let detached_all_creds_refused = |detached: &super::attachments::DetachedServerDelete| {
             use super::attachments::DetachedServerDeleteKind;
-            let Some((refused_keys, refused_tokens)) = refused_creds_by_id.get(&detached.id) else {
+            let Some((refused_keys, refused_tokens)) =
+                delete_report.refused_creds_by_id.get(&detached.id)
+            else {
                 return false;
             };
             let tok_refused = |t: &[u8]| refused_tokens.iter().any(|rt| rt.as_slice() == t);
@@ -1579,73 +1723,165 @@ impl<V: VaultStore> Engine<V> {
             if !self.is_live(vgen) {
                 return false;
             }
-            // R47-P3-3 + R48-P2-10: Drop any detached server delete whose ID was already confirmed
-            // deleted OR whose credentials were all permanently `Protocol`-refused in Loop 1/2.
-            if confirmed_deleted_ids.contains(&detached.id) || detached_all_creds_refused(&detached)
+            // R47-P3-3 + R48-P2-10 + R50-P2-1: Drop any detached server delete whose ID was
+            // already confirmed deleted, conditional detached delete whose ID was confirmed
+            // complete, OR whose credentials were all permanently `Protocol`-refused earlier.
+            if delete_report.confirmed_deleted_ids.contains(&detached.id)
+                || (detached.kind.is_conditional()
+                    && delete_report
+                        .confirmed_preserved_complete_ids
+                        .contains(&detached.id))
+                || detached_all_creds_refused(&detached)
             {
                 continue;
             }
-            if attempted_server_deletes.contains(&detached.id)
+            if delete_report.attempted_ids.contains(&detached.id)
                 || !self.uploads.try_begin_server_delete(detached.id)
             {
                 self.uploads.insert_detached_server_delete(detached);
                 continue;
             }
-            attempted_server_deletes.insert(detached.id);
+            delete_report.attempted_ids.insert(detached.id);
             let _del_guard = scopeguard::guard(detached.id, |id| {
                 self.uploads.end_server_delete(&id);
             });
-            let (settled, deleted_on_server) =
-                self.finish_detached_server_delete(&mut detached).await;
-            if deleted_on_server {
-                confirmed_deleted_ids.insert(detached.id);
+            let outcome = self.finish_detached_server_delete(&mut detached).await;
+            if outcome.deleted_on_server {
+                delete_report.confirmed_deleted_ids.insert(detached.id);
+            } else if outcome.preserved_complete {
+                delete_report
+                    .confirmed_preserved_complete_ids
+                    .insert(detached.id);
             }
-            if !settled && self.is_live(vgen) {
+            if !outcome.settled && self.is_live(vgen) {
                 self.uploads.insert_detached_server_delete(detached);
             }
         }
         if !self.is_live(vgen) {
             return false;
         }
-        // R49-P2-6: Settle any credentialless durable tag-25 rows whose ID was confirmed deleted
-        // on the relay by another peer or a detached delete in Loop 1, Loop 2, or Loop 3.
-        for (del_peer, mut job) in credentialless_durable_deletes {
-            if !self.is_live(vgen) {
-                return false;
-            }
-            if !confirmed_deleted_ids.contains(&job.id) {
-                continue;
-            }
-            if !self.uploads.try_begin_server_delete(job.id) {
-                self.requeue_or_detach_server_delete(vgen, del_peer, job)
-                    .await;
-                continue;
-            }
-            let _del_guard = scopeguard::guard(job.id, |id| {
-                self.uploads.end_server_delete(&id);
-            });
-            let (res, local_res) = self
-                .finish_server_delete_with_local_cleanup(vgen, &del_peer, &job, false)
-                .await;
-            if !self.is_live(vgen) {
-                return false;
-            }
-            if local_res.is_err() || !res.note_gone_ok {
-                if let Err(err) = local_res {
-                    failure.get_or_insert(err);
+        // R49-P2-6 + R50-P2-1 + R50-P2-4: Re-enumerate `AppState.pending_attachment_deletes`
+        // freshly after Loops 1–3 so EVERY surviving durable tag-25 row whose ID was confirmed
+        // deleted (or conditional row confirmed preserved-complete) settles locally in this same
+        // `sync()` pass — even if the row had no credentials or hit a transient credential-read
+        // error earlier in Loop 2.
+        if !delete_report.confirmed_deleted_ids.is_empty()
+            || !delete_report.confirmed_preserved_complete_ids.is_empty()
+        {
+            let confirmed_cleanup_jobs: PeerDeleteJobs = {
+                let guard = self.lock_inner().await;
+                if !self.is_live(vgen) {
+                    return false;
                 }
-                job.kind = super::attachments::ServerDeleteKind::DropLocalOnly {
-                    clear_durable: true,
-                    needs_note_gone: !res.note_gone_ok
-                        && matches!(
-                            job.target,
+                let mut jobs = Vec::new();
+                if let Some(inner) = guard.as_ref() {
+                    for del in &inner.state.pending_attachment_deletes {
+                        let Ok(id) = <[u8; 16]>::try_from(del.id.as_slice()) else {
+                            continue;
+                        };
+                        let del_peer_key =
+                            PublicKey::try_from(del.peer.as_slice()).unwrap_or([0u8; 32]);
+                        if self.uploads.has_pending_server_delete(&del_peer_key, &id)
+                            || self.uploads.is_running(&id)
+                            || self.uploads.is_server_delete_active(&id)
+                        {
+                            continue;
+                        }
+                        let (clear_scope, relay_deleted) =
+                            if delete_report.confirmed_deleted_ids.contains(&id) {
+                                (super::attachments::DurableClearScope::All, true)
+                            } else if del.only_if_incomplete
+                                && delete_report.confirmed_preserved_complete_ids.contains(&id)
+                            {
+                                (
+                                    super::attachments::DurableClearScope::ConditionalOnly,
+                                    false,
+                                )
+                            } else {
+                                continue;
+                            };
+                        let (peer, target, history_index) = if let Ok(peer) =
+                            PublicKey::try_from(del.peer.as_slice())
+                        {
+                            if let Some(contact) = inner.contacts.iter().find(|c| {
+                                c.peer == peer
+                                    && (del.conversation_gen == 0
+                                        || c.state.conversation_gen == del.conversation_gen)
+                            }) {
+                                (
+                                    peer,
+                                    super::attachments::DeleteJobTarget::LiveContact(
+                                        contact.state.conversation_gen,
+                                    ),
+                                    del.history_index,
+                                )
+                            } else if let Some(iso) = inner.isolated_contacts.iter().find(|iso| {
+                                iso.peer.as_slice() == peer.as_slice()
+                                    && (del.conversation_gen == 0
+                                        || iso.conversation_gen == del.conversation_gen)
+                            }) {
+                                (
+                                    peer,
+                                    super::attachments::DeleteJobTarget::IsolatedContact(
+                                        iso.conversation_gen,
+                                    ),
+                                    del.history_index,
+                                )
+                            } else {
+                                (peer, super::attachments::DeleteJobTarget::Orphan, None)
+                            }
+                        } else {
+                            ([0u8; 32], super::attachments::DeleteJobTarget::Orphan, None)
+                        };
+                        let is_live_or_iso = matches!(
+                            target,
                             super::attachments::DeleteJobTarget::LiveContact(_)
                                 | super::attachments::DeleteJobTarget::IsolatedContact(_)
-                        ),
-                    only_conditional: false,
-                };
-                self.requeue_or_detach_server_delete(vgen, del_peer, job)
+                        );
+                        jobs.push((
+                            peer,
+                            super::attachments::ServerDeleteJob::for_drop_local_only(
+                                inner.server.clone(),
+                                id,
+                                history_index,
+                                target,
+                                clear_scope,
+                                relay_deleted && is_live_or_iso,
+                                relay_deleted,
+                                is_live_or_iso,
+                            ),
+                        ));
+                    }
+                }
+                jobs
+            };
+            for (del_peer, mut job) in confirmed_cleanup_jobs {
+                if !self.is_live(vgen) {
+                    return false;
+                }
+                if !self.uploads.try_begin_server_delete(job.id) {
+                    self.requeue_or_detach_server_delete(vgen, del_peer, job)
+                        .await;
+                    continue;
+                }
+                let _del_guard = scopeguard::guard(job.id, |id| {
+                    self.uploads.end_server_delete(&id);
+                });
+                let (res, local_res) = self
+                    .finish_server_delete_with_local_cleanup(vgen, &del_peer, &job, false)
                     .await;
+                if !self.is_live(vgen) {
+                    return false;
+                }
+                if local_res.is_err() || !res.note_gone_ok {
+                    if let Err(err) = local_res {
+                        failure.get_or_insert(err);
+                    }
+                    let _ =
+                        super::attachments::convert_job_for_confirmed_local_retry(&mut job, &res);
+                    self.requeue_or_detach_server_delete(vgen, del_peer, job)
+                        .await;
+                }
             }
         }
         if !self.is_live(vgen) {
