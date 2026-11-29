@@ -907,14 +907,25 @@ impl<V: VaultStore> Engine<V> {
                 return false;
             }
         }
-        // R16-P2-9: Retry any `cancel_upload` whose local vault settlement failed transiently so
-        // empty-outbox or stalled peers never remain stranded with no upload card to re-cancel.
+        // R16-P2-9 + R39-P3-2 + R40-P3-1: Track server-delete IDs attempted during this `sync()`
+        // pass BEFORE retrying `pending_cancellations` so a cancelled upload whose relay delete
+        // hits 503 inside `cancel_upload` is not retried a second time in the same pass.
+        let mut attempted_server_deletes: std::collections::HashSet<[u8; 16]> =
+            std::collections::HashSet::new();
         for (cancel_peer, cancel_id) in self.uploads.pending_cancels() {
             if !self.is_live(vgen) {
                 return false;
             }
-            if let Err(e) = self.cancel_upload(cancel_peer, cancel_id).await {
-                failure.get_or_insert(e);
+            match self
+                .cancel_upload_returning_attempted(cancel_peer, cancel_id)
+                .await
+            {
+                Ok(attempted_ids) => {
+                    attempted_server_deletes.extend(attempted_ids);
+                }
+                Err(e) => {
+                    failure.get_or_insert(e);
+                }
             }
         }
         if !self.is_live(vgen) {
@@ -924,10 +935,8 @@ impl<V: VaultStore> Engine<V> {
         // post-confirmation `forget_upload` commits) that hit transient relay/IDB failures so
         // offline windows never abandon relay blobs or surviving checkpoints, demoting jobs for
         // deleted/recreated chats into peerless `detached_server_deletes`, while deduplicating
-        // attachment IDs across all three delete retry loops within one `sync()` pass and
+        // attachment IDs across all delete retry loops within one `sync()` pass and
         // coordinating per-ID ownership with foreground `finish_server_deletes`.
-        let mut attempted_server_deletes: std::collections::HashSet<[u8; 16]> =
-            std::collections::HashSet::new();
         for (del_peer, mut job) in self.uploads.take_pending_server_deletes() {
             if !self.is_live(vgen) {
                 return false;
@@ -943,7 +952,9 @@ impl<V: VaultStore> Engine<V> {
             let _del_guard = scopeguard::guard(job.id, |id| {
                 self.uploads.end_server_delete(&id);
             });
-            let confirmed = self.finish_server_delete_one(&del_peer, &job).await;
+            let confirmed = self
+                .finish_server_delete_one_with_wake(&del_peer, &job, false)
+                .await;
             if !self.is_live(vgen) {
                 return false;
             }
@@ -1064,7 +1075,9 @@ impl<V: VaultStore> Engine<V> {
                 self.uploads.stop_running(&id);
             });
             attempted_server_deletes.insert(job.id);
-            let confirmed = self.finish_server_delete_one(&del_peer, &job).await;
+            let confirmed = self
+                .finish_server_delete_one_with_wake(&del_peer, &job, false)
+                .await;
             if !self.is_live(vgen) {
                 return false;
             }
@@ -3372,6 +3385,13 @@ impl<V: VaultStore> Engine<V> {
         let mut corrupt_receipt_indices: Vec<(PublicKey, Vec<u64>)> = Vec::new();
 
         for peer in &eligible_peers {
+            // R40-P2-10: Snapshot every eligible peer before mutating `awaiting` or running
+            // `requeue_excluding_gone` even when all buffered envelopes for `peer` expired.
+            if let Some(c) = inner.contacts.iter().find(|c| c.peer == *peer) {
+                contact_snapshots
+                    .entry(*peer)
+                    .or_insert_with(|| c.snapshot());
+            }
             let steps = per_peer_steps.remove(peer).unwrap_or_default();
             let settled = per_peer_settled.remove(peer).unwrap_or_default();
             let deleted = peer_deleted.contains(peer);

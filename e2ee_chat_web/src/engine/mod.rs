@@ -2147,6 +2147,27 @@ impl Engine<Vault> {
                         if !engine.is_live(vgen) {
                             break;
                         }
+                        if !engine.uploads.try_begin_server_delete(del_id) {
+                            if forget_after_delete {
+                                if engine.is_cancelled(&del_id) {
+                                    engine
+                                        .requeue_or_detach_server_delete(vgen, del_peer, job)
+                                        .await;
+                                } else {
+                                    needs_restore = true;
+                                }
+                                remaining_ids.borrow_mut().retain(|id| *id != del_id);
+                                engine.uploads.stop_running(&del_id);
+                            } else {
+                                engine
+                                    .requeue_or_detach_server_delete(vgen, del_peer, job)
+                                    .await;
+                            }
+                            continue;
+                        }
+                        let _del_guard = scopeguard::guard(del_id, |id| {
+                            engine.uploads.end_server_delete(&id);
+                        });
                         let confirmed = engine.finish_server_delete_one(&del_peer, &job).await;
                         if !engine.is_live(vgen) {
                             break;
@@ -2451,7 +2472,17 @@ impl<V: VaultStore> Engine<V> {
                 self.uploads.stop_running(&id);
             });
             let confirmed = match &job {
-                Some(job) => self.finish_server_delete_one(&del_peer, job).await,
+                Some(job) => {
+                    if !self.uploads.try_begin_server_delete(del_id) {
+                        restore_incomplete = true;
+                        continue;
+                    }
+                    let _del_guard = scopeguard::guard(del_id, |id| {
+                        self.uploads.end_server_delete(&id);
+                    });
+                    self.finish_server_delete_one_with_wake(&del_peer, job, false)
+                        .await
+                }
                 None => true,
             };
             if !self.is_live(vgen) {
@@ -2775,7 +2806,21 @@ impl<V: VaultStore> Engine<V> {
                     let _running = scopeguard::guard(del_id, |id| {
                         self.uploads.stop_running(&id);
                     });
-                    let confirmed = self.finish_server_delete_one(&cp_peer, &job).await;
+                    if !self.uploads.try_begin_server_delete(del_id) {
+                        if self.is_cancelled(&del_id) {
+                            self.requeue_or_detach_server_delete(vgen, cp_peer, job)
+                                .await;
+                        } else {
+                            restore_incomplete = true;
+                        }
+                        continue;
+                    }
+                    let _del_guard = scopeguard::guard(del_id, |id| {
+                        self.uploads.end_server_delete(&id);
+                    });
+                    let confirmed = self
+                        .finish_server_delete_one_with_wake(&cp_peer, &job, false)
+                        .await;
                     if !self.is_live(vgen) {
                         return Ok(());
                     }
@@ -2814,7 +2859,17 @@ impl<V: VaultStore> Engine<V> {
                         self.uploads.insert_detached_server_delete(detached);
                     }
                 } else {
-                    let confirmed = self.finish_server_delete_one(&cp_peer, &job).await;
+                    if !self.uploads.try_begin_server_delete(del_id) {
+                        self.requeue_or_detach_server_delete(vgen, cp_peer, job)
+                            .await;
+                        continue;
+                    }
+                    let _del_guard = scopeguard::guard(del_id, |id| {
+                        self.uploads.end_server_delete(&id);
+                    });
+                    let confirmed = self
+                        .finish_server_delete_one_with_wake(&cp_peer, &job, false)
+                        .await;
                     if !confirmed && self.is_live(vgen) {
                         self.requeue_or_detach_server_delete(vgen, cp_peer, job)
                             .await;
@@ -3714,6 +3769,12 @@ impl<V: VaultStore> Engine<V> {
         // `completed_deletes` for that already-complete attachment.
         let mut announced_auto_cancel_ids: HashSet<[u8; 16]> = HashSet::new();
         let mut explicit_cancel_ids: HashSet<[u8; 16]> = seen_pending_cancels.clone();
+        // R40-P2-4: Track independent 32-byte delete keys (from `HistoryEntry`, durable tag 25,
+        // `pending_server_deletes`, or pre-resolved pointers) so `run_deleted_peer_server_deletes`
+        // and `DetachedServerDelete` can fall back to key-based `DeleteAttachment` if an upload
+        // token (or corrupt `pending.key`) returns `ErrorKind::Protocol`.
+        let mut fallback_keys_by_id: HashMap<[u8; 16], zeroize::Zeroizing<[u8; 32]>> =
+            HashMap::new();
         let tracked_checkpoints = inner.vault.tracked_upload_checkpoints(Some(&peer));
         // R18-P2-5 + R20-P3-1: Include any promoted uploads held in `pending_cancel_rollbacks`
         // (whose cancel-after-promote rollback failed transiently) before `forget_peer` erases
@@ -3763,7 +3824,20 @@ impl<V: VaultStore> Engine<V> {
                     .await
                 {
                     _ if !self.is_live(vgen) => return Err("locked".into()),
-                    Ok(check) => check.is_failed_or_gone(),
+                    Ok(attachments::FailedUploadCheck::FailedOrGone(matched_entry)) => {
+                        if let Some(id) = id_arr
+                            && let Some((_, ref entry)) = matched_entry
+                            && !entry.gone
+                            && let Some(Kind::Attachment(ptr)) =
+                                entry.content.as_ref().and_then(|c| c.kind.as_ref())
+                            && ptr.id.as_slice() == id.as_slice()
+                            && let Some(key) = attachments::copy_zeroizing_array::<32>(&ptr.key)
+                        {
+                            fallback_keys_by_id.insert(id, key);
+                        }
+                        true
+                    }
+                    Ok(attachments::FailedUploadCheck::Active) => false,
                     Err(e) => return Err(describe(&e)),
                 }
             } else {
@@ -4116,6 +4190,28 @@ impl<V: VaultStore> Engine<V> {
                 }
             }
         }
+        // R40-P2-4: Pre-resolve any independent `HistoryEntry` / `OutgoingRecord` 32-byte delete
+        // key for `unfinished_ids` and `completed_delete_ids` BEFORE `forget_peer` erases history
+        // so corrupt `PendingUpload` tokens/keys still fall back to key-based `DeleteAttachment`.
+        for id in unfinished_ids
+            .iter()
+            .chain(completed_delete_ids.iter())
+            .copied()
+            .collect::<Vec<_>>()
+        {
+            if fallback_keys_by_id.contains_key(&id) {
+                continue;
+            }
+            let cp = tracked_checkpoints
+                .iter()
+                .find(|cp| cp.id.as_slice() == id.as_slice());
+            if let Some((_, key, _)) = self
+                .resolve_delete_pointer(vgen, inner, &peer, &id, cp)
+                .await?
+            {
+                fallback_keys_by_id.insert(id, key.into());
+            }
+        }
         // The peer is told, on the session as it is now, so that its next message starts a new
         // one, which comes here as a new chat; see `say_farewells`. If forgetting fails, the
         // session goes back to this, as the farewell never goes.
@@ -4220,6 +4316,9 @@ impl<V: VaultStore> Engine<V> {
         for (del_id, del_key) in durable_peer_deletes {
             upload_ids.insert(del_id);
             explicit_cancel_ids.insert(del_id);
+            // R40-P2-4: Preserve tag-25 key as fallback even when `del_id` is already queued in
+            // `unfinished` or `completed_deletes`.
+            fallback_keys_by_id.insert(del_id, del_key.clone());
             if !unfinished_ids.contains(&del_id) && completed_delete_ids.insert(del_id) {
                 completed_deletes.push(("attachment".to_string(), del_id, del_key));
             }
@@ -4279,6 +4378,9 @@ impl<V: VaultStore> Engine<V> {
         // while successful chat deletion still deletes queued blobs on the relay.
         for job in self.uploads.take_peer_pending_server_deletes(&peer) {
             upload_ids.insert(job.id);
+            if let Some(fb) = job.fallback_delete_key {
+                fallback_keys_by_id.entry(job.id).or_insert(fb);
+            }
             match job.kind {
                 attachments::ServerDeleteKind::CancelUpload(upload) => {
                     explicit_cancel_ids.insert(job.id);
@@ -4290,22 +4392,26 @@ impl<V: VaultStore> Engine<V> {
                     explicit_cancel_ids.insert(job.id);
                     if !unfinished_ids.contains(&job.id) && completed_delete_ids.insert(job.id) {
                         completed_deletes.push((job.name, job.id, key));
+                    } else {
+                        fallback_keys_by_id.entry(job.id).or_insert(key);
                     }
                 }
                 attachments::ServerDeleteKind::DeleteCompletedIfIncomplete(key) => {
                     if !unfinished_ids.contains(&job.id) && completed_delete_ids.insert(job.id) {
                         announced_auto_cancel_ids.insert(job.id);
                         completed_deletes.push((job.name, job.id, key));
+                    } else {
+                        fallback_keys_by_id.entry(job.id).or_insert(key);
                     }
                 }
                 attachments::ServerDeleteKind::ForgetOnly => {}
             }
         }
-        // R21-P2-6 + R22-P2-8: Drop any non-explicit announced auto-cancel whose final `PutChunk`
-        // succeeded locally during `delete_inner`'s vault awaits, AND mark remaining non-explicit
-        // announced auto-cancels `only_if_incomplete = true` so even a final `PutChunk` whose HTTP
-        // response was delayed past `forget_peer` is atomically preserved by the relay.
-        let unfinished: Vec<(String, Upload, bool)> = unfinished
+        // R21-P2-6 + R22-P2-8 + R40-P2-4: Drop any non-explicit announced auto-cancel whose final
+        // `PutChunk` succeeded locally during `delete_inner`'s vault awaits, mark remaining
+        // non-explicit announced auto-cancels `only_if_incomplete = true`, and attach any
+        // independent `fallback_delete_key` for `ErrorKind::Protocol` token/key recovery.
+        let unfinished: Vec<UnfinishedPeerDelete> = unfinished
             .into_iter()
             .filter_map(|(name, upload)| {
                 let id = *upload.id();
@@ -4314,11 +4420,16 @@ impl<V: VaultStore> Engine<V> {
                 if is_announced_auto && self.uploads.is_server_completed(&id) {
                     None
                 } else {
-                    Some((name, upload, is_announced_auto))
+                    let fallback = fallback_keys_by_id
+                        .get(&id)
+                        .or_else(|| retained_cancel_delete_keys.get(&id).map(|(_, k)| k))
+                        .cloned()
+                        .filter(|k| k.as_slice() != upload.key().as_slice());
+                    Some((name, upload, is_announced_auto, fallback))
                 }
             })
             .collect();
-        let completed_deletes: Vec<_> = completed_deletes
+        let completed_deletes: Vec<CompletedPeerDelete> = completed_deletes
             .into_iter()
             .filter_map(|(name, id, key)| {
                 let is_announced_auto =
@@ -4326,7 +4437,12 @@ impl<V: VaultStore> Engine<V> {
                 if is_announced_auto && self.uploads.is_server_completed(&id) {
                     None
                 } else {
-                    Some((name, id, key, is_announced_auto))
+                    let fallback = fallback_keys_by_id
+                        .get(&id)
+                        .or_else(|| retained_cancel_delete_keys.get(&id).map(|(_, k)| k))
+                        .cloned()
+                        .filter(|k| k.as_slice() != key.as_slice());
+                    Some((name, id, key, is_announced_auto, fallback))
                 }
             })
             .collect();
@@ -5837,25 +5953,34 @@ fn forget_invitation() {
     }
 }
 
-type CompletedPeerDelete = (String, [u8; 16], zeroize::Zeroizing<[u8; 32]>, bool);
+type UnfinishedPeerDelete = (String, Upload, bool, Option<zeroize::Zeroizing<[u8; 32]>>);
+type CompletedPeerDelete = (
+    String,
+    [u8; 16],
+    zeroize::Zeroizing<[u8; 32]>,
+    bool,
+    Option<zeroize::Zeroizing<[u8; 32]>>,
+);
 
 /// Execute a deleted chat's server attachment cancellations/deletions outside `Engine::inner`,
-/// enqueuing transient relay/network failures into peerless `detached_server_deletes` so
-/// `Engine::sync()` retries them while the tab remains open without retaining any peer identity
-/// or filename (`R37-P2-6`).
+/// falling back to independent 32-byte delete keys on `ErrorKind::Protocol` token/key refusals
+/// (`R40-P2-4`) and enqueuing transient relay/network failures into peerless
+/// `detached_server_deletes` so `Engine::sync()` retries them while the tab remains open without
+/// retaining any peer identity or filename (`R37-P2-6`).
 async fn run_deleted_peer_server_deletes(
     ui: Ui,
     live: LiveToken,
     detached: Rc<RefCell<HashMap<[u8; 16], attachments::DetachedServerDelete>>>,
     server: String,
-    unfinished: Vec<(String, Upload, bool)>,
+    unfinished: Vec<UnfinishedPeerDelete>,
     completed_deletes: Vec<CompletedPeerDelete>,
 ) {
     let attachments = Fetch::client(&server);
-    for (name, upload, only_if_incomplete) in unfinished {
+    for (name, upload, only_if_incomplete, fallback_delete_key) in unfinished {
         if !live.is_live() {
             return;
         }
+        let id = *upload.id();
         let res = if only_if_incomplete {
             upload.cancel_if_incomplete(&attachments).await.map(|_| ())
         } else {
@@ -5864,35 +5989,111 @@ async fn run_deleted_peer_server_deletes(
         match res {
             Ok(()) => {}
             Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) if e.is_server_refusal() && e.kind() == ErrorKind::Protocol => {
+                // R40-P2-4: Before accepting a rejected upload token as final, try key-based
+                // `DeleteAttachment` with any independent fallback key and `upload.key()`.
+                let mut keys: Vec<zeroize::Zeroizing<[u8; 32]>> = Vec::new();
+                if let Some(k) = fallback_delete_key {
+                    keys.push(k);
+                }
+                let uk = zeroize::Zeroizing::new(*upload.key());
+                if !keys
+                    .iter()
+                    .any(|existing| existing.as_slice() == uk.as_slice())
+                {
+                    keys.push(uk);
+                }
+                let mut settled = false;
+                for idx in 0..keys.len() {
+                    if !live.is_live() {
+                        return;
+                    }
+                    let key = &keys[idx];
+                    let del_res = if only_if_incomplete {
+                        attachment::delete_if_incomplete(&attachments, &id, key)
+                            .await
+                            .map(|_| ())
+                    } else {
+                        attachment::delete(&attachments, &id, key).await
+                    };
+                    match del_res {
+                        Ok(()) => {
+                            settled = true;
+                            break;
+                        }
+                        Err(del_err) if del_err.kind() == ErrorKind::NotFound => {
+                            settled = true;
+                            break;
+                        }
+                        Err(del_err)
+                            if del_err.is_server_refusal()
+                                && del_err.kind() == ErrorKind::Protocol =>
+                        {
+                            continue;
+                        }
+                        Err(del_err) => {
+                            if live.is_live() {
+                                ui.log(format!(
+                                    "the server keeps what it has of {name} until it expires: {}",
+                                    describe(&del_err)
+                                ));
+                                let kind = if only_if_incomplete {
+                                    attachments::DetachedServerDeleteKind::DeleteCompletedIfIncomplete(
+                                        key.clone(),
+                                    )
+                                } else {
+                                    attachments::DetachedServerDeleteKind::DeleteCompleted(
+                                        key.clone(),
+                                    )
+                                };
+                                let next_fallback = keys.get(idx + 1).cloned();
+                                runtime::insert_detached_server_delete_into(
+                                    &detached,
+                                    attachments::DetachedServerDelete {
+                                        server: server.clone(),
+                                        id,
+                                        kind,
+                                        fallback_delete_key: next_fallback,
+                                    },
+                                );
+                            }
+                            settled = true;
+                            break;
+                        }
+                    }
+                }
+                if !settled && live.is_live() {
+                    ui.log(format!(
+                        "the server keeps what it has of {name} until it expires: {}",
+                        describe(&e)
+                    ));
+                }
+            }
             Err(e) => {
-                let permanent = e.is_server_refusal() && e.kind() == ErrorKind::Protocol;
                 if live.is_live() {
                     ui.log(format!(
                         "the server keeps what it has of {name} until it expires: {}",
                         describe(&e)
                     ));
-                    if !permanent {
-                        let id = *upload.id();
-                        let kind = if only_if_incomplete {
-                            attachments::DetachedServerDeleteKind::CancelUploadIfIncomplete(upload)
-                        } else {
-                            attachments::DetachedServerDeleteKind::CancelUpload(upload)
-                        };
-                        runtime::insert_detached_server_delete_into(
-                            &detached,
-                            attachments::DetachedServerDelete {
-                                server: server.clone(),
-                                id,
-                                kind,
-                                fallback_delete_key: None,
-                            },
-                        );
-                    }
+                    let kind = if only_if_incomplete {
+                        attachments::DetachedServerDeleteKind::CancelUploadIfIncomplete(upload)
+                    } else {
+                        attachments::DetachedServerDeleteKind::CancelUpload(upload)
+                    };
+                    runtime::insert_detached_server_delete_into(
+                        &detached,
+                        attachments::DetachedServerDelete {
+                            server: server.clone(),
+                            id,
+                            kind,
+                            fallback_delete_key,
+                        },
+                    );
                 }
             }
         }
     }
-    for (name, id, key, only_if_incomplete) in completed_deletes {
+    for (name, id, key, only_if_incomplete, fallback_delete_key) in completed_deletes {
         if !live.is_live() {
             return;
         }
@@ -5906,29 +6107,85 @@ async fn run_deleted_peer_server_deletes(
         match res {
             Ok(()) => {}
             Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) if e.is_server_refusal() && e.kind() == ErrorKind::Protocol => {
+                let mut settled = false;
+                if let Some(fb_key) = fallback_delete_key
+                    && fb_key.as_slice() != key.as_slice()
+                {
+                    if !live.is_live() {
+                        return;
+                    }
+                    let fb_res = if only_if_incomplete {
+                        attachment::delete_if_incomplete(&attachments, &id, &fb_key)
+                            .await
+                            .map(|_| ())
+                    } else {
+                        attachment::delete(&attachments, &id, &fb_key).await
+                    };
+                    match fb_res {
+                        Ok(()) => {
+                            settled = true;
+                        }
+                        Err(fb_err) if fb_err.kind() == ErrorKind::NotFound => {
+                            settled = true;
+                        }
+                        Err(fb_err)
+                            if fb_err.is_server_refusal()
+                                && fb_err.kind() == ErrorKind::Protocol => {}
+                        Err(fb_err) => {
+                            if live.is_live() {
+                                ui.log(format!(
+                                    "the server keeps what it has of {name} until it expires: {}",
+                                    describe(&fb_err)
+                                ));
+                                let kind = if only_if_incomplete {
+                                    attachments::DetachedServerDeleteKind::DeleteCompletedIfIncomplete(
+                                        fb_key,
+                                    )
+                                } else {
+                                    attachments::DetachedServerDeleteKind::DeleteCompleted(fb_key)
+                                };
+                                runtime::insert_detached_server_delete_into(
+                                    &detached,
+                                    attachments::DetachedServerDelete {
+                                        server: server.clone(),
+                                        id,
+                                        kind,
+                                        fallback_delete_key: None,
+                                    },
+                                );
+                            }
+                            settled = true;
+                        }
+                    }
+                }
+                if !settled && live.is_live() {
+                    ui.log(format!(
+                        "the server keeps what it has of {name} until it expires: {}",
+                        describe(&e)
+                    ));
+                }
+            }
             Err(e) => {
-                let permanent = e.is_server_refusal() && e.kind() == ErrorKind::Protocol;
                 if live.is_live() {
                     ui.log(format!(
                         "the server keeps what it has of {name} until it expires: {}",
                         describe(&e)
                     ));
-                    if !permanent {
-                        let kind = if only_if_incomplete {
-                            attachments::DetachedServerDeleteKind::DeleteCompletedIfIncomplete(key)
-                        } else {
-                            attachments::DetachedServerDeleteKind::DeleteCompleted(key)
-                        };
-                        runtime::insert_detached_server_delete_into(
-                            &detached,
-                            attachments::DetachedServerDelete {
-                                server: server.clone(),
-                                id,
-                                kind,
-                                fallback_delete_key: None,
-                            },
-                        );
-                    }
+                    let kind = if only_if_incomplete {
+                        attachments::DetachedServerDeleteKind::DeleteCompletedIfIncomplete(key)
+                    } else {
+                        attachments::DetachedServerDeleteKind::DeleteCompleted(key)
+                    };
+                    runtime::insert_detached_server_delete_into(
+                        &detached,
+                        attachments::DetachedServerDelete {
+                            server: server.clone(),
+                            id,
+                            kind,
+                            fallback_delete_key,
+                        },
+                    );
                 }
             }
         }

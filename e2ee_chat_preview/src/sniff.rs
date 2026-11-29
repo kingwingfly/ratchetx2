@@ -229,6 +229,10 @@ pub fn sniff_isobmff(data: &[u8]) -> Option<MediaKind> {
         let large_size = u64::from_be_bytes([
             data[8], data[9], data[10], data[11], data[12], data[13], data[14], data[15],
         ]);
+        // R40-P3-2: A valid 64-bit `ftyp` box requires at least 16B header + 4B major + 4B minor.
+        if large_size < 24 {
+            return None;
+        }
         let ftyp_end = usize::try_from(large_size)
             .unwrap_or(usize::MAX)
             .min(data.len())
@@ -240,6 +244,10 @@ pub fn sniff_isobmff(data: &[u8]) -> Option<MediaKind> {
         };
         (&data[16..20], compat)
     } else {
+        // R40-P3-2: A valid 32-bit `ftyp` box (size != 0) requires at least 8B header + 4B major + 4B minor.
+        if box_size != 0 && box_size < 16 {
+            return None;
+        }
         let ftyp_end = if box_size == 0 {
             data.len()
         } else {
@@ -698,6 +706,22 @@ mod tests {
             sniff_media("video.mp4", &past_ftyp, TEST_SVG_MAX),
             Some(MediaKind::Video("video/mp4"))
         );
+        // R40-P3-2: Declared `ftyp` box sizes smaller than minimum header + major + minor must be
+        // rejected instead of reading major brand bytes past the declared box boundary.
+        assert_eq!(
+            sniff_media("short8.m4a", b"\0\0\0\x08ftypM4A \0\0\0\0", TEST_SVG_MAX),
+            None
+        );
+        assert_eq!(
+            sniff_media("short12.mp4", b"\0\0\0\x0cftypisom\0\0\0\0", TEST_SVG_MAX),
+            None
+        );
+        let mut short_ext = Vec::new();
+        short_ext.extend_from_slice(&1u32.to_be_bytes());
+        short_ext.extend_from_slice(b"ftyp");
+        short_ext.extend_from_slice(&16u64.to_be_bytes());
+        short_ext.extend_from_slice(b"M4A \0\0\0\0");
+        assert_eq!(sniff_media("short_ext.m4a", &short_ext, TEST_SVG_MAX), None);
         // Plain text starting with "M4A " or containing "moov"/"mdat" must not false-positive.
         assert_eq!(
             sniff_media("notes.txt", b"M4A audio format description", TEST_SVG_MAX),

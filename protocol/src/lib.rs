@@ -160,6 +160,28 @@ pub fn fixed<const N: usize>(bytes: &[u8]) -> Result<[u8; N]> {
     bytes.try_into().map_err(|_| ErrorKind::Malformed.into())
 }
 
+/// Owned byte buffer whose entire backing allocation is zeroized when the final [`bytes::Bytes`]
+/// handle sharing it drops (`R40-P2-11`).
+struct ZeroizingBuffer(Vec<u8>);
+
+impl AsRef<[u8]> for ZeroizingBuffer {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for ZeroizingBuffer {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.0);
+    }
+}
+
+/// Wrap an owned `Vec<u8>` in a zero-copy [`bytes::Bytes`] whose entire backing buffer is
+/// automatically zeroized when the final handle or decoded slice drops.
+pub fn zeroizing_bytes(buf: Vec<u8>) -> bytes::Bytes {
+    bytes::Bytes::from_owner(ZeroizingBuffer(buf))
+}
+
 /// Zeroizes the backing buffer of `bytes` in place when uniquely owned (including prost-decoded
 /// and [`bytes::Bytes::copy_from_slice`] allocations). Static or still-shared handles are detached
 /// without panicking.

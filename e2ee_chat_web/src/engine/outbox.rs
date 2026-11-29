@@ -382,6 +382,14 @@ impl<V: VaultStore> Engine<V> {
                                         peer,
                                         outgoing.history_index,
                                     );
+                                    if let Some(waiting_id) = cancel_rb.waiting_id {
+                                        self.uploads.remove_pending_cancel(peer, &waiting_id);
+                                    }
+                                    if let Ok(promoted_id) =
+                                        <[u8; 16]>::try_from(cancel_rb.pending.id.as_slice())
+                                    {
+                                        self.uploads.remove_pending_cancel(peer, &promoted_id);
+                                    }
                                     if !self.is_live(vgen) {
                                         return Ok(false);
                                     }
@@ -2788,8 +2796,28 @@ impl<V: VaultStore> Engine<V> {
         let mut new_awaiting = None;
         if let Some(mut entry) = entry_opt
             && (step != Step::Refused
-                || entry_matches_expected_attachment_id(&entry, &outgoing.attachment_id))
+                || entry_matches_expected_attachment_id(
+                    &entry,
+                    &outgoing.attachment_id,
+                    outgoing.awaits_upload,
+                ))
         {
+            if step == Step::Refused {
+                inner
+                    .heal_missing_attachment_key_from_outgoing(
+                        peer,
+                        index,
+                        outgoing.sealed,
+                        outgoing.awaits_upload,
+                        &outgoing.attachment_id,
+                        &mut entry,
+                    )
+                    .await
+                    .map_err(|e| describe(&e))?;
+                if !self.is_live(vgen) {
+                    return Ok(CommitOutcome::Aborted);
+                }
+            }
             let was_pending = entry.delivery() == Delivery::Pending;
             entry.set_delivery(entry.delivery().after(step));
             // Pushed (or delivery-unknown after a prior wire dispatch): record its clock and await
@@ -2815,12 +2843,19 @@ impl<V: VaultStore> Engine<V> {
             }
             entries.push((index, entry));
         } else if step == Step::Refused {
-            // R38-P2-4 + R39-P2-2 + R39-P2-3: Write a `Delivery::Failed` outgoing tombstone
-            // `HistoryEntry` whenever a refused outbox item's history row is missing, corrupt,
-            // or carries a mismatched attachment ID, recovering the true pointer from an unsealed
-            // `OutgoingRecord` (propagating transient storage errors before settlement commits).
+            // R38-P2-4 + R39-P2-2 + R39-P2-3 + R40-P2-5: Write a `Delivery::Failed` outgoing
+            // tombstone `HistoryEntry` whenever a refused outbox item's history row is missing,
+            // corrupt, or carries a mismatched attachment ID, recovering the true pointer from an
+            // unsealed `OutgoingRecord` (propagating transient storage errors before settlement
+            // commits) and never embedding client-local `waiting.id` for `awaits_upload` rows.
             let tombstone = inner
-                .build_failed_tombstone_entry(peer, index, outgoing.sealed, &outgoing.attachment_id)
+                .build_failed_tombstone_entry(
+                    peer,
+                    index,
+                    outgoing.sealed,
+                    outgoing.awaits_upload,
+                    &outgoing.attachment_id,
+                )
                 .await
                 .map_err(|e| describe(&e))?;
             if !self.is_live(vgen) {
@@ -4000,40 +4035,65 @@ impl<V: VaultStore> Engine<V> {
                 let contact = inner
                     .contact(peer)
                     .ok_or_else(|| "no such chat".to_string())?;
-                let removed: Vec<(bool, Vec<u8>)> = contact
+                let removed: Vec<(bool, bool, Vec<u8>)> = contact
                     .state
                     .outbox
                     .iter()
                     .filter(|outgoing| outgoing.history_index == index)
-                    .map(|outgoing| (outgoing.sealed, outgoing.attachment_id.clone()))
+                    .map(|outgoing| {
+                        (
+                            outgoing.sealed,
+                            outgoing.awaits_upload,
+                            outgoing.attachment_id.clone(),
+                        )
+                    })
                     .collect();
                 let extra_att_ids: Vec<[u8; 16]> = removed
                     .iter()
-                    .filter_map(|(_, att_id)| <[u8; 16]>::try_from(att_id.as_slice()).ok())
+                    .filter_map(|(_, _, att_id)| <[u8; 16]>::try_from(att_id.as_slice()).ok())
                     .collect();
-                let (was_sealed, raw_att_id) = removed
+                let (was_sealed, was_awaits_upload, raw_att_id) = removed
                     .first()
-                    .map(|(s, id)| (*s, id.as_slice()))
-                    .unwrap_or((true, &[]));
+                    .map(|(s, a, id)| (*s, *a, id.as_slice()))
+                    .unwrap_or((true, false, &[]));
                 contact
                     .state
                     .outbox
                     .retain(|outgoing| outgoing.history_index != index);
-                let expected_att_id = <[u8; 16]>::try_from(raw_att_id).ok();
+                let expected_att_id = (!was_awaits_upload)
+                    .then(|| <[u8; 16]>::try_from(raw_att_id).ok())
+                    .flatten();
                 let mut entries = BTreeMap::new();
                 let _ = inner
                     .step(peer, &mut entries, [(index, Step::Refused)])
                     .await
                     .map_err(|e| describe(&e))?;
-                if entries
-                    .get(&index)
-                    .is_none_or(|e| !entry_matches_expected_attachment_id(e, raw_att_id))
-                {
+                if entries.get(&index).is_none_or(|e| {
+                    !entry_matches_expected_attachment_id(e, raw_att_id, was_awaits_upload)
+                }) {
                     let tombstone = inner
-                        .build_failed_tombstone_entry(peer, index, was_sealed, raw_att_id)
+                        .build_failed_tombstone_entry(
+                            peer,
+                            index,
+                            was_sealed,
+                            was_awaits_upload,
+                            raw_att_id,
+                        )
                         .await
                         .map_err(|e| describe(&e))?;
                     entries.insert(index, tombstone);
+                } else if let Some(entry) = entries.get_mut(&index) {
+                    inner
+                        .heal_missing_attachment_key_from_outgoing(
+                            peer,
+                            index,
+                            was_sealed,
+                            was_awaits_upload,
+                            raw_att_id,
+                            entry,
+                        )
+                        .await
+                        .map_err(|e| describe(&e))?;
                 }
                 let changed: Vec<_> = entries.into_iter().collect();
                 if let Some(contact) = inner.contact(peer)
@@ -4301,45 +4361,119 @@ impl<V: VaultStore> Inner<V> {
         Ok(LocalSealOutcome::Ready)
     }
 
+    /// Heal a matched non-gone `HistoryEntry` whose `AttachmentPointer.key` is missing/invalid by
+    /// recovering the intact 32-byte key from its unsealed `OutgoingRecord` BEFORE settlement
+    /// deletes `OutgoingRecord` (`R40-P2-3`), propagating transient storage errors.
+    async fn heal_missing_attachment_key_from_outgoing(
+        &self,
+        peer: &PublicKey,
+        index: u64,
+        sealed: bool,
+        awaits_upload: bool,
+        raw_att_id: &[u8],
+        entry: &mut HistoryEntry,
+    ) -> crate::vault::Result<()> {
+        if sealed || awaits_upload || entry.gone {
+            return Ok(());
+        }
+        let needs_key_id = match entry.content.as_ref().and_then(|c| c.kind.as_ref()) {
+            Some(Kind::Attachment(ptr)) if ptr.key.len() != session::attachment::KEY_LENGTH => {
+                <[u8; 16]>::try_from(ptr.id.as_slice())
+                    .ok()
+                    .filter(|id| raw_att_id.len() != 16 || id.as_slice() == raw_att_id)
+            }
+            _ => None,
+        };
+        let Some(want_id) = needs_key_id else {
+            return Ok(());
+        };
+        match self.vault.outgoing(peer, index).await {
+            Ok(rec) => {
+                if let Some(Kind::Attachment(rec_ptr)) = Kind::from_bytes(&rec.content)
+                    && rec_ptr.id.as_slice() == want_id.as_slice()
+                    && rec_ptr.key.len() == session::attachment::KEY_LENGTH
+                    && let Some(Kind::Attachment(ptr)) =
+                        entry.content.as_mut().and_then(|c| c.kind.as_mut())
+                {
+                    ptr.key = rec_ptr.key.clone();
+                    if ptr.name.is_empty() {
+                        ptr.name = rec_ptr.name.clone();
+                    }
+                    if ptr.mime.is_empty() {
+                        ptr.mime = rec_ptr.mime.clone();
+                    }
+                    if ptr.size == 0 {
+                        ptr.size = rec_ptr.size;
+                    }
+                    if ptr.expires == 0 {
+                        ptr.expires = rec_ptr.expires;
+                    }
+                }
+                Ok(())
+            }
+            Err(crate::vault::Error::Corrupt(_)) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Build a `Delivery::Failed` outgoing tombstone [`HistoryEntry`] when a permanently failed
     /// or dropped outbox item's history row is missing, corrupt, or carries a mismatched
-    /// attachment pointer (`R38-P2-4`, `R39-P2-2`, `R39-P2-3`). Recovers the full
+    /// attachment pointer (`R38-P2-4`, `R39-P2-2`, `R39-P2-3`, `R40-P2-5`). Recovers the full
     /// [`AttachmentPointer`] from an unsealed `OutgoingRecord` when available (propagating
-    /// transient storage errors before settlement deletes `OutgoingRecord`), otherwise embeds a
-    /// minimal pointer carrying `raw_att_id` (if 16 bytes) so post-reload recovery recognizes both
-    /// `UPLOAD_STATE_ANNOUNCED` and `UPLOAD_STATE_STARTED` rows as failed.
+    /// transient storage errors before settlement deletes `OutgoingRecord`), keeps `ptr.id` empty
+    /// for unstarted `awaits_upload` rows so client-local `waiting.id` never leaks into history,
+    /// and otherwise embeds a minimal pointer carrying `raw_att_id` (if 16 bytes).
     async fn build_failed_tombstone_entry(
         &self,
         peer: &PublicKey,
         index: u64,
         sealed: bool,
+        awaits_upload: bool,
         raw_att_id: &[u8],
     ) -> crate::vault::Result<HistoryEntry> {
         let mut recovered_ptr: Option<crate::content::AttachmentPointer> = None;
         if !sealed {
             match self.vault.outgoing(peer, index).await {
                 Ok(rec) => {
-                    if let Some(Kind::Attachment(ptr)) = Kind::from_bytes(&rec.content)
-                        && (raw_att_id.len() != 16 || ptr.id.as_slice() == raw_att_id)
-                    {
-                        recovered_ptr = Some(ptr);
+                    if let Some(Kind::Attachment(mut ptr)) = Kind::from_bytes(&rec.content) {
+                        if awaits_upload {
+                            if ptr.id.is_empty()
+                                || (raw_att_id.len() == 16 && ptr.id.as_slice() == raw_att_id)
+                            {
+                                ptr.id.clear();
+                                ptr.key.clear();
+                                ptr.expires = 0;
+                                recovered_ptr = Some(ptr);
+                            }
+                        } else if raw_att_id.len() != 16 || ptr.id.as_slice() == raw_att_id {
+                            recovered_ptr = Some(ptr);
+                        }
                     }
                 }
                 Err(crate::vault::Error::Corrupt(_)) => {}
                 Err(e) => return Err(e),
             }
         }
-        if recovered_ptr.is_none()
-            && let Ok(id) = <[u8; 16]>::try_from(raw_att_id)
-        {
-            recovered_ptr = Some(crate::content::AttachmentPointer {
-                id: id.to_vec(),
-                key: Vec::new(),
-                size: 0,
-                name: String::new(),
-                mime: String::new(),
-                expires: 0,
-            });
+        if recovered_ptr.is_none() {
+            if awaits_upload {
+                recovered_ptr = Some(crate::content::AttachmentPointer {
+                    id: Vec::new(),
+                    key: Vec::new(),
+                    size: 0,
+                    name: String::new(),
+                    mime: String::new(),
+                    expires: 0,
+                });
+            } else if let Ok(id) = <[u8; 16]>::try_from(raw_att_id) {
+                recovered_ptr = Some(crate::content::AttachmentPointer {
+                    id: id.to_vec(),
+                    key: Vec::new(),
+                    size: 0,
+                    name: String::new(),
+                    mime: String::new(),
+                    expires: 0,
+                });
+            }
         }
         let mut entry = HistoryEntry {
             outgoing: true,
@@ -4366,18 +4500,19 @@ impl<V: VaultStore> Inner<V> {
         peer: &PublicKey,
         index: u64,
     ) -> Result<CorruptOutboxRecovery, String> {
-        let (expected_digest, was_dispatched, outgoing_clock, outgoing_att_id) = self
-            .contact(peer)
-            .and_then(|c| c.state.outbox.iter().find(|o| o.history_index == index))
-            .map(|o| {
-                (
-                    o.content_digest.clone(),
-                    o.dispatched,
-                    o.clock,
-                    o.attachment_id.clone(),
-                )
-            })
-            .unwrap_or_default();
+        let (expected_digest, was_dispatched, was_awaits_upload, outgoing_clock, outgoing_att_id) =
+            self.contact(peer)
+                .and_then(|c| c.state.outbox.iter().find(|o| o.history_index == index))
+                .map(|o| {
+                    (
+                        o.content_digest.clone(),
+                        o.dispatched,
+                        o.awaits_upload,
+                        o.clock,
+                        o.attachment_id.clone(),
+                    )
+                })
+                .unwrap_or_default();
         let entry = match self.vault.entry(peer, index).await {
             Ok(entry) => entry,
             Err(crate::vault::Error::Corrupt(_)) => None,
@@ -4432,12 +4567,18 @@ impl<V: VaultStore> Inner<V> {
                 Ok(CorruptOutboxRecovery::Rebuilt(bytes))
             }
             None => {
-                let expected_att_id = <[u8; 16]>::try_from(outgoing_att_id.as_slice()).ok();
+                let expected_att_id = (!was_awaits_upload)
+                    .then(|| <[u8; 16]>::try_from(outgoing_att_id.as_slice()).ok())
+                    .flatten();
                 let mut new_awaiting = None;
                 let history = match entry {
                     Some(mut entry)
                         if was_dispatched
-                            || entry_matches_expected_attachment_id(&entry, &outgoing_att_id) =>
+                            || entry_matches_expected_attachment_id(
+                                &entry,
+                                &outgoing_att_id,
+                                was_awaits_upload,
+                            ) =>
                     {
                         if was_dispatched {
                             // Delivery status is unknown: keep `Delivery::Pending` (never mark
@@ -4470,21 +4611,37 @@ impl<V: VaultStore> Inner<V> {
                         vec![(index, entry)]
                     }
                     _ if !was_dispatched => {
-                        // R38-P2-4 + R39-P2-2: Persist a `Delivery::Failed` outgoing tombstone on
-                        // missing, corrupt, or mismatched history so post-503 reload recognizes
-                        // any surviving upload as failed and never deletes a mismatched attachment.
-                        let content = expected_att_id.map(|id| Content {
-                            clock: 0,
-                            kind: Some(Kind::Attachment(crate::content::AttachmentPointer {
-                                id: id.to_vec(),
-                                key: Vec::new(),
-                                size: 0,
-                                name: String::new(),
-                                mime: String::new(),
-                                expires: 0,
-                            })),
-                            events: None,
-                        });
+                        // R38-P2-4 + R39-P2-2 + R40-P2-5: Persist a `Delivery::Failed` outgoing
+                        // tombstone on missing, corrupt, or mismatched history, keeping `ptr.id`
+                        // empty for unstarted `awaits_upload` placeholders so client-local
+                        // `waiting.id` never leaks into history.
+                        let content = if was_awaits_upload {
+                            Some(Content {
+                                clock: 0,
+                                kind: Some(Kind::Attachment(crate::content::AttachmentPointer {
+                                    id: Vec::new(),
+                                    key: Vec::new(),
+                                    size: 0,
+                                    name: String::new(),
+                                    mime: String::new(),
+                                    expires: 0,
+                                })),
+                                events: None,
+                            })
+                        } else {
+                            expected_att_id.map(|id| Content {
+                                clock: 0,
+                                kind: Some(Kind::Attachment(crate::content::AttachmentPointer {
+                                    id: id.to_vec(),
+                                    key: Vec::new(),
+                                    size: 0,
+                                    name: String::new(),
+                                    mime: String::new(),
+                                    expires: 0,
+                                })),
+                                events: None,
+                            })
+                        };
                         let mut tombstone = HistoryEntry {
                             outgoing: true,
                             at: now(),
@@ -4553,17 +4710,23 @@ impl<V: VaultStore> Inner<V> {
         reason: String,
     ) -> Result<(String, Vec<u64>, Vec<(u64, HistoryEntry)>, Vec<[u8; 16]>), String> {
         let contact = self.contact(peer).ok_or("no such chat")?;
-        let waiting_items: Vec<(u64, Vec<u8>)> = contact
+        let waiting_items: Vec<(u64, bool, Vec<u8>)> = contact
             .state
             .outbox
             .iter()
             .filter(|outgoing| !outgoing.sealed)
-            .map(|outgoing| (outgoing.history_index, outgoing.attachment_id.clone()))
+            .map(|outgoing| {
+                (
+                    outgoing.history_index,
+                    outgoing.awaits_upload,
+                    outgoing.attachment_id.clone(),
+                )
+            })
             .collect();
-        let waiting: Vec<u64> = waiting_items.iter().map(|(idx, _)| *idx).collect();
+        let waiting: Vec<u64> = waiting_items.iter().map(|(idx, _, _)| *idx).collect();
         let extra_att_ids: Vec<[u8; 16]> = waiting_items
             .iter()
-            .filter_map(|(_, att_id)| <[u8; 16]>::try_from(att_id.as_slice()).ok())
+            .filter_map(|(_, _, att_id)| <[u8; 16]>::try_from(att_id.as_slice()).ok())
             .collect();
         let mut entries = BTreeMap::new();
         let steps = waiting.iter().map(|index| (*index, Step::Refused));
@@ -4572,19 +4735,29 @@ impl<V: VaultStore> Inner<V> {
             .await
             .map_err(|e| describe(&e))?;
         let mut expected_by_idx: BTreeMap<u64, [u8; 16]> = BTreeMap::new();
-        for (idx, raw_att_id) in &waiting_items {
-            if let Ok(att_id) = <[u8; 16]>::try_from(raw_att_id.as_slice()) {
+        for (idx, awaits_upload, raw_att_id) in &waiting_items {
+            if !*awaits_upload && let Ok(att_id) = <[u8; 16]>::try_from(raw_att_id.as_slice()) {
                 expected_by_idx.insert(*idx, att_id);
             }
-            if entries
-                .get(idx)
-                .is_none_or(|e| !entry_matches_expected_attachment_id(e, raw_att_id))
-            {
+            if entries.get(idx).is_none_or(|e| {
+                !entry_matches_expected_attachment_id(e, raw_att_id, *awaits_upload)
+            }) {
                 let tombstone = self
-                    .build_failed_tombstone_entry(peer, *idx, false, raw_att_id)
+                    .build_failed_tombstone_entry(peer, *idx, false, *awaits_upload, raw_att_id)
                     .await
                     .map_err(|e| describe(&e))?;
                 entries.insert(*idx, tombstone);
+            } else if let Some(entry) = entries.get_mut(idx) {
+                self.heal_missing_attachment_key_from_outgoing(
+                    peer,
+                    *idx,
+                    false,
+                    *awaits_upload,
+                    raw_att_id,
+                    entry,
+                )
+                .await
+                .map_err(|e| describe(&e))?;
             }
         }
         let gone: Vec<_> = waiting.iter().map(|index| (*peer, *index, None)).collect();
@@ -4921,10 +5094,14 @@ impl<V: VaultStore> Inner<V> {
         if all_sealed {
             state.needs_requeue_sealed = deferred_in_flight;
         }
-        // R39-P2-9: Stage durable `pending_attachment_deletes` for any non-gone attachment dropped
-        // during requeue so a subsequent 503 + reload still cleans up the relay blob.
+        // R39-P2-9 + R40-P2-2: Stage durable `pending_attachment_deletes` for any non-gone
+        // attachment dropped during requeue, excluding unconfirmed digest-rejected unread rows
+        // lacking an independent `outbox_att_id`.
         for (idx, entry) in &outcome.history {
-            if outcome.dropped_missing.contains(idx) && !outcome.gone_indices.contains(idx) {
+            if outcome.dropped_missing.contains(idx)
+                && !outcome.gone_indices.contains(idx)
+                && !outcome.digest_rejected_unconfirmed.contains(idx)
+            {
                 self.stage_pending_attachment_delete_for_entry(
                     peer,
                     *idx,
@@ -4937,10 +5114,22 @@ impl<V: VaultStore> Inner<V> {
     }
 }
 
-/// Whether `entry`'s content matches `raw_att_id` whenever `raw_att_id` is a 16-byte attachment ID
-/// (`R39-P2-2`), preventing mismatched history rows from staging or deleting an unrelated
-/// attachment on the relay.
-fn entry_matches_expected_attachment_id(entry: &HistoryEntry, raw_att_id: &[u8]) -> bool {
+/// Whether `entry`'s content matches `raw_att_id` (`R39-P2-2`, `R40-P2-5`), accepting empty
+/// `ptr.id` placeholders for unstarted `awaits_upload` outbox rows while preventing mismatched
+/// history rows from staging or deleting an unrelated attachment on the relay.
+fn entry_matches_expected_attachment_id(
+    entry: &HistoryEntry,
+    raw_att_id: &[u8],
+    awaits_upload: bool,
+) -> bool {
+    if awaits_upload {
+        return matches!(
+            entry.content.as_ref().and_then(|c| c.kind.as_ref()),
+            Some(Kind::Attachment(ptr))
+                if ptr.id.is_empty()
+                    || (raw_att_id.len() == 16 && ptr.id.as_slice() == raw_att_id)
+        );
+    }
     if raw_att_id.len() != 16 {
         return true;
     }
@@ -4955,6 +5144,7 @@ pub(super) struct RequeueOutcome {
     pub(super) outbox: Vec<(PublicKey, u64, Option<OutgoingRecord>)>,
     pub(super) history: Vec<(u64, HistoryEntry)>,
     dropped_missing: BTreeSet<u64>,
+    digest_rejected_unconfirmed: BTreeSet<u64>,
     pub(super) dropped_attachment_ids: Vec<[u8; 16]>,
     pub(super) gone_indices: BTreeSet<u64>,
     pub(super) gone_attachment_ids: Vec<[u8; 16]>,
@@ -4977,7 +5167,7 @@ impl RequeueOutcome {
         outbox_att_id: Option<[u8; 16]>,
     ) {
         let entry_matches_outbox = entry.as_ref().is_none_or(|e| {
-            outbox_att_id.is_none_or(|id| entry_matches_expected_attachment_id(e, &id))
+            outbox_att_id.is_none_or(|id| entry_matches_expected_attachment_id(e, &id, false))
         });
         let excluded_gone_att_id = match (&entry, &content) {
             (Some(entry), Some(Kind::Attachment(ptr)))
@@ -5010,12 +5200,13 @@ impl RequeueOutcome {
                 if digest_ok {
                     Ok((entry, bytes, att_id))
                 } else {
-                    Err((Some(entry), false))
+                    Err((Some(entry), false, true))
                 }
             }
             (entry, _) => Err((
                 entry.filter(|_| entry_matches_outbox),
                 excluded_gone_att_id.is_some(),
+                false,
             )),
         };
         let record = match verified {
@@ -5032,7 +5223,11 @@ impl RequeueOutcome {
                 }
                 Some(OutgoingRecord::unsealed(bytes))
             }
-            Err((entry, is_gone_attachment)) => {
+            Err((entry, is_gone_attachment, digest_rejected)) => {
+                let unconfirmed_digest_reject = digest_rejected && outbox_att_id.is_none();
+                if unconfirmed_digest_reject {
+                    self.digest_rejected_unconfirmed.insert(index);
+                }
                 if let Some(mut entry) = entry {
                     entry.set_delivery(Delivery::Failed);
                     if is_gone_attachment {
@@ -5040,8 +5235,9 @@ impl RequeueOutcome {
                         // expired or `deleted_attachments`-tombstoned attachment so it no longer
                         // depends on an unexpirable tombstone and immediately reflects gone in UI.
                         entry.gone = true;
-                    } else if let Some(Kind::Attachment(ptr)) =
-                        entry.content.as_ref().and_then(|c| c.kind.as_ref())
+                    } else if !unconfirmed_digest_reject
+                        && let Some(Kind::Attachment(ptr)) =
+                            entry.content.as_ref().and_then(|c| c.kind.as_ref())
                         && let Ok(att_id) = <[u8; 16]>::try_from(ptr.id.as_slice())
                         && !self.dropped_attachment_ids.contains(&att_id)
                     {
@@ -5188,6 +5384,7 @@ impl<V: VaultStore> Engine<V> {
         let failed_dropped_indices: Vec<u64> = outcome
             .dropped_missing
             .difference(&outcome.gone_indices)
+            .filter(|idx| !outcome.digest_rejected_unconfirmed.contains(idx))
             .copied()
             .collect();
         if self.is_live(vgen)

@@ -388,7 +388,7 @@ async fn call_connect<P: Procedure>(
 
     let response = match read_body(&mut request, procedure.max_body()).await? {
         Some(body) => {
-            let body = Bytes::from(body);
+            let body = protocol::zeroizing_bytes(body);
             procedure
                 .dispatch(env, &request, content_type.as_deref(), body, pq_enabled)
                 .await?

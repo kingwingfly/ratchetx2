@@ -28935,6 +28935,7 @@ fn r18_p2_2_to_p2_7_provisional_pass4_rekey_403_dialog_atomic_branch3_delete_ech
                 (peer, 0),
                 crate::engine::runtime::PendingCancelRollback {
                     conversation_gen: cgen,
+                    waiting_id: None,
                     pending: rb_pending,
                     failed_entry: HistoryEntry::default(),
                 },
@@ -44518,16 +44519,36 @@ fn r39_round39_web_engine_regressions() {
             assert_eq!(jobs.len(), 1);
             jobs.pop().unwrap()
         };
-        // First pass: CancelUpload -> 400 Protocol refusal, fallback DeleteAttachment -> 503.
+        // First pass: DeleteAttachment(wrong_upload_tok) -> 400 Protocol refusal,
+        // fallback DeleteAttachment(expected_delete_token) -> 503 (R40-P3-3: assert exact token
+        // sequence instead of matching nonexistent `/CancelUpload`).
+        let wrong_upload_tok = [0x01u8; 16];
+        let expected_token = session::attachment::delete_token(&true_key_d);
+        let pass1_tokens = std::rc::Rc::new(RefCell::new(Vec::<Vec<u8>>::new()));
         {
-            let _mock = crate::transport::mock_fetch(|_s, path, _b| {
-                if path.ends_with("/CancelUpload") {
+            let seen = pass1_tokens.clone();
+            let exp = expected_token.clone();
+            let _mock = crate::transport::mock_fetch(move |_s, path, body| {
+                assert!(
+                    path.ends_with("/DeleteAttachment"),
+                    "R40-P3-3: expected /DeleteAttachment, got {path}"
+                );
+                let req =
+                    protocol::attachment::DeleteAttachmentRequest::decode(body.as_slice()).unwrap();
+                seen.borrow_mut().push(req.token.to_vec());
+                if req.token.as_ref() == wrong_upload_tok.as_slice() {
                     Ok((
                         400,
                         br#"{"code":"invalid_argument","message":"wrong upload token"}"#.to_vec(),
                     ))
-                } else {
+                } else if req.token.as_ref() == exp.as_slice() {
                     Ok((503, b"unavailable".to_vec()))
+                } else {
+                    Ok((
+                        400,
+                        br#"{"code":"invalid_argument","message":"unexpected delete token"}"#
+                            .to_vec(),
+                    ))
                 }
             });
             assert!(
@@ -44535,6 +44556,11 @@ fn r39_round39_web_engine_regressions() {
                 "R39-P2-4: 503 on fallback DeleteAttachment must return unconfirmed"
             );
         }
+        assert_eq!(
+            *pass1_tokens.borrow(),
+            vec![wrong_upload_tok.to_vec(), expected_token.to_vec()],
+            "R40-P3-3: pass 1 must try upload token (400) then fallback delete token (503)"
+        );
         {
             let guard = eng.inner.lock().await;
             assert!(
@@ -44548,39 +44574,44 @@ fn r39_round39_web_engine_regressions() {
                 "R39-P2-4: rejected upload token must NOT clear valid tag-25 key when fallback DeleteAttachment hits 503"
             );
         }
-        // Second pass: CancelUpload -> 400 Protocol refusal, fallback DeleteAttachment -> 200 OK.
-        let saw_delete_att = std::rc::Rc::new(Cell::new(0usize));
+        // Second pass: DeleteAttachment(wrong_upload_tok) -> 400 Protocol refusal,
+        // fallback DeleteAttachment(expected_delete_token) -> 200 OK.
+        let pass2_tokens = std::rc::Rc::new(RefCell::new(Vec::<Vec<u8>>::new()));
         {
-            let da = saw_delete_att.clone();
-            let expected_token = session::attachment::delete_token(&true_key_d);
+            let seen = pass2_tokens.clone();
+            let exp = expected_token.clone();
             let _mock = crate::transport::mock_fetch(move |_s, path, body| {
-                if path.ends_with("/CancelUpload") {
-                    return Ok((
+                assert!(
+                    path.ends_with("/DeleteAttachment"),
+                    "R40-P3-3: expected /DeleteAttachment, got {path}"
+                );
+                let req =
+                    protocol::attachment::DeleteAttachmentRequest::decode(body.as_slice()).unwrap();
+                seen.borrow_mut().push(req.token.to_vec());
+                if req.token.as_ref() == wrong_upload_tok.as_slice() {
+                    Ok((
                         400,
                         br#"{"code":"invalid_argument","message":"wrong upload token"}"#.to_vec(),
-                    ));
-                }
-                if path.ends_with("/DeleteAttachment") {
-                    let req =
-                        protocol::attachment::DeleteAttachmentRequest::decode(body.as_slice())
-                            .unwrap();
-                    if req.token.as_ref() == expected_token.as_slice() {
-                        da.set(da.get() + 1);
-                        return Ok((200, vec![]));
-                    }
-                    return Ok((
+                    ))
+                } else if req.token.as_ref() == exp.as_slice() {
+                    Ok((200, vec![]))
+                } else {
+                    Ok((
                         400,
                         br#"{"code":"invalid_argument","message":"wrong delete token"}"#.to_vec(),
-                    ));
+                    ))
                 }
-                Ok((200, vec![]))
             });
             assert!(
                 eng.finish_server_delete_one(&peer, &job_d).await,
                 "R39-P2-4: fallback key-based DeleteAttachment must succeed after CancelUpload token refusal"
             );
         }
-        assert_eq!(saw_delete_att.get(), 1);
+        assert_eq!(
+            *pass2_tokens.borrow(),
+            vec![wrong_upload_tok.to_vec(), expected_token.to_vec()],
+            "R40-P3-3: pass 2 must try upload token (400) then fallback delete token (200)"
+        );
         {
             let guard = eng.inner.lock().await;
             let inner = guard.as_ref().unwrap();
@@ -45200,5 +45231,835 @@ fn r39_round39_web_engine_regressions() {
                 );
             }
         }
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn r40_round40_web_engine_regressions() {
+    use prost::Message as _;
+
+    let mut pool = futures::executor::LocalPool::new();
+    let make_announced_pending =
+        |id: &[u8; 16], name: &str, size: u64, history_index: u64| -> crate::vault::PendingUpload {
+            let mut p = crate::vault::PendingUpload::default();
+            p.id = id.to_vec();
+            p.token = [0xA1u8; 16].to_vec();
+            p.key = [0xA2u8; session::attachment::KEY_LENGTH].to_vec();
+            p.size = size;
+            p.name = name.into();
+            p.mime = "application/octet-stream".into();
+            p.announced = true;
+            p.history_index = history_index;
+            p.upload_state = crate::vault::UPLOAD_STATE_ANNOUNCED;
+            p
+        };
+
+    // Part 1 (R40-P1-1 + R40-P2-1):
+    // 1a. `prepare_cancel_uploads_for_failed_with_entries` never cancels/forgets a stale
+    //     `ANNOUNCED` `PendingUpload` or `UploadCheckpoint` for unrelated attachment B that shares
+    //     `history_index` with failed attachment A.
+    // 1b. `announce_for_gen` checks `may_keep_for_gen` BEFORE reading `vault.entry` so a recreated
+    //     chat's failed attachment B at reused `index` is never cancelled.
+    // 1c. `cancel_upload` for stale `ANNOUNCED` upload A whose `pending.history_index` collides
+    //     with undispatched outbox attachment B never removes/fails B.
+    pool.run_until(async {
+        let (eng, peer, _) = established_engine_on_localhost().await;
+
+        // 1a (R40-P1-1):
+        let id_a = [0x1Au8; 16];
+        let id_b = [0x1Bu8; 16];
+        let id_b_cp = [0x1Cu8; 16];
+        let idx = 5u64;
+        let entry_a = crate::vault::HistoryEntry {
+            outgoing: true,
+            delivery: crate::state::Delivery::Failed.into(),
+            content: Some(crate::content::Content {
+                clock: 0,
+                kind: Some(Kind::Attachment(crate::content::AttachmentPointer {
+                    id: id_a.to_vec(),
+                    key: vec![0x2Au8; session::attachment::KEY_LENGTH],
+                    size: 64,
+                    name: "a.bin".into(),
+                    mime: "application/octet-stream".into(),
+                    expires: 0,
+                })),
+                events: None,
+            }),
+            ..Default::default()
+        };
+        let jobs = {
+            let mut guard = eng.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            let mut pending_b = make_announced_pending(&id_b, "b.bin", 64, idx);
+            pending_b.key = vec![0x2Bu8; session::attachment::KEY_LENGTH];
+            inner.vault.save_upload(&peer, &pending_b).await.unwrap();
+            inner.vault.orphan_checkpoints.borrow_mut().push(
+                crate::vault::UploadCheckpoint {
+                    peer: peer.to_vec(),
+                    id: id_b_cp.to_vec(),
+                    history_index: idx,
+                    upload_state: crate::vault::UPLOAD_STATE_ANNOUNCED,
+                    uploaded: 0,
+                    ..Default::default()
+                },
+            );
+            eng.prepare_cancel_uploads_for_failed_with_entries(
+                inner,
+                &peer,
+                &[idx],
+                &[(idx, entry_a)],
+                &[id_a],
+            )
+            .await
+        };
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].id, id_a);
+        assert!(
+            !eng.is_cancelled(&id_b) && !eng.is_cancelled(&id_b_cp),
+            "R40-P1-1: stale ANNOUNCED upload/checkpoint for unrelated B must not be cancelled"
+        );
+        {
+            let guard = eng.inner.lock().await;
+            let inner = guard.as_ref().unwrap();
+            assert!(
+                inner.vault.upload(&peer, &id_b).await.unwrap().is_some(),
+                "R40-P1-1: unrelated B PendingUpload must remain intact in vault"
+            );
+            assert!(
+                inner
+                    .vault
+                    .tracked_upload_checkpoints(Some(&peer))
+                    .iter()
+                    .any(|cp| cp.id.as_slice() == id_b_cp.as_slice()),
+                "R40-P1-1: unrelated B checkpoint must remain intact"
+            );
+        }
+
+        // 1b (R40-P1-1): `announce_for_gen` with mismatched `expected_gen` never touches
+        // recreated chat's failed attachment B at the same index.
+        let (eng_g, peer_g, _) = established_engine_on_localhost().await;
+        let old_id = [0x31u8; 16];
+        let new_b_id = [0x32u8; 16];
+        let old_gen = {
+            let mut guard = eng_g.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            let cgen = inner.contact(&peer_g).unwrap().state.conversation_gen;
+            let mut p_old = crate::vault::PendingUpload::default();
+            p_old.id = old_id.to_vec();
+            p_old.token = vec![0x33u8; 16];
+            p_old.key = vec![0x34u8; session::attachment::KEY_LENGTH];
+            p_old.size = 64;
+            p_old.name = "old.bin".into();
+            p_old.mime = "application/octet-stream".into();
+            p_old.upload_state = crate::vault::UPLOAD_STATE_STARTED;
+            inner.vault.save_upload(&peer_g, &p_old).await.unwrap();
+            // Simulate recreated chat (`conversation_gen + 1`) having a failed attachment B at idx 0
+            let c = inner.contact(&peer_g).unwrap();
+            c.state.conversation_gen = cgen + 1;
+            let mut failed_b = crate::vault::HistoryEntry {
+                outgoing: true,
+                content: Some(crate::content::Content {
+                    clock: 0,
+                    kind: Some(Kind::Attachment(crate::content::AttachmentPointer {
+                        id: new_b_id.to_vec(),
+                        key: vec![0x35u8; session::attachment::KEY_LENGTH],
+                        size: 64,
+                        name: "new_b.bin".into(),
+                        mime: "application/octet-stream".into(),
+                        expires: 0,
+                    })),
+                    events: None,
+                }),
+                ..Default::default()
+            };
+            failed_b.set_delivery(crate::state::Delivery::Failed);
+            inner.vault.entries.borrow_mut().insert((peer_g, 0), failed_b);
+            cgen
+        };
+        let mut p_old = crate::vault::PendingUpload::default();
+        p_old.id = old_id.to_vec();
+        p_old.token = vec![0x33u8; 16];
+        p_old.key = vec![0x34u8; session::attachment::KEY_LENGTH];
+        p_old.size = 64;
+        p_old.name = "old.bin".into();
+        p_old.mime = "application/octet-stream".into();
+        p_old.upload_state = crate::vault::UPLOAD_STATE_STARTED;
+        {
+            let _no_net = crate::transport::mock_fetch(|_s, path, _b| {
+                panic!("R40-P1-1: stale announce_for_gen must never issue RPC: {path}");
+            });
+            assert!(matches!(
+                eng_g.announce_for_gen(&peer_g, p_old, Some(old_gen)).await,
+                Ok(None)
+            ));
+        }
+        assert!(
+            !eng_g.is_cancelled(&new_b_id),
+            "R40-P1-1: recreated chat attachment B must never be cancelled"
+        );
+
+        // 1c (R40-P2-1): `cancel_upload` on stale ANNOUNCED upload A whose `history_index == 0`
+        // collides with undispatched outbox item B at `history_index == 0` preserves B intact.
+        let (eng_c, peer_c, _) = established_engine_on_localhost().await;
+        let stale_a_id = [0x41u8; 16];
+        let live_b_id = [0x42u8; 16];
+        {
+            let mut guard = eng_c.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            let ptr_b = crate::content::AttachmentPointer {
+                id: live_b_id.to_vec(),
+                key: vec![0x43u8; session::attachment::KEY_LENGTH],
+                size: 64,
+                name: "b_live.bin".into(),
+                mime: "application/octet-stream".into(),
+                expires: 0,
+            };
+            let view_b = inner.add(&peer_c, Kind::Attachment(ptr_b), false).await.unwrap();
+            assert_eq!(view_b.index, 0);
+            let mut pending_a = make_announced_pending(&stale_a_id, "a_stale.bin", 64, 0);
+            pending_a.key = vec![0x44u8; session::attachment::KEY_LENGTH];
+            inner.vault.save_upload(&peer_c, &pending_a).await.unwrap();
+        }
+        {
+            let _mock = crate::transport::mock_fetch(|_s, path, _b| {
+                if path.ends_with("/DeleteAttachment") {
+                    Ok((200, vec![]))
+                } else {
+                    Ok((
+                        200,
+                        protocol::mailbox_v2::PushV2Response { sequence: 1 }.encode_to_vec(),
+                    ))
+                }
+            });
+            eng_c.cancel_upload(peer_c, stale_a_id).await.unwrap();
+        }
+        {
+            let mut guard = eng_c.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            let c = inner.contact(&peer_c).unwrap();
+            assert_eq!(
+                c.state.outbox.len(),
+                1,
+                "R40-P2-1: B's undispatched outbox item must NOT be removed by stale A's history_index"
+            );
+            assert_eq!(c.state.outbox[0].attachment_id.as_slice(), live_b_id);
+            assert!(
+                inner.vault.outgoing(&peer_c, 0).await.is_ok(),
+                "R40-P2-1: B's OutgoingRecord at index 0 must remain intact"
+            );
+            let eb = inner.vault.entry(&peer_c, 0).await.unwrap().unwrap();
+            assert_eq!(
+                eb.delivery(),
+                crate::state::Delivery::Pending,
+                "R40-P2-1: B's HistoryEntry must remain Pending"
+            );
+        }
+    });
+
+    // Part 2 (R40-P2-2 + R40-P2-3 + R40-P2-5):
+    // 2a. Unread (`again`) requeue rejecting a digest-mismatched tampered AttachmentPointer with
+    //     no `outbox_att_id` must NOT stage tag 25 or cancel an unrelated upload.
+    // 2b. `Engine::fail_waiting` on unsealed attachment with matching `ptr.id` and empty `ptr.key`
+    //     recovers the 32-byte key from `OutgoingRecord` and stages tag 25 atomically.
+    // 2c. `Engine::fail_waiting` & `Inner::fail_waiting` on `awaits_upload` preserve placeholder
+    //     filename and NEVER leak client-local `waiting.id` into `AttachmentPointer.id`.
+    pool.run_until(async {
+        // 2a (R40-P2-2):
+        let (eng, peer, _) = established_engine_on_localhost().await;
+        let unrelated_id = [0x51u8; 16];
+        let unrelated_key = [0x52u8; session::attachment::KEY_LENGTH];
+        {
+            let mut guard = eng.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            let view = inner
+                .add(&peer, Kind::Text("original text".into()), false)
+                .await
+                .unwrap();
+            let idx = view.index;
+            let orig_digest = inner.contact(&peer).unwrap().state.outbox[0]
+                .content_digest
+                .clone();
+            // Move into `awaiting` (simulating an already-sent unread text message).
+            {
+                let c = inner.contact(&peer).unwrap();
+                c.state.outbox.clear();
+                c.state.awaiting.push(crate::vault::Awaiting {
+                    place: 1,
+                    history_index: idx,
+                    read: false,
+                    attachment: false,
+                    content_digest: orig_digest,
+                });
+            }
+            // Tamper the history row into an unrelated AttachmentPointer with valid key + upload.
+            let tampered = crate::vault::HistoryEntry {
+                outgoing: true,
+                delivery: crate::state::Delivery::Sent.into(),
+                content: Some(crate::content::Content {
+                    clock: 1,
+                    kind: Some(Kind::Attachment(crate::content::AttachmentPointer {
+                        id: unrelated_id.to_vec(),
+                        key: unrelated_key.to_vec(),
+                        size: 128,
+                        name: "unrelated.bin".into(),
+                        mime: "application/octet-stream".into(),
+                        expires: 0,
+                    })),
+                    events: None,
+                }),
+                ..Default::default()
+            };
+            inner.vault.entries.borrow_mut().insert((peer, idx), tampered);
+            let mut up = make_announced_pending(&unrelated_id, "unrelated.bin", 128, 99);
+            up.key = unrelated_key.to_vec();
+            inner.vault.save_upload(&peer, &up).await.unwrap();
+
+            let outcome = inner
+                .requeue_excluding_gone(
+                    &peer,
+                    true,
+                    &std::collections::BTreeMap::new(),
+                    &std::collections::HashSet::new(),
+                )
+                .await
+                .unwrap();
+            assert!(
+                outcome.dropped_attachment_ids.is_empty(),
+                "R40-P2-2: digest-rejected unread row without outbox_att_id must not populate dropped_attachment_ids"
+            );
+            assert!(
+                inner.state.pending_attachment_deletes.is_empty(),
+                "R40-P2-2: digest-rejected unread row without outbox_att_id must not stage tag 25"
+            );
+            eng.finalize_requeue_gone(eng.vault_gen(), inner, &peer, &outcome)
+                .await;
+            assert!(
+                !eng.is_cancelled(&unrelated_id),
+                "R40-P2-2: unrelated upload must not be cancelled by tampered unread entry"
+            );
+            assert!(
+                eng.uploads.take_pending_server_deletes().is_empty(),
+                "R40-P2-2: no server delete job may be queued for unconfirmed tampered pointer"
+            );
+        }
+
+        // 2b (R40-P2-3):
+        let (eng2, peer2, _) = established_engine_on_localhost().await;
+        let heal_id = [0x53u8; 16];
+        let heal_key = [0x54u8; session::attachment::KEY_LENGTH];
+        let heal_idx = {
+            let mut guard = eng2.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            let ptr = crate::content::AttachmentPointer {
+                id: heal_id.to_vec(),
+                key: heal_key.to_vec(),
+                size: 96,
+                name: "heal.bin".into(),
+                mime: "application/octet-stream".into(),
+                expires: 0,
+            };
+            let view = inner.add(&peer2, Kind::Attachment(ptr), false).await.unwrap();
+            // Blank `ptr.key` in HistoryEntry while leaving `OutgoingRecord` intact!
+            if let Some(e) = inner.vault.entries.borrow_mut().get_mut(&(peer2, view.index))
+                && let Some(Kind::Attachment(p)) =
+                    e.content.as_mut().and_then(|c| c.kind.as_mut())
+            {
+                p.key.clear();
+            }
+            let (changed, _) = eng2.fail_waiting(inner, &peer2, view.index).await.unwrap();
+            assert_eq!(changed.len(), 1);
+            let Some(Kind::Attachment(healed_ptr)) = changed[0]
+                .1
+                .content
+                .as_ref()
+                .and_then(|c| c.kind.as_ref())
+            else {
+                panic!("expected AttachmentPointer");
+            };
+            assert_eq!(
+                healed_ptr.key.as_slice(),
+                heal_key,
+                "R40-P2-3: fail_waiting must heal missing ptr.key from unsealed OutgoingRecord"
+            );
+            assert!(
+                inner
+                    .state
+                    .pending_attachment_deletes
+                    .iter()
+                    .any(|d| d.id.as_slice() == heal_id && d.key.as_slice() == heal_key),
+                "R40-P2-3: healed 32-byte key must be staged durably in tag 25"
+            );
+            view.index
+        };
+        let _ = heal_idx;
+
+        // 2c (R40-P2-5): Waiting upload placeholder preserved without leaking client-local ID.
+        let (eng3, peer3, _) = established_engine_on_localhost().await;
+        let waiting_local_id = [0x55u8; 16];
+        {
+            let mut guard = eng3.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            let placeholder_ptr = crate::content::AttachmentPointer {
+                id: Vec::new(),
+                key: Vec::new(),
+                size: 4096,
+                name: "draft.pdf".into(),
+                mime: "application/pdf".into(),
+                expires: 0,
+            };
+            let mut waiting_pending = crate::vault::PendingUpload::default();
+            waiting_pending.id = waiting_local_id.to_vec();
+            waiting_pending.history_index = 0;
+            waiting_pending.upload_state = crate::vault::UPLOAD_STATE_WAITING;
+            waiting_pending.name = "draft.pdf".into();
+            waiting_pending.mime = "application/pdf".into();
+            waiting_pending.size = 4096;
+            let view = inner
+                .add_waiting_upload(&peer3, placeholder_ptr, &waiting_pending)
+                .await
+                .unwrap();
+            let (changed, _) = eng3.fail_waiting(inner, &peer3, view.index).await.unwrap();
+            let Some(Kind::Attachment(after_ptr)) = changed[0]
+                .1
+                .content
+                .as_ref()
+                .and_then(|c| c.kind.as_ref())
+            else {
+                panic!("expected AttachmentPointer");
+            };
+            assert_eq!(
+                after_ptr.name, "draft.pdf",
+                "R40-P2-5: intact waiting placeholder filename must be preserved"
+            );
+            assert!(
+                after_ptr.id.is_empty(),
+                "R40-P2-5: client-local waiting.id must NEVER leak into HistoryEntry pointer.id"
+            );
+            assert!(inner.state.pending_attachment_deletes.is_empty());
+        }
+    });
+
+    // Part 3 (R40-P2-4 + R40-P2-6 + R40-P2-7):
+    // 3a. `DeleteCompleted` with wrong `PendingUpload.key` falls back to `HistoryEntry` / tag-25
+    //     key on `400 invalid_argument` and succeeds.
+    // 3b. `delete_for_gen` (`run_deleted_peer_server_deletes`) falls back to `HistoryEntry` /
+    //     tag-25 delete key when `CancelUpload` token returns `400 invalid_argument`.
+    // 3c. `cancel_upload` Branch 3 does NOT clobber an existing valid tag-25 key with a corrupt
+    //     `PendingUpload.key`.
+    // 3d. `ServerDeleteKind::ForgetOnly` does NOT clear durable tag 25 before `gone = true`.
+    pool.run_until(async {
+        // 3a (R40-P2-4 `DeleteCompleted` fallback):
+        let (eng, peer, _) = established_engine_on_localhost().await;
+        let id_a = [0x61u8; 16];
+        let bad_key = [0x62u8; session::attachment::KEY_LENGTH];
+        let true_key = [0x63u8; session::attachment::KEY_LENGTH];
+        let job_a = {
+            let mut guard = eng.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            let conv_gen = inner.contact(&peer).unwrap().state.conversation_gen;
+            let mut entry = crate::vault::HistoryEntry {
+                outgoing: true,
+                content: Some(crate::content::Content {
+                    clock: 0,
+                    kind: Some(Kind::Attachment(crate::content::AttachmentPointer {
+                        id: id_a.to_vec(),
+                        key: true_key.to_vec(),
+                        size: 64,
+                        name: "dc.bin".into(),
+                        mime: "application/octet-stream".into(),
+                        expires: 0,
+                    })),
+                    events: None,
+                }),
+                ..Default::default()
+            };
+            entry.set_delivery(crate::state::Delivery::Failed);
+            inner.vault.entries.borrow_mut().insert((peer, 0), entry.clone());
+            inner.stage_pending_attachment_delete(&peer, id_a, true_key.to_vec(), Some(0));
+            inner.save_state().await.unwrap();
+            let mut malformed = crate::vault::PendingUpload::default();
+            malformed.id = id_a.to_vec();
+            malformed.token = Vec::new(); // malformed empty upload token -> builds DeleteCompleted(bad_key)
+            malformed.key = bad_key.to_vec();
+            malformed.size = 64;
+            malformed.name = "dc.bin".into();
+            malformed.mime = "application/octet-stream".into();
+            malformed.upload_state = crate::vault::UPLOAD_STATE_ANNOUNCED;
+            malformed.history_index = 0;
+            super::attachments::delete_job_for_failed_pending(
+                &inner.server,
+                &malformed,
+                super::attachments::DeleteJobTarget::LiveContact(conv_gen),
+                Some((0, &entry)),
+            )
+            .unwrap()
+        };
+        let bad_tok = session::attachment::delete_token(&bad_key);
+        let true_tok = session::attachment::delete_token(&true_key);
+        let seen_toks = std::rc::Rc::new(RefCell::new(Vec::<Vec<u8>>::new()));
+        {
+            let st = seen_toks.clone();
+            let bt = bad_tok.clone();
+            let tt = true_tok.clone();
+            let _mock = crate::transport::mock_fetch(move |_s, _p, body| {
+                let req =
+                    protocol::attachment::DeleteAttachmentRequest::decode(body.as_slice()).unwrap();
+                st.borrow_mut().push(req.token.to_vec());
+                if req.token.as_ref() == bt.as_slice() {
+                    Ok((
+                        400,
+                        br#"{"code":"invalid_argument","message":"wrong delete token"}"#.to_vec(),
+                    ))
+                } else if req.token.as_ref() == tt.as_slice() {
+                    Ok((200, vec![]))
+                } else {
+                    Ok((400, br#"{"code":"invalid_argument","message":"unexpected"}"#.to_vec()))
+                }
+            });
+            assert!(
+                eng.finish_server_delete_one(&peer, &job_a).await,
+                "R40-P2-4: DeleteCompleted must fall back to valid key on Protocol refusal"
+            );
+        }
+        assert_eq!(*seen_toks.borrow(), vec![bad_tok.to_vec(), true_tok.to_vec()]);
+        {
+            let guard = eng.inner.lock().await;
+            let inner = guard.as_ref().unwrap();
+            assert!(inner.vault.entries.borrow().get(&(peer, 0)).unwrap().gone);
+            assert!(inner.state.pending_attachment_deletes.is_empty());
+        }
+
+        // 3b (R40-P2-4 `delete_for_gen` -> `run_deleted_peer_server_deletes` fallback):
+        let (eng_del, peer_del, _) = established_engine_on_localhost().await;
+        let del_id = [0x64u8; 16];
+        let bad_up_tok = [0x65u8; 16];
+        let true_del_key = [0x66u8; session::attachment::KEY_LENGTH];
+        let conv_gen_del = {
+            let mut guard = eng_del.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            let ptr = crate::content::AttachmentPointer {
+                id: del_id.to_vec(),
+                key: true_del_key.to_vec(),
+                size: 64,
+                name: "delchat.bin".into(),
+                mime: "application/octet-stream".into(),
+                expires: 0,
+            };
+            let view = inner.add(&peer_del, Kind::Attachment(ptr), false).await.unwrap();
+            let mut p = make_announced_pending(&del_id, "delchat.bin", 64, view.index);
+            p.token = bad_up_tok.to_vec();
+            p.key = vec![0x67u8; session::attachment::KEY_LENGTH]; // mismatched pending.key too!
+            inner.vault.save_upload(&peer_del, &p).await.unwrap();
+            inner.contact(&peer_del).unwrap().state.conversation_gen
+        };
+        let true_del_tok = session::attachment::delete_token(&true_del_key);
+        let saw_true_del = std::rc::Rc::new(Cell::new(false));
+        {
+            let std_flag = saw_true_del.clone();
+            let _mock = crate::transport::mock_fetch(move |_s, path, body| {
+                if path.ends_with("/DeleteAttachment") {
+                    let req = protocol::attachment::DeleteAttachmentRequest::decode(body.as_slice())
+                        .unwrap();
+                    if req.token.as_ref() == true_del_tok.as_slice() {
+                        std_flag.set(true);
+                        return Ok((200, vec![]));
+                    }
+                    return Ok((
+                        400,
+                        br#"{"code":"invalid_argument","message":"wrong token"}"#.to_vec(),
+                    ));
+                }
+                Ok((200, vec![]))
+            });
+            eng_del.delete_for_gen(peer_del, conv_gen_del).await.unwrap();
+        }
+        assert!(
+            saw_true_del.get(),
+            "R40-P2-4: run_deleted_peer_server_deletes must fall back to HistoryEntry key on Protocol refusal"
+        );
+
+        // 3c (R40-P2-4 Branch 3 does not overwrite existing valid tag-25 key) + 3d (R40-P2-6 ForgetOnly):
+        let (eng3, peer3, _) = established_engine_on_localhost().await;
+        let id_c = [0x68u8; 16];
+        let good_tag25_key = [0x69u8; session::attachment::KEY_LENGTH];
+        let bad_pending_key = [0x6Au8; session::attachment::KEY_LENGTH];
+        {
+            let mut guard = eng3.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            inner.stage_pending_attachment_delete(&peer3, id_c, good_tag25_key.to_vec(), None);
+            inner.save_state().await.unwrap();
+            let mut p = make_announced_pending(&id_c, "no_clobber.bin", 64, 77);
+            p.key = bad_pending_key.to_vec();
+            inner.vault.save_upload(&peer3, &p).await.unwrap();
+        }
+        {
+            let _mock = crate::transport::mock_fetch(|_s, _p, _b| Ok((503, b"down".to_vec())));
+            eng3.cancel_upload(peer3, id_c).await.unwrap();
+        }
+        {
+            let guard = eng3.inner.lock().await;
+            let inner = guard.as_ref().unwrap();
+            let d = inner
+                .state
+                .pending_attachment_deletes
+                .iter()
+                .find(|d| d.id.as_slice() == id_c)
+                .unwrap();
+            assert_eq!(
+                d.key.as_slice(),
+                good_tag25_key,
+                "R40-P2-4: cancel_upload must NOT clobber existing valid tag-25 key with corrupt pending.key"
+            );
+            // 3d (R40-P2-6): ForgetOnly must NOT clear tag 25!
+            let conv_gen = inner
+                .contacts
+                .iter()
+                .find(|c| c.peer == peer3)
+                .unwrap()
+                .state
+                .conversation_gen;
+            let mut forget_job = super::attachments::ServerDeleteJob::for_durable_pending_delete(
+                inner.server.clone(),
+                id_c,
+                None,
+                super::attachments::DeleteJobTarget::LiveContact(conv_gen),
+                zeroize::Zeroizing::new(good_tag25_key),
+                true,
+            );
+            forget_job.kind = super::attachments::ServerDeleteKind::ForgetOnly;
+            drop(guard);
+            assert!(eng3.finish_server_delete_one_with_wake(&peer3, &forget_job, false).await);
+            let guard = eng3.inner.lock().await;
+            assert!(
+                guard
+                    .as_ref()
+                    .unwrap()
+                    .state
+                    .pending_attachment_deletes
+                    .iter()
+                    .any(|d| d.id.as_slice() == id_c),
+                "R40-P2-6: ServerDeleteKind::ForgetOnly must NOT clear durable tag 25"
+            );
+        }
+    });
+
+    // Part 4 (R40-P2-8 + R40-P2-9 + R40-P3-1):
+    // 4a. Cancel-after-promote with transient rollback failure: `cancel_upload(peer, waiting_id)`
+    //     returns `Err` while storage still fails (never false `Ok(())`), then succeeds once
+    //     storage recovers.
+    // 4b. Interactive `delete_attachment`: transient `note_gone` failure leaves durable tag 25
+    //     surviving real `reload` so `sync()` finishes marking `gone = true` and clears tag 25;
+    //     `400 Protocol` refusal clears tag 25 cleanly.
+    // 4c. `sync()` deduplicates `pending_cancellations` against `pending_server_deletes` and
+    //     `durable_deletes` so a 503 hits the relay at most ONCE per `sync()` pass.
+    pool.run_until(async {
+        // 4a (R40-P2-8):
+        let (eng, peer, _) = established_engine_on_localhost().await;
+        let waiting_id = [0x71u8; 16];
+        let promoted_id = [0x72u8; 16];
+        {
+            let mut guard = eng.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            let conv_gen = inner.contact(&peer).unwrap().state.conversation_gen;
+            let ptr = crate::content::AttachmentPointer {
+                id: promoted_id.to_vec(),
+                key: vec![0x73u8; session::attachment::KEY_LENGTH],
+                size: 64,
+                name: "promoted.bin".into(),
+                mime: "application/octet-stream".into(),
+                expires: 0,
+            };
+            let view = inner.add(&peer, Kind::Attachment(ptr), false).await.unwrap();
+            let mut promoted = make_announced_pending(&promoted_id, "promoted.bin", 64, view.index);
+            promoted.key = vec![0x73u8; session::attachment::KEY_LENGTH];
+            inner.vault.save_upload(&peer, &promoted).await.unwrap();
+            let mut failed_entry = inner.vault.entry(&peer, view.index).await.unwrap().unwrap();
+            failed_entry.set_delivery(crate::state::Delivery::Failed);
+            eng.uploads.insert_pending_cancel_rollback(
+                (peer, view.index),
+                crate::engine::runtime::PendingCancelRollback {
+                    conversation_gen: conv_gen,
+                    waiting_id: Some(waiting_id),
+                    pending: promoted,
+                    failed_entry,
+                },
+            );
+            inner.vault.fail_promote_upload_delete.set(true);
+        }
+        assert!(
+            eng.cancel_upload(peer, waiting_id).await.is_err(),
+            "R40-P2-8: cancel_upload(waiting_id) MUST return Err when PendingCancelRollback save still fails"
+        );
+        {
+            let guard = eng.inner.lock().await;
+            guard
+                .as_ref()
+                .unwrap()
+                .vault
+                .fail_promote_upload_delete
+                .set(false);
+        }
+        let saw_promoted_del = std::rc::Rc::new(Cell::new(0usize));
+        {
+            let spd = saw_promoted_del.clone();
+            let _mock = crate::transport::mock_fetch(move |_s, path, body| {
+                if path.ends_with("/DeleteAttachment") {
+                    let req = protocol::attachment::DeleteAttachmentRequest::decode(body.as_slice())
+                        .unwrap();
+                    if req.id.as_ref() == promoted_id.as_slice() {
+                        spd.set(spd.get() + 1);
+                    }
+                }
+                Ok((200, vec![]))
+            });
+            eng.cancel_upload(peer, waiting_id).await.unwrap();
+        }
+        assert_eq!(saw_promoted_del.get(), 1);
+        {
+            let mut guard = eng.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            assert!(inner.contact(&peer).unwrap().state.outbox.is_empty());
+            assert!(inner.vault.upload(&peer, &promoted_id).await.unwrap().is_none());
+            assert!(eng.uploads.pending_cancel_rollbacks_for_peer(&peer).is_empty());
+        }
+
+        // 4b (R40-P2-9): Interactive `delete_attachment` crash/save-fail recovery across real reload.
+        let (eng_da, peer_da, _) = established_engine_on_localhost().await;
+        let da_id = [0x74u8; 16];
+        let da_key = [0x75u8; session::attachment::KEY_LENGTH];
+        let da_ptr = crate::content::AttachmentPointer {
+            id: da_id.to_vec(),
+            key: da_key.to_vec(),
+            size: 64,
+            name: "interactive.bin".into(),
+            mime: "application/octet-stream".into(),
+            expires: 0,
+        };
+        let da_idx = {
+            let mut guard = eng_da.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            let view = inner
+                .add(&peer_da, Kind::Attachment(da_ptr.clone()), false)
+                .await
+                .unwrap();
+            inner.contact(&peer_da).unwrap().state.outbox.clear();
+            inner.save_state().await.unwrap();
+            view.index
+        };
+        // First: `400 Protocol` refusal clears staged tag 25 cleanly.
+        {
+            let _mock = crate::transport::mock_fetch(|_s, _p, _b| {
+                Ok((
+                    400,
+                    br#"{"code":"invalid_argument","message":"wrong key"}"#.to_vec(),
+                ))
+            });
+            assert!(eng_da.delete_attachment(peer_da, da_idx, &da_ptr).await.is_err());
+        }
+        {
+            let guard = eng_da.inner.lock().await;
+            assert!(
+                guard
+                    .as_ref()
+                    .unwrap()
+                    .state
+                    .pending_attachment_deletes
+                    .is_empty(),
+                "R40-P2-9: Protocol refusal in delete_attachment must clear staged tag 25"
+            );
+        }
+        // Second: `200 OK` from relay, then transient `fail_save` during `note_gone` -> reload -> `sync()`.
+        {
+            let eng_hook = eng_da.clone();
+            let _mock = crate::transport::mock_fetch_async(move |_s, path, _b| {
+                let eng_hook = eng_hook.clone();
+                let is_del = path.ends_with("/DeleteAttachment");
+                async move {
+                    if is_del {
+                        // Flip `fail_save` strictly AFTER pre-RPC tag-25 staging committed and
+                        // right as relay `DeleteAttachment` succeeds, failing `note_gone` save.
+                        let guard = eng_hook.inner.lock().await;
+                        guard.as_ref().unwrap().vault.fail_save.set(true);
+                    }
+                    Ok((200, vec![]))
+                }
+            });
+            assert!(
+                eng_da.delete_attachment(peer_da, da_idx, &da_ptr).await.is_err(),
+                "R40-P2-9: transient note_gone save failure must surface Err"
+            );
+        }
+        let reloaded_da = {
+            let guard = eng_da.inner.lock().await;
+            let inner = guard.as_ref().unwrap();
+            inner.vault.fail_save.set(false);
+            assert!(
+                inner
+                    .state
+                    .pending_attachment_deletes
+                    .iter()
+                    .any(|d| d.id.as_slice() == da_id),
+                "R40-P2-9: tag 25 must remain durably staged when note_gone fails transiently"
+            );
+            let committed_vault = inner.vault.clone_committed();
+            drop(guard);
+            let mut r_inner = reload(committed_vault);
+            r_inner.server = LOCAL_SERVER.to_string();
+            r_inner.audience = "localhost".to_string();
+            Engine::with_inner(Ui::new(), r_inner)
+        };
+        {
+            let _mock = crate::transport::mock_fetch(|_s, path, _b| {
+                if path.ends_with("/DeleteAttachment") {
+                    Ok((
+                        404,
+                        br#"{"code":"not_found","message":"already deleted"}"#.to_vec(),
+                    ))
+                } else {
+                    Ok((200, vec![]))
+                }
+            });
+            reloaded_da.sync().await;
+        }
+        {
+            let guard = reloaded_da.inner.lock().await;
+            let inner = guard.as_ref().unwrap();
+            assert!(
+                inner.vault.entries.borrow().get(&(peer_da, da_idx)).unwrap().gone,
+                "R40-P2-9: post-reload sync() must mark HistoryEntry.gone = true via durable tag 25"
+            );
+            assert!(inner.state.pending_attachment_deletes.is_empty());
+        }
+
+        // 4c (R40-P3-1): `sync()` with `pending_cancellations` hitting 503 issues ONLY ONE
+        // `/DeleteAttachment` RPC in that `sync()` pass (not retried again by Loop 1 or Loop 2).
+        let (eng_s, peer_s, _) = established_engine_on_localhost().await;
+        let id_s = [0x76u8; 16];
+        {
+            let mut guard = eng_s.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            let mut p = make_announced_pending(&id_s, "once.bin", 64, 0);
+            p.key = vec![0x77u8; session::attachment::KEY_LENGTH];
+            inner.vault.save_upload(&peer_s, &p).await.unwrap();
+            eng_s.uploads.insert_pending_cancel(peer_s, id_s);
+        }
+        let del_rpc_count = std::rc::Rc::new(Cell::new(0usize));
+        {
+            let cnt = del_rpc_count.clone();
+            let _mock = crate::transport::mock_fetch(move |_s, path, _b| {
+                if path.ends_with("/DeleteAttachment") {
+                    cnt.set(cnt.get() + 1);
+                    return Ok((503, b"unavailable".to_vec()));
+                }
+                Ok((200, vec![]))
+            });
+            eng_s.sync().await;
+        }
+        assert_eq!(
+            del_rpc_count.get(),
+            1,
+            "R40-P3-1: sync() must issue at most ONE relay delete per attachment ID across pending_cancellations + Loops 1-3"
+        );
     });
 }

@@ -259,22 +259,43 @@ mod server {
         async fn put_chunk(&self, mut request: PutChunkRequest) -> Result<PutChunkResponse> {
             // Destructure and drop sibling `Bytes` handles BEFORE any `.await` so `data` does not
             // share the underlying decoded request buffer across async calls.
-            let data = core::mem::take(&mut request.data);
+            let mut data = core::mem::take(&mut request.data);
             let id_bytes = core::mem::take(&mut request.id);
             let mut upload_token = core::mem::take(&mut request.upload_token);
             let index = request.index;
             drop(request);
 
             if data.len() > MAX_CHUNK_SIZE {
+                drop(data);
+                drop(id_bytes);
                 crate::zeroize_bytes(&mut upload_token);
                 return Err(ErrorKind::LimitExceeded.into());
             }
             let id_res: Result<[u8; ID_LENGTH]> = fixed(&id_bytes);
             drop(id_bytes);
             let token_hash = <[u8; 32]>::from(Sha256::digest(&upload_token));
-            crate::zeroize_bytes(&mut upload_token);
-            drop(upload_token);
-            let id = id_res?;
+            let id = match id_res {
+                Ok(id) => id,
+                Err(e) => {
+                    drop(data);
+                    crate::zeroize_bytes(&mut upload_token);
+                    return Err(e);
+                }
+            };
+            // R40-P2-11: If `upload_token` shares its backing allocation with `data` (e.g., from
+            // zero-copy prost decoding of an owned `Bytes` request body), detach `data` into its
+            // own buffer before wiping/dropping `upload_token` so the plaintext token buffer is
+            // zeroized immediately before any `.await` and is never retained inside stored chunks.
+            let owned_token = core::mem::take(&mut upload_token);
+            match owned_token.try_into_mut() {
+                Ok(mut buf) => zeroize::Zeroize::zeroize(buf.as_mut()),
+                Err(mut shared_token) => {
+                    if !shared_token.is_empty() && !data.is_empty() {
+                        data = Bytes::copy_from_slice(&data);
+                    }
+                    crate::zeroize_bytes(&mut shared_token);
+                }
+            }
 
             let attachment = self.attachment(&id).await?;
             if !bool::from(token_hash.ct_eq(&attachment.token_hash)) {
@@ -814,6 +835,73 @@ mod server {
                 ErrorKind::Malformed
             );
         }
+
+        #[tokio::test]
+        async fn put_chunk_detaches_shared_owned_bytes_and_wipes_upload_token() {
+            use prost::Message as _;
+
+            // R40-P2-11: Owned-`Bytes` prost decoding of `PutChunkRequest` shares one backing
+            // buffer between `upload_token` and `data`. `put_chunk` must detach `data` before
+            // wiping `upload_token` so `ZeroizingBuffer::drop` runs immediately (not retained by
+            // the stored chunk) and plain `Bytes::from(Vec<u8>)` slices are also wiped in place.
+            let srv = AttachmentServer::new(MemoryStore::default());
+            let start = srv
+                .start_upload(StartUploadRequest {
+                    chunks: 1,
+                    delete_hash: Bytes::from_static(&[0x42; 32]),
+                })
+                .await
+                .unwrap();
+            let chunk_payload = vec![0x55u8; MIN_CHUNK_SIZE];
+            let encoded_req = PutChunkRequest {
+                id: start.id.clone(),
+                index: 0,
+                data: Bytes::from(chunk_payload.clone()),
+                upload_token: start.upload_token.clone(),
+            }
+            .encode_to_vec();
+
+            // Case 1: Worker path via `protocol::zeroizing_bytes` (`Bytes::from_owner`).
+            let zeroizing_body = crate::zeroizing_bytes(encoded_req);
+            let req_z = PutChunkRequest::decode(zeroizing_body).unwrap();
+            srv.put_chunk(req_z).await.unwrap();
+            let stored = srv
+                .get_chunk(GetChunkRequest {
+                    id: start.id.clone(),
+                    index: 0,
+                })
+                .await
+                .unwrap()
+                .data;
+            assert_eq!(stored.as_ref(), chunk_payload.as_slice());
+            // Dropping `srv` leaves `stored` uniquely owned; `try_into_mut().is_ok()` proves
+            // `stored` was detached from the `ZeroizingBuffer` owner (which therefore already
+            // dropped and zeroized the original request buffer during `put_chunk`).
+            drop(srv);
+            assert!(stored.try_into_mut().is_ok());
+
+            // Case 2: Direct `Bytes::from(Vec<u8>)` decode where `upload_token` and `data` share
+            // one `Bytes` allocation, verifying `put_chunk` detaches `data` and succeeds.
+            let srv2 = AttachmentServer::new(MemoryStore::default());
+            let start2 = srv2
+                .start_upload(StartUploadRequest {
+                    chunks: 1,
+                    delete_hash: Bytes::from_static(&[0x43; 32]),
+                })
+                .await
+                .unwrap();
+            let encoded_req2 = PutChunkRequest {
+                id: start2.id.clone(),
+                index: 0,
+                data: Bytes::from(chunk_payload),
+                upload_token: start2.upload_token.clone(),
+            }
+            .encode_to_vec();
+            let owned_body = Bytes::from(encoded_req2);
+            let req2 = PutChunkRequest::decode(owned_body).unwrap();
+            assert!(req2.upload_token.clone().try_into_mut().is_err());
+            srv2.put_chunk(req2).await.unwrap();
+        }
     }
 }
 
@@ -855,5 +943,10 @@ mod token_zeroize_tests {
         let mut static_bytes = Bytes::from_static(&[0xCC; TOKEN_LENGTH]);
         crate::zeroize_bytes(&mut static_bytes);
         assert!(static_bytes.is_empty());
+
+        // `zeroizing_bytes` wraps an owned buffer cleanly for zero-copy prost decoding.
+        let z = crate::zeroizing_bytes(encoded);
+        let decoded_z = StartUploadResponse::decode(z).unwrap();
+        assert_eq!(decoded_z.upload_token.as_ref(), &[0xBB; TOKEN_LENGTH]);
     }
 }

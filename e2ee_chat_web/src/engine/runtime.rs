@@ -37,6 +37,7 @@ use std::rc::{Rc, Weak};
 #[derive(Clone)]
 pub(super) struct PendingCancelRollback {
     pub(super) conversation_gen: u64,
+    pub(super) waiting_id: Option<[u8; 16]>,
     pub(super) pending: crate::vault::PendingUpload,
     pub(super) failed_entry: crate::vault::HistoryEntry,
 }
@@ -264,6 +265,22 @@ impl UploadRegistry {
             .filter(|((p, _), _)| p == peer)
             .map(|(_, rb)| rb.clone())
             .collect()
+    }
+
+    pub(super) fn find_pending_cancel_rollback_by_upload_id(
+        &self,
+        peer: &PublicKey,
+        id: &[u8; 16],
+    ) -> Option<(u64, PendingCancelRollback)> {
+        self.pending_cancel_rollbacks
+            .borrow()
+            .iter()
+            .find(|((p, _), rb)| {
+                p == peer
+                    && (rb.waiting_id.as_ref() == Some(id)
+                        || rb.pending.id.as_slice() == id.as_slice())
+            })
+            .map(|((_, idx), rb)| (*idx, rb.clone()))
     }
 
     pub(super) fn insert_pending_cancel(&self, peer: PublicKey, id: [u8; 16]) {

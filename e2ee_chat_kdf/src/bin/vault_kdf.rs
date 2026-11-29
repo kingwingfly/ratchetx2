@@ -58,6 +58,20 @@ mod worker {
         Ok(out)
     }
 
+    fn wipe_js_buffer(value: JsValue) {
+        match value.dyn_into::<Uint8Array>() {
+            Ok(view) => {
+                view.fill(0, 0, view.length());
+            }
+            Err(value) => {
+                if let Ok(ab) = value.dyn_into::<js_sys::ArrayBuffer>() {
+                    let view = Uint8Array::new(&ab);
+                    view.fill(0, 0, view.length());
+                }
+            }
+        }
+    }
+
     fn post_error(scope: &DedicatedWorkerGlobalScope, id: &JsValue, message: &str) {
         let reply = Array::of3(id, &JsValue::FALSE, &JsValue::from_str(message));
         let _ = scope.post_message(&reply);
@@ -74,6 +88,14 @@ mod worker {
             JsValue::UNDEFINED
         };
         if array.length() != 6 {
+            // R40-P3-4: Always wipe any transferred passphrase/salt buffers in slots 1 and 2
+            // before rejecting a malformed request frame.
+            if array.length() > 1 {
+                wipe_js_buffer(array.get(1));
+            }
+            if array.length() > 2 {
+                wipe_js_buffer(array.get(2));
+            }
             post_error(scope, &raw_id, "malformed KDF request frame");
             return;
         }
@@ -82,12 +104,18 @@ mod worker {
         let pass_res = array
             .get(1)
             .dyn_into::<Uint8Array>()
-            .map_err(|_| "missing passphrase buffer in KDF request".to_string())
+            .map_err(|val| {
+                wipe_js_buffer(val);
+                "missing passphrase buffer in KDF request".to_string()
+            })
             .and_then(|view| copy_and_zero(&view, MAX_PASSPHRASE_BYTES, "passphrase"));
         let salt_res = array
             .get(2)
             .dyn_into::<Uint8Array>()
-            .map_err(|_| "missing salt buffer in KDF request".to_string())
+            .map_err(|val| {
+                wipe_js_buffer(val);
+                "missing salt buffer in KDF request".to_string()
+            })
             .and_then(|view| copy_and_zero(&view, 256, "salt"));
 
         let id = match parse_u32(&raw_id, "request id") {
