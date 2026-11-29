@@ -920,7 +920,7 @@ impl<V: VaultStore> Engine<V> {
             if !self.is_live(vgen) {
                 return false;
             }
-            if delete_report.attempted_ids.contains(&cancel_id)
+            if delete_report.should_skip_relay_rpc(&cancel_id, false)
                 || !self.uploads.has_pending_cancel(&cancel_peer, &cancel_id)
                 || self
                     .uploads
@@ -950,24 +950,39 @@ impl<V: VaultStore> Engine<V> {
         // conditional relay RPCs and local-only retries, and propagating confirmed deletions,
         // conditional already-complete confirmations, and `Protocol`-refused credentials across
         // Loops 1–3 and the post-Loop-3 authoritative tag-25 re-scan.
-        let is_local_only_kind = |kind: &super::attachments::ServerDeleteKind| {
-            matches!(
-                kind,
-                super::attachments::ServerDeleteKind::DropLocalOnly { .. }
-                    | super::attachments::ServerDeleteKind::ForgetOnly
-            )
-        };
-        let is_conditional_kind = |kind: &super::attachments::ServerDeleteKind| {
-            matches!(
-                kind,
-                super::attachments::ServerDeleteKind::DeleteCompletedIfIncomplete(_)
-                    | super::attachments::ServerDeleteKind::CancelUploadTokenIfIncomplete(_)
-            )
+        let is_local_only_kind = |kind: &super::attachments::ServerDeleteKind| kind.is_local_only();
+        let is_conditional_kind =
+            |kind: &super::attachments::ServerDeleteKind| kind.is_conditional();
+        // R51-P2-1: Resolve durable unconditional delete intents from tag 25 BEFORE executing
+        // Loop 1 so a queued conditional job holding the sole working credential never runs
+        // conditionally and discards or skips an unconditional delete for the same ID.
+        let durable_unconditional_ids: std::collections::HashSet<[u8; 16]> = {
+            let guard = self.lock_inner().await;
+            if !self.is_live(vgen) {
+                return false;
+            }
+            guard
+                .as_ref()
+                .map(|inner| {
+                    inner
+                        .state
+                        .pending_attachment_deletes
+                        .iter()
+                        .filter(|d| !d.only_if_incomplete)
+                        .filter_map(|d| <[u8; 16]>::try_from(d.id.as_slice()).ok())
+                        .collect()
+                })
+                .unwrap_or_default()
         };
         let mut pending_server_deletes = self.uploads.take_pending_server_deletes_tracked();
         let _in_flight_deletes_guard = scopeguard::guard((), |()| {
             self.uploads.clear_in_flight_pending_server_deletes();
         });
+        for (_, job) in &mut pending_server_deletes {
+            if job.kind.is_conditional() && durable_unconditional_ids.contains(&job.id) {
+                job.kind.upgrade_to_unconditional();
+            }
+        }
         pending_server_deletes.sort_by_key(|(_, job)| {
             (
                 is_local_only_kind(&job.kind),
@@ -1027,7 +1042,7 @@ impl<V: VaultStore> Engine<V> {
                     relay_deleted: false,
                 };
             } else if !is_local_only_kind(&job.kind)
-                && delete_report.attempted_ids.contains(&job.id)
+                && delete_report.should_skip_relay_rpc(&job.id, is_conditional_kind(&job.kind))
             {
                 self.requeue_or_detach_server_delete(vgen, del_peer, job)
                     .await;
@@ -1039,8 +1054,9 @@ impl<V: VaultStore> Engine<V> {
                 continue;
             }
             let is_local_only = is_local_only_kind(&job.kind);
+            let job_is_conditional = is_conditional_kind(&job.kind);
             if !is_local_only {
-                delete_report.attempted_ids.insert(job.id);
+                delete_report.record_attempt(job.id, job_is_conditional);
             }
             let _del_guard = scopeguard::guard(job.id, |id| {
                 self.uploads.end_server_delete(&id);
@@ -1202,7 +1218,8 @@ impl<V: VaultStore> Engine<V> {
                         // R46-P3-4 + R50-P2-1 + R50-P2-4: Do NOT skip a row whose ID was already
                         // confirmed deleted (or conditional-preserved) in restore/cancel/Loop 1
                         // when another peer still holds a tag-25 row without a Loop-1 requeue.
-                        if (delete_report.attempted_ids.contains(&id) && !confirmed_for_row)
+                        if (delete_report.should_skip_relay_rpc(&id, effective_only_if_incomplete)
+                            && !confirmed_for_row)
                             || already_queued_for_peer
                             || self.uploads.is_running(&id)
                             || self.uploads.is_server_delete_active(&id)
@@ -1427,8 +1444,11 @@ impl<V: VaultStore> Engine<V> {
                         {
                             _ if !self.is_live(vgen) => return false,
                             Ok(found) => {
-                                for (_, _, k, _) in found {
-                                    super::attachments::push_unique_delete_key(&mut all_keys, k);
+                                for item in found {
+                                    super::attachments::push_unique_delete_key(
+                                        &mut all_keys,
+                                        item.key,
+                                    );
                                 }
                             }
                             Err(e) => {
@@ -1530,14 +1550,12 @@ impl<V: VaultStore> Engine<V> {
                 is_conditional_kind(&job.kind),
             )
         });
-        let mut loop2_attempted_ids: std::collections::HashSet<[u8; 16]> =
-            std::collections::HashSet::new();
         for (del_peer, mut job) in durable_deletes {
             if !self.is_live(vgen) {
                 return false;
             }
-            // R45-P3-1 + R46-P3-4 + R50-P2-1: Deduplicate against `loop2_attempted_ids` and
-            // `delete_report.attempted_ids`; if an earlier pass already confirmed deletion
+            // R45-P3-1 + R46-P3-4 + R50-P2-1 + R51-P2-2: Deduplicate directly against
+            // `delete_report`; if an earlier pass already confirmed deletion
             // (`confirmed_deleted_ids`) OR conditional already-complete preservation
             // (`confirmed_preserved_complete_ids`), convert this peer's cleanup directly to
             // `DropLocalOnly` so local cleanup finishes with zero extra relay RPCs.
@@ -1621,8 +1639,8 @@ impl<V: VaultStore> Engine<V> {
                 }
                 continue;
             }
-            if delete_report.attempted_ids.contains(&job.id)
-                || loop2_attempted_ids.contains(&job.id)
+            let job_is_conditional = is_conditional_kind(&job.kind);
+            if delete_report.should_skip_relay_rpc(&job.id, job_is_conditional)
                 || !self.uploads.try_begin_server_delete(job.id)
             {
                 continue;
@@ -1636,7 +1654,7 @@ impl<V: VaultStore> Engine<V> {
             let _running = scopeguard::guard(job.id, |id| {
                 self.uploads.stop_running(&id);
             });
-            loop2_attempted_ids.insert(job.id);
+            delete_report.record_attempt(job.id, job_is_conditional);
             let (res, local_res) = self
                 .finish_server_delete_with_local_cleanup(vgen, &del_peer, &job, false)
                 .await;
@@ -1675,77 +1693,87 @@ impl<V: VaultStore> Engine<V> {
                         self.uploads.set_restore_needed(true);
                     }
                 }
+            } else if !res.rejected_keys.is_empty() || !res.rejected_upload_tokens.is_empty() {
+                // R51-P2-3: Requeue the trimmed job into Loop 1 so the next `sync()` retries
+                // strictly the surviving untried credentials instead of re-harvesting a refused
+                // `PendingUpload` token in Loop 2.
+                super::attachments::trim_server_delete_job_past_rejected(&mut job, &res);
+                self.requeue_or_detach_server_delete(vgen, del_peer, job)
+                    .await;
             }
         }
-        delete_report.attempted_ids.extend(loop2_attempted_ids);
         if !self.is_live(vgen) {
             return false;
         }
-        // R37-P2-6 + R39-P3-2 + R48-P2-10 + R49-P3-2 + R50-P2-1: Retry any peerless relay
-        // attachment deletes left over from deleted chats while the tab remains open, outside
-        // `Engine::inner`, dropping entries already confirmed deleted, conditional entries whose
-        // blob was already confirmed complete, OR entries whose credentials were all permanently
-        // refused in prior passes.
-        let detached_all_creds_refused = |detached: &super::attachments::DetachedServerDelete| {
-            use super::attachments::DetachedServerDeleteKind;
-            let Some((refused_keys, refused_tokens)) =
-                delete_report.refused_creds_by_id.get(&detached.id)
-            else {
+        // R37-P2-6 + R39-P3-2 + R48-P2-10 + R49-P3-2 + R50-P2-1 + R51-P2-1 + R51-P2-2 + R51-P2-3:
+        // Retry any peerless relay attachment deletes left over from deleted chats while the tab
+        // remains open, outside `Engine::inner`, upgrading conditional detached entries when
+        // durable tag 25 holds unconditional intent, trimming earlier `Protocol`-refused
+        // credentials before running or re-inserting, and dropping entries already confirmed
+        // deleted, conditional entries confirmed complete, or entries with no unrefused creds.
+        let loop3_unconditional_ids: std::collections::HashSet<[u8; 16]> = {
+            let guard = self.lock_inner().await;
+            if !self.is_live(vgen) {
                 return false;
-            };
-            let tok_refused = |t: &[u8]| refused_tokens.iter().any(|rt| rt.as_slice() == t);
-            let key_refused = |k: &[u8]| refused_keys.iter().any(|rk| rk.as_slice() == k);
-            let primary_refused = match &detached.kind {
-                DetachedServerDeleteKind::CancelUpload(u)
-                | DetachedServerDeleteKind::CancelUploadIfIncomplete(u) => {
-                    tok_refused(u.token()) && key_refused(u.key())
-                }
-                DetachedServerDeleteKind::CancelUploadToken(u)
-                | DetachedServerDeleteKind::CancelUploadTokenIfIncomplete(u) => {
-                    tok_refused(u.token())
-                }
-                DetachedServerDeleteKind::DeleteCompleted(k)
-                | DetachedServerDeleteKind::DeleteCompletedIfIncomplete(k) => {
-                    key_refused(k.as_slice())
-                }
-            };
-            primary_refused
-                && detached
-                    .fallback_upload_tokens
-                    .iter()
-                    .all(|t| tok_refused(t.as_slice()))
-                && detached
-                    .fallback_delete_keys
-                    .iter()
-                    .all(|k| key_refused(k.as_slice()))
+            }
+            guard
+                .as_ref()
+                .map(|inner| {
+                    inner
+                        .state
+                        .pending_attachment_deletes
+                        .iter()
+                        .filter(|d| !d.only_if_incomplete)
+                        .filter_map(|d| <[u8; 16]>::try_from(d.id.as_slice()).ok())
+                        .collect()
+                })
+                .unwrap_or_default()
         };
         for mut detached in self.uploads.take_detached_server_deletes() {
             if !self.is_live(vgen) {
                 return false;
             }
-            // R47-P3-3 + R48-P2-10 + R50-P2-1: Drop any detached server delete whose ID was
-            // already confirmed deleted, conditional detached delete whose ID was confirmed
-            // complete, OR whose credentials were all permanently `Protocol`-refused earlier.
+            if detached.kind.is_conditional() && loop3_unconditional_ids.contains(&detached.id) {
+                detached.kind.upgrade_to_unconditional();
+            }
+            if let Some((rk, rt)) = delete_report.refused_creds_by_id.get(&detached.id)
+                && !super::attachments::trim_detached_server_delete_past_rejected(
+                    &mut detached,
+                    rk,
+                    rt,
+                )
+            {
+                continue;
+            }
             if delete_report.confirmed_deleted_ids.contains(&detached.id)
                 || (detached.kind.is_conditional()
                     && delete_report
                         .confirmed_preserved_complete_ids
                         .contains(&detached.id))
-                || detached_all_creds_refused(&detached)
             {
                 continue;
             }
-            if delete_report.attempted_ids.contains(&detached.id)
+            let detached_is_conditional = detached.kind.is_conditional();
+            if delete_report.should_skip_relay_rpc(&detached.id, detached_is_conditional)
                 || !self.uploads.try_begin_server_delete(detached.id)
             {
                 self.uploads.insert_detached_server_delete(detached);
                 continue;
             }
-            delete_report.attempted_ids.insert(detached.id);
+            delete_report.record_attempt(detached.id, detached_is_conditional);
             let _del_guard = scopeguard::guard(detached.id, |id| {
                 self.uploads.end_server_delete(&id);
             });
             let outcome = self.finish_detached_server_delete(&mut detached).await;
+            if !outcome.deleted_on_server
+                && (!outcome.rejected_keys.is_empty() || !outcome.rejected_upload_tokens.is_empty())
+            {
+                delete_report.record_refused(
+                    detached.id,
+                    &outcome.rejected_keys,
+                    &outcome.rejected_upload_tokens,
+                );
+            }
             if outcome.deleted_on_server {
                 delete_report.confirmed_deleted_ids.insert(detached.id);
             } else if outcome.preserved_complete {
@@ -1760,11 +1788,12 @@ impl<V: VaultStore> Engine<V> {
         if !self.is_live(vgen) {
             return false;
         }
-        // R49-P2-6 + R50-P2-1 + R50-P2-4: Re-enumerate `AppState.pending_attachment_deletes`
-        // freshly after Loops 1–3 so EVERY surviving durable tag-25 row whose ID was confirmed
-        // deleted (or conditional row confirmed preserved-complete) settles locally in this same
-        // `sync()` pass — even if the row had no credentials or hit a transient credential-read
-        // error earlier in Loop 2.
+        // R49-P2-6 + R50-P2-1 + R50-P2-4 + R51-P2-1 + R51-P3-4: Re-enumerate
+        // `AppState.pending_attachment_deletes` freshly after Loops 1–3 so EVERY surviving durable
+        // tag-25 row whose ID was confirmed deleted (or conditional row confirmed
+        // preserved-complete when NO unconditional row exists for that ID) settles locally in this
+        // same `sync()` pass — also upgrading any already-queued Loop-1 `pending_server_deletes`
+        // entry for `confirmed_deleted_ids` before `delete_report` is discarded.
         if !delete_report.confirmed_deleted_ids.is_empty()
             || !delete_report.confirmed_preserved_complete_ids.is_empty()
         {
@@ -1775,31 +1804,19 @@ impl<V: VaultStore> Engine<V> {
                 }
                 let mut jobs = Vec::new();
                 if let Some(inner) = guard.as_ref() {
+                    let has_unconditional_id: std::collections::HashSet<[u8; 16]> = inner
+                        .state
+                        .pending_attachment_deletes
+                        .iter()
+                        .filter(|d| !d.only_if_incomplete)
+                        .filter_map(|d| <[u8; 16]>::try_from(d.id.as_slice()).ok())
+                        .collect();
                     for del in &inner.state.pending_attachment_deletes {
                         let Ok(id) = <[u8; 16]>::try_from(del.id.as_slice()) else {
                             continue;
                         };
                         let del_peer_key =
                             PublicKey::try_from(del.peer.as_slice()).unwrap_or([0u8; 32]);
-                        if self.uploads.has_pending_server_delete(&del_peer_key, &id)
-                            || self.uploads.is_running(&id)
-                            || self.uploads.is_server_delete_active(&id)
-                        {
-                            continue;
-                        }
-                        let (clear_scope, relay_deleted) =
-                            if delete_report.confirmed_deleted_ids.contains(&id) {
-                                (super::attachments::DurableClearScope::All, true)
-                            } else if del.only_if_incomplete
-                                && delete_report.confirmed_preserved_complete_ids.contains(&id)
-                            {
-                                (
-                                    super::attachments::DurableClearScope::ConditionalOnly,
-                                    false,
-                                )
-                            } else {
-                                continue;
-                            };
                         let (peer, target, history_index) = if let Ok(peer) =
                             PublicKey::try_from(del.peer.as_slice())
                         {
@@ -1838,6 +1855,35 @@ impl<V: VaultStore> Engine<V> {
                             super::attachments::DeleteJobTarget::LiveContact(_)
                                 | super::attachments::DeleteJobTarget::IsolatedContact(_)
                         );
+                        if self.uploads.has_pending_server_delete(&del_peer_key, &id) {
+                            if delete_report.confirmed_deleted_ids.contains(&id) {
+                                self.uploads
+                                    .upgrade_pending_server_delete_for_confirmed_deleted(
+                                        &del_peer_key,
+                                        &id,
+                                        is_live_or_iso,
+                                    );
+                            }
+                            continue;
+                        }
+                        if self.uploads.is_running(&id) || self.uploads.is_server_delete_active(&id)
+                        {
+                            continue;
+                        }
+                        let (clear_scope, relay_deleted) =
+                            if delete_report.confirmed_deleted_ids.contains(&id) {
+                                (super::attachments::DurableClearScope::All, true)
+                            } else if del.only_if_incomplete
+                                && !has_unconditional_id.contains(&id)
+                                && delete_report.confirmed_preserved_complete_ids.contains(&id)
+                            {
+                                (
+                                    super::attachments::DurableClearScope::ConditionalOnly,
+                                    false,
+                                )
+                            } else {
+                                continue;
+                            };
                         jobs.push((
                             peer,
                             super::attachments::ServerDeleteJob::for_drop_local_only(

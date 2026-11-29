@@ -592,6 +592,44 @@ impl UploadRegistry {
         insert_pending_server_delete_into(&self.pending_server_deletes, peer, job);
     }
 
+    /// Upgrade an already-queued `(peer, id)` job in `pending_server_deletes` once another loop in
+    /// the same `sync()` pass confirms `deleted_on_server` for `id` (`R51-P3-4`), so a queued
+    /// conditional `DropLocalOnly { ConditionalOnly, needs_note_gone: false, relay_deleted: false }`
+    /// or relay-RPC retry is promoted to `DropLocalOnly { All, needs_note_gone: is_live_or_iso,
+    /// relay_deleted: true }` before `sync()` discards its `ServerDeleteBatchReport`.
+    pub(super) fn upgrade_pending_server_delete_for_confirmed_deleted(
+        &self,
+        peer: &PublicKey,
+        id: &[u8; 16],
+        is_live_or_iso: bool,
+    ) -> bool {
+        let mut map = self.pending_server_deletes.borrow_mut();
+        let Some(job) = map.get_mut(&(*peer, *id)) else {
+            return false;
+        };
+        match &mut job.kind {
+            super::attachments::ServerDeleteKind::DropLocalOnly {
+                clear_scope,
+                needs_note_gone,
+                relay_deleted,
+            } => {
+                if !*relay_deleted && is_live_or_iso {
+                    *needs_note_gone = true;
+                }
+                *clear_scope = super::attachments::DurableClearScope::All;
+                *relay_deleted = true;
+            }
+            _ => {
+                job.kind = super::attachments::ServerDeleteKind::DropLocalOnly {
+                    clear_scope: super::attachments::DurableClearScope::All,
+                    needs_note_gone: is_live_or_iso,
+                    relay_deleted: true,
+                };
+            }
+        }
+        true
+    }
+
     pub(super) fn pending_server_deletes_handle(&self) -> PendingServerDeletesHandle {
         self.pending_server_deletes.clone()
     }

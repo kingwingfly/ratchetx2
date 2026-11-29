@@ -80,7 +80,11 @@ impl Hello {
     pub fn classical(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
-            ..Self::default()
+            pq_capable: false,
+            max_version: 0,
+            session_seq: 0,
+            offered_suites: Vec::new(),
+            pq_ratchet_capable: false,
         }
     }
 }

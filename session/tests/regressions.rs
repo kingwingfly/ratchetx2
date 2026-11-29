@@ -1188,8 +1188,10 @@ async fn r20_p1_1_p1_2_p1_3_p2_1_pre_manifest_pin_batch_quarantine_started_here_
             session::protocol::content::Hello {
                 name: "Carol".into(),
                 pq_capable: true,
+                max_version: 0,
                 session_seq: 10,
-                ..Default::default()
+                offered_suites: Vec::new(),
+                pq_ratchet_capable: false,
             },
         )),
         ..Default::default()
@@ -1200,8 +1202,10 @@ async fn r20_p1_1_p1_2_p1_3_p2_1_pre_manifest_pin_batch_quarantine_started_here_
             session::protocol::content::Hello {
                 name: "Carol".into(),
                 pq_capable: false,
+                max_version: 0,
                 session_seq: 11,
-                ..Default::default()
+                offered_suites: Vec::new(),
+                pq_ratchet_capable: false,
             },
         )),
         ..Default::default()

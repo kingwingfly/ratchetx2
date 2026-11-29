@@ -151,9 +151,12 @@ async fn classical_initial_and_in_band_hello_reject_unsafe_sequences_without_cha
     };
     let before = session.peer_pq_state().clone();
     let hello = Hello {
+        name: String::new(),
         pq_capable: true,
+        max_version: 0,
         session_seq: invalid,
-        ..Default::default()
+        offered_suites: Vec::new(),
+        pq_ratchet_capable: false,
     };
     let mut state = before.clone();
     let stale = session::HelloCheck {
@@ -265,8 +268,11 @@ async fn hello_session_seq_anti_rollback_protects_active_session() {
             .check_peer_hello(
                 &Hello {
                     name: "alice".into(),
+                    pq_capable: false,
+                    max_version: 0,
                     session_seq: 1,
-                    ..Hello::default()
+                    offered_suites: Vec::new(),
+                    pq_ratchet_capable: false,
                 },
                 false,
             )
@@ -355,8 +361,11 @@ async fn hello_session_seq_anti_rollback_protects_active_session() {
         SessionSecurity::classical(),
         &Hello {
             name: "a".into(),
+            pq_capable: false,
+            max_version: 0,
             session_seq: 2,
-            ..Hello::default()
+            offered_suites: Vec::new(),
+            pq_ratchet_capable: false,
         },
         false,
     );

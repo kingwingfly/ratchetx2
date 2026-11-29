@@ -950,7 +950,11 @@ impl Contact {
                         data,
                     )
                 }
-                Some(Kind::File(content)) => file(content.name, content.mime, content.data),
+                Some(Kind::File(mut content)) => file(
+                    std::mem::take(&mut content.name),
+                    std::mem::take(&mut content.mime),
+                    std::mem::take(&mut content.data),
+                ),
                 Some(Kind::Hello(hello)) => Body::Hello(super::sanitize_shared_name(&hello.name)),
                 Some(Kind::Deleted(_)) => Body::Deleted,
                 Some(Kind::Attachment(pointer)) => {
