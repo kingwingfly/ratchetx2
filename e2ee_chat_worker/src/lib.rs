@@ -280,13 +280,22 @@ fn conformance_authorized(expected_token: Option<&str>, presented_token: Option<
 async fn fetch(request: Request, env: Env, _context: Context) -> Result<Response> {
     #[cfg(feature = "conformance")]
     if request.path() == "/conformance" && request.method() == Method::Post {
-        let expected_token = auth::secret(&env, "CONFORMANCE_TOKEN");
-        let auth_header = request.headers().get("authorization")?;
-        let token_header = request.headers().get("x-conformance-token")?;
-        let presented = extract_conformance_token(auth_header.as_deref(), token_header.as_deref());
-        let authorized =
-            conformance_authorized(expected_token.as_deref().map(String::as_str), presented);
-        drop(expected_token);
+        let authorized = {
+            let expected_token = auth::secret(&env, "CONFORMANCE_TOKEN");
+            let auth_header = request
+                .headers()
+                .get("authorization")?
+                .map(protocol::Zeroizing::new);
+            let token_header = request
+                .headers()
+                .get("x-conformance-token")?
+                .map(protocol::Zeroizing::new);
+            let presented = extract_conformance_token(
+                auth_header.as_deref().map(String::as_str),
+                token_header.as_deref().map(String::as_str),
+            );
+            conformance_authorized(expected_token.as_deref().map(String::as_str), presented)
+        };
         if !authorized {
             return with_security_headers(Response::error("unauthorized", 403)?);
         }

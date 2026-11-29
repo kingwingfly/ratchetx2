@@ -114,7 +114,7 @@ impl<V: VaultStore> Engine<V> {
         token: &str,
         range: &MediaRange,
         aborted: &dyn Fn() -> bool,
-    ) -> Result<(u64, u64, String, Vec<u8>), MediaError> {
+    ) -> Result<(u64, u64, String, Zeroizing<Vec<u8>>), MediaError> {
         const GONE: u16 = 404;
         if aborted() {
             return Err(MediaError::Status(GONE));
@@ -141,7 +141,7 @@ impl<V: VaultStore> Engine<V> {
                         .media
                         .stream_mime(token)
                         .ok_or(MediaError::Status(GONE))?;
-                    return Ok((0, 0, mime, Vec::new()));
+                    return Ok((0, 0, mime, Zeroizing::new(Vec::new())));
                 }
                 (0, None)
             }
@@ -175,11 +175,13 @@ impl<V: VaultStore> Engine<V> {
                 .saturating_add(1)
                 .min(available)
         });
-        let bytes = chunk
-            .get(from as usize..to as usize)
-            .filter(|bytes| !bytes.is_empty())
-            .ok_or(MediaError::OutOfRange { size })?
-            .to_vec();
+        let bytes = Zeroizing::new(
+            chunk
+                .get(from as usize..to as usize)
+                .filter(|bytes| !bytes.is_empty())
+                .ok_or(MediaError::OutOfRange { size })?
+                .to_vec(),
+        );
         let mime = self
             .media
             .stream_mime(token)

@@ -166,6 +166,17 @@ impl UploadRegistry {
         self.pending_resume_files.borrow_mut().remove(&(*peer, *id))
     }
 
+    pub(super) fn has_file_for_id(&self, peer: &PublicKey, id: &[u8; 16]) -> bool {
+        self.files
+            .borrow()
+            .keys()
+            .any(|(p, i, _)| p == peer && i == id)
+            || self
+                .pending_resume_files
+                .borrow()
+                .contains_key(&(*peer, *id))
+    }
+
     pub(super) fn remove_attachment_files(&self, peer: &PublicKey, id: &[u8; 16]) {
         self.files
             .borrow_mut()
@@ -485,10 +496,103 @@ impl UploadRegistry {
             .retain(|(p, _)| p != peer);
     }
 
-    pub(super) fn insert_pending_server_delete(&self, peer: PublicKey, job: ServerDeleteJob) {
+    pub(super) fn has_pending_server_delete(&self, peer: &PublicKey, id: &[u8; 16]) -> bool {
         self.pending_server_deletes
-            .borrow_mut()
-            .insert((peer, job.id), job);
+            .borrow()
+            .contains_key(&(*peer, *id))
+    }
+
+    pub(super) fn insert_pending_server_delete(&self, peer: PublicKey, mut job: ServerDeleteJob) {
+        use super::attachments::{DeleteJobTarget, ServerDeleteKind};
+        fn kind_rank(kind: &ServerDeleteKind) -> u8 {
+            match kind {
+                ServerDeleteKind::CancelUpload(_)
+                | ServerDeleteKind::CancelUploadToken(_)
+                | ServerDeleteKind::DeleteCompleted(_) => 3,
+                ServerDeleteKind::DeleteCompletedIfIncomplete(_) => 2,
+                ServerDeleteKind::DropLocalOnly { .. } => 1,
+                ServerDeleteKind::ForgetOnly => 0,
+            }
+        }
+        fn absorb_kind_credentials(
+            kind: ServerDeleteKind,
+            fallback_keys: &mut Vec<zeroize::Zeroizing<[u8; session::attachment::KEY_LENGTH]>>,
+            fallback_tokens: &mut Vec<zeroize::Zeroizing<[u8; session::attachment::TOKEN_LENGTH]>>,
+        ) {
+            match kind {
+                ServerDeleteKind::CancelUpload(u) => {
+                    super::attachments::push_unique_upload_token(
+                        fallback_tokens,
+                        zeroize::Zeroizing::new(*u.token()),
+                    );
+                    super::attachments::push_unique_delete_key(
+                        fallback_keys,
+                        zeroize::Zeroizing::new(*u.key()),
+                    );
+                }
+                ServerDeleteKind::CancelUploadToken(u) => {
+                    super::attachments::push_unique_upload_token(
+                        fallback_tokens,
+                        zeroize::Zeroizing::new(*u.token()),
+                    );
+                }
+                ServerDeleteKind::DeleteCompleted(k)
+                | ServerDeleteKind::DeleteCompletedIfIncomplete(k) => {
+                    super::attachments::push_unique_delete_key(fallback_keys, k);
+                }
+                ServerDeleteKind::DropLocalOnly { .. } | ServerDeleteKind::ForgetOnly => {}
+            }
+        }
+        // R44-P2-12: Merge credentials, `forget_after_delete`, `history_index`, and deletion
+        // intent when an entry for `(peer, job.id)` already exists so racing tasks never clobber
+        // fallback keys/tokens or downgrade an unconditional delete.
+        let mut map = self.pending_server_deletes.borrow_mut();
+        if let Some(prev) = map.remove(&(peer, job.id)) {
+            job.forget_after_delete |= prev.forget_after_delete;
+            job.history_index = job.history_index.or(prev.history_index);
+            if matches!(job.target, DeleteJobTarget::Orphan)
+                && !matches!(prev.target, DeleteJobTarget::Orphan)
+            {
+                job.target = prev.target;
+            }
+            for k in prev.fallback_delete_keys {
+                super::attachments::push_unique_delete_key(&mut job.fallback_delete_keys, k);
+            }
+            for tok in prev.fallback_upload_tokens {
+                super::attachments::push_unique_upload_token(&mut job.fallback_upload_tokens, tok);
+            }
+            let prev_rank = kind_rank(&prev.kind);
+            let job_rank = kind_rank(&job.kind);
+            if prev_rank > job_rank {
+                let downgraded = std::mem::replace(&mut job.kind, prev.kind);
+                absorb_kind_credentials(
+                    downgraded,
+                    &mut job.fallback_delete_keys,
+                    &mut job.fallback_upload_tokens,
+                );
+            } else {
+                if let (
+                    ServerDeleteKind::DropLocalOnly {
+                        clear_durable: prev_clear,
+                        needs_note_gone: prev_gone,
+                    },
+                    ServerDeleteKind::DropLocalOnly {
+                        clear_durable,
+                        needs_note_gone,
+                    },
+                ) = (&prev.kind, &mut job.kind)
+                {
+                    *clear_durable |= *prev_clear;
+                    *needs_note_gone |= *prev_gone;
+                }
+                absorb_kind_credentials(
+                    prev.kind,
+                    &mut job.fallback_delete_keys,
+                    &mut job.fallback_upload_tokens,
+                );
+            }
+        }
+        map.insert((peer, job.id), job);
     }
 
     pub(super) fn take_pending_server_deletes(&self) -> Vec<(PublicKey, ServerDeleteJob)> {
@@ -590,10 +694,32 @@ pub(super) fn insert_detached_server_delete_into(
     map: &RefCell<HashMap<[u8; 16], DetachedServerDelete>>,
     mut job: DetachedServerDelete,
 ) {
-    // R38-P3-2 + R43-P2-11: Never silently drop detached deletes above an arbitrary cap; merge
-    // distinct fallback keys and upload tokens when an entry for `job.id` already exists.
+    use super::attachments::DetachedServerDeleteKind;
+    // R38-P3-2 + R43-P2-11 + R44-P2-12: Never silently drop detached deletes above an arbitrary
+    // cap; merge distinct fallback keys, upload tokens, AND deletion intent (unconditional delete
+    // always takes precedence over conditional `*IfIncomplete` in either insertion order).
     let mut borrowed = map.borrow_mut();
     if let Some(prev) = borrowed.remove(&job.id) {
+        let prev_unconditional = matches!(
+            prev.kind,
+            DetachedServerDeleteKind::CancelUpload(_)
+                | DetachedServerDeleteKind::CancelUploadToken(_)
+                | DetachedServerDeleteKind::DeleteCompleted(_)
+        );
+        if prev_unconditional {
+            job.kind = match job.kind {
+                DetachedServerDeleteKind::CancelUploadIfIncomplete(u) => {
+                    DetachedServerDeleteKind::CancelUpload(u)
+                }
+                DetachedServerDeleteKind::CancelUploadTokenIfIncomplete(u) => {
+                    DetachedServerDeleteKind::CancelUploadToken(u)
+                }
+                DetachedServerDeleteKind::DeleteCompletedIfIncomplete(k) => {
+                    DetachedServerDeleteKind::DeleteCompleted(k)
+                }
+                other => other,
+            };
+        }
         for k in prev.fallback_delete_keys {
             super::attachments::push_unique_delete_key(&mut job.fallback_delete_keys, k);
         }
@@ -601,8 +727,8 @@ pub(super) fn insert_detached_server_delete_into(
             super::attachments::push_unique_upload_token(&mut job.fallback_upload_tokens, tok);
         }
         match prev.kind {
-            super::attachments::DetachedServerDeleteKind::CancelUpload(u)
-            | super::attachments::DetachedServerDeleteKind::CancelUploadIfIncomplete(u) => {
+            DetachedServerDeleteKind::CancelUpload(u)
+            | DetachedServerDeleteKind::CancelUploadIfIncomplete(u) => {
                 super::attachments::push_unique_upload_token(
                     &mut job.fallback_upload_tokens,
                     zeroize::Zeroizing::new(*u.token()),
@@ -612,15 +738,15 @@ pub(super) fn insert_detached_server_delete_into(
                     zeroize::Zeroizing::new(*u.key()),
                 );
             }
-            super::attachments::DetachedServerDeleteKind::CancelUploadToken(u)
-            | super::attachments::DetachedServerDeleteKind::CancelUploadTokenIfIncomplete(u) => {
+            DetachedServerDeleteKind::CancelUploadToken(u)
+            | DetachedServerDeleteKind::CancelUploadTokenIfIncomplete(u) => {
                 super::attachments::push_unique_upload_token(
                     &mut job.fallback_upload_tokens,
                     zeroize::Zeroizing::new(*u.token()),
                 );
             }
-            super::attachments::DetachedServerDeleteKind::DeleteCompleted(k)
-            | super::attachments::DetachedServerDeleteKind::DeleteCompletedIfIncomplete(k) => {
+            DetachedServerDeleteKind::DeleteCompleted(k)
+            | DetachedServerDeleteKind::DeleteCompletedIfIncomplete(k) => {
                 super::attachments::push_unique_delete_key(&mut job.fallback_delete_keys, k);
             }
         }
