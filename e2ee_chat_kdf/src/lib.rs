@@ -1,7 +1,7 @@
 //! Shared Argon2id KEK derivation with strict parameter bounds for the web client's ephemeral
 //! `vault_kdf` Web Worker and native host tests.
 
-use argon2::{Algorithm, Argon2, Params, Version};
+use argon2::{Algorithm, Argon2, Block, Params, Version};
 use zeroize::Zeroizing;
 
 /// Allowed Argon2id memory bounds in KiB (16 MiB ..= 256 MiB).
@@ -74,8 +74,18 @@ pub fn derive_kek(
     let params = Params::new(memory_kib, iterations, parallelism, Some(KEK_LEN))
         .map_err(|e| e.to_string())?;
     let mut kek = Zeroizing::new([0u8; KEK_LEN]);
+    // R45-P3-6: Allocate Argon2's working block matrix in a caller-owned `Zeroizing<Vec<Block>>`
+    // fallibly via `try_reserve_exact` and pass it to `hash_password_into_with_memory` so the
+    // password-derived working memory (default 64 MiB) is always wiped on drop instead of being
+    // deallocated unwiped by `argon2::block::Blocks::drop`.
+    let block_count = params.block_count();
+    let mut memory = Zeroizing::new(Vec::<Block>::new());
+    memory
+        .try_reserve_exact(block_count)
+        .map_err(|_| "out of memory allocating Argon2 working buffer".to_string())?;
+    memory.resize(block_count, Block::new());
     Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
-        .hash_password_into(passphrase, salt, kek.as_mut_slice())
+        .hash_password_into_with_memory(passphrase, salt, kek.as_mut_slice(), memory.as_mut_slice())
         .map_err(|e| e.to_string())?;
     Ok(kek)
 }

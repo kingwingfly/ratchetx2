@@ -265,6 +265,13 @@ pub fn content_kind_digest(bytes: &[u8]) -> Vec<u8> {
     hasher.finalize().to_vec()
 }
 
+/// Serialize `kind` into a `Zeroizing<Vec<u8>>` temporary and compute its [`content_kind_digest`]
+/// so attachment pointer keys and plaintext are wiped immediately on drop (`R45-P3-3`).
+pub fn content_kind_digest_of(kind: &crate::content::Kind) -> Vec<u8> {
+    let bytes = Zeroizing::new(kind.to_bytes());
+    content_kind_digest(&bytes)
+}
+
 /// Revision-bound AAD for `outbox` records: `b"outbox/v3\0" || peer || index_be || epoch_be || rev_be`.
 pub fn outbox_aad(peer: &PublicKey, index: u64, epoch: u64, revision: u64) -> Vec<u8> {
     let mut aad = Vec::with_capacity(OUTBOX_V3_AAD_PREFIX.len() + 32 + 24);

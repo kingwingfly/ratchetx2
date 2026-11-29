@@ -921,6 +921,9 @@ impl<V: VaultStore> Engine<V> {
             }
             if attempted_server_deletes.contains(&cancel_id)
                 || !self.uploads.has_pending_cancel(&cancel_peer, &cancel_id)
+                || self
+                    .uploads
+                    .has_pending_drop_local_only(&cancel_peer, &cancel_id)
             {
                 continue;
             }
@@ -974,24 +977,29 @@ impl<V: VaultStore> Engine<V> {
                         true
                     }
                 };
-                if job.forget_after_delete && (local_failed || !res.note_gone_ok) {
-                    if res.deleted_on_server
+                if (job.forget_after_delete && (local_failed || !res.note_gone_ok))
+                    || (!job.forget_after_delete
+                        && res.deleted_on_server
+                        && !res.note_gone_ok
                         && matches!(
                             job.target,
                             super::attachments::DeleteJobTarget::LiveContact(_)
-                        )
-                    {
+                        ))
+                {
+                    if res.deleted_on_server {
                         job.kind = super::attachments::ServerDeleteKind::DropLocalOnly {
                             clear_durable: true,
-                            needs_note_gone: !res.note_gone_ok,
+                            needs_note_gone: !res.note_gone_ok
+                                && matches!(
+                                    job.target,
+                                    super::attachments::DeleteJobTarget::LiveContact(_)
+                                ),
                         };
-                    } else if res.deleted_on_server
-                        || matches!(
-                            job.kind,
-                            super::attachments::ServerDeleteKind::DeleteCompletedIfIncomplete(_)
-                                | super::attachments::ServerDeleteKind::ForgetOnly
-                        )
-                    {
+                    } else if matches!(
+                        job.kind,
+                        super::attachments::ServerDeleteKind::DeleteCompletedIfIncomplete(_)
+                            | super::attachments::ServerDeleteKind::ForgetOnly
+                    ) {
                         job.kind = super::attachments::ServerDeleteKind::ForgetOnly;
                     }
                     self.requeue_or_detach_server_delete(vgen, del_peer, job)
@@ -1053,13 +1061,16 @@ impl<V: VaultStore> Engine<V> {
                         if all_tokens.is_empty() && all_keys.is_empty() {
                             return None;
                         }
-                        let (peer, target, history_index, live_has_cp) = if let Ok(peer) =
+                        // R45-P2-8: Match both `contacts` and `isolated_contacts`, accepting
+                        // legacy `del.conversation_gen == 0` as matching the current contact gen.
+                        let (peer, target, history_index, target_has_cp) = if let Ok(peer) =
                             PublicKey::try_from(del.peer.as_slice())
                         {
-                            let live_match = inner.contacts.iter().any(|c| {
-                                c.peer == peer && c.state.conversation_gen == del.conversation_gen
-                            });
-                            if live_match {
+                            if let Some(contact) = inner.contacts.iter().find(|c| {
+                                c.peer == peer
+                                    && (del.conversation_gen == 0
+                                        || c.state.conversation_gen == del.conversation_gen)
+                            }) {
                                 let has_cp = inner
                                     .vault
                                     .tracked_upload_checkpoints(Some(&peer))
@@ -1068,7 +1079,25 @@ impl<V: VaultStore> Engine<V> {
                                 (
                                     peer,
                                     super::attachments::DeleteJobTarget::LiveContact(
-                                        del.conversation_gen,
+                                        contact.state.conversation_gen,
+                                    ),
+                                    del.history_index,
+                                    has_cp,
+                                )
+                            } else if let Some(iso) = inner.isolated_contacts.iter().find(|iso| {
+                                iso.peer.as_slice() == peer.as_slice()
+                                    && (del.conversation_gen == 0
+                                        || iso.conversation_gen == del.conversation_gen)
+                            }) {
+                                let has_cp = inner
+                                    .vault
+                                    .tracked_upload_checkpoints(Some(&peer))
+                                    .iter()
+                                    .any(|cp| cp.id.as_slice() == id.as_slice());
+                                (
+                                    peer,
+                                    super::attachments::DeleteJobTarget::IsolatedContact(
+                                        iso.conversation_gen,
                                     ),
                                     del.history_index,
                                     has_cp,
@@ -1094,16 +1123,23 @@ impl<V: VaultStore> Engine<V> {
                             id,
                             target,
                             history_index,
-                            live_has_cp,
+                            target_has_cp,
                             all_tokens,
                             all_keys,
                         ))
                     })
                     .collect();
-                for (peer, id, target, history_index, live_has_cp, mut all_tokens, mut all_keys) in
-                    raw_entries
+                for (
+                    peer,
+                    id,
+                    target,
+                    history_index,
+                    target_has_cp,
+                    mut all_tokens,
+                    mut all_keys,
+                ) in raw_entries
                 {
-                    if live_has_cp {
+                    if target_has_cp {
                         match inner.vault.upload(&peer, &id).await {
                             _ if !self.is_live(vgen) => return false,
                             Ok(Some(pending)) if pending.has_started_state() => {
@@ -1133,8 +1169,11 @@ impl<V: VaultStore> Engine<V> {
                     if !self.is_live(vgen) {
                         return false;
                     }
-                    let forget_after_delete =
-                        matches!(target, super::attachments::DeleteJobTarget::LiveContact(_));
+                    let forget_after_delete = matches!(
+                        target,
+                        super::attachments::DeleteJobTarget::LiveContact(_)
+                            | super::attachments::DeleteJobTarget::IsolatedContact(_)
+                    );
                     let job = if !all_tokens.is_empty() {
                         let primary_tok = all_tokens.remove(0);
                         let mut job =
@@ -1170,11 +1209,59 @@ impl<V: VaultStore> Engine<V> {
         };
         let mut loop2_attempted_ids: std::collections::HashSet<[u8; 16]> =
             std::collections::HashSet::new();
+        let mut loop2_deleted_ids: std::collections::HashSet<[u8; 16]> =
+            std::collections::HashSet::new();
         for (del_peer, mut job) in durable_deletes {
             if !self.is_live(vgen) {
                 return false;
             }
+            // R45-P3-1: Deduplicate against `loop2_attempted_ids` as well as
+            // `attempted_server_deletes` so duplicate tag-25 rows for the same ID under different
+            // peers never fire two relay RPCs in one pass; if an earlier row in this pass already
+            // confirmed deletion on the relay, convert this peer's cleanup directly to
+            // `DropLocalOnly` so local history/checkpoint/tag-25 cleanup finishes with zero extra
+            // relay RPCs.
+            if loop2_deleted_ids.contains(&job.id) {
+                job.kind = super::attachments::ServerDeleteKind::DropLocalOnly {
+                    clear_durable: true,
+                    needs_note_gone: matches!(
+                        job.target,
+                        super::attachments::DeleteJobTarget::LiveContact(_)
+                    ),
+                };
+                if !self.uploads.try_begin_server_delete(job.id) {
+                    self.requeue_or_detach_server_delete(vgen, del_peer, job)
+                        .await;
+                    continue;
+                }
+                let _del_guard = scopeguard::guard(job.id, |id| {
+                    self.uploads.end_server_delete(&id);
+                });
+                let (res, local_res) = self
+                    .finish_server_delete_with_local_cleanup(vgen, &del_peer, &job, false)
+                    .await;
+                if !self.is_live(vgen) {
+                    return false;
+                }
+                if local_res.is_err() || !res.note_gone_ok {
+                    if let Err(err) = local_res {
+                        failure.get_or_insert(err);
+                    }
+                    job.kind = super::attachments::ServerDeleteKind::DropLocalOnly {
+                        clear_durable: true,
+                        needs_note_gone: !res.note_gone_ok
+                            && matches!(
+                                job.target,
+                                super::attachments::DeleteJobTarget::LiveContact(_)
+                            ),
+                    };
+                    self.requeue_or_detach_server_delete(vgen, del_peer, job)
+                        .await;
+                }
+                continue;
+            }
             if attempted_server_deletes.contains(&job.id)
+                || loop2_attempted_ids.contains(&job.id)
                 || !self.uploads.try_begin_server_delete(job.id)
             {
                 continue;
@@ -1196,6 +1283,9 @@ impl<V: VaultStore> Engine<V> {
                 return false;
             }
             if res.confirmed {
+                if res.deleted_on_server {
+                    loop2_deleted_ids.insert(job.id);
+                }
                 let local_failed = match local_res {
                     Ok(()) => false,
                     Err(err) => {
@@ -1204,15 +1294,14 @@ impl<V: VaultStore> Engine<V> {
                     }
                 };
                 if local_failed || !res.note_gone_ok {
-                    if res.deleted_on_server
-                        && matches!(
-                            job.target,
-                            super::attachments::DeleteJobTarget::LiveContact(_)
-                        )
-                    {
+                    if res.deleted_on_server {
                         job.kind = super::attachments::ServerDeleteKind::DropLocalOnly {
                             clear_durable: true,
-                            needs_note_gone: !res.note_gone_ok,
+                            needs_note_gone: !res.note_gone_ok
+                                && matches!(
+                                    job.target,
+                                    super::attachments::DeleteJobTarget::LiveContact(_)
+                                ),
                         };
                         self.requeue_or_detach_server_delete(vgen, del_peer, job)
                             .await;
@@ -1250,38 +1339,23 @@ impl<V: VaultStore> Engine<V> {
         if !self.is_live(vgen) {
             return false;
         }
-        // R20-P2-8 + R21-P2-11 + R44-P2-4: Retry any `HistoryEntry.gone = true` saves that failed
-        // transiently after confirmed server deletion so reload + unread requeue never resurrects
-        // a deleted pointer, clearing durable tag 25 once no upload checkpoint or pending/active
-        // server delete remains for `(gone_peer, gone_id)`.
-        for (gone_peer, gone_conv_gen, gone_id) in self.uploads.pending_gone() {
+        // R20-P2-8 + R21-P2-11 + R44-P2-4 + R45-P2-10: Retry any `HistoryEntry.gone = true` saves
+        // that failed transiently after confirmed server deletion so reload + unread requeue never
+        // resurrects a deleted pointer, clearing durable tag 25 ONLY when this `pending_gone` entry
+        // came from an explicit confirmed delete AND no upload checkpoint or pending/active server
+        // delete remains for `(gone_peer, gone_id)` (checked atomically under `Engine::inner`).
+        for (gone_peer, gone_conv_gen, gone_id, clear_durable_authorized) in
+            self.uploads.pending_gone()
+        {
             if !self.is_live(vgen) {
                 return false;
             }
-            let can_clear_durable = !self.uploads.is_running(&gone_id)
-                && !self.uploads.is_server_delete_active(&gone_id)
-                && !self.uploads.has_pending_server_delete(&gone_peer, &gone_id)
-                && {
-                    let guard = self.lock_inner().await;
-                    if !self.is_live(vgen) {
-                        return false;
-                    }
-                    guard.as_ref().is_some_and(|inner| {
-                        !inner
-                            .vault
-                            .tracked_upload_checkpoints(Some(&gone_peer))
-                            .iter()
-                            .any(|cp| cp.id.as_slice() == gone_id.as_slice())
-                    })
-                };
             if let Err(e) = self
-                .note_gone_by_id_for_gen_with_opts(
+                .retry_pending_gone(
                     &gone_peer,
-                    None,
+                    gone_conv_gen,
                     &gone_id,
-                    Some(gone_conv_gen),
-                    false,
-                    can_clear_durable,
+                    clear_durable_authorized,
                 )
                 .await
             {

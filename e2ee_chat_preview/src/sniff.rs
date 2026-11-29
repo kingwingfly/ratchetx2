@@ -283,19 +283,32 @@ pub fn sniff_isobmff(data: &[u8]) -> Option<MediaKind> {
     if matches!(major, b"M4A " | b"M4B " | b"M4P ") {
         return Some(MediaKind::Audio("audio/mp4"));
     }
-    if matches!(
-        major,
-        b"heic"
-            | b"heix"
-            | b"hevc"
-            | b"hevx"
-            | b"heim"
-            | b"heis"
-            | b"hevm"
-            | b"hevs"
-            | b"mif1"
-            | b"msf1"
-    ) || infer::image::is_heif(prefix)
+    // R45-P3-7: Classify HEIC/HEIF still images as `Unsupported` whether the HEIF brand appears as
+    // the major brand OR in the parsed `ftyp` compatible-brand list (e.g. `isom` major brand with
+    // `mif1`/`heic`/`miaf` compatible brands), checked after AVIF above and before the generic
+    // `video/mp4` fallback.
+    let is_heif_brand = |brand: &[u8]| {
+        matches!(
+            brand,
+            b"heic"
+                | b"heix"
+                | b"hevc"
+                | b"hevx"
+                | b"heim"
+                | b"heis"
+                | b"hevm"
+                | b"hevs"
+                | b"mif1"
+                | b"msf1"
+        )
+    };
+    if is_heif_brand(major)
+        || compat
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|brand| is_heif_brand(brand.as_slice()))
+        || infer::image::is_heif(prefix)
     {
         return Some(MediaKind::Unsupported);
     }
@@ -772,6 +785,23 @@ mod tests {
                 TEST_SVG_MAX
             ),
             Some(MediaKind::Audio("audio/mp4"))
+        );
+        // R45-P3-7: HEIC still images with `isom` major brand and `mif1`/`heic`/`miaf` compatible
+        // brands must classify as `Unsupported` instead of falling through to `video/mp4`, while
+        // AVIF with `isom` + `mif1` + `avif` still classifies as `image/avif`.
+        let mut isom_heic = Vec::new();
+        isom_heic.extend_from_slice(&28u32.to_be_bytes());
+        isom_heic.extend_from_slice(b"ftypisom\0\0\0\0mif1heicmiaf");
+        assert_eq!(
+            sniff_media("photo.heic", &isom_heic, TEST_SVG_MAX),
+            Some(MediaKind::Unsupported)
+        );
+        let mut isom_avif = Vec::new();
+        isom_avif.extend_from_slice(&28u32.to_be_bytes());
+        isom_avif.extend_from_slice(b"ftypisom\0\0\0\0mif1avifmiaf");
+        assert_eq!(
+            sniff_media("photo.avif", &isom_avif, TEST_SVG_MAX),
+            Some(MediaKind::Image("image/avif"))
         );
         // Plain text starting with "M4A " or containing "moov"/"mdat" must not false-positive.
         assert_eq!(

@@ -173,7 +173,9 @@ pub fn signed_in(request: &Request, env: &Env) -> Option<Claims> {
 /// rate-limiter keying without exposing the raw HMAC tag.
 pub fn signed_in_with_tag(request: &Request, env: &Env) -> Option<(Claims, [u8; 32])> {
     let key = secret(env, AUTH_KEY)?;
-    let header = request.headers().get("cookie").ok()??;
+    // R45-P3-5: Wrap raw session `Cookie` header in `Zeroizing` so signed cookie credentials are
+    // wiped on drop after verification.
+    let header = protocol::Zeroizing::new(request.headers().get("cookie").ok()??);
     verify_cookie_with_tag(&key, &header, Date::now().as_millis())
 }
 
@@ -205,7 +207,9 @@ pub(crate) fn verify_cookie_with_tag(
     }
     let value = found?;
     let (claims_b64, tag_b64) = value.split_once('.')?;
-    let tag = BASE64_URL_SAFE_NO_PAD.decode(tag_b64).ok()?;
+    // R45-P3-5: Wrap decoded cookie HMAC tag in `Zeroizing` so raw authenticator bytes are wiped
+    // on drop whether verification succeeds or fails.
+    let tag = protocol::Zeroizing::new(BASE64_URL_SAFE_NO_PAD.decode(tag_b64).ok()?);
     mac(key, b"cookie", claims_b64.as_bytes())
         .verify_slice(&tag)
         .ok()?;
@@ -216,7 +220,7 @@ pub(crate) fn verify_cookie_with_tag(
     }
     let mut hasher = Sha256::new();
     hasher.update(b"rl:cookie-tag\0");
-    hasher.update(&tag);
+    hasher.update(&*tag);
     let tag_hash: [u8; 32] = hasher.finalize().into();
     Some((claims, tag_hash))
 }

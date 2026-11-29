@@ -42,6 +42,8 @@ pub(super) struct PendingCancelRollback {
     pub(super) failed_entry: crate::vault::HistoryEntry,
 }
 
+type PendingGoneKey = (PublicKey, u64, [u8; 16]);
+
 /// Active attachment upload state: local plaintext file handles, in-flight upload task IDs, and
 /// cancelled upload IDs.
 #[derive(Default)]
@@ -57,17 +59,23 @@ pub(super) struct UploadRegistry {
     /// Promoted uploads cancelled after promotion whose rollback transaction failed transiently.
     pending_cancel_rollbacks: RefCell<HashMap<(PublicKey, u64), PendingCancelRollback>>,
     /// Cancellations requested on this page whose local vault settlement failed transiently
-    /// (`R16-P2-9`), retried by `Engine::flush` and `Engine::sync` until committed.
-    pending_cancellations: RefCell<HashSet<(PublicKey, [u8; 16])>>,
+    /// (`R16-P2-9`), retried by `Engine::flush` and `Engine::sync` until committed. The `bool`
+    /// retains whether `(peer, id)` owned an in-memory file before cancellation cleared caches so
+    /// tie-breaking in `waiting_slot_matches_upload_with` / `slot_conflicts_with_waiting_upload_with`
+    /// remains consistent across retries (`R45-P2-5`).
+    pending_cancellations: RefCell<HashMap<(PublicKey, [u8; 16]), bool>>,
     /// Uploads whose final `PutChunk` succeeded on the server (`R20-P2-4`, `R21-P2-6`, `R21-P2-8`),
     /// keyed by attachment ID to its peer, so a subsequent local chunk-cache or `forget_upload`
     /// storage failure never causes `delete_inner` to cancel an already-complete attachment for
     /// the recipient, while `delete_inner` can still retain delete keys if explicitly cancelled.
     server_completed: RefCell<HashMap<[u8; 16], PublicKey>>,
     /// Attachments confirmed deleted/missing on the server whose local `HistoryEntry.gone = true`
-    /// save failed transiently (`R20-P2-8`), keyed by `(peer, conversation_gen, id)`. Retried by
-    /// `sync()` and excluded from unread requeue until durably persisted.
-    pending_gone: RefCell<HashSet<(PublicKey, u64, [u8; 16])>>,
+    /// save failed transiently (`R20-P2-8`), keyed by `(peer, conversation_gen, id)`. The `bool`
+    /// value records whether a confirmed server deletion authorized clearing durable tag 25 once
+    /// `note_gone` commits (`R45-P2-10`); passive 404 observations insert `false` and never
+    /// authorize clearing tag 25. Retried by `sync()` and excluded from unread requeue until
+    /// durably persisted.
+    pending_gone: RefCell<HashMap<PendingGoneKey, bool>>,
     /// Monotonic request/completion epochs for `restore_uploads_from_vault()` (`R16-P2-10`,
     /// `R20-P2-7`): incrementing `uploads_restore_epoch` while a restore pass is in flight prevents
     /// the older pass from overwriting a newer `run_upload` cleanup request with `false`.
@@ -295,7 +303,33 @@ impl UploadRegistry {
     }
 
     pub(super) fn insert_pending_cancel(&self, peer: PublicKey, id: [u8; 16]) {
-        self.pending_cancellations.borrow_mut().insert((peer, id));
+        self.pending_cancellations
+            .borrow_mut()
+            .entry((peer, id))
+            .or_insert(false);
+    }
+
+    pub(super) fn insert_pending_cancel_with_file(
+        &self,
+        peer: PublicKey,
+        id: [u8; 16],
+        had_file: bool,
+    ) {
+        let mut map = self.pending_cancellations.borrow_mut();
+        let entry = map.entry((peer, id)).or_insert(false);
+        *entry |= had_file;
+    }
+
+    pub(super) fn pending_cancel_had_file(&self, peer: &PublicKey, id: &[u8; 16]) -> bool {
+        self.pending_cancellations
+            .borrow()
+            .get(&(*peer, *id))
+            .copied()
+            .unwrap_or(false)
+    }
+
+    pub(super) fn has_file_or_pending_cancel_file(&self, peer: &PublicKey, id: &[u8; 16]) -> bool {
+        self.has_file_for_id(peer, id) || self.pending_cancel_had_file(peer, id)
     }
 
     pub(super) fn remove_pending_cancel(&self, peer: &PublicKey, id: &[u8; 16]) {
@@ -305,19 +339,21 @@ impl UploadRegistry {
     }
 
     pub(super) fn has_pending_cancel(&self, peer: &PublicKey, id: &[u8; 16]) -> bool {
-        self.pending_cancellations.borrow().contains(&(*peer, *id))
+        self.pending_cancellations
+            .borrow()
+            .contains_key(&(*peer, *id))
     }
 
     pub(super) fn remove_peer_pending_cancels(&self, peer: &PublicKey) {
         self.pending_cancellations
             .borrow_mut()
-            .retain(|(p, _)| p != peer);
+            .retain(|(p, _), _| p != peer);
     }
 
     pub(super) fn pending_cancels_for_peer(&self, peer: &PublicKey) -> Vec<[u8; 16]> {
         self.pending_cancellations
             .borrow()
-            .iter()
+            .keys()
             .filter_map(|(p, id)| (p == peer).then_some(*id))
             .collect()
     }
@@ -325,7 +361,7 @@ impl UploadRegistry {
     pub(super) fn pending_cancels(&self) -> Vec<(PublicKey, [u8; 16])> {
         self.pending_cancellations
             .borrow()
-            .iter()
+            .keys()
             .copied()
             .collect()
     }
@@ -350,8 +386,16 @@ impl UploadRegistry {
             .collect()
     }
 
-    pub(super) fn insert_pending_gone(&self, peer: PublicKey, conv_gen: u64, id: [u8; 16]) {
-        self.pending_gone.borrow_mut().insert((peer, conv_gen, id));
+    pub(super) fn insert_pending_gone(
+        &self,
+        peer: PublicKey,
+        conv_gen: u64,
+        id: [u8; 16],
+        clear_durable: bool,
+    ) {
+        let mut map = self.pending_gone.borrow_mut();
+        let entry = map.entry((peer, conv_gen, id)).or_insert(false);
+        *entry |= clear_durable;
     }
 
     pub(super) fn remove_pending_gone(&self, peer: &PublicKey, conv_gen: u64, id: &[u8; 16]) {
@@ -361,11 +405,17 @@ impl UploadRegistry {
     }
 
     pub(super) fn remove_peer_pending_gone(&self, peer: &PublicKey) {
-        self.pending_gone.borrow_mut().retain(|(p, _, _)| p != peer);
+        self.pending_gone
+            .borrow_mut()
+            .retain(|(p, _, _), _| p != peer);
     }
 
-    pub(super) fn pending_gone(&self) -> Vec<(PublicKey, u64, [u8; 16])> {
-        self.pending_gone.borrow().iter().copied().collect()
+    pub(super) fn pending_gone(&self) -> Vec<(PublicKey, u64, [u8; 16], bool)> {
+        self.pending_gone
+            .borrow()
+            .iter()
+            .map(|(&(p, g, id), &clear)| (p, g, id, clear))
+            .collect()
     }
 
     pub(super) fn pending_gone_ids_for_peer(
@@ -375,7 +425,7 @@ impl UploadRegistry {
     ) -> HashSet<[u8; 16]> {
         self.pending_gone
             .borrow()
-            .iter()
+            .keys()
             .filter_map(|(p, g, id)| (p == peer && *g == conv_gen).then_some(*id))
             .collect()
     }
@@ -500,6 +550,18 @@ impl UploadRegistry {
         self.pending_server_deletes
             .borrow()
             .contains_key(&(*peer, *id))
+    }
+
+    pub(super) fn has_pending_drop_local_only(&self, peer: &PublicKey, id: &[u8; 16]) -> bool {
+        self.pending_server_deletes
+            .borrow()
+            .get(&(*peer, *id))
+            .is_some_and(|job| {
+                matches!(
+                    job.kind,
+                    super::attachments::ServerDeleteKind::DropLocalOnly { .. }
+                )
+            })
     }
 
     pub(super) fn insert_pending_server_delete(&self, peer: PublicKey, mut job: ServerDeleteJob) {
