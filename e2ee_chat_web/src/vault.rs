@@ -891,6 +891,7 @@ pub struct AppState {
 
 /// Durable pending relay attachment deletion stored in [`AppState`] (`R38-P2-4`).
 #[derive(Clone, PartialEq, Eq, prost::Message)]
+#[prost(skip_debug)]
 pub struct PendingAttachmentDelete {
     /// 16-byte attachment ID.
     #[prost(bytes = "vec", tag = "1")]
@@ -909,11 +910,31 @@ pub struct PendingAttachmentDelete {
     pub history_index: Option<u64>,
 }
 
+impl fmt::Debug for PendingAttachmentDelete {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingAttachmentDelete")
+            .field("id_len", &self.id.len())
+            .field("key", &"<redacted>")
+            .field("peer_len", &self.peer.len())
+            .field("conversation_gen", &self.conversation_gen)
+            .field("history_index", &self.history_index)
+            .finish()
+    }
+}
+
 impl PendingAttachmentDelete {
     pub fn zeroize_secrets(&mut self) {
         self.key.zeroize();
     }
 }
+
+impl Drop for PendingAttachmentDelete {
+    fn drop(&mut self) {
+        self.zeroize_secrets();
+    }
+}
+
+impl ZeroizeOnDrop for PendingAttachmentDelete {}
 
 /// Persisted per-suite fallback OPK probe cooldown deadline (`R13-P2-4`).
 #[derive(Clone, PartialEq, Eq, prost::Message)]
@@ -3729,6 +3750,18 @@ mod tests {
         requires_wipe_on_drop(&farewell);
         let fdbg = format!("{farewell:?}");
         assert!(!fdbg.contains("221")); // 0xDD
+
+        let pending_del = PendingAttachmentDelete {
+            id: vec![0x11; 16],
+            key: vec![0xEE; 32],
+            peer: vec![0x22; 32],
+            conversation_gen: 7,
+            history_index: Some(3),
+        };
+        requires_wipe_on_drop(&pending_del);
+        let pdbg = format!("{pending_del:?}");
+        assert!(!pdbg.contains("238")); // 0xEE
+        assert!(pdbg.contains("<redacted>"));
     }
 
     #[test]

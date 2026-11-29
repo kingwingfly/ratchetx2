@@ -318,10 +318,12 @@ impl<V: VaultStore> Engine<V> {
                     }
                 }
             }
+            let prev_pending_deletes = inner.state.pending_attachment_deletes.clone();
             let requeued = if replaced_session {
                 match inner.requeue_sealed(&peer).await {
                     Ok(requeued) => requeued,
                     Err(e) => {
+                        inner.state.pending_attachment_deletes = prev_pending_deletes;
                         inner.roll_back(&peer, snapshot)?;
                         return Err(e);
                     }
@@ -332,6 +334,7 @@ impl<V: VaultStore> Engine<V> {
             let mut recs = records(&peer, &entries);
             recs.extend(records(&peer, &requeued.history));
             if let Err(e) = inner.save_with(&recs, &requeued.outbox).await {
+                inner.state.pending_attachment_deletes = prev_pending_deletes;
                 inner.roll_back(&peer, snapshot)?;
                 return Err(describe(&e));
             }
@@ -886,9 +889,11 @@ impl<V: VaultStore> Engine<V> {
             }
             // Requeue any outbox messages sealed on the previous session so they re-encrypt
             // on the new PQ session instead of pushing old-session ciphertexts with the PQ initial.
+            let prev_pending_deletes = inner.state.pending_attachment_deletes.clone();
             let requeued = match inner.requeue_sealed(&peer).await {
                 Ok(requeued) => requeued,
                 Err(e) => {
+                    inner.state.pending_attachment_deletes = prev_pending_deletes;
                     inner.state.next_session_seq = prev_next_session_seq;
                     inner.state.pending_revokes = prev_pending_revokes;
                     inner.roll_back(&peer, snapshot)?;
@@ -898,6 +903,7 @@ impl<V: VaultStore> Engine<V> {
             // H-2: Persist upgraded PQ session + Hello history + requeued outbox BEFORE transmitting!
             history_records.extend(records(&peer, &requeued.history));
             if let Err(e) = inner.save_with(&history_records, &requeued.outbox).await {
+                inner.state.pending_attachment_deletes = prev_pending_deletes;
                 inner.state.next_session_seq = prev_next_session_seq;
                 inner.state.pending_revokes = prev_pending_revokes;
                 inner.roll_back(&peer, snapshot)?;

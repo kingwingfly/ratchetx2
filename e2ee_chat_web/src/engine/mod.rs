@@ -570,10 +570,10 @@ impl Engine<Vault> {
     }
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
 impl<V: VaultStore> Engine<V> {
-    /// Construct an already-unlocked engine backed by `inner` for deterministic native async tests.
-    fn with_inner(ui: Ui, inner: Inner<V>) -> Rc<Self> {
+    /// Construct an already-unlocked engine backed by `inner` for deterministic async tests.
+    pub(super) fn with_inner(ui: Ui, inner: Inner<V>) -> Rc<Self> {
         let engine = Self::empty(ui);
         engine.bump_vault_generation();
         engine
@@ -1625,6 +1625,7 @@ impl Engine<Vault> {
                                     &inner.server,
                                     &pending,
                                     target,
+                                    matched_entry.as_ref().map(|(idx, e)| (*idx, e.as_ref())),
                                 )
                                 .or_else(|| {
                                     let id = pending_id?;
@@ -2287,6 +2288,7 @@ impl<V: VaultStore> Engine<V> {
                                 &inner.server,
                                 &pending,
                                 target,
+                                matched_entry.as_ref().map(|(idx, e)| (*idx, e.as_ref())),
                             )
                             .or_else(|| {
                                 matched_entry.as_ref().and_then(|(idx, entry)| {
@@ -4796,7 +4798,14 @@ impl<V: VaultStore> Inner<V> {
             .contacts
             .iter()
             .find(|contact| contact.peer == *peer)
-            .map_or(0, |contact| contact.state.history_len);
+            .map(|contact| contact.state.history_len)
+            .or_else(|| {
+                self.isolated_contacts
+                    .iter()
+                    .find(|contact| contact.peer.as_slice() == peer.as_slice())
+                    .map(|contact| contact.history_len)
+            })
+            .unwrap_or(0);
         while end > 0 {
             let start = end.saturating_sub(HISTORY_SHOWN);
             match self.vault.history(peer, end, HISTORY_SHOWN).await {
@@ -4853,7 +4862,14 @@ impl<V: VaultStore> Inner<V> {
             .contacts
             .iter()
             .find(|contact| contact.peer == *peer)
-            .map_or(0, |contact| contact.state.history_len);
+            .map(|contact| contact.state.history_len)
+            .or_else(|| {
+                self.isolated_contacts
+                    .iter()
+                    .find(|contact| contact.peer.as_slice() == peer.as_slice())
+                    .map(|contact| contact.history_len)
+            })
+            .unwrap_or(0);
         while end > 0 {
             let start = end.saturating_sub(HISTORY_SHOWN);
             match self.vault.history(peer, end, HISTORY_SHOWN).await {
@@ -5250,7 +5266,8 @@ impl<V: VaultStore> Inner<V> {
             .iter_mut()
             .find(|d| d.id.as_slice() == id.as_slice())
         {
-            existing.key = key;
+            let mut old_key = std::mem::replace(&mut existing.key, key);
+            zeroize::Zeroize::zeroize(&mut old_key);
             existing.peer = peer.to_vec();
             existing.conversation_gen = conv_gen;
             if history_index.is_some() {
@@ -5274,12 +5291,14 @@ impl<V: VaultStore> Inner<V> {
         peer: &PublicKey,
         history_index: u64,
         entry: &HistoryEntry,
+        expected_att_id: Option<&[u8; 16]>,
     ) {
         if entry.gone {
             return;
         }
         if let Some(Kind::Attachment(ptr)) = entry.content.as_ref().and_then(|c| c.kind.as_ref())
             && let Ok(id) = <[u8; 16]>::try_from(ptr.id.as_slice())
+            && expected_att_id.is_none_or(|want| want.as_slice() == id.as_slice())
             && ptr.key.len() == session::attachment::KEY_LENGTH
         {
             self.stage_pending_attachment_delete(peer, id, ptr.key.clone(), Some(history_index));
@@ -5865,6 +5884,7 @@ async fn run_deleted_peer_server_deletes(
                                 server: server.clone(),
                                 id,
                                 kind,
+                                fallback_delete_key: None,
                             },
                         );
                     }
@@ -5905,6 +5925,7 @@ async fn run_deleted_peer_server_deletes(
                                 server: server.clone(),
                                 id,
                                 kind,
+                                fallback_delete_key: None,
                             },
                         );
                     }

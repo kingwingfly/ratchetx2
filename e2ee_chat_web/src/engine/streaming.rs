@@ -220,17 +220,29 @@ impl<V: VaultStore> Engine<V> {
                 if index == 0 {
                     self.media.sniff_stream_mime(token, &fetching, &chunk);
                 }
-                // R34-P3-2 + R35-P2-7 + R35-P3-3: If an earlier download-receipt save failed after
-                // caching plaintext, persist the receipt locally and wake/spawn background delivery
-                // WITHOUT blocking the already-local byte response on network outbox flushes
-                // (avoiding `media-worker.js` 120s HTTP 504 timeouts).
-                if clock > 0
-                    && self.is_live(vgen)
-                    && self.all_kept(vgen, &fetching).await == AllKept::Complete
-                    && self.is_live(vgen)
-                {
-                    self.queue_stream_download_receipt(vgen, &fetching, clock, false)
-                        .await;
+                // R34-P3-2 + R35-P2-7 + R35-P3-3 + R39-P3-3: If an earlier download-receipt save
+                // failed after caching plaintext, persist the receipt locally and wake/spawn
+                // background delivery WITHOUT blocking the already-local byte response on network
+                // outbox flushes (avoiding `media-worker.js` 120s HTTP 504 timeouts), and record
+                // an unverified retry if `all_kept` hits a transient IDB read error.
+                if clock > 0 && self.is_live(vgen) {
+                    match self.all_kept(vgen, &fetching).await {
+                        AllKept::Complete if self.is_live(vgen) => {
+                            self.queue_stream_download_receipt(vgen, &fetching, clock, false)
+                                .await;
+                        }
+                        AllKept::TransientError if self.is_live(vgen) => {
+                            self.media.record_pending_download_receipt_unverified(
+                                fetching.peer,
+                                fetching.index,
+                                clock,
+                                fetching.conversation_gen,
+                                fetching.clone(),
+                                false,
+                            );
+                        }
+                        _ => {}
+                    }
                 }
                 if aborted() || !self.is_live(vgen) || !self.media.contains_stream(token) {
                     return Ok(None);
@@ -277,13 +289,14 @@ impl<V: VaultStore> Engine<V> {
                     self.queue_stream_download_receipt(vgen, &fetching, clock, fetched)
                         .await;
                 }
-                AllKept::TransientError if fetched && self.is_live(vgen) => {
+                AllKept::TransientError if self.is_live(vgen) => {
                     self.media.record_pending_download_receipt_unverified(
                         fetching.peer,
                         fetching.index,
                         clock,
                         fetching.conversation_gen,
                         fetching.clone(),
+                        fetched,
                     );
                 }
                 _ => {}

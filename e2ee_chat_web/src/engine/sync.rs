@@ -920,14 +920,29 @@ impl<V: VaultStore> Engine<V> {
         if !self.is_live(vgen) {
             return false;
         }
-        // R36-P2-5 + R37-P2-6: Retry any deferred server attachment deletions (and post-confirmation
-        // `forget_upload` commits) that hit transient relay/IDB failures so offline windows never
-        // abandon relay blobs or surviving checkpoints, demoting jobs for deleted/recreated chats
-        // into peerless `detached_server_deletes`.
+        // R36-P2-5 + R37-P2-6 + R39-P3-2: Retry any deferred server attachment deletions (and
+        // post-confirmation `forget_upload` commits) that hit transient relay/IDB failures so
+        // offline windows never abandon relay blobs or surviving checkpoints, demoting jobs for
+        // deleted/recreated chats into peerless `detached_server_deletes`, while deduplicating
+        // attachment IDs across all three delete retry loops within one `sync()` pass and
+        // coordinating per-ID ownership with foreground `finish_server_deletes`.
+        let mut attempted_server_deletes: std::collections::HashSet<[u8; 16]> =
+            std::collections::HashSet::new();
         for (del_peer, mut job) in self.uploads.take_pending_server_deletes() {
             if !self.is_live(vgen) {
                 return false;
             }
+            if attempted_server_deletes.contains(&job.id)
+                || !self.uploads.try_begin_server_delete(job.id)
+            {
+                self.requeue_or_detach_server_delete(vgen, del_peer, job)
+                    .await;
+                continue;
+            }
+            attempted_server_deletes.insert(job.id);
+            let _del_guard = scopeguard::guard(job.id, |id| {
+                self.uploads.end_server_delete(&id);
+            });
             let confirmed = self.finish_server_delete_one(&del_peer, &job).await;
             if !self.is_live(vgen) {
                 return false;
@@ -970,7 +985,10 @@ impl<V: VaultStore> Engine<V> {
                     .iter()
                     .filter_map(|del| {
                         let id = <[u8; 16]>::try_from(del.id.as_slice()).ok()?;
-                        if self.uploads.is_running(&id) {
+                        if attempted_server_deletes.contains(&id)
+                            || self.uploads.is_running(&id)
+                            || self.uploads.is_server_delete_active(&id)
+                        {
                             return None;
                         }
                         let key = super::attachments::copy_zeroizing_array::<
@@ -1031,12 +1049,21 @@ impl<V: VaultStore> Engine<V> {
             if !self.is_live(vgen) {
                 return false;
             }
+            if attempted_server_deletes.contains(&job.id)
+                || !self.uploads.try_begin_server_delete(job.id)
+            {
+                continue;
+            }
+            let _del_guard = scopeguard::guard(job.id, |id| {
+                self.uploads.end_server_delete(&id);
+            });
             if !self.uploads.start_running(job.id) {
                 continue;
             }
             let _running = scopeguard::guard(job.id, |id| {
                 self.uploads.stop_running(&id);
             });
+            attempted_server_deletes.insert(job.id);
             let confirmed = self.finish_server_delete_one(&del_peer, &job).await;
             if !self.is_live(vgen) {
                 return false;
@@ -1056,12 +1083,23 @@ impl<V: VaultStore> Engine<V> {
         if !self.is_live(vgen) {
             return false;
         }
-        // R37-P2-6: Retry any peerless relay attachment deletes left over from deleted chats while
-        // the tab remains open, outside `Engine::inner` with zero vault or peer touches.
+        // R37-P2-6 + R39-P3-2: Retry any peerless relay attachment deletes left over from deleted
+        // chats while the tab remains open, outside `Engine::inner` with zero vault or peer
+        // touches, skipping IDs already attempted or active in this pass.
         for detached in self.uploads.take_detached_server_deletes() {
             if !self.is_live(vgen) {
                 return false;
             }
+            if attempted_server_deletes.contains(&detached.id)
+                || !self.uploads.try_begin_server_delete(detached.id)
+            {
+                self.uploads.insert_detached_server_delete(detached);
+                continue;
+            }
+            attempted_server_deletes.insert(detached.id);
+            let _del_guard = scopeguard::guard(detached.id, |id| {
+                self.uploads.end_server_delete(&id);
+            });
             if !self.finish_detached_server_delete(&detached).await && self.is_live(vgen) {
                 self.uploads.insert_detached_server_delete(detached);
             }
@@ -2376,6 +2414,7 @@ impl<V: VaultStore> Engine<V> {
                 let saved_envelopes = inner.deferred_envelopes.clone();
                 let saved_carried_ts = inner.carried_deferred_timestamps.clone();
                 let saved_isolated_contacts = inner.isolated_contacts.clone();
+                let saved_pending_deletes = inner.state.pending_attachment_deletes.clone();
                 let mut contact_snapshots: HashMap<PublicKey, (proto::SessionState, ContactState)> =
                     HashMap::new();
 
@@ -2630,6 +2669,7 @@ impl<V: VaultStore> Engine<V> {
                         saved_envelopes,
                         saved_carried_ts,
                         Some(saved_isolated_contacts),
+                        saved_pending_deletes,
                     )?;
                     return Err(err);
                 }
@@ -2675,6 +2715,7 @@ impl<V: VaultStore> Engine<V> {
                                     saved_envelopes,
                                     saved_carried_ts,
                                     Some(saved_isolated_contacts),
+                                    saved_pending_deletes,
                                 )?;
                                 return Err(describe(&e));
                             }
@@ -2730,6 +2771,7 @@ impl<V: VaultStore> Engine<V> {
                                     saved_envelopes,
                                     saved_carried_ts,
                                     Some(saved_isolated_contacts),
+                                    saved_pending_deletes,
                                 )?;
                                 return Err(e);
                             }
@@ -2756,6 +2798,7 @@ impl<V: VaultStore> Engine<V> {
                         saved_envelopes,
                         saved_carried_ts,
                         Some(saved_isolated_contacts),
+                        saved_pending_deletes,
                     )?;
                     return Err(describe(&e));
                 }
@@ -2768,6 +2811,7 @@ impl<V: VaultStore> Engine<V> {
                         saved_envelopes,
                         saved_carried_ts,
                         Some(saved_isolated_contacts),
+                        saved_pending_deletes,
                     )?;
                     return Err(describe(&e));
                 }
@@ -3170,6 +3214,7 @@ impl<V: VaultStore> Engine<V> {
         let client_snapshot = proto::ClientState::from(inner.client.state());
         let saved_envelopes = inner.deferred_envelopes.clone();
         let saved_carried_ts = inner.carried_deferred_timestamps.clone();
+        let saved_pending_deletes = inner.state.pending_attachment_deletes.clone();
         let mut contact_snapshots: HashMap<PublicKey, (proto::SessionState, ContactState)> =
             HashMap::new();
 
@@ -3345,6 +3390,7 @@ impl<V: VaultStore> Engine<V> {
                             saved_envelopes,
                             saved_carried_ts,
                             None,
+                            saved_pending_deletes,
                         )?;
                         return Err(describe(&e));
                     }
@@ -3400,6 +3446,7 @@ impl<V: VaultStore> Engine<V> {
                             saved_envelopes,
                             saved_carried_ts,
                             None,
+                            saved_pending_deletes,
                         )?;
                         return Err(e);
                     }
@@ -3423,6 +3470,7 @@ impl<V: VaultStore> Engine<V> {
                 saved_envelopes,
                 saved_carried_ts,
                 None,
+                saved_pending_deletes,
             )?;
             return Err(describe(&e));
         }
@@ -3495,6 +3543,7 @@ impl<V: VaultStore> Engine<V> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rollback_mailbox_page<V: VaultStore>(
     inner: &mut Inner<V>,
     client_snapshot: proto::ClientState,
@@ -3502,6 +3551,7 @@ fn rollback_mailbox_page<V: VaultStore>(
     saved_envelopes: Vec<DeferredEnvelope>,
     saved_carried_ts: Vec<crate::vault::CarriedDeferredTimestamp>,
     saved_isolated_contacts: Option<Vec<ContactState>>,
+    saved_pending_deletes: Vec<crate::vault::PendingAttachmentDelete>,
 ) -> Result<(), String> {
     if let Ok(restored_client) = ClientState::try_from(&client_snapshot) {
         let clock = inner.client.clock().clone();
@@ -3516,6 +3566,7 @@ fn rollback_mailbox_page<V: VaultStore>(
     if let Some(saved_isolated) = saved_isolated_contacts {
         inner.isolated_contacts = saved_isolated;
     }
+    inner.state.pending_attachment_deletes = saved_pending_deletes;
     Ok(())
 }
 

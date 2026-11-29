@@ -103,6 +103,9 @@ pub(super) struct UploadRegistry {
     /// deleted-and-recreated) chats (`R37-P2-6`), keyed strictly by attachment ID so retries
     /// execute outside `Engine::inner` with zero vault/peer touches and wipe on teardown.
     detached_server_deletes: Rc<RefCell<HashMap<[u8; 16], DetachedServerDelete>>>,
+    /// Per-ID in-flight relay delete guard shared across foreground `finish_server_deletes` and
+    /// `Engine::sync()` delete loops so concurrent paths never issue duplicate RPCs (`R39-P3-2`).
+    active_server_deletes: RefCell<HashSet<[u8; 16]>>,
 }
 
 impl UploadRegistry {
@@ -523,6 +526,18 @@ impl UploadRegistry {
         self.detached_server_deletes.borrow().len()
     }
 
+    pub(super) fn try_begin_server_delete(&self, id: [u8; 16]) -> bool {
+        self.active_server_deletes.borrow_mut().insert(id)
+    }
+
+    pub(super) fn end_server_delete(&self, id: &[u8; 16]) {
+        self.active_server_deletes.borrow_mut().remove(id);
+    }
+
+    pub(super) fn is_server_delete_active(&self, id: &[u8; 16]) -> bool {
+        self.active_server_deletes.borrow().contains(id)
+    }
+
     pub(super) fn clear_on_teardown(&self) {
         self.files.borrow_mut().clear();
         self.running.borrow_mut().clear();
@@ -541,6 +556,7 @@ impl UploadRegistry {
         self.pending_resume_files.borrow_mut().clear();
         self.pending_server_deletes.borrow_mut().clear();
         self.detached_server_deletes.borrow_mut().clear();
+        self.active_server_deletes.borrow_mut().clear();
     }
 
     #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -744,15 +760,16 @@ impl MediaStreams {
         clock: u64,
         conv_gen: u64,
         fetching: Rc<Fetching>,
+        allow_missing_row_fallback: bool,
     ) {
         let mut map = self.pending_download_receipts.borrow_mut();
         map.entry((peer, index, clock, conv_gen))
             .and_modify(|existing| {
-                existing.allow_missing_row_fallback = true;
+                existing.allow_missing_row_fallback |= allow_missing_row_fallback;
             })
             .or_insert(PendingDownloadReceiptValue {
                 verify_fetching: Some(fetching),
-                allow_missing_row_fallback: true,
+                allow_missing_row_fallback,
             });
     }
 

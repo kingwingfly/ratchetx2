@@ -221,9 +221,47 @@ pub fn sniff_isobmff(data: &[u8]) -> Option<MediaKind> {
     if data.len() < 12 || &data[4..8] != b"ftyp" {
         return None;
     }
+    let box_size = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+    let (major, compat) = if box_size == 1 {
+        if data.len() < 20 {
+            return None;
+        }
+        let large_size = u64::from_be_bytes([
+            data[8], data[9], data[10], data[11], data[12], data[13], data[14], data[15],
+        ]);
+        let ftyp_end = usize::try_from(large_size)
+            .unwrap_or(usize::MAX)
+            .min(data.len())
+            .min(4096);
+        let compat = if ftyp_end >= 24 {
+            &data[24..ftyp_end]
+        } else {
+            &[]
+        };
+        (&data[16..20], compat)
+    } else {
+        let ftyp_end = if box_size == 0 {
+            data.len()
+        } else {
+            (box_size as usize).min(data.len())
+        }
+        .min(4096);
+        let compat = if ftyp_end >= 16 {
+            &data[16..ftyp_end]
+        } else {
+            &[]
+        };
+        (&data[8..12], compat)
+    };
     let prefix = infer_prefix(data);
-    let major = &data[8..12];
-    if matches!(major, b"avif" | b"avis") || infer::image::is_avif(prefix) {
+    if matches!(major, b"avif" | b"avis")
+        || compat
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|brand| matches!(brand, b"avif" | b"avis"))
+        || infer::image::is_avif(prefix)
+    {
         return Some(MediaKind::Image("image/avif"));
     }
     if major == b"qt  " {
@@ -247,6 +285,16 @@ pub fn sniff_isobmff(data: &[u8]) -> Option<MediaKind> {
     ) || infer::image::is_heif(prefix)
     {
         return Some(MediaKind::Unsupported);
+    }
+    // R39-P3-4: Audio-only AAC/ALAC containers often use `isom`/`mp42` as the major brand with
+    // `M4A `/`M4B `/`M4P ` listed among compatible brands inside the declared `ftyp` box.
+    if compat
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|brand| matches!(brand, b"M4A " | b"M4B " | b"M4P "))
+    {
+        return Some(MediaKind::Audio("audio/mp4"));
     }
     Some(MediaKind::Video("video/mp4"))
 }
@@ -619,6 +667,35 @@ mod tests {
         );
         assert_eq!(
             sniff_media("v.mp4", b"\0\0\0\x18ftypmp42\0\0\0\0", TEST_SVG_MAX),
+            Some(MediaKind::Video("video/mp4"))
+        );
+        // R39-P3-4: Audio-only M4A/M4B/M4P using `isom` major brand + compatible audio brand.
+        for compat_brand in [b"M4A ", b"M4B ", b"M4P "] {
+            let mut buf = b"\0\0\0\x1cftypisom\0\0\x02\0isomiso2".to_vec();
+            buf.extend_from_slice(compat_brand);
+            assert_eq!(
+                sniff_media("track.m4a", &buf, TEST_SVG_MAX),
+                Some(MediaKind::Audio("audio/mp4")),
+                "compatible brand {compat_brand:?} inside ftyp must classify as audio/mp4"
+            );
+        }
+        // Extended 64-bit `ftyp` box (`size == 1`) with `isom` major + `M4A ` compatible brand.
+        let mut ext_ftyp = Vec::new();
+        ext_ftyp.extend_from_slice(&1u32.to_be_bytes());
+        ext_ftyp.extend_from_slice(b"ftyp");
+        ext_ftyp.extend_from_slice(&32u64.to_be_bytes());
+        ext_ftyp.extend_from_slice(b"isom");
+        ext_ftyp.extend_from_slice(&0u32.to_be_bytes());
+        ext_ftyp.extend_from_slice(b"iso2M4A ");
+        assert_eq!(
+            sniff_media("track_ext.m4a", &ext_ftyp, TEST_SVG_MAX),
+            Some(MediaKind::Audio("audio/mp4"))
+        );
+        // `M4A ` appearing AFTER the declared `ftyp` box boundary must NOT affect classification.
+        let mut past_ftyp = b"\0\0\0\x14ftypisom\0\0\x02\0isom".to_vec();
+        past_ftyp.extend_from_slice(b"\0\0\0\x10mdatM4A ");
+        assert_eq!(
+            sniff_media("video.mp4", &past_ftyp, TEST_SVG_MAX),
             Some(MediaKind::Video("video/mp4"))
         );
         // Plain text starting with "M4A " or containing "moov"/"mdat" must not false-positive.

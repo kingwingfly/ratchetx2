@@ -184,6 +184,9 @@ pub(super) struct ServerDeleteJob {
     pub(super) target: DeleteJobTarget,
     pub(super) name: String,
     pub(super) kind: ServerDeleteKind,
+    /// Optional independent 32-byte encryption/delete key (e.g. from `HistoryEntry`) tried if a
+    /// `CancelUpload` upload token receives a permanent `ErrorKind::Protocol` refusal (`R39-P2-4`).
+    pub(super) fallback_delete_key: Option<Zeroizing<[u8; attachment::KEY_LENGTH]>>,
     /// When `true`, the local `PendingUpload` / `UploadCheckpoint` was intentionally retained in
     /// IndexedDB until server deletion confirms, so offline relay failures never strand blobs
     /// (`R36-P2-5`).
@@ -197,6 +200,7 @@ pub(super) struct DetachedServerDelete {
     pub(super) server: String,
     pub(super) id: [u8; 16],
     pub(super) kind: DetachedServerDeleteKind,
+    pub(super) fallback_delete_key: Option<Zeroizing<[u8; attachment::KEY_LENGTH]>>,
 }
 
 pub(super) enum DetachedServerDeleteKind {
@@ -250,16 +254,29 @@ enum PostUploadStop {
 }
 
 /// Build a deferred `ServerDeleteJob` for an incomplete `STARTED`/`ANNOUNCED` upload whose history
-/// row is already permanently `Failed` or `gone` (`R34-P2-4`, `R37-P2-5`).
+/// row is already permanently `Failed` or `gone` (`R34-P2-4`, `R37-P2-5`, `R39-P2-4`).
 pub(super) fn delete_job_for_failed_pending(
     server: &str,
     pending: &PendingUpload,
     target: DeleteJobTarget,
+    fallback_entry: Option<(u64, &crate::vault::HistoryEntry)>,
 ) -> Option<ServerDeleteJob> {
     let id = <[u8; 16]>::try_from(pending.id.as_slice()).ok()?;
     let history_index = pending
         .has_announced_state()
-        .then_some(pending.history_index);
+        .then_some(pending.history_index)
+        .or_else(|| fallback_entry.map(|(idx, _)| idx));
+    let entry_key = fallback_entry.and_then(|(_, entry)| {
+        if entry.gone {
+            return None;
+        }
+        match entry.content.as_ref().and_then(|c| c.kind.as_ref()) {
+            Some(Kind::Attachment(ptr)) if ptr.id.as_slice() == id.as_slice() => {
+                copy_zeroizing_array::<{ attachment::KEY_LENGTH }>(&ptr.key)
+            }
+            _ => None,
+        }
+    });
     if let Ok(upload) = upload_of(pending) {
         Some(ServerDeleteJob {
             server: server.to_string(),
@@ -268,20 +285,23 @@ pub(super) fn delete_job_for_failed_pending(
             target,
             name: pending.name.clone(),
             kind: ServerDeleteKind::CancelUpload(upload),
+            fallback_delete_key: entry_key
+                .or_else(|| copy_zeroizing_array::<{ attachment::KEY_LENGTH }>(&pending.key)),
             forget_after_delete: true,
         })
     } else {
-        copy_zeroizing_array::<{ attachment::KEY_LENGTH }>(&pending.key).map(|key| {
-            ServerDeleteJob {
+        copy_zeroizing_array::<{ attachment::KEY_LENGTH }>(&pending.key)
+            .or(entry_key)
+            .map(|key| ServerDeleteJob {
                 server: server.to_string(),
                 id,
                 history_index,
                 target,
                 name: pending.name.clone(),
                 kind: ServerDeleteKind::DeleteCompleted(key),
+                fallback_delete_key: None,
                 forget_after_delete: true,
-            }
-        })
+            })
     }
 }
 
@@ -316,6 +336,7 @@ pub(super) fn delete_job_for_orphan_entry(
         } else {
             ServerDeleteKind::DeleteCompleted(key)
         },
+        fallback_delete_key: None,
         forget_after_delete: true,
     })
 }
@@ -339,6 +360,7 @@ impl ServerDeleteJob {
             target,
             name: pending.name.clone(),
             kind: ServerDeleteKind::CancelUpload(upload),
+            fallback_delete_key: copy_zeroizing_array::<{ attachment::KEY_LENGTH }>(&pending.key),
             forget_after_delete: false,
         })
     }
@@ -358,6 +380,7 @@ impl ServerDeleteJob {
             target,
             name,
             kind: ServerDeleteKind::DeleteCompleted(key),
+            fallback_delete_key: None,
             forget_after_delete: true,
         }
     }
@@ -377,6 +400,7 @@ impl ServerDeleteJob {
             target,
             name: "attachment".to_string(),
             kind: ServerDeleteKind::DeleteCompleted(key),
+            fallback_delete_key: None,
             forget_after_delete,
         }
     }
@@ -400,6 +424,7 @@ impl ServerDeleteJob {
             server: self.server,
             id: self.id,
             kind,
+            fallback_delete_key: self.fallback_delete_key,
         })
     }
 }
@@ -1265,43 +1290,10 @@ impl<V: VaultStore> Engine<V> {
                 } else {
                     #[cfg(target_arch = "wasm32")]
                     {
-                        let mut eligible = Vec::new();
-                        for (peer, id) in paused_started {
-                            if self.is_cancelled(&id) || !self.has_file(&peer, &id) {
-                                self.uploads.clear_paused_for_sign_in(&peer, &id);
-                                continue;
-                            }
-                            if !self.uploads.is_running(&id)
-                                && self.uploads.is_paused_for_sign_in(&peer, &id)
-                            {
-                                eligible.push((peer, id));
-                            }
-                        }
-                        if !eligible.is_empty() {
-                            let attempted: std::collections::HashSet<(PublicKey, [u8; 16])> =
-                                eligible.iter().copied().collect();
-                            let made_progress = std::rc::Rc::new(std::cell::Cell::new(false));
-                            let guard_progress = made_progress.clone();
-                            let engine = self.clone();
-                            spawn_local(async move {
-                                let _batch_guard = scopeguard::guard((), |_| {
-                                    engine.finish_paused_sign_in_batch(
-                                        vgen,
-                                        &attempted,
-                                        guard_progress.get(),
-                                    );
-                                });
-                                let (_, progress) =
-                                    engine.resume_paused_for_sign_in_batch(vgen, eligible).await;
-                                made_progress.set(progress);
+                        started_any |=
+                            self.spawn_paused_for_sign_in_batch(vgen, paused_started, |fut| {
+                                spawn_local(fut)
                             });
-                            // R38-P2-7: Do NOT report `started_any = true` solely for spawning the
-                            // background batch; `finish_paused_sign_in_batch` wakes `Engine::run`
-                            // only when the batch actually made progress or new paused items
-                            // arrived, preserving polling backoff on persistent IDB failures.
-                        } else {
-                            self.uploads.end_paused_sign_in_batch();
-                        }
                     }
                     #[cfg(not(target_arch = "wasm32"))]
                     {
@@ -1321,6 +1313,50 @@ impl<V: VaultStore> Engine<V> {
             }
         }
         started_any
+    }
+
+    /// Detached `wasm32` paused-upload batch launcher (`R38-P2-7`, `R39-P3-5`): filters eligible
+    /// `paused_for_sign_in` uploads, hands the single-flight batch future to `spawn` (which is
+    /// `spawn_local` on `wasm32`), and returns `false` so spawning alone never resets `Engine::run`
+    /// polling backoff — `finish_paused_sign_in_batch` wakes `Engine::run` strictly when the batch
+    /// makes progress or new paused items arrive.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(super) fn spawn_paused_for_sign_in_batch<F>(
+        self: &Rc<Self>,
+        vgen: u64,
+        paused_started: Vec<(PublicKey, [u8; 16])>,
+        spawn: F,
+    ) -> bool
+    where
+        F: FnOnce(std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>),
+    {
+        let mut eligible = Vec::new();
+        for (peer, id) in paused_started {
+            if self.is_cancelled(&id) || !self.has_file(&peer, &id) {
+                self.uploads.clear_paused_for_sign_in(&peer, &id);
+                continue;
+            }
+            if !self.uploads.is_running(&id) && self.uploads.is_paused_for_sign_in(&peer, &id) {
+                eligible.push((peer, id));
+            }
+        }
+        if !eligible.is_empty() {
+            let attempted: std::collections::HashSet<(PublicKey, [u8; 16])> =
+                eligible.iter().copied().collect();
+            let made_progress = std::rc::Rc::new(std::cell::Cell::new(false));
+            let guard_progress = made_progress.clone();
+            let engine = self.clone();
+            spawn(Box::pin(async move {
+                let _batch_guard = scopeguard::guard((), |_| {
+                    engine.finish_paused_sign_in_batch(vgen, &attempted, guard_progress.get());
+                });
+                let (_, progress) = engine.resume_paused_for_sign_in_batch(vgen, eligible).await;
+                made_progress.set(progress);
+            }));
+        } else {
+            self.uploads.end_paused_sign_in_batch();
+        }
+        false
     }
 
     /// Release single-flight ownership of a `paused_for_sign_in` resume batch and re-arm
@@ -2062,11 +2098,12 @@ impl<V: VaultStore> Engine<V> {
                 pointer.expires = 0;
             }
             changed[0].1.set_delivery(Delivery::Failed);
-            // R10-P2-6: Atomically delete the newly promoted `PendingUpload`, remove the outbox
-            // item, delete the `OutgoingRecord`, and mark the `HistoryEntry` `Failed` in ONE
-            // IndexedDB transaction BEFORE cancelling the server upload allocation so a storage
-            // failure or pagehide teardown can never delete the R2 object out from under a still-
-            // persisted upload or leave an orphaned upload checkpoint without its outbox record.
+            // R10-P2-6 + R39-P2-8: Atomically delete the newly promoted `PendingUpload`, remove
+            // the outbox item, delete the `OutgoingRecord`, stage durable `pending_attachment_deletes`,
+            // and mark the `HistoryEntry` `Failed` in ONE IndexedDB transaction BEFORE cancelling
+            // the server upload allocation so a 503 + reload never leaks the server allocation.
+            let upload_id = *upload.id();
+            let upload_key = Zeroizing::new(*upload.key());
             let reverted = inner
                 .with_contact_tx(&peer, async |inner| {
                     let contact = inner
@@ -2076,22 +2113,33 @@ impl<V: VaultStore> Engine<V> {
                         .state
                         .outbox
                         .retain(|outgoing| outgoing.history_index != kept.history_index);
-                    inner
+                    let saved_pending_deletes = inner.state.pending_attachment_deletes.clone();
+                    inner.stage_pending_attachment_delete(
+                        &peer,
+                        upload_id,
+                        upload_key.to_vec(),
+                        None,
+                    );
+                    if let Err(e) = inner
                         .promote_upload_with(
                             &peer,
-                            upload.id(),
+                            &upload_id,
                             None,
                             &records(&peer, &changed),
                             &[(peer, kept.history_index, None)],
                         )
                         .await
-                        .map_err(|e| describe(&e))
+                    {
+                        inner.state.pending_attachment_deletes = saved_pending_deletes;
+                        return Err(describe(&e));
+                    }
+                    Ok(())
                 })
                 .await;
             if self.is_live(vgen) {
-                self.uploads.mark_cancelled(*upload.id());
+                self.uploads.mark_cancelled(upload_id);
                 self.remove_attachment_caches(&peer, &waiting);
-                self.remove_attachment_caches(&peer, upload.id());
+                self.remove_attachment_caches(&peer, &upload_id);
                 if reverted.is_ok() {
                     self.release(&peer, kept.history_index);
                     self.reconcile_waiting_upload_flags(inner);
@@ -2110,9 +2158,21 @@ impl<V: VaultStore> Engine<V> {
                     );
                 }
             }
+            let cancel_job = reverted.is_ok().then(|| ServerDeleteJob {
+                server: server.clone(),
+                id: upload_id,
+                history_index: None,
+                target: DeleteJobTarget::LiveContact(conv_gen),
+                name: pending.name.clone(),
+                kind: ServerDeleteKind::CancelUpload(upload),
+                fallback_delete_key: Some(upload_key),
+                forget_after_delete: false,
+            });
             drop(guard);
-            if reverted.is_ok() && self.is_live(vgen) {
-                let _ = upload.cancel(&Fetch::client(&server)).await;
+            if let Some(job) = cancel_job
+                && self.is_live(vgen)
+            {
+                self.finish_server_deletes(&peer, vec![job]).await;
             }
             reverted?;
             if self.is_live(vgen)
@@ -2386,12 +2446,23 @@ impl<V: VaultStore> Engine<V> {
         }
         if let Some(entry) = failed_entry {
             let extra_att_ids: Vec<[u8; 16]> = id_arr.into_iter().collect();
+            let matching_known: Vec<(u64, crate::vault::HistoryEntry)> =
+                if id_arr.is_none_or(|want| {
+                    matches!(
+                        entry.content.as_ref().and_then(|c| c.kind.as_ref()),
+                        Some(Kind::Attachment(ptr)) if ptr.id.as_slice() == want.as_slice()
+                    )
+                }) {
+                    vec![(index, entry)]
+                } else {
+                    Vec::new()
+                };
             let jobs = self
                 .prepare_cancel_uploads_for_failed_with_entries(
                     inner,
                     peer,
                     &[index],
-                    &[(index, entry)],
+                    &matching_known,
                     &extra_att_ids,
                 )
                 .await;
@@ -2862,20 +2933,24 @@ impl<V: VaultStore> Engine<V> {
                                     return Ok(());
                                 }
                                 let target = inner.delete_job_target(&peer);
-                                let delete_job =
-                                    delete_job_for_failed_pending(&inner.server, &pending, target)
-                                        .or_else(|| {
-                                            matched_entry.as_ref().and_then(|(idx, entry)| {
-                                                delete_job_for_orphan_entry(
-                                                    &inner.server,
-                                                    id,
-                                                    *idx,
-                                                    target,
-                                                    entry,
-                                                    false,
-                                                )
-                                            })
-                                        });
+                                let delete_job = delete_job_for_failed_pending(
+                                    &inner.server,
+                                    &pending,
+                                    target,
+                                    matched_entry.as_ref().map(|(idx, e)| (*idx, e.as_ref())),
+                                )
+                                .or_else(|| {
+                                    matched_entry.as_ref().and_then(|(idx, entry)| {
+                                        delete_job_for_orphan_entry(
+                                            &inner.server,
+                                            id,
+                                            *idx,
+                                            target,
+                                            entry,
+                                            false,
+                                        )
+                                    })
+                                });
                                 let name = pending.name.clone();
                                 // R36-P2-4 + R37-P2-6 + R38-P2-3 + R38-P2-5: Do NOT mark
                                 // `cancelled` or route through `pending_cancellations`; guard
@@ -3546,6 +3621,7 @@ impl<V: VaultStore> Engine<V> {
                                 target,
                                 name: ptr.name.clone(),
                                 kind: ServerDeleteKind::DeleteCompleted(key.into()),
+                                fallback_delete_key: None,
                                 forget_after_delete: false,
                             });
                         }
@@ -3571,6 +3647,7 @@ impl<V: VaultStore> Engine<V> {
                                     target,
                                     name: ptr.name.clone(),
                                     kind: ServerDeleteKind::DeleteCompleted(key.into()),
+                                    fallback_delete_key: None,
                                     forget_after_delete: false,
                                 });
                             }
@@ -3589,15 +3666,39 @@ impl<V: VaultStore> Engine<V> {
                         target,
                         name,
                         kind: ServerDeleteKind::DeleteCompleted(key.into()),
+                        fallback_delete_key: None,
                         forget_after_delete: false,
                     });
                 }
+                let recovered_ptr = delete_jobs.first().and_then(|job| {
+                    if let ServerDeleteKind::DeleteCompleted(ref key) = job.kind {
+                        Some(AttachmentPointer {
+                            id: id.to_vec(),
+                            key: key.to_vec(),
+                            size: 0,
+                            name: job.name.clone(),
+                            mime: String::new(),
+                            expires: 0,
+                        })
+                    } else {
+                        None
+                    }
+                });
                 let mut forgot_upload = false;
                 if let Some((idx, dispatched, _)) = outbox_match {
                     if !dispatched {
                         if malformed_pending {
-                            self.fail_outbox_and_forget_upload(vgen, inner, peer, idx, &id, false)
-                                .await?;
+                            self.fail_outbox_with_upload_forget(
+                                vgen,
+                                inner,
+                                peer,
+                                idx,
+                                &id,
+                                false,
+                                true,
+                                recovered_ptr.clone(),
+                            )
+                            .await?;
                             forgot_upload = true;
                         } else {
                             self.fail_waiting(inner, peer, idx).await?;
@@ -3608,12 +3709,40 @@ impl<V: VaultStore> Engine<V> {
                     }
                     should_flush = true;
                 }
+                let pending_stage = delete_jobs
+                    .first()
+                    .and_then(|job| match &job.kind {
+                        ServerDeleteKind::DeleteCompleted(key) => {
+                            Some((key.to_vec(), job.history_index))
+                        }
+                        _ => None,
+                    })
+                    .filter(|_| {
+                        !inner
+                            .state
+                            .pending_attachment_deletes
+                            .iter()
+                            .any(|d| d.id.as_slice() == id.as_slice())
+                    });
                 if malformed_pending && !forgot_upload {
-                    inner
-                        .vault
-                        .forget_upload(peer, &id)
-                        .await
-                        .map_err(|e| describe(&e))?;
+                    let saved_pending_deletes = inner.state.pending_attachment_deletes.clone();
+                    if let Some((key, h_idx)) = pending_stage {
+                        inner.stage_pending_attachment_delete(peer, id, key, h_idx);
+                    }
+                    if let Err(e) = inner.promote_upload_with(peer, &id, None, &[], &[]).await {
+                        inner.state.pending_attachment_deletes = saved_pending_deletes;
+                        return Err(describe(&e));
+                    }
+                    if !self.is_live(vgen) {
+                        return Err("locked".into());
+                    }
+                } else if let Some((key, h_idx)) = pending_stage {
+                    let saved_pending_deletes = inner.state.pending_attachment_deletes.clone();
+                    inner.stage_pending_attachment_delete(peer, id, key, h_idx);
+                    if let Err(e) = inner.save_state().await {
+                        inner.state.pending_attachment_deletes = saved_pending_deletes;
+                        return Err(describe(&e));
+                    }
                     if !self.is_live(vgen) {
                         return Err("locked".into());
                     }
@@ -3663,6 +3792,7 @@ impl<V: VaultStore> Engine<V> {
                             target,
                             name: ptr.name.clone(),
                             kind: ServerDeleteKind::DeleteCompleted(key.into()),
+                            fallback_delete_key: None,
                             forget_after_delete: false,
                         });
                     }
@@ -3688,6 +3818,7 @@ impl<V: VaultStore> Engine<V> {
                                 target,
                                 name: ptr.name.clone(),
                                 kind: ServerDeleteKind::DeleteCompleted(key.into()),
+                                fallback_delete_key: None,
                                 forget_after_delete: false,
                             });
                         }
@@ -3706,29 +3837,62 @@ impl<V: VaultStore> Engine<V> {
                     target,
                     name,
                     kind: ServerDeleteKind::DeleteCompleted(key.into()),
+                    fallback_delete_key: None,
                     forget_after_delete: false,
                 });
             }
+            let recovered_ptr = delete_jobs.first().and_then(|job| {
+                if let ServerDeleteKind::DeleteCompleted(ref key) = job.kind {
+                    Some(AttachmentPointer {
+                        id: id.to_vec(),
+                        key: key.to_vec(),
+                        size: 0,
+                        name: job.name.clone(),
+                        mime: String::new(),
+                        expires: 0,
+                    })
+                } else {
+                    None
+                }
+            });
             let mut should_flush = false;
             let mut forgot_upload = false;
             if let Some((idx, dispatched, _)) = outbox_match {
                 if !dispatched {
-                    // R18-P2-4: Atomically remove the outbox entry, mark history refused, delete
-                    // `OutgoingRecord`, and forget the upload checkpoint in ONE vault transaction
-                    // so a transient `forget_upload` error can never lose the sole surviving
-                    // `DeleteCompleted` key before retry.
-                    self.fail_outbox_and_forget_upload(vgen, inner, peer, idx, &id, false)
-                        .await?;
+                    // R18-P2-4 + R39-P2-8: Atomically remove the outbox entry, mark history
+                    // refused, stage durable `pending_attachment_deletes`, delete
+                    // `OutgoingRecord`, and forget the upload checkpoint in ONE vault transaction.
+                    self.fail_outbox_with_upload_forget(
+                        vgen,
+                        inner,
+                        peer,
+                        idx,
+                        &id,
+                        false,
+                        true,
+                        recovered_ptr,
+                    )
+                    .await?;
                     forgot_upload = true;
                 }
                 should_flush = true;
             }
             if !forgot_upload {
-                inner
-                    .vault
-                    .forget_upload(peer, &id)
-                    .await
-                    .map_err(|e| describe(&e))?;
+                let saved_pending_deletes = inner.state.pending_attachment_deletes.clone();
+                if let Some(job) = delete_jobs.first()
+                    && let ServerDeleteKind::DeleteCompleted(ref key) = job.kind
+                {
+                    inner.stage_pending_attachment_delete(
+                        peer,
+                        id,
+                        key.to_vec(),
+                        job.history_index,
+                    );
+                }
+                if let Err(e) = inner.promote_upload_with(peer, &id, None, &[], &[]).await {
+                    inner.state.pending_attachment_deletes = saved_pending_deletes;
+                    return Err(describe(&e));
+                }
                 if !self.is_live(vgen) {
                     return Err("locked".into());
                 }
@@ -3765,6 +3929,15 @@ impl<V: VaultStore> Engine<V> {
                 Err(e) => return Err(describe(&e)),
             }
         }
+        let recovered_ptr =
+            (pending.key.len() == attachment::KEY_LENGTH).then(|| AttachmentPointer {
+                id: id.to_vec(),
+                key: pending.key.clone(),
+                size: pending.size,
+                name: pending.name.clone(),
+                mime: pending.mime.clone(),
+                expires: 0,
+            });
         let mut should_flush = false;
         let mut forgot_upload = false;
         let mut extra_server_deletes = Vec::new();
@@ -3830,10 +4003,19 @@ impl<V: VaultStore> Engine<V> {
                 });
                 match outbox_state {
                     Some(false) => {
-                        // Never transmitted on the wire: atomically fail/drop from outbox and
-                        // forget the upload record in one transaction.
-                        self.fail_outbox_and_forget_upload(vgen, inner, peer, idx, &id, false)
-                            .await?;
+                        // Never transmitted on the wire: atomically fail/drop from outbox, stage
+                        // durable `pending_attachment_deletes`, and forget the upload in one tx.
+                        self.fail_outbox_with_upload_forget(
+                            vgen,
+                            inner,
+                            peer,
+                            idx,
+                            &id,
+                            false,
+                            true,
+                            recovered_ptr,
+                        )
+                        .await?;
                         forgot_upload = true;
                         should_flush = true;
                     }
@@ -3849,11 +4031,22 @@ impl<V: VaultStore> Engine<V> {
             }
         }
         if !forgot_upload {
-            inner
-                .vault
-                .forget_upload(peer, &id)
-                .await
-                .map_err(|e| describe(&e))?;
+            // R39-P2-8: Stage durable `pending_attachment_deletes` atomically with forgetting
+            // `PendingUpload` / `UploadCheckpoint` so a relay 503 + reload still deletes the
+            // cancelled blob and marks `HistoryEntry.gone = true`.
+            let saved_pending_deletes = inner.state.pending_attachment_deletes.clone();
+            if pending.key.len() == attachment::KEY_LENGTH {
+                inner.stage_pending_attachment_delete(
+                    peer,
+                    id,
+                    pending.key.clone(),
+                    announced_index,
+                );
+            }
+            if let Err(e) = inner.promote_upload_with(peer, &id, None, &[], &[]).await {
+                inner.state.pending_attachment_deletes = saved_pending_deletes;
+                return Err(describe(&e));
+            }
             if !self.is_live(vgen) {
                 return Err("locked".into());
             }
@@ -3866,6 +4059,7 @@ impl<V: VaultStore> Engine<V> {
             target,
             name: pending.name.clone(),
             kind: ServerDeleteKind::CancelUpload(upload),
+            fallback_delete_key: copy_zeroizing_array::<{ attachment::KEY_LENGTH }>(&pending.key),
             forget_after_delete: false,
         };
         extra_server_deletes.push(job);
@@ -4134,7 +4328,7 @@ impl<V: VaultStore> Engine<V> {
     /// history row was missing/corrupt).
     pub(super) async fn prepare_cancel_uploads_for_failed_with_entries(
         &self,
-        inner: &mut Inner<V>,
+        inner: &mut Inner<impl VaultStore>,
         peer: &PublicKey,
         failed_indices: &[u64],
         known_entries: &[(u64, crate::vault::HistoryEntry)],
@@ -4210,6 +4404,12 @@ impl<V: VaultStore> Engine<V> {
                 if let Ok(upload) = upload_of(&pending) {
                     handled_ids.insert(id);
                     deferred_forget = true;
+                    let fallback_delete_key = by_id
+                        .get(&id)
+                        .and_then(|item| (!item.gone).then(|| item.key.clone()).flatten())
+                        .or_else(|| {
+                            copy_zeroizing_array::<{ attachment::KEY_LENGTH }>(&pending.key)
+                        });
                     jobs.push(ServerDeleteJob {
                         server: server.clone(),
                         id,
@@ -4217,6 +4417,7 @@ impl<V: VaultStore> Engine<V> {
                         target,
                         name: pending.name.clone(),
                         kind: ServerDeleteKind::CancelUpload(upload),
+                        fallback_delete_key,
                         forget_after_delete: true,
                     });
                 } else if let Some(key) =
@@ -4234,6 +4435,7 @@ impl<V: VaultStore> Engine<V> {
                         target,
                         name: pending.name.clone(),
                         kind: ServerDeleteKind::DeleteCompleted(key),
+                        fallback_delete_key: None,
                         forget_after_delete: true,
                     });
                 } else if by_id
@@ -4244,6 +4446,8 @@ impl<V: VaultStore> Engine<V> {
                     // `DeleteCompleted` via `pointer.key` and forgets IDB only after confirmation.
                     deferred_forget = true;
                     deferred_forget_ids.insert(id);
+                } else {
+                    handled_ids.insert(id);
                 }
             } else {
                 handled_ids.insert(id);
@@ -4254,14 +4458,15 @@ impl<V: VaultStore> Engine<V> {
                 self.uploads.insert_pending_cancel(*peer, id);
             }
         }
-        // R32-P3-3 + R33-P2-3 + R36-P2-5: Also clean up tracked checkpoints matching
+        // R32-P3-3 + R33-P2-3 + R36-P2-5 + R39-P2-1: Also clean up tracked checkpoints matching
         // `failed_indices` (or `by_id` / `extra_attachment_ids`) when `vault.uploads(Some(peer))`
-        // failed transiently, deferring `forget_upload` whenever a server delete job is scheduled.
+        // failed transiently, deferring `forget_upload` whenever a server delete job is scheduled
+        // and point-reading `vault.upload` for keyless non-gone tombstones.
         for cp in inner.vault.tracked_upload_checkpoints(Some(peer)) {
             let Ok(id) = <[u8; 16]>::try_from(cp.id.as_slice()) else {
                 continue;
             };
-            if handled_ids.contains(&id) {
+            if handled_ids.contains(&id) || deferred_forget_ids.contains(&id) {
                 continue;
             }
             let matched_extra = extra_attachment_ids.contains(&id);
@@ -4275,6 +4480,8 @@ impl<V: VaultStore> Engine<V> {
             }
             let cp_history_index = if cp.upload_state == crate::vault::UPLOAD_STATE_ANNOUNCED {
                 Some(cp.history_index)
+            } else if let Some(item) = by_id.get(&id) {
+                Some(item.index)
             } else if matched_extra && failed_indices.len() == 1 {
                 Some(failed_indices[0])
             } else {
@@ -4291,17 +4498,15 @@ impl<V: VaultStore> Engine<V> {
                 if inner.vault.forget_upload(peer, &id).await.is_err() {
                     self.uploads.insert_pending_cancel(*peer, id);
                 }
-            } else if let Some(item) = by_id.get(&id) {
-                if !item.gone && item.key.is_some() {
-                    // `by_id` loop below has `pointer.key` for `DeleteCompleted`: defer
-                    // `forget_upload` until server deletion confirms (`R36-P2-5`).
-                    deferred_forget_ids.insert(id);
-                } else if inner.vault.forget_upload(peer, &id).await.is_err() {
-                    self.uploads.insert_pending_cancel(*peer, id);
-                }
+            } else if let Some(item) = by_id.get(&id)
+                && (item.gone || item.key.is_some())
+            {
+                // `by_id` loop below handles both `item.gone` (forget + UI gone) and
+                // `!item.gone && item.key.is_some()` (`DeleteCompleted` with deferred forget).
+                deferred_forget_ids.insert(id);
             } else {
-                // `STARTED`/`ANNOUNCED` checkpoint missing from `by_id` (e.g. `vault.entry` failed
-                // or corrupt during a `vault.uploads` outage): point-read `vault.upload` before
+                // `STARTED`/`ANNOUNCED` checkpoint missing from `by_id`, OR only a keyless
+                // non-gone failed tombstone exists in `by_id`: point-read `vault.upload` before
                 // forgetting so we never destroy the sole surviving upload token / delete key.
                 match inner.vault.upload(peer, &id).await {
                     Ok(Some(pending)) => {
@@ -4316,6 +4521,9 @@ impl<V: VaultStore> Engine<V> {
                                 target,
                                 name: pending.name.clone(),
                                 kind: ServerDeleteKind::CancelUpload(upload),
+                                fallback_delete_key: copy_zeroizing_array::<
+                                    { attachment::KEY_LENGTH },
+                                >(&pending.key),
                                 forget_after_delete: true,
                             });
                         } else if let Some(key) =
@@ -4330,11 +4538,15 @@ impl<V: VaultStore> Engine<V> {
                                 target,
                                 name: pending.name.clone(),
                                 kind: ServerDeleteKind::DeleteCompleted(key),
+                                fallback_delete_key: None,
                                 forget_after_delete: true,
                             });
                         }
-                        if !deferred_forget && inner.vault.forget_upload(peer, &id).await.is_err() {
-                            self.uploads.insert_pending_cancel(*peer, id);
+                        if !deferred_forget {
+                            handled_ids.insert(id);
+                            if inner.vault.forget_upload(peer, &id).await.is_err() {
+                                self.uploads.insert_pending_cancel(*peer, id);
+                            }
                         }
                     }
                     Ok(None) | Err(crate::vault::Error::Corrupt(_)) => {
@@ -4357,6 +4569,7 @@ impl<V: VaultStore> Engine<V> {
             if handled_ids.contains(&id) {
                 continue;
             }
+            handled_ids.insert(id);
             self.uploads.mark_cancelled(id);
             self.uploads.clear_server_completed(&id);
             self.remove_attachment_caches(peer, &id);
@@ -4374,8 +4587,52 @@ impl<V: VaultStore> Engine<V> {
                 continue;
             }
             let Some(key) = item.key else {
-                if forget_after_delete && inner.vault.forget_upload(peer, &id).await.is_err() {
-                    self.uploads.insert_pending_cancel(*peer, id);
+                // R39-P2-1: Never blindly forget a keyless non-gone entry when `vault.uploads`
+                // failed transiently; point-read `vault.upload` first and preserve on storage Err.
+                if forget_after_delete {
+                    match inner.vault.upload(peer, &id).await {
+                        Ok(Some(pending)) if pending.has_started_state() => {
+                            if let Ok(upload) = upload_of(&pending) {
+                                jobs.push(ServerDeleteJob {
+                                    server: server.clone(),
+                                    id,
+                                    history_index: Some(item.index),
+                                    target,
+                                    name: pending.name.clone(),
+                                    kind: ServerDeleteKind::CancelUpload(upload),
+                                    fallback_delete_key: copy_zeroizing_array::<
+                                        { attachment::KEY_LENGTH },
+                                    >(
+                                        &pending.key
+                                    ),
+                                    forget_after_delete: true,
+                                });
+                            } else if let Some(p_key) =
+                                copy_zeroizing_array::<{ attachment::KEY_LENGTH }>(&pending.key)
+                            {
+                                jobs.push(ServerDeleteJob {
+                                    server: server.clone(),
+                                    id,
+                                    history_index: Some(item.index),
+                                    target,
+                                    name: pending.name.clone(),
+                                    kind: ServerDeleteKind::DeleteCompleted(p_key),
+                                    fallback_delete_key: None,
+                                    forget_after_delete: true,
+                                });
+                            } else if inner.vault.forget_upload(peer, &id).await.is_err() {
+                                self.uploads.insert_pending_cancel(*peer, id);
+                            }
+                        }
+                        Ok(Some(_)) | Ok(None) | Err(crate::vault::Error::Corrupt(_)) => {
+                            if inner.vault.forget_upload(peer, &id).await.is_err() {
+                                self.uploads.insert_pending_cancel(*peer, id);
+                            }
+                        }
+                        Err(_) => {
+                            self.uploads.insert_pending_cancel(*peer, id);
+                        }
+                    }
                 }
                 continue;
             };
@@ -4389,8 +4646,77 @@ impl<V: VaultStore> Engine<V> {
                 target,
                 name: item.name,
                 kind: ServerDeleteKind::DeleteCompleted(key),
+                fallback_delete_key: None,
                 forget_after_delete,
             });
+        }
+        if uploads_failed {
+            for &id in extra_attachment_ids {
+                if !handled_ids.insert(id) {
+                    continue;
+                }
+                let extra_history_index = (failed_indices.len() == 1).then_some(failed_indices[0]);
+                match inner.vault.upload(peer, &id).await {
+                    Ok(Some(pending)) => {
+                        self.uploads.mark_cancelled(id);
+                        self.uploads.clear_server_completed(&id);
+                        self.remove_attachment_caches(peer, &id);
+                        self.ui
+                            .uploads
+                            .update(|uploads| uploads.retain(|entry| entry.id != id));
+                        if pending.has_started_state() {
+                            if let Ok(upload) = upload_of(&pending) {
+                                jobs.push(ServerDeleteJob {
+                                    server: server.clone(),
+                                    id,
+                                    history_index: pending
+                                        .has_announced_state()
+                                        .then_some(pending.history_index)
+                                        .or(extra_history_index),
+                                    target,
+                                    name: pending.name.clone(),
+                                    kind: ServerDeleteKind::CancelUpload(upload),
+                                    fallback_delete_key: copy_zeroizing_array::<
+                                        { attachment::KEY_LENGTH },
+                                    >(
+                                        &pending.key
+                                    ),
+                                    forget_after_delete: true,
+                                });
+                            } else if let Some(p_key) =
+                                copy_zeroizing_array::<{ attachment::KEY_LENGTH }>(&pending.key)
+                            {
+                                jobs.push(ServerDeleteJob {
+                                    server: server.clone(),
+                                    id,
+                                    history_index: pending
+                                        .has_announced_state()
+                                        .then_some(pending.history_index)
+                                        .or(extra_history_index),
+                                    target,
+                                    name: pending.name.clone(),
+                                    kind: ServerDeleteKind::DeleteCompleted(p_key),
+                                    fallback_delete_key: None,
+                                    forget_after_delete: true,
+                                });
+                            } else if inner.vault.forget_upload(peer, &id).await.is_err() {
+                                self.uploads.insert_pending_cancel(*peer, id);
+                            }
+                        } else if inner.vault.forget_upload(peer, &id).await.is_err() {
+                            self.uploads.insert_pending_cancel(*peer, id);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(crate::vault::Error::Corrupt(_)) => {
+                        if inner.vault.forget_upload(peer, &id).await.is_err() {
+                            self.uploads.insert_pending_cancel(*peer, id);
+                        }
+                    }
+                    Err(_) => {
+                        self.uploads.insert_pending_cancel(*peer, id);
+                    }
+                }
+            }
         }
         self.reconcile_waiting_upload_flags(inner);
         jobs
@@ -4417,14 +4743,89 @@ impl<V: VaultStore> Engine<V> {
                 Ok(()) => (true, true),
                 Err(e) if e.kind() == ErrorKind::NotFound => (true, true),
                 Err(e) if e.is_server_refusal() && e.kind() == ErrorKind::Protocol => {
-                    if self.is_live(vgen) {
-                        self.ui.log(format!(
-                            "the server keeps what it has of {} until it expires: {}",
-                            job.name,
-                            describe(&e)
-                        ));
+                    // R39-P2-4: Before treating a rejected upload token as definitive and clearing
+                    // durable tag 25, fall back to any independent 32-byte key (durable tag 25,
+                    // `job.fallback_delete_key`, or `upload.key()`) via key-based `DeleteAttachment`
+                    // strictly outside `Engine::inner`.
+                    let mut fallback_keys: Vec<Zeroizing<[u8; attachment::KEY_LENGTH]>> =
+                        Vec::new();
+                    let durable_key = {
+                        let guard = self.lock_inner().await;
+                        if !self.is_live(vgen) {
+                            return false;
+                        }
+                        guard.as_ref().and_then(|inner| {
+                            inner
+                                .state
+                                .pending_attachment_deletes
+                                .iter()
+                                .find(|d| d.id.as_slice() == job.id.as_slice())
+                                .and_then(|d| {
+                                    copy_zeroizing_array::<{ attachment::KEY_LENGTH }>(&d.key)
+                                })
+                        })
+                    };
+                    if let Some(k) = durable_key {
+                        fallback_keys.push(k);
                     }
-                    (true, false)
+                    if let Some(k) = job.fallback_delete_key.as_ref()
+                        && !fallback_keys
+                            .iter()
+                            .any(|existing| existing.as_slice() == k.as_slice())
+                    {
+                        fallback_keys.push(k.clone());
+                    }
+                    let upload_key = Zeroizing::new(*upload.key());
+                    if !fallback_keys
+                        .iter()
+                        .any(|existing| existing.as_slice() == upload_key.as_slice())
+                    {
+                        fallback_keys.push(upload_key);
+                    }
+                    let mut fallback_outcome: Option<(bool, bool)> = None;
+                    for key in &fallback_keys {
+                        if !self.is_live(vgen) {
+                            return false;
+                        }
+                        match attachment::delete(&client, &job.id, key).await {
+                            Ok(()) => {
+                                fallback_outcome = Some((true, true));
+                                break;
+                            }
+                            Err(del_err) if del_err.kind() == ErrorKind::NotFound => {
+                                fallback_outcome = Some((true, true));
+                                break;
+                            }
+                            Err(del_err)
+                                if del_err.is_server_refusal()
+                                    && del_err.kind() == ErrorKind::Protocol =>
+                            {
+                                continue;
+                            }
+                            Err(del_err) => {
+                                if self.is_live(vgen) {
+                                    self.ui.log(format!(
+                                        "could not delete cancelled attachment from server: {}",
+                                        describe(&del_err)
+                                    ));
+                                }
+                                fallback_outcome = Some((false, false));
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(outcome) = fallback_outcome {
+                        outcome
+                    } else {
+                        if self.is_live(vgen) {
+                            self.ui.log(format!(
+                                "the server keeps what it has of {} until it expires: {}",
+                                job.name,
+                                describe(&e)
+                            ));
+                        }
+                        (true, false)
+                    }
                 }
                 Err(e) => {
                     if self.is_live(vgen) {
@@ -4490,15 +4891,19 @@ impl<V: VaultStore> Engine<V> {
                 }
             }
         };
-        if deleted_on_server
+        // R39-P3-1: Keep durable tag 25 until a matching live contact's `HistoryEntry.gone = true`
+        // update commits so reload before the next `sync()` still finishes persisting `gone`.
+        let note_gone_ok = if deleted_on_server
             && self.is_live(vgen)
             && let DeleteJobTarget::LiveContact(conv_gen) = job.target
         {
-            let _ = self
-                .note_gone_by_id_for_gen(peer, job.history_index, &job.id, Some(conv_gen))
-                .await;
-        }
-        if confirmed && self.is_live(vgen) {
+            self.note_gone_by_id_for_gen(peer, job.history_index, &job.id, Some(conv_gen))
+                .await
+                .is_ok()
+        } else {
+            true
+        };
+        if confirmed && note_gone_ok && self.is_live(vgen) {
             let _ = self
                 .clear_durable_pending_attachment_delete(vgen, &job.id)
                 .await;
@@ -4555,18 +4960,64 @@ impl<V: VaultStore> Engine<V> {
             return false;
         }
         let client = Fetch::client(&job.server);
+        let try_detached_key_fallback = |upload: &Upload| {
+            let mut keys: Vec<Zeroizing<[u8; attachment::KEY_LENGTH]>> = Vec::new();
+            if let Some(k) = job.fallback_delete_key.as_ref() {
+                keys.push(k.clone());
+            }
+            let uk = Zeroizing::new(*upload.key());
+            if !keys
+                .iter()
+                .any(|existing| existing.as_slice() == uk.as_slice())
+            {
+                keys.push(uk);
+            }
+            keys
+        };
         match &job.kind {
             DetachedServerDeleteKind::CancelUpload(upload) => match upload.cancel(&client).await {
                 Ok(()) => true,
                 Err(e) if e.kind() == ErrorKind::NotFound => true,
-                Err(e) if e.is_server_refusal() && e.kind() == ErrorKind::Protocol => true,
+                Err(e) if e.is_server_refusal() && e.kind() == ErrorKind::Protocol => {
+                    for key in &try_detached_key_fallback(upload) {
+                        if !self.is_live(vgen) {
+                            return false;
+                        }
+                        match attachment::delete(&client, &job.id, key).await {
+                            Ok(()) => return true,
+                            Err(e) if e.kind() == ErrorKind::NotFound => return true,
+                            Err(e) if e.is_server_refusal() && e.kind() == ErrorKind::Protocol => {
+                                continue;
+                            }
+                            Err(_) => return false,
+                        }
+                    }
+                    true
+                }
                 Err(_) => false,
             },
             DetachedServerDeleteKind::CancelUploadIfIncomplete(upload) => {
                 match upload.cancel_if_incomplete(&client).await {
                     Ok(_) => true,
                     Err(e) if e.kind() == ErrorKind::NotFound => true,
-                    Err(e) if e.is_server_refusal() && e.kind() == ErrorKind::Protocol => true,
+                    Err(e) if e.is_server_refusal() && e.kind() == ErrorKind::Protocol => {
+                        for key in &try_detached_key_fallback(upload) {
+                            if !self.is_live(vgen) {
+                                return false;
+                            }
+                            match attachment::delete_if_incomplete(&client, &job.id, key).await {
+                                Ok(_) => return true,
+                                Err(e) if e.kind() == ErrorKind::NotFound => return true,
+                                Err(e)
+                                    if e.is_server_refusal() && e.kind() == ErrorKind::Protocol =>
+                                {
+                                    continue;
+                                }
+                                Err(_) => return false,
+                            }
+                        }
+                        true
+                    }
                     Err(_) => false,
                 }
             }
@@ -4668,6 +5119,13 @@ impl<V: VaultStore> Engine<V> {
             if !self.is_live(vgen) {
                 return;
             }
+            if !self.uploads.try_begin_server_delete(job.id) {
+                self.requeue_or_detach_server_delete(vgen, *peer, job).await;
+                continue;
+            }
+            let _del_guard = scopeguard::guard(job.id, |id| {
+                self.uploads.end_server_delete(&id);
+            });
             let confirmed = self.finish_server_delete_one(peer, &job).await;
             if !self.is_live(vgen) {
                 return;
@@ -5004,17 +5462,15 @@ impl<V: VaultStore> Engine<V> {
                     Ok(Some(mut entry)) => {
                         let has_valid_key =
                             match entry.content.as_ref().and_then(|c| c.kind.as_ref()) {
-                                Some(Kind::Attachment(ptr)) => {
+                                Some(Kind::Attachment(ptr))
+                                    if ptr.id.as_slice() == id.as_slice() =>
+                                {
                                     expires = ptr.expires;
-                                    ptr.id.as_slice() == id.as_slice()
-                                        && ptr.key.len() == attachment::KEY_LENGTH
+                                    ptr.key.len() == attachment::KEY_LENGTH
                                 }
                                 _ => false,
                             };
-                        if !forget_upload
-                            && !has_valid_key
-                            && let Some(ptr) = recovered_pointer.clone()
-                        {
+                        if !has_valid_key && let Some(ptr) = recovered_pointer.clone() {
                             expires = ptr.expires;
                             let clock = entry.content.as_ref().map_or(0, |c| c.clock);
                             entry.content = Some(Content {
@@ -5030,45 +5486,56 @@ impl<V: VaultStore> Engine<V> {
                         hist.push((idx, entry));
                     }
                     Ok(None) => {
-                        if !forget_upload && let Some(ptr) = recovered_pointer.clone() {
-                            expires = ptr.expires;
-                            let mut entry = crate::vault::HistoryEntry {
-                                outgoing: true,
-                                at: crate::util::now(),
-                                gone: mark_gone,
-                                content: Some(Content {
-                                    clock: 0,
-                                    kind: Some(Kind::Attachment(ptr)),
-                                    events: None,
-                                }),
-                                ..crate::vault::HistoryEntry::default()
-                            };
-                            entry.set_delivery(Delivery::Failed);
-                            hist.push((idx, entry));
-                        }
-                    }
-                    Err(crate::vault::Error::Corrupt(_)) => {
-                        // R32-P2-3 + R37-P2-5: Overwrite the corrupt history row with a failed
-                        // outgoing tombstone so `Vault::history` does not abort the page on reopen,
-                        // embedding `recovered_pointer` when deferring `forget_upload` so reload
-                        // still recovers `ptr.key` for relay cleanup.
-                        let content = if !forget_upload {
-                            recovered_pointer.clone().map(|ptr| {
-                                expires = ptr.expires;
-                                Content {
-                                    clock: 0,
-                                    kind: Some(Kind::Attachment(ptr)),
-                                    events: None,
-                                }
-                            })
-                        } else {
-                            None
-                        };
+                        let ptr = recovered_pointer
+                            .clone()
+                            .unwrap_or_else(|| AttachmentPointer {
+                                id: id.to_vec(),
+                                key: Vec::new(),
+                                size: 0,
+                                name: String::new(),
+                                mime: String::new(),
+                                expires: 0,
+                            });
+                        expires = ptr.expires;
                         let mut entry = crate::vault::HistoryEntry {
                             outgoing: true,
                             at: crate::util::now(),
                             gone: mark_gone,
-                            content,
+                            content: Some(Content {
+                                clock: 0,
+                                kind: Some(Kind::Attachment(ptr)),
+                                events: None,
+                            }),
+                            ..crate::vault::HistoryEntry::default()
+                        };
+                        entry.set_delivery(Delivery::Failed);
+                        hist.push((idx, entry));
+                    }
+                    Err(crate::vault::Error::Corrupt(_)) => {
+                        // R32-P2-3 + R37-P2-5 + R39-P2-8: Overwrite the corrupt history row with
+                        // a failed outgoing tombstone embedding `recovered_pointer` (or minimal
+                        // `id` pointer) so `Vault::history` does not abort on reopen and reload
+                        // recognizes the failed upload.
+                        let ptr = recovered_pointer
+                            .clone()
+                            .unwrap_or_else(|| AttachmentPointer {
+                                id: id.to_vec(),
+                                key: Vec::new(),
+                                size: 0,
+                                name: String::new(),
+                                mime: String::new(),
+                                expires: 0,
+                            });
+                        expires = ptr.expires;
+                        let mut entry = crate::vault::HistoryEntry {
+                            outgoing: true,
+                            at: crate::util::now(),
+                            gone: mark_gone,
+                            content: Some(Content {
+                                clock: 0,
+                                kind: Some(Kind::Attachment(ptr)),
+                                events: None,
+                            }),
                             ..crate::vault::HistoryEntry::default()
                         };
                         entry.set_delivery(Delivery::Failed);
@@ -5180,9 +5647,27 @@ impl<V: VaultStore> Engine<V> {
         id: [u8; 16],
         hint_index: Option<u64>,
     ) -> Result<(), String> {
+        self.drop_upload_for_target(peer, id, hint_index, None)
+            .await
+    }
+
+    /// Target-scoped variant of [`Self::drop_upload`] (`R39-P2-6`) so an in-flight interactive
+    /// `delete_attachment` never mutates a replacement chat created while the RPC was in flight.
+    async fn drop_upload_for_target(
+        &self,
+        peer: &PublicKey,
+        id: [u8; 16],
+        hint_index: Option<u64>,
+        expected_target: Option<DeleteJobTarget>,
+    ) -> Result<(), String> {
         let vgen = self.vault_gen();
         if !self.is_live(vgen) {
             return Err("locked".into());
+        }
+        if let Some(target) = expected_target
+            && !self.contact_matches_target(vgen, peer, target).await
+        {
+            return Ok(());
         }
         // Mark cancelled and drop UI/caches immediately before acquiring `peer_flush_lock` so any
         // concurrent upload task or `Engine::flush` stops before transmitting a dead pointer.
@@ -5203,6 +5688,11 @@ impl<V: VaultStore> Engine<V> {
                 return Err("locked".into());
             }
             let inner = guard.as_mut().ok_or("locked")?;
+            if let Some(target) = expected_target
+                && !inner.matches_delete_job_target(peer, target)
+            {
+                return Ok(());
+            }
             let cp = inner
                 .vault
                 .tracked_upload_checkpoints(Some(peer))
@@ -5312,12 +5802,13 @@ impl<V: VaultStore> Engine<V> {
         let id: [u8; 16] = pointer.id.as_slice().try_into().map_err(|_| not_there())?;
         let key = copy_zeroizing_array::<{ attachment::KEY_LENGTH }>(&pointer.key)
             .ok_or_else(not_there)?;
-        let server = {
+        let (server, target) = {
             let guard = self.lock_inner().await;
             if !self.is_live(vgen) {
                 return Err("locked".into());
             }
-            guard.as_ref().ok_or("locked")?.server.clone()
+            let inner = guard.as_ref().ok_or("locked")?;
+            (inner.server.clone(), inner.delete_job_target(&peer))
         };
         match attachment::delete(&Fetch::client(&server), &id, &key).await {
             // Gone already, e.g. expired, or deleted by the peer, as it should be.
@@ -5331,23 +5822,23 @@ impl<V: VaultStore> Engine<V> {
         if !self.is_live(vgen) {
             return Err("locked".into());
         }
-        // R21-P2-9: Always invoke `note_gone` after confirmed server deletion even if
-        // `drop_upload` hits a transient storage error so incoming attachments are still marked
-        // `gone = true` (or queued in `pending_gone` for sync retry).
-        let drop_res = self.drop_upload(&peer, id, Some(index)).await;
+        // R21-P2-9 + R39-P2-6: Always invoke generation-scoped `note_gone_by_id_for_gen` after
+        // confirmed server deletion even if `drop_upload_for_target` hits a transient storage
+        // error, while never writing stale attachment metadata into a recreated chat.
+        let drop_res = self
+            .drop_upload_for_target(&peer, id, Some(index), Some(target))
+            .await;
         if !self.is_live(vgen) {
             return Err("locked".into());
         }
-        let gone_res = self.note_gone(&peer, index, &id).await;
+        let gone_res = if let DeleteJobTarget::LiveContact(conv_gen) = target {
+            self.note_gone_by_id_for_gen(&peer, Some(index), &id, Some(conv_gen))
+                .await
+        } else {
+            Ok(())
+        };
         drop_res?;
         gone_res
-    }
-
-    /// Note in the history entry `index` of the chat with `peer` that its attachment `id` is
-    /// gone from the server, unless the entry is no longer that attachment's message, as the
-    /// chat was deleted, and maybe started again, meanwhile.
-    async fn note_gone(&self, peer: &PublicKey, index: u64, id: &[u8; 16]) -> Result<(), String> {
-        self.note_gone_by_id(peer, Some(index), id).await
     }
 
     /// Locate the history entry for attachment `id` (checking `hint_index` first, then scanning
@@ -6978,4 +7469,166 @@ async fn read(file: &web_sys::File, start: u64, end: u64) -> Result<Vec<u8>, Str
         .map_err(failed)?;
     let buffer = JsFuture::from(part.array_buffer()).await.map_err(failed)?;
     Ok(js_sys::Uint8Array::new(&buffer).to_vec())
+}
+
+#[cfg(all(test, target_arch = "wasm32"))]
+mod wasm_tests {
+    use super::*;
+    use crate::state::Ui;
+    use crate::vault::{AppState, DeferredRecord, HistoryEntry};
+    use wasm_bindgen_test::*;
+
+    struct FailingUploadVault;
+
+    impl VaultStore for FailingUploadVault {
+        async fn entry(&self, _: &PublicKey, _: u64) -> crate::vault::Result<Option<HistoryEntry>> {
+            Ok(None)
+        }
+        async fn content(
+            &self,
+            _: &PublicKey,
+            _: u64,
+            _: &HistoryEntry,
+        ) -> crate::vault::Result<Option<Kind>> {
+            Ok(None)
+        }
+        async fn save<'a>(
+            &self,
+            _: &AppState,
+            _: &DeferredRecord,
+            _: impl IntoIterator<Item = &'a (PublicKey, u64, HistoryEntry)>,
+            _: impl IntoIterator<Item = &'a (PublicKey, u64, Option<OutgoingRecord>)>,
+        ) -> crate::vault::Result<()> {
+            Ok(())
+        }
+        async fn history(
+            &self,
+            _: &PublicKey,
+            _: u64,
+            _: u64,
+        ) -> crate::vault::Result<Vec<(u64, HistoryEntry)>> {
+            Ok(Vec::new())
+        }
+        async fn file(&self, _: &PublicKey, _: u64) -> crate::vault::Result<Vec<u8>> {
+            Err(crate::vault::Error::Storage("unused".into()))
+        }
+        async fn outgoing(&self, _: &PublicKey, _: u64) -> crate::vault::Result<OutgoingRecord> {
+            Err(crate::vault::Error::Storage("unused".into()))
+        }
+        async fn put_chunk(
+            &self,
+            _: &PublicKey,
+            _: &[u8],
+            _: u32,
+            _: &[u8],
+        ) -> crate::vault::Result<()> {
+            Ok(())
+        }
+        async fn chunk(
+            &self,
+            _: &PublicKey,
+            _: &[u8],
+            _: u32,
+        ) -> crate::vault::Result<Option<Vec<u8>>> {
+            Ok(None)
+        }
+        async fn chunks_kept(&self, _: &PublicKey, _: &[u8]) -> crate::vault::Result<u32> {
+            Ok(0)
+        }
+        async fn save_upload(&self, _: &PublicKey, _: &PendingUpload) -> crate::vault::Result<()> {
+            Ok(())
+        }
+        async fn promote_upload<'a>(
+            &self,
+            _: &AppState,
+            _: &DeferredRecord,
+            _: &PublicKey,
+            _: &[u8],
+            _: Option<&PendingUpload>,
+            _: impl IntoIterator<Item = &'a (PublicKey, u64, HistoryEntry)>,
+            _: impl IntoIterator<Item = &'a (PublicKey, u64, Option<OutgoingRecord>)>,
+        ) -> crate::vault::Result<()> {
+            Ok(())
+        }
+        async fn forget_upload(&self, _: &PublicKey, _: &[u8]) -> crate::vault::Result<()> {
+            Ok(())
+        }
+        async fn upload(
+            &self,
+            _: &PublicKey,
+            _: &[u8],
+        ) -> crate::vault::Result<Option<PendingUpload>> {
+            Err(crate::vault::Error::Storage(
+                "injected pre-transfer vault.upload failure".into(),
+            ))
+        }
+        async fn uploads(
+            &self,
+            _: Option<&PublicKey>,
+        ) -> crate::vault::Result<Vec<(PublicKey, PendingUpload)>> {
+            Ok(Vec::new())
+        }
+        fn tracked_upload_checkpoints(
+            &self,
+            _: Option<&PublicKey>,
+        ) -> Vec<crate::vault::UploadCheckpoint> {
+            Vec::new()
+        }
+        async fn forget<'a>(
+            &self,
+            _: &AppState,
+            _: &DeferredRecord,
+            _: &PublicKey,
+            _: impl IntoIterator<Item = &'a (PublicKey, u64, HistoryEntry)>,
+            _: impl IntoIterator<Item = &'a (PublicKey, u64, Option<OutgoingRecord>)>,
+        ) -> crate::vault::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[wasm_bindgen_test]
+    async fn r39_wasm_start_waiting_uploads_spawn_preserves_polling_backoff_on_vault_failure() {
+        let _mount = leptos::mount::mount_to_body(|| ());
+        let server = "http://localhost".to_string();
+        let client = session::Client::new(Fetch::client(&server));
+        let inner = Inner::new(
+            FailingUploadVault,
+            server,
+            "localhost".into(),
+            AppState::default(),
+            client,
+            Vec::new(),
+            Vec::new(),
+            DeferredRecord::default(),
+        );
+        let eng = Engine::with_inner(Ui::new(), inner);
+        let peer = [0x42u8; 32];
+        let id = [0x43u8; 16];
+        let key = [0x44u8; attachment::KEY_LENGTH];
+        let parts = js_sys::Array::new();
+        parts.push(&js_sys::Uint8Array::from(&[1u8, 2, 3, 4][..]).into());
+        let file = web_sys::File::new_with_u8_array_sequence(&parts, "r39_wasm.bin")
+            .expect("construct browser File");
+        eng.uploads.insert_file(
+            (peer, id, attachment_key_hash(&key)),
+            ChunkSource::File(file),
+        );
+        eng.uploads.mark_paused_for_sign_in(peer, id);
+        let _ = eng.queue.take_wake();
+
+        // R38-P2-7 + R39-P3-5: Calling `start_waiting_uploads` on wasm32 spawns the background
+        // batch via `spawn_local` and MUST return `false` (no activity solely for spawning).
+        let started_any = eng.start_waiting_uploads().await;
+        assert!(
+            !started_any,
+            "R38-P2-7/R39-P3-5: wasm32 start_waiting_uploads must NOT report started_any = true on spawn_local"
+        );
+        // Yield so the spawned `resume_paused_for_sign_in_batch` task hits `FailingUploadVault::upload`
+        // and runs `finish_paused_sign_in_batch(..., false)`.
+        sleep(25).await;
+        assert!(
+            eng.uploads.start_waiting_needed() && !eng.queue.take_wake(),
+            "R38-P2-7/R39-P3-5: failed wasm32 paused batch must re-arm start_waiting_needed without calling wake()"
+        );
+    }
 }
