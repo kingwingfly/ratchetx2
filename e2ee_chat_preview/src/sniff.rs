@@ -332,41 +332,90 @@ pub fn sniff_isobmff(data: &[u8]) -> Option<MediaKind> {
     Some(MediaKind::Video("video/mp4"))
 }
 
-/// Parse one ISO BMFF box header at `offset` within `buf`, returning `(box_type, payload_start,
-/// box_end)`. Supports standard 32-bit sizes, 64-bit `largesize` (`size == 1`), and to-end boxes
-/// (`size == 0`) with checked arithmetic.
-fn next_mp4_box(buf: &[u8], offset: usize) -> Option<([u8; 4], usize, usize)> {
-    let header = buf.get(offset..offset.checked_add(8)?)?;
+/// Step outcome when parsing one ISO BMFF box header at `offset` within `buf` (`R48-P3-4`).
+enum Mp4BoxStep {
+    Box {
+        box_type: [u8; 4],
+        payload_start: usize,
+        box_end: usize,
+    },
+    /// Clean end-of-buffer (`offset == buf.len()`).
+    Eof,
+    /// Valid header of an `mdat` box whose declared size extends past `buf.len()` (supported for
+    /// fast-start MP4 prefixes where complete `moov` precedes truncated media data).
+    TruncatedMdat,
+    /// Malformed header, invalid box size, truncated non-`mdat` box, or trailing garbage bytes.
+    Malformed,
+}
+
+/// Parse one ISO BMFF box header at `offset` within `buf`. Supports standard 32-bit sizes,
+/// 64-bit `largesize` (`size == 1`), and to-end boxes (`size == 0`) with checked arithmetic.
+fn next_mp4_box_step(buf: &[u8], offset: usize) -> Mp4BoxStep {
+    if offset == buf.len() {
+        return Mp4BoxStep::Eof;
+    }
+    let Some(header_end) = offset.checked_add(8) else {
+        return Mp4BoxStep::Malformed;
+    };
+    let Some(header) = buf.get(offset..header_end) else {
+        return Mp4BoxStep::Malformed;
+    };
     let size32 = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
     let box_type = [header[4], header[5], header[6], header[7]];
-    let (payload_start, box_end) = if size32 == 1 {
-        let ext = buf.get(offset.checked_add(8)?..offset.checked_add(16)?)?;
+    let (payload_start, box_end_opt) = if size32 == 1 {
+        let Some(ext_end) = offset.checked_add(16) else {
+            return Mp4BoxStep::Malformed;
+        };
+        let Some(ext) = buf.get(header_end..ext_end) else {
+            return Mp4BoxStep::Malformed;
+        };
         let largesize = u64::from_be_bytes([
             ext[0], ext[1], ext[2], ext[3], ext[4], ext[5], ext[6], ext[7],
         ]);
         if largesize < 16 {
-            return None;
+            return Mp4BoxStep::Malformed;
         }
-        let size = usize::try_from(largesize).ok()?;
-        (offset.checked_add(16)?, offset.checked_add(size)?)
+        let end = usize::try_from(largesize)
+            .ok()
+            .and_then(|size| offset.checked_add(size));
+        (ext_end, end)
     } else if size32 == 0 {
-        (offset.checked_add(8)?, buf.len())
+        (header_end, Some(buf.len()))
     } else {
         if size32 < 8 {
-            return None;
+            return Mp4BoxStep::Malformed;
         }
-        (offset.checked_add(8)?, offset.checked_add(size32 as usize)?)
+        (header_end, offset.checked_add(size32 as usize))
     };
-    if box_end > buf.len() || box_end <= offset || payload_start > box_end {
-        return None;
+    let Some(box_end) = box_end_opt else {
+        return if &box_type == b"mdat" {
+            Mp4BoxStep::TruncatedMdat
+        } else {
+            Mp4BoxStep::Malformed
+        };
+    };
+    if box_end > buf.len() {
+        return if &box_type == b"mdat" {
+            Mp4BoxStep::TruncatedMdat
+        } else {
+            Mp4BoxStep::Malformed
+        };
     }
-    Some((box_type, payload_start, box_end))
+    if box_end <= offset || payload_start > box_end {
+        return Mp4BoxStep::Malformed;
+    }
+    Mp4BoxStep::Box {
+        box_type,
+        payload_start,
+        box_end,
+    }
 }
 
 /// Inspect bounded `moov` -> `trak` -> `mdia` -> `hdlr` track handlers in an ISO BMFF buffer and
 /// return `true` iff at least one `soun` track and zero `vide`/`pict` tracks are present, failing
-/// closed (`false` -> `video/mp4`) whenever any container walk stops early due to a box-count cap
-/// or malformed child box (`R46-P3-7`, `R47-P3-4`).
+/// closed (`false` -> `video/mp4`) whenever any container walk stops early due to a box-count cap,
+/// malformed top-level or child box, or truncated non-`mdat` box (`R46-P3-7`, `R47-P3-4`,
+/// `R48-P3-4`).
 fn isobmff_audio_only(data: &[u8]) -> bool {
     const MAX_TOP_BOXES: usize = 64;
     const MAX_MOOV_BOXES: usize = 128;
@@ -375,11 +424,19 @@ fn isobmff_audio_only(data: &[u8]) -> bool {
 
     let mut has_audio = false;
     let mut top_off = 0usize;
-    let mut top_exhausted = true;
     for _ in 0..MAX_TOP_BOXES {
-        let Some((box_type, payload_start, box_end)) = next_mp4_box(data, top_off) else {
-            top_exhausted = false;
-            break;
+        let (box_type, payload_start, box_end) = match next_mp4_box_step(data, top_off) {
+            Mp4BoxStep::Box {
+                box_type,
+                payload_start,
+                box_end,
+            } => (box_type, payload_start, box_end),
+            Mp4BoxStep::Eof => break,
+            Mp4BoxStep::TruncatedMdat => {
+                top_off = data.len();
+                break;
+            }
+            Mp4BoxStep::Malformed => return false,
         };
         top_off = box_end;
         if &box_type != b"moov" {
@@ -388,8 +445,14 @@ fn isobmff_audio_only(data: &[u8]) -> bool {
         let moov = &data[payload_start..box_end];
         let mut moov_off = 0usize;
         for _ in 0..MAX_MOOV_BOXES {
-            let Some((m_type, m_start, m_end)) = next_mp4_box(moov, moov_off) else {
-                break;
+            let (m_type, m_start, m_end) = match next_mp4_box_step(moov, moov_off) {
+                Mp4BoxStep::Box {
+                    box_type,
+                    payload_start,
+                    box_end,
+                } => (box_type, payload_start, box_end),
+                Mp4BoxStep::Eof => break,
+                Mp4BoxStep::TruncatedMdat | Mp4BoxStep::Malformed => return false,
             };
             moov_off = m_end;
             if &m_type != b"trak" {
@@ -398,8 +461,14 @@ fn isobmff_audio_only(data: &[u8]) -> bool {
             let trak = &moov[m_start..m_end];
             let mut trak_off = 0usize;
             for _ in 0..MAX_TRAK_BOXES {
-                let Some((t_type, t_start, t_end)) = next_mp4_box(trak, trak_off) else {
-                    break;
+                let (t_type, t_start, t_end) = match next_mp4_box_step(trak, trak_off) {
+                    Mp4BoxStep::Box {
+                        box_type,
+                        payload_start,
+                        box_end,
+                    } => (box_type, payload_start, box_end),
+                    Mp4BoxStep::Eof => break,
+                    Mp4BoxStep::TruncatedMdat | Mp4BoxStep::Malformed => return false,
                 };
                 trak_off = t_end;
                 if &t_type != b"mdia" {
@@ -408,8 +477,14 @@ fn isobmff_audio_only(data: &[u8]) -> bool {
                 let mdia = &trak[t_start..t_end];
                 let mut mdia_off = 0usize;
                 for _ in 0..MAX_MDIA_BOXES {
-                    let Some((d_type, d_start, d_end)) = next_mp4_box(mdia, mdia_off) else {
-                        break;
+                    let (d_type, d_start, d_end) = match next_mp4_box_step(mdia, mdia_off) {
+                        Mp4BoxStep::Box {
+                            box_type,
+                            payload_start,
+                            box_end,
+                        } => (box_type, payload_start, box_end),
+                        Mp4BoxStep::Eof => break,
+                        Mp4BoxStep::TruncatedMdat | Mp4BoxStep::Malformed => return false,
                     };
                     mdia_off = d_end;
                     if &d_type != b"hdlr" {
@@ -435,16 +510,16 @@ fn isobmff_audio_only(data: &[u8]) -> bool {
             return false;
         }
     }
-    if top_exhausted && top_off < data.len() {
+    if top_off != data.len() {
         return false;
     }
     has_audio
 }
 
-/// Walk bounded Ogg beginning-of-stream (`BOS`, `header_type & 0x02 != 0`) pages and return
-/// `true` if any BOS identification packet identifies a video codec OR if the bounded scan
-/// cannot confirm that all BOS pages ended cleanly (e.g. >16 BOS pages, 64 KiB cap exhausted, or
-/// truncated BOS header before reaching a non-BOS page) (`R46-P3-8`, `R47-P3-5`).
+/// Walk bounded Ogg beginning-of-stream (`BOS`, `header_type & 0x02 != 0`) pages strictly within
+/// the 64 KiB decision budget and return `true` if any BOS identification packet identifies a
+/// video codec OR if the bounded scan cannot confirm within 64 KiB and 16 BOS pages that all BOS
+/// pages ended cleanly (`R46-P3-8`, `R47-P3-5`, `R48-P3-5`).
 fn ogg_has_video_bos(data: &[u8]) -> bool {
     const MAX_OGG_BOS_PAGES: usize = 16;
     const MAX_OGG_SCAN_BYTES: usize = 65_536;
@@ -457,19 +532,17 @@ fn ogg_has_video_bos(data: &[u8]) -> bool {
             && slice[5] & 0x02 == 0
     };
 
-    let scan_limit = data.len().min(MAX_OGG_SCAN_BYTES);
+    let truncated = data.len() > MAX_OGG_SCAN_BYTES;
+    let bounded = &data[..data.len().min(MAX_OGG_SCAN_BYTES)];
     let mut offset = 0usize;
     for _ in 0..MAX_OGG_BOS_PAGES {
-        if offset == data.len() {
+        if offset == bounded.len() {
+            return truncated;
+        }
+        if is_non_bos_page_prefix(&bounded[offset..]) {
             return false;
         }
-        if is_non_bos_page_prefix(&data[offset..]) {
-            return false;
-        }
-        if offset >= scan_limit {
-            return true;
-        }
-        let Some(header) = data.get(offset..offset.saturating_add(27)) else {
+        let Some(header) = bounded.get(offset..offset.saturating_add(27)) else {
             return true;
         };
         if &header[0..4] != b"OggS" || header[4] != 0 {
@@ -489,12 +562,12 @@ fn ogg_has_video_bos(data: &[u8]) -> bool {
         else {
             return true;
         };
-        let Some(lacing) = data.get(offset + 27..body_start) else {
+        let Some(lacing) = bounded.get(offset + 27..body_start) else {
             return true;
         };
         let body_len: usize = lacing.iter().map(|&b| usize::from(b)).sum();
-        let body_end = body_start.saturating_add(body_len).min(data.len());
-        let payload = &data[body_start..body_end];
+        let body_end = body_start.saturating_add(body_len).min(bounded.len());
+        let payload = &bounded[body_start..body_end];
         if payload.starts_with(b"\x80theora")
             || payload.starts_with(b"BBCD")
             || payload.starts_with(b"KW-DIRAC")
@@ -508,12 +581,12 @@ fn ogg_has_video_bos(data: &[u8]) -> bool {
         let Some(next_offset) = body_start.checked_add(body_len) else {
             return true;
         };
-        if next_offset > data.len() || next_offset <= offset {
+        if next_offset > bounded.len() || next_offset <= offset {
             return true;
         }
         offset = next_offset;
     }
-    !(offset == data.len() || is_non_bos_page_prefix(&data[offset..]))
+    !((!truncated && offset == bounded.len()) || is_non_bos_page_prefix(&bounded[offset..]))
 }
 
 /// Sniff a basic web raster image (PNG, JPEG, GIF, WebP) from magic bytes. Never classifies SVG.
@@ -1366,6 +1439,116 @@ mod tests {
         assert_eq!(
             sniff_media("many_audio.ogg", &ogg_16_then_non_bos, TEST_SVG_MAX),
             Some(MediaKind::Audio("audio/ogg"))
+        );
+    }
+
+    #[test]
+    fn r48_mp4_malformed_top_box_and_ogg_64kib_budget() {
+        fn mp4_box(box_type: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(8 + payload.len());
+            out.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+            out.extend_from_slice(box_type);
+            out.extend_from_slice(payload);
+            out
+        }
+        fn hdlr_box(handler_type: &[u8; 4]) -> Vec<u8> {
+            let mut payload = Vec::with_capacity(25);
+            payload.extend_from_slice(&[0u8; 4]);
+            payload.extend_from_slice(&[0u8; 4]);
+            payload.extend_from_slice(handler_type);
+            payload.extend_from_slice(&[0u8; 12]);
+            payload.push(0);
+            mp4_box(b"hdlr", &payload)
+        }
+        fn trak_box(handler_type: &[u8; 4]) -> Vec<u8> {
+            let mdia = mp4_box(b"mdia", &hdlr_box(handler_type));
+            mp4_box(b"trak", &mdia)
+        }
+        fn large_ogg_bos_page(payload_len: usize) -> Vec<u8> {
+            let mut lacing = Vec::new();
+            let mut rem = payload_len;
+            while rem >= 255 {
+                lacing.push(255u8);
+                rem -= 255;
+            }
+            lacing.push(rem as u8);
+            let mut page = Vec::with_capacity(27 + lacing.len() + payload_len);
+            page.extend_from_slice(b"OggS");
+            page.push(0); // version
+            page.push(0x02); // BOS
+            page.extend_from_slice(&[0u8; 20]); // granule/serial/seq/crc
+            page.push(lacing.len() as u8);
+            page.extend_from_slice(&lacing);
+            let mut payload = vec![0u8; payload_len];
+            payload[..7].copy_from_slice(b"\x01vorbis");
+            page.extend_from_slice(&payload);
+            page
+        }
+
+        let mut ftyp_payload = Vec::new();
+        ftyp_payload.extend_from_slice(b"isom");
+        ftyp_payload.extend_from_slice(&512u32.to_be_bytes());
+        ftyp_payload.extend_from_slice(b"isomiso6iso2mp41");
+        let ftyp = mp4_box(b"ftyp", &ftyp_payload);
+
+        // 1. R48-P3-4: Generic `isom` MP4 with complete `moov(soun)` followed by a malformed
+        //    top-level box (`free` declaring size 4) MUST fail closed to `video/mp4`.
+        let mut malformed_top = ftyp.clone();
+        malformed_top.extend_from_slice(&mp4_box(b"moov", &trak_box(b"soun")));
+        malformed_top.extend_from_slice(&[0x00, 0x00, 0x00, 0x04, b'f', b'r', b'e', b'e']);
+        assert_eq!(
+            sniff_media("malformed_top.mp4", &malformed_top, TEST_SVG_MAX),
+            Some(MediaKind::Video("video/mp4"))
+        );
+
+        // Truncated non-`mdat` trailing box MUST also fail closed to `video/mp4`.
+        let mut truncated_free = ftyp.clone();
+        truncated_free.extend_from_slice(&mp4_box(b"moov", &trak_box(b"soun")));
+        truncated_free.extend_from_slice(&500u32.to_be_bytes());
+        truncated_free.extend_from_slice(b"free");
+        truncated_free.extend_from_slice(&[0u8; 16]);
+        assert_eq!(
+            sniff_media("truncated_free.mp4", &truncated_free, TEST_SVG_MAX),
+            Some(MediaKind::Video("video/mp4"))
+        );
+
+        // Valid fast-start audio-only MP4 with 64-bit `largesize` truncated `mdat` MUST remain
+        // `audio/mp4`.
+        let mut fast_start_64 = ftyp;
+        fast_start_64.extend_from_slice(&mp4_box(b"moov", &trak_box(b"soun")));
+        fast_start_64.extend_from_slice(&1u32.to_be_bytes());
+        fast_start_64.extend_from_slice(b"mdat");
+        fast_start_64.extend_from_slice(&1_000_000u64.to_be_bytes());
+        fast_start_64.extend_from_slice(&[0xAAu8; 32]);
+        assert_eq!(
+            sniff_media("faststart64.mp4", &fast_start_64, TEST_SVG_MAX),
+            Some(MediaKind::Audio("audio/mp4"))
+        );
+
+        // 2. R48-P3-5: Two BOS pages with 33,000-byte payloads place the next Ogg page header at
+        //    byte 66,314 (> 65,536). Changing the header beyond byte 65,536 MUST NOT change the
+        //    result — both non-BOS and BOS variants MUST fail safe to `video/ogg`.
+        let mut ogg_past_budget_non_bos = large_ogg_bos_page(33_000);
+        ogg_past_budget_non_bos.extend_from_slice(&large_ogg_bos_page(33_000));
+        assert!(ogg_past_budget_non_bos.len() > 65_536);
+        let mut ogg_past_budget_bos = ogg_past_budget_non_bos.clone();
+        let mut non_bos = minimal_ogg(b"comment");
+        non_bos[5] = 0x00;
+        ogg_past_budget_non_bos.extend_from_slice(&non_bos);
+        let mut bos = minimal_ogg(b"\x01vorbis");
+        bos[5] = 0x02;
+        ogg_past_budget_bos.extend_from_slice(&bos);
+        assert_eq!(
+            &ogg_past_budget_non_bos[..65_536],
+            &ogg_past_budget_bos[..65_536]
+        );
+        assert_eq!(
+            sniff_media("past_budget.ogg", &ogg_past_budget_non_bos, TEST_SVG_MAX),
+            Some(MediaKind::Video("video/ogg"))
+        );
+        assert_eq!(
+            sniff_media("past_budget_bos.ogg", &ogg_past_budget_bos, TEST_SVG_MAX),
+            Some(MediaKind::Video("video/ogg"))
         );
     }
 }

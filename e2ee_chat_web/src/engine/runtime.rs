@@ -112,9 +112,10 @@ pub(super) struct UploadRegistry {
     /// deleted-and-recreated) chats (`R37-P2-6`), keyed strictly by attachment ID so retries
     /// execute outside `Engine::inner` with zero vault/peer touches and wipe on teardown.
     detached_server_deletes: Rc<RefCell<HashMap<[u8; 16], DetachedServerDelete>>>,
-    /// Per-ID in-flight relay delete guard shared across foreground `finish_server_deletes` and
-    /// `Engine::sync()` delete loops so concurrent paths never issue duplicate RPCs (`R39-P3-2`).
-    active_server_deletes: RefCell<HashSet<[u8; 16]>>,
+    /// Per-ID in-flight relay delete guard shared across foreground `finish_server_deletes`,
+    /// `run_deleted_peer_server_deletes`, and `Engine::sync()` delete loops so concurrent paths
+    /// never issue duplicate RPCs (`R39-P3-2`, `R48-P3-1`).
+    active_server_deletes: Rc<RefCell<HashSet<[u8; 16]>>>,
 }
 
 impl UploadRegistry {
@@ -685,6 +686,10 @@ impl UploadRegistry {
         &self,
     ) -> Rc<RefCell<HashMap<[u8; 16], DetachedServerDelete>>> {
         self.detached_server_deletes.clone()
+    }
+
+    pub(super) fn active_server_deletes_handle(&self) -> Rc<RefCell<HashSet<[u8; 16]>>> {
+        self.active_server_deletes.clone()
     }
 
     pub(super) fn insert_detached_server_delete(&self, job: DetachedServerDelete) {

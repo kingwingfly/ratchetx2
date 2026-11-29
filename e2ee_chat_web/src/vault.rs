@@ -323,6 +323,31 @@ impl Drop for ZeroizingKind {
     }
 }
 
+/// Drop guard that wipes an owned [`HistoryEntry`] plaintext/key payload when dropped (`R48-P3-3`).
+pub struct ZeroizingHistoryEntry(Option<HistoryEntry>);
+
+impl ZeroizingHistoryEntry {
+    pub fn new(entry: HistoryEntry) -> Self {
+        Self(Some(entry))
+    }
+
+    pub fn as_ref(&self) -> Option<&HistoryEntry> {
+        self.0.as_ref()
+    }
+
+    pub fn take(&mut self) -> Option<HistoryEntry> {
+        self.0.take()
+    }
+}
+
+impl Drop for ZeroizingHistoryEntry {
+    fn drop(&mut self) {
+        if let Some(entry) = self.0.as_mut() {
+            entry.zeroize_secrets();
+        }
+    }
+}
+
 /// Serialize `kind` into a `Zeroizing<Vec<u8>>` temporary and compute its [`content_kind_digest`]
 /// so attachment pointer keys and plaintext are wiped immediately on drop (`R45-P3-3`).
 pub fn content_kind_digest_of(kind: &crate::content::Kind) -> Vec<u8> {
@@ -1859,6 +1884,14 @@ pub struct FileRecord {
     pub data: Vec<u8>,
 }
 
+impl Drop for FileRecord {
+    fn drop(&mut self) {
+        self.data.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for FileRecord {}
+
 /// A message telling a peer that this client deleted the chat, not pushed yet.
 #[derive(Clone, PartialEq, prost::Message)]
 #[prost(skip_debug)]
@@ -1946,43 +1979,51 @@ pub struct HistoryEntry {
 
 impl HistoryEntry {
     /// The entry without the bytes of its file, if any, which it notes, and the bytes.
-    pub(crate) fn without_file(&self) -> (Self, Option<Zeroizing<Vec<u8>>>) {
-        let mut entry = self.clone();
+    pub(crate) fn without_file(&self) -> (ZeroizingHistoryEntry, Option<Zeroizing<Vec<u8>>>) {
+        let mut entry = ZeroizingHistoryEntry::new(self.clone());
         let data = match entry
-            .content
+            .0
             .as_mut()
+            .and_then(|e| e.content.as_mut())
             .and_then(|content| content.kind.as_mut())
         {
             Some(Kind::File(file)) if !file.data.is_empty() => {
-                entry.media = preview::media_mime(&file.name, &file.mime, &file.data)
+                let media = preview::media_mime(&file.name, &file.mime, &file.data)
                     .unwrap_or_default()
                     .to_string();
-                entry.sort = preview::sort(&file.name, &file.mime, &file.data).into();
-                std::mem::take(&mut file.data)
+                let sort: i32 = preview::sort(&file.name, &file.mime, &file.data).into();
+                let data = std::mem::take(&mut file.data);
+                if let Some(e) = entry.0.as_mut() {
+                    e.media = media;
+                    e.sort = sort;
+                }
+                data
             }
             Some(Kind::Image(data)) if !data.is_empty() => {
-                entry.media = preview::media_mime("image", "", data)
+                let media = preview::media_mime("image", "", data)
                     .unwrap_or_default()
                     .to_string();
-                entry.sort = preview::sort("image", "", data).into();
-                std::mem::take(data)
+                let sort: i32 = preview::sort("image", "", data).into();
+                let data = std::mem::take(data);
+                if let Some(e) = entry.0.as_mut() {
+                    e.media = media;
+                    e.sort = sort;
+                }
+                data
             }
             _ => return (entry, None),
         };
-        entry.file = data.len() as u64;
+        if let Some(e) = entry.0.as_mut() {
+            e.file = data.len() as u64;
+        }
         (entry, Some(Zeroizing::new(data)))
     }
 
-    /// Wipe attachment key and embedded file plaintext bytes from this copy.
+    /// Wipe sensitive plaintext/key material (including `Kind::Hello.name`) from this copy
+    /// (`R48-P3-3`).
     pub fn zeroize_secrets(&mut self) {
         if let Some(kind) = self.content.as_mut().and_then(|c| c.kind.as_mut()) {
-            match kind {
-                Kind::Attachment(pointer) => pointer.zeroize(),
-                Kind::File(file) => file.data.zeroize(),
-                Kind::Image(data) => data.zeroize(),
-                Kind::Text(text) => text.zeroize(),
-                _ => {}
-            }
+            wipe_kind(kind);
         }
     }
 }
@@ -2309,7 +2350,12 @@ fn set_peer_chunk_bit(
     }
 }
 
-type PreparedEntry = (PublicKey, u64, HistoryEntry, Option<Zeroizing<Vec<u8>>>);
+type PreparedEntry = (
+    PublicKey,
+    u64,
+    ZeroizingHistoryEntry,
+    Option<Zeroizing<Vec<u8>>>,
+);
 
 impl Vault {
     /// Inspect the stored vault header pre-KDF to distinguish absent, compatible (v3),
@@ -2726,27 +2772,29 @@ impl Vault {
         entries: Vec<PreparedEntry>,
         peer_storage: &BTreeMap<PublicKey, PeerStorageIndex>,
     ) -> Result<()> {
-        for (peer, index, mut entry, data) in entries {
+        for (peer, index, entry, data) in entries {
             let conversation_gen = peer_conversation_gen(peer_storage, &peer);
             if let Some(data) = data {
                 let fkey = opaque_file_key(&self.keys.idb_mac_key, &peer, index);
-                let mut record = FileRecord {
+                let record = FileRecord {
                     data: data.to_vec(),
                 };
                 let sealed = self.seal_record(
                     &file_aad(&peer, index, self.record_epoch, conversation_gen),
                     &record,
                 )?;
-                record.data.zeroize();
+                drop(record);
                 store.put(&bytes(&sealed), Some(&fkey.as_str().into()))?;
             }
             let hkey = opaque_history_key(&self.keys.idb_mac_key, &peer, index);
-            let sealed_entry = self.seal_record(
-                &history_aad(&peer, index, self.record_epoch, conversation_gen),
-                &entry,
-            )?;
-            entry.zeroize_secrets();
-            store.put(&bytes(&sealed_entry), Some(&hkey.as_str().into()))?;
+            if let Some(entry_ref) = entry.as_ref() {
+                let sealed_entry = self.seal_record(
+                    &history_aad(&peer, index, self.record_epoch, conversation_gen),
+                    entry_ref,
+                )?;
+                drop(entry);
+                store.put(&bytes(&sealed_entry), Some(&hkey.as_str().into()))?;
+            }
         }
         Ok(())
     }
@@ -2773,7 +2821,7 @@ impl Vault {
         )
         .ok_or_else(|| Error::Corrupt(format!("file record {index} does not decrypt")))?;
         FileRecord::decode(record.as_slice())
-            .map(|record| Some(record.data))
+            .map(|mut record| Some(std::mem::take(&mut record.data)))
             .map_err(|e| Error::Corrupt(e.to_string()))
     }
 
@@ -3263,6 +3311,16 @@ impl Vault {
             .filter(|cp| peer.is_none_or(|p| cp.peer.as_slice() == p.as_slice()))
             .cloned()
             .collect()
+    }
+
+    /// Authenticated exclusive upper bound on history indices stored for `peer` inside
+    /// `peer_storage` (`R48-P2-16`), bounding recovery scans even if an isolated `ContactState`
+    /// carries an invalid `history_len = u64::MAX`.
+    pub fn history_upper_bound(&self, peer: &PublicKey) -> u64 {
+        self.peer_storage
+            .borrow()
+            .get(peer)
+            .map_or(0, |ps| ps.max_history_len)
     }
 
     /// The uploads kept, those not done, with the peers of their chats: those of the chat with

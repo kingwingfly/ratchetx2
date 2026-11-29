@@ -198,10 +198,12 @@ pub(super) enum FarewellMode {
 }
 
 /// One delivery receipt transition emitted by [`Contact::told`] alongside ownership evidence
-/// (`R46-P2-10`) so [`super::Inner::step`] validates the target `HistoryEntry` before mutating it.
+/// (`R46-P2-10`, `R48-P2-15`) so [`super::Inner::step`] validates the target `HistoryEntry`
+/// (including its known message clock when stamped) before mutating it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ReceiptStep {
     pub(super) history_index: u64,
+    pub(super) clock: u64,
     pub(super) step: Step,
     pub(super) attachment_id: Vec<u8>,
     pub(super) non_attachment: bool,
@@ -783,6 +785,7 @@ impl Contact {
             if was_read {
                 steps.push(ReceiptStep {
                     history_index: awaiting.history_index,
+                    clock: awaiting.place,
                     step: Step::Read,
                     attachment_id: Vec::new(),
                     non_attachment: !awaiting.attachment,
@@ -794,6 +797,7 @@ impl Contact {
             if was_downloaded {
                 steps.push(ReceiptStep {
                     history_index: awaiting.history_index,
+                    clock: awaiting.place,
                     step: Step::Downloaded,
                     attachment_id: Vec::new(),
                     non_attachment: !awaiting.attachment,
@@ -818,18 +822,24 @@ impl Contact {
                 return true;
             }
             self.state.read_by_peer = self.state.read_by_peer.max(outgoing.clock);
+            let effective_att_id = if outgoing.non_attachment {
+                Vec::new()
+            } else {
+                outgoing.attachment_id.clone()
+            };
             settled_outbox.push(SettledOutbox {
                 history_index: outgoing.history_index,
                 clock: outgoing.clock,
-                attachment_id: outgoing.attachment_id.clone(),
+                attachment_id: effective_att_id.clone(),
                 non_attachment: outgoing.non_attachment,
                 content_digest: outgoing.content_digest.clone(),
             });
             if was_read {
                 steps.push(ReceiptStep {
                     history_index: outgoing.history_index,
+                    clock: outgoing.clock,
                     step: Step::Read,
-                    attachment_id: outgoing.attachment_id.clone(),
+                    attachment_id: effective_att_id.clone(),
                     non_attachment: outgoing.non_attachment,
                     content_digest: outgoing.content_digest.clone(),
                     from_awaiting_attachment: None,
@@ -838,8 +848,9 @@ impl Contact {
             if was_downloaded {
                 steps.push(ReceiptStep {
                     history_index: outgoing.history_index,
+                    clock: outgoing.clock,
                     step: Step::Downloaded,
-                    attachment_id: outgoing.attachment_id.clone(),
+                    attachment_id: effective_att_id,
                     non_attachment: outgoing.non_attachment,
                     content_digest: outgoing.content_digest.clone(),
                     from_awaiting_attachment: None,
