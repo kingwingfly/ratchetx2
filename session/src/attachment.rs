@@ -25,9 +25,11 @@ use aes_gcm::{
 };
 use bytes::Bytes;
 use hkdf::Hkdf;
+/// Length of an attachment upload/delete token.
+pub use protocol::attachment::TOKEN_LENGTH;
 use protocol::attachment::{
     DeleteAttachmentRequest, GetChunkRequest, ID_LENGTH, LocalAttachments, MAX_CHUNK_SIZE,
-    MIN_CHUNK_SIZE, PutChunkRequest, TOKEN_LENGTH,
+    MIN_CHUNK_SIZE, PutChunkRequest,
 };
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;

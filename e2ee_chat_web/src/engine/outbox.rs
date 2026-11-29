@@ -462,10 +462,22 @@ impl<V: VaultStore> Engine<V> {
                                 Ok(Some(_)) => {
                                     match inner.vault.entry(peer, outgoing.history_index).await {
                                         _ if !self.is_live(vgen) => return Ok(false),
-                                        Ok(Some(_)) => None,
-                                        Ok(None) | Err(crate::vault::Error::Corrupt(_)) => {
-                                            Some(Ok(()))
+                                        Ok(Some(entry))
+                                            if entry.outgoing
+                                                && matches!(
+                                                    entry
+                                                        .content
+                                                        .as_ref()
+                                                        .and_then(|c| c.kind.as_ref()),
+                                                    Some(Kind::Attachment(ptr))
+                                                        if ptr.id.is_empty()
+                                                ) =>
+                                        {
+                                            None
                                         }
+                                        Ok(Some(_))
+                                        | Ok(None)
+                                        | Err(crate::vault::Error::Corrupt(_)) => Some(Ok(())),
                                         Err(e) => Some(Err(describe(&e))),
                                     }
                                 }
@@ -485,7 +497,7 @@ impl<V: VaultStore> Engine<V> {
                                         )
                                         .await
                                     {
-                                        Ok(()) => {
+                                        Ok(settled_slot) => {
                                             if !self.is_live(vgen) {
                                                 return Ok(false);
                                             }
@@ -496,7 +508,11 @@ impl<V: VaultStore> Engine<V> {
                                             });
                                             self.reconcile_waiting_upload_flags(inner);
                                             changed = true;
-                                            continue;
+                                            if settled_slot {
+                                                continue;
+                                            }
+                                            step = NextPush::Done;
+                                            break;
                                         }
                                         Err(e) => {
                                             result = Err(e);
@@ -527,9 +543,49 @@ impl<V: VaultStore> Engine<V> {
                     // orphaned multi-chunk uploads before publishing an unresumable pointer.
                     let mut first_dispatch_att_id: Option<[u8; 16]> = None;
                     let mut first_dispatch_needs_file = false;
+                    let mut defer_zero_guard = false;
                     if !outgoing.dispatched {
-                        first_dispatch_att_id =
+                        let explicit_outbox_att_id =
                             <[u8; 16]>::try_from(outgoing.attachment_id.as_slice()).ok();
+                        first_dispatch_att_id = explicit_outbox_att_id;
+                        // R42-P2-7: For empty-ID outbox items (including queued text), inspect any
+                        // unsealed `OutgoingRecord` BEFORE trusting `HistoryEntry` so a tampered
+                        // `HistoryEntry` attachment pointer/gone/expiry can never hijack or settle
+                        // a queued text message.
+                        let mut unsealed_proved_non_attachment = false;
+                        let mut unsealed_att_ptr: Option<crate::content::AttachmentPointer> = None;
+                        if explicit_outbox_att_id.is_none() && !outgoing.sealed {
+                            match inner.vault.outgoing(peer, outgoing.history_index).await {
+                                _ if !self.is_live(vgen) => return Ok(false),
+                                Ok(rec) => match Kind::from_bytes(&rec.content) {
+                                    Some(Kind::Attachment(ptr)) => {
+                                        if outgoing.content_digest.len() != 32
+                                            || crate::vault::content_kind_digest(&rec.content)
+                                                == outgoing.content_digest
+                                        {
+                                            if let Ok(att_id) =
+                                                <[u8; 16]>::try_from(ptr.id.as_slice())
+                                            {
+                                                first_dispatch_att_id = Some(att_id);
+                                                unsealed_att_ptr = Some(ptr);
+                                            } else {
+                                                unsealed_proved_non_attachment = true;
+                                            }
+                                        }
+                                    }
+                                    Some(_) => {
+                                        unsealed_proved_non_attachment = true;
+                                    }
+                                    None => {}
+                                },
+                                Err(crate::vault::Error::Corrupt(_)) => {}
+                                Err(e) => {
+                                    result = Err(describe(&e));
+                                    step = NextPush::Done;
+                                    break;
+                                }
+                            }
+                        }
                         let tracked_started: Vec<(crate::vault::UploadCheckpoint, [u8; 16])> =
                             inner
                                 .vault
@@ -548,7 +604,7 @@ impl<V: VaultStore> Engine<V> {
                                     }
                                 })
                                 .collect();
-                        if !tracked_started.is_empty() {
+                        if !tracked_started.is_empty() && !unsealed_proved_non_attachment {
                             let find_cp = |att_id: [u8; 16]| {
                                 tracked_started
                                     .iter()
@@ -556,12 +612,17 @@ impl<V: VaultStore> Engine<V> {
                                     .cloned()
                             };
                             let mut matched_cp = first_dispatch_att_id.and_then(find_cp);
-                            if matched_cp.is_none() {
+                            if matched_cp.is_none() && first_dispatch_att_id.is_none() {
                                 match inner.vault.entry(peer, outgoing.history_index).await {
                                     _ if !self.is_live(vgen) => return Ok(false),
                                     Ok(Some(entry)) => {
-                                        if let Some(Kind::Attachment(ptr)) =
-                                            entry.content.as_ref().and_then(|c| c.kind.as_ref())
+                                        if entry.outgoing
+                                            && let Some(kind @ Kind::Attachment(ptr)) =
+                                                entry.content.as_ref().and_then(|c| c.kind.as_ref())
+                                            && (outgoing.content_digest.len() != 32
+                                                || crate::vault::content_kind_digest(
+                                                    &kind.to_bytes(),
+                                                ) == outgoing.content_digest)
                                             && let Ok(att_id) =
                                                 <[u8; 16]>::try_from(ptr.id.as_slice())
                                         {
@@ -570,43 +631,14 @@ impl<V: VaultStore> Engine<V> {
                                         }
                                     }
                                     Ok(None) | Err(crate::vault::Error::Corrupt(_)) => {
-                                        // R14-P2-2 + R15-P2-9 + R16-P2-7: Inspect unsealed
-                                        // `OutgoingRecord` first; if it proves a non-attachment
-                                        // `Kind`, skip checkpoint fallback so an unrelated
-                                        // checkpoint can never collide with this head.
-                                        let mut proved_non_attachment = false;
-                                        if !outgoing.sealed {
-                                            match inner
-                                                .vault
-                                                .outgoing(peer, outgoing.history_index)
-                                                .await
-                                            {
-                                                _ if !self.is_live(vgen) => return Ok(false),
-                                                Ok(rec) => match Kind::from_bytes(&rec.content) {
-                                                    Some(Kind::Attachment(ptr)) => {
-                                                        if let Ok(att_id) =
-                                                            <[u8; 16]>::try_from(ptr.id.as_slice())
-                                                        {
-                                                            first_dispatch_att_id = Some(att_id);
-                                                            matched_cp = find_cp(att_id);
-                                                        } else {
-                                                            proved_non_attachment = true;
-                                                        }
-                                                    }
-                                                    Some(_) => {
-                                                        proved_non_attachment = true;
-                                                    }
-                                                    None => {}
-                                                },
-                                                Err(crate::vault::Error::Corrupt(_)) => {}
-                                                Err(e) => {
-                                                    result = Err(describe(&e));
-                                                    step = NextPush::Done;
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                        if matched_cp.is_none() && !proved_non_attachment {
+                                        // R14-P2-2 + R15-P2-9 + R16-P2-7 + R42-P2-5: Only fall back
+                                        // to index-based `checkpoint_matches_outbox` when neither
+                                        // `Outgoing.attachment_id` nor an unsealed `OutgoingRecord`
+                                        // already proved a different attachment ID or non-attachment.
+                                        if matched_cp.is_none()
+                                            && first_dispatch_att_id.is_none()
+                                            && !unsealed_proved_non_attachment
+                                        {
                                             matched_cp = tracked_started
                                                 .iter()
                                                 .find(|(cp, id)| {
@@ -865,104 +897,141 @@ impl<V: VaultStore> Engine<V> {
                                     }
                                 }
                                 if need_zero_guard {
-                                    step = NextPush::Done;
-                                    break;
+                                    // R42-P2-2: Defer breaking on `need_zero_guard` until AFTER
+                                    // the expiry/gone/deleted check below so expired or durably
+                                    // deleted 0-chunk attachments still settle cleanly.
+                                    defer_zero_guard = true;
                                 }
                             }
                         }
-                        // R17-P1-4 + R22-P2-11 + R23-P2-3: Check in-memory cancellation, durable
-                        // `ContactState.deleted_attachments` / `HistoryEntry.gone`, AND server-clock
-                        // expiry (`ptr.expires <= server_now`) before sealing or pushing any
-                        // un-dispatched attachment (even after reload once upload checkpoints are
-                        // gone).
-                        let server_now = inner.client.clock().now();
-                        let mut first_dispatch_entry_gone = false;
-                        let mut first_dispatch_att_expired = false;
-                        match inner.vault.entry(peer, outgoing.history_index).await {
-                            _ if !self.is_live(vgen) => return Ok(false),
-                            Ok(Some(entry)) => {
-                                first_dispatch_entry_gone = entry.gone;
-                                if let Some(Kind::Attachment(ptr)) =
-                                    entry.content.as_ref().and_then(|c| c.kind.as_ref())
-                                {
-                                    if ptr.expires > 0 && ptr.expires <= server_now {
-                                        first_dispatch_att_expired = true;
-                                    }
-                                    if first_dispatch_att_id.is_none()
-                                        && let Ok(att_id) = <[u8; 16]>::try_from(ptr.id.as_slice())
-                                    {
-                                        first_dispatch_att_id = Some(att_id);
-                                    }
-                                }
-                            }
-                            Ok(None) | Err(crate::vault::Error::Corrupt(_)) => {
-                                if !outgoing.sealed {
-                                    match inner.vault.outgoing(peer, outgoing.history_index).await {
-                                        _ if !self.is_live(vgen) => return Ok(false),
-                                        Ok(rec) => {
-                                            if let Some(Kind::Attachment(ptr)) =
-                                                Kind::from_bytes(&rec.content)
+                        // R17-P1-4 + R22-P2-11 + R23-P2-3 + R42-P2-7: Check in-memory
+                        // cancellation, durable `ContactState.deleted_attachments` /
+                        // `HistoryEntry.gone`, AND server-clock expiry (`ptr.expires <= server_now`)
+                        // before sealing or pushing any un-dispatched attachment (even after reload
+                        // once upload checkpoints are gone), NEVER trusting an unverified
+                        // `HistoryEntry` attachment pointer/gone flag for an empty-ID text message.
+                        if !unsealed_proved_non_attachment {
+                            let server_now = inner.client.clock().now();
+                            let mut first_dispatch_entry_gone = false;
+                            let mut first_dispatch_att_expired = unsealed_att_ptr
+                                .as_ref()
+                                .is_some_and(|ptr| ptr.expires > 0 && ptr.expires <= server_now);
+                            match inner.vault.entry(peer, outgoing.history_index).await {
+                                _ if !self.is_live(vgen) => return Ok(false),
+                                Ok(Some(entry)) => {
+                                    if let Some(expected_id) = first_dispatch_att_id {
+                                        match entry.content.as_ref().and_then(|c| c.kind.as_ref()) {
+                                            Some(Kind::Attachment(ptr))
+                                                if ptr.id.as_slice() == expected_id.as_slice() =>
                                             {
+                                                first_dispatch_entry_gone = entry.gone;
                                                 if ptr.expires > 0 && ptr.expires <= server_now {
                                                     first_dispatch_att_expired = true;
                                                 }
-                                                if first_dispatch_att_id.is_none()
-                                                    && let Ok(att_id) =
-                                                        <[u8; 16]>::try_from(ptr.id.as_slice())
-                                                {
-                                                    first_dispatch_att_id = Some(att_id);
-                                                }
                                             }
+                                            None => {
+                                                first_dispatch_entry_gone = entry.gone;
+                                            }
+                                            Some(_) => {}
                                         }
-                                        Err(crate::vault::Error::Corrupt(_)) => {}
-                                        Err(e) => {
-                                            result = Err(describe(&e));
-                                            step = NextPush::Done;
-                                            break;
+                                    } else if entry.outgoing
+                                        && let Some(kind @ Kind::Attachment(ptr)) =
+                                            entry.content.as_ref().and_then(|c| c.kind.as_ref())
+                                        && outgoing.content_digest.len() == 32
+                                        && crate::vault::content_kind_digest(&kind.to_bytes())
+                                            == outgoing.content_digest
+                                    {
+                                        first_dispatch_entry_gone = entry.gone;
+                                        if ptr.expires > 0 && ptr.expires <= server_now {
+                                            first_dispatch_att_expired = true;
+                                        }
+                                        if let Ok(att_id) = <[u8; 16]>::try_from(ptr.id.as_slice())
+                                        {
+                                            first_dispatch_att_id = Some(att_id);
                                         }
                                     }
                                 }
-                            }
-                            Err(e) => {
-                                result = Err(describe(&e));
-                                step = NextPush::Done;
-                                break;
-                            }
-                        }
-                        if first_dispatch_att_id.is_some_and(|id| self.is_cancelled(&id)) {
-                            step = NextPush::Done;
-                            break;
-                        }
-                        let durably_deleted = first_dispatch_entry_gone
-                            || first_dispatch_att_expired
-                            || first_dispatch_att_id.is_some_and(|id| {
-                                inner
-                                    .contacts
-                                    .iter()
-                                    .any(|c| c.peer == *peer && c.is_attachment_deleted(&id))
-                            });
-                        if durably_deleted {
-                            match self
-                                .settle_gone_undispatched_outbox(
-                                    vgen,
-                                    inner,
-                                    peer,
-                                    outgoing.history_index,
-                                    first_dispatch_att_id,
-                                )
-                                .await
-                            {
-                                Ok(true) => {
-                                    changed = true;
-                                    continue;
+                                Ok(None) | Err(crate::vault::Error::Corrupt(_)) => {
+                                    if !outgoing.sealed && unsealed_att_ptr.is_none() {
+                                        match inner
+                                            .vault
+                                            .outgoing(peer, outgoing.history_index)
+                                            .await
+                                        {
+                                            _ if !self.is_live(vgen) => return Ok(false),
+                                            Ok(rec) => {
+                                                if let Some(Kind::Attachment(ptr)) =
+                                                    Kind::from_bytes(&rec.content)
+                                                    && first_dispatch_att_id.is_none_or(|id| {
+                                                        ptr.id.as_slice() == id.as_slice()
+                                                    })
+                                                {
+                                                    if ptr.expires > 0 && ptr.expires <= server_now
+                                                    {
+                                                        first_dispatch_att_expired = true;
+                                                    }
+                                                    if first_dispatch_att_id.is_none()
+                                                        && let Ok(att_id) =
+                                                            <[u8; 16]>::try_from(ptr.id.as_slice())
+                                                    {
+                                                        first_dispatch_att_id = Some(att_id);
+                                                    }
+                                                }
+                                            }
+                                            Err(crate::vault::Error::Corrupt(_)) => {}
+                                            Err(e) => {
+                                                result = Err(describe(&e));
+                                                step = NextPush::Done;
+                                                break;
+                                            }
+                                        }
+                                    }
                                 }
-                                Ok(false) => return Ok(false),
                                 Err(e) => {
-                                    result = Err(e);
+                                    result = Err(describe(&e));
                                     step = NextPush::Done;
                                     break;
                                 }
                             }
+                            if first_dispatch_att_id.is_some_and(|id| self.is_cancelled(&id)) {
+                                step = NextPush::Done;
+                                break;
+                            }
+                            let durably_deleted = first_dispatch_entry_gone
+                                || first_dispatch_att_expired
+                                || first_dispatch_att_id.is_some_and(|id| {
+                                    inner
+                                        .contacts
+                                        .iter()
+                                        .any(|c| c.peer == *peer && c.is_attachment_deleted(&id))
+                                });
+                            if durably_deleted {
+                                match self
+                                    .settle_gone_undispatched_outbox(
+                                        vgen,
+                                        inner,
+                                        peer,
+                                        outgoing.history_index,
+                                        first_dispatch_att_id,
+                                    )
+                                    .await
+                                {
+                                    Ok(true) => {
+                                        changed = true;
+                                        continue;
+                                    }
+                                    Ok(false) => return Ok(false),
+                                    Err(e) => {
+                                        result = Err(e);
+                                        step = NextPush::Done;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if defer_zero_guard {
+                            step = NextPush::Done;
+                            break;
                         }
                     }
                     if !outgoing.sealed {
@@ -2724,16 +2793,17 @@ impl<V: VaultStore> Engine<V> {
                 Err(e) => return Err(describe(&e)),
             }
         }
-        let (del_key, mut recovered_pointer) =
-            if outgoing_digest_ok && outgoing_key.is_some() && !history_digest_ok {
-                (outgoing_key.clone(), outgoing_ptr.clone())
-            } else if history_key.is_some() {
-                (history_key.clone(), history_ptr.clone())
-            } else if outgoing_key.is_some() {
-                (outgoing_key.clone(), outgoing_ptr.clone())
-            } else {
-                (initial_del_key.clone(), None)
-            };
+        let prefer_recovered_pointer =
+            outgoing_digest_ok && outgoing_key.is_some() && !history_digest_ok;
+        let (del_key, mut recovered_pointer) = if prefer_recovered_pointer {
+            (outgoing_key.clone(), outgoing_ptr.clone())
+        } else if history_key.is_some() {
+            (history_key.clone(), history_ptr.clone())
+        } else if outgoing_key.is_some() {
+            (outgoing_key.clone(), outgoing_ptr.clone())
+        } else {
+            (initial_del_key.clone(), None)
+        };
         if name.is_empty() {
             if let Some(ref ptr) = recovered_pointer
                 && !ptr.name.is_empty()
@@ -2766,10 +2836,11 @@ impl<V: VaultStore> Engine<V> {
                 fallback_delete_keys.push(cand);
             }
         }
-        // R36-P2-5 + R37-P2-5: When we recovered a delete key for server cleanup, keep the upload
-        // checkpoint in IndexedDB AND persist the recovered `AttachmentPointer` into the failed
-        // `HistoryEntry` (if missing/corrupt) so deleting `OutgoingRecord` never loses the sole
-        // surviving copy of `del_key` across reload if the relay returns 503.
+        // R36-P2-5 + R37-P2-5 + R42-P3-3: When we recovered a delete key for server cleanup, keep
+        // the upload checkpoint in IndexedDB AND persist the recovered `AttachmentPointer` into
+        // the failed `HistoryEntry` (healing corrupt 32-byte keys too when `OutgoingRecord` matched
+        // `content_digest`) so deleting `OutgoingRecord` never loses the sole working `del_key`
+        // across reload if the relay returns 503.
         let forget_now = del_key.is_none();
         if !forget_now
             && recovered_pointer.is_none()
@@ -2794,6 +2865,8 @@ impl<V: VaultStore> Engine<V> {
             forget_now,
             false,
             recovered_pointer,
+            prefer_recovered_pointer,
+            None,
             &fallback_delete_keys,
         )
         .await?;
@@ -4404,6 +4477,17 @@ impl<V: VaultStore> Inner<V> {
             }
             Err(e) => return Err(describe(&e)),
         };
+        // R42-P2-5: Backfill `outgoing.attachment_id` from unsealed `OutgoingRecord` plaintext
+        // before sealing so subsequent flush iterations (and post-reload recovery) never fall back
+        // to an unrelated `UPLOAD_STATE_ANNOUNCED` checkpoint at the same `history_index`.
+        let backfill_att_id = if attachment_id.is_empty() {
+            match Kind::from_bytes(&content) {
+                Some(Kind::Attachment(ptr)) if ptr.id.len() == 16 => Some(ptr.id.clone()),
+                _ => None,
+            }
+        } else {
+            None
+        };
         self.with_contact_tx(peer, async |inner| {
             let contact = inner
                 .contact(peer)
@@ -4430,6 +4514,11 @@ impl<V: VaultStore> Inner<V> {
             contact.state.clock = clock;
             let outgoing = &mut contact.state.outbox[next];
             (outgoing.sealed, outgoing.clock, outgoing.dispatched) = (true, clock, false);
+            if outgoing.attachment_id.is_empty()
+                && let Some(ref att_id) = backfill_att_id
+            {
+                outgoing.attachment_id = att_id.clone();
+            }
             let record = OutgoingRecord::sealed(sealed, &session_id);
             inner
                 .save_with(&[], &[(*peer, index, Some(record))])
@@ -5316,17 +5405,18 @@ impl RequeueOutcome {
                 entry_matches_expected_attachment_id(e, &id, false, expected_digest)
             })
         });
-        // R41-P2-6: When no independent `outbox_att_id` binds this slot (e.g. unread `Awaiting`),
-        // verify `content_digest` BEFORE evaluating `entry.gone`, `ptr.expires`, or
-        // `pending_gone_ids` so a tampered `HistoryEntry` attachment pointer cannot trigger
-        // immediate forgetting or persist its ID into a `Failed` row for post-reload cleanup.
+        // R41-P2-6 + R42-P2-9: When no independent `outbox_att_id` binds this slot (e.g. unread
+        // `Awaiting`), verify `content_digest` (and reject unavailable `content.is_none()`, such
+        // as an `entry.file > 0` row whose separate file is missing/corrupt) BEFORE evaluating
+        // `entry.gone`, `ptr.expires`, or `pending_gone_ids` so an unverified raw `HistoryEntry`
+        // attachment pointer cannot survive in a `Failed` row, cancel an upload, or stage tag 25.
         let content_bytes = content.as_ref().map(Kind::to_bytes);
         let digest_ok = content_bytes.as_ref().is_some_and(|bytes| {
             expected_digest.len() == 32
                 && crate::vault::content_kind_digest(bytes) == expected_digest
         });
         let unconfirmed_digest_reject_pre =
-            outbox_att_id.is_none() && content.is_some() && !digest_ok;
+            outbox_att_id.is_none() && (content.is_none() || !digest_ok);
         let excluded_gone_att_id = if unconfirmed_digest_reject_pre {
             None
         } else {

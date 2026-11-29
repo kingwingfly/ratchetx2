@@ -58,6 +58,14 @@ mod worker {
         Ok(out)
     }
 
+    fn is_shared_array_buffer(value: &JsValue) -> bool {
+        js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("SharedArrayBuffer"))
+            .ok()
+            .filter(JsValue::is_function)
+            .is_some()
+            && value.is_instance_of::<js_sys::SharedArrayBuffer>()
+    }
+
     fn wipe_js_buffer(value: JsValue) {
         match value.dyn_into::<Uint8Array>() {
             Ok(view) => {
@@ -67,15 +75,20 @@ mod worker {
                 if let Ok(ab) = value.clone().dyn_into::<js_sys::ArrayBuffer>() {
                     let view = Uint8Array::new(&ab);
                     view.fill(0, 0, view.length());
+                } else if is_shared_array_buffer(&value) {
+                    // R42-P3-7: Wipe bare `SharedArrayBuffer` values when exposed by the runtime.
+                    let view = Uint8Array::new(&value);
+                    view.fill(0, 0, view.length());
                 } else if js_sys::ArrayBuffer::is_view(&value) {
-                    // R41-P3-6: Wipe any other `ArrayBufferView` (`DataView`, `Uint16Array`,
-                    // `Int8Array`, etc.) across its exact `[byteOffset .. byteOffset + byteLength]`
+                    // R41-P3-6 + R42-P3-7: Wipe any other `ArrayBufferView` (`DataView`,
+                    // `Uint16Array`, `Int8Array`, etc.) backed by either `ArrayBuffer` or
+                    // `SharedArrayBuffer` across its exact `[byteOffset .. byteOffset + byteLength]`
                     // range before rejecting malformed frames.
                     if let (Ok(buf), Ok(off), Ok(len)) = (
                         js_sys::Reflect::get(&value, &JsValue::from_str("buffer")),
                         js_sys::Reflect::get(&value, &JsValue::from_str("byteOffset")),
                         js_sys::Reflect::get(&value, &JsValue::from_str("byteLength")),
-                    ) && let Ok(ab) = buf.dyn_into::<js_sys::ArrayBuffer>()
+                    ) && buf.is_object()
                         && let (Some(off), Some(len)) = (off.as_f64(), len.as_f64())
                         && off.is_finite()
                         && len.is_finite()
@@ -85,7 +98,7 @@ mod worker {
                         && len <= f64::from(u32::MAX)
                     {
                         let view = Uint8Array::new_with_byte_offset_and_length(
-                            &ab, off as u32, len as u32,
+                            &buf, off as u32, len as u32,
                         );
                         view.fill(0, 0, view.length());
                     }

@@ -544,6 +544,10 @@ async fn password(mut request: Request, env: &Env) -> Result<Response> {
             given.as_deref().map(Vec::as_slice),
         )
     });
+    // R42-P3-6: Wipe and drop submitted password bytes and server password secret immediately
+    // after verification so neither remains live across the wrong-password throttling delay.
+    drop(given);
+    drop(password);
     match outcome {
         PasswordAttemptOutcome::RateLimited => {
             return rate_limited_response();

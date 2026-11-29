@@ -989,9 +989,11 @@ impl<V: VaultStore> Engine<V> {
         if !self.is_live(vgen) {
             return false;
         }
-        // R38-P2-4: Flush durable `AppState.pending_attachment_deletes` (staged atomically on
-        // permanent refusal/drop so a relay 503 + reload never strands already-completed blobs
-        // whose `PendingUpload` was already forgotten) outside `Engine::inner`.
+        // R38-P2-4 + R42-P2-11 + R42-P3-1 + R42-P3-4: Flush durable
+        // `AppState.pending_attachment_deletes` (staged atomically on permanent refusal/drop/cancel
+        // so a relay 503 + reload never strands blobs whose `PendingUpload` was already forgotten)
+        // outside `Engine::inner`, honoring `upload_token` and ALL valid 32-byte keys across `key`
+        // and `extra_keys` even if primary `del.key` is missing/corrupt.
         let durable_deletes: Vec<(PublicKey, super::attachments::ServerDeleteJob)> = {
             let guard = self.lock_inner().await;
             if !self.is_live(vgen) {
@@ -1010,9 +1012,21 @@ impl<V: VaultStore> Engine<V> {
                         {
                             return None;
                         }
-                        let key = super::attachments::copy_zeroizing_array::<
-                            { session::attachment::KEY_LENGTH },
-                        >(&del.key)?;
+                        let mut all_keys = Vec::new();
+                        for raw_key in std::iter::once(&del.key).chain(del.extra_keys.iter()) {
+                            if let Some(k) = super::attachments::copy_zeroizing_array::<
+                                { session::attachment::KEY_LENGTH },
+                            >(raw_key)
+                            {
+                                super::attachments::push_unique_delete_key(&mut all_keys, k);
+                            }
+                        }
+                        let upload_token = super::attachments::copy_zeroizing_array::<
+                            { session::attachment::TOKEN_LENGTH },
+                        >(&del.upload_token);
+                        if upload_token.is_none() && all_keys.is_empty() {
+                            return None;
+                        }
                         let (peer, target, history_index, forget_after_delete) = if let Ok(peer) =
                             PublicKey::try_from(del.peer.as_slice())
                         {
@@ -1049,32 +1063,37 @@ impl<V: VaultStore> Engine<V> {
                                 false,
                             )
                         };
-                        let mut job =
-                            super::attachments::ServerDeleteJob::for_durable_pending_delete(
+                        let job = if let Some(token) = upload_token {
+                            super::attachments::ServerDeleteJob::for_durable_pending_cancel(
                                 inner.server.clone(),
                                 id,
                                 history_index,
                                 target,
-                                key,
+                                token,
+                                all_keys,
                                 forget_after_delete,
-                            );
-                        for extra in &del.extra_keys {
-                            if let Some(ek) = super::attachments::copy_zeroizing_array::<
-                                { session::attachment::KEY_LENGTH },
-                            >(extra)
-                                && !job
-                                    .fallback_delete_keys
-                                    .iter()
-                                    .any(|existing| existing.as_slice() == ek.as_slice())
-                            {
-                                job.fallback_delete_keys.push(ek);
-                            }
-                        }
+                            )
+                        } else {
+                            let primary = all_keys.remove(0);
+                            let mut job =
+                                super::attachments::ServerDeleteJob::for_durable_pending_delete(
+                                    inner.server.clone(),
+                                    id,
+                                    history_index,
+                                    target,
+                                    primary,
+                                    forget_after_delete,
+                                );
+                            job.fallback_delete_keys = all_keys;
+                            job
+                        };
                         Some((peer, job))
                     })
                     .collect()
             })
         };
+        let mut loop2_attempted_ids: std::collections::HashSet<[u8; 16]> =
+            std::collections::HashSet::new();
         for (del_peer, job) in durable_deletes {
             if !self.is_live(vgen) {
                 return false;
@@ -1093,7 +1112,7 @@ impl<V: VaultStore> Engine<V> {
             let _running = scopeguard::guard(job.id, |id| {
                 self.uploads.stop_running(&id);
             });
-            attempted_server_deletes.insert(job.id);
+            loop2_attempted_ids.insert(job.id);
             let res = self
                 .finish_server_delete_one_inner(&del_peer, &job, false, false)
                 .await;
@@ -1142,12 +1161,38 @@ impl<V: VaultStore> Engine<V> {
                     return false;
                 }
                 if res.note_gone_ok && local_cleanup_ok {
-                    let _ = self
-                        .clear_durable_pending_attachment_delete(vgen, &job.id)
-                        .await;
+                    let peer_scope = match job.target {
+                        super::attachments::DeleteJobTarget::LiveContact(_)
+                        | super::attachments::DeleteJobTarget::IsolatedContact(_) => {
+                            Some(&del_peer)
+                        }
+                        super::attachments::DeleteJobTarget::Orphan => {
+                            (del_peer != [0u8; 32]).then_some(&del_peer)
+                        }
+                    };
+                    if res.deleted_on_server {
+                        let _ = self
+                            .clear_durable_pending_attachment_delete(vgen, peer_scope, &job.id)
+                            .await;
+                    } else {
+                        // R42-P2-3: Remove ONLY credentials rejected with `ErrorKind::Protocol` so
+                        // concurrently staged working keys/tokens are never erased.
+                        let _ = self
+                            .remove_durable_pending_attachment_delete_credentials(
+                                vgen,
+                                peer_scope,
+                                &job.id,
+                                &res.rejected_keys,
+                                res.rejected_upload_token
+                                    .as_deref()
+                                    .map(<[u8; session::attachment::TOKEN_LENGTH]>::as_slice),
+                            )
+                            .await;
+                    }
                 }
             }
         }
+        attempted_server_deletes.extend(loop2_attempted_ids);
         if !self.is_live(vgen) {
             return false;
         }

@@ -728,6 +728,32 @@ fn content_length_exceeds_limit(header: Option<&str>, limit: usize) -> bool {
     parse_content_length(header).is_some_and(|len| len > limit as u64)
 }
 
+const BODY_SLAB_BYTES: usize = 64 << 10;
+
+fn push_into_slabs(
+    slabs: &mut Vec<protocol::Zeroizing<Vec<u8>>>,
+    chunk: protocol::Zeroizing<Vec<u8>>,
+    slab_cap: usize,
+) {
+    let mut rem = chunk.as_slice();
+    if let Some(last) = slabs.last_mut() {
+        let spare = last.capacity().saturating_sub(last.len());
+        if spare > 0 {
+            let take = spare.min(rem.len());
+            last.extend_from_slice(&rem[..take]);
+            rem = &rem[take..];
+        }
+    }
+    while !rem.is_empty() {
+        let mut slab = protocol::Zeroizing::new(Vec::with_capacity(slab_cap));
+        let take = slab_cap.min(rem.len());
+        slab.extend_from_slice(&rem[..take]);
+        slabs.push(slab);
+        rem = &rem[take..];
+    }
+    drop(chunk);
+}
+
 async fn read_body_stream<S, E>(
     stream: S,
     limit: usize,
@@ -737,10 +763,13 @@ where
     S: Stream<Item = std::result::Result<Vec<u8>, E>>,
 {
     let mut stream = std::pin::pin!(stream);
-    // R41-P3-4: Hold every incoming chunk in `Zeroizing<Vec<u8>>` and assemble once into an
-    // exact-capacity `Zeroizing<Vec<u8>>` (zero-copy for single-chunk requests) so neither growth
-    // reallocations nor stream/size errors leave plaintext token/password copies behind on heap.
-    let mut chunks: Vec<protocol::Zeroizing<Vec<u8>>> = Vec::new();
+    // R41-P3-4 + R42-P2-13: Hold every incoming chunk in `Zeroizing<Vec<u8>>` and coalesce
+    // multi-chunk streams into bounded 64 KiB fixed-capacity `Zeroizing<Vec<u8>>` slabs so
+    // fragmented streams cannot accumulate per-fragment heap allocations and neither growth
+    // reallocations nor stream/size errors leave plaintext copies behind on the heap.
+    let slab_cap = BODY_SLAB_BYTES.min(limit).max(1);
+    let mut first_chunk: Option<protocol::Zeroizing<Vec<u8>>> = None;
+    let mut slabs: Vec<protocol::Zeroizing<Vec<u8>>> = Vec::new();
     let mut total_len = 0usize;
     while let Some(chunk) = stream.next().await {
         let chunk = protocol::Zeroizing::new(chunk?);
@@ -751,21 +780,32 @@ where
             return Ok(None);
         }
         total_len = next_len;
-        if !chunk.is_empty() {
-            chunks.push(chunk);
+        if chunk.is_empty() {
+            continue;
         }
+        if slabs.is_empty() && first_chunk.is_none() {
+            first_chunk = Some(chunk);
+            continue;
+        }
+        if let Some(first) = first_chunk.take() {
+            push_into_slabs(&mut slabs, first, slab_cap);
+        }
+        push_into_slabs(&mut slabs, chunk, slab_cap);
     }
-    if chunks.is_empty() {
+    if total_len == 0 {
         return Ok(Some(protocol::Zeroizing::new(Vec::new())));
     }
-    if chunks.len() == 1 {
-        return Ok(chunks.pop());
+    if let Some(only) = first_chunk {
+        return Ok(Some(only));
+    }
+    if slabs.len() == 1 && slabs[0].capacity() <= total_len.saturating_mul(2) {
+        return Ok(slabs.pop());
     }
     let mut body = protocol::Zeroizing::new(Vec::with_capacity(total_len));
-    for chunk in &chunks {
-        body.extend_from_slice(chunk);
+    for slab in slabs.drain(..) {
+        body.extend_from_slice(&slab);
+        drop(slab);
     }
-    drop(chunks);
     Ok(Some(body))
 }
 
@@ -1160,6 +1200,29 @@ pub(crate) mod tests {
             .await
             .unwrap();
             assert_eq!(oversized, None);
+
+            // R42-P2-13: Highly fragmented 1-byte chunk stream spanning multiple 64 KiB slabs
+            // coalesces without accumulating per-fragment allocations and matches exact bytes.
+            let frag_len = BODY_SLAB_BYTES + 4096;
+            let expected: Vec<u8> = (0..frag_len).map(|i| (i % 251) as u8).collect();
+            let fragmented = read_body_stream(
+                stream::iter(expected.iter().copied().map(|b| Ok::<_, ()>(vec![b]))),
+                frag_len,
+                0,
+            )
+            .await
+            .unwrap()
+            .expect("within limit");
+            assert_eq!(fragmented.as_slice(), expected.as_slice());
+
+            let frag_over = read_body_stream(
+                stream::iter((0..=frag_len).map(|i| Ok::<_, ()>(vec![(i % 251) as u8]))),
+                frag_len,
+                0,
+            )
+            .await
+            .unwrap();
+            assert_eq!(frag_over, None);
         });
     }
 

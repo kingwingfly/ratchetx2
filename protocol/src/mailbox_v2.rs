@@ -615,12 +615,19 @@ mod server {
                     Ok(mut buf) => zeroize::Zeroize::zeroize(buf.as_mut()),
                     Err(mut shared_token) => {
                         if !shared_token.is_empty() {
-                            if !message.header.is_empty() {
-                                message.header = Bytes::copy_from_slice(&message.header);
-                            }
-                            if !message.content.is_empty() {
-                                message.content = Bytes::copy_from_slice(&message.content);
-                            }
+                            // R42-P2-12: Replace empty slices too so a 0-length `Bytes` view
+                            // sliced from a shared `Bytes::from_owner` cannot pin the backing
+                            // buffer across `append_idempotent().await`.
+                            message.header = if message.header.is_empty() {
+                                Bytes::new()
+                            } else {
+                                Bytes::copy_from_slice(&message.header)
+                            };
+                            message.content = if message.content.is_empty() {
+                                Bytes::new()
+                            } else {
+                                Bytes::copy_from_slice(&message.content)
+                            };
                         }
                         crate::zeroize_bytes(&mut shared_token);
                     }
@@ -1466,16 +1473,113 @@ mod server {
 
         #[tokio::test]
         async fn push_v2_detaches_shared_owned_bytes_and_wipes_write_token() {
-            // R41-P2-1: Owned-`Bytes` prost decoding of `PushV2Request` shares one backing buffer
-            // between `write_token` and `message.{header,content}`. `push_v2` must detach
-            // `header`/`content` before wiping `write_token` so `ZeroizingBuffer::drop` runs
-            // immediately and stored messages do not pin the raw request buffer.
+            use std::sync::atomic::{AtomicBool, Ordering};
+
+            // R41-P2-1 + R42-P2-12: Owned-`Bytes` prost decoding (or shared `Bytes::from_owner`
+            // slicing, including 0-length views!) shares one backing buffer between `write_token`
+            // and `message.{header,content}`. `push_v2` must detach BOTH non-empty and empty
+            // slices before wiping `write_token` so the backing owner is ALREADY dropped and
+            // zeroized before `append_idempotent` even begins.
+            struct DropProbeOwner {
+                buf: Vec<u8>,
+                dropped: Arc<AtomicBool>,
+            }
+            impl AsRef<[u8]> for DropProbeOwner {
+                fn as_ref(&self) -> &[u8] {
+                    &self.buf
+                }
+            }
+            impl Drop for DropProbeOwner {
+                fn drop(&mut self) {
+                    zeroize::Zeroize::zeroize(&mut self.buf);
+                    self.dropped.store(true, Ordering::SeqCst);
+                }
+            }
+
+            #[derive(Clone)]
+            struct ProbeStore {
+                inner: SharedStore,
+                expect_dropped: Arc<std::sync::Mutex<Option<Arc<AtomicBool>>>>,
+            }
+            impl LocalIdempotentMailboxStore for ProbeStore {
+                async fn append_idempotent(
+                    &self,
+                    recipient: &PublicKey,
+                    token_hash: &[u8; 32],
+                    header: Bytes,
+                    content: Bytes,
+                    initial_message: Option<Bytes>,
+                    client_message_id: Option<[u8; 16]>,
+                ) -> storage::Result<u64> {
+                    if let Some(flag) = self.expect_dropped.lock().unwrap().as_ref() {
+                        assert!(
+                            flag.load(Ordering::SeqCst),
+                            "backing owner holding plaintext write_token must already be dropped before append_idempotent"
+                        );
+                    }
+                    self.inner
+                        .append_idempotent(
+                            recipient,
+                            token_hash,
+                            header,
+                            content,
+                            initial_message,
+                            client_message_id,
+                        )
+                        .await
+                }
+                async fn read_mailbox(
+                    &self,
+                    recipient: &PublicKey,
+                    after_sequence: u64,
+                    limit: u32,
+                    max_size: usize,
+                    ack_up_to_sequence: u64,
+                ) -> storage::Result<MailboxPage> {
+                    self.inner
+                        .read_mailbox(
+                            recipient,
+                            after_sequence,
+                            limit,
+                            max_size,
+                            ack_up_to_sequence,
+                        )
+                        .await
+                }
+                async fn ack_messages(
+                    &self,
+                    recipient: &PublicKey,
+                    up_to_sequence: u64,
+                ) -> storage::Result<u64> {
+                    self.inner.ack_messages(recipient, up_to_sequence).await
+                }
+                async fn register_write_token(
+                    &self,
+                    record: RegisterWriteTokenRecord,
+                ) -> storage::Result<()> {
+                    self.inner.register_write_token(record).await
+                }
+                async fn revoke_write_token(
+                    &self,
+                    record: RevokeWriteTokenRecord,
+                ) -> storage::Result<u32> {
+                    self.inner.revoke_write_token(record).await
+                }
+            }
+
             let raw_store = Arc::new(MemoryStore::default());
             let bob = XEdDSAPrivateKey::generate();
             let bob_pk = bob.compute_public_key().to_bytes();
             let now = now_millis();
             register_identity(&raw_store, bob_pk).await;
-            let srv = MailboxV2Server::new(SharedStore(raw_store), "relay.example");
+            let expect_dropped = Arc::new(std::sync::Mutex::new(None));
+            let srv = MailboxV2Server::new(
+                ProbeStore {
+                    inner: SharedStore(raw_store),
+                    expect_dropped: expect_dropped.clone(),
+                },
+                "relay.example",
+            );
             let slot = [0x31u8; PEER_SLOT_ID_LENGTH];
             let raw_token = [0x77u8; WRITE_TOKEN_LENGTH];
             let token_hash = <[u8; WRITE_TOKEN_HASH_LENGTH]>::from(Sha256::digest(raw_token));
@@ -1494,7 +1598,7 @@ mod server {
             let header_bytes = vec![0xAAu8; 32];
             let content_bytes = vec![0xBBu8; 64];
             let encoded = PushV2Request {
-                recipient: Bytes::copy_from_slice(&bob.compute_public_key().to_bytes()),
+                recipient: Bytes::copy_from_slice(&bob_pk),
                 message: Some(EncryptedMessage {
                     header: Bytes::from(header_bytes.clone()),
                     content: Bytes::from(content_bytes.clone()),
@@ -1506,22 +1610,74 @@ mod server {
             .encode_to_vec();
 
             // Case 1: Worker path via `protocol::zeroizing_bytes` (`Bytes::from_owner`).
-            let req_z = PushV2Request::decode(crate::zeroizing_bytes(encoded)).unwrap();
+            let req_z = PushV2Request::decode(crate::zeroizing_bytes(encoded.clone())).unwrap();
             let pushed = srv.push_v2(req_z).await.unwrap();
             assert_eq!(pushed.sequence, 1);
+
+            // Case 2: Non-empty shared `Bytes::from_owner` — owner MUST be dropped before `append_idempotent`.
+            let dropped2 = Arc::new(AtomicBool::new(false));
+            *expect_dropped.lock().unwrap() = Some(dropped2.clone());
+            let mut encoded2 = PushV2Request {
+                recipient: Bytes::copy_from_slice(&bob_pk),
+                message: Some(EncryptedMessage {
+                    header: Bytes::from(header_bytes.clone()),
+                    content: Bytes::from(content_bytes.clone()),
+                }),
+                initial_message: None,
+                client_message_id: Bytes::copy_from_slice(&[0x56u8; CLIENT_MESSAGE_ID_LENGTH]),
+                write_token: Bytes::copy_from_slice(&raw_token),
+            }
+            .encode_to_vec();
+            let owner2 = Bytes::from_owner(DropProbeOwner {
+                buf: std::mem::take(&mut encoded2),
+                dropped: dropped2.clone(),
+            });
+            let req2 = PushV2Request::decode(owner2).unwrap();
+            assert!(!dropped2.load(Ordering::SeqCst));
+            let pushed2 = srv.push_v2(req2).await.unwrap();
+            assert_eq!(pushed2.sequence, 2);
+            assert!(dropped2.load(Ordering::SeqCst));
+
+            // Case 3: Empty `header` view sliced from the SAME `Bytes::from_owner` as `write_token`
+            // (and non-empty `content` from it too) — owner MUST STILL drop before `append_idempotent`.
+            let dropped3 = Arc::new(AtomicBool::new(false));
+            *expect_dropped.lock().unwrap() = Some(dropped3.clone());
+            let mut raw3 = Vec::new();
+            raw3.extend_from_slice(&raw_token);
+            raw3.extend_from_slice(&content_bytes);
+            let owner3 = Bytes::from_owner(DropProbeOwner {
+                buf: raw3,
+                dropped: dropped3.clone(),
+            });
+            let empty_shared_header = owner3.slice(0..0);
+            let shared_token = owner3.slice(0..WRITE_TOKEN_LENGTH);
+            let shared_content = owner3.slice(WRITE_TOKEN_LENGTH..);
+            drop(owner3);
+            let req3 = PushV2Request {
+                recipient: Bytes::copy_from_slice(&bob_pk),
+                message: Some(EncryptedMessage {
+                    header: empty_shared_header,
+                    content: shared_content,
+                }),
+                initial_message: None,
+                client_message_id: Bytes::copy_from_slice(&[0x57u8; CLIENT_MESSAGE_ID_LENGTH]),
+                write_token: shared_token,
+            };
+            assert!(!dropped3.load(Ordering::SeqCst));
+            let pushed3 = srv.push_v2(req3).await.unwrap();
+            assert_eq!(pushed3.sequence, 3);
+            assert!(dropped3.load(Ordering::SeqCst));
+
             let fetched = srv
                 .fetch_signed(
                     FetchSignedRequest::sign(&bob, "relay.example", 0, 10, 0, 0, now).unwrap(),
                 )
                 .await
                 .unwrap();
-            assert_eq!(fetched.messages.len(), 1);
+            assert_eq!(fetched.messages.len(), 3);
             let msg = fetched.messages[0].message.clone().unwrap();
             assert_eq!(msg.header.as_ref(), header_bytes.as_slice());
             assert_eq!(msg.content.as_ref(), content_bytes.as_slice());
-            // Drop `srv` and `fetched` so `msg.header`/`msg.content` are uniquely owned;
-            // `try_into_mut().is_ok()` proves they were detached from `ZeroizingBuffer` (which
-            // therefore already dropped and zeroized `write_token` during `push_v2`).
             drop(fetched);
             drop(srv);
             assert!(msg.header.try_into_mut().is_ok());

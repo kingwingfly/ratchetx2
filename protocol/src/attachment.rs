@@ -290,8 +290,14 @@ mod server {
             match owned_token.try_into_mut() {
                 Ok(mut buf) => zeroize::Zeroize::zeroize(buf.as_mut()),
                 Err(mut shared_token) => {
-                    if !shared_token.is_empty() && !data.is_empty() {
-                        data = Bytes::copy_from_slice(&data);
+                    if !shared_token.is_empty() {
+                        // R42-P2-12: Replace empty slices too so a 0-length `Bytes` view sliced
+                        // from a shared `Bytes::from_owner` cannot pin the backing buffer.
+                        data = if data.is_empty() {
+                            Bytes::new()
+                        } else {
+                            Bytes::copy_from_slice(&data)
+                        };
                     }
                     crate::zeroize_bytes(&mut shared_token);
                 }
@@ -901,6 +907,46 @@ mod server {
             let req2 = PutChunkRequest::decode(owned_body).unwrap();
             assert!(req2.upload_token.clone().try_into_mut().is_err());
             srv2.put_chunk(req2).await.unwrap();
+
+            // Case 3 (R42-P2-12): Empty `data` view sliced from the SAME `Bytes::from_owner` as
+            // `upload_token` must still drop and zeroize the backing owner before any store await.
+            use std::sync::{
+                Arc,
+                atomic::{AtomicBool, Ordering},
+            };
+            struct DropProbeOwner {
+                buf: Vec<u8>,
+                dropped: Arc<AtomicBool>,
+            }
+            impl AsRef<[u8]> for DropProbeOwner {
+                fn as_ref(&self) -> &[u8] {
+                    &self.buf
+                }
+            }
+            impl Drop for DropProbeOwner {
+                fn drop(&mut self) {
+                    zeroize::Zeroize::zeroize(&mut self.buf);
+                    self.dropped.store(true, Ordering::SeqCst);
+                }
+            }
+            let dropped = Arc::new(AtomicBool::new(false));
+            let owner = Bytes::from_owner(DropProbeOwner {
+                buf: start2.upload_token.to_vec(),
+                dropped: dropped.clone(),
+            });
+            let empty_shared_data = owner.slice(0..0);
+            let shared_token = owner.clone();
+            drop(owner);
+            let req3 = PutChunkRequest {
+                id: start2.id.clone(),
+                index: 0,
+                data: empty_shared_data,
+                upload_token: shared_token,
+            };
+            assert!(!dropped.load(Ordering::SeqCst));
+            let err = srv2.put_chunk(req3).await.unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::Malformed);
+            assert!(dropped.load(Ordering::SeqCst));
         }
     }
 }

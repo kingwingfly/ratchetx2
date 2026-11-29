@@ -912,6 +912,10 @@ pub struct PendingAttachmentDelete {
     /// never overwrites an existing working credential (`R41-P2-8`).
     #[prost(bytes = "vec", repeated, tag = "6")]
     pub extra_keys: Vec<Vec<u8>>,
+    /// Optional 16-byte relay upload token preserved for durable `CancelUpload` cleanup when an
+    /// incomplete upload is cancelled before relay confirmation (`R42-P2-11`).
+    #[prost(bytes = "vec", tag = "7")]
+    pub upload_token: Vec<u8>,
 }
 
 impl fmt::Debug for PendingAttachmentDelete {
@@ -920,6 +924,7 @@ impl fmt::Debug for PendingAttachmentDelete {
             .field("id_len", &self.id.len())
             .field("key", &"<redacted>")
             .field("extra_keys_len", &self.extra_keys.len())
+            .field("upload_token", &"<redacted>")
             .field("peer_len", &self.peer.len())
             .field("conversation_gen", &self.conversation_gen)
             .field("history_index", &self.history_index)
@@ -933,6 +938,7 @@ impl PendingAttachmentDelete {
         for k in &mut self.extra_keys {
             k.zeroize();
         }
+        self.upload_token.zeroize();
     }
 }
 
@@ -3766,11 +3772,13 @@ mod tests {
             conversation_gen: 7,
             history_index: Some(3),
             extra_keys: vec![vec![0xEF; 32]],
+            upload_token: vec![0xF0; 16],
         };
         requires_wipe_on_drop(&pending_del);
         let pdbg = format!("{pending_del:?}");
         assert!(!pdbg.contains("238")); // 0xEE
         assert!(!pdbg.contains("239")); // 0xEF
+        assert!(!pdbg.contains("240")); // 0xF0
         assert!(pdbg.contains("<redacted>"));
     }
 

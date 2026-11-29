@@ -232,7 +232,9 @@ pub fn sniff_isobmff(data: &[u8]) -> Option<MediaKind> {
         let large_size = u64::from_be_bytes([
             data[8], data[9], data[10], data[11], data[12], data[13], data[14], data[15],
         ]);
-        if large_size < 24 {
+        // R42-P3-8: Compatible brands are 4-byte entries, so declared `ftyp` size minus the
+        // 24-byte extended header+major+minor prefix must be 4-byte aligned.
+        if large_size < 24 || !(large_size - 24).is_multiple_of(4) {
             return None;
         }
         let ftyp_end = usize::try_from(large_size)
@@ -246,8 +248,9 @@ pub fn sniff_isobmff(data: &[u8]) -> Option<MediaKind> {
         };
         (&data[16..20], compat)
     } else {
-        // R40-P3-2: A valid 32-bit `ftyp` box (size != 0) requires at least 8B header + 4B major + 4B minor.
-        if box_size != 0 && box_size < 16 {
+        // R40-P3-2 + R42-P3-8: A valid 32-bit `ftyp` box (size != 0) requires at least 16 bytes
+        // (8B header + 4B major + 4B minor) and a 4-byte-aligned compatible-brand payload.
+        if box_size != 0 && (box_size < 16 || !(box_size - 16).is_multiple_of(4)) {
             return None;
         }
         let ftyp_end = if box_size == 0 {
@@ -737,6 +740,38 @@ mod tests {
         assert_eq!(
             sniff_media("ext_missing_minor.m4a", &ext_missing_minor, TEST_SVG_MAX),
             None
+        );
+        // R42-P3-8: Compatible brands are 4-byte entries; unaligned declared `ftyp` sizes must be
+        // rejected while truncated prefixes with a valid 4-byte-aligned declared size still match.
+        assert_eq!(
+            sniff_media(
+                "odd_size_17.m4a",
+                b"\0\0\0\x11ftypM4A \0\0\0\0x",
+                TEST_SVG_MAX
+            ),
+            None
+        );
+        assert_eq!(
+            sniff_media(
+                "odd_size_18.mp4",
+                b"\0\0\0\x12ftypisom\0\0\0\0xx",
+                TEST_SVG_MAX
+            ),
+            None
+        );
+        let mut ext_odd = Vec::new();
+        ext_odd.extend_from_slice(&1u32.to_be_bytes());
+        ext_odd.extend_from_slice(b"ftyp");
+        ext_odd.extend_from_slice(&25u64.to_be_bytes());
+        ext_odd.extend_from_slice(b"M4A \0\0\0\0x");
+        assert_eq!(sniff_media("ext_odd.m4a", &ext_odd, TEST_SVG_MAX), None);
+        assert_eq!(
+            sniff_media(
+                "partial_aligned.m4a",
+                b"\0\0\0\x1cftypM4A \0\0\0\0is",
+                TEST_SVG_MAX
+            ),
+            Some(MediaKind::Audio("audio/mp4"))
         );
         // Plain text starting with "M4A " or containing "moov"/"mdat" must not false-positive.
         assert_eq!(
