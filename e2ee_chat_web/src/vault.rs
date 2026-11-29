@@ -282,12 +282,15 @@ pub fn wipe_kind(kind: &mut crate::content::Kind) {
             contact.key.zeroize();
             contact.name.zeroize();
         }
-        crate::content::Kind::Hello(_) | crate::content::Kind::Deleted(_) => {}
+        crate::content::Kind::Hello(hello) => {
+            hello.name.zeroize();
+        }
+        crate::content::Kind::Deleted(_) => {}
     }
 }
 
 /// Drop guard that wipes an owned [`crate::content::Kind`] plaintext payload when dropped
-/// (`R46-P3-5`).
+/// (`R46-P3-5`, `R47-P3-2`).
 pub struct ZeroizingKind(Option<crate::content::Kind>);
 
 impl ZeroizingKind {
@@ -295,8 +298,16 @@ impl ZeroizingKind {
         Self(Some(kind))
     }
 
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        crate::content::Kind::from_bytes(bytes).map(Self::new)
+    }
+
     pub fn as_ref(&self) -> Option<&crate::content::Kind> {
         self.0.as_ref()
+    }
+
+    pub fn as_mut(&mut self) -> Option<&mut crate::content::Kind> {
+        self.0.as_mut()
     }
 
     pub fn take(&mut self) -> Option<crate::content::Kind> {

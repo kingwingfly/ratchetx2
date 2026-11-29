@@ -950,25 +950,47 @@ impl<V: VaultStore> Engine<V> {
         // cleanup via `DropLocalOnly` with zero extra relay RPCs.
         let mut confirmed_deleted_ids: std::collections::HashSet<[u8; 16]> =
             std::collections::HashSet::new();
-        for (del_peer, mut job) in self.uploads.take_pending_server_deletes() {
+        // R47-P3-3: Run relay-RPC delete jobs deterministically BEFORE `DropLocalOnly` jobs so a
+        // confirmed deletion in Loop 1 immediately upgrades cross-peer `DropLocalOnly` jobs in the
+        // same pass regardless of `HashMap` iteration order.
+        let mut pending_server_deletes = self.uploads.take_pending_server_deletes();
+        pending_server_deletes.sort_by_key(|(_, job)| {
+            matches!(
+                job.kind,
+                super::attachments::ServerDeleteKind::DropLocalOnly { .. }
+            )
+        });
+        for (del_peer, mut job) in pending_server_deletes {
             if !self.is_live(vgen) {
                 return false;
             }
-            if confirmed_deleted_ids.contains(&job.id)
-                && !matches!(
-                    job.kind,
-                    super::attachments::ServerDeleteKind::DropLocalOnly { .. }
-                )
+            // R47-P3-3: Check `confirmed_deleted_ids` independently of `DropLocalOnly` so a
+            // cross-peer `DropLocalOnly` job upgrades `clear_durable = true` (preserving
+            // `needs_note_gone`) and executes immediately instead of falling through into
+            // `attempted_server_deletes` and requeuing without executing.
+            if confirmed_deleted_ids.contains(&job.id) {
+                match &mut job.kind {
+                    super::attachments::ServerDeleteKind::DropLocalOnly {
+                        clear_durable, ..
+                    } => {
+                        *clear_durable = true;
+                    }
+                    _ => {
+                        job.kind = super::attachments::ServerDeleteKind::DropLocalOnly {
+                            clear_durable: true,
+                            needs_note_gone: matches!(
+                                job.target,
+                                super::attachments::DeleteJobTarget::LiveContact(_)
+                                    | super::attachments::DeleteJobTarget::IsolatedContact(_)
+                            ),
+                        };
+                    }
+                }
+            } else if !matches!(
+                job.kind,
+                super::attachments::ServerDeleteKind::DropLocalOnly { .. }
+            ) && attempted_server_deletes.contains(&job.id)
             {
-                job.kind = super::attachments::ServerDeleteKind::DropLocalOnly {
-                    clear_durable: true,
-                    needs_note_gone: matches!(
-                        job.target,
-                        super::attachments::DeleteJobTarget::LiveContact(_)
-                            | super::attachments::DeleteJobTarget::IsolatedContact(_)
-                    ),
-                };
-            } else if attempted_server_deletes.contains(&job.id) {
                 self.requeue_or_detach_server_delete(vgen, del_peer, job)
                     .await;
                 continue;
@@ -978,7 +1000,12 @@ impl<V: VaultStore> Engine<V> {
                     .await;
                 continue;
             }
-            attempted_server_deletes.insert(job.id);
+            if !matches!(
+                job.kind,
+                super::attachments::ServerDeleteKind::DropLocalOnly { .. }
+            ) {
+                attempted_server_deletes.insert(job.id);
+            }
             let _del_guard = scopeguard::guard(job.id, |id| {
                 self.uploads.end_server_delete(&id);
             });
@@ -1367,6 +1394,11 @@ impl<V: VaultStore> Engine<V> {
         for detached in self.uploads.take_detached_server_deletes() {
             if !self.is_live(vgen) {
                 return false;
+            }
+            // R47-P3-3: Drop any detached server delete whose ID was already confirmed deleted
+            // in Loop 1 or Loop 2 instead of re-enqueueing it for a redundant relay RPC next sync.
+            if confirmed_deleted_ids.contains(&detached.id) {
+                continue;
             }
             if attempted_server_deletes.contains(&detached.id)
                 || !self.uploads.try_begin_server_delete(detached.id)
@@ -3004,11 +3036,38 @@ impl<V: VaultStore> Engine<V> {
                             }
                         }
                     }
-                    let mut settled_non_attachments = Vec::new();
+                    // R47-P2-9: Validate each `settled_item` against `changed[history_index]`
+                    // using `entry_matches_settled_outbox` before mutating `entry.place` /
+                    // `content.clock` or deriving `is_attachment`, and prune tentative `awaiting`
+                    // strictly by `(history_index, clock)` so a colliding message's `Awaiting`
+                    // entry at a different `place` is never removed.
+                    let mut settled_non_attachments: Vec<(u64, u64)> = Vec::new();
                     for settled_item in &settled {
                         let history_index = settled_item.history_index;
                         let clock = settled_item.clock;
-                        if let Some(entry) = changed.get_mut(&history_index) {
+                        let matches_changed = if let Some(entry) = changed.get(&history_index) {
+                            match inner
+                                .entry_matches_settled_outbox(peer, entry, settled_item)
+                                .await
+                            {
+                                Ok(m) => m,
+                                Err(e) => {
+                                    rollback_mailbox_page(
+                                        inner,
+                                        client_snapshot,
+                                        contact_snapshots,
+                                        saved_envelopes,
+                                        saved_carried_ts,
+                                        Some(saved_isolated_contacts),
+                                        saved_pending_deletes,
+                                    )?;
+                                    return Err(describe(&e));
+                                }
+                            }
+                        } else {
+                            false
+                        };
+                        if matches_changed && let Some(entry) = changed.get_mut(&history_index) {
                             if entry.place == 0 {
                                 entry.place = clock;
                                 entry.content.get_or_insert_default().clock = clock;
@@ -3018,23 +3077,26 @@ impl<V: VaultStore> Engine<V> {
                                 Some(Kind::Attachment(_))
                             );
                             if !is_attachment {
-                                settled_non_attachments.push(history_index);
+                                settled_non_attachments.push((history_index, clock));
                             }
                         } else if settled_item.attachment_id.len() != 16 {
-                            // R46-P2-10: Ownership validation rejected an unrelated row at
-                            // `history_index` (or no history row existed) and the settled item
-                            // lacked a concrete 16-byte attachment ID; prune tentative `awaiting`.
-                            settled_non_attachments.push(history_index);
+                            settled_non_attachments.push((history_index, clock));
                         }
-                        all_outbox_updates.push((*peer, history_index, None));
+                        if inner.contact(peer).is_none_or(|c| {
+                            !c.state
+                                .outbox
+                                .iter()
+                                .any(|o| o.history_index == history_index)
+                        }) {
+                            all_outbox_updates.push((*peer, history_index, None));
+                        }
                     }
                     if !settled_non_attachments.is_empty()
                         && let Some(contact) = inner.contact(peer)
                     {
-                        contact
-                            .state
-                            .awaiting
-                            .retain(|a| !settled_non_attachments.contains(&a.history_index));
+                        contact.state.awaiting.retain(|a| {
+                            !settled_non_attachments.contains(&(a.history_index, a.place))
+                        });
                     }
                     if deleted || needs_new_session(inner, peer) {
                         let pending_gone_ids = inner
@@ -3694,11 +3756,36 @@ impl<V: VaultStore> Engine<V> {
                     }
                 }
             }
-            let mut settled_non_attachments = Vec::new();
+            // R47-P2-9: Validate each `settled_item` against `changed[history_index]` using
+            // `entry_matches_settled_outbox` and prune tentative `awaiting` strictly by
+            // `(history_index, clock)`.
+            let mut settled_non_attachments: Vec<(u64, u64)> = Vec::new();
             for settled_item in &settled {
                 let history_index = settled_item.history_index;
                 let clock = settled_item.clock;
-                if let Some(entry) = changed.get_mut(&history_index) {
+                let matches_changed = if let Some(entry) = changed.get(&history_index) {
+                    match inner
+                        .entry_matches_settled_outbox(peer, entry, settled_item)
+                        .await
+                    {
+                        Ok(m) => m,
+                        Err(e) => {
+                            rollback_mailbox_page(
+                                inner,
+                                client_snapshot,
+                                contact_snapshots,
+                                saved_envelopes,
+                                saved_carried_ts,
+                                None,
+                                saved_pending_deletes,
+                            )?;
+                            return Err(describe(&e));
+                        }
+                    }
+                } else {
+                    false
+                };
+                if matches_changed && let Some(entry) = changed.get_mut(&history_index) {
                     if entry.place == 0 {
                         entry.place = clock;
                         entry.content.get_or_insert_default().clock = clock;
@@ -3708,12 +3795,19 @@ impl<V: VaultStore> Engine<V> {
                         Some(Kind::Attachment(_))
                     );
                     if !is_attachment {
-                        settled_non_attachments.push(history_index);
+                        settled_non_attachments.push((history_index, clock));
                     }
                 } else if settled_item.attachment_id.len() != 16 {
-                    settled_non_attachments.push(history_index);
+                    settled_non_attachments.push((history_index, clock));
                 }
-                all_outbox_updates.push((*peer, history_index, None));
+                if inner.contact(peer).is_none_or(|c| {
+                    !c.state
+                        .outbox
+                        .iter()
+                        .any(|o| o.history_index == history_index)
+                }) {
+                    all_outbox_updates.push((*peer, history_index, None));
+                }
             }
             if !settled_non_attachments.is_empty()
                 && let Some(contact) = inner.contact(peer)
@@ -3721,7 +3815,7 @@ impl<V: VaultStore> Engine<V> {
                 contact
                     .state
                     .awaiting
-                    .retain(|a| !settled_non_attachments.contains(&a.history_index));
+                    .retain(|a| !settled_non_attachments.contains(&(a.history_index, a.place)));
             }
             if deleted || needs_new_session(inner, peer) {
                 let pending_gone_ids = inner

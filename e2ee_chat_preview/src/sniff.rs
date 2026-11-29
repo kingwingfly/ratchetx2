@@ -364,8 +364,9 @@ fn next_mp4_box(buf: &[u8], offset: usize) -> Option<([u8; 4], usize, usize)> {
 }
 
 /// Inspect bounded `moov` -> `trak` -> `mdia` -> `hdlr` track handlers in an ISO BMFF buffer and
-/// return `true` iff at least one `soun` track and zero `vide`/`pict` tracks are present
-/// (`R46-P3-7`).
+/// return `true` iff at least one `soun` track and zero `vide`/`pict` tracks are present, failing
+/// closed (`false` -> `video/mp4`) whenever any container walk stops early due to a box-count cap
+/// or malformed child box (`R46-P3-7`, `R47-P3-4`).
 fn isobmff_audio_only(data: &[u8]) -> bool {
     const MAX_TOP_BOXES: usize = 64;
     const MAX_MOOV_BOXES: usize = 128;
@@ -374,8 +375,10 @@ fn isobmff_audio_only(data: &[u8]) -> bool {
 
     let mut has_audio = false;
     let mut top_off = 0usize;
+    let mut top_exhausted = true;
     for _ in 0..MAX_TOP_BOXES {
         let Some((box_type, payload_start, box_end)) = next_mp4_box(data, top_off) else {
+            top_exhausted = false;
             break;
         };
         top_off = box_end;
@@ -420,43 +423,74 @@ fn isobmff_audio_only(data: &[u8]) -> bool {
                         _ => {}
                     }
                 }
+                if mdia_off != mdia.len() {
+                    return false;
+                }
+            }
+            if trak_off != trak.len() {
+                return false;
             }
         }
+        if moov_off != moov.len() {
+            return false;
+        }
+    }
+    if top_exhausted && top_off < data.len() {
+        return false;
     }
     has_audio
 }
 
 /// Walk bounded Ogg beginning-of-stream (`BOS`, `header_type & 0x02 != 0`) pages and return
-/// `true` if any BOS identification packet identifies a video codec (`R46-P3-8`).
+/// `true` if any BOS identification packet identifies a video codec OR if the bounded scan
+/// cannot confirm that all BOS pages ended cleanly (e.g. >16 BOS pages, 64 KiB cap exhausted, or
+/// truncated BOS header before reaching a non-BOS page) (`R46-P3-8`, `R47-P3-5`).
 fn ogg_has_video_bos(data: &[u8]) -> bool {
     const MAX_OGG_BOS_PAGES: usize = 16;
     const MAX_OGG_SCAN_BYTES: usize = 65_536;
 
+    let is_non_bos_page_prefix = |slice: &[u8]| -> bool {
+        slice.len() >= 6
+            && &slice[0..4] == b"OggS"
+            && slice[4] == 0
+            && slice[5] & !0x07 == 0
+            && slice[5] & 0x02 == 0
+    };
+
     let scan_limit = data.len().min(MAX_OGG_SCAN_BYTES);
     let mut offset = 0usize;
     for _ in 0..MAX_OGG_BOS_PAGES {
+        if offset == data.len() {
+            return false;
+        }
+        if is_non_bos_page_prefix(&data[offset..]) {
+            return false;
+        }
         if offset >= scan_limit {
-            break;
+            return true;
         }
         let Some(header) = data.get(offset..offset.saturating_add(27)) else {
-            break;
+            return true;
         };
         if &header[0..4] != b"OggS" || header[4] != 0 {
-            break;
+            return true;
         }
         let header_type = header[5];
-        if header_type & !0x07 != 0 || header_type & 0x02 == 0 {
-            break;
+        if header_type & !0x07 != 0 {
+            return true;
+        }
+        if header_type & 0x02 == 0 {
+            return false;
         }
         let page_segments = usize::from(header[26]);
         let Some(body_start) = offset
             .checked_add(27)
             .and_then(|v| v.checked_add(page_segments))
         else {
-            break;
+            return true;
         };
         let Some(lacing) = data.get(offset + 27..body_start) else {
-            break;
+            return true;
         };
         let body_len: usize = lacing.iter().map(|&b| usize::from(b)).sum();
         let body_end = body_start.saturating_add(body_len).min(data.len());
@@ -472,14 +506,14 @@ fn ogg_has_video_bos(data: &[u8]) -> bool {
             return true;
         }
         let Some(next_offset) = body_start.checked_add(body_len) else {
-            break;
+            return true;
         };
         if next_offset > data.len() || next_offset <= offset {
-            break;
+            return true;
         }
         offset = next_offset;
     }
-    false
+    !(offset == data.len() || is_non_bos_page_prefix(&data[offset..]))
 }
 
 /// Sniff a basic web raster image (PNG, JPEG, GIF, WebP) from magic bytes. Never classifies SVG.
@@ -1238,6 +1272,99 @@ mod tests {
         vorbis_with_non_bos_comment.extend_from_slice(&comment_page);
         assert_eq!(
             sniff_media("song.ogg", &vorbis_with_non_bos_comment, TEST_SVG_MAX),
+            Some(MediaKind::Audio("audio/ogg"))
+        );
+    }
+
+    #[test]
+    fn r47_mp4_and_ogg_scan_budget_exhaustion_fails_safe_to_video() {
+        fn mp4_box(box_type: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(8 + payload.len());
+            out.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+            out.extend_from_slice(box_type);
+            out.extend_from_slice(payload);
+            out
+        }
+        fn hdlr_box(handler_type: &[u8; 4]) -> Vec<u8> {
+            let mut payload = Vec::with_capacity(25);
+            payload.extend_from_slice(&[0u8; 4]);
+            payload.extend_from_slice(&[0u8; 4]);
+            payload.extend_from_slice(handler_type);
+            payload.extend_from_slice(&[0u8; 12]);
+            payload.push(0);
+            mp4_box(b"hdlr", &payload)
+        }
+        fn trak_box(handler_type: &[u8; 4]) -> Vec<u8> {
+            let mdia = mp4_box(b"mdia", &hdlr_box(handler_type));
+            mp4_box(b"trak", &mdia)
+        }
+
+        let mut ftyp_payload = Vec::new();
+        ftyp_payload.extend_from_slice(b"isom");
+        ftyp_payload.extend_from_slice(&512u32.to_be_bytes());
+        ftyp_payload.extend_from_slice(b"isomiso6iso2mp41");
+        let ftyp = mp4_box(b"ftyp", &ftyp_payload);
+
+        // 1. R47-P3-4: MP4 with audio track + 128 `free` boxes + video track in `moov` hits
+        //    `MAX_MOOV_BOXES` before reaching `vide` and MUST fail closed to `video/mp4`.
+        let mut moov_padded = trak_box(b"soun");
+        for _ in 0..128 {
+            moov_padded.extend_from_slice(&mp4_box(b"free", &[]));
+        }
+        moov_padded.extend_from_slice(&trak_box(b"vide"));
+        let mut padded_mp4 = ftyp.clone();
+        padded_mp4.extend_from_slice(&mp4_box(b"moov", &moov_padded));
+        assert_eq!(
+            sniff_media("padded.mp4", &padded_mp4, TEST_SVG_MAX),
+            Some(MediaKind::Video("video/mp4"))
+        );
+
+        // Malformed trailing child inside `moov` after `soun` MUST also fail closed to `video/mp4`.
+        let mut moov_malformed = trak_box(b"soun");
+        moov_malformed.extend_from_slice(&[0x00, 0x00, 0x00, 0x04, b'j', b'u', b'n', b'k']); // invalid size 4
+        let mut malformed_mp4 = ftyp.clone();
+        malformed_mp4.extend_from_slice(&mp4_box(b"moov", &moov_malformed));
+        assert_eq!(
+            sniff_media("malformed.mp4", &malformed_mp4, TEST_SVG_MAX),
+            Some(MediaKind::Video("video/mp4"))
+        );
+
+        // Fast-start audio-only MP4 with complete `moov(soun)` followed by a truncated `mdat`
+        // prefix MUST still classify as `audio/mp4`.
+        let mut fast_start_audio = ftyp;
+        fast_start_audio.extend_from_slice(&mp4_box(b"moov", &trak_box(b"soun")));
+        fast_start_audio.extend_from_slice(&1_000_000u32.to_be_bytes());
+        fast_start_audio.extend_from_slice(b"mdat");
+        fast_start_audio.extend_from_slice(&[0x55u8; 32]);
+        assert_eq!(
+            sniff_media("faststart.mp4", &fast_start_audio, TEST_SVG_MAX),
+            Some(MediaKind::Audio("audio/mp4"))
+        );
+
+        // 2. R47-P3-5: 16 Vorbis BOS pages followed by a 17th Theora BOS page hits
+        //    `MAX_OGG_BOS_PAGES` and MUST fail safe to `video/ogg`, while 16 Vorbis BOS pages
+        //    followed cleanly by a non-BOS page MUST remain `audio/ogg`.
+        let mut vorbis_id = Vec::from(b"\x01vorbis".as_slice());
+        vorbis_id.resize(30, 0);
+        let mut theora_id = Vec::from(b"\x80theora".as_slice());
+        theora_id.resize(42, 0);
+        let mut ogg_16_bos = Vec::new();
+        for _ in 0..16 {
+            ogg_16_bos.extend_from_slice(&minimal_ogg(&vorbis_id));
+        }
+        let mut ogg_17_theora = ogg_16_bos.clone();
+        ogg_17_theora.extend_from_slice(&minimal_ogg(&theora_id));
+        assert_eq!(
+            sniff_media("many_bos.ogv", &ogg_17_theora, TEST_SVG_MAX),
+            Some(MediaKind::Video("video/ogg"))
+        );
+
+        let mut ogg_16_then_non_bos = ogg_16_bos;
+        let mut non_bos = minimal_ogg(b"comment");
+        non_bos[5] = 0x00;
+        ogg_16_then_non_bos.extend_from_slice(&non_bos);
+        assert_eq!(
+            sniff_media("many_audio.ogg", &ogg_16_then_non_bos, TEST_SVG_MAX),
             Some(MediaKind::Audio("audio/ogg"))
         );
     }
