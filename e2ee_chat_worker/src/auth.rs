@@ -544,15 +544,18 @@ async fn password(mut request: Request, env: &Env) -> Result<Response> {
             given.as_deref().map(Vec::as_slice),
         )
     });
-    // R42-P3-6: Wipe and drop submitted password bytes and server password secret immediately
-    // after verification so neither remains live across the wrong-password throttling delay.
+    // R42-P3-6 + R43-P3-2: Wipe and drop submitted password bytes and server password secret
+    // immediately after verification, and drop `key` (`AUTH_KEY`) before any failure response or
+    // throttling delay so neither secret remains live across `.await`.
     drop(given);
     drop(password);
     match outcome {
         PasswordAttemptOutcome::RateLimited => {
+            drop(key);
             return rate_limited_response();
         }
         PasswordAttemptOutcome::WrongPassword { failures } => {
+            drop(key);
             let delay_ms = WRONG_PASSWORD_BASE_DELAY_MS
                 .saturating_mul(1u64 << (failures.saturating_sub(1).min(3)))
                 .min(WRONG_PASSWORD_MAX_DELAY_MS);
@@ -573,15 +576,16 @@ async fn password(mut request: Request, env: &Env) -> Result<Response> {
         encode_cookie_value(&key, &claims)?,
         attributes(lasts)
     );
+    drop(key);
     answer(Some(&claims), Some(cookie))
 }
 
 /// The secret `name`, unless it is unset or empty: with an empty `AUTH_KEY`, anyone could sign a
 /// cookie, and with an empty `PASSWORD`, sign in with nothing.
-pub(crate) fn secret(env: &Env, name: &str) -> Option<String> {
+pub(crate) fn secret(env: &Env, name: &str) -> Option<protocol::Zeroizing<String>> {
     env.secret(name)
         .ok()
-        .map(|secret| secret.to_string())
+        .map(|secret| protocol::Zeroizing::new(secret.to_string()))
         .filter(|secret| !secret.is_empty())
 }
 

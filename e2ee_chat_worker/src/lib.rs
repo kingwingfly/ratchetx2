@@ -284,7 +284,10 @@ async fn fetch(request: Request, env: Env, _context: Context) -> Result<Response
         let auth_header = request.headers().get("authorization")?;
         let token_header = request.headers().get("x-conformance-token")?;
         let presented = extract_conformance_token(auth_header.as_deref(), token_header.as_deref());
-        if !conformance_authorized(expected_token.as_deref(), presented) {
+        let authorized =
+            conformance_authorized(expected_token.as_deref().map(String::as_str), presented);
+        drop(expected_token);
+        if !authorized {
             return with_security_headers(Response::error("unauthorized", 403)?);
         }
         // A failure panics, which fails the request.

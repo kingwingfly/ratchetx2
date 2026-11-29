@@ -960,26 +960,30 @@ impl<V: VaultStore> Engine<V> {
             let _del_guard = scopeguard::guard(job.id, |id| {
                 self.uploads.end_server_delete(&id);
             });
-            let confirmed = self
-                .finish_server_delete_one_with_wake(&del_peer, &job, false)
+            let (res, local_res) = self
+                .finish_server_delete_with_local_cleanup(vgen, &del_peer, &job, false)
                 .await;
             if !self.is_live(vgen) {
                 return false;
             }
-            if confirmed {
-                if job.forget_after_delete {
-                    let forget_res = self
-                        .forget_upload_if_target_matches(vgen, &del_peer, &job.id, job.target)
+            if res.confirmed {
+                if job.forget_after_delete
+                    && let Err(err) = local_res
+                {
+                    failure.get_or_insert(err);
+                    job.kind = if res.deleted_on_server
+                        && matches!(
+                            job.target,
+                            super::attachments::DeleteJobTarget::LiveContact(_)
+                        ) {
+                        super::attachments::ServerDeleteKind::DropLocalOnly {
+                            clear_durable: res.note_gone_ok,
+                        }
+                    } else {
+                        super::attachments::ServerDeleteKind::ForgetOnly
+                    };
+                    self.requeue_or_detach_server_delete(vgen, del_peer, job)
                         .await;
-                    if !self.is_live(vgen) {
-                        return false;
-                    }
-                    if let Err(err) = forget_res {
-                        failure.get_or_insert(err);
-                        job.kind = super::attachments::ServerDeleteKind::ForgetOnly;
-                        self.requeue_or_detach_server_delete(vgen, del_peer, job)
-                            .await;
-                    }
                 }
             } else {
                 self.requeue_or_detach_server_delete(vgen, del_peer, job)
@@ -989,18 +993,18 @@ impl<V: VaultStore> Engine<V> {
         if !self.is_live(vgen) {
             return false;
         }
-        // R38-P2-4 + R42-P2-11 + R42-P3-1 + R42-P3-4: Flush durable
-        // `AppState.pending_attachment_deletes` (staged atomically on permanent refusal/drop/cancel
-        // so a relay 503 + reload never strands blobs whose `PendingUpload` was already forgotten)
-        // outside `Engine::inner`, honoring `upload_token` and ALL valid 32-byte keys across `key`
-        // and `extra_keys` even if primary `del.key` is missing/corrupt.
+        // R38-P2-4 + R42-P2-11 + R42-P3-1 + R42-P3-4 + R43-P2-9: Flush durable
+        // `AppState.pending_attachment_deletes` outside `Engine::inner`, honoring `upload_token`,
+        // ALL valid 32-byte keys across `key` and `extra_keys`, AND any live `PendingUpload`
+        // credentials at `(peer, id)` so stale tag-25 keys never discard an intact upload record.
         let durable_deletes: Vec<(PublicKey, super::attachments::ServerDeleteJob)> = {
             let guard = self.lock_inner().await;
             if !self.is_live(vgen) {
                 return false;
             }
-            guard.as_ref().map_or_else(Vec::new, |inner| {
-                inner
+            let mut out = Vec::new();
+            if let Some(inner) = guard.as_ref() {
+                let raw_entries: Vec<_> = inner
                     .state
                     .pending_attachment_deletes
                     .iter()
@@ -1027,7 +1031,7 @@ impl<V: VaultStore> Engine<V> {
                         if upload_token.is_none() && all_keys.is_empty() {
                             return None;
                         }
-                        let (peer, target, history_index, forget_after_delete) = if let Ok(peer) =
+                        let (peer, target, history_index, live_has_cp) = if let Ok(peer) =
                             PublicKey::try_from(del.peer.as_slice())
                         {
                             let live_match = inner.contacts.iter().any(|c| {
@@ -1063,34 +1067,89 @@ impl<V: VaultStore> Engine<V> {
                                 false,
                             )
                         };
-                        let job = if let Some(token) = upload_token {
-                            super::attachments::ServerDeleteJob::for_durable_pending_cancel(
+                        Some((
+                            peer,
+                            id,
+                            target,
+                            history_index,
+                            live_has_cp,
+                            upload_token,
+                            all_keys,
+                        ))
+                    })
+                    .collect();
+                for (
+                    peer,
+                    id,
+                    target,
+                    history_index,
+                    live_has_cp,
+                    mut upload_token,
+                    mut all_keys,
+                ) in raw_entries
+                {
+                    let mut fallback_upload_tokens = Vec::new();
+                    if live_has_cp
+                        && let Ok(Some(pending)) = inner.vault.upload(&peer, &id).await
+                        && pending.has_started_state()
+                    {
+                        if let Some(tok) = super::attachments::copy_zeroizing_array::<
+                            { session::attachment::TOKEN_LENGTH },
+                        >(&pending.token)
+                        {
+                            if upload_token.is_none() {
+                                upload_token = Some(tok);
+                            } else if upload_token
+                                .as_ref()
+                                .is_some_and(|primary| primary.as_slice() != tok.as_slice())
+                            {
+                                super::attachments::push_unique_upload_token(
+                                    &mut fallback_upload_tokens,
+                                    tok,
+                                );
+                            }
+                        }
+                        if let Some(k) = super::attachments::copy_zeroizing_array::<
+                            { session::attachment::KEY_LENGTH },
+                        >(&pending.key)
+                        {
+                            super::attachments::push_unique_delete_key(&mut all_keys, k);
+                        }
+                    }
+                    if !self.is_live(vgen) {
+                        return false;
+                    }
+                    let forget_after_delete =
+                        matches!(target, super::attachments::DeleteJobTarget::LiveContact(_));
+                    let mut job = if let Some(token) = upload_token {
+                        super::attachments::ServerDeleteJob::for_durable_pending_cancel(
+                            inner.server.clone(),
+                            id,
+                            history_index,
+                            target,
+                            token,
+                            all_keys,
+                            forget_after_delete,
+                        )
+                    } else {
+                        let primary = all_keys.remove(0);
+                        let mut job =
+                            super::attachments::ServerDeleteJob::for_durable_pending_delete(
                                 inner.server.clone(),
                                 id,
                                 history_index,
                                 target,
-                                token,
-                                all_keys,
+                                primary,
                                 forget_after_delete,
-                            )
-                        } else {
-                            let primary = all_keys.remove(0);
-                            let mut job =
-                                super::attachments::ServerDeleteJob::for_durable_pending_delete(
-                                    inner.server.clone(),
-                                    id,
-                                    history_index,
-                                    target,
-                                    primary,
-                                    forget_after_delete,
-                                );
-                            job.fallback_delete_keys = all_keys;
-                            job
-                        };
-                        Some((peer, job))
-                    })
-                    .collect()
-            })
+                            );
+                        job.fallback_delete_keys = all_keys;
+                        job
+                    };
+                    job.fallback_upload_tokens = fallback_upload_tokens;
+                    out.push((peer, job));
+                }
+            }
+            out
         };
         let mut loop2_attempted_ids: std::collections::HashSet<[u8; 16]> =
             std::collections::HashSet::new();
@@ -1113,82 +1172,18 @@ impl<V: VaultStore> Engine<V> {
                 self.uploads.stop_running(&id);
             });
             loop2_attempted_ids.insert(job.id);
-            let res = self
-                .finish_server_delete_one_inner(&del_peer, &job, false, false)
+            let (res, local_res) = self
+                .finish_server_delete_with_local_cleanup(vgen, &del_peer, &job, false)
                 .await;
             if !self.is_live(vgen) {
                 return false;
             }
-            if res.confirmed {
-                let mut local_cleanup_ok = true;
-                if res.deleted_on_server
-                    && matches!(
-                        job.target,
-                        super::attachments::DeleteJobTarget::LiveContact(_)
-                    )
-                {
-                    // R41-P2-8: Mirror foreground `delete_attachment`'s generation-scoped local
-                    // cleanup so a confirmed background retry also drops any paused upload card,
-                    // cached file handle, `server_completed` entry, un-dispatched outbox item,
-                    // and surviving IDB upload/checkpoint.
-                    if let Err(err) = self
-                        .drop_upload_for_target(
-                            &del_peer,
-                            job.id,
-                            job.history_index,
-                            Some(job.target),
-                        )
-                        .await
-                    {
-                        local_cleanup_ok = false;
-                        failure.get_or_insert(err);
-                        if self.is_live(vgen) {
-                            self.uploads.set_restore_needed(true);
-                        }
-                    }
-                } else if job.forget_after_delete
-                    && let Err(err) = self
-                        .forget_upload_if_target_matches(vgen, &del_peer, &job.id, job.target)
-                        .await
-                {
-                    local_cleanup_ok = false;
-                    failure.get_or_insert(err);
-                    if self.is_live(vgen) {
-                        self.uploads.set_restore_needed(true);
-                    }
-                }
-                if !self.is_live(vgen) {
-                    return false;
-                }
-                if res.note_gone_ok && local_cleanup_ok {
-                    let peer_scope = match job.target {
-                        super::attachments::DeleteJobTarget::LiveContact(_)
-                        | super::attachments::DeleteJobTarget::IsolatedContact(_) => {
-                            Some(&del_peer)
-                        }
-                        super::attachments::DeleteJobTarget::Orphan => {
-                            (del_peer != [0u8; 32]).then_some(&del_peer)
-                        }
-                    };
-                    if res.deleted_on_server {
-                        let _ = self
-                            .clear_durable_pending_attachment_delete(vgen, peer_scope, &job.id)
-                            .await;
-                    } else {
-                        // R42-P2-3: Remove ONLY credentials rejected with `ErrorKind::Protocol` so
-                        // concurrently staged working keys/tokens are never erased.
-                        let _ = self
-                            .remove_durable_pending_attachment_delete_credentials(
-                                vgen,
-                                peer_scope,
-                                &job.id,
-                                &res.rejected_keys,
-                                res.rejected_upload_token
-                                    .as_deref()
-                                    .map(<[u8; session::attachment::TOKEN_LENGTH]>::as_slice),
-                            )
-                            .await;
-                    }
+            if res.confirmed
+                && let Err(err) = local_res
+            {
+                failure.get_or_insert(err);
+                if self.is_live(vgen) {
+                    self.uploads.set_restore_needed(true);
                 }
             }
         }
@@ -1877,7 +1872,7 @@ impl<V: VaultStore> Engine<V> {
                 continue;
             }
             let peer_lock = self.queue.peer_flush_lock(&peer);
-            let _peer_guard = peer_lock.lock().await;
+            let peer_guard = peer_lock.lock().await;
             if !self.is_live(vgen) {
                 return Ok(false);
             }
@@ -2065,6 +2060,7 @@ impl<V: VaultStore> Engine<V> {
                             first_err.get_or_insert(e);
                         }
                     }
+                    drop(peer_guard);
                     if !server_deletes.is_empty() && self.is_live(vgen) {
                         self.finish_server_deletes(&peer, server_deletes).await;
                     }
@@ -2374,6 +2370,7 @@ impl<V: VaultStore> Engine<V> {
                         first_err.get_or_insert(e);
                     }
                 }
+                drop(peer_guard);
                 if !server_deletes.is_empty() && self.is_live(vgen) {
                     self.finish_server_deletes(&peer, server_deletes).await;
                 }

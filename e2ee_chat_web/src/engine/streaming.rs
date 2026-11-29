@@ -418,7 +418,7 @@ impl<V: VaultStore> Engine<V> {
         if !self.is_live(vgen) {
             return Ok(None);
         }
-        let chunk = Rc::new(Zeroizing::new(plaintext));
+        let chunk = Rc::new(plaintext);
         // R36-P2-9: Require the stream token to still exist before reinserting plaintext into the
         // LRU cache so chat deletion (`media.remove_peer`) can never be raced by an in-flight read.
         if !aborted() && self.media.contains_stream(token) {

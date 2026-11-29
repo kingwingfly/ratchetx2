@@ -1638,8 +1638,10 @@ mod server {
             assert_eq!(pushed2.sequence, 2);
             assert!(dropped2.load(Ordering::SeqCst));
 
-            // Case 3: Empty `header` view sliced from the SAME `Bytes::from_owner` as `write_token`
-            // (and non-empty `content` from it too) — owner MUST STILL drop before `append_idempotent`.
+            // Case 3 (R42-P2-12 + R43-P3-6): Empty `header` view that ACTUALLY retains the
+            // backing `Bytes::from_owner` refcount (`Buf::advance` by full length, unlike
+            // `slice(0..0)` which returns an ownerless empty view in `bytes` 1.12.2) — owner MUST
+            // STILL drop before `append_idempotent`.
             let dropped3 = Arc::new(AtomicBool::new(false));
             *expect_dropped.lock().unwrap() = Some(dropped3.clone());
             let mut raw3 = Vec::new();
@@ -1649,7 +1651,10 @@ mod server {
                 buf: raw3,
                 dropped: dropped3.clone(),
             });
-            let empty_shared_header = owner3.slice(0..0);
+            let mut empty_shared_header = owner3.clone();
+            let empty_len = empty_shared_header.len();
+            bytes::Buf::advance(&mut empty_shared_header, empty_len);
+            assert!(empty_shared_header.is_empty());
             let shared_token = owner3.slice(0..WRITE_TOKEN_LENGTH);
             let shared_content = owner3.slice(WRITE_TOKEN_LENGTH..);
             drop(owner3);

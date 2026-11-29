@@ -15,7 +15,7 @@ const SECURITY_HEADERS = {
   'X-Content-Type-Options': 'nosniff',
 };
 
-const SAFE_MEDIA_MIME = /^(audio|video)\/[\w.+-]+$/i;
+const SAFE_MEDIA_MIME = /^(audio|video)\/[a-z0-9.+-]+$/i;
 
 function safeMediaMime(mime) {
   return typeof mime === 'string' && SAFE_MEDIA_MIME.test(mime.trim())

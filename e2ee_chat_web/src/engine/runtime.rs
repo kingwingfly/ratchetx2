@@ -588,11 +588,44 @@ impl UploadRegistry {
 
 pub(super) fn insert_detached_server_delete_into(
     map: &RefCell<HashMap<[u8; 16], DetachedServerDelete>>,
-    job: DetachedServerDelete,
+    mut job: DetachedServerDelete,
 ) {
-    // R38-P3-2: Never silently drop detached deletes above an arbitrary cap; entries are
-    // deduplicated by attachment ID, removed as soon as the relay confirms, and cleared on lock.
-    map.borrow_mut().insert(job.id, job);
+    // R38-P3-2 + R43-P2-11: Never silently drop detached deletes above an arbitrary cap; merge
+    // distinct fallback keys and upload tokens when an entry for `job.id` already exists.
+    let mut borrowed = map.borrow_mut();
+    if let Some(prev) = borrowed.remove(&job.id) {
+        for k in prev.fallback_delete_keys {
+            super::attachments::push_unique_delete_key(&mut job.fallback_delete_keys, k);
+        }
+        for tok in prev.fallback_upload_tokens {
+            super::attachments::push_unique_upload_token(&mut job.fallback_upload_tokens, tok);
+        }
+        match prev.kind {
+            super::attachments::DetachedServerDeleteKind::CancelUpload(u)
+            | super::attachments::DetachedServerDeleteKind::CancelUploadIfIncomplete(u) => {
+                super::attachments::push_unique_upload_token(
+                    &mut job.fallback_upload_tokens,
+                    zeroize::Zeroizing::new(*u.token()),
+                );
+                super::attachments::push_unique_delete_key(
+                    &mut job.fallback_delete_keys,
+                    zeroize::Zeroizing::new(*u.key()),
+                );
+            }
+            super::attachments::DetachedServerDeleteKind::CancelUploadToken(u)
+            | super::attachments::DetachedServerDeleteKind::CancelUploadTokenIfIncomplete(u) => {
+                super::attachments::push_unique_upload_token(
+                    &mut job.fallback_upload_tokens,
+                    zeroize::Zeroizing::new(*u.token()),
+                );
+            }
+            super::attachments::DetachedServerDeleteKind::DeleteCompleted(k)
+            | super::attachments::DetachedServerDeleteKind::DeleteCompletedIfIncomplete(k) => {
+                super::attachments::push_unique_delete_key(&mut job.fallback_delete_keys, k);
+            }
+        }
+    }
+    borrowed.insert(job.id, job);
 }
 
 // ---------------------------------------------------------------------------

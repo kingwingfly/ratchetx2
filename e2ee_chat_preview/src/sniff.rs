@@ -81,9 +81,9 @@ pub fn mime_essence(raw: &str) -> Option<String> {
 pub fn stream_media_mime(raw: &str) -> String {
     if let Some(parsed) = parse_mime(raw)
         && matches!(parsed.type_(), mime::VIDEO | mime::AUDIO)
-        && parsed
-            .subtype()
-            .as_str()
+        && let Some((_, full_subtype)) = parsed.essence_str().split_once('/')
+        && !full_subtype.is_empty()
+        && full_subtype
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"+-.".contains(&byte))
     {
@@ -938,6 +938,10 @@ mod tests {
 
         assert_eq!(stream_media_mime("VIDEO/MP4"), "video/mp4");
         assert_eq!(stream_media_mime("audio/x-matroska"), "audio/x-matroska");
+        assert_eq!(
+            stream_media_mime("audio/vnd.wave+pcm"),
+            "audio/vnd.wave+pcm"
+        );
         assert_eq!(stream_media_mime("video/mp4; codecs=avc1"), "video/mp4");
         assert_eq!(stream_media_mime("audio/webm; codecs=opus"), "audio/webm");
         assert_eq!(
@@ -950,6 +954,10 @@ mod tests {
             "audio/",
             "video/a/b",
             "video/mp4!bad",
+            "audio/demo+x_y",
+            "video/mp4+bad_suffix",
+            "audio/demo+bad!suffix",
+            "audio/x_custom",
             "text/html",
             "text/html; codecs=avc1",
             "image/svg+xml",

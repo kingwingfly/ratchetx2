@@ -908,12 +908,15 @@ mod server {
             assert!(req2.upload_token.clone().try_into_mut().is_err());
             srv2.put_chunk(req2).await.unwrap();
 
-            // Case 3 (R42-P2-12): Empty `data` view sliced from the SAME `Bytes::from_owner` as
-            // `upload_token` must still drop and zeroize the backing owner before any store await.
+            // Case 3 (R42-P2-12 + R43-P3-6): Empty `data` view that ACTUALLY retains the backing
+            // `Bytes::from_owner` refcount (`Buf::advance` by full length, unlike `slice(0..0)`
+            // which returns an ownerless empty view in `bytes` 1.12.2) MUST drop and zeroize the
+            // backing owner BEFORE the first store `.await` (`attachment(&id)`).
             use std::sync::{
-                Arc,
+                Arc, Mutex,
                 atomic::{AtomicBool, Ordering},
             };
+            use storage::{AttachmentId, LocalAttachmentStore, StoredAttachment};
             struct DropProbeOwner {
                 buf: Vec<u8>,
                 dropped: Arc<AtomicBool>,
@@ -929,23 +932,92 @@ mod server {
                     self.dropped.store(true, Ordering::SeqCst);
                 }
             }
+            struct ProbeStore {
+                inner: MemoryStore,
+                expect_dropped: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+                checked: Arc<AtomicBool>,
+            }
+            impl LocalAttachmentStore for ProbeStore {
+                async fn add_attachment(
+                    &self,
+                    attachment: StoredAttachment,
+                ) -> storage::Result<bool> {
+                    self.inner.add_attachment(attachment).await
+                }
+                async fn attachment(
+                    &self,
+                    id: &AttachmentId,
+                ) -> storage::Result<Option<StoredAttachment>> {
+                    if let Some(flag) = self.expect_dropped.lock().unwrap().as_ref() {
+                        assert!(
+                            flag.load(Ordering::SeqCst),
+                            "backing Bytes::from_owner must be dropped and zeroized BEFORE first store await"
+                        );
+                        self.checked.store(true, Ordering::SeqCst);
+                    }
+                    self.inner.attachment(id).await
+                }
+                async fn put_chunk(
+                    &self,
+                    id: &AttachmentId,
+                    index: u32,
+                    data: Bytes,
+                ) -> storage::Result<()> {
+                    self.inner.put_chunk(id, index, data).await
+                }
+                async fn chunk(
+                    &self,
+                    id: &AttachmentId,
+                    index: u32,
+                ) -> storage::Result<Option<Bytes>> {
+                    self.inner.chunk(id, index).await
+                }
+                async fn delete_attachment(&self, id: &AttachmentId) -> storage::Result<()> {
+                    self.inner.delete_attachment(id).await
+                }
+                async fn delete_attachment_if_incomplete(
+                    &self,
+                    id: &AttachmentId,
+                ) -> storage::Result<bool> {
+                    self.inner.delete_attachment_if_incomplete(id).await
+                }
+            }
+            let expect_dropped: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
+            let checked = Arc::new(AtomicBool::new(false));
+            let srv3 = AttachmentServer::new(ProbeStore {
+                inner: MemoryStore::default(),
+                expect_dropped: expect_dropped.clone(),
+                checked: checked.clone(),
+            });
+            let start3 = srv3
+                .start_upload(StartUploadRequest {
+                    chunks: 1,
+                    delete_hash: Bytes::from_static(&[0x44; 32]),
+                })
+                .await
+                .unwrap();
             let dropped = Arc::new(AtomicBool::new(false));
+            *expect_dropped.lock().unwrap() = Some(dropped.clone());
             let owner = Bytes::from_owner(DropProbeOwner {
-                buf: start2.upload_token.to_vec(),
+                buf: start3.upload_token.to_vec(),
                 dropped: dropped.clone(),
             });
-            let empty_shared_data = owner.slice(0..0);
+            let mut empty_shared_data = owner.clone();
+            let empty_len = empty_shared_data.len();
+            bytes::Buf::advance(&mut empty_shared_data, empty_len);
+            assert!(empty_shared_data.is_empty());
             let shared_token = owner.clone();
             drop(owner);
             let req3 = PutChunkRequest {
-                id: start2.id.clone(),
+                id: start3.id.clone(),
                 index: 0,
                 data: empty_shared_data,
                 upload_token: shared_token,
             };
             assert!(!dropped.load(Ordering::SeqCst));
-            let err = srv2.put_chunk(req3).await.unwrap_err();
+            let err = srv3.put_chunk(req3).await.unwrap_err();
             assert_eq!(err.kind(), ErrorKind::Malformed);
+            assert!(checked.load(Ordering::SeqCst));
             assert!(dropped.load(Ordering::SeqCst));
         }
     }

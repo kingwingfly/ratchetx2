@@ -1651,6 +1651,17 @@ pub struct Outgoing {
     /// attachments even if the separate `HistoryEntry` record is missing (`R14-P2-2`, `R14-P2-3`).
     #[prost(bytes = "vec", tag = "9")]
     pub attachment_id: Vec<u8>,
+    /// Authenticated marker set when this outbox entry is known NOT to be an attachment (e.g. a
+    /// text message), persisted across sealing so a missing `HistoryEntry` on a sealed row can
+    /// never fall back to an index-only stale `ANNOUNCED` upload checkpoint (`R43-P2-5`).
+    #[prost(bool, tag = "10")]
+    pub non_attachment: bool,
+    /// Authenticated attachment expiry timestamp (`AttachmentPointer.expires`, ms since Unix
+    /// epoch; `Some(0)` means verified no expiry) bound when queued, promoted, or sealed from a
+    /// digest-verified `OutgoingRecord`, preventing a damaged `HistoryEntry.expires` from
+    /// discarding a valid attachment (`R43-P2-7`).
+    #[prost(uint64, optional, tag = "11")]
+    pub attachment_expires: Option<u64>,
 }
 
 /// What a message not pushed yet is: its content, encrypted just before it goes.
