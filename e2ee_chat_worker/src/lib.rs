@@ -40,8 +40,6 @@ const WS_RATE_LIMITER: &str = "WS_RATE_LIMITER";
 const HANDSHAKE_RATE_LIMITER: &str = "HANDSHAKE_RATE_LIMITER";
 /// Rate-limiter binding gating `StartUpload` (`30 / 60s`).
 const UPLOAD_RATE_LIMITER: &str = "UPLOAD_RATE_LIMITER";
-/// Cap on speculative `Vec::with_capacity` from an untrusted `Content-Length` header.
-const MAX_PREALLOC_BODY: usize = 64 << 10;
 /// Maximum concurrent large-body operations (`PutChunk`, `GetChunk`, `FetchSigned`) per isolate.
 const MAX_CONCURRENT_LARGE_OPS: usize = 4;
 /// Subprotocol token prefix carrying the canonical unpadded base64url `SubscribeRequest`.
@@ -387,8 +385,8 @@ async fn call_connect<P: Procedure>(
     };
 
     let response = match read_body(&mut request, procedure.max_body()).await? {
-        Some(body) => {
-            let body = protocol::zeroizing_bytes(body);
+        Some(mut body) => {
+            let body = protocol::zeroizing_bytes(std::mem::take(&mut *body));
             procedure
                 .dispatch(env, &request, content_type.as_deref(), body, pq_enabled)
                 .await?
@@ -733,32 +731,56 @@ fn content_length_exceeds_limit(header: Option<&str>, limit: usize) -> bool {
 async fn read_body_stream<S, E>(
     stream: S,
     limit: usize,
-    initial_capacity: usize,
-) -> std::result::Result<Option<Vec<u8>>, E>
+    _initial_capacity: usize,
+) -> std::result::Result<Option<protocol::Zeroizing<Vec<u8>>>, E>
 where
     S: Stream<Item = std::result::Result<Vec<u8>, E>>,
 {
     let mut stream = std::pin::pin!(stream);
-    let mut body = Vec::with_capacity(initial_capacity.min(limit).min(MAX_PREALLOC_BODY));
+    // R41-P3-4: Hold every incoming chunk in `Zeroizing<Vec<u8>>` and assemble once into an
+    // exact-capacity `Zeroizing<Vec<u8>>` (zero-copy for single-chunk requests) so neither growth
+    // reallocations nor stream/size errors leave plaintext token/password copies behind on heap.
+    let mut chunks: Vec<protocol::Zeroizing<Vec<u8>>> = Vec::new();
+    let mut total_len = 0usize;
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk?;
-        if body.len().saturating_add(chunk.len()) > limit {
+        let chunk = protocol::Zeroizing::new(chunk?);
+        let Some(next_len) = total_len.checked_add(chunk.len()) else {
+            return Ok(None);
+        };
+        if next_len > limit {
             return Ok(None);
         }
-        body.extend_from_slice(&chunk);
+        total_len = next_len;
+        if !chunk.is_empty() {
+            chunks.push(chunk);
+        }
     }
+    if chunks.is_empty() {
+        return Ok(Some(protocol::Zeroizing::new(Vec::new())));
+    }
+    if chunks.len() == 1 {
+        return Ok(chunks.pop());
+    }
+    let mut body = protocol::Zeroizing::new(Vec::with_capacity(total_len));
+    for chunk in &chunks {
+        body.extend_from_slice(chunk);
+    }
+    drop(chunks);
     Ok(Some(body))
 }
 
 /// The body of `request`; `None` if `Content-Length` or the streamed bytes exceed `limit`,
 /// rejecting oversized bodies before buffering them in memory.
-pub(crate) async fn read_body(request: &mut Request, limit: usize) -> Result<Option<Vec<u8>>> {
+pub(crate) async fn read_body(
+    request: &mut Request,
+    limit: usize,
+) -> Result<Option<protocol::Zeroizing<Vec<u8>>>> {
     let content_length = request.headers().get("content-length")?;
     if content_length_exceeds_limit(content_length.as_deref(), limit) {
         return Ok(None);
     }
     if request.inner().body().is_none() {
-        return Ok(Some(vec![]));
+        return Ok(Some(protocol::Zeroizing::new(vec![])));
     }
     let hint = parse_content_length(content_length.as_deref())
         .and_then(|n| usize::try_from(n).ok())
@@ -1115,7 +1137,7 @@ pub(crate) mod tests {
             )
             .await
             .unwrap();
-            assert_eq!(empty, Some(vec![]));
+            assert_eq!(empty.as_deref().map(Vec::as_slice), Some(&[][..]));
 
             let exact = read_body_stream(
                 stream::iter([Ok::<_, ()>(b"abcd".to_vec()), Ok(b"efgh".to_vec())]),
@@ -1124,7 +1146,7 @@ pub(crate) mod tests {
             )
             .await
             .unwrap();
-            assert_eq!(exact, Some(b"abcdefgh".to_vec()));
+            assert_eq!(exact.as_deref().map(Vec::as_slice), Some(&b"abcdefgh"[..]));
 
             let oversized = read_body_stream(
                 stream::iter([

@@ -293,6 +293,10 @@ impl UploadRegistry {
             .remove(&(*peer, *id));
     }
 
+    pub(super) fn has_pending_cancel(&self, peer: &PublicKey, id: &[u8; 16]) -> bool {
+        self.pending_cancellations.borrow().contains(&(*peer, *id))
+    }
+
     pub(super) fn remove_peer_pending_cancels(&self, peer: &PublicKey) {
         self.pending_cancellations
             .borrow_mut()

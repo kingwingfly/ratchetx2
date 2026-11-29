@@ -218,18 +218,20 @@ pub fn is_pdf(data: &[u8]) -> bool {
 /// separating AVIF (`image/avif`), QuickTime (`video/quicktime`), M4A/M4B/M4P (`audio/mp4`),
 /// unsupported HEIF/HEIC (`MediaKind::Unsupported`), and generic MP4 (`video/mp4`).
 pub fn sniff_isobmff(data: &[u8]) -> Option<MediaKind> {
-    if data.len() < 12 || &data[4..8] != b"ftyp" {
+    // R41-P3-5: Require at least 16 actual bytes (8B header + 4B major + 4B minor version).
+    if data.len() < 16 || &data[4..8] != b"ftyp" {
         return None;
     }
     let box_size = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
     let (major, compat) = if box_size == 1 {
-        if data.len() < 20 {
+        // R40-P3-2 + R41-P3-5: A valid 64-bit `ftyp` box requires at least 24 actual and declared
+        // bytes (16B extended header + 4B major + 4B minor version).
+        if data.len() < 24 {
             return None;
         }
         let large_size = u64::from_be_bytes([
             data[8], data[9], data[10], data[11], data[12], data[13], data[14], data[15],
         ]);
-        // R40-P3-2: A valid 64-bit `ftyp` box requires at least 16B header + 4B major + 4B minor.
         if large_size < 24 {
             return None;
         }
@@ -722,6 +724,20 @@ mod tests {
         short_ext.extend_from_slice(&16u64.to_be_bytes());
         short_ext.extend_from_slice(b"M4A \0\0\0\0");
         assert_eq!(sniff_media("short_ext.m4a", &short_ext, TEST_SVG_MAX), None);
+        // R41-P3-5: Complete `ftyp` boxes missing the 4-byte minor version must be rejected.
+        assert_eq!(
+            sniff_media("missing_minor.m4a", b"\0\0\0\0ftypM4A ", TEST_SVG_MAX),
+            None
+        );
+        let mut ext_missing_minor = Vec::new();
+        ext_missing_minor.extend_from_slice(&1u32.to_be_bytes());
+        ext_missing_minor.extend_from_slice(b"ftyp");
+        ext_missing_minor.extend_from_slice(&24u64.to_be_bytes());
+        ext_missing_minor.extend_from_slice(b"M4A ");
+        assert_eq!(
+            sniff_media("ext_missing_minor.m4a", &ext_missing_minor, TEST_SVG_MAX),
+            None
+        );
         // Plain text starting with "M4A " or containing "moov"/"mdat" must not false-positive.
         assert_eq!(
             sniff_media("notes.txt", b"M4A audio format description", TEST_SVG_MAX),

@@ -536,7 +536,13 @@ async fn password(mut request: Request, env: &Env) -> Result<Response> {
     let given = crate::read_body(&mut request, MAX_PASSWORD).await?;
     let now = Date::now().as_millis();
     let outcome = FAILED_ATTEMPTS.with_borrow_mut(|tracker| {
-        tracker.verify_password_attempt(&client_key, now, &key, &password, given.as_deref())
+        tracker.verify_password_attempt(
+            &client_key,
+            now,
+            &key,
+            &password,
+            given.as_deref().map(Vec::as_slice),
+        )
     });
     match outcome {
         PasswordAttemptOutcome::RateLimited => {

@@ -15,6 +15,7 @@ pub mod mailbox_v2;
 pub mod notify;
 
 pub use error::{Error, ErrorKind, Result};
+pub use zeroize::Zeroizing;
 
 /// Prost's generated `mailbox.v2` code references `super::super::handshake::v2::InitialMessageV2`.
 mod handshake {

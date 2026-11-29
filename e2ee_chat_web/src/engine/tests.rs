@@ -4185,6 +4185,7 @@ fn recover_corrupt_outbox_rebuilds_from_history_or_drops_and_marks_failed() {
             CorruptOutboxRecovery::Dropped {
                 history,
                 was_dispatched,
+                ..
             } => {
                 assert!(!was_dispatched);
                 assert_eq!(history.len(), 1);
@@ -10259,6 +10260,7 @@ fn outbox_recovery_and_requeue_reject_tampered_history_digest() {
             CorruptOutboxRecovery::Dropped {
                 history,
                 was_dispatched,
+                ..
             } => {
                 assert!(!was_dispatched);
                 assert_eq!(history.len(), 1);
@@ -14507,7 +14509,18 @@ fn r4_p2_6_p2_7_p2_8_dispatched_survives_reload_corrupt_history_commit_and_cance
             let mut guard = engine3.inner.lock().await;
             let inner = guard.as_mut().unwrap();
             inner
-                .add(&peer3, Kind::Text("announced file".into()), false)
+                .add(
+                    &peer3,
+                    Kind::Attachment(crate::content::AttachmentPointer {
+                        id: upload_id.to_vec(),
+                        key: vec![2u8; 32],
+                        size: 1024,
+                        name: "photo.jpg".into(),
+                        mime: "image/jpeg".into(),
+                        expires: 0,
+                    }),
+                    false,
+                )
                 .await
                 .unwrap();
             let _ = inner.seal_head_on_active_session(&peer3).await.unwrap();
@@ -43993,7 +44006,7 @@ fn r38_round38_web_engine_regressions() {
                     kind: super::attachments::DetachedServerDeleteKind::DeleteCompleted(
                         zeroize::Zeroizing::new([0x33u8; session::attachment::KEY_LENGTH]),
                     ),
-                    fallback_delete_key: None,
+                    fallback_delete_keys: Vec::new(),
                 });
         }
         assert_eq!(
@@ -46060,6 +46073,898 @@ fn r40_round40_web_engine_regressions() {
             del_rpc_count.get(),
             1,
             "R40-P3-1: sync() must issue at most ONE relay delete per attachment ID across pending_cancellations + Loops 1-3"
+        );
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn r41_round41_web_engine_regressions() {
+    use crate::content::AttachmentPointer;
+    use crate::state::UploadState;
+    use std::collections::HashSet;
+    use std::rc::Rc;
+
+    let make_announced_pending = |id: &[u8; 16], name: &str, size: u64, history_index: u64| {
+        let mut p = PendingUpload::default();
+        p.id = id.to_vec();
+        p.token = vec![0xAAu8; 32];
+        p.key = vec![0xBBu8; session::attachment::KEY_LENGTH];
+        p.name = name.into();
+        p.mime = "application/octet-stream".into();
+        p.size = size;
+        p.history_index = history_index;
+        p.announced = true;
+        p.upload_state = crate::vault::UPLOAD_STATE_ANNOUNCED;
+        p
+    };
+
+    let mut pool = futures::executor::LocalPool::new();
+    // Part 1 (R41-P1-1 + R41-P2-2 + R41-P2-3 + R41-P2-4):
+    // 1a. Empty `failed_indices` with non-empty `extra_attachment_ids` must not panic in
+    //     `prepare_cancel_uploads_for_failed_with_entries` (both normal and `uploads_failed`).
+    // 1b. Cancelling a stale `UPLOAD_STATE_ANNOUNCED` upload whose `history_index` now holds an
+    //     undispatched `Kind::Text` message preserves the text outbox, `OutgoingRecord`, and
+    //     `HistoryEntry` while forgetting the stale upload and scheduling its relay delete.
+    // 1c. `find_outbox_match_for_checkpoint` and `started_upload_is_failed_or_gone` refuse to
+    //     match a `Kind::Text` outbox slot for an `UPLOAD_STATE_ANNOUNCED` checkpoint/upload.
+    // 1d. Waiting upload A at B's `history_index` cannot hijack B during `start_waiting_with_mode`,
+    //     and `prepare_cancel_uploads_for_failed_with_entries` enforces `waiting_only_indices` /
+    //     `non_attachment_indices` / `expected_id_by_index` guards.
+    pool.run_until(async {
+        // 1a (R41-P1-1): ID-only upload cleanup with empty `failed_indices` never panics.
+        let (eng, peer, _) = established_engine_on_localhost().await;
+        let id_only = [0x41u8; 16];
+        {
+            let mut guard = eng.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            let mut p = make_announced_pending(&id_only, "id_only.bin", 64, 5);
+            p.key = vec![0x42u8; session::attachment::KEY_LENGTH];
+            inner.vault.save_upload(&peer, &p).await.unwrap();
+            let jobs = eng
+                .prepare_cancel_uploads_for_failed_with_entries(inner, &peer, &[], &[], &[id_only])
+                .await;
+            assert_eq!(jobs.len(), 1);
+            assert_eq!(jobs[0].id, id_only);
+            assert_eq!(jobs[0].history_index, None);
+
+            // Also cover the `uploads_failed` fallback loop with empty `failed_indices`.
+            let id_only2 = [0x43u8; 16];
+            let mut p2 = make_announced_pending(&id_only2, "id_only2.bin", 64, 6);
+            p2.key = vec![0x44u8; session::attachment::KEY_LENGTH];
+            inner.vault.save_upload(&peer, &p2).await.unwrap();
+            inner.vault.fail_uploads_list.set(true);
+            let jobs2 = eng
+                .prepare_cancel_uploads_for_failed_with_entries(
+                    inner,
+                    &peer,
+                    &[],
+                    &[],
+                    &[id_only2],
+                )
+                .await;
+            inner.vault.fail_uploads_list.set(false);
+            assert_eq!(jobs2.len(), 1);
+            assert_eq!(jobs2[0].id, id_only2);
+        }
+
+        // 1b (R41-P2-2) + 1c (R41-P2-3): Stale announced upload at a slot now holding `Kind::Text`.
+        let (eng2, peer2, _) = established_engine_on_localhost().await;
+        let stale_id = [0x45u8; 16];
+        let text_idx = 0u64;
+        {
+            let mut guard = eng2.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            inner
+                .add(&peer2, Kind::Text("keep this text".into()), false)
+                .await
+                .unwrap();
+            let mut stale = make_announced_pending(&stale_id, "stale.bin", 64, text_idx);
+            stale.key = vec![0x46u8; session::attachment::KEY_LENGTH];
+            inner.vault.save_upload(&peer2, &stale).await.unwrap();
+
+            // 1c: Checkpoint/started matching must NOT treat the text slot as belonging to stale_id.
+            let cp = inner
+                .vault
+                .tracked_upload_checkpoints(Some(&peer2))
+                .into_iter()
+                .find(|cp| cp.id.as_slice() == stale_id.as_slice())
+                .unwrap();
+            assert!(
+                inner
+                    .find_outbox_match_for_checkpoint(&peer2, &cp, &stale_id)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "R41-P2-3: ANNOUNCED checkpoint must NOT match a Kind::Text outbox row"
+            );
+            assert!(
+                inner
+                    .slot_conflicts_with_started_upload(&peer2, text_idx, &stale_id)
+                    .await
+                    .unwrap(),
+                "R41-P2-2: Kind::Text slot must conflict with started upload"
+            );
+        }
+        {
+            let _mock = crate::transport::mock_fetch(|_s, _p, _b| Ok((200, vec![])));
+            eng2.cancel_upload(peer2, stale_id).await.unwrap();
+        }
+        {
+            let mut guard = eng2.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            assert!(
+                inner
+                    .contact(&peer2)
+                    .unwrap()
+                    .state
+                    .outbox
+                    .iter()
+                    .any(|o| o.history_index == text_idx),
+                "R41-P2-2: cancelling stale announced upload must preserve queued Kind::Text outbox row"
+            );
+            assert!(
+                inner.vault.outbox.borrow().contains_key(&(peer2, text_idx)),
+                "R41-P2-2: cancelling stale announced upload must preserve text OutgoingRecord"
+            );
+            let hist = inner.vault.entries.borrow().get(&(peer2, text_idx)).cloned().unwrap();
+            assert!(
+                matches!(
+                    hist.content.as_ref().and_then(|c| c.kind.as_ref()),
+                    Some(Kind::Text(t)) if t == "keep this text"
+                ),
+                "R41-P2-2: cancelling stale announced upload must preserve Kind::Text HistoryEntry"
+            );
+            assert_eq!(hist.delivery(), Delivery::Pending);
+            assert!(
+                inner.vault.upload(&peer2, &stale_id).await.unwrap().is_none(),
+                "R41-P2-2: stale upload record itself must still be forgotten"
+            );
+        }
+
+        // 1d (R41-P2-4): Stale waiting upload A at waiting upload B's index cannot hijack B, and
+        // `prepare_cancel_uploads_for_failed_with_entries` guards waiting/announced/contentless slots.
+        let (eng3, peer3, _) = established_engine_on_localhost().await;
+        let wait_a = [0x47u8; 16];
+        let wait_b = [0x48u8; 16];
+        let ann_c = [0x49u8; 16];
+        {
+            let mut guard = eng3.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            let mut pb = PendingUpload::default();
+            pb.id = wait_b.to_vec();
+            pb.name = "real_b.bin".into();
+            pb.size = 12;
+            pb.history_index = 0;
+            pb.upload_state = crate::vault::UPLOAD_STATE_WAITING;
+            let ptr_b = AttachmentPointer {
+                id: Vec::new(),
+                key: Vec::new(),
+                size: 12,
+                name: "real_b.bin".into(),
+                mime: "application/octet-stream".into(),
+                expires: 0,
+            };
+            inner.add_waiting_upload(&peer3, ptr_b, &pb).await.unwrap();
+            let mut pa = PendingUpload::default();
+            pa.id = wait_a.to_vec();
+            pa.name = "stale_a.bin".into();
+            pa.size = 12;
+            pa.history_index = 0;
+            pa.upload_state = crate::vault::UPLOAD_STATE_WAITING;
+            inner.vault.save_upload(&peer3, &pa).await.unwrap();
+        }
+        let promoted = eng3
+            .start_waiting_with_mode(
+                peer3,
+                wait_a,
+                super::attachments::ChunkSource::from_bytes(
+                    "stale_a.bin",
+                    "application/octet-stream",
+                    vec![7u8; 12],
+                ),
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(
+            !promoted,
+            "R41-P2-4: stale waiting upload A must not promote over waiting upload B at index 0"
+        );
+        {
+            let mut guard = eng3.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            let outbox = &inner.contact(&peer3).unwrap().state.outbox;
+            assert_eq!(outbox.len(), 1);
+            assert!(outbox[0].awaits_upload);
+            assert_eq!(outbox[0].attachment_id, wait_b.to_vec());
+            assert!(inner.vault.upload(&peer3, &wait_a).await.unwrap().is_none());
+
+            // Also verify `prepare_cancel_uploads_for_failed_with_entries` with empty-ID waiting
+            // placeholder at index 0 does NOT cancel an unrelated `ANNOUNCED` upload `ann_c` at 0,
+            // and with `extra_attachment_ids = &[wait_b]` does NOT cancel a different waiting upload.
+            let mut pc = make_announced_pending(&ann_c, "ann_c.bin", 64, 0);
+            pc.key = vec![0x4Au8; session::attachment::KEY_LENGTH];
+            inner.vault.save_upload(&peer3, &pc).await.unwrap();
+            let placeholder_entry = inner.vault.entry(&peer3, 0).await.unwrap().unwrap();
+            let jobs = eng3
+                .prepare_cancel_uploads_for_failed_with_entries(
+                    inner,
+                    &peer3,
+                    &[0],
+                    &[(0, placeholder_entry)],
+                    &[wait_b],
+                )
+                .await;
+            assert!(
+                jobs.is_empty(),
+                "R41-P2-4: failing waiting placeholder at index 0 must not cancel ANNOUNCED upload ann_c"
+            );
+            assert!(
+                inner.vault.upload(&peer3, &ann_c).await.unwrap().is_some(),
+                "R41-P2-4: unrelated ANNOUNCED upload must remain untouched in vault"
+            );
+        }
+    });
+
+    // Part 2 (R41-P2-5 + R41-P2-6 + R41-P2-10 + R41-P2-11):
+    // 2a. Held text message whose `HistoryEntry` was tampered with an unrelated attachment pointer
+    //     writes `content: None` failed tombstone, stages NO tag 25, and preserves the unrelated
+    //     upload in BOTH `Engine::fail_waiting` and `recover_corrupt_outbox`.
+    // 2b. Unread requeue (`requeue_excluding_gone`) verifies `content_digest` BEFORE checking
+    //     expiry/`gone`, strips `entry.content = None; entry.gone = false`, and keeps an unrelated
+    //     `UPLOAD_STATE_STARTED` upload `Active` even after reload.
+    // 2c. `commit_outbox_item(Step::Refused)` heals a wrong 32-byte `HistoryEntry` key from a
+    //     digest-verified unsealed `OutgoingRecord`.
+    // 2d. `fail_unresumable_upload_outbox` inspects `HistoryEntry`/`OutgoingRecord` even when
+    //     `initial_del_key` is a corrupt 32B key and `name` is non-empty, preferring the verified
+    //     key and keeping the initial key as fallback.
+    pool.run_until(async {
+        let (eng, peer, _) = established_engine_on_localhost().await;
+        let victim_id = [0x51u8; 16];
+        let victim_key = [0x52u8; session::attachment::KEY_LENGTH];
+        let victim_ptr = AttachmentPointer {
+            id: victim_id.to_vec(),
+            key: victim_key.to_vec(),
+            size: 64,
+            name: "victim.bin".into(),
+            mime: "application/octet-stream".into(),
+            expires: 1, // already expired relative to server_now
+        };
+        // 2a-i: `Engine::fail_waiting` on held text message tampered with `victim_ptr`.
+        {
+            let mut guard = eng.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            inner
+                .add(&peer, Kind::Text("held text".into()), false)
+                .await
+                .unwrap();
+            // Tamper HistoryEntry #0 with victim_ptr.
+            if let Some(entry) = inner.vault.entries.borrow_mut().get_mut(&(peer, 0)) {
+                entry.content = Some(Content {
+                    clock: 0,
+                    kind: Some(Kind::Attachment(victim_ptr.clone())),
+                    events: None,
+                });
+            }
+            let (changed, extra) = eng.fail_waiting(inner, &peer, 0).await.unwrap();
+            assert!(extra.is_empty());
+            assert_eq!(changed.len(), 1);
+            assert!(
+                changed[0].1.content.is_none(),
+                "R41-P2-5: fail_waiting must write content: None tombstone for digest-mismatched empty-ID history pointer"
+            );
+            assert!(
+                inner.state.pending_attachment_deletes.is_empty(),
+                "R41-P2-5: tampered text slot must NOT stage tag 25 for unrelated attachment"
+            );
+        }
+
+        // 2a-ii: `recover_corrupt_outbox` on text message tampered with `victim_ptr`.
+        {
+            let mut guard = eng.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            inner
+                .add(&peer, Kind::Text("corrupt text".into()), false)
+                .await
+                .unwrap();
+            // Index 1: tamper HistoryEntry with victim_ptr and drop OutgoingRecord.
+            if let Some(entry) = inner.vault.entries.borrow_mut().get_mut(&(peer, 1)) {
+                entry.content = Some(Content {
+                    clock: 0,
+                    kind: Some(Kind::Attachment(victim_ptr.clone())),
+                    events: None,
+                });
+            }
+            inner.vault.outbox.borrow_mut().remove(&(peer, 1));
+            match inner.recover_corrupt_outbox(&peer, 1).await.unwrap() {
+                super::outbox::CorruptOutboxRecovery::Dropped {
+                    history,
+                    was_dispatched,
+                    unconfirmed_digest_reject,
+                } => {
+                    assert!(!was_dispatched);
+                    assert!(
+                        unconfirmed_digest_reject,
+                        "R41-P2-5: recover_corrupt_outbox must flag unconfirmed_digest_reject"
+                    );
+                    assert_eq!(history.len(), 1);
+                    assert!(history[0].1.content.is_none());
+                }
+                super::outbox::CorruptOutboxRecovery::Rebuilt(_) => {
+                    panic!("tampered text history must not rebuild")
+                }
+            }
+            assert!(
+                inner.state.pending_attachment_deletes.is_empty(),
+                "R41-P2-5: recover_corrupt_outbox must NOT stage tag 25 for unrelated attachment"
+            );
+        }
+
+        // 2b (R41-P2-6): Unread requeue with tampered expired/`gone` attachment pointer.
+        {
+            let mut guard = eng.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            let unread_idx = 2u64;
+            let text_digest =
+                crate::vault::content_kind_digest(&Kind::Text("real unread".into()).to_bytes());
+            inner.contact(&peer).unwrap().state.awaiting.push(
+                crate::vault::Awaiting {
+                    place: 10,
+                    history_index: unread_idx,
+                    read: false,
+                    attachment: false,
+                    content_digest: text_digest,
+                },
+            );
+            inner.vault.entries.borrow_mut().insert(
+                (peer, unread_idx),
+                HistoryEntry {
+                    outgoing: true,
+                    at: 100,
+                    gone: true,
+                    content: Some(Content {
+                        clock: 10,
+                        kind: Some(Kind::Attachment(victim_ptr.clone())),
+                        events: None,
+                    }),
+                    ..HistoryEntry::default()
+                },
+            );
+            let mut started_victim = PendingUpload::default();
+            started_victim.id = victim_id.to_vec();
+            started_victim.token = vec![0xAAu8; 32];
+            started_victim.key = victim_key.to_vec();
+            started_victim.name = "victim.bin".into();
+            started_victim.size = 64;
+            started_victim.upload_state = crate::vault::UPLOAD_STATE_STARTED;
+            inner.vault.save_upload(&peer, &started_victim).await.unwrap();
+
+            let outcome = inner
+                .requeue_excluding_gone(&peer, true, &BTreeMap::new(), &HashSet::new())
+                .await
+                .unwrap();
+            assert!(
+                outcome.gone_attachment_ids.is_empty(),
+                "R41-P2-6: digest-rejected tampered pointer must NOT be treated as gone attachment"
+            );
+            assert!(
+                outcome.dropped_attachment_ids.is_empty(),
+                "R41-P2-6: digest-rejected tampered pointer must NOT be added to dropped_attachment_ids"
+            );
+            let persisted = outcome
+                .history
+                .iter()
+                .find(|(idx, _)| *idx == unread_idx)
+                .map(|(_, e)| e.clone())
+                .unwrap();
+            assert_eq!(persisted.delivery(), Delivery::Failed);
+            assert!(
+                persisted.content.is_none() && !persisted.gone,
+                "R41-P2-6: digest-rejected unread tombstone must strip content & gone flag"
+            );
+            inner
+                .save_with(&super::records(&peer, &outcome.history), &outcome.outbox)
+                .await
+                .unwrap();
+            assert!(
+                matches!(
+                    eng.started_upload_is_failed_or_gone(inner, &peer, &started_victim)
+                        .await
+                        .unwrap(),
+                    super::attachments::FailedUploadCheck::Active
+                ),
+                "R41-P2-6: post-requeue started_upload_is_failed_or_gone must still keep unrelated STARTED upload Active"
+            );
+            inner.vault.forget_upload(&peer, &victim_id).await.unwrap();
+        }
+
+        // 2c (R41-P2-10): Wrong 32-byte key in `HistoryEntry` healed from digest-verified
+        // unsealed `OutgoingRecord` on `commit_outbox_item(Step::Refused)`.
+        {
+            let mut guard = eng.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            let att_id = [0x53u8; 16];
+            let true_key = [0x54u8; session::attachment::KEY_LENGTH];
+            let wrong_key = [0x55u8; session::attachment::KEY_LENGTH];
+            let true_ptr = AttachmentPointer {
+                id: att_id.to_vec(),
+                key: true_key.to_vec(),
+                size: 32,
+                name: "heal32.bin".into(),
+                mime: "application/octet-stream".into(),
+                expires: 9999,
+            };
+            inner
+                .add(&peer, Kind::Attachment(true_ptr), false)
+                .await
+                .unwrap();
+            let outgoing = inner
+                .contact(&peer)
+                .unwrap()
+                .state
+                .outbox
+                .last()
+                .unwrap()
+                .clone();
+            let idx = outgoing.history_index;
+            // Corrupt `HistoryEntry.ptr.key` to a WRONG 32-byte key while `OutgoingRecord` stays intact.
+            if let Some(entry) = inner.vault.entries.borrow_mut().get_mut(&(peer, idx))
+                && let Some(Kind::Attachment(ptr)) =
+                    entry.content.as_mut().and_then(|c| c.kind.as_mut())
+            {
+                ptr.key = wrong_key.to_vec();
+            }
+            let mut server_deletes = Vec::new();
+            let res = eng
+                .commit_outbox_item(
+                    eng.vault_gen(),
+                    inner,
+                    &peer,
+                    &outgoing,
+                    Step::Refused,
+                    0,
+                    false,
+                    &mut server_deletes,
+                )
+                .await
+                .unwrap();
+            assert!(matches!(res, super::outbox::CommitOutcome::Committed));
+            let healed = inner.vault.entries.borrow().get(&(peer, idx)).cloned().unwrap();
+            let Some(Kind::Attachment(ptr)) = healed.content.as_ref().and_then(|c| c.kind.as_ref())
+            else {
+                panic!("expected healed attachment pointer");
+            };
+            assert_eq!(
+                ptr.key,
+                true_key.to_vec(),
+                "R41-P2-10: wrong 32B key in HistoryEntry must be healed from digest-verified OutgoingRecord"
+            );
+            let staged = inner
+                .state
+                .pending_attachment_deletes
+                .iter()
+                .find(|d| d.id.as_slice() == att_id.as_slice())
+                .unwrap();
+            assert_eq!(staged.key, true_key.to_vec());
+        }
+
+        // 2d (R41-P2-11): `fail_unresumable_upload_outbox` with corrupt 32B `initial_del_key` and
+        // non-empty `name` still recovers verified key from `HistoryEntry`/`OutgoingRecord` and
+        // retains the initial key in `fallback_delete_keys`.
+        {
+            let mut guard = eng.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            let att_id = [0x56u8; 16];
+            let true_key = [0x57u8; session::attachment::KEY_LENGTH];
+            let corrupt_pending_key = [0x58u8; session::attachment::KEY_LENGTH];
+            let true_ptr = AttachmentPointer {
+                id: att_id.to_vec(),
+                key: true_key.to_vec(),
+                size: 32,
+                name: "real.bin".into(),
+                mime: "application/octet-stream".into(),
+                expires: 9999,
+            };
+            inner
+                .add(&peer, Kind::Attachment(true_ptr), false)
+                .await
+                .unwrap();
+            let idx = inner
+                .contact(&peer)
+                .unwrap()
+                .state
+                .outbox
+                .last()
+                .unwrap()
+                .history_index;
+            let mut server_deletes = Vec::new();
+            let settled = eng
+                .fail_unresumable_upload_outbox(
+                    eng.vault_gen(),
+                    inner,
+                    &peer,
+                    idx,
+                    false,
+                    att_id,
+                    Some(zeroize::Zeroizing::new(corrupt_pending_key)),
+                    "pending_name.bin".into(),
+                    &mut server_deletes,
+                )
+                .await
+                .unwrap();
+            assert!(settled);
+            assert_eq!(server_deletes.len(), 1);
+            match &server_deletes[0].kind {
+                super::attachments::ServerDeleteKind::DeleteCompleted(primary) => {
+                    assert_eq!(
+                        primary.as_slice(),
+                        true_key.as_slice(),
+                        "R41-P2-11: verified history/outgoing key must be preferred over corrupt 32B pending.key"
+                    );
+                }
+                _ => panic!("expected DeleteCompleted"),
+            }
+            assert_eq!(server_deletes[0].fallback_delete_keys.len(), 1);
+            assert_eq!(
+                server_deletes[0].fallback_delete_keys[0].as_slice(),
+                corrupt_pending_key.as_slice(),
+                "R41-P2-11: distinct initial pending.key must be preserved in fallback_delete_keys"
+            );
+        }
+    });
+
+    // Part 3 (R41-P2-7 + R41-P2-8 + R41-P2-9 + R41-P3-2 + R41-P3-3):
+    // 3a. Conditional `DeleteCompletedIfIncomplete` returning `deleted: false` MUST NOT clear an
+    //     explicit durable tag-25 delete request.
+    // 3b. Restaging a wrong 32B key on tag 25 preserves the original working key in `extra_keys`,
+    //     `delete_attachment` tries pre-existing durable keys before clearing on `Protocol`,
+    //     `delete_attachment` coordinates via `active_server_deletes`, and `sync()` Loop 2 drops
+    //     paused upload cards + caches + IDB upload on confirmed deletion.
+    // 3c. `delete_inner` preserves ALL distinct fallback keys (history + tag 25) even when tag 25
+    //     duplicates the corrupt primary key, and deduplicates `CancelUpload` vs `completed_deletes`.
+    // 3d. `sync()` records restore's attempted relay deletes in `attempted_server_deletes` so a
+    //     503 from restore is NOT retried again in Loop 1 of the same sync pass.
+    pool.run_until(async {
+        // 3a (R41-P2-7): Conditional delete returning `deleted: false` preserves durable tag 25.
+        let (eng, peer, _) = established_engine_on_localhost().await;
+        let id_cond = [0x61u8; 16];
+        let key_cond = [0x62u8; session::attachment::KEY_LENGTH];
+        let target = {
+            let mut guard = eng.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            inner.stage_pending_attachment_delete(&peer, id_cond, key_cond.to_vec(), Some(0));
+            inner.save_state().await.unwrap();
+            inner.delete_job_target(&peer)
+        };
+        let mut cond_job = super::attachments::ServerDeleteJob::for_durable_pending_delete(
+            LOCAL_SERVER.to_string(),
+            id_cond,
+            Some(0),
+            target,
+            zeroize::Zeroizing::new(key_cond),
+            false,
+        );
+        cond_job.kind = super::attachments::ServerDeleteKind::DeleteCompletedIfIncomplete(
+            zeroize::Zeroizing::new(key_cond),
+        );
+        {
+            let _mock = crate::transport::mock_fetch(|_s, path, _b| {
+                if path.ends_with("/DeleteAttachment") {
+                    // `deleted: false` (prost default empty message) -> preserved complete on relay.
+                    return Ok((200, vec![]));
+                }
+                Ok((200, vec![]))
+            });
+            let confirmed = eng.finish_server_delete_one(&peer, &cond_job).await;
+            assert!(confirmed);
+        }
+        {
+            let guard = eng.inner.lock().await;
+            let inner = guard.as_ref().unwrap();
+            assert!(
+                inner
+                    .state
+                    .pending_attachment_deletes
+                    .iter()
+                    .any(|d| d.id.as_slice() == id_cond.as_slice()),
+                "R41-P2-7: DeleteCompletedIfIncomplete returning deleted=false must preserve explicit durable tag 25"
+            );
+        }
+
+        // 3b (R41-P2-8): Restaging preserves `extra_keys`, `delete_attachment` tries existing
+        // durable keys on `Protocol` refusal, and `sync()` Loop 2 drops paused card + file + IDB.
+        let (eng_da, peer_da, _) = established_engine_on_localhost().await;
+        let id_da = [0x63u8; 16];
+        let good_key = [0x64u8; session::attachment::KEY_LENGTH];
+        let bad_key = [0x65u8; session::attachment::KEY_LENGTH];
+        let good_tok = session::attachment::delete_token(&good_key);
+        let da_ptr_good = AttachmentPointer {
+            id: id_da.to_vec(),
+            key: good_key.to_vec(),
+            size: 64,
+            name: "multi_key.bin".into(),
+            mime: "application/octet-stream".into(),
+            expires: 9999,
+        };
+        let da_ptr_bad = AttachmentPointer {
+            id: id_da.to_vec(),
+            key: bad_key.to_vec(),
+            size: 64,
+            name: "multi_key.bin".into(),
+            mime: "application/octet-stream".into(),
+            expires: 9999,
+        };
+        let da_idx = 0u64;
+        {
+            let mut guard = eng_da.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            inner.vault.entries.borrow_mut().insert(
+                (peer_da, da_idx),
+                HistoryEntry {
+                    outgoing: true,
+                    at: 100,
+                    content: Some(Content {
+                        clock: 1,
+                        kind: Some(Kind::Attachment(da_ptr_good.clone())),
+                        events: None,
+                    }),
+                    ..HistoryEntry::default()
+                },
+            );
+            inner.stage_pending_attachment_delete(&peer_da, id_da, good_key.to_vec(), Some(da_idx));
+            inner.save_state().await.unwrap();
+        }
+        // Concurrency guard: while `active_server_deletes` holds `id_da`, interactive delete rejects.
+        assert!(eng_da.uploads.try_begin_server_delete(id_da));
+        assert!(
+            eng_da
+                .delete_attachment(peer_da, da_idx, &da_ptr_bad)
+                .await
+                .is_err(),
+            "R41-P2-8: interactive delete_attachment must reject while active_server_deletes owns ID"
+        );
+        eng_da.uploads.end_server_delete(&id_da);
+
+        // Now call interactive `delete_attachment` with `bad_key`: must NOT overwrite `good_key`,
+        // must fall back to `good_key` when `bad_key` gets `Protocol` refusal, and succeed!
+        let saw_good_tok = Rc::new(Cell::new(false));
+        {
+            let saw = saw_good_tok.clone();
+            let _mock = crate::transport::mock_fetch(move |_s, path, body| {
+                if path.ends_with("/DeleteAttachment") {
+                    let req =
+                        protocol::attachment::DeleteAttachmentRequest::decode(body.as_slice())
+                            .unwrap();
+                    if req.token.as_ref() == good_tok.as_slice() {
+                        saw.set(true);
+                        return Ok((200, vec![]));
+                    }
+                    return Ok((
+                        400,
+                        br#"{"code":"invalid_argument","message":"bad delete token"}"#.to_vec(),
+                    ));
+                }
+                Ok((200, vec![]))
+            });
+            eng_da
+                .delete_attachment(peer_da, da_idx, &da_ptr_bad)
+                .await
+                .unwrap();
+        }
+        assert!(
+            saw_good_tok.get(),
+            "R41-P2-8: delete_attachment with bad key must fall back to preserved good key in tag 25"
+        );
+        {
+            let guard = eng_da.inner.lock().await;
+            let inner = guard.as_ref().unwrap();
+            assert!(inner.vault.entries.borrow().get(&(peer_da, da_idx)).unwrap().gone);
+            assert!(inner.state.pending_attachment_deletes.is_empty());
+        }
+
+        // 3b-ii: Interactive `delete_attachment` hitting 503 on a paused upload -> `sync()` Loop 2
+        // succeeds and runs `drop_upload_for_target`, clearing paused UI card, cached file, and IDB.
+        let (eng_bg, peer_bg, _) = established_engine_on_localhost().await;
+        let id_bg = [0x66u8; 16];
+        let key_bg = [0x67u8; session::attachment::KEY_LENGTH];
+        let ptr_bg = AttachmentPointer {
+            id: id_bg.to_vec(),
+            key: key_bg.to_vec(),
+            size: 64,
+            name: "paused_bg.bin".into(),
+            mime: "application/octet-stream".into(),
+            expires: 9999,
+        };
+        {
+            let mut guard = eng_bg.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            let mut p = make_announced_pending(&id_bg, "paused_bg.bin", 64, 0);
+            p.key = key_bg.to_vec();
+            inner.vault.save_upload(&peer_bg, &p).await.unwrap();
+            inner.vault.entries.borrow_mut().insert(
+                (peer_bg, 0),
+                HistoryEntry {
+                    outgoing: true,
+                    at: 100,
+                    content: Some(Content {
+                        clock: 1,
+                        kind: Some(Kind::Attachment(ptr_bg.clone())),
+                        events: None,
+                    }),
+                    ..HistoryEntry::default()
+                },
+            );
+            eng_bg.uploads.insert_file(
+                (peer_bg, id_bg, super::attachment_key_hash(&key_bg)),
+                super::attachments::ChunkSource::from_bytes(
+                    "paused_bg.bin",
+                    "application/octet-stream",
+                    vec![1u8; 64],
+                ),
+            );
+            eng_bg.show_upload(&peer_bg, &p, UploadState::Paused("offline".into()));
+        }
+        {
+            let _mock = crate::transport::mock_fetch(|_s, path, _b| {
+                if path.ends_with("/DeleteAttachment") {
+                    return Ok((503, b"offline".to_vec()));
+                }
+                Ok((200, vec![]))
+            });
+            assert!(eng_bg.delete_attachment(peer_bg, 0, &ptr_bg).await.is_err());
+        }
+        assert!(eng_bg.has_file(&peer_bg, &id_bg));
+        assert!(eng_bg.ui.uploads.get_untracked().iter().any(|u| u.id == id_bg));
+        {
+            let _mock = crate::transport::mock_fetch(|_s, _p, _b| Ok((200, vec![])));
+            eng_bg.sync().await;
+        }
+        assert!(
+            !eng_bg.ui.uploads.get_untracked().iter().any(|u| u.id == id_bg),
+            "R41-P2-8: confirmed background durable delete must remove paused UI upload card"
+        );
+        assert!(
+            !eng_bg.has_file(&peer_bg, &id_bg),
+            "R41-P2-8: confirmed background durable delete must evict cached file handle"
+        );
+        {
+            let guard = eng_bg.inner.lock().await;
+            let inner = guard.as_ref().unwrap();
+            assert!(inner.vault.entries.borrow().get(&(peer_bg, 0)).unwrap().gone);
+            assert!(inner.vault.upload(&peer_bg, &id_bg).await.unwrap().is_none());
+            assert!(inner.state.pending_attachment_deletes.is_empty());
+        }
+
+        // 3c (R41-P2-9 + R41-P3-3): `delete_inner` preserves working history key even when durable
+        // tag 25 duplicates the corrupt primary key, AND deduplicates `CancelUpload` against
+        // `completed_deletes`.
+        let (eng_del, peer_del, _) = established_engine_on_localhost().await;
+        let id_del = [0x68u8; 16];
+        let bad_del_key = [0x69u8; session::attachment::KEY_LENGTH];
+        let good_del_key = [0x6Au8; session::attachment::KEY_LENGTH];
+        let good_del_tok = session::attachment::delete_token(&good_del_key);
+        {
+            let mut guard = eng_del.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            // Malformed PendingUpload (empty token, wrong 32B key) -> queued in completed_deletes
+            // with primary = bad_del_key; tag 25 ALSO has bad_del_key; HistoryEntry has good_del_key!
+            let mut p = make_announced_pending(&id_del, "del_multi.bin", 64, 0);
+            p.token.clear();
+            p.key = bad_del_key.to_vec();
+            inner.vault.save_upload(&peer_del, &p).await.unwrap();
+            inner.vault.entries.borrow_mut().insert(
+                (peer_del, 0),
+                HistoryEntry {
+                    outgoing: true,
+                    at: 100,
+                    content: Some(Content {
+                        clock: 1,
+                        kind: Some(Kind::Attachment(AttachmentPointer {
+                            id: id_del.to_vec(),
+                            key: good_del_key.to_vec(),
+                            size: 64,
+                            name: "del_multi.bin".into(),
+                            mime: "application/octet-stream".into(),
+                            expires: 9999,
+                        })),
+                        events: None,
+                    }),
+                    ..HistoryEntry::default()
+                },
+            );
+            inner.stage_pending_attachment_delete(
+                &peer_del,
+                id_del,
+                bad_del_key.to_vec(),
+                Some(0),
+            );
+            inner.save_state().await.unwrap();
+        }
+        let del_used_good = Rc::new(Cell::new(false));
+        {
+            let used = del_used_good.clone();
+            let _mock = crate::transport::mock_fetch(move |_s, path, body| {
+                if path.ends_with("/DeleteAttachment") {
+                    let req =
+                        protocol::attachment::DeleteAttachmentRequest::decode(body.as_slice())
+                            .unwrap();
+                    if req.token.as_ref() == good_del_tok.as_slice() {
+                        used.set(true);
+                        return Ok((200, vec![]));
+                    }
+                    return Ok((
+                        400,
+                        br#"{"code":"invalid_argument","message":"wrong key"}"#.to_vec(),
+                    ));
+                }
+                Ok((200, vec![]))
+            });
+            eng_del.delete(peer_del).await.unwrap();
+            // Flush detached background delete task.
+            for _ in 0..8 {
+                futures_util::future::poll_fn(|cx| {
+                    cx.waker().wake_by_ref();
+                    std::task::Poll::Ready(())
+                })
+                .await;
+            }
+        }
+        assert!(
+            del_used_good.get(),
+            "R41-P2-9: delete_inner must preserve history key fallback even when tag 25 duplicates corrupt primary key"
+        );
+
+        // 3d (R41-P3-2): 503 during `restore_uploads_from_vault` inside `sync()` is NOT retried a
+        // second time by Loop 1 (`pending_server_deletes`) in the same `sync()` pass.
+        let (eng_r, peer_r, _) = established_engine_on_localhost().await;
+        let id_r = [0x6Bu8; 16];
+        let key_r = [0x6Cu8; session::attachment::KEY_LENGTH];
+        {
+            let mut guard = eng_r.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            let ptr_r = AttachmentPointer {
+                id: id_r.to_vec(),
+                key: key_r.to_vec(),
+                size: 64,
+                name: "restore_once.bin".into(),
+                mime: "application/octet-stream".into(),
+                expires: 9999,
+            };
+            inner
+                .add(&peer_r, Kind::Attachment(ptr_r), false)
+                .await
+                .unwrap();
+            // Orphan checkpoint without `PendingUpload` -> `restore_uploads_from_vault` settles it,
+            // hits 503, and requeues into `pending_server_deletes`.
+            inner.vault.orphan_checkpoints.borrow_mut().push(
+                crate::vault::UploadCheckpoint {
+                    peer: peer_r.to_vec(),
+                    id: id_r.to_vec(),
+                    history_index: 0,
+                    uploaded: 0,
+                    upload_state: crate::vault::UPLOAD_STATE_ANNOUNCED,
+                    ..Default::default()
+                },
+            );
+            eng_r.uploads.set_restore_needed(true);
+        }
+        let restore_del_count = Rc::new(Cell::new(0usize));
+        {
+            let cnt = restore_del_count.clone();
+            let _mock = crate::transport::mock_fetch(move |_s, path, _b| {
+                if path.ends_with("/DeleteAttachment") {
+                    cnt.set(cnt.get() + 1);
+                    return Ok((503, b"unavailable".to_vec()));
+                }
+                Ok((200, vec![]))
+            });
+            eng_r.sync().await;
+        }
+        assert_eq!(
+            restore_del_count.get(),
+            1,
+            "R41-P3-2: sync() must record restore's attempted delete IDs so Loop 1 does not immediately retry a 503 in the same pass"
         );
     });
 }

@@ -908,6 +908,10 @@ pub struct PendingAttachmentDelete {
     /// Optional history entry index for marking `entry.gone = true` once relay deletion confirms.
     #[prost(uint64, optional, tag = "5")]
     pub history_index: Option<u64>,
+    /// Additional distinct 32-byte candidate delete keys preserved across restaging so a bad key
+    /// never overwrites an existing working credential (`R41-P2-8`).
+    #[prost(bytes = "vec", repeated, tag = "6")]
+    pub extra_keys: Vec<Vec<u8>>,
 }
 
 impl fmt::Debug for PendingAttachmentDelete {
@@ -915,6 +919,7 @@ impl fmt::Debug for PendingAttachmentDelete {
         f.debug_struct("PendingAttachmentDelete")
             .field("id_len", &self.id.len())
             .field("key", &"<redacted>")
+            .field("extra_keys_len", &self.extra_keys.len())
             .field("peer_len", &self.peer.len())
             .field("conversation_gen", &self.conversation_gen)
             .field("history_index", &self.history_index)
@@ -925,6 +930,9 @@ impl fmt::Debug for PendingAttachmentDelete {
 impl PendingAttachmentDelete {
     pub fn zeroize_secrets(&mut self) {
         self.key.zeroize();
+        for k in &mut self.extra_keys {
+            k.zeroize();
+        }
     }
 }
 
@@ -3757,10 +3765,12 @@ mod tests {
             peer: vec![0x22; 32],
             conversation_gen: 7,
             history_index: Some(3),
+            extra_keys: vec![vec![0xEF; 32]],
         };
         requires_wipe_on_drop(&pending_del);
         let pdbg = format!("{pending_del:?}");
         assert!(!pdbg.contains("238")); // 0xEE
+        assert!(!pdbg.contains("239")); // 0xEF
         assert!(pdbg.contains("<redacted>"));
     }
 

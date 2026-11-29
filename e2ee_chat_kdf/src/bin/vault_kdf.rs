@@ -64,9 +64,31 @@ mod worker {
                 view.fill(0, 0, view.length());
             }
             Err(value) => {
-                if let Ok(ab) = value.dyn_into::<js_sys::ArrayBuffer>() {
+                if let Ok(ab) = value.clone().dyn_into::<js_sys::ArrayBuffer>() {
                     let view = Uint8Array::new(&ab);
                     view.fill(0, 0, view.length());
+                } else if js_sys::ArrayBuffer::is_view(&value) {
+                    // R41-P3-6: Wipe any other `ArrayBufferView` (`DataView`, `Uint16Array`,
+                    // `Int8Array`, etc.) across its exact `[byteOffset .. byteOffset + byteLength]`
+                    // range before rejecting malformed frames.
+                    if let (Ok(buf), Ok(off), Ok(len)) = (
+                        js_sys::Reflect::get(&value, &JsValue::from_str("buffer")),
+                        js_sys::Reflect::get(&value, &JsValue::from_str("byteOffset")),
+                        js_sys::Reflect::get(&value, &JsValue::from_str("byteLength")),
+                    ) && let Ok(ab) = buf.dyn_into::<js_sys::ArrayBuffer>()
+                        && let (Some(off), Some(len)) = (off.as_f64(), len.as_f64())
+                        && off.is_finite()
+                        && len.is_finite()
+                        && off >= 0.0
+                        && len >= 0.0
+                        && off <= f64::from(u32::MAX)
+                        && len <= f64::from(u32::MAX)
+                    {
+                        let view = Uint8Array::new_with_byte_offset_and_length(
+                            &ab, off as u32, len as u32,
+                        );
+                        view.fill(0, 0, view.length());
+                    }
                 }
             }
         }

@@ -897,24 +897,32 @@ impl<V: VaultStore> Engine<V> {
         if !self.is_live(vgen) {
             return false;
         }
+        // R16-P2-9 + R39-P3-2 + R40-P3-1 + R41-P3-2: Track server-delete IDs attempted during this
+        // `sync()` pass BEFORE `restore_uploads_from_vault` and `pending_cancellations` so a 503
+        // inside restore or `cancel_upload` is not retried a second time in the same pass.
+        let mut attempted_server_deletes: std::collections::HashSet<[u8; 16]> =
+            std::collections::HashSet::new();
         // R16-P2-10: If unlock's initial `vault.uploads(None)` failed transiently, retry restoring
         // paused upload cards (including started 0-chunk uploads) and settling orphan checkpoints.
         if self.uploads.restore_needed() {
-            if let Err(e) = self.restore_uploads_from_vault().await {
+            if let Err(e) = self
+                .restore_uploads_from_vault_recording(&mut attempted_server_deletes)
+                .await
+            {
                 failure.get_or_insert(e);
             }
             if !self.is_live(vgen) {
                 return false;
             }
         }
-        // R16-P2-9 + R39-P3-2 + R40-P3-1: Track server-delete IDs attempted during this `sync()`
-        // pass BEFORE retrying `pending_cancellations` so a cancelled upload whose relay delete
-        // hits 503 inside `cancel_upload` is not retried a second time in the same pass.
-        let mut attempted_server_deletes: std::collections::HashSet<[u8; 16]> =
-            std::collections::HashSet::new();
         for (cancel_peer, cancel_id) in self.uploads.pending_cancels() {
             if !self.is_live(vgen) {
                 return false;
+            }
+            if attempted_server_deletes.contains(&cancel_id)
+                || !self.uploads.has_pending_cancel(&cancel_peer, &cancel_id)
+            {
+                continue;
             }
             match self
                 .cancel_upload_returning_attempted(cancel_peer, cancel_id)
@@ -1041,8 +1049,7 @@ impl<V: VaultStore> Engine<V> {
                                 false,
                             )
                         };
-                        Some((
-                            peer,
+                        let mut job =
                             super::attachments::ServerDeleteJob::for_durable_pending_delete(
                                 inner.server.clone(),
                                 id,
@@ -1050,8 +1057,20 @@ impl<V: VaultStore> Engine<V> {
                                 target,
                                 key,
                                 forget_after_delete,
-                            ),
-                        ))
+                            );
+                        for extra in &del.extra_keys {
+                            if let Some(ek) = super::attachments::copy_zeroizing_array::<
+                                { session::attachment::KEY_LENGTH },
+                            >(extra)
+                                && !job
+                                    .fallback_delete_keys
+                                    .iter()
+                                    .any(|existing| existing.as_slice() == ek.as_slice())
+                            {
+                                job.fallback_delete_keys.push(ek);
+                            }
+                        }
+                        Some((peer, job))
                     })
                     .collect()
             })
@@ -1075,21 +1094,57 @@ impl<V: VaultStore> Engine<V> {
                 self.uploads.stop_running(&id);
             });
             attempted_server_deletes.insert(job.id);
-            let confirmed = self
-                .finish_server_delete_one_with_wake(&del_peer, &job, false)
+            let res = self
+                .finish_server_delete_one_inner(&del_peer, &job, false, false)
                 .await;
             if !self.is_live(vgen) {
                 return false;
             }
-            if confirmed
-                && job.forget_after_delete
-                && let Err(err) = self
-                    .forget_upload_if_target_matches(vgen, &del_peer, &job.id, job.target)
-                    .await
-            {
-                failure.get_or_insert(err);
-                if self.is_live(vgen) {
-                    self.uploads.set_restore_needed(true);
+            if res.confirmed {
+                let mut local_cleanup_ok = true;
+                if res.deleted_on_server
+                    && matches!(
+                        job.target,
+                        super::attachments::DeleteJobTarget::LiveContact(_)
+                    )
+                {
+                    // R41-P2-8: Mirror foreground `delete_attachment`'s generation-scoped local
+                    // cleanup so a confirmed background retry also drops any paused upload card,
+                    // cached file handle, `server_completed` entry, un-dispatched outbox item,
+                    // and surviving IDB upload/checkpoint.
+                    if let Err(err) = self
+                        .drop_upload_for_target(
+                            &del_peer,
+                            job.id,
+                            job.history_index,
+                            Some(job.target),
+                        )
+                        .await
+                    {
+                        local_cleanup_ok = false;
+                        failure.get_or_insert(err);
+                        if self.is_live(vgen) {
+                            self.uploads.set_restore_needed(true);
+                        }
+                    }
+                } else if job.forget_after_delete
+                    && let Err(err) = self
+                        .forget_upload_if_target_matches(vgen, &del_peer, &job.id, job.target)
+                        .await
+                {
+                    local_cleanup_ok = false;
+                    failure.get_or_insert(err);
+                    if self.is_live(vgen) {
+                        self.uploads.set_restore_needed(true);
+                    }
+                }
+                if !self.is_live(vgen) {
+                    return false;
+                }
+                if res.note_gone_ok && local_cleanup_ok {
+                    let _ = self
+                        .clear_durable_pending_attachment_delete(vgen, &job.id)
+                        .await;
                 }
             }
         }

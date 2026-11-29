@@ -1799,13 +1799,19 @@ impl Engine<Vault> {
                         self.abort_cancelled_unlock(vgen).await;
                         return false;
                     }
-                    let mut outbox_match = inner.contact(&cp_peer).and_then(|c| {
-                        c.state
-                            .outbox
-                            .iter()
-                            .find(|o| checkpoint_matches_outbox(&cp, &cp_id, o))
-                            .map(|o| (o.history_index, o.dispatched, o.awaits_upload, o.sealed))
-                    });
+                    let mut outbox_match = match inner
+                        .find_outbox_match_for_checkpoint(&cp_peer, &cp, &cp_id)
+                        .await
+                    {
+                        _ if !self.is_live(vgen) => return false,
+                        Ok(m) => {
+                            m.map(|o| (o.history_index, o.dispatched, o.awaits_upload, o.sealed))
+                        }
+                        Err(_) => {
+                            restore_incomplete = true;
+                            continue;
+                        }
+                    };
                     let hint_idx = outbox_match.map(|(idx, _, _, _)| idx).or_else(|| {
                         (cp.upload_state == crate::vault::UPLOAD_STATE_ANNOUNCED)
                             .then_some(cp.history_index)
@@ -1829,13 +1835,56 @@ impl Engine<Vault> {
                             c.state
                                 .outbox
                                 .iter()
-                                .find(|o| o.history_index == *idx)
+                                .find(|o| {
+                                    o.history_index == *idx
+                                        && (o.attachment_id.is_empty()
+                                            || o.attachment_id.as_slice() == cp_id.as_slice())
+                                })
                                 .map(|o| (o.history_index, o.dispatched, o.awaits_upload, o.sealed))
                         });
                     }
                     if let Some((idx, dispatched, awaits_upload, sealed)) = outbox_match
                         && !dispatched
                     {
+                        if awaits_upload {
+                            match self
+                                .fail_waiting_outbox_and_forget_upload(
+                                    vgen, &mut inner, &cp_peer, idx, &cp_id,
+                                )
+                                .await
+                            {
+                                Ok(()) => {
+                                    if !self.is_live(vgen) {
+                                        return false;
+                                    }
+                                    if cancelled() {
+                                        drop(inner);
+                                        self.abort_cancelled_unlock(vgen).await;
+                                        return false;
+                                    }
+                                    self.uploads.mark_cancelled(cp_id);
+                                    self.remove_attachment_caches(&cp_peer, &cp_id);
+                                    self.ui.uploads.update(|uploads| {
+                                        uploads.retain(|u| u.id != cp_id);
+                                    });
+                                    self.reconcile_waiting_upload_flags(&inner);
+                                    orphans_settled = true;
+                                    continue;
+                                }
+                                Err(_) => {
+                                    if !self.is_live(vgen) {
+                                        return false;
+                                    }
+                                    if cancelled() {
+                                        drop(inner);
+                                        self.abort_cancelled_unlock(vgen).await;
+                                        return false;
+                                    }
+                                    restore_incomplete = true;
+                                    continue;
+                                }
+                            }
+                        }
                         // R15-P2-6 + R16-P2-6: Check actual completion via fallible attachment size
                         // and `chunks_kept` lookups so transient storage errors never fail a
                         // completed 1-chunk upload, while incomplete orphans are failed cleanly.
@@ -2238,7 +2287,20 @@ impl<V: VaultStore> Engine<V> {
     /// upload checkpoints after a transient `vault.uploads(None)` failure during unlock
     /// (`R16-P2-10`). Acquires `Engine::inner` only for card restoration and `peer_flush_lock` ->
     /// `Engine::inner` per peer for orphan settlement (preserving Lock DAG `1 -> 5`).
+    #[cfg(test)]
     pub(super) async fn restore_uploads_from_vault(&self) -> Result<(), String> {
+        let mut attempted = HashSet::new();
+        self.restore_uploads_from_vault_recording(&mut attempted)
+            .await
+    }
+
+    /// Variant of [`Self::restore_uploads_from_vault`] recording every attachment ID whose relay
+    /// cancel/delete RPC was attempted in `attempted_server_deletes` so `Engine::sync()` never
+    /// immediately retries a 503 from restore in the same sync pass (`R41-P3-2`).
+    pub(super) async fn restore_uploads_from_vault_recording(
+        &self,
+        attempted_server_deletes: &mut HashSet<[u8; 16]>,
+    ) -> Result<(), String> {
         let vgen = self.vault_gen();
         // R20-P2-7: Snapshot the monotonic restore epoch at entry so a newer `set_restore_needed`
         // request arriving while this pass yields across locks is never overwritten by `false`.
@@ -2480,6 +2542,7 @@ impl<V: VaultStore> Engine<V> {
                     let _del_guard = scopeguard::guard(del_id, |id| {
                         self.uploads.end_server_delete(&id);
                     });
+                    attempted_server_deletes.insert(del_id);
                     self.finish_server_delete_one_with_wake(&del_peer, job, false)
                         .await
                 }
@@ -2550,13 +2613,20 @@ impl<V: VaultStore> Engine<V> {
                             continue;
                         }
                     }
-                    let mut outbox_match = inner.contact(&cp_peer).and_then(|c| {
-                        c.state
-                            .outbox
-                            .iter()
-                            .find(|o| checkpoint_matches_outbox(&cp, &cp_id, o))
-                            .map(|o| (o.history_index, o.dispatched, o.awaits_upload, o.sealed))
-                    });
+                    let mut outbox_match = match inner
+                        .find_outbox_match_for_checkpoint(&cp_peer, &cp, &cp_id)
+                        .await
+                    {
+                        _ if !self.is_live(vgen) => return Ok(()),
+                        Ok(m) => {
+                            m.map(|o| (o.history_index, o.dispatched, o.awaits_upload, o.sealed))
+                        }
+                        Err(e) => {
+                            first_err.get_or_insert_with(|| describe(&e));
+                            restore_incomplete = true;
+                            continue;
+                        }
+                    };
                     let hint_idx = outbox_match.map(|(idx, _, _, _)| idx).or_else(|| {
                         (cp.upload_state == crate::vault::UPLOAD_STATE_ANNOUNCED)
                             .then_some(cp.history_index)
@@ -2581,13 +2651,47 @@ impl<V: VaultStore> Engine<V> {
                             c.state
                                 .outbox
                                 .iter()
-                                .find(|o| o.history_index == *idx)
+                                .find(|o| {
+                                    o.history_index == *idx
+                                        && (o.attachment_id.is_empty()
+                                            || o.attachment_id.as_slice() == cp_id.as_slice())
+                                })
                                 .map(|o| (o.history_index, o.dispatched, o.awaits_upload, o.sealed))
                         });
                     }
                     if let Some((idx, dispatched, awaits_upload, sealed)) = outbox_match
                         && !dispatched
                     {
+                        if awaits_upload {
+                            match self
+                                .fail_waiting_outbox_and_forget_upload(
+                                    vgen, inner, &cp_peer, idx, &cp_id,
+                                )
+                                .await
+                            {
+                                Ok(()) => {
+                                    if !self.is_live(vgen) {
+                                        return Ok(());
+                                    }
+                                    self.uploads.mark_cancelled(cp_id);
+                                    self.remove_attachment_caches(&cp_peer, &cp_id);
+                                    self.ui.uploads.update(|uploads| {
+                                        uploads.retain(|u| u.id != cp_id);
+                                    });
+                                    self.reconcile_waiting_upload_flags(inner);
+                                    orphans_settled = true;
+                                    continue;
+                                }
+                                Err(e) => {
+                                    if !self.is_live(vgen) {
+                                        return Ok(());
+                                    }
+                                    first_err.get_or_insert(e);
+                                    restore_incomplete = true;
+                                    continue;
+                                }
+                            }
+                        }
                         let is_complete = if self.uploads.is_server_completed(&cp_id) {
                             true
                         } else if !awaits_upload
@@ -2818,6 +2922,7 @@ impl<V: VaultStore> Engine<V> {
                     let _del_guard = scopeguard::guard(del_id, |id| {
                         self.uploads.end_server_delete(&id);
                     });
+                    attempted_server_deletes.insert(del_id);
                     let confirmed = self
                         .finish_server_delete_one_with_wake(&cp_peer, &job, false)
                         .await;
@@ -2867,6 +2972,7 @@ impl<V: VaultStore> Engine<V> {
                     let _del_guard = scopeguard::guard(del_id, |id| {
                         self.uploads.end_server_delete(&id);
                     });
+                    attempted_server_deletes.insert(del_id);
                     let confirmed = self
                         .finish_server_delete_one_with_wake(&cp_peer, &job, false)
                         .await;
@@ -3619,20 +3725,27 @@ impl<V: VaultStore> Engine<V> {
         target_id: &[u8; 16],
         cp: Option<&crate::vault::UploadCheckpoint>,
     ) -> Result<Option<(String, [u8; 32], u64)>, String> {
-        let outbox_match = inner
-            .contacts
-            .iter()
-            .find(|c| c.peer == *peer)
-            .and_then(|c| {
-                c.state
-                    .outbox
-                    .iter()
-                    .find(|o| {
-                        o.attachment_id.as_slice() == target_id.as_slice()
-                            || cp.is_some_and(|cp| checkpoint_matches_outbox(cp, target_id, o))
-                    })
-                    .map(|o| (o.history_index, o.sealed))
-            });
+        let outbox_match = match cp {
+            Some(cp) => match inner
+                .find_outbox_match_for_checkpoint(peer, cp, target_id)
+                .await
+            {
+                _ if !self.is_live(vgen) => return Err("locked".into()),
+                Ok(m) => m.map(|o| (o.history_index, o.sealed)),
+                Err(e) => return Err(describe(&e)),
+            },
+            None => inner
+                .contacts
+                .iter()
+                .find(|c| c.peer == *peer)
+                .and_then(|c| {
+                    c.state
+                        .outbox
+                        .iter()
+                        .find(|o| o.attachment_id.as_slice() == target_id.as_slice())
+                        .map(|o| (o.history_index, o.sealed))
+                }),
+        };
         let hint_idx = cp
             .filter(|cp| cp.upload_state == crate::vault::UPLOAD_STATE_ANNOUNCED)
             .map(|cp| cp.history_index)
@@ -3769,11 +3882,11 @@ impl<V: VaultStore> Engine<V> {
         // `completed_deletes` for that already-complete attachment.
         let mut announced_auto_cancel_ids: HashSet<[u8; 16]> = HashSet::new();
         let mut explicit_cancel_ids: HashSet<[u8; 16]> = seen_pending_cancels.clone();
-        // R40-P2-4: Track independent 32-byte delete keys (from `HistoryEntry`, durable tag 25,
-        // `pending_server_deletes`, or pre-resolved pointers) so `run_deleted_peer_server_deletes`
-        // and `DetachedServerDelete` can fall back to key-based `DeleteAttachment` if an upload
-        // token (or corrupt `pending.key`) returns `ErrorKind::Protocol`.
-        let mut fallback_keys_by_id: HashMap<[u8; 16], zeroize::Zeroizing<[u8; 32]>> =
+        // R40-P2-4 + R41-P2-9: Track ALL distinct independent 32-byte delete keys (from
+        // `HistoryEntry`, durable tag 25 `key` + `extra_keys`, `pending_server_deletes`, and
+        // pre-resolved pointers) so `run_deleted_peer_server_deletes` and `DetachedServerDelete`
+        // can try every distinct credential before giving up on `ErrorKind::Protocol`.
+        let mut fallback_keys_by_id: HashMap<[u8; 16], Vec<zeroize::Zeroizing<[u8; 32]>>> =
             HashMap::new();
         let tracked_checkpoints = inner.vault.tracked_upload_checkpoints(Some(&peer));
         // R18-P2-5 + R20-P3-1: Include any promoted uploads held in `pending_cancel_rollbacks`
@@ -3833,7 +3946,10 @@ impl<V: VaultStore> Engine<V> {
                             && ptr.id.as_slice() == id.as_slice()
                             && let Some(key) = attachments::copy_zeroizing_array::<32>(&ptr.key)
                         {
-                            fallback_keys_by_id.insert(id, key);
+                            attachments::push_unique_delete_key(
+                                fallback_keys_by_id.entry(id).or_default(),
+                                key,
+                            );
                         }
                         true
                     }
@@ -3952,12 +4068,14 @@ impl<V: VaultStore> Engine<V> {
             let is_failed_announced = if !is_pending_cancel
                 && cp.upload_state == crate::vault::UPLOAD_STATE_ANNOUNCED
             {
-                let in_outbox = inner.contact(&peer).is_some_and(|c| {
-                    c.state
-                        .outbox
-                        .iter()
-                        .any(|o| checkpoint_matches_outbox(cp, &cp_id, o))
-                });
+                let in_outbox = match inner
+                    .find_outbox_match_for_checkpoint(&peer, cp, &cp_id)
+                    .await
+                {
+                    _ if !self.is_live(vgen) => return Err("locked".into()),
+                    Ok(m) => m.is_some(),
+                    Err(e) => return Err(describe(&e)),
+                };
                 if in_outbox {
                     false
                 } else {
@@ -4190,18 +4308,15 @@ impl<V: VaultStore> Engine<V> {
                 }
             }
         }
-        // R40-P2-4: Pre-resolve any independent `HistoryEntry` / `OutgoingRecord` 32-byte delete
-        // key for `unfinished_ids` and `completed_delete_ids` BEFORE `forget_peer` erases history
-        // so corrupt `PendingUpload` tokens/keys still fall back to key-based `DeleteAttachment`.
+        // R40-P2-4 + R41-P2-9: Pre-resolve every independent `HistoryEntry` / `OutgoingRecord`
+        // 32-byte delete key for `unfinished_ids` and `completed_delete_ids` BEFORE `forget_peer`
+        // erases history so corrupt `PendingUpload` / tag-25 credentials still fall back cleanly.
         for id in unfinished_ids
             .iter()
             .chain(completed_delete_ids.iter())
             .copied()
             .collect::<Vec<_>>()
         {
-            if fallback_keys_by_id.contains_key(&id) {
-                continue;
-            }
             let cp = tracked_checkpoints
                 .iter()
                 .find(|cp| cp.id.as_slice() == id.as_slice());
@@ -4209,7 +4324,10 @@ impl<V: VaultStore> Engine<V> {
                 .resolve_delete_pointer(vgen, inner, &peer, &id, cp)
                 .await?
             {
-                fallback_keys_by_id.insert(id, key.into());
+                attachments::push_unique_delete_key(
+                    fallback_keys_by_id.entry(id).or_default(),
+                    key.into(),
+                );
             }
         }
         // The peer is told, on the session as it is now, so that its next message starts a new
@@ -4285,14 +4403,23 @@ impl<V: VaultStore> Engine<V> {
                 .next_session_seq
                 .max(contact.session.next_session_seq());
         }
-        let mut durable_peer_deletes: Vec<([u8; 16], zeroize::Zeroizing<[u8; 32]>)> = Vec::new();
+        type DurablePeerDelete = ([u8; 16], Vec<zeroize::Zeroizing<[u8; 32]>>);
+        let mut durable_peer_deletes: Vec<DurablePeerDelete> = Vec::new();
         for del in &mut state.pending_attachment_deletes {
             if del.peer.as_slice() == peer.as_slice() {
-                if let (Ok(id), Some(key)) = (
-                    <[u8; 16]>::try_from(del.id.as_slice()),
-                    attachments::copy_zeroizing_array::<32>(&del.key),
-                ) {
-                    durable_peer_deletes.push((id, key));
+                if let Ok(id) = <[u8; 16]>::try_from(del.id.as_slice()) {
+                    let mut keys = Vec::new();
+                    if let Some(key) = attachments::copy_zeroizing_array::<32>(&del.key) {
+                        attachments::push_unique_delete_key(&mut keys, key);
+                    }
+                    for extra in &del.extra_keys {
+                        if let Some(ek) = attachments::copy_zeroizing_array::<32>(extra) {
+                            attachments::push_unique_delete_key(&mut keys, ek);
+                        }
+                    }
+                    if !keys.is_empty() {
+                        durable_peer_deletes.push((id, keys));
+                    }
                 }
                 del.zeroize_secrets();
             }
@@ -4313,14 +4440,22 @@ impl<V: VaultStore> Engine<V> {
         if !self.is_live(vgen) {
             return Err("locked".into());
         }
-        for (del_id, del_key) in durable_peer_deletes {
+        for (del_id, del_keys) in durable_peer_deletes {
             upload_ids.insert(del_id);
             explicit_cancel_ids.insert(del_id);
-            // R40-P2-4: Preserve tag-25 key as fallback even when `del_id` is already queued in
-            // `unfinished` or `completed_deletes`.
-            fallback_keys_by_id.insert(del_id, del_key.clone());
-            if !unfinished_ids.contains(&del_id) && completed_delete_ids.insert(del_id) {
-                completed_deletes.push(("attachment".to_string(), del_id, del_key));
+            // R40-P2-4 + R41-P2-9: Preserve ALL distinct tag-25 keys (`key` + `extra_keys`)
+            // alongside history/outgoing fallbacks without overwriting earlier keys.
+            for del_key in &del_keys {
+                attachments::push_unique_delete_key(
+                    fallback_keys_by_id.entry(del_id).or_default(),
+                    del_key.clone(),
+                );
+            }
+            if !unfinished_ids.contains(&del_id)
+                && completed_delete_ids.insert(del_id)
+                && let Some(primary) = del_keys.into_iter().next()
+            {
+                completed_deletes.push(("attachment".to_string(), del_id, primary));
             }
         }
         self.queue.clear_approval_backoff(&peer);
@@ -4373,17 +4508,35 @@ impl<V: VaultStore> Engine<V> {
                 }
             }
         }
-        // R36-P2-5 + R36-P2-6: Drain any queued `pending_server_deletes` for `peer` strictly AFTER
-        // `forget_peer` commits so a failed `forget_peer` never loses pending relay cleanups,
-        // while successful chat deletion still deletes queued blobs on the relay.
+        // R36-P2-5 + R36-P2-6 + R41-P2-9 + R41-P3-3: Drain any queued `pending_server_deletes`
+        // for `peer` strictly AFTER `forget_peer` commits so a failed `forget_peer` never loses
+        // pending relay cleanups, deduplicating `CancelUpload` against `completed_delete_ids` and
+        // preserving every distinct key in `fallback_keys_by_id`.
         for job in self.uploads.take_peer_pending_server_deletes(&peer) {
             upload_ids.insert(job.id);
-            if let Some(fb) = job.fallback_delete_key {
-                fallback_keys_by_id.entry(job.id).or_insert(fb);
+            for fb in job.fallback_delete_keys {
+                attachments::push_unique_delete_key(
+                    fallback_keys_by_id.entry(job.id).or_default(),
+                    fb,
+                );
             }
             match job.kind {
                 attachments::ServerDeleteKind::CancelUpload(upload) => {
                     explicit_cancel_ids.insert(job.id);
+                    if completed_delete_ids.remove(&job.id) {
+                        let mut i = 0;
+                        while i < completed_deletes.len() {
+                            if completed_deletes[i].1 == job.id {
+                                let (_, _, old_key) = completed_deletes.remove(i);
+                                attachments::push_unique_delete_key(
+                                    fallback_keys_by_id.entry(job.id).or_default(),
+                                    old_key,
+                                );
+                            } else {
+                                i += 1;
+                            }
+                        }
+                    }
                     if unfinished_ids.insert(job.id) {
                         unfinished.push((job.name, upload));
                     }
@@ -4393,7 +4546,10 @@ impl<V: VaultStore> Engine<V> {
                     if !unfinished_ids.contains(&job.id) && completed_delete_ids.insert(job.id) {
                         completed_deletes.push((job.name, job.id, key));
                     } else {
-                        fallback_keys_by_id.entry(job.id).or_insert(key);
+                        attachments::push_unique_delete_key(
+                            fallback_keys_by_id.entry(job.id).or_default(),
+                            key,
+                        );
                     }
                 }
                 attachments::ServerDeleteKind::DeleteCompletedIfIncomplete(key) => {
@@ -4401,16 +4557,36 @@ impl<V: VaultStore> Engine<V> {
                         announced_auto_cancel_ids.insert(job.id);
                         completed_deletes.push((job.name, job.id, key));
                     } else {
-                        fallback_keys_by_id.entry(job.id).or_insert(key);
+                        attachments::push_unique_delete_key(
+                            fallback_keys_by_id.entry(job.id).or_default(),
+                            key,
+                        );
                     }
                 }
                 attachments::ServerDeleteKind::ForgetOnly => {}
             }
         }
-        // R21-P2-6 + R22-P2-8 + R40-P2-4: Drop any non-explicit announced auto-cancel whose final
-        // `PutChunk` succeeded locally during `delete_inner`'s vault awaits, mark remaining
-        // non-explicit announced auto-cancels `only_if_incomplete = true`, and attach any
-        // independent `fallback_delete_key` for `ErrorKind::Protocol` token/key recovery.
+        // R21-P2-6 + R22-P2-8 + R40-P2-4 + R41-P2-9: Drop any non-explicit announced auto-cancel
+        // whose final `PutChunk` succeeded locally during `delete_inner`'s vault awaits, mark
+        // remaining non-explicit announced auto-cancels `only_if_incomplete = true`, and attach
+        // EVERY distinct independent fallback key (excluding the primary key only after gathering
+        // all sources) for `ErrorKind::Protocol` token/key recovery.
+        let collect_fallbacks = |id: &[u8; 16], exclude: &[u8; 32]| {
+            let mut out = Vec::new();
+            if let Some(keys) = fallback_keys_by_id.get(id) {
+                for k in keys {
+                    if k.as_slice() != exclude.as_slice() {
+                        attachments::push_unique_delete_key(&mut out, k.clone());
+                    }
+                }
+            }
+            if let Some((_, k)) = retained_cancel_delete_keys.get(id)
+                && k.as_slice() != exclude.as_slice()
+            {
+                attachments::push_unique_delete_key(&mut out, k.clone());
+            }
+            out
+        };
         let unfinished: Vec<UnfinishedPeerDelete> = unfinished
             .into_iter()
             .filter_map(|(name, upload)| {
@@ -4420,12 +4596,8 @@ impl<V: VaultStore> Engine<V> {
                 if is_announced_auto && self.uploads.is_server_completed(&id) {
                     None
                 } else {
-                    let fallback = fallback_keys_by_id
-                        .get(&id)
-                        .or_else(|| retained_cancel_delete_keys.get(&id).map(|(_, k)| k))
-                        .cloned()
-                        .filter(|k| k.as_slice() != upload.key().as_slice());
-                    Some((name, upload, is_announced_auto, fallback))
+                    let fallbacks = collect_fallbacks(&id, upload.key());
+                    Some((name, upload, is_announced_auto, fallbacks))
                 }
             })
             .collect();
@@ -4437,12 +4609,8 @@ impl<V: VaultStore> Engine<V> {
                 if is_announced_auto && self.uploads.is_server_completed(&id) {
                     None
                 } else {
-                    let fallback = fallback_keys_by_id
-                        .get(&id)
-                        .or_else(|| retained_cancel_delete_keys.get(&id).map(|(_, k)| k))
-                        .cloned()
-                        .filter(|k| k.as_slice() != key.as_slice());
-                    Some((name, id, key, is_announced_auto, fallback))
+                    let fallbacks = collect_fallbacks(&id, &key);
+                    Some((name, id, key, is_announced_auto, fallbacks))
                 }
             })
             .collect();
@@ -5360,7 +5528,8 @@ impl<V: VaultStore> Inner<V> {
 
     /// Stage a durable relay attachment delete in `AppState.pending_attachment_deletes`
     /// (deduplicated by `id`) so a 503 + page reload never strands blobs whose `PendingUpload` was
-    /// already forgotten (`R38-P2-4`).
+    /// already forgotten (`R38-P2-4`), preserving distinct existing 32-byte credentials in
+    /// `extra_keys` so restaging a wrong key never destroys a working key (`R41-P2-8`).
     pub(super) fn stage_pending_attachment_delete(
         &mut self,
         peer: &PublicKey,
@@ -5368,6 +5537,7 @@ impl<V: VaultStore> Inner<V> {
         key: Vec<u8>,
         history_index: Option<u64>,
     ) {
+        const MAX_EXTRA_DELETE_KEYS: usize = 4;
         if key.len() != session::attachment::KEY_LENGTH {
             return;
         }
@@ -5382,10 +5552,19 @@ impl<V: VaultStore> Inner<V> {
             .iter_mut()
             .find(|d| d.id.as_slice() == id.as_slice())
         {
-            let mut old_key = std::mem::replace(&mut existing.key, key);
-            zeroize::Zeroize::zeroize(&mut old_key);
-            existing.peer = peer.to_vec();
-            existing.conversation_gen = conv_gen;
+            if existing.key.len() != session::attachment::KEY_LENGTH {
+                let mut old_key = std::mem::replace(&mut existing.key, key);
+                zeroize::Zeroize::zeroize(&mut old_key);
+            } else if existing.key != key
+                && !existing.extra_keys.iter().any(|ek| ek == &key)
+                && existing.extra_keys.len() < MAX_EXTRA_DELETE_KEYS
+            {
+                existing.extra_keys.push(key);
+            }
+            if conv_gen != 0 || existing.peer.is_empty() {
+                existing.peer = peer.to_vec();
+                existing.conversation_gen = conv_gen;
+            }
             if history_index.is_some() {
                 existing.history_index = history_index;
             }
@@ -5398,7 +5577,175 @@ impl<V: VaultStore> Inner<V> {
                     peer: peer.to_vec(),
                     conversation_gen: conv_gen,
                     history_index,
+                    extra_keys: Vec::new(),
                 });
+        }
+    }
+
+    /// Whether history/outbox slot `idx` for `peer` belongs to a different message than started
+    /// upload `id` (`R41-P2-2`, `R41-P2-3`): detects `awaits_upload` placeholders, mismatched
+    /// `Outgoing.attachment_id`, incoming rows, non-attachment (`Kind::Text`) rows, empty-ID
+    /// placeholders, mismatched attachment pointers, and conflicting unsealed `OutgoingRecord`s.
+    pub(super) async fn slot_conflicts_with_started_upload(
+        &self,
+        peer: &PublicKey,
+        idx: u64,
+        id: &[u8; 16],
+    ) -> crate::vault::Result<bool> {
+        let mut has_unsealed_outbox = false;
+        if let Some(contact) = self.contacts.iter().find(|c| c.peer == *peer) {
+            for o in &contact.state.outbox {
+                if o.history_index == idx {
+                    if o.awaits_upload
+                        || (!o.attachment_id.is_empty()
+                            && o.attachment_id.as_slice() != id.as_slice())
+                    {
+                        return Ok(true);
+                    }
+                    if !o.sealed {
+                        has_unsealed_outbox = true;
+                    }
+                }
+            }
+        }
+        let check_outgoing = match self.vault.entry(peer, idx).await {
+            Ok(Some(entry)) => {
+                if !entry.outgoing {
+                    return Ok(true);
+                }
+                match entry.content.as_ref().and_then(|c| c.kind.as_ref()) {
+                    Some(Kind::Attachment(ptr)) if ptr.id.as_slice() == id.as_slice() => {
+                        return Ok(false);
+                    }
+                    Some(_) => return Ok(true),
+                    None => has_unsealed_outbox,
+                }
+            }
+            Ok(None) | Err(crate::vault::Error::Corrupt(_)) => has_unsealed_outbox,
+            Err(e) => return Err(e),
+        };
+        if check_outgoing {
+            match self.vault.outgoing(peer, idx).await {
+                Ok(rec) => match Kind::from_bytes(&rec.content) {
+                    Some(Kind::Attachment(ptr)) if ptr.id.as_slice() == id.as_slice() => Ok(false),
+                    Some(_) => Ok(true),
+                    None => Ok(false),
+                },
+                Err(crate::vault::Error::Corrupt(_)) => Ok(false),
+                Err(e) => Err(e),
+            }
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Whether history/outbox slot `idx` for `peer` conflicts with unstarted `UPLOAD_STATE_WAITING`
+    /// upload `id` (`R41-P2-2`, `R41-P2-3`).
+    pub(super) async fn slot_conflicts_with_waiting_upload(
+        &self,
+        peer: &PublicKey,
+        idx: u64,
+        id: &[u8; 16],
+    ) -> crate::vault::Result<bool> {
+        let mut has_unsealed_outbox = false;
+        if let Some(contact) = self.contacts.iter().find(|c| c.peer == *peer) {
+            for o in &contact.state.outbox {
+                if o.history_index == idx {
+                    if !o.awaits_upload
+                        || (!o.attachment_id.is_empty()
+                            && o.attachment_id.as_slice() != id.as_slice())
+                    {
+                        return Ok(true);
+                    }
+                    if !o.sealed {
+                        has_unsealed_outbox = true;
+                    }
+                }
+            }
+        }
+        let check_outgoing = match self.vault.entry(peer, idx).await {
+            Ok(Some(entry)) => {
+                if !entry.outgoing {
+                    return Ok(true);
+                }
+                match entry.content.as_ref().and_then(|c| c.kind.as_ref()) {
+                    Some(Kind::Attachment(ptr))
+                        if ptr.id.is_empty() || ptr.id.as_slice() == id.as_slice() =>
+                    {
+                        return Ok(false);
+                    }
+                    Some(_) => return Ok(true),
+                    None => has_unsealed_outbox,
+                }
+            }
+            Ok(None) | Err(crate::vault::Error::Corrupt(_)) => has_unsealed_outbox,
+            Err(e) => return Err(e),
+        };
+        if check_outgoing {
+            match self.vault.outgoing(peer, idx).await {
+                Ok(rec) => match Kind::from_bytes(&rec.content) {
+                    Some(Kind::Attachment(ptr))
+                        if ptr.id.is_empty() || ptr.id.as_slice() == id.as_slice() =>
+                    {
+                        Ok(false)
+                    }
+                    Some(_) => Ok(true),
+                    None => Ok(false),
+                },
+                Err(crate::vault::Error::Corrupt(_)) => Ok(false),
+                Err(e) => Err(e),
+            }
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Find the outbox entry corresponding to `cp` (with validated 16-byte `cp_id`) for `peer`,
+    /// preferring exact `o.attachment_id == cp_id` and validating `vault.entry` / unsealed
+    /// `vault.outgoing` whenever falling back to an empty-`attachment_id` outbox row (`R41-P2-3`).
+    pub(super) async fn find_outbox_match_for_checkpoint(
+        &self,
+        peer: &PublicKey,
+        cp: &crate::vault::UploadCheckpoint,
+        cp_id: &[u8; 16],
+    ) -> crate::vault::Result<Option<crate::vault::Outgoing>> {
+        let Some(contact) = self.contacts.iter().find(|c| c.peer == *peer) else {
+            return Ok(None);
+        };
+        if let Some(exact) = contact
+            .state
+            .outbox
+            .iter()
+            .find(|o| o.attachment_id.as_slice() == cp_id.as_slice())
+        {
+            return Ok(Some(exact.clone()));
+        }
+        let candidate = contact.state.outbox.iter().find(|o| {
+            o.attachment_id.is_empty()
+                && match cp.upload_state {
+                    crate::vault::UPLOAD_STATE_WAITING => {
+                        o.awaits_upload && o.history_index == cp.history_index
+                    }
+                    crate::vault::UPLOAD_STATE_ANNOUNCED => {
+                        !o.awaits_upload && o.history_index == cp.history_index
+                    }
+                    _ => false,
+                }
+        });
+        let Some(outgoing) = candidate.cloned() else {
+            return Ok(None);
+        };
+        let conflicts = if cp.upload_state == crate::vault::UPLOAD_STATE_WAITING {
+            self.slot_conflicts_with_waiting_upload(peer, outgoing.history_index, cp_id)
+                .await?
+        } else {
+            self.slot_conflicts_with_started_upload(peer, outgoing.history_index, cp_id)
+                .await?
+        };
+        if conflicts {
+            Ok(None)
+        } else {
+            Ok(Some(outgoing))
         }
     }
 
@@ -5953,18 +6300,18 @@ fn forget_invitation() {
     }
 }
 
-type UnfinishedPeerDelete = (String, Upload, bool, Option<zeroize::Zeroizing<[u8; 32]>>);
+type UnfinishedPeerDelete = (String, Upload, bool, Vec<zeroize::Zeroizing<[u8; 32]>>);
 type CompletedPeerDelete = (
     String,
     [u8; 16],
     zeroize::Zeroizing<[u8; 32]>,
     bool,
-    Option<zeroize::Zeroizing<[u8; 32]>>,
+    Vec<zeroize::Zeroizing<[u8; 32]>>,
 );
 
 /// Execute a deleted chat's server attachment cancellations/deletions outside `Engine::inner`,
-/// falling back to independent 32-byte delete keys on `ErrorKind::Protocol` token/key refusals
-/// (`R40-P2-4`) and enqueuing transient relay/network failures into peerless
+/// falling back to every distinct 32-byte delete key on `ErrorKind::Protocol` token/key refusals
+/// (`R40-P2-4`, `R41-P2-9`) and enqueuing transient relay/network failures into peerless
 /// `detached_server_deletes` so `Engine::sync()` retries them while the tab remains open without
 /// retaining any peer identity or filename (`R37-P2-6`).
 async fn run_deleted_peer_server_deletes(
@@ -5976,7 +6323,7 @@ async fn run_deleted_peer_server_deletes(
     completed_deletes: Vec<CompletedPeerDelete>,
 ) {
     let attachments = Fetch::client(&server);
-    for (name, upload, only_if_incomplete, fallback_delete_key) in unfinished {
+    for (name, upload, only_if_incomplete, fallback_delete_keys) in unfinished {
         if !live.is_live() {
             return;
         }
@@ -5990,19 +6337,16 @@ async fn run_deleted_peer_server_deletes(
             Ok(()) => {}
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) if e.is_server_refusal() && e.kind() == ErrorKind::Protocol => {
-                // R40-P2-4: Before accepting a rejected upload token as final, try key-based
-                // `DeleteAttachment` with any independent fallback key and `upload.key()`.
+                // R40-P2-4 + R41-P2-9: Try key-based `DeleteAttachment` with every distinct
+                // fallback key and `upload.key()` before giving up.
                 let mut keys: Vec<zeroize::Zeroizing<[u8; 32]>> = Vec::new();
-                if let Some(k) = fallback_delete_key {
-                    keys.push(k);
+                for k in fallback_delete_keys {
+                    attachments::push_unique_delete_key(&mut keys, k);
                 }
-                let uk = zeroize::Zeroizing::new(*upload.key());
-                if !keys
-                    .iter()
-                    .any(|existing| existing.as_slice() == uk.as_slice())
-                {
-                    keys.push(uk);
-                }
+                attachments::push_unique_delete_key(
+                    &mut keys,
+                    zeroize::Zeroizing::new(*upload.key()),
+                );
                 let mut settled = false;
                 for idx in 0..keys.len() {
                     if !live.is_live() {
@@ -6046,14 +6390,14 @@ async fn run_deleted_peer_server_deletes(
                                         key.clone(),
                                     )
                                 };
-                                let next_fallback = keys.get(idx + 1).cloned();
+                                let remaining_fallbacks = keys[idx + 1..].to_vec();
                                 runtime::insert_detached_server_delete_into(
                                     &detached,
                                     attachments::DetachedServerDelete {
                                         server: server.clone(),
                                         id,
                                         kind,
-                                        fallback_delete_key: next_fallback,
+                                        fallback_delete_keys: remaining_fallbacks,
                                     },
                                 );
                             }
@@ -6086,14 +6430,14 @@ async fn run_deleted_peer_server_deletes(
                             server: server.clone(),
                             id,
                             kind,
-                            fallback_delete_key,
+                            fallback_delete_keys,
                         },
                     );
                 }
             }
         }
     }
-    for (name, id, key, only_if_incomplete, fallback_delete_key) in completed_deletes {
+    for (name, id, key, only_if_incomplete, fallback_delete_keys) in completed_deletes {
         if !live.is_live() {
             return;
         }
@@ -6109,29 +6453,37 @@ async fn run_deleted_peer_server_deletes(
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) if e.is_server_refusal() && e.kind() == ErrorKind::Protocol => {
                 let mut settled = false;
-                if let Some(fb_key) = fallback_delete_key
-                    && fb_key.as_slice() != key.as_slice()
-                {
+                let distinct_fallbacks: Vec<zeroize::Zeroizing<[u8; 32]>> = fallback_delete_keys
+                    .into_iter()
+                    .filter(|fb| fb.as_slice() != key.as_slice())
+                    .collect();
+                for idx in 0..distinct_fallbacks.len() {
                     if !live.is_live() {
                         return;
                     }
+                    let fb_key = &distinct_fallbacks[idx];
                     let fb_res = if only_if_incomplete {
-                        attachment::delete_if_incomplete(&attachments, &id, &fb_key)
+                        attachment::delete_if_incomplete(&attachments, &id, fb_key)
                             .await
                             .map(|_| ())
                     } else {
-                        attachment::delete(&attachments, &id, &fb_key).await
+                        attachment::delete(&attachments, &id, fb_key).await
                     };
                     match fb_res {
                         Ok(()) => {
                             settled = true;
+                            break;
                         }
                         Err(fb_err) if fb_err.kind() == ErrorKind::NotFound => {
                             settled = true;
+                            break;
                         }
                         Err(fb_err)
                             if fb_err.is_server_refusal()
-                                && fb_err.kind() == ErrorKind::Protocol => {}
+                                && fb_err.kind() == ErrorKind::Protocol =>
+                        {
+                            continue;
+                        }
                         Err(fb_err) => {
                             if live.is_live() {
                                 ui.log(format!(
@@ -6140,22 +6492,26 @@ async fn run_deleted_peer_server_deletes(
                                 ));
                                 let kind = if only_if_incomplete {
                                     attachments::DetachedServerDeleteKind::DeleteCompletedIfIncomplete(
-                                        fb_key,
+                                        fb_key.clone(),
                                     )
                                 } else {
-                                    attachments::DetachedServerDeleteKind::DeleteCompleted(fb_key)
+                                    attachments::DetachedServerDeleteKind::DeleteCompleted(
+                                        fb_key.clone(),
+                                    )
                                 };
+                                let remaining_fallbacks = distinct_fallbacks[idx + 1..].to_vec();
                                 runtime::insert_detached_server_delete_into(
                                     &detached,
                                     attachments::DetachedServerDelete {
                                         server: server.clone(),
                                         id,
                                         kind,
-                                        fallback_delete_key: None,
+                                        fallback_delete_keys: remaining_fallbacks,
                                     },
                                 );
                             }
                             settled = true;
+                            break;
                         }
                     }
                 }
@@ -6183,7 +6539,7 @@ async fn run_deleted_peer_server_deletes(
                             server: server.clone(),
                             id,
                             kind,
-                            fallback_delete_key,
+                            fallback_delete_keys,
                         },
                     );
                 }

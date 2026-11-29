@@ -532,7 +532,7 @@ mod server {
     impl<S: LocalIdempotentMailboxStore> LocalMailboxV2 for MailboxV2Server<S> {
         async fn push_v2(&self, mut request: PushV2Request) -> Result<PushV2Response> {
             // Destructure upfront so raw `write_token` is hashed + zeroized and outer `Bytes`
-            // handles are dropped BEFORE awaiting `self.store.append_idempotent`.
+            // handles are dropped BEFORE awaiting `self.store.append_idempotent` (`R41-P2-1`).
             let recipient_bytes = core::mem::take(&mut request.recipient);
             let message = request.message.take();
             let initial_message_proto = request.initial_message.take();
@@ -544,9 +544,6 @@ mod server {
                 let raw = Zeroizing::new(raw);
                 <[u8; WRITE_TOKEN_HASH_LENGTH]>::from(Sha256::digest(raw.as_slice()))
             });
-            crate::zeroize_bytes(&mut write_token_bytes);
-            drop(write_token_bytes);
-
             let recipient_res: Result<PublicKey> = fixed(&recipient_bytes);
             drop(recipient_bytes);
             let client_message_id_res = if client_message_id_bytes.is_empty() {
@@ -556,46 +553,99 @@ mod server {
             };
             drop(client_message_id_bytes);
 
-            let recipient = recipient_res?;
-            check_canonical_key(&recipient)?;
-            let token_hash = token_hash_res?;
-            let client_message_id = client_message_id_res?;
-
-            let message = message.ok_or(ErrorKind::Malformed)?;
-            if message.header.len() > self.limits.max_header_size {
-                return Err(ErrorKind::LimitExceeded.into());
+            struct PreparedPush {
+                recipient: PublicKey,
+                token_hash: [u8; WRITE_TOKEN_HASH_LENGTH],
+                client_message_id: Option<[u8; CLIENT_MESSAGE_ID_LENGTH]>,
+                message: EncryptedMessage,
+                initial_message: Option<Bytes>,
             }
+            // Validate and detach/drop all sibling request slices BEFORE wiping `write_token_bytes`
+            // so even zero-copy prost decodes from `protocol::zeroizing_bytes` or `Bytes::from(Vec)`
+            // wipe the plaintext `write_token` immediately on BOTH success and early error returns.
+            let prepared = (|| -> Result<PreparedPush> {
+                let recipient = recipient_res?;
+                check_canonical_key(&recipient)?;
+                let token_hash = token_hash_res?;
+                let client_message_id = client_message_id_res?;
 
-            let initial_message = match initial_message_proto {
-                Some(init) => {
-                    if init.id != 0 {
-                        return Err(ErrorKind::Malformed.into());
-                    }
-                    let _validated = validate_initial_message_v2(
-                        &init,
-                        &self.supported_suites,
-                        self.allow_pq_drain,
-                    )?;
-                    // Check encoded size BEFORE allocating a carried-initial buffer.
-                    if init.encoded_len() > self.limits.max_initial_message_size {
-                        return Err(ErrorKind::LimitExceeded.into());
-                    }
-                    let encoded = encode_carried_initial(&init)?;
-                    drop(init);
-                    Some(encoded)
+                let mut message = message.ok_or(ErrorKind::Malformed)?;
+                if message.header.len() > self.limits.max_header_size {
+                    return Err(ErrorKind::LimitExceeded.into());
                 }
-                None => None,
-            };
 
-            let size = message
-                .header
-                .len()
-                .saturating_add(message.content.len())
-                .saturating_add(initial_message.as_ref().map_or(0, Bytes::len));
-            if size > self.limits.max_message_size {
-                return Err(ErrorKind::LimitExceeded.into());
-            }
+                let initial_message = match initial_message_proto {
+                    Some(init) => {
+                        if init.id != 0 {
+                            return Err(ErrorKind::Malformed.into());
+                        }
+                        let _validated = validate_initial_message_v2(
+                            &init,
+                            &self.supported_suites,
+                            self.allow_pq_drain,
+                        )?;
+                        // Check encoded size BEFORE allocating a carried-initial buffer.
+                        if init.encoded_len() > self.limits.max_initial_message_size {
+                            return Err(ErrorKind::LimitExceeded.into());
+                        }
+                        let encoded = encode_carried_initial(&init)?;
+                        drop(init);
+                        Some(encoded)
+                    }
+                    None => None,
+                };
 
+                let size = message
+                    .header
+                    .len()
+                    .saturating_add(message.content.len())
+                    .saturating_add(initial_message.as_ref().map_or(0, Bytes::len));
+                if size > self.limits.max_message_size {
+                    return Err(ErrorKind::LimitExceeded.into());
+                }
+
+                // R41-P2-1: If `write_token_bytes` shares its backing allocation with
+                // `message.header` / `message.content` (e.g., from zero-copy prost decoding of an
+                // owned `Bytes` request body), detach non-empty slices into independent buffers
+                // before wiping/dropping `write_token_bytes` so the plaintext write token is
+                // zeroized immediately before `append_idempotent().await` and never retained in
+                // stored messages.
+                let owned_token = core::mem::take(&mut write_token_bytes);
+                match owned_token.try_into_mut() {
+                    Ok(mut buf) => zeroize::Zeroize::zeroize(buf.as_mut()),
+                    Err(mut shared_token) => {
+                        if !shared_token.is_empty() {
+                            if !message.header.is_empty() {
+                                message.header = Bytes::copy_from_slice(&message.header);
+                            }
+                            if !message.content.is_empty() {
+                                message.content = Bytes::copy_from_slice(&message.content);
+                            }
+                        }
+                        crate::zeroize_bytes(&mut shared_token);
+                    }
+                }
+                Ok(PreparedPush {
+                    recipient,
+                    token_hash,
+                    client_message_id,
+                    message,
+                    initial_message,
+                })
+            })();
+            // On early validation errors, `message` and `initial_message_proto` have already been
+            // dropped inside the closure, so `write_token_bytes` is now uniquely owned (or the
+            // final ref to `ZeroizingBuffer`) and wipes cleanly here.
+            crate::zeroize_bytes(&mut write_token_bytes);
+            drop(write_token_bytes);
+
+            let PreparedPush {
+                recipient,
+                token_hash,
+                client_message_id,
+                message,
+                initial_message,
+            } = prepared?;
             let EncryptedMessage { header, content } = message;
             let sequence = self
                 .store
@@ -1412,6 +1462,70 @@ mod server {
                 .kind(),
                 ErrorKind::Malformed
             );
+        }
+
+        #[tokio::test]
+        async fn push_v2_detaches_shared_owned_bytes_and_wipes_write_token() {
+            // R41-P2-1: Owned-`Bytes` prost decoding of `PushV2Request` shares one backing buffer
+            // between `write_token` and `message.{header,content}`. `push_v2` must detach
+            // `header`/`content` before wiping `write_token` so `ZeroizingBuffer::drop` runs
+            // immediately and stored messages do not pin the raw request buffer.
+            let raw_store = Arc::new(MemoryStore::default());
+            let bob = XEdDSAPrivateKey::generate();
+            let bob_pk = bob.compute_public_key().to_bytes();
+            let now = now_millis();
+            register_identity(&raw_store, bob_pk).await;
+            let srv = MailboxV2Server::new(SharedStore(raw_store), "relay.example");
+            let slot = [0x31u8; PEER_SLOT_ID_LENGTH];
+            let raw_token = [0x77u8; WRITE_TOKEN_LENGTH];
+            let token_hash = <[u8; WRITE_TOKEN_HASH_LENGTH]>::from(Sha256::digest(raw_token));
+            let reg = RegisterWriteTokenRequest::sign(
+                &bob,
+                "relay.example",
+                &slot,
+                &token_hash,
+                1,
+                true,
+                now,
+            )
+            .unwrap();
+            srv.register_write_token(reg).await.unwrap();
+
+            let header_bytes = vec![0xAAu8; 32];
+            let content_bytes = vec![0xBBu8; 64];
+            let encoded = PushV2Request {
+                recipient: Bytes::copy_from_slice(&bob.compute_public_key().to_bytes()),
+                message: Some(EncryptedMessage {
+                    header: Bytes::from(header_bytes.clone()),
+                    content: Bytes::from(content_bytes.clone()),
+                }),
+                initial_message: None,
+                client_message_id: Bytes::copy_from_slice(&[0x55u8; CLIENT_MESSAGE_ID_LENGTH]),
+                write_token: Bytes::copy_from_slice(&raw_token),
+            }
+            .encode_to_vec();
+
+            // Case 1: Worker path via `protocol::zeroizing_bytes` (`Bytes::from_owner`).
+            let req_z = PushV2Request::decode(crate::zeroizing_bytes(encoded)).unwrap();
+            let pushed = srv.push_v2(req_z).await.unwrap();
+            assert_eq!(pushed.sequence, 1);
+            let fetched = srv
+                .fetch_signed(
+                    FetchSignedRequest::sign(&bob, "relay.example", 0, 10, 0, 0, now).unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(fetched.messages.len(), 1);
+            let msg = fetched.messages[0].message.clone().unwrap();
+            assert_eq!(msg.header.as_ref(), header_bytes.as_slice());
+            assert_eq!(msg.content.as_ref(), content_bytes.as_slice());
+            // Drop `srv` and `fetched` so `msg.header`/`msg.content` are uniquely owned;
+            // `try_into_mut().is_ok()` proves they were detached from `ZeroizingBuffer` (which
+            // therefore already dropped and zeroized `write_token` during `push_v2`).
+            drop(fetched);
+            drop(srv);
+            assert!(msg.header.try_into_mut().is_ok());
+            assert!(msg.content.try_into_mut().is_ok());
         }
     }
 }
