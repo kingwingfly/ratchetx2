@@ -492,10 +492,11 @@ fn isobmff_audio_only(data: &[u8]) -> bool {
                     }
                     let hdlr = &mdia[d_start..d_end];
                     // ISO/IEC 14496-12 HandlerBox: 4B version+flags, 4B pre_defined, 4B handler_type.
+                    // Fail closed (`false` -> `video/mp4`) on truncated `hdlr` payloads (< 12 bytes, `R49-P3-4`).
                     match hdlr.get(8..12) {
                         Some(b"soun") => has_audio = true,
-                        Some(b"vide") | Some(b"pict") => return false,
-                        _ => {}
+                        Some(b"vide") | Some(b"pict") | None => return false,
+                        Some(_) => {}
                     }
                 }
                 if mdia_off != mdia.len() {
@@ -1549,6 +1550,23 @@ mod tests {
         assert_eq!(
             sniff_media("past_budget_bos.ogg", &ogg_past_budget_bos, TEST_SVG_MAX),
             Some(MediaKind::Video("video/ogg"))
+        );
+
+        // 3. R49-P3-4: Generic `isom` MP4 with one valid `soun` track and a second track whose
+        //    `hdlr` payload is truncated to 8 bytes (missing `handler_type` bytes `8..12`) MUST
+        //    fail closed to `video/mp4`.
+        let mut ftyp_r49 = Vec::new();
+        ftyp_r49.extend_from_slice(b"isom");
+        ftyp_r49.extend_from_slice(&512u32.to_be_bytes());
+        ftyp_r49.extend_from_slice(b"isomiso6iso2mp41");
+        let truncated_hdlr_trak = mp4_box(b"trak", &mp4_box(b"mdia", &mp4_box(b"hdlr", &[0u8; 8])));
+        let mut moov_payload = trak_box(b"soun");
+        moov_payload.extend_from_slice(&truncated_hdlr_trak);
+        let mut truncated_hdlr_mp4 = mp4_box(b"ftyp", &ftyp_r49);
+        truncated_hdlr_mp4.extend_from_slice(&mp4_box(b"moov", &moov_payload));
+        assert_eq!(
+            sniff_media("truncated_hdlr.mp4", &truncated_hdlr_mp4, TEST_SVG_MAX),
+            Some(MediaKind::Video("video/mp4"))
         );
     }
 }

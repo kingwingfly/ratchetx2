@@ -46,6 +46,19 @@ type PendingGoneKey = (PublicKey, u64, [u8; 16]);
 
 /// Active attachment upload state: local plaintext file handles, in-flight upload task IDs, and
 /// cancelled upload IDs.
+pub(super) type PendingServerDeletesHandle =
+    Rc<RefCell<HashMap<(PublicKey, [u8; 16]), ServerDeleteJob>>>;
+
+pub(super) type PeekedPeerServerDelete = (
+    [u8; 16],
+    Vec<zeroize::Zeroizing<[u8; session::attachment::KEY_LENGTH]>>,
+    Vec<zeroize::Zeroizing<[u8; session::attachment::TOKEN_LENGTH]>>,
+    bool,
+);
+
+/// Deferred server attachment deletions (and post-confirmation `forget_upload` retries)
+/// retained across offline / 5xx relay windows so `Engine::sync()` completes cleanup and
+/// never strands relay blobs or IDB checkpoints (`R36-P2-5`, `R49-P3-3`).
 #[derive(Default)]
 pub(super) struct UploadRegistry {
     /// Files of uploads started or resumed on this page, keyed by `(peer, id, key_hash)`, which
@@ -106,8 +119,8 @@ pub(super) struct UploadRegistry {
     pending_resume_files: RefCell<HashMap<(PublicKey, [u8; 16]), ChunkSource>>,
     /// Deferred server attachment deletions (and post-confirmation `forget_upload` retries)
     /// retained across offline / 5xx relay windows so `Engine::sync()` completes cleanup and
-    /// never strands relay blobs or IDB checkpoints (`R36-P2-5`).
-    pending_server_deletes: RefCell<HashMap<(PublicKey, [u8; 16]), ServerDeleteJob>>,
+    /// never strands relay blobs or IDB checkpoints (`R36-P2-5`, `R49-P3-3`).
+    pending_server_deletes: PendingServerDeletesHandle,
     /// Peerless, filename-free in-memory relay deletion retries for already-deleted (or
     /// deleted-and-recreated) chats (`R37-P2-6`), keyed strictly by attachment ID so retries
     /// execute outside `Engine::inner` with zero vault/peer touches and wipe on teardown.
@@ -565,97 +578,78 @@ impl UploadRegistry {
             })
     }
 
-    pub(super) fn insert_pending_server_delete(&self, peer: PublicKey, mut job: ServerDeleteJob) {
-        use super::attachments::{DeleteJobTarget, ServerDeleteKind};
-        fn kind_rank(kind: &ServerDeleteKind) -> u8 {
-            match kind {
-                ServerDeleteKind::CancelUpload(_)
-                | ServerDeleteKind::CancelUploadToken(_)
-                | ServerDeleteKind::DeleteCompleted(_) => 3,
-                ServerDeleteKind::DeleteCompletedIfIncomplete(_) => 2,
-                ServerDeleteKind::DropLocalOnly { .. } => 1,
-                ServerDeleteKind::ForgetOnly => 0,
+    pub(super) fn insert_pending_server_delete(&self, peer: PublicKey, job: ServerDeleteJob) {
+        insert_pending_server_delete_into(&self.pending_server_deletes, peer, job);
+    }
+
+    pub(super) fn pending_server_deletes_handle(&self) -> PendingServerDeletesHandle {
+        self.pending_server_deletes.clone()
+    }
+
+    /// Snapshot credentials and conditional flag of every relay-RPC `pending_server_deletes` job
+    /// for `peer` WITHOUT removing them (so `delete_inner` can persist them atomically into
+    /// peerless tag-25 rows inside `forget_peer` while preserving them on `forget_peer` rollback,
+    /// `R49-P2-1`).
+    pub(super) fn peek_peer_pending_server_deletes(
+        &self,
+        peer: &PublicKey,
+    ) -> Vec<PeekedPeerServerDelete> {
+        use super::attachments::ServerDeleteKind;
+        let map = self.pending_server_deletes.borrow();
+        let mut out = Vec::new();
+        for ((p, _), job) in map.iter() {
+            if p != peer {
+                continue;
             }
-        }
-        fn absorb_kind_credentials(
-            kind: ServerDeleteKind,
-            fallback_keys: &mut Vec<zeroize::Zeroizing<[u8; session::attachment::KEY_LENGTH]>>,
-            fallback_tokens: &mut Vec<zeroize::Zeroizing<[u8; session::attachment::TOKEN_LENGTH]>>,
-        ) {
-            match kind {
+            let mut keys = Vec::new();
+            let mut tokens = Vec::new();
+            let only_if_incomplete = match &job.kind {
                 ServerDeleteKind::CancelUpload(u) => {
                     super::attachments::push_unique_upload_token(
-                        fallback_tokens,
+                        &mut tokens,
                         zeroize::Zeroizing::new(*u.token()),
                     );
                     super::attachments::push_unique_delete_key(
-                        fallback_keys,
+                        &mut keys,
                         zeroize::Zeroizing::new(*u.key()),
                     );
+                    false
                 }
                 ServerDeleteKind::CancelUploadToken(u) => {
                     super::attachments::push_unique_upload_token(
-                        fallback_tokens,
+                        &mut tokens,
                         zeroize::Zeroizing::new(*u.token()),
                     );
+                    false
                 }
-                ServerDeleteKind::DeleteCompleted(k)
-                | ServerDeleteKind::DeleteCompletedIfIncomplete(k) => {
-                    super::attachments::push_unique_delete_key(fallback_keys, k);
+                ServerDeleteKind::CancelUploadTokenIfIncomplete(u) => {
+                    super::attachments::push_unique_upload_token(
+                        &mut tokens,
+                        zeroize::Zeroizing::new(*u.token()),
+                    );
+                    true
                 }
-                ServerDeleteKind::DropLocalOnly { .. } | ServerDeleteKind::ForgetOnly => {}
+                ServerDeleteKind::DeleteCompleted(k) => {
+                    super::attachments::push_unique_delete_key(&mut keys, k.clone());
+                    false
+                }
+                ServerDeleteKind::DeleteCompletedIfIncomplete(k) => {
+                    super::attachments::push_unique_delete_key(&mut keys, k.clone());
+                    true
+                }
+                ServerDeleteKind::ForgetOnly | ServerDeleteKind::DropLocalOnly { .. } => continue,
+            };
+            for k in &job.fallback_delete_keys {
+                super::attachments::push_unique_delete_key(&mut keys, k.clone());
+            }
+            for tok in &job.fallback_upload_tokens {
+                super::attachments::push_unique_upload_token(&mut tokens, tok.clone());
+            }
+            if !keys.is_empty() || !tokens.is_empty() {
+                out.push((job.id, keys, tokens, only_if_incomplete));
             }
         }
-        // R44-P2-12: Merge credentials, `forget_after_delete`, `history_index`, and deletion
-        // intent when an entry for `(peer, job.id)` already exists so racing tasks never clobber
-        // fallback keys/tokens or downgrade an unconditional delete.
-        let mut map = self.pending_server_deletes.borrow_mut();
-        if let Some(prev) = map.remove(&(peer, job.id)) {
-            job.forget_after_delete |= prev.forget_after_delete;
-            job.history_index = job.history_index.or(prev.history_index);
-            if matches!(job.target, DeleteJobTarget::Orphan)
-                && !matches!(prev.target, DeleteJobTarget::Orphan)
-            {
-                job.target = prev.target;
-            }
-            for k in prev.fallback_delete_keys {
-                super::attachments::push_unique_delete_key(&mut job.fallback_delete_keys, k);
-            }
-            for tok in prev.fallback_upload_tokens {
-                super::attachments::push_unique_upload_token(&mut job.fallback_upload_tokens, tok);
-            }
-            let prev_rank = kind_rank(&prev.kind);
-            let job_rank = kind_rank(&job.kind);
-            if prev_rank > job_rank {
-                let downgraded = std::mem::replace(&mut job.kind, prev.kind);
-                absorb_kind_credentials(
-                    downgraded,
-                    &mut job.fallback_delete_keys,
-                    &mut job.fallback_upload_tokens,
-                );
-            } else {
-                if let (
-                    ServerDeleteKind::DropLocalOnly {
-                        clear_durable: prev_clear,
-                        needs_note_gone: prev_gone,
-                    },
-                    ServerDeleteKind::DropLocalOnly {
-                        clear_durable,
-                        needs_note_gone,
-                    },
-                ) = (&prev.kind, &mut job.kind)
-                {
-                    *clear_durable |= *prev_clear;
-                    *needs_note_gone |= *prev_gone;
-                }
-                absorb_kind_credentials(
-                    prev.kind,
-                    &mut job.fallback_delete_keys,
-                    &mut job.fallback_upload_tokens,
-                );
-            }
-        }
-        map.insert((peer, job.id), job);
+        out
     }
 
     pub(super) fn take_pending_server_deletes(&self) -> Vec<(PublicKey, ServerDeleteJob)> {
@@ -755,6 +749,108 @@ impl UploadRegistry {
     pub(super) fn file_peers(&self) -> Vec<PublicKey> {
         self.files.borrow().keys().map(|(p, _, _)| *p).collect()
     }
+}
+
+pub(super) fn insert_pending_server_delete_into(
+    map_cell: &RefCell<HashMap<(PublicKey, [u8; 16]), ServerDeleteJob>>,
+    peer: PublicKey,
+    mut job: ServerDeleteJob,
+) {
+    use super::attachments::{DeleteJobTarget, ServerDeleteKind};
+    fn kind_rank(kind: &ServerDeleteKind) -> u8 {
+        match kind {
+            ServerDeleteKind::CancelUpload(_)
+            | ServerDeleteKind::CancelUploadToken(_)
+            | ServerDeleteKind::DeleteCompleted(_) => 3,
+            ServerDeleteKind::CancelUploadTokenIfIncomplete(_)
+            | ServerDeleteKind::DeleteCompletedIfIncomplete(_) => 2,
+            ServerDeleteKind::DropLocalOnly { .. } => 1,
+            ServerDeleteKind::ForgetOnly => 0,
+        }
+    }
+    fn absorb_kind_credentials(
+        kind: ServerDeleteKind,
+        fallback_keys: &mut Vec<zeroize::Zeroizing<[u8; session::attachment::KEY_LENGTH]>>,
+        fallback_tokens: &mut Vec<zeroize::Zeroizing<[u8; session::attachment::TOKEN_LENGTH]>>,
+    ) {
+        match kind {
+            ServerDeleteKind::CancelUpload(u) => {
+                super::attachments::push_unique_upload_token(
+                    fallback_tokens,
+                    zeroize::Zeroizing::new(*u.token()),
+                );
+                super::attachments::push_unique_delete_key(
+                    fallback_keys,
+                    zeroize::Zeroizing::new(*u.key()),
+                );
+            }
+            ServerDeleteKind::CancelUploadToken(u)
+            | ServerDeleteKind::CancelUploadTokenIfIncomplete(u) => {
+                super::attachments::push_unique_upload_token(
+                    fallback_tokens,
+                    zeroize::Zeroizing::new(*u.token()),
+                );
+            }
+            ServerDeleteKind::DeleteCompleted(k)
+            | ServerDeleteKind::DeleteCompletedIfIncomplete(k) => {
+                super::attachments::push_unique_delete_key(fallback_keys, k);
+            }
+            ServerDeleteKind::DropLocalOnly { .. } | ServerDeleteKind::ForgetOnly => {}
+        }
+    }
+    // R44-P2-12 + R49-P2-1 + R49-P3-3: Merge credentials, `forget_after_delete`, `history_index`,
+    // and deletion intent when an entry for `(peer, job.id)` already exists so racing tasks never
+    // clobber fallback keys/tokens or downgrade an unconditional delete or unconditional clear.
+    let mut map = map_cell.borrow_mut();
+    if let Some(prev) = map.remove(&(peer, job.id)) {
+        job.forget_after_delete |= prev.forget_after_delete;
+        job.history_index = job.history_index.or(prev.history_index);
+        if matches!(job.target, DeleteJobTarget::Orphan)
+            && !matches!(prev.target, DeleteJobTarget::Orphan)
+        {
+            job.target = prev.target;
+        }
+        for k in prev.fallback_delete_keys {
+            super::attachments::push_unique_delete_key(&mut job.fallback_delete_keys, k);
+        }
+        for tok in prev.fallback_upload_tokens {
+            super::attachments::push_unique_upload_token(&mut job.fallback_upload_tokens, tok);
+        }
+        let prev_rank = kind_rank(&prev.kind);
+        let job_rank = kind_rank(&job.kind);
+        if prev_rank > job_rank {
+            let downgraded = std::mem::replace(&mut job.kind, prev.kind);
+            absorb_kind_credentials(
+                downgraded,
+                &mut job.fallback_delete_keys,
+                &mut job.fallback_upload_tokens,
+            );
+        } else {
+            if let (
+                ServerDeleteKind::DropLocalOnly {
+                    clear_durable: prev_clear,
+                    needs_note_gone: prev_gone,
+                    only_conditional: prev_cond,
+                },
+                ServerDeleteKind::DropLocalOnly {
+                    clear_durable,
+                    needs_note_gone,
+                    only_conditional,
+                },
+            ) = (&prev.kind, &mut job.kind)
+            {
+                *clear_durable |= *prev_clear;
+                *needs_note_gone |= *prev_gone;
+                *only_conditional &= *prev_cond;
+            }
+            absorb_kind_credentials(
+                prev.kind,
+                &mut job.fallback_delete_keys,
+                &mut job.fallback_upload_tokens,
+            );
+        }
+    }
+    map.insert((peer, job.id), job);
 }
 
 pub(super) fn insert_detached_server_delete_into(

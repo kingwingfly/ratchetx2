@@ -335,6 +335,10 @@ impl ZeroizingHistoryEntry {
         self.0.as_ref()
     }
 
+    pub fn as_mut(&mut self) -> Option<&mut HistoryEntry> {
+        self.0.as_mut()
+    }
+
     pub fn take(&mut self) -> Option<HistoryEntry> {
         self.0.take()
     }
@@ -1010,6 +1014,12 @@ pub struct PendingAttachmentDelete {
     /// upload token never discards a working upload token (`R44-P2-11`).
     #[prost(bytes = "vec", repeated, tag = "8")]
     pub extra_upload_tokens: Vec<Vec<u8>>,
+    /// When `true`, only delete/cancel the attachment on the relay if its upload is still
+    /// incomplete (used when forgetting a chat with an already-announced upload so reloading
+    /// offline still cleans up unfinished uploads without deleting an already-completed blob
+    /// the peer can download, `R49-P2-1`).
+    #[prost(bool, tag = "9")]
+    pub only_if_incomplete: bool,
 }
 
 impl fmt::Debug for PendingAttachmentDelete {
@@ -1023,6 +1033,7 @@ impl fmt::Debug for PendingAttachmentDelete {
             .field("peer_len", &self.peer.len())
             .field("conversation_gen", &self.conversation_gen)
             .field("history_index", &self.history_index)
+            .field("only_if_incomplete", &self.only_if_incomplete)
             .finish()
     }
 }
@@ -2917,7 +2928,7 @@ impl Vault {
             let key = opaque_history_key(&self.keys.idb_mac_key, peer, index);
             requests.push((index, store.get(JsValue::from_str(&key))?));
         }
-        let mut entries = Vec::with_capacity(requests.len());
+        let mut entries: Vec<(u64, ZeroizingHistoryEntry)> = Vec::with_capacity(requests.len());
         for (index, req) in requests {
             let Some(value) = req.await? else {
                 continue;
@@ -2932,9 +2943,12 @@ impl Vault {
             .ok_or_else(|| Error::Corrupt(format!("history entry {index} does not decrypt")))?;
             let entry = HistoryEntry::decode(plain.as_slice())
                 .map_err(|e| Error::Corrupt(e.to_string()))?;
-            entries.push((index, entry));
+            entries.push((index, ZeroizingHistoryEntry::new(entry)));
         }
-        Ok(entries)
+        Ok(entries
+            .into_iter()
+            .filter_map(|(index, mut guard)| guard.take().map(|entry| (index, entry)))
+            .collect())
     }
 
     /// Keep chunk `index` of the attachment `id`, in the chat with `peer`, as the server has it.
@@ -3918,6 +3932,7 @@ mod tests {
             extra_keys: vec![vec![0xEF; 32]],
             upload_token: vec![0xF0; 16],
             extra_upload_tokens: vec![vec![0xF1; 16]],
+            only_if_incomplete: false,
         };
         requires_wipe_on_drop(&pending_del);
         let pdbg = format!("{pending_del:?}");
