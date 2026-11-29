@@ -942,19 +942,38 @@ impl<V: VaultStore> Engine<V> {
         if !self.is_live(vgen) {
             return false;
         }
-        // R36-P2-5 + R37-P2-6 + R39-P3-2: Retry any deferred server attachment deletions (and
-        // post-confirmation `forget_upload` commits) that hit transient relay/IDB failures so
-        // offline windows never abandon relay blobs or surviving checkpoints, demoting jobs for
-        // deleted/recreated chats into peerless `detached_server_deletes`, while deduplicating
-        // attachment IDs across all delete retry loops within one `sync()` pass and
-        // coordinating per-ID ownership with foreground `finish_server_deletes`.
+        // R36-P2-5 + R37-P2-6 + R39-P3-2 + R46-P3-4: Retry any deferred server attachment
+        // deletions (and post-confirmation `forget_upload` commits) that hit transient relay/IDB
+        // failures so offline windows never abandon relay blobs or surviving checkpoints, demoting
+        // jobs for deleted/recreated chats into peerless `detached_server_deletes`, while sharing
+        // `confirmed_deleted_ids` across Loop 1 and Loop 2 so cross-peer tag-25 rows finish local
+        // cleanup via `DropLocalOnly` with zero extra relay RPCs.
+        let mut confirmed_deleted_ids: std::collections::HashSet<[u8; 16]> =
+            std::collections::HashSet::new();
         for (del_peer, mut job) in self.uploads.take_pending_server_deletes() {
             if !self.is_live(vgen) {
                 return false;
             }
-            if attempted_server_deletes.contains(&job.id)
-                || !self.uploads.try_begin_server_delete(job.id)
+            if confirmed_deleted_ids.contains(&job.id)
+                && !matches!(
+                    job.kind,
+                    super::attachments::ServerDeleteKind::DropLocalOnly { .. }
+                )
             {
+                job.kind = super::attachments::ServerDeleteKind::DropLocalOnly {
+                    clear_durable: true,
+                    needs_note_gone: matches!(
+                        job.target,
+                        super::attachments::DeleteJobTarget::LiveContact(_)
+                            | super::attachments::DeleteJobTarget::IsolatedContact(_)
+                    ),
+                };
+            } else if attempted_server_deletes.contains(&job.id) {
+                self.requeue_or_detach_server_delete(vgen, del_peer, job)
+                    .await;
+                continue;
+            }
+            if !self.uploads.try_begin_server_delete(job.id) {
                 self.requeue_or_detach_server_delete(vgen, del_peer, job)
                     .await;
                 continue;
@@ -963,6 +982,13 @@ impl<V: VaultStore> Engine<V> {
             let _del_guard = scopeguard::guard(job.id, |id| {
                 self.uploads.end_server_delete(&id);
             });
+            let authorized_cross_peer_delete = !matches!(
+                job.kind,
+                super::attachments::ServerDeleteKind::DropLocalOnly {
+                    clear_durable: false,
+                    ..
+                }
+            );
             let (res, local_res) = self
                 .finish_server_delete_with_local_cleanup(vgen, &del_peer, &job, false)
                 .await;
@@ -970,6 +996,9 @@ impl<V: VaultStore> Engine<V> {
                 return false;
             }
             if res.confirmed {
+                if res.deleted_on_server && authorized_cross_peer_delete {
+                    confirmed_deleted_ids.insert(job.id);
+                }
                 let local_failed = match local_res {
                     Ok(()) => false,
                     Err(err) => {
@@ -977,22 +1006,30 @@ impl<V: VaultStore> Engine<V> {
                         true
                     }
                 };
+                // R46-P2-3: Requeue `DropLocalOnly` on ANY local cleanup failure (`note_gone`,
+                // upload forget, OR tag-25 clear) after confirmed server deletion regardless of
+                // `job.forget_after_delete`, preserving `clear_durable` authorization on an
+                // existing `DropLocalOnly` job.
                 if (job.forget_after_delete && (local_failed || !res.note_gone_ok))
                     || (!job.forget_after_delete
                         && res.deleted_on_server
-                        && !res.note_gone_ok
-                        && matches!(
-                            job.target,
-                            super::attachments::DeleteJobTarget::LiveContact(_)
-                        ))
+                        && (local_failed || !res.note_gone_ok))
                 {
                     if res.deleted_on_server {
+                        let clear_durable = match job.kind {
+                            super::attachments::ServerDeleteKind::DropLocalOnly {
+                                clear_durable,
+                                ..
+                            } => clear_durable,
+                            _ => true,
+                        };
                         job.kind = super::attachments::ServerDeleteKind::DropLocalOnly {
-                            clear_durable: true,
+                            clear_durable,
                             needs_note_gone: !res.note_gone_ok
                                 && matches!(
                                     job.target,
                                     super::attachments::DeleteJobTarget::LiveContact(_)
+                                        | super::attachments::DeleteJobTarget::IsolatedContact(_)
                                 ),
                         };
                     } else if matches!(
@@ -1032,7 +1069,16 @@ impl<V: VaultStore> Engine<V> {
                     .iter()
                     .filter_map(|del| {
                         let id = <[u8; 16]>::try_from(del.id.as_slice()).ok()?;
-                        if attempted_server_deletes.contains(&id)
+                        let del_peer_key = PublicKey::try_from(del.peer.as_slice()).ok();
+                        let already_queued_for_peer = del_peer_key
+                            .as_ref()
+                            .is_some_and(|p| self.uploads.has_pending_server_delete(p, &id));
+                        // R46-P3-4: Do NOT skip an ID confirmed deleted in Loop 1 when another
+                        // peer still holds a tag-25 row (and has no Loop-1 requeue pending) so
+                        // Loop 2 immediately finishes that peer's local cleanup via `DropLocalOnly`.
+                        if (attempted_server_deletes.contains(&id)
+                            && !confirmed_deleted_ids.contains(&id))
+                            || already_queued_for_peer
                             || self.uploads.is_running(&id)
                             || self.uploads.is_server_delete_active(&id)
                         {
@@ -1209,24 +1255,22 @@ impl<V: VaultStore> Engine<V> {
         };
         let mut loop2_attempted_ids: std::collections::HashSet<[u8; 16]> =
             std::collections::HashSet::new();
-        let mut loop2_deleted_ids: std::collections::HashSet<[u8; 16]> =
-            std::collections::HashSet::new();
         for (del_peer, mut job) in durable_deletes {
             if !self.is_live(vgen) {
                 return false;
             }
-            // R45-P3-1: Deduplicate against `loop2_attempted_ids` as well as
-            // `attempted_server_deletes` so duplicate tag-25 rows for the same ID under different
-            // peers never fire two relay RPCs in one pass; if an earlier row in this pass already
-            // confirmed deletion on the relay, convert this peer's cleanup directly to
-            // `DropLocalOnly` so local history/checkpoint/tag-25 cleanup finishes with zero extra
-            // relay RPCs.
-            if loop2_deleted_ids.contains(&job.id) {
+            // R45-P3-1 + R46-P3-4: Deduplicate against `loop2_attempted_ids` and
+            // `attempted_server_deletes`; if an earlier row in Loop 1 OR Loop 2 already confirmed
+            // deletion on the relay (`confirmed_deleted_ids`), convert this peer's cleanup
+            // directly to `DropLocalOnly` so local history/checkpoint/tag-25 cleanup finishes
+            // with zero extra relay RPCs (even while offline).
+            if confirmed_deleted_ids.contains(&job.id) {
                 job.kind = super::attachments::ServerDeleteKind::DropLocalOnly {
                     clear_durable: true,
                     needs_note_gone: matches!(
                         job.target,
                         super::attachments::DeleteJobTarget::LiveContact(_)
+                            | super::attachments::DeleteJobTarget::IsolatedContact(_)
                     ),
                 };
                 if !self.uploads.try_begin_server_delete(job.id) {
@@ -1253,6 +1297,7 @@ impl<V: VaultStore> Engine<V> {
                             && matches!(
                                 job.target,
                                 super::attachments::DeleteJobTarget::LiveContact(_)
+                                    | super::attachments::DeleteJobTarget::IsolatedContact(_)
                             ),
                     };
                     self.requeue_or_detach_server_delete(vgen, del_peer, job)
@@ -1284,7 +1329,7 @@ impl<V: VaultStore> Engine<V> {
             }
             if res.confirmed {
                 if res.deleted_on_server {
-                    loop2_deleted_ids.insert(job.id);
+                    confirmed_deleted_ids.insert(job.id);
                 }
                 let local_failed = match local_res {
                     Ok(()) => false,
@@ -1301,6 +1346,7 @@ impl<V: VaultStore> Engine<V> {
                                 && matches!(
                                     job.target,
                                     super::attachments::DeleteJobTarget::LiveContact(_)
+                                        | super::attachments::DeleteJobTarget::IsolatedContact(_)
                                 ),
                         };
                         self.requeue_or_detach_server_delete(vgen, del_peer, job)
@@ -2656,9 +2702,10 @@ impl<V: VaultStore> Engine<V> {
 
                 let mut per_peer_entries: BTreeMap<PublicKey, Vec<(u64, HistoryEntry)>> =
                     BTreeMap::new();
-                let mut per_peer_steps: BTreeMap<PublicKey, Vec<(u64, crate::state::Step)>> =
+                let mut per_peer_steps: BTreeMap<PublicKey, Vec<super::contact::ReceiptStep>> =
                     BTreeMap::new();
-                let mut per_peer_settled: BTreeMap<PublicKey, Vec<(u64, u64)>> = BTreeMap::new();
+                let mut per_peer_settled: BTreeMap<PublicKey, Vec<super::contact::SettledOutbox>> =
+                    BTreeMap::new();
                 let mut peers_with_staged_carried: BTreeSet<PublicKey> = BTreeSet::new();
                 let mut peer_deleted: BTreeSet<PublicKey> = BTreeSet::new();
                 let mut peer_evicted_counts: HashMap<PublicKey, usize> = HashMap::new();
@@ -2958,7 +3005,9 @@ impl<V: VaultStore> Engine<V> {
                         }
                     }
                     let mut settled_non_attachments = Vec::new();
-                    for &(history_index, clock) in &settled {
+                    for settled_item in &settled {
+                        let history_index = settled_item.history_index;
+                        let clock = settled_item.clock;
                         if let Some(entry) = changed.get_mut(&history_index) {
                             if entry.place == 0 {
                                 entry.place = clock;
@@ -2971,6 +3020,11 @@ impl<V: VaultStore> Engine<V> {
                             if !is_attachment {
                                 settled_non_attachments.push(history_index);
                             }
+                        } else if settled_item.attachment_id.len() != 16 {
+                            // R46-P2-10: Ownership validation rejected an unrelated row at
+                            // `history_index` (or no history row existed) and the settled item
+                            // lacked a concrete 16-byte attachment ID; prune tentative `awaiting`.
+                            settled_non_attachments.push(history_index);
                         }
                         all_outbox_updates.push((*peer, history_index, None));
                     }
@@ -3506,9 +3560,10 @@ impl<V: VaultStore> Engine<V> {
 
         let mut replayed_peers: BTreeSet<PublicKey> = BTreeSet::new();
         let mut per_peer_entries: BTreeMap<PublicKey, Vec<(u64, HistoryEntry)>> = BTreeMap::new();
-        let mut per_peer_steps: BTreeMap<PublicKey, Vec<(u64, crate::state::Step)>> =
+        let mut per_peer_steps: BTreeMap<PublicKey, Vec<super::contact::ReceiptStep>> =
             BTreeMap::new();
-        let mut per_peer_settled: BTreeMap<PublicKey, Vec<(u64, u64)>> = BTreeMap::new();
+        let mut per_peer_settled: BTreeMap<PublicKey, Vec<super::contact::SettledOutbox>> =
+            BTreeMap::new();
         let mut peer_deleted: BTreeSet<PublicKey> = BTreeSet::new();
         let mut skipped_counts: HashMap<PublicKey, usize> = HashMap::new();
 
@@ -3640,7 +3695,9 @@ impl<V: VaultStore> Engine<V> {
                 }
             }
             let mut settled_non_attachments = Vec::new();
-            for &(history_index, clock) in &settled {
+            for settled_item in &settled {
+                let history_index = settled_item.history_index;
+                let clock = settled_item.clock;
                 if let Some(entry) = changed.get_mut(&history_index) {
                     if entry.place == 0 {
                         entry.place = clock;
@@ -3653,6 +3710,8 @@ impl<V: VaultStore> Engine<V> {
                     if !is_attachment {
                         settled_non_attachments.push(history_index);
                     }
+                } else if settled_item.attachment_id.len() != 16 {
+                    settled_non_attachments.push(history_index);
                 }
                 all_outbox_updates.push((*peer, history_index, None));
             }

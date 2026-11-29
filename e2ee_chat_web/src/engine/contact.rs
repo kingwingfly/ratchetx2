@@ -197,13 +197,36 @@ pub(super) enum FarewellMode {
     Normal,
 }
 
-/// Result of [`Contact::told`]: history delivery steps plus any sealed pending outbox entries
+/// One delivery receipt transition emitted by [`Contact::told`] alongside ownership evidence
+/// (`R46-P2-10`) so [`super::Inner::step`] validates the target `HistoryEntry` before mutating it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ReceiptStep {
+    pub(super) history_index: u64,
+    pub(super) step: Step,
+    pub(super) attachment_id: Vec<u8>,
+    pub(super) non_attachment: bool,
+    pub(super) content_digest: Vec<u8>,
+    pub(super) from_awaiting_attachment: Option<bool>,
+}
+
+/// One dispatched outbox entry retired directly by a peer receipt after a lost push ack
+/// (`R46-P2-10`), carrying ownership metadata so history clock stamping validates the row first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SettledOutbox {
+    pub(super) history_index: u64,
+    pub(super) clock: u64,
+    pub(super) attachment_id: Vec<u8>,
+    pub(super) non_attachment: bool,
+    pub(super) content_digest: Vec<u8>,
+}
+
+/// Result of [`Contact::told`]: history delivery steps plus any sealed dispatched outbox entries
 /// settled directly by a peer receipt after a lost push acknowledgement.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct ToldOutcome {
-    pub(super) steps: Vec<(u64, Step)>,
-    /// `(history_index, clock)` pairs for sealed outbox entries removed after matching a receipt.
-    pub(super) settled_outbox: Vec<(u64, u64)>,
+    pub(super) steps: Vec<ReceiptStep>,
+    /// Dispatched sealed outbox entries removed after matching a receipt.
+    pub(super) settled_outbox: Vec<SettledOutbox>,
 }
 
 /// Read-tracking metadata for one history entry currently rendered on screen.
@@ -589,61 +612,14 @@ impl Contact {
         expires: u64,
         server_now: u64,
     ) -> bool {
-        let before_len = self.state.deleted_attachments.len();
-        self.state
-            .deleted_attachments
-            .retain(|existing| existing.expires == 0 || existing.expires > server_now);
-        let mut changed = self.state.deleted_attachments.len() != before_len;
-        if let Some(existing) = self
-            .state
-            .deleted_attachments
-            .iter_mut()
-            .find(|existing| existing.id.as_slice() == id.as_slice())
-        {
-            if expires > 0 && existing.expires != expires {
-                existing.expires = expires;
-                changed = true;
-            }
-            return changed;
-        }
-        self.state
-            .deleted_attachments
-            .push(crate::vault::DeletedAttachment {
-                id: id.to_vec(),
-                expires,
-            });
-        const MAX_DELETED_ATTACHMENTS: usize = 4096;
-        if self.state.deleted_attachments.len() > MAX_DELETED_ATTACHMENTS {
-            let excess = self.state.deleted_attachments.len() - MAX_DELETED_ATTACHMENTS;
-            self.state.deleted_attachments.drain(..excess);
-        }
-        true
+        record_deleted_attachment_in_state(&mut self.state, id, expires, server_now)
     }
 
     /// Keep tombstone `id` unexpirable (`expires = 0`) when persisting `HistoryEntry.gone = true`
     /// fails transiently so a subsequent tombstone prune cannot discard it before reconciliation
     /// (`R23-P2-3`, `R24-P2-3`). Returns `true` if `ContactState.deleted_attachments` changed.
     pub(super) fn clear_deleted_attachment_expiry(&mut self, id: &[u8; 16]) -> bool {
-        if let Some(existing) = self
-            .state
-            .deleted_attachments
-            .iter_mut()
-            .find(|existing| existing.id.as_slice() == id.as_slice())
-        {
-            if existing.expires != 0 {
-                existing.expires = 0;
-                return true;
-            }
-            false
-        } else {
-            self.state
-                .deleted_attachments
-                .push(crate::vault::DeletedAttachment {
-                    id: id.to_vec(),
-                    expires: 0,
-                });
-            true
-        }
+        clear_deleted_attachment_expiry_in_state(&mut self.state, id)
     }
 
     /// Whether attachment `id` has already been recorded as deleted/missing on the server.
@@ -805,18 +781,35 @@ impl Contact {
             // Read, or downloaded, which it opened to: what the peer writes next goes after.
             self.state.read_by_peer = self.state.read_by_peer.max(awaiting.place);
             if was_read {
-                steps.push((awaiting.history_index, Step::Read));
+                steps.push(ReceiptStep {
+                    history_index: awaiting.history_index,
+                    step: Step::Read,
+                    attachment_id: Vec::new(),
+                    non_attachment: !awaiting.attachment,
+                    content_digest: awaiting.content_digest.clone(),
+                    from_awaiting_attachment: Some(awaiting.attachment),
+                });
                 awaiting.read = true;
             }
             if was_downloaded {
-                steps.push((awaiting.history_index, Step::Downloaded));
+                steps.push(ReceiptStep {
+                    history_index: awaiting.history_index,
+                    step: Step::Downloaded,
+                    attachment_id: Vec::new(),
+                    non_attachment: !awaiting.attachment,
+                    content_digest: awaiting.content_digest.clone(),
+                    from_awaiting_attachment: Some(awaiting.attachment),
+                });
                 return false;
             }
             awaiting.attachment
         });
         let mut newly_awaiting = Vec::new();
         self.state.outbox.retain(|outgoing| {
-            if !outgoing.sealed || outgoing.clock == 0 {
+            // R46-P2-9: Only retire an outbox row via receipt when it was actually dispatched on
+            // the wire (`outgoing.dispatched == true`), preventing a peer guessing the next
+            // sequential clock from dropping an unsent message before first dispatch.
+            if !outgoing.sealed || !outgoing.dispatched || outgoing.clock == 0 {
                 return true;
             }
             let was_read = read_set.contains(&outgoing.clock);
@@ -825,13 +818,33 @@ impl Contact {
                 return true;
             }
             self.state.read_by_peer = self.state.read_by_peer.max(outgoing.clock);
-            settled_outbox.push((outgoing.history_index, outgoing.clock));
+            settled_outbox.push(SettledOutbox {
+                history_index: outgoing.history_index,
+                clock: outgoing.clock,
+                attachment_id: outgoing.attachment_id.clone(),
+                non_attachment: outgoing.non_attachment,
+                content_digest: outgoing.content_digest.clone(),
+            });
             if was_read {
-                steps.push((outgoing.history_index, Step::Read));
+                steps.push(ReceiptStep {
+                    history_index: outgoing.history_index,
+                    step: Step::Read,
+                    attachment_id: outgoing.attachment_id.clone(),
+                    non_attachment: outgoing.non_attachment,
+                    content_digest: outgoing.content_digest.clone(),
+                    from_awaiting_attachment: None,
+                });
             }
             if was_downloaded {
-                steps.push((outgoing.history_index, Step::Downloaded));
-            } else {
+                steps.push(ReceiptStep {
+                    history_index: outgoing.history_index,
+                    step: Step::Downloaded,
+                    attachment_id: outgoing.attachment_id.clone(),
+                    non_attachment: outgoing.non_attachment,
+                    content_digest: outgoing.content_digest.clone(),
+                    from_awaiting_attachment: None,
+                });
+            } else if !outgoing.non_attachment {
                 // Tentatively retain for a subsequent `Downloaded` receipt in case this entry is
                 // an attachment; `read = true` ensures peer chat deletion will not requeue it,
                 // and `receive()` prunes non-attachments once the history entry is loaded.
@@ -1092,6 +1105,71 @@ pub(super) fn pq_incompatible_isolated_token_hashes(
 /// Restore each contact independently. Validate from borrowed fields so every failure retains
 /// the original session, including its pinning state. An earlier corrupt record never hides a
 /// later healthy valid contact for the same `peer`.
+/// Record attachment `id` as durably deleted/missing on the server inside `state` (`R21-P2-10`,
+/// `R23-P2-3`, `R46-P2-14`), usable for both active [`Contact`]s and `isolated_contacts`.
+pub(super) fn record_deleted_attachment_in_state(
+    state: &mut ContactState,
+    id: &[u8; 16],
+    expires: u64,
+    server_now: u64,
+) -> bool {
+    let before_len = state.deleted_attachments.len();
+    state
+        .deleted_attachments
+        .retain(|existing| existing.expires == 0 || existing.expires > server_now);
+    let mut changed = state.deleted_attachments.len() != before_len;
+    if let Some(existing) = state
+        .deleted_attachments
+        .iter_mut()
+        .find(|existing| existing.id.as_slice() == id.as_slice())
+    {
+        if expires > 0 && existing.expires != expires {
+            existing.expires = expires;
+            changed = true;
+        }
+        return changed;
+    }
+    state
+        .deleted_attachments
+        .push(crate::vault::DeletedAttachment {
+            id: id.to_vec(),
+            expires,
+        });
+    const MAX_DELETED_ATTACHMENTS: usize = 4096;
+    if state.deleted_attachments.len() > MAX_DELETED_ATTACHMENTS {
+        let excess = state.deleted_attachments.len() - MAX_DELETED_ATTACHMENTS;
+        state.deleted_attachments.drain(..excess);
+    }
+    true
+}
+
+/// Keep tombstone `id` unexpirable (`expires = 0`) inside `state` (`R23-P2-3`, `R24-P2-3`,
+/// `R46-P2-14`), usable for both active [`Contact`]s and `isolated_contacts`.
+pub(super) fn clear_deleted_attachment_expiry_in_state(
+    state: &mut ContactState,
+    id: &[u8; 16],
+) -> bool {
+    if let Some(existing) = state
+        .deleted_attachments
+        .iter_mut()
+        .find(|existing| existing.id.as_slice() == id.as_slice())
+    {
+        if existing.expires != 0 {
+            existing.expires = 0;
+            return true;
+        }
+        false
+    } else {
+        state
+            .deleted_attachments
+            .push(crate::vault::DeletedAttachment {
+                id: id.to_vec(),
+                expires: 0,
+            });
+        true
+    }
+}
+
 pub(super) fn restore_contacts(
     raw: Vec<ContactState>,
     me: &PublicKey,

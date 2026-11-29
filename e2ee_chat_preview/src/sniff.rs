@@ -322,7 +322,164 @@ pub fn sniff_isobmff(data: &[u8]) -> Option<MediaKind> {
     {
         return Some(MediaKind::Audio("audio/mp4"));
     }
+    // R46-P3-7: Generic ISO BMFF brands (e.g. FFmpeg AAC-only MP4 with `isom`/`iso6`/`iso2`/`mp41`
+    // and no `M4A ` compatible brand) carry track-handler metadata inside `moov/trak/mdia/hdlr`;
+    // classify as `audio/mp4` when bounded inspection finds at least one `soun` track and zero
+    // `vide`/`pict` tracks.
+    if isobmff_audio_only(data) {
+        return Some(MediaKind::Audio("audio/mp4"));
+    }
     Some(MediaKind::Video("video/mp4"))
+}
+
+/// Parse one ISO BMFF box header at `offset` within `buf`, returning `(box_type, payload_start,
+/// box_end)`. Supports standard 32-bit sizes, 64-bit `largesize` (`size == 1`), and to-end boxes
+/// (`size == 0`) with checked arithmetic.
+fn next_mp4_box(buf: &[u8], offset: usize) -> Option<([u8; 4], usize, usize)> {
+    let header = buf.get(offset..offset.checked_add(8)?)?;
+    let size32 = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+    let box_type = [header[4], header[5], header[6], header[7]];
+    let (payload_start, box_end) = if size32 == 1 {
+        let ext = buf.get(offset.checked_add(8)?..offset.checked_add(16)?)?;
+        let largesize = u64::from_be_bytes([
+            ext[0], ext[1], ext[2], ext[3], ext[4], ext[5], ext[6], ext[7],
+        ]);
+        if largesize < 16 {
+            return None;
+        }
+        let size = usize::try_from(largesize).ok()?;
+        (offset.checked_add(16)?, offset.checked_add(size)?)
+    } else if size32 == 0 {
+        (offset.checked_add(8)?, buf.len())
+    } else {
+        if size32 < 8 {
+            return None;
+        }
+        (offset.checked_add(8)?, offset.checked_add(size32 as usize)?)
+    };
+    if box_end > buf.len() || box_end <= offset || payload_start > box_end {
+        return None;
+    }
+    Some((box_type, payload_start, box_end))
+}
+
+/// Inspect bounded `moov` -> `trak` -> `mdia` -> `hdlr` track handlers in an ISO BMFF buffer and
+/// return `true` iff at least one `soun` track and zero `vide`/`pict` tracks are present
+/// (`R46-P3-7`).
+fn isobmff_audio_only(data: &[u8]) -> bool {
+    const MAX_TOP_BOXES: usize = 64;
+    const MAX_MOOV_BOXES: usize = 128;
+    const MAX_TRAK_BOXES: usize = 64;
+    const MAX_MDIA_BOXES: usize = 64;
+
+    let mut has_audio = false;
+    let mut top_off = 0usize;
+    for _ in 0..MAX_TOP_BOXES {
+        let Some((box_type, payload_start, box_end)) = next_mp4_box(data, top_off) else {
+            break;
+        };
+        top_off = box_end;
+        if &box_type != b"moov" {
+            continue;
+        }
+        let moov = &data[payload_start..box_end];
+        let mut moov_off = 0usize;
+        for _ in 0..MAX_MOOV_BOXES {
+            let Some((m_type, m_start, m_end)) = next_mp4_box(moov, moov_off) else {
+                break;
+            };
+            moov_off = m_end;
+            if &m_type != b"trak" {
+                continue;
+            }
+            let trak = &moov[m_start..m_end];
+            let mut trak_off = 0usize;
+            for _ in 0..MAX_TRAK_BOXES {
+                let Some((t_type, t_start, t_end)) = next_mp4_box(trak, trak_off) else {
+                    break;
+                };
+                trak_off = t_end;
+                if &t_type != b"mdia" {
+                    continue;
+                }
+                let mdia = &trak[t_start..t_end];
+                let mut mdia_off = 0usize;
+                for _ in 0..MAX_MDIA_BOXES {
+                    let Some((d_type, d_start, d_end)) = next_mp4_box(mdia, mdia_off) else {
+                        break;
+                    };
+                    mdia_off = d_end;
+                    if &d_type != b"hdlr" {
+                        continue;
+                    }
+                    let hdlr = &mdia[d_start..d_end];
+                    // ISO/IEC 14496-12 HandlerBox: 4B version+flags, 4B pre_defined, 4B handler_type.
+                    match hdlr.get(8..12) {
+                        Some(b"soun") => has_audio = true,
+                        Some(b"vide") | Some(b"pict") => return false,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    has_audio
+}
+
+/// Walk bounded Ogg beginning-of-stream (`BOS`, `header_type & 0x02 != 0`) pages and return
+/// `true` if any BOS identification packet identifies a video codec (`R46-P3-8`).
+fn ogg_has_video_bos(data: &[u8]) -> bool {
+    const MAX_OGG_BOS_PAGES: usize = 16;
+    const MAX_OGG_SCAN_BYTES: usize = 65_536;
+
+    let scan_limit = data.len().min(MAX_OGG_SCAN_BYTES);
+    let mut offset = 0usize;
+    for _ in 0..MAX_OGG_BOS_PAGES {
+        if offset >= scan_limit {
+            break;
+        }
+        let Some(header) = data.get(offset..offset.saturating_add(27)) else {
+            break;
+        };
+        if &header[0..4] != b"OggS" || header[4] != 0 {
+            break;
+        }
+        let header_type = header[5];
+        if header_type & !0x07 != 0 || header_type & 0x02 == 0 {
+            break;
+        }
+        let page_segments = usize::from(header[26]);
+        let Some(body_start) = offset
+            .checked_add(27)
+            .and_then(|v| v.checked_add(page_segments))
+        else {
+            break;
+        };
+        let Some(lacing) = data.get(offset + 27..body_start) else {
+            break;
+        };
+        let body_len: usize = lacing.iter().map(|&b| usize::from(b)).sum();
+        let body_end = body_start.saturating_add(body_len).min(data.len());
+        let payload = &data[body_start..body_end];
+        if payload.starts_with(b"\x80theora")
+            || payload.starts_with(b"BBCD")
+            || payload.starts_with(b"KW-DIRAC")
+            || payload.starts_with(b"\x01video\0\0\0")
+            || payload.starts_with(b"OVP80")
+            || payload.starts_with(b"\x80daala")
+            || payload.starts_with(b"YUV4MPEG2")
+        {
+            return true;
+        }
+        let Some(next_offset) = body_start.checked_add(body_len) else {
+            break;
+        };
+        if next_offset > data.len() || next_offset <= offset {
+            break;
+        }
+        offset = next_offset;
+    }
+    false
 }
 
 /// Sniff a basic web raster image (PNG, JPEG, GIF, WebP) from magic bytes. Never classifies SVG.
@@ -412,7 +569,7 @@ pub fn sniff_media(name: &str, data: &[u8], svg_max: usize) -> Option<MediaKind>
         });
     }
     if is_valid_ogg(data) {
-        return Some(if has(b"theora") {
+        return Some(if ogg_has_video_bos(data) {
             MediaKind::Video("video/ogg")
         } else {
             MediaKind::Audio("audio/ogg")
@@ -1003,5 +1160,85 @@ mod tests {
                 "expected fallback for {rejected:?}"
             );
         }
+    }
+
+    #[test]
+    fn r46_mp4_track_handlers_and_multiplexed_ogg_bos_classification() {
+        fn mp4_box(box_type: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(8 + payload.len());
+            out.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+            out.extend_from_slice(box_type);
+            out.extend_from_slice(payload);
+            out
+        }
+        fn hdlr_box(handler_type: &[u8; 4]) -> Vec<u8> {
+            let mut payload = Vec::with_capacity(25);
+            payload.extend_from_slice(&[0u8; 4]); // version + flags
+            payload.extend_from_slice(&[0u8; 4]); // pre_defined
+            payload.extend_from_slice(handler_type);
+            payload.extend_from_slice(&[0u8; 12]); // reserved
+            payload.push(0); // null-terminated name
+            mp4_box(b"hdlr", &payload)
+        }
+        fn trak_box(handler_type: &[u8; 4]) -> Vec<u8> {
+            let mdia = mp4_box(b"mdia", &hdlr_box(handler_type));
+            mp4_box(b"trak", &mdia)
+        }
+
+        // 1. R46-P3-7: FFmpeg-style AAC-only MP4 with generic `isom`/`iso6`/`iso2`/`mp41` brands
+        //    and `moov/trak/mdia/hdlr("soun")` after `mdat` MUST classify as `audio/mp4`.
+        let mut ftyp_payload = Vec::new();
+        ftyp_payload.extend_from_slice(b"isom");
+        ftyp_payload.extend_from_slice(&512u32.to_be_bytes());
+        ftyp_payload.extend_from_slice(b"isomiso6iso2mp41");
+        let ftyp = mp4_box(b"ftyp", &ftyp_payload);
+        let mdat = mp4_box(b"mdat", &[0xAAu8; 32]);
+
+        let mut audio_only_mp4 = ftyp.clone();
+        audio_only_mp4.extend_from_slice(&mdat);
+        audio_only_mp4.extend_from_slice(&mp4_box(b"moov", &trak_box(b"soun")));
+        assert_eq!(
+            sniff_media("voice.mp4", &audio_only_mp4, TEST_SVG_MAX),
+            Some(MediaKind::Audio("audio/mp4"))
+        );
+
+        // Mixed `soun` + `vide` tracks MUST still classify as `video/mp4`.
+        let mut moov_mixed = trak_box(b"soun");
+        moov_mixed.extend_from_slice(&trak_box(b"vide"));
+        let mut av_mp4 = ftyp;
+        av_mp4.extend_from_slice(&mdat);
+        av_mp4.extend_from_slice(&mp4_box(b"moov", &moov_mixed));
+        assert_eq!(
+            sniff_media("clip.mp4", &av_mp4, TEST_SVG_MAX),
+            Some(MediaKind::Video("video/mp4"))
+        );
+
+        // 2. R46-P3-8: Vorbis-first multiplexed Ogg Theora where `\x80theora` starts past byte 64
+        //    MUST classify as `video/ogg`, while a non-BOS comment packet containing `"theora"`
+        //    after an audio BOS page MUST remain `audio/ogg`.
+        let mut vorbis_id = Vec::from(b"\x01vorbis".as_slice());
+        vorbis_id.resize(30, 0);
+        let mut theora_id = Vec::from(b"\x80theora".as_slice());
+        theora_id.resize(42, 0);
+        let mut vorbis_then_theora = minimal_ogg(&vorbis_id);
+        let theora_page_offset = vorbis_then_theora.len();
+        assert!(
+            theora_page_offset + 28 > 64,
+            "second BOS packet payload must start past the old 64-byte window"
+        );
+        vorbis_then_theora.extend_from_slice(&minimal_ogg(&theora_id));
+        assert_eq!(
+            sniff_media("mux.ogv", &vorbis_then_theora, TEST_SVG_MAX),
+            Some(MediaKind::Video("video/ogg"))
+        );
+
+        let mut vorbis_with_non_bos_comment = minimal_ogg(&vorbis_id);
+        let mut comment_page = minimal_ogg(b"\x80theora-mentioned-in-comment");
+        comment_page[5] = 0x00; // non-BOS continuation/comment page
+        vorbis_with_non_bos_comment.extend_from_slice(&comment_page);
+        assert_eq!(
+            sniff_media("song.ogg", &vorbis_with_non_bos_comment, TEST_SVG_MAX),
+            Some(MediaKind::Audio("audio/ogg"))
+        );
     }
 }

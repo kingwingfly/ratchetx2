@@ -1902,10 +1902,13 @@ impl Engine<Vault> {
                                 }
                             }
                         }
-                        // R15-P2-6 + R16-P2-6: Check actual completion via fallible attachment size
-                        // and `chunks_kept` lookups so transient storage errors never fail a
-                        // completed 1-chunk upload, while incomplete orphans are failed cleanly.
-                        let is_complete = if !awaits_upload
+                        // R15-P2-6 + R16-P2-6 + R46-P2-5: Check actual completion via fallible
+                        // attachment size and `chunks_kept` lookups so transient storage errors
+                        // never fail a completed 1-chunk upload, while incomplete orphans OR rows
+                        // carrying durable delete intent always route through
+                        // `fail_unresumable_upload_outbox` to settle outbox and harvest keys.
+                        let is_complete = if !inner.has_durable_delete_intent(&cp_peer, &cp_id)
+                            && !awaits_upload
                             && matches!(
                                 cp.upload_state,
                                 crate::vault::UPLOAD_STATE_STARTED
@@ -2249,12 +2252,20 @@ impl Engine<Vault> {
                                 if (local_res.is_err() || !res.note_gone_ok) && engine.is_live(vgen)
                                 {
                                     if res.deleted_on_server {
+                                        let clear_durable = match job.kind {
+                                            attachments::ServerDeleteKind::DropLocalOnly {
+                                                clear_durable,
+                                                ..
+                                            } => clear_durable,
+                                            _ => true,
+                                        };
                                         job.kind = attachments::ServerDeleteKind::DropLocalOnly {
-                                            clear_durable: true,
+                                            clear_durable,
                                             needs_note_gone: !res.note_gone_ok
                                                 && matches!(
                                                     job.target,
                                                     attachments::DeleteJobTarget::LiveContact(_)
+                                                        | attachments::DeleteJobTarget::IsolatedContact(_)
                                                 ),
                                         };
                                         engine
@@ -2296,17 +2307,28 @@ impl Engine<Vault> {
                                 .requeue_or_detach_server_delete(vgen, del_peer, job)
                                 .await;
                         } else if res.deleted_on_server
-                            && !res.note_gone_ok
-                            && matches!(job.target, attachments::DeleteJobTarget::LiveContact(_))
+                            && (local_res.is_err() || !res.note_gone_ok)
                             && engine.is_live(vgen)
                         {
-                            // R45-P2-10: Even when `forget_after_delete == false`, requeue
-                            // `DropLocalOnly` if `note_gone` failed after confirmed server
-                            // deletion so Loop 1 retries local `gone` + tag-25 cleanup without
-                            // Loop 2 firing a fresh relay RPC.
+                            // R45-P2-10 + R46-P2-3: Even when `forget_after_delete == false`,
+                            // requeue `DropLocalOnly` whenever `note_gone` OR tag-25 clearing
+                            // failed transiently after confirmed server deletion, preserving
+                            // `clear_durable` authorization.
+                            let clear_durable = match job.kind {
+                                attachments::ServerDeleteKind::DropLocalOnly {
+                                    clear_durable,
+                                    ..
+                                } => clear_durable,
+                                _ => true,
+                            };
                             job.kind = attachments::ServerDeleteKind::DropLocalOnly {
-                                clear_durable: true,
-                                needs_note_gone: true,
+                                clear_durable,
+                                needs_note_gone: !res.note_gone_ok
+                                    && matches!(
+                                        job.target,
+                                        attachments::DeleteJobTarget::LiveContact(_)
+                                            | attachments::DeleteJobTarget::IsolatedContact(_)
+                                    ),
                             };
                             engine
                                 .requeue_or_detach_server_delete(vgen, del_peer, job)
@@ -2618,30 +2640,43 @@ impl<V: VaultStore> Engine<V> {
                         if let Err(err) = local_res {
                             first_err.get_or_insert(err);
                             restore_incomplete = true;
-                            if res.deleted_on_server
-                                && matches!(
-                                    job.target,
-                                    attachments::DeleteJobTarget::LiveContact(_)
-                                )
-                            {
+                            if res.deleted_on_server {
+                                let clear_durable = match job.kind {
+                                    attachments::ServerDeleteKind::DropLocalOnly {
+                                        clear_durable,
+                                        ..
+                                    } => clear_durable,
+                                    _ => true,
+                                };
                                 job.kind = attachments::ServerDeleteKind::DropLocalOnly {
-                                    clear_durable: true,
-                                    needs_note_gone: !res.note_gone_ok,
+                                    clear_durable,
+                                    needs_note_gone: !res.note_gone_ok
+                                        && matches!(
+                                            job.target,
+                                            attachments::DeleteJobTarget::LiveContact(_)
+                                                | attachments::DeleteJobTarget::IsolatedContact(_)
+                                        ),
                                 };
                                 self.requeue_or_detach_server_delete(vgen, del_peer, job)
                                     .await;
                             }
                         } else if !res.note_gone_ok {
                             restore_incomplete = true;
-                            if res.deleted_on_server
-                                && matches!(
-                                    job.target,
-                                    attachments::DeleteJobTarget::LiveContact(_)
-                                )
-                            {
+                            if res.deleted_on_server {
+                                let clear_durable = match job.kind {
+                                    attachments::ServerDeleteKind::DropLocalOnly {
+                                        clear_durable,
+                                        ..
+                                    } => clear_durable,
+                                    _ => true,
+                                };
                                 job.kind = attachments::ServerDeleteKind::DropLocalOnly {
-                                    clear_durable: true,
-                                    needs_note_gone: true,
+                                    clear_durable,
+                                    needs_note_gone: matches!(
+                                        job.target,
+                                        attachments::DeleteJobTarget::LiveContact(_)
+                                            | attachments::DeleteJobTarget::IsolatedContact(_)
+                                    ),
                                 };
                                 self.requeue_or_detach_server_delete(vgen, del_peer, job)
                                     .await;
@@ -2805,7 +2840,9 @@ impl<V: VaultStore> Engine<V> {
                                 }
                             }
                         }
-                        let is_complete = if self.uploads.is_server_completed(&cp_id) {
+                        let is_complete = if inner.has_durable_delete_intent(&cp_peer, &cp_id) {
+                            false
+                        } else if self.uploads.is_server_completed(&cp_id) {
                             true
                         } else if !awaits_upload
                             && matches!(
@@ -3058,12 +3095,20 @@ impl<V: VaultStore> Engine<V> {
                                 if !self.is_cancelled(&del_id) {
                                     restore_incomplete = true;
                                 }
+                                let clear_durable = match job.kind {
+                                    attachments::ServerDeleteKind::DropLocalOnly {
+                                        clear_durable,
+                                        ..
+                                    } => clear_durable,
+                                    _ => true,
+                                };
                                 job.kind = attachments::ServerDeleteKind::DropLocalOnly {
-                                    clear_durable: true,
+                                    clear_durable,
                                     needs_note_gone: !res.note_gone_ok
                                         && matches!(
                                             job.target,
                                             attachments::DeleteJobTarget::LiveContact(_)
+                                                | attachments::DeleteJobTarget::IsolatedContact(_)
                                         ),
                                 };
                                 self.requeue_or_detach_server_delete(vgen, cp_peer, job)
@@ -3112,7 +3157,7 @@ impl<V: VaultStore> Engine<V> {
                         self.uploads.end_server_delete(&id);
                     });
                     attempted_server_deletes.insert(del_id);
-                    let (res, _) = self
+                    let (res, local_res) = self
                         .finish_server_delete_with_local_cleanup(vgen, &cp_peer, &job, false)
                         .await;
                     if !self.is_live(vgen) {
@@ -3121,18 +3166,37 @@ impl<V: VaultStore> Engine<V> {
                     if !res.confirmed {
                         self.requeue_or_detach_server_delete(vgen, cp_peer, job)
                             .await;
-                    } else if res.deleted_on_server
-                        && !res.note_gone_ok
-                        && matches!(job.target, attachments::DeleteJobTarget::LiveContact(_))
-                    {
-                        // R45-P2-10: Requeue `DropLocalOnly` when `note_gone` failed transiently
-                        // after confirmed server deletion even when `forget_after_delete == false`.
-                        job.kind = attachments::ServerDeleteKind::DropLocalOnly {
-                            clear_durable: true,
-                            needs_note_gone: true,
+                    } else {
+                        let local_failed = match local_res {
+                            Ok(()) => false,
+                            Err(err) => {
+                                first_err.get_or_insert(err);
+                                true
+                            }
                         };
-                        self.requeue_or_detach_server_delete(vgen, cp_peer, job)
-                            .await;
+                        if res.deleted_on_server && (local_failed || !res.note_gone_ok) {
+                            // R45-P2-10 + R46-P2-3: Requeue `DropLocalOnly` when `note_gone` OR
+                            // tag-25 clearing failed transiently after confirmed server deletion
+                            // even when `forget_after_delete == false`, preserving `clear_durable`.
+                            let clear_durable = match job.kind {
+                                attachments::ServerDeleteKind::DropLocalOnly {
+                                    clear_durable,
+                                    ..
+                                } => clear_durable,
+                                _ => true,
+                            };
+                            job.kind = attachments::ServerDeleteKind::DropLocalOnly {
+                                clear_durable,
+                                needs_note_gone: !res.note_gone_ok
+                                    && matches!(
+                                        job.target,
+                                        attachments::DeleteJobTarget::LiveContact(_)
+                                            | attachments::DeleteJobTarget::IsolatedContact(_)
+                                    ),
+                            };
+                            self.requeue_or_detach_server_delete(vgen, cp_peer, job)
+                                .await;
+                        }
                     }
                 }
             }
@@ -4363,12 +4427,16 @@ impl<V: VaultStore> Engine<V> {
                 continue;
             }
             let is_pending_cancel = seen_pending_cancels.contains(&cp_id);
-            // R36-P2-6: For `UPLOAD_STATE_ANNOUNCED` orphan checkpoints, check permanent
+            // R36-P2-6 + R46-P2-5: For `UPLOAD_STATE_ANNOUNCED` (and `UPLOAD_STATE_STARTED` with
+            // durable delete intent) orphan checkpoints, check durable delete intent AND permanent
             // `Delivery::Failed` (out of `outbox`) BEFORE `is_server_completed` / chunk-completion
             // skips so deleting the chat before a failed-announcement cleanup retries still
             // deletes the complete relay blob unconditionally.
             let is_failed_announced = if !is_pending_cancel
-                && cp.upload_state == crate::vault::UPLOAD_STATE_ANNOUNCED
+                && inner.has_durable_delete_intent(&peer, &cp_id)
+            {
+                true
+            } else if !is_pending_cancel && cp.upload_state == crate::vault::UPLOAD_STATE_ANNOUNCED
             {
                 let in_outbox = match inner
                     .find_outbox_match_for_checkpoint(&peer, cp, &cp_id)
@@ -4701,16 +4769,24 @@ impl<V: VaultStore> Engine<V> {
                 }
             }
         }
-        // R40-P2-4 + R41-P2-9 + R42-P2-10: Pre-resolve EVERY independent `HistoryEntry` and
-        // unsealed `OutgoingRecord` 32-byte delete key for `unfinished_ids` and
-        // `completed_delete_ids` BEFORE `forget_peer` erases history/outbox so corrupt
-        // `PendingUpload` / `HistoryEntry` / tag-25 credentials still fall back cleanly.
-        for id in unfinished_ids
+        // R40-P2-4 + R41-P2-9 + R42-P2-10 + R46-P2-5: Pre-resolve EVERY independent
+        // `HistoryEntry` and unsealed `OutgoingRecord` 32-byte delete key for `unfinished_ids`,
+        // `completed_delete_ids`, AND any durable tag-25 rows for `peer` BEFORE `forget_peer`
+        // erases history/outbox so corrupt `PendingUpload` / `HistoryEntry` / tag-25 credentials
+        // still fall back cleanly.
+        let mut pre_resolve_ids: HashSet<[u8; 16]> = unfinished_ids
             .iter()
             .chain(completed_delete_ids.iter())
             .copied()
-            .collect::<Vec<_>>()
-        {
+            .collect();
+        for del in &inner.state.pending_attachment_deletes {
+            if del.peer.as_slice() == peer.as_slice()
+                && let Ok(id) = <[u8; 16]>::try_from(del.id.as_slice())
+            {
+                pre_resolve_ids.insert(id);
+            }
+        }
+        for id in pre_resolve_ids {
             let cp = tracked_checkpoints
                 .iter()
                 .find(|cp| cp.id.as_slice() == id.as_slice());
@@ -6334,6 +6410,13 @@ impl<V: VaultStore> Inner<V> {
             .contacts
             .iter()
             .any(|c| c.peer == *peer && c.is_attachment_deleted(id))
+            || self.isolated_contacts.iter().any(|iso| {
+                iso.peer.as_slice() == peer.as_slice()
+                    && iso
+                        .deleted_attachments
+                        .iter()
+                        .any(|d| d.id.as_slice() == id.as_slice())
+            })
         {
             return true;
         }
@@ -6703,13 +6786,15 @@ impl<V: VaultStore> Inner<V> {
         let entry_res = self.vault.entry(peer, kept.history_index).await;
         match entry_res {
             Ok(Some(entry)) => {
+                // R46-P2-8: Even when `explicit_match == true` (`outbox.attachment_id == waiting`),
+                // validate a readable empty-ID placeholder's metadata and queued digest before
+                // promoting so an unrelated waiting upload's placeholder at `history_index` can
+                // never be overwritten.
                 let valid_placeholder = entry.outgoing
                     && match entry.content.as_ref().and_then(|c| c.kind.as_ref()) {
                         Some(kind @ Kind::Attachment(ptr)) if ptr.id.is_empty() => {
-                            explicit_match || {
-                                let bytes = zeroize::Zeroizing::new(kind.to_bytes());
-                                matches_kept_ptr(ptr, &bytes)
-                            }
+                            let bytes = zeroize::Zeroizing::new(kind.to_bytes());
+                            matches_kept_ptr(ptr, &bytes)
                         }
                         _ => false,
                     };

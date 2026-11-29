@@ -265,6 +265,53 @@ pub fn content_kind_digest(bytes: &[u8]) -> Vec<u8> {
     hasher.finalize().to_vec()
 }
 
+/// Wipe sensitive plaintext/key buffers inside a [`crate::content::Kind`] in place (`R46-P3-5`).
+pub fn wipe_kind(kind: &mut crate::content::Kind) {
+    match kind {
+        crate::content::Kind::Text(text) => text.zeroize(),
+        crate::content::Kind::File(file) => {
+            file.data.zeroize();
+            file.name.zeroize();
+        }
+        crate::content::Kind::Image(image) => image.zeroize(),
+        crate::content::Kind::Attachment(pointer) => {
+            pointer.key.zeroize();
+            pointer.name.zeroize();
+        }
+        crate::content::Kind::Contact(contact) => {
+            contact.key.zeroize();
+            contact.name.zeroize();
+        }
+        crate::content::Kind::Hello(_) | crate::content::Kind::Deleted(_) => {}
+    }
+}
+
+/// Drop guard that wipes an owned [`crate::content::Kind`] plaintext payload when dropped
+/// (`R46-P3-5`).
+pub struct ZeroizingKind(Option<crate::content::Kind>);
+
+impl ZeroizingKind {
+    pub fn new(kind: crate::content::Kind) -> Self {
+        Self(Some(kind))
+    }
+
+    pub fn as_ref(&self) -> Option<&crate::content::Kind> {
+        self.0.as_ref()
+    }
+
+    pub fn take(&mut self) -> Option<crate::content::Kind> {
+        self.0.take()
+    }
+}
+
+impl Drop for ZeroizingKind {
+    fn drop(&mut self) {
+        if let Some(kind) = self.0.as_mut() {
+            wipe_kind(kind);
+        }
+    }
+}
+
 /// Serialize `kind` into a `Zeroizing<Vec<u8>>` temporary and compute its [`content_kind_digest`]
 /// so attachment pointer keys and plaintext are wiped immediately on drop (`R45-P3-3`).
 pub fn content_kind_digest_of(kind: &crate::content::Kind) -> Vec<u8> {
@@ -2729,18 +2776,20 @@ impl Vault {
         let mut kind = entry
             .content
             .as_ref()
-            .and_then(|content| content.kind.clone());
+            .and_then(|content| content.kind.clone())
+            .map(ZeroizingKind::new);
         if entry.file > 0 {
             let Some(data) = self.file_data(peer, index).await? else {
                 return Ok(None);
             };
-            match kind.as_mut() {
-                Some(Kind::File(file)) => file.data = data,
-                Some(Kind::Image(image)) => *image = data,
+            let mut data = Zeroizing::new(data);
+            match kind.as_mut().and_then(|k| k.0.as_mut()) {
+                Some(Kind::File(file)) => file.data = std::mem::take(&mut *data),
+                Some(Kind::Image(image)) => *image = std::mem::take(&mut *data),
                 _ => {}
             }
         }
-        Ok(kind)
+        Ok(kind.and_then(|mut k| k.take()))
     }
 
     /// The history entry `index` of the chat with `peer`, without its file, if any.

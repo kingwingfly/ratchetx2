@@ -574,6 +574,7 @@ fn parse_ws_subprotocol(header: &str) -> Option<SubscribeRequest> {
 
 fn is_stripped_subscribe_header(name: &str) -> bool {
     [
+        "cookie",
         "sec-websocket-protocol",
         objects::HEADER_DEPLOYMENT_AUTH,
         objects::HEADER_VERIFIED_IDENTITY,
@@ -704,9 +705,19 @@ async fn subscribe(request: Request, env: &Env) -> Result<Response> {
     };
     let verified_ts = subscription.timestamp;
 
-    // Strip incoming `Sec-WebSocket-Protocol` and all internal headers so a client can never
-    // spoof verified headers or leak credentials into the Durable Object.
-    let incoming_headers: Vec<(String, String)> = request.headers().entries().collect();
+    // Strip incoming `Cookie`, `Sec-WebSocket-Protocol`, and all internal headers BEFORE reading
+    // header values so a client can never spoof verified headers and the raw session cookie is
+    // never re-materialized into an unwiped Rust `String` or forwarded to the Durable Object
+    // (`R46-P3-6`).
+    let mut incoming_headers: Vec<(String, String)> = Vec::new();
+    for name in request.headers().keys() {
+        if is_stripped_subscribe_header(&name) {
+            continue;
+        }
+        if let Some(value) = request.headers().get(&name)? {
+            incoming_headers.push((name, value));
+        }
+    }
     let forward_headers = Headers::new();
     for (name, value) in forwarded_subscribe_headers(
         incoming_headers
@@ -1021,6 +1032,7 @@ pub(crate) mod tests {
     #[test]
     fn internal_and_subprotocol_headers_are_stripped_case_insensitively() {
         for header in [
+            "cookie",
             "sec-websocket-protocol",
             objects::HEADER_DEPLOYMENT_AUTH,
             objects::HEADER_VERIFIED_IDENTITY,
@@ -1033,13 +1045,13 @@ pub(crate) mod tests {
             assert!(is_stripped_subscribe_header(&header.to_ascii_uppercase()));
         }
         assert!(!is_stripped_subscribe_header("upgrade"));
-        assert!(!is_stripped_subscribe_header("cookie"));
 
         let id = [0x42u8; 32];
         let nonce = [0x99u8; SUBSCRIBE_NONCE_LENGTH];
         let forwarded = forwarded_subscribe_headers(
             [
                 ("upgrade", "websocket"),
+                ("Cookie", "e2ee_session=SECRET_COOKIE_TOKEN"),
                 ("Sec-WebSocket-Protocol", "e2ee-notify.v2, e2ee-sub.SECRET"),
                 ("X-E2EE-Deployment-Auth", "0"),
                 ("x-e2ee-verified-identity", "00"),
@@ -1055,6 +1067,11 @@ pub(crate) mod tests {
             Some(123_456),
         );
         assert!(forwarded.contains(&("upgrade".into(), "websocket".into())));
+        assert!(
+            !forwarded
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+        );
         assert!(
             !forwarded
                 .iter()
