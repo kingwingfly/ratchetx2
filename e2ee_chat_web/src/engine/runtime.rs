@@ -437,6 +437,13 @@ impl UploadRegistry {
         self.server_completed.borrow_mut().remove(id);
     }
 
+    pub(super) fn clear_server_completed_for_peer(&self, peer: &PublicKey, id: &[u8; 16]) {
+        let mut map = self.server_completed.borrow_mut();
+        if map.get(id) == Some(peer) {
+            map.remove(id);
+        }
+    }
+
     pub(super) fn server_completed_for_peer(&self, peer: &PublicKey) -> Vec<[u8; 16]> {
         self.server_completed
             .borrow()
@@ -762,12 +769,15 @@ impl UploadRegistry {
             .collect()
     }
 
-    /// Drain `pending_server_deletes` for `sync()` Loop 1 while recording every relay-RPC job in
-    /// `in_flight_pending_server_deletes` until Loop 1 finishes processing each item (`R50-P2-2`).
-    pub(super) fn take_pending_server_deletes_tracked(&self) -> Vec<(PublicKey, ServerDeleteJob)> {
-        let drained = self.take_pending_server_deletes();
+    /// Record every relay-RPC job in `batch` into `in_flight_pending_server_deletes` (`R50-P2-2`,
+    /// `R55-P2-12`) so concurrent `delete_inner` observes post-normalization unconditional intent
+    /// and pooled sibling credentials while Loop 1 awaits earlier RPCs.
+    pub(super) fn record_in_flight_pending_server_deletes(
+        &self,
+        batch: &[(PublicKey, ServerDeleteJob)],
+    ) {
         let mut in_flight = self.in_flight_pending_server_deletes.borrow_mut();
-        for (peer, job) in &drained {
+        for (peer, job) in batch {
             if let Some(snap) = extract_peeked_server_delete(job) {
                 if let Some(existing) = in_flight.get_mut(&(*peer, snap.id)) {
                     existing.history_index = existing.history_index.or(snap.history_index);
@@ -783,7 +793,40 @@ impl UploadRegistry {
                 }
             }
         }
+    }
+
+    /// Drain `pending_server_deletes` while recording every relay-RPC job in
+    /// `in_flight_pending_server_deletes` until processed (`R50-P2-2`).
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) fn take_pending_server_deletes_tracked(&self) -> Vec<(PublicKey, ServerDeleteJob)> {
+        let drained = self.take_pending_server_deletes();
+        self.record_in_flight_pending_server_deletes(&drained);
         drained
+    }
+
+    /// Normalize a batch of `ServerDeleteJob`s against durable tag 25 and any queued
+    /// `detached_server_deletes` (`R55-P2-12`) so Loop 1 / restore inherits detached unconditional
+    /// intent and credentials BEFORE any relay RPC executes.
+    pub(super) fn normalize_server_delete_jobs_with_detached(
+        &self,
+        durable_unconditional_ids: &HashSet<[u8; 16]>,
+        jobs: &mut [&mut ServerDeleteJob],
+    ) -> HashSet<[u8; 16]> {
+        let detached = self.detached_server_deletes.borrow();
+        super::normalize_server_delete_jobs_with_detached(
+            durable_unconditional_ids,
+            jobs,
+            Some(&detached),
+        )
+    }
+
+    pub(super) fn pending_server_delete_unconditional_ids(&self) -> HashSet<[u8; 16]> {
+        self.pending_server_deletes
+            .borrow()
+            .values()
+            .filter(|job| !job.kind.is_local_only() && !job.kind.is_conditional())
+            .map(|job| job.id)
+            .collect()
     }
 
     pub(super) fn finish_in_flight_pending_server_delete(&self, peer: &PublicKey, id: &[u8; 16]) {
@@ -2575,9 +2618,17 @@ impl OpenChatState {
             if let Some(contact) = contact {
                 let view = contact.message_at(*index, entry.clone(), server_now);
                 let next_discriminant = std::mem::discriminant(&view.body);
+                // R55-P3-2: Treat `Body::Remote` as a synthetic recovery placeholder ONLY when
+                // its relay pointer is incomplete (`id.len() != 16 || key.len() != 32`); allow an
+                // authoritative unnamed zero-byte attachment with a valid 16B id + 32B key to
+                // replace `Body::Unknown`.
                 let is_synthetic_empty_remote = matches!(
                     &view.body,
-                    Body::Remote(r) if r.pointer.name.is_empty() && r.pointer.size == 0
+                    Body::Remote(r)
+                        if r.pointer.name.is_empty()
+                            && r.pointer.size == 0
+                            && (r.pointer.id.len() != 16
+                                || r.pointer.key.len() != session::attachment::KEY_LENGTH)
                 );
                 if next_discriminant != signals.body_discriminant
                     && !(signals.remote_body.is_none() && is_synthetic_empty_remote)

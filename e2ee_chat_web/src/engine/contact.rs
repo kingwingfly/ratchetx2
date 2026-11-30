@@ -617,6 +617,19 @@ impl Contact {
         record_deleted_attachment_in_state(&mut self.state, id, expires, server_now)
     }
 
+    /// Defensively record attachment `id` as durably deleted without shortening an existing
+    /// tombstone or downgrading an unexpirable (`expires == 0`) tombstone to a finite timestamp
+    /// (`R55-P2-8`), for cross-peer tombstoning where `HistoryEntry.gone = true` has not yet been
+    /// committed on this contact.
+    pub(super) fn record_deleted_attachment_defensive(
+        &mut self,
+        id: &[u8; 16],
+        expires: u64,
+        server_now: u64,
+    ) -> bool {
+        record_deleted_attachment_defensive_in_state(&mut self.state, id, expires, server_now)
+    }
+
     /// Keep tombstone `id` unexpirable (`expires = 0`) when persisting `HistoryEntry.gone = true`
     /// fails transiently so a subsequent tombstone prune cannot discard it before reconciliation
     /// (`R23-P2-3`, `R24-P2-3`). Returns `true` if `ContactState.deleted_attachments` changed.
@@ -1140,6 +1153,45 @@ pub(super) fn record_deleted_attachment_in_state(
     {
         if expires > 0 && existing.expires != expires {
             existing.expires = expires;
+            changed = true;
+        }
+        return changed;
+    }
+    state
+        .deleted_attachments
+        .push(crate::vault::DeletedAttachment {
+            id: id.to_vec(),
+            expires,
+        });
+    const MAX_DELETED_ATTACHMENTS: usize = 4096;
+    if state.deleted_attachments.len() > MAX_DELETED_ATTACHMENTS {
+        let excess = state.deleted_attachments.len() - MAX_DELETED_ATTACHMENTS;
+        state.deleted_attachments.drain(..excess);
+    }
+    true
+}
+
+/// Defensively record attachment `id` as durably deleted inside `state` without shortening an
+/// existing tombstone expiry or downgrading unexpirable `expires == 0` to finite (`R55-P2-8`).
+pub(super) fn record_deleted_attachment_defensive_in_state(
+    state: &mut ContactState,
+    id: &[u8; 16],
+    expires: u64,
+    server_now: u64,
+) -> bool {
+    let before_len = state.deleted_attachments.len();
+    state
+        .deleted_attachments
+        .retain(|existing| existing.expires == 0 || existing.expires > server_now);
+    let mut changed = state.deleted_attachments.len() != before_len;
+    if let Some(existing) = state
+        .deleted_attachments
+        .iter_mut()
+        .find(|existing| existing.id.as_slice() == id.as_slice())
+    {
+        let merged = super::combine_attachment_expiry(existing.expires, expires);
+        if existing.expires != merged {
+            existing.expires = merged;
             changed = true;
         }
         return changed;

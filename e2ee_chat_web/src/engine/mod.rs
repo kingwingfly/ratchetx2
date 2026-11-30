@@ -2019,13 +2019,36 @@ impl Engine<Vault> {
                         // `DeleteCompleted`, while incomplete dispatched rows schedule conditional
                         // `DeleteCompletedIfIncomplete`, deferring `forget_upload` until after the
                         // server confirms.
-                        let entry_failed = inner.has_durable_delete_intent(&cp_peer, &cp_id)
-                            || (outbox_match.is_none()
-                                && entry_found.as_ref().is_some_and(|(_, e)| {
-                                    e.as_ref().is_some_and(|entry| {
-                                        entry.delivery() == crate::state::Delivery::Failed
-                                    })
-                                }));
+                        let entry_failed = if inner.has_durable_delete_intent(&cp_peer, &cp_id) {
+                            true
+                        } else if outbox_match.is_none()
+                            && let Some((found_idx, entry_guard)) = entry_found.as_ref()
+                            && let Some(entry) = entry_guard.as_ref()
+                            && (entry.gone || entry.delivery() == crate::state::Delivery::Failed)
+                        {
+                            if entry.gone {
+                                true
+                            } else {
+                                // R55-P2-3: Ensure a dropped duplicate row at `cp.history_index`
+                                // does not trigger deletion when another outgoing copy of `cp_id`
+                                // is still live (`!gone && delivery != Failed`, e.g. already Sent).
+                                match inner
+                                    .has_live_outgoing_attachment_sibling(
+                                        &cp_peer, *found_idx, &cp_id,
+                                    )
+                                    .await
+                                {
+                                    _ if !self.is_live(vgen) => return false,
+                                    Ok(has_live) => !has_live,
+                                    Err(_) => {
+                                        restore_incomplete = true;
+                                        continue;
+                                    }
+                                }
+                            }
+                        } else {
+                            false
+                        };
                         let cp_target = inner.delete_job_target(&cp_peer);
                         if entry_failed {
                             if let Some(job) = entry_found.as_ref().and_then(|(idx, entry)| {
@@ -2756,6 +2779,7 @@ impl<V: VaultStore> Engine<V> {
                 }
                 None => {
                     if !self.uploads.start_running(del_id) {
+                        restore_incomplete = true;
                         continue;
                     }
                     let _running = scopeguard::guard(del_id, |id| {
@@ -2763,8 +2787,14 @@ impl<V: VaultStore> Engine<V> {
                     });
                     let local_res =
                         if matches!(del_target, attachments::DeleteJobTarget::LiveContact(_)) {
-                            self.drop_upload_for_target(&del_peer, del_id, None, Some(del_target))
-                                .await
+                            self.drop_upload_for_target_with_scope(
+                                &del_peer,
+                                del_id,
+                                None,
+                                Some(del_target),
+                                false,
+                            )
+                            .await
                         } else {
                             self.forget_upload_if_target_matches(
                                 vgen, &del_peer, &del_id, del_target,
@@ -3016,13 +3046,37 @@ impl<V: VaultStore> Engine<V> {
                         // `DeleteCompleted`, while incomplete dispatched rows schedule conditional
                         // `DeleteCompletedIfIncomplete`, deferring `forget_upload` until server
                         // confirmation.
-                        let entry_failed = inner.has_durable_delete_intent(&cp_peer, &cp_id)
-                            || (outbox_match.is_none()
-                                && entry_found.as_ref().is_some_and(|(_, e)| {
-                                    e.as_ref().is_some_and(|entry| {
-                                        entry.delivery() == crate::state::Delivery::Failed
-                                    })
-                                }));
+                        let entry_failed = if inner.has_durable_delete_intent(&cp_peer, &cp_id) {
+                            true
+                        } else if outbox_match.is_none()
+                            && let Some((found_idx, entry_guard)) = entry_found.as_ref()
+                            && let Some(entry) = entry_guard.as_ref()
+                            && (entry.gone || entry.delivery() == crate::state::Delivery::Failed)
+                        {
+                            if entry.gone {
+                                true
+                            } else {
+                                // R55-P2-3: Ensure a dropped duplicate row at `cp.history_index`
+                                // does not trigger deletion when another outgoing copy of `cp_id`
+                                // is still live (`!gone && delivery != Failed`, e.g. already Sent).
+                                match inner
+                                    .has_live_outgoing_attachment_sibling(
+                                        &cp_peer, *found_idx, &cp_id,
+                                    )
+                                    .await
+                                {
+                                    _ if !self.is_live(vgen) => return Ok(()),
+                                    Ok(has_live) => !has_live,
+                                    Err(e) => {
+                                        first_err.get_or_insert_with(|| describe(&e));
+                                        restore_incomplete = true;
+                                        continue;
+                                    }
+                                }
+                            }
+                        } else {
+                            false
+                        };
                         let cp_target = inner.delete_job_target(&cp_peer);
                         if entry_failed {
                             if let Some(job) = entry_found.as_ref().and_then(|(idx, entry)| {
@@ -3158,7 +3212,10 @@ impl<V: VaultStore> Engine<V> {
                     .iter_mut()
                     .map(|(_, _, job, _)| job)
                     .collect();
-                normalize_server_delete_jobs(&durable_unconditional_ids, &mut job_refs)
+                self.uploads.normalize_server_delete_jobs_with_detached(
+                    &durable_unconditional_ids,
+                    &mut job_refs,
+                )
             };
             restore_delete_jobs.sort_by_key(|(_, _, job, _)| job.kind.is_conditional());
             upgraded
@@ -3212,9 +3269,22 @@ impl<V: VaultStore> Engine<V> {
             }
             if forget_after_delete {
                 if !self.uploads.start_running(del_id) {
-                    if upgraded_or_pooled_ids.contains(&del_id) {
+                    // R55-P2-4: Never silently drop a contended `forget_after_delete` cleanup or
+                    // clear `restore_needed` when another task holds `running(del_id)`.
+                    if self.is_cancelled_for_peer(&cp_peer, &del_id)
+                        || upgraded_or_pooled_ids.contains(&del_id)
+                    {
                         self.requeue_or_detach_server_delete(vgen, cp_peer, job)
                             .await;
+                    } else if self
+                        .contact_matches_target(vgen, &cp_peer, job.target)
+                        .await
+                    {
+                        restore_incomplete = true;
+                    } else if self.is_live(vgen)
+                        && let Some(detached) = job.into_detached()
+                    {
+                        self.uploads.insert_detached_server_delete(detached);
                     }
                     continue;
                 }
@@ -3227,8 +3297,15 @@ impl<V: VaultStore> Engine<V> {
                     {
                         self.requeue_or_detach_server_delete(vgen, cp_peer, job)
                             .await;
-                    } else {
+                    } else if self
+                        .contact_matches_target(vgen, &cp_peer, job.target)
+                        .await
+                    {
                         restore_incomplete = true;
+                    } else if self.is_live(vgen)
+                        && let Some(detached) = job.into_detached()
+                    {
+                        self.uploads.insert_detached_server_delete(detached);
                     }
                     continue;
                 }
@@ -4689,11 +4766,30 @@ impl<V: VaultStore> Engine<V> {
                         .await
                     {
                         _ if !self.is_live(vgen) => return Err("locked".into()),
-                        Ok(Some((_, entry))) => {
+                        Ok(Some((found_idx, entry))) => {
                             let entry = crate::vault::ZeroizingHistoryEntry::new(entry);
-                            entry
+                            let failed_or_gone = entry
                                 .as_ref()
-                                .is_some_and(|e| e.delivery() == crate::state::Delivery::Failed)
+                                .map(|e| (e.gone, e.delivery() == crate::state::Delivery::Failed));
+                            match failed_or_gone {
+                                Some((true, _)) => true,
+                                Some((false, true)) => {
+                                    // R55-P2-3: Do not treat a dropped duplicate at
+                                    // `cp.history_index` as failed when another outgoing copy is
+                                    // still live (`!gone && delivery != Failed`).
+                                    match inner
+                                        .has_live_outgoing_attachment_sibling(
+                                            &peer, found_idx, &cp_id,
+                                        )
+                                        .await
+                                    {
+                                        _ if !self.is_live(vgen) => return Err("locked".into()),
+                                        Ok(has_live) => !has_live,
+                                        Err(e) => return Err(describe(&e)),
+                                    }
+                                }
+                                _ => false,
+                            }
                         }
                         Ok(None) | Err(crate::vault::Error::Corrupt(_)) => false,
                         Err(e) => return Err(describe(&e)),
@@ -5977,6 +6073,13 @@ impl<V: VaultStore> Engine<V> {
             }
             self.remove_attachment_caches(&peer, &id);
         }
+        // R55-P2-6: Also globally cancel and drop dead sibling UI cards for any unconditional
+        // cancel ID sourced from durable tag 25 / `pending_server_deletes` (even after
+        // `forget_upload`).
+        for id in &unconditional_cancel_ids {
+            self.uploads.mark_cancelled(*id);
+            self.uploads.clear_server_completed(id);
+        }
         self.purge_peer_transient_state(&peer);
         self.uploads.remove_peer_files(&peer);
         self.uploads.remove_peer_cancel_rollbacks(&peer);
@@ -5992,9 +6095,11 @@ impl<V: VaultStore> Engine<V> {
         {
             self.ui.streaming.set(None);
         }
-        self.ui
-            .uploads
-            .update(|uploads| uploads.retain(|upload| upload.peer != peer));
+        self.ui.uploads.update(|uploads| {
+            uploads.retain(|upload| {
+                upload.peer != peer && !unconditional_cancel_ids.contains(&upload.id)
+            })
+        });
         self.ui.held.update(|held| held.retain(|(p, _)| *p != peer));
         self.ui.gone.update(|gone| gone.retain(|(p, _)| *p != peer));
         // Nor does what waited for a sign-in, which would otherwise hold up a chat started
@@ -6614,6 +6719,39 @@ impl<V: VaultStore> Inner<V> {
             .collect())
     }
 
+    /// Check whether `(peer, id)` has any surviving live (`!gone && delivery != Failed`) outgoing
+    /// sibling `HistoryEntry` at a different `history_index` than `found_idx` (`R55-P2-3`), so a
+    /// dropped duplicate writing `Delivery::Failed` at `pending.history_index` never triggers
+    /// deletion once the surviving duplicate has already been pushed out of `outbox`.
+    /// Returns `Ok(false)` immediately if ANY outgoing entry for `id` has `gone == true`.
+    pub(super) async fn has_live_outgoing_attachment_sibling(
+        &self,
+        peer: &PublicKey,
+        found_idx: u64,
+        id: &[u8],
+    ) -> crate::vault::Result<bool> {
+        let all = self
+            .find_all_attachment_entries(peer, Some(found_idx), id)
+            .await?;
+        let mut has_live_sibling = false;
+        for (other_idx, entry) in all {
+            let entry = crate::vault::ZeroizingHistoryEntry::new(entry);
+            let Some(e) = entry.as_ref() else {
+                continue;
+            };
+            if !e.outgoing {
+                continue;
+            }
+            if e.gone {
+                return Ok(false);
+            }
+            if other_idx != found_idx && e.delivery() != crate::state::Delivery::Failed {
+                has_live_sibling = true;
+            }
+        }
+        Ok(has_live_sibling)
+    }
+
     /// Exclusive upper bound for history scans of `peer` (`R48-P2-16`, `R49-P2-7`, `R50-P2-8`):
     /// prefers the vault's authenticated `peer_storage.max_history_len` directly so BOTH an
     /// oversized (`u64::MAX`) AND an undersized (`0`) `history_len` on an isolated or desynced
@@ -6806,26 +6944,28 @@ impl<V: VaultStore> Inner<V> {
             id: &[u8; 16],
         ) -> crate::vault::Result<Option<u64>> {
             let mut explicit_exp: Option<u64> = None;
-            let mut legacy_candidates: Vec<(u64, bool, Vec<u8>, u64)> = Vec::new();
+            let mut legacy_candidates: Vec<(u64, bool, Vec<u8>, Option<u64>)> = Vec::new();
             for o in outbox {
                 if o.non_attachment {
                     continue;
                 }
                 if o.attachment_id.as_slice() == id.as_slice() {
                     let exp = o.attachment_expires.unwrap_or(0);
-                    explicit_exp = Some(explicit_exp.map_or(exp, |cur| cur.max(exp)));
+                    explicit_exp =
+                        Some(explicit_exp.map_or(exp, |cur| combine_attachment_expiry(cur, exp)));
                 } else if o.attachment_id.is_empty() && !o.awaits_upload {
                     legacy_candidates.push((
                         o.history_index,
                         o.sealed,
                         o.content_digest.clone(),
-                        o.attachment_expires.unwrap_or(0),
+                        o.attachment_expires,
                     ));
                 }
             }
-            // R54-P2-8: Do NOT return early on `explicit_exp.is_some()` — accumulate the maximum
-            // expiry across BOTH explicit rows AND verified legacy empty-ID rows so a shorter-lived
-            // explicit row never shortens deletion protection for a longer-lived legacy pointer.
+            // R54-P2-8 + R55-P2-8: Do NOT return early on `explicit_exp.is_some()` — accumulate
+            // across BOTH explicit rows AND verified legacy empty-ID rows using
+            // `combine_attachment_expiry` so unexpirable (`0`) dominates any finite timestamp and
+            // longer finite expiries dominate shorter ones.
             let mut max_exp: Option<u64> = explicit_exp;
             for (h_idx, sealed, expected_digest, row_exp) in legacy_candidates {
                 if !sealed {
@@ -6840,8 +6980,14 @@ impl<V: VaultStore> Inner<V> {
                                     kind.as_ref().and_then(|k| k.as_ref())
                                     && ptr.id.as_slice() == id.as_slice()
                                 {
-                                    let exp = ptr.expires.max(row_exp);
-                                    max_exp = Some(max_exp.map_or(exp, |cur| cur.max(exp)));
+                                    let exp = match row_exp {
+                                        Some(re) => combine_attachment_expiry(ptr.expires, re),
+                                        None => ptr.expires,
+                                    };
+                                    max_exp =
+                                        Some(max_exp.map_or(exp, |cur| {
+                                            combine_attachment_expiry(cur, exp)
+                                        }));
                                 }
                             }
                         }
@@ -6862,8 +7008,14 @@ impl<V: VaultStore> Inner<V> {
                                     || crate::vault::content_kind_digest_of(kind)
                                         == expected_digest;
                                 if digest_ok {
-                                    let exp = ptr.expires.max(row_exp);
-                                    max_exp = Some(max_exp.map_or(exp, |cur| cur.max(exp)));
+                                    let exp = match row_exp {
+                                        Some(re) => combine_attachment_expiry(ptr.expires, re),
+                                        None => ptr.expires,
+                                    };
+                                    max_exp =
+                                        Some(max_exp.map_or(exp, |cur| {
+                                            combine_attachment_expiry(cur, exp)
+                                        }));
                                 }
                             }
                         }
@@ -9381,16 +9533,25 @@ type CompletedPeerDelete = (
     Vec<zeroize::Zeroizing<[u8; session::attachment::TOKEN_LENGTH]>>,
 );
 
+/// Combine two attachment expiry values where `0` represents unexpirable/unknown (dominates any
+/// finite timestamp) and two finite timestamps retain the longer protection window (`R55-P2-8`).
+#[inline]
+pub(super) fn combine_attachment_expiry(a: u64, b: u64) -> u64 {
+    if a == 0 || b == 0 { 0 } else { a.max(b) }
+}
+
 /// Upgrade conditional delete jobs whenever durable tag 25 OR any unconditional non-local sibling
-/// job in `jobs` carries unconditional delete intent for the same ID, AND pool all distinct upload
-/// tokens and delete keys across same-ID non-local sibling jobs (`R52-P2-5`, `R53-P2-7`,
-/// `R54-P2-5`). Returns the set of attachment IDs for which at least one job was upgraded from
-/// conditional to unconditional OR received a newly pooled sibling credential.
-fn normalize_server_delete_jobs(
+/// job in `jobs` or `detached` carries unconditional delete intent for the same ID, AND pool all
+/// distinct upload tokens and delete keys across same-ID non-local sibling jobs and any queued
+/// detached jobs (`R52-P2-5`, `R53-P2-7`, `R54-P2-5`, `R55-P2-12`). Returns the set of attachment
+/// IDs for which at least one job in `jobs` was upgraded from conditional to unconditional OR
+/// received a newly pooled sibling credential.
+fn normalize_server_delete_jobs_with_detached(
     durable_unconditional_ids: &HashSet<[u8; 16]>,
     jobs: &mut [&mut ServerDeleteJob],
+    detached: Option<&HashMap<[u8; 16], attachments::DetachedServerDelete>>,
 ) -> HashSet<[u8; 16]> {
-    use attachments::ServerDeleteKind;
+    use attachments::{DetachedServerDeleteKind, ServerDeleteKind};
     let mut upgraded_or_pooled_ids = HashSet::new();
     let mut unconditional_ids = durable_unconditional_ids.clone();
     let mut pooled_tokens: HashMap<
@@ -9430,6 +9591,42 @@ fn normalize_server_delete_jobs(
         }
         for k in &job.fallback_delete_keys {
             attachments::push_unique_delete_key(keys, k.clone());
+        }
+    }
+    if let Some(det_map) = detached {
+        for det in det_map.values() {
+            if !det.kind.is_conditional() {
+                unconditional_ids.insert(det.id);
+            }
+            let tokens = pooled_tokens.entry(det.id).or_default();
+            let keys = pooled_keys.entry(det.id).or_default();
+            match &det.kind {
+                DetachedServerDeleteKind::CancelUpload(u)
+                | DetachedServerDeleteKind::CancelUploadIfIncomplete(u) => {
+                    attachments::push_unique_upload_token(
+                        tokens,
+                        zeroize::Zeroizing::new(*u.token()),
+                    );
+                    attachments::push_unique_delete_key(keys, zeroize::Zeroizing::new(*u.key()));
+                }
+                DetachedServerDeleteKind::CancelUploadToken(u)
+                | DetachedServerDeleteKind::CancelUploadTokenIfIncomplete(u) => {
+                    attachments::push_unique_upload_token(
+                        tokens,
+                        zeroize::Zeroizing::new(*u.token()),
+                    );
+                }
+                DetachedServerDeleteKind::DeleteCompleted(k)
+                | DetachedServerDeleteKind::DeleteCompletedIfIncomplete(k) => {
+                    attachments::push_unique_delete_key(keys, k.clone());
+                }
+            }
+            for tok in &det.fallback_upload_tokens {
+                attachments::push_unique_upload_token(tokens, tok.clone());
+            }
+            for k in &det.fallback_delete_keys {
+                attachments::push_unique_delete_key(keys, k.clone());
+            }
         }
     }
     for job in jobs.iter_mut() {
@@ -9485,6 +9682,13 @@ fn normalize_server_delete_jobs(
         }
     }
     upgraded_or_pooled_ids
+}
+
+fn normalize_server_delete_jobs(
+    durable_unconditional_ids: &HashSet<[u8; 16]>,
+    jobs: &mut [&mut ServerDeleteJob],
+) -> HashSet<[u8; 16]> {
+    normalize_server_delete_jobs_with_detached(durable_unconditional_ids, jobs, None)
 }
 
 /// Upgrade conditional unlock orphan delete jobs whenever durable tag 25 OR another sibling job in
@@ -9604,11 +9808,13 @@ async fn clear_peerless_durable_delete<V: VaultStore>(
     }
     if !matched_live.is_empty() || !matched_iso.is_empty() {
         let server_now = inner.client.clock().now();
+        // R55-P2-8: Use defensive tombstoning so peerless cross-peer writes never shorten an
+        // existing tombstone expiry or downgrade an unexpirable (`expires == 0`) tombstone.
         for &(ci, exp) in &matched_live {
-            changed |= inner.contacts[ci].record_deleted_attachment(id, exp, server_now);
+            changed |= inner.contacts[ci].record_deleted_attachment_defensive(id, exp, server_now);
         }
         for &(ii, exp) in &matched_iso {
-            changed |= contact::record_deleted_attachment_in_state(
+            changed |= contact::record_deleted_attachment_defensive_in_state(
                 &mut inner.isolated_contacts[ii],
                 id,
                 exp,
@@ -9637,10 +9843,12 @@ async fn clear_peerless_durable_delete<V: VaultStore>(
 
 /// Clear matching peerless durable tag-25 rows for `id`, record confirmed deletion for surviving
 /// contacts with matching outbox rows (`R53-P2-11`), upgrade any queued same-ID
-/// `pending_server_deletes` (`R53-P2-14`), and if `save_state()` fails transiently while still
-/// live, enqueue a peerless `DropLocalOnly` retry so `sync()` Loop 1 settles locally without
-/// Loop 2 firing a redundant relay RPC (`R49-P3-3`).
+/// `pending_server_deletes` (`R53-P2-14`), prune dead sibling upload cards from `ui.uploads`
+/// (`R55-P2-6`), and if `save_state()` fails transiently while still live, enqueue a peerless
+/// `DropLocalOnly` retry so `sync()` Loop 1 settles locally without Loop 2 firing a redundant
+/// relay RPC (`R49-P3-3`).
 async fn clear_or_enqueue_peerless_drop_local<V: VaultStore>(
+    ui: &Ui,
     inner_handle: &Rc<Mutex<Option<Inner<V>>>>,
     live: &LiveToken,
     peerless_rt: &PeerlessDeleteRuntime,
@@ -9656,27 +9864,32 @@ async fn clear_or_enqueue_peerless_drop_local<V: VaultStore>(
             &peerless_rt.pending_server_deletes,
             id,
         );
+        ui.uploads.update(|uploads| uploads.retain(|u| u.id != id));
     }
     if !clear_peerless_durable_delete(inner_handle, live, &id, only_conditional).await
         && live.is_live()
     {
+        let mut job = attachments::ServerDeleteJob::for_drop_local_only(
+            server.to_string(),
+            id,
+            None,
+            attachments::DeleteJobTarget::Orphan,
+            if only_conditional {
+                attachments::DurableClearScope::ConditionalOnly
+            } else {
+                attachments::DurableClearScope::All
+            },
+            false,
+            !only_conditional,
+            false,
+        );
+        if peerless_rt.confirmed_deleted_ids.borrow().contains(&id) {
+            runtime::upgrade_job_for_confirmed_deleted(&mut job);
+        }
         runtime::insert_pending_server_delete_into(
             &peerless_rt.pending_server_deletes,
             [0u8; 32],
-            attachments::ServerDeleteJob::for_drop_local_only(
-                server.to_string(),
-                id,
-                None,
-                attachments::DeleteJobTarget::Orphan,
-                if only_conditional {
-                    attachments::DurableClearScope::ConditionalOnly
-                } else {
-                    attachments::DurableClearScope::All
-                },
-                false,
-                !only_conditional,
-                false,
-            ),
+            job,
         );
     }
 }
@@ -9912,6 +10125,21 @@ async fn run_deleted_peer_server_deletes<V: VaultStore>(
             return;
         }
         let id = *upload.id();
+        // R55-P2-6: Short-circuit already-confirmed deletions locally without firing redundant
+        // relay RPCs or logging spurious offline errors.
+        if peerless_rt.confirmed_deleted_ids.borrow().contains(&id) {
+            clear_or_enqueue_peerless_drop_local(
+                &ui,
+                &inner_handle,
+                &live,
+                &peerless_rt,
+                &server,
+                id,
+                false,
+            )
+            .await;
+            continue;
+        }
         // R48-P3-1: Acquire the shared per-ID server-delete reservation so `sync()` Loop 2 and
         // `run_deleted_peer_server_deletes` never fire simultaneous relay RPCs for the same ID.
         if !active_deletes.borrow_mut().insert(id) {
@@ -9948,6 +10176,19 @@ async fn run_deleted_peer_server_deletes<V: VaultStore>(
             if !live.is_live() {
                 return;
             }
+            if peerless_rt.confirmed_deleted_ids.borrow().contains(&id) {
+                clear_or_enqueue_peerless_drop_local(
+                    &ui,
+                    &inner_handle,
+                    &live,
+                    &peerless_rt,
+                    &server,
+                    id,
+                    false,
+                )
+                .await;
+                continue;
+            }
             if has_uncond {
                 only_if_incomplete = false;
             }
@@ -9961,6 +10202,7 @@ async fn run_deleted_peer_server_deletes<V: VaultStore>(
             Ok(deleted_on_server) => {
                 if deleted_on_server || only_if_incomplete {
                     clear_or_enqueue_peerless_drop_local(
+                        &ui,
                         &inner_handle,
                         &live,
                         &peerless_rt,
@@ -9973,6 +10215,7 @@ async fn run_deleted_peer_server_deletes<V: VaultStore>(
             }
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 clear_or_enqueue_peerless_drop_local(
+                    &ui,
                     &inner_handle,
                     &live,
                     &peerless_rt,
@@ -9991,6 +10234,19 @@ async fn run_deleted_peer_server_deletes<V: VaultStore>(
                     harvest_peerless_delete_state(&inner_handle, &live, &id, true).await;
                 if !live.is_live() {
                     return;
+                }
+                if peerless_rt.confirmed_deleted_ids.borrow().contains(&id) {
+                    clear_or_enqueue_peerless_drop_local(
+                        &ui,
+                        &inner_handle,
+                        &live,
+                        &peerless_rt,
+                        &server,
+                        id,
+                        false,
+                    )
+                    .await;
+                    continue;
                 }
                 if has_uncond {
                     only_if_incomplete = false;
@@ -10030,6 +10286,7 @@ async fn run_deleted_peer_server_deletes<V: VaultStore>(
                         Ok(deleted_on_server) => {
                             if deleted_on_server || only_if_incomplete {
                                 clear_or_enqueue_peerless_drop_local(
+                                    &ui,
                                     &inner_handle,
                                     &live,
                                     &peerless_rt,
@@ -10044,6 +10301,7 @@ async fn run_deleted_peer_server_deletes<V: VaultStore>(
                         }
                         Err(del_err) if del_err.kind() == ErrorKind::NotFound => {
                             clear_or_enqueue_peerless_drop_local(
+                                &ui,
                                 &inner_handle,
                                 &live,
                                 &peerless_rt,
@@ -10125,6 +10383,7 @@ async fn run_deleted_peer_server_deletes<V: VaultStore>(
                             Ok(deleted_on_server) => {
                                 if deleted_on_server || only_if_incomplete {
                                     clear_or_enqueue_peerless_drop_local(
+                                        &ui,
                                         &inner_handle,
                                         &live,
                                         &peerless_rt,
@@ -10139,6 +10398,7 @@ async fn run_deleted_peer_server_deletes<V: VaultStore>(
                             }
                             Err(del_err) if del_err.kind() == ErrorKind::NotFound => {
                                 clear_or_enqueue_peerless_drop_local(
+                                    &ui,
                                     &inner_handle,
                                     &live,
                                     &peerless_rt,
@@ -10266,6 +10526,21 @@ async fn run_deleted_peer_server_deletes<V: VaultStore>(
         if !live.is_live() {
             return;
         }
+        // R55-P2-6: Short-circuit already-confirmed deletions locally without firing redundant
+        // relay RPCs or logging spurious offline errors.
+        if peerless_rt.confirmed_deleted_ids.borrow().contains(&id) {
+            clear_or_enqueue_peerless_drop_local(
+                &ui,
+                &inner_handle,
+                &live,
+                &peerless_rt,
+                &server,
+                id,
+                false,
+            )
+            .await;
+            continue;
+        }
         // R48-P3-1: Reserve `id` in `active_deletes` before running relay delete RPCs.
         if !active_deletes.borrow_mut().insert(id) {
             let kind = if only_if_incomplete {
@@ -10296,6 +10571,19 @@ async fn run_deleted_peer_server_deletes<V: VaultStore>(
             if !live.is_live() {
                 return;
             }
+            if peerless_rt.confirmed_deleted_ids.borrow().contains(&id) {
+                clear_or_enqueue_peerless_drop_local(
+                    &ui,
+                    &inner_handle,
+                    &live,
+                    &peerless_rt,
+                    &server,
+                    id,
+                    false,
+                )
+                .await;
+                continue;
+            }
             if has_uncond {
                 only_if_incomplete = false;
             }
@@ -10311,6 +10599,7 @@ async fn run_deleted_peer_server_deletes<V: VaultStore>(
             Ok(deleted_on_server) => {
                 if deleted_on_server || only_if_incomplete {
                     clear_or_enqueue_peerless_drop_local(
+                        &ui,
                         &inner_handle,
                         &live,
                         &peerless_rt,
@@ -10323,6 +10612,7 @@ async fn run_deleted_peer_server_deletes<V: VaultStore>(
             }
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 clear_or_enqueue_peerless_drop_local(
+                    &ui,
                     &inner_handle,
                     &live,
                     &peerless_rt,
@@ -10337,6 +10627,19 @@ async fn run_deleted_peer_server_deletes<V: VaultStore>(
                     harvest_peerless_delete_state(&inner_handle, &live, &id, true).await;
                 if !live.is_live() {
                     return;
+                }
+                if peerless_rt.confirmed_deleted_ids.borrow().contains(&id) {
+                    clear_or_enqueue_peerless_drop_local(
+                        &ui,
+                        &inner_handle,
+                        &live,
+                        &peerless_rt,
+                        &server,
+                        id,
+                        false,
+                    )
+                    .await;
+                    continue;
                 }
                 if has_uncond {
                     only_if_incomplete = false;
@@ -10371,6 +10674,7 @@ async fn run_deleted_peer_server_deletes<V: VaultStore>(
                         Ok(deleted_on_server) => {
                             if deleted_on_server || only_if_incomplete {
                                 clear_or_enqueue_peerless_drop_local(
+                                    &ui,
                                     &inner_handle,
                                     &live,
                                     &peerless_rt,
@@ -10385,6 +10689,7 @@ async fn run_deleted_peer_server_deletes<V: VaultStore>(
                         }
                         Err(fb_err) if fb_err.kind() == ErrorKind::NotFound => {
                             clear_or_enqueue_peerless_drop_local(
+                                &ui,
                                 &inner_handle,
                                 &live,
                                 &peerless_rt,
@@ -10466,6 +10771,7 @@ async fn run_deleted_peer_server_deletes<V: VaultStore>(
                             Ok(deleted_on_server) => {
                                 if deleted_on_server || only_if_incomplete {
                                     clear_or_enqueue_peerless_drop_local(
+                                        &ui,
                                         &inner_handle,
                                         &live,
                                         &peerless_rt,
@@ -10480,6 +10786,7 @@ async fn run_deleted_peer_server_deletes<V: VaultStore>(
                             }
                             Err(fb_err) if fb_err.kind() == ErrorKind::NotFound => {
                                 clear_or_enqueue_peerless_drop_local(
+                                    &ui,
                                     &inner_handle,
                                     &live,
                                     &peerless_rt,

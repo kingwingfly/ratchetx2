@@ -974,21 +974,28 @@ impl<V: VaultStore> Engine<V> {
                 })
                 .unwrap_or_default()
         };
-        let mut pending_server_deletes = self.uploads.take_pending_server_deletes_tracked();
+        // R51-P2-1 + R54-P2-5 + R55-P2-12: Drain `pending_server_deletes`, normalize across
+        // durable tag 25 + Loop 1 + detached Loop-3 jobs (upgrading unconditional intent and
+        // pooling credentials bidirectionally) FIRST, and ONLY THEN record the normalized batch
+        // into `in_flight_pending_server_deletes` (with zero `.await`s in between) so concurrent
+        // `delete_inner` snapshots post-normalization intent and pooled credentials.
+        let mut pending_server_deletes = self.uploads.take_pending_server_deletes();
         let _in_flight_deletes_guard = scopeguard::guard((), |()| {
             self.uploads.clear_in_flight_pending_server_deletes();
         });
-        // R51-P2-1 + R54-P2-5: Upgrade conditional Loop-1 jobs against BOTH durable tag 25 AND
-        // unconditional sibling jobs in `pending_server_deletes`, AND pool distinct upload tokens
-        // and delete keys across same-ID non-local sibling jobs before executing any relay RPC.
         {
             let mut job_refs: Vec<&mut super::attachments::ServerDeleteJob> =
                 pending_server_deletes
                     .iter_mut()
                     .map(|(_, job)| job)
                     .collect();
-            super::normalize_server_delete_jobs(&durable_unconditional_ids, &mut job_refs);
+            self.uploads.normalize_server_delete_jobs_with_detached(
+                &durable_unconditional_ids,
+                &mut job_refs,
+            );
         }
+        self.uploads
+            .record_in_flight_pending_server_deletes(&pending_server_deletes);
         pending_server_deletes.sort_by_key(|(_, job)| {
             (
                 is_local_only_kind(&job.kind),
@@ -1689,11 +1696,16 @@ impl<V: VaultStore> Engine<V> {
                 })
                 .unwrap_or_default()
         };
+        let loop3_pending_unconditional_ids =
+            self.uploads.pending_server_delete_unconditional_ids();
         for mut detached in self.uploads.take_detached_server_deletes() {
             if !self.is_live(vgen) {
                 return false;
             }
-            if detached.kind.is_conditional() && loop3_unconditional_ids.contains(&detached.id) {
+            if detached.kind.is_conditional()
+                && (loop3_unconditional_ids.contains(&detached.id)
+                    || loop3_pending_unconditional_ids.contains(&detached.id))
+            {
                 detached.kind.upgrade_to_unconditional();
             }
             if let Some((rk, rt)) = delete_report.refused_creds_by_id.get(&detached.id)
@@ -1726,6 +1738,11 @@ impl<V: VaultStore> Engine<V> {
                 self.uploads.end_server_delete(&id);
             });
             let outcome = self.finish_detached_server_delete(&mut detached).await;
+            // R55-P3-1: Recheck `is_live(vgen)` immediately after awaiting detached cleanup so
+            // pagehide / vault teardown never leaves stale IDs in the revoked engine's registry.
+            if !self.is_live(vgen) {
+                return false;
+            }
             if !outcome.deleted_on_server
                 && (!outcome.rejected_keys.is_empty() || !outcome.rejected_upload_tokens.is_empty())
             {
@@ -1877,6 +1894,12 @@ impl<V: VaultStore> Engine<V> {
                     return false;
                 }
                 if !self.uploads.try_begin_server_delete(job.id) {
+                    if delete_report.confirmed_deleted_ids.contains(&job.id)
+                        || self.uploads.is_confirmed_deleted(&job.id)
+                    {
+                        delete_report.confirmed_deleted_ids.insert(job.id);
+                        super::runtime::upgrade_job_for_confirmed_deleted(&mut job);
+                    }
                     self.requeue_or_detach_server_delete(vgen, del_peer, job)
                         .await;
                     continue;
@@ -1884,6 +1907,16 @@ impl<V: VaultStore> Engine<V> {
                 let _del_guard = scopeguard::guard(job.id, |id| {
                     self.uploads.end_server_delete(&id);
                 });
+                // R55-P2-13: Recheck `confirmed_deleted_ids` immediately after acquiring the per-ID
+                // reservation so a concurrent foreground deletion that confirmed while an earlier
+                // cleanup awaited storage upgrades a stale conditional `DropLocalOnly` before it
+                // clears the last durable row without running `note_gone`.
+                if delete_report.confirmed_deleted_ids.contains(&job.id)
+                    || self.uploads.is_confirmed_deleted(&job.id)
+                {
+                    delete_report.confirmed_deleted_ids.insert(job.id);
+                    super::runtime::upgrade_job_for_confirmed_deleted(&mut job);
+                }
                 let (res, local_res) = self
                     .finish_server_delete_with_local_cleanup(vgen, &del_peer, &job, false)
                     .await;

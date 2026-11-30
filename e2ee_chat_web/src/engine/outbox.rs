@@ -583,19 +583,33 @@ impl<V: VaultStore> Engine<V> {
                             }
                             let idx = outgoing.history_index;
                             let non_att = outgoing.non_attachment;
+                            let was_dispatched = outgoing.dispatched;
+                            let outgoing_clock = outgoing.clock;
                             let expected_digest = outgoing.content_digest.clone();
+                            let outgoing_att_id = outgoing.attachment_id.clone();
                             let retire_res = inner
                                 .with_contact_tx(peer, async |inner| {
-                                    let contact = inner
-                                        .contact(peer)
-                                        .ok_or_else(|| "no such chat".to_string())?;
-                                    if contact.state.outbox.is_empty() {
-                                        return Ok(Vec::new());
-                                    }
-                                    contact.state.outbox.remove(0);
-                                    let has_remaining_at_idx =
-                                        contact.state.outbox.iter().any(|o| o.history_index == idx);
+                                    let (has_remaining_at_idx, already_awaiting) = {
+                                        let contact = inner
+                                            .contact(peer)
+                                            .ok_or_else(|| "no such chat".to_string())?;
+                                        if contact.state.outbox.is_empty() {
+                                            return Ok(Vec::new());
+                                        }
+                                        contact.state.outbox.remove(0);
+                                        let has_remaining = contact
+                                            .state
+                                            .outbox
+                                            .iter()
+                                            .any(|o| o.history_index == idx);
+                                        let already_aw = outgoing_clock > 0
+                                            && contact.state.awaiting.iter().any(|a| {
+                                                a.place == outgoing_clock && a.history_index == idx
+                                            });
+                                        (has_remaining, already_aw)
+                                    };
                                     let mut hist = Vec::new();
+                                    let mut new_awaiting = None;
                                     let outbox_deletes: Vec<(
                                         PublicKey,
                                         u64,
@@ -603,28 +617,98 @@ impl<V: VaultStore> Engine<V> {
                                     )> = if has_remaining_at_idx {
                                         Vec::new()
                                     } else {
-                                        if non_att {
+                                        // R55-P2-9 + R55-P2-10: Use async `entry_matches_outbox_item`
+                                        // so file-backed (`entry.file > 0`) rows verify their
+                                        // digest before mutation; and when `dispatched && !sealed`,
+                                        // preserve delivery (never mark `Failed`) and record
+                                        // `Awaiting` for `outgoing_clock > 0` so late receipts can
+                                        // still settle history.
+                                        if was_dispatched || non_att {
                                             match inner.vault.entry(peer, idx).await {
                                                 Ok(Some(entry)) => {
                                                     let mut entry_guard =
                                                         crate::vault::ZeroizingHistoryEntry::new(
                                                             entry,
                                                         );
-                                                    let matches_non_att =
-                                                        entry_guard.as_ref().is_some_and(|e| {
-                                                            entry_matches_expected_attachment_id(
+                                                    let entry_matches = match entry_guard.as_ref() {
+                                                        Some(e) if non_att => inner
+                                                            .entry_matches_outbox_item(
+                                                                peer,
+                                                                idx,
                                                                 e,
                                                                 &[],
                                                                 false,
                                                                 true,
                                                                 &expected_digest,
-                                                                false,
+                                                                was_dispatched,
                                                             )
-                                                        });
-                                                    if matches_non_att
+                                                            .await
+                                                            .map_err(|err| describe(&err))?,
+                                                        Some(e) => {
+                                                            inner
+                                                                .entry_matches_outbox_item(
+                                                                    peer,
+                                                                    idx,
+                                                                    e,
+                                                                    &outgoing_att_id,
+                                                                    true,
+                                                                    false,
+                                                                    &expected_digest,
+                                                                    true,
+                                                                )
+                                                                .await
+                                                                .map_err(|err| describe(&err))?
+                                                                || inner
+                                                                    .entry_matches_outbox_item(
+                                                                        peer,
+                                                                        idx,
+                                                                        e,
+                                                                        &outgoing_att_id,
+                                                                        false,
+                                                                        false,
+                                                                        &expected_digest,
+                                                                        true,
+                                                                    )
+                                                                    .await
+                                                                    .map_err(|err| describe(&err))?
+                                                        }
+                                                        None => false,
+                                                    };
+                                                    if entry_matches
                                                         && let Some(mut taken) = entry_guard.take()
                                                     {
-                                                        taken.set_delivery(Delivery::Failed);
+                                                        if was_dispatched {
+                                                            let was_pending = taken.delivery()
+                                                                == Delivery::Pending;
+                                                            if outgoing_clock > 0 {
+                                                                if taken.place == 0 {
+                                                                    taken.place = outgoing_clock;
+                                                                }
+                                                                let content = taken
+                                                                    .content
+                                                                    .get_or_insert_default();
+                                                                if content.clock == 0 {
+                                                                    content.clock = outgoing_clock;
+                                                                }
+                                                                if was_pending && !already_awaiting
+                                                                {
+                                                                    let attachment = matches!(
+                                                                        content.kind,
+                                                                        Some(Kind::Attachment(_))
+                                                                    );
+                                                                    new_awaiting = Some(Awaiting {
+                                                                        place: outgoing_clock,
+                                                                        history_index: idx,
+                                                                        read: false,
+                                                                        attachment,
+                                                                        content_digest:
+                                                                            expected_digest.clone(),
+                                                                    });
+                                                                }
+                                                            }
+                                                        } else {
+                                                            taken.set_delivery(Delivery::Failed);
+                                                        }
                                                         hist.push((idx, taken));
                                                     }
                                                 }
@@ -635,6 +719,20 @@ impl<V: VaultStore> Engine<V> {
                                         }
                                         vec![(*peer, idx, None)]
                                     };
+                                    if (!hist.is_empty() || new_awaiting.is_some())
+                                        && let Some(contact) = inner.contact(peer)
+                                    {
+                                        if !hist.is_empty() {
+                                            contact.state.history_len = contact
+                                                .state
+                                                .history_len
+                                                .max(idx.saturating_add(1));
+                                        }
+                                        if let Some(awaiting) = new_awaiting {
+                                            contact.state.awaiting.push(awaiting);
+                                            keep_last(&mut contact.state.awaiting);
+                                        }
+                                    }
                                     inner
                                         .save_with(&records(peer, &hist), &outbox_deletes)
                                         .await
@@ -3476,17 +3574,20 @@ impl<V: VaultStore> Engine<V> {
             return Ok(None);
         }
         let progressed = settled_slot || forget_now;
-        // R50-P2-12 + R51-P1-1: Only mark `att_id` cancelled when the outbox slot was actually
-        // settled OR the upload checkpoint was forgotten (`forget_now`), and return
-        // `Ok(Some(progressed))` so `flush_with_mode` breaks instead of spinning when `!progressed`.
+        // R50-P2-12 + R51-P1-1 + R55-P2-5: Mark ONLY `(peer, att_id)` peer-cancelled when the
+        // outbox slot was settled or the checkpoint forgotten (so sibling peers' same-ID orphan
+        // checkpoints and working delete keys are still collected and pooled by
+        // `restore_uploads_from_vault_recording`), and return `Ok(Some(progressed))` so
+        // `flush_with_mode` breaks instead of spinning when `!progressed`. Confirmed relay
+        // deletion promotes `att_id` globally via `record_confirmed_deleted`.
         if progressed {
-            self.uploads.mark_cancelled(att_id);
+            self.uploads.mark_peer_cancelled(*peer, att_id);
         }
-        self.uploads.clear_server_completed(&att_id);
+        self.uploads.clear_server_completed_for_peer(peer, &att_id);
         self.remove_attachment_caches(peer, &att_id);
         self.ui
             .uploads
-            .update(|uploads| uploads.retain(|u| u.id != att_id));
+            .update(|uploads| uploads.retain(|u| !(u.peer == *peer && u.id == att_id)));
         self.reconcile_waiting_upload_flags(inner);
         let target = inner.delete_job_target(peer);
         if let Some(tok) = initial_upload_token {
@@ -7700,9 +7801,12 @@ impl<V: VaultStore> Inner<V> {
                                 && let Ok(id) = <[u8; 16]>::try_from(ptr.id.as_slice())
                             {
                                 surviving_attachment_ids.insert(id);
-                                // R54-P2-1: Backfill `outgoing.attachment_id` on verified surviving
-                                // legacy empty-ID rows so reload/restore recognizes them directly.
-                                outcome.legacy_id_backfills.insert(row_pos, id.to_vec());
+                                // R54-P2-1 + R55-P2-8: Backfill BOTH `outgoing.attachment_id` and
+                                // verified `ptr.expires` on surviving legacy empty-ID rows so
+                                // reload/restore and cross-peer tombstone scans retain full expiry.
+                                outcome
+                                    .legacy_id_backfills
+                                    .insert(row_pos, (id.to_vec(), ptr.expires));
                             }
                         }
                     }
@@ -7731,9 +7835,11 @@ impl<V: VaultStore> Inner<V> {
                         || crate::vault::content_kind_digest_of(kind) == expected_digest;
                     if digest_ok {
                         surviving_attachment_ids.insert(id);
-                        // R54-P2-1: Backfill `outgoing.attachment_id` on verified surviving legacy
-                        // sealed rows (such as deferred dispatched rows) as well.
-                        outcome.legacy_id_backfills.insert(row_pos, id.to_vec());
+                        // R54-P2-1 + R55-P2-8: Backfill BOTH `outgoing.attachment_id` and verified
+                        // `ptr.expires` on surviving legacy sealed rows as well.
+                        outcome
+                            .legacy_id_backfills
+                            .insert(row_pos, (id.to_vec(), ptr.expires));
                     }
                 }
             }
@@ -8023,7 +8129,7 @@ pub(super) struct RequeueOutcome {
     pub(super) gone_indices: BTreeSet<u64>,
     pub(super) gone_attachment_ids: Vec<[u8; 16]>,
     sealed_updates: BTreeMap<usize, SealedRowUpdate>,
-    legacy_id_backfills: BTreeMap<usize, Vec<u8>>,
+    legacy_id_backfills: BTreeMap<usize, (Vec<u8>, u64)>,
     removed_positions: BTreeSet<usize>,
     spliced_again: Vec<Outgoing>,
 }
@@ -8344,9 +8450,13 @@ impl RequeueOutcome {
                     outgoing.attachment_expires = Some(exp);
                 }
             } else if outgoing.attachment_id.is_empty()
-                && let Some(id) = self.legacy_id_backfills.get(&cur_pos)
+                && let Some((id, ptr_exp)) = self.legacy_id_backfills.get(&cur_pos)
             {
                 outgoing.attachment_id = id.clone();
+                outgoing.attachment_expires = Some(match outgoing.attachment_expires {
+                    Some(existing) => super::combine_attachment_expiry(existing, *ptr_exp),
+                    None => *ptr_exp,
+                });
             }
             true
         });

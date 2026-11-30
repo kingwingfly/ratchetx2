@@ -3800,62 +3800,43 @@ impl<V: VaultStore> Engine<V> {
                 None => Ok(true),
             }
         };
-        if pending.has_announced_state() {
-            // R46-P2-12: Require `entry.outgoing == true` and resolve by attachment ID via
-            // `find_attachment_entry(..., Some(true))` so an incoming locally-expired copy at
-            // `pending.history_index` can never trigger unconditional cancellation of a live
-            // relay upload.
-            match inner
-                .find_attachment_entry(peer, Some(pending.history_index), &pending.id, Some(true))
-                .await
-            {
-                Ok(Some((found_idx, entry))) => {
-                    let entry = crate::vault::ZeroizingHistoryEntry::new(entry);
-                    let idx_in_outbox = history_slot_active(found_idx).await?;
-                    if !idx_in_outbox
-                        && entry
-                            .as_ref()
-                            .is_some_and(|e| e.delivery() == Delivery::Failed || e.gone)
+        let hint_idx = pending
+            .has_announced_state()
+            .then_some(pending.history_index);
+        // R37-P2-5 + R46-P2-12 + R55-P2-3: Require `entry.outgoing == true` and resolve by
+        // attachment ID via `find_attachment_entry(..., Some(true))` so an incoming locally-
+        // expired copy at `pending.history_index` can never cancel a live relay upload; AND when
+        // the matched entry is `Delivery::Failed && !entry.gone` (e.g. a dropped duplicate row at
+        // `pending.history_index`), verify no other outgoing entry at another `history_index` is
+        // still live (`!gone && delivery != Failed`, e.g. already pushed out of `outbox` as Sent).
+        match inner
+            .find_attachment_entry(peer, hint_idx, &pending.id, Some(true))
+            .await
+        {
+            Ok(Some((found_idx, entry))) => {
+                let entry = crate::vault::ZeroizingHistoryEntry::new(entry);
+                let idx_in_outbox = history_slot_active(found_idx).await?;
+                if !idx_in_outbox
+                    && let Some(e) = entry.as_ref()
+                    && (e.delivery() == Delivery::Failed || e.gone)
+                {
+                    if !e.gone
+                        && inner
+                            .has_live_outgoing_attachment_sibling(peer, found_idx, &pending.id)
+                            .await?
                     {
-                        Ok(FailedUploadCheck::FailedOrGone(Some((
-                            found_idx,
-                            Box::new(entry),
-                        ))))
-                    } else {
-                        Ok(FailedUploadCheck::Active)
+                        return Ok(FailedUploadCheck::Active);
                     }
+                    Ok(FailedUploadCheck::FailedOrGone(Some((
+                        found_idx,
+                        Box::new(entry),
+                    ))))
+                } else {
+                    Ok(FailedUploadCheck::Active)
                 }
-                Ok(None) | Err(crate::vault::Error::Corrupt(_)) => Ok(FailedUploadCheck::Active),
-                Err(e) => Err(e),
             }
-        } else {
-            // R37-P2-5: Cover `UPLOAD_STATE_STARTED` rows whose `ANNOUNCED` save failed
-            // (`SaveAfterSend`) or whose unresumable outbox failure deferred `forget_upload`
-            // across reload. Legitimately unannounced `STARTED` rows have no matching history row
-            // and return `FailedUploadCheck::Active`.
-            match inner
-                .find_attachment_entry(peer, None, &pending.id, Some(true))
-                .await
-            {
-                Ok(Some((found_idx, entry))) => {
-                    let entry = crate::vault::ZeroizingHistoryEntry::new(entry);
-                    let idx_in_outbox = history_slot_active(found_idx).await?;
-                    if !idx_in_outbox
-                        && entry
-                            .as_ref()
-                            .is_some_and(|e| e.delivery() == Delivery::Failed || e.gone)
-                    {
-                        Ok(FailedUploadCheck::FailedOrGone(Some((
-                            found_idx,
-                            Box::new(entry),
-                        ))))
-                    } else {
-                        Ok(FailedUploadCheck::Active)
-                    }
-                }
-                Ok(None) | Err(crate::vault::Error::Corrupt(_)) => Ok(FailedUploadCheck::Active),
-                Err(e) => Err(e),
-            }
+            Ok(None) | Err(crate::vault::Error::Corrupt(_)) => Ok(FailedUploadCheck::Active),
+            Err(e) => Err(e),
         }
     }
 
@@ -4363,11 +4344,12 @@ impl<V: VaultStore> Engine<V> {
                                     }
                                 } else if self.is_live(vgen)
                                     && self
-                                        .drop_upload_for_target(
+                                        .drop_upload_for_target_with_scope(
                                             &peer,
                                             id,
                                             Some(pending.history_index),
                                             Some(target),
+                                            false,
                                         )
                                         .await
                                         .is_err()
@@ -6189,30 +6171,51 @@ impl<V: VaultStore> Engine<V> {
         id: [u8; 16],
     ) -> Result<ServerDeleteBatchReport, String> {
         let vgen = self.vault_gen();
-        // For good, running or not: what is on its way stops immediately, even if a peer flush is
-        // currently awaiting a `PushV2` RTT before we serialize outbox settlement below.
-        // R16-P2-9 + R45-P2-5 + R54-P2-4: Capture pre-cancellation file-ownership evidence BEFORE
-        // clearing attachment caches. Briefly inspect in-memory upload checkpoint / outbox state
-        // under `Engine::inner` (dropped strictly BEFORE `peer_flush_lock`, preserving Invariants
-        // A & B) to tell client-local `UPLOAD_STATE_WAITING` uploads apart from relay-backed
-        // started/announced uploads:
-        // - Waiting uploads mark ONLY `(peer, id)` peer-cancelled so Peer B's same-ID waiting
-        //   upload stays intact and resumable;
-        // - Started/announced uploads mark `id` globally cancelled immediately even while `PushV2`
-        //   holds `peer_flush_lock` (`R13-P3-3`).
+        if !self.is_live(vgen) {
+            return Err("locked".into());
+        }
+        // R16-P2-9 + R45-P2-5 + R54-P2-4 + R55-P1-1 + R55-P2-1:
+        // 1. Synchronously BEFORE any `.await`, mark `(peer, id)` peer-cancelled, record
+        //    `pending_cancellations` (with pre-cache `had_file`), drop peer caches, and remove
+        //    `(peer, id)` from `ui.uploads`. Concurrent `start_waiting_with_mode` promotion,
+        //    `delete_inner`, `flush`, and `announce_for_gen` observe cancellation immediately even
+        //    while holding `Engine::inner` across IDB awaits.
+        // 2. Briefly inspect in-memory checkpoint/outbox/rollback/completion state under
+        //    `Engine::inner` (dropped strictly BEFORE `peer_flush_lock`, preserving Invariants A &
+        //    B) to promote to global `mark_cancelled(id)` + `clear_server_completed(&id)` + global
+        //    UI removal ONLY on affirmative peer-scoped started/relay-backed evidence (`R13-P3-3`),
+        //    keeping unknown, repeated-waiting, rollback-`waiting_id`, and legacy waiting rows
+        //    peer-scoped so Peer B's same-ID waiting upload stays intact.
         let had_file = self.uploads.has_file_for_id(&peer, &id);
-        let waiting_only_upfront = {
+        let has_peer_started_rollback = self
+            .uploads
+            .pending_cancel_rollbacks_for_peer(&peer)
+            .iter()
+            .any(|rb| rb.pending.id.as_slice() == id.as_slice());
+        let has_peer_server_completed = self.uploads.server_completed_for_peer(&peer).contains(&id);
+        self.uploads.mark_peer_cancelled(peer, id);
+        self.uploads
+            .insert_pending_cancel_with_file(peer, id, had_file);
+        self.remove_attachment_caches(&peer, &id);
+        self.ui.uploads.update(|uploads| {
+            uploads.retain(|upload| !(upload.peer == peer && upload.id == id));
+        });
+        let promote_global_upfront = if has_peer_started_rollback || has_peer_server_completed {
+            true
+        } else {
             let guard = self.lock_inner().await;
             if !self.is_live(vgen) {
                 return Err("locked".into());
             }
             guard.as_ref().is_some_and(|inner| {
-                let cp_state = inner
+                let has_started_cp = inner
                     .vault
                     .tracked_upload_checkpoints(Some(&peer))
                     .into_iter()
-                    .find(|cp| cp.id.as_slice() == id.as_slice())
-                    .map(|cp| cp.upload_state);
+                    .any(|cp| {
+                        cp.id.as_slice() == id.as_slice()
+                            && cp.upload_state != crate::vault::UPLOAD_STATE_WAITING
+                    });
                 let has_started_outbox = inner.contacts.iter().any(|c| {
                     c.peer == peer
                         && c.state.outbox.iter().any(|o| {
@@ -6221,37 +6224,16 @@ impl<V: VaultStore> Engine<V> {
                                 && o.attachment_id.as_slice() == id.as_slice()
                         })
                 });
-                let has_waiting_outbox = inner.contacts.iter().any(|c| {
-                    c.peer == peer
-                        && c.state.outbox.iter().any(|o| {
-                            !o.non_attachment
-                                && o.awaits_upload
-                                && o.attachment_id.as_slice() == id.as_slice()
-                        })
-                });
-                match cp_state {
-                    Some(crate::vault::UPLOAD_STATE_WAITING) => !has_started_outbox,
-                    Some(_) => false,
-                    None => has_waiting_outbox && !has_started_outbox,
-                }
+                has_started_cp || has_started_outbox
             })
         };
-        if waiting_only_upfront {
-            self.uploads.mark_peer_cancelled(peer, id);
-        } else {
+        if promote_global_upfront {
             self.uploads.mark_cancelled(id);
             self.uploads.clear_server_completed(&id);
+            self.ui
+                .uploads
+                .update(|uploads| uploads.retain(|upload| upload.id != id));
         }
-        self.uploads
-            .insert_pending_cancel_with_file(peer, id, had_file);
-        self.remove_attachment_caches(&peer, &id);
-        self.ui.uploads.update(|uploads| {
-            if waiting_only_upfront {
-                uploads.retain(|upload| !(upload.peer == peer && upload.id == id));
-            } else {
-                uploads.retain(|upload| upload.id != id);
-            }
-        });
         // Serialize outbox/announcement settlement behind any in-flight `Engine::flush(&peer)`
         // (preserving `peer_flush_lock -> self.inner`) so an already-accepted announcement whose
         // `PushV2` response is in flight is settled as `Step::Pushed` instead of `Step::Refused`.
@@ -7172,7 +7154,9 @@ impl<V: VaultStore> Engine<V> {
         job: &ServerDeleteJob,
         wake_on_err: bool,
     ) -> bool {
-        self.finish_server_delete_one_inner(peer, job, wake_on_err, true, true)
+        // R55-P2-11: Leave durable tag 25 intact during `note_gone` so `clear_durable_tail` clears
+        // tag 25 atomically alongside cross-peer `deleted_attachments` tombstoning.
+        self.finish_server_delete_one_inner(peer, job, wake_on_err, false, true)
             .await
             .confirmed
     }
@@ -7254,15 +7238,23 @@ impl<V: VaultStore> Engine<V> {
             if !self.is_live(vgen) {
                 return (ServerDeleteResult::unconfirmed(), Ok(()));
             }
-            // R50-P2-1: Only call `drop_upload_for_target` (which marks cancelled/gone) when the
-            // relay actually deleted/404'd the blob (`relay_deleted == true`); on a conditional
-            // `preserved_complete` retry (`!relay_deleted`), replay `forget_upload_if_target_matches`
-            // so a live completed attachment is never marked cancelled or failed/gone.
+            // R50-P2-1 + R55-P2-2: Only call `drop_upload_for_target_with_scope` when the relay
+            // actually deleted/404'd the blob (`relay_deleted == true`), scoping global vs peer
+            // cancellation to `clear_scope == DurableClearScope::All` so passive 404 retries
+            // (`clear_scope == None`) never globally cancel another peer's same-ID waiting upload;
+            // on a conditional `preserved_complete` retry (`!relay_deleted`), replay
+            // `forget_upload_if_target_matches`.
             let mut local_res = if !job.forget_after_delete {
                 Ok(())
             } else if relay_deleted && matches!(job.target, DeleteJobTarget::LiveContact(_)) {
-                self.drop_upload_for_target(peer, job.id, job.history_index, Some(job.target))
-                    .await
+                self.drop_upload_for_target_with_scope(
+                    peer,
+                    job.id,
+                    job.history_index,
+                    Some(job.target),
+                    clear_scope == DurableClearScope::All,
+                )
+                .await
             } else {
                 self.forget_upload_if_target_matches(vgen, peer, &job.id, job.target)
                     .await
@@ -7304,8 +7296,12 @@ impl<V: VaultStore> Engine<V> {
                 local_res,
             );
         }
+        // R55-P2-11: Always pass `clear_durable_in_note_gone = false` (even when
+        // `!job.forget_after_delete`) so durable tag 25 is NEVER erased in transaction #1 before
+        // `clear_durable_pending_attachment_delete_with_mode` atomically writes cross-peer
+        // `deleted_attachments` tombstones in transaction #2 below.
         let res = self
-            .finish_server_delete_one_inner(peer, job, wake_on_err, !job.forget_after_delete, false)
+            .finish_server_delete_one_inner(peer, job, wake_on_err, false, false)
             .await;
         if !res.confirmed || !self.is_live(vgen) {
             return (res, Ok(()));
@@ -8188,11 +8184,14 @@ impl<V: VaultStore> Engine<V> {
         }
         if !matched_live.is_empty() || !matched_iso.is_empty() {
             let server_now = inner.client.clock().now();
+            // R55-P2-8: Use defensive tombstoning so cross-peer writes never shorten an existing
+            // tombstone expiry or downgrade an unexpirable (`expires == 0`) tombstone to finite.
             for &(ci, exp) in &matched_live {
-                changed |= inner.contacts[ci].record_deleted_attachment(id, exp, server_now);
+                changed |=
+                    inner.contacts[ci].record_deleted_attachment_defensive(id, exp, server_now);
             }
             for &(ii, exp) in &matched_iso {
-                changed |= super::contact::record_deleted_attachment_in_state(
+                changed |= super::contact::record_deleted_attachment_defensive_in_state(
                     &mut inner.isolated_contacts[ii],
                     id,
                     exp,
@@ -8848,8 +8847,11 @@ impl<V: VaultStore> Engine<V> {
     }
 
     /// Re-queue a failed `ServerDeleteJob` into `pending_server_deletes` if `peer` still matches
-    /// `job.target`, or demote it into a peerless `DetachedServerDelete` if the chat was deleted
-    /// or recreated while the RPC was in flight (`R37-P2-6`, `R38-P2-3`).
+    /// `job.target`, demote a `DropLocalOnly` job with `clear_scope != None` to peerless
+    /// `([0u8; 32], Orphan)` so cross-peer `deleted_attachments` tombstoning and peerless tag-25
+    /// clearing still run (`R55-P2-7`), or demote a relay-RPC job into a peerless
+    /// `DetachedServerDelete` if the chat was deleted or recreated while the RPC was in flight
+    /// (`R37-P2-6`, `R38-P2-3`).
     pub(super) async fn requeue_or_detach_server_delete(
         &self,
         vgen: u64,
@@ -8863,10 +8865,30 @@ impl<V: VaultStore> Engine<V> {
             if self.is_live(vgen) {
                 self.uploads.insert_pending_server_delete(peer, job);
             }
-        } else if self.is_live(vgen)
-            && let Some(detached) = job.into_detached()
-        {
-            self.uploads.insert_detached_server_delete(detached);
+        } else if self.is_live(vgen) {
+            if let ServerDeleteKind::DropLocalOnly {
+                clear_scope,
+                relay_deleted,
+                ..
+            } = job.kind
+            {
+                if clear_scope != DurableClearScope::None {
+                    let peerless = ServerDeleteJob::for_drop_local_only(
+                        job.server,
+                        job.id,
+                        None,
+                        DeleteJobTarget::Orphan,
+                        clear_scope,
+                        false,
+                        relay_deleted,
+                        false,
+                    );
+                    self.uploads
+                        .insert_pending_server_delete([0u8; 32], peerless);
+                }
+            } else if let Some(detached) = job.into_detached() {
+                self.uploads.insert_detached_server_delete(detached);
+            }
         }
     }
 
@@ -9218,8 +9240,10 @@ impl<V: VaultStore> Engine<V> {
                     drop(running_guard);
                     return Ok(());
                 }
+                // R55-P2-2: Passive `PutChunk` 404 is peer-scoped (not an authorized cross-peer
+                // delete) so another peer's client-local waiting upload sharing `id` stays intact.
                 let drop_res = self
-                    .drop_upload_for_target(&peer, id, hint, Some(target))
+                    .drop_upload_for_target_with_scope(&peer, id, hint, Some(target), false)
                     .await;
                 if drop_res.is_err() && self.is_live(vgen) {
                     self.requeue_or_detach_server_delete(
@@ -10235,6 +10259,22 @@ impl<V: VaultStore> Engine<V> {
         hint_index: Option<u64>,
         expected_target: Option<DeleteJobTarget>,
     ) -> Result<(), String> {
+        self.drop_upload_for_target_with_scope(peer, id, hint_index, expected_target, true)
+            .await
+    }
+
+    /// Scope-aware variant of [`Self::drop_upload_for_target`] (`R55-P2-2`): authorized confirmed
+    /// relay deletions pass `global_cancel = true`, while passive `PutChunk` 404 cleanups (and
+    /// their `clear_scope == None` retries) pass `global_cancel = false` so another peer's
+    /// same-ID client-local waiting upload stays intact.
+    pub(super) async fn drop_upload_for_target_with_scope(
+        &self,
+        peer: &PublicKey,
+        id: [u8; 16],
+        hint_index: Option<u64>,
+        expected_target: Option<DeleteJobTarget>,
+        global_cancel: bool,
+    ) -> Result<(), String> {
         let vgen = self.vault_gen();
         if !self.is_live(vgen) {
             return Err("locked".into());
@@ -10246,12 +10286,21 @@ impl<V: VaultStore> Engine<V> {
         }
         // Mark cancelled and drop UI/caches immediately before acquiring `peer_flush_lock` so any
         // concurrent upload task or `Engine::flush` stops before transmitting a dead pointer.
-        self.uploads.mark_cancelled(id);
-        self.uploads.clear_server_completed(&id);
+        if global_cancel {
+            self.uploads.mark_cancelled(id);
+            self.uploads.clear_server_completed(&id);
+        } else {
+            self.uploads.mark_peer_cancelled(*peer, id);
+            self.uploads.clear_server_completed_for_peer(peer, &id);
+        }
         self.remove_attachment_caches(peer, &id);
-        self.ui
-            .uploads
-            .update(|uploads| uploads.retain(|upload| upload.id != id));
+        self.ui.uploads.update(|uploads| {
+            if global_cancel {
+                uploads.retain(|upload| upload.id != id);
+            } else {
+                uploads.retain(|upload| !(upload.peer == *peer && upload.id == id));
+            }
+        });
         let peer_lock = self.queue.peer_flush_lock(peer);
         let peer_guard = peer_lock.lock().await;
         if !self.is_live(vgen) {
