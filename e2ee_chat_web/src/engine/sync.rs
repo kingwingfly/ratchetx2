@@ -1097,6 +1097,8 @@ impl<V: VaultStore> Engine<V> {
             if res.confirmed {
                 if res.deleted_on_server && authorized_cross_peer_delete {
                     delete_report.confirmed_deleted_ids.insert(job.id);
+                    self.uploads
+                        .upgrade_pending_server_deletes_for_confirmed_deleted(&job.id);
                 } else if res.preserved_complete && authorized_cross_peer_preserved {
                     delete_report
                         .confirmed_preserved_complete_ids
@@ -1673,6 +1675,8 @@ impl<V: VaultStore> Engine<V> {
             if res.confirmed {
                 if res.deleted_on_server {
                     delete_report.confirmed_deleted_ids.insert(job.id);
+                    self.uploads
+                        .upgrade_pending_server_deletes_for_confirmed_deleted(&job.id);
                 } else if res.preserved_complete {
                     delete_report
                         .confirmed_preserved_complete_ids
@@ -1776,6 +1780,8 @@ impl<V: VaultStore> Engine<V> {
             }
             if outcome.deleted_on_server {
                 delete_report.confirmed_deleted_ids.insert(detached.id);
+                self.uploads
+                    .upgrade_pending_server_deletes_for_confirmed_deleted(&detached.id);
             } else if outcome.preserved_complete {
                 delete_report
                     .confirmed_preserved_complete_ids

@@ -722,7 +722,7 @@ fn Messages(
             </Show>
             <For
                 each=move || ui.messages.get()
-                key=|message| message.index
+                key=|message| (message.index, std::mem::discriminant(&message.body))
                 children=move |message| {
                     message_item(
                         peer,

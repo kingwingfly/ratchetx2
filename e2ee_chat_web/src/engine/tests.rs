@@ -52719,7 +52719,11 @@ fn r48_round48_web_engine_regressions() {
                     eng.live_token(eng.vault_gen()),
                     eng.inner.clone(),
                     eng.uploads.detached_server_deletes_handle(),
-                    eng.uploads.pending_server_deletes_handle(),
+                    super::PeerlessDeleteRuntime {
+                        pending_server_deletes: eng.uploads.pending_server_deletes_handle(),
+                        cancelled: eng.uploads.cancelled_handle(),
+                        server_completed: eng.uploads.server_completed_handle(),
+                    },
                     eng.uploads.active_server_deletes_handle(),
                     LOCAL_SERVER.to_string(),
                     Vec::new(),
@@ -54458,7 +54462,11 @@ fn r49_round49_web_engine_regressions() {
                     eng.live_token(eng.vault_gen()),
                     eng.inner.clone(),
                     eng.uploads.detached_server_deletes_handle(),
-                    eng.uploads.pending_server_deletes_handle(),
+                    super::PeerlessDeleteRuntime {
+                        pending_server_deletes: eng.uploads.pending_server_deletes_handle(),
+                        cancelled: eng.uploads.cancelled_handle(),
+                        server_completed: eng.uploads.server_completed_handle(),
+                    },
                     eng.uploads.active_server_deletes_handle(),
                     LOCAL_SERVER.to_string(),
                     Vec::new(),
@@ -58985,6 +58993,1055 @@ fn r52_round52_web_engine_regressions() {
             assert!(
                 crate::vault::ZeroizingHistoryEntry::decode(&bad_entry).is_err(),
                 "R52-P3-3: malformed nested Contact inside HistoryEntry must return DecodeError (wiping Contact via ZeroizeOnDrop)"
+            );
+        }
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn r53_round53_web_engine_regressions() {
+    use crate::content::AttachmentPointer;
+    use crate::state::UploadState;
+    use leptos::prelude::{GetUntracked, Update, WithUntracked};
+    use prost::Message as _;
+    use session::attachment::CHUNK_SIZE;
+
+    let mk_two_peer = async || {
+        let (eng, peer_a, _) = established_engine_on_localhost().await;
+        let peer_b = [0xB2u8; 32];
+        {
+            let mut guard = eng.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            let proto_state = proto::SessionState::from(inner.contacts[0].session.state());
+            let session_b = Session::restore(
+                Fetch::client(LOCAL_SERVER),
+                SessionState::try_from(&proto_state).unwrap(),
+            );
+            let mut state_b = inner.contacts[0].state.clone();
+            state_b.peer = peer_b.to_vec();
+            state_b.name = "PeerB".into();
+            state_b.outbox.clear();
+            state_b.history_len = 0;
+            inner.contacts.push(super::contact::Contact {
+                peer: peer_b,
+                session: session_b,
+                deferred_carried: 0,
+                state: state_b,
+            });
+            inner.save_state().await.unwrap();
+        }
+        (eng, peer_a, peer_b)
+    };
+
+    futures::executor::block_on(async {
+        // 1. R53-P2-1: `slot_conflicts_with_waiting_upload_with` excludes explicitly claimed
+        //    sibling waiting checkpoints (matching `waiting_slot_matches_upload_with`), so
+        //    cancelling the legacy empty-ID waiting upload settles its outbox row.
+        {
+            let (eng, peer, _) = established_engine_on_localhost().await;
+            let id_legacy = [0x11u8; 16];
+            let id_explicit = [0xF1u8; 16];
+            let placeholder = Kind::Attachment(AttachmentPointer {
+                id: Vec::new(),
+                key: Vec::new(),
+                size: 4096,
+                name: "r53_dup.bin".into(),
+                mime: "application/octet-stream".into(),
+                expires: 0,
+            });
+            let digest = crate::vault::content_kind_digest_of(&placeholder);
+            {
+                let mut guard = eng.inner.lock().await;
+                let inner = guard.as_mut().unwrap();
+                let mut h = HistoryEntry {
+                    outgoing: true,
+                    at: 1,
+                    content: Some(Content {
+                        clock: 0,
+                        kind: Some(placeholder.clone()),
+                        events: None,
+                    }),
+                    ..HistoryEntry::default()
+                };
+                h.set_delivery(Delivery::Pending);
+                let c = inner.contact(&peer).unwrap();
+                c.state.history_len = 1;
+                c.state.outbox.push(crate::vault::Outgoing {
+                    history_index: 0,
+                    awaits_upload: true,
+                    content_digest: digest.clone(),
+                    ..Default::default()
+                });
+                c.state.outbox.push(crate::vault::Outgoing {
+                    history_index: 0,
+                    awaits_upload: true,
+                    attachment_id: id_explicit.to_vec(),
+                    content_digest: digest,
+                    ..Default::default()
+                });
+                inner
+                    .save_with(
+                        &[(peer, 0, h)],
+                        &[(
+                            peer,
+                            0,
+                            Some(OutgoingRecord::unsealed(placeholder.to_bytes())),
+                        )],
+                    )
+                    .await
+                    .unwrap();
+                for id in [id_legacy, id_explicit] {
+                    let p = PendingUpload {
+                        id: id.to_vec(),
+                        token: Vec::new(),
+                        key: Vec::new(),
+                        size: 4096,
+                        name: "r53_dup.bin".into(),
+                        mime: "application/octet-stream".into(),
+                        uploaded: 0,
+                        encrypted: 0,
+                        prefix_hash: Vec::new(),
+                        announced: false,
+                        history_index: 0,
+                        expires: 0,
+                        upload_state: crate::vault::UPLOAD_STATE_WAITING,
+                        sealed_chunk_hash: Vec::new(),
+                    };
+                    inner.vault.save_upload(&peer, &p).await.unwrap();
+                }
+                let conflicts = inner
+                    .slot_conflicts_with_waiting_upload_with(&peer, 0, &id_legacy, |_| false)
+                    .await
+                    .unwrap();
+                assert!(
+                    !conflicts,
+                    "R53-P2-1: explicit sibling waiting checkpoint must not outrank legacy empty-ID waiting owner in slot_conflicts_with_waiting_upload_with"
+                );
+            }
+            eng.cancel_upload(peer, id_legacy).await.unwrap();
+            let guard = eng.inner.lock().await;
+            let inner = guard.as_ref().unwrap();
+            let c = inner.contacts.iter().find(|c| c.peer == peer).unwrap();
+            assert_eq!(
+                c.state.outbox.len(),
+                1,
+                "R53-P2-1: cancelling legacy empty-ID waiting upload must retire its outbox row while preserving the explicit sibling"
+            );
+            assert_eq!(c.state.outbox[0].attachment_id, id_explicit.to_vec());
+        }
+
+        // 2. R53-P2-2: Peer-scoped cancellation + `(peer, id)` UI card keying.
+        {
+            let (eng, peer_a, peer_b) = mk_two_peer().await;
+            let shared_id = [0x22u8; 16];
+            let p_shared = PendingUpload {
+                id: shared_id.to_vec(),
+                token: vec![0x23u8; 16],
+                key: vec![0x24u8; 32],
+                size: 1024,
+                name: "r53_shared.bin".into(),
+                mime: "application/octet-stream".into(),
+                uploaded: 0,
+                encrypted: 0,
+                prefix_hash: Vec::new(),
+                announced: true,
+                history_index: 0,
+                expires: 0,
+                upload_state: crate::vault::UPLOAD_STATE_ANNOUNCED,
+                sealed_chunk_hash: Vec::new(),
+            };
+            eng.show_upload(&peer_a, &p_shared, UploadState::Paused("a".into()));
+            eng.show_upload(&peer_b, &p_shared, UploadState::Paused("b".into()));
+            assert_eq!(
+                eng.ui().uploads.with_untracked(Vec::len),
+                2,
+                "R53-P2-2: two peers sharing an upload ID must keep distinct UI cards"
+            );
+            eng.uploads.mark_peer_cancelled(peer_a, shared_id);
+            eng.ui().uploads.update(|u| u.retain(|c| c.peer != peer_a));
+            eng.show_upload(&peer_a, &p_shared, UploadState::Paused("zombie".into()));
+            assert!(
+                eng.ui()
+                    .uploads
+                    .with_untracked(|u| u.len() == 1 && u[0].peer == peer_b),
+                "R53-P2-2: show_upload must honor peer-scoped cancellation without resurrecting deleted peer card or overwriting peer_b"
+            );
+            {
+                let guard = eng.inner.lock().await;
+                let inner = guard.as_ref().unwrap();
+                assert!(
+                    !eng.may_keep(inner, &peer_a, &shared_id),
+                    "R53-P2-2: may_keep must return false for peer-cancelled peer_a"
+                );
+                assert!(
+                    eng.may_keep(inner, &peer_b, &shared_id),
+                    "R53-P2-2: may_keep must remain true for live peer_b"
+                );
+            }
+            assert!(
+                eng.resume_upload_source(peer_a, shared_id, None)
+                    .await
+                    .is_ok(),
+                "R53-P2-2: resume_upload_source must exit quietly when peer-cancelled"
+            );
+        }
+
+        // 3. R53-P2-3: Malformed `awaits_upload && non_attachment` head colliding with a healthy
+        //    waiting upload sibling must bail without destroying the healthy sibling.
+        {
+            let (eng, peer, _) = established_engine_on_localhost().await;
+            let good_id = [0x33u8; 16];
+            {
+                let mut guard = eng.inner.lock().await;
+                let inner = guard.as_mut().unwrap();
+                let c = inner.contact(&peer).unwrap();
+                c.state.outbox.push(crate::vault::Outgoing {
+                    history_index: 0,
+                    awaits_upload: true,
+                    non_attachment: true,
+                    ..Default::default()
+                });
+                c.state.outbox.push(crate::vault::Outgoing {
+                    history_index: 0,
+                    awaits_upload: true,
+                    attachment_id: good_id.to_vec(),
+                    ..Default::default()
+                });
+            }
+            let _ = eng.flush(&peer).await;
+            let guard = eng.inner.lock().await;
+            let inner = guard.as_ref().unwrap();
+            let c = inner.contacts.iter().find(|c| c.peer == peer).unwrap();
+            assert_eq!(
+                c.state.outbox.len(),
+                2,
+                "R53-P2-3: malformed awaits_upload && non_attachment head must bail without removing healthy waiting sibling"
+            );
+            assert_eq!(c.state.outbox[1].attachment_id, good_id.to_vec());
+        }
+
+        // 4. R53-P2-4 & R53-P2-5: `rebuild_outbox` protects surviving legacy empty-ID sealed rows
+        //    and cancels same-slot history failure tombstones, while keeping `Delivery::Failed`
+        //    (with `gone = false`) for a dropped message at a DIFFERENT history index.
+        {
+            let (eng, peer, _) = established_engine_on_localhost().await;
+            let att_same = [0x41u8; 16];
+            let att_diff = [0x42u8; 16];
+            let ptr_same = Kind::Attachment(AttachmentPointer {
+                id: att_same.to_vec(),
+                key: vec![0x43u8; 32],
+                size: 512,
+                name: "r53_same.bin".into(),
+                mime: "application/octet-stream".into(),
+                expires: 99_999_999_999_000,
+            });
+            let dig_same = crate::vault::content_kind_digest_of(&ptr_same);
+            let ptr_diff = Kind::Attachment(AttachmentPointer {
+                id: att_diff.to_vec(),
+                key: vec![0x44u8; 32],
+                size: 512,
+                name: "r53_diff.bin".into(),
+                mime: "application/octet-stream".into(),
+                expires: 99_999_999_999_000,
+            });
+            let dig_diff = crate::vault::content_kind_digest_of(&ptr_diff);
+            {
+                let mut guard = eng.inner.lock().await;
+                let inner = guard.as_mut().unwrap();
+                let mut h0 = HistoryEntry {
+                    outgoing: true,
+                    at: 1,
+                    content: Some(Content {
+                        clock: 0,
+                        kind: Some(ptr_same),
+                        events: None,
+                    }),
+                    ..HistoryEntry::default()
+                };
+                h0.set_delivery(Delivery::Pending);
+                let mut h1 = HistoryEntry {
+                    outgoing: true,
+                    at: 2,
+                    content: Some(Content {
+                        clock: 0,
+                        kind: Some(ptr_diff.clone()),
+                        events: None,
+                    }),
+                    ..HistoryEntry::default()
+                };
+                h1.set_delivery(Delivery::Pending);
+                let mut h2 = HistoryEntry {
+                    outgoing: true,
+                    at: 2,
+                    content: Some(Content {
+                        clock: 0,
+                        kind: Some(ptr_diff),
+                        events: None,
+                    }),
+                    ..HistoryEntry::default()
+                };
+                h2.set_delivery(Delivery::Pending);
+                let c = inner.contact(&peer).unwrap();
+                c.state.history_len = 3;
+                // Slot 0: legacy empty-ID sealed dispatched row + duplicate stale-expired sealed row.
+                c.state.outbox.push(crate::vault::Outgoing {
+                    history_index: 0,
+                    sealed: true,
+                    dispatched: true,
+                    content_digest: dig_same.clone(),
+                    ..Default::default()
+                });
+                c.state.outbox.push(crate::vault::Outgoing {
+                    history_index: 0,
+                    sealed: true,
+                    dispatched: false,
+                    attachment_id: att_same.to_vec(),
+                    attachment_expires: Some(1),
+                    content_digest: dig_same,
+                    ..Default::default()
+                });
+                // Slot 1 (stale expired) + Slot 2 (valid future) sharing `att_diff`.
+                c.state.outbox.push(crate::vault::Outgoing {
+                    history_index: 1,
+                    sealed: true,
+                    dispatched: false,
+                    attachment_id: att_diff.to_vec(),
+                    attachment_expires: Some(1),
+                    content_digest: dig_diff.clone(),
+                    ..Default::default()
+                });
+                c.state.outbox.push(crate::vault::Outgoing {
+                    history_index: 2,
+                    sealed: true,
+                    dispatched: false,
+                    attachment_id: att_diff.to_vec(),
+                    attachment_expires: Some(99_999_999_999_000),
+                    content_digest: dig_diff,
+                    ..Default::default()
+                });
+                inner
+                    .save(&[(peer, 0, h0), (peer, 1, h1), (peer, 2, h2)])
+                    .await
+                    .unwrap();
+                let rebuilt = inner.requeue_sealed(&peer).await.unwrap();
+                assert!(
+                    !rebuilt.gone_attachment_ids.contains(&att_same)
+                        && !rebuilt.dropped_attachment_ids.contains(&att_same),
+                    "R53-P2-4: surviving legacy empty-ID sealed dispatched row must protect its attachment ID"
+                );
+                assert!(
+                    !rebuilt.gone_indices.contains(&0)
+                        && rebuilt.history.iter().all(|(idx, _)| *idx != 0),
+                    "R53-P2-4: surviving deferred row at slot 0 must cancel duplicate's Failed/gone tombstone"
+                );
+                assert!(
+                    !rebuilt.gone_attachment_ids.contains(&att_diff)
+                        && !rebuilt.gone_indices.contains(&1),
+                    "R53-P2-5: surviving slot 2 must keep att_diff off gone_attachment_ids and clear gone on slot 1"
+                );
+                let slot1_hist = rebuilt
+                    .history
+                    .iter()
+                    .find(|(idx, _)| *idx == 1)
+                    .map(|(_, e)| (e.delivery(), e.gone));
+                assert_eq!(
+                    slot1_hist,
+                    Some((Delivery::Failed, false)),
+                    "R53-P2-5: dropped slot 1 must still transition to Delivery::Failed (gone=false) instead of staying Pending"
+                );
+            }
+        }
+
+        // 5. R53-P2-6: `fail_outbox_with_upload_forget_inner` validates `OutgoingRecord` empty-ID
+        //    placeholders against `waiting_pending_meta` and `effective_digest`.
+        {
+            let (eng, peer, _) = established_engine_on_localhost().await;
+            let id_target = [0x51u8; 16];
+            let ptr_sib = Kind::Attachment(AttachmentPointer {
+                id: Vec::new(),
+                key: Vec::new(),
+                size: 1111,
+                name: "r53_sib.bin".into(),
+                mime: "application/octet-stream".into(),
+                expires: 0,
+            });
+            let dig_sib = crate::vault::content_kind_digest_of(&ptr_sib);
+            let ptr_target = Kind::Attachment(AttachmentPointer {
+                id: Vec::new(),
+                key: Vec::new(),
+                size: 2222,
+                name: "r53_target.bin".into(),
+                mime: "application/octet-stream".into(),
+                expires: 0,
+            });
+            let dig_target = crate::vault::content_kind_digest_of(&ptr_target);
+            {
+                let mut guard = eng.inner.lock().await;
+                let inner = guard.as_mut().unwrap();
+                let c = inner.contact(&peer).unwrap();
+                c.state.history_len = 1;
+                c.state.outbox.push(crate::vault::Outgoing {
+                    history_index: 0,
+                    awaits_upload: true,
+                    content_digest: dig_sib.clone(),
+                    ..Default::default()
+                });
+                c.state.outbox.push(crate::vault::Outgoing {
+                    history_index: 0,
+                    awaits_upload: true,
+                    content_digest: dig_target,
+                    ..Default::default()
+                });
+                // History missing (`Ok(None)`), OutgoingRecord holds sibling's placeholder.
+                inner
+                    .save_with(
+                        &[],
+                        &[(peer, 0, Some(OutgoingRecord::unsealed(ptr_sib.to_bytes())))],
+                    )
+                    .await
+                    .unwrap();
+                let p_target = PendingUpload {
+                    id: id_target.to_vec(),
+                    token: Vec::new(),
+                    key: Vec::new(),
+                    size: 2222,
+                    name: "r53_target.bin".into(),
+                    mime: "application/octet-stream".into(),
+                    uploaded: 0,
+                    encrypted: 0,
+                    prefix_hash: Vec::new(),
+                    announced: false,
+                    history_index: 0,
+                    expires: 0,
+                    upload_state: crate::vault::UPLOAD_STATE_WAITING,
+                    sealed_chunk_hash: Vec::new(),
+                };
+                inner.vault.save_upload(&peer, &p_target).await.unwrap();
+                let settled = eng
+                    .fail_waiting_outbox_and_forget_upload(
+                        eng.vault_gen(),
+                        inner,
+                        &peer,
+                        0,
+                        &id_target,
+                    )
+                    .await
+                    .unwrap();
+                assert!(settled);
+                let c = inner.contacts.iter().find(|c| c.peer == peer).unwrap();
+                assert_eq!(c.state.outbox.len(), 1);
+                assert_eq!(
+                    c.state.outbox[0].content_digest, dig_sib,
+                    "R53-P2-6: must remove target row and preserve colliding sibling whose placeholder sat in OutgoingRecord"
+                );
+            }
+        }
+
+        // 6. R53-P2-7: `normalize_unlock_orphan_server_deletes` propagates unconditional intent
+        //    across sibling entries inside `orphan_server_deletes` (even without a tag-25 row)
+        //    and sorts unconditional jobs ahead of conditional jobs.
+        {
+            let peer_a = [0xA0u8; 32];
+            let peer_b = [0xB0u8; 32];
+            let shared_id = [0x61u8; 16];
+            let other_cond_id = [0x64u8; 16];
+            let mut batch = vec![
+                (
+                    peer_a,
+                    other_cond_id,
+                    super::attachments::ServerDeleteJob::for_durable_pending_delete(
+                        LOCAL_SERVER.into(),
+                        other_cond_id,
+                        Some(0),
+                        super::attachments::DeleteJobTarget::LiveContact(0),
+                        zeroize::Zeroizing::new([0x65u8; 32]),
+                        true,
+                        true,
+                    ),
+                    true,
+                ),
+                (
+                    peer_a,
+                    shared_id,
+                    super::attachments::ServerDeleteJob::for_durable_pending_delete(
+                        LOCAL_SERVER.into(),
+                        shared_id,
+                        Some(0),
+                        super::attachments::DeleteJobTarget::LiveContact(0),
+                        zeroize::Zeroizing::new([0x62u8; 32]),
+                        true,
+                        true,
+                    ),
+                    true,
+                ),
+                (
+                    peer_b,
+                    shared_id,
+                    super::attachments::ServerDeleteJob::for_durable_pending_delete(
+                        LOCAL_SERVER.into(),
+                        shared_id,
+                        Some(0),
+                        super::attachments::DeleteJobTarget::LiveContact(0),
+                        zeroize::Zeroizing::new([0x63u8; 32]),
+                        true,
+                        false,
+                    ),
+                    true,
+                ),
+            ];
+            super::normalize_unlock_orphan_server_deletes(&[], &mut batch);
+            assert!(
+                !batch[0].2.kind.is_conditional()
+                    && !batch[1].2.kind.is_conditional()
+                    && batch[2].2.kind.is_conditional(),
+                "R53-P2-7: Peer A's conditional job for shared_id must upgrade to unconditional and sort ahead of remaining conditional jobs"
+            );
+            assert_eq!(batch[0].1, shared_id);
+            assert_eq!(batch[1].1, shared_id);
+            assert_eq!(batch[2].1, other_cond_id);
+        }
+
+        // 7. R53-P2-8: Foreground `delete_attachment` for Peer A harvests Peer B's working key
+        //    from Peer B's vault when both participate in tag 25.
+        {
+            let (eng, peer_a, peer_b) = mk_two_peer().await;
+            let shared_id = [0x71u8; 16];
+            let bad_key = vec![0x72u8; 32];
+            let good_key = vec![0x73u8; 32];
+            let good_tok =
+                session::attachment::delete_token(good_key.as_slice().try_into().unwrap());
+            {
+                let mut guard = eng.inner.lock().await;
+                let inner = guard.as_mut().unwrap();
+                let mut ha = HistoryEntry {
+                    outgoing: true,
+                    at: 1,
+                    content: Some(Content {
+                        clock: 0,
+                        kind: Some(Kind::Attachment(AttachmentPointer {
+                            id: shared_id.to_vec(),
+                            key: bad_key.clone(),
+                            size: 100,
+                            name: "r53_fg.bin".into(),
+                            mime: "application/octet-stream".into(),
+                            expires: 99_999_999_999_000,
+                        })),
+                        events: None,
+                    }),
+                    ..HistoryEntry::default()
+                };
+                ha.set_delivery(Delivery::Sent);
+                let mut hb = HistoryEntry {
+                    outgoing: true,
+                    at: 1,
+                    content: Some(Content {
+                        clock: 0,
+                        kind: Some(Kind::Attachment(AttachmentPointer {
+                            id: shared_id.to_vec(),
+                            key: good_key.clone(),
+                            size: 100,
+                            name: "r53_fg.bin".into(),
+                            mime: "application/octet-stream".into(),
+                            expires: 99_999_999_999_000,
+                        })),
+                        events: None,
+                    }),
+                    ..HistoryEntry::default()
+                };
+                hb.set_delivery(Delivery::Sent);
+                inner.contact(&peer_a).unwrap().state.history_len = 1;
+                inner.contact(&peer_b).unwrap().state.history_len = 1;
+                inner.stage_pending_attachment_delete(&peer_b, shared_id, bad_key.clone(), Some(0));
+                inner
+                    .save(&[(peer_a, 0, ha), (peer_b, 0, hb)])
+                    .await
+                    .unwrap();
+            }
+            let deleted_with_good = std::rc::Rc::new(std::cell::Cell::new(false));
+            let deleted_with_good_cb = deleted_with_good.clone();
+            let _mock = crate::transport::mock_fetch(move |_s, path, body| {
+                if path.ends_with("/DeleteAttachment") {
+                    let req =
+                        protocol::attachment::DeleteAttachmentRequest::decode(body.as_slice())
+                            .unwrap();
+                    if req.token.as_ref() == good_tok.as_slice() {
+                        deleted_with_good_cb.set(true);
+                        let resp = protocol::attachment::DeleteAttachmentResponse { deleted: true };
+                        return Ok((200, resp.encode_to_vec()));
+                    }
+                    return Ok((
+                        400,
+                        br#"{"code":"invalid_argument","message":"bad delete token"}"#.to_vec(),
+                    ));
+                }
+                Ok((200, Vec::new()))
+            });
+            let ptr_a = AttachmentPointer {
+                id: shared_id.to_vec(),
+                key: bad_key,
+                size: 100,
+                name: "r53_fg.bin".into(),
+                mime: "application/octet-stream".into(),
+                expires: 99_999_999_999_000,
+            };
+            eng.delete_attachment(peer_a, 0, &ptr_a).await.unwrap();
+            assert!(
+                deleted_with_good.get(),
+                "R53-P2-8: foreground delete_attachment must harvest working key from participating Peer B's vault"
+            );
+        }
+
+        // 8. R53-P2-9: Deleting Peer A with a completed ANNOUNCED upload (`should_cancel = false`)
+        //    must use peer-scoped cancellation only, never marking `id` globally cancelled.
+        {
+            let (eng, peer_a, _peer_b) = mk_two_peer().await;
+            let done_id = [0x81u8; 16];
+            let cg_a = {
+                let mut guard = eng.inner.lock().await;
+                let inner = guard.as_mut().unwrap();
+                let cg = inner.contact(&peer_a).unwrap().state.conversation_gen;
+                let p = PendingUpload {
+                    id: done_id.to_vec(),
+                    token: vec![0x82u8; 16],
+                    key: vec![0x83u8; 32],
+                    size: 100,
+                    name: "r53_done.bin".into(),
+                    mime: "application/octet-stream".into(),
+                    uploaded: 1,
+                    encrypted: 1,
+                    prefix_hash: Vec::new(),
+                    announced: true,
+                    history_index: 0,
+                    expires: 99_999_999_999_000,
+                    upload_state: crate::vault::UPLOAD_STATE_ANNOUNCED,
+                    sealed_chunk_hash: Vec::new(),
+                };
+                inner.vault.save_upload(&peer_a, &p).await.unwrap();
+                inner.save_state().await.unwrap();
+                cg
+            };
+            eng.uploads.mark_server_completed(peer_a, done_id);
+            {
+                let _mock = crate::transport::mock_fetch(|_s, _p, _b| Ok((200, Vec::new())));
+                eng.delete_for_gen(peer_a, cg_a).await.unwrap();
+            }
+            assert!(
+                !eng.is_cancelled(&done_id),
+                "R53-P2-9: deleting Peer A with a completed preserved upload must NOT mark id globally cancelled"
+            );
+            assert!(
+                eng.is_cancelled_for_peer(&peer_a, &done_id),
+                "R53-P2-9: Peer A must still be peer-cancelled for done_id"
+            );
+            assert!(
+                eng.uploads.is_server_completed(&done_id),
+                "R53-P2-9: server_completed must remain set for preserved completed upload"
+            );
+        }
+
+        // 9. R53-P2-10: `save_upload_for_gen` rejects stale generation after delete+recreate.
+        {
+            let (eng, peer, _) = established_engine_on_localhost().await;
+            let id = [0x91u8; 16];
+            let old_gen = {
+                let mut guard = eng.inner.lock().await;
+                let inner = guard.as_mut().unwrap();
+                let c = inner.contact(&peer).unwrap();
+                let g = c.state.conversation_gen;
+                c.state.conversation_gen = g + 1;
+                g
+            };
+            let p = PendingUpload {
+                id: id.to_vec(),
+                token: vec![0x92u8; 16],
+                key: vec![0x93u8; 32],
+                size: 100,
+                name: "r53_gen.bin".into(),
+                mime: "application/octet-stream".into(),
+                uploaded: 0,
+                encrypted: 1,
+                prefix_hash: Vec::new(),
+                announced: true,
+                history_index: 0,
+                expires: 0,
+                upload_state: crate::vault::UPLOAD_STATE_ANNOUNCED,
+                sealed_chunk_hash: Vec::new(),
+            };
+            assert!(
+                eng.save_upload_for_gen(&peer, &p, Some(old_gen))
+                    .await
+                    .is_err(),
+                "R53-P2-10: save_upload_for_gen must reject stale conversation_gen after chat recreate"
+            );
+            let guard = eng.inner.lock().await;
+            let inner = guard.as_ref().unwrap();
+            assert!(
+                inner.vault.upload(&peer, &id).await.unwrap().is_none(),
+                "R53-P2-10: stale generation write must not persist into replacement chat"
+            );
+        }
+
+        // 10. R53-P2-11: Confirmed peerless conditional deletion of Peer A's incomplete upload
+        //     records `deleted_attachments` on surviving Peer B (which has an undispatched outbox
+        //     pointer to `id` with no checkpoint or tag-25 row).
+        {
+            let (eng, peer_a, peer_b) = mk_two_peer().await;
+            let shared_id = [0xA1u8; 16];
+            let key = vec![0xA2u8; 32];
+            let cg_a = {
+                let mut guard = eng.inner.lock().await;
+                let inner = guard.as_mut().unwrap();
+                let cg = inner.contact(&peer_a).unwrap().state.conversation_gen;
+                let p_a = PendingUpload {
+                    id: shared_id.to_vec(),
+                    token: vec![0xA3u8; 16],
+                    key: key.clone(),
+                    size: (CHUNK_SIZE as u64) * 2,
+                    name: "r53_peerless.bin".into(),
+                    mime: "application/octet-stream".into(),
+                    uploaded: 0,
+                    encrypted: 1,
+                    prefix_hash: Vec::new(),
+                    announced: true,
+                    history_index: 0,
+                    expires: 99_999_999_999_000,
+                    upload_state: crate::vault::UPLOAD_STATE_ANNOUNCED,
+                    sealed_chunk_hash: Vec::new(),
+                };
+                inner.vault.save_upload(&peer_a, &p_a).await.unwrap();
+                inner
+                    .contact(&peer_b)
+                    .unwrap()
+                    .state
+                    .outbox
+                    .push(crate::vault::Outgoing {
+                        history_index: 0,
+                        attachment_id: shared_id.to_vec(),
+                        attachment_expires: Some(99_999_999_999_000),
+                        ..Default::default()
+                    });
+                inner.save_state().await.unwrap();
+                cg
+            };
+            {
+                let _mock = crate::transport::mock_fetch(|_s, path, _b| {
+                    if path.ends_with("/DeleteAttachment") {
+                        let resp = protocol::attachment::DeleteAttachmentResponse { deleted: true };
+                        return Ok((200, resp.encode_to_vec()));
+                    }
+                    Ok((200, Vec::new()))
+                });
+                eng.delete_for_gen(peer_a, cg_a).await.unwrap();
+            }
+            let guard = eng.inner.lock().await;
+            let inner = guard.as_ref().unwrap();
+            let cb = inner.contacts.iter().find(|c| c.peer == peer_b).unwrap();
+            assert!(
+                cb.is_attachment_deleted(&shared_id),
+                "R53-P2-11: confirmed peerless deletion must persist deleted_attachments on surviving Peer B with matching outbox row"
+            );
+            assert!(
+                eng.is_cancelled(&shared_id),
+                "R53-P2-11: confirmed peerless deletion must mark shared_id globally cancelled"
+            );
+        }
+
+        // 11. R53-P2-12: `harvest_unsealed_outgoing_delete_keys` finds a legacy empty-ID unsealed
+        //     `OutgoingRecord` key even when `history_hint` points to a different index.
+        {
+            let (eng, peer, _) = established_engine_on_localhost().await;
+            let att_id = [0xB1u8; 16];
+            let good_key = [0xB2u8; 32];
+            let ptr = Kind::Attachment(AttachmentPointer {
+                id: att_id.to_vec(),
+                key: good_key.to_vec(),
+                size: 256,
+                name: "r53_legacy.bin".into(),
+                mime: "application/octet-stream".into(),
+                expires: 99_999_999_999_000,
+            });
+            let dig = crate::vault::content_kind_digest_of(&ptr);
+            let mut guard = eng.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            inner
+                .contact(&peer)
+                .unwrap()
+                .state
+                .outbox
+                .push(crate::vault::Outgoing {
+                    history_index: 0,
+                    content_digest: dig,
+                    ..Default::default()
+                });
+            inner
+                .save_with(
+                    &[],
+                    &[(peer, 0, Some(OutgoingRecord::unsealed(ptr.to_bytes())))],
+                )
+                .await
+                .unwrap();
+            let found = inner
+                .harvest_unsealed_outgoing_delete_keys(&peer, &att_id, Some(99), None)
+                .await
+                .unwrap();
+            assert!(
+                found
+                    .iter()
+                    .any(|k| k.key.as_slice() == good_key.as_slice()),
+                "R53-P2-12: stale history_hint must not hide working key in legacy empty-ID unsealed OutgoingRecord"
+            );
+        }
+
+        // 12. R53-P2-13 + R53-P2-14 + R53-P3-1 + R53-P3-2 + R53-P3-3:
+        //     (a) R53-P2-13: Relocating explicit waiting upload A rebuilds HistoryEntry(0) for
+        //         colliding explicit waiting upload B from B's verified OutgoingRecord + PendingUpload.
+        {
+            let (eng, peer, _) = established_engine_on_localhost().await;
+            let id_a = [0xC1u8; 16];
+            let id_b = [0xC2u8; 16];
+            let ptr_a = Kind::Attachment(AttachmentPointer {
+                id: Vec::new(),
+                key: Vec::new(),
+                size: 100,
+                name: "r53_a.bin".into(),
+                mime: "application/octet-stream".into(),
+                expires: 0,
+            });
+            let dig_a = crate::vault::content_kind_digest_of(&ptr_a);
+            let ptr_b = Kind::Attachment(AttachmentPointer {
+                id: Vec::new(),
+                key: Vec::new(),
+                size: 200,
+                name: "r53_b.bin".into(),
+                mime: "application/octet-stream".into(),
+                expires: 0,
+            });
+            let dig_b = crate::vault::content_kind_digest_of(&ptr_b);
+            {
+                let mut guard = eng.inner.lock().await;
+                let inner = guard.as_mut().unwrap();
+                let mut ha = HistoryEntry {
+                    outgoing: true,
+                    at: 1,
+                    content: Some(Content {
+                        clock: 0,
+                        kind: Some(ptr_a),
+                        events: None,
+                    }),
+                    ..HistoryEntry::default()
+                };
+                ha.set_delivery(Delivery::Pending);
+                let c = inner.contact(&peer).unwrap();
+                c.state.history_len = 1;
+                c.state.outbox.push(crate::vault::Outgoing {
+                    history_index: 0,
+                    awaits_upload: true,
+                    attachment_id: id_a.to_vec(),
+                    content_digest: dig_a,
+                    ..Default::default()
+                });
+                c.state.outbox.push(crate::vault::Outgoing {
+                    history_index: 0,
+                    awaits_upload: true,
+                    attachment_id: id_b.to_vec(),
+                    content_digest: dig_b,
+                    ..Default::default()
+                });
+                inner
+                    .save_with(
+                        &[(peer, 0, ha)],
+                        &[(peer, 0, Some(OutgoingRecord::unsealed(ptr_b.to_bytes())))],
+                    )
+                    .await
+                    .unwrap();
+                for (id, size, name) in [(id_a, 100u64, "r53_a.bin"), (id_b, 200u64, "r53_b.bin")] {
+                    let p = PendingUpload {
+                        id: id.to_vec(),
+                        token: Vec::new(),
+                        key: Vec::new(),
+                        size,
+                        name: name.into(),
+                        mime: "application/octet-stream".into(),
+                        uploaded: 0,
+                        encrypted: 0,
+                        prefix_hash: Vec::new(),
+                        announced: false,
+                        history_index: 0,
+                        expires: 0,
+                        upload_state: crate::vault::UPLOAD_STATE_WAITING,
+                        sealed_chunk_hash: Vec::new(),
+                    };
+                    inner.vault.save_upload(&peer, &p).await.unwrap();
+                }
+            }
+            {
+                let _mock = crate::transport::mock_fetch(|_s, path, _b| {
+                    if path.ends_with("/StartUpload") {
+                        let resp = protocol::attachment::StartUploadResponse {
+                            id: vec![0xC3u8; 16].into(),
+                            upload_token: vec![0xC4u8; 16].into(),
+                            expires: 99_999_999_999_000,
+                        };
+                        return Ok((200, resp.encode_to_vec()));
+                    }
+                    if path.ends_with("/PushV2") {
+                        let resp = protocol::mailbox_v2::PushV2Response { sequence: 1 };
+                        return Ok((200, resp.encode_to_vec()));
+                    }
+                    Ok((200, Vec::new()))
+                });
+                let file_a = super::attachments::ChunkSource::from_bytes(
+                    "r53_a.bin",
+                    "application/octet-stream",
+                    vec![0x11u8; 100],
+                );
+                let promoted = eng
+                    .start_waiting_with_mode(peer, id_a, file_a, true)
+                    .await
+                    .unwrap();
+                assert!(promoted);
+            }
+            let guard = eng.inner.lock().await;
+            let inner = guard.as_ref().unwrap();
+            let p_b = inner.vault.upload(&peer, &id_b).await.unwrap().unwrap();
+            let slot_b = inner
+                .waiting_slot_matches_upload_with(&peer, &p_b, &id_b, |_| true)
+                .await
+                .unwrap();
+            assert!(
+                matches!(slot_b, super::WaitingSlotMatch::Promotable(_)),
+                "R53-P2-13: relocating waiting upload A must rebuild HistoryEntry(0) for waiting sibling B so B stays Promotable"
+            );
+        }
+
+        //     (b) R53-P2-14: `finish_server_deletes_with_report` immediately upgrades queued
+        //         same-ID `DropLocalOnly` retry in `pending_server_deletes`.
+        {
+            let (eng, peer_a, peer_b) = mk_two_peer().await;
+            let shared_id = [0xD1u8; 16];
+            let key = zeroize::Zeroizing::new([0xD2u8; 32]);
+            let gen_a = {
+                let guard = eng.inner.lock().await;
+                let inner = guard.as_ref().unwrap();
+                inner
+                    .contacts
+                    .iter()
+                    .find(|c| c.peer == peer_a)
+                    .unwrap()
+                    .state
+                    .conversation_gen
+            };
+            eng.uploads.insert_pending_server_delete(
+                peer_a,
+                super::attachments::ServerDeleteJob::for_drop_local_only(
+                    LOCAL_SERVER.into(),
+                    shared_id,
+                    Some(0),
+                    super::attachments::DeleteJobTarget::LiveContact(gen_a),
+                    super::attachments::DurableClearScope::ConditionalOnly,
+                    false,
+                    false,
+                    true,
+                ),
+            );
+            {
+                let _mock = crate::transport::mock_fetch(|_s, path, _b| {
+                    if path.ends_with("/DeleteAttachment") {
+                        let resp = protocol::attachment::DeleteAttachmentResponse { deleted: true };
+                        return Ok((200, resp.encode_to_vec()));
+                    }
+                    Ok((200, Vec::new()))
+                });
+                let job_b = super::attachments::ServerDeleteJob::for_durable_pending_delete(
+                    LOCAL_SERVER.into(),
+                    shared_id,
+                    Some(0),
+                    super::attachments::DeleteJobTarget::LiveContact(0),
+                    key,
+                    false,
+                    false,
+                );
+                let mut report = super::attachments::ServerDeleteBatchReport::default();
+                eng.finish_server_deletes_with_report(&peer_b, vec![job_b], &mut report)
+                    .await;
+            }
+            let upgraded = eng.uploads.take_pending_server_deletes();
+            let job_a = upgraded
+                .into_iter()
+                .find(|(p, j)| *p == peer_a && j.id == shared_id)
+                .map(|(_, j)| j.kind);
+            assert!(
+                matches!(
+                    job_a,
+                    Some(super::attachments::ServerDeleteKind::DropLocalOnly {
+                        clear_scope: super::attachments::DurableClearScope::All,
+                        needs_note_gone: true,
+                        relay_deleted: true,
+                    })
+                ),
+                "R53-P2-14: finish_server_deletes_with_report must immediately upgrade queued same-ID local cleanup retry"
+            );
+        }
+
+        //     (c) R53-P3-1 + R53-P3-2: Body-variant change in open chat replaces MessageRow with
+        //         new Body::Text variant, and `show_changes_or_new` inserts absent relocated row.
+        {
+            let (eng, peer, _) = established_engine_on_localhost().await;
+            let mut h_att = HistoryEntry {
+                outgoing: true,
+                at: 1,
+                content: Some(Content {
+                    clock: 0,
+                    kind: Some(Kind::Attachment(AttachmentPointer {
+                        id: Vec::new(),
+                        key: Vec::new(),
+                        size: 50,
+                        name: "r53_ui.bin".into(),
+                        mime: "application/octet-stream".into(),
+                        expires: 0,
+                    })),
+                    events: None,
+                }),
+                ..HistoryEntry::default()
+            };
+            h_att.set_delivery(Delivery::Pending);
+            {
+                let mut guard = eng.inner.lock().await;
+                let inner = guard.as_mut().unwrap();
+                inner.contact(&peer).unwrap().state.history_len = 1;
+                inner.save(&[(peer, 0, h_att.clone())]).await.unwrap();
+            }
+            let _ = eng.open(Some(peer)).await;
+            let mut h_text = HistoryEntry {
+                outgoing: true,
+                at: 1,
+                content: Some(Content {
+                    clock: 0,
+                    kind: Some(Kind::Text("rebuilt sibling text".into())),
+                    events: None,
+                }),
+                ..HistoryEntry::default()
+            };
+            h_text.set_delivery(Delivery::Pending);
+            let mut h_failed = h_att;
+            h_failed.set_delivery(Delivery::Failed);
+            {
+                let guard = eng.inner.lock().await;
+                let inner = guard.as_ref().unwrap();
+                eng.show_changes(inner, &peer, &[(0, h_text)]);
+                eng.show_changes_or_new(inner, &peer, &[(5, h_failed)]);
+            }
+            let msgs = eng.ui().messages.get_untracked();
+            assert!(
+                msgs.iter().any(|m| m.index == 0
+                    && matches!(&m.body, crate::state::Body::Text(t) if t == "rebuilt sibling text")),
+                "R53-P3-1: changing a displayed Remote row to Text must replace MessageRow with Body::Text"
+            );
+            assert!(
+                msgs.iter()
+                    .any(|m| m.index == 5 && m.delivery == Delivery::Failed),
+                "R53-P3-2: show_changes_or_new must insert an absent relocated failed row into the open chat"
             );
         }
     });

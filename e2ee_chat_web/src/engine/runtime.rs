@@ -73,7 +73,7 @@ pub(super) struct UploadRegistry {
     running: RefCell<HashSet<[u8; 16]>>,
     /// Uploads cancelled, or whose chat was deleted, on this page: running tasks stop before their
     /// next chunk and are never persisted to the vault again.
-    cancelled: RefCell<HashSet<[u8; 16]>>,
+    cancelled: Rc<RefCell<HashSet<[u8; 16]>>>,
     /// Peer-scoped upload cancellations (`R52-P2-4`), used for conditional (`only_if_incomplete`)
     /// chat-deletion cleanups so deleting Peer A immediately aborts Peer A's in-flight upload task
     /// without marking the shared attachment ID globally cancelled and blocking Peer B's
@@ -91,7 +91,7 @@ pub(super) struct UploadRegistry {
     /// keyed by attachment ID to its peer, so a subsequent local chunk-cache or `forget_upload`
     /// storage failure never causes `delete_inner` to cancel an already-complete attachment for
     /// the recipient, while `delete_inner` can still retain delete keys if explicitly cancelled.
-    server_completed: RefCell<HashMap<[u8; 16], PublicKey>>,
+    server_completed: Rc<RefCell<HashMap<[u8; 16], PublicKey>>>,
     /// Attachments confirmed deleted/missing on the server whose local `HistoryEntry.gone = true`
     /// save failed transiently (`R20-P2-8`), keyed by `(peer, conversation_gen, id)`. The `bool`
     /// value records whether a confirmed server deletion authorized clearing durable tag 25 once
@@ -255,6 +255,14 @@ impl UploadRegistry {
 
     pub(super) fn is_cancelled(&self, id: &[u8; 16]) -> bool {
         self.cancelled.borrow().contains(id)
+    }
+
+    pub(super) fn cancelled_handle(&self) -> Rc<RefCell<HashSet<[u8; 16]>>> {
+        self.cancelled.clone()
+    }
+
+    pub(super) fn server_completed_handle(&self) -> Rc<RefCell<HashMap<[u8; 16], PublicKey>>> {
+        self.server_completed.clone()
     }
 
     pub(super) fn is_cancelled_for_peer(&self, peer: &PublicKey, id: &[u8; 16]) -> bool {
@@ -653,9 +661,13 @@ impl UploadRegistry {
     }
 
     /// Upgrade EVERY queued job in `pending_server_deletes` whose ID was confirmed deleted on the
-    /// relay (`R51-P3-4`, `R52-P2-6`), including rowless/orphan jobs that have no durable tag-25
-    /// row, deriving `is_live_or_iso` directly from `job.target` before `sync()` discards its
-    /// `ServerDeleteBatchReport`.
+    /// relay (`R51-P3-4`, `R52-P2-6`, `R53-P2-14`), including rowless/orphan jobs that have no
+    /// durable tag-25 row, deriving `is_live_or_iso` directly from `job.target`.
+    pub(super) fn upgrade_pending_server_deletes_for_confirmed_deleted(&self, id: &[u8; 16]) {
+        upgrade_pending_server_deletes_in(&self.pending_server_deletes, id);
+    }
+
+    /// Batch version of [`Self::upgrade_pending_server_deletes_for_confirmed_deleted`].
     pub(super) fn upgrade_all_pending_server_deletes_for_confirmed_deleted(
         &self,
         confirmed_deleted_ids: &HashSet<[u8; 16]>,
@@ -663,36 +675,8 @@ impl UploadRegistry {
         if confirmed_deleted_ids.is_empty() {
             return;
         }
-        let mut map = self.pending_server_deletes.borrow_mut();
-        for ((_, id), job) in map.iter_mut() {
-            if !confirmed_deleted_ids.contains(id) {
-                continue;
-            }
-            let is_live_or_iso = matches!(
-                job.target,
-                super::attachments::DeleteJobTarget::LiveContact(_)
-                    | super::attachments::DeleteJobTarget::IsolatedContact(_)
-            );
-            match &mut job.kind {
-                super::attachments::ServerDeleteKind::DropLocalOnly {
-                    clear_scope,
-                    needs_note_gone,
-                    relay_deleted,
-                } => {
-                    if !*relay_deleted && is_live_or_iso {
-                        *needs_note_gone = true;
-                    }
-                    *clear_scope = super::attachments::DurableClearScope::All;
-                    *relay_deleted = true;
-                }
-                _ => {
-                    job.kind = super::attachments::ServerDeleteKind::DropLocalOnly {
-                        clear_scope: super::attachments::DurableClearScope::All,
-                        needs_note_gone: is_live_or_iso,
-                        relay_deleted: true,
-                    };
-                }
-            }
+        for id in confirmed_deleted_ids {
+            upgrade_pending_server_deletes_in(&self.pending_server_deletes, id);
         }
     }
 
@@ -930,6 +914,43 @@ fn extract_peeked_server_delete(job: &ServerDeleteJob) -> Option<PeekedPeerServe
         tokens,
         only_if_incomplete,
     })
+}
+
+pub(super) fn upgrade_pending_server_deletes_in(
+    map_cell: &RefCell<HashMap<(PublicKey, [u8; 16]), ServerDeleteJob>>,
+    target_id: &[u8; 16],
+) {
+    let mut map = map_cell.borrow_mut();
+    for ((_, id), job) in map.iter_mut() {
+        if id != target_id {
+            continue;
+        }
+        let is_live_or_iso = matches!(
+            job.target,
+            super::attachments::DeleteJobTarget::LiveContact(_)
+                | super::attachments::DeleteJobTarget::IsolatedContact(_)
+        );
+        match &mut job.kind {
+            super::attachments::ServerDeleteKind::DropLocalOnly {
+                clear_scope,
+                needs_note_gone,
+                relay_deleted,
+            } => {
+                if !*relay_deleted && is_live_or_iso {
+                    *needs_note_gone = true;
+                }
+                *clear_scope = super::attachments::DurableClearScope::All;
+                *relay_deleted = true;
+            }
+            _ => {
+                job.kind = super::attachments::ServerDeleteKind::DropLocalOnly {
+                    clear_scope: super::attachments::DurableClearScope::All,
+                    needs_note_gone: is_live_or_iso,
+                    relay_deleted: true,
+                };
+            }
+        }
+    }
 }
 
 pub(super) fn insert_pending_server_delete_into(
@@ -2124,8 +2145,12 @@ impl StartupFlow {
 
 /// Per-row reactive signal handles owned by the currently rendered chat.
 #[derive(Debug, Clone, Copy)]
-struct RowSignals {
+/// Reactive signals owned by one rendered chat row (`R53-P3-1` tracks `body_discriminant` so
+/// replacing a row's `Body` variant cleanly remounts the view instead of sending e.g. `Body::Text`
+/// into a `Body::Remote` component).
+pub(super) struct RowSignals {
     place: u64,
+    body_discriminant: std::mem::Discriminant<Body>,
     delivery: Option<RwSignal<Delivery>>,
     remote_body: Option<RwSignal<Body>>,
 }
@@ -2134,12 +2159,13 @@ impl RowSignals {
     fn from_row(row: &MessageRow) -> Self {
         Self {
             place: row.place,
+            body_discriminant: std::mem::discriminant(&row.body),
             delivery: row.delivery_signal,
             remote_body: row.remote_body_signal,
         }
     }
 
-    fn dispose(self) {
+    pub(super) fn dispose(self) {
         if let Some(signal) = self.delivery {
             signal.dispose();
         }
@@ -2343,37 +2369,47 @@ impl OpenChatState {
         let mut old_rows = std::mem::take(&mut displayed.rows);
         let mut next_rows = HashMap::with_capacity(views.len());
         let mut rows = Vec::with_capacity(views.len());
+        let mut disposed_mismatch = Vec::new();
         for view in views {
+            let view_discriminant = std::mem::discriminant(&view.body);
             if same_peer && let Some(existing) = old_rows.remove(&view.index) {
-                if let Some(sig) = existing.delivery
-                    && sig.get_untracked() != view.delivery
-                {
-                    sig.set(view.delivery);
+                if existing.body_discriminant == view_discriminant {
+                    if let Some(sig) = existing.delivery
+                        && sig.get_untracked() != view.delivery
+                    {
+                        sig.set(view.delivery);
+                    }
+                    if let Some(sig) = existing.remote_body
+                        && sig.with_untracked(|current| *current != view.body)
+                    {
+                        sig.set(view.body.clone());
+                    }
+                    let row = MessageRow {
+                        index: view.index,
+                        place: view.place,
+                        outgoing: view.outgoing,
+                        at: view.at,
+                        body: view.body,
+                        delivery: view.delivery,
+                        delivery_signal: existing.delivery,
+                        remote_body_signal: existing.remote_body,
+                    };
+                    next_rows.insert(
+                        row.index,
+                        RowSignals {
+                            place: row.place,
+                            body_discriminant: view_discriminant,
+                            delivery: existing.delivery,
+                            remote_body: existing.remote_body,
+                        },
+                    );
+                    rows.push(row);
+                } else {
+                    disposed_mismatch.push(existing);
+                    let row = MessageRow::from_view(view);
+                    next_rows.insert(row.index, RowSignals::from_row(&row));
+                    rows.push(row);
                 }
-                if let Some(sig) = existing.remote_body
-                    && sig.with_untracked(|current| *current != view.body)
-                {
-                    sig.set(view.body.clone());
-                }
-                let row = MessageRow {
-                    index: view.index,
-                    place: view.place,
-                    outgoing: view.outgoing,
-                    at: view.at,
-                    body: view.body,
-                    delivery: view.delivery,
-                    delivery_signal: existing.delivery,
-                    remote_body_signal: existing.remote_body,
-                };
-                next_rows.insert(
-                    row.index,
-                    RowSignals {
-                        place: row.place,
-                        delivery: existing.delivery,
-                        remote_body: existing.remote_body,
-                    },
-                );
-                rows.push(row);
             } else {
                 let row = MessageRow::from_view(view);
                 next_rows.insert(row.index, RowSignals::from_row(&row));
@@ -2388,7 +2424,7 @@ impl OpenChatState {
         if open_peer {
             ui.open.set(Some(peer));
         }
-        for signals in old_rows.into_values() {
+        for signals in old_rows.into_values().chain(disposed_mismatch) {
             signals.dispose();
         }
     }
@@ -2461,25 +2497,104 @@ impl OpenChatState {
             .collect()
     }
 
-    /// Apply delivery, remote-body, and `place` updates for `entries` in `peer`'s active chat,
-    /// returning any `(index, new_place)` updates that require re-ordering `ui.messages`.
+    /// Whether `index` is currently rendered in the active chat for `peer`.
+    pub(super) fn has_displayed_row(&self, peer: &PublicKey, index: u64) -> bool {
+        let displayed = self.displayed_rows.borrow();
+        displayed.peer == Some(*peer) && displayed.rows.contains_key(&index)
+    }
+
+    /// Apply delivery, remote-body, body-variant replacement (`R53-P3-1`), and `place` updates for
+    /// `entries` in `peer`'s active chat, returning `(place_updates, replaced_rows, old_signals)`.
     pub(super) fn apply_row_changes(
         &self,
         peer: &PublicKey,
         contact: Option<&Contact>,
         entries: &[(u64, HistoryEntry)],
         server_now: u64,
-    ) -> Vec<(u64, u64)> {
+    ) -> (Vec<(u64, u64)>, Vec<MessageRow>, Vec<RowSignals>) {
         let mut place_updates = Vec::new();
+        let mut replaced_rows = Vec::new();
+        let mut disposed_signals = Vec::new();
         let mut displayed = self.displayed_rows.borrow_mut();
         if displayed.peer != Some(*peer) {
-            return place_updates;
+            return (place_updates, replaced_rows, disposed_signals);
         }
         for (index, entry) in entries {
             let Some(signals) = displayed.rows.get_mut(index) else {
                 continue;
             };
-            if entry.outgoing
+            if let Some(contact) = contact {
+                if entry.content.is_some() {
+                    let view = contact.message_at(*index, entry.clone(), server_now);
+                    let next_discriminant = std::mem::discriminant(&view.body);
+                    let is_synthetic_empty_remote = matches!(
+                        &view.body,
+                        Body::Remote(r) if r.pointer.name.is_empty() && r.pointer.size == 0
+                    );
+                    if next_discriminant != signals.body_discriminant
+                        && !(signals.remote_body.is_none() && is_synthetic_empty_remote)
+                    {
+                        let delivery_signal = if view.outgoing {
+                            if let Some(sig) = signals.delivery {
+                                if sig.get_untracked() != view.delivery {
+                                    sig.set(view.delivery);
+                                }
+                                Some(sig)
+                            } else {
+                                Some(RwSignal::new(view.delivery))
+                            }
+                        } else {
+                            None
+                        };
+                        let remote_body_signal = matches!(view.body, Body::Remote(_))
+                            .then(|| RwSignal::new(view.body.clone()));
+                        let row = MessageRow {
+                            index: view.index,
+                            place: view.place,
+                            outgoing: view.outgoing,
+                            at: view.at,
+                            body: view.body,
+                            delivery: view.delivery,
+                            delivery_signal,
+                            remote_body_signal,
+                        };
+                        let old = std::mem::replace(signals, RowSignals::from_row(&row));
+                        // Dispose only signals that were NOT reused on `row`.
+                        disposed_signals.push(RowSignals {
+                            place: old.place,
+                            body_discriminant: old.body_discriminant,
+                            delivery: if delivery_signal.is_some() {
+                                None
+                            } else {
+                                old.delivery
+                            },
+                            remote_body: old.remote_body,
+                        });
+                        replaced_rows.push(row);
+                        continue;
+                    }
+                    if entry.outgoing
+                        && let Some(sig) = signals.delivery
+                    {
+                        let next_delivery = view.delivery;
+                        if sig.get_untracked() != next_delivery {
+                            sig.set(next_delivery);
+                        }
+                    }
+                    if let Some(sig) = signals.remote_body
+                        && sig.with_untracked(|current| *current != view.body)
+                    {
+                        sig.set(view.body);
+                    }
+                } else if entry.outgoing
+                    && let Some(sig) = signals.delivery
+                {
+                    let next_delivery = entry.delivery();
+                    if sig.get_untracked() != next_delivery {
+                        sig.set(next_delivery);
+                    }
+                }
+            } else if entry.outgoing
                 && let Some(sig) = signals.delivery
             {
                 let next_delivery = entry.delivery();
@@ -2487,20 +2602,12 @@ impl OpenChatState {
                     sig.set(next_delivery);
                 }
             }
-            if let Some(sig) = signals.remote_body
-                && let Some(contact) = contact
-            {
-                let updated = contact.message_at(*index, entry.clone(), server_now).body;
-                if sig.with_untracked(|current| *current != updated) {
-                    sig.set(updated);
-                }
-            }
             if signals.place != entry.place {
                 signals.place = entry.place;
                 place_updates.push((*index, entry.place));
             }
         }
-        place_updates
+        (place_updates, replaced_rows, disposed_signals)
     }
 
     pub(super) fn close(&self, ui: &Ui) {
