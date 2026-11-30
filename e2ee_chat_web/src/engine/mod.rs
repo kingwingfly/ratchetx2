@@ -1587,7 +1587,7 @@ impl Engine<Vault> {
         let mut orphan_server_deletes: Vec<(PublicKey, [u8; 16], ServerDeleteJob, bool)> =
             Vec::new();
         let mut skip_orphan_uploads: HashSet<(PublicKey, [u8; 16])> = HashSet::new();
-        match inner.vault.uploads(None).await {
+        let upgraded_or_pooled_ids = match inner.vault.uploads(None).await {
             Ok(uploads) => {
                 let mut restore_incomplete = false;
                 for (peer, pending) in uploads {
@@ -1892,10 +1892,10 @@ impl Engine<Vault> {
                                         self.abort_cancelled_unlock(vgen).await;
                                         return false;
                                     }
-                                    self.uploads.mark_cancelled(cp_id);
+                                    self.uploads.mark_peer_cancelled(cp_peer, cp_id);
                                     self.remove_attachment_caches(&cp_peer, &cp_id);
                                     self.ui.uploads.update(|uploads| {
-                                        uploads.retain(|u| u.id != cp_id);
+                                        uploads.retain(|u| !(u.peer == cp_peer && u.id == cp_id));
                                     });
                                     self.reconcile_waiting_upload_flags(&inner);
                                     orphans_settled = true;
@@ -2118,30 +2118,33 @@ impl Engine<Vault> {
                     } else if self.is_live(vgen) && !cancelled() {
                         self.uploads.clear_paused_for_sign_in(&cp_peer, &cp_id);
                         self.remove_attachment_caches(&cp_peer, &cp_id);
-                        self.ui
-                            .uploads
-                            .update(|uploads| uploads.retain(|u| u.id != cp_id));
+                        self.ui.uploads.update(|uploads| {
+                            uploads.retain(|u| !(u.peer == cp_peer && u.id == cp_id))
+                        });
                         self.reconcile_waiting_upload_flags(&inner);
                     }
                 }
                 if orphans_settled && self.is_live(vgen) {
                     self.refresh_contacts(&inner);
                 }
-                // R52-P2-5 + R53-P2-7: Upgrade any conditional orphan server-delete job whose ID
-                // already has durable unconditional delete intent in tag 25 OR an unconditional
-                // sibling job inside `orphan_server_deletes` itself, and order unconditional jobs
-                // ahead of conditional ones.
-                normalize_unlock_orphan_server_deletes(
+                // R52-P2-5 + R53-P2-7 + R54-P2-5: Upgrade any conditional orphan server-delete job
+                // whose ID already has durable unconditional delete intent in tag 25 OR an
+                // unconditional sibling job inside `orphan_server_deletes` itself, pool distinct
+                // credentials across same-ID sibling jobs, and order unconditional jobs ahead of
+                // conditional ones.
+                let upgraded_or_pooled_ids = normalize_unlock_orphan_server_deletes(
                     &inner.state.pending_attachment_deletes,
                     &mut orphan_server_deletes,
                 );
                 self.uploads.set_restore_needed(restore_incomplete);
+                upgraded_or_pooled_ids
             }
             Err(e) if self.is_live(vgen) && !cancelled() => {
                 // R16-P2-10: Retry upload-card restoration (including started 0-chunk uploads)
                 // and orphan-checkpoint cleanup in `sync()` once vault storage recovers.
                 self.uploads.set_restore_needed(true);
                 self.ui.notify(describe(&e));
+                HashSet::new()
             }
             Err(_) => {
                 if cancelled() {
@@ -2150,7 +2153,7 @@ impl Engine<Vault> {
                 }
                 return false;
             }
-        }
+        };
         if !self.is_live(vgen) {
             return false;
         }
@@ -2277,19 +2280,13 @@ impl Engine<Vault> {
                         if !engine.is_live(vgen) {
                             break;
                         }
-                        let is_live_or_iso = matches!(
-                            job.target,
-                            attachments::DeleteJobTarget::LiveContact(_)
-                                | attachments::DeleteJobTarget::IsolatedContact(_)
-                        );
-                        if !job.kind.is_local_only() {
-                            if report.confirmed_deleted_ids.contains(&del_id) {
-                                job.kind = attachments::ServerDeleteKind::DropLocalOnly {
-                                    clear_scope: attachments::DurableClearScope::All,
-                                    needs_note_gone: is_live_or_iso,
-                                    relay_deleted: true,
-                                };
-                            } else if job.kind.is_conditional()
+                        if report.confirmed_deleted_ids.contains(&del_id)
+                            || engine.uploads.is_confirmed_deleted(&del_id)
+                        {
+                            report.confirmed_deleted_ids.insert(del_id);
+                            runtime::upgrade_job_for_confirmed_deleted(&mut job);
+                        } else if !job.kind.is_local_only() {
+                            if job.kind.is_conditional()
                                 && report.confirmed_preserved_complete_ids.contains(&del_id)
                             {
                                 job.kind = attachments::ServerDeleteKind::DropLocalOnly {
@@ -2300,8 +2297,13 @@ impl Engine<Vault> {
                             } else if report
                                 .should_skip_relay_rpc(&del_id, job.kind.is_conditional())
                             {
+                                // R54-P2-5: Retain upgraded/pooled deferred jobs in
+                                // `pending_server_deletes` instead of discarding them so `sync()`
+                                // Loop 1 executes the preserved unconditional intent & pooled keys.
                                 if forget_after_delete {
-                                    if engine.is_cancelled(&del_id) {
+                                    if engine.is_cancelled_for_peer(&del_peer, &del_id)
+                                        || upgraded_or_pooled_ids.contains(&del_id)
+                                    {
                                         engine
                                             .requeue_or_detach_server_delete(vgen, del_peer, job)
                                             .await;
@@ -2319,7 +2321,9 @@ impl Engine<Vault> {
                         }
                         if !engine.uploads.try_begin_server_delete(del_id) {
                             if forget_after_delete {
-                                if engine.is_cancelled(&del_id) {
+                                if engine.is_cancelled_for_peer(&del_peer, &del_id)
+                                    || upgraded_or_pooled_ids.contains(&del_id)
+                                {
                                     engine
                                         .requeue_or_detach_server_delete(vgen, del_peer, job)
                                         .await;
@@ -2362,9 +2366,7 @@ impl Engine<Vault> {
                         if res.confirmed {
                             if res.deleted_on_server {
                                 report.confirmed_deleted_ids.insert(del_id);
-                                engine
-                                    .uploads
-                                    .upgrade_pending_server_deletes_for_confirmed_deleted(&del_id);
+                                engine.uploads.record_confirmed_deleted(del_id);
                             } else if res.preserved_complete {
                                 report.confirmed_preserved_complete_ids.insert(del_id);
                             }
@@ -2380,7 +2382,7 @@ impl Engine<Vault> {
                                         engine
                                             .requeue_or_detach_server_delete(vgen, del_peer, job)
                                             .await;
-                                    } else if engine.is_cancelled(&del_id) {
+                                    } else if engine.is_cancelled_for_peer(&del_peer, &del_id) {
                                         if matches!(
                                             job.kind,
                                             attachments::ServerDeleteKind::DeleteCompletedIfIncomplete(_)
@@ -2400,7 +2402,7 @@ impl Engine<Vault> {
                                 let had_refusals = !res.rejected_keys.is_empty()
                                     || !res.rejected_upload_tokens.is_empty();
                                 attachments::trim_server_delete_job_past_rejected(&mut job, &res);
-                                if engine.is_cancelled(&del_id) {
+                                if engine.is_cancelled_for_peer(&del_peer, &del_id) {
                                     engine
                                         .requeue_or_detach_server_delete(vgen, del_peer, job)
                                         .await;
@@ -2409,7 +2411,7 @@ impl Engine<Vault> {
                                     .await
                                 {
                                     item_needs_restore = true;
-                                    if had_refusals {
+                                    if had_refusals || upgraded_or_pooled_ids.contains(&del_id) {
                                         engine
                                             .requeue_or_detach_server_delete(vgen, del_peer, job)
                                             .await;
@@ -2530,7 +2532,7 @@ impl<V: VaultStore> Engine<V> {
                 let Ok(id) = <[u8; 16]>::try_from(pending.id.as_slice()) else {
                     continue;
                 };
-                if self.is_cancelled(&id)
+                if self.is_cancelled_for_peer(&peer, &id)
                     || self.uploads.is_running(&id)
                     || self.uploads.has_pending_server_delete(&peer, &id)
                 {
@@ -2577,9 +2579,10 @@ impl<V: VaultStore> Engine<V> {
                             self.remove_attachment_caches(&peer, &id);
                             self.reconcile_waiting_upload_flags(inner);
                             if self.is_live(vgen) {
-                                self.ui
-                                    .uploads
-                                    .update(|uploads| uploads.retain(|upload| upload.id != id));
+                                self.ui.uploads.update(|uploads| {
+                                    uploads
+                                        .retain(|upload| !(upload.peer == peer && upload.id == id))
+                                });
                             }
                             present_uploads.insert((peer, id));
                             failed_announced_cleanups.push((peer, id, target, job));
@@ -2734,135 +2737,30 @@ impl<V: VaultStore> Engine<V> {
         let (
             orphan_peers,
             failed_announced_cleanups,
-            durable_unconditional_ids,
+            mut durable_unconditional_ids,
             mut restore_incomplete,
             mut first_err,
         ) = orphan_peers;
+        // R54-P2-5: Collect ALL restore delete jobs across both `failed_announced_cleanups` and
+        // `orphan_peers` BEFORE executing any relay RPC so cross-peer unconditional intent and
+        // sibling credentials are pooled and normalized across the entire batch (running
+        // unconditional jobs ahead of conditional ones).
+        let mut restore_delete_jobs: Vec<(PublicKey, [u8; 16], ServerDeleteJob, bool)> = Vec::new();
         for (del_peer, del_id, del_target, job) in failed_announced_cleanups {
             if !self.is_live(vgen) {
                 return Ok(());
             }
-            if !self.uploads.start_running(del_id) {
-                continue;
-            }
-            let _running = scopeguard::guard(del_id, |id| {
-                self.uploads.stop_running(&id);
-            });
             match job {
-                Some(mut job) => {
-                    // R51-P2-1: Upgrade any conditional restore job whose ID already has durable
-                    // unconditional delete intent in tag 25 so restore never preserves a blob or
-                    // discards its working credential when another peer wants unconditional delete.
-                    if job.kind.is_conditional() && durable_unconditional_ids.contains(&del_id) {
-                        job.kind.upgrade_to_unconditional();
-                    }
-                    let is_live_or_iso = matches!(
-                        job.target,
-                        attachments::DeleteJobTarget::LiveContact(_)
-                            | attachments::DeleteJobTarget::IsolatedContact(_)
-                    );
-                    // R51-P3-2: Consult `report` before each job so two peers sharing the same
-                    // attachment ID never fire duplicate relay RPCs in the same restore pass.
-                    if report.confirmed_deleted_ids.contains(&del_id) {
-                        job.kind = attachments::ServerDeleteKind::DropLocalOnly {
-                            clear_scope: attachments::DurableClearScope::All,
-                            needs_note_gone: is_live_or_iso,
-                            relay_deleted: true,
-                        };
-                    } else if job.kind.is_conditional()
-                        && report.confirmed_preserved_complete_ids.contains(&del_id)
-                    {
-                        job.kind = attachments::ServerDeleteKind::DropLocalOnly {
-                            clear_scope: attachments::DurableClearScope::ConditionalOnly,
-                            needs_note_gone: false,
-                            relay_deleted: false,
-                        };
-                    } else if !job.kind.is_local_only()
-                        && report.should_skip_relay_rpc(&del_id, job.kind.is_conditional())
-                    {
-                        if self
-                            .contact_matches_target(vgen, &del_peer, del_target)
-                            .await
-                        {
-                            restore_incomplete = true;
-                        } else if self.is_live(vgen)
-                            && let Some(detached) = job.into_detached()
-                        {
-                            self.uploads.insert_detached_server_delete(detached);
-                        }
-                        continue;
-                    }
-                    if !self.uploads.try_begin_server_delete(del_id) {
-                        restore_incomplete = true;
-                        continue;
-                    }
-                    let _del_guard = scopeguard::guard(del_id, |id| {
-                        self.uploads.end_server_delete(&id);
-                    });
-                    let is_local_only = job.kind.is_local_only();
-                    let job_is_conditional = job.kind.is_conditional();
-                    if !is_local_only {
-                        report.record_attempt(del_id, job_is_conditional);
-                    }
-                    let (res, local_res) = self
-                        .finish_server_delete_with_local_cleanup(vgen, &del_peer, &job, false)
-                        .await;
-                    if !self.is_live(vgen) {
-                        return Ok(());
-                    }
-                    if !res.deleted_on_server
-                        && !is_local_only
-                        && (!res.rejected_keys.is_empty() || !res.rejected_upload_tokens.is_empty())
-                    {
-                        report.record_refused(
-                            del_id,
-                            &res.rejected_keys,
-                            &res.rejected_upload_tokens,
-                        );
-                    }
-                    if res.confirmed {
-                        if res.deleted_on_server {
-                            report.confirmed_deleted_ids.insert(del_id);
-                            self.uploads
-                                .upgrade_pending_server_deletes_for_confirmed_deleted(&del_id);
-                        } else if res.preserved_complete {
-                            report.confirmed_preserved_complete_ids.insert(del_id);
-                        }
-                        let local_failed = match local_res {
-                            Ok(()) => false,
-                            Err(err) => {
-                                first_err.get_or_insert(err);
-                                true
-                            }
-                        };
-                        if local_failed || !res.note_gone_ok {
-                            restore_incomplete = true;
-                            if attachments::convert_job_for_confirmed_local_retry(&mut job, &res) {
-                                self.requeue_or_detach_server_delete(vgen, del_peer, job)
-                                    .await;
-                            }
-                        }
-                    } else {
-                        let had_refusals =
-                            !res.rejected_keys.is_empty() || !res.rejected_upload_tokens.is_empty();
-                        attachments::trim_server_delete_job_past_rejected(&mut job, &res);
-                        if self
-                            .contact_matches_target(vgen, &del_peer, del_target)
-                            .await
-                        {
-                            restore_incomplete = true;
-                            if had_refusals {
-                                self.requeue_or_detach_server_delete(vgen, del_peer, job)
-                                    .await;
-                            }
-                        } else if self.is_live(vgen)
-                            && let Some(detached) = job.into_detached()
-                        {
-                            self.uploads.insert_detached_server_delete(detached);
-                        }
-                    }
+                Some(job) => {
+                    restore_delete_jobs.push((del_peer, del_id, job, true));
                 }
                 None => {
+                    if !self.uploads.start_running(del_id) {
+                        continue;
+                    }
+                    let _running = scopeguard::guard(del_id, |id| {
+                        self.uploads.stop_running(&id);
+                    });
                     let local_res =
                         if matches!(del_target, attachments::DeleteJobTarget::LiveContact(_)) {
                             self.drop_upload_for_target(&del_peer, del_id, None, Some(del_target))
@@ -2887,7 +2785,7 @@ impl<V: VaultStore> Engine<V> {
             if !self.is_live(vgen) {
                 return Ok(());
             }
-            let server_deletes: Vec<([u8; 16], ServerDeleteJob, bool)> = {
+            let peer_server_deletes: Vec<([u8; 16], ServerDeleteJob, bool)> = {
                 let peer_lock = self.queue.peer_flush_lock(&cp_peer);
                 let _peer_guard = peer_lock.lock().await;
                 if !self.is_live(vgen) {
@@ -2900,13 +2798,20 @@ impl<V: VaultStore> Engine<V> {
                 let Some(inner) = guard.as_mut() else {
                     return Ok(());
                 };
+                for d in &inner.state.pending_attachment_deletes {
+                    if !d.only_if_incomplete
+                        && let Ok(id) = <[u8; 16]>::try_from(d.id.as_slice())
+                    {
+                        durable_unconditional_ids.insert(id);
+                    }
+                }
                 let mut orphans_settled = false;
                 let mut server_deletes: Vec<([u8; 16], ServerDeleteJob, bool)> = Vec::new();
                 for cp in inner.vault.tracked_upload_checkpoints(Some(&cp_peer)) {
                     let Ok(cp_id) = <[u8; 16]>::try_from(cp.id.as_slice()) else {
                         continue;
                     };
-                    if self.is_cancelled(&cp_id)
+                    if self.is_cancelled_for_peer(&cp_peer, &cp_id)
                         || self.uploads.is_running(&cp_id)
                         || self.uploads.has_pending_server_delete(&cp_peer, &cp_id)
                     {
@@ -3002,10 +2907,10 @@ impl<V: VaultStore> Engine<V> {
                                     if !self.is_live(vgen) {
                                         return Ok(());
                                     }
-                                    self.uploads.mark_cancelled(cp_id);
+                                    self.uploads.mark_peer_cancelled(cp_peer, cp_id);
                                     self.remove_attachment_caches(&cp_peer, &cp_id);
                                     self.ui.uploads.update(|uploads| {
-                                        uploads.retain(|u| u.id != cp_id);
+                                        uploads.retain(|u| !(u.peer == cp_peer && u.id == cp_id));
                                     });
                                     self.reconcile_waiting_upload_flags(inner);
                                     orphans_settled = true;
@@ -3136,9 +3041,9 @@ impl<V: VaultStore> Engine<V> {
                                 self.uploads.clear_paused_for_sign_in(&cp_peer, &cp_id);
                                 self.remove_attachment_caches(&cp_peer, &cp_id);
                                 if self.is_live(vgen) {
-                                    self.ui
-                                        .uploads
-                                        .update(|uploads| uploads.retain(|u| u.id != cp_id));
+                                    self.ui.uploads.update(|uploads| {
+                                        uploads.retain(|u| !(u.peer == cp_peer && u.id == cp_id))
+                                    });
                                 }
                                 self.reconcile_waiting_upload_flags(inner);
                                 server_deletes.push((cp_id, job, true));
@@ -3241,35 +3146,36 @@ impl<V: VaultStore> Engine<V> {
                 if orphans_settled && self.is_live(vgen) {
                     self.refresh_contacts(inner);
                 }
-                for (del_id, job, _) in &mut server_deletes {
-                    if job.kind.is_conditional()
-                        && inner
-                            .state
-                            .pending_attachment_deletes
-                            .iter()
-                            .any(|d| d.id.as_slice() == del_id.as_slice() && !d.only_if_incomplete)
-                    {
-                        job.kind.upgrade_to_unconditional();
-                    }
-                }
                 server_deletes
             };
-            for (del_id, mut job, forget_after_delete) in server_deletes {
-                if !self.is_live(vgen) {
-                    return Ok(());
-                }
-                let is_live_or_iso = matches!(
-                    job.target,
-                    attachments::DeleteJobTarget::LiveContact(_)
-                        | attachments::DeleteJobTarget::IsolatedContact(_)
-                );
-                if report.confirmed_deleted_ids.contains(&del_id) {
-                    job.kind = attachments::ServerDeleteKind::DropLocalOnly {
-                        clear_scope: attachments::DurableClearScope::All,
-                        needs_note_gone: is_live_or_iso,
-                        relay_deleted: true,
-                    };
-                } else if job.kind.is_conditional()
+            for (del_id, job, forget_after_delete) in peer_server_deletes {
+                restore_delete_jobs.push((cp_peer, del_id, job, forget_after_delete));
+            }
+        }
+        let upgraded_or_pooled_ids = if !restore_delete_jobs.is_empty() {
+            let upgraded = {
+                let mut job_refs: Vec<&mut ServerDeleteJob> = restore_delete_jobs
+                    .iter_mut()
+                    .map(|(_, _, job, _)| job)
+                    .collect();
+                normalize_server_delete_jobs(&durable_unconditional_ids, &mut job_refs)
+            };
+            restore_delete_jobs.sort_by_key(|(_, _, job, _)| job.kind.is_conditional());
+            upgraded
+        } else {
+            HashSet::new()
+        };
+        for (cp_peer, del_id, mut job, forget_after_delete) in restore_delete_jobs {
+            if !self.is_live(vgen) {
+                return Ok(());
+            }
+            if report.confirmed_deleted_ids.contains(&del_id)
+                || self.uploads.is_confirmed_deleted(&del_id)
+            {
+                report.confirmed_deleted_ids.insert(del_id);
+                runtime::upgrade_job_for_confirmed_deleted(&mut job);
+            } else if !job.kind.is_local_only() {
+                if job.kind.is_conditional()
                     && report.confirmed_preserved_complete_ids.contains(&del_id)
                 {
                     job.kind = attachments::ServerDeleteKind::DropLocalOnly {
@@ -3277,11 +3183,14 @@ impl<V: VaultStore> Engine<V> {
                         needs_note_gone: false,
                         relay_deleted: false,
                     };
-                } else if !job.kind.is_local_only()
-                    && report.should_skip_relay_rpc(&del_id, job.kind.is_conditional())
-                {
+                } else if report.should_skip_relay_rpc(&del_id, job.kind.is_conditional()) {
+                    // R54-P2-5: Preserve upgraded/pooled deferred jobs in `pending_server_deletes`
+                    // instead of discarding them so Loop 1 retains unconditional intent and
+                    // pooled sibling credentials.
                     if forget_after_delete {
-                        if self.is_cancelled(&del_id) {
+                        if self.is_cancelled_for_peer(&cp_peer, &del_id)
+                            || upgraded_or_pooled_ids.contains(&del_id)
+                        {
                             self.requeue_or_detach_server_delete(vgen, cp_peer, job)
                                 .await;
                         } else if self
@@ -3300,172 +3209,163 @@ impl<V: VaultStore> Engine<V> {
                     }
                     continue;
                 }
-                if forget_after_delete {
-                    if !self.uploads.start_running(del_id) {
-                        continue;
+            }
+            if forget_after_delete {
+                if !self.uploads.start_running(del_id) {
+                    if upgraded_or_pooled_ids.contains(&del_id) {
+                        self.requeue_or_detach_server_delete(vgen, cp_peer, job)
+                            .await;
                     }
-                    let _running = scopeguard::guard(del_id, |id| {
-                        self.uploads.stop_running(&id);
-                    });
-                    if !self.uploads.try_begin_server_delete(del_id) {
-                        if self.is_cancelled(&del_id) {
-                            self.requeue_or_detach_server_delete(vgen, cp_peer, job)
-                                .await;
-                        } else {
-                            restore_incomplete = true;
-                        }
-                        continue;
-                    }
-                    let _del_guard = scopeguard::guard(del_id, |id| {
-                        self.uploads.end_server_delete(&id);
-                    });
-                    let is_local_only = job.kind.is_local_only();
-                    let job_is_conditional = job.kind.is_conditional();
-                    if !is_local_only {
-                        report.record_attempt(del_id, job_is_conditional);
-                    }
-                    let (res, local_res) = self
-                        .finish_server_delete_with_local_cleanup(vgen, &cp_peer, &job, false)
-                        .await;
-                    if !self.is_live(vgen) {
-                        return Ok(());
-                    }
-                    if !res.deleted_on_server
-                        && !is_local_only
-                        && (!res.rejected_keys.is_empty() || !res.rejected_upload_tokens.is_empty())
+                    continue;
+                }
+                let _running = scopeguard::guard(del_id, |id| {
+                    self.uploads.stop_running(&id);
+                });
+                if !self.uploads.try_begin_server_delete(del_id) {
+                    if self.is_cancelled_for_peer(&cp_peer, &del_id)
+                        || upgraded_or_pooled_ids.contains(&del_id)
                     {
-                        report.record_refused(
-                            del_id,
-                            &res.rejected_keys,
-                            &res.rejected_upload_tokens,
-                        );
-                    }
-                    if res.confirmed {
-                        if res.deleted_on_server {
-                            report.confirmed_deleted_ids.insert(del_id);
-                            self.uploads
-                                .upgrade_pending_server_deletes_for_confirmed_deleted(&del_id);
-                        } else if res.preserved_complete {
-                            report.confirmed_preserved_complete_ids.insert(del_id);
-                        }
-                        let local_failed = match local_res {
-                            Ok(()) => false,
-                            Err(err) => {
-                                first_err.get_or_insert(err);
-                                true
-                            }
-                        };
-                        if local_failed || !res.note_gone_ok {
-                            if attachments::convert_job_for_confirmed_local_retry(&mut job, &res) {
-                                if !self.is_cancelled(&del_id) {
-                                    restore_incomplete = true;
-                                }
-                                self.requeue_or_detach_server_delete(vgen, cp_peer, job)
-                                    .await;
-                            } else if self.is_cancelled(&del_id) {
-                                if matches!(
-                                    job.kind,
-                                    attachments::ServerDeleteKind::DeleteCompletedIfIncomplete(_)
-                                        | attachments::ServerDeleteKind::CancelUploadTokenIfIncomplete(
-                                            _
-                                        )
-                                        | attachments::ServerDeleteKind::ForgetOnly
-                                ) {
-                                    job.kind = attachments::ServerDeleteKind::ForgetOnly;
-                                }
-                                self.requeue_or_detach_server_delete(vgen, cp_peer, job)
-                                    .await;
-                            } else {
-                                restore_incomplete = true;
-                            }
-                        }
+                        self.requeue_or_detach_server_delete(vgen, cp_peer, job)
+                            .await;
                     } else {
-                        let had_refusals =
-                            !res.rejected_keys.is_empty() || !res.rejected_upload_tokens.is_empty();
-                        attachments::trim_server_delete_job_past_rejected(&mut job, &res);
-                        if self.is_cancelled(&del_id) {
-                            // R36-P2-5 + R37-P2-6: Cancelled undispatched orphans would be skipped
-                            // by `restore_uploads_from_vault()` on later rounds in the same
-                            // session; enqueue `pending_server_deletes` (or
-                            // `detached_server_deletes` if the chat was deleted) so `sync()`
-                            // retries relay deletion.
+                        restore_incomplete = true;
+                    }
+                    continue;
+                }
+                let _del_guard = scopeguard::guard(del_id, |id| {
+                    self.uploads.end_server_delete(&id);
+                });
+                let is_local_only = job.kind.is_local_only();
+                let job_is_conditional = job.kind.is_conditional();
+                if !is_local_only {
+                    report.record_attempt(del_id, job_is_conditional);
+                }
+                let (res, local_res) = self
+                    .finish_server_delete_with_local_cleanup(vgen, &cp_peer, &job, false)
+                    .await;
+                if !self.is_live(vgen) {
+                    return Ok(());
+                }
+                if !res.deleted_on_server
+                    && !is_local_only
+                    && (!res.rejected_keys.is_empty() || !res.rejected_upload_tokens.is_empty())
+                {
+                    report.record_refused(del_id, &res.rejected_keys, &res.rejected_upload_tokens);
+                }
+                if res.confirmed {
+                    if res.deleted_on_server {
+                        report.confirmed_deleted_ids.insert(del_id);
+                        self.uploads.record_confirmed_deleted(del_id);
+                    } else if res.preserved_complete {
+                        report.confirmed_preserved_complete_ids.insert(del_id);
+                    }
+                    let local_failed = match local_res {
+                        Ok(()) => false,
+                        Err(err) => {
+                            first_err.get_or_insert(err);
+                            true
+                        }
+                    };
+                    if local_failed || !res.note_gone_ok {
+                        restore_incomplete = true;
+                        if attachments::convert_job_for_confirmed_local_retry(&mut job, &res) {
                             self.requeue_or_detach_server_delete(vgen, cp_peer, job)
                                 .await;
-                        } else if self
-                            .contact_matches_target(vgen, &cp_peer, job.target)
-                            .await
-                        {
-                            restore_incomplete = true;
-                            if had_refusals {
-                                self.requeue_or_detach_server_delete(vgen, cp_peer, job)
-                                    .await;
+                        } else if self.is_cancelled_for_peer(&cp_peer, &del_id) {
+                            if matches!(
+                                job.kind,
+                                attachments::ServerDeleteKind::DeleteCompletedIfIncomplete(_)
+                                    | attachments::ServerDeleteKind::CancelUploadTokenIfIncomplete(
+                                        _
+                                    )
+                                    | attachments::ServerDeleteKind::ForgetOnly
+                            ) {
+                                job.kind = attachments::ServerDeleteKind::ForgetOnly;
                             }
-                        } else if self.is_live(vgen)
-                            && let Some(detached) = job.into_detached()
-                        {
-                            self.uploads.insert_detached_server_delete(detached);
+                            self.requeue_or_detach_server_delete(vgen, cp_peer, job)
+                                .await;
                         }
                     }
                 } else {
-                    if !self.uploads.try_begin_server_delete(del_id) {
+                    let had_refusals =
+                        !res.rejected_keys.is_empty() || !res.rejected_upload_tokens.is_empty();
+                    attachments::trim_server_delete_job_past_rejected(&mut job, &res);
+                    if self.is_cancelled_for_peer(&cp_peer, &del_id) {
+                        // R36-P2-5 + R37-P2-6: Cancelled undispatched orphans would be skipped
+                        // by `restore_uploads_from_vault()` on later rounds in the same
+                        // session; enqueue `pending_server_deletes` (or
+                        // `detached_server_deletes` if the chat was deleted) so `sync()`
+                        // retries relay deletion.
                         self.requeue_or_detach_server_delete(vgen, cp_peer, job)
                             .await;
-                        continue;
-                    }
-                    let _del_guard = scopeguard::guard(del_id, |id| {
-                        self.uploads.end_server_delete(&id);
-                    });
-                    let is_local_only = job.kind.is_local_only();
-                    let job_is_conditional = job.kind.is_conditional();
-                    if !is_local_only {
-                        report.record_attempt(del_id, job_is_conditional);
-                    }
-                    let (res, local_res) = self
-                        .finish_server_delete_with_local_cleanup(vgen, &cp_peer, &job, false)
-                        .await;
-                    if !self.is_live(vgen) {
-                        return Ok(());
-                    }
-                    if !res.deleted_on_server
-                        && !is_local_only
-                        && (!res.rejected_keys.is_empty() || !res.rejected_upload_tokens.is_empty())
+                    } else if self
+                        .contact_matches_target(vgen, &cp_peer, job.target)
+                        .await
                     {
-                        report.record_refused(
-                            del_id,
-                            &res.rejected_keys,
-                            &res.rejected_upload_tokens,
-                        );
-                    }
-                    if !res.confirmed {
-                        attachments::trim_server_delete_job_past_rejected(&mut job, &res);
-                        self.requeue_or_detach_server_delete(vgen, cp_peer, job)
-                            .await;
-                    } else {
-                        if res.deleted_on_server {
-                            report.confirmed_deleted_ids.insert(del_id);
-                            self.uploads
-                                .upgrade_pending_server_deletes_for_confirmed_deleted(&del_id);
-                        } else if res.preserved_complete {
-                            report.confirmed_preserved_complete_ids.insert(del_id);
-                        }
-                        let local_failed = match local_res {
-                            Ok(()) => false,
-                            Err(err) => {
-                                first_err.get_or_insert(err);
-                                true
-                            }
-                        };
-                        if (res.deleted_on_server || res.preserved_complete)
-                            && (local_failed || !res.note_gone_ok)
-                        {
-                            // R45-P2-10 + R46-P2-3 + R50-P2-1: Requeue `DropLocalOnly` when
-                            // `note_gone` OR tag-25 clearing failed transiently after confirmed
-                            // server deletion or conditional already-complete confirmation.
-                            let _ =
-                                attachments::convert_job_for_confirmed_local_retry(&mut job, &res);
+                        restore_incomplete = true;
+                        if had_refusals || upgraded_or_pooled_ids.contains(&del_id) {
                             self.requeue_or_detach_server_delete(vgen, cp_peer, job)
                                 .await;
                         }
+                    } else if self.is_live(vgen)
+                        && let Some(detached) = job.into_detached()
+                    {
+                        self.uploads.insert_detached_server_delete(detached);
+                    }
+                }
+            } else {
+                if !self.uploads.try_begin_server_delete(del_id) {
+                    self.requeue_or_detach_server_delete(vgen, cp_peer, job)
+                        .await;
+                    continue;
+                }
+                let _del_guard = scopeguard::guard(del_id, |id| {
+                    self.uploads.end_server_delete(&id);
+                });
+                let is_local_only = job.kind.is_local_only();
+                let job_is_conditional = job.kind.is_conditional();
+                if !is_local_only {
+                    report.record_attempt(del_id, job_is_conditional);
+                }
+                let (res, local_res) = self
+                    .finish_server_delete_with_local_cleanup(vgen, &cp_peer, &job, false)
+                    .await;
+                if !self.is_live(vgen) {
+                    return Ok(());
+                }
+                if !res.deleted_on_server
+                    && !is_local_only
+                    && (!res.rejected_keys.is_empty() || !res.rejected_upload_tokens.is_empty())
+                {
+                    report.record_refused(del_id, &res.rejected_keys, &res.rejected_upload_tokens);
+                }
+                if !res.confirmed {
+                    attachments::trim_server_delete_job_past_rejected(&mut job, &res);
+                    self.requeue_or_detach_server_delete(vgen, cp_peer, job)
+                        .await;
+                } else {
+                    if res.deleted_on_server {
+                        report.confirmed_deleted_ids.insert(del_id);
+                        self.uploads.record_confirmed_deleted(del_id);
+                    } else if res.preserved_complete {
+                        report.confirmed_preserved_complete_ids.insert(del_id);
+                    }
+                    let local_failed = match local_res {
+                        Ok(()) => false,
+                        Err(err) => {
+                            first_err.get_or_insert(err);
+                            true
+                        }
+                    };
+                    if (res.deleted_on_server || res.preserved_complete)
+                        && (local_failed || !res.note_gone_ok)
+                    {
+                        // R45-P2-10 + R46-P2-3 + R50-P2-1: Requeue `DropLocalOnly` when
+                        // `note_gone` OR tag-25 clearing failed transiently after confirmed
+                        // server deletion or conditional already-complete confirmation.
+                        let _ = attachments::convert_job_for_confirmed_local_retry(&mut job, &res);
+                        self.requeue_or_detach_server_delete(vgen, cp_peer, job)
+                            .await;
                     }
                 }
             }
@@ -6177,6 +6077,7 @@ impl<V: VaultStore> Engine<V> {
                 pending_server_deletes: self.uploads.pending_server_deletes_handle(),
                 cancelled: self.uploads.cancelled_handle(),
                 server_completed: self.uploads.server_completed_handle(),
+                confirmed_deleted_ids: self.uploads.confirmed_deleted_ids_handle(),
             };
             let active_deletes = self.uploads.active_server_deletes_handle();
             #[cfg(target_arch = "wasm32")]
@@ -6851,10 +6752,12 @@ impl<V: VaultStore> Inner<V> {
         if let Some(contact) = self.contacts.iter().find(|c| c.peer == *peer) {
             collect_from_outbox(&contact.state.outbox);
         }
-        if let Some(iso) = self
+        // R54-P2-9: Scan EVERY matching isolated contact record for `peer` so a second isolated
+        // record holding the sole working unsealed delete key is never skipped.
+        for iso in self
             .isolated_contacts
             .iter()
-            .find(|c| c.peer.as_slice() == peer.as_slice())
+            .filter(|c| c.peer.as_slice() == peer.as_slice())
         {
             collect_from_outbox(&iso.outbox);
         }
@@ -6920,10 +6823,10 @@ impl<V: VaultStore> Inner<V> {
                     ));
                 }
             }
-            if explicit_exp.is_some() {
-                return Ok(explicit_exp);
-            }
-            let mut legacy_exp: Option<u64> = None;
+            // R54-P2-8: Do NOT return early on `explicit_exp.is_some()` — accumulate the maximum
+            // expiry across BOTH explicit rows AND verified legacy empty-ID rows so a shorter-lived
+            // explicit row never shortens deletion protection for a longer-lived legacy pointer.
+            let mut max_exp: Option<u64> = explicit_exp;
             for (h_idx, sealed, expected_digest, row_exp) in legacy_candidates {
                 if !sealed {
                     match vault.outgoing(peer, h_idx).await {
@@ -6938,7 +6841,7 @@ impl<V: VaultStore> Inner<V> {
                                     && ptr.id.as_slice() == id.as_slice()
                                 {
                                     let exp = ptr.expires.max(row_exp);
-                                    legacy_exp = Some(legacy_exp.map_or(exp, |cur| cur.max(exp)));
+                                    max_exp = Some(max_exp.map_or(exp, |cur| cur.max(exp)));
                                 }
                             }
                         }
@@ -6960,7 +6863,7 @@ impl<V: VaultStore> Inner<V> {
                                         == expected_digest;
                                 if digest_ok {
                                     let exp = ptr.expires.max(row_exp);
-                                    legacy_exp = Some(legacy_exp.map_or(exp, |cur| cur.max(exp)));
+                                    max_exp = Some(max_exp.map_or(exp, |cur| cur.max(exp)));
                                 }
                             }
                         }
@@ -6969,7 +6872,7 @@ impl<V: VaultStore> Inner<V> {
                     }
                 }
             }
-            Ok(legacy_exp)
+            Ok(max_exp)
         }
         let mut live_matches = Vec::new();
         for (idx, c) in self.contacts.iter().enumerate() {
@@ -8421,6 +8324,14 @@ impl<V: VaultStore> Inner<V> {
             .cloned()
             .collect();
         if empty_candidates.is_empty() {
+            if matches!(
+                cp.upload_state,
+                crate::vault::UPLOAD_STATE_ANNOUNCED | crate::vault::UPLOAD_STATE_STARTED
+            ) {
+                return self
+                    .find_verified_legacy_outbox_for_attachment(peer, cp_id)
+                    .await;
+            }
             return Ok(None);
         }
         empty_candidates.sort_by_key(|o| o.dispatched);
@@ -8543,6 +8454,78 @@ impl<V: VaultStore> Inner<V> {
             };
             if matched {
                 return Ok(Some(cand));
+            }
+        }
+        // R54-P2-1: Also check verified legacy empty-ID `!awaits_upload` outbox rows at OTHER
+        // `history_index` values (e.g. a surviving dispatched legacy duplicate at slot 2 after slot
+        // 1 wrote `Delivery::Failed`).
+        self.find_verified_legacy_outbox_for_attachment(peer, cp_id)
+            .await
+    }
+
+    /// Locate a surviving legacy empty-ID `!awaits_upload` outbox row for `peer` at ANY
+    /// `history_index` whose unsealed `OutgoingRecord` (if `!sealed`) or outgoing `HistoryEntry`
+    /// (if `sealed`) positively verifies `ptr.id == id` and `content_digest` (`R54-P2-1`).
+    /// Prefers undispatched rows ahead of dispatched rows.
+    pub(super) async fn find_verified_legacy_outbox_for_attachment(
+        &self,
+        peer: &PublicKey,
+        id: &[u8; 16],
+    ) -> crate::vault::Result<Option<crate::vault::Outgoing>> {
+        let Some(contact) = self.contacts.iter().find(|c| c.peer == *peer) else {
+            return Ok(None);
+        };
+        let mut legacy_rows: Vec<crate::vault::Outgoing> = contact
+            .state
+            .outbox
+            .iter()
+            .filter(|o| !o.non_attachment && !o.awaits_upload && o.attachment_id.is_empty())
+            .cloned()
+            .collect();
+        if legacy_rows.is_empty() {
+            return Ok(None);
+        }
+        legacy_rows.sort_by_key(|o| o.dispatched);
+        for row in legacy_rows {
+            if !row.sealed {
+                match self.vault.outgoing(peer, row.history_index).await {
+                    Ok(rec) => {
+                        let digest_ok = row.content_digest.len() != 32
+                            || crate::vault::content_kind_digest(&rec.content)
+                                == row.content_digest;
+                        if digest_ok {
+                            let kind = crate::vault::ZeroizingKind::from_bytes(&rec.content);
+                            if let Some(Kind::Attachment(ptr)) =
+                                kind.as_ref().and_then(|k| k.as_ref())
+                                && ptr.id.as_slice() == id.as_slice()
+                            {
+                                return Ok(Some(row));
+                            }
+                        }
+                    }
+                    Err(crate::vault::Error::Corrupt(_)) => {}
+                    Err(e) => return Err(e),
+                }
+            } else {
+                match self.vault.entry(peer, row.history_index).await {
+                    Ok(Some(entry)) => {
+                        let entry = crate::vault::ZeroizingHistoryEntry::new(entry);
+                        if let Some(entry_ref) = entry.as_ref()
+                            && entry_ref.outgoing
+                            && let Some(kind @ Kind::Attachment(ptr)) =
+                                entry_ref.content.as_ref().and_then(|c| c.kind.as_ref())
+                            && ptr.id.as_slice() == id.as_slice()
+                        {
+                            let digest_ok = row.content_digest.len() != 32
+                                || crate::vault::content_kind_digest_of(kind) == row.content_digest;
+                            if digest_ok {
+                                return Ok(Some(row));
+                            }
+                        }
+                    }
+                    Ok(None) | Err(crate::vault::Error::Corrupt(_)) => {}
+                    Err(e) => return Err(e),
+                }
             }
         }
         Ok(None)
@@ -9398,35 +9381,141 @@ type CompletedPeerDelete = (
     Vec<zeroize::Zeroizing<[u8; session::attachment::TOKEN_LENGTH]>>,
 );
 
+/// Upgrade conditional delete jobs whenever durable tag 25 OR any unconditional non-local sibling
+/// job in `jobs` carries unconditional delete intent for the same ID, AND pool all distinct upload
+/// tokens and delete keys across same-ID non-local sibling jobs (`R52-P2-5`, `R53-P2-7`,
+/// `R54-P2-5`). Returns the set of attachment IDs for which at least one job was upgraded from
+/// conditional to unconditional OR received a newly pooled sibling credential.
+fn normalize_server_delete_jobs(
+    durable_unconditional_ids: &HashSet<[u8; 16]>,
+    jobs: &mut [&mut ServerDeleteJob],
+) -> HashSet<[u8; 16]> {
+    use attachments::ServerDeleteKind;
+    let mut upgraded_or_pooled_ids = HashSet::new();
+    let mut unconditional_ids = durable_unconditional_ids.clone();
+    let mut pooled_tokens: HashMap<
+        [u8; 16],
+        Vec<zeroize::Zeroizing<[u8; session::attachment::TOKEN_LENGTH]>>,
+    > = HashMap::new();
+    let mut pooled_keys: HashMap<
+        [u8; 16],
+        Vec<zeroize::Zeroizing<[u8; session::attachment::KEY_LENGTH]>>,
+    > = HashMap::new();
+    for job in jobs.iter() {
+        if job.kind.is_local_only() {
+            continue;
+        }
+        if !job.kind.is_conditional() {
+            unconditional_ids.insert(job.id);
+        }
+        let tokens = pooled_tokens.entry(job.id).or_default();
+        let keys = pooled_keys.entry(job.id).or_default();
+        match &job.kind {
+            ServerDeleteKind::CancelUpload(u) => {
+                attachments::push_unique_upload_token(tokens, zeroize::Zeroizing::new(*u.token()));
+                attachments::push_unique_delete_key(keys, zeroize::Zeroizing::new(*u.key()));
+            }
+            ServerDeleteKind::CancelUploadToken(u)
+            | ServerDeleteKind::CancelUploadTokenIfIncomplete(u) => {
+                attachments::push_unique_upload_token(tokens, zeroize::Zeroizing::new(*u.token()));
+            }
+            ServerDeleteKind::DeleteCompleted(k)
+            | ServerDeleteKind::DeleteCompletedIfIncomplete(k) => {
+                attachments::push_unique_delete_key(keys, k.clone());
+            }
+            ServerDeleteKind::ForgetOnly | ServerDeleteKind::DropLocalOnly { .. } => {}
+        }
+        for tok in &job.fallback_upload_tokens {
+            attachments::push_unique_upload_token(tokens, tok.clone());
+        }
+        for k in &job.fallback_delete_keys {
+            attachments::push_unique_delete_key(keys, k.clone());
+        }
+    }
+    for job in jobs.iter_mut() {
+        if job.kind.is_local_only() {
+            continue;
+        }
+        if job.kind.is_conditional() && unconditional_ids.contains(&job.id) {
+            job.kind.upgrade_to_unconditional();
+            upgraded_or_pooled_ids.insert(job.id);
+        }
+        let primary_tok: Option<[u8; session::attachment::TOKEN_LENGTH]> = match &job.kind {
+            ServerDeleteKind::CancelUpload(u)
+            | ServerDeleteKind::CancelUploadToken(u)
+            | ServerDeleteKind::CancelUploadTokenIfIncomplete(u) => Some(*u.token()),
+            _ => None,
+        };
+        let primary_key: Option<[u8; session::attachment::KEY_LENGTH]> = match &job.kind {
+            ServerDeleteKind::CancelUpload(u) => Some(*u.key()),
+            ServerDeleteKind::DeleteCompleted(k)
+            | ServerDeleteKind::DeleteCompletedIfIncomplete(k) => Some(**k),
+            _ => None,
+        };
+        if let Some(tokens) = pooled_tokens.get(&job.id) {
+            let before = job.fallback_upload_tokens.len();
+            for tok in tokens {
+                if primary_tok
+                    .as_ref()
+                    .is_none_or(|p| p.as_slice() != tok.as_slice())
+                {
+                    attachments::push_unique_upload_token(
+                        &mut job.fallback_upload_tokens,
+                        tok.clone(),
+                    );
+                }
+            }
+            if job.fallback_upload_tokens.len() > before {
+                upgraded_or_pooled_ids.insert(job.id);
+            }
+        }
+        if let Some(keys) = pooled_keys.get(&job.id) {
+            let before = job.fallback_delete_keys.len();
+            for k in keys {
+                if primary_key
+                    .as_ref()
+                    .is_none_or(|p| p.as_slice() != k.as_slice())
+                {
+                    attachments::push_unique_delete_key(&mut job.fallback_delete_keys, k.clone());
+                }
+            }
+            if job.fallback_delete_keys.len() > before {
+                upgraded_or_pooled_ids.insert(job.id);
+            }
+        }
+    }
+    upgraded_or_pooled_ids
+}
+
 /// Upgrade conditional unlock orphan delete jobs whenever durable tag 25 OR another sibling job in
-/// `orphan_server_deletes` carries unconditional delete intent for the same ID, and sort
-/// unconditional jobs ahead of conditional jobs (`R52-P2-5`, `R53-P2-7`).
+/// `orphan_server_deletes` carries unconditional delete intent for the same ID, pool distinct
+/// credentials across same-ID non-local sibling jobs, and sort unconditional jobs ahead of
+/// conditional jobs (`R52-P2-5`, `R53-P2-7`, `R54-P2-5`).
 fn normalize_unlock_orphan_server_deletes(
     pending_deletes: &[crate::vault::PendingAttachmentDelete],
     orphan_server_deletes: &mut [(PublicKey, [u8; 16], ServerDeleteJob, bool)],
-) {
-    let mut unconditional_ids: HashSet<[u8; 16]> = pending_deletes
+) -> HashSet<[u8; 16]> {
+    let durable_unconditional_ids: HashSet<[u8; 16]> = pending_deletes
         .iter()
         .filter(|d| !d.only_if_incomplete)
         .filter_map(|d| <[u8; 16]>::try_from(d.id.as_slice()).ok())
         .collect();
-    for (_, del_id, job, _) in orphan_server_deletes.iter() {
-        if !job.kind.is_conditional() && !job.kind.is_local_only() {
-            unconditional_ids.insert(*del_id);
-        }
-    }
-    for (_, del_id, job, _) in orphan_server_deletes.iter_mut() {
-        if job.kind.is_conditional() && unconditional_ids.contains(del_id) {
-            job.kind.upgrade_to_unconditional();
-        }
-    }
+    let upgraded_or_pooled_ids = {
+        let mut job_refs: Vec<&mut ServerDeleteJob> = orphan_server_deletes
+            .iter_mut()
+            .map(|(_, _, job, _)| job)
+            .collect();
+        normalize_server_delete_jobs(&durable_unconditional_ids, &mut job_refs)
+    };
     orphan_server_deletes.sort_by_key(|(_, _, job, _)| job.kind.is_conditional());
+    upgraded_or_pooled_ids
 }
 
 struct PeerlessDeleteRuntime {
     pending_server_deletes: runtime::PendingServerDeletesHandle,
     cancelled: Rc<RefCell<HashSet<[u8; 16]>>>,
     server_completed: Rc<RefCell<HashMap<[u8; 16], PublicKey>>>,
+    confirmed_deleted_ids: Rc<RefCell<HashSet<[u8; 16]>>>,
 }
 
 /// Clear any matching peerless durable tag-25 row (`d.peer.len() != 32`) for `id` strictly AFTER
@@ -9560,9 +9649,13 @@ async fn clear_or_enqueue_peerless_drop_local<V: VaultStore>(
     only_conditional: bool,
 ) {
     if !only_conditional && live.is_live() {
-        peerless_rt.cancelled.borrow_mut().insert(id);
-        peerless_rt.server_completed.borrow_mut().remove(&id);
-        runtime::upgrade_pending_server_deletes_in(&peerless_rt.pending_server_deletes, &id);
+        runtime::record_confirmed_deleted_in(
+            &peerless_rt.confirmed_deleted_ids,
+            &peerless_rt.cancelled,
+            &peerless_rt.server_completed,
+            &peerless_rt.pending_server_deletes,
+            id,
+        );
     }
     if !clear_peerless_durable_delete(inner_handle, live, &id, only_conditional).await
         && live.is_live()

@@ -978,10 +978,16 @@ impl<V: VaultStore> Engine<V> {
         let _in_flight_deletes_guard = scopeguard::guard((), |()| {
             self.uploads.clear_in_flight_pending_server_deletes();
         });
-        for (_, job) in &mut pending_server_deletes {
-            if job.kind.is_conditional() && durable_unconditional_ids.contains(&job.id) {
-                job.kind.upgrade_to_unconditional();
-            }
+        // R51-P2-1 + R54-P2-5: Upgrade conditional Loop-1 jobs against BOTH durable tag 25 AND
+        // unconditional sibling jobs in `pending_server_deletes`, AND pool distinct upload tokens
+        // and delete keys across same-ID non-local sibling jobs before executing any relay RPC.
+        {
+            let mut job_refs: Vec<&mut super::attachments::ServerDeleteJob> =
+                pending_server_deletes
+                    .iter_mut()
+                    .map(|(_, job)| job)
+                    .collect();
+            super::normalize_server_delete_jobs(&durable_unconditional_ids, &mut job_refs);
         }
         pending_server_deletes.sort_by_key(|(_, job)| {
             (
@@ -996,41 +1002,16 @@ impl<V: VaultStore> Engine<V> {
             if !self.is_live(vgen) {
                 return false;
             }
-            // R47-P3-3 + R50-P2-1: Check `confirmed_deleted_ids` FIRST (upgrading even a prior
-            // conditional `DropLocalOnly` with `relay_deleted: false` to `clear_scope = All`,
-            // `relay_deleted = true`, and `needs_note_gone = true` for live/isolated targets),
-            // then check `confirmed_preserved_complete_ids` for conditional relay-RPC jobs.
-            if delete_report.confirmed_deleted_ids.contains(&job.id) {
-                match &mut job.kind {
-                    super::attachments::ServerDeleteKind::DropLocalOnly {
-                        clear_scope,
-                        needs_note_gone,
-                        relay_deleted,
-                    } => {
-                        if !*relay_deleted
-                            && matches!(
-                                job.target,
-                                super::attachments::DeleteJobTarget::LiveContact(_)
-                                    | super::attachments::DeleteJobTarget::IsolatedContact(_)
-                            )
-                        {
-                            *needs_note_gone = true;
-                        }
-                        *clear_scope = super::attachments::DurableClearScope::All;
-                        *relay_deleted = true;
-                    }
-                    _ => {
-                        job.kind = super::attachments::ServerDeleteKind::DropLocalOnly {
-                            clear_scope: super::attachments::DurableClearScope::All,
-                            needs_note_gone: matches!(
-                                job.target,
-                                super::attachments::DeleteJobTarget::LiveContact(_)
-                                    | super::attachments::DeleteJobTarget::IsolatedContact(_)
-                            ),
-                            relay_deleted: true,
-                        };
-                    }
-                }
+            // R47-P3-3 + R50-P2-1 + R54-P2-7: Check BOTH `delete_report.confirmed_deleted_ids` AND
+            // vault-generation-scoped `self.uploads.is_confirmed_deleted(&job.id)` FIRST so even a
+            // concurrent peerless/foreground confirmation that arrived AFTER Loop 1 drained this
+            // batch upgrades a stale conditional `DropLocalOnly { relay_deleted: false }` or
+            // relay-RPC retry before it runs.
+            if delete_report.confirmed_deleted_ids.contains(&job.id)
+                || self.uploads.is_confirmed_deleted(&job.id)
+            {
+                delete_report.confirmed_deleted_ids.insert(job.id);
+                super::runtime::upgrade_job_for_confirmed_deleted(&mut job);
             } else if is_conditional_kind(&job.kind)
                 && delete_report
                     .confirmed_preserved_complete_ids
@@ -1097,8 +1078,7 @@ impl<V: VaultStore> Engine<V> {
             if res.confirmed {
                 if res.deleted_on_server && authorized_cross_peer_delete {
                     delete_report.confirmed_deleted_ids.insert(job.id);
-                    self.uploads
-                        .upgrade_pending_server_deletes_for_confirmed_deleted(&job.id);
+                    self.uploads.record_confirmed_deleted(job.id);
                 } else if res.preserved_complete && authorized_cross_peer_preserved {
                     delete_report
                         .confirmed_preserved_complete_ids
@@ -1215,6 +1195,7 @@ impl<V: VaultStore> Engine<V> {
                         let effective_only_if_incomplete =
                             del.only_if_incomplete && !has_unconditional_id.contains(&id);
                         let confirmed_for_row = delete_report.confirmed_deleted_ids.contains(&id)
+                            || self.uploads.is_confirmed_deleted(&id)
                             || (effective_only_if_incomplete
                                 && delete_report.confirmed_preserved_complete_ids.contains(&id));
                         // R46-P3-4 + R50-P2-1 + R50-P2-4: Do NOT skip a row whose ID was already
@@ -1338,7 +1319,9 @@ impl<V: VaultStore> Engine<V> {
                         super::attachments::DeleteJobTarget::LiveContact(_)
                             | super::attachments::DeleteJobTarget::IsolatedContact(_)
                     );
-                    if delete_report.confirmed_deleted_ids.contains(&id) {
+                    if delete_report.confirmed_deleted_ids.contains(&id)
+                        || self.uploads.is_confirmed_deleted(&id)
+                    {
                         out.push((
                             peer,
                             super::attachments::ServerDeleteJob::for_drop_local_only(
@@ -1561,37 +1544,11 @@ impl<V: VaultStore> Engine<V> {
             // (`confirmed_deleted_ids`) OR conditional already-complete preservation
             // (`confirmed_preserved_complete_ids`), convert this peer's cleanup directly to
             // `DropLocalOnly` so local cleanup finishes with zero extra relay RPCs.
-            let run_local_only = if delete_report.confirmed_deleted_ids.contains(&job.id) {
-                match &mut job.kind {
-                    super::attachments::ServerDeleteKind::DropLocalOnly {
-                        clear_scope,
-                        needs_note_gone,
-                        relay_deleted,
-                    } => {
-                        if !*relay_deleted
-                            && matches!(
-                                job.target,
-                                super::attachments::DeleteJobTarget::LiveContact(_)
-                                    | super::attachments::DeleteJobTarget::IsolatedContact(_)
-                            )
-                        {
-                            *needs_note_gone = true;
-                        }
-                        *clear_scope = super::attachments::DurableClearScope::All;
-                        *relay_deleted = true;
-                    }
-                    _ => {
-                        job.kind = super::attachments::ServerDeleteKind::DropLocalOnly {
-                            clear_scope: super::attachments::DurableClearScope::All,
-                            needs_note_gone: matches!(
-                                job.target,
-                                super::attachments::DeleteJobTarget::LiveContact(_)
-                                    | super::attachments::DeleteJobTarget::IsolatedContact(_)
-                            ),
-                            relay_deleted: true,
-                        };
-                    }
-                }
+            let run_local_only = if delete_report.confirmed_deleted_ids.contains(&job.id)
+                || self.uploads.is_confirmed_deleted(&job.id)
+            {
+                delete_report.confirmed_deleted_ids.insert(job.id);
+                super::runtime::upgrade_job_for_confirmed_deleted(&mut job);
                 true
             } else if (is_conditional_kind(&job.kind)
                 || matches!(
@@ -1675,8 +1632,7 @@ impl<V: VaultStore> Engine<V> {
             if res.confirmed {
                 if res.deleted_on_server {
                     delete_report.confirmed_deleted_ids.insert(job.id);
-                    self.uploads
-                        .upgrade_pending_server_deletes_for_confirmed_deleted(&job.id);
+                    self.uploads.record_confirmed_deleted(job.id);
                 } else if res.preserved_complete {
                     delete_report
                         .confirmed_preserved_complete_ids
@@ -1750,6 +1706,7 @@ impl<V: VaultStore> Engine<V> {
                 continue;
             }
             if delete_report.confirmed_deleted_ids.contains(&detached.id)
+                || self.uploads.is_confirmed_deleted(&detached.id)
                 || (detached.kind.is_conditional()
                     && delete_report
                         .confirmed_preserved_complete_ids
@@ -1780,8 +1737,7 @@ impl<V: VaultStore> Engine<V> {
             }
             if outcome.deleted_on_server {
                 delete_report.confirmed_deleted_ids.insert(detached.id);
-                self.uploads
-                    .upgrade_pending_server_deletes_for_confirmed_deleted(&detached.id);
+                self.uploads.record_confirmed_deleted(detached.id);
             } else if outcome.preserved_complete {
                 delete_report
                     .confirmed_preserved_complete_ids
@@ -1794,12 +1750,15 @@ impl<V: VaultStore> Engine<V> {
         if !self.is_live(vgen) {
             return false;
         }
-        // R49-P2-6 + R50-P2-1 + R50-P2-4 + R51-P2-1 + R51-P3-4 + R52-P2-6: First upgrade EVERY
-        // queued `pending_server_deletes` entry whose ID was confirmed deleted (including rowless
-        // orphan cleanups that have no durable tag-25 row), then freshly re-enumerate
+        // R49-P2-6 + R50-P2-1 + R50-P2-4 + R51-P2-1 + R51-P3-4 + R52-P2-6 + R54-P2-7: Fold in all
+        // vault-generation-scoped confirmed deletions (including any concurrent peerless or
+        // foreground deletions that confirmed while Loops 1–3 were running), upgrade EVERY queued
+        // `pending_server_deletes` entry whose ID was confirmed deleted, then freshly re-enumerate
         // `AppState.pending_attachment_deletes` after Loops 1–3 so EVERY surviving durable tag-25
-        // row whose ID was confirmed deleted (or conditional row confirmed preserved-complete when
-        // NO unconditional row exists for that ID) settles locally in this same `sync()` pass.
+        // row whose ID was confirmed deleted settles locally in this same `sync()` pass.
+        delete_report
+            .confirmed_deleted_ids
+            .extend(self.uploads.confirmed_deleted_ids_snapshot());
         if !delete_report.confirmed_deleted_ids.is_empty() {
             self.uploads
                 .upgrade_all_pending_server_deletes_for_confirmed_deleted(

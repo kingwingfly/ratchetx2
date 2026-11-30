@@ -144,6 +144,11 @@ pub(super) struct UploadRegistry {
     /// `run_deleted_peer_server_deletes`, and `Engine::sync()` delete loops so concurrent paths
     /// never issue duplicate RPCs (`R39-P3-2`, `R48-P3-1`).
     active_server_deletes: Rc<RefCell<HashSet<[u8; 16]>>>,
+    /// Vault-generation-scoped attachment IDs confirmed deleted (or 404) on the relay during this
+    /// unlocked session (`R54-P2-6`, `R54-P2-7`), kept visible to already-drained delete batches
+    /// (such as `sync()` Loop 1/2/3, `unlock`, and `restore_uploads_from_vault`) and cleared on
+    /// teardown/lock.
+    confirmed_deleted_ids: Rc<RefCell<HashSet<[u8; 16]>>>,
 }
 
 impl UploadRegistry {
@@ -618,8 +623,34 @@ impl UploadRegistry {
             })
     }
 
-    pub(super) fn insert_pending_server_delete(&self, peer: PublicKey, job: ServerDeleteJob) {
+    pub(super) fn insert_pending_server_delete(&self, peer: PublicKey, mut job: ServerDeleteJob) {
+        if self.confirmed_deleted_ids.borrow().contains(&job.id) {
+            upgrade_job_for_confirmed_deleted(&mut job);
+        }
         insert_pending_server_delete_into(&self.pending_server_deletes, peer, job);
+    }
+
+    pub(super) fn confirmed_deleted_ids_handle(&self) -> Rc<RefCell<HashSet<[u8; 16]>>> {
+        self.confirmed_deleted_ids.clone()
+    }
+
+    pub(super) fn is_confirmed_deleted(&self, id: &[u8; 16]) -> bool {
+        self.confirmed_deleted_ids.borrow().contains(id)
+    }
+
+    pub(super) fn confirmed_deleted_ids_snapshot(&self) -> HashSet<[u8; 16]> {
+        self.confirmed_deleted_ids.borrow().clone()
+    }
+
+    /// Record a confirmed relay deletion (200/404) for `id` in this vault generation (`R54-P2-6`,
+    /// `R54-P2-7`): mark `id` globally cancelled, clear `server_completed`, record `id` in
+    /// `confirmed_deleted_ids` for any concurrently drained delete batch, and upgrade every queued
+    /// same-ID job in `pending_server_deletes`.
+    pub(super) fn record_confirmed_deleted(&self, id: [u8; 16]) {
+        self.confirmed_deleted_ids.borrow_mut().insert(id);
+        self.mark_cancelled(id);
+        self.clear_server_completed(&id);
+        self.upgrade_pending_server_deletes_for_confirmed_deleted(&id);
     }
 
     /// Upgrade an already-queued `(peer, id)` job in `pending_server_deletes` once another loop in
@@ -850,6 +881,7 @@ impl UploadRegistry {
         self.in_flight_pending_server_deletes.borrow_mut().clear();
         self.detached_server_deletes.borrow_mut().clear();
         self.active_server_deletes.borrow_mut().clear();
+        self.confirmed_deleted_ids.borrow_mut().clear();
     }
 
     #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -916,6 +948,34 @@ fn extract_peeked_server_delete(job: &ServerDeleteJob) -> Option<PeekedPeerServe
     })
 }
 
+pub(super) fn upgrade_job_for_confirmed_deleted(job: &mut ServerDeleteJob) {
+    let is_live_or_iso = matches!(
+        job.target,
+        super::attachments::DeleteJobTarget::LiveContact(_)
+            | super::attachments::DeleteJobTarget::IsolatedContact(_)
+    );
+    match &mut job.kind {
+        super::attachments::ServerDeleteKind::DropLocalOnly {
+            clear_scope,
+            needs_note_gone,
+            relay_deleted,
+        } => {
+            if !*relay_deleted && is_live_or_iso {
+                *needs_note_gone = true;
+            }
+            *clear_scope = super::attachments::DurableClearScope::All;
+            *relay_deleted = true;
+        }
+        _ => {
+            job.kind = super::attachments::ServerDeleteKind::DropLocalOnly {
+                clear_scope: super::attachments::DurableClearScope::All,
+                needs_note_gone: is_live_or_iso,
+                relay_deleted: true,
+            };
+        }
+    }
+}
+
 pub(super) fn upgrade_pending_server_deletes_in(
     map_cell: &RefCell<HashMap<(PublicKey, [u8; 16]), ServerDeleteJob>>,
     target_id: &[u8; 16],
@@ -925,32 +985,21 @@ pub(super) fn upgrade_pending_server_deletes_in(
         if id != target_id {
             continue;
         }
-        let is_live_or_iso = matches!(
-            job.target,
-            super::attachments::DeleteJobTarget::LiveContact(_)
-                | super::attachments::DeleteJobTarget::IsolatedContact(_)
-        );
-        match &mut job.kind {
-            super::attachments::ServerDeleteKind::DropLocalOnly {
-                clear_scope,
-                needs_note_gone,
-                relay_deleted,
-            } => {
-                if !*relay_deleted && is_live_or_iso {
-                    *needs_note_gone = true;
-                }
-                *clear_scope = super::attachments::DurableClearScope::All;
-                *relay_deleted = true;
-            }
-            _ => {
-                job.kind = super::attachments::ServerDeleteKind::DropLocalOnly {
-                    clear_scope: super::attachments::DurableClearScope::All,
-                    needs_note_gone: is_live_or_iso,
-                    relay_deleted: true,
-                };
-            }
-        }
+        upgrade_job_for_confirmed_deleted(job);
     }
+}
+
+pub(super) fn record_confirmed_deleted_in(
+    confirmed_deleted_ids: &RefCell<HashSet<[u8; 16]>>,
+    cancelled: &RefCell<HashSet<[u8; 16]>>,
+    server_completed: &RefCell<HashMap<[u8; 16], PublicKey>>,
+    pending_server_deletes: &RefCell<HashMap<(PublicKey, [u8; 16]), ServerDeleteJob>>,
+    id: [u8; 16],
+) {
+    confirmed_deleted_ids.borrow_mut().insert(id);
+    cancelled.borrow_mut().insert(id);
+    server_completed.borrow_mut().remove(&id);
+    upgrade_pending_server_deletes_in(pending_server_deletes, &id);
 }
 
 pub(super) fn insert_pending_server_delete_into(
@@ -2524,75 +2573,66 @@ impl OpenChatState {
                 continue;
             };
             if let Some(contact) = contact {
-                if entry.content.is_some() {
-                    let view = contact.message_at(*index, entry.clone(), server_now);
-                    let next_discriminant = std::mem::discriminant(&view.body);
-                    let is_synthetic_empty_remote = matches!(
-                        &view.body,
-                        Body::Remote(r) if r.pointer.name.is_empty() && r.pointer.size == 0
-                    );
-                    if next_discriminant != signals.body_discriminant
-                        && !(signals.remote_body.is_none() && is_synthetic_empty_remote)
-                    {
-                        let delivery_signal = if view.outgoing {
-                            if let Some(sig) = signals.delivery {
-                                if sig.get_untracked() != view.delivery {
-                                    sig.set(view.delivery);
-                                }
-                                Some(sig)
-                            } else {
-                                Some(RwSignal::new(view.delivery))
+                let view = contact.message_at(*index, entry.clone(), server_now);
+                let next_discriminant = std::mem::discriminant(&view.body);
+                let is_synthetic_empty_remote = matches!(
+                    &view.body,
+                    Body::Remote(r) if r.pointer.name.is_empty() && r.pointer.size == 0
+                );
+                if next_discriminant != signals.body_discriminant
+                    && !(signals.remote_body.is_none() && is_synthetic_empty_remote)
+                {
+                    let delivery_signal = if view.outgoing {
+                        if let Some(sig) = signals.delivery {
+                            if sig.get_untracked() != view.delivery {
+                                sig.set(view.delivery);
                             }
+                            Some(sig)
                         } else {
-                            None
-                        };
-                        let remote_body_signal = matches!(view.body, Body::Remote(_))
-                            .then(|| RwSignal::new(view.body.clone()));
-                        let row = MessageRow {
-                            index: view.index,
-                            place: view.place,
-                            outgoing: view.outgoing,
-                            at: view.at,
-                            body: view.body,
-                            delivery: view.delivery,
-                            delivery_signal,
-                            remote_body_signal,
-                        };
-                        let old = std::mem::replace(signals, RowSignals::from_row(&row));
-                        // Dispose only signals that were NOT reused on `row`.
-                        disposed_signals.push(RowSignals {
-                            place: old.place,
-                            body_discriminant: old.body_discriminant,
-                            delivery: if delivery_signal.is_some() {
-                                None
-                            } else {
-                                old.delivery
-                            },
-                            remote_body: old.remote_body,
-                        });
-                        replaced_rows.push(row);
-                        continue;
-                    }
-                    if entry.outgoing
-                        && let Some(sig) = signals.delivery
-                    {
-                        let next_delivery = view.delivery;
-                        if sig.get_untracked() != next_delivery {
-                            sig.set(next_delivery);
+                            Some(RwSignal::new(view.delivery))
                         }
-                    }
-                    if let Some(sig) = signals.remote_body
-                        && sig.with_untracked(|current| *current != view.body)
-                    {
-                        sig.set(view.body);
-                    }
-                } else if entry.outgoing
+                    } else {
+                        None
+                    };
+                    let remote_body_signal = matches!(view.body, Body::Remote(_))
+                        .then(|| RwSignal::new(view.body.clone()));
+                    let row = MessageRow {
+                        index: view.index,
+                        place: view.place,
+                        outgoing: view.outgoing,
+                        at: view.at,
+                        body: view.body,
+                        delivery: view.delivery,
+                        delivery_signal,
+                        remote_body_signal,
+                    };
+                    let old = std::mem::replace(signals, RowSignals::from_row(&row));
+                    // Dispose only signals that were NOT reused on `row`.
+                    disposed_signals.push(RowSignals {
+                        place: old.place,
+                        body_discriminant: old.body_discriminant,
+                        delivery: if delivery_signal.is_some() {
+                            None
+                        } else {
+                            old.delivery
+                        },
+                        remote_body: old.remote_body,
+                    });
+                    replaced_rows.push(row);
+                    continue;
+                }
+                if entry.outgoing
                     && let Some(sig) = signals.delivery
                 {
-                    let next_delivery = entry.delivery();
+                    let next_delivery = view.delivery;
                     if sig.get_untracked() != next_delivery {
                         sig.set(next_delivery);
                     }
+                }
+                if let Some(sig) = signals.remote_body
+                    && sig.with_untracked(|current| *current != view.body)
+                {
+                    sig.set(view.body);
                 }
             } else if entry.outgoing
                 && let Some(sig) = signals.delivery
