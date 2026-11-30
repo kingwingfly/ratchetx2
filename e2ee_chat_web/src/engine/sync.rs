@@ -1713,15 +1713,29 @@ impl<V: VaultStore> Engine<V> {
         };
         let loop3_pending_unconditional_ids =
             self.uploads.pending_server_delete_unconditional_ids();
-        for mut detached in self.uploads.take_detached_server_deletes() {
-            if !self.is_live(vgen) {
-                return false;
-            }
+        let mut detached_batch = self.uploads.take_detached_server_deletes();
+        let _in_flight_detached_guard = scopeguard::guard((), |()| {
+            self.uploads.clear_in_flight_detached_server_deletes();
+        });
+        for detached in &mut detached_batch {
             if detached.kind.is_conditional()
                 && (loop3_unconditional_ids.contains(&detached.id)
                     || loop3_pending_unconditional_ids.contains(&detached.id))
             {
                 detached.kind.upgrade_to_unconditional();
+            }
+        }
+        // R58-P2-5: Keep drained Loop-3 detached delete intent and credentials visible while
+        // awaiting RPCs so concurrent conditional tag-25 clear guards and `delete_inner` never drop
+        // unconditional detached deletes.
+        self.uploads
+            .record_in_flight_detached_server_deletes(&detached_batch);
+        for mut detached in detached_batch {
+            let _item_detached_in_flight = scopeguard::guard(detached.id, |id| {
+                self.uploads.finish_in_flight_detached_server_delete(&id);
+            });
+            if !self.is_live(vgen) {
+                return false;
             }
             if let Some((rk, rt)) = delete_report.refused_creds_by_id.get(&detached.id)
                 && !super::attachments::trim_detached_server_delete_past_rejected(
