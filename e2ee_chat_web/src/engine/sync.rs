@@ -1149,16 +1149,21 @@ impl<V: VaultStore> Engine<V> {
                 Vec<zeroize::Zeroizing<[u8; session::attachment::KEY_LENGTH]>>,
             ),
         >;
-        let mut durable_deletes: PeerDeleteJobs = {
+        let (mut durable_deletes, loop2_unconditional_ids): (
+            PeerDeleteJobs,
+            std::collections::HashSet<[u8; 16]>,
+        ) = {
             let guard = self.lock_inner().await;
             if !self.is_live(vgen) {
                 return false;
             }
             let mut out = Vec::new();
+            let mut has_unconditional_id: std::collections::HashSet<[u8; 16]> =
+                self.uploads.detached_server_delete_unconditional_ids();
+            has_unconditional_id.extend(self.uploads.pending_server_delete_unconditional_ids());
             if let Some(inner) = guard.as_ref() {
-                let mut has_unconditional_id: std::collections::HashSet<[u8; 16]> =
-                    std::collections::HashSet::new();
-                let mut pooled_creds_by_id: PooledCredsMap = std::collections::HashMap::new();
+                let mut pooled_creds_by_id: PooledCredsMap =
+                    self.uploads.detached_server_delete_creds();
                 for del in &inner.state.pending_attachment_deletes {
                     let Ok(id) = <[u8; 16]>::try_from(del.id.as_slice()) else {
                         continue;
@@ -1534,8 +1539,16 @@ impl<V: VaultStore> Engine<V> {
                     }
                 }
             }
-            out
+            (out, has_unconditional_id)
         };
+        if !durable_deletes.is_empty() {
+            let mut job_refs: Vec<&mut super::attachments::ServerDeleteJob> =
+                durable_deletes.iter_mut().map(|(_, job)| job).collect();
+            self.uploads.normalize_server_delete_jobs_with_detached(
+                &loop2_unconditional_ids,
+                &mut job_refs,
+            );
+        }
         durable_deletes.sort_by_key(|(_, job)| {
             (
                 is_local_only_kind(&job.kind),

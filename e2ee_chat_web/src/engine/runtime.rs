@@ -44,6 +44,14 @@ pub(super) struct PendingCancelRollback {
 
 type PendingGoneKey = (PublicKey, u64, [u8; 16]);
 
+pub(super) type PooledDeleteCreds = HashMap<
+    [u8; 16],
+    (
+        Vec<zeroize::Zeroizing<[u8; session::attachment::TOKEN_LENGTH]>>,
+        Vec<zeroize::Zeroizing<[u8; session::attachment::KEY_LENGTH]>>,
+    ),
+>;
+
 /// Active attachment upload state: local plaintext file handles, in-flight upload task IDs, and
 /// cancelled upload IDs.
 pub(super) type PendingServerDeletesHandle =
@@ -827,6 +835,55 @@ impl UploadRegistry {
             .filter(|job| !job.kind.is_local_only() && !job.kind.is_conditional())
             .map(|job| job.id)
             .collect()
+    }
+
+    pub(super) fn detached_server_delete_unconditional_ids(&self) -> HashSet<[u8; 16]> {
+        self.detached_server_deletes
+            .borrow()
+            .iter()
+            .filter(|(_, job)| !job.kind.is_conditional())
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    pub(super) fn detached_server_delete_creds(&self) -> PooledDeleteCreds {
+        let mut out = PooledDeleteCreds::new();
+        for (id, job) in self.detached_server_deletes.borrow().iter() {
+            let (tokens, keys) = out.entry(*id).or_default();
+            match &job.kind {
+                super::attachments::DetachedServerDeleteKind::CancelUpload(upload)
+                | super::attachments::DetachedServerDeleteKind::CancelUploadIfIncomplete(upload) => {
+                    super::attachments::push_unique_upload_token(
+                        tokens,
+                        zeroize::Zeroizing::new(*upload.token()),
+                    );
+                    super::attachments::push_unique_delete_key(
+                        keys,
+                        zeroize::Zeroizing::new(*upload.key()),
+                    );
+                }
+                super::attachments::DetachedServerDeleteKind::CancelUploadToken(upload)
+                | super::attachments::DetachedServerDeleteKind::CancelUploadTokenIfIncomplete(
+                    upload,
+                ) => {
+                    super::attachments::push_unique_upload_token(
+                        tokens,
+                        zeroize::Zeroizing::new(*upload.token()),
+                    );
+                }
+                super::attachments::DetachedServerDeleteKind::DeleteCompleted(key)
+                | super::attachments::DetachedServerDeleteKind::DeleteCompletedIfIncomplete(key) => {
+                    super::attachments::push_unique_delete_key(keys, key.clone());
+                }
+            }
+            for tok in &job.fallback_upload_tokens {
+                super::attachments::push_unique_upload_token(tokens, tok.clone());
+            }
+            for key in &job.fallback_delete_keys {
+                super::attachments::push_unique_delete_key(keys, key.clone());
+            }
+        }
+        out
     }
 
     pub(super) fn finish_in_flight_pending_server_delete(&self, peer: &PublicKey, id: &[u8; 16]) {
@@ -2618,17 +2675,23 @@ impl OpenChatState {
             if let Some(contact) = contact {
                 let view = contact.message_at(*index, entry.clone(), server_now);
                 let next_discriminant = std::mem::discriminant(&view.body);
-                // R55-P3-2: Treat `Body::Remote` as a synthetic recovery placeholder ONLY when
-                // its relay pointer is incomplete (`id.len() != 16 || key.len() != 32`); allow an
-                // authoritative unnamed zero-byte attachment with a valid 16B id + 32B key to
-                // replace `Body::Unknown`.
+                // R55-P3-2 + R56-P3-2: Treat `Body::Remote` as a synthetic recovery placeholder
+                // when its relay pointer is incomplete (`id.len() != 16 || key.len() != 32`) OR
+                // when it matches a recovery-fabricated empty failed tombstone (`name == ""`,
+                // `size == 0`, `mime == ""`, `expires == 0`, `clock == 0`, `Delivery::Failed`);
+                // allow authoritative unnamed zero-byte attachments through to replace
+                // `Body::Unknown`.
                 let is_synthetic_empty_remote = matches!(
                     &view.body,
                     Body::Remote(r)
                         if r.pointer.name.is_empty()
                             && r.pointer.size == 0
                             && (r.pointer.id.len() != 16
-                                || r.pointer.key.len() != session::attachment::KEY_LENGTH)
+                                || r.pointer.key.len() != session::attachment::KEY_LENGTH
+                                || (r.pointer.mime.is_empty()
+                                    && r.pointer.expires == 0
+                                    && r.clock == 0
+                                    && view.delivery == Delivery::Failed))
                 );
                 if next_discriminant != signals.body_discriminant
                     && !(signals.remote_body.is_none() && is_synthetic_empty_remote)

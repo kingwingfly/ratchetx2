@@ -610,6 +610,10 @@ impl<V: VaultStore> Engine<V> {
                                     };
                                     let mut hist = Vec::new();
                                     let mut new_awaiting = None;
+                                    // R56-P2-12: Preserve `OutgoingRecord` when a colliding
+                                    // sibling still shares `idx` (`has_remaining_at_idx`), while
+                                    // still running digest-verified `was_dispatched` history and
+                                    // `Awaiting` preservation so late receipts can settle it.
                                     let outbox_deletes: Vec<(
                                         PublicKey,
                                         u64,
@@ -617,108 +621,105 @@ impl<V: VaultStore> Engine<V> {
                                     )> = if has_remaining_at_idx {
                                         Vec::new()
                                     } else {
-                                        // R55-P2-9 + R55-P2-10: Use async `entry_matches_outbox_item`
-                                        // so file-backed (`entry.file > 0`) rows verify their
-                                        // digest before mutation; and when `dispatched && !sealed`,
-                                        // preserve delivery (never mark `Failed`) and record
-                                        // `Awaiting` for `outgoing_clock > 0` so late receipts can
-                                        // still settle history.
-                                        if was_dispatched || non_att {
-                                            match inner.vault.entry(peer, idx).await {
-                                                Ok(Some(entry)) => {
-                                                    let mut entry_guard =
-                                                        crate::vault::ZeroizingHistoryEntry::new(
-                                                            entry,
-                                                        );
-                                                    let entry_matches = match entry_guard.as_ref() {
-                                                        Some(e) if non_att => inner
+                                        vec![(*peer, idx, None)]
+                                    };
+                                    // R55-P2-9 + R55-P2-10 + R56-P2-12: Use async
+                                    // `entry_matches_outbox_item` so file-backed (`entry.file > 0`)
+                                    // rows verify their digest before mutation; and when
+                                    // `dispatched && !sealed`, preserve delivery (never mark
+                                    // `Failed`) and record `Awaiting` for `outgoing_clock > 0` so
+                                    // late receipts can still settle history even when another
+                                    // outbox row shares `idx`.
+                                    if was_dispatched || (!has_remaining_at_idx && non_att) {
+                                        match inner.vault.entry(peer, idx).await {
+                                            Ok(Some(entry)) => {
+                                                let mut entry_guard =
+                                                    crate::vault::ZeroizingHistoryEntry::new(entry);
+                                                let entry_matches = match entry_guard.as_ref() {
+                                                    Some(e) if non_att => inner
+                                                        .entry_matches_outbox_item(
+                                                            peer,
+                                                            idx,
+                                                            e,
+                                                            &[],
+                                                            false,
+                                                            true,
+                                                            &expected_digest,
+                                                            was_dispatched,
+                                                        )
+                                                        .await
+                                                        .map_err(|err| describe(&err))?,
+                                                    Some(e) => {
+                                                        inner
                                                             .entry_matches_outbox_item(
                                                                 peer,
                                                                 idx,
                                                                 e,
-                                                                &[],
-                                                                false,
+                                                                &outgoing_att_id,
                                                                 true,
+                                                                false,
                                                                 &expected_digest,
-                                                                was_dispatched,
+                                                                true,
                                                             )
                                                             .await
-                                                            .map_err(|err| describe(&err))?,
-                                                        Some(e) => {
-                                                            inner
+                                                            .map_err(|err| describe(&err))?
+                                                            || inner
                                                                 .entry_matches_outbox_item(
                                                                     peer,
                                                                     idx,
                                                                     e,
                                                                     &outgoing_att_id,
-                                                                    true,
+                                                                    false,
                                                                     false,
                                                                     &expected_digest,
                                                                     true,
                                                                 )
                                                                 .await
                                                                 .map_err(|err| describe(&err))?
-                                                                || inner
-                                                                    .entry_matches_outbox_item(
-                                                                        peer,
-                                                                        idx,
-                                                                        e,
-                                                                        &outgoing_att_id,
-                                                                        false,
-                                                                        false,
-                                                                        &expected_digest,
-                                                                        true,
-                                                                    )
-                                                                    .await
-                                                                    .map_err(|err| describe(&err))?
-                                                        }
-                                                        None => false,
-                                                    };
-                                                    if entry_matches
-                                                        && let Some(mut taken) = entry_guard.take()
-                                                    {
-                                                        if was_dispatched {
-                                                            let was_pending = taken.delivery()
-                                                                == Delivery::Pending;
-                                                            if outgoing_clock > 0 {
-                                                                if taken.place == 0 {
-                                                                    taken.place = outgoing_clock;
-                                                                }
-                                                                let content = taken
-                                                                    .content
-                                                                    .get_or_insert_default();
-                                                                if content.clock == 0 {
-                                                                    content.clock = outgoing_clock;
-                                                                }
-                                                                if was_pending && !already_awaiting
-                                                                {
-                                                                    let attachment = matches!(
-                                                                        content.kind,
-                                                                        Some(Kind::Attachment(_))
-                                                                    );
-                                                                    new_awaiting = Some(Awaiting {
-                                                                        place: outgoing_clock,
-                                                                        history_index: idx,
-                                                                        read: false,
-                                                                        attachment,
-                                                                        content_digest:
-                                                                            expected_digest.clone(),
-                                                                    });
-                                                                }
-                                                            }
-                                                        } else {
-                                                            taken.set_delivery(Delivery::Failed);
-                                                        }
-                                                        hist.push((idx, taken));
                                                     }
+                                                    None => false,
+                                                };
+                                                if entry_matches
+                                                    && let Some(mut taken) = entry_guard.take()
+                                                {
+                                                    if was_dispatched {
+                                                        let was_pending =
+                                                            taken.delivery() == Delivery::Pending;
+                                                        if outgoing_clock > 0 {
+                                                            if taken.place == 0 {
+                                                                taken.place = outgoing_clock;
+                                                            }
+                                                            let content = taken
+                                                                .content
+                                                                .get_or_insert_default();
+                                                            if content.clock == 0 {
+                                                                content.clock = outgoing_clock;
+                                                            }
+                                                            if was_pending && !already_awaiting {
+                                                                let attachment = matches!(
+                                                                    content.kind,
+                                                                    Some(Kind::Attachment(_))
+                                                                );
+                                                                new_awaiting = Some(Awaiting {
+                                                                    place: outgoing_clock,
+                                                                    history_index: idx,
+                                                                    read: false,
+                                                                    attachment,
+                                                                    content_digest: expected_digest
+                                                                        .clone(),
+                                                                });
+                                                            }
+                                                        }
+                                                    } else {
+                                                        taken.set_delivery(Delivery::Failed);
+                                                    }
+                                                    hist.push((idx, taken));
                                                 }
-                                                Ok(None) | Err(crate::vault::Error::Corrupt(_)) => {
-                                                }
-                                                Err(e) => return Err(describe(&e)),
                                             }
+                                            Ok(None) | Err(crate::vault::Error::Corrupt(_)) => {}
+                                            Err(e) => return Err(describe(&e)),
                                         }
-                                        vec![(*peer, idx, None)]
-                                    };
+                                    }
                                     if (!hist.is_empty() || new_awaiting.is_some())
                                         && let Some(contact) = inner.contact(peer)
                                     {
@@ -1225,11 +1226,14 @@ impl<V: VaultStore> Engine<V> {
                                                             if !self.is_live(vgen) {
                                                                 return Ok(false);
                                                             }
-                                                            // R18-P2-7: Clear any stale paused UI
-                                                            // card and cached file handle left by
-                                                            // an earlier failed `forget_upload`.
+                                                            // R18-P2-7 + R56-P2-4: Clear any stale
+                                                            // paused UI card and peer-scoped
+                                                            // completion/file state left by an earlier
+                                                            // failed `forget_upload`.
                                                             self.uploads
-                                                                .clear_server_completed(&att_id);
+                                                                .clear_server_completed_for_peer(
+                                                                    peer, &att_id,
+                                                                );
                                                             self.uploads.clear_paused_for_sign_in(
                                                                 peer, &att_id,
                                                             );
@@ -1289,6 +1293,8 @@ impl<V: VaultStore> Engine<V> {
                                                             initial_del_key,
                                                             initial_upload_token,
                                                             pending.name.clone(),
+                                                            pending.mime.clone(),
+                                                            pending.size,
                                                             &mut server_deletes,
                                                         )
                                                         .await
@@ -1400,6 +1406,8 @@ impl<V: VaultStore> Engine<V> {
                                                     None,
                                                     None,
                                                     String::new(),
+                                                    String::new(),
+                                                    0,
                                                     &mut server_deletes,
                                                 )
                                                 .await
@@ -3384,6 +3392,8 @@ impl<V: VaultStore> Engine<V> {
                 initial_del_key,
                 initial_upload_token,
                 name,
+                String::new(),
+                0,
                 server_deletes,
             )
             .await?
@@ -3406,6 +3416,8 @@ impl<V: VaultStore> Engine<V> {
         initial_del_key: Option<zeroize::Zeroizing<[u8; session::attachment::KEY_LENGTH]>>,
         initial_upload_token: Option<zeroize::Zeroizing<[u8; session::attachment::TOKEN_LENGTH]>>,
         mut name: String,
+        mut mime: String,
+        mut size: u64,
         server_deletes: &mut Vec<ServerDeleteJob>,
     ) -> Result<Option<bool>, String> {
         // R50-P2-11: Select `expected_digest` strictly from a matching undispatched attachment row
@@ -3516,6 +3528,36 @@ impl<V: VaultStore> Engine<V> {
                 name = ptr.name.clone();
             }
         }
+        if mime.is_empty() {
+            if let Some(ref ptr) = recovered_pointer
+                && !ptr.mime.is_empty()
+            {
+                mime = ptr.mime.clone();
+            } else if let Some(ref ptr) = history_ptr
+                && !ptr.mime.is_empty()
+            {
+                mime = ptr.mime.clone();
+            } else if let Some(ref ptr) = outgoing_ptr
+                && !ptr.mime.is_empty()
+            {
+                mime = ptr.mime.clone();
+            }
+        }
+        if size == 0 {
+            if let Some(ref ptr) = recovered_pointer
+                && ptr.size > 0
+            {
+                size = ptr.size;
+            } else if let Some(ref ptr) = history_ptr
+                && ptr.size > 0
+            {
+                size = ptr.size;
+            } else if let Some(ref ptr) = outgoing_ptr
+                && ptr.size > 0
+            {
+                size = ptr.size;
+            }
+        }
         let mut fallback_delete_keys: Vec<
             zeroize::Zeroizing<[u8; session::attachment::KEY_LENGTH]>,
         > = Vec::new();
@@ -3533,11 +3575,12 @@ impl<V: VaultStore> Engine<V> {
                 fallback_delete_keys.push(cand);
             }
         }
-        // R36-P2-5 + R37-P2-5 + R42-P3-3 + R43-P2-3: When we recovered a delete key OR 16-byte
-        // upload token for server cleanup, keep the upload checkpoint in IndexedDB, stage all
-        // recovered credentials durably in tag 25, AND persist any recovered `AttachmentPointer`
-        // into the failed `HistoryEntry` so deleting `OutgoingRecord` never loses the sole working
-        // credential across reload if the relay returns 503.
+        // R36-P2-5 + R37-P2-5 + R42-P3-3 + R43-P2-3 + R56-P3-2: When we recovered a delete key OR
+        // 16-byte upload token for server cleanup, keep the upload checkpoint in IndexedDB, stage
+        // all recovered credentials durably in tag 25, AND persist any recovered
+        // `AttachmentPointer` (carrying known `PendingUpload` size/mime/name) into the failed
+        // `HistoryEntry` so deleting `OutgoingRecord` never loses the sole working credential
+        // across reload if the relay returns 503.
         let forget_now = del_key.is_none() && initial_upload_token.is_none();
         if !forget_now
             && recovered_pointer.is_none()
@@ -3546,9 +3589,9 @@ impl<V: VaultStore> Engine<V> {
             recovered_pointer = Some(crate::content::AttachmentPointer {
                 id: att_id.to_vec(),
                 key: key.to_vec(),
-                size: 0,
+                size,
                 name: name.clone(),
-                mime: String::new(),
+                mime,
                 expires: 0,
             });
         }
@@ -7534,7 +7577,7 @@ impl<V: VaultStore> Inner<V> {
                             })
                 });
             let mut preserved_unsealed_pos: Option<usize> = None;
-            let mut preserved_unsealed_att_id: Option<[u8; 16]> = None;
+            let mut preserved_unsealed_att: Option<([u8; 16], u64)> = None;
             if verified_kind_meta.is_none()
                 && !entry_marked_gone
                 && expected.len() == 32
@@ -7554,7 +7597,7 @@ impl<V: VaultStore> Inner<V> {
                                         let expired = ptr.expires > 0 && ptr.expires <= server_now;
                                         let gone = effective_gone.contains(&att_id);
                                         if !expired && !gone {
-                                            preserved_unsealed_att_id = Some(att_id);
+                                            preserved_unsealed_att = Some((att_id, ptr.expires));
                                             true
                                         } else {
                                             false
@@ -7576,8 +7619,15 @@ impl<V: VaultStore> Inner<V> {
                 }
             }
             if let Some(keep_pos) = preserved_unsealed_pos {
-                if let Some(att_id) = preserved_unsealed_att_id {
+                if let Some((att_id, ptr_exp)) = preserved_unsealed_att {
                     preserved_attachment_ids.insert(att_id);
+                    // R56-P3-1: Backfill `attachment_id` and `ptr.expires` on Phase-1 preserved
+                    // unsealed legacy empty-ID rows too.
+                    if existing_rows[keep_pos].attachment_id.is_none() {
+                        outcome
+                            .legacy_id_backfills
+                            .insert(keep_pos, (att_id.to_vec(), ptr_exp));
+                    }
                 }
                 for pos in matching_existing_positions {
                     if pos == keep_pos {
@@ -7784,11 +7834,9 @@ impl<V: VaultStore> Inner<V> {
                 }
             }
         }
-        let has_dropped_cleanup = !outcome.dropped_attachment_ids.is_empty()
-            || !outcome.gone_attachment_ids.is_empty()
-            || !outcome.dropped_non_gone_attachments.is_empty()
-            || !outcome.dropped_history_writes.is_empty();
-        if !legacy_unsealed_candidates.is_empty() && has_dropped_cleanup {
+        // R56-P3-1: Always scan surviving legacy empty-ID rows (even when no other row was dropped
+        // in this rebuild) so `attachment_id` and `attachment_expires` backfill consistently.
+        if !legacy_unsealed_candidates.is_empty() {
             for (row_pos, h_idx, expected_digest) in legacy_unsealed_candidates {
                 match self.vault.outgoing(peer, h_idx).await {
                     Ok(rec) => {
@@ -7815,7 +7863,7 @@ impl<V: VaultStore> Inner<V> {
                 }
             }
         }
-        if !legacy_sealed_candidates.is_empty() && has_dropped_cleanup {
+        if !legacy_sealed_candidates.is_empty() {
             for (row_pos, h_idx, expected_digest) in legacy_sealed_candidates {
                 let entry_guard = match entries.get(&h_idx) {
                     Some(e) => Some(crate::vault::ZeroizingHistoryEntry::new(e.clone())),
@@ -8453,10 +8501,13 @@ impl RequeueOutcome {
                 && let Some((id, ptr_exp)) = self.legacy_id_backfills.get(&cur_pos)
             {
                 outgoing.attachment_id = id.clone();
-                outgoing.attachment_expires = Some(match outgoing.attachment_expires {
-                    Some(existing) => super::combine_attachment_expiry(existing, *ptr_exp),
-                    None => *ptr_exp,
-                });
+                // R56-P2-13: Preserve an existing authenticated `Some(T)` on
+                // `outgoing.attachment_expires` (matching `sealed_updates` above) so a zero
+                // pointer expiry can never overwrite `Some(T)` to `Some(0)` and disable
+                // dispatch-time expiry enforcement.
+                if outgoing.attachment_expires.is_none() {
+                    outgoing.attachment_expires = Some(*ptr_exp);
+                }
             }
             true
         });
