@@ -1028,6 +1028,7 @@ impl<V: VaultStore> Engine<V> {
                     clear_scope: super::attachments::DurableClearScope::ConditionalOnly,
                     needs_note_gone: false,
                     relay_deleted: false,
+                    passive_404: false,
                 };
             } else if !is_local_only_kind(&job.kind)
                 && delete_report.should_skip_relay_rpc(&job.id, is_conditional_kind(&job.kind))
@@ -1587,6 +1588,7 @@ impl<V: VaultStore> Engine<V> {
                     clear_scope: super::attachments::DurableClearScope::ConditionalOnly,
                     needs_note_gone: false,
                     relay_deleted: false,
+                    passive_404: false,
                 };
                 true
             } else {
@@ -1805,13 +1807,24 @@ impl<V: VaultStore> Engine<V> {
                 }
                 let mut jobs = Vec::new();
                 if let Some(inner) = guard.as_ref() {
-                    let has_unconditional_id: std::collections::HashSet<[u8; 16]> = inner
+                    let mut has_unconditional_id: std::collections::HashSet<[u8; 16]> = inner
                         .state
                         .pending_attachment_deletes
                         .iter()
                         .filter(|d| !d.only_if_incomplete)
                         .filter_map(|d| <[u8; 16]>::try_from(d.id.as_slice()).ok())
                         .collect();
+                    // R57-P2-9: Also protect conditional tag-25 rows from post-Loop-3 clearing
+                    // when ANY in-memory queue (`detached_server_deletes`, `pending_server_deletes`,
+                    // or `in_flight_pending_server_deletes`) still holds unconditional intent.
+                    has_unconditional_id
+                        .extend(self.uploads.detached_server_delete_unconditional_ids());
+                    has_unconditional_id
+                        .extend(self.uploads.pending_server_delete_unconditional_ids());
+                    has_unconditional_id.extend(
+                        self.uploads
+                            .in_flight_pending_server_delete_unconditional_ids(),
+                    );
                     for del in &inner.state.pending_attachment_deletes {
                         let Ok(id) = <[u8; 16]>::try_from(del.id.as_slice()) else {
                             continue;

@@ -57,6 +57,11 @@ pub(super) type PooledDeleteCreds = HashMap<
 pub(super) type PendingServerDeletesHandle =
     Rc<RefCell<HashMap<(PublicKey, [u8; 16]), ServerDeleteJob>>>;
 
+pub(super) type InFlightPendingServerDeletesHandle =
+    Rc<RefCell<HashMap<(PublicKey, [u8; 16]), PeekedPeerServerDelete>>>;
+
+pub(super) type ServerCompletedHandle = Rc<RefCell<HashMap<[u8; 16], HashSet<PublicKey>>>>;
+
 /// Credential + scope snapshot of a pending or in-flight relay delete job (`R49-P2-1`, `R50-P2-2`,
 /// `R50-P2-3`), used by `delete_inner` to pre-resolve fallback keys and durably persist peerless
 /// tag-25 rows inside `forget_peer` even while `sync()` Loop 1 is concurrently awaiting RPCs.
@@ -95,11 +100,12 @@ pub(super) struct UploadRegistry {
     /// tie-breaking in `waiting_slot_matches_upload_with` / `slot_conflicts_with_waiting_upload_with`
     /// remains consistent across retries (`R45-P2-5`).
     pending_cancellations: RefCell<HashMap<(PublicKey, [u8; 16]), bool>>,
-    /// Uploads whose final `PutChunk` succeeded on the server (`R20-P2-4`, `R21-P2-6`, `R21-P2-8`),
-    /// keyed by attachment ID to its peer, so a subsequent local chunk-cache or `forget_upload`
-    /// storage failure never causes `delete_inner` to cancel an already-complete attachment for
-    /// the recipient, while `delete_inner` can still retain delete keys if explicitly cancelled.
-    server_completed: Rc<RefCell<HashMap<[u8; 16], PublicKey>>>,
+    /// Uploads whose final `PutChunk` succeeded on the server (`R20-P2-4`, `R21-P2-6`, `R21-P2-8`,
+    /// `R57-P2-3`), keyed by attachment ID to its set of completing peers, so a subsequent local
+    /// chunk-cache or `forget_upload` storage failure never causes `delete_inner` to cancel an
+    /// already-complete attachment for the recipient, and Peer B clearing a colliding ID never
+    /// wipes Peer A's completion record.
+    server_completed: ServerCompletedHandle,
     /// Attachments confirmed deleted/missing on the server whose local `HistoryEntry.gone = true`
     /// save failed transiently (`R20-P2-8`), keyed by `(peer, conversation_gen, id)`. The `bool`
     /// value records whether a confirmed server deletion authorized clearing durable tag 25 once
@@ -140,10 +146,10 @@ pub(super) struct UploadRegistry {
     /// never strands relay blobs or IDB checkpoints (`R36-P2-5`, `R49-P3-3`).
     pending_server_deletes: PendingServerDeletesHandle,
     /// Relay-RPC delete snapshots currently drained by `sync()` Loop 1 while awaiting network or
-    /// IDB I/O (`R50-P2-2`), kept visible to `peek_peer_pending_server_deletes` so concurrent
-    /// `delete_inner` / `forget_peer` never loses memory-only relay deletes across reload.
-    in_flight_pending_server_deletes:
-        RefCell<HashMap<(PublicKey, [u8; 16]), PeekedPeerServerDelete>>,
+    /// IDB I/O (`R50-P2-2`), kept visible to `peek_peer_pending_server_deletes` and conditional
+    /// tag-25 clear guards (`R57-P2-9`) so concurrent `delete_inner` / `forget_peer` / conditional
+    /// clears never drop memory-only relay deletes.
+    in_flight_pending_server_deletes: InFlightPendingServerDeletesHandle,
     /// Peerless, filename-free in-memory relay deletion retries for already-deleted (or
     /// deleted-and-recreated) chats (`R37-P2-6`), keyed strictly by attachment ID so retries
     /// execute outside `Engine::inner` with zero vault/peer touches and wipe on teardown.
@@ -274,7 +280,7 @@ impl UploadRegistry {
         self.cancelled.clone()
     }
 
-    pub(super) fn server_completed_handle(&self) -> Rc<RefCell<HashMap<[u8; 16], PublicKey>>> {
+    pub(super) fn server_completed_handle(&self) -> ServerCompletedHandle {
         self.server_completed.clone()
     }
 
@@ -434,11 +440,18 @@ impl UploadRegistry {
     }
 
     pub(super) fn mark_server_completed(&self, peer: PublicKey, id: [u8; 16]) {
-        self.server_completed.borrow_mut().insert(id, peer);
+        self.server_completed
+            .borrow_mut()
+            .entry(id)
+            .or_default()
+            .insert(peer);
     }
 
     pub(super) fn is_server_completed(&self, id: &[u8; 16]) -> bool {
-        self.server_completed.borrow().contains_key(id)
+        self.server_completed
+            .borrow()
+            .get(id)
+            .is_some_and(|peers| !peers.is_empty())
     }
 
     pub(super) fn clear_server_completed(&self, id: &[u8; 16]) {
@@ -447,8 +460,11 @@ impl UploadRegistry {
 
     pub(super) fn clear_server_completed_for_peer(&self, peer: &PublicKey, id: &[u8; 16]) {
         let mut map = self.server_completed.borrow_mut();
-        if map.get(id) == Some(peer) {
-            map.remove(id);
+        if let Some(peers) = map.get_mut(id) {
+            peers.remove(peer);
+            if peers.is_empty() {
+                map.remove(id);
+            }
         }
     }
 
@@ -456,7 +472,7 @@ impl UploadRegistry {
         self.server_completed
             .borrow()
             .iter()
-            .filter_map(|(id, p)| (p == peer).then_some(*id))
+            .filter_map(|(id, peers)| peers.contains(peer).then_some(*id))
             .collect()
     }
 
@@ -688,18 +704,21 @@ impl UploadRegistry {
                 clear_scope,
                 needs_note_gone,
                 relay_deleted,
+                passive_404,
             } => {
                 if !*relay_deleted && is_live_or_iso {
                     *needs_note_gone = true;
                 }
                 *clear_scope = super::attachments::DurableClearScope::All;
                 *relay_deleted = true;
+                *passive_404 = false;
             }
             _ => {
                 job.kind = super::attachments::ServerDeleteKind::DropLocalOnly {
                     clear_scope: super::attachments::DurableClearScope::All,
                     needs_note_gone: is_live_or_iso,
                     relay_deleted: true,
+                    passive_404: false,
                 };
             }
         }
@@ -728,6 +747,34 @@ impl UploadRegistry {
 
     pub(super) fn pending_server_deletes_handle(&self) -> PendingServerDeletesHandle {
         self.pending_server_deletes.clone()
+    }
+
+    pub(super) fn in_flight_pending_server_deletes_handle(
+        &self,
+    ) -> InFlightPendingServerDeletesHandle {
+        self.in_flight_pending_server_deletes.clone()
+    }
+
+    /// Return attachment IDs of queued `DropLocalOnly { clear_scope: All, relay_deleted: true }`
+    /// jobs for `peer` (`R57-P2-8`), so `delete_inner` commits cross-peer `deleted_attachments`
+    /// tombstones atomically inside `forget_peer` instead of relying solely on a volatile retry.
+    pub(super) fn peek_peer_drop_local_confirmed_ids(&self, peer: &PublicKey) -> Vec<[u8; 16]> {
+        self.pending_server_deletes
+            .borrow()
+            .iter()
+            .filter_map(|((p, _), job)| {
+                (p == peer
+                    && matches!(
+                        job.kind,
+                        super::attachments::ServerDeleteKind::DropLocalOnly {
+                            clear_scope: super::attachments::DurableClearScope::All,
+                            relay_deleted: true,
+                            ..
+                        }
+                    ))
+                .then_some(job.id)
+            })
+            .collect()
     }
 
     /// Snapshot credentials, `history_index`, and conditional flag of every relay-RPC
@@ -843,6 +890,15 @@ impl UploadRegistry {
             .iter()
             .filter(|(_, job)| !job.kind.is_conditional())
             .map(|(id, _)| *id)
+            .collect()
+    }
+
+    pub(super) fn in_flight_pending_server_delete_unconditional_ids(&self) -> HashSet<[u8; 16]> {
+        self.in_flight_pending_server_deletes
+            .borrow()
+            .values()
+            .filter(|snap| !snap.only_if_incomplete)
+            .map(|snap| snap.id)
             .collect()
     }
 
@@ -1059,18 +1115,21 @@ pub(super) fn upgrade_job_for_confirmed_deleted(job: &mut ServerDeleteJob) {
             clear_scope,
             needs_note_gone,
             relay_deleted,
+            passive_404,
         } => {
             if !*relay_deleted && is_live_or_iso {
                 *needs_note_gone = true;
             }
             *clear_scope = super::attachments::DurableClearScope::All;
             *relay_deleted = true;
+            *passive_404 = false;
         }
         _ => {
             job.kind = super::attachments::ServerDeleteKind::DropLocalOnly {
                 clear_scope: super::attachments::DurableClearScope::All,
                 needs_note_gone: is_live_or_iso,
                 relay_deleted: true,
+                passive_404: false,
             };
         }
     }
@@ -1092,7 +1151,7 @@ pub(super) fn upgrade_pending_server_deletes_in(
 pub(super) fn record_confirmed_deleted_in(
     confirmed_deleted_ids: &RefCell<HashSet<[u8; 16]>>,
     cancelled: &RefCell<HashSet<[u8; 16]>>,
-    server_completed: &RefCell<HashMap<[u8; 16], PublicKey>>,
+    server_completed: &RefCell<HashMap<[u8; 16], HashSet<PublicKey>>>,
     pending_server_deletes: &RefCell<HashMap<(PublicKey, [u8; 16]), ServerDeleteJob>>,
     id: [u8; 16],
 ) {
@@ -1182,19 +1241,25 @@ pub(super) fn insert_pending_server_delete_into(
                     clear_scope: prev_clear,
                     needs_note_gone: prev_gone,
                     relay_deleted: prev_deleted,
+                    passive_404: prev_passive,
                 },
                 ServerDeleteKind::DropLocalOnly {
                     clear_scope,
                     needs_note_gone,
                     relay_deleted,
+                    passive_404,
                 },
             ) = (&prev.kind, &mut job.kind)
             {
-                // R50-P2-1: Monotonically merge `DurableClearScope` (`None < ConditionalOnly < All`)
-                // so a passive `None` retry merged with `ConditionalOnly` never escalates to `All`.
+                // R50-P2-1 + R57-P2-12: Monotonically merge `DurableClearScope`
+                // (`None < ConditionalOnly < All`) so a passive `None` retry merged with
+                // `ConditionalOnly` never escalates to `All`, keeping `passive_404` set only while
+                // `clear_scope == None`.
                 *clear_scope = (*clear_scope).max(*prev_clear);
                 *needs_note_gone |= *prev_gone;
                 *relay_deleted |= *prev_deleted;
+                *passive_404 = (*passive_404 || *prev_passive)
+                    && *clear_scope == super::attachments::DurableClearScope::None;
             }
             absorb_kind_credentials(
                 prev.kind,
@@ -2675,27 +2740,7 @@ impl OpenChatState {
             if let Some(contact) = contact {
                 let view = contact.message_at(*index, entry.clone(), server_now);
                 let next_discriminant = std::mem::discriminant(&view.body);
-                // R55-P3-2 + R56-P3-2: Treat `Body::Remote` as a synthetic recovery placeholder
-                // when its relay pointer is incomplete (`id.len() != 16 || key.len() != 32`) OR
-                // when it matches a recovery-fabricated empty failed tombstone (`name == ""`,
-                // `size == 0`, `mime == ""`, `expires == 0`, `clock == 0`, `Delivery::Failed`);
-                // allow authoritative unnamed zero-byte attachments through to replace
-                // `Body::Unknown`.
-                let is_synthetic_empty_remote = matches!(
-                    &view.body,
-                    Body::Remote(r)
-                        if r.pointer.name.is_empty()
-                            && r.pointer.size == 0
-                            && (r.pointer.id.len() != 16
-                                || r.pointer.key.len() != session::attachment::KEY_LENGTH
-                                || (r.pointer.mime.is_empty()
-                                    && r.pointer.expires == 0
-                                    && r.clock == 0
-                                    && view.delivery == Delivery::Failed))
-                );
-                if next_discriminant != signals.body_discriminant
-                    && !(signals.remote_body.is_none() && is_synthetic_empty_remote)
-                {
+                if next_discriminant != signals.body_discriminant {
                     let delivery_signal = if view.outgoing {
                         if let Some(sig) = signals.delivery {
                             if sig.get_untracked() != view.delivery {

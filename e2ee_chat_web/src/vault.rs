@@ -1997,6 +1997,12 @@ pub struct HistoryEntry {
     /// delivers the receipt on replay/open without repeating receipts once queued.
     #[prost(bool, tag = "11")]
     pub downloaded_notified: bool,
+    /// Whether this entry's empty attachment pointer was synthesized by local recovery (missing,
+    /// corrupt, or kindless history tombstoning, `R57-P3-3`), so `Contact::message_at` renders it
+    /// consistently as `Body::Unknown` on both incremental updates and chat reopen without
+    /// misclassifying authoritative unnamed zero-byte attachments.
+    #[prost(bool, tag = "12")]
+    pub synthetic_attachment_placeholder: bool,
 }
 
 impl HistoryEntry {

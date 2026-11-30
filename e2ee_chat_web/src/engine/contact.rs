@@ -971,16 +971,24 @@ impl Contact {
                 Some(Kind::Hello(hello)) => Body::Hello(super::sanitize_shared_name(&hello.name)),
                 Some(Kind::Deleted(_)) => Body::Deleted,
                 Some(Kind::Attachment(pointer)) => {
-                    let gone = entry.gone
-                        || self.is_attachment_deleted(&pointer.id)
-                        || (pointer.expires > 0 && pointer.expires <= server_now);
-                    Body::Remote(RemoteFile {
-                        peer: self.peer,
-                        index,
-                        pointer,
-                        clock,
-                        gone,
-                    })
+                    if entry.synthetic_attachment_placeholder
+                        && pointer.name.is_empty()
+                        && pointer.size == 0
+                        && pointer.mime.is_empty()
+                    {
+                        Body::Unknown
+                    } else {
+                        let gone = entry.gone
+                            || self.is_attachment_deleted(&pointer.id)
+                            || (pointer.expires > 0 && pointer.expires <= server_now);
+                        Body::Remote(RemoteFile {
+                            peer: self.peer,
+                            index,
+                            pointer,
+                            clock,
+                            gone,
+                        })
+                    }
                 }
                 Some(Kind::Contact(contact)) => match contact.key.as_slice().try_into() {
                     Ok(key) => Body::Contact(crate::state::SharedContact {

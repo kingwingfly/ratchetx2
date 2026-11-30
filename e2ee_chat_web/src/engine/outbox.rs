@@ -440,8 +440,9 @@ impl<V: VaultStore> Engine<V> {
                                     let saved_pending_deletes =
                                         inner.state.pending_attachment_deletes.clone();
                                     let mut credentials_retained = true;
-                                    if let Ok(att_id) =
-                                        <[u8; 16]>::try_from(cancel_rb.pending.id.as_slice())
+                                    if cancel_rb.pending.has_started_state()
+                                        && let Ok(att_id) =
+                                            <[u8; 16]>::try_from(cancel_rb.pending.id.as_slice())
                                     {
                                         credentials_retained = inner
                                             .stage_pending_attachment_delete_with_token(
@@ -1318,57 +1319,76 @@ impl<V: VaultStore> Engine<V> {
                                             }
                                         }
                                         Ok(None) | Err(crate::vault::Error::Corrupt(_)) => {
-                                            // R15-P2-6 + R16-P2-6: Check completion via fallible
-                                            // size + `chunks_kept` lookups so transient storage
-                                            // errors never fail a completed upload.
-                                            let size = match inner
-                                                .attachment_size_for_outbox(
-                                                    peer,
-                                                    outgoing.history_index,
-                                                    &att_id,
-                                                    outgoing.sealed,
-                                                )
-                                                .await
+                                            // R15-P2-6 + R16-P2-6 + R57-P2-4: Short-circuit on
+                                            // `is_server_completed` first, then check completion
+                                            // via fallible size + `chunks_kept` lookups so
+                                            // transient storage errors or missing chunk counts
+                                            // never fail a completed upload.
+                                            let is_complete = if self
+                                                .uploads
+                                                .is_server_completed(&att_id)
                                             {
-                                                _ if !self.is_live(vgen) => return Ok(false),
-                                                Ok(size) => size,
-                                                Err(e) => {
-                                                    result = Err(describe(&e));
-                                                    step = NextPush::Done;
-                                                    break;
-                                                }
-                                            };
-                                            let is_complete = if let Some(size) = size {
-                                                let total_chunks =
-                                                    session::attachment::chunk_count(size);
-                                                let kept = match inner
-                                                    .vault
-                                                    .chunks_kept(peer, &att_id)
+                                                true
+                                            } else {
+                                                let size = match inner
+                                                    .attachment_size_for_outbox(
+                                                        peer,
+                                                        outgoing.history_index,
+                                                        &att_id,
+                                                        outgoing.sealed,
+                                                    )
                                                     .await
                                                 {
                                                     _ if !self.is_live(vgen) => return Ok(false),
-                                                    Ok(n) => u64::from(n),
+                                                    Ok(size) => size,
                                                     Err(e) => {
                                                         result = Err(describe(&e));
                                                         step = NextPush::Done;
                                                         break;
                                                     }
                                                 };
-                                                u64::from(cp.uploaded) >= total_chunks
-                                                    || kept >= total_chunks
-                                            } else {
-                                                false
+                                                if let Some(size) = size {
+                                                    let total_chunks =
+                                                        session::attachment::chunk_count(size);
+                                                    let kept = match inner
+                                                        .vault
+                                                        .chunks_kept(peer, &att_id)
+                                                        .await
+                                                    {
+                                                        _ if !self.is_live(vgen) => {
+                                                            return Ok(false);
+                                                        }
+                                                        Ok(n) => u64::from(n),
+                                                        Err(e) => {
+                                                            result = Err(describe(&e));
+                                                            step = NextPush::Done;
+                                                            break;
+                                                        }
+                                                    };
+                                                    u64::from(cp.uploaded) >= total_chunks
+                                                        || kept >= total_chunks
+                                                } else {
+                                                    false
+                                                }
                                             };
                                             if is_complete {
-                                                // R16-P1-2: Propagate `forget_upload` errors so
-                                                // persistent write failures release locks instead
-                                                // of busy-looping on this head.
+                                                // R16-P1-2 + R57-P2-4: Propagate `forget_upload`
+                                                // errors so persistent write failures release locks
+                                                // instead of busy-looping on this head, and clear
+                                                // peer completion/sign-in state on success.
                                                 match inner.vault.forget_upload(peer, &att_id).await
                                                 {
                                                     Ok(()) => {
                                                         if !self.is_live(vgen) {
                                                             return Ok(false);
                                                         }
+                                                        self.uploads
+                                                            .clear_server_completed_for_peer(
+                                                                peer, &att_id,
+                                                            );
+                                                        self.uploads.clear_paused_for_sign_in(
+                                                            peer, &att_id,
+                                                        );
                                                         self.remove_attachment_caches(
                                                             peer, &att_id,
                                                         );
@@ -1377,6 +1397,7 @@ impl<V: VaultStore> Engine<V> {
                                                                 !(u.peer == *peer && u.id == att_id)
                                                             })
                                                         });
+                                                        self.reconcile_waiting_upload_flags(inner);
                                                         changed = true;
                                                         continue;
                                                     }
@@ -1560,10 +1581,10 @@ impl<V: VaultStore> Engine<V> {
                             }
                             let already_deleted_on_server = first_dispatch_entry_gone
                                 || first_dispatch_att_id.is_some_and(|id| {
-                                    inner
-                                        .contacts
-                                        .iter()
-                                        .any(|c| c.peer == *peer && c.is_attachment_deleted(&id))
+                                    self.uploads.is_confirmed_deleted(&id)
+                                        || inner.contacts.iter().any(|c| {
+                                            c.peer == *peer && c.is_attachment_deleted(&id)
+                                        })
                                 });
                             // R51-P1-1: Only defer to a pending in-memory `cancel_upload` while the
                             // attachment is NOT already durably marked deleted (`entry.gone` /
@@ -3575,20 +3596,19 @@ impl<V: VaultStore> Engine<V> {
                 fallback_delete_keys.push(cand);
             }
         }
-        // R36-P2-5 + R37-P2-5 + R42-P3-3 + R43-P2-3 + R56-P3-2: When we recovered a delete key OR
-        // 16-byte upload token for server cleanup, keep the upload checkpoint in IndexedDB, stage
-        // all recovered credentials durably in tag 25, AND persist any recovered
-        // `AttachmentPointer` (carrying known `PendingUpload` size/mime/name) into the failed
-        // `HistoryEntry` so deleting `OutgoingRecord` never loses the sole working credential
-        // across reload if the relay returns 503.
+        // R36-P2-5 + R37-P2-5 + R42-P3-3 + R43-P2-3 + R56-P3-2 + R57-P3-2: When we recovered a
+        // delete key OR 16-byte upload token for server cleanup, keep the upload checkpoint in
+        // IndexedDB and stage all recovered credentials durably in tag 25. Construct
+        // `recovered_pointer` whenever we have a delete key OR any known display metadata
+        // (`name`, `mime`, `size`) so token-only recovery still preserves known attachment
+        // metadata in the failed `HistoryEntry`.
         let forget_now = del_key.is_none() && initial_upload_token.is_none();
-        if !forget_now
-            && recovered_pointer.is_none()
-            && let Some(ref key) = del_key
+        if recovered_pointer.is_none()
+            && (del_key.is_some() || !name.is_empty() || !mime.is_empty() || size > 0)
         {
             recovered_pointer = Some(crate::content::AttachmentPointer {
                 id: att_id.to_vec(),
-                key: key.to_vec(),
+                key: del_key.as_ref().map(|k| k.to_vec()).unwrap_or_default(),
                 size,
                 name: name.clone(),
                 mime,
@@ -4257,14 +4277,26 @@ impl<V: VaultStore> Engine<V> {
         if let Some(id) = att_id
             && settled
         {
-            // R24-P2-2 + R50-P2-12: Mark cancelled only when the targeted outbox row was actually
-            // removed (or no row existed at `idx`) so a non-removed head is never left wedged.
-            self.uploads.mark_cancelled(id);
-            self.uploads.clear_server_completed(&id);
+            // R24-P2-2 + R50-P2-12 + R57-P2-1: Mark cancelled only when the targeted outbox row
+            // was actually removed (or no row existed at `idx`), and scope cancellation,
+            // server-completion clearing, and UI eviction to `(peer, id)` unless confirmed global
+            // relay deletion already occurred so client-local expiry or passive 404 never kills
+            // another peer's same-ID waiting upload or live card.
+            if self.uploads.is_confirmed_deleted(&id) {
+                self.uploads.mark_cancelled(id);
+                self.uploads.clear_server_completed(&id);
+                self.ui
+                    .uploads
+                    .update(|uploads| uploads.retain(|u| u.id != id));
+            } else {
+                self.uploads.mark_peer_cancelled(*peer, id);
+                self.uploads.clear_server_completed_for_peer(peer, &id);
+                self.uploads.clear_paused_for_sign_in(peer, &id);
+                self.ui
+                    .uploads
+                    .update(|uploads| uploads.retain(|u| !(u.peer == *peer && u.id == id)));
+            }
             self.remove_attachment_caches(peer, &id);
-            self.ui
-                .uploads
-                .update(|uploads| uploads.retain(|u| u.id != id));
         }
         if !changed.is_empty() {
             self.show_changes(inner, peer, &changed);
@@ -7594,7 +7626,15 @@ impl<V: VaultStore> Inner<V> {
                             let sendable = match kind.as_ref().and_then(|k| k.as_ref()) {
                                 Some(Kind::Attachment(ptr)) => {
                                     if let Ok(att_id) = <[u8; 16]>::try_from(ptr.id.as_slice()) {
-                                        let expired = ptr.expires > 0 && ptr.expires <= server_now;
+                                        // R57-P2-14: Prefer authenticated `Outgoing.attachment_expires`
+                                        // over `ptr.expires` so a zero pointer expiry cannot
+                                        // bypass an expired authenticated row expiry.
+                                        let expired = match existing_rows[unsealed_pos]
+                                            .attachment_expires
+                                        {
+                                            Some(exp) => exp > 0 && exp <= server_now,
+                                            None => ptr.expires > 0 && ptr.expires <= server_now,
+                                        };
                                         let gone = effective_gone.contains(&att_id);
                                         if !expired && !gone {
                                             preserved_unsealed_att = Some((att_id, ptr.expires));
@@ -7643,6 +7683,20 @@ impl<V: VaultStore> Inner<V> {
                 }
                 continue;
             }
+            // R57-P2-14: Carry any authenticated `attachment_expires` from positively matched
+            // existing outbox rows into `stage_item` (taking the earliest positive expiry if
+            // multiple matched rows exist) so splicing a replacement row never replaces
+            // authenticated `Some(T)` with `Some(0)` from `ptr.expires == 0`.
+            let mut matched_row_expires: Option<u64> = None;
+            for &pos in &matching_existing_positions {
+                if let Some(exp) = existing_rows[pos].attachment_expires {
+                    matched_row_expires = Some(match matched_row_expires {
+                        Some(cur) if cur > 0 && exp > 0 => cur.min(exp),
+                        Some(cur) if cur > 0 => cur,
+                        _ => exp,
+                    });
+                }
+            }
             let staged = outcome.stage_item(
                 peer,
                 index,
@@ -7657,7 +7711,7 @@ impl<V: VaultStore> Inner<V> {
                 &effective_gone,
                 server_now,
                 None,
-                None,
+                matched_row_expires,
                 idx_non_attachment,
                 idx_awaiting_attachment,
             )?;
@@ -8090,7 +8144,7 @@ fn entry_matches_expected_attachment_id(
     awaits_upload: bool,
     non_attachment: bool,
     expected_digest: &[u8],
-    _verify_non_attachment_digest: bool,
+    strict_attachment_digest: bool,
 ) -> bool {
     if !entry.outgoing {
         return false;
@@ -8102,7 +8156,11 @@ fn entry_matches_expected_attachment_id(
                 if (ptr.id.is_empty()
                     && (expected_digest.len() != 32
                         || crate::vault::content_kind_digest_of(kind) == expected_digest))
-                    || (raw_att_id.len() == 16 && ptr.id.as_slice() == raw_att_id)
+                    || (raw_att_id.len() == 16
+                        && ptr.id.as_slice() == raw_att_id
+                        && (!strict_attachment_digest
+                            || expected_digest.len() != 32
+                            || crate::vault::content_kind_digest_of(kind) == expected_digest))
         );
     }
     if non_attachment {
@@ -8139,7 +8197,11 @@ fn entry_matches_expected_attachment_id(
     }
     matches!(
         entry.content.as_ref().and_then(|c| c.kind.as_ref()),
-        Some(Kind::Attachment(ptr)) if ptr.id.as_slice() == raw_att_id
+        Some(kind @ Kind::Attachment(ptr))
+            if ptr.id.as_slice() == raw_att_id
+                && (!strict_attachment_digest
+                    || expected_digest.len() != 32
+                    || crate::vault::content_kind_digest_of(kind) == expected_digest)
     )
 }
 
@@ -8301,7 +8363,11 @@ impl RequeueOutcome {
                     Kind::Attachment(ptr) => (
                         (!ptr.id.is_empty()).then(|| ptr.id.clone()),
                         false,
-                        Some(ptr.expires),
+                        Some(match outbox_att_expires {
+                            Some(exp) if exp > 0 && ptr.expires == 0 => exp,
+                            Some(exp) if exp > 0 && ptr.expires > 0 => exp.min(ptr.expires),
+                            _ => ptr.expires,
+                        }),
                     ),
                     _ => (None, true, None),
                 };
@@ -8420,6 +8486,7 @@ impl RequeueOutcome {
                     outgoing: true,
                     at: now(),
                     gone: is_gone_attachment,
+                    synthetic_attachment_placeholder: content.is_some(),
                     content,
                     ..HistoryEntry::default()
                 };
@@ -8563,12 +8630,24 @@ impl<V: VaultStore> Engine<V> {
             });
         }
         for &att_id in &outcome.gone_attachment_ids {
-            self.uploads.mark_cancelled(att_id);
-            self.uploads.clear_server_completed(&att_id);
+            // R57-P2-1: Scope gone-attachment requeue cleanup to `(peer, att_id)` unless confirmed
+            // global relay deletion already occurred so client-local expiry or a peer-scoped
+            // passive 404 never kills another peer's same-ID waiting upload or live card.
+            if self.uploads.is_confirmed_deleted(&att_id) {
+                self.uploads.mark_cancelled(att_id);
+                self.uploads.clear_server_completed(&att_id);
+                self.ui
+                    .uploads
+                    .update(|uploads| uploads.retain(|u| u.id != att_id));
+            } else {
+                self.uploads.mark_peer_cancelled(*peer, att_id);
+                self.uploads.clear_server_completed_for_peer(peer, &att_id);
+                self.uploads.clear_paused_for_sign_in(peer, &att_id);
+                self.ui
+                    .uploads
+                    .update(|uploads| uploads.retain(|u| !(u.peer == *peer && u.id == att_id)));
+            }
             self.remove_attachment_caches(peer, &att_id);
-            self.ui
-                .uploads
-                .update(|uploads| uploads.retain(|u| u.id != att_id));
             if self.is_live(vgen) {
                 let _ = inner.vault.forget_upload(peer, &att_id).await;
             }
