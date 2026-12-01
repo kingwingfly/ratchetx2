@@ -190,18 +190,21 @@ pub(super) fn checkpoint_matches_outbox(
     if o.non_attachment {
         return false;
     }
-    if !o.attachment_id.is_empty() {
+    if o.awaits_upload {
+        return cp.upload_state == crate::vault::UPLOAD_STATE_WAITING
+            && (o.attachment_id.as_slice() == cp_id.as_slice()
+                || (o.attachment_id.is_empty() && cp.history_index == o.history_index));
+    }
+    if cp.upload_state == crate::vault::UPLOAD_STATE_WAITING {
+        return false;
+    }
+    if o.attachment_id.len() == 16 {
         return o.attachment_id.as_slice() == cp_id.as_slice();
     }
-    match cp.upload_state {
-        crate::vault::UPLOAD_STATE_WAITING => {
-            o.awaits_upload && o.history_index == cp.history_index
-        }
-        crate::vault::UPLOAD_STATE_ANNOUNCED => {
-            !o.awaits_upload && o.history_index == cp.history_index
-        }
-        _ => false,
-    }
+    // R63-P1-6: Non-waiting rows with empty or malformed (`len() != 16`) `attachment_id` match
+    // an `UPLOAD_STATE_ANNOUNCED` checkpoint at `o.history_index` so `flush` runs
+    // `slot_conflicts_with_started_upload` before transmitting.
+    cp.upload_state == crate::vault::UPLOAD_STATE_ANNOUNCED && cp.history_index == o.history_index
 }
 
 /// `name`, trimmed, unless it is longer than [`NAME_MAX`].
@@ -1600,6 +1603,33 @@ impl Engine<Vault> {
                         return false;
                     }
                     let pending_id = <[u8; 16]>::try_from(pending.id.as_slice()).ok();
+                    // R63-P1-2: Durable `forget_only` marker (all relay credentials permanently
+                    // `Protocol`-refused, awaiting atomic local erasure) prevents resurrecting a
+                    // cancelled upload as resumable across reload.
+                    if let Some(id) = pending_id
+                        && inner.has_durable_forget_only_upload(&peer, &id)
+                    {
+                        let saved_dels = inner.state.pending_attachment_deletes.clone();
+                        inner.remove_durable_forget_only_rows(&peer, &id);
+                        if inner
+                            .promote_upload_with(&peer, &id, None, &[], &[])
+                            .await
+                            .is_err()
+                        {
+                            inner.state.pending_attachment_deletes = saved_dels;
+                            restore_incomplete = true;
+                        }
+                        if !self.is_live(vgen) {
+                            return false;
+                        }
+                        if cancelled() {
+                            drop(inner);
+                            self.abort_cancelled_unlock(vgen).await;
+                            return false;
+                        }
+                        skip_orphan_uploads.insert((peer, id));
+                        continue;
+                    }
                     // Done, but left behind, as forgetting it failed (or tab closed after
                     // keeping the final chunk before `forget_upload` committed).
                     // R17-P2-3: Never swallow transient `chunks_kept` or `forget_upload` errors;
@@ -1841,6 +1871,27 @@ impl Engine<Vault> {
                         continue;
                     };
                     if present_uploads.contains(&(cp_peer, cp_id)) {
+                        continue;
+                    }
+                    if inner.has_durable_forget_only_upload(&cp_peer, &cp_id) {
+                        let saved_dels = inner.state.pending_attachment_deletes.clone();
+                        inner.remove_durable_forget_only_rows(&cp_peer, &cp_id);
+                        if inner
+                            .promote_upload_with(&cp_peer, &cp_id, None, &[], &[])
+                            .await
+                            .is_err()
+                        {
+                            inner.state.pending_attachment_deletes = saved_dels;
+                            restore_incomplete = true;
+                        }
+                        if !self.is_live(vgen) {
+                            return false;
+                        }
+                        if cancelled() {
+                            drop(inner);
+                            self.abort_cancelled_unlock(vgen).await;
+                            return false;
+                        }
                         continue;
                     }
                     // R15-P2-5: Only classify `Ok(None)` or `Err(Error::Corrupt(_))` as an
@@ -2686,6 +2737,22 @@ impl<V: VaultStore> Engine<V> {
                     continue;
                 }
                 let chunks = attachment::chunk_count(pending.size);
+                // R63-P1-2: Complete durable `forget_only` erasure atomically instead of showing
+                // a resumable upload card for an already-exhausted cancellation.
+                if inner.has_durable_forget_only_upload(&peer, &id) {
+                    let saved_dels = inner.state.pending_attachment_deletes.clone();
+                    inner.remove_durable_forget_only_rows(&peer, &id);
+                    if let Err(e) = inner.promote_upload_with(&peer, &id, None, &[], &[]).await {
+                        inner.state.pending_attachment_deletes = saved_dels;
+                        first_err.get_or_insert_with(|| describe(&e));
+                        restore_incomplete = true;
+                    }
+                    if !self.is_live(vgen) {
+                        return Ok(());
+                    }
+                    present_uploads.insert((peer, id));
+                    continue;
+                }
                 if pending.has_started_state() {
                     // R34-P2-4 + R35-P2-1 + R35-P2-5 + R37-P2-5: Check permanent
                     // `Delivery::Failed` / `gone` for ALL started (`STARTED` or `ANNOUNCED`)
@@ -2961,7 +3028,7 @@ impl<V: VaultStore> Engine<V> {
                 .state
                 .pending_attachment_deletes
                 .iter()
-                .filter(|d| !d.only_if_incomplete)
+                .filter(|d| !d.forget_only && !d.only_if_incomplete)
                 .filter_map(|d| <[u8; 16]>::try_from(d.id.as_slice()).ok())
                 .collect();
             (
@@ -3073,7 +3140,8 @@ impl<V: VaultStore> Engine<V> {
                     return Ok(());
                 };
                 for d in &inner.state.pending_attachment_deletes {
-                    if !d.only_if_incomplete
+                    if !d.forget_only
+                        && !d.only_if_incomplete
                         && let Ok(id) = <[u8; 16]>::try_from(d.id.as_slice())
                     {
                         durable_unconditional_ids.insert(id);
@@ -3108,6 +3176,22 @@ impl<V: VaultStore> Engine<V> {
                             restore_incomplete = true;
                             continue;
                         }
+                    }
+                    if inner.has_durable_forget_only_upload(&cp_peer, &cp_id) {
+                        let saved_dels = inner.state.pending_attachment_deletes.clone();
+                        inner.remove_durable_forget_only_rows(&cp_peer, &cp_id);
+                        if let Err(e) = inner
+                            .promote_upload_with(&cp_peer, &cp_id, None, &[], &[])
+                            .await
+                        {
+                            inner.state.pending_attachment_deletes = saved_dels;
+                            first_err.get_or_insert_with(|| describe(&e));
+                            restore_incomplete = true;
+                        }
+                        if !self.is_live(vgen) {
+                            return Ok(());
+                        }
+                        continue;
                     }
                     let mut outbox_match = match inner
                         .find_outbox_match_for_checkpoint_with(&cp_peer, &cp, &cp_id, |cid| {
@@ -4537,7 +4621,7 @@ impl<V: VaultStore> Engine<V> {
                 if !o.non_attachment
                     && (o.attachment_id.as_slice() == target_id.as_slice()
                         || (!o.awaits_upload
-                            && o.attachment_id.is_empty()
+                            && o.attachment_id.len() != 16
                             && (history_hint == Some(o.history_index)
                                 || cp.is_some_and(|cp| {
                                     cp.upload_state == crate::vault::UPLOAD_STATE_ANNOUNCED
@@ -4792,6 +4876,9 @@ impl<V: VaultStore> Engine<V> {
             Vec<zeroize::Zeroizing<[u8; session::attachment::TOKEN_LENGTH]>>,
         > = HashMap::new();
         for del in &inner.state.pending_attachment_deletes {
+            if del.forget_only {
+                continue;
+            }
             if let Ok(id) = <[u8; 16]>::try_from(del.id.as_slice()) {
                 if !del.only_if_incomplete {
                     explicit_cancel_ids.insert(id);
@@ -5930,7 +6017,8 @@ impl<V: VaultStore> Engine<V> {
             .collect();
         let mut history_hints_by_id: HashMap<[u8; 16], Option<u64>> = HashMap::new();
         for del in &inner.state.pending_attachment_deletes {
-            if del.peer.as_slice() == peer.as_slice()
+            if !del.forget_only
+                && del.peer.as_slice() == peer.as_slice()
                 && let Ok(id) = <[u8; 16]>::try_from(del.id.as_slice())
             {
                 pre_resolve_ids.insert(id);
@@ -6184,7 +6272,9 @@ impl<V: VaultStore> Engine<V> {
         let mut durable_peer_deletes: Vec<DurablePeerDelete> = Vec::new();
         for del in &mut state.pending_attachment_deletes {
             if del.peer.as_slice() == peer.as_slice() {
-                if let Ok(id) = <[u8; 16]>::try_from(del.id.as_slice()) {
+                if !del.forget_only
+                    && let Ok(id) = <[u8; 16]>::try_from(del.id.as_slice())
+                {
                     // R47-P2-5 + R47-P2-3: Seed freshly pre-resolved `HistoryEntry` /
                     // `OutgoingRecord` keys and any started `PendingUpload` credentials BEFORE
                     // tag-25 keys so a corrupt-length primary `del.key` OR a key that overflowed
@@ -6903,8 +6993,17 @@ impl<V: VaultStore> Engine<V> {
                         );
                     }
                 }
+                attachments::ServerDeleteKind::RecheckPendingCredentials {
+                    only_if_incomplete: false,
+                    ..
+                } => {
+                    explicit_cancel_ids.insert(job.id);
+                }
                 attachments::ServerDeleteKind::ForgetOnly
-                | attachments::ServerDeleteKind::RecheckPendingCredentials { .. } => {}
+                | attachments::ServerDeleteKind::RecheckPendingCredentials {
+                    only_if_incomplete: true,
+                    ..
+                } => {}
                 attachments::ServerDeleteKind::DropLocalOnly {
                     clear_scope,
                     relay_deleted,
@@ -8353,7 +8452,7 @@ impl<V: VaultStore> Inner<V> {
                     continue;
                 }
                 let matches = o.attachment_id.as_slice() == id.as_slice()
-                    || (o.attachment_id.is_empty() && !o.awaits_upload);
+                    || (o.attachment_id.len() != 16 && !o.awaits_upload);
                 if matches {
                     let digests = candidates_by_idx.entry(o.history_index).or_default();
                     if o.content_digest.len() == 32
@@ -8444,7 +8543,7 @@ impl<V: VaultStore> Inner<V> {
                             o.attachment_expires,
                         ));
                     }
-                } else if o.attachment_id.is_empty() && !o.awaits_upload {
+                } else if o.attachment_id.len() != 16 && !o.awaits_upload {
                     ptr_candidates.push((
                         o.history_index,
                         o.sealed,
@@ -9045,6 +9144,7 @@ impl<V: VaultStore> Inner<V> {
                 existing.history_index = history_index;
             }
             existing.only_if_incomplete &= only_if_incomplete;
+            existing.forget_only = false;
         } else {
             self.state
                 .pending_attachment_deletes
@@ -9069,20 +9169,19 @@ impl<V: VaultStore> Inner<V> {
                     },
                     extra_upload_tokens: Vec::new(),
                     only_if_incomplete,
+                    forget_only: false,
                 });
         }
         all_retained
     }
 
-    /// Whether `(peer, id)` has an active UNCONDITIONAL durable tag-25 `pending_attachment_deletes`
-    /// row for `peer`'s live or isolated conversation generation OR a peerless durable tag-25 row
-    /// (`d.peer.len() != 32`) targeting `id` (`R44-P2-10`, `R45-P2-7`, `R47-P2-2`, `R48-P2-2`,
     /// Whether `AppState.pending_attachment_deletes` holds ANY unconditional (`!only_if_incomplete`)
-    /// relay-delete row for `id` (`R48-P2-2`, `R49-P2-1`, `R52-P2-3`). Because relay attachment
-    /// blobs are keyed globally by `id` and `sync()` Loop 2 unconditionally deletes every
-    /// `!only_if_incomplete` row across all peers/peerless entries, pre-dispatch and orphan-delete
-    /// checks must treat any unconditional tag-25 row for `id` as active delete intent, while
-    /// conditional `only_if_incomplete` rows never assert unconditional deletion intent.
+    /// relay-delete row for `id` (`R48-P2-2`, `R49-P2-1`, `R52-P2-3`, excluding `forget_only`
+    /// local-erasure markers, `R63-P1-2`). Because relay attachment blobs are keyed globally by
+    /// `id` and `sync()` Loop 2 unconditionally deletes every `!only_if_incomplete` row across all
+    /// peers/peerless entries, pre-dispatch and orphan-delete checks must treat any unconditional
+    /// tag-25 row for `id` as active delete intent, while conditional `only_if_incomplete` rows
+    /// never assert unconditional deletion intent.
     pub(super) fn has_durable_pending_attachment_delete(
         &self,
         _peer: &PublicKey,
@@ -9091,12 +9190,13 @@ impl<V: VaultStore> Inner<V> {
         self.state
             .pending_attachment_deletes
             .iter()
-            .any(|d| d.id.as_slice() == id.as_slice() && !d.only_if_incomplete)
+            .any(|d| d.id.as_slice() == id.as_slice() && !d.only_if_incomplete && !d.forget_only)
     }
 
-    /// Whether `AppState.pending_attachment_deletes` holds ANY durable tag-25 row (either
-    /// unconditional or conditional `only_if_incomplete`) for `id`, used for retaining
-    /// `PendingUpload` credentials until Loop 2 settles (`R59-P2-3`).
+    /// Whether `AppState.pending_attachment_deletes` holds ANY active relay-delete durable tag-25
+    /// row (either unconditional or conditional `only_if_incomplete`, excluding `forget_only`
+    /// local-erasure markers) for `id`, used for retaining `PendingUpload` credentials until Loop 2
+    /// settles (`R59-P2-3`, `R63-P1-2`).
     pub(super) fn has_any_durable_pending_attachment_delete(
         &self,
         _peer: &PublicKey,
@@ -9105,7 +9205,104 @@ impl<V: VaultStore> Inner<V> {
         self.state
             .pending_attachment_deletes
             .iter()
-            .any(|d| d.id.as_slice() == id.as_slice())
+            .any(|d| d.id.as_slice() == id.as_slice() && !d.forget_only)
+    }
+
+    /// Whether `(peer, id)` holds a durable `forget_only` local-erasure marker for `peer`'s
+    /// current live or isolated conversation generation (`R63-P1-2`).
+    pub(super) fn has_durable_forget_only_upload(&self, peer: &PublicKey, id: &[u8; 16]) -> bool {
+        let cur_gen = self
+            .contacts
+            .iter()
+            .find(|c| c.peer == *peer)
+            .map(|c| c.state.conversation_gen)
+            .or_else(|| {
+                self.isolated_contacts
+                    .iter()
+                    .find(|c| c.peer.as_slice() == peer.as_slice())
+                    .map(|c| c.conversation_gen)
+            })
+            .unwrap_or(0);
+        self.state.pending_attachment_deletes.iter().any(|d| {
+            d.forget_only
+                && d.id.as_slice() == id.as_slice()
+                && d.peer.as_slice() == peer.as_slice()
+                && (d.conversation_gen == 0 || d.conversation_gen == cur_gen)
+        })
+    }
+
+    /// Remove durable `forget_only` markers for `(peer, id)` from `AppState` prior to atomic
+    /// `promote_upload_with(..., None, ...)` (`R63-P1-2`). Returns `true` if any row was removed.
+    pub(super) fn remove_durable_forget_only_rows(
+        &mut self,
+        peer: &PublicKey,
+        id: &[u8; 16],
+    ) -> bool {
+        let before = self.state.pending_attachment_deletes.len();
+        self.state.pending_attachment_deletes.retain(|d| {
+            !(d.forget_only
+                && d.id.as_slice() == id.as_slice()
+                && d.peer.as_slice() == peer.as_slice())
+        });
+        self.state.pending_attachment_deletes.len() != before
+    }
+
+    /// Record a credentialless durable `forget_only = true` marker in tag 25 for `(peer, id)` so a
+    /// transient local erase failure after permanent `Protocol` exhaustion never resurrects the
+    /// upload on reload and never repeats refused relay RPCs (`R63-P1-2`).
+    pub(super) fn stage_durable_forget_only_upload(
+        &mut self,
+        peer: &PublicKey,
+        id: [u8; 16],
+        history_index: Option<u64>,
+    ) {
+        const MAX_PENDING_ATTACHMENT_DELETES: usize = 256;
+        let conv_gen = self
+            .contacts
+            .iter()
+            .find(|c| c.peer == *peer)
+            .map(|c| c.state.conversation_gen)
+            .or_else(|| {
+                self.isolated_contacts
+                    .iter()
+                    .find(|c| c.peer.as_slice() == peer.as_slice())
+                    .map(|c| c.conversation_gen)
+            })
+            .unwrap_or(0);
+        if let Some(existing) = self.state.pending_attachment_deletes.iter_mut().find(|d| {
+            d.forget_only
+                && d.id.as_slice() == id.as_slice()
+                && d.peer.as_slice() == peer.as_slice()
+        }) {
+            existing.zeroize_secrets();
+            existing.key.clear();
+            existing.extra_keys.clear();
+            existing.upload_token.clear();
+            existing.extra_upload_tokens.clear();
+            if conv_gen != 0 || existing.peer.is_empty() {
+                existing.peer = peer.to_vec();
+                existing.conversation_gen = conv_gen;
+            }
+            if history_index.is_some() {
+                existing.history_index = history_index;
+            }
+            existing.forget_only = true;
+        } else if self.state.pending_attachment_deletes.len() < MAX_PENDING_ATTACHMENT_DELETES {
+            self.state
+                .pending_attachment_deletes
+                .push(crate::vault::PendingAttachmentDelete {
+                    id: id.to_vec(),
+                    key: Vec::new(),
+                    peer: peer.to_vec(),
+                    conversation_gen: conv_gen,
+                    history_index,
+                    extra_keys: Vec::new(),
+                    upload_token: Vec::new(),
+                    extra_upload_tokens: Vec::new(),
+                    only_if_incomplete: false,
+                    forget_only: true,
+                });
+        }
     }
 
     /// Whether `(peer, id)` has a durable deletion intent in either
@@ -9169,8 +9366,9 @@ impl<V: VaultStore> Inner<V> {
         // ALL tag-25 rows sharing `id`, definitively `Protocol`-refused keys/tokens are invalid
         // for EVERY row sharing `id` (even sibling peers), while preserving fallback credentials
         // and deleting exhausted rows remain strictly scoped to `(peer, only_conditional)`.
-        let matches_id =
-            |d: &crate::vault::PendingAttachmentDelete| d.id.as_slice() == id.as_slice();
+        let matches_id = |d: &crate::vault::PendingAttachmentDelete| {
+            !d.forget_only && d.id.as_slice() == id.as_slice()
+        };
         let in_scope = |d: &crate::vault::PendingAttachmentDelete| {
             matches_id(d)
                 && (!only_conditional || d.only_if_incomplete)
@@ -9336,7 +9534,7 @@ impl<V: VaultStore> Inner<V> {
         }
         if removed_unconditional {
             for d in &mut self.state.pending_attachment_deletes {
-                if d.id.as_slice() == id.as_slice() && d.only_if_incomplete {
+                if !d.forget_only && d.id.as_slice() == id.as_slice() && d.only_if_incomplete {
                     d.only_if_incomplete = false;
                     changed = true;
                 }
@@ -9360,8 +9558,8 @@ impl<V: VaultStore> Inner<V> {
         let mut has_explicit_match = false;
         let mut empty_id_candidates: Vec<(bool, Vec<u8>)> = Vec::new();
         let mut has_colliding_sibling = false;
-        if let Some(contact) = self.contacts.iter().find(|c| c.peer == *peer) {
-            for o in &contact.state.outbox {
+        let mut scan_outbox_slot = |outbox: &[crate::vault::Outgoing]| {
+            for o in outbox {
                 if o.history_index != idx {
                     continue;
                 }
@@ -9375,6 +9573,17 @@ impl<V: VaultStore> Inner<V> {
                 } else {
                     has_colliding_sibling = true;
                 }
+            }
+        };
+        if let Some(contact) = self.contacts.iter().find(|c| c.peer == *peer) {
+            scan_outbox_slot(&contact.state.outbox);
+        }
+        // R63-P2-3: Also inspect matching `isolated_contacts` so `started_upload_is_failed_or_gone`
+        // applies the same `OutgoingRecord` & `content_digest` conflict validation to isolated
+        // contacts as to live contacts.
+        for iso in &self.isolated_contacts {
+            if iso.peer.as_slice() == peer.as_slice() {
+                scan_outbox_slot(&iso.outbox);
             }
         }
         if has_explicit_match {
@@ -11178,6 +11387,7 @@ fn merge_peerless_pending_attachment_delete(
             upload_token: primary_tok,
             extra_upload_tokens,
             only_if_incomplete,
+            forget_only: false,
         });
         true
     }
@@ -11231,11 +11441,11 @@ fn normalize_server_delete_jobs_with_detached(
         Vec<zeroize::Zeroizing<[u8; session::attachment::KEY_LENGTH]>>,
     > = HashMap::new();
     for job in jobs.iter() {
+        if job.kind.has_unconditional_delete_intent() {
+            unconditional_ids.insert(job.id);
+        }
         if job.kind.is_local_only() {
             continue;
-        }
-        if !job.kind.is_conditional() {
-            unconditional_ids.insert(job.id);
         }
         let tokens = pooled_tokens.entry(job.id).or_default();
         let keys = pooled_keys.entry(job.id).or_default();
@@ -11315,12 +11525,12 @@ fn normalize_server_delete_jobs_with_detached(
         }
     }
     for job in jobs.iter_mut() {
-        if job.kind.is_local_only() {
-            continue;
-        }
         if job.kind.is_conditional() && unconditional_ids.contains(&job.id) {
             job.kind.upgrade_to_unconditional();
             upgraded_or_pooled_ids.insert(job.id);
+        }
+        if job.kind.is_local_only() {
+            continue;
         }
         let primary_tok: Option<[u8; session::attachment::TOKEN_LENGTH]> = match &job.kind {
             ServerDeleteKind::CancelUpload(u)
@@ -11386,7 +11596,7 @@ fn normalize_unlock_orphan_server_deletes(
 ) -> HashSet<[u8; 16]> {
     let durable_unconditional_ids: HashSet<[u8; 16]> = pending_deletes
         .iter()
-        .filter(|d| !d.only_if_incomplete)
+        .filter(|d| !d.forget_only && !d.only_if_incomplete)
         .filter_map(|d| <[u8; 16]>::try_from(d.id.as_slice()).ok())
         .collect();
     let upgraded_or_pooled_ids = {
@@ -11432,7 +11642,7 @@ impl PeerlessDeleteRuntime {
         self.pending_server_deletes
             .borrow()
             .values()
-            .any(|job| job.id == *id && !job.kind.is_local_only() && !job.kind.is_conditional())
+            .any(|job| job.id == *id && job.kind.has_unconditional_delete_intent())
             || self
                 .in_flight_pending_server_deletes
                 .borrow()
@@ -11589,7 +11799,7 @@ async fn clear_peerless_durable_delete_with_rt<V: VaultStore>(
             .state
             .pending_attachment_deletes
             .iter()
-            .any(|d| d.id.as_slice() == id.as_slice() && !d.only_if_incomplete)
+            .any(|d| !d.forget_only && d.id.as_slice() == id.as_slice() && !d.only_if_incomplete)
             || peerless_rt.is_some_and(|rt| rt.has_in_memory_unconditional_delete(id)))
     {
         return true;
@@ -11623,7 +11833,8 @@ async fn clear_peerless_durable_delete_with_rt<V: VaultStore>(
         (Vec::new(), Vec::new())
     };
     let matches = |d: &crate::vault::PendingAttachmentDelete| {
-        d.id.as_slice() == id.as_slice()
+        !d.forget_only
+            && d.id.as_slice() == id.as_slice()
             && d.peer.len() != 32
             && (!only_conditional || d.only_if_incomplete)
     };
@@ -11842,7 +12053,7 @@ async fn harvest_peerless_delete_state<V: VaultStore>(
         .state
         .pending_attachment_deletes
         .iter()
-        .filter(|d| d.id.as_slice() == id.as_slice())
+        .filter(|d| !d.forget_only && d.id.as_slice() == id.as_slice())
     {
         if !d.only_if_incomplete {
             has_unconditional = true;

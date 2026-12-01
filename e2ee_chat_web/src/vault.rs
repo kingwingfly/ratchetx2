@@ -1031,6 +1031,11 @@ pub struct PendingAttachmentDelete {
     /// the peer can download, `R49-P2-1`).
     #[prost(bool, tag = "9")]
     pub only_if_incomplete: bool,
+    /// When `true`, all relay delete credentials were permanently `Protocol`-refused and only
+    /// atomic local erasure of `PendingUpload` + this marker remains (`R63-P1-2`), preventing
+    /// reload resurrection without repeating refused RPCs.
+    #[prost(bool, tag = "10")]
+    pub forget_only: bool,
 }
 
 impl fmt::Debug for PendingAttachmentDelete {
@@ -1045,6 +1050,7 @@ impl fmt::Debug for PendingAttachmentDelete {
             .field("conversation_gen", &self.conversation_gen)
             .field("history_index", &self.history_index)
             .field("only_if_incomplete", &self.only_if_incomplete)
+            .field("forget_only", &self.forget_only)
             .finish()
     }
 }
@@ -3950,6 +3956,7 @@ mod tests {
             upload_token: vec![0xF0; 16],
             extra_upload_tokens: vec![vec![0xF1; 16]],
             only_if_incomplete: false,
+            forget_only: false,
         };
         requires_wipe_on_drop(&pending_del);
         let pdbg = format!("{pending_del:?}");

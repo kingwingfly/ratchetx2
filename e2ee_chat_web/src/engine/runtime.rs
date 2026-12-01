@@ -176,6 +176,11 @@ pub(super) struct UploadRegistry {
     /// (such as `sync()` Loop 1/2/3, `unlock`, and `restore_uploads_from_vault`) and cleared on
     /// teardown/lock.
     confirmed_deleted_ids: Rc<RefCell<HashSet<[u8; 16]>>>,
+    /// Waiting-row-scoped cancellation markers `(peer, history_index, waiting_id)` set before
+    /// dropping `Engine::inner` (`R63-P1-3`, `R63-P2-1`) so an in-flight `StartUpload` promotion
+    /// consumes the cancellation atomically without globally or peer-wide cancelling a surviving
+    /// non-waiting sibling sharing `waiting_id`.
+    cancelled_waiting_slots: RefCell<HashSet<(PublicKey, u64, [u8; 16])>>,
 }
 
 impl UploadRegistry {
@@ -316,6 +321,43 @@ impl UploadRegistry {
         self.pending_resume_files
             .borrow_mut()
             .retain(|(p, i), _| !(p == &peer && i == &id));
+    }
+
+    pub(super) fn clear_peer_cancelled(&self, peer: &PublicKey, id: &[u8; 16]) {
+        self.peer_cancelled.borrow_mut().remove(&(*peer, *id));
+    }
+
+    pub(super) fn mark_waiting_slot_cancelled(
+        &self,
+        peer: PublicKey,
+        history_index: u64,
+        id: [u8; 16],
+    ) {
+        self.cancelled_waiting_slots
+            .borrow_mut()
+            .insert((peer, history_index, id));
+    }
+
+    pub(super) fn is_waiting_slot_cancelled(
+        &self,
+        peer: &PublicKey,
+        history_index: u64,
+        id: &[u8; 16],
+    ) -> bool {
+        self.cancelled_waiting_slots
+            .borrow()
+            .contains(&(*peer, history_index, *id))
+    }
+
+    pub(super) fn take_waiting_slot_cancelled(
+        &self,
+        peer: &PublicKey,
+        history_index: u64,
+        id: &[u8; 16],
+    ) -> bool {
+        self.cancelled_waiting_slots
+            .borrow_mut()
+            .remove(&(*peer, history_index, *id))
     }
 
     pub(super) fn mark_cancelled(&self, id: [u8; 16]) {
@@ -961,7 +1003,7 @@ impl UploadRegistry {
         self.pending_server_deletes
             .borrow()
             .values()
-            .filter(|job| !job.kind.is_local_only() && !job.kind.is_conditional())
+            .filter(|job| job.kind.has_unconditional_delete_intent())
             .map(|job| job.id)
             .collect()
     }
@@ -1170,6 +1212,7 @@ impl UploadRegistry {
         self.in_flight_detached_server_deletes.borrow_mut().clear();
         self.active_server_deletes.borrow_mut().clear();
         self.confirmed_deleted_ids.borrow_mut().clear();
+        self.cancelled_waiting_slots.borrow_mut().clear();
     }
 
     #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -1216,8 +1259,26 @@ fn extract_peeked_server_delete(job: &ServerDeleteJob) -> Option<PeekedPeerServe
             super::attachments::push_unique_delete_key(&mut keys, k.clone());
             true
         }
+        ServerDeleteKind::RecheckPendingCredentials {
+            only_if_incomplete: false,
+            ..
+        } => {
+            // R63-P1-1: Expose unconditional `RecheckPendingCredentials` intent to `delete_inner`,
+            // Loop-1 in-flight tracking, and `has_in_memory_unconditional_delete` even when no
+            // untried credentials have been harvested yet.
+            return Some(PeekedPeerServerDelete {
+                id: job.id,
+                history_index: job.history_index,
+                keys: Vec::new(),
+                tokens: Vec::new(),
+                only_if_incomplete: false,
+            });
+        }
         ServerDeleteKind::ForgetOnly
-        | ServerDeleteKind::RecheckPendingCredentials { .. }
+        | ServerDeleteKind::RecheckPendingCredentials {
+            only_if_incomplete: true,
+            ..
+        }
         | ServerDeleteKind::DropLocalOnly { .. } => return None,
     };
     for k in &job.fallback_delete_keys {
@@ -1370,11 +1431,20 @@ pub(super) fn insert_pending_server_delete_into(
         match kind {
             ServerDeleteKind::CancelUpload(_)
             | ServerDeleteKind::CancelUploadToken(_)
-            | ServerDeleteKind::DeleteCompleted(_) => 4,
+            | ServerDeleteKind::DeleteCompleted(_) => 5,
             ServerDeleteKind::CancelUploadTokenIfIncomplete(_)
-            | ServerDeleteKind::DeleteCompletedIfIncomplete(_) => 3,
-            ServerDeleteKind::DropLocalOnly { .. } => 2,
-            ServerDeleteKind::RecheckPendingCredentials { .. } => 1,
+            | ServerDeleteKind::DeleteCompletedIfIncomplete(_) => 4,
+            // R63-P1-1: Confirmed full relay-deleted `DropLocalOnly` (`relay_deleted: true,
+            // clear_scope: All`) outranks `RecheckPendingCredentials`, while non-relay-deleted or
+            // narrower `DropLocalOnly` retries rank BELOW `RecheckPendingCredentials` so they never
+            // erase untried credentials.
+            ServerDeleteKind::DropLocalOnly {
+                relay_deleted: true,
+                clear_scope: super::attachments::DurableClearScope::All,
+                ..
+            } => 3,
+            ServerDeleteKind::RecheckPendingCredentials { .. } => 2,
+            ServerDeleteKind::DropLocalOnly { .. } => 1,
             ServerDeleteKind::ForgetOnly => 0,
         }
     }
@@ -1428,6 +1498,8 @@ pub(super) fn insert_pending_server_delete_into(
         for tok in prev.fallback_upload_tokens {
             super::attachments::push_unique_upload_token(&mut job.fallback_upload_tokens, tok);
         }
+        let any_unconditional = prev.kind.has_unconditional_delete_intent()
+            || job.kind.has_unconditional_delete_intent();
         let prev_rank = kind_rank(&prev.kind);
         let job_rank = kind_rank(&job.kind);
         if prev_rank > job_rank {
@@ -1491,6 +1563,12 @@ pub(super) fn insert_pending_server_delete_into(
                 &mut job.fallback_delete_keys,
                 &mut job.fallback_upload_tokens,
             );
+        }
+        // R63-P1-1: Preserve unconditional delete intent independently of job rank so merging a
+        // conditional rank-4 job with an unconditional `RecheckPendingCredentials` always upgrades
+        // the resulting job to unconditional.
+        if any_unconditional {
+            job.kind.upgrade_to_unconditional();
         }
     }
     map.insert((peer, job.id), job);

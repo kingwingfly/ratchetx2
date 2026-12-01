@@ -50103,6 +50103,7 @@ fn r45_round45_web_engine_regressions() {
                         upload_token: Vec::new(),
                         extra_upload_tokens: Vec::new(),
                         only_if_incomplete: false,
+                        forget_only: false,
                     },
                 );
                 let peer1_gen = inner.contact(&peer1).unwrap().state.conversation_gen;
@@ -50117,6 +50118,7 @@ fn r45_round45_web_engine_regressions() {
                         upload_token: Vec::new(),
                         extra_upload_tokens: Vec::new(),
                         only_if_incomplete: false,
+                        forget_only: false,
                     },
                 );
                 inner.save_state().await.unwrap();
@@ -50498,6 +50500,7 @@ fn r46_round46_web_engine_regressions() {
                     upload_token: Vec::new(),
                     extra_upload_tokens: Vec::new(),
                     only_if_incomplete: false,
+                    forget_only: false,
                 });
                 // Without matching HistoryEntry key, foreground delete_attachment MUST reject overflow.
                 inner.save_state().await.unwrap();
@@ -50590,6 +50593,7 @@ fn r46_round46_web_engine_regressions() {
                     upload_token: Vec::new(),
                     extra_upload_tokens: Vec::new(),
                     only_if_incomplete: false,
+                    forget_only: false,
                 });
                 inner.save_state().await.unwrap();
                 let mut passive_job = ServerDeleteJob::for_durable_pending_delete(
@@ -50695,6 +50699,7 @@ fn r46_round46_web_engine_regressions() {
                     upload_token: Vec::new(),
                     extra_upload_tokens: Vec::new(),
                     only_if_incomplete: false,
+                    forget_only: false,
                 });
                 inner.save_state().await.unwrap();
             }
@@ -50757,6 +50762,7 @@ fn r46_round46_web_engine_regressions() {
                     upload_token: Vec::new(),
                     extra_upload_tokens: Vec::new(),
                     only_if_incomplete: false,
+                    forget_only: false,
                 });
                 inner.save_state().await.unwrap();
             }
@@ -50811,6 +50817,7 @@ fn r46_round46_web_engine_regressions() {
                     upload_token: Vec::new(),
                     extra_upload_tokens: Vec::new(),
                     only_if_incomplete: false,
+                    forget_only: false,
                 });
                 eng.uploads.mark_server_completed(peer, del_intent_id);
                 let cp = crate::vault::UploadCheckpoint {
@@ -51048,6 +51055,7 @@ fn r47_round47_web_engine_regressions() {
                     upload_token: Vec::new(),
                     extra_upload_tokens: Vec::new(),
                     only_if_incomplete: false,
+                    forget_only: false,
                 });
                 inner.save_state().await.unwrap();
             }
@@ -51270,6 +51278,7 @@ fn r47_round47_web_engine_regressions() {
                 upload_token: Vec::new(),
                 extra_upload_tokens: Vec::new(),
                 only_if_incomplete: false,
+                forget_only: false,
             });
             assert!(
                 eng.fail_waiting_with_cleanup(inner, &peer, 2).await.is_err(),
@@ -51358,6 +51367,7 @@ fn r47_round47_web_engine_regressions() {
                     upload_token: Vec::new(),
                     extra_upload_tokens: Vec::new(),
                     only_if_incomplete: false,
+                    forget_only: false,
                 });
                 inner.save_state().await.unwrap();
             }
@@ -51416,6 +51426,7 @@ fn r47_round47_web_engine_regressions() {
                     upload_token: Vec::new(),
                     extra_upload_tokens: Vec::new(),
                     only_if_incomplete: false,
+                    forget_only: false,
                 });
                 inner.save_state().await.unwrap();
             }
@@ -51978,6 +51989,7 @@ fn r48_round48_web_engine_regressions() {
                         upload_token: Vec::new(),
                         extra_upload_tokens: Vec::new(),
                         only_if_incomplete: false,
+                        forget_only: false,
                     },
                 );
                 assert!(
@@ -52292,6 +52304,7 @@ fn r48_round48_web_engine_regressions() {
                         upload_token: Vec::new(),
                         extra_upload_tokens: Vec::new(),
                         only_if_incomplete: false,
+                        forget_only: false,
                     },
                 );
                 inner.save_state().await.unwrap();
@@ -52619,6 +52632,7 @@ fn r48_round48_web_engine_regressions() {
                         upload_token: Vec::new(),
                         extra_upload_tokens: Vec::new(),
                         only_if_incomplete: false,
+                        forget_only: false,
                     },
                 );
                 assert!(inner.prune_pending_attachment_delete_rows(
@@ -52682,6 +52696,7 @@ fn r48_round48_web_engine_regressions() {
                         upload_token: Vec::new(),
                         extra_upload_tokens: Vec::new(),
                         only_if_incomplete: false,
+                        forget_only: false,
                     },
                 );
                 inner.save_state().await.unwrap();
@@ -53417,6 +53432,7 @@ fn r49_round49_web_engine_regressions() {
                         upload_token: Vec::new(),
                         extra_upload_tokens: Vec::new(),
                         only_if_incomplete: true,
+                        forget_only: false,
                     },
                 );
                 inner.state.pending_attachment_deletes.push(
@@ -53430,6 +53446,7 @@ fn r49_round49_web_engine_regressions() {
                         upload_token: Vec::new(),
                         extra_upload_tokens: Vec::new(),
                         only_if_incomplete: true,
+                        forget_only: false,
                     },
                 );
                 inner.stage_pending_attachment_delete(
@@ -54040,6 +54057,7 @@ fn r49_round49_web_engine_regressions() {
                         upload_token: Vec::new(),
                         extra_upload_tokens: Vec::new(),
                         only_if_incomplete: false,
+                        forget_only: false,
                     },
                 );
                 inner.save_state().await.unwrap();
@@ -54156,6 +54174,7 @@ fn r49_round49_web_engine_regressions() {
                         upload_token: Vec::new(),
                         extra_upload_tokens: Vec::new(),
                         only_if_incomplete: false,
+                        forget_only: false,
                     },
                 );
                 // Peer B's valid row appears SECOND.
@@ -54287,6 +54306,7 @@ fn r49_round49_web_engine_regressions() {
                         upload_token: Vec::new(),
                         extra_upload_tokens: Vec::new(),
                         only_if_incomplete: false,
+                        forget_only: false,
                     },
                 );
                 inner.save_state().await.unwrap();
@@ -54484,6 +54504,7 @@ fn r49_round49_web_engine_regressions() {
                         upload_token: Vec::new(),
                         extra_upload_tokens: Vec::new(),
                         only_if_incomplete: false,
+                        forget_only: false,
                     },
                 );
                 inner.save_state().await.unwrap();
@@ -54691,6 +54712,7 @@ fn r50_round50_web_engine_regressions() {
                         upload_token: Vec::new(),
                         extra_upload_tokens: Vec::new(),
                         only_if_incomplete: true,
+                        forget_only: false,
                     },
                 );
                 inner.save_state().await.unwrap();
@@ -54771,6 +54793,7 @@ fn r50_round50_web_engine_regressions() {
                         upload_token: Vec::new(),
                         extra_upload_tokens: Vec::new(),
                         only_if_incomplete: true,
+                        forget_only: false,
                     },
                 );
                 inner.save_state().await.unwrap();
@@ -54841,6 +54864,7 @@ fn r50_round50_web_engine_regressions() {
                         upload_token: Vec::new(),
                         extra_upload_tokens: Vec::new(),
                         only_if_incomplete: true,
+                        forget_only: false,
                     },
                 );
                 inner.save_state().await.unwrap();
@@ -55007,6 +55031,7 @@ fn r50_round50_web_engine_regressions() {
                         upload_token: Vec::new(),
                         extra_upload_tokens: Vec::new(),
                         only_if_incomplete: true,
+                        forget_only: false,
                     },
                 );
                 inner.state.pending_attachment_deletes.push(
@@ -55020,6 +55045,7 @@ fn r50_round50_web_engine_regressions() {
                         upload_token: Vec::new(),
                         extra_upload_tokens: Vec::new(),
                         only_if_incomplete: false,
+                        forget_only: false,
                     },
                 );
                 inner.save_state().await.unwrap();
@@ -55080,6 +55106,7 @@ fn r50_round50_web_engine_regressions() {
                         upload_token: Vec::new(),
                         extra_upload_tokens: Vec::new(),
                         only_if_incomplete: false,
+                        forget_only: false,
                     },
                 );
                 inner.save_state().await.unwrap();
@@ -56247,6 +56274,7 @@ fn r51_round51_web_engine_regressions() {
                         upload_token: Vec::new(),
                         extra_upload_tokens: Vec::new(),
                         only_if_incomplete: true,
+                        forget_only: false,
                     },
                 );
                 inner.state.pending_attachment_deletes.push(
@@ -56260,6 +56288,7 @@ fn r51_round51_web_engine_regressions() {
                         upload_token: Vec::new(),
                         extra_upload_tokens: Vec::new(),
                         only_if_incomplete: false,
+                        forget_only: false,
                     },
                 );
                 inner.state.pending_attachment_deletes.push(
@@ -56273,6 +56302,7 @@ fn r51_round51_web_engine_regressions() {
                         upload_token: Vec::new(),
                         extra_upload_tokens: Vec::new(),
                         only_if_incomplete: true,
+                        forget_only: false,
                     },
                 );
                 inner.save_state().await.unwrap();
@@ -56408,6 +56438,7 @@ fn r51_round51_web_engine_regressions() {
                         upload_token: Vec::new(),
                         extra_upload_tokens: Vec::new(),
                         only_if_incomplete: false,
+                        forget_only: false,
                     },
                 );
                 inner.state.pending_attachment_deletes.push(
@@ -56421,6 +56452,7 @@ fn r51_round51_web_engine_regressions() {
                         upload_token: Vec::new(),
                         extra_upload_tokens: Vec::new(),
                         only_if_incomplete: false,
+                        forget_only: false,
                     },
                 );
                 let changed = inner.prune_pending_attachment_delete_rows(
@@ -56512,6 +56544,7 @@ fn r51_round51_web_engine_regressions() {
                         upload_token: Vec::new(),
                         extra_upload_tokens: Vec::new(),
                         only_if_incomplete: false,
+                        forget_only: false,
                     },
                 );
                 inner.state.pending_attachment_deletes.push(
@@ -56525,6 +56558,7 @@ fn r51_round51_web_engine_regressions() {
                         upload_token: Vec::new(),
                         extra_upload_tokens: Vec::new(),
                         only_if_incomplete: true,
+                        forget_only: false,
                     },
                 );
                 inner.save_with(&[(peer_a, 0, entry)], &[]).await.unwrap();
@@ -56575,6 +56609,7 @@ fn r51_round51_web_engine_regressions() {
                         upload_token: Vec::new(),
                         extra_upload_tokens: Vec::new(),
                         only_if_incomplete: false,
+                        forget_only: false,
                     },
                 );
                 inner.state.pending_attachment_deletes.push(
@@ -56588,6 +56623,7 @@ fn r51_round51_web_engine_regressions() {
                         upload_token: Vec::new(),
                         extra_upload_tokens: Vec::new(),
                         only_if_incomplete: true,
+                        forget_only: false,
                     },
                 );
                 inner.save_state().await.unwrap();
@@ -57755,6 +57791,7 @@ fn r52_round52_web_engine_regressions() {
             upload_token: Vec::new(),
             extra_upload_tokens: Vec::new(),
             only_if_incomplete,
+            forget_only: false,
         }
     };
     let mk_upload = |id: &[u8],
@@ -63188,6 +63225,7 @@ fn r56_round56_web_engine_regressions() {
                         upload_token: Vec::new(),
                         extra_upload_tokens: Vec::new(),
                         only_if_incomplete: true,
+                        forget_only: false,
                     });
                 inner.save_state().await.unwrap();
             }
@@ -67686,6 +67724,7 @@ fn r60_round60_web_engine_regressions() {
                         upload_token: Vec::new(),
                         extra_upload_tokens: Vec::new(),
                         only_if_incomplete: true,
+                        forget_only: false,
                     });
                 let jobs_keep = eng
                     .prepare_cancel_uploads_for_failed_with_entries(
@@ -69573,7 +69612,9 @@ fn r62_round62_web_engine_regressions() {
             });
             {
                 let guard = eng.inner.lock().await;
-                guard.as_ref().unwrap().vault.fail_forget_upload.set(true);
+                let vault = &guard.as_ref().unwrap().vault;
+                vault.fail_forget_upload.set(true);
+                vault.fail_promote_upload_delete.set(true);
             }
             let mut job = super::attachments::ServerDeleteJob::for_completed_deferred_forget(
                 LOCAL_SERVER.to_string(),
@@ -69612,7 +69653,12 @@ fn r62_round62_web_engine_regressions() {
                     !inner.has_any_durable_pending_attachment_delete(&peer, &att_id),
                     "R62-P2-7: all confirmed-refused tag-25 creds must be pruned before ForgetOnly retry"
                 );
+                assert!(
+                    inner.has_durable_forget_only_upload(&peer, &att_id),
+                    "R63-P1-2: transient erase error must persist durable forget_only marker"
+                );
                 inner.vault.fail_forget_upload.set(false);
+                inner.vault.fail_promote_upload_delete.set(false);
             }
         }
 
@@ -69692,6 +69738,7 @@ fn r62_round62_web_engine_regressions() {
                     extra_att_ids,
                     extra_waiting_att_ids,
                     expected_by_idx,
+                    expected_waiting_by_idx,
                 ) = inner
                     .fail_waiting_with_cleanup_full(&peer, "cancelled".into())
                     .await
@@ -69701,7 +69748,7 @@ fn r62_round62_web_engine_regressions() {
                     "R62-P1-3: awaits_upload ID must export to extra_waiting_att_ids, not extra_att_ids"
                 );
                 let jobs = eng
-                    .prepare_cancel_uploads_for_failed_with_entries_and_multi_expected_and_waiting(
+                    .prepare_cancel_uploads_for_failed_with_entries_and_multi_expected_and_waiting_map(
                         inner,
                         &peer,
                         &cleanup_indices,
@@ -69709,6 +69756,7 @@ fn r62_round62_web_engine_regressions() {
                         &extra_att_ids,
                         &extra_waiting_att_ids,
                         &expected_by_idx,
+                        &expected_waiting_by_idx,
                     )
                     .await;
                 assert!(
@@ -70160,7 +70208,7 @@ fn r62_round62_web_engine_regressions() {
                         inner,
                         &peer_u,
                         0,
-                        true,
+                        false,
                         mismatch_id,
                         None,
                         None,
@@ -70279,6 +70327,846 @@ fn r62_round62_web_engine_regressions() {
                 del_hits.get(),
                 1,
                 "R62-P3-4: unsent Delivery::Pending row on deleted peer must not prevent deleting unannounced STARTED upload"
+            );
+        }
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn r63_round63_web_engine_regressions() {
+    use crate::content::AttachmentPointer;
+    use crate::state::Delivery;
+    use crate::vault::{
+        ContactState, HistoryEntry, Outgoing, OutgoingRecord, PendingUpload,
+        UPLOAD_STATE_ANNOUNCED, UPLOAD_STATE_STARTED, UPLOAD_STATE_WAITING, UploadCheckpoint,
+    };
+    use futures::executor::LocalPool;
+    use leptos::prelude::GetUntracked;
+    use std::cell::Cell;
+    use std::collections::{BTreeMap, HashSet};
+    use std::rc::Rc;
+
+    let _owner = leptos::reactive::owner::Owner::new();
+    let mut pool = LocalPool::new();
+    pool.run_until(async {
+        // 1. R63-P1-1: `RecheckPendingCredentials { only_if_incomplete: false }` preserves
+        //    unconditional delete intent across queue merge (`insert_pending_server_delete`),
+        //    `pending_server_delete_unconditional_ids`, `peek_peer_pending_server_deletes`, and
+        //    `normalize_server_delete_jobs_with_detached`.
+        {
+            let (eng, peer_a, _) = established_engine_on_localhost().await;
+            let att_id = [0x82u8; 16];
+            let bad_key = [0x83u8; 32];
+            let live_key = [0x84u8; 32];
+            let target_a = super::attachments::DeleteJobTarget::LiveContact(1);
+            let target_b = super::attachments::DeleteJobTarget::LiveContact(2);
+
+            let make_recheck_uncond = || {
+                let mut job = super::attachments::ServerDeleteJob::for_forget_only(
+                    LOCAL_SERVER.to_string(),
+                    att_id,
+                    target_a,
+                );
+                job.history_index = Some(0);
+                job.kind = super::attachments::ServerDeleteKind::RecheckPendingCredentials {
+                    only_if_incomplete: false,
+                    rejected_keys: vec![zeroize::Zeroizing::new(bad_key)],
+                    rejected_upload_tokens: Vec::new(),
+                };
+                job
+            };
+            assert!(make_recheck_uncond().kind.has_unconditional_delete_intent());
+
+            // Non-relay-deleted `DropLocalOnly` MUST NOT override `RecheckPendingCredentials`.
+            eng.uploads
+                .insert_pending_server_delete(peer_a, make_recheck_uncond());
+            eng.uploads.insert_pending_server_delete(
+                peer_a,
+                super::attachments::ServerDeleteJob::for_drop_local_only(
+                    LOCAL_SERVER.to_string(),
+                    att_id,
+                    Some(0),
+                    target_a,
+                    super::attachments::DurableClearScope::None,
+                    false,
+                    false,
+                    true,
+                ),
+            );
+            assert!(
+                eng.uploads
+                    .pending_server_delete_unconditional_ids()
+                    .contains(&att_id),
+                "R63-P1-1: unconditional RecheckPendingCredentials must survive non-relay-deleted DropLocalOnly merge"
+            );
+            let peeked = eng.uploads.peek_peer_pending_server_deletes(&peer_a);
+            assert!(
+                peeked
+                    .iter()
+                    .any(|p| p.id == att_id && !p.only_if_incomplete),
+                "R63-P1-1: peek_peer_pending_server_deletes must expose unconditional RecheckPendingCredentials"
+            );
+
+            // Merging a conditional rank-4 job with unconditional RecheckPendingCredentials MUST
+            // upgrade the winning rank-4 job to unconditional `DeleteCompleted`.
+            let mut cond_job = super::attachments::ServerDeleteJob::for_completed_deferred_forget(
+                LOCAL_SERVER.to_string(),
+                att_id,
+                Some(0),
+                target_a,
+                "x.bin".into(),
+                zeroize::Zeroizing::new(live_key),
+            );
+            cond_job.kind = super::attachments::ServerDeleteKind::DeleteCompletedIfIncomplete(
+                zeroize::Zeroizing::new(live_key),
+            );
+            eng.uploads.insert_pending_server_delete(peer_a, cond_job);
+            let drained = eng.uploads.take_pending_server_deletes();
+            assert_eq!(drained.len(), 1);
+            assert!(
+                matches!(
+                    drained[0].1.kind,
+                    super::attachments::ServerDeleteKind::DeleteCompleted(_)
+                ),
+                "R63-P1-1: merging conditional job over unconditional RecheckPendingCredentials must upgrade to DeleteCompleted"
+            );
+
+            // `normalize_server_delete_jobs_with_detached` propagates unconditional intent OUT OF
+            // `RecheckPendingCredentials { only_if_incomplete: false }` onto sibling conditional
+            // jobs AND INTO `RecheckPendingCredentials { only_if_incomplete: true }` from durable IDs.
+            let mut j_recheck = make_recheck_uncond();
+            let mut j_cond_b = super::attachments::ServerDeleteJob::for_completed_deferred_forget(
+                LOCAL_SERVER.to_string(),
+                att_id,
+                Some(0),
+                target_b,
+                "b.bin".into(),
+                zeroize::Zeroizing::new(live_key),
+            );
+            j_cond_b.kind = super::attachments::ServerDeleteKind::DeleteCompletedIfIncomplete(
+                zeroize::Zeroizing::new(live_key),
+            );
+            let mut refs = vec![&mut j_recheck, &mut j_cond_b];
+            eng.uploads
+                .normalize_server_delete_jobs_with_detached(&HashSet::new(), &mut refs);
+            assert!(
+                matches!(
+                    j_cond_b.kind,
+                    super::attachments::ServerDeleteKind::DeleteCompleted(_)
+                ),
+                "R63-P1-1: normalize_server_delete_jobs_with_detached must propagate unconditional intent from RecheckPendingCredentials"
+            );
+            let mut j_recheck_cond = super::attachments::ServerDeleteJob::for_forget_only(
+                LOCAL_SERVER.to_string(),
+                att_id,
+                target_a,
+            );
+            j_recheck_cond.history_index = Some(0);
+            j_recheck_cond.kind = super::attachments::ServerDeleteKind::RecheckPendingCredentials {
+                only_if_incomplete: true,
+                rejected_keys: Vec::new(),
+                rejected_upload_tokens: Vec::new(),
+            };
+            let durable_ids = HashSet::from([att_id]);
+            let mut refs2 = vec![&mut j_recheck_cond];
+            eng.uploads
+                .normalize_server_delete_jobs_with_detached(&durable_ids, &mut refs2);
+            assert!(
+                j_recheck_cond.kind.has_unconditional_delete_intent(),
+                "R63-P1-1: normalize_server_delete_jobs_with_detached must upgrade conditional RecheckPendingCredentials"
+            );
+        }
+
+        // 2. R63-P1-2: `settle_protocol_exhausted_upload_local` reads `PendingUpload` BEFORE
+        //    removing tag 25, persists durable `forget_only: true` on transient local erase error,
+        //    prevents reload resurrection in `restore_uploads_from_vault_recording`, and settles
+        //    via Sync Loop 2 with zero repeated refused relay RPCs.
+        {
+            let (eng, peer, _) = established_engine_on_localhost().await;
+            let att_id = [0x85u8; 16];
+            let refused_tok = [0x86u8; 16];
+            let refused_key = [0x87u8; 32];
+            let target = {
+                let mut guard = eng.inner.lock().await;
+                let inner = guard.as_mut().unwrap();
+                let cgen = inner.contact(&peer).unwrap().state.conversation_gen;
+                let p = PendingUpload {
+                    id: att_id.to_vec(),
+                    token: refused_tok.to_vec(),
+                    key: refused_key.to_vec(),
+                    name: "exhausted.bin".into(),
+                    mime: "application/octet-stream".into(),
+                    size: 32,
+                    uploaded: 0,
+                    encrypted: 0,
+                    prefix_hash: Vec::new(),
+                    announced: false,
+                    history_index: 0,
+                    expires: 0,
+                    upload_state: UPLOAD_STATE_STARTED,
+                    sealed_chunk_hash: Vec::new(),
+                };
+                inner.vault.save_upload(&peer, &p).await.unwrap();
+                inner.stage_pending_attachment_delete(
+                    &peer,
+                    att_id,
+                    refused_key.to_vec(),
+                    Some(0),
+                );
+                inner.save_state().await.unwrap();
+                inner.vault.fail_upload_read.set(true);
+                super::attachments::DeleteJobTarget::LiveContact(cgen)
+            };
+            let rpc_hits = Rc::new(Cell::new(0usize));
+            let rpc_hits_c = rpc_hits.clone();
+            let _mock = crate::transport::mock_fetch(move |_s, path, _body| {
+                if path.ends_with("/DeleteAttachment") || path.ends_with("/CancelUpload") {
+                    rpc_hits_c.set(rpc_hits_c.get() + 1);
+                }
+                Ok((
+                    400,
+                    br#"{"code":"invalid_argument","message":"wrong delete token"}"#.to_vec(),
+                ))
+            });
+            let mut recheck_job = super::attachments::ServerDeleteJob::for_forget_only(
+                LOCAL_SERVER.to_string(),
+                att_id,
+                target,
+            );
+            recheck_job.history_index = Some(0);
+            recheck_job.kind = super::attachments::ServerDeleteKind::RecheckPendingCredentials {
+                only_if_incomplete: false,
+                rejected_keys: vec![zeroize::Zeroizing::new(refused_key)],
+                rejected_upload_tokens: vec![zeroize::Zeroizing::new(refused_tok)],
+            };
+            // (a) Transient `fail_upload_read` during `settle_protocol_exhausted_upload_local`:
+            //     durable tag-25 row MUST remain present so reload does not lose delete intent.
+            let (_res_a, local_a) = eng
+                .finish_server_delete_with_local_cleanup(
+                    eng.vault_gen(),
+                    &peer,
+                    &recheck_job,
+                    false,
+                )
+                .await;
+            assert!(
+                matches!(
+                    local_a,
+                    super::attachments::LocalCleanupOutcome::UntriedCredentials {
+                        untried_token: None,
+                        untried_key: None,
+                        ..
+                    }
+                ),
+                "R63-P1-2: transient upload read error must return UntriedCredentials, got {local_a:?}"
+            );
+            let job = super::attachments::ServerDeleteJob::for_completed_deferred_forget(
+                LOCAL_SERVER.to_string(),
+                att_id,
+                Some(0),
+                target,
+                "exhausted.bin".into(),
+                zeroize::Zeroizing::new(refused_key),
+            );
+            {
+                let mut guard = eng.inner.lock().await;
+                let inner = guard.as_mut().unwrap();
+                assert!(
+                    inner.has_any_durable_pending_attachment_delete(&peer, &att_id),
+                    "R63-P1-2: transient vault.upload read failure MUST NOT delete tag-25 intent"
+                );
+                // Re-stage refused_key + restore read + fail atomic local erase (`promote_upload_with`).
+                inner.stage_pending_attachment_delete(
+                    &peer,
+                    att_id,
+                    refused_key.to_vec(),
+                    Some(0),
+                );
+                inner.save_state().await.unwrap();
+                inner.vault.fail_upload_read.set(false);
+                inner.vault.fail_promote_upload_delete.set(true);
+                inner.vault.fail_forget_upload.set(true);
+            }
+            // (b) Exhausted creds + transient local erase error: persists `forget_only: true`.
+            let (_res_b, local_b) = eng
+                .finish_server_delete_with_local_cleanup(eng.vault_gen(), &peer, &job, false)
+                .await;
+            assert!(matches!(
+                local_b,
+                super::attachments::LocalCleanupOutcome::ForgetUploadErr(_)
+            ));
+            {
+                let guard = eng.inner.lock().await;
+                let inner = guard.as_ref().unwrap();
+                assert!(
+                    inner.has_durable_forget_only_upload(&peer, &att_id)
+                        && !inner.has_any_durable_pending_attachment_delete(&peer, &att_id),
+                    "R63-P1-2: transient local erase error must convert tag-25 row into durable forget_only marker"
+                );
+                assert!(
+                    inner.vault.upload(&peer, &att_id).await.unwrap().is_some(),
+                    "PendingUpload still on disk before recovery"
+                );
+                inner.vault.fail_promote_upload_delete.set(false);
+                inner.vault.fail_forget_upload.set(false);
+            }
+            // (c) Simulated reload (`restore_uploads_from_vault_recording`): must NOT resurrect
+            //     `PendingUpload` and must atomically erase both upload and `forget_only` marker
+            //     with ZERO relay RPCs.
+            let hits_before_restore = rpc_hits.get();
+            let mut report = super::attachments::ServerDeleteBatchReport::default();
+            eng.restore_uploads_from_vault_recording(&mut report)
+                .await
+                .unwrap();
+            assert_eq!(
+                rpc_hits.get(),
+                hits_before_restore,
+                "R63-P1-2: reload restore on durable forget_only marker must NOT fire relay RPCs"
+            );
+            assert!(
+                !eng.ui()
+                    .uploads
+                    .get_untracked()
+                    .iter()
+                    .any(|u| u.id == att_id),
+                "R63-P1-2: reload restore must NOT resurrect forget_only upload card"
+            );
+            {
+                let guard = eng.inner.lock().await;
+                let inner = guard.as_ref().unwrap();
+                assert!(
+                    inner.vault.upload(&peer, &att_id).await.unwrap().is_none()
+                        && !inner.has_durable_forget_only_upload(&peer, &att_id),
+                    "R63-P1-2: reload restore must atomically erase PendingUpload and forget_only marker"
+                );
+            }
+        }
+
+        // 3. R63-P1-3 + R63-P2-1 + R63-P2-2:
+        //    - `cancelled_waiting_slots` marker set by `cancel_held_for_gen` blocks promotion.
+        //    - `cancel_upload` on a `WAITING` upload sharing `id` with a surviving non-waiting
+        //      outbox row clears `peer_cancelled` (so `flush` is not wedged) AND removes the stale
+        //      waiting UI card while leaving the non-waiting row intact.
+        {
+            let (eng, peer, _) = established_engine_on_localhost().await;
+            let shared_id = [0x88u8; 16];
+            let mut h_wait = HistoryEntry {
+                outgoing: true,
+                at: 1,
+                content: Some(Content {
+                    clock: 0,
+                    kind: Some(Kind::Attachment(AttachmentPointer {
+                        id: Vec::new(),
+                        key: Vec::new(),
+                        size: 24,
+                        name: "wait_shared.bin".into(),
+                        mime: "application/octet-stream".into(),
+                        expires: 0,
+                    })),
+                    events: None,
+                }),
+                ..HistoryEntry::default()
+            };
+            h_wait.set_delivery(Delivery::Pending);
+            let wait_digest = crate::vault::content_kind_digest_of(
+                h_wait.content.as_ref().unwrap().kind.as_ref().unwrap(),
+            );
+            let mut p_wait = PendingUpload::default();
+            p_wait.id = shared_id.to_vec();
+            p_wait.name = "wait_shared.bin".into();
+            p_wait.mime = "application/octet-stream".into();
+            p_wait.size = 24;
+            p_wait.history_index = 0;
+            p_wait.upload_state = UPLOAD_STATE_WAITING;
+            {
+                let mut guard = eng.inner.lock().await;
+                let inner = guard.as_mut().unwrap();
+                let live_kind = Kind::Attachment(AttachmentPointer {
+                    id: shared_id.to_vec(),
+                    key: vec![0x89u8; 32],
+                    size: 24,
+                    name: "live_shared.bin".into(),
+                    mime: "application/octet-stream".into(),
+                    expires: 0,
+                });
+                let live_digest = crate::vault::content_kind_digest_of(&live_kind);
+                let live_bytes = live_kind.to_bytes();
+                let mut h_live = HistoryEntry {
+                    outgoing: true,
+                    at: 2,
+                    content: Some(Content {
+                        clock: 1,
+                        kind: Some(live_kind),
+                        events: None,
+                    }),
+                    ..HistoryEntry::default()
+                };
+                h_live.set_delivery(Delivery::Pending);
+                inner.contact(&peer).unwrap().state.history_len = 2;
+                inner.contact(&peer).unwrap().state.outbox.push(Outgoing {
+                    history_index: 0,
+                    sealed: false,
+                    awaits_upload: true,
+                    attachment_id: shared_id.to_vec(),
+                    content_digest: wait_digest,
+                    ..Default::default()
+                });
+                inner.contact(&peer).unwrap().state.outbox.push(Outgoing {
+                    history_index: 1,
+                    sealed: false,
+                    awaits_upload: false,
+                    attachment_id: shared_id.to_vec(),
+                    content_digest: live_digest,
+                    ..Default::default()
+                });
+                inner
+                    .save_with(
+                        &[(peer, 0, h_wait), (peer, 1, h_live)],
+                        &[(peer, 1, Some(OutgoingRecord::unsealed(live_bytes)))],
+                    )
+                    .await
+                    .unwrap();
+                inner.vault.save_upload(&peer, &p_wait).await.unwrap();
+                eng.show_upload(
+                    &peer,
+                    &p_wait,
+                    crate::state::UploadState::Paused("waiting".into()),
+                );
+            }
+            assert!(
+                eng.ui().uploads.get_untracked().iter().any(|u| {
+                    u.peer == peer && u.id == shared_id && u.waiting_history_index == Some(0)
+                }),
+                "setup: waiting upload card must be present"
+            );
+            let push_hits = Rc::new(Cell::new(0usize));
+            let push_hits_c = push_hits.clone();
+            let _mock = crate::transport::mock_fetch(move |_s, path, _body| {
+                if path.ends_with("/PushV2") {
+                    push_hits_c.set(push_hits_c.get() + 1);
+                }
+                Ok((503, Vec::new()))
+            });
+            eng.cancel_upload(peer, shared_id).await.unwrap();
+            assert!(
+                push_hits.get() >= 1,
+                "R63-P2-1: flush after cancelling WAITING upload must attempt dispatching surviving non-waiting sibling instead of wedging"
+            );
+            assert!(
+                !eng.is_cancelled_for_peer(&peer, &shared_id)
+                    && !eng.uploads.is_cancelled(&shared_id),
+                "R63-P2-1: cancelling WAITING upload sharing id with surviving non-waiting sibling must NOT leave (peer, id) peer-cancelled"
+            );
+            assert!(
+                !eng.ui().uploads.get_untracked().iter().any(|u| {
+                    u.peer == peer && u.id == shared_id && u.waiting_history_index == Some(0)
+                }),
+                "R63-P2-2: cancelling WAITING upload with live same-peer sibling must still remove the retired waiting UI card"
+            );
+            {
+                let mut guard = eng.inner.lock().await;
+                let inner = guard.as_mut().unwrap();
+                assert_eq!(
+                    inner.contact(&peer).unwrap().state.outbox.len(),
+                    1,
+                    "surviving non-waiting outbox row at index 1 must stay intact"
+                );
+                assert_eq!(inner.contact(&peer).unwrap().state.outbox[0].history_index, 1);
+            }
+            // Verify waiting-slot cancel marker lifecycle (`R63-P1-3`).
+            eng.uploads.mark_waiting_slot_cancelled(peer, 7, shared_id);
+            assert!(eng.uploads.is_waiting_slot_cancelled(&peer, 7, &shared_id));
+            assert!(eng.uploads.take_waiting_slot_cancelled(&peer, 7, &shared_id));
+            assert!(!eng.uploads.is_waiting_slot_cancelled(&peer, 7, &shared_id));
+        }
+
+        // 4. R63-P1-4: `started_upload_is_failed_or_gone` returns `FailedWithCrossPeerLiveSibling`
+        //    when Peer A has ONLY a contact-local `deleted_attachments` tombstone while Peer B
+        //    holds a live outgoing copy of the same attachment.
+        {
+            let (eng, peer_a, _) = established_engine_on_localhost().await;
+            let peer_b = [0x89u8; 32];
+            let cross_id = [0x8Au8; 16];
+            let p_a = PendingUpload {
+                id: cross_id.to_vec(),
+                token: vec![0x8Bu8; 16],
+                key: vec![0x8Cu8; 32],
+                name: "cross.bin".into(),
+                mime: "application/octet-stream".into(),
+                size: 32,
+                uploaded: 1,
+                encrypted: 1,
+                prefix_hash: Vec::new(),
+                announced: false,
+                history_index: 0,
+                expires: 0,
+                upload_state: UPLOAD_STATE_STARTED,
+                sealed_chunk_hash: Vec::new(),
+            };
+            let mut guard = eng.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            inner
+                .contact(&peer_a)
+                .unwrap()
+                .record_deleted_attachment(&cross_id, 0, 1);
+            let mut iso_b = ContactState {
+                peer: peer_b.to_vec(),
+                conversation_gen: 5,
+                history_len: 1,
+                ..Default::default()
+            };
+            iso_b.outbox.push(Outgoing {
+                history_index: 0,
+                sealed: true,
+                awaits_upload: false,
+                attachment_id: cross_id.to_vec(),
+                ..Default::default()
+            });
+            inner.isolated_contacts.push(iso_b);
+            let status = eng
+                .started_upload_is_failed_or_gone(inner, &peer_a, &p_a)
+                .await
+                .unwrap();
+            assert!(
+                matches!(
+                    status,
+                    super::attachments::FailedUploadCheck::FailedWithCrossPeerLiveSibling(_)
+                ),
+                "R63-P1-4: contact-local tombstone on Peer A with live Peer B sibling must classify as FailedWithCrossPeerLiveSibling"
+            );
+        }
+
+        // 5. R63-P1-5: Mixed-index `fail_waiting_with_cleanup_matching_with_status` +
+        //    `prepare_cancel_uploads_for_failed_with_entries_and_multi_expected_and_waiting_map`:
+        //    failing an `awaits_upload == true` row at index 0 MUST NOT mark a surviving
+        //    non-waiting sibling's concrete `ptr.id` history Failed AND MUST NOT cancel an
+        //    independent `UPLOAD_STATE_ANNOUNCED` upload sharing index 0.
+        {
+            let (eng, peer, _) = established_engine_on_localhost().await;
+            let wait_id = [0x8Du8; 16];
+            let live_id = [0x8Eu8; 16];
+            let live_key = [0x8Fu8; 32];
+            let concrete_kind = Kind::Attachment(AttachmentPointer {
+                id: live_id.to_vec(),
+                key: live_key.to_vec(),
+                size: 64,
+                name: "live_sibling.bin".into(),
+                mime: "application/octet-stream".into(),
+                expires: 0,
+            });
+            let mut h_live = HistoryEntry {
+                outgoing: true,
+                at: 1,
+                content: Some(Content {
+                    clock: 0,
+                    kind: Some(concrete_kind),
+                    events: None,
+                }),
+                ..HistoryEntry::default()
+            };
+            h_live.set_delivery(Delivery::Pending);
+            let announced_live = PendingUpload {
+                id: live_id.to_vec(),
+                token: vec![0x90u8; 16],
+                key: live_key.to_vec(),
+                name: "live_sibling.bin".into(),
+                mime: "application/octet-stream".into(),
+                size: 64,
+                uploaded: 1,
+                encrypted: 1,
+                prefix_hash: Vec::new(),
+                announced: true,
+                history_index: 0,
+                expires: 0,
+                upload_state: UPLOAD_STATE_ANNOUNCED,
+                sealed_chunk_hash: Vec::new(),
+            };
+            let mut guard = eng.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            inner.contact(&peer).unwrap().state.history_len = 1;
+            inner.contact(&peer).unwrap().state.outbox.push(Outgoing {
+                history_index: 0,
+                sealed: false,
+                awaits_upload: true,
+                attachment_id: wait_id.to_vec(),
+                ..Default::default()
+            });
+            inner.contact(&peer).unwrap().state.outbox.push(Outgoing {
+                history_index: 0,
+                sealed: true,
+                awaits_upload: false,
+                attachment_id: live_id.to_vec(),
+                ..Default::default()
+            });
+            inner.save_with(&[(peer, 0, h_live)], &[]).await.unwrap();
+            inner
+                .vault
+                .save_upload(&peer, &announced_live)
+                .await
+                .unwrap();
+            let (
+                removed,
+                _released,
+                cleanup_indices,
+                cleanup_entries,
+                extra_att_ids,
+                extra_waiting_att_ids,
+                expected_by_idx,
+                expected_waiting_by_idx,
+            ) = eng
+                .fail_waiting_with_cleanup_matching_with_status(inner, &peer, 0, Some(true))
+                .await
+                .unwrap();
+            assert!(removed);
+            assert!(
+                extra_att_ids.is_empty() && extra_waiting_att_ids == vec![wait_id],
+                "R63-P1-5: failed awaits_upload row must export only to extra_waiting_att_ids"
+            );
+            assert!(
+                expected_by_idx.is_empty() && expected_waiting_by_idx.get(&0) == Some(&wait_id),
+                "R63-P1-5: waiting row ID must stay in expected_waiting_by_idx, not expected_by_idx"
+            );
+            assert!(
+                cleanup_entries.is_empty(),
+                "R63-P1-5: surviving non-waiting sibling's concrete history entry must NOT enter cleanup_entries"
+            );
+            let h0 = inner.vault.entry(&peer, 0).await.unwrap().unwrap();
+            assert_eq!(
+                h0.delivery(),
+                Delivery::Pending,
+                "R63-P1-5: surviving non-waiting sibling's concrete history must remain Pending"
+            );
+            let multi_expected: BTreeMap<u64, Vec<[u8; 16]>> = expected_by_idx
+                .into_iter()
+                .map(|(k, v)| (k, vec![v]))
+                .collect();
+            let multi_expected_waiting: BTreeMap<u64, Vec<[u8; 16]>> = expected_waiting_by_idx
+                .into_iter()
+                .map(|(k, v)| (k, vec![v]))
+                .collect();
+            let jobs = eng
+                .prepare_cancel_uploads_for_failed_with_entries_and_multi_expected_and_waiting_map(
+                    inner,
+                    &peer,
+                    &cleanup_indices,
+                    &cleanup_entries,
+                    &extra_att_ids,
+                    &extra_waiting_att_ids,
+                    &multi_expected,
+                    &multi_expected_waiting,
+                )
+                .await;
+            assert!(
+                jobs.is_empty() && inner.vault.upload(&peer, &live_id).await.unwrap().is_some(),
+                "R63-P1-5: mixed-index waiting cancel must NOT cancel independent ANNOUNCED upload"
+            );
+        }
+
+        // 6. R63-P1-6 + R63-P2-3: 15-byte malformed non-waiting `attachment_id` handled across
+        //    `checkpoint_matches_outbox`, `harvest_unsealed_outgoing_delete_keys`, and
+        //    `find_surviving_outbox_contacts_for_attachment`, AND `slot_conflicts_with_started_upload`
+        //    scans `isolated_contacts`.
+        {
+            let (eng, peer_live, _) = established_engine_on_localhost().await;
+            let iso_peer = [0x91u8; 32];
+            let att_id = [0x92u8; 16];
+            let other_id = [0x93u8; 16];
+            let att_key = [0x94u8; 32];
+            let ptr_kind = Kind::Attachment(AttachmentPointer {
+                id: att_id.to_vec(),
+                key: att_key.to_vec(),
+                size: 40,
+                name: "m15.bin".into(),
+                mime: "application/octet-stream".into(),
+                expires: 0,
+            });
+            let digest = crate::vault::content_kind_digest_of(&ptr_kind);
+            let rec_bytes = ptr_kind.to_bytes();
+            let o15 = Outgoing {
+                history_index: 0,
+                sealed: false,
+                awaits_upload: false,
+                attachment_id: att_id[..15].to_vec(),
+                content_digest: digest,
+                ..Default::default()
+            };
+            let cp_ann = UploadCheckpoint {
+                peer: peer_live.to_vec(),
+                id: att_id.to_vec(),
+                history_index: 0,
+                upload_state: UPLOAD_STATE_ANNOUNCED,
+                uploaded: 1,
+                encrypted: 1,
+                prefix_hash: Vec::new(),
+                revision: 0,
+                sealed_chunk_hash: Vec::new(),
+            };
+            assert!(
+                super::checkpoint_matches_outbox(&cp_ann, &att_id, &o15),
+                "R63-P1-6: checkpoint_matches_outbox must match non-waiting 15-byte malformed attachment_id"
+            );
+            let mut guard = eng.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            inner.contact(&peer_live).unwrap().state.history_len = 1;
+            inner.contact(&peer_live).unwrap().state.outbox.push(o15);
+            inner
+                .save_with(
+                    &[],
+                    &[(peer_live, 0, Some(OutgoingRecord::unsealed(rec_bytes)))],
+                )
+                .await
+                .unwrap();
+            let harvested = inner
+                .harvest_unsealed_outgoing_delete_keys(&peer_live, &att_id, Some(0), Some(&cp_ann))
+                .await
+                .unwrap();
+            assert!(
+                harvested
+                    .iter()
+                    .any(|h| h.digest_ok && h.key.as_slice() == att_key.as_slice()),
+                "R63-P1-6: harvest_unsealed_outgoing_delete_keys must harvest verified key from 15-byte malformed outbox row"
+            );
+            let (live_contacts, _) = inner
+                .find_surviving_outbox_contacts_for_attachment(&att_id)
+                .await
+                .unwrap();
+            assert!(
+                !live_contacts.is_empty(),
+                "R63-P1-6: find_surviving_outbox_contacts_for_attachment must match 15-byte malformed outbox row"
+            );
+            // R63-P2-3: `slot_conflicts_with_started_upload` must scan `isolated_contacts`.
+            let mut iso_c = ContactState {
+                peer: iso_peer.to_vec(),
+                conversation_gen: 3,
+                history_len: 1,
+                ..Default::default()
+            };
+            iso_c.outbox.push(Outgoing {
+                history_index: 0,
+                sealed: true,
+                awaits_upload: false,
+                attachment_id: other_id.to_vec(),
+                ..Default::default()
+            });
+            inner.isolated_contacts.push(iso_c);
+            assert!(
+                inner
+                    .slot_conflicts_with_started_upload(&iso_peer, 0, &att_id)
+                    .await
+                    .unwrap(),
+                "R63-P2-3: slot_conflicts_with_started_upload must detect conflicting isolated_contacts outbox row"
+            );
+            assert!(
+                !inner
+                    .slot_conflicts_with_started_upload(&iso_peer, 0, &other_id)
+                    .await
+                    .unwrap(),
+                "R63-P2-3: slot_conflicts_with_started_upload must allow matching isolated_contacts outbox row"
+            );
+        }
+
+        // 7. R63-P2-4 + R63-P2-5 + R63-P2-6:
+        //    - Loop 2 transient `vault.upload` error on protobuf-default `upload_state == 0`
+        //      checkpoint stays strictly peer-scoped (`!is_cancelled(&id)`).
+        //    - Loop 2 row-local `!is_confirmed_deleted` `item.gone` with missing `PendingUpload`
+        //      and `STARTED` checkpoint still emits `DeleteCompleted` and updates `ui.gone`.
+        {
+            let (eng, peer, _) = established_engine_on_localhost().await;
+            let state0_id = [0x95u8; 16];
+            let gone_id = [0x96u8; 16];
+            let gone_key = [0x97u8; 32];
+            let mut h_gone = HistoryEntry {
+                outgoing: true,
+                at: 1,
+                gone: true,
+                content: Some(Content {
+                    clock: 0,
+                    kind: Some(Kind::Attachment(AttachmentPointer {
+                        id: gone_id.to_vec(),
+                        key: gone_key.to_vec(),
+                        size: 32,
+                        name: "row_local_gone.bin".into(),
+                        mime: "application/octet-stream".into(),
+                        expires: 0,
+                    })),
+                    events: None,
+                }),
+                ..HistoryEntry::default()
+            };
+            h_gone.set_delivery(Delivery::Failed);
+            let mut guard = eng.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            inner
+                .vault
+                .orphan_checkpoints
+                .borrow_mut()
+                .push(UploadCheckpoint {
+                    peer: peer.to_vec(),
+                    id: state0_id.to_vec(),
+                    history_index: 0,
+                    upload_state: 0, // protobuf-default unknown state
+                    uploaded: 0,
+                    encrypted: 0,
+                    prefix_hash: Vec::new(),
+                    revision: 0,
+                    sealed_chunk_hash: Vec::new(),
+                });
+            inner.vault.fail_uploads_list.set(true);
+            inner.vault.fail_upload_read.set(true);
+            let _ = eng
+                .prepare_cancel_uploads_for_failed_with_entries(
+                    inner,
+                    &peer,
+                    &[0],
+                    &[],
+                    &[state0_id],
+                )
+                .await;
+            assert!(
+                !eng.uploads.is_cancelled(&state0_id)
+                    && eng.is_cancelled_for_peer(&peer, &state0_id),
+                "R63-P2-4: upload_state == 0 checkpoint under transient vault.upload error must stay peer-scoped"
+            );
+
+            // Second case: STARTED checkpoint + row-local `!is_confirmed_deleted` `item.gone` +
+            // missing PendingUpload must STILL emit `DeleteCompleted` and mark `ui.gone`.
+            inner.vault.fail_upload_read.set(false);
+            inner
+                .vault
+                .orphan_checkpoints
+                .borrow_mut()
+                .push(UploadCheckpoint {
+                    peer: peer.to_vec(),
+                    id: gone_id.to_vec(),
+                    history_index: 1,
+                    upload_state: UPLOAD_STATE_STARTED,
+                    uploaded: 1,
+                    encrypted: 1,
+                    prefix_hash: Vec::new(),
+                    revision: 0,
+                    sealed_chunk_hash: Vec::new(),
+                });
+            let jobs = eng
+                .prepare_cancel_uploads_for_failed_with_entries(
+                    inner,
+                    &peer,
+                    &[1],
+                    &[(1, h_gone)],
+                    &[gone_id],
+                )
+                .await;
+            inner.vault.fail_uploads_list.set(false);
+            assert!(
+                jobs.iter().any(|j| {
+                    j.id == gone_id
+                        && matches!(j.kind, super::attachments::ServerDeleteKind::DeleteCompleted(_))
+                }),
+                "R63-P2-4: Loop 2 must still schedule DeleteCompleted for row-local !is_confirmed_deleted gone entry with STARTED checkpoint"
+            );
+            assert!(
+                eng.ui().gone.get_untracked().contains(&(peer, 1)),
+                "R63-P2-4: Loop 2 must update reactive ui.gone for row-local gone entry"
             );
         }
     });

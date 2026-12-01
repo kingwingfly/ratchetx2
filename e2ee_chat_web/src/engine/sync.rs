@@ -967,7 +967,7 @@ impl<V: VaultStore> Engine<V> {
                         .state
                         .pending_attachment_deletes
                         .iter()
-                        .filter(|d| !d.only_if_incomplete)
+                        .filter(|d| !d.forget_only && !d.only_if_incomplete)
                         .filter_map(|d| <[u8; 16]>::try_from(d.id.as_slice()).ok())
                         .collect()
                 })
@@ -1166,6 +1166,9 @@ impl<V: VaultStore> Engine<V> {
                 let mut pooled_creds_by_id: PooledCredsMap =
                     self.uploads.detached_server_delete_creds();
                 for del in &inner.state.pending_attachment_deletes {
+                    if del.forget_only {
+                        continue;
+                    }
                     let Ok(id) = <[u8; 16]>::try_from(del.id.as_slice()) else {
                         continue;
                     };
@@ -1207,7 +1210,8 @@ impl<V: VaultStore> Engine<V> {
                             self.uploads.has_pending_server_delete(&del_peer_key, &id);
                         let effective_only_if_incomplete =
                             del.only_if_incomplete && !has_unconditional_id.contains(&id);
-                        let confirmed_for_row = delete_report.confirmed_deleted_ids.contains(&id)
+                        let confirmed_for_row = del.forget_only
+                            || delete_report.confirmed_deleted_ids.contains(&id)
                             || self.uploads.is_confirmed_deleted(&id)
                             || (effective_only_if_incomplete
                                 && delete_report.confirmed_preserved_complete_ids.contains(&id));
@@ -1309,6 +1313,7 @@ impl<V: VaultStore> Engine<V> {
                             tracked_cp,
                             del.only_if_incomplete,
                             effective_only_if_incomplete,
+                            del.forget_only,
                             all_tokens,
                             all_keys,
                         ))
@@ -1323,6 +1328,7 @@ impl<V: VaultStore> Engine<V> {
                     tracked_cp,
                     raw_only_if_incomplete,
                     effective_only_if_incomplete,
+                    forget_only,
                     mut all_tokens,
                     mut all_keys,
                 ) in raw_entries
@@ -1332,8 +1338,9 @@ impl<V: VaultStore> Engine<V> {
                         super::attachments::DeleteJobTarget::LiveContact(_)
                             | super::attachments::DeleteJobTarget::IsolatedContact(_)
                     );
-                    if delete_report.confirmed_deleted_ids.contains(&id)
-                        || self.uploads.is_confirmed_deleted(&id)
+                    if (!forget_only || is_live_or_iso)
+                        && (delete_report.confirmed_deleted_ids.contains(&id)
+                            || self.uploads.is_confirmed_deleted(&id))
                     {
                         out.push((
                             peer,
@@ -1350,7 +1357,8 @@ impl<V: VaultStore> Engine<V> {
                         ));
                         continue;
                     }
-                    if effective_only_if_incomplete
+                    if !forget_only
+                        && effective_only_if_incomplete
                         && delete_report.confirmed_preserved_complete_ids.contains(&id)
                     {
                         out.push((
@@ -1364,6 +1372,20 @@ impl<V: VaultStore> Engine<V> {
                                 false,
                                 false,
                                 is_live_or_iso,
+                            ),
+                        ));
+                        continue;
+                    }
+                    if forget_only && all_tokens.is_empty() && all_keys.is_empty() {
+                        // R63-P1-2: Durable `forget_only` marker — relay credentials were already
+                        // permanently `Protocol`-refused; finish atomic local erasure without
+                        // re-harvesting refused credentials or repeating refused RPCs.
+                        out.push((
+                            peer,
+                            super::attachments::ServerDeleteJob::for_forget_only(
+                                inner.server.clone(),
+                                id,
+                                target,
                             ),
                         ));
                         continue;
@@ -1708,7 +1730,7 @@ impl<V: VaultStore> Engine<V> {
                         .state
                         .pending_attachment_deletes
                         .iter()
-                        .filter(|d| !d.only_if_incomplete)
+                        .filter(|d| !d.forget_only && !d.only_if_incomplete)
                         .filter_map(|d| <[u8; 16]>::try_from(d.id.as_slice()).ok())
                         .collect()
                 })
@@ -1828,7 +1850,7 @@ impl<V: VaultStore> Engine<V> {
                         .state
                         .pending_attachment_deletes
                         .iter()
-                        .filter(|d| !d.only_if_incomplete)
+                        .filter(|d| !d.forget_only && !d.only_if_incomplete)
                         .filter_map(|d| <[u8; 16]>::try_from(d.id.as_slice()).ok())
                         .collect();
                     // R57-P2-9: Also protect conditional tag-25 rows from post-Loop-3 clearing
@@ -1901,20 +1923,22 @@ impl<V: VaultStore> Engine<V> {
                         {
                             continue;
                         }
-                        let (clear_scope, relay_deleted) =
-                            if delete_report.confirmed_deleted_ids.contains(&id) {
-                                (super::attachments::DurableClearScope::All, true)
-                            } else if del.only_if_incomplete
-                                && !has_unconditional_id.contains(&id)
-                                && delete_report.confirmed_preserved_complete_ids.contains(&id)
-                            {
-                                (
-                                    super::attachments::DurableClearScope::ConditionalOnly,
-                                    false,
-                                )
-                            } else {
-                                continue;
-                            };
+                        let (clear_scope, relay_deleted) = if (!del.forget_only || is_live_or_iso)
+                            && delete_report.confirmed_deleted_ids.contains(&id)
+                        {
+                            (super::attachments::DurableClearScope::All, true)
+                        } else if !del.forget_only
+                            && del.only_if_incomplete
+                            && !has_unconditional_id.contains(&id)
+                            && delete_report.confirmed_preserved_complete_ids.contains(&id)
+                        {
+                            (
+                                super::attachments::DurableClearScope::ConditionalOnly,
+                                false,
+                            )
+                        } else {
+                            continue;
+                        };
                         jobs.push((
                             peer,
                             super::attachments::ServerDeleteJob::for_drop_local_only(
