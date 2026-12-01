@@ -76,12 +76,16 @@ pub(super) fn preview_for_entry(entry: &HistoryEntry) -> LastMessageRecord {
             )
         }
         Some(Kind::Attachment(pointer)) => {
-            let sort = preview::sort(&pointer.name, &pointer.mime, &[]);
-            make(
-                media_preview_kind(sort),
-                entry.outgoing,
-                sanitized_file_preview_name(&pointer.name),
-            )
+            if entry.synthetic_attachment_placeholder {
+                make(LastMessageKind::Unknown, entry.outgoing, String::new())
+            } else {
+                let sort = preview::sort(&pointer.name, &pointer.mime, &[]);
+                make(
+                    media_preview_kind(sort),
+                    entry.outgoing,
+                    sanitized_file_preview_name(&pointer.name),
+                )
+            }
         }
         Some(Kind::Contact(contact)) => match PublicKey::try_from(contact.key.as_slice()) {
             Ok(key) => {

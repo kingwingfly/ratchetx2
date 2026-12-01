@@ -1116,16 +1116,12 @@ impl<V: VaultStore> Engine<V> {
                         && (local_failed || !res.note_gone_ok))
                 {
                     if !super::attachments::convert_job_for_confirmed_local_retry(&mut job, &res)
-                        && matches!(
-                            job.kind,
-                            super::attachments::ServerDeleteKind::DeleteCompletedIfIncomplete(_)
-                                | super::attachments::ServerDeleteKind::CancelUploadTokenIfIncomplete(
-                                    _
-                                )
-                                | super::attachments::ServerDeleteKind::ForgetOnly
-                        )
+                        && job.forget_after_delete
+                        && local_failed
                     {
                         job.kind = super::attachments::ServerDeleteKind::ForgetOnly;
+                        job.fallback_delete_keys.clear();
+                        job.fallback_upload_tokens.clear();
                     }
                     self.requeue_or_detach_server_delete(vgen, del_peer, job)
                         .await;

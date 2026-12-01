@@ -68415,3 +68415,900 @@ fn r60_round60_web_engine_regressions() {
         }
     });
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn r61_round61_web_engine_regressions() {
+    use crate::content::AttachmentPointer;
+    use crate::state::{Delivery, LastMessageKind, UploadState, UploadView};
+    use crate::vault::{
+        ContactState, HistoryEntry, Outgoing, OutgoingRecord, PendingUpload,
+        UPLOAD_STATE_ANNOUNCED, UPLOAD_STATE_STARTED, UPLOAD_STATE_WAITING, UploadCheckpoint,
+    };
+    use futures::executor::LocalPool;
+
+    let _owner = leptos::reactive::owner::Owner::new();
+    let mut pool = LocalPool::new();
+    pool.run_until(async {
+        // 1. R61-P1-1: Stale `awaits_upload` outbox row never hijacks `STARTED`/`ANNOUNCED`
+        // checkpoints in `find_outbox_match_for_checkpoint_with`, and `flush` retires only the
+        // stale waiting head without forgetting or peer-cancelling a healthy `STARTED` upload.
+        {
+            let (eng, peer, _) = established_engine_on_localhost().await;
+            let att_id = [0xA1u8; 16];
+            let att_key = [0xA2u8; 32];
+            let two_chunk_size = session::attachment::CHUNK_SIZE as u64 + 1024;
+            let pending_started = PendingUpload {
+                id: att_id.to_vec(),
+                token: vec![0xA3u8; 16],
+                key: att_key.to_vec(),
+                name: "healthy.bin".into(),
+                mime: "application/octet-stream".into(),
+                size: two_chunk_size,
+                uploaded: 1,
+                encrypted: 1,
+                prefix_hash: vec![0xA4u8; 32],
+                announced: false,
+                history_index: 1,
+                expires: 0,
+                upload_state: UPLOAD_STATE_STARTED,
+                sealed_chunk_hash: Vec::new(),
+            };
+            {
+                let mut guard = eng.inner.lock().await;
+                let inner = guard.as_mut().unwrap();
+                inner.contact(&peer).unwrap().state.history_len = 2;
+                inner.contact(&peer).unwrap().state.outbox.push(Outgoing {
+                    history_index: 0,
+                    sealed: false,
+                    awaits_upload: true,
+                    attachment_id: att_id.to_vec(),
+                    ..Default::default()
+                });
+                inner
+                    .vault
+                    .save_upload(&peer, &pending_started)
+                    .await
+                    .unwrap();
+                let cp_started = UploadCheckpoint {
+                    peer: peer.to_vec(),
+                    id: att_id.to_vec(),
+                    history_index: 1,
+                    upload_state: UPLOAD_STATE_STARTED,
+                    uploaded: 1,
+                    encrypted: 1,
+                    prefix_hash: Vec::new(),
+                    revision: 0,
+                    sealed_chunk_hash: Vec::new(),
+                };
+                assert!(
+                    inner
+                        .find_outbox_match_for_checkpoint_with(&peer, &cp_started, &att_id, |_| {
+                            false
+                        })
+                        .await
+                        .unwrap()
+                        .is_none(),
+                    "R61-P1-1: STARTED checkpoint must never fall back to a stale awaits_upload row"
+                );
+                let cp_announced = UploadCheckpoint {
+                    upload_state: UPLOAD_STATE_ANNOUNCED,
+                    ..cp_started.clone()
+                };
+                assert!(
+                    inner
+                        .find_outbox_match_for_checkpoint_with(
+                            &peer,
+                            &cp_announced,
+                            &att_id,
+                            |_| { false }
+                        )
+                        .await
+                        .unwrap()
+                        .is_none(),
+                    "R61-P1-1: ANNOUNCED checkpoint must never fall back to a stale awaits_upload row"
+                );
+                // Add the healthy non-waiting sibling row at index 1 and flush the stale waiting
+                // head at index 0.
+                let mut h_wait = HistoryEntry {
+                    outgoing: true,
+                    at: 1,
+                    content: Some(Content {
+                        clock: 0,
+                        kind: Some(Kind::Attachment(AttachmentPointer {
+                            id: Vec::new(),
+                            key: Vec::new(),
+                            size: 64,
+                            name: "stale.bin".into(),
+                            mime: "application/octet-stream".into(),
+                            expires: 0,
+                        })),
+                        events: None,
+                    }),
+                    ..HistoryEntry::default()
+                };
+                h_wait.set_delivery(Delivery::Pending);
+                let live_kind = Kind::Attachment(AttachmentPointer {
+                    id: att_id.to_vec(),
+                    key: att_key.to_vec(),
+                    size: two_chunk_size,
+                    name: "healthy.bin".into(),
+                    mime: "application/octet-stream".into(),
+                    expires: 0,
+                });
+                let live_bytes = live_kind.to_bytes();
+                let live_digest = crate::vault::content_kind_digest(&live_bytes);
+                let mut h_live = HistoryEntry {
+                    outgoing: true,
+                    at: 2,
+                    content: Some(Content {
+                        clock: 0,
+                        kind: Some(live_kind),
+                        events: None,
+                    }),
+                    ..HistoryEntry::default()
+                };
+                h_live.set_delivery(Delivery::Pending);
+                inner.contact(&peer).unwrap().state.outbox.push(Outgoing {
+                    history_index: 1,
+                    sealed: false,
+                    awaits_upload: false,
+                    attachment_id: att_id.to_vec(),
+                    content_digest: live_digest,
+                    ..Default::default()
+                });
+                inner
+                    .save_with(
+                        &[(peer, 0, h_wait), (peer, 1, h_live)],
+                        &[(peer, 1, Some(OutgoingRecord::unsealed(live_bytes)))],
+                    )
+                    .await
+                    .unwrap();
+            }
+            let _mock = crate::transport::mock_fetch(move |_s, _path, _body| Ok((503, Vec::new())));
+            let _ = eng.flush(&peer).await;
+            {
+                let mut guard = eng.inner.lock().await;
+                let inner = guard.as_mut().unwrap();
+                assert!(
+                    !inner
+                        .contact(&peer)
+                        .unwrap()
+                        .state
+                        .outbox
+                        .iter()
+                        .any(|o| o.awaits_upload),
+                    "R61-P1-1: stale waiting head must be retired by flush"
+                );
+                assert!(
+                    inner
+                        .contact(&peer)
+                        .unwrap()
+                        .state
+                        .outbox
+                        .iter()
+                        .any(|o| !o.awaits_upload && o.history_index == 1),
+                    "R61-P1-1: healthy non-waiting sibling row must remain queued"
+                );
+                assert!(
+                    inner.vault.upload(&peer, &att_id).await.unwrap().is_some(),
+                    "R61-P1-1: healthy STARTED PendingUpload must not be forgotten when retiring stale waiting row"
+                );
+                assert!(
+                    !eng.is_cancelled_for_peer(&peer, &att_id),
+                    "R61-P1-1: retiring stale waiting row must not mark shared STARTED upload peer-cancelled"
+                );
+            }
+        }
+
+        // 2. R61-P1-4, R61-P1-5 & R61-P1-6:
+        //    - Malformed 15-byte `attachment_id` outbox head is selected for removal via verified
+        //      `OutgoingRecord` digest (`select_non_waiting_outbox_removal_positions`).
+        //    - `attachment_size_for_outbox` prefers verified 2-chunk unsealed `OutgoingRecord`
+        //      over a colliding smaller 1-chunk `HistoryEntry` with a different digest.
+        //    - `find_verified_legacy_outbox_for_attachment` falls back to digest-matching `!gone`
+        //      `HistoryEntry` when `!row.sealed` has a corrupt/missing `OutgoingRecord`.
+        {
+            let (eng, peer, _) = established_engine_on_localhost().await;
+            let att_id = [0xB1u8; 16];
+            let att_key = [0xB2u8; 32];
+            let two_chunk_size = session::attachment::CHUNK_SIZE as u64 + 1024;
+            let big_kind = Kind::Attachment(AttachmentPointer {
+                id: att_id.to_vec(),
+                key: att_key.to_vec(),
+                size: two_chunk_size,
+                name: "big.bin".into(),
+                mime: "application/octet-stream".into(),
+                expires: 0,
+            });
+            let big_bytes = big_kind.to_bytes();
+            let big_digest = crate::vault::content_kind_digest(&big_bytes);
+            let small_hist = HistoryEntry {
+                outgoing: true,
+                at: 1,
+                content: Some(Content {
+                    clock: 0,
+                    kind: Some(Kind::Attachment(AttachmentPointer {
+                        id: att_id.to_vec(),
+                        key: vec![0xB3u8; 32],
+                        size: 32,
+                        name: "small_collision.bin".into(),
+                        mime: "application/octet-stream".into(),
+                        expires: 0,
+                    })),
+                    events: None,
+                }),
+                ..HistoryEntry::default()
+            };
+            let leg_id = [0xB4u8; 16];
+            let leg_kind = Kind::Attachment(AttachmentPointer {
+                id: leg_id.to_vec(),
+                key: vec![0xB5u8; 32],
+                size: 512,
+                name: "legacy.bin".into(),
+                mime: "application/octet-stream".into(),
+                expires: 0,
+            });
+            let leg_digest = crate::vault::content_kind_digest_of(&leg_kind);
+            let mut leg_hist = HistoryEntry {
+                outgoing: true,
+                at: 2,
+                content: Some(Content {
+                    clock: 0,
+                    kind: Some(leg_kind),
+                    events: None,
+                }),
+                ..HistoryEntry::default()
+            };
+            leg_hist.set_delivery(Delivery::Failed);
+            {
+                let mut guard = eng.inner.lock().await;
+                let inner = guard.as_mut().unwrap();
+                inner.contact(&peer).unwrap().state.history_len = 2;
+                // Position 0: malformed 15-byte attachment_id undispatched head.
+                inner.contact(&peer).unwrap().state.outbox.push(Outgoing {
+                    history_index: 0,
+                    sealed: false,
+                    dispatched: false,
+                    attachment_id: att_id[..15].to_vec(),
+                    content_digest: big_digest.clone(),
+                    ..Default::default()
+                });
+                // Position 1: dispatched sibling carrying full 16B `att_id` at same index 0.
+                inner.contact(&peer).unwrap().state.outbox.push(Outgoing {
+                    history_index: 0,
+                    sealed: true,
+                    dispatched: true,
+                    attachment_id: att_id.to_vec(),
+                    ..Default::default()
+                });
+                // Position 2: unsealed empty-ID legacy row at index 1 with NO `OutgoingRecord`
+                // (`vault.outgoing` returns `Err(Corrupt)`), recoverable via `leg_hist`.
+                inner.contact(&peer).unwrap().state.outbox.push(Outgoing {
+                    history_index: 1,
+                    sealed: false,
+                    dispatched: false,
+                    attachment_id: Vec::new(),
+                    content_digest: leg_digest.clone(),
+                    ..Default::default()
+                });
+                inner
+                    .save_with(
+                        &[(peer, 0, small_hist), (peer, 1, leg_hist)],
+                        &[(peer, 0, Some(OutgoingRecord::unsealed(big_bytes)))],
+                    )
+                    .await
+                    .unwrap();
+
+                let positions = inner
+                    .select_non_waiting_outbox_removal_positions(&peer, 0, &att_id, true, None)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    positions,
+                    vec![0],
+                    "R61-P1-4: malformed 15-byte head verified by OutgoingRecord digest must be selected for removal"
+                );
+
+                let resolved_size = inner
+                    .attachment_size_for_outbox(&peer, 0, &att_id, false, &big_digest)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    resolved_size,
+                    Some(two_chunk_size),
+                    "R61-P1-5: attachment_size_for_outbox must prefer digest-verified OutgoingRecord over colliding smaller history pointer"
+                );
+
+                let legacy_row = inner
+                    .find_verified_legacy_outbox_for_attachment(&peer, &leg_id)
+                    .await
+                    .unwrap();
+                assert!(
+                    legacy_row.is_some_and(|o| o.history_index == 1),
+                    "R61-P1-6: find_verified_legacy_outbox_for_attachment must fall back to digest-matching !gone history when unsealed OutgoingRecord is corrupt"
+                );
+            }
+        }
+
+        // 3. R61-P1-7: Deleting an isolated contact with an orphan `STARTED` checkpoint + explicit
+        // dispatched isolated outbox row + failed history entry preserves the completed attachment.
+        {
+            let (eng, _peer_a, _) = established_engine_on_localhost().await;
+            let iso_peer = [0xC1u8; 32];
+            let iso_id = [0xC2u8; 16];
+            let iso_key = [0xC3u8; 32];
+            let mut h_fail = HistoryEntry {
+                outgoing: true,
+                at: 1,
+                content: Some(Content {
+                    clock: 0,
+                    kind: Some(Kind::Attachment(AttachmentPointer {
+                        id: iso_id.to_vec(),
+                        key: iso_key.to_vec(),
+                        size: 32,
+                        name: "iso.bin".into(),
+                        mime: "application/octet-stream".into(),
+                        expires: 0,
+                    })),
+                    events: None,
+                }),
+                ..HistoryEntry::default()
+            };
+            h_fail.set_delivery(Delivery::Failed);
+            {
+                let mut guard = eng.inner.lock().await;
+                let inner = guard.as_mut().unwrap();
+                let mut iso_state = ContactState {
+                    peer: iso_peer.to_vec(),
+                    name: "IsoPeer".into(),
+                    conversation_gen: 7,
+                    history_len: 1,
+                    ..ContactState::default()
+                };
+                iso_state.outbox.push(Outgoing {
+                    history_index: 0,
+                    sealed: true,
+                    dispatched: true,
+                    attachment_id: iso_id.to_vec(),
+                    ..Default::default()
+                });
+                inner.isolated_contacts.push(iso_state);
+                inner.isolated_peers.insert(iso_peer);
+                inner
+                    .vault
+                    .orphan_checkpoints
+                    .borrow_mut()
+                    .push(UploadCheckpoint {
+                        peer: iso_peer.to_vec(),
+                        id: iso_id.to_vec(),
+                        history_index: 0,
+                        upload_state: UPLOAD_STATE_STARTED,
+                        uploaded: 1,
+                        encrypted: 1,
+                        prefix_hash: Vec::new(),
+                        revision: 0,
+                        sealed_chunk_hash: Vec::new(),
+                    });
+                inner
+                    .save_with(&[(iso_peer, 0, h_fail)], &[])
+                    .await
+                    .unwrap();
+            }
+            let rpc_hits = std::rc::Rc::new(Cell::new(0usize));
+            let rpc_hits_c = rpc_hits.clone();
+            let _mock = crate::transport::mock_fetch(move |_s, _path, _body| {
+                rpc_hits_c.set(rpc_hits_c.get() + 1);
+                Ok((500, Vec::new()))
+            });
+            eng.delete_inner(iso_peer, true, None).await.unwrap();
+            assert_eq!(
+                rpc_hits.get(),
+                0,
+                "R61-P1-7: deleting isolated contact with completed dispatched outbox row must NOT delete attachment on relay"
+            );
+        }
+
+        // 4. R61-P2-1, R61-P2-3 & R61-P3-2:
+        //    - Incomplete readable upload under `SamePeerLive` (surviving `Sent` history) is NOT
+        //      forgotten by `fail_unresumable_upload_outbox_with_meta`.
+        //    - Repeated recovery on an already-synthetic `HistoryEntry` preserves
+        //      `synthetic_attachment_placeholder == true` and `preview_for_entry` yields `Unknown`
+        //      (`R61-P3-4`).
+        {
+            let (eng, peer, _) = established_engine_on_localhost().await;
+            let live_id = [0xD1u8; 16];
+            let live_tok = [0xD2u8; 16];
+            let mut h_sent = HistoryEntry {
+                outgoing: true,
+                at: 1,
+                content: Some(Content {
+                    clock: 0,
+                    kind: Some(Kind::Attachment(AttachmentPointer {
+                        id: live_id.to_vec(),
+                        key: vec![0xD3u8; 32],
+                        size: 131_072,
+                        name: "clip.mp4".into(),
+                        mime: "video/mp4".into(),
+                        expires: 0,
+                    })),
+                    events: None,
+                }),
+                ..HistoryEntry::default()
+            };
+            h_sent.set_delivery(Delivery::Sent);
+            let pending_incomplete = PendingUpload {
+                id: live_id.to_vec(),
+                token: live_tok.to_vec(),
+                key: vec![0xDDu8; 4], // malformed key, valid token, incomplete
+                name: "clip.mp4".into(),
+                mime: "video/mp4".into(),
+                size: 131_072,
+                uploaded: 0,
+                encrypted: 0,
+                prefix_hash: Vec::new(),
+                announced: true,
+                history_index: 1,
+                expires: 0,
+                upload_state: UPLOAD_STATE_ANNOUNCED,
+                sealed_chunk_hash: Vec::new(),
+            };
+            let synth_id = [0xD4u8; 16];
+            let mut h_synth = HistoryEntry {
+                outgoing: true,
+                at: 2,
+                synthetic_attachment_placeholder: true,
+                content: Some(Content {
+                    clock: 0,
+                    kind: Some(Kind::Attachment(AttachmentPointer {
+                        id: synth_id.to_vec(),
+                        key: Vec::new(),
+                        size: 0,
+                        name: "synth.bin".into(),
+                        mime: String::new(),
+                        expires: 0,
+                    })),
+                    events: None,
+                }),
+                ..HistoryEntry::default()
+            };
+            h_synth.set_delivery(Delivery::Pending);
+            assert_eq!(
+                super::contact::preview_for_entry(&h_synth).kind(),
+                LastMessageKind::Unknown,
+                "R61-P3-4: preview_for_entry must emit LastMessageKind::Unknown for synthetic placeholders"
+            );
+            {
+                let mut guard = eng.inner.lock().await;
+                let inner = guard.as_mut().unwrap();
+                inner.contact(&peer).unwrap().state.history_len = 3;
+                inner.contact(&peer).unwrap().state.outbox.push(Outgoing {
+                    history_index: 1,
+                    sealed: true,
+                    attachment_id: live_id.to_vec(),
+                    ..Default::default()
+                });
+                inner.contact(&peer).unwrap().state.outbox.push(Outgoing {
+                    history_index: 2,
+                    sealed: true,
+                    attachment_id: synth_id.to_vec(),
+                    ..Default::default()
+                });
+                inner
+                    .save_with(&[(peer, 0, h_sent), (peer, 2, h_synth)], &[])
+                    .await
+                    .unwrap();
+                inner
+                    .vault
+                    .save_upload(&peer, &pending_incomplete)
+                    .await
+                    .unwrap();
+                let mut jobs = Vec::new();
+                eng.fail_unresumable_upload_outbox_with_meta(
+                    eng.vault_gen(),
+                    inner,
+                    &peer,
+                    1,
+                    true,
+                    live_id,
+                    None,
+                    Some(zeroize::Zeroizing::new(live_tok)),
+                    "clip.mp4".into(),
+                    "video/mp4".into(),
+                    131_072,
+                    0,
+                    true,
+                    &mut jobs,
+                )
+                .await
+                .unwrap();
+                assert!(
+                    inner.vault.upload(&peer, &live_id).await.unwrap().is_some(),
+                    "R61-P2-3: SamePeerLive must not forget incomplete upload when not server-complete"
+                );
+                // Repeated recovery on synthetic history entry preserves synthetic flag.
+                eng.fail_unresumable_upload_outbox_with_meta(
+                    eng.vault_gen(),
+                    inner,
+                    &peer,
+                    2,
+                    true,
+                    synth_id,
+                    Some(zeroize::Zeroizing::new([0xD5u8; 32])),
+                    None,
+                    String::new(),
+                    String::new(),
+                    0,
+                    0,
+                    false,
+                    &mut jobs,
+                )
+                .await
+                .unwrap();
+                let h2 = inner.vault.entry(&peer, 2).await.unwrap().unwrap();
+                assert!(
+                    h2.synthetic_attachment_placeholder,
+                    "R61-P3-2: repeated recovery must preserve synthetic_attachment_placeholder"
+                );
+            }
+        }
+
+        // 5. R61-P2-4: Settling a corrupt waiting row must NOT write `Delivery::Failed` onto a
+        // colliding non-waiting `Delivery::Pending` sibling at the same index when digests differ.
+        {
+            let (eng, peer, _) = established_engine_on_localhost().await;
+            let shared_id = [0xE1u8; 16];
+            let wait_kind = Kind::Attachment(AttachmentPointer {
+                id: Vec::new(),
+                key: Vec::new(),
+                size: 16,
+                name: "w.bin".into(),
+                mime: "application/octet-stream".into(),
+                expires: 0,
+            });
+            let wait_digest = crate::vault::content_kind_digest_of(&wait_kind);
+            let mut h_non_wait = HistoryEntry {
+                outgoing: true,
+                at: 1,
+                content: Some(Content {
+                    clock: 0,
+                    kind: Some(Kind::Attachment(AttachmentPointer {
+                        id: shared_id.to_vec(),
+                        key: vec![0xE2u8; 32],
+                        size: 16,
+                        name: "w.bin".into(),
+                        mime: "application/octet-stream".into(),
+                        expires: 0,
+                    })),
+                    events: None,
+                }),
+                ..HistoryEntry::default()
+            };
+            h_non_wait.set_delivery(Delivery::Pending);
+            {
+                let mut guard = eng.inner.lock().await;
+                let inner = guard.as_mut().unwrap();
+                inner.contact(&peer).unwrap().state.history_len = 1;
+                inner.contact(&peer).unwrap().state.outbox.push(Outgoing {
+                    history_index: 0,
+                    sealed: false,
+                    awaits_upload: true,
+                    attachment_id: shared_id.to_vec(),
+                    content_digest: wait_digest,
+                    ..Default::default()
+                });
+                inner.contact(&peer).unwrap().state.outbox.push(Outgoing {
+                    history_index: 0,
+                    sealed: true,
+                    awaits_upload: false,
+                    attachment_id: shared_id.to_vec(),
+                    ..Default::default()
+                });
+                inner
+                    .save_with(&[(peer, 0, h_non_wait)], &[])
+                    .await
+                    .unwrap();
+                eng.fail_waiting_outbox_and_forget_upload(
+                    eng.vault_gen(),
+                    inner,
+                    &peer,
+                    0,
+                    &shared_id,
+                )
+                .await
+                .unwrap();
+                let h0 = inner.vault.entry(&peer, 0).await.unwrap().unwrap();
+                assert_eq!(
+                    h0.delivery(),
+                    Delivery::Pending,
+                    "R61-P2-4: waiting settlement must not stamp Failed onto colliding non-waiting Pending sibling"
+                );
+            }
+        }
+
+        // 6. R61-P2-6, R61-P2-9 & R61-P2-10:
+        //    - Batch `Inner::fail_waiting_with_cleanup` preserves BOTH distinct explicit IDs'
+        //      cleanup credentials when 2 unsealed rows share an index occupied by unrelated
+        //      delivered history.
+        //    - `prepare_cancel_uploads_for_failed_with_entries_and_multi_expected` merges duplicate
+        //      same-ID entries across multi-index batches without letting `gone: true` clobber
+        //      `!gone` + valid keys.
+        //    - `heal_missing_attachment_key_from_outgoing` skips `Delivery::Sent` and rejects
+        //      metadata-mismatched colliding `OutgoingRecord`.
+        {
+            let (eng, peer, _) = established_engine_on_localhost().await;
+            let id1 = [0xF1u8; 16];
+            let k1 = [0xF2u8; 32];
+            let id2 = [0xF3u8; 16];
+            let k2 = [0xF4u8; 32];
+            let k1_alt = [0xF5u8; 32];
+            let mut h_unrelated = HistoryEntry {
+                outgoing: true,
+                at: 1,
+                content: Some(Content {
+                    clock: 0,
+                    kind: Some(Kind::Text("delivered text".into())),
+                    events: None,
+                }),
+                ..HistoryEntry::default()
+            };
+            h_unrelated.set_delivery(Delivery::Sent);
+            let rec1_bytes = Kind::Attachment(AttachmentPointer {
+                id: id1.to_vec(),
+                key: k1.to_vec(),
+                size: 100,
+                name: "one.bin".into(),
+                mime: "application/octet-stream".into(),
+                expires: 0,
+            })
+            .to_bytes();
+            {
+                let mut guard = eng.inner.lock().await;
+                let inner = guard.as_mut().unwrap();
+                inner.contact(&peer).unwrap().state.history_len = 3;
+                inner.contact(&peer).unwrap().state.outbox.push(Outgoing {
+                    history_index: 0,
+                    sealed: false,
+                    attachment_id: id1.to_vec(),
+                    ..Default::default()
+                });
+                inner.contact(&peer).unwrap().state.outbox.push(Outgoing {
+                    history_index: 0,
+                    sealed: false,
+                    attachment_id: id2.to_vec(),
+                    ..Default::default()
+                });
+                inner
+                    .save_with(
+                        &[(peer, 0, h_unrelated)],
+                        &[(peer, 0, Some(OutgoingRecord::unsealed(rec1_bytes.clone())))],
+                    )
+                    .await
+                    .unwrap();
+                let (_, _, cleanup_indices, cleanup_entries, extra_ids, expected_by_idx) = inner
+                    .fail_waiting_with_cleanup(&peer, "refused".into())
+                    .await
+                    .unwrap();
+                assert_eq!(cleanup_entries.len(), 2);
+                assert_eq!(expected_by_idx.get(&0).map(Vec::len), Some(2));
+                assert!(
+                    inner.has_staged_delete_key(&peer, &id1, &k1),
+                    "R61-P2-6: first row's recovered delete key must be staged even when a second explicit-ID row shares index 0"
+                );
+                let jobs_batch = eng
+                    .prepare_cancel_uploads_for_failed_with_entries_and_multi_expected(
+                        inner,
+                        &peer,
+                        &cleanup_indices,
+                        &cleanup_entries,
+                        &extra_ids,
+                        &expected_by_idx,
+                    )
+                    .await;
+                assert!(
+                    jobs_batch.iter().any(|j| j.id == id1),
+                    "R61-P2-6: post-commit cleanup must emit DeleteCompleted for id1"
+                );
+
+                // R61-P2-9: Multi-index merge retains `!gone` and pools both `k1` and `k1_alt`.
+                let mut e_live_k1 = HistoryEntry {
+                    outgoing: true,
+                    at: 2,
+                    gone: false,
+                    content: Some(Content {
+                        clock: 0,
+                        kind: Some(Kind::Attachment(AttachmentPointer {
+                            id: id1.to_vec(),
+                            key: k1.to_vec(),
+                            size: 100,
+                            name: "one.bin".into(),
+                            mime: String::new(),
+                            expires: 0,
+                        })),
+                        events: None,
+                    }),
+                    ..HistoryEntry::default()
+                };
+                e_live_k1.set_delivery(Delivery::Failed);
+                let mut e_gone_alt = HistoryEntry {
+                    outgoing: true,
+                    at: 3,
+                    gone: true,
+                    content: Some(Content {
+                        clock: 0,
+                        kind: Some(Kind::Attachment(AttachmentPointer {
+                            id: id1.to_vec(),
+                            key: k1_alt.to_vec(),
+                            size: 100,
+                            name: String::new(),
+                            mime: String::new(),
+                            expires: 0,
+                        })),
+                        events: None,
+                    }),
+                    ..HistoryEntry::default()
+                };
+                e_gone_alt.set_delivery(Delivery::Failed);
+                let jobs_merged = eng
+                    .prepare_cancel_uploads_for_failed_with_entries(
+                        inner,
+                        &peer,
+                        &[1, 2],
+                        &[(1, e_live_k1), (2, e_gone_alt)],
+                        &[],
+                    )
+                    .await;
+                assert_eq!(jobs_merged.len(), 1);
+                assert!(
+                    jobs_merged[0]
+                        .fallback_delete_keys
+                        .iter()
+                        .any(|fb| fb.as_slice() == k1_alt.as_slice()),
+                    "R61-P2-9: multi-index merge must keep !gone and pool distinct fallback keys"
+                );
+
+                // R61-P2-10: `heal_missing_attachment_key_from_outgoing` skips `Delivery::Sent`
+                // and refuses metadata-mismatched colliding `OutgoingRecord`.
+                let mut sent_bad_key = HistoryEntry {
+                    outgoing: true,
+                    at: 4,
+                    content: Some(Content {
+                        clock: 0,
+                        kind: Some(Kind::Attachment(AttachmentPointer {
+                            id: id1.to_vec(),
+                            key: vec![0xAAu8; 4],
+                            size: 100,
+                            name: "one.bin".into(),
+                            mime: "application/octet-stream".into(),
+                            expires: 0,
+                        })),
+                        events: None,
+                    }),
+                    ..HistoryEntry::default()
+                };
+                sent_bad_key.set_delivery(Delivery::Sent);
+                let mut pending_diff_meta = HistoryEntry {
+                    outgoing: true,
+                    at: 5,
+                    content: Some(Content {
+                        clock: 0,
+                        kind: Some(Kind::Attachment(AttachmentPointer {
+                            id: id1.to_vec(),
+                            key: vec![0xAAu8; 4],
+                            size: 999,
+                            name: "different.bin".into(),
+                            mime: "application/octet-stream".into(),
+                            expires: 0,
+                        })),
+                        events: None,
+                    }),
+                    ..HistoryEntry::default()
+                };
+                pending_diff_meta.set_delivery(Delivery::Pending);
+                inner
+                    .save_with(&[], &[(peer, 0, Some(OutgoingRecord::unsealed(rec1_bytes)))])
+                    .await
+                    .unwrap();
+                inner
+                    .heal_missing_attachment_key_from_outgoing(
+                        &peer,
+                        0,
+                        false,
+                        false,
+                        &id1,
+                        &[],
+                        &mut sent_bad_key,
+                    )
+                    .await
+                    .unwrap();
+                assert!(
+                    matches!(
+                        sent_bad_key.content.as_ref().and_then(|c| c.kind.as_ref()),
+                        Some(Kind::Attachment(p)) if p.key.len() == 4
+                    ),
+                    "R61-P2-10: heal_missing_attachment_key_from_outgoing must not mutate Delivery::Sent"
+                );
+                inner
+                    .heal_missing_attachment_key_from_outgoing(
+                        &peer,
+                        0,
+                        false,
+                        false,
+                        &id1,
+                        &[],
+                        &mut pending_diff_meta,
+                    )
+                    .await
+                    .unwrap();
+                assert!(
+                    matches!(
+                        pending_diff_meta.content.as_ref().and_then(|c| c.kind.as_ref()),
+                        Some(Kind::Attachment(p)) if p.key.len() == 4
+                    ),
+                    "R61-P2-10: heal_missing_attachment_key_from_outgoing must reject metadata-mismatched OutgoingRecord"
+                );
+                let _ = k2;
+            }
+        }
+
+        // 7. R61-P3-3: Transient failure in `settle_corrupt_waiting_upload_with_mode` propagates
+        // `Err` and preserves the upload card in `TerminalWaitingWithNonWaitingSibling` mode
+        // instead of clearing the card and reporting "that upload is gone".
+        {
+            let (eng, peer, _) = established_engine_on_localhost().await;
+            let wait_id = [0xF9u8; 16];
+            {
+                let mut guard = eng.inner.lock().await;
+                let inner = guard.as_mut().unwrap();
+                inner.contact(&peer).unwrap().state.outbox.push(Outgoing {
+                    history_index: 0,
+                    sealed: true,
+                    awaits_upload: false,
+                    attachment_id: wait_id.to_vec(),
+                    ..Default::default()
+                });
+                inner
+                    .vault
+                    .orphan_checkpoints
+                    .borrow_mut()
+                    .push(UploadCheckpoint {
+                        peer: peer.to_vec(),
+                        id: wait_id.to_vec(),
+                        history_index: 1,
+                        upload_state: UPLOAD_STATE_WAITING,
+                        uploaded: 0,
+                        encrypted: 0,
+                        prefix_hash: Vec::new(),
+                        revision: 0,
+                        sealed_chunk_hash: Vec::new(),
+                    });
+                inner.vault.fail_forget_upload.set(true);
+            }
+            use leptos::prelude::Update;
+            eng.ui.uploads.update(|u| {
+                u.push(UploadView {
+                    peer,
+                    id: wait_id,
+                    waiting_history_index: Some(1),
+                    name: "wait.bin".into(),
+                    done: 0,
+                    size: 10,
+                    state: UploadState::Paused("waiting".into()),
+                });
+            });
+            let res = eng.resume_upload_source(peer, wait_id, None).await;
+            assert!(
+                res.as_ref().is_err_and(|e| e != "that upload is gone"),
+                "R61-P3-3: transient waiting-settlement failure must propagate storage error, got {res:?}"
+            );
+            assert!(
+                eng.ui
+                    .uploads
+                    .get_untracked()
+                    .iter()
+                    .any(|u| u.peer == peer && u.id == wait_id),
+                "R61-P3-3: failed TerminalWaitingWithNonWaitingSibling must not remove the upload card"
+            );
+        }
+    });
+}
