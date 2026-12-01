@@ -259,6 +259,10 @@ impl UploadRegistry {
         self.files.borrow_mut().remove(key);
     }
 
+    pub(super) fn take_file(&self, key: &(PublicKey, [u8; 16], [u8; 32])) -> Option<ChunkSource> {
+        self.files.borrow_mut().remove(key)
+    }
+
     pub(super) fn remove_attachment_files(&self, peer: &PublicKey, id: &[u8; 16]) {
         self.files
             .borrow_mut()
@@ -767,6 +771,15 @@ impl UploadRegistry {
     pub(super) fn record_confirmed_deleted(&self, id: [u8; 16]) {
         self.confirmed_deleted_ids.borrow_mut().insert(id);
         self.mark_cancelled(id);
+        self.clear_server_completed(&id);
+        self.upgrade_pending_server_deletes_for_confirmed_deleted(&id);
+    }
+
+    /// Like [`Self::record_confirmed_deleted`], without inserting `id` into global `cancelled`
+    /// (`R65-P1-3`) so a surviving local `UPLOAD_STATE_WAITING` placeholder sharing `id` can still
+    /// promote to a fresh server-allocated ID after the failed non-waiting server blob is deleted.
+    pub(super) fn record_confirmed_deleted_preserving_waiting(&self, id: [u8; 16]) {
+        self.confirmed_deleted_ids.borrow_mut().insert(id);
         self.clear_server_completed(&id);
         self.upgrade_pending_server_deletes_for_confirmed_deleted(&id);
     }
@@ -1529,16 +1542,32 @@ pub(super) fn insert_pending_server_delete_into(
         }
         let any_unconditional = prev.kind.has_unconditional_delete_intent()
             || job.kind.has_unconditional_delete_intent();
-        // R64-P2-6: Collect permanently `Protocol`-refused credentials from any
-        // `RecheckPendingCredentials` side BEFORE rank merging so a higher-rank runnable job
-        // merged over a recheck strips already-refused keys/tokens (or reverts to
-        // `RecheckPendingCredentials` if all its credentials were already refused).
+        // R64-P2-6 + R65-P2-4: Collect permanently `Protocol`-refused credentials from any
+        // `RecheckPendingCredentials` OR `pre_rejected_*` side BEFORE rank merging so a higher-rank
+        // runnable job merged over a recheck strips already-refused keys/tokens and retains them in
+        // `pre_rejected_*` (or reverts to `RecheckPendingCredentials` if none survive).
         let mut recheck_rejected_keys: Vec<
             zeroize::Zeroizing<[u8; session::attachment::KEY_LENGTH]>,
         > = Vec::new();
         let mut recheck_rejected_tokens: Vec<
             zeroize::Zeroizing<[u8; session::attachment::TOKEN_LENGTH]>,
         > = Vec::new();
+        for keys in [&prev.pre_rejected_keys, &job.pre_rejected_keys] {
+            for k in keys {
+                super::attachments::push_unique_delete_key(&mut recheck_rejected_keys, k.clone());
+            }
+        }
+        for toks in [
+            &prev.pre_rejected_upload_tokens,
+            &job.pre_rejected_upload_tokens,
+        ] {
+            for tok in toks {
+                super::attachments::push_unique_upload_token(
+                    &mut recheck_rejected_tokens,
+                    tok.clone(),
+                );
+            }
+        }
         for kind in [&prev.kind, &job.kind] {
             if let ServerDeleteKind::RecheckPendingCredentials {
                 rejected_keys,
@@ -1630,21 +1659,45 @@ pub(super) fn insert_pending_server_delete_into(
         if any_unconditional {
             job.kind.upgrade_to_unconditional();
         }
+        job.preserve_waiting_id |= prev.preserve_waiting_id;
         if !job.kind.is_local_only()
             && (!recheck_rejected_keys.is_empty() || !recheck_rejected_tokens.is_empty())
-            && !super::attachments::trim_server_delete_job_against_rejected_lists(
+        {
+            if !super::attachments::trim_server_delete_job_against_rejected_lists(
                 &mut job,
                 &recheck_rejected_keys,
                 &recheck_rejected_tokens,
-            )
+            ) {
+                job.fallback_delete_keys.clear();
+                job.fallback_upload_tokens.clear();
+                job.pre_rejected_keys.clear();
+                job.pre_rejected_upload_tokens.clear();
+                job.kind = ServerDeleteKind::RecheckPendingCredentials {
+                    only_if_incomplete: !any_unconditional,
+                    rejected_keys: recheck_rejected_keys,
+                    rejected_upload_tokens: recheck_rejected_tokens,
+                };
+            } else {
+                job.pre_rejected_keys = recheck_rejected_keys;
+                job.pre_rejected_upload_tokens = recheck_rejected_tokens;
+            }
+        } else if let ServerDeleteKind::RecheckPendingCredentials {
+            rejected_keys,
+            rejected_upload_tokens,
+            ..
+        } = &mut job.kind
         {
-            job.fallback_delete_keys.clear();
-            job.fallback_upload_tokens.clear();
-            job.kind = ServerDeleteKind::RecheckPendingCredentials {
-                only_if_incomplete: !any_unconditional,
-                rejected_keys: recheck_rejected_keys,
-                rejected_upload_tokens: recheck_rejected_tokens,
-            };
+            for k in recheck_rejected_keys {
+                super::attachments::push_unique_delete_key(rejected_keys, k);
+            }
+            for tok in recheck_rejected_tokens {
+                super::attachments::push_unique_upload_token(rejected_upload_tokens, tok);
+            }
+            job.pre_rejected_keys.clear();
+            job.pre_rejected_upload_tokens.clear();
+        } else if job.kind.is_local_only() {
+            job.pre_rejected_keys.clear();
+            job.pre_rejected_upload_tokens.clear();
         }
     }
     map.insert((peer, job.id), job);

@@ -3212,16 +3212,26 @@ impl<V: VaultStore> Engine<V> {
                     if inner.has_durable_forget_only_upload(&cp_peer, &cp_id) {
                         let saved_dels = inner.state.pending_attachment_deletes.clone();
                         inner.remove_durable_forget_only_rows(&cp_peer, &cp_id);
-                        if let Err(e) = inner
+                        match inner
                             .promote_upload_with(&cp_peer, &cp_id, None, &[], &[])
                             .await
                         {
-                            inner.state.pending_attachment_deletes = saved_dels;
-                            first_err.get_or_insert_with(|| describe(&e));
-                            restore_incomplete = true;
-                        }
-                        if !self.is_live(vgen) {
-                            return Ok(());
+                            Ok(()) => {
+                                if !self.is_live(vgen) {
+                                    return Ok(());
+                                }
+                                self.ui.uploads.update(|uploads| {
+                                    uploads.retain(|u| !(u.peer == cp_peer && u.id == cp_id));
+                                });
+                            }
+                            Err(e) => {
+                                inner.state.pending_attachment_deletes = saved_dels;
+                                first_err.get_or_insert_with(|| describe(&e));
+                                restore_incomplete = true;
+                                if !self.is_live(vgen) {
+                                    return Ok(());
+                                }
+                            }
                         }
                         continue;
                     }
@@ -9305,6 +9315,26 @@ impl<V: VaultStore> Inner<V> {
             .any(|d| d.id.as_slice() == id.as_slice() && !d.forget_only)
     }
 
+    /// Peer-scoped variant of `has_any_durable_pending_attachment_delete` (`R65-P1-5`): matches
+    /// active `!forget_only` rows owned by `peer` (or peerless rows when `peer == [0; 32]`),
+    /// excluding unrelated sibling peers so Peer A's `settle_protocol_exhausted_upload_local`
+    /// atomically erases Peer A's `PendingUpload` even when Peer B or a peerless row remains.
+    pub(super) fn has_durable_pending_attachment_delete_for_peer(
+        &self,
+        peer: &PublicKey,
+        id: &[u8; 16],
+    ) -> bool {
+        self.state.pending_attachment_deletes.iter().any(|d| {
+            !d.forget_only
+                && d.id.as_slice() == id.as_slice()
+                && if peer == &[0u8; 32] {
+                    d.peer.len() != 32 || d.peer.as_slice() == peer.as_slice()
+                } else {
+                    d.peer.as_slice() == peer.as_slice()
+                }
+        })
+    }
+
     /// Whether `(peer, id)` holds a durable `forget_only` local-erasure marker for `peer`'s
     /// current live or isolated conversation generation (`R63-P1-2`).
     pub(super) fn has_durable_forget_only_upload(&self, peer: &PublicKey, id: &[u8; 16]) -> bool {
@@ -9636,7 +9666,10 @@ impl<V: VaultStore> Inner<V> {
                     self.vault
                         .tracked_upload_checkpoints(Some(&other_peer))
                         .iter()
-                        .any(|cp| cp.id.as_slice() == id.as_slice())
+                        .any(|cp| {
+                            cp.upload_state != crate::vault::UPLOAD_STATE_WAITING
+                                && cp.id.as_slice() == id.as_slice()
+                        })
                 });
             if row_matches_mode
                 && !has_remaining_cred
@@ -11564,9 +11597,42 @@ fn normalize_server_delete_jobs_with_detached(
         [u8; 16],
         Vec<zeroize::Zeroizing<[u8; session::attachment::KEY_LENGTH]>>,
     > = HashMap::new();
+    let mut rejected_tokens_by_id: HashMap<
+        [u8; 16],
+        Vec<zeroize::Zeroizing<[u8; session::attachment::TOKEN_LENGTH]>>,
+    > = HashMap::new();
+    let mut rejected_keys_by_id: HashMap<
+        [u8; 16],
+        Vec<zeroize::Zeroizing<[u8; session::attachment::KEY_LENGTH]>>,
+    > = HashMap::new();
     for job in jobs.iter() {
         if job.kind.has_unconditional_delete_intent() {
             unconditional_ids.insert(job.id);
+        }
+        if !job.pre_rejected_upload_tokens.is_empty() || !job.pre_rejected_keys.is_empty() {
+            let rtoks = rejected_tokens_by_id.entry(job.id).or_default();
+            for tok in &job.pre_rejected_upload_tokens {
+                attachments::push_unique_upload_token(rtoks, tok.clone());
+            }
+            let rkeys = rejected_keys_by_id.entry(job.id).or_default();
+            for k in &job.pre_rejected_keys {
+                attachments::push_unique_delete_key(rkeys, k.clone());
+            }
+        }
+        if let ServerDeleteKind::RecheckPendingCredentials {
+            rejected_keys,
+            rejected_upload_tokens,
+            ..
+        } = &job.kind
+        {
+            let rtoks = rejected_tokens_by_id.entry(job.id).or_default();
+            for tok in rejected_upload_tokens {
+                attachments::push_unique_upload_token(rtoks, tok.clone());
+            }
+            let rkeys = rejected_keys_by_id.entry(job.id).or_default();
+            for k in rejected_keys {
+                attachments::push_unique_delete_key(rkeys, k.clone());
+            }
         }
         if job.kind.is_local_only() {
             continue;
@@ -11670,7 +11736,11 @@ fn normalize_server_delete_jobs_with_detached(
         };
         if let Some(tokens) = pooled_tokens.get(&job.id) {
             let before = job.fallback_upload_tokens.len();
+            let rtoks = rejected_tokens_by_id.get(&job.id);
             for tok in tokens {
+                if rtoks.is_some_and(|list| list.iter().any(|r| r.as_slice() == tok.as_slice())) {
+                    continue;
+                }
                 if primary_tok
                     .as_ref()
                     .is_none_or(|p| p.as_slice() != tok.as_slice())
@@ -11687,7 +11757,11 @@ fn normalize_server_delete_jobs_with_detached(
         }
         if let Some(keys) = pooled_keys.get(&job.id) {
             let before = job.fallback_delete_keys.len();
+            let rkeys = rejected_keys_by_id.get(&job.id);
             for k in keys {
+                if rkeys.is_some_and(|list| list.iter().any(|r| r.as_slice() == k.as_slice())) {
+                    continue;
+                }
                 if primary_key
                     .as_ref()
                     .is_none_or(|p| p.as_slice() != k.as_slice())
@@ -11699,17 +11773,64 @@ fn normalize_server_delete_jobs_with_detached(
                 upgraded_or_pooled_ids.insert(job.id);
             }
         }
+        // R65-P2-4: Strip credentials already definitively `Protocol`-refused by any sibling
+        // `RecheckPendingCredentials` or pre-rejected job for `job.id`, preserving them on
+        // `job.pre_rejected_*` (or reverting to `RecheckPendingCredentials` if none survive).
+        let rkeys = rejected_keys_by_id
+            .get(&job.id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let rtoks = rejected_tokens_by_id
+            .get(&job.id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if !rkeys.is_empty() || !rtoks.is_empty() {
+            if !attachments::trim_server_delete_job_against_rejected_lists(job, rkeys, rtoks) {
+                let only_if_incomplete = job.kind.is_conditional();
+                job.fallback_delete_keys.clear();
+                job.fallback_upload_tokens.clear();
+                job.pre_rejected_keys.clear();
+                job.pre_rejected_upload_tokens.clear();
+                job.kind = ServerDeleteKind::RecheckPendingCredentials {
+                    only_if_incomplete,
+                    rejected_keys: rkeys.to_vec(),
+                    rejected_upload_tokens: rtoks.to_vec(),
+                };
+            } else {
+                for k in rkeys {
+                    attachments::push_unique_delete_key(&mut job.pre_rejected_keys, k.clone());
+                }
+                for tok in rtoks {
+                    attachments::push_unique_upload_token(
+                        &mut job.pre_rejected_upload_tokens,
+                        tok.clone(),
+                    );
+                }
+            }
+        }
     }
-    // R64-P1-3: Upgrade conditional queued detached jobs in place so unconditional intent from a
-    // Loop-1 `RecheckPendingCredentials` or durable tag-25 row survives even if Loop 1 exhausts
-    // local credentials and prunes tag 25 before Loop 3 drains `detached_server_deletes`.
+    // R64-P1-3 + R65-P2-4: Upgrade conditional queued detached jobs in place and strip any
+    // credentials already `Protocol`-refused by sibling `RecheckPendingCredentials` jobs.
     if let Some(det_map) = detached {
-        for det in det_map.values_mut() {
+        det_map.retain(|_, det| {
             if det.kind.is_conditional() && unconditional_ids.contains(&det.id) {
                 det.kind.upgrade_to_unconditional();
                 upgraded_or_pooled_ids.insert(det.id);
             }
-        }
+            let rkeys = rejected_keys_by_id
+                .get(&det.id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let rtoks = rejected_tokens_by_id
+                .get(&det.id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if !rkeys.is_empty() || !rtoks.is_empty() {
+                attachments::trim_detached_server_delete_past_rejected(det, rkeys, rtoks)
+            } else {
+                true
+            }
+        });
     }
     upgraded_or_pooled_ids
 }

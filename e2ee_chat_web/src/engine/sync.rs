@@ -1090,7 +1090,6 @@ impl<V: VaultStore> Engine<V> {
                     .mark_in_flight_drop_local_confirmed(del_peer, job.id);
             }
             if !res.deleted_on_server
-                && !is_local_only
                 && (!res.rejected_keys.is_empty() || !res.rejected_upload_tokens.is_empty())
             {
                 delete_report.record_refused(
@@ -1102,7 +1101,12 @@ impl<V: VaultStore> Engine<V> {
             if res.confirmed {
                 if res.deleted_on_server && authorized_cross_peer_delete {
                     delete_report.confirmed_deleted_ids.insert(job.id);
-                    self.uploads.record_confirmed_deleted(job.id);
+                    if job.preserve_waiting_id {
+                        self.uploads
+                            .record_confirmed_deleted_preserving_waiting(job.id);
+                    } else {
+                        self.uploads.record_confirmed_deleted(job.id);
+                    }
                 } else if res.preserved_complete && authorized_cross_peer_preserved {
                     delete_report
                         .confirmed_preserved_complete_ids
@@ -1170,6 +1174,10 @@ impl<V: VaultStore> Engine<V> {
             let mut has_unconditional_id: std::collections::HashSet<[u8; 16]> =
                 self.uploads.detached_server_delete_unconditional_ids();
             has_unconditional_id.extend(self.uploads.pending_server_delete_unconditional_ids());
+            // R65-P1-2: Preserve unconditional intent from Loop-1 jobs (e.g. an unconditional
+            // `RecheckPendingCredentials` that settled locally before Loop 2) so conditional
+            // sibling tag-25 rows holding the working key still run unconditionally in Loop 2.
+            has_unconditional_id.extend(loop1_unconditional_ids.iter().copied());
             if let Some(inner) = guard.as_ref() {
                 let mut pooled_creds_by_id: PooledCredsMap =
                     self.uploads.detached_server_delete_creds();
@@ -1538,6 +1546,25 @@ impl<V: VaultStore> Engine<V> {
                             super::attachments::push_unique_delete_key(&mut all_keys, k.clone());
                         }
                     }
+                    let (pre_rejected_keys, pre_rejected_tokens) = delete_report
+                        .refused_creds_by_id
+                        .get(&id)
+                        .map(|(rk, rt)| (rk.clone(), rt.clone()))
+                        .unwrap_or_default();
+                    if !pre_rejected_tokens.is_empty() {
+                        all_tokens.retain(|tok| {
+                            !pre_rejected_tokens
+                                .iter()
+                                .any(|r| r.as_slice() == tok.as_slice())
+                        });
+                    }
+                    if !pre_rejected_keys.is_empty() {
+                        all_keys.retain(|k| {
+                            !pre_rejected_keys
+                                .iter()
+                                .any(|r| r.as_slice() == k.as_slice())
+                        });
+                    }
                     let forget_after_delete = matches!(
                         target,
                         super::attachments::DeleteJobTarget::LiveContact(_)
@@ -1557,6 +1584,8 @@ impl<V: VaultStore> Engine<V> {
                                 effective_only_if_incomplete,
                             );
                         job.fallback_upload_tokens = all_tokens;
+                        job.pre_rejected_keys = pre_rejected_keys;
+                        job.pre_rejected_upload_tokens = pre_rejected_tokens;
                         out.push((peer, job));
                     } else if !all_keys.is_empty() {
                         let primary = all_keys.remove(0);
@@ -1571,13 +1600,16 @@ impl<V: VaultStore> Engine<V> {
                                 effective_only_if_incomplete,
                             );
                         job.fallback_delete_keys = all_keys;
+                        job.pre_rejected_keys = pre_rejected_keys;
+                        job.pre_rejected_upload_tokens = pre_rejected_tokens;
                         out.push((peer, job));
                     } else if !harvest_failed_ids.contains(&id) {
-                        // R64-P2-2: Credentialless `!forget_only` row whose vault harvest
-                        // completed cleanly with zero credentials — run a local-only
-                        // `RecheckPendingCredentials` pass so `settle_protocol_exhausted_upload_local`
-                        // rechecks `PendingUpload` and atomically prunes the emptied row + erases
-                        // any orphaned `PendingUpload` (or removes the orphan row cleanly).
+                        // R64-P2-2 + R65-P2-4: Credentialless `!forget_only` row (or row whose
+                        // harvested credentials were already `Protocol`-refused earlier in this
+                        // `sync()` pass) whose vault harvest completed cleanly — run a local-only
+                        // `RecheckPendingCredentials` pass carrying any refused credentials so
+                        // `settle_protocol_exhausted_upload_local` rechecks `PendingUpload` and
+                        // atomically prunes the emptied row + erases any orphaned `PendingUpload`.
                         out.push((
                             peer,
                             super::attachments::ServerDeleteJob::for_recheck_pending_credentials(
@@ -1586,8 +1618,8 @@ impl<V: VaultStore> Engine<V> {
                                 history_index,
                                 target,
                                 effective_only_if_incomplete,
-                                Vec::new(),
-                                Vec::new(),
+                                pre_rejected_keys,
+                                pre_rejected_tokens,
                                 forget_after_delete,
                             ),
                         ));
