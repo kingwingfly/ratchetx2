@@ -246,6 +246,10 @@ impl UploadRegistry {
                 .contains_key(&(*peer, *id))
     }
 
+    pub(super) fn remove_file(&self, key: &(PublicKey, [u8; 16], [u8; 32])) {
+        self.files.borrow_mut().remove(key);
+    }
+
     pub(super) fn remove_attachment_files(&self, peer: &PublicKey, id: &[u8; 16]) {
         self.files
             .borrow_mut()
@@ -811,6 +815,7 @@ impl UploadRegistry {
                 && !matches!(
                     job.kind,
                     super::attachments::ServerDeleteKind::ForgetOnly
+                        | super::attachments::ServerDeleteKind::RecheckPendingCredentials { .. }
                         | super::attachments::ServerDeleteKind::DropLocalOnly {
                             clear_scope: super::attachments::DurableClearScope::None,
                             ..
@@ -1211,7 +1216,9 @@ fn extract_peeked_server_delete(job: &ServerDeleteJob) -> Option<PeekedPeerServe
             super::attachments::push_unique_delete_key(&mut keys, k.clone());
             true
         }
-        ServerDeleteKind::ForgetOnly | ServerDeleteKind::DropLocalOnly { .. } => return None,
+        ServerDeleteKind::ForgetOnly
+        | ServerDeleteKind::RecheckPendingCredentials { .. }
+        | ServerDeleteKind::DropLocalOnly { .. } => return None,
     };
     for k in &job.fallback_delete_keys {
         super::attachments::push_unique_delete_key(&mut keys, k.clone());
@@ -1363,10 +1370,11 @@ pub(super) fn insert_pending_server_delete_into(
         match kind {
             ServerDeleteKind::CancelUpload(_)
             | ServerDeleteKind::CancelUploadToken(_)
-            | ServerDeleteKind::DeleteCompleted(_) => 3,
+            | ServerDeleteKind::DeleteCompleted(_) => 4,
             ServerDeleteKind::CancelUploadTokenIfIncomplete(_)
-            | ServerDeleteKind::DeleteCompletedIfIncomplete(_) => 2,
-            ServerDeleteKind::DropLocalOnly { .. } => 1,
+            | ServerDeleteKind::DeleteCompletedIfIncomplete(_) => 3,
+            ServerDeleteKind::DropLocalOnly { .. } => 2,
+            ServerDeleteKind::RecheckPendingCredentials { .. } => 1,
             ServerDeleteKind::ForgetOnly => 0,
         }
     }
@@ -1397,7 +1405,9 @@ pub(super) fn insert_pending_server_delete_into(
             | ServerDeleteKind::DeleteCompletedIfIncomplete(k) => {
                 super::attachments::push_unique_delete_key(fallback_keys, k);
             }
-            ServerDeleteKind::DropLocalOnly { .. } | ServerDeleteKind::ForgetOnly => {}
+            ServerDeleteKind::DropLocalOnly { .. }
+            | ServerDeleteKind::RecheckPendingCredentials { .. }
+            | ServerDeleteKind::ForgetOnly => {}
         }
     }
     // R44-P2-12 + R49-P2-1 + R49-P3-3: Merge credentials, `forget_after_delete`, `history_index`,
@@ -1452,6 +1462,29 @@ pub(super) fn insert_pending_server_delete_into(
                 *relay_deleted |= *prev_deleted;
                 *passive_404 = (*passive_404 || *prev_passive)
                     && *clear_scope == super::attachments::DurableClearScope::None;
+            } else if let (
+                ServerDeleteKind::RecheckPendingCredentials {
+                    only_if_incomplete: prev_cond,
+                    rejected_keys: prev_keys,
+                    rejected_upload_tokens: prev_tokens,
+                },
+                ServerDeleteKind::RecheckPendingCredentials {
+                    only_if_incomplete,
+                    rejected_keys,
+                    rejected_upload_tokens,
+                },
+            ) = (&prev.kind, &mut job.kind)
+            {
+                *only_if_incomplete &= *prev_cond;
+                for k in prev_keys {
+                    super::attachments::push_unique_delete_key(rejected_keys, k.clone());
+                }
+                for tok in prev_tokens {
+                    super::attachments::push_unique_upload_token(
+                        rejected_upload_tokens,
+                        tok.clone(),
+                    );
+                }
             }
             absorb_kind_credentials(
                 prev.kind,

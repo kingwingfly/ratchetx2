@@ -45,14 +45,12 @@ pub(super) fn attachment_pointer_only_key_damaged(
         return false;
     }
     if expected_digest.len() == 32 {
-        let mut substituted = history_ptr.clone();
-        substituted.key = verified_ptr.key.clone();
-        let mut kind = Kind::Attachment(substituted);
-        let ok = crate::vault::content_kind_digest_of(&kind).as_slice() == expected_digest;
-        if let Kind::Attachment(ptr) = &mut kind {
-            zeroize::Zeroize::zeroize(&mut ptr.key);
-        }
-        return ok;
+        // R62-P3-3: Metadata equality was already verified above, so hash a `ZeroizingKind`
+        // constructed directly from `verified_ptr` without ever cloning `history_ptr.key`.
+        let kind = crate::vault::ZeroizingKind::new(Kind::Attachment(verified_ptr.clone()));
+        return kind.as_ref().is_some_and(|k| {
+            crate::vault::content_kind_digest_of(k).as_slice() == expected_digest
+        });
     }
     true
 }
@@ -158,9 +156,7 @@ impl<V: VaultStore> Engine<V> {
         super::attachments::ServerDeleteBatchReport,
     ) {
         let mut report = super::attachments::ServerDeleteBatchReport::default();
-        let res = self
-            .flush_with_mode_inner(peer, true, Some(&mut report))
-            .await;
+        let res = Box::pin(self.flush_with_mode_inner(peer, true, Some(&mut report))).await;
         (res, report)
     }
 
@@ -169,7 +165,7 @@ impl<V: VaultStore> Engine<V> {
         peer: &PublicKey,
         background: bool,
     ) -> Result<bool, String> {
-        self.flush_with_mode_inner(peer, background, None).await
+        Box::pin(self.flush_with_mode_inner(peer, background, None)).await
     }
 
     async fn flush_with_mode_inner(
@@ -820,13 +816,22 @@ impl<V: VaultStore> Engine<V> {
                         let mut lookup_err: Option<String> = None;
                         if !waiting_candidates.is_empty() {
                             for att_id in waiting_candidates {
-                                if self.is_cancelled_for_peer(peer, &att_id) {
+                                // R62-P1-6: Only defer while an active cancellation is still in
+                                // progress (`has_pending_cancel`); an already-settled cancellation
+                                // with a leftover orphan `awaits_upload` row must fall through to
+                                // retire the stale head instead of wedging `peer`'s outbox.
+                                if self.uploads.has_pending_cancel(peer, &att_id) {
                                     any_cancelled = true;
                                     continue;
                                 }
+                                let already_cancelled = self.is_cancelled_for_peer(peer, &att_id);
                                 match inner.vault.upload(peer, &att_id).await {
                                     _ if !self.is_live(vgen) => return Ok(false),
                                     Ok(Some(pending)) if !pending.has_started_state() => {
+                                        if already_cancelled {
+                                            unpromotable_id.get_or_insert(att_id);
+                                            continue;
+                                        }
                                         match inner
                                             .waiting_slot_matches_upload_with(
                                                 peer,
@@ -844,9 +849,10 @@ impl<V: VaultStore> Engine<V> {
                                                 has_promotable = true;
                                             }
                                             Ok(super::WaitingSlotMatch::NotOwned) => {
-                                                // R44-P2-2: Forget stale `NotOwned` waiting
-                                                // checkpoints incrementally so subsequent
-                                                // candidates see up-to-date checkpoint state.
+                                                // R44-P2-2 + R62-P2-5: Forget stale `NotOwned`
+                                                // waiting checkpoints incrementally without
+                                                // evicting a live same-peer sibling's caches/UI,
+                                                // and arm `restore_needed` on transient error.
                                                 if inner
                                                     .vault
                                                     .forget_upload(peer, &att_id)
@@ -856,13 +862,41 @@ impl<V: VaultStore> Engine<V> {
                                                     if !self.is_live(vgen) {
                                                         return Ok(false);
                                                     }
-                                                    self.remove_attachment_caches(peer, &att_id);
-                                                    self.ui.uploads.update(|uploads| {
-                                                        uploads.retain(|u| {
-                                                            !(u.peer == *peer && u.id == att_id)
-                                                        })
-                                                    });
+                                                    let has_live_ref = match Box::pin(
+                                                        inner
+                                                            .has_same_peer_live_outgoing_attachment_ref(
+                                                                peer,
+                                                                &[],
+                                                                &att_id,
+                                                            ),
+                                                    )
+                                                    .await
+                                                    {
+                                                        _ if !self.is_live(vgen) => {
+                                                            return Ok(false);
+                                                        }
+                                                        Ok(has) => has,
+                                                        Err(_) => true,
+                                                    };
+                                                    if has_live_ref {
+                                                        self.uploads.remove_file(&(
+                                                            *peer,
+                                                            att_id,
+                                                            super::attachment_key_hash(&[]),
+                                                        ));
+                                                    } else {
+                                                        self.remove_attachment_caches(
+                                                            peer, &att_id,
+                                                        );
+                                                        self.ui.uploads.update(|uploads| {
+                                                            uploads.retain(|u| {
+                                                                !(u.peer == *peer && u.id == att_id)
+                                                            })
+                                                        });
+                                                    }
                                                     self.reconcile_waiting_upload_flags(inner);
+                                                } else if self.is_live(vgen) {
+                                                    self.uploads.set_restore_needed(true);
                                                 }
                                             }
                                             Ok(super::WaitingSlotMatch::Unpromotable(_)) => {
@@ -3756,7 +3790,7 @@ impl<V: VaultStore> Engine<V> {
                                 && !o.non_attachment
                                 && !o.awaits_upload
                                 && !o.dispatched
-                                && o.attachment_id.is_empty()
+                                && o.attachment_id.len() != 16
                         })
                     })
                     .map(|o| o.content_digest.clone())
@@ -3858,13 +3892,14 @@ impl<V: VaultStore> Engine<V> {
                 Err(e) => return Err(describe(&e)),
             }
         }
-        // R58-P3-3 + R61-P3-2: Preserve verified pointer metadata (including finite `expires`)
-        // independently of whether `outgoing_ptr.key` passed 32-byte delete-key validation, while
-        // only setting `prefer_recovered_pointer` when a valid 32-byte `outgoing_key` was
-        // digest-verified, and never treating an already-synthetic `history_ptr` as genuine vault
-        // metadata.
+        // R58-P3-3 + R61-P3-2 + R62-P2-10: Preserve verified pointer metadata (including finite
+        // `expires`) independently of whether `outgoing_ptr.key` passed 32-byte delete-key
+        // validation, while NEVER promoting a digest-mismatched `outgoing_ptr` into genuine
+        // display metadata (`recovered_pointer_from_vault`) — keep its 32-byte key strictly as a
+        // candidate delete key when `expected_digest.len() == 32 && !outgoing_digest_ok`.
         let prefer_recovered_pointer =
             outgoing_digest_ok && outgoing_key.is_some() && !history_digest_ok;
+        let outgoing_meta_ok = expected_digest.len() != 32 || outgoing_digest_ok;
         let history_ptr_is_genuine = history_ptr.is_some() && !history_ptr_is_synthetic;
         let (del_key, mut recovered_pointer, mut recovered_pointer_from_vault) =
             if prefer_recovered_pointer {
@@ -3880,11 +3915,19 @@ impl<V: VaultStore> Engine<V> {
                     history_ptr_is_genuine,
                 )
             } else if outgoing_key.is_some() {
-                (
-                    outgoing_key.clone(),
-                    outgoing_ptr.clone(),
-                    outgoing_ptr.is_some(),
-                )
+                if outgoing_meta_ok {
+                    (
+                        outgoing_key.clone(),
+                        outgoing_ptr.clone(),
+                        outgoing_ptr.is_some(),
+                    )
+                } else {
+                    (
+                        outgoing_key.clone(),
+                        history_ptr.clone(),
+                        history_ptr_is_genuine,
+                    )
+                }
             } else if outgoing_digest_ok && outgoing_ptr.is_some() {
                 (initial_del_key.clone(), outgoing_ptr.clone(), true)
             } else if history_ptr.is_some() {
@@ -3893,7 +3936,7 @@ impl<V: VaultStore> Engine<V> {
                     history_ptr.clone(),
                     history_ptr_is_genuine,
                 )
-            } else if outgoing_ptr.is_some() {
+            } else if outgoing_meta_ok && outgoing_ptr.is_some() {
                 (initial_del_key.clone(), outgoing_ptr.clone(), true)
             } else {
                 (initial_del_key.clone(), None, false)
@@ -3912,7 +3955,8 @@ impl<V: VaultStore> Engine<V> {
                 && !ptr.name.is_empty()
             {
                 name = ptr.name.clone();
-            } else if let Some(ref ptr) = outgoing_ptr
+            } else if outgoing_meta_ok
+                && let Some(ref ptr) = outgoing_ptr
                 && !ptr.name.is_empty()
             {
                 name = ptr.name.clone();
@@ -3927,7 +3971,8 @@ impl<V: VaultStore> Engine<V> {
                 && !ptr.mime.is_empty()
             {
                 mime = ptr.mime.clone();
-            } else if let Some(ref ptr) = outgoing_ptr
+            } else if outgoing_meta_ok
+                && let Some(ref ptr) = outgoing_ptr
                 && !ptr.mime.is_empty()
             {
                 mime = ptr.mime.clone();
@@ -3942,7 +3987,8 @@ impl<V: VaultStore> Engine<V> {
                 && ptr.size > 0
             {
                 size = ptr.size;
-            } else if let Some(ref ptr) = outgoing_ptr
+            } else if outgoing_meta_ok
+                && let Some(ref ptr) = outgoing_ptr
                 && ptr.size > 0
             {
                 size = ptr.size;
@@ -4040,23 +4086,42 @@ impl<V: VaultStore> Engine<V> {
         // (`only_if_incomplete = cross_peer_live`); under `same_peer_live`, forget immediately ONLY
         // when positively proven server-complete (never discarding an incomplete readable upload's
         // token/checkpoint) and no live outbox, running uploader, or unconfirmed tag-25 row needs it.
+        let keep_for_durable = !self.uploads.is_confirmed_deleted(&att_id)
+            && inner.has_any_durable_pending_attachment_delete(peer, &att_id);
         let forget_now = if same_peer_live {
             self.uploads.is_server_completed(&att_id)
                 && !same_peer_live_outbox
                 && !self.uploads.is_running(&att_id)
-                && !inner.has_any_durable_pending_attachment_delete(peer, &att_id)
+                && !keep_for_durable
         } else if cross_peer_complete {
-            !inner.has_any_durable_pending_attachment_delete(peer, &att_id)
+            !keep_for_durable
         } else {
-            del_key.is_none() && initial_upload_token.is_none()
+            del_key.is_none() && initial_upload_token.is_none() && !keep_for_durable
         };
-        if recovered_pointer.is_none()
-            && (has_pending_metadata
-                || del_key.is_some()
-                || !name.is_empty()
-                || !mime.is_empty()
-                || size > 0
-                || pending_expires > 0)
+        if let Some(ref mut ptr) = recovered_pointer {
+            // R62-P3-1: When `recovered_pointer` came from an existing synthetic history pointer
+            // (`!recovered_pointer_from_vault`) and authenticated pending metadata is available,
+            // populate its fields from the pending upload before clearing the synthetic flag.
+            if !recovered_pointer_from_vault && has_pending_metadata {
+                if ptr.name.is_empty() && !name.is_empty() {
+                    ptr.name = name.clone();
+                }
+                if ptr.mime.is_empty() && !mime.is_empty() {
+                    ptr.mime = mime.clone();
+                }
+                if ptr.size == 0 && size > 0 {
+                    ptr.size = size;
+                }
+                if ptr.expires == 0 && pending_expires > 0 {
+                    ptr.expires = pending_expires;
+                }
+            }
+        } else if has_pending_metadata
+            || del_key.is_some()
+            || !name.is_empty()
+            || !mime.is_empty()
+            || size > 0
+            || pending_expires > 0
         {
             recovered_pointer_from_vault = false;
             recovered_pointer = Some(crate::content::AttachmentPointer {
@@ -5002,9 +5067,10 @@ impl<V: VaultStore> Engine<V> {
                 cleanup_indices,
                 cleanup_entries,
                 extra_att_ids,
+                extra_waiting_att_ids,
                 expected_by_idx,
             ) = inner
-                .fail_waiting_with_cleanup(peer, describe(&error))
+                .fail_waiting_with_cleanup_full(peer, describe(&error))
                 .await?;
             if !self.is_live(vgen) {
                 return Ok(RekeyOutcome::Aborted);
@@ -5013,12 +5079,13 @@ impl<V: VaultStore> Engine<V> {
                 self.release_if_unheld(inner, peer, *idx);
             }
             server_deletes.extend(
-                self.prepare_cancel_uploads_for_failed_with_entries_and_multi_expected(
+                self.prepare_cancel_uploads_for_failed_with_entries_and_multi_expected_and_waiting(
                     inner,
                     peer,
                     &cleanup_indices,
                     &cleanup_entries,
                     &extra_att_ids,
+                    &extra_waiting_att_ids,
                     &expected_by_idx,
                 )
                 .await,
@@ -6015,7 +6082,15 @@ impl<V: VaultStore> Engine<V> {
         ),
         String,
     > {
-        let (_, changed, cleanup_indices, cleanup_entries, extra_att_ids, expected_by_idx) = self
+        let (
+            _,
+            changed,
+            cleanup_indices,
+            cleanup_entries,
+            extra_att_ids,
+            _extra_waiting_att_ids,
+            expected_by_idx,
+        ) = self
             .fail_waiting_with_cleanup_matching_with_status(
                 inner,
                 peer,
@@ -6046,6 +6121,7 @@ impl<V: VaultStore> Engine<V> {
             Vec<u64>,
             Vec<(u64, HistoryEntry)>,
             Vec<[u8; 16]>,
+            Vec<[u8; 16]>,
             BTreeMap<u64, [u8; 16]>,
         ),
         String,
@@ -6056,6 +6132,7 @@ impl<V: VaultStore> Engine<V> {
             cleanup_indices,
             cleanup_entries,
             extra_att_ids,
+            extra_waiting_att_ids,
             expected_by_idx,
         ) = inner
             .with_contact_tx(peer, async |inner| {
@@ -6100,6 +6177,7 @@ impl<V: VaultStore> Engine<V> {
                 if require_awaits_upload.is_some() && match_pos.is_none() {
                     return Ok::<_, String>((
                         false,
+                        Vec::new(),
                         Vec::new(),
                         Vec::new(),
                         Vec::new(),
@@ -6278,11 +6356,21 @@ impl<V: VaultStore> Engine<V> {
                         }
                     }
                 }
-                let extra_att_ids: Vec<[u8; 16]> = if !was_non_attachment && !stayed_delivered {
-                    <[u8; 16]>::try_from(raw_att_id).into_iter().collect()
-                } else {
-                    Vec::new()
-                };
+                // R62-P1-3: Preserve originating row kind (`awaits_upload` vs non-waiting) so
+                // cancelling a stale held `awaits_upload` row never feeds its ID into the
+                // non-waiting `extra_att_ids` list that cancels independent `STARTED` allocations.
+                let extra_att_ids: Vec<[u8; 16]> =
+                    if !was_awaits_upload && !was_non_attachment && !stayed_delivered {
+                        <[u8; 16]>::try_from(raw_att_id).into_iter().collect()
+                    } else {
+                        Vec::new()
+                    };
+                let extra_waiting_att_ids: Vec<[u8; 16]> =
+                    if was_awaits_upload && !was_non_attachment && !stayed_delivered {
+                        <[u8; 16]>::try_from(raw_att_id).into_iter().collect()
+                    } else {
+                        Vec::new()
+                    };
                 if let Some(contact) = inner.contact(peer)
                     && !persisted.is_empty()
                 {
@@ -6470,6 +6558,7 @@ impl<V: VaultStore> Engine<V> {
                     cleanup_indices,
                     cleanup_entries,
                     extra_att_ids,
+                    extra_waiting_att_ids,
                     expected_by_idx,
                 ))
             })
@@ -6485,6 +6574,7 @@ impl<V: VaultStore> Engine<V> {
             cleanup_indices,
             cleanup_entries,
             extra_att_ids,
+            extra_waiting_att_ids,
             expected_by_idx,
         ))
     }
@@ -6741,7 +6831,7 @@ impl<V: VaultStore> Inner<V> {
             let decoded = crate::vault::ZeroizingKind::from_bytes(&content);
             match decoded.as_ref().and_then(|k| k.as_ref()) {
                 Some(Kind::Attachment(ptr)) => (
-                    (attachment_id.is_empty() && ptr.id.len() == 16).then(|| ptr.id.clone()),
+                    (attachment_id.len() != 16 && ptr.id.len() == 16).then(|| ptr.id.clone()),
                     false,
                     Some(ptr.expires),
                     (ptr.id.len() == 16 && ptr.key.len() == session::attachment::KEY_LENGTH)
@@ -6751,8 +6841,20 @@ impl<V: VaultStore> Inner<V> {
                 None => (None, false, None, None),
             }
         };
-        let mut healed_history: Vec<(PublicKey, u64, HistoryEntry)> = Vec::new();
-        if let Some(ref verified_ptr) = verified_att_ptr {
+        let verified_att_ptr = scopeguard::guard(verified_att_ptr, |mut ptr| {
+            if let Some(ref mut p) = ptr {
+                zeroize::Zeroize::zeroize(&mut p.key);
+            }
+        });
+        let mut healed_history = scopeguard::guard(
+            Vec::<(PublicKey, u64, HistoryEntry)>::new(),
+            |mut entries| {
+                for (_, _, e) in &mut entries {
+                    e.zeroize_secrets();
+                }
+            },
+        );
+        if let Some(ref verified_ptr) = *verified_att_ptr {
             match self.vault.entry(peer, index).await {
                 Ok(Some(entry)) => {
                     let mut guard = crate::vault::ZeroizingHistoryEntry::new(entry);
@@ -6776,6 +6878,7 @@ impl<V: VaultStore> Inner<V> {
                         if let Some(Kind::Attachment(h_ptr_mut)) =
                             e.content.as_mut().and_then(|c| c.kind.as_mut())
                         {
+                            zeroize::Zeroize::zeroize(&mut h_ptr_mut.key);
                             h_ptr_mut.key = verified_ptr.key.clone();
                         }
                         if let Some(healed) = guard.take() {
@@ -6813,7 +6916,7 @@ impl<V: VaultStore> Inner<V> {
             contact.state.clock = clock;
             let outgoing = &mut contact.state.outbox[next];
             (outgoing.sealed, outgoing.clock, outgoing.dispatched) = (true, clock, false);
-            if outgoing.attachment_id.is_empty()
+            if outgoing.attachment_id.len() != 16
                 && let Some(ref att_id) = backfill_att_id
             {
                 outgoing.attachment_id = att_id.clone();
@@ -7709,6 +7812,7 @@ impl<V: VaultStore> Inner<V> {
     /// disk while returning scoped cleanup indices, in-memory cleanup entries (including recovered
     /// pointers for mismatched attachment rows), and per-index expected attachment IDs (`R45-P2-1`,
     /// `R45-P2-2`).
+    #[cfg(test)]
     #[allow(clippy::type_complexity)]
     pub(super) async fn fail_waiting_with_cleanup(
         &mut self,
@@ -7720,6 +7824,42 @@ impl<V: VaultStore> Inner<V> {
             Vec<u64>,
             Vec<u64>,
             Vec<(u64, HistoryEntry)>,
+            Vec<[u8; 16]>,
+            BTreeMap<u64, Vec<[u8; 16]>>,
+        ),
+        String,
+    > {
+        let (
+            reason,
+            waiting,
+            cleanup_indices,
+            cleanup_vec,
+            extra_att_ids,
+            _extra_waiting_att_ids,
+            expected_by_idx,
+        ) = self.fail_waiting_with_cleanup_full(peer, reason).await?;
+        Ok((
+            reason,
+            waiting,
+            cleanup_indices,
+            cleanup_vec,
+            extra_att_ids,
+            expected_by_idx,
+        ))
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub(super) async fn fail_waiting_with_cleanup_full(
+        &mut self,
+        peer: &PublicKey,
+        reason: String,
+    ) -> Result<
+        (
+            String,
+            Vec<u64>,
+            Vec<u64>,
+            Vec<(u64, HistoryEntry)>,
+            Vec<[u8; 16]>,
             Vec<[u8; 16]>,
             BTreeMap<u64, Vec<[u8; 16]>>,
         ),
@@ -7743,11 +7883,41 @@ impl<V: VaultStore> Inner<V> {
             .collect();
         let waiting: Vec<u64> = waiting_items.iter().map(|(idx, _, _, _, _)| *idx).collect();
         let mut extra_att_ids: Vec<[u8; 16]> = Vec::new();
+        let mut extra_waiting_att_ids: Vec<[u8; 16]> = Vec::new();
         let mut persisted_entries: BTreeMap<u64, HistoryEntry> = BTreeMap::new();
         let mut cleanup_entries: Vec<(u64, HistoryEntry)> = Vec::new();
         let mut cleanup_indices: Vec<u64> = Vec::new();
         let mut expected_by_idx: BTreeMap<u64, Vec<[u8; 16]>> = BTreeMap::new();
         let mut started_att_ids_to_read: Vec<([u8; 16], Option<u64>)> = Vec::new();
+        let is_genuine_history_entry = |e: &HistoryEntry| {
+            !e.synthetic_attachment_placeholder
+                && e.content.as_ref().and_then(|c| c.kind.as_ref()).is_some()
+        };
+        let record_verified_att_id =
+            |expected_by_idx: &mut BTreeMap<u64, Vec<[u8; 16]>>,
+             started_att_ids_to_read: &mut Vec<([u8; 16], Option<u64>)>,
+             idx: u64,
+             awaits_upload: bool,
+             stayed_delivered: bool,
+             entry: &HistoryEntry| {
+                if let Some(Kind::Attachment(ptr)) =
+                    entry.content.as_ref().and_then(|c| c.kind.as_ref())
+                    && let Ok(att_id) = <[u8; 16]>::try_from(ptr.id.as_slice())
+                {
+                    let ids = expected_by_idx.entry(idx).or_default();
+                    if !ids.contains(&att_id) {
+                        ids.push(att_id);
+                    }
+                    if !awaits_upload
+                        && !stayed_delivered
+                        && !started_att_ids_to_read
+                            .iter()
+                            .any(|(existing, _)| *existing == att_id)
+                    {
+                        started_att_ids_to_read.push((att_id, Some(idx)));
+                    }
+                }
+            };
         for (idx, awaits_upload, non_attachment, raw_att_id, expected_digest) in &waiting_items {
             let expected_att_id = (!*awaits_upload && !*non_attachment)
                 .then(|| <[u8; 16]>::try_from(raw_att_id.as_slice()).ok())
@@ -7765,10 +7935,20 @@ impl<V: VaultStore> Inner<V> {
                     ids.push(att_id);
                 }
             }
-            let mut entry_opt = match self.vault.entry(peer, *idx).await {
-                Ok(entry) => entry.map(crate::vault::ZeroizingHistoryEntry::new),
-                Err(crate::vault::Error::Corrupt(_)) => None,
-                Err(e) => return Err(describe(&e)),
+            // R62-P2-4: Check already-recovered genuine entries in `persisted_entries` BEFORE
+            // reading disk so a second colliding item at `*idx` never overwrites an earlier item's
+            // genuine recovered `HistoryEntry` with a synthetic or contentless tombstone.
+            let mut entry_opt = if let Some(existing) = persisted_entries
+                .get(idx)
+                .filter(|e| is_genuine_history_entry(e))
+            {
+                Some(crate::vault::ZeroizingHistoryEntry::new(existing.clone()))
+            } else {
+                match self.vault.entry(peer, *idx).await {
+                    Ok(entry) => entry.map(crate::vault::ZeroizingHistoryEntry::new),
+                    Err(crate::vault::Error::Corrupt(_)) => None,
+                    Err(e) => return Err(describe(&e)),
+                }
             };
             let mut stayed_delivered = false;
             let mut entry_matches = match entry_opt.as_ref().and_then(|g| g.as_ref()) {
@@ -7820,6 +8000,16 @@ impl<V: VaultStore> Inner<V> {
                         entry.delivery(),
                         Delivery::Sent | Delivery::Read | Delivery::Downloaded
                     );
+                if !*non_attachment {
+                    record_verified_att_id(
+                        &mut expected_by_idx,
+                        &mut started_att_ids_to_read,
+                        *idx,
+                        *awaits_upload,
+                        stayed_delivered,
+                        &entry,
+                    );
+                }
                 persisted_entries.insert(*idx, entry.clone());
                 if !stayed_delivered {
                     cleanup_entries.push((*idx, entry));
@@ -7860,8 +8050,22 @@ impl<V: VaultStore> Inner<V> {
                         )
                         .await
                         .map_err(|e| describe(&e))?;
-                    persisted_entries.insert(*idx, tombstone.clone());
+                    if !persisted_entries
+                        .get(idx)
+                        .is_some_and(is_genuine_history_entry)
+                        || is_genuine_history_entry(&tombstone)
+                    {
+                        persisted_entries.insert(*idx, tombstone.clone());
+                    }
                     if !*non_attachment {
+                        record_verified_att_id(
+                            &mut expected_by_idx,
+                            &mut started_att_ids_to_read,
+                            *idx,
+                            *awaits_upload,
+                            false,
+                            &tombstone,
+                        );
                         cleanup_entries.push((*idx, tombstone));
                         // R46-P3-1: Always include `*idx` in `cleanup_indices` so a real pointer
                         // recovered from unsealed `vault.outgoing` cancels its active upload
@@ -7871,9 +8075,10 @@ impl<V: VaultStore> Inner<V> {
                         }
                     }
                 } else if !*non_attachment {
-                    // R46-P2-4: On `entry_present_mismatch`, only stage/cancel by `*idx` when the
-                    // recovered tombstone carries a concrete 16-byte `AttachmentPointer.id` (never
-                    // cancelling an unrelated waiting upload via empty `ptr.id`).
+                    // R46-P2-4 + R62-P2-4: On `entry_present_mismatch`, only stage/cancel by
+                    // `*idx` when the recovered tombstone carries a concrete 16-byte
+                    // `AttachmentPointer.id`, and add that verified ID to `expected_by_idx` so a
+                    // colliding legacy empty-ID row's delete key is never dropped.
                     let tombstone = self
                         .build_failed_tombstone_entry(
                             peer,
@@ -7891,6 +8096,14 @@ impl<V: VaultStore> Inner<V> {
                         Some(Kind::Attachment(ptr)) if ptr.id.len() == 16
                     );
                     if has_concrete_att_id {
+                        record_verified_att_id(
+                            &mut expected_by_idx,
+                            &mut started_att_ids_to_read,
+                            *idx,
+                            *awaits_upload,
+                            false,
+                            &tombstone,
+                        );
                         cleanup_entries.push((*idx, tombstone));
                         if !cleanup_indices.contains(idx) {
                             cleanup_indices.push(*idx);
@@ -7899,15 +8112,20 @@ impl<V: VaultStore> Inner<V> {
                 }
             }
             if !stayed_delivered && let Some(att_id) = raw_att_id_arr {
-                if !extra_att_ids.contains(&att_id) {
-                    extra_att_ids.push(att_id);
-                }
-                if !*awaits_upload
-                    && !started_att_ids_to_read
+                if *awaits_upload {
+                    if !extra_waiting_att_ids.contains(&att_id) {
+                        extra_waiting_att_ids.push(att_id);
+                    }
+                } else {
+                    if !extra_att_ids.contains(&att_id) {
+                        extra_att_ids.push(att_id);
+                    }
+                    if !started_att_ids_to_read
                         .iter()
                         .any(|(existing, _)| *existing == att_id)
-                {
-                    started_att_ids_to_read.push((att_id, Some(*idx)));
+                    {
+                        started_att_ids_to_read.push((att_id, Some(*idx)));
+                    }
                 }
             }
         }
@@ -8123,6 +8341,7 @@ impl<V: VaultStore> Inner<V> {
             cleanup_indices,
             cleanup_vec,
             extra_att_ids,
+            extra_waiting_att_ids,
             expected_by_idx,
         ))
     }
@@ -9980,8 +10199,21 @@ impl<V: VaultStore> Engine<V> {
             self.remove_attachment_caches(peer, &att_id);
             let keep_upload_for_durable_delete = !self.uploads.is_confirmed_deleted(&att_id)
                 && inner.has_any_durable_pending_attachment_delete(peer, &att_id);
-            if self.is_live(vgen) && !keep_upload_for_durable_delete {
-                let _ = inner.vault.forget_upload(peer, &att_id).await;
+            if self.is_live(vgen)
+                && !keep_upload_for_durable_delete
+                && inner.vault.forget_upload(peer, &att_id).await.is_err()
+                && self.is_live(vgen)
+            {
+                // R62-P2-11: Enqueue a peer-scoped `ForgetOnly` retry when `forget_upload` fails
+                // transiently after cancellation so `PendingUpload` is not stranded for the session.
+                self.uploads.insert_pending_server_delete(
+                    *peer,
+                    ServerDeleteJob::for_forget_only(
+                        inner.server.clone(),
+                        att_id,
+                        inner.delete_job_target(peer),
+                    ),
+                );
             }
         }
         // R50-P2-8: Drive per-row attachment upload cancellation/delete staging directly from

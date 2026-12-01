@@ -906,9 +906,8 @@ impl<V: VaultStore> Engine<V> {
         // R16-P2-10: If unlock's initial `vault.uploads(None)` failed transiently, retry restoring
         // paused upload cards (including started 0-chunk uploads) and settling orphan checkpoints.
         if self.uploads.restore_needed() {
-            if let Err(e) = self
-                .restore_uploads_from_vault_recording(&mut delete_report)
-                .await
+            if let Err(e) =
+                Box::pin(self.restore_uploads_from_vault_recording(&mut delete_report)).await
             {
                 failure.get_or_insert(e);
             }
@@ -1055,6 +1054,7 @@ impl<V: VaultStore> Engine<V> {
             let authorized_cross_peer_delete = !matches!(
                 job.kind,
                 super::attachments::ServerDeleteKind::ForgetOnly
+                    | super::attachments::ServerDeleteKind::RecheckPendingCredentials { .. }
                     | super::attachments::ServerDeleteKind::DropLocalOnly {
                         clear_scope: super::attachments::DurableClearScope::None
                             | super::attachments::DurableClearScope::ConditionalOnly,
@@ -1064,14 +1064,16 @@ impl<V: VaultStore> Engine<V> {
             let authorized_cross_peer_preserved = !matches!(
                 job.kind,
                 super::attachments::ServerDeleteKind::ForgetOnly
+                    | super::attachments::ServerDeleteKind::RecheckPendingCredentials { .. }
                     | super::attachments::ServerDeleteKind::DropLocalOnly {
                         clear_scope: super::attachments::DurableClearScope::None,
                         ..
                     }
             );
-            let (res, local_res) = self
-                .finish_server_delete_with_local_cleanup(vgen, &del_peer, &job, false)
-                .await;
+            let (res, local_res) = Box::pin(
+                self.finish_server_delete_with_local_cleanup(vgen, &del_peer, &job, false),
+            )
+            .await;
             if !self.is_live(vgen) {
                 return false;
             }
@@ -1098,33 +1100,29 @@ impl<V: VaultStore> Engine<V> {
                         .confirmed_preserved_complete_ids
                         .insert(job.id);
                 }
-                let local_failed = match local_res {
-                    Ok(()) => false,
-                    Err(err) => {
-                        failure.get_or_insert(err);
-                        true
-                    }
+                let local_failed = if let Some(err) = local_res.err_str() {
+                    failure.get_or_insert_with(|| err.to_string());
+                    true
+                } else {
+                    false
                 };
-                // R46-P2-3 + R49-P2-1 + R50-P2-1: Requeue `DropLocalOnly` on ANY local cleanup
-                // failure (`note_gone`, upload forget, OR tag-25 clear) after confirmed server
-                // deletion OR conditional already-complete confirmation (`res.preserved_complete`),
-                // preserving any narrower `clear_scope` authorization on existing `DropLocalOnly`
-                // jobs.
+                // R46-P2-3 + R49-P2-1 + R50-P2-1 + R62-P1-2: Requeue `DropLocalOnly` on confirmed
+                // deletion/preserved-complete local failure, `ForgetOnly` strictly on transient
+                // `forget_upload` errors after confirming zero untried credentials remain, and
+                // real relay-delete / `RecheckPendingCredentials` retries when untried credentials
+                // remain or `vault.upload` errored transiently.
                 if (job.forget_after_delete && (local_failed || !res.note_gone_ok))
                     || (!job.forget_after_delete
                         && (res.deleted_on_server || res.preserved_complete)
                         && (local_failed || !res.note_gone_ok))
                 {
-                    if !super::attachments::convert_job_for_confirmed_local_retry(&mut job, &res)
-                        && job.forget_after_delete
-                        && local_failed
+                    if super::attachments::prepare_confirmed_local_retry(&mut job, &res, &local_res)
                     {
-                        job.kind = super::attachments::ServerDeleteKind::ForgetOnly;
-                        job.fallback_delete_keys.clear();
-                        job.fallback_upload_tokens.clear();
+                        self.requeue_or_detach_server_delete(vgen, del_peer, job)
+                            .await;
+                    } else if self.is_live(vgen) {
+                        self.uploads.set_restore_needed(true);
                     }
-                    self.requeue_or_detach_server_delete(vgen, del_peer, job)
-                        .await;
                 }
             } else {
                 super::attachments::trim_server_delete_job_past_rejected(&mut job, &res);
@@ -1605,20 +1603,22 @@ impl<V: VaultStore> Engine<V> {
                 let _del_guard = scopeguard::guard(job.id, |id| {
                     self.uploads.end_server_delete(&id);
                 });
-                let (res, local_res) = self
-                    .finish_server_delete_with_local_cleanup(vgen, &del_peer, &job, false)
-                    .await;
+                let (res, local_res) = Box::pin(
+                    self.finish_server_delete_with_local_cleanup(vgen, &del_peer, &job, false),
+                )
+                .await;
                 if !self.is_live(vgen) {
                     return false;
                 }
                 if local_res.is_err() || !res.note_gone_ok {
-                    if let Err(err) = local_res {
-                        failure.get_or_insert(err);
+                    if let Some(err) = local_res.err_str() {
+                        failure.get_or_insert_with(|| err.to_string());
                     }
-                    let _ =
-                        super::attachments::convert_job_for_confirmed_local_retry(&mut job, &res);
-                    self.requeue_or_detach_server_delete(vgen, del_peer, job)
-                        .await;
+                    if super::attachments::prepare_confirmed_local_retry(&mut job, &res, &local_res)
+                    {
+                        self.requeue_or_detach_server_delete(vgen, del_peer, job)
+                            .await;
+                    }
                 }
                 continue;
             }
@@ -1638,9 +1638,10 @@ impl<V: VaultStore> Engine<V> {
                 self.uploads.stop_running(&id);
             });
             delete_report.record_attempt(job.id, job_is_conditional);
-            let (res, local_res) = self
-                .finish_server_delete_with_local_cleanup(vgen, &del_peer, &job, false)
-                .await;
+            let (res, local_res) = Box::pin(
+                self.finish_server_delete_with_local_cleanup(vgen, &del_peer, &job, false),
+            )
+            .await;
             if !self.is_live(vgen) {
                 return false;
             }
@@ -1662,15 +1663,15 @@ impl<V: VaultStore> Engine<V> {
                         .confirmed_preserved_complete_ids
                         .insert(job.id);
                 }
-                let local_failed = match local_res {
-                    Ok(()) => false,
-                    Err(err) => {
-                        failure.get_or_insert(err);
-                        true
-                    }
+                let local_failed = if let Some(err) = local_res.err_str() {
+                    failure.get_or_insert_with(|| err.to_string());
+                    true
+                } else {
+                    false
                 };
                 if local_failed || !res.note_gone_ok {
-                    if super::attachments::convert_job_for_confirmed_local_retry(&mut job, &res) {
+                    if super::attachments::prepare_confirmed_local_retry(&mut job, &res, &local_res)
+                    {
                         self.requeue_or_detach_server_delete(vgen, del_peer, job)
                             .await;
                     } else if self.is_live(vgen) {
@@ -1959,20 +1960,22 @@ impl<V: VaultStore> Engine<V> {
                     delete_report.confirmed_deleted_ids.insert(job.id);
                     super::runtime::upgrade_job_for_confirmed_deleted(&mut job);
                 }
-                let (res, local_res) = self
-                    .finish_server_delete_with_local_cleanup(vgen, &del_peer, &job, false)
-                    .await;
+                let (res, local_res) = Box::pin(
+                    self.finish_server_delete_with_local_cleanup(vgen, &del_peer, &job, false),
+                )
+                .await;
                 if !self.is_live(vgen) {
                     return false;
                 }
                 if local_res.is_err() || !res.note_gone_ok {
-                    if let Err(err) = local_res {
-                        failure.get_or_insert(err);
+                    if let Some(err) = local_res.err_str() {
+                        failure.get_or_insert_with(|| err.to_string());
                     }
-                    let _ =
-                        super::attachments::convert_job_for_confirmed_local_retry(&mut job, &res);
-                    self.requeue_or_detach_server_delete(vgen, del_peer, job)
-                        .await;
+                    if super::attachments::prepare_confirmed_local_retry(&mut job, &res, &local_res)
+                    {
+                        self.requeue_or_detach_server_delete(vgen, del_peer, job)
+                            .await;
+                    }
                 }
             }
         }
@@ -2084,7 +2087,7 @@ impl<V: VaultStore> Engine<V> {
         // during signed-out interactive Resume never send redundant 403s or rewrite post-reload
         // waiting cards before sign-in succeeds.
         if self.uploads.start_waiting_needed() && !self.uploads.waiting_uploads_wait_sign_in() {
-            active |= self.start_waiting_uploads().await;
+            active |= Box::pin(self.start_waiting_uploads()).await;
             if !self.is_live(vgen) {
                 return false;
             }
