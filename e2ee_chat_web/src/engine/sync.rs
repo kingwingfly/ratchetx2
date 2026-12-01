@@ -1046,6 +1046,26 @@ impl<V: VaultStore> Engine<V> {
                     .await;
                 continue;
             }
+            // R66-P2-7: Fold credentials already `Protocol`-refused earlier in Loop 1 into
+            // subsequent sibling `RecheckPendingCredentials` jobs so Peer B never re-queues a key
+            // Peer A already proved refused.
+            if let super::attachments::ServerDeleteKind::RecheckPendingCredentials {
+                rejected_keys,
+                rejected_upload_tokens,
+                ..
+            } = &mut job.kind
+                && let Some((rk, rt)) = delete_report.refused_creds_by_id.get(&job.id)
+            {
+                for k in rk {
+                    super::attachments::push_unique_delete_key(rejected_keys, k.clone());
+                }
+                for tok in rt {
+                    super::attachments::push_unique_upload_token(
+                        rejected_upload_tokens,
+                        tok.clone(),
+                    );
+                }
+            }
             if !self.uploads.try_begin_server_delete(job.id) {
                 self.requeue_or_detach_server_delete(vgen, del_peer, job)
                     .await;
@@ -1101,12 +1121,7 @@ impl<V: VaultStore> Engine<V> {
             if res.confirmed {
                 if res.deleted_on_server && authorized_cross_peer_delete {
                     delete_report.confirmed_deleted_ids.insert(job.id);
-                    if job.preserve_waiting_id {
-                        self.uploads
-                            .record_confirmed_deleted_preserving_waiting(job.id);
-                    } else {
-                        self.uploads.record_confirmed_deleted(job.id);
-                    }
+                    self.uploads.record_confirmed_deleted(job.id);
                 } else if res.preserved_complete && authorized_cross_peer_preserved {
                     delete_report
                         .confirmed_preserved_complete_ids
@@ -1166,7 +1181,7 @@ impl<V: VaultStore> Engine<V> {
             PeerDeleteJobs,
             std::collections::HashSet<[u8; 16]>,
         ) = {
-            let guard = self.lock_inner().await;
+            let mut guard = self.lock_inner().await;
             if !self.is_live(vgen) {
                 return false;
             }
@@ -1178,7 +1193,7 @@ impl<V: VaultStore> Engine<V> {
             // `RecheckPendingCredentials` that settled locally before Loop 2) so conditional
             // sibling tag-25 rows holding the working key still run unconditionally in Loop 2.
             has_unconditional_id.extend(loop1_unconditional_ids.iter().copied());
-            if let Some(inner) = guard.as_ref() {
+            if let Some(inner) = guard.as_mut() {
                 let mut pooled_creds_by_id: PooledCredsMap =
                     self.uploads.detached_server_delete_creds();
                 for del in &inner.state.pending_attachment_deletes {
@@ -1209,6 +1224,37 @@ impl<V: VaultStore> Engine<V> {
                         {
                             super::attachments::push_unique_delete_key(pooled_keys, k);
                         }
+                    }
+                }
+                // R66-P2-1: Durably persist unconditional upgrades onto any conditional tag-25
+                // rows before skipping active (`is_running`) / deferred IDs so unconditional intent
+                // from a settled Loop-1 job never expires on the next `sync()` or reload.
+                let needs_unconditional_persist =
+                    inner.state.pending_attachment_deletes.iter().any(|del| {
+                        !del.forget_only
+                            && del.only_if_incomplete
+                            && <[u8; 16]>::try_from(del.id.as_slice())
+                                .is_ok_and(|id| has_unconditional_id.contains(&id))
+                    });
+                if needs_unconditional_persist {
+                    let saved = inner.state.pending_attachment_deletes.clone();
+                    let mut changed = false;
+                    for del in &mut inner.state.pending_attachment_deletes {
+                        if !del.forget_only
+                            && del.only_if_incomplete
+                            && let Ok(id) = <[u8; 16]>::try_from(del.id.as_slice())
+                            && has_unconditional_id.contains(&id)
+                        {
+                            del.only_if_incomplete = false;
+                            changed = true;
+                        }
+                    }
+                    if changed && let Err(e) = inner.save_state().await {
+                        inner.state.pending_attachment_deletes = saved;
+                        failure.get_or_insert_with(|| describe(&e));
+                    }
+                    if !self.is_live(vgen) {
+                        return false;
                     }
                 }
                 let raw_entries: Vec<_> = inner
@@ -1436,12 +1482,24 @@ impl<V: VaultStore> Engine<V> {
                             }
                         }
                     }
-                    // R48-P2-5 + R49-P2-5 + R50-P2-6: When tag 25 carried no valid-length
-                    // credentials (e.g. a malformed stored key), harvest every matching
+                    // R48-P2-5 + R49-P2-5 + R50-P2-6 + R66-P1-3: When tag 25 + PendingUpload carry
+                    // no unrefused credentials (e.g. a malformed stored key OR keys already
+                    // `Protocol`-refused earlier in this `sync()` pass), harvest every matching
                     // incoming/outgoing `HistoryEntry` key AND every unsealed `OutgoingRecord` key
                     // (including empty-ID outbox rows matched via `tracked_cp`) for live or
                     // isolated targets before deciding whether the job has runnable credentials.
-                    if all_tokens.is_empty() && all_keys.is_empty() && is_live_or_iso {
+                    let (pre_rk, pre_rt) = delete_report
+                        .refused_creds_by_id
+                        .get(&id)
+                        .map(|(rk, rt)| (rk.as_slice(), rt.as_slice()))
+                        .unwrap_or((&[], &[]));
+                    let has_unrefused_tok = all_tokens
+                        .iter()
+                        .any(|tok| !pre_rt.iter().any(|r| r.as_slice() == tok.as_slice()));
+                    let has_unrefused_key = all_keys
+                        .iter()
+                        .any(|k| !pre_rk.iter().any(|r| r.as_slice() == k.as_slice()));
+                    if !has_unrefused_tok && !has_unrefused_key && is_live_or_iso {
                         match inner
                             .find_all_attachment_entries(&peer, history_index, &id)
                             .await
@@ -1834,14 +1892,26 @@ impl<V: VaultStore> Engine<V> {
             if !self.is_live(vgen) {
                 return false;
             }
-            if let Some((rk, rt)) = delete_report.refused_creds_by_id.get(&detached.id)
-                && !super::attachments::trim_detached_server_delete_past_rejected(
+            if let Some((rk, rt)) = delete_report.refused_creds_by_id.get(&detached.id) {
+                if !super::attachments::trim_detached_server_delete_past_rejected(
                     &mut detached,
                     rk,
                     rt,
-                )
-            {
-                continue;
+                ) {
+                    continue;
+                }
+                for k in rk {
+                    super::attachments::push_unique_delete_key(
+                        &mut detached.pre_rejected_keys,
+                        k.clone(),
+                    );
+                }
+                for tok in rt {
+                    super::attachments::push_unique_upload_token(
+                        &mut detached.pre_rejected_upload_tokens,
+                        tok.clone(),
+                    );
+                }
             }
             if delete_report.confirmed_deleted_ids.contains(&detached.id)
                 || self.uploads.is_confirmed_deleted(&detached.id)

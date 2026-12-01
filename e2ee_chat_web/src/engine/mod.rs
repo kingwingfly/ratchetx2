@@ -3789,7 +3789,6 @@ impl<V: VaultStore> Engine<V> {
                     return Ok(());
                 }
                 if !res.deleted_on_server
-                    && !is_local_only
                     && (!res.rejected_keys.is_empty() || !res.rejected_upload_tokens.is_empty())
                 {
                     report.record_refused(del_id, &res.rejected_keys, &res.rejected_upload_tokens);
@@ -3865,7 +3864,6 @@ impl<V: VaultStore> Engine<V> {
                     return Ok(());
                 }
                 if !res.deleted_on_server
-                    && !is_local_only
                     && (!res.rejected_keys.is_empty() || !res.rejected_upload_tokens.is_empty())
                 {
                     report.record_refused(del_id, &res.rejected_keys, &res.rejected_upload_tokens);
@@ -7218,19 +7216,19 @@ impl<V: VaultStore> Engine<V> {
             }
         }
         for id in upload_ids {
+            self.uploads.mark_peer_cancelled(peer, id);
             if unconditional_cancel_ids.contains(&id) {
-                self.uploads.mark_cancelled(id);
+                self.uploads.mark_non_waiting_cancelled(id);
                 self.uploads.clear_server_completed(&id);
-            } else {
-                self.uploads.mark_peer_cancelled(peer, id);
             }
             self.remove_attachment_caches(&peer, &id);
         }
-        // R55-P2-6: Also globally cancel and drop dead sibling UI cards for any unconditional
-        // cancel ID sourced from durable tag 25 / `pending_server_deletes` (even after
-        // `forget_upload`).
+        // R55-P2-6 + R66-P1-2: Also globally cancel non-waiting uploads and drop dead non-waiting
+        // sibling UI cards for any unconditional cancel ID sourced from durable tag 25 /
+        // `pending_server_deletes` (even after `forget_upload`), while preserving any other peer's
+        // independent client-local `UPLOAD_STATE_WAITING` placeholder sharing `id`.
         for id in &unconditional_cancel_ids {
-            self.uploads.mark_cancelled(*id);
+            self.uploads.mark_non_waiting_cancelled(*id);
             self.uploads.clear_server_completed(id);
         }
         self.purge_peer_transient_state(&peer);
@@ -7254,7 +7252,9 @@ impl<V: VaultStore> Engine<V> {
         }
         self.ui.uploads.update(|uploads| {
             uploads.retain(|upload| {
-                upload.peer != peer && !unconditional_cancel_ids.contains(&upload.id)
+                upload.peer != peer
+                    && (!unconditional_cancel_ids.contains(&upload.id)
+                        || upload.waiting_history_index.is_some())
             })
         });
         self.ui.held.update(|held| held.retain(|(p, _)| *p != peer));
@@ -9335,6 +9335,56 @@ impl<V: VaultStore> Inner<V> {
         })
     }
 
+    /// Whether `peer` currently holds a live `awaits_upload` outbox row owning `pending`
+    /// (`R66-P1-2`): matches explicit `o.attachment_id == id` OR a digest-compatible legacy
+    /// empty-ID waiting row at `pending.history_index`.
+    pub(super) fn has_live_waiting_owner_for_upload(
+        &self,
+        peer: &PublicKey,
+        id: &[u8; 16],
+        pending: &PendingUpload,
+    ) -> bool {
+        let expected_dig = crate::vault::content_kind_digest_of(&Kind::Attachment(
+            crate::content::AttachmentPointer {
+                id: Vec::new(),
+                key: Vec::new(),
+                size: pending.size,
+                name: pending.name.clone(),
+                mime: pending.mime.clone(),
+                expires: 0,
+            },
+        ));
+        self.contacts.iter().any(|c| {
+            c.peer == *peer
+                && c.state.outbox.iter().any(|o| {
+                    !o.non_attachment
+                        && o.awaits_upload
+                        && (o.attachment_id.as_slice() == id.as_slice()
+                            || (o.attachment_id.is_empty()
+                                && o.history_index == pending.history_index
+                                && (o.content_digest.len() != 32
+                                    || o.content_digest.as_slice() == expected_dig.as_slice())))
+                })
+        })
+    }
+
+    /// Whether `peer` currently holds an explicit live `awaits_upload` outbox row carrying `id`
+    /// (`R66-P1-2`).
+    pub(super) fn has_explicit_waiting_owner_for_peer(
+        &self,
+        peer: &PublicKey,
+        id: &[u8; 16],
+    ) -> bool {
+        self.contacts.iter().any(|c| {
+            c.peer == *peer
+                && c.state.outbox.iter().any(|o| {
+                    !o.non_attachment
+                        && o.awaits_upload
+                        && o.attachment_id.as_slice() == id.as_slice()
+                })
+        })
+    }
+
     /// Whether `(peer, id)` holds a durable `forget_only` local-erasure marker for `peer`'s
     /// current live or isolated conversation generation (`R63-P1-2`).
     pub(super) fn has_durable_forget_only_upload(&self, peer: &PublicKey, id: &[u8; 16]) -> bool {
@@ -9661,7 +9711,12 @@ impl<V: VaultStore> Inner<V> {
             // every surviving active relay row for `id`.
             let allow_empty_prune =
                 row_in_scope || !rejected_keys.is_empty() || !rejected_tokens.is_empty();
-            let sibling_has_tracked_upload = !row_in_scope
+            // R64-P2-2 + R65-P1-5 + R66-P1-3: Preserve an out-of-scope sibling peer's emptied
+            // `!forget_only` row when that sibling holds a non-waiting tracked upload checkpoint,
+            // OR when `peer.is_some()` and the sibling is a live/isolated contact matching
+            // `entry.conversation_gen` whose own `HistoryEntry` / unsealed `OutgoingRecord` has
+            // not been inspected by `peer`'s local recheck yet.
+            let sibling_has_uninspected_state = !row_in_scope
                 && PublicKey::try_from(entry.peer.as_slice()).is_ok_and(|other_peer| {
                     self.vault
                         .tracked_upload_checkpoints(Some(&other_peer))
@@ -9670,12 +9725,22 @@ impl<V: VaultStore> Inner<V> {
                             cp.upload_state != crate::vault::UPLOAD_STATE_WAITING
                                 && cp.id.as_slice() == id.as_slice()
                         })
+                        || (peer.is_some()
+                            && (self.contacts.iter().any(|c| {
+                                c.peer == other_peer
+                                    && (entry.conversation_gen == 0
+                                        || c.state.conversation_gen == entry.conversation_gen)
+                            }) || self.isolated_contacts.iter().any(|iso| {
+                                iso.peer.as_slice() == other_peer.as_slice()
+                                    && (entry.conversation_gen == 0
+                                        || iso.conversation_gen == entry.conversation_gen)
+                            })))
                 });
             if row_matches_mode
                 && !has_remaining_cred
                 && remove_if_empty
                 && allow_empty_prune
-                && !sibling_has_tracked_upload
+                && !sibling_has_uninspected_state
             {
                 if !entry.only_if_incomplete {
                     removed_unconditional = true;
@@ -11668,6 +11733,16 @@ fn normalize_server_delete_jobs_with_detached(
             if !det.kind.is_conditional() {
                 unconditional_ids.insert(det.id);
             }
+            if !det.pre_rejected_upload_tokens.is_empty() || !det.pre_rejected_keys.is_empty() {
+                let rtoks = rejected_tokens_by_id.entry(det.id).or_default();
+                for tok in &det.pre_rejected_upload_tokens {
+                    attachments::push_unique_upload_token(rtoks, tok.clone());
+                }
+                let rkeys = rejected_keys_by_id.entry(det.id).or_default();
+                for k in &det.pre_rejected_keys {
+                    attachments::push_unique_delete_key(rkeys, k.clone());
+                }
+            }
             let tokens = pooled_tokens.entry(det.id).or_default();
             let keys = pooled_keys.entry(det.id).or_default();
             match &det.kind {
@@ -11720,6 +11795,26 @@ fn normalize_server_delete_jobs_with_detached(
             upgraded_or_pooled_ids.insert(job.id);
         }
         if job.kind.is_local_only() {
+            // R66-P2-7: Propagate cross-peer/detached refused credentials into sibling
+            // `RecheckPendingCredentials` jobs so Peer B never re-treats Peer A's refused key as
+            // untried during local recheck.
+            if let ServerDeleteKind::RecheckPendingCredentials {
+                rejected_keys,
+                rejected_upload_tokens,
+                ..
+            } = &mut job.kind
+            {
+                if let Some(rkeys) = rejected_keys_by_id.get(&job.id) {
+                    for k in rkeys {
+                        attachments::push_unique_delete_key(rejected_keys, k.clone());
+                    }
+                }
+                if let Some(rtoks) = rejected_tokens_by_id.get(&job.id) {
+                    for tok in rtoks {
+                        attachments::push_unique_upload_token(rejected_upload_tokens, tok.clone());
+                    }
+                }
+            }
             continue;
         }
         let primary_tok: Option<[u8; session::attachment::TOKEN_LENGTH]> = match &job.kind {
@@ -11826,10 +11921,20 @@ fn normalize_server_delete_jobs_with_detached(
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
             if !rkeys.is_empty() || !rtoks.is_empty() {
-                attachments::trim_detached_server_delete_past_rejected(det, rkeys, rtoks)
-            } else {
-                true
+                if !attachments::trim_detached_server_delete_past_rejected(det, rkeys, rtoks) {
+                    return false;
+                }
+                for k in rkeys {
+                    attachments::push_unique_delete_key(&mut det.pre_rejected_keys, k.clone());
+                }
+                for tok in rtoks {
+                    attachments::push_unique_upload_token(
+                        &mut det.pre_rejected_upload_tokens,
+                        tok.clone(),
+                    );
+                }
             }
+            true
         });
     }
     upgraded_or_pooled_ids
@@ -12178,7 +12283,8 @@ async fn clear_or_enqueue_peerless_drop_local<V: VaultStore>(
             &peerless_rt.pending_server_deletes,
             id,
         );
-        ui.uploads.update(|uploads| uploads.retain(|u| u.id != id));
+        ui.uploads
+            .update(|uploads| uploads.retain(|u| u.id != id || u.waiting_history_index.is_some()));
     }
     if !clear_peerless_durable_delete_with_rt(
         inner_handle,
@@ -12486,6 +12592,8 @@ async fn run_deleted_peer_server_deletes<V: VaultStore>(
                     kind,
                     fallback_delete_keys,
                     fallback_upload_tokens,
+                    pre_rejected_keys: Vec::new(),
+                    pre_rejected_upload_tokens: Vec::new(),
                 },
             );
             continue;
@@ -12684,6 +12792,8 @@ async fn run_deleted_peer_server_deletes<V: VaultStore>(
                                         kind,
                                         fallback_delete_keys: keys.clone(),
                                         fallback_upload_tokens: tokens[tidx + 1..].to_vec(),
+                                        pre_rejected_keys: rejected_keys.clone(),
+                                        pre_rejected_upload_tokens: rejected_tokens.clone(),
                                     },
                                 );
                             }
@@ -12782,6 +12892,8 @@ async fn run_deleted_peer_server_deletes<V: VaultStore>(
                                             kind,
                                             fallback_delete_keys: remaining_fallbacks,
                                             fallback_upload_tokens: Vec::new(),
+                                            pre_rejected_keys: rejected_keys.clone(),
+                                            pre_rejected_upload_tokens: rejected_tokens.clone(),
                                         },
                                     );
                                 }
@@ -12840,6 +12952,8 @@ async fn run_deleted_peer_server_deletes<V: VaultStore>(
                             kind,
                             fallback_delete_keys,
                             fallback_upload_tokens,
+                            pre_rejected_keys: Vec::new(),
+                            pre_rejected_upload_tokens: Vec::new(),
                         },
                     );
                 }
@@ -12882,6 +12996,8 @@ async fn run_deleted_peer_server_deletes<V: VaultStore>(
                     kind,
                     fallback_delete_keys,
                     fallback_upload_tokens,
+                    pre_rejected_keys: Vec::new(),
+                    pre_rejected_upload_tokens: Vec::new(),
                 },
             );
             continue;
@@ -13073,6 +13189,8 @@ async fn run_deleted_peer_server_deletes<V: VaultStore>(
                                         kind,
                                         fallback_delete_keys: distinct_fallbacks.clone(),
                                         fallback_upload_tokens: pooled_tokens[tidx + 1..].to_vec(),
+                                        pre_rejected_keys: rejected_keys.clone(),
+                                        pre_rejected_upload_tokens: rejected_tokens.clone(),
                                     },
                                 );
                             }
@@ -13172,6 +13290,8 @@ async fn run_deleted_peer_server_deletes<V: VaultStore>(
                                             kind,
                                             fallback_delete_keys: remaining_fallbacks,
                                             fallback_upload_tokens: Vec::new(),
+                                            pre_rejected_keys: rejected_keys.clone(),
+                                            pre_rejected_upload_tokens: rejected_tokens.clone(),
                                         },
                                     );
                                 }
@@ -13219,6 +13339,8 @@ async fn run_deleted_peer_server_deletes<V: VaultStore>(
                             kind,
                             fallback_delete_keys,
                             fallback_upload_tokens,
+                            pre_rejected_keys: Vec::new(),
+                            pre_rejected_upload_tokens: Vec::new(),
                         },
                     );
                 }

@@ -5131,26 +5131,37 @@ impl<V: VaultStore> Engine<V> {
             && settled
             && !has_other_live_outbox
         {
-            // R24-P2-2 + R50-P2-12 + R57-P2-1: Mark cancelled only when the targeted outbox row
-            // was actually removed (or no row existed at `idx`), and scope cancellation,
-            // server-completion clearing, and UI eviction to `(peer, id)` unless confirmed global
-            // relay deletion already occurred so client-local expiry or passive 404 never kills
-            // another peer's same-ID waiting upload or live card.
+            // R24-P2-2 + R50-P2-12 + R57-P2-1 + R66-P1-2: Mark cancelled only when the targeted
+            // outbox row was actually removed (or no row existed at `idx`), preserve surviving
+            // client-local `UPLOAD_STATE_WAITING` uploads on both `peer` and other peers, and
+            // scope cancellation, server-completion clearing, and UI eviction to `(peer, id)`
+            // unless confirmed global relay deletion already occurred.
+            let peer_has_live_waiting = inner.has_explicit_waiting_owner_for_peer(peer, &id);
             if self.uploads.is_confirmed_deleted(&id) {
-                self.uploads.mark_cancelled(id);
+                self.uploads.mark_non_waiting_cancelled(id);
                 self.uploads.clear_server_completed(&id);
-                self.ui
-                    .uploads
-                    .update(|uploads| uploads.retain(|u| u.id != id));
+                self.ui.uploads.update(|uploads| {
+                    uploads.retain(|u| u.id != id || u.waiting_history_index.is_some())
+                });
             } else {
-                self.uploads.mark_peer_cancelled(*peer, id);
+                if !peer_has_live_waiting {
+                    self.uploads.mark_peer_cancelled(*peer, id);
+                }
                 self.uploads.clear_server_completed_for_peer(peer, &id);
                 self.uploads.clear_paused_for_sign_in(peer, &id);
-                self.ui
-                    .uploads
-                    .update(|uploads| uploads.retain(|u| !(u.peer == *peer && u.id == id)));
+                self.ui.uploads.update(|uploads| {
+                    uploads.retain(|u| {
+                        !(u.peer == *peer
+                            && u.id == id
+                            && (!peer_has_live_waiting || u.waiting_history_index.is_none()))
+                    })
+                });
             }
-            self.remove_attachment_caches(peer, &id);
+            if peer_has_live_waiting {
+                self.remove_non_waiting_attachment_caches(peer, &id);
+            } else {
+                self.remove_attachment_caches(peer, &id);
+            }
         }
         if !changed.is_empty() {
             self.show_changes(inner, peer, &changed);
@@ -10437,27 +10448,39 @@ impl<V: VaultStore> Engine<V> {
             {
                 continue;
             }
-            // R57-P2-1: Scope gone-attachment requeue cleanup to `(peer, att_id)` unless confirmed
-            // global relay deletion already occurred so client-local expiry or a peer-scoped
-            // passive 404 never kills another peer's same-ID waiting upload or live card.
+            // R57-P2-1 + R66-P1-2: Scope gone-attachment requeue cleanup to `(peer, att_id)`
+            // unless confirmed global relay deletion already occurred, and preserve any live
+            // client-local `UPLOAD_STATE_WAITING` upload sharing `att_id` on `peer` or other peers.
+            let peer_has_live_waiting = inner.has_explicit_waiting_owner_for_peer(peer, &att_id);
             if self.uploads.is_confirmed_deleted(&att_id) {
-                self.uploads.mark_cancelled(att_id);
+                self.uploads.mark_non_waiting_cancelled(att_id);
                 self.uploads.clear_server_completed(&att_id);
-                self.ui
-                    .uploads
-                    .update(|uploads| uploads.retain(|u| u.id != att_id));
+                self.ui.uploads.update(|uploads| {
+                    uploads.retain(|u| u.id != att_id || u.waiting_history_index.is_some())
+                });
             } else {
-                self.uploads.mark_peer_cancelled(*peer, att_id);
+                if !peer_has_live_waiting {
+                    self.uploads.mark_peer_cancelled(*peer, att_id);
+                }
                 self.uploads.clear_server_completed_for_peer(peer, &att_id);
                 self.uploads.clear_paused_for_sign_in(peer, &att_id);
-                self.ui
-                    .uploads
-                    .update(|uploads| uploads.retain(|u| !(u.peer == *peer && u.id == att_id)));
+                self.ui.uploads.update(|uploads| {
+                    uploads.retain(|u| {
+                        !(u.peer == *peer
+                            && u.id == att_id
+                            && (!peer_has_live_waiting || u.waiting_history_index.is_none()))
+                    })
+                });
             }
-            self.remove_attachment_caches(peer, &att_id);
+            if peer_has_live_waiting {
+                self.remove_non_waiting_attachment_caches(peer, &att_id);
+            } else {
+                self.remove_attachment_caches(peer, &att_id);
+            }
             let keep_upload_for_durable_delete = !self.uploads.is_confirmed_deleted(&att_id)
                 && inner.has_any_durable_pending_attachment_delete(peer, &att_id);
             if self.is_live(vgen)
+                && !peer_has_live_waiting
                 && !keep_upload_for_durable_delete
                 && inner.vault.forget_upload(peer, &att_id).await.is_err()
                 && self.is_live(vgen)
