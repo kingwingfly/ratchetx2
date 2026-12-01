@@ -2068,8 +2068,27 @@ impl Engine<Vault> {
                             && let Some(entry) = entry_guard.as_ref()
                             && (entry.gone || entry.delivery() == crate::state::Delivery::Failed)
                         {
-                            if entry.gone {
+                            if entry.gone && self.uploads.is_confirmed_deleted(&cp_id) {
                                 true
+                            } else if entry.gone {
+                                // R59-P1-5: Row-local `entry.gone` (which per-row local expiry can
+                                // set without relay deletion) must still check surviving same-peer
+                                // or cross-peer live references before scheduling unconditional
+                                // deletion.
+                                match Box::pin(
+                                    inner.has_live_outgoing_attachment_sibling_ignoring_gone(
+                                        &cp_peer, *found_idx, &cp_id,
+                                    ),
+                                )
+                                .await
+                                {
+                                    _ if !self.is_live(vgen) => return false,
+                                    Ok(has_live) => !has_live,
+                                    Err(_) => {
+                                        restore_incomplete = true;
+                                        continue;
+                                    }
+                                }
                             } else {
                                 // R55-P2-3: Ensure a dropped duplicate row at `cp.history_index`
                                 // does not trigger deletion when another outgoing copy of `cp_id`
@@ -3187,8 +3206,28 @@ impl<V: VaultStore> Engine<V> {
                             && let Some(entry) = entry_guard.as_ref()
                             && (entry.gone || entry.delivery() == crate::state::Delivery::Failed)
                         {
-                            if entry.gone {
+                            if entry.gone && self.uploads.is_confirmed_deleted(&cp_id) {
                                 true
+                            } else if entry.gone {
+                                // R59-P1-5: Row-local `entry.gone` (which per-row local expiry can
+                                // set without relay deletion) must still check surviving same-peer
+                                // or cross-peer live references before scheduling unconditional
+                                // deletion.
+                                match Box::pin(
+                                    inner.has_live_outgoing_attachment_sibling_ignoring_gone(
+                                        &cp_peer, *found_idx, &cp_id,
+                                    ),
+                                )
+                                .await
+                                {
+                                    _ if !self.is_live(vgen) => return Ok(()),
+                                    Ok(has_live) => !has_live,
+                                    Err(e) => {
+                                        first_err.get_or_insert_with(|| describe(&e));
+                                        restore_incomplete = true;
+                                        continue;
+                                    }
+                                }
                             } else {
                                 // R55-P2-3: Ensure a dropped duplicate row at `cp.history_index`
                                 // does not trigger deletion when another outgoing copy of `cp_id`
@@ -4791,20 +4830,42 @@ impl<V: VaultStore> Engine<V> {
                         (false, true)
                     }
                     Ok(attachments::FailedUploadCheck::Active) => {
-                        let cross_peer = if !pending.has_announced_state() {
-                            match Box::pin(
-                                inner.has_cross_peer_live_outgoing_attachment(&peer, &pending.id),
+                        // R58-P1-2 + R59-P1-3: Protect BOTH cross-peer live siblings AND same-peer
+                        // already-delivered/dispatched attachments stranded in `UPLOAD_STATE_STARTED`
+                        // (e.g. `save_upload(ANNOUNCED)` failed after `inner.add` delivered it).
+                        let effectively_announced = if !pending.has_announced_state() {
+                            let same_peer_sent = match Box::pin(
+                                inner.has_same_peer_delivered_or_dispatched_outgoing_attachment(
+                                    &peer,
+                                    &pending.id,
+                                ),
                             )
                             .await
                             {
                                 _ if !self.is_live(vgen) => return Err("locked".into()),
                                 Ok(has) => has,
                                 Err(e) => return Err(describe(&e)),
+                            };
+                            if same_peer_sent {
+                                true
+                            } else {
+                                match Box::pin(
+                                    inner.has_cross_peer_live_outgoing_attachment(
+                                        &peer,
+                                        &pending.id,
+                                    ),
+                                )
+                                .await
+                                {
+                                    _ if !self.is_live(vgen) => return Err("locked".into()),
+                                    Ok(has) => has,
+                                    Err(e) => return Err(describe(&e)),
+                                }
                             }
                         } else {
                             false
                         };
-                        (false, cross_peer)
+                        (false, effectively_announced)
                     }
                     Err(e) => return Err(describe(&e)),
                 }
@@ -4999,27 +5060,34 @@ impl<V: VaultStore> Engine<V> {
             {
                 (true, false)
             } else if !is_pending_cancel {
-                let in_outbox = match inner
+                let outbox_match = match inner
                     .find_outbox_match_for_checkpoint(&peer, cp, &cp_id)
                     .await
                 {
                     _ if !self.is_live(vgen) => return Err("locked".into()),
-                    Ok(m) => m.is_some(),
+                    Ok(m) => m,
                     Err(e) => return Err(describe(&e)),
                 };
-                if in_outbox {
-                    let cross_peer = if cp.upload_state == crate::vault::UPLOAD_STATE_STARTED {
-                        match Box::pin(inner.has_cross_peer_live_outgoing_attachment(&peer, &cp_id))
-                            .await
-                        {
-                            _ if !self.is_live(vgen) => return Err("locked".into()),
-                            Ok(has) => has,
-                            Err(e) => return Err(describe(&e)),
-                        }
-                    } else {
-                        false
-                    };
-                    (false, cross_peer)
+                if let Some(outbox_row) = outbox_match {
+                    let effectively_announced =
+                        if cp.upload_state == crate::vault::UPLOAD_STATE_STARTED {
+                            if outbox_row.dispatched {
+                                true
+                            } else {
+                                match Box::pin(
+                                    inner.has_cross_peer_live_outgoing_attachment(&peer, &cp_id),
+                                )
+                                .await
+                                {
+                                    _ if !self.is_live(vgen) => return Err("locked".into()),
+                                    Ok(has) => has,
+                                    Err(e) => return Err(describe(&e)),
+                                }
+                            }
+                        } else {
+                            false
+                        };
+                    (false, effectively_announced)
                 } else {
                     let hint_idx = (cp.upload_state == crate::vault::UPLOAD_STATE_ANNOUNCED)
                         .then_some(cp.history_index);
@@ -5034,11 +5102,49 @@ impl<V: VaultStore> Engine<V> {
                                 .as_ref()
                                 .map(|e| (e.gone, e.delivery() == crate::state::Delivery::Failed));
                             match failed_or_gone {
-                                Some((true, _)) => (true, false),
+                                Some((true, _)) => {
+                                    // R59-P1-5: Row-local `entry.gone` (which per-row local expiry
+                                    // alone can set without relay deletion) must still check
+                                    // surviving live same-peer / cross-peer references unless
+                                    // globally confirmed deleted.
+                                    if self.uploads.is_confirmed_deleted(&cp_id) {
+                                        (true, false)
+                                    } else {
+                                        let same_live = match Box::pin(
+                                            inner.same_peer_has_live_outgoing_entry_excluding(
+                                                &peer, found_idx, &cp_id,
+                                            ),
+                                        )
+                                        .await
+                                        {
+                                            _ if !self.is_live(vgen) => return Err("locked".into()),
+                                            Ok(has) => has,
+                                            Err(e) => return Err(describe(&e)),
+                                        };
+                                        if same_live {
+                                            (false, true)
+                                        } else {
+                                            match Box::pin(
+                                                inner.has_cross_peer_live_outgoing_attachment(
+                                                    &peer, &cp_id,
+                                                ),
+                                            )
+                                            .await
+                                            {
+                                                _ if !self.is_live(vgen) => {
+                                                    return Err("locked".into());
+                                                }
+                                                Ok(true) => (false, true),
+                                                Ok(false) => (true, false),
+                                                Err(e) => return Err(describe(&e)),
+                                            }
+                                        }
+                                    }
+                                }
                                 Some((false, true)) => {
-                                    // R55-P2-3 + R58-P1-2: Do not treat a dropped duplicate at
-                                    // `found_idx` as unconditionally failed when a same-peer or
-                                    // cross-peer live outgoing copy exists.
+                                    // R55-P2-3 + R58-P1-2 + R59-P1-5: Do not treat a dropped
+                                    // duplicate at `found_idx` as unconditionally failed when a
+                                    // same-peer or cross-peer live outgoing copy exists.
                                     match Box::pin(
                                         inner.same_peer_outgoing_attachment_sibling_state(
                                             &peer, found_idx, &cp_id,
@@ -5048,8 +5154,15 @@ impl<V: VaultStore> Engine<V> {
                                     {
                                         _ if !self.is_live(vgen) => return Err("locked".into()),
                                         Ok(SamePeerAttachmentSibling::LiveSibling) => (false, true),
-                                        Ok(SamePeerAttachmentSibling::AnyGone) => (true, false),
-                                        Ok(SamePeerAttachmentSibling::None) => {
+                                        Ok(SamePeerAttachmentSibling::AnyGone)
+                                            if self.uploads.is_confirmed_deleted(&cp_id) =>
+                                        {
+                                            (true, false)
+                                        }
+                                        Ok(
+                                            SamePeerAttachmentSibling::None
+                                            | SamePeerAttachmentSibling::AnyGone,
+                                        ) => {
                                             match Box::pin(
                                                 inner.has_cross_peer_live_outgoing_attachment(
                                                     &peer, &cp_id,
@@ -5069,25 +5182,59 @@ impl<V: VaultStore> Engine<V> {
                                     }
                                 }
                                 _ => {
-                                    let cross_peer =
-                                        if cp.upload_state == crate::vault::UPLOAD_STATE_STARTED {
-                                            match Box::pin(
-                                                inner.has_cross_peer_live_outgoing_attachment(
-                                                    &peer, &cp_id,
-                                                ),
+                                    // R58-P1-2 + R59-P1-3: A `UPLOAD_STATE_STARTED` checkpoint
+                                    // whose history row is already delivered (`Sent`/`Read`/
+                                    // `Downloaded`) or has a live cross-peer sibling is
+                                    // effectively announced (`is_announced_auto = true`).
+                                    let effectively_announced = if cp.upload_state
+                                        == crate::vault::UPLOAD_STATE_STARTED
+                                    {
+                                        let is_delivered = entry.as_ref().is_some_and(|e| {
+                                            matches!(
+                                                e.delivery(),
+                                                crate::state::Delivery::Sent
+                                                    | crate::state::Delivery::Read
+                                                    | crate::state::Delivery::Downloaded
                                             )
-                                            .await
-                                            {
-                                                _ if !self.is_live(vgen) => {
-                                                    return Err("locked".into());
-                                                }
-                                                Ok(has) => has,
-                                                Err(e) => return Err(describe(&e)),
-                                            }
+                                        });
+                                        if is_delivered {
+                                            true
                                         } else {
-                                            false
-                                        };
-                                    (false, cross_peer)
+                                            let same_sent = match Box::pin(
+                                                    inner.has_same_peer_delivered_or_dispatched_outgoing_attachment(
+                                                        &peer, &cp_id,
+                                                    ),
+                                                )
+                                                .await
+                                                {
+                                                    _ if !self.is_live(vgen) => {
+                                                        return Err("locked".into());
+                                                    }
+                                                    Ok(has) => has,
+                                                    Err(e) => return Err(describe(&e)),
+                                                };
+                                            if same_sent {
+                                                true
+                                            } else {
+                                                match Box::pin(
+                                                    inner.has_cross_peer_live_outgoing_attachment(
+                                                        &peer, &cp_id,
+                                                    ),
+                                                )
+                                                .await
+                                                {
+                                                    _ if !self.is_live(vgen) => {
+                                                        return Err("locked".into());
+                                                    }
+                                                    Ok(has) => has,
+                                                    Err(e) => return Err(describe(&e)),
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        false
+                                    };
+                                    (false, effectively_announced)
                                 }
                             }
                         }
@@ -6043,12 +6190,16 @@ impl<V: VaultStore> Engine<V> {
             if peeked_drop_local_confirmed_ids.contains(del_id) {
                 continue;
             }
+            // R59-P2-6: Upgrade a conditional durable-only row to unconditional when cross-peer
+            // in-memory unconditional intent for `del_id` was recorded in `explicit_cancel_ids`.
+            let effective_only_if_incomplete =
+                *only_if_incomplete && !explicit_cancel_ids.contains(del_id);
             merge_peerless_pending_attachment_delete(
                 &mut state.pending_attachment_deletes,
                 *del_id,
                 del_keys,
                 del_tokens,
-                *only_if_incomplete,
+                effective_only_if_incomplete,
             );
         }
         state.contacts.retain(|contact| contact.peer != peer);
@@ -6101,7 +6252,7 @@ impl<V: VaultStore> Engine<V> {
                 continue;
             }
             upload_ids.insert(del_id);
-            if !del_only_if_incomplete {
+            if !del_only_if_incomplete || explicit_cancel_ids.contains(&del_id) {
                 explicit_cancel_ids.insert(del_id);
             } else {
                 announced_auto_cancel_ids.insert(del_id);
@@ -7254,6 +7405,20 @@ impl<V: VaultStore> Inner<V> {
         hint_index: Option<u64>,
         id: &[u8],
     ) -> crate::vault::Result<Vec<(u64, HistoryEntry)>> {
+        self.find_all_attachment_entries_excluding(peer, hint_index, id, &[])
+            .await
+    }
+
+    /// Variant of [`Self::find_all_attachment_entries`] that skips `exclude_indices` BEFORE
+    /// reading individual entries on corrupt-page fallback (preventing an already-targeted index's
+    /// read failure from masking sibling classification, `R59-P2-4`).
+    pub(super) async fn find_all_attachment_entries_excluding(
+        &self,
+        peer: &PublicKey,
+        hint_index: Option<u64>,
+        id: &[u8],
+        exclude_indices: &[u64],
+    ) -> crate::vault::Result<Vec<(u64, HistoryEntry)>> {
         let matches_id = |entry: &HistoryEntry| {
             matches!(
                 entry.content.as_ref().and_then(|content| content.kind.as_ref()),
@@ -7262,7 +7427,9 @@ impl<V: VaultStore> Inner<V> {
         };
         let mut found: Vec<(u64, crate::vault::ZeroizingHistoryEntry)> = Vec::new();
         let mut seen: HashSet<u64> = HashSet::new();
-        if let Some(index) = hint_index {
+        if let Some(index) = hint_index
+            && !exclude_indices.contains(&index)
+        {
             match self.vault.entry(peer, index).await {
                 Ok(Some(entry)) => {
                     let guard = crate::vault::ZeroizingHistoryEntry::new(entry);
@@ -7278,9 +7445,36 @@ impl<V: VaultStore> Inner<V> {
         let mut end = self.history_scan_bound(peer);
         while end > 0 {
             let start = end.saturating_sub(HISTORY_SHOWN);
+            if (start..end).all(|idx| exclude_indices.contains(&idx)) {
+                end = start;
+                continue;
+            }
+            if !exclude_indices.is_empty() && (start..end).any(|idx| exclude_indices.contains(&idx))
+            {
+                for idx in (start..end).rev() {
+                    if exclude_indices.contains(&idx) {
+                        continue;
+                    }
+                    match self.vault.entry(peer, idx).await {
+                        Ok(Some(entry)) => {
+                            let guard = crate::vault::ZeroizingHistoryEntry::new(entry);
+                            if guard.as_ref().is_some_and(matches_id) && seen.insert(idx) {
+                                found.push((idx, guard));
+                            }
+                        }
+                        Ok(None) | Err(crate::vault::Error::Corrupt(_)) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                end = start;
+                continue;
+            }
             match self.vault.history(peer, end, HISTORY_SHOWN).await {
                 Ok(page) => {
                     for (idx, entry) in page.into_iter().rev() {
+                        if exclude_indices.contains(&idx) {
+                            continue;
+                        }
                         let guard = crate::vault::ZeroizingHistoryEntry::new(entry);
                         if guard.as_ref().is_some_and(matches_id) && seen.insert(idx) {
                             found.push((idx, guard));
@@ -7289,6 +7483,9 @@ impl<V: VaultStore> Inner<V> {
                 }
                 Err(crate::vault::Error::Corrupt(_)) => {
                     for idx in (start..end).rev() {
+                        if exclude_indices.contains(&idx) {
+                            continue;
+                        }
                         match self.vault.entry(peer, idx).await {
                             Ok(Some(entry)) => {
                                 let guard = crate::vault::ZeroizingHistoryEntry::new(entry);
@@ -7309,6 +7506,127 @@ impl<V: VaultStore> Inner<V> {
             .into_iter()
             .filter_map(|(idx, mut guard)| guard.take().map(|e| (idx, e)))
             .collect())
+    }
+
+    /// Whether `peer` holds any other live (`!e.gone && e.delivery() != Delivery::Failed`)
+    /// outgoing history entry for `id` at a different index than `exclude_idx` (`R59-P1-5`).
+    pub(super) async fn same_peer_has_live_outgoing_entry_excluding(
+        &self,
+        peer: &PublicKey,
+        exclude_idx: u64,
+        id: &[u8],
+    ) -> crate::vault::Result<bool> {
+        let all = self
+            .find_all_attachment_entries_excluding(peer, None, id, &[exclude_idx])
+            .await?;
+        Ok(all.into_iter().any(|(_, entry)| {
+            let guard = crate::vault::ZeroizingHistoryEntry::new(entry);
+            guard.as_ref().is_some_and(|e| {
+                e.outgoing && !e.gone && e.delivery() != crate::state::Delivery::Failed
+            })
+        }))
+    }
+
+    /// Whether `peer` itself holds a delivered (`Delivery::Sent | Read | Downloaded`, `!gone`)
+    /// outgoing history entry OR a dispatched non-waiting outbox row for `id` (`R59-P1-3`).
+    pub(super) async fn has_same_peer_delivered_or_dispatched_outgoing_attachment(
+        &self,
+        peer: &PublicKey,
+        id: &[u8],
+    ) -> crate::vault::Result<bool> {
+        let Ok(id_arr) = <[u8; 16]>::try_from(id) else {
+            return Ok(false);
+        };
+        let mut empty_dispatched: Vec<(u64, bool, Vec<u8>)> = Vec::new();
+        for c in &self.contacts {
+            if c.peer != *peer {
+                continue;
+            }
+            for o in &c.state.outbox {
+                if o.non_attachment || o.awaits_upload || !o.dispatched {
+                    continue;
+                }
+                if o.attachment_id.as_slice() == id_arr.as_slice() {
+                    return Ok(true);
+                }
+                if o.attachment_id.is_empty() {
+                    empty_dispatched.push((o.history_index, o.sealed, o.content_digest.clone()));
+                }
+            }
+        }
+        for iso in &self.isolated_contacts {
+            if iso.peer.as_slice() != peer.as_slice() {
+                continue;
+            }
+            for o in &iso.outbox {
+                if o.non_attachment || o.awaits_upload || !o.dispatched {
+                    continue;
+                }
+                if o.attachment_id.as_slice() == id_arr.as_slice() {
+                    return Ok(true);
+                }
+                if o.attachment_id.is_empty() {
+                    empty_dispatched.push((o.history_index, o.sealed, o.content_digest.clone()));
+                }
+            }
+        }
+        let mut resolved_unsealed_indices: HashSet<u64> = HashSet::new();
+        for (h_idx, sealed, expected_digest) in &empty_dispatched {
+            if *sealed {
+                continue;
+            }
+            match self.vault.outgoing(peer, *h_idx).await {
+                Ok(rec) => {
+                    let digest_ok = expected_digest.len() != 32
+                        || crate::vault::content_kind_digest(&rec.content) == *expected_digest;
+                    if digest_ok {
+                        let kind = crate::vault::ZeroizingKind::from_bytes(&rec.content);
+                        if let Some(k) = kind.as_ref().and_then(|k| k.as_ref()) {
+                            if matches!(k, Kind::Attachment(ptr) if ptr.id.as_slice() == id_arr.as_slice())
+                            {
+                                return Ok(true);
+                            }
+                            resolved_unsealed_indices.insert(*h_idx);
+                        }
+                    }
+                }
+                Err(crate::vault::Error::Corrupt(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let entries = self.find_all_attachment_entries(peer, None, id).await?;
+        for (h_idx, entry) in entries {
+            let entry = crate::vault::ZeroizingHistoryEntry::new(entry);
+            let Some(e) = entry.as_ref() else {
+                continue;
+            };
+            if !e.outgoing || e.gone {
+                continue;
+            }
+            if matches!(
+                e.delivery(),
+                crate::state::Delivery::Sent
+                    | crate::state::Delivery::Read
+                    | crate::state::Delivery::Downloaded
+            ) {
+                return Ok(true);
+            }
+            if let Some(kind) = e.content.as_ref().and_then(|c| c.kind.as_ref()) {
+                let entry_digest = crate::vault::content_kind_digest_of(kind);
+                if empty_dispatched
+                    .iter()
+                    .any(|(o_idx, sealed, expected_digest)| {
+                        *o_idx == h_idx
+                            && (*sealed || !resolved_unsealed_indices.contains(o_idx))
+                            && (expected_digest.len() != 32
+                                || expected_digest.as_slice() == entry_digest.as_slice())
+                    })
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// Same-peer outgoing sibling classification for [`Self::has_live_outgoing_attachment_sibling`]
@@ -7413,6 +7731,10 @@ impl<V: VaultStore> Inner<V> {
             }
         }
         for (other_peer, empty_rows) in other_peers {
+            // R59-P2-8: Track unsealed empty-ID indices whose `OutgoingRecord` positively decoded
+            // to a different attachment (or non-attachment) so they are excluded from the history
+            // fallback below and cannot falsely protect an unrelated stale history entry for `id`.
+            let mut resolved_unsealed_indices: HashSet<u64> = HashSet::new();
             for (h_idx, sealed, expected_digest) in &empty_rows {
                 if *sealed {
                     continue;
@@ -7423,11 +7745,11 @@ impl<V: VaultStore> Inner<V> {
                             || crate::vault::content_kind_digest(&rec.content) == *expected_digest;
                         if digest_ok {
                             let kind = crate::vault::ZeroizingKind::from_bytes(&rec.content);
-                            if matches!(
-                                kind.as_ref().and_then(|k| k.as_ref()),
-                                Some(Kind::Attachment(ptr)) if ptr.id.as_slice() == id
-                            ) {
-                                return Ok(true);
+                            if let Some(k) = kind.as_ref().and_then(|k| k.as_ref()) {
+                                if matches!(k, Kind::Attachment(ptr) if ptr.id.as_slice() == id) {
+                                    return Ok(true);
+                                }
+                                resolved_unsealed_indices.insert(*h_idx);
                             }
                         }
                     }
@@ -7449,13 +7771,15 @@ impl<V: VaultStore> Inner<V> {
                 if e.delivery() != crate::state::Delivery::Failed {
                     return Ok(true);
                 }
-                // R58-P1-5: A sealed (or overwritten-unsealed) legacy empty-ID non-waiting outbox
-                // row matched by `(history_index, content_digest)` against a `!gone` outgoing
-                // attachment history row is still a live outgoing reference on `other_peer`.
+                // R58-P1-5 + R59-P2-8: A sealed (or unreadable-unsealed) legacy empty-ID
+                // non-waiting outbox row matched by `(history_index, content_digest)` against a
+                // `!gone` outgoing attachment history row is still a live outgoing reference on
+                // `other_peer`.
                 if let Some(kind) = e.content.as_ref().and_then(|c| c.kind.as_ref()) {
                     let entry_digest = crate::vault::content_kind_digest_of(kind);
-                    if empty_rows.iter().any(|(o_idx, _, expected_digest)| {
+                    if empty_rows.iter().any(|(o_idx, sealed, expected_digest)| {
                         *o_idx == h_idx
+                            && (*sealed || !resolved_unsealed_indices.contains(o_idx))
                             && (expected_digest.len() != 32
                                 || expected_digest.as_slice() == entry_digest.as_slice())
                     }) {
@@ -7493,6 +7817,7 @@ impl<V: VaultStore> Inner<V> {
         if empty_rows.is_empty() {
             return Ok(false);
         }
+        let mut resolved_unsealed_indices: HashSet<u64> = HashSet::new();
         for (h_idx, sealed, expected_digest) in &empty_rows {
             if *sealed {
                 continue;
@@ -7503,11 +7828,12 @@ impl<V: VaultStore> Inner<V> {
                         || crate::vault::content_kind_digest(&rec.content) == *expected_digest;
                     if digest_ok {
                         let kind = crate::vault::ZeroizingKind::from_bytes(&rec.content);
-                        if matches!(
-                            kind.as_ref().and_then(|k| k.as_ref()),
-                            Some(Kind::Attachment(ptr)) if ptr.id.as_slice() == id.as_slice()
-                        ) {
-                            return Ok(true);
+                        if let Some(k) = kind.as_ref().and_then(|k| k.as_ref()) {
+                            if matches!(k, Kind::Attachment(ptr) if ptr.id.as_slice() == id.as_slice())
+                            {
+                                return Ok(true);
+                            }
+                            resolved_unsealed_indices.insert(*h_idx);
                         }
                     }
                 }
@@ -7526,8 +7852,9 @@ impl<V: VaultStore> Inner<V> {
             }
             if let Some(kind) = e.content.as_ref().and_then(|c| c.kind.as_ref()) {
                 let entry_digest = crate::vault::content_kind_digest_of(kind);
-                if empty_rows.iter().any(|(o_idx, _, expected_digest)| {
+                if empty_rows.iter().any(|(o_idx, sealed, expected_digest)| {
                     *o_idx == h_idx
+                        && (*sealed || !resolved_unsealed_indices.contains(o_idx))
                         && (expected_digest.len() != 32
                             || expected_digest.as_slice() == entry_digest.as_slice())
                 }) {
@@ -7565,11 +7892,14 @@ impl<V: VaultStore> Inner<V> {
         {
             return Ok(AttachmentSiblingProtection::SamePeerLive);
         }
-        let entries = Box::pin(self.find_all_attachment_entries(peer, None, id)).await?;
-        for (h_idx, entry) in entries {
-            if exclude_history_indices.contains(&h_idx) {
-                continue;
-            }
+        let entries = Box::pin(self.find_all_attachment_entries_excluding(
+            peer,
+            None,
+            id,
+            exclude_history_indices,
+        ))
+        .await?;
+        for (_, entry) in entries {
             let entry = crate::vault::ZeroizingHistoryEntry::new(entry);
             let Some(e) = entry.as_ref() else {
                 continue;
@@ -7605,6 +7935,23 @@ impl<V: VaultStore> Inner<V> {
                 self.has_cross_peer_live_outgoing_attachment(peer, id).await
             }
         }
+    }
+
+    /// Variant of [`Self::has_live_outgoing_attachment_sibling`] that does NOT let a row-local
+    /// `entry.gone` flag veto surviving same-peer or cross-peer live references (`R59-P1-5`).
+    pub(super) async fn has_live_outgoing_attachment_sibling_ignoring_gone(
+        &self,
+        peer: &PublicKey,
+        found_idx: u64,
+        id: &[u8],
+    ) -> crate::vault::Result<bool> {
+        if self
+            .same_peer_has_live_outgoing_entry_excluding(peer, found_idx, id)
+            .await?
+        {
+            return Ok(true);
+        }
+        self.has_cross_peer_live_outgoing_attachment(peer, id).await
     }
 
     /// Exclusive upper bound for history scans of `peer` (`R48-P2-16`, `R49-P2-7`, `R50-P2-8`):
@@ -8459,6 +8806,20 @@ impl<V: VaultStore> Inner<V> {
             .pending_attachment_deletes
             .iter()
             .any(|d| d.id.as_slice() == id.as_slice() && !d.only_if_incomplete)
+    }
+
+    /// Whether `AppState.pending_attachment_deletes` holds ANY durable tag-25 row (either
+    /// unconditional or conditional `only_if_incomplete`) for `id`, used for retaining
+    /// `PendingUpload` credentials until Loop 2 settles (`R59-P2-3`).
+    pub(super) fn has_any_durable_pending_attachment_delete(
+        &self,
+        _peer: &PublicKey,
+        id: &[u8; 16],
+    ) -> bool {
+        self.state
+            .pending_attachment_deletes
+            .iter()
+            .any(|d| d.id.as_slice() == id.as_slice())
     }
 
     /// Whether `(peer, id)` has a durable deletion intent in either

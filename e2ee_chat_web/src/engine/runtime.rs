@@ -801,7 +801,29 @@ impl UploadRegistry {
                 out.insert(*id);
             }
         }
+        // R59-P2-5: Also include any Loop-1 in-flight relay-RPC job owned by `peer` whose ID has
+        // already been confirmed deleted (e.g. mid-Loop-1 or via concurrent peerless/foreground
+        // confirmation) so concurrent `delete_inner` writes surviving peers' tombstones atomically
+        // and skips restaging stale peerless deletes.
+        let confirmed = self.confirmed_deleted_ids.borrow();
+        for (p, id) in self.in_flight_pending_server_deletes.borrow().keys() {
+            if p == peer && confirmed.contains(id) {
+                out.insert(*id);
+            }
+        }
         out.into_iter().collect()
+    }
+
+    /// Promote a Loop-1 in-flight job for `(peer, id)` to confirmed-deleted local-only tracking
+    /// (`R59-P2-5`), removing its stale relay-RPC snapshot so concurrent `delete_inner` sees it in
+    /// `peek_peer_drop_local_confirmed_ids` and never restages it as a fresh peerless delete.
+    pub(super) fn mark_in_flight_drop_local_confirmed(&self, peer: PublicKey, id: [u8; 16]) {
+        self.in_flight_pending_server_deletes
+            .borrow_mut()
+            .remove(&(peer, id));
+        self.in_flight_drop_local_confirmed_ids
+            .borrow_mut()
+            .insert((peer, id));
     }
 
     /// Snapshot credentials, `history_index`, and conditional flag of every relay-RPC

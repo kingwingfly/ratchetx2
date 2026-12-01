@@ -761,6 +761,10 @@ pub(super) struct FailOutboxStageOpts {
     /// Stage durable tag-25 as conditional (`only_if_incomplete = true`) when a cross-peer live
     /// sibling references the attachment (`R58-P1-1`).
     pub(super) only_if_incomplete: bool,
+    /// Optional authenticated 32-byte content digest of the failing outbox row so a colliding
+    /// `Delivery::Sent | Read | Downloaded` (or distinct `Pending`) history entry sharing
+    /// `(index, id)` is never overwritten (`R59-P2-10`).
+    pub(super) expected_digest: Option<[u8; 32]>,
 }
 
 /// Build a deferred `ServerDeleteJob` for a started (`STARTED`/`ANNOUNCED`) `PendingUpload`,
@@ -2388,6 +2392,22 @@ impl<V: VaultStore> Engine<V> {
         peer: &PublicKey,
         waiting: [u8; 16],
     ) -> bool {
+        self.settle_corrupt_waiting_upload_with_mode(vgen, inner, peer, waiting, false)
+            .await
+    }
+
+    /// Variant of [`Self::settle_corrupt_waiting_upload_locked`] with `preserve_shared_upload`:
+    /// when a live non-waiting outbox row for `waiting` coexists on `peer`, settle ONLY the
+    /// waiting outbox row without forgetting the shared checkpoint or marking `(peer, waiting)`
+    /// peer-cancelled (`R59-P2-7`).
+    async fn settle_corrupt_waiting_upload_with_mode(
+        &self,
+        vgen: u64,
+        inner: &mut Inner<V>,
+        peer: &PublicKey,
+        waiting: [u8; 16],
+        preserve_shared_upload: bool,
+    ) -> bool {
         let cp_idx = inner
             .vault
             .tracked_upload_checkpoints(Some(peer))
@@ -2412,21 +2432,51 @@ impl<V: VaultStore> Engine<V> {
             })
         });
         let settled = if let Some(history_index) = matching_idx {
-            self.fail_waiting_outbox_and_forget_upload(vgen, inner, peer, history_index, &waiting)
+            if preserve_shared_upload {
+                self.fail_outbox_with_upload_forget_with_opts(
+                    vgen,
+                    inner,
+                    peer,
+                    history_index,
+                    &waiting,
+                    false,
+                    false,
+                    true,
+                    None,
+                    false,
+                    None,
+                    &[],
+                    FailOutboxStageOpts::default(),
+                )
                 .await
                 .is_ok()
+            } else {
+                self.fail_waiting_outbox_and_forget_upload(
+                    vgen,
+                    inner,
+                    peer,
+                    history_index,
+                    &waiting,
+                )
+                .await
+                .is_ok()
+            }
+        } else if preserve_shared_upload {
+            true
         } else {
             inner.vault.forget_upload(peer, &waiting).await.is_ok()
         };
         if self.is_live(vgen) {
-            self.uploads.mark_peer_cancelled(*peer, waiting);
-            self.remove_attachment_caches(peer, &waiting);
-            self.ui
-                .uploads
-                .update(|uploads| uploads.retain(|u| !(u.peer == *peer && u.id == waiting)));
+            if !preserve_shared_upload {
+                self.uploads.mark_peer_cancelled(*peer, waiting);
+                self.remove_attachment_caches(peer, &waiting);
+                self.ui
+                    .uploads
+                    .update(|uploads| uploads.retain(|u| !(u.peer == *peer && u.id == waiting)));
+            }
             if settled {
                 self.reconcile_waiting_upload_flags(inner);
-            } else {
+            } else if !preserve_shared_upload {
                 // R32-P2-2: Retry via `pending_cancellations` once IndexedDB recovers.
                 self.uploads.insert_pending_cancel(*peer, waiting);
             }
@@ -3752,13 +3802,26 @@ impl<V: VaultStore> Engine<V> {
                         uploads.retain(|item| !(item.peer == *peer && item.id == id))
                     });
                 }
+                let target = inner.delete_job_target(peer);
                 let jobs = if is_complete {
                     if let Some(id) = id_arr
                         && inner.vault.forget_upload(peer, &id).await.is_err()
                     {
-                        self.uploads.set_restore_needed(true);
+                        // R59-P2-2: Enqueue a peer-scoped `DropLocalOnly` job instead of relying
+                        // solely on `set_restore_needed(true)` (which skips `is_cancelled_for_peer`).
+                        vec![ServerDeleteJob::for_drop_local_only(
+                            inner.server.clone(),
+                            id,
+                            Some(pending.history_index),
+                            target,
+                            DurableClearScope::None,
+                            false,
+                            true,
+                            true,
+                        )]
+                    } else {
+                        Vec::new()
                     }
-                    Vec::new()
                 } else {
                     let fallback_ref = matched_entry
                         .as_ref()
@@ -3766,17 +3829,25 @@ impl<V: VaultStore> Engine<V> {
                     if let Some(job) = delete_job_for_failed_pending_with_mode(
                         &inner.server,
                         &pending,
-                        inner.delete_job_target(peer),
+                        target,
                         fallback_ref,
                         true,
                     ) {
                         vec![job]
+                    } else if let Some(id) = id_arr
+                        && inner.vault.forget_upload(peer, &id).await.is_err()
+                    {
+                        vec![ServerDeleteJob::for_drop_local_only(
+                            inner.server.clone(),
+                            id,
+                            Some(pending.history_index),
+                            target,
+                            DurableClearScope::None,
+                            false,
+                            true,
+                            true,
+                        )]
                     } else {
-                        if let Some(id) = id_arr
-                            && inner.vault.forget_upload(peer, &id).await.is_err()
-                        {
-                            self.uploads.set_restore_needed(true);
-                        }
                         Vec::new()
                     }
                 };
@@ -3967,6 +4038,8 @@ impl<V: VaultStore> Engine<V> {
                     && let Some(e) = entry.as_ref()
                     && (e.delivery() == Delivery::Failed || e.gone)
                 {
+                    let confirmed_deleted =
+                        id_arr.is_some_and(|id| self.uploads.is_confirmed_deleted(&id));
                     if !e.gone {
                         match inner
                             .same_peer_outgoing_attachment_sibling_state(
@@ -3979,8 +4052,9 @@ impl<V: VaultStore> Engine<V> {
                             super::SamePeerAttachmentSibling::LiveSibling => {
                                 return Ok(FailedUploadCheck::Active);
                             }
-                            super::SamePeerAttachmentSibling::AnyGone => {}
-                            super::SamePeerAttachmentSibling::None => {
+                            super::SamePeerAttachmentSibling::AnyGone if confirmed_deleted => {}
+                            super::SamePeerAttachmentSibling::None
+                            | super::SamePeerAttachmentSibling::AnyGone => {
                                 if inner
                                     .has_cross_peer_live_outgoing_attachment(peer, &pending.id)
                                     .await?
@@ -3990,6 +4064,29 @@ impl<V: VaultStore> Engine<V> {
                                     ));
                                 }
                             }
+                        }
+                    } else if !confirmed_deleted {
+                        // R59-P1-5: Row-local `e.gone` (which per-row local expiry alone can set
+                        // without relay deletion) must still check surviving same-peer and
+                        // cross-peer live references before promoting to unconditional deletion.
+                        if inner
+                            .same_peer_has_live_outgoing_entry_excluding(
+                                peer,
+                                found_idx,
+                                &pending.id,
+                            )
+                            .await?
+                        {
+                            return Ok(FailedUploadCheck::Active);
+                        }
+                        if inner
+                            .has_cross_peer_live_outgoing_attachment(peer, &pending.id)
+                            .await?
+                        {
+                            return Ok(FailedUploadCheck::FailedWithCrossPeerLiveSibling(Some((
+                                found_idx,
+                                Box::new(entry),
+                            ))));
                         }
                     }
                     Ok(FailedUploadCheck::FailedOrGone(Some((
@@ -4135,8 +4232,33 @@ impl<V: VaultStore> Engine<V> {
             && let Some(entry) = entry_guard.as_ref()
             && (entry.gone || entry.delivery() == Delivery::Failed)
         {
-            if entry.gone {
+            if entry.gone && self.uploads.is_confirmed_deleted(&id) {
                 true
+            } else if entry.gone {
+                // R59-P1-5: Row-local `entry.gone` (which per-row local expiry alone can set) must
+                // still check surviving same-peer and cross-peer live references.
+                match Box::pin(
+                    inner.has_live_outgoing_attachment_sibling_ignoring_gone(peer, *found_idx, &id),
+                )
+                .await
+                {
+                    _ if !self.is_live(vgen) => return Err("locked".into()),
+                    Ok(has_live) => !has_live,
+                    Err(e) => {
+                        let err = describe(&e);
+                        if self.is_live(vgen) && !self.is_cancelled_for_peer(peer, &id) {
+                            self.uploads.set_restore_needed(true);
+                            self.ui.uploads.update(|uploads| {
+                                if let Some(u) =
+                                    uploads.iter_mut().find(|u| u.peer == *peer && u.id == id)
+                                {
+                                    u.state = UploadState::Paused(err.clone());
+                                }
+                            });
+                        }
+                        return Err(err);
+                    }
+                }
             } else {
                 match inner
                     .has_live_outgoing_attachment_sibling(peer, *found_idx, &id)
@@ -4302,10 +4424,138 @@ impl<V: VaultStore> Engine<V> {
             return Ok((forgot, None, false, !forgot));
         }
 
-        if let Some((_, false, _, awaits_upload)) = outbox_match {
-            // Confirmed incomplete and un-dispatched: keep `cp` intact in IDB so
-            // `settle_cancelled_upload_locked` atomically fails the outbox item, recovers
-            // `ptr.key` for `DeleteCompleted` (when started), and forgets `cp`.
+        if let Some((outbox_idx, false, outbox_sealed, awaits_upload)) = outbox_match {
+            // R59-P1-4: For incomplete un-dispatched non-waiting outbox rows without explicit
+            // durable delete intent, classify same-peer / cross-peer live sibling protection FIRST;
+            // if a live sibling references `id`, settle via sibling-guarded
+            // `fail_unresumable_upload_outbox_with_status` instead of promoting global cancellation
+            // and unconditional `pending_cancellations`.
+            if !awaits_upload && !has_durable_delete_intent {
+                let exclude_positions: Vec<usize> = inner
+                    .contacts
+                    .iter()
+                    .find(|c| c.peer == *peer)
+                    .map(|c| {
+                        let explicit: Vec<usize> = c
+                            .state
+                            .outbox
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, o)| {
+                                o.history_index == outbox_idx
+                                    && !o.non_attachment
+                                    && !o.awaits_upload
+                                    && !o.dispatched
+                                    && o.attachment_id.as_slice() == id.as_slice()
+                            })
+                            .map(|(pos, _)| pos)
+                            .collect();
+                        if !explicit.is_empty() {
+                            explicit
+                        } else {
+                            c.state
+                                .outbox
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, o)| {
+                                    o.history_index == outbox_idx
+                                        && !o.non_attachment
+                                        && !o.awaits_upload
+                                        && !o.dispatched
+                                        && o.attachment_id.is_empty()
+                                })
+                                .map(|(pos, _)| pos)
+                                .collect()
+                        }
+                    })
+                    .unwrap_or_default();
+                let exclude_history: &[u64] = match &entry_found {
+                    Some((f_idx, eg))
+                        if *f_idx == outbox_idx
+                            && eg.as_ref().is_some_and(|e| {
+                                !e.gone
+                                    && matches!(
+                                        e.delivery(),
+                                        Delivery::Sent | Delivery::Read | Delivery::Downloaded
+                                    )
+                            }) =>
+                    {
+                        &[]
+                    }
+                    _ => &[outbox_idx],
+                };
+                match Box::pin(inner.classify_attachment_sibling_protection(
+                    peer,
+                    exclude_history,
+                    &exclude_positions,
+                    &id,
+                ))
+                .await
+                {
+                    _ if !self.is_live(vgen) => return Err("locked".into()),
+                    Ok(
+                        super::AttachmentSiblingProtection::SamePeerLive
+                        | super::AttachmentSiblingProtection::CrossPeerLive,
+                    ) => {
+                        let mut jobs = Vec::new();
+                        match Box::pin(self.fail_unresumable_upload_outbox_with_status(
+                            vgen,
+                            inner,
+                            peer,
+                            outbox_idx,
+                            outbox_sealed,
+                            id,
+                            None,
+                            None,
+                            String::new(),
+                            String::new(),
+                            0,
+                            0,
+                            &mut jobs,
+                        ))
+                        .await
+                        {
+                            Ok(Some(progressed)) => {
+                                return Ok((false, jobs.pop(), false, progressed));
+                            }
+                            Ok(None) => return Err("locked".into()),
+                            Err(err) => {
+                                if self.is_live(vgen) && !self.is_cancelled_for_peer(peer, &id) {
+                                    self.uploads.set_restore_needed(true);
+                                    self.ui.uploads.update(|uploads| {
+                                        if let Some(u) = uploads
+                                            .iter_mut()
+                                            .find(|u| u.peer == *peer && u.id == id)
+                                        {
+                                            u.state = UploadState::Paused(err.clone());
+                                        }
+                                    });
+                                }
+                                return Err(err);
+                            }
+                        }
+                    }
+                    Ok(super::AttachmentSiblingProtection::None) => {}
+                    Err(e) => {
+                        let err = describe(&e);
+                        if self.is_live(vgen) && !self.is_cancelled_for_peer(peer, &id) {
+                            self.uploads.set_restore_needed(true);
+                            self.ui.uploads.update(|uploads| {
+                                if let Some(u) =
+                                    uploads.iter_mut().find(|u| u.peer == *peer && u.id == id)
+                                {
+                                    u.state = UploadState::Paused(err.clone());
+                                }
+                            });
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+            // Confirmed incomplete and un-dispatched waiting upload OR explicit durable delete
+            // intent: keep `cp` intact in IDB so `settle_cancelled_upload_locked` atomically fails
+            // the outbox item, recovers `ptr.key` for `DeleteCompleted` (when started), and forgets
+            // `cp`.
             // R57-P2-7: Require positive started evidence (or durable delete intent) before
             // promoting global cancellation so waiting or unknown-state rows stay peer-scoped.
             let cp_is_started = cp.as_ref().is_some_and(|c| {
@@ -4811,24 +5061,49 @@ impl<V: VaultStore> Engine<V> {
                                 && o.attachment_id.as_slice() == id.as_slice()
                         })
                     });
-                    let is_waiting = has_waiting_outbox
-                        || cp.as_ref().is_some_and(|cp| {
-                            cp.upload_state == crate::vault::UPLOAD_STATE_WAITING
-                                || (!matches!(
-                                    cp.upload_state,
-                                    crate::vault::UPLOAD_STATE_STARTED
-                                        | crate::vault::UPLOAD_STATE_ANNOUNCED
-                                ) && !has_non_waiting_outbox)
-                        });
-                    if is_waiting {
+                    let cp_is_waiting_state = cp
+                        .as_ref()
+                        .is_some_and(|cp| cp.upload_state == crate::vault::UPLOAD_STATE_WAITING);
+                    let is_waiting_only = cp_is_waiting_state
+                        || (!has_non_waiting_outbox
+                            && (has_waiting_outbox
+                                || cp.as_ref().is_some_and(|cp| {
+                                    !matches!(
+                                        cp.upload_state,
+                                        crate::vault::UPLOAD_STATE_STARTED
+                                            | crate::vault::UPLOAD_STATE_ANNOUNCED
+                                    )
+                                })));
+                    if is_waiting_only {
                         let settled = self
-                            .settle_corrupt_waiting_upload_locked(vgen, inner, &peer, id)
+                            .settle_corrupt_waiting_upload_with_mode(
+                                vgen,
+                                inner,
+                                &peer,
+                                id,
+                                has_non_waiting_outbox,
+                            )
                             .await;
                         drop(guard);
                         if settled && self.is_live(vgen) {
                             self.wake();
                         }
                     } else if cp.is_some() {
+                        // R59-P2-7: When a stale waiting row coexists with an exact non-waiting
+                        // row on a non-WAITING/state-0 checkpoint, settle the waiting row first
+                        // without forgetting the shared checkpoint or peer-cancelling `id`, then
+                        // run started/non-waiting recovery for the surviving row.
+                        let mut settled_waiting = false;
+                        if has_waiting_outbox && has_non_waiting_outbox {
+                            settled_waiting = self
+                                .settle_corrupt_waiting_upload_with_mode(
+                                    vgen, inner, &peer, id, true,
+                                )
+                                .await;
+                            if !self.is_live(vgen) {
+                                return Ok(());
+                            }
+                        }
                         let (completed, delete_job, forget_after_delete, mut wake) = self
                             .handle_missing_or_corrupt_started_resume_locked(
                                 vgen,
@@ -4839,6 +5114,7 @@ impl<V: VaultStore> Engine<V> {
                                 "that upload is gone",
                             )
                             .await?;
+                        wake |= settled_waiting;
                         drop(guard);
                         let mut needs_restore = false;
                         if let Some(mut job) = delete_job
@@ -4981,18 +5257,28 @@ impl<V: VaultStore> Engine<V> {
                                     && o.attachment_id.as_slice() == id.as_slice()
                             })
                         });
-                        let is_waiting = has_waiting_outbox
-                            || cp.as_ref().is_some_and(|cp| {
-                                cp.upload_state == crate::vault::UPLOAD_STATE_WAITING
-                                    || (!matches!(
-                                        cp.upload_state,
-                                        crate::vault::UPLOAD_STATE_STARTED
-                                            | crate::vault::UPLOAD_STATE_ANNOUNCED
-                                    ) && !has_non_waiting_outbox)
-                            });
-                        if is_waiting {
+                        let cp_is_waiting_state = cp.as_ref().is_some_and(|cp| {
+                            cp.upload_state == crate::vault::UPLOAD_STATE_WAITING
+                        });
+                        let is_waiting_only = cp_is_waiting_state
+                            || (!has_non_waiting_outbox
+                                && (has_waiting_outbox
+                                    || cp.as_ref().is_some_and(|cp| {
+                                        !matches!(
+                                            cp.upload_state,
+                                            crate::vault::UPLOAD_STATE_STARTED
+                                                | crate::vault::UPLOAD_STATE_ANNOUNCED
+                                        )
+                                    })));
+                        if is_waiting_only {
                             let settled = self
-                                .settle_corrupt_waiting_upload_locked(vgen, inner, &peer, id)
+                                .settle_corrupt_waiting_upload_with_mode(
+                                    vgen,
+                                    inner,
+                                    &peer,
+                                    id,
+                                    has_non_waiting_outbox,
+                                )
                                 .await;
                             drop(guard);
                             if settled && self.is_live(vgen) {
@@ -5000,11 +5286,23 @@ impl<V: VaultStore> Engine<V> {
                             }
                             return Err(err);
                         }
+                        let mut settled_waiting = false;
+                        if has_waiting_outbox && has_non_waiting_outbox {
+                            settled_waiting = self
+                                .settle_corrupt_waiting_upload_with_mode(
+                                    vgen, inner, &peer, id, true,
+                                )
+                                .await;
+                            if !self.is_live(vgen) {
+                                return Err("locked".into());
+                            }
+                        }
                         let (completed, delete_job, forget_after_delete, mut wake) = self
                             .handle_missing_or_corrupt_started_resume_locked(
                                 vgen, inner, &peer, id, cp, &err,
                             )
                             .await?;
+                        wake |= settled_waiting;
                         drop(guard);
                         let mut needs_restore = false;
                         if let Some(mut job) = delete_job
@@ -5797,7 +6095,7 @@ impl<V: VaultStore> Engine<V> {
                         // `malformed_pending` AND every credential fit in tag 25) forget the
                         // upload in ONE transaction.
                         let (_, actually_forgot) = self
-                            .fail_outbox_with_upload_forget_result(
+                            .fail_outbox_with_upload_forget_with_opts(
                                 vgen,
                                 inner,
                                 peer,
@@ -5812,6 +6110,13 @@ impl<V: VaultStore> Engine<V> {
                                     .as_deref()
                                     .map(<[u8; session::attachment::TOKEN_LENGTH]>::as_slice),
                                 &extra_delete_keys,
+                                FailOutboxStageOpts {
+                                    // R59-P3-1: `recovered_ptr` was reconstructed purely from a
+                                    // delete key with fabricated `size: 0, mime: ""`, so mark it
+                                    // synthetic when missing history falls back to it.
+                                    recovered_pointer_is_synthetic: true,
+                                    ..Default::default()
+                                },
                             )
                             .await?;
                         forgot_upload = actually_forgot;
@@ -6125,7 +6430,7 @@ impl<V: VaultStore> Engine<V> {
                     // the upload checkpoint in ONE vault transaction (keeping `PendingUpload` if
                     // tag 25 hit cap).
                     let (_, actually_forgot) = self
-                        .fail_outbox_with_upload_forget_result(
+                        .fail_outbox_with_upload_forget_with_opts(
                             vgen,
                             inner,
                             peer,
@@ -6140,6 +6445,12 @@ impl<V: VaultStore> Engine<V> {
                                 .as_deref()
                                 .map(<[u8; session::attachment::TOKEN_LENGTH]>::as_slice),
                             &extra_delete_keys,
+                            FailOutboxStageOpts {
+                                // R59-P3-1: `recovered_ptr` was reconstructed purely from a delete
+                                // key with fabricated `size: 0, mime: ""`, so mark it synthetic.
+                                recovered_pointer_is_synthetic: true,
+                                ..Default::default()
+                            },
                         )
                         .await?;
                     forgot_upload = actually_forgot;
@@ -7094,8 +7405,31 @@ impl<V: VaultStore> Engine<V> {
         peer: &PublicKey,
         failed_indices: &[u64],
     ) -> Vec<ServerDeleteJob> {
-        self.prepare_cancel_uploads_for_failed_with_entries(inner, peer, failed_indices, &[], &[])
-            .await
+        let pre_removal_outbox_positions: Vec<usize> = inner
+            .contacts
+            .iter()
+            .find(|c| c.peer == *peer)
+            .map(|c| {
+                c.state
+                    .outbox
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, o)| failed_indices.contains(&o.history_index))
+                    .map(|(pos, _)| pos)
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.prepare_cancel_uploads_for_failed_inner(
+            inner,
+            peer,
+            failed_indices,
+            &[],
+            &[],
+            &std::collections::BTreeMap::new(),
+            failed_indices,
+            &pre_removal_outbox_positions,
+        )
+        .await
     }
 
     /// Like [`Self::prepare_cancel_uploads_for_failed`], reusing already-loaded `known_entries`
@@ -7131,6 +7465,34 @@ impl<V: VaultStore> Engine<V> {
         known_entries: &[(u64, crate::vault::HistoryEntry)],
         extra_attachment_ids: &[[u8; 16]],
         expected_ids: &std::collections::BTreeMap<u64, [u8; 16]>,
+    ) -> Vec<ServerDeleteJob> {
+        // R59-P1-1: Every production caller has already removed the failed outbox row(s) and
+        // committed `Delivery::Failed` to disk before calling post-commit cleanup, so pass empty
+        // exclusions so surviving same-`history_index` live outbox/history siblings stay visible.
+        self.prepare_cancel_uploads_for_failed_inner(
+            inner,
+            peer,
+            failed_indices,
+            known_entries,
+            extra_attachment_ids,
+            expected_ids,
+            &[],
+            &[],
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn prepare_cancel_uploads_for_failed_inner<S: VaultStore>(
+        &self,
+        inner: &mut Inner<S>,
+        peer: &PublicKey,
+        failed_indices: &[u64],
+        known_entries: &[(u64, crate::vault::HistoryEntry)],
+        extra_attachment_ids: &[[u8; 16]],
+        expected_ids: &std::collections::BTreeMap<u64, [u8; 16]>,
+        exclude_history_indices: &[u64],
+        exclude_outbox_positions: &[usize],
     ) -> Vec<ServerDeleteJob> {
         if failed_indices.is_empty() && extra_attachment_ids.is_empty() {
             return Vec::new();
@@ -7190,6 +7552,16 @@ impl<V: VaultStore> Engine<V> {
                             {
                                 continue;
                             }
+                            // R59-P1-2: Never schedule relay deletion for an already-delivered
+                            // (`Sent`/`Read`/`Downloaded`, `!gone`) history entry.
+                            if !entry.gone
+                                && matches!(
+                                    entry.delivery(),
+                                    Delivery::Sent | Delivery::Read | Delivery::Downloaded
+                                )
+                            {
+                                continue;
+                            }
                             let key =
                                 copy_zeroizing_array::<{ attachment::KEY_LENGTH }>(&pointer.key);
                             expected_id_by_index.insert(idx, id);
@@ -7226,63 +7598,56 @@ impl<V: VaultStore> Engine<V> {
         let mut handled_ids = std::collections::HashSet::new();
         let mut deferred_forget_ids = std::collections::HashSet::new();
         let mut jobs = Vec::new();
-        // R58-P1-1: Cache live sibling protection per attachment ID (`SamePeerLive`,
-        // `CrossPeerLive`, or `None`) alongside whether `peer` still holds a live non-waiting
-        // outbox row for `id` so live outbox failures never destroy a live relay blob or wipe
-        // another peer's upload state.
-        let mut sibling_cache: HashMap<[u8; 16], (super::AttachmentSiblingProtection, bool)> =
-            HashMap::new();
-        let failed_outbox_positions: Vec<usize> = inner
-            .contacts
-            .iter()
-            .find(|c| c.peer == *peer)
-            .map(|c| {
-                c.state
-                    .outbox
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, o)| failed_indices.contains(&o.history_index))
-                    .map(|(pos, _)| pos)
-                    .collect()
-            })
-            .unwrap_or_default();
-        let mut classify_sibling = async |inner: &Inner<S>,
-                                          id: [u8; 16]|
-               -> (super::AttachmentSiblingProtection, bool) {
-            if let Some(&cached) = sibling_cache.get(&id) {
-                return cached;
-            }
-            let prot = match Box::pin(inner.classify_attachment_sibling_protection(
-                peer,
-                failed_indices,
-                &failed_outbox_positions,
-                &id,
-            ))
-            .await
-            {
-                Ok(p) => p,
-                Err(_) => {
-                    match Box::pin(inner.has_cross_peer_live_outgoing_attachment(peer, &id)).await {
-                        Ok(true) | Err(_) => super::AttachmentSiblingProtection::CrossPeerLive,
-                        Ok(false) => super::AttachmentSiblingProtection::None,
-                    }
+        // R58-P1-1 + R59-P1-1 + R59-P2-4: Cache live sibling protection per attachment ID
+        // (`Some((prot, same_peer_live_outbox))`, or `None` when a transient IDB read error makes
+        // sibling classification indeterminate — failing closed without cancelling or deleting).
+        let mut sibling_cache: HashMap<
+            [u8; 16],
+            Option<(super::AttachmentSiblingProtection, bool)>,
+        > = HashMap::new();
+        let mut classify_sibling =
+            async |inner: &Inner<S>,
+                   id: [u8; 16]|
+                   -> Option<(super::AttachmentSiblingProtection, bool)> {
+                if let Some(&cached) = sibling_cache.get(&id) {
+                    return cached;
                 }
-            };
-            let same_peer_live_outbox = if prot == super::AttachmentSiblingProtection::SamePeerLive
-            {
-                Box::pin(inner.has_same_peer_live_outbox_for_attachment(
+                let prot = match Box::pin(inner.classify_attachment_sibling_protection(
                     peer,
-                    &failed_outbox_positions,
+                    exclude_history_indices,
+                    exclude_outbox_positions,
                     &id,
                 ))
                 .await
-                .unwrap_or(true)
-            } else {
-                false
+                {
+                    Ok(p) => p,
+                    Err(_) => {
+                        sibling_cache.insert(id, None);
+                        return None;
+                    }
+                };
+                let same_peer_live_outbox =
+                    if prot == super::AttachmentSiblingProtection::SamePeerLive {
+                        match Box::pin(inner.has_same_peer_live_outbox_for_attachment(
+                            peer,
+                            exclude_outbox_positions,
+                            &id,
+                        ))
+                        .await
+                        {
+                            Ok(has) => has,
+                            Err(_) => {
+                                sibling_cache.insert(id, None);
+                                return None;
+                            }
+                        }
+                    } else {
+                        false
+                    };
+                let res = Some((prot, same_peer_live_outbox));
+                sibling_cache.insert(id, res);
+                res
             };
-            sibling_cache.insert(id, (prot, same_peer_live_outbox));
-            (prot, same_peer_live_outbox)
-        };
         let peer_local_cleanup = |id: [u8; 16]| {
             self.uploads.mark_peer_cancelled(*peer, id);
             self.uploads.clear_server_completed_for_peer(peer, &id);
@@ -7292,6 +7657,27 @@ impl<V: VaultStore> Engine<V> {
                 .uploads
                 .update(|uploads| uploads.retain(|item| !(item.peer == *peer && item.id == id)));
         };
+        let peer_local_ui_cleanup_without_cancel = |id: [u8; 16]| {
+            self.uploads.clear_server_completed_for_peer(peer, &id);
+            self.uploads.clear_paused_for_sign_in(peer, &id);
+            self.remove_attachment_caches(peer, &id);
+            self.ui
+                .uploads
+                .update(|uploads| uploads.retain(|item| !(item.peer == *peer && item.id == id)));
+        };
+        let push_peer_forget_drop_local =
+            |jobs: &mut Vec<ServerDeleteJob>, id: [u8; 16], hist_idx: Option<u64>| {
+                jobs.push(ServerDeleteJob::for_drop_local_only(
+                    server.clone(),
+                    id,
+                    hist_idx,
+                    target,
+                    DurableClearScope::None,
+                    false,
+                    true,
+                    true,
+                ));
+            };
         for (_, pending) in uploads {
             let Ok(id) = <[u8; 16]>::try_from(pending.id.as_slice()) else {
                 continue;
@@ -7315,16 +7701,20 @@ impl<V: VaultStore> Engine<V> {
                 matched_index.or_else(|| matched_extra.then_some(single_failed_index).flatten());
             let is_started_pending = pending.has_started_state();
             if is_started_pending {
-                let (prot, same_peer_live_outbox) = classify_sibling(inner, id).await;
+                let Some((prot, same_peer_live_outbox)) = classify_sibling(inner, id).await else {
+                    handled_ids.insert(id);
+                    self.uploads.set_restore_needed(true);
+                    continue;
+                };
                 match prot {
                     super::AttachmentSiblingProtection::SamePeerLive => {
                         handled_ids.insert(id);
                         if !same_peer_live_outbox {
                             peer_local_cleanup(id);
-                            if !inner.has_durable_pending_attachment_delete(peer, &id)
+                            if !inner.has_any_durable_pending_attachment_delete(peer, &id)
                                 && inner.vault.forget_upload(peer, &id).await.is_err()
                             {
-                                self.uploads.set_restore_needed(true);
+                                push_peer_forget_drop_local(&mut jobs, id, job_history_index);
                             }
                         }
                         continue;
@@ -7370,7 +7760,7 @@ impl<V: VaultStore> Engine<V> {
                             }
                         }
                         if !deferred_forget && inner.vault.forget_upload(peer, &id).await.is_err() {
-                            self.uploads.set_restore_needed(true);
+                            push_peer_forget_drop_local(&mut jobs, id, job_history_index);
                         }
                         continue;
                     }
@@ -7484,15 +7874,19 @@ impl<V: VaultStore> Engine<V> {
                 // `DeleteCompleted` / `DeleteCompletedIfIncomplete` with deferred forget).
                 deferred_forget_ids.insert(id);
             } else {
-                let (prot, same_peer_live_outbox) = classify_sibling(inner, id).await;
+                let Some((prot, same_peer_live_outbox)) = classify_sibling(inner, id).await else {
+                    handled_ids.insert(id);
+                    self.uploads.set_restore_needed(true);
+                    continue;
+                };
                 if prot == super::AttachmentSiblingProtection::SamePeerLive {
                     handled_ids.insert(id);
                     if !same_peer_live_outbox {
                         peer_local_cleanup(id);
-                        if !inner.has_durable_pending_attachment_delete(peer, &id)
+                        if !inner.has_any_durable_pending_attachment_delete(peer, &id)
                             && inner.vault.forget_upload(peer, &id).await.is_err()
                         {
-                            self.uploads.set_restore_needed(true);
+                            push_peer_forget_drop_local(&mut jobs, id, cp_history_index);
                         }
                     }
                     continue;
@@ -7546,7 +7940,7 @@ impl<V: VaultStore> Engine<V> {
                             handled_ids.insert(id);
                             if inner.vault.forget_upload(peer, &id).await.is_err() {
                                 if cross_peer_live {
-                                    self.uploads.set_restore_needed(true);
+                                    push_peer_forget_drop_local(&mut jobs, id, cp_history_index);
                                 } else {
                                     self.uploads.insert_pending_cancel(*peer, id);
                                 }
@@ -7558,17 +7952,18 @@ impl<V: VaultStore> Engine<V> {
                         handled_ids.insert(id);
                         if inner.vault.forget_upload(peer, &id).await.is_err() {
                             if cross_peer_live {
-                                self.uploads.set_restore_needed(true);
+                                push_peer_forget_drop_local(&mut jobs, id, cp_history_index);
                             } else {
                                 self.uploads.insert_pending_cancel(*peer, id);
                             }
                         }
                     }
                     Err(_) => {
-                        // Preserve `PendingUpload` in IDB and retry once IDB recovers (peer-scoped
-                        // + `restore_needed` on cross-peer sibling, unconditional cancel otherwise).
+                        // Preserve `PendingUpload` in IDB and retry once IDB recovers (avoid
+                        // `mark_peer_cancelled` on cross-peer sibling so `restore_uploads_from_vault`
+                        // retries reading `PendingUpload`, `R59-P2-2`).
                         if cross_peer_live {
-                            peer_local_cleanup(id);
+                            peer_local_ui_cleanup_without_cancel(id);
                             handled_ids.insert(id);
                             self.uploads.set_restore_needed(true);
                         } else {
@@ -7618,26 +8013,32 @@ impl<V: VaultStore> Engine<V> {
                 });
                 continue;
             }
-            let (prot, same_peer_live_outbox) = classify_sibling(inner, id).await;
+            let Some((prot, same_peer_live_outbox)) = classify_sibling(inner, id).await else {
+                self.uploads.set_restore_needed(true);
+                continue;
+            };
             if prot == super::AttachmentSiblingProtection::SamePeerLive {
                 if !same_peer_live_outbox {
                     peer_local_cleanup(id);
                     if forget_after_delete
-                        && !inner.has_durable_pending_attachment_delete(peer, &id)
+                        && !inner.has_any_durable_pending_attachment_delete(peer, &id)
                         && inner.vault.forget_upload(peer, &id).await.is_err()
                     {
-                        self.uploads.set_restore_needed(true);
+                        push_peer_forget_drop_local(&mut jobs, id, Some(item.index));
                     }
                 }
                 continue;
             }
             let cross_peer_live = prot == super::AttachmentSiblingProtection::CrossPeerLive;
             let Some(key) = item.key else {
-                // R39-P2-1 + R57-P2-2 + R58-P1-1: Never blindly forget a keyless non-gone entry
-                // when `vault.uploads` failed transiently, defer global cancellation until
-                // `vault.upload` confirms started state with no live sibling, and keep cross-peer
-                // live siblings conditional.
+                // R39-P2-1 + R57-P2-2 + R58-P1-1 + R59-P2-2: Never blindly forget a keyless
+                // non-gone entry when `vault.uploads` failed transiently, defer global
+                // cancellation until `vault.upload` confirms started state with no live sibling,
+                // keep cross-peer live siblings conditional, and avoid `mark_peer_cancelled` on
+                // transient read failure while pushing peer-scoped `DropLocalOnly` on failed
+                // `forget_upload`.
                 let mut promote_global = false;
+                let mut skip_peer_cancel = false;
                 if forget_after_delete {
                     match inner.vault.upload(peer, &id).await {
                         Ok(Some(pending)) if pending.has_started_state() => {
@@ -7666,7 +8067,7 @@ impl<V: VaultStore> Engine<V> {
                                 jobs.push(job);
                             } else if inner.vault.forget_upload(peer, &id).await.is_err() {
                                 if cross_peer_live {
-                                    self.uploads.set_restore_needed(true);
+                                    push_peer_forget_drop_local(&mut jobs, id, Some(item.index));
                                 } else {
                                     self.uploads.insert_pending_cancel(*peer, id);
                                 }
@@ -7675,7 +8076,7 @@ impl<V: VaultStore> Engine<V> {
                         Ok(Some(_)) | Ok(None) | Err(crate::vault::Error::Corrupt(_)) => {
                             if inner.vault.forget_upload(peer, &id).await.is_err() {
                                 if cross_peer_live {
-                                    self.uploads.set_restore_needed(true);
+                                    push_peer_forget_drop_local(&mut jobs, id, Some(item.index));
                                 } else {
                                     self.uploads.insert_pending_cancel(*peer, id);
                                 }
@@ -7684,6 +8085,7 @@ impl<V: VaultStore> Engine<V> {
                         Err(_) => {
                             promote_global = !cross_peer_live && deferred_forget_ids.contains(&id);
                             if cross_peer_live {
+                                skip_peer_cancel = true;
                                 self.uploads.set_restore_needed(true);
                             } else {
                                 self.uploads.insert_pending_cancel(*peer, id);
@@ -7695,7 +8097,9 @@ impl<V: VaultStore> Engine<V> {
                     self.uploads.mark_cancelled(id);
                     self.uploads.clear_server_completed(&id);
                 } else {
-                    self.uploads.mark_peer_cancelled(*peer, id);
+                    if !skip_peer_cancel {
+                        self.uploads.mark_peer_cancelled(*peer, id);
+                    }
                     self.uploads.clear_server_completed_for_peer(peer, &id);
                 }
                 self.uploads.clear_paused_for_sign_in(peer, &id);
@@ -7713,7 +8117,7 @@ impl<V: VaultStore> Engine<V> {
                 peer_local_cleanup(id);
                 if self.uploads.is_server_completed(&id) {
                     if forget_after_delete && inner.vault.forget_upload(peer, &id).await.is_err() {
-                        self.uploads.set_restore_needed(true);
+                        push_peer_forget_drop_local(&mut jobs, id, Some(item.index));
                     }
                 } else {
                     jobs.push(ServerDeleteJob {
@@ -7762,15 +8166,28 @@ impl<V: VaultStore> Engine<V> {
                     Ok(Some(pending)) => {
                         let is_started = pending.has_started_state();
                         if is_started {
-                            let (prot, same_peer_live_outbox) = classify_sibling(inner, id).await;
+                            let Some((prot, same_peer_live_outbox)) =
+                                classify_sibling(inner, id).await
+                            else {
+                                self.uploads.set_restore_needed(true);
+                                continue;
+                            };
                             match prot {
                                 super::AttachmentSiblingProtection::SamePeerLive => {
                                     if !same_peer_live_outbox {
                                         peer_local_cleanup(id);
-                                        if !inner.has_durable_pending_attachment_delete(peer, &id)
+                                        if !inner
+                                            .has_any_durable_pending_attachment_delete(peer, &id)
                                             && inner.vault.forget_upload(peer, &id).await.is_err()
                                         {
-                                            self.uploads.set_restore_needed(true);
+                                            push_peer_forget_drop_local(
+                                                &mut jobs,
+                                                id,
+                                                pending
+                                                    .has_announced_state()
+                                                    .then_some(pending.history_index)
+                                                    .or(extra_history_index),
+                                            );
                                         }
                                     }
                                     continue;
@@ -7785,24 +8202,19 @@ impl<V: VaultStore> Engine<V> {
                                             .chunks_kept(peer, &pending.id)
                                             .await
                                             .is_ok_and(|k| u64::from(k) >= chunks);
+                                    let hist_idx = pending
+                                        .has_announced_state()
+                                        .then_some(pending.history_index)
+                                        .or(extra_history_index);
                                     if !is_complete
                                         && let Some(mut job) = server_delete_job_for_started_pending(
-                                            &server,
-                                            id,
-                                            pending
-                                                .has_announced_state()
-                                                .then_some(pending.history_index)
-                                                .or(extra_history_index),
-                                            target,
-                                            &pending,
-                                            None,
-                                            true,
+                                            &server, id, hist_idx, target, &pending, None, true,
                                         )
                                     {
                                         downgrade_server_delete_job_to_conditional(&mut job);
                                         jobs.push(job);
                                     } else if inner.vault.forget_upload(peer, &id).await.is_err() {
-                                        self.uploads.set_restore_needed(true);
+                                        push_peer_forget_drop_local(&mut jobs, id, hist_idx);
                                     }
                                     continue;
                                 }
@@ -7851,8 +8263,9 @@ impl<V: VaultStore> Engine<V> {
                         }
                     }
                     Err(_) => {
-                        let (prot, _) = classify_sibling(inner, id).await;
-                        if prot == super::AttachmentSiblingProtection::None {
+                        if let Some((super::AttachmentSiblingProtection::None, _)) =
+                            classify_sibling(inner, id).await
+                        {
                             self.uploads.insert_pending_cancel(*peer, id);
                         } else {
                             self.uploads.set_restore_needed(true);
@@ -10219,8 +10632,7 @@ impl<V: VaultStore> Engine<V> {
                 &[],
                 FailOutboxStageOpts {
                     recovered_pointer_is_synthetic: true,
-                    skip_tag25_staging: false,
-                    only_if_incomplete: false,
+                    ..Default::default()
                 },
             )
             .await?;
@@ -10300,8 +10712,7 @@ impl<V: VaultStore> Engine<V> {
                 extra_delete_keys,
                 FailOutboxStageOpts {
                     recovered_pointer_is_synthetic: synthetic,
-                    skip_tag25_staging: false,
-                    only_if_incomplete: false,
+                    ..Default::default()
                 },
             )
             .await?;
@@ -10379,8 +10790,7 @@ impl<V: VaultStore> Engine<V> {
             extra_delete_keys,
             FailOutboxStageOpts {
                 recovered_pointer_is_synthetic: synthetic,
-                skip_tag25_staging: false,
-                only_if_incomplete: false,
+                ..Default::default()
             },
         )
         .await
@@ -10592,6 +11002,10 @@ impl<V: VaultStore> Engine<V> {
                         // `is_waiting_upload` empty-ID placeholders) candidate queued
                         // `content_digest` + `PendingUpload` metadata independently before mutating
                         // history so an unrelated waiting placeholder sharing `idx` stays intact.
+                        let is_delivered = matches!(
+                            entry.delivery(),
+                            Delivery::Sent | Delivery::Read | Delivery::Downloaded
+                        );
                         let entry_belongs = entry.outgoing
                             && match entry.content.as_ref().and_then(|c| c.kind.as_ref()) {
                                 Some(kind @ Kind::Attachment(ptr)) => {
@@ -10615,8 +11029,32 @@ impl<V: VaultStore> Engine<V> {
                                         } else {
                                             ptr.id.as_slice() == id.as_slice()
                                         }
+                                    } else if ptr.id.as_slice() != id.as_slice() {
+                                        false
+                                    } else if let Some(want_dig) = stage_opts.expected_digest {
+                                        // R59-P2-10: Require a matching 32-byte digest before
+                                        // accepting a `Sent | Read | Downloaded` history entry (or
+                                        // a colliding distinct `Pending` sibling), allowing only
+                                        // damaged-key healing on non-delivered rows whose metadata
+                                        // matches the digest-verified `recovered_pointer`.
+                                        let dig_match = crate::vault::content_kind_digest_of(kind)
+                                            .as_slice()
+                                            == want_dig.as_slice();
+                                        dig_match
+                                            || (!is_delivered
+                                                && prefer_recovered_pointer
+                                                && (ptr.key.len() != attachment::KEY_LENGTH
+                                                    || recovered_pointer.as_ref().is_some_and(
+                                                        |rp| {
+                                                            rp.id == ptr.id
+                                                                && rp.name == ptr.name
+                                                                && rp.size == ptr.size
+                                                                && rp.mime == ptr.mime
+                                                                && rp.expires == ptr.expires
+                                                        },
+                                                    )))
                                     } else {
-                                        ptr.id.as_slice() == id.as_slice()
+                                        true
                                     }
                                 }
                                 None => true,
@@ -10649,12 +11087,15 @@ impl<V: VaultStore> Engine<V> {
                                     }
                                     _ => false,
                                 };
-                            // R42-P3-3 + R56-P2-3 + R57-P3-3: Also overwrite a corrupt 32-byte
-                            // `HistoryEntry` key when `recovered_pointer` was digest-verified
-                            // against `Outgoing.content_digest`, combining expiry defensively
-                            // instead of overwriting, and marking `synthetic_attachment_placeholder`
-                            // only when fabricating an empty placeholder over a kindless row.
-                            if (!has_valid_key || prefer_recovered_pointer)
+                            // R42-P3-3 + R56-P2-3 + R57-P3-3 + R59-P2-10: Also overwrite a corrupt
+                            // 32-byte `HistoryEntry` key when `recovered_pointer` was
+                            // digest-verified against `Outgoing.content_digest` (NEVER overwriting
+                            // an already-delivered `Sent | Read | Downloaded` entry's content),
+                            // combining expiry defensively instead of overwriting, and marking
+                            // `synthetic_attachment_placeholder` only when fabricating an empty
+                            // placeholder over a kindless row.
+                            if !is_delivered
+                                && (!has_valid_key || prefer_recovered_pointer)
                                 && let Some(ptr) = recovered_pointer.clone()
                             {
                                 let was_kindless = entry

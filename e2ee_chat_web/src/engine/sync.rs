@@ -1019,6 +1019,8 @@ impl<V: VaultStore> Engine<V> {
             {
                 delete_report.confirmed_deleted_ids.insert(job.id);
                 super::runtime::upgrade_job_for_confirmed_deleted(&mut job);
+                self.uploads
+                    .mark_in_flight_drop_local_confirmed(del_peer, job.id);
             } else if is_conditional_kind(&job.kind)
                 && delete_report
                     .confirmed_preserved_complete_ids
@@ -1072,6 +1074,10 @@ impl<V: VaultStore> Engine<V> {
                 .await;
             if !self.is_live(vgen) {
                 return false;
+            }
+            if res.deleted_on_server && authorized_cross_peer_delete {
+                self.uploads
+                    .mark_in_flight_drop_local_confirmed(del_peer, job.id);
             }
             if !res.deleted_on_server
                 && !is_local_only
