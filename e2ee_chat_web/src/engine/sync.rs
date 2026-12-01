@@ -993,6 +993,14 @@ impl<V: VaultStore> Engine<V> {
                 &mut job_refs,
             );
         }
+        // R64-P1-3: Preserve unconditional delete intent from Loop-1 jobs (including
+        // `RecheckPendingCredentials { only_if_incomplete: false }`) through Loop 3 even if Loop 1
+        // prunes the last tag-25 row and exits `in_flight_pending_server_deletes` before Loop 3.
+        let loop1_unconditional_ids: std::collections::HashSet<[u8; 16]> = pending_server_deletes
+            .iter()
+            .filter(|(_, job)| job.kind.has_unconditional_delete_intent())
+            .map(|(_, job)| job.id)
+            .collect();
         self.uploads
             .record_in_flight_pending_server_deletes(&pending_server_deletes);
         pending_server_deletes.sort_by_key(|(_, job)| {
@@ -1320,6 +1328,8 @@ impl<V: VaultStore> Engine<V> {
                     })
                     .collect();
                 let mut harvested_rows = Vec::with_capacity(raw_entries.len());
+                let mut harvest_failed_ids: std::collections::HashSet<[u8; 16]> =
+                    std::collections::HashSet::new();
                 for (
                     peer,
                     id,
@@ -1412,6 +1422,7 @@ impl<V: VaultStore> Engine<V> {
                             }
                             Ok(_) | Err(crate::vault::Error::Corrupt(_)) => {}
                             Err(e) => {
+                                harvest_failed_ids.insert(id);
                                 failure.get_or_insert_with(|| describe(&e));
                                 continue;
                             }
@@ -1449,6 +1460,7 @@ impl<V: VaultStore> Engine<V> {
                             }
                             Err(crate::vault::Error::Corrupt(_)) => {}
                             Err(e) => {
+                                harvest_failed_ids.insert(id);
                                 failure.get_or_insert_with(|| describe(&e));
                                 continue;
                             }
@@ -1472,6 +1484,7 @@ impl<V: VaultStore> Engine<V> {
                                 }
                             }
                             Err(e) => {
+                                harvest_failed_ids.insert(id);
                                 failure.get_or_insert_with(|| describe(&e));
                                 continue;
                             }
@@ -1559,6 +1572,25 @@ impl<V: VaultStore> Engine<V> {
                             );
                         job.fallback_delete_keys = all_keys;
                         out.push((peer, job));
+                    } else if !harvest_failed_ids.contains(&id) {
+                        // R64-P2-2: Credentialless `!forget_only` row whose vault harvest
+                        // completed cleanly with zero credentials — run a local-only
+                        // `RecheckPendingCredentials` pass so `settle_protocol_exhausted_upload_local`
+                        // rechecks `PendingUpload` and atomically prunes the emptied row + erases
+                        // any orphaned `PendingUpload` (or removes the orphan row cleanly).
+                        out.push((
+                            peer,
+                            super::attachments::ServerDeleteJob::for_recheck_pending_credentials(
+                                inner.server.clone(),
+                                id,
+                                history_index,
+                                target,
+                                effective_only_if_incomplete,
+                                Vec::new(),
+                                Vec::new(),
+                                forget_after_delete,
+                            ),
+                        ));
                     }
                 }
             }
@@ -1614,7 +1646,11 @@ impl<V: VaultStore> Engine<V> {
                 };
                 true
             } else {
-                false
+                // R64-P2-1: Route local-only Loop-2 jobs (`ForgetOnly`,
+                // `RecheckPendingCredentials`, `DropLocalOnly`) through the local-only branch so
+                // they never poison `delete_report` (`record_attempt`) or skip local erasure when
+                // `should_skip_relay_rpc` is true.
+                is_local_only_kind(&job.kind)
             };
             if run_local_only {
                 if !self.uploads.try_begin_server_delete(job.id) {
@@ -1640,6 +1676,8 @@ impl<V: VaultStore> Engine<V> {
                     {
                         self.requeue_or_detach_server_delete(vgen, del_peer, job)
                             .await;
+                    } else if self.is_live(vgen) {
+                        self.uploads.set_restore_needed(true);
                     }
                 }
                 continue;
@@ -1745,7 +1783,9 @@ impl<V: VaultStore> Engine<V> {
         for detached in &mut detached_batch {
             if detached.kind.is_conditional()
                 && (loop3_unconditional_ids.contains(&detached.id)
-                    || loop3_pending_unconditional_ids.contains(&detached.id))
+                    || loop3_pending_unconditional_ids.contains(&detached.id)
+                    || loop1_unconditional_ids.contains(&detached.id)
+                    || loop2_unconditional_ids.contains(&detached.id))
             {
                 detached.kind.upgrade_to_unconditional();
             }

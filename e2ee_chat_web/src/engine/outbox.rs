@@ -1432,6 +1432,7 @@ impl<V: VaultStore> Engine<V> {
                                                         .skip(1)
                                                         .filter(|o| {
                                                             !o.non_attachment
+                                                                && !o.awaits_upload
                                                                 && o.attachment_id.len() == 16
                                                         })
                                                         .map(|o| o.attachment_id.as_slice())
@@ -6250,7 +6251,7 @@ impl<V: VaultStore> Engine<V> {
             Vec<[u8; 16]>,
             Vec<[u8; 16]>,
             BTreeMap<u64, [u8; 16]>,
-            BTreeMap<u64, [u8; 16]>,
+            BTreeMap<u64, Vec<[u8; 16]>>,
         ),
         String,
     > {
@@ -6345,16 +6346,21 @@ impl<V: VaultStore> Engine<V> {
                     .then(|| <[u8; 16]>::try_from(raw_att_id).ok())
                     .flatten();
                 let mut expected_by_idx: BTreeMap<u64, [u8; 16]> = BTreeMap::new();
-                let mut expected_waiting_by_idx: BTreeMap<u64, [u8; 16]> = BTreeMap::new();
-                // R46-P2-4 + R47-P2-10 + R63-P1-5: Keep started (`!was_awaits_upload`) and waiting
-                // (`was_awaits_upload`) expected IDs strictly separate so a waiting row never
-                // cancels a started upload while still guarding against cancelling a competing
-                // waiting upload at `index`.
-                if !was_non_attachment && let Ok(att_id) = <[u8; 16]>::try_from(raw_att_id) {
-                    if was_awaits_upload {
-                        expected_waiting_by_idx.insert(index, att_id);
-                    } else {
-                        expected_by_idx.insert(index, att_id);
+                let mut expected_waiting_by_idx: BTreeMap<u64, Vec<[u8; 16]>> = BTreeMap::new();
+                // R46-P2-4 + R47-P2-10 + R63-P1-5 + R64-P2-3: Keep started (`!was_awaits_upload`)
+                // and waiting (`was_awaits_upload`) expected IDs strictly separate so a waiting row
+                // never cancels a started upload while still guarding against cancelling a
+                // competing waiting upload at `index` (and recording an empty wildcard `Vec::new()`
+                // for legacy empty-ID waiting rows).
+                if !was_non_attachment {
+                    if let Ok(att_id) = <[u8; 16]>::try_from(raw_att_id) {
+                        if was_awaits_upload {
+                            expected_waiting_by_idx.insert(index, vec![att_id]);
+                        } else {
+                            expected_by_idx.insert(index, att_id);
+                        }
+                    } else if was_awaits_upload {
+                        expected_waiting_by_idx.insert(index, Vec::new());
                     }
                 }
                 let mut entry_opt = match inner.vault.entry(peer, index).await {
@@ -6520,6 +6526,12 @@ impl<V: VaultStore> Engine<V> {
                             cleanup_entries.push((index, tombstone));
                             cleanup_indices.push(index);
                         }
+                    } else if !was_non_attachment && was_awaits_upload && raw_att_id.len() != 16 {
+                        // R64-P2-3: Legacy/empty-ID waiting row colliding with a mismatched
+                        // history entry or surviving sibling at `index` has no explicit ID for
+                        // `extra_waiting_att_ids`, so export `index` in `cleanup_indices` paired
+                        // with the wildcard entry in `expected_waiting_by_idx[index]`.
+                        cleanup_indices.push(index);
                     }
                 }
                 // R62-P1-3: Preserve originating row kind (`awaits_upload` vs non-waiting) so
@@ -8077,6 +8089,8 @@ impl<V: VaultStore> Inner<V> {
         let mut cleanup_indices: Vec<u64> = Vec::new();
         let mut expected_by_idx: BTreeMap<u64, Vec<[u8; 16]>> = BTreeMap::new();
         let mut expected_waiting_by_idx: BTreeMap<u64, Vec<[u8; 16]>> = BTreeMap::new();
+        let mut wildcard_waiting_indices: std::collections::HashSet<u64> =
+            std::collections::HashSet::new();
         let mut started_att_ids_to_read: Vec<([u8; 16], Option<u64>)> = Vec::new();
         let is_genuine_history_entry = |e: &HistoryEntry| {
             !e.synthetic_attachment_placeholder
@@ -8113,20 +8127,33 @@ impl<V: VaultStore> Inner<V> {
             let expected_att_id = (!*awaits_upload && !*non_attachment)
                 .then(|| <[u8; 16]>::try_from(raw_att_id.as_slice()).ok())
                 .flatten();
-            // R46-P2-4 + R47-P2-10 + R61-P2-6 + R63-P1-5: Keep started (`!*awaits_upload`) and
-            // waiting (`*awaits_upload`) expected IDs strictly separated per index so a mixed-index
-            // batch never lets a waiting ID match an independent `ANNOUNCED`/`STARTED` upload.
+            // R46-P2-4 + R47-P2-10 + R61-P2-6 + R63-P1-5 + R64-P2-3: Keep started
+            // (`!*awaits_upload`) and waiting (`*awaits_upload`) expected IDs strictly separated
+            // per index so a mixed-index batch never lets a waiting ID match an independent
+            // `ANNOUNCED`/`STARTED` upload, while recording an empty wildcard (`Vec::new()`) for
+            // legacy/empty-ID waiting rows so a colliding started ID never suppresses waiting
+            // cleanup.
             let raw_att_id_arr = (!*non_attachment)
                 .then(|| <[u8; 16]>::try_from(raw_att_id.as_slice()).ok())
                 .flatten();
-            if let Some(att_id) = raw_att_id_arr {
-                let ids = if *awaits_upload {
-                    expected_waiting_by_idx.entry(*idx).or_default()
-                } else {
-                    expected_by_idx.entry(*idx).or_default()
-                };
-                if !ids.contains(&att_id) {
-                    ids.push(att_id);
+            if !*non_attachment {
+                if let Some(att_id) = raw_att_id_arr {
+                    if *awaits_upload {
+                        if !wildcard_waiting_indices.contains(idx) {
+                            let ids = expected_waiting_by_idx.entry(*idx).or_default();
+                            if !ids.contains(&att_id) {
+                                ids.push(att_id);
+                            }
+                        }
+                    } else {
+                        let ids = expected_by_idx.entry(*idx).or_default();
+                        if !ids.contains(&att_id) {
+                            ids.push(att_id);
+                        }
+                    }
+                } else if *awaits_upload {
+                    wildcard_waiting_indices.insert(*idx);
+                    expected_waiting_by_idx.insert(*idx, Vec::new());
                 }
             }
             // R62-P2-4: Check already-recovered genuine entries in `persisted_entries` BEFORE
@@ -8326,6 +8353,14 @@ impl<V: VaultStore> Inner<V> {
                         if !cleanup_indices.contains(idx) {
                             cleanup_indices.push(*idx);
                         }
+                    }
+                } else if !*non_attachment && *awaits_upload && raw_att_id_arr.is_none() {
+                    // R64-P2-3: Legacy/empty-ID waiting row colliding with a mismatched history
+                    // entry or surviving sealed sibling at `*idx` has no explicit ID for
+                    // `extra_waiting_att_ids`, so export `*idx` in `cleanup_indices` paired with
+                    // the wildcard entry in `expected_waiting_by_idx[*idx]`.
+                    if !cleanup_indices.contains(idx) {
+                        cleanup_indices.push(*idx);
                     }
                 }
             }
