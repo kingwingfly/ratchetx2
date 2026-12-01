@@ -971,11 +971,7 @@ impl Contact {
                 Some(Kind::Hello(hello)) => Body::Hello(super::sanitize_shared_name(&hello.name)),
                 Some(Kind::Deleted(_)) => Body::Deleted,
                 Some(Kind::Attachment(pointer)) => {
-                    if entry.synthetic_attachment_placeholder
-                        && pointer.name.is_empty()
-                        && pointer.size == 0
-                        && pointer.mime.is_empty()
-                    {
+                    if entry.synthetic_attachment_placeholder {
                         Body::Unknown
                     } else {
                         let gone = entry.gone

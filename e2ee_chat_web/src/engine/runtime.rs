@@ -801,11 +801,25 @@ impl UploadRegistry {
                 out.insert(*id);
             }
         }
-        // R59-P2-5: Also include any Loop-1 in-flight relay-RPC job owned by `peer` whose ID has
-        // already been confirmed deleted (e.g. mid-Loop-1 or via concurrent peerless/foreground
-        // confirmation) so concurrent `delete_inner` writes surviving peers' tombstones atomically
-        // and skips restaging stale peerless deletes.
+        // R59-P2-5 + R60-P2-2: Also include any queued or Loop-1 in-flight authorized delete owned
+        // by `peer` whose ID has already been confirmed deleted so concurrent `delete_inner` writes
+        // surviving peers' tombstones atomically and skips restaging stale peerless deletes.
         let confirmed = self.confirmed_deleted_ids.borrow();
+        for ((p, id), job) in self.pending_server_deletes.borrow().iter() {
+            if p == peer
+                && confirmed.contains(id)
+                && !matches!(
+                    job.kind,
+                    super::attachments::ServerDeleteKind::ForgetOnly
+                        | super::attachments::ServerDeleteKind::DropLocalOnly {
+                            clear_scope: super::attachments::DurableClearScope::None,
+                            ..
+                        }
+                )
+            {
+                out.insert(*id);
+            }
+        }
         for (p, id) in self.in_flight_pending_server_deletes.borrow().keys() {
             if p == peer && confirmed.contains(id) {
                 out.insert(*id);
