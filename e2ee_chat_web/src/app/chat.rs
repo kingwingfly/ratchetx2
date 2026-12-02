@@ -1030,10 +1030,13 @@ pub(super) fn upload_percent(done: u64, size: u64) -> u64 {
 fn Uploads(peer: PublicKey) -> impl IntoView {
     let ui = ui();
     let uploads = move || {
+        let generation = ui.contact(&peer).map(|contact| contact.conversation_gen);
         ui.uploads.with(|uploads| {
             uploads
                 .iter()
-                .filter(|upload| upload.peer == peer)
+                .filter(|upload| {
+                    upload.peer == peer && generation.is_none_or(|g| upload.conversation_gen == g)
+                })
                 .cloned()
                 .collect::<Vec<_>>()
         })
@@ -1091,7 +1094,13 @@ fn upload_row(initial: UploadView) -> impl IntoView {
         if engine().has_file_for_card(&peer, &id, waiting_history_index) {
             act_while(resuming, async move {
                 engine()
-                    .resume_upload_card(peer, id, waiting_history_index, None)
+                    .resume_upload_card_for_gen(
+                        peer,
+                        id,
+                        waiting_history_index,
+                        conversation_gen,
+                        None,
+                    )
                     .await
             });
         } else if let Some(input) = file_input.get_untracked() {
@@ -1103,7 +1112,13 @@ fn upload_row(initial: UploadView) -> impl IntoView {
         if let Some(file) = input.files().and_then(|files| files.get(0)) {
             act_while(resuming, async move {
                 engine()
-                    .resume_upload_card(peer, id, waiting_history_index, Some(file))
+                    .resume_upload_card_for_gen(
+                        peer,
+                        id,
+                        waiting_history_index,
+                        conversation_gen,
+                        Some(file),
+                    )
                     .await
             });
         }

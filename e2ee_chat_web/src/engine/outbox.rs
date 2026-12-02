@@ -1027,14 +1027,7 @@ impl<V: VaultStore> Engine<V> {
                                                     }
                                                     if forget_ok || has_other_waiting {
                                                         if has_other_waiting {
-                                                            self.uploads
-                                                                .remove_pending_resume_file_for_role(
-                                                                    peer,
-                                                                    &att_id,
-                                                                    super::runtime::PendingResumeRole::Waiting(
-                                                                        Some(pending.history_index),
-                                                                    ),
-                                                                );
+                                                            self.remove_unowned_waiting_slot_file(inner, peer, &att_id, pending.history_index);
                                                             self.ui.uploads.update(|uploads| {
                                                                 uploads.retain(|u| {
                                                                     !(u.peer == *peer
@@ -1156,12 +1149,11 @@ impl<V: VaultStore> Engine<V> {
                                         &stale_id,
                                         outgoing.history_index,
                                     ) {
-                                        self.uploads.remove_pending_resume_file_for_role(
+                                        self.remove_unowned_waiting_slot_file(
+                                            inner,
                                             peer,
                                             &stale_id,
-                                            super::runtime::PendingResumeRole::Waiting(Some(
-                                                outgoing.history_index,
-                                            )),
+                                            outgoing.history_index,
                                         );
                                         self.ui.uploads.update(|uploads| {
                                             uploads.retain(|u| {
@@ -1319,12 +1311,11 @@ impl<V: VaultStore> Engine<V> {
                                             return Ok(false);
                                         }
                                         if has_other_waiting {
-                                            self.uploads.remove_pending_resume_file_for_role(
+                                            self.remove_unowned_waiting_slot_file(
+                                                inner,
                                                 peer,
                                                 &bad_id,
-                                                super::runtime::PendingResumeRole::Waiting(Some(
-                                                    outgoing.history_index,
-                                                )),
+                                                outgoing.history_index,
                                             );
                                             self.ui.uploads.update(|uploads| {
                                                 uploads.retain(|u| {
@@ -1375,13 +1366,11 @@ impl<V: VaultStore> Engine<V> {
                                                     &extra_id,
                                                     outgoing.history_index,
                                                 ) {
-                                                    self.uploads
-                                                        .remove_pending_resume_file_for_role(
+                                                    self.remove_unowned_waiting_slot_file(
+                                                        inner,
                                                         peer,
                                                         &extra_id,
-                                                        super::runtime::PendingResumeRole::Waiting(
-                                                            Some(outgoing.history_index),
-                                                        ),
+                                                        outgoing.history_index,
                                                     );
                                                     self.ui.uploads.update(|uploads| {
                                                         uploads.retain(|u| {
@@ -1641,61 +1630,57 @@ impl<V: VaultStore> Engine<V> {
                             };
                             let mut matched_cp = first_dispatch_att_id.and_then(find_cp);
                             if matched_cp.is_none() && first_dispatch_att_id.is_none() {
+                                let mut history_proved_non_attachment = false;
                                 match inner.vault.entry(peer, outgoing.history_index).await {
                                     _ if !self.is_live(vgen) => return Ok(false),
                                     Ok(Some(entry)) => {
                                         let entry = crate::vault::ZeroizingHistoryEntry::new(entry);
-                                        if let Some(entry_ref) = entry.as_ref()
-                                            && entry_ref.outgoing
-                                            && let Some(kind @ Kind::Attachment(ptr)) = entry_ref
-                                                .content
-                                                .as_ref()
-                                                .and_then(|c| c.kind.as_ref())
+                                        if let Some(entry) = entry.as_ref()
+                                            && entry.outgoing
+                                            && let Some(kind) =
+                                                entry.content.as_ref().and_then(|c| c.kind.as_ref())
                                             && (outgoing.content_digest.len() != 32
                                                 || crate::vault::content_kind_digest_of(kind)
                                                     == outgoing.content_digest)
-                                            && let Ok(att_id) =
-                                                <[u8; 16]>::try_from(ptr.id.as_slice())
                                         {
-                                            first_dispatch_att_id = Some(att_id);
-                                            matched_cp = find_cp(att_id);
-                                        }
-                                    }
-                                    Ok(None) | Err(crate::vault::Error::Corrupt(_)) => {
-                                        // R14-P2-2 + R15-P2-9 + R16-P2-7 + R42-P2-5 + R50-P2-12:
-                                        // Only fall back to index-based `checkpoint_matches_outbox`
-                                        // when neither `Outgoing.attachment_id` nor an unsealed
-                                        // `OutgoingRecord` already proved a different attachment ID
-                                        // or non-attachment, AND `slot_conflicts_with_started_upload`
-                                        // confirms the slot does not conflict with `id`.
-                                        if matched_cp.is_none()
-                                            && first_dispatch_att_id.is_none()
-                                            && !unsealed_proved_non_attachment
-                                        {
-                                            match self
-                                                .first_dispatch_legacy_checkpoint(
-                                                    vgen,
-                                                    inner,
-                                                    peer,
-                                                    &outgoing,
-                                                    &tracked_started,
-                                                )
-                                                .await
-                                            {
-                                                _ if !self.is_live(vgen) => return Ok(false),
-                                                Ok(candidate) => matched_cp = candidate,
-                                                Err(err) => {
-                                                    result = Err(err);
-                                                    step = NextPush::Done;
-                                                    break;
+                                            if let Kind::Attachment(ptr) = kind {
+                                                if let Ok(id) =
+                                                    <[u8; 16]>::try_from(ptr.id.as_slice())
+                                                {
+                                                    first_dispatch_att_id = Some(id);
+                                                    matched_cp = find_cp(id);
                                                 }
+                                            } else {
+                                                history_proved_non_attachment = true;
                                             }
                                         }
                                     }
+                                    Ok(None) | Err(crate::vault::Error::Corrupt(_)) => {}
                                     Err(e) => {
                                         result = Err(describe(&e));
                                         step = NextPush::Done;
                                         break;
+                                    }
+                                }
+                                if first_dispatch_att_id.is_none() && !history_proved_non_attachment
+                                {
+                                    match self
+                                        .first_dispatch_legacy_checkpoint(
+                                            vgen,
+                                            inner,
+                                            peer,
+                                            &outgoing,
+                                            &tracked_started,
+                                        )
+                                        .await
+                                    {
+                                        _ if !self.is_live(vgen) => return Ok(false),
+                                        Ok(candidate) => matched_cp = candidate,
+                                        Err(err) => {
+                                            result = Err(err);
+                                            step = NextPush::Done;
+                                            break;
+                                        }
                                     }
                                 }
                             }

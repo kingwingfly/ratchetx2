@@ -89,6 +89,7 @@ struct PendingCancelEntry {
     waiting_revision: u64,
     /// A cardless cancel awaiting inspection of this peer's upload and outbox.
     unclassified_untyped: bool,
+    unclassified_revision: u64,
     non_waiting: bool,
     non_waiting_revision: u64,
 }
@@ -132,7 +133,7 @@ pub(super) struct PeekedPeerServerDelete {
 /// Deferred server attachment deletions (and post-confirmation `forget_upload` retries)
 /// retained across offline / 5xx relay windows so `Engine::sync()` completes cleanup and
 /// never strands relay blobs or IDB checkpoints (`R36-P2-5`, `R49-P3-3`).
-type WaitingSlotKey = (PublicKey, u64, [u8; 16]);
+type WaitingSlotKey = (PublicKey, Option<u64>, u64, [u8; 16]);
 
 #[derive(Default)]
 pub(super) struct UploadRegistry {
@@ -637,7 +638,7 @@ impl UploadRegistry {
         // markers left behind while a sibling upload for `id` kept `is_running(id)` true.
         self.cancelled_waiting_slots
             .borrow_mut()
-            .retain(|(_, _, i), count| !(i == id && *count == 0));
+            .retain(|(_, _, _, i), count| !(i == id && *count == 0));
     }
 
     pub(super) fn is_cancelled(&self, id: &[u8; 16]) -> bool {
@@ -722,27 +723,31 @@ impl UploadRegistry {
         self.peer_cancelled.borrow_mut().remove(&(*peer, *id));
     }
 
-    pub(super) fn begin_waiting_slot_cancel(
+    pub(super) fn begin_waiting_slot_cancel_for_gen(
         &self,
         peer: PublicKey,
+        conversation_gen: Option<u64>,
         history_index: u64,
         id: [u8; 16],
     ) {
         let mut map = self.cancelled_waiting_slots.borrow_mut();
-        *map.entry((peer, history_index, id)).or_insert(0) += 1;
+        *map.entry((peer, conversation_gen, history_index, id))
+            .or_default() += 1;
     }
 
-    pub(super) fn end_waiting_slot_cancel(
+    pub(super) fn end_waiting_slot_cancel_for_gen(
         &self,
         peer: &PublicKey,
+        conversation_gen: Option<u64>,
         history_index: u64,
         id: &[u8; 16],
     ) {
+        let key = (*peer, conversation_gen, history_index, *id);
         let mut map = self.cancelled_waiting_slots.borrow_mut();
-        if let Some(count) = map.get_mut(&(*peer, history_index, *id)) {
+        if let Some(count) = map.get_mut(&key) {
             *count = count.saturating_sub(1);
             if *count == 0 && !self.is_running(id) {
-                map.remove(&(*peer, history_index, *id));
+                map.remove(&key);
             }
         }
     }
@@ -750,9 +755,54 @@ impl UploadRegistry {
     pub(super) fn finish_waiting_starter(&self, peer: &PublicKey, id: &[u8; 16]) {
         self.cancelled_waiting_slots
             .borrow_mut()
-            .retain(|(p, _, i), count| !(p == peer && i == id && *count == 0));
+            .retain(|(p, _, _, i), count| !(p == peer && i == id && *count == 0));
     }
 
+    pub(super) fn is_waiting_slot_cancelling_for_gen(
+        &self,
+        peer: &PublicKey,
+        conversation_gen: u64,
+        history_index: u64,
+        id: &[u8; 16],
+    ) -> bool {
+        let slots = self.cancelled_waiting_slots.borrow();
+        slots.contains_key(&(*peer, Some(conversation_gen), history_index, *id))
+            || slots.contains_key(&(*peer, None, history_index, *id))
+    }
+
+    pub(super) fn has_any_waiting_slot_cancelling_for_gen(
+        &self,
+        peer: &PublicKey,
+        conversation_gen: u64,
+        id: &[u8; 16],
+    ) -> bool {
+        self.cancelled_waiting_slots
+            .borrow()
+            .keys()
+            .any(|(p, g, _, i)| p == peer && i == id && g.is_none_or(|g| g == conversation_gen))
+    }
+
+    #[cfg(test)]
+    pub(super) fn begin_waiting_slot_cancel(
+        &self,
+        peer: PublicKey,
+        history_index: u64,
+        id: [u8; 16],
+    ) {
+        self.begin_waiting_slot_cancel_for_gen(peer, None, history_index, id);
+    }
+
+    #[cfg(test)]
+    pub(super) fn end_waiting_slot_cancel(
+        &self,
+        peer: &PublicKey,
+        history_index: u64,
+        id: &[u8; 16],
+    ) {
+        self.end_waiting_slot_cancel_for_gen(peer, None, history_index, id);
+    }
+
+    #[cfg(test)]
     pub(super) fn is_waiting_slot_cancelled(
         &self,
         peer: &PublicKey,
@@ -761,14 +811,16 @@ impl UploadRegistry {
     ) -> bool {
         self.cancelled_waiting_slots
             .borrow()
-            .contains_key(&(*peer, history_index, *id))
+            .keys()
+            .any(|(p, _, idx, i)| p == peer && i == id && *idx == history_index)
     }
 
+    #[cfg(test)]
     pub(super) fn has_any_waiting_slot_cancelled(&self, peer: &PublicKey, id: &[u8; 16]) -> bool {
         self.cancelled_waiting_slots
             .borrow()
             .keys()
-            .any(|(p, _, i)| p == peer && i == id)
+            .any(|(p, _, _, i)| p == peer && i == id)
     }
 
     #[cfg(test)]
@@ -829,6 +881,17 @@ impl UploadRegistry {
         self.pending_cancel_rollbacks
             .borrow_mut()
             .retain(|(p, _), _| p != peer);
+    }
+
+    pub(super) fn has_started_cancel_rollback(&self, peer: &PublicKey, id: &[u8; 16]) -> bool {
+        self.pending_cancel_rollbacks
+            .borrow()
+            .iter()
+            .any(|((p, _), rollback)| {
+                p == peer
+                    && rollback.pending.id.as_slice() == id
+                    && rollback.pending.has_started_state()
+            })
     }
 
     pub(super) fn pending_cancel_rollbacks_for_peer(
@@ -953,15 +1016,26 @@ impl UploadRegistry {
         self.mark_peer_cancelled_preserving_files(peer, id);
         let mut map = self.pending_cancellations.borrow_mut();
         let entry = map.entry((peer, id)).or_default();
-        entry.queue_waiting(self.next_cancel_revision(), shared_file, file_slots);
+        let revision = self.next_cancel_revision();
+        entry.queue_waiting(revision, shared_file, file_slots);
+        entry.unclassified_revision = revision;
         entry.unclassified_untyped = true;
     }
 
     pub(super) fn has_unclassified_untyped_cancel(&self, peer: &PublicKey, id: &[u8; 16]) -> bool {
+        self.unclassified_cancel_revision(peer, id).is_some()
+    }
+
+    pub(super) fn unclassified_cancel_revision(
+        &self,
+        peer: &PublicKey,
+        id: &[u8; 16],
+    ) -> Option<u64> {
         self.pending_cancellations
             .borrow()
             .get(&(*peer, *id))
-            .is_some_and(|e| e.unclassified_untyped)
+            .filter(|e| e.unclassified_untyped)
+            .map(|e| e.unclassified_revision)
     }
 
     pub(super) fn classify_untyped_cancel(
@@ -977,6 +1051,7 @@ impl UploadRegistry {
             && entry.unclassified_untyped
         {
             entry.unclassified_untyped = false;
+            entry.unclassified_revision = 0;
             if non_waiting && !entry.non_waiting {
                 entry.non_waiting = true;
                 entry.non_waiting_revision = self.next_cancel_revision();
@@ -1120,6 +1195,8 @@ impl UploadRegistry {
         let mut map = self.pending_cancellations.borrow_mut();
         if let Some(entry) = map.get_mut(&(*peer, *id)) {
             entry.waiting = false;
+            entry.unclassified_untyped = false;
+            entry.unclassified_revision = 0;
             entry.had_shared_file = false;
             entry.had_file_slots.clear();
             if !entry.non_waiting {
@@ -1133,6 +1210,7 @@ impl UploadRegistry {
         if let Some(entry) = map.get_mut(&(*peer, *id)) {
             entry.non_waiting = false;
             entry.unclassified_untyped = false;
+            entry.unclassified_revision = 0;
             if !entry.waiting {
                 map.remove(&(*peer, *id));
             }
@@ -1387,7 +1465,7 @@ impl UploadRegistry {
             .retain(|(p, _)| p != peer);
         self.cancelled_waiting_slots
             .borrow_mut()
-            .retain(|(p, _, _), _| p != peer);
+            .retain(|(p, _, _, _), _| p != peer);
     }
 
     pub(super) fn has_pending_server_delete(&self, peer: &PublicKey, id: &[u8; 16]) -> bool {
@@ -1552,7 +1630,7 @@ impl UploadRegistry {
                 .cancelled_waiting_slots
                 .borrow()
                 .keys()
-                .any(|(p, _, i)| i == id && !is_excl(p))
+                .any(|(p, _, _, i)| i == id && !is_excl(p))
     }
 
     /// Upgrade an already-queued `(peer, id)` job in `pending_server_deletes` once another loop in
