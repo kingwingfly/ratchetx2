@@ -384,11 +384,15 @@ impl<V: VaultStore> Engine<V> {
                 return Ok(None);
             }
             if valid.is_none() {
-                // R31-P3-3 + R35-P3-1: Cached handle is unreadable or changed size on disk; evict
-                // it (also clearing any `paused_for_sign_in` marker) and reconcile sign-in wait
-                // flags before falling back to kept vault/server chunks.
+                // R31-P3-3 + R35-P3-1 + R68-P2-8: Cached started handle is unreadable or changed
+                // size on disk; evict ONLY non-waiting handles (preserving any coexisting
+                // `UPLOAD_STATE_WAITING` plaintext file keyed by `attachment_key_hash(&[])`),
+                // clear any `paused_for_sign_in` marker, and reconcile sign-in wait flags before
+                // falling back to kept vault/server chunks.
                 self.uploads
-                    .remove_attachment_files(&fetching.peer, &fetching.id);
+                    .remove_non_waiting_files_for_id(&fetching.peer, &fetching.id);
+                self.uploads
+                    .clear_paused_for_sign_in(&fetching.peer, &fetching.id);
                 self.reconcile_waiting_upload_flags_async(vgen).await;
             }
             valid

@@ -1040,20 +1040,27 @@ fn Uploads(peer: PublicKey) -> impl IntoView {
     };
     view! {
         <div class="uploads">
-            <For each=uploads key=|upload| (upload.peer, upload.id) children=upload_row />
+            <For
+                each=uploads
+                key=|upload| (upload.peer, upload.id, upload.waiting_history_index)
+                children=upload_row
+            />
         </div>
     }
 }
 
 fn upload_row(initial: UploadView) -> impl IntoView {
     let ui = ui();
-    let (peer, id) = (initial.peer, initial.id);
+    let (peer, id, waiting_history_index) =
+        (initial.peer, initial.id, initial.waiting_history_index);
     let name = sanitize_filename(&initial.name);
     let live = Memo::new(move |_| {
         ui.uploads.with(|uploads| {
             uploads
                 .iter()
-                .find(|u| u.peer == peer && u.id == id)
+                .find(|u| {
+                    u.peer == peer && u.id == id && u.waiting_history_index == waiting_history_index
+                })
                 .cloned()
                 .unwrap_or_else(|| initial.clone())
         })
@@ -1077,9 +1084,11 @@ fn upload_row(initial: UploadView) -> impl IntoView {
         if resuming.get_untracked() {
             return;
         }
-        if engine().has_file(&peer, &id) {
+        if engine().has_file_for_card(&peer, &id, waiting_history_index) {
             act_while(resuming, async move {
-                engine().resume_upload(peer, id, None).await
+                engine()
+                    .resume_upload_card(peer, id, waiting_history_index, None)
+                    .await
             });
         } else if let Some(input) = file_input.get_untracked() {
             input.click();
@@ -1089,12 +1098,20 @@ fn upload_row(initial: UploadView) -> impl IntoView {
         let input: web_sys::HtmlInputElement = event_target(&event);
         if let Some(file) = input.files().and_then(|files| files.get(0)) {
             act_while(resuming, async move {
-                engine().resume_upload(peer, id, Some(file)).await
+                engine()
+                    .resume_upload_card(peer, id, waiting_history_index, Some(file))
+                    .await
             });
         }
         input.set_value("");
     };
-    let cancel = move |_| act(async move { engine().cancel_upload(peer, id).await });
+    let cancel = move |_| {
+        act(async move {
+            engine()
+                .cancel_upload_card(peer, id, waiting_history_index)
+                .await
+        })
+    };
     view! {
         <div class="upload">
             <span class="file-icon">{extension(&name)}</span>

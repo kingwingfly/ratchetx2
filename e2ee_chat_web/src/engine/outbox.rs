@@ -820,11 +820,11 @@ impl<V: VaultStore> Engine<V> {
                         let mut lookup_err: Option<String> = None;
                         if !waiting_candidates.is_empty() {
                             for att_id in waiting_candidates {
-                                // R62-P1-6: Only defer while an active cancellation is still in
-                                // progress (`has_pending_cancel`); an already-settled cancellation
-                                // with a leftover orphan `awaits_upload` row must fall through to
-                                // retire the stale head instead of wedging `peer`'s outbox.
-                                if self.uploads.has_pending_cancel(peer, &att_id) {
+                                // R62-P1-6 + R68-P3-3: Only defer while an active waiting-scoped
+                                // cancellation is still in progress (`has_waiting_pending_cancel`);
+                                // a non-waiting pending cancel or an already-settled cancellation
+                                // must never wedge a surviving waiting upload.
+                                if self.uploads.has_waiting_pending_cancel(peer, &att_id) {
                                     any_cancelled = true;
                                     continue;
                                 }
@@ -1559,10 +1559,15 @@ impl<V: VaultStore> Engine<V> {
                                                                 if !self.is_live(vgen) {
                                                                     return Ok(false);
                                                                 }
-                                                                // R18-P2-7 + R56-P2-4: Clear any stale
-                                                                // paused UI card and peer-scoped
+                                                                // R18-P2-7 + R56-P2-4 + R68-P2-8: Clear any stale
+                                                                // paused started UI card and peer-scoped
                                                                 // completion/file state left by an earlier
-                                                                // failed `forget_upload`.
+                                                                // failed `forget_upload` while preserving any
+                                                                // coexisting waiting upload sharing `att_id`.
+                                                                let peer_has_waiting = inner
+                                                                    .has_explicit_waiting_owner_for_peer(
+                                                                        peer, &att_id,
+                                                                    );
                                                                 self.uploads
                                                                     .clear_server_completed_for_peer(
                                                                         peer, &att_id,
@@ -1571,16 +1576,25 @@ impl<V: VaultStore> Engine<V> {
                                                                     .clear_paused_for_sign_in(
                                                                         peer, &att_id,
                                                                     );
-                                                                self.remove_attachment_caches(
-                                                                    peer, &att_id,
-                                                                );
+                                                                if peer_has_waiting {
+                                                                    self.remove_non_waiting_attachment_caches(
+                                                                        peer, &att_id,
+                                                                    );
+                                                                } else {
+                                                                    self.remove_attachment_caches(
+                                                                        peer, &att_id,
+                                                                    );
+                                                                }
                                                                 self.reconcile_waiting_upload_flags(
                                                                     inner,
                                                                 );
                                                                 self.ui.uploads.update(|uploads| {
                                                                     uploads.retain(|u| {
                                                                         !(u.peer == *peer
-                                                                            && u.id == att_id)
+                                                                            && u.id == att_id
+                                                                            && (!peer_has_waiting
+                                                                                || u.waiting_history_index
+                                                                                    .is_none()))
                                                                     })
                                                                 });
                                                                 changed = true;
@@ -1727,6 +1741,10 @@ impl<V: VaultStore> Engine<V> {
                                                             if !self.is_live(vgen) {
                                                                 return Ok(false);
                                                             }
+                                                            let peer_has_waiting = inner
+                                                                .has_explicit_waiting_owner_for_peer(
+                                                                    peer, &att_id,
+                                                                );
                                                             self.uploads
                                                                 .clear_server_completed_for_peer(
                                                                     peer, &att_id,
@@ -1734,13 +1752,22 @@ impl<V: VaultStore> Engine<V> {
                                                             self.uploads.clear_paused_for_sign_in(
                                                                 peer, &att_id,
                                                             );
-                                                            self.remove_attachment_caches(
-                                                                peer, &att_id,
-                                                            );
+                                                            if peer_has_waiting {
+                                                                self.remove_non_waiting_attachment_caches(
+                                                                    peer, &att_id,
+                                                                );
+                                                            } else {
+                                                                self.remove_attachment_caches(
+                                                                    peer, &att_id,
+                                                                );
+                                                            }
                                                             self.ui.uploads.update(|uploads| {
                                                                 uploads.retain(|u| {
                                                                     !(u.peer == *peer
-                                                                        && u.id == att_id)
+                                                                        && u.id == att_id
+                                                                        && (!peer_has_waiting
+                                                                            || u.waiting_history_index
+                                                                                .is_none()))
                                                                 })
                                                             });
                                                             self.reconcile_waiting_upload_flags(
@@ -4214,7 +4241,32 @@ impl<V: VaultStore> Engine<V> {
         // token/checkpoint) and no live outbox, running uploader, or unconfirmed tag-25 row needs it.
         let keep_for_durable = !self.uploads.is_confirmed_deleted(&att_id)
             && inner.has_any_durable_pending_attachment_delete(peer, &att_id);
-        let forget_now = if same_peer_live {
+        // R68-P2-8: Never erase a live same-peer `UPLOAD_STATE_WAITING` `PendingUpload` (explicit
+        // OR legacy empty-ID) or wipe its waiting file/card when failing an unresumable non-waiting
+        // outbox row sharing `att_id`.
+        let peer_has_live_waiting_upload = if inner.contact(peer).is_some_and(|c| {
+            c.state
+                .outbox
+                .iter()
+                .any(|o| !o.non_attachment && o.awaits_upload)
+        }) {
+            match inner.vault.upload(peer, &att_id).await {
+                _ if !self.is_live(vgen) => return Ok(None),
+                Ok(Some(pending)) => {
+                    !pending.has_started_state()
+                        && inner.has_live_waiting_owner_for_upload(peer, &att_id, &pending)
+                }
+                Ok(None) | Err(crate::vault::Error::Corrupt(_)) => false,
+                Err(e) => return Err(describe(&e)),
+            }
+        } else {
+            false
+        };
+        let peer_has_waiting = peer_has_live_waiting_upload
+            || inner.has_explicit_waiting_owner_for_peer(peer, &att_id);
+        let forget_now = if peer_has_live_waiting_upload {
+            false
+        } else if same_peer_live {
             self.uploads.is_server_completed(&att_id)
                 && !same_peer_live_outbox
                 && !self.uploads.is_running(&att_id)
@@ -4296,17 +4348,34 @@ impl<V: VaultStore> Engine<V> {
         // `keep_chunk_for_gen` reads stay intact).
         if !same_peer_live {
             if progressed {
-                self.uploads.mark_peer_cancelled(*peer, att_id);
+                if peer_has_waiting {
+                    self.uploads.mark_peer_non_waiting_cancelled(*peer, att_id);
+                } else {
+                    self.uploads.mark_peer_cancelled(*peer, att_id);
+                }
             }
             self.uploads.clear_server_completed_for_peer(peer, &att_id);
-            self.remove_attachment_caches(peer, &att_id);
-            self.ui
-                .uploads
-                .update(|uploads| uploads.retain(|u| !(u.peer == *peer && u.id == att_id)));
+            self.uploads.clear_paused_for_sign_in(peer, &att_id);
+            if peer_has_waiting {
+                self.remove_non_waiting_attachment_caches(peer, &att_id);
+            } else {
+                self.remove_attachment_caches(peer, &att_id);
+            }
+            self.ui.uploads.update(|uploads| {
+                uploads.retain(|u| {
+                    !(u.peer == *peer
+                        && u.id == att_id
+                        && (!peer_has_waiting || u.waiting_history_index.is_none()))
+                })
+            });
         } else if forget_now {
-            self.ui
-                .uploads
-                .update(|uploads| uploads.retain(|u| !(u.peer == *peer && u.id == att_id)));
+            self.ui.uploads.update(|uploads| {
+                uploads.retain(|u| {
+                    !(u.peer == *peer
+                        && u.id == att_id
+                        && (!peer_has_waiting || u.waiting_history_index.is_none()))
+                })
+            });
         }
         self.reconcile_waiting_upload_flags(inner);
         let target = inner.delete_job_target(peer);
@@ -10483,27 +10552,29 @@ impl<V: VaultStore> Engine<V> {
             // `(peer, att_id)` unless confirmed global relay deletion already occurred, and
             // preserve any live client-local `UPLOAD_STATE_WAITING` upload (explicit OR legacy
             // empty-ID) sharing `att_id` on `peer` or other peers.
-            let peer_has_live_waiting_upload = if inner.contact(peer).is_some_and(|c| {
-                c.state
-                    .outbox
-                    .iter()
-                    .any(|o| !o.non_attachment && o.awaits_upload)
-            }) {
-                match inner.vault.upload(peer, &att_id).await {
-                    _ if !self.is_live(vgen) => break,
-                    Ok(Some(pending)) => {
-                        !pending.has_started_state()
-                            && inner.has_live_waiting_owner_for_upload(peer, &att_id, &pending)
+            let (peer_has_live_waiting_upload, waiting_upload_read_err) =
+                if inner.contact(peer).is_some_and(|c| {
+                    c.state
+                        .outbox
+                        .iter()
+                        .any(|o| !o.non_attachment && o.awaits_upload)
+                }) {
+                    match inner.vault.upload(peer, &att_id).await {
+                        _ if !self.is_live(vgen) => break,
+                        Ok(Some(pending)) => (
+                            !pending.has_started_state()
+                                && inner.has_live_waiting_owner_for_upload(peer, &att_id, &pending),
+                            false,
+                        ),
+                        Ok(None) | Err(crate::vault::Error::Corrupt(_)) => (false, false),
+                        Err(_) => {
+                            self.uploads.set_restore_needed(true);
+                            (true, true)
+                        }
                     }
-                    Ok(None) | Err(crate::vault::Error::Corrupt(_)) => false,
-                    Err(_) => {
-                        self.uploads.set_restore_needed(true);
-                        true
-                    }
-                }
-            } else {
-                false
-            };
+                } else {
+                    (false, false)
+                };
             let peer_has_live_waiting = peer_has_live_waiting_upload
                 || inner.has_explicit_waiting_owner_for_peer(peer, &att_id);
             if self.uploads.is_confirmed_deleted(&att_id) {
@@ -10535,14 +10606,17 @@ impl<V: VaultStore> Engine<V> {
             }
             let keep_upload_for_durable_delete = !self.uploads.is_confirmed_deleted(&att_id)
                 && inner.has_any_durable_pending_attachment_delete(peer, &att_id);
-            if self.is_live(vgen)
-                && !peer_has_live_waiting_upload
+            // R62-P2-11 + R63-P3-2 + R68-P2-4: Enqueue a peer-scoped `ForgetOnly` retry when
+            // `forget_upload` fails transiently OR when a transient `vault.upload` read error
+            // prevented confirming whether a dead started checkpoint shares `att_id` with an
+            // unrelated waiting row (`forget_upload_if_target_matches_guarding_durable` rechecks
+            // waiting ownership safely once IDB recovers).
+            let needs_forget_retry = self.is_live(vgen)
                 && !keep_upload_for_durable_delete
-                && inner.vault.forget_upload(peer, &att_id).await.is_err()
-                && self.is_live(vgen)
-            {
-                // R62-P2-11 + R63-P3-2: Enqueue a peer-scoped `ForgetOnly` retry when
-                // `forget_upload` fails transiently after cancellation and wake sync immediately.
+                && (waiting_upload_read_err
+                    || (!peer_has_live_waiting_upload
+                        && inner.vault.forget_upload(peer, &att_id).await.is_err()));
+            if needs_forget_retry && self.is_live(vgen) {
                 self.uploads.insert_pending_server_delete(
                     *peer,
                     ServerDeleteJob::for_forget_only(

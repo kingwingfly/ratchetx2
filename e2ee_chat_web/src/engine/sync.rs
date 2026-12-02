@@ -903,6 +903,9 @@ impl<V: VaultStore> Engine<V> {
         // already-complete confirmations, and permanently refused credentials propagate across
         // every pass and peer.
         let mut delete_report = super::attachments::ServerDeleteBatchReport::default();
+        for (rid, (rkeys, rtoks)) in self.uploads.snapshot_refused_delete_creds() {
+            delete_report.record_refused(rid, &rkeys, &rtoks);
+        }
         // R16-P2-10: If unlock's initial `vault.uploads(None)` failed transiently, retry restoring
         // paused upload cards (including started 0-chunk uploads) and settling orphan checkpoints.
         if self.uploads.restore_needed() {
@@ -992,6 +995,12 @@ impl<V: VaultStore> Engine<V> {
                 &durable_unconditional_ids,
                 &mut job_refs,
             );
+        }
+        // R68-P2-6: Apply refusals already recorded earlier in `delete_report` BEFORE publishing
+        // `in_flight_pending_server_deletes` so concurrent `delete_inner` never snapshots a stale
+        // primary credential that was already `Protocol`-refused in this sync pass.
+        for (_, job) in &mut pending_server_deletes {
+            super::attachments::apply_report_refusals_to_job(job, &delete_report);
         }
         // R64-P1-3: Preserve unconditional delete intent from Loop-1 jobs (including
         // `RecheckPendingCredentials { only_if_incomplete: false }`) through Loop 3 even if Loop 1
@@ -1094,9 +1103,15 @@ impl<V: VaultStore> Engine<V> {
                     .mark_in_flight_drop_local_confirmed(del_peer, job.id);
             }
             if !res.deleted_on_server
+                && !is_local_only
                 && (!res.rejected_keys.is_empty() || !res.rejected_upload_tokens.is_empty())
             {
                 delete_report.record_refused(
+                    job.id,
+                    &res.rejected_keys,
+                    &res.rejected_upload_tokens,
+                );
+                self.uploads.record_refused_delete_creds(
                     job.id,
                     &res.rejected_keys,
                     &res.rejected_upload_tokens,
@@ -1796,6 +1811,11 @@ impl<V: VaultStore> Engine<V> {
                     &res.rejected_keys,
                     &res.rejected_upload_tokens,
                 );
+                self.uploads.record_refused_delete_creds(
+                    job.id,
+                    &res.rejected_keys,
+                    &res.rejected_upload_tokens,
+                );
             }
             if res.confirmed {
                 if res.deleted_on_server {
@@ -1883,12 +1903,20 @@ impl<V: VaultStore> Engine<V> {
                 detached.kind.upgrade_to_unconditional();
             }
             if let Some((rk, rt)) = delete_report.refused_creds_by_id.get(&detached.id) {
+                let only_if_incomplete = detached.kind.is_conditional();
                 if !super::attachments::trim_detached_server_delete_past_rejected(
                     &mut detached,
                     rk,
                     rt,
                 ) {
-                    continue;
+                    // R68-P1-3: Demote exhausted detached deletes to `HarvestRecheck` preserving
+                    // unconditional intent and refused credentials so Loop 3 harvests any remaining
+                    // vault credentials or prunes durable peerless tag-25 rows cleanly.
+                    detached.fallback_delete_keys.clear();
+                    detached.fallback_upload_tokens.clear();
+                    detached.kind = super::attachments::DetachedServerDeleteKind::HarvestRecheck {
+                        only_if_incomplete,
+                    };
                 }
                 for k in rk {
                     super::attachments::push_unique_delete_key(
@@ -1918,12 +1946,17 @@ impl<V: VaultStore> Engine<V> {
                 return false;
             }
             if let Some((rk, rt)) = delete_report.refused_creds_by_id.get(&detached.id) {
+                let only_if_incomplete = detached.kind.is_conditional();
                 if !super::attachments::trim_detached_server_delete_past_rejected(
                     &mut detached,
                     rk,
                     rt,
                 ) {
-                    continue;
+                    detached.fallback_delete_keys.clear();
+                    detached.fallback_upload_tokens.clear();
+                    detached.kind = super::attachments::DetachedServerDeleteKind::HarvestRecheck {
+                        only_if_incomplete,
+                    };
                 }
                 for k in rk {
                     super::attachments::push_unique_delete_key(
@@ -1967,6 +2000,11 @@ impl<V: VaultStore> Engine<V> {
                 && (!outcome.rejected_keys.is_empty() || !outcome.rejected_upload_tokens.is_empty())
             {
                 delete_report.record_refused(
+                    detached.id,
+                    &outcome.rejected_keys,
+                    &outcome.rejected_upload_tokens,
+                );
+                self.uploads.record_refused_delete_creds(
                     detached.id,
                     &outcome.rejected_keys,
                     &outcome.rejected_upload_tokens,
