@@ -352,6 +352,19 @@ impl UploadRegistry {
             .insert((peer, id, role), file);
     }
 
+    pub(super) fn insert_pending_resume_file_for_role_if_absent(
+        &self,
+        peer: PublicKey,
+        id: [u8; 16],
+        role: PendingResumeRole,
+        file: ChunkSource,
+    ) {
+        self.pending_resume_files
+            .borrow_mut()
+            .entry((peer, id, role))
+            .or_insert(file);
+    }
+
     pub(super) fn insert_pending_resume_file(
         &self,
         peer: PublicKey,
@@ -1119,6 +1132,22 @@ impl UploadRegistry {
         let mut map = self.server_completed.borrow_mut();
         if let Some(peers) = map.get_mut(id) {
             peers.remove(peer);
+            if peers.is_empty() {
+                map.remove(id);
+            }
+        }
+    }
+
+    /// Retain only peers matching `keep` in `server_completed[id]`, removing the key once empty
+    /// (`R56-P2-4`, `R73-P2-2`).
+    pub(super) fn retain_server_completed_peers(
+        &self,
+        id: &[u8; 16],
+        mut keep: impl FnMut(&PublicKey) -> bool,
+    ) {
+        let mut map = self.server_completed.borrow_mut();
+        if let Some(peers) = map.get_mut(id) {
+            peers.retain(|p| keep(p));
             if peers.is_empty() {
                 map.remove(id);
             }

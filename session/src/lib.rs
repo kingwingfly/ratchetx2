@@ -1230,6 +1230,18 @@ impl<H> Client<H> {
         self.state.peer_slot_id(peer)
     }
 
+    /// Validate and return the next strictly positive identity-wide monotonic write-token grant
+    /// version (`1..MAX_SAFE_INTEGER`) without mutating `next_grant_version`. Call
+    /// [`Self::allocate_grant_version`] after the corresponding durable commit succeeds.
+    pub fn peek_grant_version(&self) -> Result<u64> {
+        let version = self.state.next_grant_version.max(1);
+        version
+            .checked_add(1)
+            .filter(|&n| n <= protocol::MAX_SAFE_INTEGER)
+            .ok_or(ErrorKind::Protocol)?;
+        Ok(version)
+    }
+
     /// Allocate and advance the next strictly positive identity-wide monotonic write-token grant
     /// version (`1..MAX_SAFE_INTEGER`), so deleting and recreating a chat always exceeds any
     /// prior `revoked_below_version`.
