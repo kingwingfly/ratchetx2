@@ -869,23 +869,15 @@ impl<V: VaultStore> Engine<V> {
                                                     if !self.is_live(vgen) {
                                                         return Ok(false);
                                                     }
-                                                    let has_live_ref = match Box::pin(
-                                                        inner
-                                                            .has_same_peer_live_outgoing_attachment_ref(
-                                                                peer,
-                                                                &[],
-                                                                &att_id,
-                                                            ),
-                                                    )
-                                                    .await
-                                                    {
-                                                        _ if !self.is_live(vgen) => {
-                                                            return Ok(false);
-                                                        }
-                                                        Ok(has) => has,
-                                                        Err(_) => true,
+                                                    let Some(has_started_sibling) = self
+                                                        .has_started_sibling_for_waiting_cleanup(
+                                                            vgen, inner, peer, &att_id, false,
+                                                        )
+                                                        .await
+                                                    else {
+                                                        return Ok(false);
                                                     };
-                                                    if has_live_ref {
+                                                    if has_started_sibling {
                                                         self.uploads.remove_file(&(
                                                             *peer,
                                                             att_id,
@@ -1006,29 +998,24 @@ impl<V: VaultStore> Engine<V> {
                                         // against `Delivery::Sent` history siblings as well as
                                         // live outbox rows, dropping only the waiting file handle
                                         // and waiting UI card when a live same-peer ref exists.
-                                        let has_live_ref = if has_non_waiting {
-                                            true
+                                        let Some(has_started_sibling) = (if has_non_waiting {
+                                            Some(true)
                                         } else {
-                                            match Box::pin(
-                                                inner.has_same_peer_live_outgoing_attachment_ref(
-                                                    peer,
-                                                    &[],
-                                                    &stale_id,
-                                                ),
+                                            self.has_started_sibling_for_waiting_cleanup(
+                                                vgen, inner, peer, &stale_id, false,
                                             )
                                             .await
-                                            {
-                                                _ if !self.is_live(vgen) => return Ok(false),
-                                                Ok(has) => has,
-                                                Err(_) => true,
-                                            }
+                                        }) else {
+                                            return Ok(false);
                                         };
-                                        if has_live_ref {
+                                        if has_started_sibling {
                                             self.uploads.remove_file(&(
                                                 *peer,
                                                 stale_id,
                                                 super::attachment_key_hash(&[]),
                                             ));
+                                            self.uploads
+                                                .remove_pending_resume_file(peer, &stale_id, true);
                                             self.ui.uploads.update(|uploads| {
                                                 uploads.retain(|u| {
                                                     !(u.peer == *peer
@@ -1106,30 +1093,25 @@ impl<V: VaultStore> Engine<V> {
                                             return Ok(false);
                                         }
                                         if !preserve_shared_upload {
-                                            let has_same_peer_live = if has_non_waiting {
-                                                true
+                                            let Some(has_started_sibling) = (if has_non_waiting {
+                                                Some(true)
                                             } else {
-                                                match Box::pin(
-                                                    inner
-                                                        .has_same_peer_live_outgoing_attachment_ref(
-                                                            peer,
-                                                            &[],
-                                                            &bad_id,
-                                                        ),
+                                                self.has_started_sibling_for_waiting_cleanup(
+                                                    vgen, inner, peer, &bad_id, false,
                                                 )
                                                 .await
-                                                {
-                                                    _ if !self.is_live(vgen) => return Ok(false),
-                                                    Ok(has) => has,
-                                                    Err(_) => true,
-                                                }
+                                            }) else {
+                                                return Ok(false);
                                             };
-                                            if has_same_peer_live {
+                                            if has_started_sibling {
                                                 self.uploads.remove_file(&(
                                                     *peer,
                                                     bad_id,
                                                     super::attachment_key_hash(&[]),
                                                 ));
+                                                self.uploads.remove_pending_resume_file(
+                                                    peer, &bad_id, true,
+                                                );
                                                 self.ui.uploads.update(|uploads| {
                                                     uploads.retain(|u| {
                                                         !(u.peer == *peer
@@ -1181,31 +1163,27 @@ impl<V: VaultStore> Engine<V> {
                                                     if !self.is_live(vgen) {
                                                         return Ok(false);
                                                     }
-                                                    let extra_live_ref = if extra_non_waiting {
-                                                        true
-                                                    } else {
-                                                        match Box::pin(
-                                                            inner.has_same_peer_live_outgoing_attachment_ref(
-                                                                peer,
-                                                                &[],
-                                                                &extra_id,
-                                                            ),
-                                                        )
-                                                        .await
-                                                        {
-                                                            _ if !self.is_live(vgen) => {
-                                                                return Ok(false);
-                                                            }
-                                                            Ok(has) => has,
-                                                            Err(_) => true,
-                                                        }
+                                                    let Some(extra_has_started_sibling) =
+                                                        (if extra_non_waiting {
+                                                            Some(true)
+                                                        } else {
+                                                            self.has_started_sibling_for_waiting_cleanup(
+                                                                vgen, inner, peer, &extra_id, false,
+                                                            )
+                                                            .await
+                                                        })
+                                                    else {
+                                                        return Ok(false);
                                                     };
-                                                    if extra_live_ref {
+                                                    if extra_has_started_sibling {
                                                         self.uploads.remove_file(&(
                                                             *peer,
                                                             extra_id,
                                                             super::attachment_key_hash(&[]),
                                                         ));
+                                                        self.uploads.remove_pending_resume_file(
+                                                            peer, &extra_id, true,
+                                                        );
                                                         self.ui.uploads.update(|uploads| {
                                                             uploads.retain(|u| {
                                                                 !(u.peer == *peer
@@ -1569,9 +1547,9 @@ impl<V: VaultStore> Engine<V> {
                                                                 // completion/file state left by an earlier
                                                                 // failed `forget_upload` while preserving any
                                                                 // coexisting waiting upload sharing `att_id`.
-                                                                let peer_has_waiting = inner
-                                                                    .has_explicit_waiting_owner_for_peer(
-                                                                        peer, &att_id,
+                                                                let peer_has_waiting = self
+                                                                    .peer_has_any_live_waiting_owner(
+                                                                        inner, peer, &att_id,
                                                                     );
                                                                 self.uploads
                                                                     .clear_server_completed_for_peer(
@@ -1746,9 +1724,9 @@ impl<V: VaultStore> Engine<V> {
                                                             if !self.is_live(vgen) {
                                                                 return Ok(false);
                                                             }
-                                                            let peer_has_waiting = inner
-                                                                .has_explicit_waiting_owner_for_peer(
-                                                                    peer, &att_id,
+                                                            let peer_has_waiting = self
+                                                                .peer_has_any_live_waiting_owner(
+                                                                    inner, peer, &att_id,
                                                                 );
                                                             self.uploads
                                                                 .clear_server_completed_for_peer(
@@ -4275,7 +4253,7 @@ impl<V: VaultStore> Engine<V> {
             false
         };
         let peer_has_waiting = peer_has_live_waiting_upload
-            || inner.has_explicit_waiting_owner_for_peer(peer, &att_id);
+            || self.peer_has_any_live_waiting_owner(inner, peer, &att_id);
         let forget_now = if peer_has_live_waiting_upload {
             false
         } else if same_peer_live {
@@ -5160,7 +5138,14 @@ impl<V: VaultStore> Engine<V> {
                             !pending.has_started_state()
                                 && inner.has_live_waiting_owner_for_upload(peer, &id, &pending)
                         }
-                        Ok(None) | Err(crate::vault::Error::Corrupt(_)) => false,
+                        Ok(None) | Err(crate::vault::Error::Corrupt(_)) => inner
+                            .vault
+                            .tracked_upload_checkpoints(Some(peer))
+                            .iter()
+                            .any(|cp| {
+                                cp.id.as_slice() == id.as_slice()
+                                    && inner.has_live_waiting_owner_for_checkpoint(peer, cp, &id)
+                            }),
                         Err(e) => return Err(describe(&e)),
                     }
                 } else {
@@ -5246,7 +5231,7 @@ impl<V: VaultStore> Engine<V> {
             // clearing, and UI eviction to `(peer, id)` unless confirmed global relay deletion
             // already occurred.
             let peer_has_live_waiting = peer_has_live_waiting_upload
-                || inner.has_explicit_waiting_owner_for_peer(peer, &id);
+                || self.peer_has_any_live_waiting_owner(inner, peer, &id);
             if self.uploads.is_confirmed_deleted(&id) {
                 self.uploads.mark_non_waiting_cancelled(id);
                 self.uploads.clear_server_completed(&id);
@@ -10600,7 +10585,7 @@ impl<V: VaultStore> Engine<V> {
                 (false, false)
             };
             let peer_has_live_waiting = peer_has_live_waiting_upload
-                || inner.has_explicit_waiting_owner_for_peer(peer, &att_id);
+                || self.peer_has_any_live_waiting_owner(inner, peer, &att_id);
             if self.uploads.is_confirmed_deleted(&att_id) {
                 self.uploads.mark_non_waiting_cancelled(att_id);
                 self.uploads.clear_server_completed(&att_id);

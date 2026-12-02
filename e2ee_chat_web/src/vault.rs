@@ -3083,6 +3083,17 @@ impl Vault {
             .map_or(0, AttachmentChunks::count))
     }
 
+    /// Whether any peer in this vault has authenticated kept-chunk metadata referencing attachment
+    /// `id` (`R70-P2-8`), so relay-ID collision detection rejects reusing an ID with lingering kept
+    /// chunks even if its history row is missing or corrupt.
+    pub fn has_kept_chunks_for_id(&self, id: &[u8; 16]) -> bool {
+        self.peer_storage.borrow().values().any(|ps| {
+            ps.kept_chunks
+                .iter()
+                .any(|a| a.id.as_slice() == id.as_slice() && a.count() > 0)
+        })
+    }
+
     /// Keep `upload` in the chat with `peer`, replacing any previous copy, and bind its
     /// checkpoint and commit revision into `STATE` in the same transaction.
     pub async fn save_upload(&self, peer: &PublicKey, upload: &PendingUpload) -> Result<()> {

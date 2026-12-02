@@ -80,9 +80,23 @@ pub(super) type RefusedDeleteCredsHandle = Rc<RefCell<RefusedDeleteCredsMap>>;
 struct PendingCancelEntry {
     had_file: bool,
     non_waiting_only: bool,
+    /// Set whenever a non-waiting cancel is requested for `(peer, id)` so combining a waiting
+    /// cancel (`non_waiting_only == false`) with a non-waiting cancel (`non_waiting_only == true`)
+    /// preserves BOTH roles regardless of insertion order (`R70-P1-1`).
+    has_non_waiting: bool,
 }
 
-type PendingResumeFileKey = (PublicKey, [u8; 16], bool);
+/// Role and optional waiting-slot index tagging a pending resume file cached across transient
+/// `vault.upload` read failures (`R68-P1-6`, `R70-P1-3`): keeps started files isolated from
+/// waiting files AND prevents a file picked for a stale waiting card `Waiting(Some(old_widx))`
+/// from ever being consumed by a live waiting upload at `other_idx != old_widx`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum PendingResumeRole {
+    Started,
+    Waiting(Option<u64>),
+}
+
+type PendingResumeFileKey = (PublicKey, [u8; 16], PendingResumeRole);
 
 /// Credential + scope snapshot of a pending or in-flight relay delete job (`R49-P2-1`, `R50-P2-2`,
 /// `R50-P2-3`, `R68-P2-6`), used by `delete_inner` to pre-resolve fallback keys and durably persist
@@ -264,16 +278,13 @@ impl UploadRegistry {
             || self
                 .pending_resume_files
                 .borrow()
-                .contains_key(&(*peer, *id, true))
-            || self
-                .pending_resume_files
-                .borrow()
-                .contains_key(&(*peer, *id, false))
+                .keys()
+                .any(|(p, i, _)| p == peer && i == id)
     }
 
     /// Whether a file (verified or pending-resume) is currently cached specifically for the
     /// waiting (`is_waiting == true`) or started (`is_waiting == false`) upload role (`R68-P1-6`,
-    /// `R68-P2-2`).
+    /// `R68-P2-2`, `R70-P1-3`).
     pub(super) fn has_file_for_role(
         &self,
         peer: &PublicKey,
@@ -288,17 +299,51 @@ impl UploadRegistry {
                 || self
                     .pending_resume_files
                     .borrow()
-                    .contains_key(&(*peer, *id, true))
+                    .keys()
+                    .any(|(p, i, role)| {
+                        p == peer && i == id && matches!(role, PendingResumeRole::Waiting(_))
+                    })
         } else {
             self.files
                 .borrow()
                 .keys()
                 .any(|(p, i, kh)| p == peer && i == id && *kh != waiting_key_hash)
-                || self
-                    .pending_resume_files
-                    .borrow()
-                    .contains_key(&(*peer, *id, false))
+                || self.pending_resume_files.borrow().contains_key(&(
+                    *peer,
+                    *id,
+                    PendingResumeRole::Started,
+                ))
         }
+    }
+
+    /// Whether a waiting file (verified or pending-resume matching `history_index` or untyped
+    /// `Waiting(None)`) is currently cached for waiting slot `(peer, id, history_index)`
+    /// (`R70-P1-3`).
+    pub(super) fn has_file_for_waiting_slot(
+        &self,
+        peer: &PublicKey,
+        id: &[u8; 16],
+        history_index: u64,
+    ) -> bool {
+        let waiting_key_hash = super::attachment_key_hash(&[]);
+        let pr = self.pending_resume_files.borrow();
+        self.files
+            .borrow()
+            .contains_key(&(*peer, *id, waiting_key_hash))
+            || pr.contains_key(&(*peer, *id, PendingResumeRole::Waiting(Some(history_index))))
+            || pr.contains_key(&(*peer, *id, PendingResumeRole::Waiting(None)))
+    }
+
+    pub(super) fn insert_pending_resume_file_for_role(
+        &self,
+        peer: PublicKey,
+        id: [u8; 16],
+        role: PendingResumeRole,
+        file: ChunkSource,
+    ) {
+        self.pending_resume_files
+            .borrow_mut()
+            .insert((peer, id, role), file);
     }
 
     pub(super) fn insert_pending_resume_file(
@@ -308,21 +353,99 @@ impl UploadRegistry {
         is_waiting: bool,
         file: ChunkSource,
     ) {
-        self.pending_resume_files
-            .borrow_mut()
-            .insert((peer, id, is_waiting), file);
+        let role = if is_waiting {
+            PendingResumeRole::Waiting(None)
+        } else {
+            PendingResumeRole::Started
+        };
+        self.insert_pending_resume_file_for_role(peer, id, role, file);
     }
 
+    #[cfg(test)]
     pub(super) fn get_pending_resume_file(
         &self,
         peer: &PublicKey,
         id: &[u8; 16],
         is_waiting: bool,
     ) -> Option<ChunkSource> {
+        let role = if is_waiting {
+            PendingResumeRole::Waiting(None)
+        } else {
+            PendingResumeRole::Started
+        };
         self.pending_resume_files
             .borrow()
-            .get(&(*peer, *id, is_waiting))
+            .get(&(*peer, *id, role))
             .cloned()
+    }
+
+    /// Read a pending waiting resume file that belongs to `history_index` (exact
+    /// `Waiting(Some(history_index))` first, then untyped `Waiting(None)`), NEVER returning a
+    /// handle cached for a different waiting slot (`R70-P1-3`).
+    pub(super) fn get_waiting_pending_resume_file(
+        &self,
+        peer: &PublicKey,
+        id: &[u8; 16],
+        history_index: u64,
+    ) -> Option<ChunkSource> {
+        let pr = self.pending_resume_files.borrow();
+        pr.get(&(*peer, *id, PendingResumeRole::Waiting(Some(history_index))))
+            .or_else(|| pr.get(&(*peer, *id, PendingResumeRole::Waiting(None))))
+            .cloned()
+    }
+
+    /// Take a pending waiting resume file that belongs to `history_index` (exact
+    /// `Waiting(Some(history_index))` first, then untyped `Waiting(None)`), NEVER consuming a
+    /// handle cached for a different waiting slot (`R70-P1-3`).
+    pub(super) fn take_waiting_pending_resume_file(
+        &self,
+        peer: &PublicKey,
+        id: &[u8; 16],
+        history_index: u64,
+    ) -> Option<ChunkSource> {
+        let mut pr = self.pending_resume_files.borrow_mut();
+        pr.remove(&(*peer, *id, PendingResumeRole::Waiting(Some(history_index))))
+            .or_else(|| pr.remove(&(*peer, *id, PendingResumeRole::Waiting(None))))
+    }
+
+    pub(super) fn take_pending_resume_file_for_role(
+        &self,
+        peer: &PublicKey,
+        id: &[u8; 16],
+        role: PendingResumeRole,
+    ) -> Option<ChunkSource> {
+        self.pending_resume_files
+            .borrow_mut()
+            .remove(&(*peer, *id, role))
+    }
+
+    pub(super) fn take_all_waiting_pending_resume_files(
+        &self,
+        peer: &PublicKey,
+        id: &[u8; 16],
+    ) -> Vec<(Option<u64>, ChunkSource)> {
+        let mut pr = self.pending_resume_files.borrow_mut();
+        let keys: Vec<(PendingResumeFileKey, Option<u64>)> = pr
+            .keys()
+            .filter_map(|&k| {
+                let (p, i, role) = k;
+                if p == *peer && i == *id {
+                    match role {
+                        PendingResumeRole::Waiting(widx) => Some((k, widx)),
+                        PendingResumeRole::Started => None,
+                    }
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let mut taken = Vec::with_capacity(keys.len());
+        for (k, widx) in keys {
+            if let Some(file) = pr.remove(&k) {
+                taken.push((widx, file));
+            }
+        }
+        taken
     }
 
     pub(super) fn take_pending_resume_file(
@@ -331,9 +454,23 @@ impl UploadRegistry {
         id: &[u8; 16],
         is_waiting: bool,
     ) -> Option<ChunkSource> {
+        let role = if is_waiting {
+            PendingResumeRole::Waiting(None)
+        } else {
+            PendingResumeRole::Started
+        };
+        self.take_pending_resume_file_for_role(peer, id, role)
+    }
+
+    pub(super) fn remove_pending_resume_file_for_role(
+        &self,
+        peer: &PublicKey,
+        id: &[u8; 16],
+        role: PendingResumeRole,
+    ) {
         self.pending_resume_files
             .borrow_mut()
-            .remove(&(*peer, *id, is_waiting))
+            .remove(&(*peer, *id, role));
     }
 
     pub(super) fn remove_pending_resume_file(
@@ -342,9 +479,19 @@ impl UploadRegistry {
         id: &[u8; 16],
         is_waiting: bool,
     ) {
-        self.pending_resume_files
-            .borrow_mut()
-            .remove(&(*peer, *id, is_waiting));
+        if is_waiting {
+            self.pending_resume_files
+                .borrow_mut()
+                .retain(|(p, i, role), _| {
+                    !(p == peer && i == id && matches!(role, PendingResumeRole::Waiting(_)))
+                });
+        } else {
+            self.pending_resume_files.borrow_mut().remove(&(
+                *peer,
+                *id,
+                PendingResumeRole::Started,
+            ));
+        }
     }
 
     #[cfg(test)]
@@ -387,18 +534,16 @@ impl UploadRegistry {
             .retain(|(p, i, kh), _| !(p == peer && i == id && *kh != waiting_key_hash));
         self.pending_resume_files
             .borrow_mut()
-            .remove(&(*peer, *id, false));
+            .remove(&(*peer, *id, PendingResumeRole::Started));
     }
 
     pub(super) fn remove_attachment_files(&self, peer: &PublicKey, id: &[u8; 16]) {
         self.files
             .borrow_mut()
             .retain(|(p, i, _), _| !(p == peer && i == id));
-        {
-            let mut pr = self.pending_resume_files.borrow_mut();
-            pr.remove(&(*peer, *id, false));
-            pr.remove(&(*peer, *id, true));
-        }
+        self.pending_resume_files
+            .borrow_mut()
+            .retain(|(p, i, _), _| !(p == peer && i == id));
         // R35-P3-1: Once no local plaintext file handle remains for `(peer, id)`, it can no longer
         // auto-resume after sign-in; clear any stale `paused_for_sign_in` marker immediately.
         self.paused_for_sign_in
@@ -481,6 +626,23 @@ impl UploadRegistry {
             .contains(&(*peer, *id))
     }
 
+    /// Whether ANY non-waiting cancellation marker (global `non_waiting_cancelled` /
+    /// `confirmed_deleted_ids`, peer-scoped `peer_non_waiting_cancelled`, or a `non_waiting_only`
+    /// pending cancel) is active for `(peer, id)` (`R70-P1-1`).
+    pub(super) fn has_non_waiting_cancel_for_peer(&self, peer: &PublicKey, id: &[u8; 16]) -> bool {
+        self.non_waiting_cancelled.borrow().contains(id)
+            || self.confirmed_deleted_ids.borrow().contains(id)
+            || self
+                .peer_non_waiting_cancelled
+                .borrow()
+                .contains(&(*peer, *id))
+            || self
+                .pending_cancellations
+                .borrow()
+                .get(&(*peer, *id))
+                .is_some_and(|e| e.non_waiting_only || e.has_non_waiting)
+    }
+
     pub(super) fn mark_peer_non_waiting_cancelled(&self, peer: PublicKey, id: [u8; 16]) {
         self.peer_non_waiting_cancelled
             .borrow_mut()
@@ -490,7 +652,7 @@ impl UploadRegistry {
             .retain(|(p, i)| !(p == &peer && i == &id));
         self.pending_resume_files
             .borrow_mut()
-            .remove(&(peer, id, false));
+            .remove(&(peer, id, PendingResumeRole::Started));
     }
 
     pub(super) fn mark_peer_cancelled(&self, peer: PublicKey, id: [u8; 16]) {
@@ -583,7 +745,7 @@ impl UploadRegistry {
             .retain(|(_, i)| i != &id);
         self.pending_resume_files
             .borrow_mut()
-            .retain(|(_, i, is_waiting), _| !(i == &id && !*is_waiting));
+            .retain(|(_, i, role), _| !(i == &id && matches!(role, PendingResumeRole::Started)));
     }
 
     pub(super) fn insert_pending_cancel_rollback(
@@ -674,7 +836,9 @@ impl UploadRegistry {
         let mut map = self.pending_cancellations.borrow_mut();
         match map.get_mut(&(peer, id)) {
             Some(entry) => {
-                if !non_waiting_only {
+                if non_waiting_only {
+                    entry.has_non_waiting = true;
+                } else {
                     entry.had_file |= had_file;
                     entry.non_waiting_only = false;
                 }
@@ -685,6 +849,7 @@ impl UploadRegistry {
                     PendingCancelEntry {
                         had_file: !non_waiting_only && had_file,
                         non_waiting_only,
+                        has_non_waiting: non_waiting_only,
                     },
                 );
             }
@@ -703,6 +868,9 @@ impl UploadRegistry {
             .get_mut(&(*peer, *id))
         {
             entry.non_waiting_only = non_waiting_only;
+            if non_waiting_only {
+                entry.has_non_waiting = true;
+            }
         }
     }
 
@@ -761,8 +929,12 @@ impl UploadRegistry {
 
     pub(super) fn remove_non_waiting_pending_cancel(&self, peer: &PublicKey, id: &[u8; 16]) {
         let mut map = self.pending_cancellations.borrow_mut();
-        if map.get(&(*peer, *id)).is_some_and(|e| e.non_waiting_only) {
-            map.remove(&(*peer, *id));
+        if let Some(entry) = map.get_mut(&(*peer, *id)) {
+            if entry.non_waiting_only {
+                map.remove(&(*peer, *id));
+            } else {
+                entry.has_non_waiting = false;
+            }
         }
     }
 
@@ -1043,7 +1215,7 @@ impl UploadRegistry {
             .retain(|(_, i)| i != &id);
         self.pending_resume_files
             .borrow_mut()
-            .retain(|(_, i, is_waiting), _| !(i == &id && !*is_waiting));
+            .retain(|(_, i, role), _| !(i == &id && matches!(role, PendingResumeRole::Started)));
         self.clear_server_completed(&id);
         self.upgrade_pending_server_deletes_for_confirmed_deleted(&id);
     }
@@ -1149,7 +1321,9 @@ impl UploadRegistry {
                 .pending_resume_files
                 .borrow()
                 .keys()
-                .any(|(p, i, is_w)| i == id && !(is_excl(p) && *is_w))
+                .any(|(p, i, role)| {
+                    i == id && !(is_excl(p) && matches!(role, PendingResumeRole::Waiting(_)))
+                })
             || self
                 .cancelled_waiting_slots
                 .borrow()

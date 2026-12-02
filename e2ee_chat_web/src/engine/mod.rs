@@ -544,11 +544,57 @@ pub(super) struct Inner<V = Vault> {
     /// unsealing until the push result commits or fails.
     in_flight_push: HashMap<PublicKey, InFlightPush>,
     /// Vault-session-wide attachment-ID index across all live and isolated contacts' history
-    /// entries and unsealed legacy outbox records (`R69-P1-2`, `R69-P2-9`). Populated lazily once
-    /// per unlocked session (left `None` on transient IDB errors) and updated incrementally on
-    /// every committed `save_with` / `promote_upload_with` / `forget_peer` so relay-assigned
-    /// upload-ID collision checks run in `O(1)` without rescanning full peer history.
-    history_attachment_ids: Option<HashMap<PublicKey, HashSet<[u8; 16]>>>,
+    /// entries and unsealed legacy outbox records (`R69-P1-2`, `R69-P2-9`, `R70-P3-2`). Populated
+    /// lazily once per unlocked session (left `None` on transient IDB errors) and updated
+    /// incrementally on every committed `save_with` / `promote_upload_with` / `forget_peer` with a
+    /// global refcount map so relay-assigned upload-ID collision lookups run in true `O(1)`.
+    history_attachment_ids: Option<HistoryAttachmentIdIndex>,
+}
+
+/// Companion per-peer and global-refcount index of persisted attachment IDs (`R70-P3-2`) so
+/// collision probes are `O(1)` regardless of contact count while `forget_peer` removes exactly the
+/// deleted peer's references.
+#[derive(Default)]
+pub(super) struct HistoryAttachmentIdIndex {
+    by_peer: HashMap<PublicKey, HashSet<[u8; 16]>>,
+    counts: HashMap<[u8; 16], usize>,
+}
+
+impl HistoryAttachmentIdIndex {
+    fn insert(&mut self, peer: PublicKey, id: [u8; 16]) {
+        if self.by_peer.entry(peer).or_default().insert(id) {
+            *self.counts.entry(id).or_insert(0) += 1;
+        }
+    }
+
+    fn insert_peer_set(&mut self, peer: PublicKey, ids: HashSet<[u8; 16]>) {
+        if ids.is_empty() {
+            return;
+        }
+        for id in ids {
+            self.insert(peer, id);
+        }
+    }
+
+    fn remove_peer(&mut self, peer: &PublicKey) {
+        if let Some(ids) = self.by_peer.remove(peer) {
+            for id in ids {
+                if let std::collections::hash_map::Entry::Occupied(mut entry) =
+                    self.counts.entry(id)
+                {
+                    let count = entry.get_mut();
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        entry.remove();
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn contains(&self, id: &[u8; 16]) -> bool {
+        self.counts.contains_key(id)
+    }
 }
 
 /// Which server RPC surface produced a protocol error, controlling whether `Unimplemented`
@@ -2088,6 +2134,8 @@ impl Engine<Vault> {
                                             cp_id,
                                             attachment_key_hash(&[]),
                                         ));
+                                        self.uploads
+                                            .remove_pending_resume_file(&cp_peer, &cp_id, true);
                                         self.ui.uploads.update(|uploads| {
                                             uploads.retain(|u| {
                                                 !(u.peer == cp_peer
@@ -2377,7 +2425,7 @@ impl Engine<Vault> {
                     // R61-P1-2: Preserve orphan checkpoint/upload record while ANY unconfirmed
                     // durable tag-25 delete still awaits Sync Loop 2.
                     let peer_has_waiting =
-                        inner.has_explicit_waiting_owner_for_peer(&cp_peer, &cp_id);
+                        self.peer_has_any_live_waiting_owner(&inner, &cp_peer, &cp_id);
                     let keep_for_durable = !self.uploads.is_confirmed_deleted(&cp_id)
                         && inner.has_any_durable_pending_attachment_delete(&cp_peer, &cp_id);
                     if keep_for_durable {
@@ -2581,8 +2629,14 @@ impl Engine<Vault> {
                             report.confirmed_deleted_ids.insert(del_id);
                             runtime::upgrade_job_for_confirmed_deleted(&mut job);
                         } else {
-                            // R67-P1-8: Fold earlier `Protocol` refusals in `report` BEFORE
-                            // checking `should_skip_relay_rpc` or `try_begin_server_delete`.
+                            // R67-P1-8 + R70-P2-2: Refresh live `refused_delete_creds` per item
+                            // BEFORE folding refusals and checking `should_skip_relay_rpc` or
+                            // `try_begin_server_delete`.
+                            let (live_rk, live_rt) =
+                                engine.uploads.refused_delete_creds_for_id(&del_id);
+                            if !live_rk.is_empty() || !live_rt.is_empty() {
+                                report.record_refused(del_id, &live_rk, &live_rt);
+                            }
                             attachments::apply_report_refusals_to_job(&mut job, &report);
                             if !job.kind.is_local_only() {
                                 if job.kind.is_conditional()
@@ -2779,6 +2833,80 @@ impl Engine<Vault> {
 }
 
 impl<V: VaultStore> Engine<V> {
+    /// Whether `peer` currently owns ANY live client-local `UPLOAD_STATE_WAITING` upload for `id`
+    /// (`R70-P2-9`): explicit `awaits_upload` outbox row (live or isolated), tracked waiting/state-0
+    /// checkpoint with live owner, or displayed waiting UI card with live owner (covering legacy
+    /// empty-ID waiting uploads even when a checkpoint is missing or corrupt).
+    pub(super) fn peer_has_any_live_waiting_owner(
+        &self,
+        inner: &Inner<impl VaultStore>,
+        peer: &PublicKey,
+        id: &[u8; 16],
+    ) -> bool {
+        inner.has_explicit_waiting_owner_for_peer(peer, id)
+            || inner
+                .vault
+                .tracked_upload_checkpoints(Some(peer))
+                .iter()
+                .any(|cp| {
+                    cp.id.as_slice() == id.as_slice()
+                        && inner.has_live_waiting_owner_for_checkpoint(peer, cp, id)
+                })
+            || self.ui.uploads.with_untracked(|uploads| {
+                uploads.iter().any(|u| {
+                    u.peer == *peer
+                        && u.id == *id
+                        && u.waiting_history_index.is_some()
+                        && inner.has_live_waiting_owner_for_card(peer, id, u.waiting_history_index)
+                })
+            })
+    }
+
+    /// Whether `peer` currently owns a live waiting upload for `id` at ANY slot other than
+    /// `exclude_widx` (`R70-P1-2`, `R70-P2-1`), so settling or cancelling a stale waiting card at
+    /// `exclude_widx` never strips shared waiting files, checkpoints, or cards belonging to another
+    /// live waiting slot.
+    pub(super) fn peer_has_any_live_waiting_owner_other_than(
+        &self,
+        inner: &Inner<impl VaultStore>,
+        peer: &PublicKey,
+        id: &[u8; 16],
+        exclude_widx: u64,
+    ) -> bool {
+        inner.contacts.iter().any(|c| {
+            c.peer == *peer
+                && c.state.outbox.iter().any(|o| {
+                    !o.non_attachment
+                        && o.awaits_upload
+                        && o.attachment_id.as_slice() == id.as_slice()
+                        && o.history_index != exclude_widx
+                })
+        }) || inner.isolated_contacts.iter().any(|iso| {
+            iso.peer.as_slice() == peer.as_slice()
+                && iso.outbox.iter().any(|o| {
+                    !o.non_attachment
+                        && o.awaits_upload
+                        && o.attachment_id.as_slice() == id.as_slice()
+                        && o.history_index != exclude_widx
+                })
+        }) || inner
+            .vault
+            .tracked_upload_checkpoints(Some(peer))
+            .iter()
+            .any(|cp| {
+                cp.id.as_slice() == id.as_slice()
+                    && cp.history_index != exclude_widx
+                    && inner.has_live_waiting_owner_for_checkpoint(peer, cp, id)
+            })
+            || self.ui.uploads.with_untracked(|uploads| {
+                uploads.iter().any(|u| {
+                    u.peer == *peer
+                        && u.id == *id
+                        && matches!(u.waiting_history_index, Some(w) if w != exclude_widx)
+                        && inner.has_live_waiting_owner_for_card(peer, id, u.waiting_history_index)
+                })
+            })
+    }
     /// Retry restoring paused upload cards (both started and waiting) and settling orphaned
     /// upload checkpoints after a transient `vault.uploads(None)` failure during unlock
     /// (`R16-P2-10`). Acquires `Engine::inner` only for card restoration and `peer_flush_lock` ->
@@ -2872,13 +3000,66 @@ impl<V: VaultStore> Engine<V> {
                     self.is_waiting_cancelled_for_peer(&peer, &id)
                 } else {
                     self.is_cancelled_for_peer(&peer, &id)
-                        || self.uploads.has_pending_server_delete(&peer, &id)
                 } {
                     present_uploads.insert((peer, id));
                     present_cards.insert(card_key);
                     continue;
                 }
                 let chunks = attachment::chunk_count(pending.size);
+                // R70-P3-1: When a non-waiting upload has a queued `pending_server_delete`, keep
+                // `present_uploads` and the queued delete job intact, but if the upload is already
+                // complete retire its zombie started UI card and `paused_for_sign_in` marker
+                // instead of leaving them visible until the delete retry finishes.
+                if !is_waiting && self.uploads.has_pending_server_delete(&peer, &id) {
+                    present_uploads.insert((peer, id));
+                    let completed = if pending.has_started_state() {
+                        if self.uploads.is_server_completed(&id)
+                            || u64::from(pending.uploaded) >= chunks
+                        {
+                            true
+                        } else {
+                            match inner.vault.chunks_kept(&peer, &pending.id).await {
+                                _ if !self.is_live(vgen) => return Ok(()),
+                                Ok(n) => u64::from(n) >= chunks,
+                                Err(_) => false,
+                            }
+                        }
+                    } else {
+                        false
+                    };
+                    if completed {
+                        self.uploads.clear_paused_for_sign_in(&peer, &id);
+                        let has_live_ref = match Box::pin(
+                            inner.has_same_peer_live_outgoing_attachment_ref(&peer, &[], &id),
+                        )
+                        .await
+                        {
+                            _ if !self.is_live(vgen) => return Ok(()),
+                            Ok(has) => has,
+                            Err(_) => true,
+                        };
+                        if has_live_ref {
+                            self.uploads.remove_non_waiting_files_for_id(&peer, &id);
+                        } else if self.peer_has_any_live_waiting_owner(inner, &peer, &id) {
+                            self.remove_non_waiting_attachment_caches(&peer, &id);
+                        } else {
+                            self.remove_attachment_caches(&peer, &id);
+                        }
+                        self.reconcile_waiting_upload_flags(inner);
+                        if self.is_live(vgen) {
+                            self.ui.uploads.update(|uploads| {
+                                uploads.retain(|upload| {
+                                    !(upload.peer == peer
+                                        && upload.id == id
+                                        && upload.waiting_history_index.is_none())
+                                })
+                            });
+                        }
+                    } else {
+                        present_cards.insert(card_key);
+                    }
+                    continue;
+                }
                 // R63-P1-2 + R64-P3-1 + R67-P1-3: Complete durable `forget_only` erasure
                 // atomically for dead started uploads while preserving any live
                 // `UPLOAD_STATE_WAITING` upload currently owned by an `awaits_upload` outbox row.
@@ -3002,7 +3183,7 @@ impl<V: VaultStore> Engine<V> {
                                 })
                             };
                             let peer_has_waiting =
-                                inner.has_explicit_waiting_owner_for_peer(&peer, &id);
+                                self.peer_has_any_live_waiting_owner(inner, &peer, &id);
                             self.uploads.clear_server_completed_for_peer(&peer, &id);
                             self.uploads.clear_paused_for_sign_in(&peer, &id);
                             if peer_has_waiting {
@@ -3133,7 +3314,7 @@ impl<V: VaultStore> Engine<V> {
                         // scoping both `clear_server_completed` and UI card removal to `(peer, id)`
                         // so another live peer's completion/card for `id` stays intact.
                         let peer_has_waiting =
-                            inner.has_explicit_waiting_owner_for_peer(&peer, &id);
+                            self.peer_has_any_live_waiting_owner(inner, &peer, &id);
                         self.uploads.clear_server_completed_for_peer(&peer, &id);
                         self.uploads.clear_paused_for_sign_in(&peer, &id);
                         if peer_has_waiting {
@@ -3269,21 +3450,32 @@ impl<V: VaultStore> Engine<V> {
                                     })
                             });
                         if has_other_live_waiting {
+                            if let Some(widx) = stale_widx {
+                                self.uploads.remove_pending_resume_file_for_role(
+                                    &stale_peer,
+                                    &stale_id,
+                                    runtime::PendingResumeRole::Waiting(Some(widx)),
+                                );
+                            }
                             continue;
                         }
-                        let has_live_ref = present_cards.contains(&(stale_peer, stale_id, None))
-                            || match Box::pin(inner.has_same_peer_live_outgoing_attachment_ref(
-                                &stale_peer,
-                                &[],
-                                &stale_id,
-                            ))
-                            .await
-                            {
-                                _ if !self.is_live(vgen) => return Ok(()),
-                                Ok(has) => has,
-                                Err(_) => true,
-                            };
-                        if has_live_ref {
+                        let Some(has_started_sibling) =
+                            (if present_cards.contains(&(stale_peer, stale_id, None)) {
+                                Some(true)
+                            } else {
+                                self.has_started_sibling_for_waiting_cleanup(
+                                    vgen,
+                                    inner,
+                                    &stale_peer,
+                                    &stale_id,
+                                    false,
+                                )
+                                .await
+                            })
+                        else {
+                            return Ok(());
+                        };
+                        if has_started_sibling {
                             self.uploads.remove_file(&(
                                 stale_peer,
                                 stale_id,
@@ -3686,6 +3878,8 @@ impl<V: VaultStore> Engine<V> {
                                             cp_id,
                                             attachment_key_hash(&[]),
                                         ));
+                                        self.uploads
+                                            .remove_pending_resume_file(&cp_peer, &cp_id, true);
                                         self.ui.uploads.update(|uploads| {
                                             uploads.retain(|u| {
                                                 !(u.peer == cp_peer
@@ -4075,8 +4269,13 @@ impl<V: VaultStore> Engine<V> {
                 report.confirmed_deleted_ids.insert(del_id);
                 runtime::upgrade_job_for_confirmed_deleted(&mut job);
             } else {
-                // R67-P1-8: Fold earlier `Protocol` refusals in `report` BEFORE checking
-                // `should_skip_relay_rpc`, `start_running`, or `try_begin_server_delete`.
+                // R67-P1-8 + R70-P2-2: Refresh live `refused_delete_creds` per item BEFORE folding
+                // refusals and checking `should_skip_relay_rpc`, `start_running`, or
+                // `try_begin_server_delete`.
+                let (live_rk, live_rt) = self.uploads.refused_delete_creds_for_id(&del_id);
+                if !live_rk.is_empty() || !live_rt.is_empty() {
+                    report.record_refused(del_id, &live_rk, &live_rt);
+                }
                 attachments::apply_report_refusals_to_job(&mut job, report);
                 if !job.kind.is_local_only() {
                     if job.kind.is_conditional()
@@ -6145,12 +6344,12 @@ impl<V: VaultStore> Engine<V> {
                 } else if waiting_only_upload_ids.contains(&cancel_id)
                     && !self
                         .uploads
-                        .is_pending_cancel_non_waiting_only(&peer, &cancel_id)
+                        .has_non_waiting_cancel_for_peer(&peer, &cancel_id)
                 {
-                    // R57-P2-6 + R69-P2-11: Positively identified waiting-only upload — settle
-                    // locally without calling `resolve_delete_pointer` (which could borrow an
-                    // older sent attachment's delete key sharing the same client ID), unless the
-                    // pending cancel explicitly targeted a non-waiting upload (`non_waiting_only`).
+                    // R57-P2-6 + R69-P2-11 + R70-P1-1: Positively identified waiting-only upload —
+                    // settle locally without calling `resolve_delete_pointer` (which could borrow
+                    // an older sent attachment's delete key sharing the same client ID), unless
+                    // ANY non-waiting cancellation marker is active for `(peer, cancel_id)`.
                     continue;
                 }
                 if unfinished_ids.contains(&cancel_id) || completed_delete_ids.contains(&cancel_id)
@@ -8156,6 +8355,7 @@ pub(crate) trait VaultStore: 'static {
         index: u32,
     ) -> crate::vault::Result<Option<Vec<u8>>>;
     async fn chunks_kept(&self, peer: &PublicKey, id: &[u8]) -> crate::vault::Result<u32>;
+    fn has_kept_chunks_for_id(&self, id: &[u8; 16]) -> bool;
     async fn save_upload(
         &self,
         peer: &PublicKey,
@@ -8258,6 +8458,9 @@ impl VaultStore for Vault {
     }
     async fn chunks_kept(&self, peer: &PublicKey, id: &[u8]) -> crate::vault::Result<u32> {
         Vault::chunks_kept(self, peer, id).await
+    }
+    fn has_kept_chunks_for_id(&self, id: &[u8; 16]) -> bool {
+        Vault::has_kept_chunks_for_id(self, id)
     }
     async fn save_upload(
         &self,
@@ -8423,7 +8626,7 @@ impl<V: VaultStore> Inner<V> {
         self.deferred_envelopes = deferred.envelopes;
         self.record_persisted_attachment_ids(&[], &[], Some(peer));
         if let Some(index) = self.history_attachment_ids.as_mut() {
-            index.remove(peer);
+            index.remove_peer(peer);
         }
         self.finish_state_save(state.pending_inbox_acks);
         self.saved_late.extend(
@@ -10730,7 +10933,7 @@ impl<V: VaultStore> Inner<V> {
                 .tracked_upload_checkpoints(Some(peer))
                 .into_iter()
                 .filter_map(|cp| {
-                    if cp.upload_state == crate::vault::UPLOAD_STATE_WAITING
+                    if matches!(cp.upload_state, crate::vault::UPLOAD_STATE_WAITING | 0)
                         && cp.history_index == idx
                         && cp.id.as_slice() != id.as_slice()
                     {
@@ -10823,7 +11026,9 @@ impl<V: VaultStore> Inner<V> {
                     }
                 };
                 let this_readable_matches = match self.vault.upload(peer, id).await {
-                    Ok(Some(this_p)) if !this_p.has_started_state() => {
+                    Ok(Some(this_p))
+                        if !this_p.has_started_state() && this_p.history_index == idx =>
+                    {
                         pending_matches_slot(&this_p)
                     }
                     Ok(_) | Err(crate::vault::Error::Corrupt(_)) => false,
@@ -11893,7 +12098,7 @@ impl<V: VaultStore> Inner<V> {
                 entry.content.as_ref().and_then(|c| c.kind.as_ref())
                 && let Ok(id) = <[u8; 16]>::try_from(ptr.id.as_slice())
             {
-                index.entry(*peer).or_default().insert(id);
+                index.insert(*peer, id);
             }
         }
         for (peer, _, rec_opt) in self.unsaved_outbox.iter().chain(outgoing.iter()) {
@@ -11907,7 +12112,7 @@ impl<V: VaultStore> Inner<V> {
                 if let Some(Kind::Attachment(ptr)) = kind.as_ref().and_then(|k| k.as_ref())
                     && let Ok(id) = <[u8; 16]>::try_from(ptr.id.as_slice())
                 {
-                    index.entry(*peer).or_default().insert(id);
+                    index.insert(*peer, id);
                 }
             }
         }
@@ -11943,7 +12148,7 @@ impl<V: VaultStore> Inner<V> {
     /// `None` if ANY transient IDB error occurs so callers never rely on a partial index.
     pub(super) async fn ensure_history_attachment_ids_index(
         &mut self,
-    ) -> crate::vault::Result<&HashMap<PublicKey, HashSet<[u8; 16]>>> {
+    ) -> crate::vault::Result<&HistoryAttachmentIdIndex> {
         if self.history_attachment_ids.is_none() {
             let mut peers: Vec<PublicKey> = self.contacts.iter().map(|c| c.peer).collect();
             for iso in &self.isolated_contacts {
@@ -11953,7 +12158,7 @@ impl<V: VaultStore> Inner<V> {
                     peers.push(p);
                 }
             }
-            let mut index: HashMap<PublicKey, HashSet<[u8; 16]>> = HashMap::new();
+            let mut index = HistoryAttachmentIdIndex::default();
             for peer in peers {
                 let mut ids: HashSet<[u8; 16]> = HashSet::new();
                 let mut end = self.history_scan_bound(&peer);
@@ -12043,7 +12248,7 @@ impl<V: VaultStore> Inner<V> {
                     }
                 }
                 if !ids.is_empty() {
-                    index.insert(peer, ids);
+                    index.insert_peer_set(peer, ids);
                 }
             }
             self.history_attachment_ids = Some(index);
@@ -13669,13 +13874,47 @@ async fn run_deleted_peer_server_deletes_with_refused<V: VaultStore>(
                 only_if_incomplete = false;
             }
         }
-        let res = if only_if_incomplete {
-            upload.cancel_if_incomplete(&attachments).await
+        // R70-P2-2: Re-merge live `refused_delete_creds` after any `harvest_peerless_delete_state`
+        // `.await` and skip the primary RPC immediately if `upload.token()` was already
+        // permanently `Protocol`-refused in this vault session.
+        if let Some((live_rk, live_rt)) = peerless_rt.refused_delete_creds.borrow().get(&id) {
+            for k in live_rk {
+                attachments::push_unique_delete_key(&mut seed_rejected_keys, k.clone());
+            }
+            for tok in live_rt {
+                attachments::push_unique_upload_token(&mut seed_rejected_tokens, tok.clone());
+            }
+        }
+        enum PeerlessUnfinishedPrimary {
+            Ok(bool),
+            NotFound,
+            ProtocolRefused(String),
+            OtherErr(session::Error),
+        }
+        let primary_outcome = if seed_rejected_tokens
+            .iter()
+            .any(|t| t.as_slice() == upload.token().as_slice())
+        {
+            PeerlessUnfinishedPrimary::ProtocolRefused(
+                "delete credential was previously refused by the server".into(),
+            )
         } else {
-            upload.cancel(&attachments).await.map(|()| true)
+            let res = if only_if_incomplete {
+                upload.cancel_if_incomplete(&attachments).await
+            } else {
+                upload.cancel(&attachments).await.map(|()| true)
+            };
+            match res {
+                Ok(deleted_on_server) => PeerlessUnfinishedPrimary::Ok(deleted_on_server),
+                Err(e) if e.kind() == ErrorKind::NotFound => PeerlessUnfinishedPrimary::NotFound,
+                Err(e) if e.is_server_refusal() && e.kind() == ErrorKind::Protocol => {
+                    PeerlessUnfinishedPrimary::ProtocolRefused(describe(&e))
+                }
+                Err(e) => PeerlessUnfinishedPrimary::OtherErr(e),
+            }
         };
-        match res {
-            Ok(deleted_on_server) => {
+        match primary_outcome {
+            PeerlessUnfinishedPrimary::Ok(deleted_on_server) => {
                 if deleted_on_server || only_if_incomplete {
                     clear_or_enqueue_peerless_drop_local(
                         &ui,
@@ -13689,7 +13928,7 @@ async fn run_deleted_peer_server_deletes_with_refused<V: VaultStore>(
                     .await;
                 }
             }
-            Err(e) if e.kind() == ErrorKind::NotFound => {
+            PeerlessUnfinishedPrimary::NotFound => {
                 clear_or_enqueue_peerless_drop_local(
                     &ui,
                     &inner_handle,
@@ -13701,7 +13940,7 @@ async fn run_deleted_peer_server_deletes_with_refused<V: VaultStore>(
                 )
                 .await;
             }
-            Err(e) if e.is_server_refusal() && e.kind() == ErrorKind::Protocol => {
+            PeerlessUnfinishedPrimary::ProtocolRefused(err_msg) => {
                 // R40-P2-4 + R41-P2-9 + R42-P2-11 + R43-P2-11 + R52-P2-1: Harvest untried tokens
                 // and keys from surviving tag-25 rows and participating live/isolated peers
                 // (upgrading `only_if_incomplete` if any row is unconditional), then try every
@@ -14000,12 +14239,11 @@ async fn run_deleted_peer_server_deletes_with_refused<V: VaultStore>(
                         );
                     }
                     ui.log(format!(
-                        "the server keeps what it has of {name} until it expires: {}",
-                        describe(&e)
+                        "the server keeps what it has of {name} until it expires: {err_msg}"
                     ));
                 }
             }
-            Err(e) => {
+            PeerlessUnfinishedPrimary::OtherErr(e) => {
                 if live.is_live() {
                     ui.log(format!(
                         "the server keeps what it has of {name} until it expires: {}",
@@ -14129,15 +14367,49 @@ async fn run_deleted_peer_server_deletes_with_refused<V: VaultStore>(
                 only_if_incomplete = false;
             }
         }
-        let res = if only_if_incomplete {
-            attachment::delete_if_incomplete(&attachments, &id, &key).await
+        // R70-P2-2: Re-merge live `refused_delete_creds` after any `harvest_peerless_delete_state`
+        // `.await` and skip the primary RPC immediately if `key` was already permanently
+        // `Protocol`-refused in this vault session.
+        if let Some((live_rk, live_rt)) = peerless_rt.refused_delete_creds.borrow().get(&id) {
+            for k in live_rk {
+                attachments::push_unique_delete_key(&mut seed_rejected_keys, k.clone());
+            }
+            for tok in live_rt {
+                attachments::push_unique_upload_token(&mut seed_rejected_tokens, tok.clone());
+            }
+        }
+        enum PeerlessCompletedPrimary {
+            Ok(bool),
+            NotFound,
+            ProtocolRefused(String),
+            OtherErr(session::Error),
+        }
+        let primary_outcome = if seed_rejected_keys
+            .iter()
+            .any(|k| k.as_slice() == key.as_slice())
+        {
+            PeerlessCompletedPrimary::ProtocolRefused(
+                "delete credential was previously refused by the server".into(),
+            )
         } else {
-            attachment::delete(&attachments, &id, &key)
-                .await
-                .map(|()| true)
+            let res = if only_if_incomplete {
+                attachment::delete_if_incomplete(&attachments, &id, &key).await
+            } else {
+                attachment::delete(&attachments, &id, &key)
+                    .await
+                    .map(|()| true)
+            };
+            match res {
+                Ok(deleted_on_server) => PeerlessCompletedPrimary::Ok(deleted_on_server),
+                Err(e) if e.kind() == ErrorKind::NotFound => PeerlessCompletedPrimary::NotFound,
+                Err(e) if e.is_server_refusal() && e.kind() == ErrorKind::Protocol => {
+                    PeerlessCompletedPrimary::ProtocolRefused(describe(&e))
+                }
+                Err(e) => PeerlessCompletedPrimary::OtherErr(e),
+            }
         };
-        match res {
-            Ok(deleted_on_server) => {
+        match primary_outcome {
+            PeerlessCompletedPrimary::Ok(deleted_on_server) => {
                 if deleted_on_server || only_if_incomplete {
                     clear_or_enqueue_peerless_drop_local(
                         &ui,
@@ -14151,7 +14423,7 @@ async fn run_deleted_peer_server_deletes_with_refused<V: VaultStore>(
                     .await;
                 }
             }
-            Err(e) if e.kind() == ErrorKind::NotFound => {
+            PeerlessCompletedPrimary::NotFound => {
                 clear_or_enqueue_peerless_drop_local(
                     &ui,
                     &inner_handle,
@@ -14163,7 +14435,7 @@ async fn run_deleted_peer_server_deletes_with_refused<V: VaultStore>(
                 )
                 .await;
             }
-            Err(e) if e.is_server_refusal() && e.kind() == ErrorKind::Protocol => {
+            PeerlessCompletedPrimary::ProtocolRefused(err_msg) => {
                 let (has_uncond, harvested_keys, harvested_tokens, harvest_read_err) =
                     harvest_peerless_delete_state(&inner_handle, &live, &peerless_rt, &id, true)
                         .await;
@@ -14447,12 +14719,11 @@ async fn run_deleted_peer_server_deletes_with_refused<V: VaultStore>(
                         );
                     }
                     ui.log(format!(
-                        "the server keeps what it has of {name} until it expires: {}",
-                        describe(&e)
+                        "the server keeps what it has of {name} until it expires: {err_msg}"
                     ));
                 }
             }
-            Err(e) => {
+            PeerlessCompletedPrimary::OtherErr(e) => {
                 if live.is_live() {
                     ui.log(format!(
                         "the server keeps what it has of {name} until it expires: {}",
