@@ -1695,18 +1695,26 @@ pub struct PendingUpload {
 
 impl PendingUpload {
     /// Whether its upload lifecycle state reached `STARTED` or `ANNOUNCED` (even if its upload
-    /// token was later emptied or corrupted, `R22-P2-9`).
+    /// token was later emptied or corrupted, `R22-P2-9`, or on a legacy `upload_state == 0` record
+    /// that already carries authenticated server credentials / announcement / chunk progress,
+    /// `R71-P1-2`).
     pub fn has_started_state(&self) -> bool {
         matches!(
             self.upload_state,
             UPLOAD_STATE_STARTED | UPLOAD_STATE_ANNOUNCED
-        )
+        ) || (self.upload_state == 0
+            && (!self.token.is_empty()
+                || !self.key.is_empty()
+                || self.announced
+                || self.encrypted > 0
+                || self.uploaded > 0))
     }
 
     /// Whether its upload lifecycle state reached `ANNOUNCED` (even if its upload token was later
-    /// emptied or corrupted, `R22-P2-9`).
+    /// emptied or corrupted, `R22-P2-9`, or on a legacy `upload_state == 0` record with
+    /// `announced == true`, `R71-P1-2`).
     pub fn has_announced_state(&self) -> bool {
-        self.upload_state == UPLOAD_STATE_ANNOUNCED
+        self.upload_state == UPLOAD_STATE_ANNOUNCED || (self.upload_state == 0 && self.announced)
     }
 
     /// Whether its upload started, so that the server has it, under its ID.
