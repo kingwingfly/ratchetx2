@@ -65,6 +65,8 @@ pub(super) type InFlightDetachedServerDeletesHandle =
 
 pub(super) type ServerCompletedHandle = Rc<RefCell<HashMap<[u8; 16], HashSet<PublicKey>>>>;
 
+pub(super) type PausedForSignInHandle = Rc<RefCell<Vec<(PublicKey, [u8; 16])>>>;
+
 /// Credential + scope snapshot of a pending or in-flight relay delete job (`R49-P2-1`, `R50-P2-2`,
 /// `R50-P2-3`), used by `delete_inner` to pre-resolve fallback keys and durably persist peerless
 /// tag-25 rows inside `forget_peer` even while `sync()` Loop 1 is concurrently awaiting RPCs.
@@ -103,6 +105,10 @@ pub(super) struct UploadRegistry {
     /// without marking the shared attachment ID globally cancelled and blocking Peer B's
     /// already-completed announcement.
     peer_cancelled: RefCell<HashSet<(PublicKey, [u8; 16])>>,
+    /// Peer-scoped non-waiting (started/server-blob) upload cancellations (`R67-P2-5`): cancels
+    /// started/non-waiting uploads on `(peer, id)` without affecting cross-peer siblings OR
+    /// same-peer `UPLOAD_STATE_WAITING` placeholders sharing `id`.
+    peer_non_waiting_cancelled: RefCell<HashSet<(PublicKey, [u8; 16])>>,
     /// Promoted uploads cancelled after promotion whose rollback transaction failed transiently.
     pending_cancel_rollbacks: RefCell<HashMap<(PublicKey, u64), PendingCancelRollback>>,
     /// Cancellations requested on this page whose local vault settlement failed transiently
@@ -140,7 +146,7 @@ pub(super) struct UploadRegistry {
     /// `ChunkSource` remains in memory, resumed automatically once sign-in succeeds (`R32-P2-4`),
     /// preserved in deterministic FIFO insertion order (`R35-P3-5`). Entries remain present until
     /// claimed by a caller acquiring `start_running` (`R35-P2-3`).
-    paused_for_sign_in: RefCell<Vec<(PublicKey, [u8; 16])>>,
+    paused_for_sign_in: PausedForSignInHandle,
     /// Single-flight guard preventing overlapping `resume_paused_for_sign_in_batch` workers on
     /// `wasm32` while markers remain in `paused_for_sign_in` (`R35-P2-3`).
     paused_sign_in_batch_running: Cell<bool>,
@@ -274,7 +280,6 @@ impl UploadRegistry {
         self.files
             .borrow_mut()
             .retain(|(p, i, kh), _| !(p == peer && i == id && *kh != waiting_key_hash));
-        self.pending_resume_files.borrow_mut().remove(&(*peer, *id));
     }
 
     pub(super) fn remove_attachment_files(&self, peer: &PublicKey, id: &[u8; 16]) {
@@ -335,16 +340,35 @@ impl UploadRegistry {
         self.server_completed.clone()
     }
 
+    pub(super) fn paused_for_sign_in_handle(&self) -> PausedForSignInHandle {
+        self.paused_for_sign_in.clone()
+    }
+
     pub(super) fn is_cancelled_for_peer(&self, peer: &PublicKey, id: &[u8; 16]) -> bool {
-        self.is_cancelled(id) || self.peer_cancelled.borrow().contains(&(*peer, *id))
+        self.is_cancelled(id)
+            || self.peer_cancelled.borrow().contains(&(*peer, *id))
+            || self
+                .peer_non_waiting_cancelled
+                .borrow()
+                .contains(&(*peer, *id))
     }
 
     /// Whether a client-local `UPLOAD_STATE_WAITING` placeholder upload for `(peer, id)` was
-    /// explicitly cancelled (`R66-P1-2`). Ignores `confirmed_deleted_ids` so confirming relay
-    /// deletion of a server-allocated blob sharing `id` NEVER cancels a surviving waiting upload
-    /// (which will allocate a fresh server ID upon promotion).
+    /// explicitly cancelled (`R66-P1-2`). Ignores `confirmed_deleted_ids`, `non_waiting_cancelled`,
+    /// and `peer_non_waiting_cancelled` so cancelling or confirming relay deletion of a
+    /// server-allocated blob sharing `id` NEVER cancels a surviving waiting upload (which will
+    /// allocate a fresh server ID upon promotion).
     pub(super) fn is_waiting_cancelled_for_peer(&self, peer: &PublicKey, id: &[u8; 16]) -> bool {
         self.cancelled.borrow().contains(id) || self.peer_cancelled.borrow().contains(&(*peer, *id))
+    }
+
+    pub(super) fn mark_peer_non_waiting_cancelled(&self, peer: PublicKey, id: [u8; 16]) {
+        self.peer_non_waiting_cancelled
+            .borrow_mut()
+            .insert((peer, id));
+        self.paused_for_sign_in
+            .borrow_mut()
+            .retain(|(p, i)| !(p == &peer && i == &id));
     }
 
     pub(super) fn mark_peer_cancelled(&self, peer: PublicKey, id: [u8; 16]) {
@@ -1160,6 +1184,7 @@ impl UploadRegistry {
                 | super::attachments::DetachedServerDeleteKind::DeleteCompletedIfIncomplete(key) => {
                     super::attachments::push_unique_delete_key(keys, key.clone());
                 }
+                super::attachments::DetachedServerDeleteKind::HarvestRecheck { .. } => {}
             }
             for tok in &job.fallback_upload_tokens {
                 super::attachments::push_unique_upload_token(tokens, tok.clone());
@@ -1264,6 +1289,7 @@ impl UploadRegistry {
         self.cancelled.borrow_mut().clear();
         self.non_waiting_cancelled.borrow_mut().clear();
         self.peer_cancelled.borrow_mut().clear();
+        self.peer_non_waiting_cancelled.borrow_mut().clear();
         self.pending_cancel_rollbacks.borrow_mut().clear();
         self.pending_cancellations.borrow_mut().clear();
         self.server_completed.borrow_mut().clear();
@@ -1419,6 +1445,7 @@ fn extract_peeked_detached_server_delete(job: &DetachedServerDelete) -> PeekedPe
             super::attachments::push_unique_delete_key(&mut keys, k.clone());
             true
         }
+        DetachedServerDeleteKind::HarvestRecheck { only_if_incomplete } => *only_if_incomplete,
     };
     for k in &job.fallback_delete_keys {
         super::attachments::push_unique_delete_key(&mut keys, k.clone());
@@ -1482,11 +1509,13 @@ pub(super) fn upgrade_pending_server_deletes_in(
 pub(super) fn record_confirmed_deleted_in(
     confirmed_deleted_ids: &RefCell<HashSet<[u8; 16]>>,
     _cancelled: &RefCell<HashSet<[u8; 16]>>,
+    paused_for_sign_in: &RefCell<Vec<(PublicKey, [u8; 16])>>,
     server_completed: &RefCell<HashMap<[u8; 16], HashSet<PublicKey>>>,
     pending_server_deletes: &RefCell<HashMap<(PublicKey, [u8; 16]), ServerDeleteJob>>,
     id: [u8; 16],
 ) {
     confirmed_deleted_ids.borrow_mut().insert(id);
+    paused_for_sign_in.borrow_mut().retain(|(_, i)| i != &id);
     server_completed.borrow_mut().remove(&id);
     upgrade_pending_server_deletes_in(pending_server_deletes, &id);
 }
@@ -1743,13 +1772,14 @@ pub(super) fn insert_detached_server_delete_into(
     let mut borrowed = map.borrow_mut();
     let mut rejected_keys = std::mem::take(&mut job.pre_rejected_keys);
     let mut rejected_tokens = std::mem::take(&mut job.pre_rejected_upload_tokens);
+    let mut preserve_harvest_recheck =
+        matches!(job.kind, DetachedServerDeleteKind::HarvestRecheck { .. });
+    let mut any_unconditional = !job.kind.is_conditional();
     if let Some(prev) = borrowed.remove(&job.id) {
-        let prev_unconditional = matches!(
-            prev.kind,
-            DetachedServerDeleteKind::CancelUpload(_)
-                | DetachedServerDeleteKind::CancelUploadToken(_)
-                | DetachedServerDeleteKind::DeleteCompleted(_)
-        );
+        let prev_unconditional = !prev.kind.is_conditional();
+        any_unconditional |= prev_unconditional;
+        preserve_harvest_recheck |=
+            matches!(prev.kind, DetachedServerDeleteKind::HarvestRecheck { .. });
         if prev_unconditional {
             job.kind = match job.kind {
                 DetachedServerDeleteKind::CancelUploadIfIncomplete(u) => {
@@ -1760,6 +1790,11 @@ pub(super) fn insert_detached_server_delete_into(
                 }
                 DetachedServerDeleteKind::DeleteCompletedIfIncomplete(k) => {
                     DetachedServerDeleteKind::DeleteCompleted(k)
+                }
+                DetachedServerDeleteKind::HarvestRecheck { .. } => {
+                    DetachedServerDeleteKind::HarvestRecheck {
+                        only_if_incomplete: false,
+                    }
                 }
                 other => other,
             };
@@ -1799,16 +1834,27 @@ pub(super) fn insert_detached_server_delete_into(
             | DetachedServerDeleteKind::DeleteCompletedIfIncomplete(k) => {
                 super::attachments::push_unique_delete_key(&mut job.fallback_delete_keys, k);
             }
+            DetachedServerDeleteKind::HarvestRecheck { .. } => {}
         }
     }
-    if (!rejected_keys.is_empty() || !rejected_tokens.is_empty())
+    if (!rejected_keys.is_empty()
+        || !rejected_tokens.is_empty()
+        || matches!(job.kind, DetachedServerDeleteKind::HarvestRecheck { .. }))
         && !super::attachments::trim_detached_server_delete_past_rejected(
             &mut job,
             &rejected_keys,
             &rejected_tokens,
         )
     {
-        return;
+        if preserve_harvest_recheck {
+            job.fallback_delete_keys.clear();
+            job.fallback_upload_tokens.clear();
+            job.kind = DetachedServerDeleteKind::HarvestRecheck {
+                only_if_incomplete: !any_unconditional,
+            };
+        } else {
+            return;
+        }
     }
     job.pre_rejected_keys = rejected_keys;
     job.pre_rejected_upload_tokens = rejected_tokens;

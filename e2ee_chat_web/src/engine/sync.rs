@@ -1039,31 +1039,18 @@ impl<V: VaultStore> Engine<V> {
                     relay_deleted: false,
                     passive_404: false,
                 };
-            } else if !is_local_only_kind(&job.kind)
-                && delete_report.should_skip_relay_rpc(&job.id, is_conditional_kind(&job.kind))
-            {
-                self.requeue_or_detach_server_delete(vgen, del_peer, job)
-                    .await;
-                continue;
-            }
-            // R66-P2-7: Fold credentials already `Protocol`-refused earlier in Loop 1 into
-            // subsequent sibling `RecheckPendingCredentials` jobs so Peer B never re-queues a key
-            // Peer A already proved refused.
-            if let super::attachments::ServerDeleteKind::RecheckPendingCredentials {
-                rejected_keys,
-                rejected_upload_tokens,
-                ..
-            } = &mut job.kind
-                && let Some((rk, rt)) = delete_report.refused_creds_by_id.get(&job.id)
-            {
-                for k in rk {
-                    super::attachments::push_unique_delete_key(rejected_keys, k.clone());
-                }
-                for tok in rt {
-                    super::attachments::push_unique_upload_token(
-                        rejected_upload_tokens,
-                        tok.clone(),
-                    );
+            } else {
+                // R66-P2-7 + R67-P1-8: Fold credentials already `Protocol`-refused earlier in
+                // `delete_report` BEFORE checking `should_skip_relay_rpc` or
+                // `try_begin_server_delete` so skipped/contended sibling jobs never requeue or
+                // resend already-refused credentials.
+                super::attachments::apply_report_refusals_to_job(&mut job, &delete_report);
+                if !is_local_only_kind(&job.kind)
+                    && delete_report.should_skip_relay_rpc(&job.id, is_conditional_kind(&job.kind))
+                {
+                    self.requeue_or_detach_server_delete(vgen, del_peer, job)
+                        .await;
+                    continue;
                 }
             }
             if !self.uploads.try_begin_server_delete(job.id) {
@@ -1073,9 +1060,6 @@ impl<V: VaultStore> Engine<V> {
             }
             let is_local_only = is_local_only_kind(&job.kind);
             let job_is_conditional = is_conditional_kind(&job.kind);
-            if !is_local_only {
-                delete_report.record_attempt(job.id, job_is_conditional);
-            }
             let _del_guard = scopeguard::guard(job.id, |id| {
                 self.uploads.end_server_delete(&id);
             });
@@ -1133,16 +1117,13 @@ impl<V: VaultStore> Engine<V> {
                 } else {
                     false
                 };
-                // R46-P2-3 + R49-P2-1 + R50-P2-1 + R62-P1-2: Requeue `DropLocalOnly` on confirmed
-                // deletion/preserved-complete local failure, `ForgetOnly` strictly on transient
-                // `forget_upload` errors after confirming zero untried credentials remain, and
-                // real relay-delete / `RecheckPendingCredentials` retries when untried credentials
-                // remain or `vault.upload` errored transiently.
-                if (job.forget_after_delete && (local_failed || !res.note_gone_ok))
-                    || (!job.forget_after_delete
-                        && (res.deleted_on_server || res.preserved_complete)
-                        && (local_failed || !res.note_gone_ok))
-                {
+                // R46-P2-3 + R49-P2-1 + R50-P2-1 + R62-P1-2 + R67-P1-8: Requeue `DropLocalOnly` on
+                // confirmed deletion/preserved-complete local failure, `ForgetOnly` strictly on
+                // transient `forget_upload` errors after confirming zero untried credentials
+                // remain, and `RecheckPendingCredentials` / runnable retries when untried
+                // credentials remain, `vault.upload` errored, or `!forget_after_delete`
+                // `Protocol`-exhausted tag-25 pruning hit a transient `save_state()` error.
+                if local_failed || !res.note_gone_ok {
                     if super::attachments::prepare_confirmed_local_retry(&mut job, &res, &local_res)
                     {
                         self.requeue_or_detach_server_delete(vgen, del_peer, job)
@@ -1152,6 +1133,11 @@ impl<V: VaultStore> Engine<V> {
                     }
                 }
             } else {
+                // R67-P1-8: Record `attempted_ids` ONLY on transient relay failures so reachable-
+                // relay `Protocol` refusals do not block Loop 2 / Loop 3 credential harvesting.
+                if !is_local_only {
+                    delete_report.record_attempt(job.id, job_is_conditional);
+                }
                 super::attachments::trim_server_delete_job_past_rejected(&mut job, &res);
                 self.requeue_or_detach_server_delete(vgen, del_peer, job)
                     .await;
@@ -1736,10 +1722,10 @@ impl<V: VaultStore> Engine<V> {
                 };
                 true
             } else {
-                // R64-P2-1: Route local-only Loop-2 jobs (`ForgetOnly`,
-                // `RecheckPendingCredentials`, `DropLocalOnly`) through the local-only branch so
-                // they never poison `delete_report` (`record_attempt`) or skip local erasure when
-                // `should_skip_relay_rpc` is true.
+                // R64-P2-1 + R67-P1-8: Fold any `Protocol` refusals recorded earlier in Loop 2
+                // before routing local-only Loop-2 jobs (`ForgetOnly`, `RecheckPendingCredentials`,
+                // `DropLocalOnly`) through the local-only branch.
+                super::attachments::apply_report_refusals_to_job(&mut job, &delete_report);
                 is_local_only_kind(&job.kind)
             };
             if run_local_only {
@@ -1776,18 +1762,25 @@ impl<V: VaultStore> Engine<V> {
             if delete_report.should_skip_relay_rpc(&job.id, job_is_conditional)
                 || !self.uploads.try_begin_server_delete(job.id)
             {
+                if !job.pre_rejected_keys.is_empty() || !job.pre_rejected_upload_tokens.is_empty() {
+                    self.requeue_or_detach_server_delete(vgen, del_peer, job)
+                        .await;
+                }
                 continue;
             }
             let _del_guard = scopeguard::guard(job.id, |id| {
                 self.uploads.end_server_delete(&id);
             });
             if !self.uploads.start_running(job.id) {
+                if !job.pre_rejected_keys.is_empty() || !job.pre_rejected_upload_tokens.is_empty() {
+                    self.requeue_or_detach_server_delete(vgen, del_peer, job)
+                        .await;
+                }
                 continue;
             }
             let _running = scopeguard::guard(job.id, |id| {
                 self.uploads.stop_running(&id);
             });
-            delete_report.record_attempt(job.id, job_is_conditional);
             let (res, local_res) = Box::pin(
                 self.finish_server_delete_with_local_cleanup(vgen, &del_peer, &job, false),
             )
@@ -1828,13 +1821,18 @@ impl<V: VaultStore> Engine<V> {
                         self.uploads.set_restore_needed(true);
                     }
                 }
-            } else if !res.rejected_keys.is_empty() || !res.rejected_upload_tokens.is_empty() {
-                // R51-P2-3: Requeue the trimmed job into Loop 1 so the next `sync()` retries
-                // strictly the surviving untried credentials instead of re-harvesting a refused
-                // `PendingUpload` token in Loop 2.
-                super::attachments::trim_server_delete_job_past_rejected(&mut job, &res);
-                self.requeue_or_detach_server_delete(vgen, del_peer, job)
-                    .await;
+            } else {
+                // R67-P1-8: Record `attempted_ids` ONLY on transient relay failures so reachable-
+                // relay `Protocol` refusals do not block Loop 2 / Loop 3 credential harvesting.
+                delete_report.record_attempt(job.id, job_is_conditional);
+                if !res.rejected_keys.is_empty() || !res.rejected_upload_tokens.is_empty() {
+                    // R51-P2-3: Requeue the trimmed job into Loop 1 so the next `sync()` retries
+                    // strictly the surviving untried credentials instead of re-harvesting a refused
+                    // `PendingUpload` token in Loop 2.
+                    super::attachments::trim_server_delete_job_past_rejected(&mut job, &res);
+                    self.requeue_or_detach_server_delete(vgen, del_peer, job)
+                        .await;
+                }
             }
         }
         if !self.is_live(vgen) {
@@ -1866,11 +1864,16 @@ impl<V: VaultStore> Engine<V> {
         };
         let loop3_pending_unconditional_ids =
             self.uploads.pending_server_delete_unconditional_ids();
-        let mut detached_batch = self.uploads.take_detached_server_deletes();
+        let raw_detached_batch = self.uploads.take_detached_server_deletes();
         let _in_flight_detached_guard = scopeguard::guard((), |()| {
             self.uploads.clear_in_flight_detached_server_deletes();
         });
-        for detached in &mut detached_batch {
+        // R67-P1-8: Upgrade unconditional intent AND trim already-refused credentials from
+        // `delete_report.refused_creds_by_id` BEFORE snapshotting `in_flight_detached_server_deletes`
+        // so concurrent `delete_inner` / `harvest_peerless_delete_state` never observe already-
+        // refused detached credentials.
+        let mut detached_batch = Vec::with_capacity(raw_detached_batch.len());
+        for mut detached in raw_detached_batch {
             if detached.kind.is_conditional()
                 && (loop3_unconditional_ids.contains(&detached.id)
                     || loop3_pending_unconditional_ids.contains(&detached.id)
@@ -1879,6 +1882,28 @@ impl<V: VaultStore> Engine<V> {
             {
                 detached.kind.upgrade_to_unconditional();
             }
+            if let Some((rk, rt)) = delete_report.refused_creds_by_id.get(&detached.id) {
+                if !super::attachments::trim_detached_server_delete_past_rejected(
+                    &mut detached,
+                    rk,
+                    rt,
+                ) {
+                    continue;
+                }
+                for k in rk {
+                    super::attachments::push_unique_delete_key(
+                        &mut detached.pre_rejected_keys,
+                        k.clone(),
+                    );
+                }
+                for tok in rt {
+                    super::attachments::push_unique_upload_token(
+                        &mut detached.pre_rejected_upload_tokens,
+                        tok.clone(),
+                    );
+                }
+            }
+            detached_batch.push(detached);
         }
         // R58-P2-5: Keep drained Loop-3 detached delete intent and credentials visible while
         // awaiting RPCs so concurrent conditional tag-25 clear guards and `delete_inner` never drop
@@ -1929,7 +1954,6 @@ impl<V: VaultStore> Engine<V> {
                 self.uploads.insert_detached_server_delete(detached);
                 continue;
             }
-            delete_report.record_attempt(detached.id, detached_is_conditional);
             let _del_guard = scopeguard::guard(detached.id, |id| {
                 self.uploads.end_server_delete(&id);
             });
@@ -1957,6 +1981,7 @@ impl<V: VaultStore> Engine<V> {
                     .insert(detached.id);
             }
             if !outcome.settled && self.is_live(vgen) {
+                delete_report.record_attempt(detached.id, detached_is_conditional);
                 self.uploads.insert_detached_server_delete(detached);
             }
         }
