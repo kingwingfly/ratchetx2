@@ -189,6 +189,7 @@ impl<V: VaultStore> Engine<V> {
             .collect();
         let mut announced = None;
         let mut orphan = None;
+        let mut ambiguous_announced = false;
         let mut ambiguous = false;
         for (cp, id) in tracked {
             if sibling_ids.contains(id.as_slice())
@@ -207,13 +208,15 @@ impl<V: VaultStore> Engine<V> {
                 continue;
             }
             if cp.upload_state == crate::vault::UPLOAD_STATE_ANNOUNCED {
-                announced = Some((cp, id));
+                let (_, first_id) = announced.get_or_insert((cp, id));
+                ambiguous_announced |= *first_id != id;
                 continue;
             }
             match inner.vault.upload(peer, id).await {
                 _ if !self.is_live(vgen) => return Err("locked".into()),
                 Ok(Some(pending)) if pending.has_announced_state() => {
-                    announced.get_or_insert((cp, id));
+                    let (_, first_id) = announced.get_or_insert((cp, id));
+                    ambiguous_announced |= *first_id != id;
                 }
                 Ok(Some(_)) => {}
                 Ok(None) | Err(crate::vault::Error::Corrupt(_)) => {
@@ -225,7 +228,7 @@ impl<V: VaultStore> Engine<V> {
                 Err(e) => return Err(describe(&e)),
             }
         }
-        if announced.is_none() && ambiguous {
+        if ambiguous_announced || (announced.is_none() && ambiguous) {
             return Err("Multiple upload checkpoints match this queued attachment.".into());
         }
         Ok(announced.or(orphan).map(|(cp, id)| (cp.clone(), *id)))
@@ -997,7 +1000,7 @@ impl<V: VaultStore> Engine<V> {
                                                         .uploads
                                                         .is_confirmed_deleted(&att_id)
                                                         && inner
-                                                            .has_any_durable_pending_attachment_delete(
+                                                            .has_durable_pending_attachment_delete_for_peer(
                                                                 peer, &att_id,
                                                             );
                                                     let forget_ok = if keep_for_durable {
@@ -1183,11 +1186,12 @@ impl<V: VaultStore> Engine<V> {
                                     else {
                                         return Ok(false);
                                     };
-                                    let keep_for_durable =
-                                        !self.uploads.is_confirmed_deleted(&stale_id)
-                                            && inner.has_any_durable_pending_attachment_delete(
-                                                peer, &stale_id,
-                                            );
+                                    let keep_for_durable = !self
+                                        .uploads
+                                        .is_confirmed_deleted(&stale_id)
+                                        && inner.has_durable_pending_attachment_delete_for_peer(
+                                            peer, &stale_id,
+                                        );
                                     let preserve_upload = keep_for_durable
                                         || (has_started_sibling
                                             && !cp_is_waiting(inner, &stale_id));
@@ -1266,8 +1270,9 @@ impl<V: VaultStore> Engine<V> {
                                     return Ok(false);
                                 };
                                 let keep_for_durable = !self.uploads.is_confirmed_deleted(&bad_id)
-                                    && inner
-                                        .has_any_durable_pending_attachment_delete(peer, &bad_id);
+                                    && inner.has_durable_pending_attachment_delete_for_peer(
+                                        peer, &bad_id,
+                                    );
                                 let preserve_for_other_waiting = has_other_waiting
                                     && (other_waiting_collision_id == Some(bad_id)
                                         || !cp_at_this_slot(
@@ -1400,7 +1405,7 @@ impl<V: VaultStore> Engine<V> {
                                                     .uploads
                                                     .is_confirmed_deleted(&extra_id)
                                                     && inner
-                                                        .has_any_durable_pending_attachment_delete(
+                                                        .has_durable_pending_attachment_delete_for_peer(
                                                             peer, &extra_id,
                                                         );
                                                 if extra_keep_for_durable
@@ -1698,15 +1703,20 @@ impl<V: VaultStore> Engine<V> {
                                 && cp.upload_state == 0
                                 && !cp.has_started_state()
                             {
+                                // Only a head with independently verified identity can claim this
+                                // zero-watermark checkpoint ahead of a colliding waiting row.
+                                let explicit_head_match = first_dispatch_att_id == Some(att_id)
+                                    && cp.history_index == outgoing.history_index;
                                 match inner.vault.upload(peer, &att_id).await {
                                     _ if !self.is_live(vgen) => return Ok(false),
                                     Ok(Some(pending)) if !pending.has_started_state() => {
                                         matched_cp = None;
                                     }
                                     Ok(None) | Err(crate::vault::Error::Corrupt(_))
-                                        if inner.has_live_waiting_owner_for_checkpoint(
-                                            peer, cp, &att_id,
-                                        ) =>
+                                        if !explicit_head_match
+                                            && inner.has_live_waiting_owner_for_checkpoint(
+                                                peer, cp, &att_id,
+                                            ) =>
                                     {
                                         matched_cp = None;
                                     }
@@ -4599,16 +4609,18 @@ impl<V: VaultStore> Engine<V> {
                     self.uploads.mark_peer_cancelled(*peer, att_id);
                 }
             }
-            self.retire_server_completed_for_peer(
-                inner,
-                peer,
-                &att_id,
-                if size > 0 {
-                    session::attachment::chunk_count(size)
-                } else {
-                    u64::MAX
-                },
-            );
+            if !(cross_peer_complete && keep_for_durable) {
+                self.retire_server_completed_for_peer(
+                    inner,
+                    peer,
+                    &att_id,
+                    if size > 0 {
+                        session::attachment::chunk_count(size)
+                    } else {
+                        u64::MAX
+                    },
+                );
+            }
             self.uploads.clear_paused_for_sign_in(peer, &att_id);
             if peer_has_waiting {
                 self.remove_non_waiting_attachment_caches(peer, &att_id);

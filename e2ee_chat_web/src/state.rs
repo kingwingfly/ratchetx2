@@ -417,6 +417,7 @@ pub enum Body {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct UploadView {
     pub peer: PublicKey,
+    pub conversation_gen: u64,
     pub id: [u8; 16],
     /// History entry index associated with an unstarted `UPLOAD_STATE_WAITING` upload, or `None`
     /// for `UPLOAD_STATE_STARTED` / `UPLOAD_STATE_ANNOUNCED` uploads (`R32-P3-6`, `R33-P3-2`).

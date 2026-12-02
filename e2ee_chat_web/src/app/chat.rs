@@ -1042,7 +1042,7 @@ fn Uploads(peer: PublicKey) -> impl IntoView {
         <div class="uploads">
             <For
                 each=uploads
-                key=|upload| (upload.peer, upload.id, upload.waiting_history_index)
+                key=|upload| (upload.peer, upload.conversation_gen, upload.id, upload.waiting_history_index)
                 children=upload_row
             />
         </div>
@@ -1053,13 +1053,17 @@ fn upload_row(initial: UploadView) -> impl IntoView {
     let ui = ui();
     let (peer, id, waiting_history_index) =
         (initial.peer, initial.id, initial.waiting_history_index);
+    let conversation_gen = initial.conversation_gen;
     let name = sanitize_filename(&initial.name);
     let live = Memo::new(move |_| {
         ui.uploads.with(|uploads| {
             uploads
                 .iter()
                 .find(|u| {
-                    u.peer == peer && u.id == id && u.waiting_history_index == waiting_history_index
+                    u.peer == peer
+                        && u.conversation_gen == conversation_gen
+                        && u.id == id
+                        && u.waiting_history_index == waiting_history_index
                 })
                 .cloned()
                 .unwrap_or_else(|| initial.clone())
@@ -1108,7 +1112,7 @@ fn upload_row(initial: UploadView) -> impl IntoView {
     let cancel = move |_| {
         act(async move {
             engine()
-                .cancel_upload_card(peer, id, waiting_history_index)
+                .cancel_upload_card_for_gen(peer, id, waiting_history_index, conversation_gen)
                 .await
         })
     };
