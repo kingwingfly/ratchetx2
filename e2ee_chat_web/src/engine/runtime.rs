@@ -34,10 +34,13 @@ use std::rc::{Rc, Weak};
 /// Cancelled promoted upload whose atomic local rollback transaction failed transiently
 /// (`R11-P2-1`): blocks `Engine::flush` from announcing the cancelled pointer and lets `flush`
 /// complete the atomic vault rollback + server `DeleteAttachment` once storage recovers.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(super) struct PendingCancelRollback {
     pub(super) conversation_gen: u64,
     pub(super) waiting_id: Option<[u8; 16]>,
+    /// Original waiting outbox/UI card `history_index` before promotion (may differ from the
+    /// promoted map key `promoted_idx` when slot reconstruction allocated a new index, `R72-P2-2`).
+    pub(super) waiting_history_index: Option<u64>,
     pub(super) pending: crate::vault::PendingUpload,
     pub(super) failed_entry: crate::vault::HistoryEntry,
 }
@@ -76,9 +79,12 @@ pub(super) type RefusedDeleteCredsMap = HashMap<[u8; 16], RefusedDeleteCreds>;
 
 pub(super) type RefusedDeleteCredsHandle = Rc<RefCell<RefusedDeleteCredsMap>>;
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct PendingCancelEntry {
-    had_file: bool,
+    /// True when a shared (non-slot-specific) waiting file was held when queued.
+    had_shared_file: bool,
+    /// Exact waiting slot indices whose slot-scoped resume file was held when queued (`R72-P2-3`).
+    had_file_slots: HashSet<u64>,
     non_waiting_only: bool,
     /// Set whenever a non-waiting cancel is requested for `(peer, id)` so combining a waiting
     /// cancel (`non_waiting_only == false`) with a non-waiting cancel (`non_waiting_only == true`)
@@ -503,6 +509,33 @@ impl UploadRegistry {
         self.files.borrow_mut().remove(key);
     }
 
+    /// Snapshot waiting-role file presence for `(peer, id)` (`R72-P2-3`): returns
+    /// `(had_shared_file, had_slot_files)` where `had_shared_file` is true when a shared
+    /// `files[(peer, id, hash(&[]))]` or untyped `PendingResumeRole::Waiting(None)` exists, and
+    /// `had_slot_files` lists every exact `s` present in `PendingResumeRole::Waiting(Some(s))`.
+    pub(super) fn waiting_file_presence(
+        &self,
+        peer: &PublicKey,
+        id: &[u8; 16],
+    ) -> (bool, Vec<u64>) {
+        let waiting_key_hash = super::attachment_key_hash(&[]);
+        let mut had_shared = self
+            .files
+            .borrow()
+            .contains_key(&(*peer, *id, waiting_key_hash));
+        let mut slots = Vec::new();
+        for (p, i, role) in self.pending_resume_files.borrow().keys() {
+            if p == peer && i == id {
+                match role {
+                    PendingResumeRole::Waiting(None) => had_shared = true,
+                    PendingResumeRole::Waiting(Some(s)) => slots.push(*s),
+                    PendingResumeRole::Started => {}
+                }
+            }
+        }
+        (had_shared, slots)
+    }
+
     /// Remove the cached `ChunkSource` at `key` ONLY if it is still the exact same handle
     /// (`R69-P2-8`), so a late streaming read error never evicts a newly chosen replacement file
     /// or touches `pending_resume_files`.
@@ -798,13 +831,27 @@ impl UploadRegistry {
         peer: &PublicKey,
         id: &[u8; 16],
     ) -> Option<(u64, PendingCancelRollback)> {
+        self.find_pending_cancel_rollback_by_upload_id_for_slot(peer, id, None)
+    }
+
+    /// Look up a `PendingCancelRollback` matching `(peer, id)`, restricting matches to
+    /// `explicit_waiting_idx` (`rb.waiting_history_index.unwrap_or(promoted_idx) == widx`) when a
+    /// specific waiting card slot is targeted (`R72-P2-2`).
+    pub(super) fn find_pending_cancel_rollback_by_upload_id_for_slot(
+        &self,
+        peer: &PublicKey,
+        id: &[u8; 16],
+        explicit_waiting_idx: Option<u64>,
+    ) -> Option<(u64, PendingCancelRollback)> {
         self.pending_cancel_rollbacks
             .borrow()
             .iter()
-            .find(|((p, _), rb)| {
+            .find(|((p, idx), rb)| {
                 p == peer
                     && (rb.waiting_id.as_ref() == Some(id)
                         || rb.pending.id.as_slice() == id.as_slice())
+                    && explicit_waiting_idx
+                        .is_none_or(|widx| rb.waiting_history_index.unwrap_or(*idx) == widx)
             })
             .map(|((_, idx), rb)| (*idx, rb.clone()))
     }
@@ -833,21 +880,41 @@ impl UploadRegistry {
         had_file: bool,
         non_waiting_only: bool,
     ) {
+        self.insert_pending_cancel_with_role_and_slots(peer, id, had_file, &[], non_waiting_only);
+    }
+
+    /// Slot-scoped variant of [`Self::insert_pending_cancel_with_role`] (`R72-P2-3`): records
+    /// shared waiting file evidence separately from per-slot `PendingResumeRole::Waiting(Some(s))`
+    /// indices so one slot's file can never win another slot's tie-break.
+    pub(super) fn insert_pending_cancel_with_role_and_slots(
+        &self,
+        peer: PublicKey,
+        id: [u8; 16],
+        had_shared_file: bool,
+        had_file_slots: &[u64],
+        non_waiting_only: bool,
+    ) {
         let mut map = self.pending_cancellations.borrow_mut();
         match map.get_mut(&(peer, id)) {
             Some(entry) => {
                 if non_waiting_only {
                     entry.has_non_waiting = true;
                 } else {
-                    entry.had_file |= had_file;
+                    entry.had_shared_file |= had_shared_file;
+                    entry.had_file_slots.extend(had_file_slots.iter().copied());
                     entry.non_waiting_only = false;
                 }
             }
             None => {
+                let mut slots = HashSet::new();
+                if !non_waiting_only {
+                    slots.extend(had_file_slots.iter().copied());
+                }
                 map.insert(
                     (peer, id),
                     PendingCancelEntry {
-                        had_file: !non_waiting_only && had_file,
+                        had_shared_file: !non_waiting_only && had_shared_file,
+                        had_file_slots: slots,
                         non_waiting_only,
                         has_non_waiting: non_waiting_only,
                     },
@@ -885,6 +952,15 @@ impl UploadRegistry {
             .is_some_and(|e| e.non_waiting_only)
     }
 
+    /// Whether ANY non-waiting pending cancellation exists for `(peer, id)` — either
+    /// `non_waiting_only` or combined waiting + non-waiting (`R72-P2-5`).
+    pub(super) fn has_non_waiting_pending_cancel(&self, peer: &PublicKey, id: &[u8; 16]) -> bool {
+        self.pending_cancellations
+            .borrow()
+            .get(&(*peer, *id))
+            .is_some_and(|e| e.non_waiting_only || e.has_non_waiting)
+    }
+
     pub(super) fn has_waiting_pending_cancel(&self, peer: &PublicKey, id: &[u8; 16]) -> bool {
         self.pending_cancellations
             .borrow()
@@ -897,7 +973,7 @@ impl UploadRegistry {
         self.pending_cancellations
             .borrow()
             .get(&(*peer, *id))
-            .is_some_and(|e| e.had_file)
+            .is_some_and(|e| e.had_shared_file || !e.had_file_slots.is_empty())
     }
 
     #[cfg(test)]
@@ -919,13 +995,16 @@ impl UploadRegistry {
                 .pending_cancellations
                 .borrow()
                 .get(&(*peer, *id))
-                .is_some_and(|e| !e.non_waiting_only && e.had_file)
+                .is_some_and(|e| {
+                    !e.non_waiting_only && (e.had_shared_file || !e.had_file_slots.is_empty())
+                })
     }
 
-    /// Slot-scoped variant of `has_waiting_file_or_pending_cancel_file` (`R71-P2-3`): counts ONLY
-    /// a live waiting `File`, an untyped `PendingResumeRole::Waiting(None)`, or an exact-slot
-    /// `PendingResumeRole::Waiting(Some(history_index))` (plus waiting-role pending cancel
-    /// `had_file`), so a file picked for stale slot 7 can never outrank slot 8's legitimate owner.
+    /// Slot-scoped variant of `has_waiting_file_or_pending_cancel_file` (`R71-P2-3`, `R72-P2-3`):
+    /// counts ONLY a live waiting `File`, an untyped `PendingResumeRole::Waiting(None)`, an
+    /// exact-slot `PendingResumeRole::Waiting(Some(history_index))`, or waiting-role pending
+    /// cancel file evidence for shared or exact `history_index`, so a file picked for stale slot 7
+    /// can never outrank slot 8's legitimate owner.
     pub(super) fn has_waiting_file_or_pending_cancel_file_for_slot(
         &self,
         peer: &PublicKey,
@@ -937,7 +1016,10 @@ impl UploadRegistry {
                 .pending_cancellations
                 .borrow()
                 .get(&(*peer, *id))
-                .is_some_and(|e| !e.non_waiting_only && e.had_file)
+                .is_some_and(|e| {
+                    !e.non_waiting_only
+                        && (e.had_shared_file || e.had_file_slots.contains(&history_index))
+                })
     }
 
     pub(super) fn remove_pending_cancel(&self, peer: &PublicKey, id: &[u8; 16]) {
@@ -948,8 +1030,9 @@ impl UploadRegistry {
 
     /// Remove ONLY the waiting half of a `pending_cancellations` entry (`R71-P1-1`): when a
     /// combined waiting + non-waiting entry (`has_non_waiting == true`) exists, downgrade it to
-    /// `non_waiting_only = true` (clearing `had_file`) instead of deleting the non-waiting half;
-    /// when a `non_waiting_only == true` entry exists, leave it untouched.
+    /// `non_waiting_only = true` (clearing `had_shared_file` and `had_file_slots`) instead of
+    /// deleting the non-waiting half; when a `non_waiting_only == true` entry exists, leave it
+    /// untouched.
     pub(super) fn remove_waiting_pending_cancel(&self, peer: &PublicKey, id: &[u8; 16]) {
         let mut map = self.pending_cancellations.borrow_mut();
         if let Some(entry) = map.get_mut(&(*peer, *id)) {
@@ -958,7 +1041,8 @@ impl UploadRegistry {
             }
             if entry.has_non_waiting {
                 entry.non_waiting_only = true;
-                entry.had_file = false;
+                entry.had_shared_file = false;
+                entry.had_file_slots.clear();
             } else {
                 map.remove(&(*peer, *id));
             }
@@ -1019,6 +1103,7 @@ impl UploadRegistry {
             .is_some_and(|peers| !peers.is_empty())
     }
 
+    #[cfg(test)]
     pub(super) fn is_server_completed_for_peer(&self, peer: &PublicKey, id: &[u8; 16]) -> bool {
         self.server_completed
             .borrow()

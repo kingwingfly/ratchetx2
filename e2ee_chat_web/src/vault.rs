@@ -1145,6 +1145,20 @@ impl UploadCheckpoint {
         }
     }
 
+    /// Whether this checkpoint affirmatively proves the upload reached `STARTED`/`ANNOUNCED`
+    /// (including legacy `upload_state == 0` checkpoints carrying chunk progress or verified chunk
+    /// hashes, `R72-P1-2`).
+    pub fn has_started_state(&self) -> bool {
+        matches!(
+            self.upload_state,
+            UPLOAD_STATE_STARTED | UPLOAD_STATE_ANNOUNCED
+        ) || (self.upload_state == 0
+            && (self.uploaded > 0
+                || self.encrypted > 0
+                || !self.prefix_hash.is_empty()
+                || !self.sealed_chunk_hash.is_empty()))
+    }
+
     fn matches(&self, peer: &PublicKey, upload: &PendingUpload) -> bool {
         self.peer.as_slice() == peer.as_slice()
             && self.id == upload.id
@@ -1707,7 +1721,9 @@ impl PendingUpload {
                 || !self.key.is_empty()
                 || self.announced
                 || self.encrypted > 0
-                || self.uploaded > 0))
+                || self.uploaded > 0
+                || !self.prefix_hash.is_empty()
+                || !self.sealed_chunk_hash.is_empty()))
     }
 
     /// Whether its upload lifecycle state reached `ANNOUNCED` (even if its upload token was later
