@@ -170,7 +170,7 @@ impl<V: VaultStore> Engine<V> {
 
     /// With no usable pointer in the sealed head or its history, index and progress alone
     /// cannot identify an announcement. A single orphan is the legacy recovery fallback.
-    async fn first_dispatch_legacy_checkpoint(
+    pub(super) async fn first_dispatch_legacy_checkpoint(
         &self,
         vgen: u64,
         inner: &Inner<V>,
@@ -184,6 +184,13 @@ impl<V: VaultStore> Engine<V> {
             .find(|c| c.peer == *peer)
             .into_iter()
             .flat_map(|c| c.state.outbox.iter().skip(1))
+            .chain(
+                inner
+                    .isolated_contacts
+                    .iter()
+                    .filter(|iso| iso.peer.as_slice() == peer.as_slice())
+                    .flat_map(|iso| iso.outbox.iter()),
+            )
             .filter(|o| !o.non_attachment && !o.awaits_upload && o.attachment_id.len() == 16)
             .map(|o| o.attachment_id.as_slice())
             .collect();
@@ -253,6 +260,7 @@ impl<V: VaultStore> Engine<V> {
         let mut ambiguous = false;
         for (cp, id) in tracked {
             if sibling_ids.contains(id.as_slice())
+                || inner.checkpoint_owned_only_by_isolated_contact(peer, cp, id)
                 || !super::checkpoint_matches_outbox(cp, id, outgoing)
                 || head_proved_att_id.is_some_and(|proved| proved != *id)
             {
@@ -1790,7 +1798,8 @@ impl<V: VaultStore> Engine<V> {
                                 let has_unconditional_durable_delete =
                                     !self.uploads.is_confirmed_deleted(&att_id)
                                         && inner.has_durable_delete_intent(peer, &att_id);
-                                let need_upload_check = !self.is_cancelled_for_peer(peer, &att_id)
+                                let need_upload_check = !self
+                                    .is_started_cancelled_for_contact(inner, peer, &att_id)
                                     && !has_unconditional_durable_delete
                                     && (need_zero_guard || !self.uploads.is_running(&att_id));
                                 let mut completed_upload_preserved_for_tag25 = false;
@@ -2258,8 +2267,9 @@ impl<V: VaultStore> Engine<V> {
                             let durably_deleted =
                                 already_deleted_on_server || first_dispatch_att_expired;
                             if !durably_deleted
-                                && first_dispatch_att_id
-                                    .is_some_and(|id| self.is_cancelled_for_peer(peer, &id))
+                                && first_dispatch_att_id.is_some_and(|id| {
+                                    self.is_started_cancelled_for_contact(inner, peer, &id)
+                                })
                             {
                                 step = NextPush::Done;
                                 break;
@@ -2709,7 +2719,7 @@ impl<V: VaultStore> Engine<V> {
                     // marks it dispatched or discloses its pointer.
                     if first_dispatch
                         && let Some(att_id) = first_dispatch_att_id
-                        && (self.is_cancelled_for_peer(peer, &att_id)
+                        && (self.is_started_cancelled_for_contact(inner, peer, &att_id)
                             || self.uploads.is_server_delete_active(&att_id)
                             || (first_dispatch_needs_file
                                 && !self.uploads.has_verified_started_file(peer, &att_id))
@@ -2898,7 +2908,7 @@ impl<V: VaultStore> Engine<V> {
                         // `dispatched == false` without ever flushing the dead pointer.
                         if first_dispatch
                             && let Some(att_id) = first_dispatch_att_id
-                            && (self.is_cancelled_for_peer(peer, &att_id)
+                            && (self.is_started_cancelled_for_contact(inner, peer, &att_id)
                                 || self.uploads.is_server_delete_active(&att_id)
                                 || inner.has_durable_delete_intent(peer, &att_id)
                                 || (first_dispatch_needs_file
@@ -5301,6 +5311,7 @@ impl<V: VaultStore> Engine<V> {
             removed,
             had_row_at_idx,
             has_other_live_outbox,
+            has_cross_peer_live,
             peer_has_live_waiting_upload,
         ) = inner
             .with_contact_tx(peer, async |inner| {
@@ -5478,24 +5489,30 @@ impl<V: VaultStore> Engine<V> {
                 // (and neither confirmed relay deletion nor explicit durable delete intent applies),
                 // keep `PendingUpload` and skip `mark_peer_cancelled` / cache eviction so surviving
                 // uploads and sender `keep_chunk_for_gen` reads stay intact.
-                let has_same_peer_live = if let Some(id) = att_id
+                let (has_same_peer_live, has_cross_peer_live) = if let Some(id) = att_id
                     && !self.uploads.is_confirmed_deleted(&id)
-                    && !inner.has_durable_delete_intent(peer, &id)
                 {
-                    let exclude_hist: &[u64] = if marked_entry_gone { &[idx] } else { &[] };
-                    matches!(
-                        Box::pin(inner.classify_attachment_sibling_protection(
+                    let durable_delete = inner.has_durable_delete_intent(peer, &id);
+                    if !durable_delete || self.uploads.is_server_completed_for_peer(peer, &id) {
+                        let exclude_hist: &[u64] = if marked_entry_gone { &[idx] } else { &[] };
+                        let prot = Box::pin(inner.classify_attachment_sibling_protection(
                             peer,
                             exclude_hist,
                             &[],
                             &id,
                         ))
                         .await
-                        .map_err(|e| describe(&e))?,
-                        super::AttachmentSiblingProtection::SamePeerLive
-                    )
+                        .map_err(|e| describe(&e))?;
+                        (
+                            !durable_delete
+                                && matches!(prot, super::AttachmentSiblingProtection::SamePeerLive),
+                            matches!(prot, super::AttachmentSiblingProtection::CrossPeerLive),
+                        )
+                    } else {
+                        (false, false)
+                    }
                 } else {
-                    false
+                    (false, false)
                 };
                 if let Some(id) = att_id
                     && !keep_upload_for_durable_delete
@@ -5525,6 +5542,7 @@ impl<V: VaultStore> Engine<V> {
                     removed,
                     had_row_at_idx,
                     has_same_peer_live,
+                    has_cross_peer_live,
                     peer_has_live_waiting_upload,
                 ))
             })
@@ -5565,7 +5583,9 @@ impl<V: VaultStore> Engine<V> {
                 } else {
                     self.uploads.mark_peer_cancelled(*peer, id);
                 }
-                self.uploads.clear_server_completed_for_peer(peer, &id);
+                if !(has_cross_peer_live || inner.has_conditional_attachment_delete(&id)) {
+                    self.retire_server_completed_for_peer(inner, peer, &id, u64::MAX);
+                }
                 self.uploads.clear_paused_for_sign_in(peer, &id);
                 self.ui.uploads.update(|uploads| {
                     uploads.retain(|u| {
@@ -10853,18 +10873,30 @@ impl<V: VaultStore> Engine<V> {
             // (and neither confirmed relay deletion nor explicit durable delete intent applies),
             // keep `PendingUpload` and skip `mark_peer_cancelled` / cache eviction so surviving
             // uploads and sender `keep_chunk_for_gen` reads stay intact.
-            if !self.uploads.is_confirmed_deleted(&att_id)
-                && !inner.has_durable_delete_intent(peer, &att_id)
-                && !matches!(
-                    Box::pin(
-                        inner.classify_attachment_sibling_protection(peer, &[], &[], &att_id,)
-                    )
-                    .await,
-                    Ok(super::AttachmentSiblingProtection::None
-                        | super::AttachmentSiblingProtection::CrossPeerLive)
-                )
-            {
-                continue;
+            let mut cross_peer_live = false;
+            if !self.uploads.is_confirmed_deleted(&att_id) {
+                let durable_delete = inner.has_durable_delete_intent(peer, &att_id);
+                if !durable_delete {
+                    match Box::pin(inner.classify_attachment_sibling_protection(
+                        peer,
+                        &[],
+                        &[],
+                        &att_id,
+                    ))
+                    .await
+                    {
+                        Ok(super::AttachmentSiblingProtection::None) => {}
+                        Ok(super::AttachmentSiblingProtection::CrossPeerLive) => {
+                            cross_peer_live = true;
+                        }
+                        _ => continue,
+                    }
+                } else if self.uploads.is_server_completed_for_peer(peer, &att_id) {
+                    cross_peer_live =
+                        Box::pin(inner.has_cross_peer_live_outgoing_attachment(peer, &att_id))
+                            .await
+                            .unwrap_or(true);
+                }
             }
             // R57-P2-1 + R66-P1-2 + R67-P1-3: Scope gone-attachment requeue cleanup to
             // `(peer, att_id)` unless confirmed global relay deletion already occurred, and
@@ -10925,7 +10957,9 @@ impl<V: VaultStore> Engine<V> {
                 } else {
                     self.uploads.mark_peer_cancelled(*peer, att_id);
                 }
-                self.uploads.clear_server_completed_for_peer(peer, &att_id);
+                if !(cross_peer_live || inner.has_conditional_attachment_delete(&att_id)) {
+                    self.retire_server_completed_for_peer(inner, peer, &att_id, u64::MAX);
+                }
                 self.uploads.clear_paused_for_sign_in(peer, &att_id);
                 self.ui.uploads.update(|uploads| {
                     uploads.retain(|u| {

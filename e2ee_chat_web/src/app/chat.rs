@@ -763,6 +763,8 @@ fn message_item(
             .unwrap_or(initial_delivery)
     };
     let is_remote_attachment = matches!(message.body, Body::Remote(_));
+    let initial_is_waiting_remote =
+        matches!(&message.body, Body::Remote(remote) if remote.pointer.id.is_empty());
     let content = match message.body {
         Body::Text(text) => view! { <div class="bubble">{text}</div> }.into_any(),
         // Small inline files keep stable identity; render directly so delivery ticks never remount them.
@@ -902,18 +904,35 @@ fn message_item(
                             aria-label="Cancel it"
                             disabled=move || cancelling.get()
                             on:click=move |_| {
-                                let waiting_id = ui.uploads.with_untracked(|uploads| {
-                                    uploads
-                                        .iter()
-                                        .find(|u| {
-                                            u.peer == chat_peer
-                                                && u.waiting_history_index == Some(index)
-                                                && u.conversation_gen == row_gen
+                                let current_is_waiting_remote = if is_remote_attachment {
+                                    remote_body_signal
+                                        .and_then(|signal| signal.try_get_untracked())
+                                        .map_or(initial_is_waiting_remote, |body| {
+                                            matches!(
+                                                body,
+                                                Body::Remote(ref remote)
+                                                    if remote.pointer.id.is_empty()
+                                            )
                                         })
-                                        .map(|u| u.id)
-                                });
+                                } else {
+                                    false
+                                };
+                                let waiting_id = if current_is_waiting_remote {
+                                    ui.uploads.with_untracked(|uploads| {
+                                        uploads
+                                            .iter()
+                                            .find(|u| {
+                                                u.peer == chat_peer
+                                                    && u.waiting_history_index == Some(index)
+                                                    && u.conversation_gen == row_gen
+                                            })
+                                            .map(|u| u.id)
+                                    })
+                                } else {
+                                    None
+                                };
                                 let expect_waiting_attachment =
-                                    is_remote_attachment || waiting_id.is_some();
+                                    current_is_waiting_remote || waiting_id.is_some();
                                 act_while(
                                     cancelling,
                                     async move {

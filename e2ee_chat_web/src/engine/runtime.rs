@@ -95,6 +95,11 @@ struct PendingCancelEntry {
     unclassified_revision: u64,
     /// Number of concurrent cardless `cancel_upload` callers coalesced onto `unclassified_revision`.
     unclassified_waiters: usize,
+    /// When `classify_untyped_cancel` transitions an unclassified entry in place, records
+    /// `(unclassified_revision, classified_as_non_waiting)` until that classified role settles, so
+    /// coalesced siblings can distinguish an in-flight/failed settlement of their own revision
+    /// (`R78-P2-1`) from a brand-new unrelated request (`R76-P1-3`).
+    classified_from_unclassified: Option<(u64, bool)>,
     non_waiting: bool,
     non_waiting_revision: u64,
 }
@@ -121,6 +126,7 @@ pub(super) struct PendingCancelSnapshot {
     post_waiting_revision: Option<u64>,
     post_non_waiting_revision: Option<u64>,
     post_unclassified_revision: Option<u64>,
+    post_unclassified_waiters: usize,
 }
 
 /// Role and optional waiting-slot index tagging a pending resume file cached across transient
@@ -893,6 +899,37 @@ impl UploadRegistry {
             .any(|((p, g, i), &count)| count > 0 && i == id && matches_peer_gen(p, *g))
     }
 
+    pub(super) fn is_started_cancelling_for_gen(
+        &self,
+        peer: &PublicKey,
+        conversation_gen: u64,
+        id: &[u8; 16],
+    ) -> bool {
+        let map = self.active_started_cancels.borrow();
+        map.get(&(*peer, Some(conversation_gen), *id))
+            .copied()
+            .unwrap_or(0)
+            > 0
+            || map.get(&(*peer, None, *id)).copied().unwrap_or(0) > 0
+    }
+
+    pub(super) fn active_started_cancels_for_peer(
+        &self,
+        peer: &PublicKey,
+        conversation_gen: Option<u64>,
+    ) -> Vec<[u8; 16]> {
+        self.active_started_cancels
+            .borrow()
+            .iter()
+            .filter_map(|((p, g, id), &count)| {
+                (count > 0
+                    && p == peer
+                    && (g.is_none() || conversation_gen.is_none() || *g == conversation_gen))
+                    .then_some(*id)
+            })
+            .collect()
+    }
+
     pub(super) fn has_any_waiting_slot_cancelling_for_gen(
         &self,
         peer: &PublicKey,
@@ -1158,6 +1195,7 @@ impl UploadRegistry {
         entry.unclassified_revision = revision;
         entry.unclassified_untyped = true;
         entry.unclassified_waiters = 1;
+        entry.classified_from_unclassified = None;
     }
 
     /// Release one coalesced caller from an active `unclassified_untyped` entry matching
@@ -1208,9 +1246,11 @@ impl UploadRegistry {
             .get_mut(&(*peer, *id))
             && entry.unclassified_untyped
         {
+            let rev = entry.unclassified_revision;
             entry.unclassified_untyped = false;
             entry.unclassified_revision = 0;
             entry.unclassified_waiters = 0;
+            entry.classified_from_unclassified = Some((rev, non_waiting));
             if non_waiting {
                 if !entry.non_waiting {
                     entry.non_waiting = true;
@@ -1223,6 +1263,25 @@ impl UploadRegistry {
                     .remove(&(*peer, *id));
             }
         }
+    }
+
+    pub(super) fn classified_from_unclassified_revision(
+        &self,
+        peer: &PublicKey,
+        id: &[u8; 16],
+    ) -> Option<u64> {
+        self.pending_cancellations
+            .borrow()
+            .get(&(*peer, *id))
+            .and_then(|e| e.classified_from_unclassified.map(|(rev, _)| rev))
+    }
+
+    pub(super) fn unclassified_cancel_waiters(&self, peer: &PublicKey, id: &[u8; 16]) -> usize {
+        self.pending_cancellations
+            .borrow()
+            .get(&(*peer, *id))
+            .filter(|e| e.unclassified_untyped)
+            .map_or(0, |e| e.unclassified_waiters)
     }
 
     pub(super) fn snapshot_cancel_state(
@@ -1248,6 +1307,7 @@ impl UploadRegistry {
             post_waiting_revision: None,
             post_non_waiting_revision: None,
             post_unclassified_revision: None,
+            post_unclassified_waiters: 0,
         }
     }
 
@@ -1260,6 +1320,7 @@ impl UploadRegistry {
         snapshot.post_waiting_revision = self.waiting_cancel_revision(peer, id);
         snapshot.post_non_waiting_revision = self.non_waiting_cancel_revision(peer, id);
         snapshot.post_unclassified_revision = self.unclassified_cancel_revision(peer, id);
+        snapshot.post_unclassified_waiters = self.unclassified_cancel_waiters(peer, id);
     }
 
     pub(super) fn restore_cancel_state_if_unchanged(
@@ -1271,6 +1332,7 @@ impl UploadRegistry {
         if self.waiting_cancel_revision(peer, id) != snapshot.post_waiting_revision
             || self.non_waiting_cancel_revision(peer, id) != snapshot.post_non_waiting_revision
             || self.unclassified_cancel_revision(peer, id) != snapshot.post_unclassified_revision
+            || self.unclassified_cancel_waiters(peer, id) != snapshot.post_unclassified_waiters
         {
             return;
         }
@@ -1478,6 +1540,9 @@ impl UploadRegistry {
             entry.unclassified_untyped = false;
             entry.unclassified_revision = 0;
             entry.unclassified_waiters = 0;
+            if matches!(entry.classified_from_unclassified, Some((_, false))) {
+                entry.classified_from_unclassified = None;
+            }
             entry.had_shared_file = false;
             entry.had_file_slots.clear();
             if !entry.non_waiting {
@@ -1490,6 +1555,9 @@ impl UploadRegistry {
         let mut map = self.pending_cancellations.borrow_mut();
         if let Some(entry) = map.get_mut(&(*peer, *id)) {
             entry.non_waiting = false;
+            if matches!(entry.classified_from_unclassified, Some((_, true))) {
+                entry.classified_from_unclassified = None;
+            }
             if !entry.waiting {
                 entry.unclassified_untyped = false;
                 entry.unclassified_revision = 0;
