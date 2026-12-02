@@ -762,6 +762,7 @@ fn message_item(
             .and_then(|signal| signal.try_get())
             .unwrap_or(initial_delivery)
     };
+    let is_remote_attachment = matches!(message.body, Body::Remote(_));
     let content = match message.body {
         Body::Text(text) => view! { <div class="bubble">{text}</div> }.into_any(),
         // Small inline files keep stable identity; render directly so delivery ticks never remount them.
@@ -846,10 +847,15 @@ fn message_item(
         Delivery::Pending => Some((
             Icon::Pending,
             if ui.held.with(|held| held.contains(&(chat_peer, index))) {
+                let generation = ui.contact(&chat_peer).map(|c| c.conversation_gen);
                 let waits_file = ui.uploads.with(|uploads| {
                     uploads
                         .iter()
-                        .find(|u| u.peer == chat_peer && u.waiting_history_index == Some(index))
+                        .find(|u| {
+                            u.peer == chat_peer
+                                && u.waiting_history_index == Some(index)
+                                && generation.is_none_or(|g| u.conversation_gen == g)
+                        })
                         .is_some_and(|u| {
                             matches!(
                                 &u.state,
@@ -896,11 +902,29 @@ fn message_item(
                             aria-label="Cancel it"
                             disabled=move || cancelling.get()
                             on:click=move |_| {
+                                let waiting_id = ui.uploads.with_untracked(|uploads| {
+                                    uploads
+                                        .iter()
+                                        .find(|u| {
+                                            u.peer == chat_peer
+                                                && u.waiting_history_index == Some(index)
+                                                && u.conversation_gen == row_gen
+                                        })
+                                        .map(|u| u.id)
+                                });
+                                let expect_waiting_attachment =
+                                    is_remote_attachment || waiting_id.is_some();
                                 act_while(
                                     cancelling,
                                     async move {
                                         engine()
-                                            .cancel_held_for_gen(chat_peer, index, row_gen)
+                                            .cancel_held_with_waiting_for_gen(
+                                                chat_peer,
+                                                index,
+                                                row_gen,
+                                                waiting_id,
+                                                expect_waiting_attachment,
+                                            )
                                             .await
                                     },
                                 )

@@ -3359,8 +3359,10 @@ impl<V: VaultStore> Engine<V> {
                             if (completed_now
                                 || complete_for_sibling
                                 || u64::from(pending.uploaded) >= chunks)
-                                && keep_for_durable
-                                && inner.has_conditional_attachment_delete(&id)
+                                && !self.uploads.is_confirmed_deleted(&id)
+                                && (only_if_incomplete
+                                    || (keep_for_durable
+                                        && inner.has_conditional_attachment_delete(&id)))
                             {
                                 self.uploads.mark_server_completed(peer, id);
                                 retained_completion_peers
@@ -4682,7 +4684,11 @@ impl<V: VaultStore> Engine<V> {
                         first_err.get_or_insert_with(|| describe(&e));
                         restore_incomplete = true;
                     } else if self.is_live(vgen) {
-                        if self.uploads.is_server_completed(&cp_id) {
+                        if !self.uploads.is_confirmed_deleted(&cp_id)
+                            && inner.has_conditional_attachment_delete(&cp_id)
+                        {
+                            retain_completion();
+                        } else if self.uploads.is_server_completed(&cp_id) {
                             deferred_orphan_completed_peers
                                 .entry(cp_id)
                                 .or_default()
@@ -6024,7 +6030,7 @@ impl<V: VaultStore> Engine<V> {
                 inner
                     .isolated_contacts
                     .iter()
-                    .filter(|iso| live_contact.is_none() && iso.peer.as_slice() == peer.as_slice())
+                    .filter(|iso| iso.peer.as_slice() == peer.as_slice())
                     .flat_map(|iso| &iso.outbox),
             )
             .filter(|o| !o.non_attachment && o.awaits_upload)
@@ -6055,7 +6061,10 @@ impl<V: VaultStore> Engine<V> {
             if let Ok(id) = <[u8; 16]>::try_from(cp.id.as_slice()) {
                 if cp.has_started_state() {
                     started_upload_ids.insert(id);
-                } else {
+                } else if cp.upload_state == crate::vault::UPLOAD_STATE_WAITING
+                    || (cp.upload_state == 0
+                        && inner.has_live_waiting_owner_for_checkpoint(&peer, cp, &id))
+                {
                     waiting_only_upload_ids.insert(id);
                 }
             }

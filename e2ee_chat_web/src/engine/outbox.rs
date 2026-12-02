@@ -187,6 +187,66 @@ impl<V: VaultStore> Engine<V> {
             .filter(|o| !o.non_attachment && !o.awaits_upload && o.attachment_id.len() == 16)
             .map(|o| o.attachment_id.as_slice())
             .collect();
+        // R77-P1-6: Only prove a conflict with `outgoing` when `OutgoingRecord` (unsealed) or
+        // `HistoryEntry` positively identifies THIS row (matching 32-byte `content_digest` when
+        // present) as a non-attachment or a different valid 16-byte attachment ID; never reject a
+        // matching zero-chunk checkpoint because a reused slot holds `HistoryEntry::default()`,
+        // corrupt `ptr.id`, or a colliding digest.
+        let mut head_proved_non_attachment = false;
+        let mut head_proved_att_id: Option<[u8; 16]> = None;
+        if !outgoing.sealed {
+            match inner.vault.outgoing(peer, outgoing.history_index).await {
+                _ if !self.is_live(vgen) => return Err("locked".into()),
+                Ok(rec) => {
+                    let digest_matches = outgoing.content_digest.len() != 32
+                        || crate::vault::content_kind_digest(&rec.content).as_slice()
+                            == outgoing.content_digest.as_slice();
+                    if digest_matches {
+                        let kind = crate::vault::ZeroizingKind::from_bytes(&rec.content);
+                        match kind.as_ref().and_then(|k| k.as_ref()) {
+                            Some(Kind::Attachment(ptr)) => {
+                                if let Ok(att_id) = <[u8; 16]>::try_from(ptr.id.as_slice()) {
+                                    head_proved_att_id = Some(att_id);
+                                }
+                            }
+                            Some(_) => head_proved_non_attachment = true,
+                            None => {}
+                        }
+                    }
+                }
+                Err(crate::vault::Error::Corrupt(_)) => {}
+                Err(e) => return Err(describe(&e)),
+            }
+        }
+        if !head_proved_non_attachment && head_proved_att_id.is_none() {
+            match inner.vault.entry(peer, outgoing.history_index).await {
+                _ if !self.is_live(vgen) => return Err("locked".into()),
+                Ok(Some(entry)) => {
+                    let entry = crate::vault::ZeroizingHistoryEntry::new(entry);
+                    if let Some(entry_ref) = entry.as_ref()
+                        && entry_ref.outgoing
+                        && let Some(kind) = entry_ref.content.as_ref().and_then(|c| c.kind.as_ref())
+                        && (outgoing.content_digest.len() != 32
+                            || crate::vault::content_kind_digest_of(kind)
+                                == outgoing.content_digest)
+                    {
+                        match kind {
+                            Kind::Attachment(ptr) => {
+                                if let Ok(att_id) = <[u8; 16]>::try_from(ptr.id.as_slice()) {
+                                    head_proved_att_id = Some(att_id);
+                                }
+                            }
+                            _ => head_proved_non_attachment = true,
+                        }
+                    }
+                }
+                Ok(None) | Err(crate::vault::Error::Corrupt(_)) => {}
+                Err(e) => return Err(describe(&e)),
+            }
+        }
+        if head_proved_non_attachment {
+            return Ok(None);
+        }
         let mut announced = None;
         let mut orphan = None;
         let mut ambiguous_announced = false;
@@ -194,17 +254,8 @@ impl<V: VaultStore> Engine<V> {
         for (cp, id) in tracked {
             if sibling_ids.contains(id.as_slice())
                 || !super::checkpoint_matches_outbox(cp, id, outgoing)
+                || head_proved_att_id.is_some_and(|proved| proved != *id)
             {
-                continue;
-            }
-            let conflicts = inner
-                .slot_conflicts_with_started_upload(peer, outgoing.history_index, id)
-                .await
-                .map_err(|e| describe(&e))?;
-            if !self.is_live(vgen) {
-                return Err("locked".into());
-            }
-            if conflicts {
                 continue;
             }
             if cp.upload_state == crate::vault::UPLOAD_STATE_ANNOUNCED {
@@ -4594,7 +4645,10 @@ impl<V: VaultStore> Engine<V> {
                     self.uploads.mark_peer_cancelled(*peer, att_id);
                 }
             }
-            if !(cross_peer_complete && keep_for_durable) {
+            let preserve_completion = !self.uploads.is_confirmed_deleted(&att_id)
+                && (cross_peer_complete
+                    || (keep_for_durable && inner.has_conditional_attachment_delete(&att_id)));
+            if !preserve_completion {
                 self.retire_server_completed_for_peer(
                     inner,
                     peer,
