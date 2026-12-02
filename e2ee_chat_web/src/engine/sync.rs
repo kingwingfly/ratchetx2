@@ -1049,10 +1049,15 @@ impl<V: VaultStore> Engine<V> {
                     passive_404: false,
                 };
             } else {
-                // R66-P2-7 + R67-P1-8: Fold credentials already `Protocol`-refused earlier in
-                // `delete_report` BEFORE checking `should_skip_relay_rpc` or
+                // R66-P2-7 + R67-P1-8 + R69-P2-2: Refresh live vault-session `Protocol` refusals
+                // (e.g. from concurrent `delete_attachment` or `run_deleted_peer_server_deletes`)
+                // and fold into `job` BEFORE checking `should_skip_relay_rpc` or
                 // `try_begin_server_delete` so skipped/contended sibling jobs never requeue or
                 // resend already-refused credentials.
+                let (live_rk, live_rt) = self.uploads.refused_delete_creds_for_id(&job.id);
+                if !live_rk.is_empty() || !live_rt.is_empty() {
+                    delete_report.record_refused(job.id, &live_rk, &live_rt);
+                }
                 super::attachments::apply_report_refusals_to_job(&mut job, &delete_report);
                 if !is_local_only_kind(&job.kind)
                     && delete_report.should_skip_relay_rpc(&job.id, is_conditional_kind(&job.kind))
@@ -1483,12 +1488,17 @@ impl<V: VaultStore> Engine<V> {
                             }
                         }
                     }
-                    // R48-P2-5 + R49-P2-5 + R50-P2-6 + R66-P1-3: When tag 25 + PendingUpload carry
-                    // no unrefused credentials (e.g. a malformed stored key OR keys already
-                    // `Protocol`-refused earlier in this `sync()` pass), harvest every matching
-                    // incoming/outgoing `HistoryEntry` key AND every unsealed `OutgoingRecord` key
-                    // (including empty-ID outbox rows matched via `tracked_cp`) for live or
-                    // isolated targets before deciding whether the job has runnable credentials.
+                    // R48-P2-5 + R49-P2-5 + R50-P2-6 + R66-P1-3 + R69-P2-2: Refresh live
+                    // vault-session `Protocol` refusals before checking whether tag 25 +
+                    // `PendingUpload` carry any unrefused credentials; if none remain, harvest
+                    // every matching incoming/outgoing `HistoryEntry` key AND every unsealed
+                    // `OutgoingRecord` key (including empty-ID outbox rows matched via
+                    // `tracked_cp`) for live or isolated targets before deciding whether the job
+                    // has runnable credentials.
+                    let (live_rk, live_rt) = self.uploads.refused_delete_creds_for_id(&id);
+                    if !live_rk.is_empty() || !live_rt.is_empty() {
+                        delete_report.record_refused(id, &live_rk, &live_rt);
+                    }
                     let (pre_rk, pre_rt) = delete_report
                         .refused_creds_by_id
                         .get(&id)
@@ -1604,6 +1614,10 @@ impl<V: VaultStore> Engine<V> {
                         for k in pooled_keys {
                             super::attachments::push_unique_delete_key(&mut all_keys, k.clone());
                         }
+                    }
+                    let (live_rk, live_rt) = self.uploads.refused_delete_creds_for_id(&id);
+                    if !live_rk.is_empty() || !live_rt.is_empty() {
+                        delete_report.record_refused(id, &live_rk, &live_rt);
                     }
                     let (pre_rejected_keys, pre_rejected_tokens) = delete_report
                         .refused_creds_by_id
@@ -1737,9 +1751,14 @@ impl<V: VaultStore> Engine<V> {
                 };
                 true
             } else {
-                // R64-P2-1 + R67-P1-8: Fold any `Protocol` refusals recorded earlier in Loop 2
-                // before routing local-only Loop-2 jobs (`ForgetOnly`, `RecheckPendingCredentials`,
-                // `DropLocalOnly`) through the local-only branch.
+                // R64-P2-1 + R67-P1-8 + R69-P2-2: Refresh live vault-session refusals and fold any
+                // `Protocol` refusals recorded earlier in Loop 2 before routing local-only Loop-2
+                // jobs (`ForgetOnly`, `RecheckPendingCredentials`, `DropLocalOnly`) through the
+                // local-only branch.
+                let (live_rk, live_rt) = self.uploads.refused_delete_creds_for_id(&job.id);
+                if !live_rk.is_empty() || !live_rt.is_empty() {
+                    delete_report.record_refused(job.id, &live_rk, &live_rt);
+                }
                 super::attachments::apply_report_refusals_to_job(&mut job, &delete_report);
                 is_local_only_kind(&job.kind)
             };
@@ -1902,6 +1921,10 @@ impl<V: VaultStore> Engine<V> {
             {
                 detached.kind.upgrade_to_unconditional();
             }
+            let (live_rk, live_rt) = self.uploads.refused_delete_creds_for_id(&detached.id);
+            if !live_rk.is_empty() || !live_rt.is_empty() {
+                delete_report.record_refused(detached.id, &live_rk, &live_rt);
+            }
             if let Some((rk, rt)) = delete_report.refused_creds_by_id.get(&detached.id) {
                 let only_if_incomplete = detached.kind.is_conditional();
                 if !super::attachments::trim_detached_server_delete_past_rejected(
@@ -1944,6 +1967,10 @@ impl<V: VaultStore> Engine<V> {
             });
             if !self.is_live(vgen) {
                 return false;
+            }
+            let (live_rk, live_rt) = self.uploads.refused_delete_creds_for_id(&detached.id);
+            if !live_rk.is_empty() || !live_rt.is_empty() {
+                delete_report.record_refused(detached.id, &live_rk, &live_rt);
             }
             if let Some((rk, rt)) = delete_report.refused_creds_by_id.get(&detached.id) {
                 let only_if_incomplete = detached.kind.is_conditional();

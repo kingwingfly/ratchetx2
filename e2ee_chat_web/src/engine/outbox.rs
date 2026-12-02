@@ -844,7 +844,9 @@ impl<V: VaultStore> Engine<V> {
                                                 &att_id,
                                                 |cid| {
                                                     self.uploads
-                                                        .has_file_or_pending_cancel_file(peer, cid)
+                                                        .has_waiting_file_or_pending_cancel_file(
+                                                            peer, cid,
+                                                        )
                                                 },
                                             )
                                             .await
@@ -889,6 +891,9 @@ impl<V: VaultStore> Engine<V> {
                                                             att_id,
                                                             super::attachment_key_hash(&[]),
                                                         ));
+                                                        self.uploads.remove_pending_resume_file(
+                                                            peer, &att_id, true,
+                                                        );
                                                         // R63-P2-2: Remove ONLY the matching
                                                         // retired waiting UI card so clicking
                                                         // Cancel on it cannot later target a
@@ -1494,8 +1499,8 @@ impl<V: VaultStore> Engine<V> {
                                 // deleted heads even when `cp` survived a transient `forget_upload`
                                 // failure, while still breaking before wire dispatch on
                                 // `!already_deleted_on_server && self.is_cancelled(&att_id)`.
-                                let need_zero_guard =
-                                    is_zero_chunk && !self.uploads.has_verified_file(peer, &att_id);
+                                let need_zero_guard = is_zero_chunk
+                                    && !self.uploads.has_verified_started_file(peer, &att_id);
                                 // R58-P2-6 + R59-P2-3 + R60-P2-8: Never forget `PendingUpload` /
                                 // `UploadCheckpoint` while ANY unconfirmed durable tag-25 delete
                                 // (unconditional or conditional) still awaits relay confirmation,
@@ -2434,7 +2439,7 @@ impl<V: VaultStore> Engine<V> {
                         && (self.is_cancelled_for_peer(peer, &att_id)
                             || self.uploads.is_server_delete_active(&att_id)
                             || (first_dispatch_needs_file
-                                && !self.uploads.has_verified_file(peer, &att_id))
+                                && !self.uploads.has_verified_started_file(peer, &att_id))
                             || inner.has_durable_delete_intent(peer, &att_id))
                     {
                         step = NextPush::Done;
@@ -2624,7 +2629,7 @@ impl<V: VaultStore> Engine<V> {
                                 || self.uploads.is_server_delete_active(&att_id)
                                 || inner.has_durable_delete_intent(peer, &att_id)
                                 || (first_dispatch_needs_file
-                                    && !self.uploads.has_verified_file(peer, &att_id)))
+                                    && !self.uploads.has_verified_started_file(peer, &att_id)))
                         {
                             if let Some(contact) = inner.contact(peer) {
                                 if let Some(head) = contact.state.outbox.first_mut()
@@ -4256,7 +4261,14 @@ impl<V: VaultStore> Engine<V> {
                     !pending.has_started_state()
                         && inner.has_live_waiting_owner_for_upload(peer, &att_id, &pending)
                 }
-                Ok(None) | Err(crate::vault::Error::Corrupt(_)) => false,
+                Ok(None) | Err(crate::vault::Error::Corrupt(_)) => inner
+                    .vault
+                    .tracked_upload_checkpoints(Some(peer))
+                    .iter()
+                    .any(|cp| {
+                        cp.id.as_slice() == att_id.as_slice()
+                            && inner.has_live_waiting_owner_for_checkpoint(peer, cp, &att_id)
+                    }),
                 Err(e) => return Err(describe(&e)),
             }
         } else {
@@ -10552,29 +10564,41 @@ impl<V: VaultStore> Engine<V> {
             // `(peer, att_id)` unless confirmed global relay deletion already occurred, and
             // preserve any live client-local `UPLOAD_STATE_WAITING` upload (explicit OR legacy
             // empty-ID) sharing `att_id` on `peer` or other peers.
-            let (peer_has_live_waiting_upload, waiting_upload_read_err) =
-                if inner.contact(peer).is_some_and(|c| {
+            let (peer_has_live_waiting_upload, waiting_upload_read_err) = if inner
+                .contact(peer)
+                .is_some_and(|c| {
                     c.state
                         .outbox
                         .iter()
                         .any(|o| !o.non_attachment && o.awaits_upload)
                 }) {
-                    match inner.vault.upload(peer, &att_id).await {
-                        _ if !self.is_live(vgen) => break,
-                        Ok(Some(pending)) => (
-                            !pending.has_started_state()
-                                && inner.has_live_waiting_owner_for_upload(peer, &att_id, &pending),
-                            false,
-                        ),
-                        Ok(None) | Err(crate::vault::Error::Corrupt(_)) => (false, false),
-                        Err(_) => {
-                            self.uploads.set_restore_needed(true);
-                            (true, true)
-                        }
+                match inner.vault.upload(peer, &att_id).await {
+                    _ if !self.is_live(vgen) => break,
+                    Ok(Some(pending)) => (
+                        !pending.has_started_state()
+                            && inner.has_live_waiting_owner_for_upload(peer, &att_id, &pending),
+                        false,
+                    ),
+                    Ok(None) | Err(crate::vault::Error::Corrupt(_)) => (
+                        inner
+                            .vault
+                            .tracked_upload_checkpoints(Some(peer))
+                            .iter()
+                            .any(|cp| {
+                                cp.id.as_slice() == att_id.as_slice()
+                                    && inner
+                                        .has_live_waiting_owner_for_checkpoint(peer, cp, &att_id)
+                            }),
+                        false,
+                    ),
+                    Err(_) => {
+                        self.uploads.set_restore_needed(true);
+                        (true, true)
                     }
-                } else {
-                    (false, false)
-                };
+                }
+            } else {
+                (false, false)
+            };
             let peer_has_live_waiting = peer_has_live_waiting_upload
                 || inner.has_explicit_waiting_owner_for_peer(peer, &att_id);
             if self.uploads.is_confirmed_deleted(&att_id) {

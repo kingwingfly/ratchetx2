@@ -67,13 +67,12 @@ pub(super) type ServerCompletedHandle = Rc<RefCell<HashMap<[u8; 16], HashSet<Pub
 
 pub(super) type PausedForSignInHandle = Rc<RefCell<Vec<(PublicKey, [u8; 16])>>>;
 
-pub(super) type RefusedDeleteCredsMap = HashMap<
-    [u8; 16],
-    (
-        Vec<zeroize::Zeroizing<[u8; session::attachment::KEY_LENGTH]>>,
-        Vec<zeroize::Zeroizing<[u8; session::attachment::TOKEN_LENGTH]>>,
-    ),
->;
+pub(super) type RefusedDeleteCreds = (
+    Vec<zeroize::Zeroizing<[u8; session::attachment::KEY_LENGTH]>>,
+    Vec<zeroize::Zeroizing<[u8; session::attachment::TOKEN_LENGTH]>>,
+);
+
+pub(super) type RefusedDeleteCredsMap = HashMap<[u8; 16], RefusedDeleteCreds>;
 
 pub(super) type RefusedDeleteCredsHandle = Rc<RefCell<RefusedDeleteCredsMap>>;
 
@@ -237,8 +236,8 @@ impl UploadRegistry {
     }
 
     /// Whether a verified `ChunkSource` is currently cached in `self.files` (excluding unverified
-    /// `pending_resume_files` candidates, `R34-P2-3`). Used by 0-chunk first-dispatch guards so an
-    /// unverified wrong-size replacement file never permits transmitting a dead attachment pointer.
+    /// `pending_resume_files` candidates, `R34-P2-3`).
+    #[cfg(test)]
     pub(super) fn has_verified_file(&self, peer: &PublicKey, id: &[u8; 16]) -> bool {
         self.files
             .borrow()
@@ -246,6 +245,20 @@ impl UploadRegistry {
             .any(|(p, i, _)| p == peer && i == id)
     }
 
+    /// Whether a verified started-upload `ChunkSource` (excluding waiting-role files keyed by
+    /// `attachment_key_hash(&[])` and unverified `pending_resume_files` candidates, `R69-P2-6`) is
+    /// currently cached in `self.files`. Used by 0-chunk started-upload first-dispatch guards so a
+    /// coexisting waiting placeholder's plaintext file never authorizes transmitting an unstarted
+    /// pointer with no started upload source.
+    pub(super) fn has_verified_started_file(&self, peer: &PublicKey, id: &[u8; 16]) -> bool {
+        let waiting_key_hash = super::attachment_key_hash(&[]);
+        self.files
+            .borrow()
+            .keys()
+            .any(|(p, i, kh)| p == peer && i == id && *kh != waiting_key_hash)
+    }
+
+    #[cfg(test)]
     pub(super) fn has_file(&self, peer: &PublicKey, id: &[u8; 16]) -> bool {
         self.has_verified_file(peer, id)
             || self
@@ -334,12 +347,33 @@ impl UploadRegistry {
             .remove(&(*peer, *id, is_waiting));
     }
 
+    #[cfg(test)]
     pub(super) fn has_file_for_id(&self, peer: &PublicKey, id: &[u8; 16]) -> bool {
         self.has_file(peer, id)
     }
 
     pub(super) fn remove_file(&self, key: &(PublicKey, [u8; 16], [u8; 32])) {
         self.files.borrow_mut().remove(key);
+    }
+
+    /// Remove the cached `ChunkSource` at `key` ONLY if it is still the exact same handle
+    /// (`R69-P2-8`), so a late streaming read error never evicts a newly chosen replacement file
+    /// or touches `pending_resume_files`.
+    pub(super) fn remove_file_if_same(
+        &self,
+        key: &(PublicKey, [u8; 16], [u8; 32]),
+        expected: &ChunkSource,
+    ) -> bool {
+        let mut files = self.files.borrow_mut();
+        if files
+            .get(key)
+            .is_some_and(|current| current.is_same_handle(expected))
+        {
+            files.remove(key);
+            true
+        } else {
+            false
+        }
     }
 
     pub(super) fn take_file(&self, key: &(PublicKey, [u8; 16], [u8; 32])) -> Option<ChunkSource> {
@@ -640,8 +674,8 @@ impl UploadRegistry {
         let mut map = self.pending_cancellations.borrow_mut();
         match map.get_mut(&(peer, id)) {
             Some(entry) => {
-                entry.had_file |= had_file;
                 if !non_waiting_only {
+                    entry.had_file |= had_file;
                     entry.non_waiting_only = false;
                 }
             }
@@ -649,7 +683,7 @@ impl UploadRegistry {
                 map.insert(
                     (peer, id),
                     PendingCancelEntry {
-                        had_file,
+                        had_file: !non_waiting_only && had_file,
                         non_waiting_only,
                     },
                 );
@@ -690,6 +724,7 @@ impl UploadRegistry {
             .is_some_and(|e| !e.non_waiting_only)
     }
 
+    #[cfg(test)]
     pub(super) fn pending_cancel_had_file(&self, peer: &PublicKey, id: &[u8; 16]) -> bool {
         self.pending_cancellations
             .borrow()
@@ -697,8 +732,25 @@ impl UploadRegistry {
             .is_some_and(|e| e.had_file)
     }
 
+    #[cfg(test)]
     pub(super) fn has_file_or_pending_cancel_file(&self, peer: &PublicKey, id: &[u8; 16]) -> bool {
         self.has_file_for_id(peer, id) || self.pending_cancel_had_file(peer, id)
+    }
+
+    /// Waiting-role-scoped variant of `has_file_or_pending_cancel_file` (`R69-P2-7`) used for
+    /// legacy empty-ID waiting-slot tie-breaking so a started upload's file or non-waiting pending
+    /// cancel never boosts a competing waiting placeholder sharing `id`.
+    pub(super) fn has_waiting_file_or_pending_cancel_file(
+        &self,
+        peer: &PublicKey,
+        id: &[u8; 16],
+    ) -> bool {
+        self.has_file_for_role(peer, id, true)
+            || self
+                .pending_cancellations
+                .borrow()
+                .get(&(*peer, *id))
+                .is_some_and(|e| !e.non_waiting_only && e.had_file)
     }
 
     pub(super) fn remove_pending_cancel(&self, peer: &PublicKey, id: &[u8; 16]) {
@@ -1011,6 +1063,98 @@ impl UploadRegistry {
 
     pub(super) fn snapshot_refused_delete_creds(&self) -> RefusedDeleteCredsMap {
         self.refused_delete_creds.borrow().clone()
+    }
+
+    /// Read the currently recorded permanently `Protocol`-refused delete credentials for `id`
+    /// (`R69-P2-2`), enabling O(1) per-ID live refreshes inside delete loops and foreground paths.
+    pub(super) fn refused_delete_creds_for_id(&self, id: &[u8; 16]) -> RefusedDeleteCreds {
+        self.refused_delete_creds
+            .borrow()
+            .get(id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Whether ANY runtime upload, cancellation, rollback, server-delete, detached-delete,
+    /// confirmed-delete, refused-credential, or file state references `id` across ALL peers
+    /// (`R69-P1-2`). When `exclude_waiting_owner` is `Some((peer, waiting_id))`, ignores ONLY
+    /// `(peer, waiting_id)`'s own unstarted waiting-only runtime state so `start_waiting_with_mode`
+    /// can safely decide whether a colliding `new_id == waiting` relay allocation is unowned by
+    /// any relay-backed/deleted/cross-peer state before cancelling it.
+    pub(super) fn has_any_active_or_queued_id(
+        &self,
+        id: &[u8; 16],
+        exclude_waiting_owner: Option<(&PublicKey, &[u8; 16])>,
+    ) -> bool {
+        let is_excl =
+            |p: &PublicKey| exclude_waiting_owner.is_some_and(|(ep, eid)| p == ep && id == eid);
+        let waiting_key_hash = super::attachment_key_hash(&[]);
+        self.cancelled.borrow().contains(id)
+            || self.non_waiting_cancelled.borrow().contains(id)
+            || self.confirmed_deleted_ids.borrow().contains(id)
+            || self.active_server_deletes.borrow().contains(id)
+            || self.is_server_completed(id)
+            || self.refused_delete_creds.borrow().contains_key(id)
+            || self.detached_server_deletes.borrow().contains_key(id)
+            || self
+                .in_flight_detached_server_deletes
+                .borrow()
+                .contains_key(id)
+            || self.peer_cancelled.borrow().iter().any(|(_, i)| i == id)
+            || self
+                .peer_non_waiting_cancelled
+                .borrow()
+                .iter()
+                .any(|(_, i)| i == id)
+            || self
+                .pending_cancellations
+                .borrow()
+                .iter()
+                .any(|((p, i), e)| i == id && (!is_excl(p) || e.non_waiting_only))
+            || self.pending_cancel_rollbacks.borrow().values().any(|rb| {
+                rb.pending.id.as_slice() == id.as_slice() || rb.waiting_id.as_ref() == Some(id)
+            })
+            || self
+                .pending_server_deletes
+                .borrow()
+                .keys()
+                .any(|(_, i)| i == id)
+            || self
+                .in_flight_pending_server_deletes
+                .borrow()
+                .keys()
+                .any(|(_, i)| i == id)
+            || self
+                .in_flight_drop_local_confirmed_ids
+                .borrow()
+                .iter()
+                .any(|(_, i)| i == id)
+            || self.pending_gone.borrow().keys().any(|(_, _, i)| i == id)
+            || self
+                .paused_for_sign_in
+                .borrow()
+                .iter()
+                .any(|(_, i)| i == id)
+            || self
+                .refused_waiting_uploads
+                .borrow()
+                .iter()
+                .any(|(p, i)| i == id && !is_excl(p))
+            || self
+                .files
+                .borrow()
+                .keys()
+                .any(|(p, i, kh)| i == id && !(is_excl(p) && *kh == waiting_key_hash))
+            || self
+                .pending_resume_files
+                .borrow()
+                .keys()
+                .any(|(p, i, is_w)| i == id && !(is_excl(p) && *is_w))
+            || self
+                .cancelled_waiting_slots
+                .borrow()
+                .keys()
+                .any(|(p, _, i)| i == id && !is_excl(p))
     }
 
     /// Upgrade an already-queued `(peer, id)` job in `pending_server_deletes` once another loop in
