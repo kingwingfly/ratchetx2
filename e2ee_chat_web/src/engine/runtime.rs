@@ -85,11 +85,9 @@ struct PendingCancelEntry {
     had_shared_file: bool,
     /// Exact waiting slot indices whose slot-scoped resume file was held when queued (`R72-P2-3`).
     had_file_slots: HashSet<u64>,
-    non_waiting_only: bool,
-    /// Set whenever a non-waiting cancel is requested for `(peer, id)` so combining a waiting
-    /// cancel (`non_waiting_only == false`) with a non-waiting cancel (`non_waiting_only == true`)
-    /// preserves BOTH roles regardless of insertion order (`R70-P1-1`).
-    has_non_waiting: bool,
+    waiting: bool,
+    non_waiting: bool,
+    non_waiting_revision: u64,
 }
 
 /// Role and optional waiting-slot index tagging a pending resume file cached across transient
@@ -156,6 +154,7 @@ pub(super) struct UploadRegistry {
     /// committed. Retains whether `(peer, id)` owned an in-memory file before cancellation cleared
     /// caches AND whether the cancellation targets strictly non-waiting uploads so retry never
     /// morphs into waiting cancellation after a started UI card was already removed.
+    next_cancel_revision: Cell<u64>,
     pending_cancellations: RefCell<HashMap<(PublicKey, [u8; 16]), PendingCancelEntry>>,
     /// Uploads whose final `PutChunk` succeeded on the server (`R20-P2-4`, `R21-P2-6`, `R21-P2-8`,
     /// `R57-P2-3`), keyed by attachment ID to its set of completing peers, so a subsequent local
@@ -672,21 +671,10 @@ impl UploadRegistry {
             .contains(&(*peer, *id))
     }
 
-    /// Whether ANY non-waiting cancellation marker (global `non_waiting_cancelled` /
-    /// `confirmed_deleted_ids`, peer-scoped `peer_non_waiting_cancelled`, or a `non_waiting_only`
-    /// pending cancel) is active for `(peer, id)` (`R70-P1-1`).
+    /// Only an explicit queued non-waiting request authorizes cancellation settlement.
+    /// A passive 404 or a confirmed deletion can independently stop an upload runner.
     pub(super) fn has_non_waiting_cancel_for_peer(&self, peer: &PublicKey, id: &[u8; 16]) -> bool {
-        self.non_waiting_cancelled.borrow().contains(id)
-            || self.confirmed_deleted_ids.borrow().contains(id)
-            || self
-                .peer_non_waiting_cancelled
-                .borrow()
-                .contains(&(*peer, *id))
-            || self
-                .pending_cancellations
-                .borrow()
-                .get(&(*peer, *id))
-                .is_some_and(|e| e.non_waiting_only || e.has_non_waiting)
+        self.has_non_waiting_pending_cancel(peer, id)
     }
 
     pub(super) fn mark_peer_non_waiting_cancelled(&self, peer: PublicKey, id: [u8; 16]) {
@@ -883,7 +871,7 @@ impl UploadRegistry {
         id: [u8; 16],
         had_file: bool,
     ) {
-        self.insert_pending_cancel_with_role(peer, id, had_file, false);
+        self.insert_pending_cancel_waiting_with_slots(peer, id, had_file, &[]);
     }
 
     pub(super) fn insert_pending_cancel_with_role(
@@ -908,31 +896,56 @@ impl UploadRegistry {
         non_waiting_only: bool,
     ) {
         let mut map = self.pending_cancellations.borrow_mut();
-        match map.get_mut(&(peer, id)) {
-            Some(entry) => {
-                if non_waiting_only {
-                    entry.has_non_waiting = true;
-                } else {
-                    entry.had_shared_file |= had_shared_file;
-                    entry.had_file_slots.extend(had_file_slots.iter().copied());
-                    entry.non_waiting_only = false;
-                }
-            }
-            None => {
-                let mut slots = HashSet::new();
-                if !non_waiting_only {
-                    slots.extend(had_file_slots.iter().copied());
-                }
-                map.insert(
-                    (peer, id),
-                    PendingCancelEntry {
-                        had_shared_file: !non_waiting_only && had_shared_file,
-                        had_file_slots: slots,
-                        non_waiting_only,
-                        has_non_waiting: non_waiting_only,
-                    },
-                );
-            }
+        let entry = map.entry((peer, id)).or_default();
+        let revision = self.next_cancel_revision.get().wrapping_add(1);
+        self.next_cancel_revision.set(revision);
+        entry.non_waiting_revision = revision;
+        entry.non_waiting = true;
+        if !non_waiting_only {
+            entry.waiting = true;
+            entry.had_shared_file |= had_shared_file;
+            entry.had_file_slots.extend(had_file_slots.iter().copied());
+        }
+    }
+
+    pub(super) fn insert_pending_cancel_waiting(&self, peer: PublicKey, id: [u8; 16]) {
+        self.insert_pending_cancel_waiting_with_slots(peer, id, false, &[]);
+    }
+
+    pub(super) fn insert_pending_cancel_waiting_with_slots(
+        &self,
+        peer: PublicKey,
+        id: [u8; 16],
+        had_shared_file: bool,
+        had_file_slots: &[u64],
+    ) {
+        let mut map = self.pending_cancellations.borrow_mut();
+        let entry = map.entry((peer, id)).or_default();
+        entry.waiting = true;
+        entry.had_shared_file |= had_shared_file;
+        entry.had_file_slots.extend(had_file_slots.iter().copied());
+    }
+
+    pub(super) fn non_waiting_cancel_revision(
+        &self,
+        peer: &PublicKey,
+        id: &[u8; 16],
+    ) -> Option<u64> {
+        self.pending_cancellations
+            .borrow()
+            .get(&(*peer, *id))
+            .filter(|e| e.non_waiting)
+            .map(|e| e.non_waiting_revision)
+    }
+
+    pub(super) fn downgrade_pending_cancel_to_waiting_only(&self, peer: &PublicKey, id: &[u8; 16]) {
+        if let Some(entry) = self
+            .pending_cancellations
+            .borrow_mut()
+            .get_mut(&(*peer, *id))
+            && entry.waiting
+        {
+            entry.non_waiting = false;
         }
     }
 
@@ -947,11 +960,20 @@ impl UploadRegistry {
             .borrow_mut()
             .get_mut(&(*peer, *id))
         {
-            entry.non_waiting_only = non_waiting_only;
+            entry.waiting = !non_waiting_only;
+            entry.non_waiting = true;
             if non_waiting_only {
-                entry.has_non_waiting = true;
+                entry.had_shared_file = false;
+                entry.had_file_slots.clear();
             }
         }
+    }
+
+    pub(super) fn is_pending_cancel_waiting_only(&self, peer: &PublicKey, id: &[u8; 16]) -> bool {
+        self.pending_cancellations
+            .borrow()
+            .get(&(*peer, *id))
+            .is_some_and(|e| e.waiting && !e.non_waiting)
     }
 
     pub(super) fn is_pending_cancel_non_waiting_only(
@@ -962,7 +984,7 @@ impl UploadRegistry {
         self.pending_cancellations
             .borrow()
             .get(&(*peer, *id))
-            .is_some_and(|e| e.non_waiting_only)
+            .is_some_and(|e| e.non_waiting && !e.waiting)
     }
 
     /// Whether ANY non-waiting pending cancellation exists for `(peer, id)` — either
@@ -971,14 +993,14 @@ impl UploadRegistry {
         self.pending_cancellations
             .borrow()
             .get(&(*peer, *id))
-            .is_some_and(|e| e.non_waiting_only || e.has_non_waiting)
+            .is_some_and(|e| e.non_waiting)
     }
 
     pub(super) fn has_waiting_pending_cancel(&self, peer: &PublicKey, id: &[u8; 16]) -> bool {
         self.pending_cancellations
             .borrow()
             .get(&(*peer, *id))
-            .is_some_and(|e| !e.non_waiting_only)
+            .is_some_and(|e| e.waiting)
     }
 
     #[cfg(test)]
@@ -1008,9 +1030,7 @@ impl UploadRegistry {
                 .pending_cancellations
                 .borrow()
                 .get(&(*peer, *id))
-                .is_some_and(|e| {
-                    !e.non_waiting_only && (e.had_shared_file || !e.had_file_slots.is_empty())
-                })
+                .is_some_and(|e| e.waiting && (e.had_shared_file || !e.had_file_slots.is_empty()))
     }
 
     /// Slot-scoped variant of `has_waiting_file_or_pending_cancel_file` (`R71-P2-3`, `R72-P2-3`):
@@ -1030,33 +1050,24 @@ impl UploadRegistry {
                 .borrow()
                 .get(&(*peer, *id))
                 .is_some_and(|e| {
-                    !e.non_waiting_only
-                        && (e.had_shared_file || e.had_file_slots.contains(&history_index))
+                    e.waiting && (e.had_shared_file || e.had_file_slots.contains(&history_index))
                 })
     }
 
+    #[cfg(test)]
     pub(super) fn remove_pending_cancel(&self, peer: &PublicKey, id: &[u8; 16]) {
         self.pending_cancellations
             .borrow_mut()
             .remove(&(*peer, *id));
     }
 
-    /// Remove ONLY the waiting half of a `pending_cancellations` entry (`R71-P1-1`): when a
-    /// combined waiting + non-waiting entry (`has_non_waiting == true`) exists, downgrade it to
-    /// `non_waiting_only = true` (clearing `had_shared_file` and `had_file_slots`) instead of
-    /// deleting the non-waiting half; when a `non_waiting_only == true` entry exists, leave it
-    /// untouched.
     pub(super) fn remove_waiting_pending_cancel(&self, peer: &PublicKey, id: &[u8; 16]) {
         let mut map = self.pending_cancellations.borrow_mut();
         if let Some(entry) = map.get_mut(&(*peer, *id)) {
-            if entry.non_waiting_only {
-                return;
-            }
-            if entry.has_non_waiting {
-                entry.non_waiting_only = true;
-                entry.had_shared_file = false;
-                entry.had_file_slots.clear();
-            } else {
+            entry.waiting = false;
+            entry.had_shared_file = false;
+            entry.had_file_slots.clear();
+            if !entry.non_waiting {
                 map.remove(&(*peer, *id));
             }
         }
@@ -1065,10 +1076,9 @@ impl UploadRegistry {
     pub(super) fn remove_non_waiting_pending_cancel(&self, peer: &PublicKey, id: &[u8; 16]) {
         let mut map = self.pending_cancellations.borrow_mut();
         if let Some(entry) = map.get_mut(&(*peer, *id)) {
-            if entry.non_waiting_only {
+            entry.non_waiting = false;
+            if !entry.waiting {
                 map.remove(&(*peer, *id));
-            } else {
-                entry.has_non_waiting = false;
             }
         }
     }
@@ -1441,7 +1451,7 @@ impl UploadRegistry {
                 .pending_cancellations
                 .borrow()
                 .iter()
-                .any(|((p, i), e)| i == id && (!is_excl(p) || e.non_waiting_only))
+                .any(|((p, i), e)| i == id && (!is_excl(p) || e.non_waiting))
             || self.pending_cancel_rollbacks.borrow().values().any(|rb| {
                 rb.pending.id.as_slice() == id.as_slice() || rb.waiting_id.as_ref() == Some(id)
             })
