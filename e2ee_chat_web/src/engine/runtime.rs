@@ -1729,6 +1729,25 @@ impl UploadRegistry {
             .is_some_and(|peers| peers.contains(&Some(*peer)))
     }
 
+    pub(super) fn has_peerless_server_completed(&self, id: &[u8; 16]) -> bool {
+        self.server_completed
+            .borrow()
+            .get(id)
+            .is_some_and(|peers| peers.contains(&None))
+    }
+
+    pub(super) fn has_conditional_detached_server_delete(&self, id: &[u8; 16]) -> bool {
+        self.detached_server_deletes
+            .borrow()
+            .get(id)
+            .is_some_and(|j| j.kind.is_conditional())
+            || self
+                .in_flight_detached_server_deletes
+                .borrow()
+                .get(id)
+                .is_some_and(|j| j.only_if_incomplete)
+    }
+
     pub(super) fn clear_server_completed(&self, id: &[u8; 16]) {
         self.server_completed.borrow_mut().remove(id);
     }
@@ -1947,6 +1966,31 @@ impl UploadRegistry {
         self.pending_server_deletes
             .borrow()
             .contains_key(&(*peer, *id))
+    }
+
+    /// Take an active unconditional relay-delete job (`CancelUpload` / `CancelUploadToken` /
+    /// `DeleteCompleted`) queued for `(peer, id)` so `drain_pending_cancel_locked` executes it
+    /// before `cancel_upload` returns `Ok` (`R81-P1-1`).
+    pub(super) fn take_unconditional_pending_server_delete(
+        &self,
+        peer: &PublicKey,
+        id: &[u8; 16],
+    ) -> Option<ServerDeleteJob> {
+        let mut map = self.pending_server_deletes.borrow_mut();
+        let should_take = map.get(&(*peer, *id)).is_some_and(|job| {
+            !job.kind.is_conditional()
+                && !matches!(
+                    job.kind,
+                    super::attachments::ServerDeleteKind::ForgetOnly
+                        | super::attachments::ServerDeleteKind::DropLocalOnly { .. }
+                        | super::attachments::ServerDeleteKind::RecheckPendingCredentials { .. }
+                )
+        });
+        if should_take {
+            map.remove(&(*peer, *id))
+        } else {
+            None
+        }
     }
 
     pub(super) fn has_pending_drop_local_only(&self, peer: &PublicKey, id: &[u8; 16]) -> bool {

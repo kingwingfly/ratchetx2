@@ -4965,7 +4965,10 @@ impl<V: VaultStore> Engine<V> {
             for (id, ok_peers) in deferred_orphan_completed_peers {
                 let keep_peerless = retained_peerless_completion_ids.contains(&id)
                     || (!self.uploads.is_confirmed_deleted(&id)
-                        && inner.has_conditional_attachment_delete(&id));
+                        && (inner.has_conditional_attachment_delete(&id)
+                            || (self.uploads.has_peerless_server_completed(&id)
+                                && (!live_or_isolated_peers.is_empty()
+                                    || self.uploads.has_conditional_detached_server_delete(&id)))));
                 self.uploads
                     .retain_server_completed_peers(&id, keep_peerless, |p| {
                         retained_completion_peers
