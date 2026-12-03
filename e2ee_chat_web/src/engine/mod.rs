@@ -506,29 +506,34 @@ pub(super) struct Inner<V = Vault> {
 /// deleted peer's references.
 #[derive(Default)]
 pub(super) struct HistoryAttachmentIdIndex {
-    by_peer: HashMap<PublicKey, HashSet<[u8; 16]>>,
+    by_peer: HashMap<PublicKey, HashMap<[u8; 16], HashSet<u64>>>,
     counts: HashMap<[u8; 16], usize>,
 }
 
 impl HistoryAttachmentIdIndex {
-    fn insert(&mut self, peer: PublicKey, id: [u8; 16]) {
-        if self.by_peer.entry(peer).or_default().insert(id) {
+    fn insert(&mut self, peer: PublicKey, id: [u8; 16], history_index: u64) {
+        let peer_map = self.by_peer.entry(peer).or_default();
+        let inserted_id = !peer_map.contains_key(&id);
+        peer_map.entry(id).or_default().insert(history_index);
+        if inserted_id {
             *self.counts.entry(id).or_insert(0) += 1;
         }
     }
 
-    fn insert_peer_set(&mut self, peer: PublicKey, ids: HashSet<[u8; 16]>) {
-        if ids.is_empty() {
+    fn insert_peer_entries(&mut self, peer: PublicKey, entries: HashMap<[u8; 16], HashSet<u64>>) {
+        if entries.is_empty() {
             return;
         }
-        for id in ids {
-            self.insert(peer, id);
+        for (id, indices) in entries {
+            for history_index in indices {
+                self.insert(peer, id, history_index);
+            }
         }
     }
 
     fn remove_peer(&mut self, peer: &PublicKey) {
         if let Some(ids) = self.by_peer.remove(peer) {
-            for id in ids {
+            for (id, _) in ids {
                 if let std::collections::hash_map::Entry::Occupied(mut entry) =
                     self.counts.entry(id)
                 {
@@ -546,13 +551,19 @@ impl HistoryAttachmentIdIndex {
         self.counts.contains_key(id)
     }
 
-    pub(super) fn peers_with_id(&self, id: &[u8; 16]) -> Vec<PublicKey> {
+    pub(super) fn entries_with_id(&self, id: &[u8; 16]) -> Vec<(PublicKey, Vec<u64>)> {
         if !self.counts.contains_key(id) {
             return Vec::new();
         }
         self.by_peer
             .iter()
-            .filter_map(|(peer, ids)| ids.contains(id).then_some(*peer))
+            .filter_map(|(peer, ids)| {
+                ids.get(id).map(|indices| {
+                    let mut list: Vec<u64> = indices.iter().copied().collect();
+                    list.sort_unstable();
+                    (*peer, list)
+                })
+            })
             .collect()
     }
 }
@@ -3536,7 +3547,7 @@ impl<V: VaultStore> Inner<V> {
         let Some(index) = self.history_attachment_ids.as_mut() else {
             return;
         };
-        for (peer, _, entry) in self.unsaved.iter().chain(entries.iter()) {
+        for (peer, idx, entry) in self.unsaved.iter().chain(entries.iter()) {
             if skip_peer.is_some_and(|sp| sp == peer) {
                 continue;
             }
@@ -3544,10 +3555,10 @@ impl<V: VaultStore> Inner<V> {
                 entry.content.as_ref().and_then(|c| c.kind.as_ref())
                 && let Ok(id) = <[u8; 16]>::try_from(ptr.id.as_slice())
             {
-                index.insert(*peer, id);
+                index.insert(*peer, id, *idx);
             }
         }
-        for (peer, _, rec_opt) in self.unsaved_outbox.iter().chain(outgoing.iter()) {
+        for (peer, idx, rec_opt) in self.unsaved_outbox.iter().chain(outgoing.iter()) {
             if skip_peer.is_some_and(|sp| sp == peer) {
                 continue;
             }
@@ -3558,7 +3569,7 @@ impl<V: VaultStore> Inner<V> {
                 if let Some(Kind::Attachment(ptr)) = kind.as_ref().and_then(|k| k.as_ref())
                     && let Ok(id) = <[u8; 16]>::try_from(ptr.id.as_slice())
                 {
-                    index.insert(*peer, id);
+                    index.insert(*peer, id, *idx);
                 }
             }
         }
@@ -3606,13 +3617,13 @@ impl<V: VaultStore> Inner<V> {
             }
             let mut index = HistoryAttachmentIdIndex::default();
             for peer in peers {
-                let mut ids: HashSet<[u8; 16]> = HashSet::new();
+                let mut ids: HashMap<[u8; 16], HashSet<u64>> = HashMap::new();
                 let mut end = self.history_scan_bound(&peer);
                 while end > 0 {
                     let start = end.saturating_sub(HISTORY_SHOWN);
                     match self.vault.history(&peer, end, HISTORY_SHOWN).await {
                         Ok(page) => {
-                            for (_, entry) in page {
+                            for (idx, entry) in page {
                                 let guard = crate::vault::ZeroizingHistoryEntry::new(entry);
                                 if let Some(Kind::Attachment(ptr)) = guard
                                     .as_ref()
@@ -3620,7 +3631,7 @@ impl<V: VaultStore> Inner<V> {
                                     .and_then(|c| c.kind.as_ref())
                                     && let Ok(id) = <[u8; 16]>::try_from(ptr.id.as_slice())
                                 {
-                                    ids.insert(id);
+                                    ids.entry(id).or_default().insert(idx);
                                 }
                             }
                         }
@@ -3635,7 +3646,7 @@ impl<V: VaultStore> Inner<V> {
                                             .and_then(|c| c.kind.as_ref())
                                             && let Ok(id) = <[u8; 16]>::try_from(ptr.id.as_slice())
                                         {
-                                            ids.insert(id);
+                                            ids.entry(id).or_default().insert(idx);
                                         }
                                     }
                                     Ok(None) | Err(crate::vault::Error::Corrupt(_)) => {}
@@ -3648,7 +3659,7 @@ impl<V: VaultStore> Inner<V> {
                     end = start;
                 }
                 if !ids.is_empty() {
-                    index.insert_peer_set(peer, ids);
+                    index.insert_peer_entries(peer, ids);
                 }
             }
             self.history_attachment_ids = Some(index);

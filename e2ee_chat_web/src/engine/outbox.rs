@@ -141,6 +141,49 @@ impl<V: VaultStore> Engine<V> {
         Box::pin(self.flush_with_mode_inner(peer, background)).await
     }
 
+    /// Schedule a single-flight detached background flush for `peer` on `wasm32`, so one peer's
+    /// stalled `PushV2` never blocks periodic sync, WebSocket notification delivery for other
+    /// chats, or opening a downloaded attachment.
+    #[cfg(target_arch = "wasm32")]
+    pub(in crate::engine) fn schedule_peer_flush(&self, vgen: u64, peer: PublicKey) {
+        if !self.is_live(vgen) || !self.queue.try_begin_bg_flush(peer) {
+            return;
+        }
+        let Some(engine) = self.handle.upgrade() else {
+            self.queue.end_bg_flush(&peer);
+            return;
+        };
+        leptos::task::spawn_local(async move {
+            let _guard = scopeguard::guard((), |()| {
+                if engine.is_live(vgen) {
+                    engine.queue.end_bg_flush(&peer);
+                }
+            });
+            loop {
+                if !engine.is_live(vgen) {
+                    return;
+                }
+                match engine.flush_background(&peer).await {
+                    Ok(true) => {
+                        if engine.is_live(vgen) {
+                            engine.wake();
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        if engine.is_live(vgen) {
+                            engine.ui.link.set(crate::state::Link::Offline(e));
+                        }
+                        return;
+                    }
+                }
+                if !engine.is_live(vgen) || !engine.queue.take_bg_flush_dirty(&peer) {
+                    return;
+                }
+            }
+        });
+    }
+
     async fn flush_with_mode_inner(
         &self,
         peer: &PublicKey,
@@ -264,20 +307,16 @@ impl<V: VaultStore> Engine<V> {
                                 if c.state.conversation_gen != relayed.conversation_gen {
                                     return None;
                                 }
-                                let head = c.state.outbox.first()?;
-                                if head.history_index == relayed.history_index
-                                    && head.sealed
-                                    && head.clock == relayed.clock
-                                {
-                                    let confirm_session = !c.session.needs_new_session()
-                                        && !c.state.needs_requeue_sealed
-                                        && (relayed.session_id.is_none()
-                                            || c.session.active_id()
-                                                == relayed.session_id.as_ref());
-                                    Some((head.clone(), confirm_session))
-                                } else {
-                                    None
-                                }
+                                let head = c.state.outbox.iter().find(|head| {
+                                    head.history_index == relayed.history_index
+                                        && head.sealed
+                                        && head.clock == relayed.clock
+                                })?;
+                                let confirm_session = !c.session.needs_new_session()
+                                    && !c.state.needs_requeue_sealed
+                                    && (relayed.session_id.is_none()
+                                        || c.session.active_id() == relayed.session_id.as_ref());
+                                Some((head.clone(), confirm_session))
                             });
                     if let Some((outgoing, confirm_session)) = matched_relayed {
                         match self
@@ -664,12 +703,12 @@ impl<V: VaultStore> Engine<V> {
                         let expired = outgoing
                             .attachment_expires
                             .is_some_and(|exp| exp > 0 && exp <= server_now);
-                        let has_unconditional_delete =
-                            relay_id_opt.is_some_and(|rid| {
-                                inner.state.pending_attachment_deletes.iter().any(|d| {
-                                    d.id.as_slice() == rid.as_slice() && !d.only_if_incomplete
-                                })
-                            });
+                        let has_blocking_delete = relay_id_opt.is_some_and(|rid| {
+                            inner.state.pending_attachment_deletes.iter().any(|d| {
+                                d.id.as_slice() == rid.as_slice()
+                                    && (!d.only_if_incomplete || outgoing.previously_announced)
+                            })
+                        });
                         let entry_is_gone =
                             match inner.vault.entry(peer, outgoing.history_index).await {
                                 _ if !self.is_live(vgen) => return Ok(false),
@@ -732,10 +771,10 @@ impl<V: VaultStore> Engine<V> {
                             }
                         }
 
-                        if has_unconditional_delete {
-                            // Unconfirmed pending delete (possibly from another chat with a
-                            // different/unverified key): pause dispatch and drain deletes with
-                            // backoff without prematurely failing this chat's upload until relay
+                        if has_blocking_delete {
+                            // Unconfirmed pending delete (unconditional, or conditional for a
+                            // `previously_announced` resend verifying whether the relay blob is
+                            // complete): pause dispatch and drain deletes with backoff until relay
                             // confirmation.
                             observed_existing_delete = true;
                             step = NextPush::Done;
@@ -750,6 +789,95 @@ impl<V: VaultStore> Engine<V> {
 
                         match pending_lookup {
                             Err(_corrupt) => {
+                                if outgoing.previously_announced
+                                    && let Some(aid) = attempt_id_opt
+                                {
+                                    // Preserve the intact `previously_announced` resend while
+                                    // checking whether the relay blob is complete via conditional
+                                    // cleanup (`only_if_incomplete: true`): `PreservedComplete`
+                                    // unblocks delivery, whereas `Deleted` retires the resend.
+                                    let ptr_opt = match inner
+                                        .vault
+                                        .entry(peer, outgoing.history_index)
+                                        .await
+                                    {
+                                        _ if !self.is_live(vgen) => return Ok(false),
+                                        Ok(Some(entry)) => match entry
+                                            .content
+                                            .as_ref()
+                                            .and_then(|c| c.kind.as_ref())
+                                        {
+                                            Some(Kind::Attachment(ptr))
+                                                if relay_id_opt.is_none_or(|rid| {
+                                                    ptr.id.as_slice() == rid.as_slice()
+                                                }) && ptr.key.len()
+                                                    == session::attachment::KEY_LENGTH =>
+                                            {
+                                                Some((ptr.id.clone(), ptr.key.clone(), ptr.expires))
+                                            }
+                                            _ => None,
+                                        },
+                                        Ok(None) | Err(crate::vault::Error::Corrupt(_)) => None,
+                                        Err(e) => {
+                                            result = Err(describe(&e));
+                                            step = NextPush::Done;
+                                            break;
+                                        }
+                                    };
+                                    if let Some((ptr_id, ptr_key, ptr_expires)) = ptr_opt
+                                        && !(ptr_expires > 0 && ptr_expires <= server_now)
+                                    {
+                                        let saved_pending =
+                                            inner.state.pending_attachment_deletes.clone();
+                                        if !crate::engine::attachments::machine::enqueue_pending_delete(
+                                            &mut inner.state.pending_attachment_deletes,
+                                            crate::vault::PendingAttachmentDelete {
+                                                id: ptr_id,
+                                                key: ptr_key,
+                                                peer: peer.to_vec(),
+                                                conversation_gen: conv_gen,
+                                                history_index: Some(outgoing.history_index),
+                                                upload_token: Vec::new(),
+                                                only_if_incomplete: true,
+                                                expires: ptr_expires,
+                                            },
+                                            server_now,
+                                            crate::engine::attachments::machine::HARD_MAX_PENDING_ATTACHMENT_DELETES,
+                                        ) {
+                                            inner.state.pending_attachment_deletes = saved_pending;
+                                            observed_existing_delete = true;
+                                            step = NextPush::Done;
+                                            break;
+                                        }
+                                        if let Err(e) = inner
+                                            .commit_upload_tx(
+                                                UploadMutation::Delete {
+                                                    peer: *peer,
+                                                    attempt_id: aid,
+                                                },
+                                                &[],
+                                                &[],
+                                            )
+                                            .await
+                                        {
+                                            inner.state.pending_attachment_deletes = saved_pending;
+                                            result = Err(describe(&e));
+                                            step = NextPush::Done;
+                                            break;
+                                        }
+                                        if !self.is_live(vgen) {
+                                            return Ok(false);
+                                        }
+                                        self.uploads.abort_attempt(&aid);
+                                        self.uploads.remove_upload_file(&aid);
+                                        self.uploads.clear_paused_for_sign_in(&aid);
+                                        self.reconcile_waiting_sign_in_latch(inner);
+                                        self.remove_upload_view(&aid);
+                                        needs_delete_drain = true;
+                                        step = NextPush::Done;
+                                        break;
+                                    }
+                                }
                                 match self
                                     .settle_dead_undispatched_outbox_head(
                                         vgen,
@@ -1682,17 +1810,19 @@ impl<V: VaultStore> Engine<V> {
                             }
                         }
                     }
-                    let head_matches = same_conversation
+                    // Locate the exact in-flight row anywhere in `outbox` (a concurrent peer-delete
+                    // rebuild may have spliced older unread resends ahead of this in-flight push).
+                    let row_matches = same_conversation
                         && inner.contact(peer).is_some_and(|c| {
-                            c.state.outbox.first().is_some_and(|head| {
-                                head.history_index == outgoing.history_index
-                                    && head.sealed
-                                    && head.clock == outgoing.clock
+                            c.state.outbox.iter().any(|row| {
+                                row.history_index == outgoing.history_index
+                                    && row.sealed
+                                    && row.clock == outgoing.clock
                             })
                         });
-                    if !head_matches {
-                        // Head item was already settled (e.g. via peer receipt), requeued, or
-                        // cancelled while `PushV2` was suspended: continue with the new head.
+                    if !row_matches {
+                        // In-flight item was already settled (e.g. via peer receipt), requeued, or
+                        // cancelled while `PushV2` was suspended: continue with the current head.
                         inner.in_flight_push.remove(peer);
                         continue;
                     }
@@ -1709,13 +1839,16 @@ impl<V: VaultStore> Engine<V> {
                         let can_clear_dispatched = e.is_server_refusal() && first_dispatch;
                         if can_clear_dispatched {
                             let cleared = inner.contact(peer).is_some_and(|c| {
-                                if let Some(head) = c.state.outbox.first_mut()
-                                    && head.history_index == outgoing.history_index
-                                    && head.sealed
-                                    && head.clock == outgoing.clock
-                                    && head.dispatched
-                                {
-                                    head.dispatched = false;
+                                if let Some(row) = c.state.outbox.iter_mut().find(|row| {
+                                    row.history_index == outgoing.history_index
+                                        && row.sealed
+                                        && row.clock == outgoing.clock
+                                        && row.dispatched
+                                }) {
+                                    row.dispatched = false;
+                                    if !session_matches {
+                                        c.state.needs_requeue_sealed = true;
+                                    }
                                     true
                                 } else {
                                     false
@@ -2720,7 +2853,18 @@ impl<V: VaultStore> Engine<V> {
         let defer_gone_until_relay_confirm = stage_relay_delete && outgoing.previously_announced;
         let mut persisted: Vec<(u64, HistoryEntry)> = Vec::new();
         let mut mark_ui_gone = false;
-        if !defer_gone_until_relay_confirm {
+        if defer_gone_until_relay_confirm {
+            // Preserve `entry.gone == false` until conditional relay cleanup confirms `Deleted`,
+            // while restoring `Delivery::Sent` if requeue had lowered it to `Pending` so abandoning
+            // this resend never leaves a permanent `Pending` spinner on `PreservedComplete`.
+            if entry_matches
+                && let Some(mut entry) = entry_opt.as_mut().and_then(|g| g.take())
+                && entry.delivery() == Delivery::Pending
+            {
+                entry.set_delivery(Delivery::Sent);
+                persisted.push((idx, entry));
+            }
+        } else {
             if entry_matches && let Some(mut entry) = entry_opt.as_mut().and_then(|g| g.take()) {
                 if !matches!(
                     entry.delivery(),
@@ -2940,7 +3084,11 @@ impl<V: VaultStore> Engine<V> {
                 }
             }
             let was_pending = entry.delivery() == Delivery::Pending;
-            if !(step == Step::Refused && outgoing.previously_announced) {
+            if step == Step::Refused && outgoing.previously_announced {
+                if was_pending {
+                    entry.set_delivery(Delivery::Sent);
+                }
+            } else {
                 entry.set_delivery(entry.delivery().after(step));
             }
             if step == Step::Refused {
@@ -3067,7 +3215,18 @@ impl<V: VaultStore> Engine<V> {
                 .state
                 .outbox
                 .iter()
-                .position(|o| o.history_index == index)
+                .position(|o| {
+                    o.history_index == index
+                        && o.sealed == outgoing.sealed
+                        && o.clock == outgoing.clock
+                })
+                .or_else(|| {
+                    contact
+                        .state
+                        .outbox
+                        .iter()
+                        .position(|o| o.history_index == index)
+                })
             {
                 contact.state.outbox.remove(pos);
             }
@@ -4830,7 +4989,11 @@ impl<V: VaultStore> Inner<V> {
                                     });
                                 }
                             }
-                        } else if !was_previously_announced {
+                        } else if was_previously_announced {
+                            if entry.delivery() == Delivery::Pending {
+                                entry.set_delivery(Delivery::Sent);
+                            }
+                        } else {
                             entry.set_delivery(entry.delivery().after(Step::Refused));
                         }
                         vec![(index, entry)]
@@ -5180,7 +5343,11 @@ impl<V: VaultStore> Inner<V> {
             let mut stayed_delivered = item.previously_announced;
             let mut entry_ptr: Option<([u8; 16], Vec<u8>, u64)> = None;
             if entry_matches && let Some(mut entry) = entry_opt.as_mut().and_then(|g| g.take()) {
-                if !item.previously_announced {
+                if item.previously_announced {
+                    if entry.delivery() == Delivery::Pending {
+                        entry.set_delivery(Delivery::Sent);
+                    }
+                } else {
                     entry.set_delivery(entry.delivery().after(Step::Refused));
                 }
                 self.heal_missing_attachment_key_from_outgoing(

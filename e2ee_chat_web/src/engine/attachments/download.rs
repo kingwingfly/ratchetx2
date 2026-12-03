@@ -420,7 +420,17 @@ impl<V: VaultStore> Engine<V> {
         if !self.is_live(vgen) {
             return Err("locked".into());
         }
-        self.flush_background(&peer).await.map(drop)
+        // Receipt is already durably persisted in IndexedDB: on wasm32, schedule delivery in the
+        // background so opening a downloaded attachment never blocks on a stalled outbound push.
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.schedule_peer_flush(vgen, peer);
+            Ok(())
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.flush_background(&peer).await.map(drop)
+        }
     }
 
     fn opening(&self, token: u64, id: &[u8; 16]) -> bool {
@@ -759,16 +769,21 @@ impl<V: VaultStore> Engine<V> {
             chunk
         };
         let plaintext = decrypt_and_validate(&chunk)?;
-        if !self
-            .keep_chunk_for_gen(
-                &fetching.peer,
-                &fetching.id,
-                index,
-                &chunk,
-                Some(fetching.conversation_gen),
-            )
-            .await
-            .map_err(FetchError::Other)?
+        // Never cache server-returned chunks at or beyond `pending.uploaded` while the sender's
+        // own upload is unfinished, preventing relay/peer cache poisoning during crash recovery.
+        if !fetching
+            .unfinished
+            .is_some_and(|uploaded| index >= uploaded)
+            && !self
+                .keep_chunk_for_gen(
+                    &fetching.peer,
+                    &fetching.id,
+                    index,
+                    &chunk,
+                    Some(fetching.conversation_gen),
+                )
+                .await
+                .map_err(FetchError::Other)?
         {
             return Ok(None);
         }
@@ -911,11 +926,22 @@ impl<V: VaultStore> Engine<V> {
             if end == 0 {
                 break;
             }
-            let page = inner
-                .vault
-                .history(&peer, end, HISTORY_SHOWN)
-                .await
-                .map_err(|e| describe(&e))?;
+            let start = end.saturating_sub(HISTORY_SHOWN);
+            let page = match inner.vault.history(&peer, end, HISTORY_SHOWN).await {
+                Ok(page) => page,
+                Err(crate::vault::Error::Corrupt(_)) => {
+                    let mut recovered = Vec::new();
+                    for idx in start..end {
+                        match inner.vault.entry(&peer, idx).await {
+                            Ok(Some(entry)) => recovered.push((idx, entry)),
+                            Ok(None) | Err(crate::vault::Error::Corrupt(_)) => {}
+                            Err(e) => return Err(describe(&e)),
+                        }
+                    }
+                    recovered
+                }
+                Err(e) => return Err(describe(&e)),
+            };
             for (index, entry) in page.into_iter().rev() {
                 let sort = entry.sort();
                 let gone = entry.gone;

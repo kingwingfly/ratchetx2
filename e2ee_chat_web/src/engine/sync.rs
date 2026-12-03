@@ -765,7 +765,12 @@ impl<V: VaultStore> Engine<V> {
                             return;
                         }
                         self.clear_approval_backoff(&peer);
-                        let _ = self.flush_background(&peer).await;
+                        #[cfg(target_arch = "wasm32")]
+                        self.schedule_peer_flush(vgen, peer);
+                        #[cfg(not(target_arch = "wasm32"))]
+                        {
+                            let _ = self.flush_background(&peer).await;
+                        }
                     }
                     Ok(())
                 }
@@ -1071,10 +1076,20 @@ impl<V: VaultStore> Engine<V> {
             if !self.is_live(vgen) {
                 return false;
             }
-            match self.flush_background(&peer).await {
-                Ok(pushed) => active |= pushed,
-                Err(e) => {
-                    failure.get_or_insert(e);
+            #[cfg(target_arch = "wasm32")]
+            {
+                if !self.queue.waits_for_sign_in(&peer) && !self.queue.is_approval_backed_off(&peer)
+                {
+                    self.schedule_peer_flush(vgen, peer);
+                }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                match self.flush_background(&peer).await {
+                    Ok(pushed) => active |= pushed,
+                    Err(e) => {
+                        failure.get_or_insert(e);
+                    }
                 }
             }
         }

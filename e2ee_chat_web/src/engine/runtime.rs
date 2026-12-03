@@ -847,6 +847,10 @@ pub(super) struct SendQueue {
     /// mutex remains uniquely shared across concurrent delete+recreate cycles and is pruned cleanly
     /// once the last holder drops.
     peer_flush_locks: RefCell<HashMap<PublicKey, Weak<Mutex<()>>>>,
+    /// Peers that currently have a single-flight detached background flush task running.
+    active_bg_flushes: RefCell<HashSet<PublicKey>>,
+    /// Peers whose active detached background flush should execute one more pass before exiting.
+    dirty_bg_flushes: RefCell<HashSet<PublicKey>>,
 }
 
 impl SendQueue {
@@ -995,6 +999,32 @@ impl SendQueue {
         delay
     }
 
+    /// Try to claim single-flight ownership of a detached background flush for `peer`.
+    /// Returns `true` if the caller should spawn a background flush task, or `false` if one is
+    /// already running (marking `peer` dirty so the running task runs one more pass on exit).
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(super) fn try_begin_bg_flush(&self, peer: PublicKey) -> bool {
+        if self.active_bg_flushes.borrow().contains(&peer) {
+            self.dirty_bg_flushes.borrow_mut().insert(peer);
+            false
+        } else {
+            self.active_bg_flushes.borrow_mut().insert(peer);
+            self.dirty_bg_flushes.borrow_mut().remove(&peer);
+            true
+        }
+    }
+
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(super) fn take_bg_flush_dirty(&self, peer: &PublicKey) -> bool {
+        self.dirty_bg_flushes.borrow_mut().remove(peer)
+    }
+
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(super) fn end_bg_flush(&self, peer: &PublicKey) {
+        self.active_bg_flushes.borrow_mut().remove(peer);
+        self.dirty_bg_flushes.borrow_mut().remove(peer);
+    }
+
     pub(super) fn clear_on_teardown(&self) {
         self.wake.set(false);
         self.sending.borrow_mut().clear();
@@ -1002,6 +1032,8 @@ impl SendQueue {
         self.approval_backoff.borrow_mut().clear();
         self.confirmed_probe_backoff.borrow_mut().clear();
         self.peer_flush_locks.borrow_mut().clear();
+        self.active_bg_flushes.borrow_mut().clear();
+        self.dirty_bg_flushes.borrow_mut().clear();
     }
 
     #[cfg(test)]

@@ -21,6 +21,16 @@ use session::attachment::{self, Upload};
 use session::{ErrorKind, PublicKey};
 use zeroize::Zeroizing;
 
+/// Outcome of committing a non-transient relay delete response to local vault state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeleteSettleOutcome {
+    Settled {
+        removed_outbox: bool,
+        unblocked_outbox: bool,
+    },
+    StorageFailed,
+}
+
 /// Execute ONE [`PendingAttachmentDelete`] row against the relay strictly outside `Engine::inner`.
 ///
 /// Tries `upload_token` first (when present), falling back to `delete_token(key)` on permanent
@@ -378,9 +388,14 @@ impl<V: VaultStore> Engine<V> {
         if !self.is_live(vgen) {
             return Err("locked".into());
         }
-        let settled_removed_outbox = self
-            .apply_delete_outcome_locked(vgen, &staged_row, outcome)
-            .await;
+        let settled_removed_outbox = matches!(
+            self.apply_delete_outcome_locked(vgen, &staged_row, outcome)
+                .await,
+            DeleteSettleOutcome::Settled {
+                removed_outbox: true,
+                ..
+            }
+        );
         drop(_del_guard);
 
         if self.is_live(vgen) && self.uploads.delete_drain_dirty() {
@@ -388,7 +403,12 @@ impl<V: VaultStore> Engine<V> {
         }
         if (staged_removed_outbox || settled_removed_outbox) && self.is_live(vgen) {
             self.queue.clear_peer_sign_in_wait(&peer);
-            let _ = self.flush_background(&peer).await;
+            #[cfg(target_arch = "wasm32")]
+            self.schedule_peer_flush(vgen, peer);
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let _ = self.flush_background(&peer).await;
+            }
         }
 
         match outcome {
@@ -492,16 +512,27 @@ impl<V: VaultStore> Engine<V> {
                     continue;
                 }
                 let Ok(relay_id) = <[u8; 16]>::try_from(row.id.as_slice()) else {
-                    any_progress = true;
-                    let removed = self
+                    match self
                         .apply_delete_outcome_locked(
                             vgen,
                             &row,
                             RelayDeleteOutcome::PermanentRefusal,
                         )
-                        .await;
-                    if removed && self.is_live(vgen) {
-                        self.wake();
+                        .await
+                    {
+                        DeleteSettleOutcome::Settled {
+                            removed_outbox,
+                            unblocked_outbox,
+                        } => {
+                            any_progress = true;
+                            if (removed_outbox || unblocked_outbox) && self.is_live(vgen) {
+                                self.wake();
+                            }
+                        }
+                        DeleteSettleOutcome::StorageFailed => {
+                            any_transient = true;
+                            transient_tried.insert(row);
+                        }
                     }
                     continue;
                 };
@@ -534,10 +565,20 @@ impl<V: VaultStore> Engine<V> {
                     any_transient = true;
                     transient_tried.insert(row);
                 } else {
-                    any_progress = true;
-                    let removed = self.apply_delete_outcome_locked(vgen, &row, outcome).await;
-                    if removed && self.is_live(vgen) {
-                        self.wake();
+                    match self.apply_delete_outcome_locked(vgen, &row, outcome).await {
+                        DeleteSettleOutcome::Settled {
+                            removed_outbox,
+                            unblocked_outbox,
+                        } => {
+                            any_progress = true;
+                            if (removed_outbox || unblocked_outbox) && self.is_live(vgen) {
+                                self.wake();
+                            }
+                        }
+                        DeleteSettleOutcome::StorageFailed => {
+                            any_transient = true;
+                            transient_tried.insert(row);
+                        }
                     }
                 }
             }
@@ -559,22 +600,21 @@ impl<V: VaultStore> Engine<V> {
 
     /// Re-acquire `Engine::inner` after `execute_relay_delete`, reduce `pending_attachment_deletes`,
     /// mark any live-peer `HistoryEntry.gone = true` + `deleted_attachments`, and commit atomically.
-    /// Returns `true` if any undispatched outbox entry was removed.
     async fn apply_delete_outcome_locked(
         &self,
         vgen: u64,
         executed_row: &PendingAttachmentDelete,
         outcome: RelayDeleteOutcome,
-    ) -> bool {
+    ) -> DeleteSettleOutcome {
         if outcome == RelayDeleteOutcome::TransientError {
-            return false;
+            return DeleteSettleOutcome::StorageFailed;
         }
         let mut guard = self.lock_inner().await;
         if !self.is_live(vgen) {
-            return false;
+            return DeleteSettleOutcome::StorageFailed;
         }
         let Some(inner) = guard.as_mut() else {
-            return false;
+            return DeleteSettleOutcome::StorageFailed;
         };
         let saved_pending = inner.state.pending_attachment_deletes.clone();
         let targets = apply_relay_delete_outcome(
@@ -583,21 +623,38 @@ impl<V: VaultStore> Engine<V> {
             outcome,
         );
         if inner.state.pending_attachment_deletes == saved_pending && targets.is_empty() {
-            return false;
+            return DeleteSettleOutcome::Settled {
+                removed_outbox: false,
+                unblocked_outbox: false,
+            };
         }
 
         if outcome != RelayDeleteOutcome::Deleted {
             if inner.save_state().await.is_err() {
                 inner.state.pending_attachment_deletes = saved_pending;
+                return DeleteSettleOutcome::StorageFailed;
             }
-            return false;
+            let unblocked_outbox = inner.contacts.iter().any(|c| {
+                c.state
+                    .outbox
+                    .iter()
+                    .any(|o| !o.dispatched && o.attachment_id == executed_row.id)
+            });
+            return DeleteSettleOutcome::Settled {
+                removed_outbox: false,
+                unblocked_outbox,
+            };
         }
 
         let Ok(relay_id) = <[u8; 16]>::try_from(executed_row.id.as_slice()) else {
             if inner.save_state().await.is_err() {
                 inner.state.pending_attachment_deletes = saved_pending;
+                return DeleteSettleOutcome::StorageFailed;
             }
-            return false;
+            return DeleteSettleOutcome::Settled {
+                removed_outbox: false,
+                unblocked_outbox: false,
+            };
         };
 
         self.settle_deleted_targets_locked(
@@ -619,7 +676,7 @@ impl<V: VaultStore> Engine<V> {
         row_expires: u64,
         targets: &[SettledPeerTarget],
         saved_pending: Vec<PendingAttachmentDelete>,
-    ) -> bool {
+    ) -> DeleteSettleOutcome {
         let mut saved_contacts_deleted: Vec<(PublicKey, Vec<crate::vault::DeletedAttachment>)> =
             Vec::new();
         let mut saved_contacts_outbox: Vec<(PublicKey, Vec<crate::vault::Outgoing>)> = Vec::new();
@@ -676,9 +733,9 @@ impl<V: VaultStore> Engine<V> {
 
         // Reconcile any sibling live or isolated chat whose outbox, upload checkpoint, or
         // persisted history references this confirmed-deleted `relay_id`, so another chat cannot
-        // later dispatch, resume, or unread-resend the dead blob.
-        let history_ref_peers = match inner.ensure_history_attachment_ids_index().await {
-            Ok(index) => index.peers_with_id(&relay_id),
+        // later dispatch, resume, or unread-resend the dead blob, and open Files dialogs refresh.
+        let history_ref_entries = match inner.ensure_history_attachment_ids_index().await {
+            Ok(index) => index.entries_with_id(&relay_id),
             Err(_) => {
                 inner.state.pending_attachment_deletes = saved_pending;
                 for (p, del) in saved_contacts_deleted {
@@ -691,7 +748,7 @@ impl<V: VaultStore> Engine<V> {
                         c.state.outbox = ob;
                     }
                 }
-                return false;
+                return DeleteSettleOutcome::StorageFailed;
             }
         };
         let matching_cp_peers: Vec<(PublicKey, u64)> = inner
@@ -715,7 +772,7 @@ impl<V: VaultStore> Engine<V> {
                 .outbox
                 .iter()
                 .any(|o| o.attachment_id.as_slice() == relay_id.as_slice());
-            let has_history_ref = history_ref_peers.contains(&contact.peer);
+            let has_history_ref = history_ref_entries.iter().any(|(p, _)| *p == contact.peer);
             if has_cp {
                 sibling_checkpoint_matched = true;
             }
@@ -758,7 +815,7 @@ impl<V: VaultStore> Engine<V> {
                 .iter()
                 .any(|(p, g)| p.as_slice() == iso.peer.as_slice() && *g == iso.conversation_gen);
             let has_history_ref = PublicKey::try_from(iso.peer.as_slice())
-                .is_ok_and(|p| history_ref_peers.contains(&p));
+                .is_ok_and(|p| history_ref_entries.iter().any(|(hp, _)| *hp == p));
             if has_outbox_ref || has_cp || has_history_ref {
                 saved_isolated_deleted.push((iso_idx, iso.deleted_attachments.clone()));
                 let mut iso_exp = if has_history_ref && !has_outbox_ref {
@@ -780,8 +837,10 @@ impl<V: VaultStore> Engine<V> {
             }
         }
 
-        // Read & mark matching HistoryEntries `gone = true` (verifying `id_matches` before adding
-        // index-keyed entries to `ui_gone_pairs`).
+        // Collect all live `(peer, history_index)` targets — both explicit delete targets AND
+        // history-indexed sibling rows (so peerless confirmed deletions also persist `gone = true`
+        // on live sibling chats and survive future tombstone eviction).
+        let mut history_targets: Vec<(PublicKey, u64)> = Vec::new();
         for target in targets {
             let Some(idx) = target.history_index else {
                 continue;
@@ -789,10 +848,25 @@ impl<V: VaultStore> Engine<V> {
             let matches_live = inner.contacts.iter().any(|c| {
                 c.peer == target.peer && c.state.conversation_gen == target.conversation_gen
             });
-            if !matches_live {
+            if matches_live && !history_targets.contains(&(target.peer, idx)) {
+                history_targets.push((target.peer, idx));
+            }
+        }
+        for (peer, indices) in &history_ref_entries {
+            if !inner.contacts.iter().any(|c| c.peer == *peer) {
                 continue;
             }
-            match inner.vault.entry(&target.peer, idx).await {
+            for &idx in indices {
+                if !history_targets.contains(&(*peer, idx)) {
+                    history_targets.push((*peer, idx));
+                }
+            }
+        }
+
+        // Read & mark matching HistoryEntries `gone = true` (verifying `id_matches` before adding
+        // index-keyed entries to `ui_gone_pairs`).
+        for (target_peer, idx) in history_targets {
+            match inner.vault.entry(&target_peer, idx).await {
                 Ok(Some(mut entry)) => {
                     let id_matches = matches!(
                         entry
@@ -802,12 +876,12 @@ impl<V: VaultStore> Engine<V> {
                         Some(Kind::Attachment(ptr)) if ptr.id.as_slice() == relay_id.as_slice()
                     );
                     if id_matches {
-                        if !ui_gone_pairs.contains(&(target.peer, idx)) {
-                            ui_gone_pairs.push((target.peer, idx));
+                        if !ui_gone_pairs.contains(&(target_peer, idx)) {
+                            ui_gone_pairs.push((target_peer, idx));
                         }
                         let was_removed_outbox = outbox_updates
                             .iter()
-                            .any(|(p, i, rec)| *p == target.peer && *i == idx && rec.is_none());
+                            .any(|(p, i, rec)| *p == target_peer && *i == idx && rec.is_none());
                         let mut changed = false;
                         if !entry.gone {
                             entry.gone = true;
@@ -818,7 +892,7 @@ impl<V: VaultStore> Engine<V> {
                             changed = true;
                         }
                         if changed {
-                            history_updates.push((target.peer, idx, entry));
+                            history_updates.push((target_peer, idx, entry));
                         }
                     }
                 }
@@ -840,7 +914,7 @@ impl<V: VaultStore> Engine<V> {
                             iso.deleted_attachments = del;
                         }
                     }
-                    return false;
+                    return DeleteSettleOutcome::StorageFailed;
                 }
             }
         }
@@ -866,10 +940,10 @@ impl<V: VaultStore> Engine<V> {
                     iso.deleted_attachments = del;
                 }
             }
-            return false;
+            return DeleteSettleOutcome::StorageFailed;
         }
         if !self.is_live(vgen) {
-            return false;
+            return DeleteSettleOutcome::StorageFailed;
         }
         for peer in &affected_live_peers {
             self.uploads
@@ -896,17 +970,25 @@ impl<V: VaultStore> Engine<V> {
         for (peer, idx, entry) in &history_updates {
             self.show_changes(inner, peer, &[(*idx, entry.clone())]);
         }
-        if !history_updates.is_empty() {
+        if !history_updates.is_empty() || !affected_live_peers.is_empty() {
             self.ui.files_revision.update(|v| {
                 *v = v.wrapping_add(1);
             });
         }
-        !outbox_updates.is_empty()
+        DeleteSettleOutcome::Settled {
+            removed_outbox: !outbox_updates.is_empty(),
+            unblocked_outbox: false,
+        }
     }
 
     /// Compensating relay cancel for a freshly allocated `StartUpload` that could not be committed
     /// (because the contact/attempt vanished while `StartUpload` was in flight or IDB save failed).
     /// NEVER called on relay-ID collision or vault teardown (`!is_live(vgen)`).
+    ///
+    /// Persists the peerless [`PendingAttachmentDelete`] row FIRST before dispatching the network
+    /// delete via [`Self::kick_pending_deletes`], so a reload during a slow `DeleteAttachment` RPC
+    /// never loses cleanup credentials and `wasm32` callers never block an active upload guard on
+    /// network cleanup.
     pub(super) async fn cancel_allocated_upload_or_stage_peerless(
         &self,
         vgen: u64,
@@ -930,28 +1012,38 @@ impl<V: VaultStore> Engine<V> {
             only_if_incomplete: false,
             expires,
         };
-        let (outcome, _) = execute_relay_delete(server, &row, || self.is_live(vgen)).await;
-        if outcome != RelayDeleteOutcome::TransientError || !self.is_live(vgen) {
-            return;
-        }
-        // Persist peerless durable delete so `sync()` finishes cleaning up once online.
-        let mut guard = self.lock_inner().await;
+        let staged = {
+            let mut guard = self.lock_inner().await;
+            if !self.is_live(vgen) {
+                return;
+            }
+            if let Some(inner) = guard.as_mut() {
+                let server_now = inner.client.clock().now();
+                if enqueue_pending_delete(
+                    &mut inner.state.pending_attachment_deletes,
+                    row.clone(),
+                    server_now,
+                    HARD_MAX_PENDING_ATTACHMENT_DELETES,
+                ) {
+                    // Keep the peerless delete row in memory even if `save_state()` fails
+                    // transiently (`save_state()` sets `inner.unsaved_state = true` so
+                    // `recover_local_changes()` flushes it once IndexedDB recovers).
+                    let _ = inner.save_state().await;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                return;
+            }
+        };
         if !self.is_live(vgen) {
             return;
         }
-        if let Some(inner) = guard.as_mut() {
-            let server_now = inner.client.clock().now();
-            if enqueue_pending_delete(
-                &mut inner.state.pending_attachment_deletes,
-                row,
-                server_now,
-                HARD_MAX_PENDING_ATTACHMENT_DELETES,
-            ) {
-                // Keep the peerless delete row in memory even if `save_state()` fails transiently
-                // (`save_state()` sets `inner.unsaved_state = true` so `recover_local_changes()`
-                // flushes it once IndexedDB recovers).
-                let _ = inner.save_state().await;
-            }
+        if staged {
+            self.kick_pending_deletes(true).await;
+        } else {
+            let _ = execute_relay_delete(server, &row, || self.is_live(vgen)).await;
         }
     }
 

@@ -389,7 +389,22 @@ pub(super) fn transition_attempt(state: AttemptState, event: AttemptEvent) -> At
                 effects,
             }
         }
-        (AttemptState::Uploading { outbox, .. }, AttemptEvent::RelayPermanentError) => {
+        (
+            AttemptState::Uploading {
+                outbox,
+                total_chunks,
+                encrypted,
+                ..
+            },
+            AttemptEvent::RelayPermanentError,
+        ) => {
+            // If the pointer was already announced (`DispatchedOrSent`) AND the final chunk was
+            // already encrypted (`encrypted >= total_chunks`), an earlier `PutChunk(last)` may
+            // have already committed on the relay before a retry hit a permanent refusal (e.g.,
+            // `LimitExceeded`). Preserve any completed blob via `only_if_incomplete: true` and
+            // defer `MarkHistoryGone` until the relay confirms `Deleted`.
+            let maybe_complete_announced =
+                outbox == OutboxLink::DispatchedOrSent && encrypted >= total_chunks;
             let mut effects = vec![
                 AttemptEffect::SignalAbort,
                 AttemptEffect::DeletePendingUpload,
@@ -397,9 +412,11 @@ pub(super) fn transition_attempt(state: AttemptState, event: AttemptEvent) -> At
             if outbox == OutboxLink::Undispatched {
                 effects.push(AttemptEffect::FailUndispatchedOutbox);
             }
-            effects.push(AttemptEffect::MarkHistoryGone);
+            if !maybe_complete_announced {
+                effects.push(AttemptEffect::MarkHistoryGone);
+            }
             effects.push(AttemptEffect::EnqueueRelayDelete {
-                only_if_incomplete: false,
+                only_if_incomplete: maybe_complete_announced,
                 peerless: false,
             });
             effects.push(AttemptEffect::RemoveUiCard);
@@ -749,7 +766,12 @@ mod model_check_tests {
                             "WaitingSignIn must never enqueue a relay delete on {event:?}"
                         );
                     }
-                    if let AttemptState::Uploading { outbox, .. } = state
+                    if let AttemptState::Uploading {
+                        outbox,
+                        total_chunks: state_chunks,
+                        encrypted: state_encrypted,
+                        ..
+                    } = state
                         && let AttemptState::Terminated { reason } = tr.next
                     {
                         assert!(tr.effects.contains(&AttemptEffect::DeletePendingUpload));
@@ -774,9 +796,23 @@ mod model_check_tests {
                                     "ChatDeleted must enqueue peerless delete with only_if_incomplete={expected_cond}"
                                 );
                             }
-                            TerminationReason::UserCancelled
-                            | TerminationReason::OutboxRefused
-                            | TerminationReason::PermanentError => {
+                            TerminationReason::PermanentError => {
+                                let expected_cond = outbox == OutboxLink::DispatchedOrSent
+                                    && state_encrypted >= state_chunks;
+                                assert!(
+                                    tr.effects.contains(&AttemptEffect::EnqueueRelayDelete {
+                                        only_if_incomplete: expected_cond,
+                                        peerless: false,
+                                    }),
+                                    "PermanentError must enqueue relay delete with only_if_incomplete={expected_cond}"
+                                );
+                                assert_eq!(
+                                    tr.effects.contains(&AttemptEffect::MarkHistoryGone),
+                                    !expected_cond,
+                                    "PermanentError must defer MarkHistoryGone iff maybe_complete_announced"
+                                );
+                            }
+                            TerminationReason::UserCancelled | TerminationReason::OutboxRefused => {
                                 assert!(
                                     tr.effects.contains(&AttemptEffect::EnqueueRelayDelete {
                                         only_if_incomplete: false,
