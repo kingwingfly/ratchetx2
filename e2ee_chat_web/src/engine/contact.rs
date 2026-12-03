@@ -2,15 +2,17 @@
 
 use super::EVENTS_KEPT;
 use crate::content::{Content, Events, Kind};
+#[cfg(test)]
+use crate::state::message_order_key;
 use crate::state::{
     Attachment, Body, ClassicalPrompt, ContactView, Delivery, IsolatedContactView, LastMessageKind,
-    LocalFile, MessageView, RemoteFile, SecurityAlert, SecurityView, Step, message_order_key,
+    LocalFile, MessageView, RemoteFile, SecurityAlert, SecurityView, Step,
 };
 use crate::transport::{Connect, Fetch};
 use crate::util::{describe, now, sanitize_filename, sanitize_preview_text, short};
 use crate::vault::{
-    Awaiting, CLASSICAL_APPROVAL_LEGACY, CLASSICAL_APPROVAL_NONE, CLASSICAL_APPROVAL_SIGNED_OFF,
-    ContactState, GREETING_DELIVERY_CONFIRMED, GREETING_DELIVERY_LEGACY_UNKNOWN,
+    Awaiting, CLASSICAL_APPROVAL_NONE, CLASSICAL_APPROVAL_SERVER_PQ_DISABLED,
+    CLASSICAL_APPROVAL_SIGNED_OFF, ContactState, GREETING_DELIVERY_CONFIRMED,
     GREETING_DELIVERY_UNCERTAIN, GREETING_DELIVERY_UNSENT, HistoryEntry, IndexRange,
     LastMessageRecord, SECURITY_ALERT_DOWNGRADE, SECURITY_ALERT_MANIFEST_EXPIRED,
     SECURITY_ALERT_NONE, SECURITY_ALERT_PQ_REQUIRED,
@@ -74,12 +76,16 @@ pub(super) fn preview_for_entry(entry: &HistoryEntry) -> LastMessageRecord {
             )
         }
         Some(Kind::Attachment(pointer)) => {
-            let sort = preview::sort(&pointer.name, &pointer.mime, &[]);
-            make(
-                media_preview_kind(sort),
-                entry.outgoing,
-                sanitized_file_preview_name(&pointer.name),
-            )
+            if entry.synthetic_attachment_placeholder {
+                make(LastMessageKind::Unknown, entry.outgoing, String::new())
+            } else {
+                let sort = preview::sort(&pointer.name, &pointer.mime, &[]);
+                make(
+                    media_preview_kind(sort),
+                    entry.outgoing,
+                    sanitized_file_preview_name(&pointer.name),
+                )
+            }
         }
         Some(Kind::Contact(contact)) => match PublicKey::try_from(contact.key.as_slice()) {
             Ok(key) => {
@@ -104,6 +110,7 @@ pub(super) fn preview_for_entry(entry: &HistoryEntry) -> LastMessageRecord {
 }
 
 /// Pick the bottom-most message in display order from `entries` and return its sidebar preview.
+#[cfg(test)]
 pub(super) fn latest_entry_preview(
     entries: &[(u64, HistoryEntry)],
     me: &PublicKey,
@@ -178,6 +185,7 @@ pub(super) fn accept_contact_request_state(
         );
     }
     state.request = false;
+    state.provisional = false;
     state.name = name.trim().to_string();
     Ok(())
 }
@@ -193,13 +201,38 @@ pub(super) enum FarewellMode {
     Normal,
 }
 
-/// Result of [`Contact::told`]: history delivery steps plus any sealed pending outbox entries
+/// One delivery receipt transition emitted by [`Contact::told`] alongside ownership evidence
+/// (`R46-P2-10`, `R48-P2-15`) so [`super::Inner::step`] validates the target `HistoryEntry`
+/// (including its known message clock when stamped) before mutating it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ReceiptStep {
+    pub(super) history_index: u64,
+    pub(super) clock: u64,
+    pub(super) step: Step,
+    pub(super) attachment_id: Vec<u8>,
+    pub(super) non_attachment: bool,
+    pub(super) content_digest: Vec<u8>,
+    pub(super) from_awaiting_attachment: Option<bool>,
+}
+
+/// One dispatched outbox entry retired directly by a peer receipt after a lost push ack
+/// (`R46-P2-10`), carrying ownership metadata so history clock stamping validates the row first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SettledOutbox {
+    pub(super) history_index: u64,
+    pub(super) clock: u64,
+    pub(super) attachment_id: Vec<u8>,
+    pub(super) non_attachment: bool,
+    pub(super) content_digest: Vec<u8>,
+}
+
+/// Result of [`Contact::told`]: history delivery steps plus any sealed dispatched outbox entries
 /// settled directly by a peer receipt after a lost push acknowledgement.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct ToldOutcome {
-    pub(super) steps: Vec<(u64, Step)>,
-    /// `(history_index, clock)` pairs for sealed outbox entries removed after matching a receipt.
-    pub(super) settled_outbox: Vec<(u64, u64)>,
+    pub(super) steps: Vec<ReceiptStep>,
+    /// Dispatched sealed outbox entries removed after matching a receipt.
+    pub(super) settled_outbox: Vec<SettledOutbox>,
 }
 
 /// Read-tracking metadata for one history entry currently rendered on screen.
@@ -312,6 +345,7 @@ impl Contact {
             // A peer-initiated session took over as the active session, replacing any unconfirmed
             // local greeting and any superseded fallback farewells on the previous session.
             self.mark_greeting_confirmed();
+            self.state.awaiting_peer_acceptance = false;
             self.state.sealed_events = None;
             self.state.needs_requeue_sealed |= self.state.outbox.iter().any(|o| o.sealed);
         }
@@ -321,7 +355,12 @@ impl Contact {
     pub(super) fn record_policy_error(&mut self, kind: ErrorKind) -> bool {
         self.state.security_alert = match kind {
             ErrorKind::DowngradeDetected => {
-                self.session.peer_pq_state_mut().downgrade_detected = true;
+                let peer_pq = self.session.peer_pq_state_mut();
+                peer_pq.downgrade_detected = true;
+                // R18-P1-1: Clear any prior classical exception or leftover approval prompt so an
+                // active downgrade cannot be bypassed by an earlier exception or dismissal.
+                peer_pq.clear_classical_exception();
+                self.state.classical_approval_needed = CLASSICAL_APPROVAL_NONE;
                 SECURITY_ALERT_DOWNGRADE
             }
             ErrorKind::PqRequired => SECURITY_ALERT_PQ_REQUIRED,
@@ -357,14 +396,33 @@ impl Contact {
             downgrade_detected,
             at,
         );
+        if peer_was_pq_pinned {
+            // R20-P1-5: Propagate authenticated PQ capability pins (e.g. from `Hello.pq_capable`
+            // on an inbound quarantined classical initial) onto the live contact session so
+            // subsequent claims and quarantined initials never lose the PQ pin.
+            self.session.pin_peer_pq();
+        }
         if peer_was_pq_pinned || downgrade_detected {
-            self.session.peer_pq_state_mut().downgrade_detected = true;
+            let peer_pq = self.session.peer_pq_state_mut();
+            peer_pq.downgrade_detected = true;
+            // R19-P1-2: Revoke any pre-downgrade classical exception or pending prompt alongside
+            // recording a downgrade-triggered quarantine.
+            peer_pq.clear_classical_exception();
+            self.state.classical_approval_needed = CLASSICAL_APPROVAL_NONE;
         }
     }
 
     /// Accept a non-quarantined chat request, refusing while quarantined.
     pub(super) fn accept_request(&mut self, name: &str) -> Result<(), String> {
         accept_contact_request_state(&mut self.state, name)
+    }
+
+    /// Whether this contact's active session (or archived earlier session when `active` was
+    /// discarded, e.g. after a cancelled crossed start) is classical (non-PQ).
+    pub(super) fn is_classical_session(&self) -> bool {
+        self.session
+            .security()
+            .map_or_else(|| self.session.has_classical_earlier(), |s| !s.is_pq)
     }
 
     /// Clear quarantine state and active security prompts after establishing a verified PQ session.
@@ -384,8 +442,25 @@ impl Contact {
     }
 
     pub(super) fn view(&self) -> ContactView {
+        self.view_with(false)
+    }
+
+    pub(super) fn view_with(&self, approval_backed_off: bool) -> ContactView {
         let peer_pq = self.session.peer_pq_state();
         let active_security = self.session.security();
+        let has_active_session = active_security.is_some();
+        let pending_peer = !self.state.request
+            && !self.state.quarantined
+            && has_active_session
+            && !self.session.is_known_by_peer()
+            && (self.state.awaiting_peer_acceptance
+                || (self.state.peer_last == 0 && self.state.awaiting.is_empty())
+                || approval_backed_off);
+        let greeting_unsent =
+            pending_peer && self.state.greeting_delivery == GREETING_DELIVERY_UNSENT;
+        let greeting_uncertain =
+            pending_peer && self.state.greeting_delivery == GREETING_DELIVERY_UNCERTAIN;
+        let awaiting_acceptance = pending_peer && !greeting_unsent && !greeting_uncertain;
         let alert = match self.state.security_alert {
             SECURITY_ALERT_DOWNGRADE => SecurityAlert::DowngradeDetected,
             SECURITY_ALERT_MANIFEST_EXPIRED => SecurityAlert::ManifestExpired,
@@ -399,19 +474,19 @@ impl Contact {
             }
         } else {
             match self.state.classical_approval_needed {
-                CLASSICAL_APPROVAL_LEGACY => ClassicalPrompt::Outbound {
-                    peer_signed_off: false,
-                },
-                CLASSICAL_APPROVAL_SIGNED_OFF => ClassicalPrompt::Outbound {
-                    peer_signed_off: true,
-                },
+                CLASSICAL_APPROVAL_SIGNED_OFF => ClassicalPrompt::Outbound,
+                CLASSICAL_APPROVAL_SERVER_PQ_DISABLED => ClassicalPrompt::ServerPqDisabled,
                 _ => ClassicalPrompt::None,
             }
         };
         ContactView {
             peer: self.peer,
+            conversation_gen: self.state.conversation_gen,
             name: self.state.name.clone(),
             request: self.state.request,
+            greeting_unsent,
+            greeting_uncertain,
+            awaiting_acceptance,
             hello_name: self.state.hello_name.clone(),
             unread: self.state.unread,
             last_activity: self.state.last_activity,
@@ -421,11 +496,15 @@ impl Contact {
                 .as_ref()
                 .and_then(LastMessageRecord::to_view),
             security: SecurityView::from_session(active_security.unwrap_or_default()),
-            has_active_session: active_security.is_some(),
+            has_active_session,
+            has_classical_earlier: self.session.has_classical_earlier(),
             pq_pinned: peer_pq.pq_pinned,
             peer_pq_capable: peer_pq.peer_pq_capable,
             allow_classical_exception: peer_pq.allow_classical_exception,
             downgrade_detected: peer_pq.downgrade_detected,
+            classical_hard_blocked: super::classical_hard_blocked_by_pin_or_downgrade(peer_pq)
+                || self.state.quarantined_was_pq_pinned
+                || self.state.security_alert == SECURITY_ALERT_DOWNGRADE,
             alert,
             classical_prompt,
         }
@@ -467,11 +546,23 @@ impl Contact {
 
     /// Add `content`, received, to the history, at its place in the chat, counting it as unread
     /// unless the chat is `open`: then it is read, which the peer is told. Returns the entry and
-    /// its index.
+    /// its index. Uses `now()` for tests that construct a standalone [`Contact`].
+    #[cfg(test)]
     pub(super) fn add_received(
         &mut self,
         content: Content,
         open: bool,
+    ) -> Result<(u64, HistoryEntry), &'static str> {
+        self.add_received_at(content, open, now())
+    }
+
+    /// Add `content`, received, to the history using `server_now` (from `ServerClock`) when
+    /// comparing server-issued `AttachmentPointer.expires` timestamps (`R23-P2-3`).
+    pub(super) fn add_received_at(
+        &mut self,
+        content: Content,
+        open: bool,
+        server_now: u64,
     ) -> Result<(u64, HistoryEntry), &'static str> {
         let index = self.next_history_index()?;
         let place = place_of(content.clock, &self.state);
@@ -496,15 +587,66 @@ impl Contact {
             }
         }
         self.state.last_activity = now();
+        // R21-P3-3 + R22-P3-4 + R23-P2-3: If this incoming attachment echo arrived after the
+        // attachment was already confirmed deleted/missing on the server OR after its server
+        // expiry timestamp (compared in the server clock domain), mark the new history row
+        // `gone = true` immediately so Files and chat views never offer the dead object again.
+        let already_gone = matches!(
+            &content.kind,
+            Some(Kind::Attachment(ptr))
+                if self.is_attachment_deleted(&ptr.id)
+                    || (ptr.expires > 0 && ptr.expires <= server_now)
+        );
         let entry = HistoryEntry {
             outgoing: false,
             at: now(),
             content: Some(content),
             place,
+            gone: already_gone,
             ..HistoryEntry::default()
         };
         self.record_last_message(&entry);
         Ok((index, entry))
+    }
+
+    /// Record attachment `id` as durably deleted/missing on the server (`R21-P2-10`, `R21-P3-3`,
+    /// `R22-P3-4`, `R23-P2-3`), pruning expired tombstones against `server_now` before enforcing
+    /// the high-water cap. Returns `true` if `ContactState.deleted_attachments` changed.
+    pub(super) fn record_deleted_attachment(
+        &mut self,
+        id: &[u8; 16],
+        expires: u64,
+        server_now: u64,
+    ) -> bool {
+        record_deleted_attachment_in_state(&mut self.state, id, expires, server_now)
+    }
+
+    /// Defensively record attachment `id` as durably deleted without shortening an existing
+    /// tombstone or downgrading an unexpirable (`expires == 0`) tombstone to a finite timestamp
+    /// (`R55-P2-8`), for cross-peer tombstoning where `HistoryEntry.gone = true` has not yet been
+    /// committed on this contact.
+    pub(super) fn record_deleted_attachment_defensive(
+        &mut self,
+        id: &[u8; 16],
+        expires: u64,
+        server_now: u64,
+    ) -> bool {
+        record_deleted_attachment_defensive_in_state(&mut self.state, id, expires, server_now)
+    }
+
+    /// Keep tombstone `id` unexpirable (`expires = 0`) when persisting `HistoryEntry.gone = true`
+    /// fails transiently so a subsequent tombstone prune cannot discard it before reconciliation
+    /// (`R23-P2-3`, `R24-P2-3`). Returns `true` if `ContactState.deleted_attachments` changed.
+    pub(super) fn clear_deleted_attachment_expiry(&mut self, id: &[u8; 16]) -> bool {
+        clear_deleted_attachment_expiry_in_state(&mut self.state, id)
+    }
+
+    /// Whether attachment `id` has already been recorded as deleted/missing on the server.
+    pub(super) fn is_attachment_deleted(&self, id: &[u8]) -> bool {
+        self.state
+            .deleted_attachments
+            .iter()
+            .any(|existing| existing.id.as_slice() == id)
     }
 
     /// Tell the peer that its message at `clock` was read.
@@ -537,18 +679,15 @@ impl Contact {
     /// Mark the active session's greeting as confirmed delivered and drop any superseded fallback
     /// farewells from prior/deleted sessions. Returns `true` if contact state changed.
     pub(super) fn mark_greeting_confirmed(&mut self) -> bool {
-        let changed = self.state.greeting_delivery != GREETING_DELIVERY_CONFIRMED
+        let mut changed = self.state.greeting_delivery != GREETING_DELIVERY_CONFIRMED
             || !self.state.fallback_farewells.is_empty();
         self.state.greeting_delivery = GREETING_DELIVERY_CONFIRMED;
+        if self.state.greeting_sent_at == 0 {
+            self.state.greeting_sent_at = now();
+            changed = true;
+        }
         self.state.fallback_farewells.clear();
         changed
-    }
-
-    /// Whether the active local session still carries an unacknowledged initial message.
-    pub(super) fn has_carried_initial(&self) -> bool {
-        !proto::SessionState::from(self.session.state())
-            .initial_message
-            .is_empty()
     }
 
     /// How deleting this contact should handle farewell transmission.
@@ -558,10 +697,7 @@ impl Contact {
             || self.state.greeting_delivery == GREETING_DELIVERY_UNSENT
         {
             FarewellMode::Suppress
-        } else if self.state.greeting_delivery == GREETING_DELIVERY_UNCERTAIN
-            || (self.state.greeting_delivery == GREETING_DELIVERY_LEGACY_UNKNOWN
-                && self.has_carried_initial())
-        {
+        } else if self.state.greeting_delivery == GREETING_DELIVERY_UNCERTAIN {
             FarewellMode::WithoutInitial
         } else {
             FarewellMode::Normal
@@ -664,18 +800,37 @@ impl Contact {
             // Read, or downloaded, which it opened to: what the peer writes next goes after.
             self.state.read_by_peer = self.state.read_by_peer.max(awaiting.place);
             if was_read {
-                steps.push((awaiting.history_index, Step::Read));
+                steps.push(ReceiptStep {
+                    history_index: awaiting.history_index,
+                    clock: awaiting.place,
+                    step: Step::Read,
+                    attachment_id: Vec::new(),
+                    non_attachment: !awaiting.attachment,
+                    content_digest: awaiting.content_digest.clone(),
+                    from_awaiting_attachment: Some(awaiting.attachment),
+                });
                 awaiting.read = true;
             }
             if was_downloaded {
-                steps.push((awaiting.history_index, Step::Downloaded));
+                steps.push(ReceiptStep {
+                    history_index: awaiting.history_index,
+                    clock: awaiting.place,
+                    step: Step::Downloaded,
+                    attachment_id: Vec::new(),
+                    non_attachment: !awaiting.attachment,
+                    content_digest: awaiting.content_digest.clone(),
+                    from_awaiting_attachment: Some(awaiting.attachment),
+                });
                 return false;
             }
             awaiting.attachment
         });
         let mut newly_awaiting = Vec::new();
         self.state.outbox.retain(|outgoing| {
-            if !outgoing.sealed || outgoing.clock == 0 {
+            // R46-P2-9: Only retire an outbox row via receipt when it was actually dispatched on
+            // the wire (`outgoing.dispatched == true`), preventing a peer guessing the next
+            // sequential clock from dropping an unsent message before first dispatch.
+            if !outgoing.sealed || !outgoing.dispatched || outgoing.clock == 0 {
                 return true;
             }
             let was_read = read_set.contains(&outgoing.clock);
@@ -684,13 +839,40 @@ impl Contact {
                 return true;
             }
             self.state.read_by_peer = self.state.read_by_peer.max(outgoing.clock);
-            settled_outbox.push((outgoing.history_index, outgoing.clock));
+            let effective_att_id = if outgoing.non_attachment {
+                Vec::new()
+            } else {
+                outgoing.attachment_id.clone()
+            };
+            settled_outbox.push(SettledOutbox {
+                history_index: outgoing.history_index,
+                clock: outgoing.clock,
+                attachment_id: effective_att_id.clone(),
+                non_attachment: outgoing.non_attachment,
+                content_digest: outgoing.content_digest.clone(),
+            });
             if was_read {
-                steps.push((outgoing.history_index, Step::Read));
+                steps.push(ReceiptStep {
+                    history_index: outgoing.history_index,
+                    clock: outgoing.clock,
+                    step: Step::Read,
+                    attachment_id: effective_att_id.clone(),
+                    non_attachment: outgoing.non_attachment,
+                    content_digest: outgoing.content_digest.clone(),
+                    from_awaiting_attachment: None,
+                });
             }
             if was_downloaded {
-                steps.push((outgoing.history_index, Step::Downloaded));
-            } else {
+                steps.push(ReceiptStep {
+                    history_index: outgoing.history_index,
+                    clock: outgoing.clock,
+                    step: Step::Downloaded,
+                    attachment_id: effective_att_id,
+                    non_attachment: outgoing.non_attachment,
+                    content_digest: outgoing.content_digest.clone(),
+                    from_awaiting_attachment: None,
+                });
+            } else if !outgoing.non_attachment {
                 // Tentatively retain for a subsequent `Downloaded` receipt in case this entry is
                 // an attachment; `read = true` ensures peer chat deletion will not requeue it,
                 // and `receive()` prunes non-attachments once the history entry is loaded.
@@ -699,6 +881,7 @@ impl Contact {
                     history_index: outgoing.history_index,
                     read: true,
                     attachment: true,
+                    content_digest: outgoing.content_digest.clone(),
                 });
             }
             false
@@ -713,8 +896,20 @@ impl Contact {
         }
     }
 
-    /// History entry `index`, as shown.
-    pub(super) fn message(&self, index: u64, mut entry: HistoryEntry) -> MessageView {
+    /// History entry `index`, as shown (using `now()` in tests without a live `ServerClock`).
+    #[cfg(test)]
+    pub(super) fn message(&self, index: u64, entry: HistoryEntry) -> MessageView {
+        self.message_at(index, entry, now())
+    }
+
+    /// History entry `index`, as shown, comparing server-issued `AttachmentPointer.expires`
+    /// against `server_now` (`R23-P2-3`).
+    pub(super) fn message_at(
+        &self,
+        index: u64,
+        mut entry: HistoryEntry,
+        server_now: u64,
+    ) -> MessageView {
         // The clock the peer sent an attachment's message at, to tell it once downloaded.
         let clock = match &entry.content {
             Some(content) if !entry.outgoing => content.clock,
@@ -772,16 +967,30 @@ impl Contact {
                         data,
                     )
                 }
-                Some(Kind::File(content)) => file(content.name, content.mime, content.data),
+                Some(Kind::File(mut content)) => file(
+                    std::mem::take(&mut content.name),
+                    std::mem::take(&mut content.mime),
+                    std::mem::take(&mut content.data),
+                ),
                 Some(Kind::Hello(hello)) => Body::Hello(super::sanitize_shared_name(&hello.name)),
                 Some(Kind::Deleted(_)) => Body::Deleted,
-                Some(Kind::Attachment(pointer)) => Body::Remote(RemoteFile {
-                    peer: self.peer,
-                    index,
-                    pointer,
-                    clock,
-                }),
-                Some(Kind::Contact(contact)) => match contact.key.try_into() {
+                Some(Kind::Attachment(pointer)) => {
+                    if entry.synthetic_attachment_placeholder {
+                        Body::Unknown
+                    } else {
+                        let gone = entry.gone
+                            || self.is_attachment_deleted(&pointer.id)
+                            || (pointer.expires > 0 && pointer.expires <= server_now);
+                        Body::Remote(RemoteFile {
+                            peer: self.peer,
+                            index,
+                            pointer,
+                            clock,
+                            gone,
+                        })
+                    }
+                }
+                Some(Kind::Contact(contact)) => match contact.key.as_slice().try_into() {
                     Ok(key) => Body::Contact(crate::state::SharedContact {
                         key,
                         name: super::sanitize_shared_name(&contact.name),
@@ -813,6 +1022,9 @@ pub(super) fn forget_told(events: &mut Events, told: &Events) {
     events
         .downloaded
         .retain(|clock| !told.downloaded.contains(clock));
+    if told.accepted {
+        events.accepted = false;
+    }
 }
 
 fn validate_history(state: &ContactState) -> Result<(), &'static str> {
@@ -871,10 +1083,7 @@ pub(super) fn is_pq_incompatible_isolated(state: &ContactState, me: &PublicKey) 
     let Some(raw) = state.session.as_ref() else {
         return false;
     };
-    if raw.me != me.as_slice()
-        || raw.peer != state.peer
-        || raw.cursor > session::protocol::MAX_SAFE_INTEGER
-    {
+    if raw.me != me.as_slice() || raw.peer != state.peer {
         return false;
     }
     let active_kem = raw
@@ -895,9 +1104,147 @@ pub(super) fn is_pq_incompatible_isolated(state: &ContactState, me: &PublicKey) 
     active_kem || earlier_kem || active_sec
 }
 
+/// Extract every valid 32-byte inbound write-token hash from a PQ-incompatible isolated contact's
+/// raw `SessionState` (`inbound_token_hash`, `others[*].inbound_token_hash`, and
+/// `pending_register_grants[*].token_hash`) so unified mailbox receive can defer its envelopes
+/// instead of silently discarding and ACKing them.
+pub(super) fn pq_incompatible_isolated_token_hashes(
+    state: &ContactState,
+    me: &PublicKey,
+) -> Option<(PublicKey, Vec<[u8; 32]>)> {
+    if !is_pq_incompatible_isolated(state, me) {
+        return None;
+    }
+    let peer = PublicKey::try_from(state.peer.as_slice()).ok()?;
+    let raw = state.session.as_ref()?;
+    let mut hashes = Vec::new();
+    if let Ok(h) = <[u8; 32]>::try_from(raw.inbound_token_hash.as_slice()) {
+        hashes.push(h);
+    }
+    for earlier in &raw.others {
+        if let Ok(h) = <[u8; 32]>::try_from(earlier.inbound_token_hash.as_slice())
+            && !hashes.contains(&h)
+        {
+            hashes.push(h);
+        }
+    }
+    for grant in &raw.pending_register_grants {
+        if let Ok(h) = <[u8; 32]>::try_from(grant.token_hash.as_slice())
+            && !hashes.contains(&h)
+        {
+            hashes.push(h);
+        }
+    }
+    Some((peer, hashes))
+}
+
 /// Restore each contact independently. Validate from borrowed fields so every failure retains
 /// the original session, including its pinning state. An earlier corrupt record never hides a
 /// later healthy valid contact for the same `peer`.
+/// Record attachment `id` as durably deleted/missing on the server inside `state` (`R21-P2-10`,
+/// `R23-P2-3`, `R46-P2-14`), usable for both active [`Contact`]s and `isolated_contacts`.
+pub(super) fn record_deleted_attachment_in_state(
+    state: &mut ContactState,
+    id: &[u8; 16],
+    expires: u64,
+    server_now: u64,
+) -> bool {
+    let before_len = state.deleted_attachments.len();
+    state
+        .deleted_attachments
+        .retain(|existing| existing.expires == 0 || existing.expires > server_now);
+    let mut changed = state.deleted_attachments.len() != before_len;
+    if let Some(existing) = state
+        .deleted_attachments
+        .iter_mut()
+        .find(|existing| existing.id.as_slice() == id.as_slice())
+    {
+        if expires > 0 && existing.expires != expires {
+            existing.expires = expires;
+            changed = true;
+        }
+        return changed;
+    }
+    state
+        .deleted_attachments
+        .push(crate::vault::DeletedAttachment {
+            id: id.to_vec(),
+            expires,
+        });
+    const MAX_DELETED_ATTACHMENTS: usize = 4096;
+    if state.deleted_attachments.len() > MAX_DELETED_ATTACHMENTS {
+        let excess = state.deleted_attachments.len() - MAX_DELETED_ATTACHMENTS;
+        state.deleted_attachments.drain(..excess);
+    }
+    true
+}
+
+/// Defensively record attachment `id` as durably deleted inside `state` without shortening an
+/// existing tombstone expiry or downgrading unexpirable `expires == 0` to finite (`R55-P2-8`).
+pub(super) fn record_deleted_attachment_defensive_in_state(
+    state: &mut ContactState,
+    id: &[u8; 16],
+    expires: u64,
+    server_now: u64,
+) -> bool {
+    let before_len = state.deleted_attachments.len();
+    state
+        .deleted_attachments
+        .retain(|existing| existing.expires == 0 || existing.expires > server_now);
+    let mut changed = state.deleted_attachments.len() != before_len;
+    if let Some(existing) = state
+        .deleted_attachments
+        .iter_mut()
+        .find(|existing| existing.id.as_slice() == id.as_slice())
+    {
+        let merged = super::combine_attachment_expiry(existing.expires, expires);
+        if existing.expires != merged {
+            existing.expires = merged;
+            changed = true;
+        }
+        return changed;
+    }
+    state
+        .deleted_attachments
+        .push(crate::vault::DeletedAttachment {
+            id: id.to_vec(),
+            expires,
+        });
+    const MAX_DELETED_ATTACHMENTS: usize = 4096;
+    if state.deleted_attachments.len() > MAX_DELETED_ATTACHMENTS {
+        let excess = state.deleted_attachments.len() - MAX_DELETED_ATTACHMENTS;
+        state.deleted_attachments.drain(..excess);
+    }
+    true
+}
+
+/// Keep tombstone `id` unexpirable (`expires = 0`) inside `state` (`R23-P2-3`, `R24-P2-3`,
+/// `R46-P2-14`), usable for both active [`Contact`]s and `isolated_contacts`.
+pub(super) fn clear_deleted_attachment_expiry_in_state(
+    state: &mut ContactState,
+    id: &[u8; 16],
+) -> bool {
+    if let Some(existing) = state
+        .deleted_attachments
+        .iter_mut()
+        .find(|existing| existing.id.as_slice() == id.as_slice())
+    {
+        if existing.expires != 0 {
+            existing.expires = 0;
+            return true;
+        }
+        false
+    } else {
+        state
+            .deleted_attachments
+            .push(crate::vault::DeletedAttachment {
+                id: id.to_vec(),
+                expires: 0,
+            });
+        true
+    }
+}
+
 pub(super) fn restore_contacts(
     raw: Vec<ContactState>,
     me: &PublicKey,
@@ -954,9 +1301,15 @@ pub(super) fn isolated_contact_views(
             .as_ref()
             .and_then(|s| s.peer_pq.as_ref())
             .is_some_and(|pq| pq.pq_pinned);
-        let reason = validate_contact_state(state, me)
+        let mut reason = validate_contact_state(state, me)
             .err()
             .unwrap_or_else(|| "corrupt contact record".to_string());
+        if state.evicted_while_isolated > 0 {
+            reason.push_str(&format!(
+                " ({} message(s) exceeded the local offline buffer while unsupported)",
+                state.evicted_while_isolated
+            ));
+        }
         if let Some(existing) = views.iter_mut().find(|v| v.raw_peer == state.peer) {
             existing.pq_pinned |= pq_pinned;
             existing.records += 1;

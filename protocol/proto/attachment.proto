@@ -73,10 +73,16 @@ message DeleteAttachmentRequest {
   bytes id = 1;
   // Its upload token, or its delete token.
   bytes token = 2;
+  // When true, delete the attachment only if not all of its chunks have been uploaded yet.
+  bool only_if_incomplete = 3;
 }
 
 // Reply to `DeleteAttachmentRequest`.
-message DeleteAttachmentResponse {}
+message DeleteAttachmentResponse {
+  // Whether the attachment was deleted (`false` when `only_if_incomplete` was true and all chunks
+  // were already uploaded, so the completed attachment was preserved).
+  bool deleted = 1;
+}
 
 // The attachment service.
 service AttachmentService {

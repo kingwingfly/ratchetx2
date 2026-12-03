@@ -45,19 +45,9 @@ pub const ID_LENGTH: usize = 16;
 /// Length of an upload or delete token.
 pub const TOKEN_LENGTH: usize = 16;
 
-/// Zeroizes the backing buffer of `bytes` in place when uniquely owned (including prost-decoded
-/// and [`bytes::Bytes::copy_from_slice`] allocations). Static or still-shared handles are detached
-/// without panicking.
-fn zeroize_bytes(bytes: &mut bytes::Bytes) {
-    let owned = core::mem::take(bytes);
-    if let Ok(mut buf) = owned.try_into_mut() {
-        zeroize::Zeroize::zeroize(buf.as_mut());
-    }
-}
-
 impl Drop for StartUploadResponse {
     fn drop(&mut self) {
-        zeroize_bytes(&mut self.upload_token);
+        crate::zeroize_bytes(&mut self.upload_token);
     }
 }
 
@@ -65,7 +55,7 @@ impl zeroize::ZeroizeOnDrop for StartUploadResponse {}
 
 impl Drop for PutChunkRequest {
     fn drop(&mut self) {
-        zeroize_bytes(&mut self.upload_token);
+        crate::zeroize_bytes(&mut self.upload_token);
     }
 }
 
@@ -73,7 +63,7 @@ impl zeroize::ZeroizeOnDrop for PutChunkRequest {}
 
 impl Drop for DeleteAttachmentRequest {
     fn drop(&mut self) {
-        zeroize_bytes(&mut self.token);
+        crate::zeroize_bytes(&mut self.token);
     }
 }
 
@@ -105,6 +95,7 @@ impl fmt::Debug for DeleteAttachmentRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DeleteAttachmentRequest")
             .field("id", &self.id)
+            .field("only_if_incomplete", &self.only_if_incomplete)
             .finish_non_exhaustive()
     }
 }
@@ -134,7 +125,7 @@ mod server {
     use zeroize::Zeroizing;
 
     use super::*;
-    use crate::{error::ErrorKind, fixed};
+    use crate::{error::ErrorKind, fixed, try_random};
 
     /// Limits of an [`AttachmentServer`].
     #[derive(Debug, Clone, Copy)]
@@ -216,34 +207,12 @@ mod server {
 
     impl<S: LocalAttachmentStore> AttachmentServer<S> {
         /// The attachment `id`, which must exist.
-        async fn attachment(&self, id: &[u8]) -> Result<StoredAttachment> {
-            let id = fixed(id)?;
+        async fn attachment(&self, id: &[u8; ID_LENGTH]) -> Result<StoredAttachment> {
             Ok(self
                 .store
-                .attachment(&id)
+                .attachment(id)
                 .await?
                 .ok_or(ErrorKind::NotFound)?)
-        }
-
-        /// The attachment `id`, if `upload_token` is its upload token.
-        async fn uploading(&self, id: &[u8], upload_token: &[u8]) -> Result<StoredAttachment> {
-            let attachment = self.attachment(id).await?;
-            let hash = <[u8; 32]>::from(Sha256::digest(upload_token));
-            if !bool::from(hash.ct_eq(&attachment.token_hash)) {
-                return Err(ErrorKind::InvalidSignature.into());
-            }
-            Ok(attachment)
-        }
-
-        /// The attachment `id`, if `token` is its upload or delete token.
-        async fn deletable(&self, id: &[u8], token: &[u8]) -> Result<StoredAttachment> {
-            let attachment = self.attachment(id).await?;
-            let hash = <[u8; 32]>::from(Sha256::digest(token));
-            let matches = hash.ct_eq(&attachment.token_hash) | hash.ct_eq(&attachment.delete_hash);
-            if !bool::from(matches) {
-                return Err(ErrorKind::InvalidSignature.into());
-            }
-            Ok(attachment)
         }
     }
 
@@ -253,16 +222,18 @@ mod server {
         async fn start_upload(&self, request: StartUploadRequest) -> Result<StartUploadResponse> {
             let now = crate::now_millis();
             let delete_hash = fixed(&request.delete_hash)?;
-            if request.chunks == 0 {
+            let chunks = request.chunks;
+            drop(request);
+            if chunks == 0 {
                 return Err(ErrorKind::Malformed.into());
             }
-            if request.chunks > self.limits.max_chunks.min(UPLOADED_NOTED) {
+            if chunks > self.limits.max_chunks.min(UPLOADED_NOTED) {
                 return Err(ErrorKind::LimitExceeded.into());
             }
             let token = Zeroizing::new(try_random::<TOKEN_LENGTH>()?);
             let attachment = StoredAttachment {
                 id: try_random()?,
-                chunks: request.chunks,
+                chunks,
                 token_hash: Sha256::digest(token.as_slice()).into(),
                 delete_hash,
                 uploaded: 0,
@@ -286,38 +257,84 @@ mod server {
         /// Store a chunk, if the upload token is the attachment's and the chunk is not stored
         /// already: one uploaded again keeps its first copy.
         async fn put_chunk(&self, mut request: PutChunkRequest) -> Result<PutChunkResponse> {
-            if request.data.len() > MAX_CHUNK_SIZE {
+            // Destructure and drop sibling `Bytes` handles BEFORE any `.await` so `data` does not
+            // share the underlying decoded request buffer across async calls.
+            let mut data = core::mem::take(&mut request.data);
+            let id_bytes = core::mem::take(&mut request.id);
+            let mut upload_token = core::mem::take(&mut request.upload_token);
+            let index = request.index;
+            drop(request);
+
+            if data.len() > MAX_CHUNK_SIZE {
+                drop(data);
+                drop(id_bytes);
+                crate::zeroize_bytes(&mut upload_token);
                 return Err(ErrorKind::LimitExceeded.into());
             }
-            let attachment = self.uploading(&request.id, &request.upload_token).await?;
-            if request.index >= attachment.chunks || request.data.len() < MIN_CHUNK_SIZE {
+            let id_res: Result<[u8; ID_LENGTH]> = fixed(&id_bytes);
+            drop(id_bytes);
+            let token_hash = <[u8; 32]>::from(Sha256::digest(&upload_token));
+            let id = match id_res {
+                Ok(id) => id,
+                Err(e) => {
+                    drop(data);
+                    crate::zeroize_bytes(&mut upload_token);
+                    return Err(e);
+                }
+            };
+            // R40-P2-11: If `upload_token` shares its backing allocation with `data` (e.g., from
+            // zero-copy prost decoding of an owned `Bytes` request body), detach `data` into its
+            // own buffer before wiping/dropping `upload_token` so the plaintext token buffer is
+            // zeroized immediately before any `.await` and is never retained inside stored chunks.
+            let owned_token = core::mem::take(&mut upload_token);
+            match owned_token.try_into_mut() {
+                Ok(mut buf) => zeroize::Zeroize::zeroize(buf.as_mut()),
+                Err(mut shared_token) => {
+                    if !shared_token.is_empty() {
+                        // R42-P2-12: Replace empty slices too so a 0-length `Bytes` view sliced
+                        // from a shared `Bytes::from_owner` cannot pin the backing buffer.
+                        data = if data.is_empty() {
+                            Bytes::new()
+                        } else {
+                            Bytes::copy_from_slice(&data)
+                        };
+                    }
+                    crate::zeroize_bytes(&mut shared_token);
+                }
+            }
+
+            let attachment = self.attachment(&id).await?;
+            if !bool::from(token_hash.ct_eq(&attachment.token_hash)) {
+                return Err(ErrorKind::InvalidSignature.into());
+            }
+            if index >= attachment.chunks || data.len() < MIN_CHUNK_SIZE {
                 return Err(ErrorKind::Malformed.into());
             }
             // Noted as uploaded, it stays as it is, though it expired since; the store keeps the
             // first copy of the others, beyond what is noted.
-            if attachment.was_uploaded(request.index) {
+            if attachment.was_uploaded(index) {
                 return Ok(PutChunkResponse {});
             }
-            let data = core::mem::take(&mut request.data);
-            self.store
-                .put_chunk(&attachment.id, request.index, data)
-                .await?;
+            self.store.put_chunk(&attachment.id, index, data).await?;
             Ok(PutChunkResponse {})
         }
 
         /// A chunk, as uploaded, or that it is not uploaded yet. One uploaded and gone since,
         /// as the store's lifecycle rules deleted it, is not found: it expired.
         async fn get_chunk(&self, request: GetChunkRequest) -> Result<GetChunkResponse> {
-            let attachment = self.attachment(&request.id).await?;
-            if request.index >= attachment.chunks {
+            let id: [u8; ID_LENGTH] = fixed(&request.id)?;
+            let index = request.index;
+            drop(request);
+            let attachment = self.attachment(&id).await?;
+            if index >= attachment.chunks {
                 return Err(ErrorKind::Malformed.into());
             }
-            match self.store.chunk(&attachment.id, request.index).await? {
+            match self.store.chunk(&attachment.id, index).await? {
                 Some(data) => Ok(GetChunkResponse {
                     data,
                     uploaded: true,
                 }),
-                None if attachment.was_uploaded(request.index) => Err(ErrorKind::NotFound.into()),
+                None if attachment.was_uploaded(index) => Err(ErrorKind::NotFound.into()),
                 None => {
                     // Re-check existence in case the attachment was concurrently deleted between
                     // `attachment()` and `chunk()` so callers see `NotFound` instead of spinning
@@ -333,19 +350,43 @@ mod server {
         /// Delete the attachment, if the token is its upload or delete token.
         async fn delete_attachment(
             &self,
-            request: DeleteAttachmentRequest,
+            mut request: DeleteAttachmentRequest,
         ) -> Result<DeleteAttachmentResponse> {
-            let attachment = self.deletable(&request.id, &request.token).await?;
-            self.store.delete_attachment(&attachment.id).await?;
-            Ok(DeleteAttachmentResponse {})
-        }
-    }
+            let id_bytes = core::mem::take(&mut request.id);
+            let mut token = core::mem::take(&mut request.token);
+            let only_if_incomplete = request.only_if_incomplete;
+            drop(request);
+            let id_res: Result<[u8; ID_LENGTH]> = fixed(&id_bytes);
+            drop(id_bytes);
+            let hash = <[u8; 32]>::from(Sha256::digest(&token));
+            crate::zeroize_bytes(&mut token);
+            drop(token);
+            let id = id_res?;
 
-    /// `N` random bytes, failing with [`ErrorKind::Server`] if the OS RNG fails.
-    fn try_random<const N: usize>() -> Result<[u8; N]> {
-        let mut bytes = [0; N];
-        getrandom::fill(&mut bytes).map_err(|_| ErrorKind::Server)?;
-        Ok(bytes)
+            let attachment = self.attachment(&id).await?;
+            let matches = hash.ct_eq(&attachment.token_hash) | hash.ct_eq(&attachment.delete_hash);
+            if !bool::from(matches) {
+                return Err(ErrorKind::InvalidSignature.into());
+            }
+            let deleted = if only_if_incomplete {
+                let deleted = self
+                    .store
+                    .delete_attachment_if_incomplete(&attachment.id)
+                    .await?;
+                // R36-P2-1: Re-check existence when conditional delete returns `false` so a
+                // concurrent deletion or expiry between `attachment()` and
+                // `delete_attachment_if_incomplete()` reports `NotFound` instead of falsely
+                // claiming an intact complete copy was preserved.
+                if !deleted && self.store.attachment(&attachment.id).await?.is_none() {
+                    return Err(ErrorKind::NotFound.into());
+                }
+                deleted
+            } else {
+                self.store.delete_attachment(&attachment.id).await?;
+                true
+            };
+            Ok(DeleteAttachmentResponse { deleted })
+        }
     }
 
     #[cfg(test)]
@@ -469,6 +510,7 @@ mod server {
             let delete = |token: &Bytes| DeleteAttachmentRequest {
                 id: started.id.clone(),
                 token: token.clone(),
+                only_if_incomplete: false,
             };
             assert_eq!(
                 server
@@ -478,10 +520,11 @@ mod server {
                     .kind(),
                 ErrorKind::InvalidSignature
             );
-            server
+            let resp = server
                 .delete_attachment(delete(&delete_token))
                 .await
                 .unwrap();
+            assert!(resp.deleted);
             assert_eq!(
                 server.get_chunk(get(1)).await.unwrap_err().kind(),
                 ErrorKind::NotFound
@@ -500,8 +543,89 @@ mod server {
             let delete = DeleteAttachmentRequest {
                 id: started.id.clone(),
                 token: started.upload_token.clone(),
+                only_if_incomplete: false,
             };
-            server.delete_attachment(delete).await.unwrap();
+            assert!(server.delete_attachment(delete).await.unwrap().deleted);
+
+            // R22-P2-8: `only_if_incomplete = true` preserves a completed attachment and deletes
+            // an incomplete one, while still rejecting unauthorized tokens.
+            let started_complete = server.start_upload(start(1)).await.unwrap();
+            server
+                .put_chunk(PutChunkRequest {
+                    id: started_complete.id.clone(),
+                    upload_token: started_complete.upload_token.clone(),
+                    index: 0,
+                    data: Bytes::from_static(first_chunk),
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                server
+                    .delete_attachment(DeleteAttachmentRequest {
+                        id: started_complete.id.clone(),
+                        token: wrong.clone(),
+                        only_if_incomplete: true,
+                    })
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::InvalidSignature
+            );
+            let complete_resp = server
+                .delete_attachment(DeleteAttachmentRequest {
+                    id: started_complete.id.clone(),
+                    token: started_complete.upload_token.clone(),
+                    only_if_incomplete: true,
+                })
+                .await
+                .unwrap();
+            assert!(
+                !complete_resp.deleted,
+                "R35-P2-4: preserved complete attachment must report deleted = false"
+            );
+            let got = server
+                .get_chunk(GetChunkRequest {
+                    id: started_complete.id.clone(),
+                    index: 0,
+                })
+                .await
+                .unwrap();
+            assert!(got.uploaded);
+            assert_eq!(got.data.as_ref(), first_chunk);
+
+            let started_incomplete = server.start_upload(start(2)).await.unwrap();
+            server
+                .put_chunk(PutChunkRequest {
+                    id: started_incomplete.id.clone(),
+                    upload_token: started_incomplete.upload_token.clone(),
+                    index: 0,
+                    data: Bytes::from_static(first_chunk),
+                })
+                .await
+                .unwrap();
+            let incomplete_resp = server
+                .delete_attachment(DeleteAttachmentRequest {
+                    id: started_incomplete.id.clone(),
+                    token: started_incomplete.upload_token.clone(),
+                    only_if_incomplete: true,
+                })
+                .await
+                .unwrap();
+            assert!(
+                incomplete_resp.deleted,
+                "R35-P2-4: deleted incomplete attachment must report deleted = true"
+            );
+            assert_eq!(
+                server
+                    .get_chunk(GetChunkRequest {
+                        id: started_incomplete.id.clone(),
+                        index: 0,
+                    })
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::NotFound
+            );
         }
 
         #[tokio::test]
@@ -538,16 +662,18 @@ mod server {
             let del_req = DeleteAttachmentRequest {
                 id: started.id.clone(),
                 token: delete_token.clone(),
+                only_if_incomplete: false,
             };
             let del_dbg = format!("{del_req:?}");
             assert!(!del_dbg.contains("token"), "{del_dbg}");
             assert!(!del_dbg.contains("171"), "{del_dbg}");
 
-            // 3. Concurrent delete between metadata check and chunk op returns NotFound.
+            // 3. Concurrent delete between metadata check and chunk/conditional-delete op returns NotFound.
             struct RacingDeleteStore {
                 inner: MemoryStore,
                 delete_on_put: core::sync::atomic::AtomicBool,
                 delete_on_chunk: core::sync::atomic::AtomicBool,
+                delete_on_cond: core::sync::atomic::AtomicBool,
             }
 
             impl LocalAttachmentStore for RacingDeleteStore {
@@ -586,12 +712,25 @@ mod server {
                 async fn delete_attachment(&self, id: &[u8; 16]) -> storage::Result<()> {
                     storage::AttachmentStore::delete_attachment(&self.inner, id).await
                 }
+                async fn delete_attachment_if_incomplete(
+                    &self,
+                    id: &[u8; 16],
+                ) -> storage::Result<bool> {
+                    if self
+                        .delete_on_cond
+                        .swap(false, core::sync::atomic::Ordering::SeqCst)
+                    {
+                        storage::AttachmentStore::delete_attachment(&self.inner, id).await?;
+                    }
+                    storage::AttachmentStore::delete_attachment_if_incomplete(&self.inner, id).await
+                }
             }
 
             let racing = AttachmentServer::new(RacingDeleteStore {
                 inner: MemoryStore::default(),
                 delete_on_put: core::sync::atomic::AtomicBool::new(true),
                 delete_on_chunk: core::sync::atomic::AtomicBool::new(false),
+                delete_on_cond: core::sync::atomic::AtomicBool::new(false),
             });
             let s1 = racing
                 .start_upload(StartUploadRequest {
@@ -618,6 +757,7 @@ mod server {
                 inner: MemoryStore::default(),
                 delete_on_put: core::sync::atomic::AtomicBool::new(false),
                 delete_on_chunk: core::sync::atomic::AtomicBool::new(true),
+                delete_on_cond: core::sync::atomic::AtomicBool::new(false),
             });
             let s2 = racing_get
                 .start_upload(StartUploadRequest {
@@ -631,6 +771,34 @@ mod server {
                     .get_chunk(GetChunkRequest {
                         id: s2.id.clone(),
                         index: 0,
+                    })
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::NotFound
+            );
+
+            // R36-P2-1: Concurrent delete between `attachment()` and
+            // `delete_attachment_if_incomplete()` returns `NotFound` instead of `Ok(deleted=false)`.
+            let racing_cond = AttachmentServer::new(RacingDeleteStore {
+                inner: MemoryStore::default(),
+                delete_on_put: core::sync::atomic::AtomicBool::new(false),
+                delete_on_chunk: core::sync::atomic::AtomicBool::new(false),
+                delete_on_cond: core::sync::atomic::AtomicBool::new(true),
+            });
+            let s3 = racing_cond
+                .start_upload(StartUploadRequest {
+                    chunks: 2,
+                    delete_hash: Bytes::from(Sha256::digest(&delete_token).to_vec()),
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                racing_cond
+                    .delete_attachment(DeleteAttachmentRequest {
+                        id: s3.id.clone(),
+                        token: delete_token.clone(),
+                        only_if_incomplete: true,
                     })
                     .await
                     .unwrap_err()
@@ -673,6 +841,185 @@ mod server {
                 ErrorKind::Malformed
             );
         }
+
+        #[tokio::test]
+        async fn put_chunk_detaches_shared_owned_bytes_and_wipes_upload_token() {
+            use prost::Message as _;
+
+            // R40-P2-11: Owned-`Bytes` prost decoding of `PutChunkRequest` shares one backing
+            // buffer between `upload_token` and `data`. `put_chunk` must detach `data` before
+            // wiping `upload_token` so `ZeroizingBuffer::drop` runs immediately (not retained by
+            // the stored chunk) and plain `Bytes::from(Vec<u8>)` slices are also wiped in place.
+            let srv = AttachmentServer::new(MemoryStore::default());
+            let start = srv
+                .start_upload(StartUploadRequest {
+                    chunks: 1,
+                    delete_hash: Bytes::from_static(&[0x42; 32]),
+                })
+                .await
+                .unwrap();
+            let chunk_payload = vec![0x55u8; MIN_CHUNK_SIZE];
+            let encoded_req = PutChunkRequest {
+                id: start.id.clone(),
+                index: 0,
+                data: Bytes::from(chunk_payload.clone()),
+                upload_token: start.upload_token.clone(),
+            }
+            .encode_to_vec();
+
+            // Case 1: Worker path via `protocol::zeroizing_bytes` (`Bytes::from_owner`).
+            let zeroizing_body = crate::zeroizing_bytes(encoded_req);
+            let req_z = PutChunkRequest::decode(zeroizing_body).unwrap();
+            srv.put_chunk(req_z).await.unwrap();
+            let stored = srv
+                .get_chunk(GetChunkRequest {
+                    id: start.id.clone(),
+                    index: 0,
+                })
+                .await
+                .unwrap()
+                .data;
+            assert_eq!(stored.as_ref(), chunk_payload.as_slice());
+            // Dropping `srv` leaves `stored` uniquely owned; `try_into_mut().is_ok()` proves
+            // `stored` was detached from the `ZeroizingBuffer` owner (which therefore already
+            // dropped and zeroized the original request buffer during `put_chunk`).
+            drop(srv);
+            assert!(stored.try_into_mut().is_ok());
+
+            // Case 2: Direct `Bytes::from(Vec<u8>)` decode where `upload_token` and `data` share
+            // one `Bytes` allocation, verifying `put_chunk` detaches `data` and succeeds.
+            let srv2 = AttachmentServer::new(MemoryStore::default());
+            let start2 = srv2
+                .start_upload(StartUploadRequest {
+                    chunks: 1,
+                    delete_hash: Bytes::from_static(&[0x43; 32]),
+                })
+                .await
+                .unwrap();
+            let encoded_req2 = PutChunkRequest {
+                id: start2.id.clone(),
+                index: 0,
+                data: Bytes::from(chunk_payload),
+                upload_token: start2.upload_token.clone(),
+            }
+            .encode_to_vec();
+            let owned_body = Bytes::from(encoded_req2);
+            let req2 = PutChunkRequest::decode(owned_body).unwrap();
+            assert!(req2.upload_token.clone().try_into_mut().is_err());
+            srv2.put_chunk(req2).await.unwrap();
+
+            // Case 3 (R42-P2-12 + R43-P3-6): Empty `data` view that ACTUALLY retains the backing
+            // `Bytes::from_owner` refcount (`Buf::advance` by full length, unlike `slice(0..0)`
+            // which returns an ownerless empty view in `bytes` 1.12.2) MUST drop and zeroize the
+            // backing owner BEFORE the first store `.await` (`attachment(&id)`).
+            use std::sync::{
+                Arc, Mutex,
+                atomic::{AtomicBool, Ordering},
+            };
+            use storage::{AttachmentId, LocalAttachmentStore, StoredAttachment};
+            struct DropProbeOwner {
+                buf: Vec<u8>,
+                dropped: Arc<AtomicBool>,
+            }
+            impl AsRef<[u8]> for DropProbeOwner {
+                fn as_ref(&self) -> &[u8] {
+                    &self.buf
+                }
+            }
+            impl Drop for DropProbeOwner {
+                fn drop(&mut self) {
+                    zeroize::Zeroize::zeroize(&mut self.buf);
+                    self.dropped.store(true, Ordering::SeqCst);
+                }
+            }
+            struct ProbeStore {
+                inner: MemoryStore,
+                expect_dropped: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+                checked: Arc<AtomicBool>,
+            }
+            impl LocalAttachmentStore for ProbeStore {
+                async fn add_attachment(
+                    &self,
+                    attachment: StoredAttachment,
+                ) -> storage::Result<bool> {
+                    self.inner.add_attachment(attachment).await
+                }
+                async fn attachment(
+                    &self,
+                    id: &AttachmentId,
+                ) -> storage::Result<Option<StoredAttachment>> {
+                    if let Some(flag) = self.expect_dropped.lock().unwrap().as_ref() {
+                        assert!(
+                            flag.load(Ordering::SeqCst),
+                            "backing Bytes::from_owner must be dropped and zeroized BEFORE first store await"
+                        );
+                        self.checked.store(true, Ordering::SeqCst);
+                    }
+                    self.inner.attachment(id).await
+                }
+                async fn put_chunk(
+                    &self,
+                    id: &AttachmentId,
+                    index: u32,
+                    data: Bytes,
+                ) -> storage::Result<()> {
+                    self.inner.put_chunk(id, index, data).await
+                }
+                async fn chunk(
+                    &self,
+                    id: &AttachmentId,
+                    index: u32,
+                ) -> storage::Result<Option<Bytes>> {
+                    self.inner.chunk(id, index).await
+                }
+                async fn delete_attachment(&self, id: &AttachmentId) -> storage::Result<()> {
+                    self.inner.delete_attachment(id).await
+                }
+                async fn delete_attachment_if_incomplete(
+                    &self,
+                    id: &AttachmentId,
+                ) -> storage::Result<bool> {
+                    self.inner.delete_attachment_if_incomplete(id).await
+                }
+            }
+            let expect_dropped: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
+            let checked = Arc::new(AtomicBool::new(false));
+            let srv3 = AttachmentServer::new(ProbeStore {
+                inner: MemoryStore::default(),
+                expect_dropped: expect_dropped.clone(),
+                checked: checked.clone(),
+            });
+            let start3 = srv3
+                .start_upload(StartUploadRequest {
+                    chunks: 1,
+                    delete_hash: Bytes::from_static(&[0x44; 32]),
+                })
+                .await
+                .unwrap();
+            let dropped = Arc::new(AtomicBool::new(false));
+            *expect_dropped.lock().unwrap() = Some(dropped.clone());
+            let owner = Bytes::from_owner(DropProbeOwner {
+                buf: start3.upload_token.to_vec(),
+                dropped: dropped.clone(),
+            });
+            let mut empty_shared_data = owner.clone();
+            let empty_len = empty_shared_data.len();
+            bytes::Buf::advance(&mut empty_shared_data, empty_len);
+            assert!(empty_shared_data.is_empty());
+            let shared_token = owner.clone();
+            drop(owner);
+            let req3 = PutChunkRequest {
+                id: start3.id.clone(),
+                index: 0,
+                data: empty_shared_data,
+                upload_token: shared_token,
+            };
+            assert!(!dropped.load(Ordering::SeqCst));
+            let err = srv3.put_chunk(req3).await.unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::Malformed);
+            assert!(checked.load(Ordering::SeqCst));
+            assert!(dropped.load(Ordering::SeqCst));
+        }
     }
 }
 
@@ -712,7 +1059,12 @@ mod token_zeroize_tests {
 
         // Static buffers detach cleanly without panicking.
         let mut static_bytes = Bytes::from_static(&[0xCC; TOKEN_LENGTH]);
-        zeroize_bytes(&mut static_bytes);
+        crate::zeroize_bytes(&mut static_bytes);
         assert!(static_bytes.is_empty());
+
+        // `zeroizing_bytes` wraps an owned buffer cleanly for zero-copy prost decoding.
+        let z = crate::zeroizing_bytes(encoded);
+        let decoded_z = StartUploadResponse::decode(z).unwrap();
+        assert_eq!(decoded_z.upload_token.as_ref(), &[0xBB; TOKEN_LENGTH]);
     }
 }
