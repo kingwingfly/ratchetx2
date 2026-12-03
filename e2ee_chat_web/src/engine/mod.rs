@@ -2443,19 +2443,31 @@ impl<V: VaultStore> Engine<V> {
 
                 // Snapshot contact before encrypting deletion farewells.
                 let snapshot = inner.contact(&peer).map(|contact| contact.snapshot());
-                let peer_outbox = inner
+                let (peer_conv_gen, peer_outbox, peer_deleted_attachments) = inner
                     .contacts
                     .iter()
                     .find(|c| c.peer == peer)
-                    .map(|c| c.state.outbox.clone())
+                    .map(|c| {
+                        (
+                            Some(c.state.conversation_gen),
+                            c.state.outbox.clone(),
+                            c.state.deleted_attachments.clone(),
+                        )
+                    })
                     .or_else(|| {
                         inner
                             .isolated_contacts
                             .iter()
                             .find(|iso| iso.peer.as_slice() == peer.as_slice())
-                            .map(|iso| iso.outbox.clone())
+                            .map(|iso| {
+                                (
+                                    Some(iso.conversation_gen),
+                                    iso.outbox.clone(),
+                                    iso.deleted_attachments.clone(),
+                                )
+                            })
                     })
-                    .unwrap_or_default();
+                    .unwrap_or((None, Vec::new(), Vec::new()));
 
                 let strict_pq_del = inner.client.pq_config().strict_pq;
                 let local_pq_del = inner.local_pq_enabled();
@@ -2517,16 +2529,26 @@ impl<V: VaultStore> Engine<V> {
                         .max(contact.session.next_session_seq());
                 }
 
-                // Stage peerless durable relay deletes for any active `Uploading` uploads of `peer`
-                // and detach existing peer-scoped pending deletes so ZERO deleted peer identity stays
-                // persisted in `AppState` after `forget_peer`.
-                self.stage_peerless_deletes_for_chat_delete(
-                    inner,
-                    &peer,
-                    &peer_outbox,
-                    &mut state.pending_attachment_deletes,
-                )
-                .await;
+                // Stage peerless durable relay deletes for any active `Uploading` uploads and
+                // already-completed undispatched outbox attachments of `peer`, and detach existing
+                // peer-scoped pending deletes so ZERO deleted peer identity stays persisted after
+                // `forget_peer`.
+                if let Err(e) = self
+                    .stage_peerless_deletes_for_chat_delete(
+                        inner,
+                        &peer,
+                        peer_conv_gen,
+                        &peer_outbox,
+                        &peer_deleted_attachments,
+                        &mut state.pending_attachment_deletes,
+                    )
+                    .await
+                {
+                    if let Some(snapshot) = snapshot {
+                        let _ = inner.roll_back(&peer, snapshot);
+                    }
+                    return Err(e);
+                }
                 if !self.is_live(vgen) {
                     if let Some(snapshot) = snapshot {
                         let _ = inner.roll_back(&peer, snapshot);
@@ -2552,6 +2574,7 @@ impl<V: VaultStore> Engine<V> {
                 self.queue.clear_approval_backoff(&peer);
                 self.queue.prune_peer_flush_lock(&peer);
                 self.uploads.clear_peer(&peer);
+                self.reconcile_waiting_sign_in_latch(inner);
                 self.media.remove_peer(&peer);
                 self.purge_peer_transient_state(&peer);
                 if self.ui.streaming.with_untracked(|streamed| {

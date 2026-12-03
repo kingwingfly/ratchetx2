@@ -87,7 +87,7 @@ impl AttemptState {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(any(not(test), target_arch = "wasm32"), allow(dead_code))]
     pub(super) fn is_terminal(self) -> bool {
         matches!(self, Self::Completed | Self::Terminated { .. })
     }
@@ -99,7 +99,7 @@ pub(super) enum AttemptEvent {
     /// `StartUpload` succeeded and allocated a fresh non-colliding relay blob.
     PromotedToRelay,
     /// Outbox committed `dispatched = true` (or `Step::Pushed`).
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(any(not(test), target_arch = "wasm32"), allow(dead_code))]
     OutboxDispatched,
     /// About to encrypt chunk `index`: advance durable `encrypted` watermark BEFORE encrypting.
     PrepareEncrypt { index: u32 },
@@ -108,7 +108,7 @@ pub(super) enum AttemptEvent {
     /// User clicked Cancel (on the upload card or on the held message row).
     UserCancel,
     /// Undispatched outbox row hit permanent refusal (`Step::Refused`) or corrupt drop.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(any(not(test), target_arch = "wasm32"), allow(dead_code))]
     OutboxPermanentRefusal,
     /// Relay returned `404 NotFound` (deleted/expired on relay).
     RelayNotFound,

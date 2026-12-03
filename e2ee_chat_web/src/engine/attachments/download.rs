@@ -692,7 +692,12 @@ impl<V: VaultStore> Engine<V> {
             Ok(plaintext)
         };
         if let Some(cached) = self
-            .kept_chunk(&fetching.peer, &fetching.id, index)
+            .kept_chunk(
+                &fetching.peer,
+                fetching.conversation_gen,
+                &fetching.id,
+                index,
+            )
             .await
             .map_err(FetchError::Other)?
             && let Ok(plaintext) = decrypt_and_validate(&cached)
@@ -700,10 +705,13 @@ impl<V: VaultStore> Engine<V> {
             return Ok(Some((plaintext, false)));
         }
         if fetching.known_gone {
-            return Err(FetchError::NotFound {
-                message: format!("{} is gone from the server", fetching.name),
-                conversation_gen: Some(fetching.conversation_gen),
-            });
+            // Do NOT return `FetchError::NotFound` here: `known_gone` can be triggered by an
+            // unauthenticated peer-controlled `pointer.expires`, so reserve `FetchError::NotFound`
+            // strictly for an authoritative HTTP 404 returned by the relay.
+            return Err(FetchError::Other(format!(
+                "{} is gone from the server",
+                fetching.name
+            )));
         }
         let chunk = if fetching
             .unfinished
@@ -853,11 +861,19 @@ impl<V: VaultStore> Engine<V> {
     async fn kept_chunk(
         &self,
         peer: &PublicKey,
+        expected_gen: u64,
         id: &[u8],
         index: u32,
     ) -> Result<Option<Vec<u8>>, String> {
         let guard = self.lock_inner().await;
         let inner = guard.as_ref().ok_or("locked")?;
+        if !inner
+            .contacts
+            .iter()
+            .any(|c| c.peer == *peer && c.state.conversation_gen == expected_gen)
+        {
+            return Ok(None);
+        }
         inner
             .vault
             .chunk(peer, id, index)

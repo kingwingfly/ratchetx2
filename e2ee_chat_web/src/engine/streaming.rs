@@ -471,6 +471,11 @@ impl<V: VaultStore> Engine<V> {
             let Some(inner) = guard.as_ref() else {
                 return AllKept::Incomplete;
             };
+            if !inner.contacts.iter().any(|c| {
+                c.peer == fetching.peer && c.state.conversation_gen == fetching.conversation_gen
+            }) {
+                return AllKept::Incomplete;
+            }
             match inner.vault.chunks_kept(&fetching.peer, &fetching.id).await {
                 Ok(kept) if kept >= fetching.chunks => {}
                 Ok(_) => return AllKept::Incomplete,
@@ -490,6 +495,11 @@ impl<V: VaultStore> Engine<V> {
                 let Some(inner) = guard.as_ref() else {
                     return AllKept::Incomplete;
                 };
+                if !inner.contacts.iter().any(|c| {
+                    c.peer == fetching.peer && c.state.conversation_gen == fetching.conversation_gen
+                }) {
+                    return AllKept::Incomplete;
+                }
                 match inner.vault.chunk(&fetching.peer, &fetching.id, idx).await {
                     Ok(Some(ct)) => ct,
                     Ok(None) | Err(crate::vault::Error::Corrupt(_)) => return AllKept::Incomplete,

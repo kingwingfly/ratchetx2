@@ -87,6 +87,9 @@ pub(super) struct UploadRegistry {
     preview_files: RefCell<HashMap<PreviewFileKey, ChunkSource>>,
     /// Single-flight guard for in-flight `DeleteAttachment` RPCs, keyed by `relay_id`.
     in_flight_deletes: RefCell<HashSet<[u8; 16]>>,
+    /// Set when a drain skips a row whose `relay_id` already has an in-flight delete, so the
+    /// active drainer re-scans once that RPC finishes instead of stranding the new row.
+    delete_drain_dirty: Cell<bool>,
     /// Active `Uploading` attempts paused specifically on `SignInRequired` that still hold a local
     /// file in `upload_files` and should auto-resume after sign-in (`attempt_id -> peer`).
     paused_for_sign_in: RefCell<HashMap<[u8; 16], PublicKey>>,
@@ -248,6 +251,18 @@ impl UploadRegistry {
         self.in_flight_deletes.borrow().contains(relay_id)
     }
 
+    pub(super) fn mark_delete_drain_dirty(&self) {
+        self.delete_drain_dirty.set(true);
+    }
+
+    pub(super) fn clear_delete_drain_dirty(&self) {
+        self.delete_drain_dirty.set(false);
+    }
+
+    pub(super) fn delete_drain_dirty(&self) -> bool {
+        self.delete_drain_dirty.get()
+    }
+
     pub(super) fn mark_paused_for_sign_in(&self, attempt_id: [u8; 16], peer: PublicKey) {
         self.paused_for_sign_in
             .borrow_mut()
@@ -330,6 +345,7 @@ impl UploadRegistry {
         self.upload_files.borrow_mut().clear();
         self.preview_files.borrow_mut().clear();
         self.in_flight_deletes.borrow_mut().clear();
+        self.delete_drain_dirty.set(false);
         self.paused_for_sign_in.borrow_mut().clear();
         self.restore_needed.set(false);
         self.waiting_uploads_wait_sign_in.set(false);
@@ -1041,7 +1057,7 @@ impl StartupFlow {
         next
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(super) fn wait_origin_auth_proven(&self) -> oneshot::Receiver<()> {
         let (tx, rx) = oneshot::channel();
         // R36-P3-5: Prune dropped receivers before appending so repeated local failures before an

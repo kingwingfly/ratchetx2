@@ -1134,6 +1134,9 @@ pub(super) fn record_deleted_attachment_in_state(
         .deleted_attachments
         .retain(|existing| existing.expires == 0 || existing.expires > server_now);
     let mut changed = state.deleted_attachments.len() != before_len;
+    if expires > 0 && expires <= server_now {
+        return changed;
+    }
     if let Some(existing) = state
         .deleted_attachments
         .iter_mut()

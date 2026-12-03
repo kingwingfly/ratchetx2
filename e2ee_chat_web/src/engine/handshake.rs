@@ -700,7 +700,7 @@ fn preserve_undrained_inbox_prekeys<V: VaultStore>(
 /// `MAX_RETAINED_MANIFEST_DIGESTS - 1` (newest confirmed digests first) so
 /// `prune_manifest_digests_preserving` always evicts the oldest unpinned rolling/unconfirmed digest
 /// instead of falling back to index `0` (the oldest deferred-pinned digest `D_0`).
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 pub(super) fn preserve_undrained_inbox_prekeys_for_commit<V: VaultStore>(
     inner: &Inner<V>,
     inbox_ready_for_eviction: bool,

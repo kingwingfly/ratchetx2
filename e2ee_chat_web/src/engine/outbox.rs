@@ -799,7 +799,7 @@ impl<V: VaultStore> Engine<V> {
                                 {
                                     first_dispatch_needs_file = true;
                                     if !self.uploads.is_active(&aid)
-                                        && !self.uploads.has_upload_file(&aid)
+                                        || !self.uploads.has_upload_file(&aid)
                                     {
                                         step = NextPush::Done;
                                         break;
@@ -887,7 +887,12 @@ impl<V: VaultStore> Engine<V> {
                                             .ok();
                                     let relay_opt =
                                         <[u8; 16]>::try_from(dropped_att_id.as_slice()).ok();
-                                    self.cleanup_aborted_upload_ram(peer, attempt_opt, relay_opt);
+                                    self.cleanup_aborted_upload_ram(
+                                        inner,
+                                        peer,
+                                        attempt_opt,
+                                        relay_opt,
+                                    );
                                     needs_delete_drain = true;
                                 }
                                 self.ui.log(format!(
@@ -954,6 +959,7 @@ impl<V: VaultStore> Engine<V> {
                                             <[u8; 16]>::try_from(outgoing.attachment_id.as_slice())
                                                 .ok();
                                         self.cleanup_aborted_upload_ram(
+                                            inner,
                                             peer,
                                             attempt_opt,
                                             relay_opt,
@@ -1110,7 +1116,12 @@ impl<V: VaultStore> Engine<V> {
                                     let relay_opt =
                                         <[u8; 16]>::try_from(outgoing.attachment_id.as_slice())
                                             .ok();
-                                    self.cleanup_aborted_upload_ram(peer, attempt_opt, relay_opt);
+                                    self.cleanup_aborted_upload_ram(
+                                        inner,
+                                        peer,
+                                        attempt_opt,
+                                        relay_opt,
+                                    );
                                     needs_delete_drain = true;
                                 }
                                 if was_dispatched {
@@ -1186,7 +1197,7 @@ impl<V: VaultStore> Engine<V> {
                             }) || (first_dispatch_needs_file
                                 && first_dispatch_attempt_id.is_some_and(|aid| {
                                     !self.uploads.is_active(&aid)
-                                        && !self.uploads.has_upload_file(&aid)
+                                        || !self.uploads.has_upload_file(&aid)
                                 })))
                     };
                     if first_dispatch_blocked(inner) {
@@ -2537,6 +2548,7 @@ impl<V: VaultStore> Engine<V> {
     /// attachment upload attempt.
     pub(super) fn cleanup_aborted_upload_ram(
         &self,
+        inner: &Inner<impl VaultStore>,
         peer: &PublicKey,
         attempt_id: Option<[u8; 16]>,
         relay_id: Option<[u8; 16]>,
@@ -2546,9 +2558,7 @@ impl<V: VaultStore> Engine<V> {
             self.uploads.remove_upload_file(&aid);
             self.uploads.clear_paused_for_sign_in(&aid);
             self.remove_upload_view(&aid);
-            if !self.uploads.has_any_paused_for_sign_in() {
-                self.uploads.set_waiting_uploads_wait_sign_in(false);
-            }
+            self.reconcile_waiting_sign_in_latch(inner);
         }
         if let Some(rid) = relay_id {
             self.uploads.abort_relay_id(&rid);
@@ -2768,7 +2778,7 @@ impl<V: VaultStore> Engine<V> {
         if !self.is_live(vgen) {
             return Ok(None);
         }
-        self.cleanup_aborted_upload_ram(peer, attempt_id, relay_id);
+        self.cleanup_aborted_upload_ram(inner, peer, attempt_id, relay_id);
         self.release_if_unheld(inner, peer, idx);
         if mark_ui_gone {
             self.ui.gone.update(|gone| {
@@ -3125,7 +3135,7 @@ impl<V: VaultStore> Engine<V> {
             self.refresh_contacts(inner);
         }
         if step == Step::Refused && !entry_stayed_delivered && !outgoing.non_attachment {
-            self.cleanup_aborted_upload_ram(peer, refused_attempt_id, refused_relay_id);
+            self.cleanup_aborted_upload_ram(inner, peer, refused_attempt_id, refused_relay_id);
             if staged_delete {
                 *needs_delete_drain = true;
             }
@@ -3152,7 +3162,7 @@ impl<V: VaultStore> Engine<V> {
                 self.release_if_unheld(inner, peer, *idx);
             }
             for aid in &outcome.aborted_attempts {
-                self.cleanup_aborted_upload_ram(peer, Some(*aid), None);
+                self.cleanup_aborted_upload_ram(inner, peer, Some(*aid), None);
                 if inner.vault.forget_upload(peer, aid).await.is_err() {
                     self.uploads.set_restore_needed(true);
                 }
@@ -3161,7 +3171,7 @@ impl<V: VaultStore> Engine<V> {
                 }
             }
             for rid in &outcome.cleared_relay_ids {
-                self.cleanup_aborted_upload_ram(peer, None, Some(*rid));
+                self.cleanup_aborted_upload_ram(inner, peer, None, Some(*rid));
             }
             if outcome.staged_deletes {
                 self.wake();
@@ -7146,7 +7156,7 @@ impl<V: VaultStore> Engine<V> {
             }
         }
         for aid in attempts_to_forget {
-            self.cleanup_aborted_upload_ram(peer, Some(aid), None);
+            self.cleanup_aborted_upload_ram(inner, peer, Some(aid), None);
             if inner.vault.forget_upload(peer, &aid).await.is_err() {
                 self.uploads.set_restore_needed(true);
             }
@@ -7155,7 +7165,7 @@ impl<V: VaultStore> Engine<V> {
             }
         }
         for rid in all_relay_ids {
-            self.cleanup_aborted_upload_ram(peer, None, Some(rid));
+            self.cleanup_aborted_upload_ram(inner, peer, None, Some(rid));
         }
         if outcome.staged_deletes && self.is_live(vgen) {
             self.wake();
