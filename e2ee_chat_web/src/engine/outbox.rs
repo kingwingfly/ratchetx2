@@ -138,7 +138,19 @@ impl<V: VaultStore> Engine<V> {
         peer: &PublicKey,
         background: bool,
     ) -> Result<bool, String> {
-        Box::pin(self.flush_with_mode_inner(peer, background)).await
+        Box::pin(self.flush_with_mode_inner(peer, background, None)).await
+    }
+
+    /// Push `peer`'s outbox only through `target_index`, stopping once `target_index` leaves
+    /// `outbox` so an attachment upload can start chunk transfers immediately without waiting
+    /// behind slower trailing messages (scheduling a background pass for any trailing work).
+    pub(in crate::engine) async fn flush_through_index(
+        &self,
+        peer: &PublicKey,
+        target_index: u64,
+        background: bool,
+    ) -> Result<bool, String> {
+        Box::pin(self.flush_with_mode_inner(peer, background, Some(target_index))).await
     }
 
     /// Schedule a single-flight detached background flush for `peer` on `wasm32`, so one peer's
@@ -159,21 +171,30 @@ impl<V: VaultStore> Engine<V> {
                     engine.queue.end_bg_flush(&peer);
                 }
             });
+            let mut retried_after_error = false;
             loop {
                 if !engine.is_live(vgen) {
                     return;
                 }
                 match engine.flush_background(&peer).await {
                     Ok(true) => {
+                        retried_after_error = false;
                         if engine.is_live(vgen) {
                             engine.wake();
                         }
                     }
-                    Ok(false) => {}
+                    Ok(false) => {
+                        retried_after_error = false;
+                    }
                     Err(e) => {
-                        if engine.is_live(vgen) {
-                            engine.ui.link.set(crate::state::Link::Offline(e));
+                        if !engine.is_live(vgen) {
+                            return;
                         }
+                        if !retried_after_error && engine.queue.take_bg_flush_dirty(&peer) {
+                            retried_after_error = true;
+                            continue;
+                        }
+                        engine.ui.link.set(crate::state::Link::Offline(e));
                         return;
                     }
                 }
@@ -188,6 +209,7 @@ impl<V: VaultStore> Engine<V> {
         &self,
         peer: &PublicKey,
         background: bool,
+        stop_after_index: Option<u64>,
     ) -> Result<bool, String> {
         let vgen = self.vault_gen();
         if !self.is_live(vgen) {
@@ -246,6 +268,7 @@ impl<V: VaultStore> Engine<V> {
         let mut signs_in_here = false;
         let mut tried_grant_flush = false;
         let mut hit_sign_in_required = false;
+        let mut has_trailing_work = false;
 
         loop {
             if !self.is_live(vgen) {
@@ -313,9 +336,11 @@ impl<V: VaultStore> Engine<V> {
                                         && head.clock == relayed.clock
                                 })?;
                                 let confirm_session = !c.session.needs_new_session()
-                                    && !c.state.needs_requeue_sealed
-                                    && (relayed.session_id.is_none()
-                                        || c.session.active_id() == relayed.session_id.as_ref());
+                                    && if let Some(sid) = relayed.session_id.as_ref() {
+                                        c.session.active_id() == Some(sid)
+                                    } else {
+                                        !c.state.needs_requeue_sealed
+                                    };
                                 Some((head.clone(), confirm_session))
                             });
                     if let Some((outgoing, confirm_session)) = matched_relayed {
@@ -375,6 +400,16 @@ impl<V: VaultStore> Engine<V> {
                 {
                     if !self.is_live(vgen) {
                         return Ok(false);
+                    }
+                    if let Some(stop_idx) = stop_after_index
+                        && !contact
+                            .state
+                            .outbox
+                            .iter()
+                            .any(|o| o.history_index == stop_idx)
+                    {
+                        step = NextPush::Done;
+                        break;
                     }
                     if contact.state.request || contact.state.provisional {
                         step = NextPush::Done;
@@ -1621,7 +1656,8 @@ impl<V: VaultStore> Engine<V> {
                 // accepted a cancelled crossed-start request whose dead outbound session was
                 // discarded), and no active session exists yet, establish a fresh session so the
                 // acceptance immediately reaches the peer instead of stalling until the next text.
-                if matches!(step, NextPush::Done)
+                if stop_after_index.is_none()
+                    && matches!(step, NextPush::Done)
                     && let Some(contact) = inner.contact(peer)
                     && contact.state.outbox.is_empty()
                     && !contact.state.request
@@ -1632,6 +1668,13 @@ impl<V: VaultStore> Engine<V> {
                     && contact.state.events.as_ref().is_some_and(|e| e.accepted)
                 {
                     step = NextPush::NeedsNewSession;
+                }
+                if stop_after_index.is_some() && matches!(step, NextPush::Done) {
+                    has_trailing_work = inner.contact(peer).is_some_and(|c| {
+                        !c.state.outbox.is_empty()
+                            || c.state.events.is_some()
+                            || c.state.sealed_events.is_some()
+                    });
                 }
                 step
             };
@@ -1768,11 +1811,13 @@ impl<V: VaultStore> Engine<V> {
                             .find(|c| c.peer == *peer)
                             .is_some_and(|c| {
                                 !c.session.needs_new_session()
-                                    && !c.state.needs_requeue_sealed
-                                    && (session_id.is_empty()
-                                        || c.session.active_id().is_some_and(|id| {
+                                    && if session_id.is_empty() {
+                                        !c.state.needs_requeue_sealed
+                                    } else {
+                                        c.session.active_id().is_some_and(|id| {
                                             id.as_slice() == session_id.as_slice()
-                                        }))
+                                        })
+                                    }
                             });
                     let will_retry_initial = session_matches
                         && matches!(&push_res, Err(e) if e.kind() == ErrorKind::WriteTokenRejected)
@@ -2567,7 +2612,8 @@ impl<V: VaultStore> Engine<V> {
 
         // Not from a page that cannot sign in to the server, which takes no push from it: each
         // try would use up a key of the ratchet.
-        if result.is_ok()
+        if stop_after_index.is_none()
+            && result.is_ok()
             && signs_in_here
             && self.is_live(vgen)
             && !hit_sign_in_required
@@ -2587,6 +2633,17 @@ impl<V: VaultStore> Engine<V> {
                 self.kick_pending_deletes(true).await;
             } else if observed_existing_delete {
                 self.kick_pending_deletes(false).await;
+            }
+            if stop_after_index.is_some()
+                && has_trailing_work
+                && result.is_ok()
+                && !hit_sign_in_required
+                && !self.queue.waits_for_sign_in(peer)
+                && !self.queue.is_approval_backed_off(peer)
+            {
+                #[cfg(target_arch = "wasm32")]
+                self.schedule_peer_flush(vgen, *peer);
+                self.wake();
             }
         }
         result.map(|()| changed)
@@ -2855,14 +2912,22 @@ impl<V: VaultStore> Engine<V> {
         let mut mark_ui_gone = false;
         if defer_gone_until_relay_confirm {
             // Preserve `entry.gone == false` until conditional relay cleanup confirms `Deleted`,
-            // while restoring `Delivery::Sent` if requeue had lowered it to `Pending` so abandoning
-            // this resend never leaves a permanent `Pending` spinner on `PreservedComplete`.
-            if entry_matches
-                && let Some(mut entry) = entry_opt.as_mut().and_then(|g| g.take())
-                && entry.delivery() == Delivery::Pending
-            {
-                entry.set_delivery(Delivery::Sent);
-                persisted.push((idx, entry));
+            // while restoring `Delivery::Sent` and `prior_place` if requeue had lowered it to
+            // `Pending` so abandoning this resend never leaves a permanent `Pending` spinner or
+            // `place == 0` on `PreservedComplete`.
+            if entry_matches && let Some(mut entry) = entry_opt.as_mut().and_then(|g| g.take()) {
+                let mut changed = false;
+                if entry.delivery() == Delivery::Pending {
+                    entry.set_delivery(Delivery::Sent);
+                    changed = true;
+                }
+                if entry.place == 0 && outgoing.prior_place > 0 {
+                    entry.place = outgoing.prior_place;
+                    changed = true;
+                }
+                if changed {
+                    persisted.push((idx, entry));
+                }
             }
         } else {
             if entry_matches && let Some(mut entry) = entry_opt.as_mut().and_then(|g| g.take()) {
@@ -2870,7 +2935,14 @@ impl<V: VaultStore> Engine<V> {
                     entry.delivery(),
                     Delivery::Sent | Delivery::Read | Delivery::Downloaded
                 ) {
-                    entry.set_delivery(Delivery::Failed);
+                    if outgoing.previously_announced {
+                        entry.set_delivery(Delivery::Sent);
+                    } else {
+                        entry.set_delivery(Delivery::Failed);
+                    }
+                }
+                if outgoing.previously_announced && entry.place == 0 && outgoing.prior_place > 0 {
+                    entry.place = outgoing.prior_place;
                 }
                 entry.gone = true;
                 mark_ui_gone = true;
@@ -2996,11 +3068,36 @@ impl<V: VaultStore> Engine<V> {
         needs_delete_drain: &mut bool,
     ) -> Result<CommitOutcome, String> {
         let index = outgoing.history_index;
-        let conv_gen = inner
-            .contacts
-            .iter()
-            .find(|c| c.peer == *peer)
-            .map_or(0, |c| c.state.conversation_gen);
+        let (conv_gen, live_previously_announced, live_resend_after_delete, live_prior_place) =
+            inner.contacts.iter().find(|c| c.peer == *peer).map_or(
+                (
+                    0,
+                    outgoing.previously_announced,
+                    outgoing.resend_after_delete,
+                    outgoing.prior_place,
+                ),
+                |c| {
+                    let live = c
+                        .state
+                        .outbox
+                        .iter()
+                        .find(|o| {
+                            o.history_index == index
+                                && o.sealed == outgoing.sealed
+                                && o.clock == outgoing.clock
+                        })
+                        .or_else(|| c.state.outbox.iter().find(|o| o.history_index == index));
+                    let prev = outgoing.previously_announced
+                        || live.is_some_and(|o| o.previously_announced);
+                    let resend_del =
+                        outgoing.resend_after_delete || live.is_some_and(|o| o.resend_after_delete);
+                    let prior = live
+                        .map(|o| o.prior_place)
+                        .filter(|&p| p > 0)
+                        .unwrap_or(outgoing.prior_place);
+                    (c.state.conversation_gen, prev, resend_del, prior)
+                },
+            );
         let server_now = inner.client.clock().now();
         let mut entry_opt = match inner.vault.entry(peer, index).await {
             _ if !self.is_live(vgen) => return Ok(CommitOutcome::Aborted),
@@ -3063,8 +3160,14 @@ impl<V: VaultStore> Engine<V> {
                 return Ok(CommitOutcome::Aborted);
             }
         }
-        let mut entry_stayed_delivered = outgoing.previously_announced;
+        let mut entry_stayed_delivered = live_previously_announced;
         let mut refused_pointer_key: Option<([u8; 16], zeroize::Zeroizing<Vec<u8>>, u64)> = None;
+        struct ResendAfterDeletePlan {
+            target_idx: u64,
+            outgoing: Outgoing,
+            record_bytes: zeroize::Zeroizing<Vec<u8>>,
+        }
+        let mut resend_after_delete_plan: Option<ResendAfterDeletePlan> = None;
         if entry_matches && let Some(mut entry) = entry_opt.as_mut().and_then(|g| g.take()) {
             if step == Step::Refused {
                 inner
@@ -3084,53 +3187,257 @@ impl<V: VaultStore> Engine<V> {
                 }
             }
             let was_pending = entry.delivery() == Delivery::Pending;
-            if step == Step::Refused && outgoing.previously_announced {
-                if was_pending {
-                    entry.set_delivery(Delivery::Sent);
+            if matches!(step, Step::Pushed | Step::Unknown) && live_resend_after_delete {
+                // Peer deleted the chat while this dispatched row was in flight (`R6-1`):
+                // re-queue it onto the replacement chat in place unless already Read/Downloaded,
+                // deleted, expired, or unreadable, and never add dead-session rows to `awaiting`.
+                let mut resend_marked_gone = false;
+                if !entry.gone && !matches!(entry.delivery(), Delivery::Read | Delivery::Downloaded)
+                {
+                    let loaded_content = match inner.vault.content(peer, index, &entry).await {
+                        _ if !self.is_live(vgen) => return Ok(CommitOutcome::Aborted),
+                        Ok(content) => content.map(crate::vault::ZeroizingKind::new),
+                        Err(crate::vault::Error::Corrupt(_)) => None,
+                        Err(e) => return Err(describe(&e)),
+                    };
+                    if let Some(kind) = loaded_content.as_ref().and_then(|k| k.as_ref()) {
+                        let bytes = zeroize::Zeroizing::new(kind.to_bytes());
+                        let digest_ok = outgoing.content_digest.len() != 32
+                            || crate::vault::content_kind_digest(&bytes)
+                                == outgoing.content_digest.as_slice();
+                        if digest_ok {
+                            let (can_resend_kind, att_id, is_non_att, att_exp) = match kind {
+                                Kind::Attachment(ptr) => {
+                                    if let Ok(rid) = <[u8; 16]>::try_from(ptr.id.as_slice()) {
+                                        let exp = match outgoing.attachment_expires {
+                                            Some(e) if e > 0 && ptr.expires == 0 => e,
+                                            Some(e) if e > 0 && ptr.expires > 0 => {
+                                                e.min(ptr.expires)
+                                            }
+                                            _ => ptr.expires,
+                                        };
+                                        let expired = exp > 0 && exp <= server_now;
+                                        let deleted_att = inner
+                                            .contacts
+                                            .iter()
+                                            .find(|c| c.peer == *peer)
+                                            .is_some_and(|c| c.is_attachment_deleted(&rid));
+                                        if expired || deleted_att {
+                                            resend_marked_gone = true;
+                                            (false, None, false, None)
+                                        } else {
+                                            (true, Some(rid.to_vec()), false, Some(exp))
+                                        }
+                                    } else {
+                                        (false, None, false, None)
+                                    }
+                                }
+                                _ => (true, None, true, None),
+                            };
+                            if can_resend_kind {
+                                let other_outbox_at_index =
+                                    inner.contacts.iter().find(|c| c.peer == *peer).is_some_and(
+                                        |c| {
+                                            let matching_pos = c
+                                                .state
+                                                .outbox
+                                                .iter()
+                                                .position(|o| {
+                                                    o.history_index == index
+                                                        && o.sealed == outgoing.sealed
+                                                        && o.clock == outgoing.clock
+                                                })
+                                                .or_else(|| {
+                                                    c.state
+                                                        .outbox
+                                                        .iter()
+                                                        .position(|o| o.history_index == index)
+                                                });
+                                            c.state.outbox.iter().enumerate().any(|(i, o)| {
+                                                Some(i) != matching_pos && o.history_index == index
+                                            })
+                                        },
+                                    );
+                                let target_idx_opt = if other_outbox_at_index {
+                                    let mut next_free = inner
+                                        .contacts
+                                        .iter()
+                                        .find(|c| c.peer == *peer)
+                                        .map_or(0, |c| {
+                                            let mut m = c
+                                                .state
+                                                .history_len
+                                                .max(inner.history_scan_bound(peer));
+                                            for o in &c.state.outbox {
+                                                m = m.max(o.history_index.saturating_add(1));
+                                            }
+                                            for a in &c.state.awaiting {
+                                                m = m.max(a.history_index.saturating_add(1));
+                                            }
+                                            m
+                                        });
+                                    if next_free == u64::MAX {
+                                        None
+                                    } else {
+                                        next_free = next_free.max(index.saturating_add(1));
+                                        (next_free != u64::MAX).then_some(next_free)
+                                    }
+                                } else {
+                                    Some(index)
+                                };
+                                if let Some(target_idx) = target_idx_opt {
+                                    let upload_attempt_id =
+                                        if !outgoing.upload_attempt_id.is_empty() {
+                                            outgoing.upload_attempt_id.clone()
+                                        } else if !is_non_att
+                                            && let Some(rid) = att_id.as_ref()
+                                            && rid.len() == 16
+                                        {
+                                            inner
+                                                .vault
+                                                .tracked_upload_checkpoints(Some(peer))
+                                                .into_iter()
+                                                .find(|cp| {
+                                                    cp.conversation_gen == conv_gen
+                                                        && cp.relay_id.as_slice() == rid.as_slice()
+                                                })
+                                                .map(|cp| cp.attempt_id)
+                                                .unwrap_or_default()
+                                        } else {
+                                            Vec::new()
+                                        };
+                                    let prior_place = if target_idx != index {
+                                        0
+                                    } else if live_prior_place > 0 {
+                                        live_prior_place
+                                    } else if entry.place > 0 {
+                                        entry.place
+                                    } else {
+                                        clock
+                                    };
+                                    if target_idx != index {
+                                        if entry.file > 0 {
+                                            let mut loaded = loaded_content;
+                                            if let Some(full_kind) =
+                                                loaded.as_mut().and_then(|k| k.take())
+                                            {
+                                                let cclock =
+                                                    entry.content.as_ref().map_or(0, |c| c.clock);
+                                                entry.content = Some(Content {
+                                                    clock: cclock,
+                                                    kind: Some(full_kind),
+                                                    events: None,
+                                                });
+                                                entry.file = 0;
+                                            }
+                                        }
+                                        entry.set_delivery(Delivery::Pending);
+                                        entry.place = 0;
+                                        entries.push((target_idx, entry.clone()));
+                                    } else {
+                                        if entry.place == 0 && clock > 0 {
+                                            entry.content.get_or_insert_default().clock = clock;
+                                        }
+                                        entry.set_delivery(Delivery::Pending);
+                                        entry.place = 0;
+                                        entries.push((index, entry.clone()));
+                                    }
+                                    resend_after_delete_plan = Some(ResendAfterDeletePlan {
+                                        target_idx,
+                                        outgoing: Outgoing {
+                                            history_index: target_idx,
+                                            content_digest: outgoing.content_digest.clone(),
+                                            attachment_id: att_id.unwrap_or_default(),
+                                            non_attachment: is_non_att,
+                                            attachment_expires: att_exp,
+                                            upload_attempt_id,
+                                            previously_announced: live_previously_announced
+                                                || step == Step::Pushed,
+                                            prior_place,
+                                            ..Default::default()
+                                        },
+                                        record_bytes: bytes,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                if resend_after_delete_plan.is_none() {
+                    if resend_marked_gone {
+                        entry.gone = true;
+                    }
+                    if !matches!(entry.delivery(), Delivery::Read | Delivery::Downloaded) {
+                        if step == Step::Pushed || live_previously_announced {
+                            entry.set_delivery(Delivery::Sent);
+                            if entry.place == 0 {
+                                entry.place = if live_prior_place > 0 {
+                                    live_prior_place
+                                } else {
+                                    clock
+                                };
+                            }
+                        } else {
+                            entry.set_delivery(Delivery::Failed);
+                        }
+                    }
+                    entries.push((index, entry));
                 }
             } else {
-                entry.set_delivery(entry.delivery().after(step));
+                if matches!(step, Step::Refused | Step::Unknown) && live_previously_announced {
+                    if was_pending {
+                        entry.set_delivery(Delivery::Sent);
+                    }
+                    if (step == Step::Refused || clock == 0)
+                        && entry.place == 0
+                        && live_prior_place > 0
+                    {
+                        entry.place = live_prior_place;
+                    }
+                } else {
+                    entry.set_delivery(entry.delivery().after(step));
+                }
+                if step == Step::Refused {
+                    if !entry.gone
+                        && matches!(
+                            entry.delivery(),
+                            Delivery::Sent | Delivery::Read | Delivery::Downloaded
+                        )
+                    {
+                        entry_stayed_delivered = true;
+                    } else if !entry.gone
+                        && let Some(Kind::Attachment(ptr)) =
+                            entry.content.as_ref().and_then(|c| c.kind.as_ref())
+                        && let Ok(rid) = <[u8; 16]>::try_from(ptr.id.as_slice())
+                        && expected_att_id.is_none_or(|want| want == rid)
+                    {
+                        refused_pointer_key =
+                            Some((rid, zeroize::Zeroizing::new(ptr.key.clone()), ptr.expires));
+                    }
+                }
+                // Pushed (or delivery-unknown after a prior wire dispatch): record its clock and
+                // await a peer receipt so history settles if the peer receives/reads it.
+                if step == Step::Pushed || (step == Step::Unknown && clock > 0) {
+                    if entry.place == 0 {
+                        entry.place = clock;
+                    }
+                    let content = entry.content.get_or_insert_default();
+                    if content.clock == 0 {
+                        content.clock = clock;
+                    }
+                    if step == Step::Pushed || was_pending {
+                        let attachment = matches!(content.kind, Some(Kind::Attachment(_)));
+                        new_awaiting = Some(Awaiting {
+                            place: clock,
+                            history_index: index,
+                            read: false,
+                            attachment,
+                            content_digest: outgoing.content_digest.clone(),
+                        });
+                    }
+                }
+                entries.push((index, entry));
             }
-            if step == Step::Refused {
-                if !entry.gone
-                    && matches!(
-                        entry.delivery(),
-                        Delivery::Sent | Delivery::Read | Delivery::Downloaded
-                    )
-                {
-                    entry_stayed_delivered = true;
-                } else if !entry.gone
-                    && let Some(Kind::Attachment(ptr)) =
-                        entry.content.as_ref().and_then(|c| c.kind.as_ref())
-                    && let Ok(rid) = <[u8; 16]>::try_from(ptr.id.as_slice())
-                    && expected_att_id.is_none_or(|want| want == rid)
-                {
-                    refused_pointer_key =
-                        Some((rid, zeroize::Zeroizing::new(ptr.key.clone()), ptr.expires));
-                }
-            }
-            // Pushed (or delivery-unknown after a prior wire dispatch): record its clock and await
-            // a peer receipt so history settles if the peer receives/reads it.
-            if step == Step::Pushed || (step == Step::Unknown && clock > 0) {
-                if entry.place == 0 {
-                    entry.place = clock;
-                }
-                let content = entry.content.get_or_insert_default();
-                if content.clock == 0 {
-                    content.clock = clock;
-                }
-                if step == Step::Pushed || was_pending {
-                    let attachment = matches!(content.kind, Some(Kind::Attachment(_)));
-                    new_awaiting = Some(Awaiting {
-                        place: clock,
-                        history_index: index,
-                        read: false,
-                        attachment,
-                        content_digest: outgoing.content_digest.clone(),
-                    });
-                }
-            }
-            entries.push((index, entry));
         } else if step == Step::Refused && entry_opt.is_none() {
             let tombstone = inner
                 .build_failed_tombstone_entry(
@@ -3228,17 +3535,24 @@ impl<V: VaultStore> Engine<V> {
                         .position(|o| o.history_index == index)
                 })
             {
-                contact.state.outbox.remove(pos);
+                if let Some(ref plan) = resend_after_delete_plan {
+                    contact.state.outbox[pos] = plan.outgoing.clone();
+                } else {
+                    contact.state.outbox.remove(pos);
+                }
+            } else if let Some(ref plan) = resend_after_delete_plan {
+                contact.state.outbox.push(plan.outgoing.clone());
             }
             has_remaining_outbox_at_index = contact
                 .state
                 .outbox
                 .iter()
                 .any(|o| o.history_index == index);
-            if !entries.is_empty() {
-                contact.state.history_len = contact.state.history_len.max(index.saturating_add(1));
+            if let Some(max_idx) = entries.iter().map(|(i, _)| *i).max() {
+                contact.state.history_len =
+                    contact.state.history_len.max(max_idx.saturating_add(1));
             }
-            if step == Step::Pushed && confirm_session {
+            if step == Step::Pushed && confirm_session && !live_resend_after_delete {
                 contact.mark_greeting_confirmed();
                 contact.state.awaiting_peer_acceptance = false;
             }
@@ -3321,8 +3635,20 @@ impl<V: VaultStore> Engine<V> {
             }
         }
 
-        let outbox_deletes: Vec<(PublicKey, u64, Option<OutgoingRecord>)> =
-            if has_remaining_outbox_at_index {
+        let outbox_updates: Vec<(PublicKey, u64, Option<OutgoingRecord>)> =
+            if let Some(mut plan) = resend_after_delete_plan {
+                let mut updates = vec![(
+                    *peer,
+                    plan.target_idx,
+                    Some(OutgoingRecord::unsealed(std::mem::take(
+                        &mut *plan.record_bytes,
+                    ))),
+                )];
+                if plan.target_idx != index && !has_remaining_outbox_at_index {
+                    updates.push((*peer, index, None));
+                }
+                updates
+            } else if has_remaining_outbox_at_index {
                 Vec::new()
             } else {
                 vec![(*peer, index, None)]
@@ -3335,7 +3661,7 @@ impl<V: VaultStore> Engine<V> {
             None => UploadMutation::None,
         };
         if let Err(e) = inner
-            .commit_upload_tx(upload_mut, &records(peer, &entries), &outbox_deletes)
+            .commit_upload_tx(upload_mut, &records(peer, &entries), &outbox_updates)
             .await
         {
             if let Some(prev) = saved_pending_deletes {
@@ -4389,6 +4715,8 @@ impl<V: VaultStore> Inner<V> {
                 attachment_expires,
                 upload_attempt_id: Vec::new(),
                 previously_announced: false,
+                resend_after_delete: false,
+                prior_place: 0,
             });
             let entry = HistoryEntry {
                 outgoing: true,
@@ -4844,6 +5172,7 @@ impl<V: VaultStore> Inner<V> {
             was_sealed,
             was_dispatched,
             was_previously_announced,
+            outgoing_prior_place,
             was_awaits_upload,
             was_non_attachment,
             outgoing_clock,
@@ -4865,6 +5194,7 @@ impl<V: VaultStore> Inner<V> {
                             o.sealed,
                             o.dispatched,
                             o.previously_announced,
+                            o.prior_place,
                             o.awaits_upload,
                             o.non_attachment,
                             o.clock,
@@ -4969,6 +5299,9 @@ impl<V: VaultStore> Inner<V> {
                         let mut entry = entry_guard.take().unwrap();
                         if was_dispatched {
                             let was_pending = entry.delivery() == Delivery::Pending;
+                            if was_previously_announced && was_pending {
+                                entry.set_delivery(Delivery::Sent);
+                            }
                             if outgoing_clock > 0 {
                                 if entry.place == 0 {
                                     entry.place = outgoing_clock;
@@ -4988,10 +5321,18 @@ impl<V: VaultStore> Inner<V> {
                                         content_digest: expected_digest.clone(),
                                     });
                                 }
+                            } else if was_previously_announced
+                                && entry.place == 0
+                                && outgoing_prior_place > 0
+                            {
+                                entry.place = outgoing_prior_place;
                             }
                         } else if was_previously_announced {
                             if entry.delivery() == Delivery::Pending {
                                 entry.set_delivery(Delivery::Sent);
+                            }
+                            if entry.place == 0 && outgoing_prior_place > 0 {
+                                entry.place = outgoing_prior_place;
                             }
                         } else {
                             entry.set_delivery(entry.delivery().after(Step::Refused));
@@ -5346,6 +5687,9 @@ impl<V: VaultStore> Inner<V> {
                 if item.previously_announced {
                     if entry.delivery() == Delivery::Pending {
                         entry.set_delivery(Delivery::Sent);
+                    }
+                    if entry.place == 0 && item.prior_place > 0 {
+                        entry.place = item.prior_place;
                     }
                 } else {
                     entry.set_delivery(entry.delivery().after(Step::Refused));
@@ -5728,7 +6072,7 @@ impl<V: VaultStore> Inner<V> {
         };
         let all_sealed = contact.state.needs_requeue_sealed || contact.session.needs_new_session();
         let outcome = self
-            .rebuild_outbox(peer, again, all_sealed, entries)
+            .rebuild_outbox_with_delete(peer, again, all_sealed, entries, deleted)
             .await?;
         if deleted {
             let contact = self.contact(peer).ok_or("no such chat")?;
@@ -5859,6 +6203,18 @@ impl<V: VaultStore> Inner<V> {
         all_sealed: bool,
         entries: &BTreeMap<u64, HistoryEntry>,
     ) -> Result<RequeueOutcome, String> {
+        self.rebuild_outbox_with_delete(peer, again, all_sealed, entries, false)
+            .await
+    }
+
+    async fn rebuild_outbox_with_delete(
+        &mut self,
+        peer: &PublicKey,
+        again: BTreeSet<u64>,
+        all_sealed: bool,
+        entries: &BTreeMap<u64, HistoryEntry>,
+        peer_deleted: bool,
+    ) -> Result<RequeueOutcome, String> {
         let in_flight = self.in_flight_push.get(peer).copied();
         let vault_history_upper = self.history_scan_bound(peer);
         let contact = self
@@ -5895,6 +6251,7 @@ impl<V: VaultStore> Inner<V> {
             sealed: bool,
             dispatched: bool,
             previously_announced: bool,
+            prior_place: u64,
             awaits_upload: bool,
             non_attachment: bool,
             attachment_id: Option<[u8; 16]>,
@@ -5948,6 +6305,7 @@ impl<V: VaultStore> Inner<V> {
             Ok(alloc)
         };
         let mut deferred_in_flight = false;
+        let mut resend_after_delete_positions: BTreeSet<usize> = BTreeSet::new();
         let mut existing_rows: Vec<ExistingRowSnap> =
             Vec::with_capacity(contact.state.outbox.len());
         let mut surviving_other_counts: BTreeMap<u64, usize> = BTreeMap::new();
@@ -5965,6 +6323,9 @@ impl<V: VaultStore> Inner<V> {
                         && f.history_index == o.history_index
                         && f.clock == o.clock
                 });
+            if peer_deleted && o.sealed && is_in_flight {
+                resend_after_delete_positions.insert(pos);
+            }
             let requeue_sealed = if all_sealed && o.sealed {
                 if is_in_flight {
                     // Defer unsealing any outbox row that is either in flight in `PushV2` right
@@ -5991,6 +6352,7 @@ impl<V: VaultStore> Inner<V> {
                 sealed: o.sealed,
                 dispatched: o.dispatched,
                 previously_announced: o.previously_announced,
+                prior_place: o.prior_place,
                 awaits_upload: o.awaits_upload,
                 non_attachment: o.non_attachment,
                 attachment_id: att_id,
@@ -6010,7 +6372,10 @@ impl<V: VaultStore> Inner<V> {
             }
         };
         let server_now = self.client.clock().now();
-        let mut outcome = RequeueOutcome::default();
+        let mut outcome = RequeueOutcome {
+            resend_after_delete_positions,
+            ..RequeueOutcome::default()
+        };
         let mut claimed_outbox_indices: BTreeSet<u64> = BTreeSet::new();
         let mut superseded_sealed_positions: BTreeSet<usize> = BTreeSet::new();
         let mut delete_candidate_indices: BTreeSet<u64> = BTreeSet::new();
@@ -6221,7 +6586,11 @@ impl<V: VaultStore> Inner<V> {
             // if multiple matched rows exist) so a duplicate row carrying an expired or tighter
             // authenticated deadline is never discarded in favor of an earlier `Some(0)` row.
             let mut matched_row_expires: Option<u64> = None;
+            let mut matched_row_prior_place = 0u64;
             for &pos in &matching_existing_positions {
+                if matched_row_prior_place == 0 && existing_rows[pos].prior_place > 0 {
+                    matched_row_prior_place = existing_rows[pos].prior_place;
+                }
                 if let Some(exp) = existing_rows[pos].attachment_expires {
                     matched_row_expires = Some(match matched_row_expires {
                         Some(cur) if cur > 0 && exp > 0 => cur.min(exp),
@@ -6311,6 +6680,7 @@ impl<V: VaultStore> Inner<V> {
                 expected,
                 true,
                 true,
+                matched_row_prior_place,
                 &effective_gone,
                 server_now,
                 None,
@@ -6336,6 +6706,7 @@ impl<V: VaultStore> Inner<V> {
                     att_id,
                     non_attachment,
                     att_expires,
+                    prior_place,
                 } => {
                     let live_conv_gen = self
                         .contacts
@@ -6368,6 +6739,7 @@ impl<V: VaultStore> Inner<V> {
                         attachment_expires: att_expires,
                         upload_attempt_id,
                         previously_announced: true,
+                        prior_place,
                         ..Default::default()
                     });
                 }
@@ -6421,6 +6793,7 @@ impl<V: VaultStore> Inner<V> {
                 &row.content_digest,
                 false,
                 row.previously_announced,
+                row.prior_place,
                 &effective_gone,
                 server_now,
                 row.attachment_id,
@@ -6434,6 +6807,7 @@ impl<V: VaultStore> Inner<V> {
                     att_id,
                     non_attachment,
                     att_expires,
+                    prior_place,
                 } => {
                     claimed_outbox_indices.insert(out_idx);
                     outcome.sealed_updates.insert(
@@ -6443,6 +6817,7 @@ impl<V: VaultStore> Inner<V> {
                             attachment_id: att_id,
                             non_attachment,
                             attachment_expires: att_expires,
+                            prior_place,
                         },
                     );
                 }
@@ -6880,6 +7255,7 @@ struct SealedRowUpdate {
     attachment_id: Option<Vec<u8>>,
     non_attachment: bool,
     attachment_expires: Option<u64>,
+    prior_place: u64,
 }
 
 enum StagedItemResult {
@@ -6888,6 +7264,7 @@ enum StagedItemResult {
         att_id: Option<Vec<u8>>,
         non_attachment: bool,
         att_expires: Option<u64>,
+        prior_place: u64,
     },
     Dropped,
 }
@@ -6911,6 +7288,7 @@ pub(super) struct RequeueOutcome {
     pub(super) staged_deletes: bool,
     sealed_updates: BTreeMap<usize, SealedRowUpdate>,
     previously_announced_backfills: BTreeSet<usize>,
+    resend_after_delete_positions: BTreeSet<usize>,
     expiry_backfills: BTreeMap<usize, u64>,
     removed_positions: BTreeSet<usize>,
     spliced_again: Vec<Outgoing>,
@@ -6931,6 +7309,7 @@ impl RequeueOutcome {
         expected_digest: &[u8],
         resend: bool,
         previously_announced: bool,
+        outbox_prior_place: u64,
         pending_gone_ids: &std::collections::HashSet<[u8; 16]>,
         server_now: u64,
         outbox_att_id: Option<[u8; 16]>,
@@ -7041,6 +7420,13 @@ impl RequeueOutcome {
                 index
             };
             let mut taken_entry = entry.as_mut().and_then(|g| g.take()).unwrap();
+            let saved_prior_place = if target_idx != index {
+                0
+            } else if taken_entry.place > 0 {
+                taken_entry.place
+            } else {
+                outbox_prior_place
+            };
             let mut bytes = content_bytes.unwrap();
             let (att_id, is_non_att, att_exp) =
                 match content.as_ref().and_then(|k| k.as_ref()).unwrap() {
@@ -7093,6 +7479,7 @@ impl RequeueOutcome {
                 att_id,
                 non_attachment: is_non_att,
                 att_expires: att_exp,
+                prior_place: saved_prior_place,
             })
         } else {
             let is_gone_attachment = excluded_gone_att_id.is_some();
@@ -7127,7 +7514,18 @@ impl RequeueOutcome {
                     taken_entry.delivery(),
                     Delivery::Sent | Delivery::Read | Delivery::Downloaded
                 ) {
-                    taken_entry.set_delivery(Delivery::Failed);
+                    if previously_announced && !unconfirmed_digest_reject {
+                        taken_entry.set_delivery(Delivery::Sent);
+                    } else {
+                        taken_entry.set_delivery(Delivery::Failed);
+                    }
+                }
+                if previously_announced
+                    && !unconfirmed_digest_reject
+                    && taken_entry.place == 0
+                    && outbox_prior_place > 0
+                {
+                    taken_entry.place = outbox_prior_place;
                 }
                 if unconfirmed_digest_reject {
                     // R41-P2-6: Strip the unverified content (and any tampered `gone` bit)
@@ -7248,11 +7646,18 @@ impl RequeueOutcome {
             if self.previously_announced_backfills.contains(&cur_pos) {
                 outgoing.previously_announced = true;
             }
+            if self.resend_after_delete_positions.contains(&cur_pos) {
+                outgoing.resend_after_delete = true;
+            }
             if let Some(upd) = self.sealed_updates.get(&cur_pos) {
                 outgoing.history_index = upd.new_history_index;
                 outgoing.sealed = false;
                 outgoing.clock = 0;
                 outgoing.dispatched = false;
+                outgoing.resend_after_delete = false;
+                if outgoing.prior_place == 0 && upd.prior_place > 0 {
+                    outgoing.prior_place = upd.prior_place;
+                }
                 if !outgoing.awaits_upload
                     && outgoing.attachment_id.len() != 16
                     && let Some(ref id) = upd.attachment_id

@@ -1003,6 +1003,9 @@ impl<V: VaultStore> Engine<V> {
         if !self.is_live(vgen) {
             return false;
         }
+        #[cfg(target_arch = "wasm32")]
+        self.kick_farewells(vgen);
+        #[cfg(not(target_arch = "wasm32"))]
         if let Err(e) = self.say_farewells().await {
             failure.get_or_insert(e);
         }
@@ -1047,6 +1050,9 @@ impl<V: VaultStore> Engine<V> {
         if !self.is_live(vgen) {
             return false;
         }
+        #[cfg(target_arch = "wasm32")]
+        self.kick_pending_greetings(vgen);
+        #[cfg(not(target_arch = "wasm32"))]
         match self.retry_pending_greetings().await {
             Ok(retried) => active |= retried,
             Err(e) => {
@@ -1104,6 +1110,98 @@ impl<V: VaultStore> Engine<V> {
             Some(e) => self.ui.link.set(Link::Offline(e)),
         }
         active
+    }
+
+    /// Schedule a single-flight detached farewell drainer on `wasm32` so a stalled farewell
+    /// `PushV2` never blocks periodic mailbox polling for unrelated chats.
+    #[cfg(target_arch = "wasm32")]
+    fn kick_farewells(&self, vgen: u64) {
+        if !self.is_live(vgen) || !self.queue.try_begin_farewells_drain() {
+            return;
+        }
+        let Some(engine) = self.handle.upgrade() else {
+            self.queue.end_farewells_drain();
+            return;
+        };
+        spawn_local(async move {
+            let _guard = scopeguard::guard((), |()| {
+                if engine.is_live(vgen) {
+                    engine.queue.end_farewells_drain();
+                }
+            });
+            let mut retried_after_error = false;
+            loop {
+                if !engine.is_live(vgen) {
+                    return;
+                }
+                if let Err(e) = engine.say_farewells().await {
+                    if !engine.is_live(vgen) {
+                        return;
+                    }
+                    if !retried_after_error && engine.queue.take_farewells_dirty() {
+                        retried_after_error = true;
+                        continue;
+                    }
+                    engine.ui.link.set(Link::Offline(e));
+                    return;
+                }
+                retried_after_error = false;
+                if !engine.is_live(vgen) || !engine.queue.take_farewells_dirty() {
+                    return;
+                }
+            }
+        });
+    }
+
+    /// Schedule a single-flight detached greeting retry worker on `wasm32` so a stalled
+    /// `SendInitialV2` never blocks periodic mailbox polling for unrelated chats.
+    #[cfg(target_arch = "wasm32")]
+    fn kick_pending_greetings(&self, vgen: u64) {
+        if !self.is_live(vgen) || !self.queue.try_begin_greetings_drain() {
+            return;
+        }
+        let Some(engine) = self.handle.upgrade() else {
+            self.queue.end_greetings_drain();
+            return;
+        };
+        spawn_local(async move {
+            let _guard = scopeguard::guard((), |()| {
+                if engine.is_live(vgen) {
+                    engine.queue.end_greetings_drain();
+                }
+            });
+            let mut retried_after_error = false;
+            loop {
+                if !engine.is_live(vgen) {
+                    return;
+                }
+                match engine.retry_pending_greetings().await {
+                    Ok(true) => {
+                        retried_after_error = false;
+                        if engine.is_live(vgen) {
+                            engine.wake();
+                        }
+                    }
+                    Ok(false) => {
+                        retried_after_error = false;
+                    }
+                    Err(e) => {
+                        if !engine.is_live(vgen) {
+                            return;
+                        }
+                        if !retried_after_error && engine.queue.take_greetings_dirty() {
+                            retried_after_error = true;
+                            continue;
+                        }
+                        engine.ui.link.set(Link::Offline(e));
+                        return;
+                    }
+                }
+                if !engine.is_live(vgen) || !engine.queue.take_greetings_dirty() {
+                    return;
+                }
+            }
+        });
     }
 
     /// Retry failed writes, join initials left on disk, and replay eligible deferred envelopes.

@@ -1788,6 +1788,16 @@ pub struct Outgoing {
     /// or resend refusal from destroying the completed relay blob.
     #[prost(bool, tag = "13")]
     pub previously_announced: bool,
+    /// Persisted marker set on a `dispatched` outbox row when the peer sends `Deleted` before the
+    /// row's delayed `PushV2` response reconciles, ensuring the unread message/attachment is
+    /// requeued for the replacement chat once the original push settles.
+    #[prost(bool, tag = "14")]
+    pub resend_after_delete: bool,
+    /// Original chronological `HistoryEntry.place` saved when staging an unread resend (which
+    /// temporarily sets `place = 0` while pending), restored if the resend is later abandoned so
+    /// the message returns to its original position instead of sticking at the end of the chat.
+    #[prost(uint64, tag = "15")]
+    pub prior_place: u64,
 }
 
 /// What a message not pushed yet is: its content, encrypted just before it goes.

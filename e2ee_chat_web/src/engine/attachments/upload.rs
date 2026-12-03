@@ -192,6 +192,30 @@ impl<V: VaultStore> Engine<V> {
 
         #[cfg(not(target_arch = "wasm32"))]
         {
+            // Reserve durable cleanup capacity BEFORE allocating a new relay upload so a later
+            // cancel or storage rollback can always enqueue a peerless delete row.
+            {
+                let guard = self.lock_inner().await;
+                if !self.is_live(vgen) {
+                    return Err("locked".into());
+                }
+                let inner = guard.as_ref().ok_or("locked")?;
+                let server_now = inner.client.clock().now();
+                let active_deletes = inner
+                    .state
+                    .pending_attachment_deletes
+                    .iter()
+                    .filter(|d| !(d.expires > 0 && d.expires <= server_now))
+                    .count();
+                if active_deletes >= super::machine::MAX_PENDING_ATTACHMENT_DELETES {
+                    drop(guard);
+                    self.kick_pending_deletes(true).await;
+                    return Err(
+                        "too many pending attachment deletions; reconnect to sync and retry."
+                            .into(),
+                    );
+                }
+            }
             let server = _server;
             let size = file.size();
             let signs_in_here = same_server(&server, &origin());
@@ -341,6 +365,8 @@ impl<V: VaultStore> Engine<V> {
                                             ),
                                             upload_attempt_id: attempt_id.to_vec(),
                                             previously_announced: false,
+                                            resend_after_delete: false,
+                                            prior_place: 0,
                                         });
                                         let pending = PendingUpload {
                                             attempt_id: attempt_id.to_vec(),
@@ -456,9 +482,11 @@ impl<V: VaultStore> Engine<V> {
                 }
             };
 
-            // Immediately flush so the peer receives the pointer and can download/stream live as
-            // chunks upload (`active_guard` is held so 0-chunk head is allowed to dispatch!).
-            let _ = self.flush(&peer).await;
+            // Flush up through this attachment's own pointer so the peer receives it and chunks
+            // begin uploading immediately without blocking on trailing messages behind it.
+            let _ = self
+                .flush_through_index(&peer, pending.history_index, false)
+                .await;
             if !self.is_live(vgen) {
                 return Err("locked".into());
             }
@@ -555,6 +583,8 @@ impl<V: VaultStore> Engine<V> {
             attachment_expires: None,
             upload_attempt_id: attempt_id.to_vec(),
             previously_announced: false,
+            resend_after_delete: false,
+            prior_place: 0,
         });
         let pending = PendingUpload {
             attempt_id: attempt_id.to_vec(),
@@ -987,6 +1017,29 @@ impl<V: VaultStore> Engine<V> {
                 self.show_upload_view(peer, &pending, UploadState::Paused(RESUME_PICK_FILE.into()));
                 return Err(RESUME_PICK_FILE.into());
             };
+            // Reserve durable cleanup capacity BEFORE calling `StartUpload` so a compensating
+            // peerless delete always has room in `pending_attachment_deletes`.
+            let server_now = inner.client.clock().now();
+            let active_deletes = inner
+                .state
+                .pending_attachment_deletes
+                .iter()
+                .filter(|d| !(d.expires > 0 && d.expires <= server_now))
+                .count();
+            if active_deletes >= super::machine::MAX_PENDING_ATTACHMENT_DELETES {
+                let msg = "too many pending attachment deletions; reconnect to sync and retry."
+                    .to_string();
+                self.ui.held.update(|held| {
+                    held.insert((peer, pending.history_index));
+                });
+                self.show_upload_view(peer, &pending, UploadState::Paused(msg.clone()));
+                drop(guard);
+                drop(existing_guard);
+                self.uploads.mark_start_waiting_needed();
+                self.uploads.record_start_waiting_transient_failure();
+                self.kick_pending_deletes(true).await;
+                return Err(msg);
+            }
             (
                 inner.server.clone(),
                 pending.conversation_gen,
@@ -1084,8 +1137,9 @@ impl<V: VaultStore> Engine<V> {
                         self.on_origin_auth_proven_async(vgen).await;
                     }
                     let msg = describe(&e);
-                    if e.is_server_refusal() && e.kind() != ErrorKind::Unimplemented {
-                        // Terminal allocation refusal (e.g., `LimitExceeded`, `Malformed`): retire
+                    if e.is_server_refusal() {
+                        // Terminal allocation refusal (including `LimitExceeded`, `Malformed`, and
+                        // confirmed `Unimplemented` on relays without optional attachments): retire
                         // the `WaitingSignIn` placeholder and `awaits_upload` outbox head so
                         // trailing FIFO messages are never stranded behind an unallocatable file.
                         let was_aborted = active_guard.is_aborted();
@@ -1418,11 +1472,9 @@ impl<V: VaultStore> Engine<V> {
             }
         };
 
-        let _ = if background {
-            self.flush_background(&peer).await.map(drop)
-        } else {
-            self.flush(&peer).await.map(drop)
-        };
+        let _ = self
+            .flush_through_index(&peer, promoted.history_index, background)
+            .await;
         if !self.is_live(vgen) {
             return Err("locked".into());
         }
@@ -2020,6 +2072,8 @@ impl<V: VaultStore> Engine<V> {
         let mut history_updates: Vec<(PublicKey, u64, HistoryEntry)> = Vec::new();
         let mut outbox_updates: Vec<(PublicKey, u64, Option<OutgoingRecord>)> = Vec::new();
         let mut removed_outbox = false;
+        let mut removed_previously_announced = false;
+        let mut removed_prior_place = 0u64;
 
         if live_same_gen {
             let relayed_in_flight = inner
@@ -2038,7 +2092,9 @@ impl<V: VaultStore> Engine<V> {
                         && (cp.is_waiting() || o.attachment_id == relay_id_bytes)
                 })
             {
-                contact.state.outbox.remove(pos);
+                let removed = contact.state.outbox.remove(pos);
+                removed_previously_announced = removed.previously_announced;
+                removed_prior_place = removed.prior_place;
                 let has_remaining = contact
                     .state
                     .outbox
@@ -2063,7 +2119,14 @@ impl<V: VaultStore> Engine<V> {
                 }
                 if fail_outbox || removed_outbox || mark_gone {
                     if (fail_outbox || removed_outbox) && entry.delivery() == Delivery::Pending {
-                        entry.set_delivery(Delivery::Failed);
+                        if removed_previously_announced {
+                            entry.set_delivery(Delivery::Sent);
+                            if entry.place == 0 && removed_prior_place > 0 {
+                                entry.place = removed_prior_place;
+                            }
+                        } else {
+                            entry.set_delivery(Delivery::Failed);
+                        }
                     }
                     entry.gone = true;
                     history_updates.push((peer, cp.history_index, entry));
@@ -2404,8 +2467,16 @@ impl<V: VaultStore> Engine<V> {
 
                 if let Some(mut entry) = loaded_entry {
                     if already_sent {
+                        let mut changed = false;
                         if entry.delivery() == Delivery::Pending {
                             entry.set_delivery(Delivery::Sent);
+                            changed = true;
+                        }
+                        if entry.place == 0 && target_outgoing.prior_place > 0 {
+                            entry.place = target_outgoing.prior_place;
+                            changed = true;
+                        }
+                        if changed {
                             history_updates.push((peer, index, entry));
                         }
                     } else {
@@ -2688,6 +2759,8 @@ impl<V: VaultStore> Engine<V> {
                     let mut outbox_updates = Vec::new();
                     let mut removed_any_outbox = false;
                     let mut removed_undispatched_fresh = false;
+                    let mut removed_previously_announced = false;
+                    let mut removed_prior_place = 0u64;
                     let relayed_in_flight = inner
                         .in_flight_push
                         .get(&peer)
@@ -2732,6 +2805,8 @@ impl<V: VaultStore> Engine<V> {
                             let removed_row = contact.state.outbox.remove(pos);
                             removed_any_outbox = true;
                             removed_undispatched_fresh = !removed_row.previously_announced;
+                            removed_previously_announced = removed_row.previously_announced;
+                            removed_prior_place = removed_row.prior_place;
                             let has_remaining = contact
                                 .state
                                 .outbox
@@ -2776,13 +2851,29 @@ impl<V: VaultStore> Engine<V> {
                             }
                             needs_delete_drain = true;
                         }
-                        if removed_undispatched_fresh || ptr_is_expired || cp_is_deleted {
+                        let mark_gone =
+                            removed_undispatched_fresh || ptr_is_expired || cp_is_deleted;
+                        if mark_gone || removed_previously_announced {
                             let mut changed = false;
                             if removed_any_outbox && entry.delivery() == Delivery::Pending {
-                                entry.set_delivery(Delivery::Failed);
+                                if removed_previously_announced {
+                                    entry.set_delivery(Delivery::Sent);
+                                    if entry.place == 0 && removed_prior_place > 0 {
+                                        entry.place = removed_prior_place;
+                                    }
+                                    changed = true;
+                                } else if mark_gone {
+                                    entry.set_delivery(Delivery::Failed);
+                                    changed = true;
+                                }
+                            } else if removed_previously_announced
+                                && entry.place == 0
+                                && removed_prior_place > 0
+                            {
+                                entry.place = removed_prior_place;
                                 changed = true;
                             }
-                            if !entry.gone {
+                            if mark_gone && !entry.gone {
                                 entry.gone = true;
                                 changed = true;
                             }
@@ -2970,6 +3061,8 @@ impl<V: VaultStore> Engine<V> {
                     let entry_is_gone = loaded_entry.as_ref().is_some_and(|e| e.gone);
                     let mut removed_any_outbox = false;
                     let mut removed_undispatched_fresh = false;
+                    let mut removed_previously_announced = false;
+                    let mut removed_prior_place = 0u64;
                     if !relayed_in_flight
                         && let Some(contact) = inner.contact(&peer)
                         && let Some(pos) =
@@ -2980,6 +3073,8 @@ impl<V: VaultStore> Engine<V> {
                         let removed_row = contact.state.outbox.remove(pos);
                         removed_any_outbox = true;
                         removed_undispatched_fresh = !removed_row.previously_announced;
+                        removed_previously_announced = removed_row.previously_announced;
+                        removed_prior_place = removed_row.prior_place;
                         let has_remaining = contact
                             .state
                             .outbox
@@ -2989,15 +3084,30 @@ impl<V: VaultStore> Engine<V> {
                             outbox_updates.push((peer, pending.history_index, None));
                         }
                     }
+                    let mark_gone = removed_undispatched_fresh || is_expired || is_deleted;
                     if let Some(mut entry) = loaded_entry
-                        && (removed_undispatched_fresh || is_expired || is_deleted)
+                        && (mark_gone || removed_previously_announced)
                     {
                         let mut changed = false;
                         if removed_any_outbox && entry.delivery() == Delivery::Pending {
-                            entry.set_delivery(Delivery::Failed);
+                            if removed_previously_announced {
+                                entry.set_delivery(Delivery::Sent);
+                                if entry.place == 0 && removed_prior_place > 0 {
+                                    entry.place = removed_prior_place;
+                                }
+                                changed = true;
+                            } else if mark_gone {
+                                entry.set_delivery(Delivery::Failed);
+                                changed = true;
+                            }
+                        } else if removed_previously_announced
+                            && entry.place == 0
+                            && removed_prior_place > 0
+                        {
+                            entry.place = removed_prior_place;
                             changed = true;
                         }
-                        if !entry.gone {
+                        if mark_gone && !entry.gone {
                             entry.gone = true;
                             changed = true;
                         }

@@ -851,6 +851,12 @@ pub(super) struct SendQueue {
     active_bg_flushes: RefCell<HashSet<PublicKey>>,
     /// Peers whose active detached background flush should execute one more pass before exiting.
     dirty_bg_flushes: RefCell<HashSet<PublicKey>>,
+    /// Single-flight guard + dirty flag for detached farewell draining (`say_farewells`) on wasm32.
+    farewells_draining: Cell<bool>,
+    farewells_dirty: Cell<bool>,
+    /// Single-flight guard + dirty flag for detached greeting retries (`retry_pending_greetings`) on wasm32.
+    greetings_draining: Cell<bool>,
+    greetings_dirty: Cell<bool>,
 }
 
 impl SendQueue {
@@ -1025,6 +1031,50 @@ impl SendQueue {
         self.dirty_bg_flushes.borrow_mut().remove(peer);
     }
 
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(super) fn try_begin_farewells_drain(&self) -> bool {
+        if self.farewells_draining.replace(true) {
+            self.farewells_dirty.set(true);
+            false
+        } else {
+            self.farewells_dirty.set(false);
+            true
+        }
+    }
+
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(super) fn take_farewells_dirty(&self) -> bool {
+        self.farewells_dirty.replace(false)
+    }
+
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(super) fn end_farewells_drain(&self) {
+        self.farewells_draining.set(false);
+        self.farewells_dirty.set(false);
+    }
+
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(super) fn try_begin_greetings_drain(&self) -> bool {
+        if self.greetings_draining.replace(true) {
+            self.greetings_dirty.set(true);
+            false
+        } else {
+            self.greetings_dirty.set(false);
+            true
+        }
+    }
+
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(super) fn take_greetings_dirty(&self) -> bool {
+        self.greetings_dirty.replace(false)
+    }
+
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(super) fn end_greetings_drain(&self) {
+        self.greetings_draining.set(false);
+        self.greetings_dirty.set(false);
+    }
+
     pub(super) fn clear_on_teardown(&self) {
         self.wake.set(false);
         self.sending.borrow_mut().clear();
@@ -1034,6 +1084,10 @@ impl SendQueue {
         self.peer_flush_locks.borrow_mut().clear();
         self.active_bg_flushes.borrow_mut().clear();
         self.dirty_bg_flushes.borrow_mut().clear();
+        self.farewells_draining.set(false);
+        self.farewells_dirty.set(false);
+        self.greetings_draining.set(false);
+        self.greetings_dirty.set(false);
     }
 
     #[cfg(test)]

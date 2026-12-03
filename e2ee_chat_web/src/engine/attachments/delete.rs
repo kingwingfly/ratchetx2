@@ -248,7 +248,14 @@ impl<V: VaultStore> Engine<V> {
                                     outbox_updates.push((peer, removed.history_index, None));
                                     if let Some(mut entry) = entry_opt {
                                         if entry.delivery() == Delivery::Pending {
-                                            entry.set_delivery(Delivery::Failed);
+                                            if removed.previously_announced {
+                                                entry.set_delivery(Delivery::Sent);
+                                                if entry.place == 0 && removed.prior_place > 0 {
+                                                    entry.place = removed.prior_place;
+                                                }
+                                            } else {
+                                                entry.set_delivery(Delivery::Failed);
+                                            }
                                         }
                                         entry.gone = true;
                                         history_updates.push((peer, removed.history_index, entry));
@@ -684,6 +691,7 @@ impl<V: VaultStore> Engine<V> {
             Vec::new();
         let mut history_updates: Vec<(PublicKey, u64, HistoryEntry)> = Vec::new();
         let mut outbox_updates: Vec<(PublicKey, u64, Option<OutgoingRecord>)> = Vec::new();
+        let mut removed_outbox_meta: Vec<(PublicKey, u64, bool, u64)> = Vec::new();
         let mut ui_gone_pairs: Vec<(PublicKey, u64)> = Vec::new();
         let mut affected_live_peers: Vec<PublicKey> = Vec::new();
         let server_now = inner.client.clock().now();
@@ -723,8 +731,17 @@ impl<V: VaultStore> Engine<V> {
                         && o.attachment_id.as_slice() == relay_id.as_slice()
                 })
             {
-                contact.state.outbox.remove(pos);
-                outbox_updates.push((target.peer, idx, None));
+                let removed = contact.state.outbox.remove(pos);
+                let has_remaining = contact.state.outbox.iter().any(|o| o.history_index == idx);
+                if !has_remaining {
+                    outbox_updates.push((target.peer, idx, None));
+                }
+                removed_outbox_meta.push((
+                    target.peer,
+                    idx,
+                    removed.previously_announced,
+                    removed.prior_place,
+                ));
                 if !ui_gone_pairs.contains(&(target.peer, idx)) {
                     ui_gone_pairs.push((target.peer, idx));
                 }
@@ -879,16 +896,26 @@ impl<V: VaultStore> Engine<V> {
                         if !ui_gone_pairs.contains(&(target_peer, idx)) {
                             ui_gone_pairs.push((target_peer, idx));
                         }
-                        let was_removed_outbox = outbox_updates
+                        let removed_meta = removed_outbox_meta
                             .iter()
-                            .any(|(p, i, rec)| *p == target_peer && *i == idx && rec.is_none());
+                            .find(|(p, i, _, _)| *p == target_peer && *i == idx)
+                            .copied();
                         let mut changed = false;
                         if !entry.gone {
                             entry.gone = true;
                             changed = true;
                         }
-                        if was_removed_outbox && entry.delivery() == Delivery::Pending {
-                            entry.set_delivery(Delivery::Failed);
+                        if let Some((_, _, was_previously_announced, prior_place)) = removed_meta
+                            && entry.delivery() == Delivery::Pending
+                        {
+                            if was_previously_announced {
+                                entry.set_delivery(Delivery::Sent);
+                                if entry.place == 0 && prior_place > 0 {
+                                    entry.place = prior_place;
+                                }
+                            } else {
+                                entry.set_delivery(Delivery::Failed);
+                            }
                             changed = true;
                         }
                         if changed {
@@ -989,7 +1016,7 @@ impl<V: VaultStore> Engine<V> {
     /// delete via [`Self::kick_pending_deletes`], so a reload during a slow `DeleteAttachment` RPC
     /// never loses cleanup credentials and `wasm32` callers never block an active upload guard on
     /// network cleanup.
-    pub(super) async fn cancel_allocated_upload_or_stage_peerless(
+    pub(in crate::engine) async fn cancel_allocated_upload_or_stage_peerless(
         &self,
         vgen: u64,
         server: &str,
@@ -1012,7 +1039,12 @@ impl<V: VaultStore> Engine<V> {
             only_if_incomplete: false,
             expires,
         };
-        let staged = {
+        enum StageOutcome {
+            Committed,
+            PendingSave,
+            QueueFull,
+        }
+        let stage = {
             let mut guard = self.lock_inner().await;
             if !self.is_live(vgen) {
                 return;
@@ -1025,13 +1057,17 @@ impl<V: VaultStore> Engine<V> {
                     server_now,
                     HARD_MAX_PENDING_ATTACHMENT_DELETES,
                 ) {
-                    // Keep the peerless delete row in memory even if `save_state()` fails
-                    // transiently (`save_state()` sets `inner.unsaved_state = true` so
-                    // `recover_local_changes()` flushes it once IndexedDB recovers).
-                    let _ = inner.save_state().await;
-                    true
+                    // Only dispatch `DeleteAttachment` once the peerless row is durably persisted
+                    // to IndexedDB; if `save_state()` fails transiently, keep the row in memory
+                    // (`inner.unsaved_state = true`) and wake `sync()` -> `recover_local_changes()`
+                    // to commit it first before draining deletes.
+                    if inner.save_state().await.is_ok() {
+                        StageOutcome::Committed
+                    } else {
+                        StageOutcome::PendingSave
+                    }
                 } else {
-                    false
+                    StageOutcome::QueueFull
                 }
             } else {
                 return;
@@ -1040,10 +1076,12 @@ impl<V: VaultStore> Engine<V> {
         if !self.is_live(vgen) {
             return;
         }
-        if staged {
-            self.kick_pending_deletes(true).await;
-        } else {
-            let _ = execute_relay_delete(server, &row, || self.is_live(vgen)).await;
+        match stage {
+            StageOutcome::Committed => self.kick_pending_deletes(true).await,
+            StageOutcome::PendingSave => self.wake(),
+            StageOutcome::QueueFull => {
+                let _ = execute_relay_delete(server, &row, || self.is_live(vgen)).await;
+            }
         }
     }
 
@@ -1144,17 +1182,25 @@ impl<V: VaultStore> Engine<V> {
                 };
                 let removed = inner.contact(peer).unwrap().state.outbox.remove(pos);
                 outbox_updates.push((*peer, removed.history_index, None));
+                let apply_removed = |e: &mut HistoryEntry| {
+                    if e.delivery() == Delivery::Pending {
+                        if removed.previously_announced {
+                            e.set_delivery(Delivery::Sent);
+                            if e.place == 0 && removed.prior_place > 0 {
+                                e.place = removed.prior_place;
+                            }
+                        } else {
+                            e.set_delivery(Delivery::Failed);
+                        }
+                    }
+                };
                 if let Some((_, _, e)) = history_updates
                     .iter_mut()
                     .find(|(p, i, _)| p == peer && *i == removed.history_index)
                 {
-                    if e.delivery() == Delivery::Pending {
-                        e.set_delivery(Delivery::Failed);
-                    }
+                    apply_removed(e);
                 } else if let Some(mut entry) = loaded_opt {
-                    if entry.delivery() == Delivery::Pending {
-                        entry.set_delivery(Delivery::Failed);
-                    }
+                    apply_removed(&mut entry);
                     entry.gone = true;
                     history_updates.push((*peer, removed.history_index, entry));
                 }

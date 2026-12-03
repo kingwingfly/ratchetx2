@@ -1956,7 +1956,25 @@ impl<V: VaultStore> Engine<V> {
             return LoadedHistory::Missing;
         }
         let loaded_start = before.saturating_sub(limit);
-        let history = inner.vault.history(peer, before, limit).await;
+        let history = match inner.vault.history(peer, before, limit).await {
+            Ok(page) => Ok(page),
+            Err(crate::vault::Error::Corrupt(reason)) => {
+                self.ui.log(format!(
+                    "History page [{loaded_start}..{before}) for {} contained a corrupt record ({reason}); recovering intact messages.",
+                    short(peer)
+                ));
+                let mut recovered = Vec::new();
+                for idx in loaded_start..before {
+                    match inner.vault.entry(peer, idx).await {
+                        Ok(Some(entry)) => recovered.push((idx, entry)),
+                        Ok(None) | Err(crate::vault::Error::Corrupt(_)) => {}
+                        Err(e) => return LoadedHistory::Failed(describe(&e)),
+                    }
+                }
+                Ok(recovered)
+            }
+            Err(e) => Err(e),
+        };
         let server_now = inner.client.clock().now();
         let Some(contact) = inner.contact(peer) else {
             return LoadedHistory::Missing;
