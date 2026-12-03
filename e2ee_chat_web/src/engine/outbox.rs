@@ -4554,7 +4554,7 @@ impl<V: VaultStore> Engine<V> {
         // (`only_if_incomplete = cross_peer_live`); under `same_peer_live`, forget immediately ONLY
         // when positively proven server-complete (never discarding an incomplete readable upload's
         // token/checkpoint) and no live outbox, running uploader, or unconfirmed tag-25 row needs it.
-        let peer_has_live_waiting_upload = if inner.contact(peer).is_some_and(|c| {
+        let has_any_waiting_outbox = inner.contact(peer).is_some_and(|c| {
             c.state
                 .outbox
                 .iter()
@@ -4565,26 +4565,37 @@ impl<V: VaultStore> Engine<V> {
                     .outbox
                     .iter()
                     .any(|o| !o.non_attachment && o.awaits_upload)
-        }) {
+        });
+        let (peer_has_live_waiting_upload, started_for_rescue) =
             match inner.vault.upload(peer, &att_id).await {
                 _ if !self.is_live(vgen) => return Ok(None),
                 Ok(Some(pending)) => {
-                    !pending.has_started_state()
-                        && inner.has_live_waiting_owner_for_upload(peer, &att_id, &pending)
+                    let is_live_waiting = has_any_waiting_outbox
+                        && !pending.has_started_state()
+                        && inner.has_live_waiting_owner_for_upload(peer, &att_id, &pending);
+                    let started = pending.has_started_state().then_some(pending);
+                    (is_live_waiting, started)
                 }
-                Ok(None) | Err(crate::vault::Error::Corrupt(_)) => inner
-                    .vault
-                    .tracked_upload_checkpoints(Some(peer))
-                    .iter()
-                    .any(|cp| {
-                        cp.id.as_slice() == att_id.as_slice()
-                            && inner.has_live_waiting_owner_for_checkpoint(peer, cp, &att_id)
-                    }),
-                Err(e) => return Err(describe(&e)),
-            }
-        } else {
-            false
-        };
+                Ok(None) | Err(crate::vault::Error::Corrupt(_)) => {
+                    let is_live_waiting = has_any_waiting_outbox
+                        && inner
+                            .vault
+                            .tracked_upload_checkpoints(Some(peer))
+                            .iter()
+                            .any(|cp| {
+                                cp.id.as_slice() == att_id.as_slice()
+                                    && inner
+                                        .has_live_waiting_owner_for_checkpoint(peer, cp, &att_id)
+                            });
+                    (is_live_waiting, None)
+                }
+                Err(e) => {
+                    if has_any_waiting_outbox {
+                        return Err(describe(&e));
+                    }
+                    (false, None)
+                }
+            };
         let has_in_memory_relay_cancel_pre =
             self.has_active_in_memory_relay_cancel_for_upload(inner, peer, &att_id);
         let keep_for_durable_tag25 = !self.uploads.is_confirmed_deleted(&att_id)
@@ -4669,6 +4680,27 @@ impl<V: VaultStore> Engine<V> {
             .await?;
         if !self.is_live(vgen) {
             return Ok(None);
+        }
+        let mut did_forget = did_forget;
+        if did_forget
+            && let Some(ref erased) = started_for_rescue
+            && self
+                .rescue_mid_forget_cancel_for_started(
+                    vgen,
+                    inner,
+                    peer,
+                    att_id,
+                    erased,
+                    self.uploads.is_server_completed(&att_id),
+                    cross_peer_live || same_peer_live,
+                    false,
+                )
+                .await
+        {
+            if !self.is_live(vgen) {
+                return Ok(None);
+            }
+            did_forget = false;
         }
         let has_in_memory_relay_cancel = has_in_memory_relay_cancel_pre
             || self.has_active_in_memory_relay_cancel_for_upload(inner, peer, &att_id);
@@ -5352,6 +5384,9 @@ impl<V: VaultStore> Engine<V> {
             has_cross_peer_live,
             peer_has_live_waiting_upload,
             has_in_memory_relay_cancel,
+            keep_upload_for_durable_delete,
+            did_forget_upload,
+            started_for_rescue,
         ) = inner
             .with_contact_tx(peer, async |inner| {
                 let mut hist = Vec::new();
@@ -5486,8 +5521,8 @@ impl<V: VaultStore> Engine<V> {
                 // R67-P1-3: Never erase a live same-peer `UPLOAD_STATE_WAITING` `PendingUpload`
                 // (explicit OR legacy empty-ID) when settling an expired/tombstoned non-waiting
                 // outbox row sharing `id`.
-                let peer_has_live_waiting_upload = if let Some(id) = att_id
-                    && (inner.contact(peer).is_some_and(|c| {
+                let (peer_has_live_waiting_upload, started_for_rescue) = if let Some(id) = att_id {
+                    let has_any_waiting = inner.contact(peer).is_some_and(|c| {
                         c.state
                             .outbox
                             .iter()
@@ -5498,25 +5533,38 @@ impl<V: VaultStore> Engine<V> {
                                 .outbox
                                 .iter()
                                 .any(|o| !o.non_attachment && o.awaits_upload)
-                    })) {
+                    });
                     match inner.vault.upload(peer, &id).await {
                         _ if !self.is_live(vgen) => return Err("locked".into()),
-                        Ok(Some(pending)) => {
-                            !pending.has_started_state()
-                                && inner.has_live_waiting_owner_for_upload(peer, &id, &pending)
+                        Ok(Some(pending)) => (
+                            has_any_waiting
+                                && !pending.has_started_state()
+                                && inner.has_live_waiting_owner_for_upload(peer, &id, &pending),
+                            pending.has_started_state().then_some(pending),
+                        ),
+                        Ok(None) | Err(crate::vault::Error::Corrupt(_)) => (
+                            has_any_waiting
+                                && inner
+                                    .vault
+                                    .tracked_upload_checkpoints(Some(peer))
+                                    .iter()
+                                    .any(|cp| {
+                                        cp.id.as_slice() == id.as_slice()
+                                            && inner.has_live_waiting_owner_for_checkpoint(
+                                                peer, cp, &id,
+                                            )
+                                    }),
+                            None,
+                        ),
+                        Err(e) => {
+                            if has_any_waiting {
+                                return Err(describe(&e));
+                            }
+                            (false, None)
                         }
-                        Ok(None) | Err(crate::vault::Error::Corrupt(_)) => inner
-                            .vault
-                            .tracked_upload_checkpoints(Some(peer))
-                            .iter()
-                            .any(|cp| {
-                                cp.id.as_slice() == id.as_slice()
-                                    && inner.has_live_waiting_owner_for_checkpoint(peer, cp, &id)
-                            }),
-                        Err(e) => return Err(describe(&e)),
                     }
                 } else {
-                    false
+                    (false, None)
                 };
                 // R59-P2-3 + R60-P1-2: When settling a per-row expired outbox row while ANY live
                 // same-peer reference (surviving unexpired outbox row OR live `!gone` outgoing
@@ -5558,7 +5606,7 @@ impl<V: VaultStore> Engine<V> {
                     !self.uploads.is_confirmed_deleted(&id)
                         && inner.has_any_durable_pending_attachment_delete(peer, &id)
                 }) || has_in_memory_relay_cancel;
-                if let Some(id) = att_id
+                let did_forget_upload = if let Some(id) = att_id
                     && !keep_upload_for_durable_delete
                     && !has_same_peer_live
                     && !peer_has_live_waiting_upload
@@ -5573,12 +5621,14 @@ impl<V: VaultStore> Engine<V> {
                         )
                         .await
                         .map_err(|e| describe(&e))?;
+                    true
                 } else {
                     inner
                         .save_with(&records(peer, &hist), &outbox_deletes)
                         .await
                         .map_err(|e| describe(&e))?;
-                }
+                    false
+                };
                 Ok((
                     hist,
                     marked_entry_gone,
@@ -5589,11 +5639,36 @@ impl<V: VaultStore> Engine<V> {
                     has_cross_peer_live,
                     peer_has_live_waiting_upload,
                     has_in_memory_relay_cancel,
+                    keep_upload_for_durable_delete,
+                    did_forget_upload,
+                    started_for_rescue,
                 ))
             })
             .await?;
         if !self.is_live(vgen) {
             return Ok(None);
+        }
+        let mut rescued_mid_forget = false;
+        if let Some(id) = att_id
+            && did_forget_upload
+            && let Some(ref erased) = started_for_rescue
+            && self
+                .rescue_mid_forget_cancel_for_started(
+                    vgen,
+                    inner,
+                    peer,
+                    id,
+                    erased,
+                    self.uploads.is_server_completed(&id),
+                    has_cross_peer_live || has_other_live_outbox,
+                    false,
+                )
+                .await
+        {
+            if !self.is_live(vgen) {
+                return Ok(None);
+            }
+            rescued_mid_forget = true;
         }
         if has_in_memory_relay_cancel {
             self.uploads.set_restore_needed(true);
@@ -5631,8 +5706,13 @@ impl<V: VaultStore> Engine<V> {
                 } else {
                     self.uploads.mark_peer_cancelled(*peer, id);
                 }
-                let keep_peer_completion = has_in_memory_relay_cancel
-                    || self.has_active_in_memory_relay_cancel_for_upload(inner, peer, &id);
+                let keep_peer_completion = rescued_mid_forget
+                    || has_in_memory_relay_cancel
+                    || self.has_active_in_memory_relay_cancel_for_upload(inner, peer, &id)
+                    || (!did_forget_upload
+                        && keep_upload_for_durable_delete
+                        && !self.uploads.is_confirmed_deleted(&id)
+                        && inner.has_conditional_attachment_delete(&id));
                 if keep_peer_completion {
                     self.uploads.set_restore_needed(true);
                 } else {
@@ -10996,28 +11076,31 @@ impl<V: VaultStore> Engine<V> {
             // `(peer, att_id)` unless confirmed global relay deletion already occurred, and
             // preserve any live client-local `UPLOAD_STATE_WAITING` upload (explicit OR legacy
             // empty-ID) sharing `att_id` on `peer` or other peers.
-            let (peer_has_live_waiting_upload, waiting_upload_read_err) =
-                if inner.contact(peer).is_some_and(|c| {
-                    c.state
+            let has_any_waiting = inner.contact(peer).is_some_and(|c| {
+                c.state
+                    .outbox
+                    .iter()
+                    .any(|o| !o.non_attachment && o.awaits_upload)
+            }) || inner.isolated_contacts.iter().any(|iso| {
+                iso.peer.as_slice() == peer.as_slice()
+                    && iso
                         .outbox
                         .iter()
                         .any(|o| !o.non_attachment && o.awaits_upload)
-                }) || inner.isolated_contacts.iter().any(|iso| {
-                    iso.peer.as_slice() == peer.as_slice()
-                        && iso
-                            .outbox
-                            .iter()
-                            .any(|o| !o.non_attachment && o.awaits_upload)
-                }) {
-                    match inner.vault.upload(peer, &att_id).await {
-                        _ if !self.is_live(vgen) => break,
-                        Ok(Some(pending)) => (
-                            !pending.has_started_state()
-                                && inner.has_live_waiting_owner_for_upload(peer, &att_id, &pending),
-                            false,
-                        ),
-                        Ok(None) | Err(crate::vault::Error::Corrupt(_)) => (
-                            inner
+            });
+            let (peer_has_live_waiting_upload, waiting_upload_read_err, started_for_rescue) =
+                match inner.vault.upload(peer, &att_id).await {
+                    _ if !self.is_live(vgen) => break,
+                    Ok(Some(pending)) => (
+                        has_any_waiting
+                            && !pending.has_started_state()
+                            && inner.has_live_waiting_owner_for_upload(peer, &att_id, &pending),
+                        false,
+                        pending.has_started_state().then_some(pending),
+                    ),
+                    Ok(None) | Err(crate::vault::Error::Corrupt(_)) => (
+                        has_any_waiting
+                            && inner
                                 .vault
                                 .tracked_upload_checkpoints(Some(peer))
                                 .iter()
@@ -11027,15 +11110,17 @@ impl<V: VaultStore> Engine<V> {
                                             peer, cp, &att_id,
                                         )
                                 }),
-                            false,
-                        ),
-                        Err(_) => {
+                        false,
+                        None,
+                    ),
+                    Err(_) => {
+                        if has_any_waiting {
                             self.uploads.set_restore_needed(true);
-                            (true, true)
+                            (true, true, None)
+                        } else {
+                            (false, false, None)
                         }
                     }
-                } else {
-                    (false, false)
                 };
             let peer_has_live_waiting = peer_has_live_waiting_upload
                 || self.peer_has_any_live_waiting_owner(inner, peer, &att_id);
@@ -11047,6 +11132,41 @@ impl<V: VaultStore> Engine<V> {
             if has_in_memory_relay_cancel && self.is_live(vgen) {
                 self.uploads.set_restore_needed(true);
             }
+            let mut rescued_mid_forget = false;
+            let mut needs_forget_retry = false;
+            if self.is_live(vgen) && !keep_upload_for_durable_delete {
+                if waiting_upload_read_err {
+                    needs_forget_retry = true;
+                } else if !peer_has_live_waiting_upload {
+                    match inner.vault.forget_upload(peer, &att_id).await {
+                        Ok(()) => {
+                            if let Some(ref erased) = started_for_rescue {
+                                rescued_mid_forget = self
+                                    .rescue_mid_forget_cancel_for_started(
+                                        vgen,
+                                        inner,
+                                        peer,
+                                        att_id,
+                                        erased,
+                                        self.uploads.is_server_completed(&att_id),
+                                        cross_peer_live,
+                                        false,
+                                    )
+                                    .await;
+                                if !self.is_live(vgen) {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            needs_forget_retry = true;
+                        }
+                    }
+                }
+            }
+            let has_in_memory_now = has_in_memory_relay_cancel
+                || rescued_mid_forget
+                || self.has_active_in_memory_relay_cancel_for_upload(inner, peer, &att_id);
             if self.uploads.is_confirmed_deleted(&att_id) {
                 self.uploads.mark_non_waiting_cancelled(att_id);
                 self.uploads.clear_server_completed(&att_id);
@@ -11059,7 +11179,9 @@ impl<V: VaultStore> Engine<V> {
                 } else {
                     self.uploads.mark_peer_cancelled(*peer, att_id);
                 }
-                if !has_in_memory_relay_cancel {
+                if has_in_memory_now {
+                    self.uploads.set_restore_needed(true);
+                } else {
                     self.retire_server_completed_for_peer_with_preserve(
                         inner,
                         peer,
@@ -11082,16 +11204,6 @@ impl<V: VaultStore> Engine<V> {
             } else {
                 self.remove_attachment_caches(peer, &att_id);
             }
-            // R62-P2-11 + R63-P3-2 + R68-P2-4: Enqueue a peer-scoped `ForgetOnly` retry when
-            // `forget_upload` fails transiently OR when a transient `vault.upload` read error
-            // prevented confirming whether a dead started checkpoint shares `att_id` with an
-            // unrelated waiting row (`forget_upload_if_target_matches_guarding_durable` rechecks
-            // waiting ownership safely once IDB recovers).
-            let needs_forget_retry = self.is_live(vgen)
-                && !keep_upload_for_durable_delete
-                && (waiting_upload_read_err
-                    || (!peer_has_live_waiting_upload
-                        && inner.vault.forget_upload(peer, &att_id).await.is_err()));
             if needs_forget_retry && self.is_live(vgen) {
                 self.uploads.insert_pending_server_delete(
                     *peer,

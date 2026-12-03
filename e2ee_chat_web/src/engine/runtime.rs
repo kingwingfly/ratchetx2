@@ -1240,6 +1240,13 @@ impl UploadRegistry {
         self.unclassified_cancel_revision(peer, id).is_some()
     }
 
+    pub(super) fn has_any_unclassified_untyped_cancel(&self, id: &[u8; 16]) -> bool {
+        self.pending_cancellations
+            .borrow()
+            .iter()
+            .any(|((_, i), e)| i == id && e.unclassified_untyped)
+    }
+
     pub(super) fn unclassified_cancel_revision(
         &self,
         peer: &PublicKey,
@@ -1736,6 +1743,10 @@ impl UploadRegistry {
             .is_some_and(|peers| peers.contains(&None))
     }
 
+    pub(super) fn has_detached_server_delete(&self, id: &[u8; 16]) -> bool {
+        self.detached_server_deletes.borrow().contains_key(id)
+    }
+
     pub(super) fn has_conditional_detached_server_delete(&self, id: &[u8; 16]) -> bool {
         self.detached_server_deletes
             .borrow()
@@ -1756,6 +1767,16 @@ impl UploadRegistry {
         let mut map = self.server_completed.borrow_mut();
         if let Some(peers) = map.get_mut(id) {
             peers.remove(&Some(*peer));
+            if peers.is_empty() {
+                map.remove(id);
+            }
+        }
+    }
+
+    pub(super) fn clear_peerless_server_completed(&self, id: &[u8; 16]) {
+        let mut map = self.server_completed.borrow_mut();
+        if let Some(peers) = map.get_mut(id) {
+            peers.remove(&None);
             if peers.is_empty() {
                 map.remove(id);
             }

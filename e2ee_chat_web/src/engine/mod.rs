@@ -3516,11 +3516,15 @@ impl<V: VaultStore> Engine<V> {
                                     if !self.is_live(vgen) {
                                         return Ok(());
                                     }
-                                    self.uploads.mark_server_completed(peer, id);
-                                    retained_completion_peers
-                                        .entry(id)
-                                        .or_default()
-                                        .insert(peer);
+                                    if !self.uploads.is_confirmed_deleted(&id)
+                                        && !self.is_cancelled(&id)
+                                    {
+                                        self.uploads.mark_server_completed(peer, id);
+                                        retained_completion_peers
+                                            .entry(id)
+                                            .or_default()
+                                            .insert(peer);
+                                    }
                                     peer_completed_persisted = false;
                                     restore_incomplete = true;
                                 } else if !self.is_live(vgen) {
@@ -3559,7 +3563,11 @@ impl<V: VaultStore> Engine<V> {
                                     if let Err(e) =
                                         inner.vault.forget_upload(&peer, &pending.id).await
                                     {
-                                        if completed_now && u64::from(pending.uploaded) < chunks {
+                                        if completed_now
+                                            && u64::from(pending.uploaded) < chunks
+                                            && !self.uploads.is_confirmed_deleted(&id)
+                                            && !self.is_cancelled(&id)
+                                        {
                                             self.uploads.mark_server_completed(peer, id);
                                             retained_completion_peers
                                                 .entry(id)
@@ -3568,6 +3576,25 @@ impl<V: VaultStore> Engine<V> {
                                         }
                                         peer_completed_persisted = false;
                                         first_err.get_or_insert_with(|| describe(&e));
+                                        restore_incomplete = true;
+                                    } else if self
+                                        .rescue_mid_forget_cancel_for_started(
+                                            vgen, inner, &peer, id, &pending, true, true, false,
+                                        )
+                                        .await
+                                    {
+                                        if !self.is_live(vgen) {
+                                            return Ok(());
+                                        }
+                                        if !self.uploads.is_confirmed_deleted(&id)
+                                            && !self.is_cancelled(&id)
+                                        {
+                                            retained_completion_peers
+                                                .entry(id)
+                                                .or_default()
+                                                .insert(peer);
+                                        }
+                                        peer_completed_persisted = false;
                                         restore_incomplete = true;
                                     } else if !self.uploads.is_confirmed_deleted(&id) {
                                         self.uploads.mark_server_completed_peerless(id);
@@ -3705,11 +3732,15 @@ impl<V: VaultStore> Engine<V> {
                                     if !self.is_live(vgen) {
                                         return Ok(());
                                     }
-                                    self.uploads.mark_server_completed(peer, id);
-                                    retained_completion_peers
-                                        .entry(id)
-                                        .or_default()
-                                        .insert(peer);
+                                    if !self.uploads.is_confirmed_deleted(&id)
+                                        && !self.is_cancelled(&id)
+                                    {
+                                        self.uploads.mark_server_completed(peer, id);
+                                        retained_completion_peers
+                                            .entry(id)
+                                            .or_default()
+                                            .insert(peer);
+                                    }
                                     restore_incomplete = true;
                                 }
                             } else if completed_now {
@@ -3761,7 +3792,10 @@ impl<V: VaultStore> Engine<V> {
                         // R17-P2-3 + R35-P2-5: Retain restore retry if `forget_upload` fails on a
                         // completed upload without aborting the rest of this restore pass.
                         if let Err(e) = inner.vault.forget_upload(&peer, &pending.id).await {
-                            if u64::from(pending.uploaded) < chunks {
+                            if u64::from(pending.uploaded) < chunks
+                                && !self.uploads.is_confirmed_deleted(&id)
+                                && !self.is_cancelled(&id)
+                            {
                                 self.uploads.mark_server_completed(peer, id);
                                 retained_completion_peers
                                     .entry(id)
@@ -3772,6 +3806,25 @@ impl<V: VaultStore> Engine<V> {
                             restore_incomplete = true;
                             present_uploads.insert((peer, id));
                             present_cards.insert((peer, id, None));
+                            continue;
+                        }
+                        if self
+                            .rescue_mid_forget_cancel_for_started(
+                                vgen, inner, &peer, id, &pending, true, false, false,
+                            )
+                            .await
+                        {
+                            if !self.is_live(vgen) {
+                                return Ok(());
+                            }
+                            if !self.uploads.is_confirmed_deleted(&id) && !self.is_cancelled(&id) {
+                                retained_completion_peers
+                                    .entry(id)
+                                    .or_default()
+                                    .insert(peer);
+                            }
+                            restore_incomplete = true;
+                            present_uploads.insert((peer, id));
                             continue;
                         }
                         if !self.uploads.is_confirmed_deleted(&id)
@@ -4963,12 +5016,15 @@ impl<V: VaultStore> Engine<V> {
                 )
                 .collect();
             for (id, ok_peers) in deferred_orphan_completed_peers {
+                let has_conditional = !self.uploads.is_confirmed_deleted(&id)
+                    && (inner.has_conditional_attachment_delete(&id)
+                        || self.uploads.has_conditional_detached_server_delete(&id));
                 let keep_peerless = retained_peerless_completion_ids.contains(&id)
+                    || has_conditional
                     || (!self.uploads.is_confirmed_deleted(&id)
-                        && (inner.has_conditional_attachment_delete(&id)
-                            || (self.uploads.has_peerless_server_completed(&id)
-                                && (!live_or_isolated_peers.is_empty()
-                                    || self.uploads.has_conditional_detached_server_delete(&id)))));
+                        && self.uploads.has_peerless_server_completed(&id)
+                        && !live_or_isolated_peers.is_empty());
+                let was_completed = self.uploads.is_server_completed(&id);
                 self.uploads
                     .retain_server_completed_peers(&id, keep_peerless, |p| {
                         retained_completion_peers
@@ -4978,6 +5034,9 @@ impl<V: VaultStore> Engine<V> {
                                 && (live_or_isolated_peers.contains(p)
                                     || self.uploads.is_running(&id)))
                     });
+                if was_completed && has_conditional {
+                    self.uploads.mark_server_completed_peerless(id);
+                }
             }
         }
         let upgraded_or_pooled_ids = if !restore_delete_jobs.is_empty() {
