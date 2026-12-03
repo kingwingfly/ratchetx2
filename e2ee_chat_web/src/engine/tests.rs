@@ -33800,3 +33800,419 @@ fn attachment_sm_pr38_r1_audit_regressions() {
         }
     });
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn attachment_sm_pr38_r2_audit_regressions() {
+    use super::attachments::ChunkSource;
+    use futures::channel::oneshot;
+    use futures::task::LocalSpawnExt;
+    use leptos::prelude::WithUntracked;
+    use protocol::attachment::{
+        DeleteAttachmentRequest, DeleteAttachmentResponse, StartUploadResponse,
+    };
+    use protocol::mailbox_v2::PushV2Response;
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    let mut pool = futures::executor::LocalPool::new();
+    let spawner = pool.spawner();
+    pool.run_until(async {
+        // 1. Unconfirmed delete in Chat B MUST NOT fail Chat A's valid upload:
+        //    - bogus-key pending delete pauses Chat A, gets pruned on InvalidSignature, then Chat A sends cleanly;
+        //    - confirmed delete in Chat B tombstones Chat A so Chat A cannot send the dead pointer!
+        let (eng, peer_a, _bob_a) = established_engine_on_localhost().await;
+        let shared_rid = [0x91u8; 16];
+        let real_key = [0x92u8; 32];
+        let peer_b = [0xB9u8; 32];
+        let a_aid = [0x93u8; 16];
+        {
+            let mut guard = eng.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            let conv_a = inner.contact(&peer_a).unwrap().state.conversation_gen;
+            let ptr = crate::content::AttachmentPointer {
+                id: shared_rid.to_vec(),
+                key: real_key.to_vec(),
+                size: 32,
+                name: "a.bin".into(),
+                mime: "application/octet-stream".into(),
+                expires: crate::util::now() + 3_600_000,
+            };
+            let v = inner.add(&peer_a, Kind::Attachment(ptr), false).await.unwrap();
+            let mut p = PendingUpload::default();
+            p.attempt_id = a_aid.to_vec();
+            p.relay_id = shared_rid.to_vec();
+            p.key = real_key.to_vec();
+            p.token = vec![0x94; 16];
+            p.size = 32;
+            p.uploaded = 1;
+            p.encrypted = 1;
+            p.name = "a.bin".into();
+            p.mime = "application/octet-stream".into();
+            p.expires = crate::util::now() + 3_600_000;
+            p.history_index = v.index;
+            p.phase = UPLOAD_PHASE_UPLOADING;
+            p.conversation_gen = conv_a;
+            inner.vault.save_upload(&peer_a, &p).await.unwrap();
+            // Stage unconfirmed bogus-key unconditional delete from another chat B!
+            inner.state.pending_attachment_deletes.push(PendingAttachmentDelete {
+                id: shared_rid.to_vec(),
+                key: vec![0xFF; 32],
+                peer: peer_b.to_vec(),
+                conversation_gen: 7,
+                history_index: Some(0),
+                upload_token: Vec::new(),
+                only_if_incomplete: false,
+                expires: crate::util::now() + 3_600_000,
+            });
+        }
+        let push_hits = Rc::new(Cell::new(0usize));
+        {
+            let ph = push_hits.clone();
+            let _mock = crate::transport::mock_fetch(move |_s, path, _b| {
+                if path.ends_with("/DeleteAttachment") {
+                    let e = protocol::connect::error(
+                        protocol::ErrorKind::InvalidSignature,
+                        "bogus key",
+                    );
+                    return Ok((e.status, e.body));
+                }
+                if path.ends_with("/PushV2") {
+                    ph.set(ph.get() + 1);
+                    return Ok((200, PushV2Response { sequence: 1 }.encode_to_vec()));
+                }
+                Ok((200, vec![]))
+            });
+            // First flush pauses Chat A & drains Chat B's bogus delete (pruned on InvalidSignature)
+            // WITHOUT failing Chat A's upload/outbox!
+            assert_eq!(eng.flush(&peer_a).await, Ok(false));
+            assert_eq!(push_hits.get(), 0);
+            {
+                let guard = eng.inner.lock().await;
+                let inner = guard.as_ref().unwrap();
+                assert!(inner.state.pending_attachment_deletes.is_empty());
+                assert_eq!(
+                    inner.contacts[0].state.outbox.len(),
+                    1,
+                    "unconfirmed bogus-key delete in Chat B MUST NOT remove Chat A's valid outbox"
+                );
+                assert!(inner.vault.upload(&peer_a, &a_aid).await.unwrap().is_some());
+            }
+            // Now Chat A flushes cleanly!
+            assert_eq!(eng.flush(&peer_a).await, Ok(true));
+            assert_eq!(push_hits.get(), 1);
+        }
+
+        // 1b. Confirmed delete from Chat B reconciles sibling Chat A holding matching outbox row.
+        let (eng_sib, peer_sib, _bob_sib) = established_engine_on_localhost().await;
+        let sib_rid = [0x95u8; 16];
+        {
+            let mut guard = eng_sib.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            let ptr = crate::content::AttachmentPointer {
+                id: sib_rid.to_vec(),
+                key: vec![0x96; 32],
+                size: 32,
+                name: "sib.bin".into(),
+                mime: "application/octet-stream".into(),
+                expires: crate::util::now() + 3_600_000,
+            };
+            inner.add(&peer_sib, Kind::Attachment(ptr), false).await.unwrap();
+            inner.state.pending_attachment_deletes.push(PendingAttachmentDelete {
+                id: sib_rid.to_vec(),
+                key: vec![0x96; 32],
+                peer: peer_b.to_vec(),
+                conversation_gen: 9,
+                history_index: Some(0),
+                upload_token: Vec::new(),
+                only_if_incomplete: false,
+                expires: crate::util::now() + 3_600_000,
+            });
+        }
+        {
+            let _mock = crate::transport::mock_fetch(move |_s, path, _b| {
+                if path.ends_with("/DeleteAttachment") {
+                    return Ok((
+                        200,
+                        DeleteAttachmentResponse { deleted: true }.encode_to_vec(),
+                    ));
+                }
+                Ok((200, vec![]))
+            });
+            eng_sib.drain_pending_deletes().await;
+        }
+        {
+            let guard = eng_sib.inner.lock().await;
+            let inner = guard.as_ref().unwrap();
+            assert!(
+                inner.contacts[0].is_attachment_deleted(&sib_rid),
+                "confirmed delete must tombstone sibling chat referencing the same relay_id"
+            );
+        }
+
+        // 2. Cancelling a waiting promotion while StartUpload returns a colliding relay_id MUST
+        //    check collision BEFORE compensation and issue ZERO DeleteAttachment RPCs!
+        let (eng_col, peer_col, _bob_col) = established_engine_on_localhost().await;
+        let existing_rid = [0xC1u8; 16];
+        {
+            let mut guard = eng_col.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            let ptr = crate::content::AttachmentPointer {
+                id: existing_rid.to_vec(),
+                key: vec![0xC2; 32],
+                size: 16,
+                name: "existing.bin".into(),
+                mime: "application/octet-stream".into(),
+                expires: crate::util::now() + 3_600_000,
+            };
+            inner.add(&peer_col, Kind::Attachment(ptr), false).await.unwrap();
+        }
+        // Park a WaitingSignIn upload via 403 StartUpload.
+        {
+            let _mock = crate::transport::mock_fetch(move |_s, path, _b| {
+                if path.ends_with("/StartUpload") {
+                    return Ok((
+                        403,
+                        br#"{"code":"permission_denied","message":"sign in"}"#.to_vec(),
+                    ));
+                }
+                Ok((200, vec![]))
+            });
+            let _ = eng_col
+                .send_attachment(
+                    peer_col,
+                    ChunkSource::from_bytes("wait.bin", "application/octet-stream", vec![7u8; 32]),
+                )
+                .await;
+        }
+        let wait_aid = eng_col
+            .ui
+            .uploads
+            .with_untracked(|u| u[0].attempt_id);
+        let (su_entered_tx, su_entered_rx) = oneshot::channel::<()>();
+        let su_entered_tx = Rc::new(RefCell::new(Some(su_entered_tx)));
+        let (su_release_tx, su_release_rx) = oneshot::channel::<()>();
+        let su_release_rx = Rc::new(RefCell::new(Some(su_release_rx)));
+        let del_hits = Rc::new(Cell::new(0usize));
+        {
+            let ec = su_entered_tx.clone();
+            let rc = su_release_rx.clone();
+            let dh = del_hits.clone();
+            let _mock = crate::transport::mock_fetch_async(move |_s, path, _b| {
+                let path = path.to_string();
+                let ec = ec.clone();
+                let rc = rc.clone();
+                let dh = dh.clone();
+                async move {
+                    if path.ends_with("/StartUpload") {
+                        if let Some(tx) = ec.borrow_mut().take() {
+                            let _ = tx.send(());
+                        }
+                        let rx = rc.borrow_mut().take();
+                        if let Some(rx) = rx {
+                            let _ = rx.await;
+                        }
+                        return Ok((
+                            200,
+                            StartUploadResponse {
+                                id: Bytes::copy_from_slice(&existing_rid),
+                                upload_token: Bytes::from(vec![0xC3; 16]),
+                                expires: crate::util::now() + 3_600_000,
+                            }
+                            .encode_to_vec(),
+                        ));
+                    }
+                    if path.ends_with("/DeleteAttachment") {
+                        dh.set(dh.get() + 1);
+                    }
+                    Ok((200, vec![]))
+                }
+            });
+            let (promo_done_tx, promo_done_rx) = oneshot::channel::<()>();
+            let e_p = eng_col.clone();
+            spawner
+                .spawn_local(async move {
+                    let _ = e_p.start_waiting_uploads().await;
+                    let _ = promo_done_tx.send(());
+                })
+                .unwrap();
+            let _ = su_entered_rx.await;
+            eng_col.cancel_upload_attempt(wait_aid).await.unwrap();
+            let _ = su_release_tx.send(());
+            let _ = promo_done_rx.await;
+        }
+        assert_eq!(
+            del_hits.get(),
+            0,
+            "cancelling waiting promotion on colliding StartUpload ID MUST NOT send DeleteAttachment"
+        );
+
+        // 3. Chat deletion after requeuing an ALREADY-SENT completed attachment MUST NOT stage
+        //    an unconditional relay delete!
+        let (eng_sent, peer_sent, _bob_sent) = established_engine_on_localhost().await;
+        let sent_rid = [0x81u8; 16];
+        {
+            let mut guard = eng_sent.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            let ptr = crate::content::AttachmentPointer {
+                id: sent_rid.to_vec(),
+                key: vec![0x82; 32],
+                size: 32,
+                name: "sent.bin".into(),
+                mime: "application/octet-stream".into(),
+                expires: crate::util::now() + 3_600_000,
+            };
+            let v = inner.add(&peer_sent, Kind::Attachment(ptr), false).await.unwrap();
+            // Simulate requeued already-sent history entry (`Delivery::Sent` + `Outgoing.dispatched = false`).
+            let mut entry = inner.vault.entry(&peer_sent, v.index).await.unwrap().unwrap();
+            entry.set_delivery(Delivery::Sent);
+            inner.save(&[(peer_sent, v.index, entry)]).await.unwrap();
+        }
+        let sent_del_hits = Rc::new(Cell::new(0usize));
+        {
+            let sdh = sent_del_hits.clone();
+            let _mock = crate::transport::mock_fetch(move |_s, path, _b| {
+                if path.ends_with("/DeleteAttachment") {
+                    sdh.set(sdh.get() + 1);
+                }
+                Ok((200, vec![]))
+            });
+            eng_sent.delete(peer_sent).await.unwrap();
+        }
+        assert_eq!(
+            sent_del_hits.get(),
+            0,
+            "deleting chat with requeued already-sent completed attachment MUST NOT delete relay blob"
+        );
+
+        // 4. Cancelling a SignInRequired-held head via cancel_held clears waits_for_sign_in(&peer)
+        //    so trailing messages flush immediately!
+        let (eng_h, peer_h, _bob_h) = established_engine_on_localhost().await;
+        let (h0, _h1, gen_h) = {
+            let mut guard = eng_h.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            let g = inner.contact(&peer_h).unwrap().state.conversation_gen;
+            let v0 = inner.add(&peer_h, Kind::Text("held0".into()), false).await.unwrap();
+            let v1 = inner.add(&peer_h, Kind::Text("trail1".into()), false).await.unwrap();
+            (v0.index, v1.index, g)
+        };
+        eng_h.queue.mark_waits_sign_in(peer_h);
+        eng_h.hold(&peer_h, h0);
+        let trail_pushes = Rc::new(Cell::new(0usize));
+        {
+            let tp = trail_pushes.clone();
+            let _mock = crate::transport::mock_fetch(move |_s, path, _b| {
+                if path.ends_with("/PushV2") {
+                    tp.set(tp.get() + 1);
+                    return Ok((200, PushV2Response { sequence: 1 }.encode_to_vec()));
+                }
+                Ok((200, vec![]))
+            });
+            eng_h.cancel_held(peer_h, h0, gen_h).await.unwrap();
+        }
+        assert!(
+            !eng_h.queue.waits_for_sign_in(&peer_h),
+            "cancel_held must clear waits_for_sign_in(&peer)"
+        );
+        assert_eq!(
+            trail_pushes.get(),
+            1,
+            "trailing message must flush immediately after cancel_held clears sign-in wait"
+        );
+
+        // 5. Crash after final chunk cache write (`put_chunk`) before `forget_upload` recovers
+        //    cleanly in `restore_uploads_from_vault` without re-prompting for the file!
+        let (eng_c, peer_c, _bob_c) = established_engine_on_localhost().await;
+        let c_aid = [0x71u8; 16];
+        let c_rid = [0x72u8; 16];
+        let c_key = [0x73u8; 32];
+        let c_plain = b"cached final chunk before crash";
+        let c_ct = session::attachment::encrypt_chunk(&c_key, &c_rid, 0, true, c_plain);
+        {
+            let mut guard = eng_c.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            let conv_c = inner.contact(&peer_c).unwrap().state.conversation_gen;
+            let ptr = crate::content::AttachmentPointer {
+                id: c_rid.to_vec(),
+                key: c_key.to_vec(),
+                size: c_plain.len() as u64,
+                name: "crash.bin".into(),
+                mime: "application/octet-stream".into(),
+                expires: crate::util::now() + 3_600_000,
+            };
+            let v = inner.add(&peer_c, Kind::Attachment(ptr), false).await.unwrap();
+            let mut p = PendingUpload::default();
+            p.attempt_id = c_aid.to_vec();
+            p.relay_id = c_rid.to_vec();
+            p.key = c_key.to_vec();
+            p.token = vec![0x74; 16];
+            p.size = c_plain.len() as u64;
+            p.uploaded = 0;
+            p.encrypted = 1;
+            p.name = "crash.bin".into();
+            p.mime = "application/octet-stream".into();
+            p.expires = crate::util::now() + 3_600_000;
+            p.history_index = v.index;
+            p.phase = UPLOAD_PHASE_UPLOADING;
+            p.conversation_gen = conv_c;
+            inner.vault.save_upload(&peer_c, &p).await.unwrap();
+            inner.vault.put_chunk(&peer_c, &c_rid, 0, &c_ct).await.unwrap();
+        }
+        eng_c.restore_uploads_from_vault().await;
+        {
+            let guard = eng_c.inner.lock().await;
+            let inner = guard.as_ref().unwrap();
+            assert!(
+                inner.vault.upload(&peer_c, &c_aid).await.unwrap().is_none(),
+                "verified cached final chunk must retire PendingUpload on restore"
+            );
+        }
+        assert!(
+            eng_c.ui.uploads.with_untracked(|u| u.is_empty()),
+            "recovered completed upload must not re-prompt for file"
+        );
+
+        // 6. execute_relay_delete checks liveness before credential #2 (`key`) if vault_gen bumps
+        //    during credential #1 (`upload_token`)!
+        let (eng_td, _peer_td, _bob_td) = established_engine_on_localhost().await;
+        let td_rid = [0x61u8; 16];
+        {
+            let mut guard = eng_td.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            inner.state.pending_attachment_deletes.push(PendingAttachmentDelete {
+                id: td_rid.to_vec(),
+                key: vec![0x62; 32],
+                peer: Vec::new(),
+                conversation_gen: 0,
+                history_index: None,
+                upload_token: vec![0x63; 16],
+                only_if_incomplete: false,
+                expires: crate::util::now() + 3_600_000,
+            });
+        }
+        let td_calls = Rc::new(Cell::new(0usize));
+        {
+            let tc = td_calls.clone();
+            let e_td = eng_td.clone();
+            let _mock = crate::transport::mock_fetch(move |_s, path, body| {
+                if path.ends_with("/DeleteAttachment") {
+                    let _ = DeleteAttachmentRequest::decode(body.as_slice()).unwrap();
+                    tc.set(tc.get() + 1);
+                    e_td.bump_vault_generation();
+                    let e = protocol::connect::error(
+                        protocol::ErrorKind::InvalidSignature,
+                        "token invalid",
+                    );
+                    return Ok((e.status, e.body));
+                }
+                Ok((200, vec![]))
+            });
+            eng_td.drain_pending_deletes().await;
+        }
+        assert_eq!(
+            td_calls.get(),
+            1,
+            "execute_relay_delete MUST NOT send second credential RPC after pagehide teardown"
+        );
+    });
+}

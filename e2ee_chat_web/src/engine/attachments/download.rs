@@ -175,7 +175,10 @@ impl<V: VaultStore> Engine<V> {
                 self.ui.opening.set(None);
                 Ok(())
             }
-            Ok(None) => Ok(()),
+            Ok(None) => {
+                self.ui.opening.set(None);
+                Ok(())
+            }
             Err(e) => {
                 self.ui.opening.set(None);
                 Err(e)

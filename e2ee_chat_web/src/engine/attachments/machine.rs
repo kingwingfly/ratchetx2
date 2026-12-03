@@ -95,7 +95,7 @@ impl AttemptState {
 
 /// Every event that can act on an upload attempt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) enum AttemptEvent {
+pub(in crate::engine) enum AttemptEvent {
     /// `StartUpload` succeeded and allocated a fresh non-colliding relay blob.
     PromotedToRelay,
     /// Outbox committed `dispatched = true` (or `Step::Pushed`).

@@ -702,10 +702,9 @@ impl<V: VaultStore> Engine<V> {
                             Ok(None)
                         };
 
-                        if already_deleted || expired || has_unconditional_delete || entry_is_gone {
+                        if already_deleted || expired || entry_is_gone {
                             let pending_opt = pending_lookup.ok().flatten();
-                            let stage_delete =
-                                !already_deleted && !expired && !has_unconditional_delete;
+                            let stage_delete = !already_deleted && !expired;
                             match self
                                 .settle_dead_undispatched_outbox_head(
                                     vgen,
@@ -719,7 +718,7 @@ impl<V: VaultStore> Engine<V> {
                                 .await
                             {
                                 Ok(Some(staged)) => {
-                                    needs_delete_drain |= staged || has_unconditional_delete;
+                                    needs_delete_drain |= staged;
                                     changed = true;
                                     continue;
                                 }
@@ -730,6 +729,21 @@ impl<V: VaultStore> Engine<V> {
                                     break;
                                 }
                             }
+                        }
+
+                        if has_unconditional_delete {
+                            // Unconfirmed pending delete (possibly from another chat with a
+                            // different/unverified key): pause dispatch and drain deletes without
+                            // prematurely failing this chat's upload until relay confirmation.
+                            needs_delete_drain = true;
+                            step = NextPush::Done;
+                            break;
+                        }
+                        if attempt_id_opt
+                            .is_some_and(|aid| self.uploads.has_pending_termination(&aid))
+                        {
+                            step = NextPush::Done;
+                            break;
                         }
 
                         match pending_lookup {
@@ -1194,11 +1208,13 @@ impl<V: VaultStore> Engine<V> {
                                     || inner.state.pending_attachment_deletes.iter().any(|d| {
                                         d.id.as_slice() == rid.as_slice() && !d.only_if_incomplete
                                     })
-                            }) || (first_dispatch_needs_file
-                                && first_dispatch_attempt_id.is_some_and(|aid| {
-                                    !self.uploads.is_active(&aid)
-                                        || !self.uploads.has_upload_file(&aid)
-                                })))
+                            }) || first_dispatch_attempt_id
+                                .is_some_and(|aid| self.uploads.has_pending_termination(&aid))
+                                || (first_dispatch_needs_file
+                                    && first_dispatch_attempt_id.is_some_and(|aid| {
+                                        !self.uploads.is_active(&aid)
+                                            || !self.uploads.has_upload_file(&aid)
+                                    })))
                     };
                     if first_dispatch_blocked(inner) {
                         step = NextPush::Done;
@@ -6103,6 +6119,28 @@ impl<V: VaultStore> Inner<V> {
                     non_attachment,
                     att_expires,
                 } => {
+                    let live_conv_gen = self
+                        .contacts
+                        .iter()
+                        .find(|c| c.peer == *peer)
+                        .map(|c| c.state.conversation_gen);
+                    let upload_attempt_id = if !non_attachment
+                        && let Some(rid) = att_id.as_ref()
+                        && rid.len() == 16
+                        && let Some(cg) = live_conv_gen
+                    {
+                        self.vault
+                            .tracked_upload_checkpoints(Some(peer))
+                            .into_iter()
+                            .find(|cp| {
+                                cp.conversation_gen == cg
+                                    && cp.relay_id.as_slice() == rid.as_slice()
+                            })
+                            .map(|cp| cp.attempt_id)
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
                     claimed_outbox_indices.insert(out_idx);
                     outcome.spliced_again.push(Outgoing {
                         history_index: out_idx,
@@ -6110,6 +6148,7 @@ impl<V: VaultStore> Inner<V> {
                         attachment_id: att_id.unwrap_or_default(),
                         non_attachment,
                         attachment_expires: att_expires,
+                        upload_attempt_id,
                         ..Default::default()
                     });
                 }

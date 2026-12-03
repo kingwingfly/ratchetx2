@@ -90,6 +90,10 @@ pub(super) struct UploadRegistry {
     /// Set when a drain skips a row whose `relay_id` already has an in-flight delete, so the
     /// active drainer re-scans once that RPC finishes instead of stranding the new row.
     delete_drain_dirty: Cell<bool>,
+    /// Authoritative relay terminal events (`RelayNotFound` / `RelayPermanentError`) whose vault
+    /// commit failed transiently; retried before ordinary restore and blocks first dispatch.
+    pending_terminations:
+        RefCell<HashMap<[u8; 16], (PublicKey, u64, super::attachments::machine::AttemptEvent)>>,
     /// Active `Uploading` attempts paused specifically on `SignInRequired` that still hold a local
     /// file in `upload_files` and should auto-resume after sign-in (`attempt_id -> peer`).
     paused_for_sign_in: RefCell<HashMap<[u8; 16], PublicKey>>,
@@ -263,6 +267,41 @@ impl UploadRegistry {
         self.delete_drain_dirty.get()
     }
 
+    pub(super) fn record_pending_termination(
+        &self,
+        attempt_id: [u8; 16],
+        peer: PublicKey,
+        conversation_gen: u64,
+        event: super::attachments::machine::AttemptEvent,
+    ) {
+        self.pending_terminations
+            .borrow_mut()
+            .insert(attempt_id, (peer, conversation_gen, event));
+    }
+
+    pub(super) fn clear_pending_termination(&self, attempt_id: &[u8; 16]) {
+        self.pending_terminations.borrow_mut().remove(attempt_id);
+    }
+
+    pub(super) fn has_pending_termination(&self, attempt_id: &[u8; 16]) -> bool {
+        self.pending_terminations.borrow().contains_key(attempt_id)
+    }
+
+    pub(super) fn pending_terminations(
+        &self,
+    ) -> Vec<(
+        [u8; 16],
+        PublicKey,
+        u64,
+        super::attachments::machine::AttemptEvent,
+    )> {
+        self.pending_terminations
+            .borrow()
+            .iter()
+            .map(|(aid, (peer, conv_gen, ev))| (*aid, *peer, *conv_gen, *ev))
+            .collect()
+    }
+
     pub(super) fn mark_paused_for_sign_in(&self, attempt_id: [u8; 16], peer: PublicKey) {
         self.paused_for_sign_in
             .borrow_mut()
@@ -335,6 +374,9 @@ impl UploadRegistry {
         self.paused_for_sign_in
             .borrow_mut()
             .retain(|_, p| p != peer);
+        self.pending_terminations
+            .borrow_mut()
+            .retain(|_, (p, _, _)| p != peer);
     }
 
     pub(super) fn clear_on_teardown(&self) {
@@ -347,6 +389,7 @@ impl UploadRegistry {
         self.in_flight_deletes.borrow_mut().clear();
         self.delete_drain_dirty.set(false);
         self.paused_for_sign_in.borrow_mut().clear();
+        self.pending_terminations.borrow_mut().clear();
         self.restore_needed.set(false);
         self.waiting_uploads_wait_sign_in.set(false);
         self.start_waiting_needed.set(false);
