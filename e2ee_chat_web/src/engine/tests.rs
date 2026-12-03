@@ -87700,3 +87700,926 @@ fn r78_round78_web_engine_regressions() {
         passive_404_and_siblings().await;
     });
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn r79_round79_web_engine_regressions() {
+    use super::attachments::ServerDeleteKind;
+    use super::runtime::PendingCancelRollback;
+    use crate::vault::{UPLOAD_STATE_ANNOUNCED, UPLOAD_STATE_STARTED};
+    use futures::{FutureExt, executor::block_on};
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use upload_fixtures::{checkpoint, entry, row, upload};
+
+    fn file() -> ChunkSource {
+        ChunkSource::from_bytes("shared.bin", "", vec![1; 16])
+    }
+
+    async fn forget_only_and_passive_404() {
+        // R79-P1-1: `restore_uploads_from_vault` must keep BOTH `PendingUpload`/orphan checkpoint
+        // AND durable `forget_only = true` intact while only an unsettled in-memory cancel exists
+        // (no durable `!forget_only` tag-25 row yet), so clearing/aborting that in-memory cancel
+        // later performs purely local erasure without escalating passive 404 (`R56-P2-9`).
+        for orphan_cp in [false, true] {
+            let (eng, peer, _) = established_engine_on_localhost().await;
+            let id = [0xC1; 16];
+            let conv_gen = {
+                let mut guard = eng.inner.lock().await;
+                let inner = guard.as_mut().unwrap();
+                inner.contact(&peer).unwrap().state.history_len = 1;
+                let mut gone_entry = entry(id, Delivery::Sent);
+                gone_entry.gone = true;
+                inner.stage_durable_forget_only_upload(&peer, id, Some(0));
+                inner
+                    .save_with(&[(peer, 0, gone_entry)], &[])
+                    .await
+                    .unwrap();
+                if orphan_cp {
+                    inner.vault.orphan_checkpoints.borrow_mut().push(checkpoint(
+                        peer,
+                        id,
+                        0,
+                        UPLOAD_STATE_ANNOUNCED,
+                    ));
+                } else {
+                    inner
+                        .vault
+                        .save_upload(&peer, &upload(id, 0, UPLOAD_STATE_ANNOUNCED))
+                        .await
+                        .unwrap();
+                }
+                inner.conversation_gen(&peer).unwrap()
+            };
+            eng.uploads
+                .begin_started_cancel_for_gen(peer, Some(conv_gen), id);
+            let relay_hits = Rc::new(Cell::new(0usize));
+            let relay_hits_c = relay_hits.clone();
+            {
+                let _mock = crate::transport::mock_fetch(move |_, path, _| {
+                    if path.contains("upload") || path.contains("delete") || path.contains("cancel")
+                    {
+                        relay_hits_c.set(relay_hits_c.get() + 1);
+                    }
+                    Ok((200, vec![]))
+                });
+                eng.restore_uploads_from_vault().await.unwrap();
+            }
+            assert!(
+                eng.uploads.restore_needed(),
+                "R79-P1-1 (orphan={orphan_cp}): deferring forget_only for in-memory cancel must keep restore_needed"
+            );
+            {
+                let guard = eng.inner.lock().await;
+                let inner = guard.as_ref().unwrap();
+                assert!(
+                    inner.has_durable_forget_only_upload(&peer, &id),
+                    "R79-P1-1 (orphan={orphan_cp}): must NOT wipe durable forget_only while only an in-memory cancel exists"
+                );
+                if orphan_cp {
+                    assert!(
+                        !inner
+                            .vault
+                            .tracked_upload_checkpoints(Some(&peer))
+                            .is_empty(),
+                        "R79-P1-1: orphan checkpoint must stay intact for in-memory cancel"
+                    );
+                } else {
+                    assert!(
+                        inner.vault.upload(&peer, &id).await.unwrap().is_some(),
+                        "R79-P1-1: PendingUpload must stay intact for in-memory cancel"
+                    );
+                }
+            }
+            // In-memory cancel aborts without staging tag 25: next restore erases locally with zero
+            // relay RPCs (`R56-P2-9`).
+            eng.uploads
+                .end_started_cancel_for_gen(&peer, Some(conv_gen), &id);
+            let relay_hits_c2 = relay_hits.clone();
+            {
+                let _mock = crate::transport::mock_fetch(move |_, path, _| {
+                    if path.contains("upload") || path.contains("delete") || path.contains("cancel")
+                    {
+                        relay_hits_c2.set(relay_hits_c2.get() + 1);
+                    }
+                    Ok((200, vec![]))
+                });
+                eng.restore_uploads_from_vault().await.unwrap();
+            }
+            assert_eq!(
+                relay_hits.get(),
+                0,
+                "R79-P1-1 (orphan={orphan_cp}): aborted in-memory cancel must NOT escalate passive 404 into a relay delete"
+            );
+            let guard = eng.inner.lock().await;
+            let inner = guard.as_ref().unwrap();
+            assert!(!inner.has_durable_forget_only_upload(&peer, &id));
+            assert!(inner.vault.upload(&peer, &id).await.unwrap().is_none());
+            assert!(
+                inner
+                    .vault
+                    .tracked_upload_checkpoints(Some(&peer))
+                    .is_empty()
+            );
+        }
+
+        // R79-P1-2: `delete_inner` must recover passive-404 `forget_only` `PendingUpload`
+        // credentials when an explicit cancel is queued (or arrives during `delete_inner`), while
+        // ordinary non-cancelled `delete_inner` still skips `forget_only` (`R64-P2-2`).
+        for mode in ["pre_cancel", "mid_delete_cancel", "no_cancel"] {
+            let (eng, peer, _) = established_engine_on_localhost().await;
+            let id = [0xC2; 16];
+            let other_id = [0xD2; 16];
+            let conv_gen = {
+                let mut guard = eng.inner.lock().await;
+                let inner = guard.as_mut().unwrap();
+                inner.contact(&peer).unwrap().state.history_len = 2;
+                let mut gone_entry = entry(id, Delivery::Sent);
+                gone_entry.gone = true;
+                inner.stage_durable_forget_only_upload(&peer, id, Some(0));
+                inner
+                    .save_with(
+                        &[
+                            (peer, 0, gone_entry),
+                            (peer, 1, entry(other_id, Delivery::Sent)),
+                        ],
+                        &[],
+                    )
+                    .await
+                    .unwrap();
+                inner
+                    .vault
+                    .save_upload(&peer, &upload(id, 0, UPLOAD_STATE_ANNOUNCED))
+                    .await
+                    .unwrap();
+                // Completed sent upload triggers `vault.history` during `delete_inner` without
+                // issuing a relay delete of its own, letting `on_history` inject a cancel right
+                // after the `vault_uploads` loop (`6330`) skipped `id` into `forget_only`.
+                let mut done_other = upload(other_id, 1, UPLOAD_STATE_ANNOUNCED);
+                done_other.uploaded = 1;
+                inner.vault.save_upload(&peer, &done_other).await.unwrap();
+                if mode == "mid_delete_cancel" {
+                    let eng_hook = eng.clone();
+                    let fired = Cell::new(false);
+                    *inner.vault.on_history.borrow_mut() = Some(Box::new(move || {
+                        if !fired.replace(true) {
+                            eng_hook.uploads.insert_pending_cancel_non_waiting(peer, id);
+                        }
+                    }));
+                }
+                inner.conversation_gen(&peer).unwrap()
+            };
+            if mode == "pre_cancel" {
+                eng.uploads
+                    .begin_started_cancel_for_gen(peer, Some(conv_gen), id);
+            }
+            let cancel_hits = Rc::new(Cell::new(0usize));
+            let cancel_hits_c = cancel_hits.clone();
+            {
+                let _mock = crate::transport::mock_fetch(move |_, path, _| {
+                    if path.contains("upload") || path.contains("attachment") {
+                        cancel_hits_c.set(cancel_hits_c.get() + 1);
+                    }
+                    Ok((200, vec![]))
+                });
+                eng.delete(peer).await.unwrap();
+            }
+            if mode == "pre_cancel" {
+                eng.uploads
+                    .end_started_cancel_for_gen(&peer, Some(conv_gen), &id);
+            }
+            if mode == "no_cancel" {
+                assert_eq!(
+                    cancel_hits.get(),
+                    0,
+                    "R79-P1-2 (no_cancel): ordinary chat delete must preserve R64-P2-2 skip on forget_only"
+                );
+            } else {
+                assert!(
+                    cancel_hits.get() >= 1,
+                    "R79-P1-2 ({mode}): explicit cancel racing delete_inner must recover forget_only PendingUpload credentials and delete on relay"
+                );
+            }
+        }
+
+        // R79-P1-3: `drop_passive_404_upload` with `keep_before_commit == true` must preserve
+        // `started.token` + `started.key`, upgrade tag 25 to unconditional, forget `PendingUpload`,
+        // and queue `ServerDeleteKind::CancelUpload` across:
+        //  (a) unannounced `UPLOAD_STATE_STARTED` (`harvested_keys` empty) + pre-commit cancel;
+        //  (b) announced `UPLOAD_STATE_ANNOUNCED` + conditional tag-25 row + mid-tx-1 cancel;
+        //  (c) `DeleteJobTarget::Orphan` + pre-commit cancel.
+        for case in ["unannounced_live", "conditional_mid_tx1", "orphan"] {
+            let (eng, peer, _) = established_engine_on_localhost().await;
+            let id = [0xC3; 16];
+            let conv_gen = {
+                let mut guard = eng.inner.lock().await;
+                let inner = guard.as_mut().unwrap();
+                let c = inner.contact(&peer).unwrap();
+                c.state.history_len = 1;
+                if case == "conditional_mid_tx1" {
+                    c.state.outbox.push(row(id, 0, false));
+                    inner
+                        .save_with(&[(peer, 0, entry(id, Delivery::Pending))], &[])
+                        .await
+                        .unwrap();
+                    inner.stage_pending_attachment_delete_with_token_mode(
+                        &peer,
+                        id,
+                        vec![0x77; 32],
+                        None,
+                        Some(0),
+                        true,
+                    );
+                    inner
+                        .vault
+                        .save_upload(&peer, &upload(id, 0, UPLOAD_STATE_ANNOUNCED))
+                        .await
+                        .unwrap();
+                    let eng_hook = eng.clone();
+                    let fired = Cell::new(false);
+                    *inner.vault.on_save.borrow_mut() = Some(Box::new(move || {
+                        if !fired.replace(true) {
+                            eng_hook.uploads.insert_pending_cancel_non_waiting(peer, id);
+                        }
+                    }));
+                } else {
+                    inner
+                        .vault
+                        .save_upload(&peer, &upload(id, 0, UPLOAD_STATE_STARTED))
+                        .await
+                        .unwrap();
+                }
+                inner.conversation_gen(&peer).unwrap()
+            };
+            let target = if case == "orphan" {
+                let mut guard = eng.inner.lock().await;
+                guard.as_mut().unwrap().contacts.retain(|c| c.peer != peer);
+                super::attachments::DeleteJobTarget::Orphan
+            } else {
+                super::attachments::DeleteJobTarget::LiveContact(conv_gen)
+            };
+            if case != "conditional_mid_tx1" {
+                eng.uploads.insert_pending_cancel_non_waiting(peer, id);
+            }
+            let vgen = eng.vault_gen();
+            eng.drop_passive_404_upload(
+                vgen,
+                &peer,
+                id,
+                (case == "conditional_mid_tx1").then_some(0),
+                target,
+                case == "conditional_mid_tx1",
+            )
+            .await
+            .unwrap();
+            {
+                let guard = eng.inner.lock().await;
+                let inner = guard.as_ref().unwrap();
+                assert!(
+                    inner.has_durable_delete_intent(&peer, &id),
+                    "R79-P1-3 ({case}): must stage unconditional tag-25 row with started token+key"
+                );
+                assert!(
+                    inner.state.pending_attachment_deletes.iter().any(|d| {
+                        d.id.as_slice() == id
+                            && !d.only_if_incomplete
+                            && !d.forget_only
+                            && !d.upload_token.is_empty()
+                    }),
+                    "R79-P1-3 ({case}): tag-25 row must preserve started upload_token"
+                );
+                assert!(
+                    inner.vault.upload(&peer, &id).await.unwrap().is_some(),
+                    "R79-P1-3 ({case}): started PendingUpload must remain intact on disk until relay cancel confirms"
+                );
+            }
+            let job = eng
+                .uploads
+                .take_pending_server_deletes()
+                .into_iter()
+                .find(|(p, j)| *p == peer && j.id == id)
+                .map(|(_, j)| j)
+                .expect("R79-P1-3: must enqueue ServerDeleteJob");
+            assert!(
+                matches!(job.kind, ServerDeleteKind::CancelUpload(_)) && job.forget_after_delete,
+                "R79-P1-3 ({case}): must enqueue CancelUpload with forget_after_delete (not downgrade to DeleteCompleted)"
+            );
+        }
+    }
+
+    async fn completed_cancel_guards_and_server_completed() {
+        // R79-P1-4(a): `restore_uploads_from_vault` upload loop must preserve a completed started
+        // `PendingUpload` when `active_started_cancels` is armed (setting `restore_needed`).
+        {
+            let (eng, peer, _) = established_engine_on_localhost().await;
+            let id = [0xC4; 16];
+            let conv_gen = {
+                let mut guard = eng.inner.lock().await;
+                let inner = guard.as_mut().unwrap();
+                let mut up = upload(id, 0, UPLOAD_STATE_STARTED);
+                up.uploaded = 1;
+                inner.vault.save_upload(&peer, &up).await.unwrap();
+                inner.conversation_gen(&peer).unwrap()
+            };
+            eng.uploads
+                .begin_started_cancel_for_gen(peer, Some(conv_gen), id);
+            eng.restore_uploads_from_vault().await.unwrap();
+            assert!(
+                eng.uploads.restore_needed(),
+                "R79-P1-4(a): restore skipped for active_started_cancels must arm restore_needed"
+            );
+            assert!(
+                eng.inner
+                    .lock()
+                    .await
+                    .as_ref()
+                    .unwrap()
+                    .vault
+                    .upload(&peer, &id)
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "R79-P1-4(a): completed PendingUpload must NOT be forgotten while started cancel is active"
+            );
+            eng.uploads
+                .end_started_cancel_for_gen(&peer, Some(conv_gen), &id);
+        }
+
+        // R79-P1-4(b): `run_upload_with_mode` completion epilogue must preserve `PendingUpload`
+        // (with `uploaded = total_chunks`), `server_completed`, and arm `restore_needed` when
+        // an active started cancel is armed when acquiring `lock_inner()`.
+        {
+            let (eng, peer, _) = established_engine_on_localhost().await;
+            let other_peer = [0x9D; 32];
+            let id = [0xC5; 16];
+            let pending = {
+                let mut guard = eng.inner.lock().await;
+                let inner = guard.as_mut().unwrap();
+                let mut up = upload(id, 0, UPLOAD_STATE_STARTED);
+                up.uploaded = 1;
+                inner.vault.save_upload(&peer, &up).await.unwrap();
+                up
+            };
+            eng.uploads
+                .begin_started_cancel_for_gen(other_peer, None, id);
+            assert!(eng.uploads.start_running(id));
+            eng.run_upload_with_mode(
+                peer,
+                pending,
+                file(),
+                super::attachments::VerifiedResume::fresh(),
+                false,
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(
+                eng.uploads.restore_needed()
+                    && eng.uploads.is_server_completed_for_peer(&peer, &id),
+                "R79-P1-4(b): run_upload completion under active_started_cancels must keep server_completed and arm restore_needed"
+            );
+            assert!(
+                eng.inner
+                    .lock()
+                    .await
+                    .as_ref()
+                    .unwrap()
+                    .vault
+                    .upload(&peer, &id)
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "R79-P1-4(b): run_upload completion must NOT forget PendingUpload while started cancel is active"
+            );
+            eng.uploads
+                .end_started_cancel_for_gen(&other_peer, None, &id);
+        }
+
+        // R79-P1-4(c): `resume_upload_card` on an already-complete started upload must preserve
+        // `PendingUpload` when a cross-peer `non_waiting` pending cancel is active.
+        {
+            let (eng, peer, _) = established_engine_on_localhost().await;
+            let other_peer = [0x9E; 32];
+            let id = [0xC6; 16];
+            {
+                let mut guard = eng.inner.lock().await;
+                let inner = guard.as_mut().unwrap();
+                let mut up = upload(id, 0, UPLOAD_STATE_STARTED);
+                up.uploaded = 1;
+                inner.vault.save_upload(&peer, &up).await.unwrap();
+            }
+            eng.uploads
+                .insert_pending_cancel_non_waiting(other_peer, id);
+            eng.resume_upload_card(peer, id, None, None).await.unwrap();
+            assert!(
+                eng.uploads.restore_needed()
+                    && eng
+                        .inner
+                        .lock()
+                        .await
+                        .as_ref()
+                        .unwrap()
+                        .vault
+                        .upload(&peer, &id)
+                        .await
+                        .unwrap()
+                        .is_some(),
+                "R79-P1-4(c): resume_upload_card must preserve PendingUpload when cross-peer non_waiting cancel is active"
+            );
+        }
+
+        // R79-P1-4(d): `forget_upload_if_target_matches_guarding_durable` preserves `PendingUpload`
+        // on active in-memory relay cancel, while `ForgetOnly` with only `peer_cancelled` (no
+        // active in-memory cancel) still erases `PendingUpload`.
+        {
+            let (eng, peer, _) = established_engine_on_localhost().await;
+            let id = [0xC7; 16];
+            let conv_gen = {
+                let mut guard = eng.inner.lock().await;
+                let inner = guard.as_mut().unwrap();
+                inner
+                    .vault
+                    .save_upload(&peer, &upload(id, 0, UPLOAD_STATE_STARTED))
+                    .await
+                    .unwrap();
+                inner.conversation_gen(&peer).unwrap()
+            };
+            let vgen = eng.vault_gen();
+            let target = super::attachments::DeleteJobTarget::LiveContact(conv_gen);
+            eng.uploads
+                .begin_started_cancel_for_gen(peer, Some(conv_gen), id);
+            eng.forget_upload_if_target_matches_guarding_durable(
+                vgen, &peer, &id, target, true, false,
+            )
+            .await
+            .unwrap();
+            assert!(
+                eng.uploads.restore_needed()
+                    && eng
+                        .inner
+                        .lock()
+                        .await
+                        .as_ref()
+                        .unwrap()
+                        .vault
+                        .upload(&peer, &id)
+                        .await
+                        .unwrap()
+                        .is_some(),
+                "R79-P1-4(d): must preserve PendingUpload when active in-memory relay cancel is armed"
+            );
+            eng.uploads
+                .end_started_cancel_for_gen(&peer, Some(conv_gen), &id);
+            eng.uploads.mark_peer_cancelled(peer, id);
+            eng.forget_upload_if_target_matches_guarding_durable(
+                vgen, &peer, &id, target, true, false,
+            )
+            .await
+            .unwrap();
+            assert!(
+                eng.inner
+                    .lock()
+                    .await
+                    .as_ref()
+                    .unwrap()
+                    .vault
+                    .upload(&peer, &id)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "R79-P1-4(d): settled peer_cancelled ForgetOnly with no active in-memory cancel must still erase PendingUpload"
+            );
+        }
+
+        // R79-P2-1(a): Retiring dead `peer_a` under `CrossPeerLive` must remove `peer_a` from
+        // `is_server_completed_for_peer` while preserving peerless global `is_server_completed`
+        // so a subsequent waiting cancel on `peer_a` does NOT globally cancel `peer_b`'s live
+        // started upload.
+        {
+            let (eng, peer_a, _) = established_engine_on_localhost().await;
+            let peer_b = [0x9F; 32];
+            let id = [0xC8; 16];
+            {
+                let mut guard = eng.inner.lock().await;
+                let inner = guard.as_mut().unwrap();
+                let c = inner.contact(&peer_a).unwrap();
+                c.state.history_len = 2;
+                c.state.outbox.push(row(id, 1, true));
+                inner.isolated_contacts.push(ContactState {
+                    peer: peer_b.to_vec(),
+                    conversation_gen: 7,
+                    history_len: 1,
+                    outbox: vec![row(id, 0, false)],
+                    ..Default::default()
+                });
+                inner
+                    .save_with(
+                        &[
+                            (peer_a, 0, entry(id, Delivery::Failed)),
+                            (peer_a, 1, entry([0; 16], Delivery::Pending)),
+                            (peer_b, 0, entry(id, Delivery::Sent)),
+                        ],
+                        &[],
+                    )
+                    .await
+                    .unwrap();
+                let mut up_a = upload(id, 0, UPLOAD_STATE_ANNOUNCED);
+                up_a.uploaded = 1;
+                inner.vault.save_upload(&peer_a, &up_a).await.unwrap();
+            }
+            eng.uploads.mark_server_completed(peer_a, id);
+            eng.restore_uploads_from_vault().await.unwrap();
+            assert!(
+                eng.uploads.is_server_completed(&id),
+                "R79-P2-1(a): global is_server_completed must stay true for CrossPeerLive sibling"
+            );
+            assert!(
+                !eng.uploads.is_server_completed_for_peer(&peer_a, &id),
+                "R79-P2-1(a): retired dead peer_a must NOT remain in is_server_completed_for_peer"
+            );
+            // Peer A cancels its coexisting waiting upload sharing `id`: must NOT globally cancel
+            // Peer B or wipe global `is_server_completed(&id)`.
+            let relay_hits = Rc::new(Cell::new(0usize));
+            let relay_hits_c = relay_hits.clone();
+            {
+                let _mock = crate::transport::mock_fetch(move |_, path, _| {
+                    if path.contains("upload") || path.contains("attachment") {
+                        relay_hits_c.set(relay_hits_c.get() + 1);
+                    }
+                    Ok((200, vec![]))
+                });
+                eng.cancel_upload(peer_a, id).await.unwrap();
+            }
+            assert_eq!(
+                relay_hits.get(),
+                0,
+                "R79-P2-1(a): Peer A waiting cancel must NOT issue relay delete against Peer B's live started upload"
+            );
+            assert!(
+                !eng.is_cancelled(&id) && eng.uploads.is_server_completed(&id),
+                "R79-P2-1(a): Peer A waiting cancel must NOT promote globally or clear Peer B's completion"
+            );
+            assert!(
+                eng.inner
+                    .lock()
+                    .await
+                    .as_mut()
+                    .unwrap()
+                    .contact(&peer_a)
+                    .unwrap()
+                    .state
+                    .outbox
+                    .is_empty(),
+                "R79-P2-1(a): Peer A's waiting outbox row must be cancelled locally"
+            );
+        }
+
+        // R79-P2-1(b): Regardless of vault `HashMap` iteration order (whether `peer_b`'s
+        // incomplete started upload is visited before or after `peer_a`'s
+        // `FailedWithCrossPeerLiveSibling` + `complete_for_sibling` upload), `peer_a` must retire
+        // from `is_server_completed_for_peer`, `restore_needed` must be armed whenever `peer_b`'s
+        // paused card was already emitted earlier in the pass, and pass 2 must clean up `peer_b`.
+        for b in 0u8..8u8 {
+            let (eng, peer_a, _) = established_engine_on_localhost().await;
+            let peer_b = [b; 32];
+            if peer_b == peer_a {
+                continue;
+            }
+            let id = [0xD8; 16];
+            {
+                let mut guard = eng.inner.lock().await;
+                let inner = guard.as_mut().unwrap();
+                inner.contact(&peer_a).unwrap().state.history_len = 1;
+                inner.isolated_contacts.push(ContactState {
+                    peer: peer_b.to_vec(),
+                    conversation_gen: 8,
+                    history_len: 1,
+                    outbox: vec![row(id, 0, false)],
+                    ..Default::default()
+                });
+                inner
+                    .save_with(
+                        &[
+                            (peer_a, 0, entry(id, Delivery::Failed)),
+                            (peer_b, 0, entry(id, Delivery::Sent)),
+                        ],
+                        &[],
+                    )
+                    .await
+                    .unwrap();
+                let mut up_b = upload(id, 0, UPLOAD_STATE_STARTED);
+                up_b.uploaded = 0;
+                inner.vault.save_upload(&peer_b, &up_b).await.unwrap();
+                let mut up_a = upload(id, 0, UPLOAD_STATE_ANNOUNCED);
+                up_a.uploaded = 1;
+                inner.vault.save_upload(&peer_a, &up_a).await.unwrap();
+            }
+            eng.restore_uploads_from_vault().await.unwrap();
+            assert!(
+                !eng.uploads.is_server_completed_for_peer(&peer_a, &id),
+                "R79-P2-1(b): retired peer_a must not remain in is_server_completed_for_peer"
+            );
+            if eng.ui.uploads.get_untracked().iter().any(|u| u.id == id) {
+                assert!(
+                    eng.uploads.restore_needed() && eng.uploads.is_server_completed(&id),
+                    "R79-P2-1(b): when peer_b was visited before peer_a, restore_needed and migrated server_completed must be armed"
+                );
+                eng.restore_uploads_from_vault().await.unwrap();
+            }
+            let guard = eng.inner.lock().await;
+            let inner = guard.as_ref().unwrap();
+            assert!(
+                inner.vault.upload(&peer_a, &id).await.unwrap().is_none()
+                    && inner.vault.upload(&peer_b, &id).await.unwrap().is_none(),
+                "R79-P2-1(b): incomplete sibling peer_b must be cleaned up via migrated completion"
+            );
+            assert!(
+                !eng.ui.uploads.get_untracked().iter().any(|u| u.id == id),
+                "R79-P2-1(b): sibling peer_b must not retain a spurious paused card"
+            );
+        }
+    }
+
+    async fn coalescing_held_and_wake() {
+        // R79-P2-2(a): Coalesced cardless `cancel_upload(peer, waiting_id)` callers on a
+        // `SettleRollback(waiting_id -> promoted_id)` must serialize behind `peer_flush_lock` and
+        // drain `promoted_id` rather than returning premature/false `Ok(default)` when `C1` fails.
+        {
+            let (eng, peer, _) = established_engine_on_localhost().await;
+            let waiting_id = [0xC9; 16];
+            let promoted_id = [0xCA; 16];
+            let conv_gen = {
+                let mut guard = eng.inner.lock().await;
+                let inner = guard.as_mut().unwrap();
+                inner.contact(&peer).unwrap().state.history_len = 1;
+                inner
+                    .save_with(&[(peer, 0, entry(promoted_id, Delivery::Pending))], &[])
+                    .await
+                    .unwrap();
+                inner.vault.fail_save.set(true);
+                inner.conversation_gen(&peer).unwrap()
+            };
+            eng.uploads.insert_pending_cancel_rollback(
+                (peer, 0),
+                PendingCancelRollback {
+                    conversation_gen: conv_gen,
+                    waiting_id: Some(waiting_id),
+                    waiting_history_index: Some(0),
+                    pending: upload(promoted_id, 0, UPLOAD_STATE_ANNOUNCED),
+                    failed_entry: entry(promoted_id, Delivery::Failed),
+                },
+            );
+            // Hold `Engine::inner` so both cardless callers coalesce onto the same unclassified rev.
+            let inner_hold = eng.inner.lock().await;
+            let mut c1 = Box::pin(eng.cancel_upload(peer, waiting_id));
+            let mut c2 = Box::pin(eng.cancel_upload(peer, waiting_id));
+            assert!(c1.as_mut().now_or_never().is_none());
+            assert!(c2.as_mut().now_or_never().is_none());
+            // Hold `peer_flush_lock` so C1 classifies, redirects, and drops `classification_guard`
+            // before settling `promoted_id`.
+            let peer_lock = eng.queue.peer_flush_lock(&peer);
+            let peer_hold = peer_lock.lock().await;
+            drop(inner_hold);
+            assert!(c1.as_mut().now_or_never().is_none());
+            assert!(
+                c2.as_mut().now_or_never().is_none(),
+                "R79-P2-2(a): coalesced sibling C2 must wait on peer_flush_lock instead of returning premature Ok(default)"
+            );
+            drop(peer_hold);
+            let r1 = c1.await;
+            let r2 = c2.await;
+            assert!(
+                r1.is_err() && r2.is_err(),
+                "R79-P2-2(a): both coalesced callers must observe Err while rollback save fails: r1={r1:?}, r2={r2:?}"
+            );
+            // Recover IDB and settle cleanly: redirect clears once `promoted_id` commits.
+            {
+                let guard = eng.inner.lock().await;
+                guard.as_ref().unwrap().vault.fail_save.set(false);
+            }
+            let _mock = crate::transport::mock_fetch(|_, _, _| Ok((200, vec![])));
+            eng.cancel_upload(peer, waiting_id).await.unwrap();
+            assert!(
+                eng.uploads
+                    .find_pending_cancel_rollback_by_upload_id(&peer, &promoted_id)
+                    .is_none(),
+                "R79-P2-2(a): retry must commit rollback after IDB recovers"
+            );
+        }
+
+        // R79-P2-2(b): `SettleRollback(waiting_id -> promoted_id)` when an unrelated live waiting
+        // outbox row shares `waiting_id` must NOT leak a confirmed waiting cancel onto `waiting_id`.
+        {
+            let (eng, peer, _) = established_engine_on_localhost().await;
+            let waiting_id = [0xCB; 16];
+            let promoted_id = [0xCC; 16];
+            let conv_gen = {
+                let mut guard = eng.inner.lock().await;
+                let inner = guard.as_mut().unwrap();
+                let c = inner.contact(&peer).unwrap();
+                c.state.provisional = true;
+                c.state.history_len = 2;
+                c.state.outbox.push(row(waiting_id, 1, true));
+                inner
+                    .save_with(
+                        &[
+                            (peer, 0, entry(promoted_id, Delivery::Pending)),
+                            (peer, 1, entry([0; 16], Delivery::Pending)),
+                        ],
+                        &[],
+                    )
+                    .await
+                    .unwrap();
+                inner.conversation_gen(&peer).unwrap()
+            };
+            eng.uploads.insert_pending_cancel_rollback(
+                (peer, 0),
+                PendingCancelRollback {
+                    conversation_gen: conv_gen,
+                    waiting_id: Some(waiting_id),
+                    waiting_history_index: Some(0),
+                    pending: upload(promoted_id, 0, UPLOAD_STATE_ANNOUNCED),
+                    failed_entry: entry(promoted_id, Delivery::Failed),
+                },
+            );
+            let _mock = crate::transport::mock_fetch(|_, _, _| Ok((200, vec![])));
+            eng.cancel_upload(peer, waiting_id).await.unwrap();
+            assert!(
+                !eng.uploads.has_waiting_pending_cancel(&peer, &waiting_id),
+                "R79-P2-2(b): SettleRollback must NOT leave a confirmed waiting cancel on waiting_id"
+            );
+            let mut guard = eng.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            assert!(
+                inner
+                    .contact(&peer)
+                    .unwrap()
+                    .state
+                    .outbox
+                    .iter()
+                    .any(|o| o.history_index == 1 && o.awaits_upload),
+                "R79-P2-2(b): unrelated live waiting outbox row sharing waiting_id must survive"
+            );
+        }
+
+        // R79-P2-3: `cancel_held_with_waiting_for_gen(..., expect_waiting_attachment = true)` must
+        // never fail a colliding undispatched text sibling when a promoted non-waiting attachment
+        // coexists at `index`.
+        {
+            let (eng, peer, _) = established_engine_on_localhost().await;
+            let id = [0xCD; 16];
+            let conv_gen = {
+                let mut guard = eng.inner.lock().await;
+                let inner = guard.as_mut().unwrap();
+                let c = inner.contact(&peer).unwrap();
+                c.state.provisional = true;
+                c.state.history_len = 2;
+                let mut text_row = row([0; 16], 0, false);
+                text_row.non_attachment = true;
+                text_row.attachment_id.clear();
+                let mut disp_att = row(id, 0, false);
+                disp_att.dispatched = true;
+                c.state.outbox.push(text_row);
+                c.state.outbox.push(disp_att);
+                inner
+                    .save_with(&[(peer, 0, entry(id, Delivery::Pending))], &[])
+                    .await
+                    .unwrap();
+                inner.conversation_gen(&peer).unwrap()
+            };
+            eng.queue.mark_waits_sign_in(peer);
+            // Case (a): promoted attachment is dispatched -> must return "already sent" and keep
+            // colliding undispatched text row intact.
+            let err = eng
+                .cancel_held_with_waiting_for_gen(peer, 0, conv_gen, None, true)
+                .await
+                .unwrap_err();
+            assert!(
+                err.contains("already sent"),
+                "R79-P2-3(a): expected already-sent error, got {err}"
+            );
+            {
+                let mut guard = eng.inner.lock().await;
+                let outbox = &mut guard.as_mut().unwrap().contact(&peer).unwrap().state.outbox;
+                assert!(
+                    outbox
+                        .iter()
+                        .any(|o| o.history_index == 0 && o.non_attachment && !o.dispatched),
+                    "R79-P2-3(a): colliding undispatched text row must stay intact"
+                );
+                // Case (b): undispatched promoted attachment ordered AFTER colliding text row ->
+                // must fail ONLY the attachment row and keep the text row intact.
+                outbox[1].dispatched = false;
+            }
+            let _mock = crate::transport::mock_fetch(|_, _, _| Ok((200, vec![])));
+            eng.cancel_held_with_waiting_for_gen(peer, 0, conv_gen, None, true)
+                .await
+                .unwrap();
+            let mut guard = eng.inner.lock().await;
+            let outbox = &guard.as_mut().unwrap().contact(&peer).unwrap().state.outbox;
+            assert!(
+                outbox.len() == 1 && outbox[0].non_attachment && !outbox[0].dispatched,
+                "R79-P2-3(b): must fail only the attachment row and leave colliding text row intact"
+            );
+        }
+
+        // R79-P2-4: `unclassified_waiters` must subtract coalesced callers dropped during a racing
+        // `flush`'s failing classification rollback so `provisional_peer_cancelled` does not leak.
+        {
+            let (eng, peer, _) = established_engine_on_localhost().await;
+            let id = [0xCE; 16];
+            eng.uploads
+                .insert_unclassified_untyped_cancel(peer, id, false, &[]);
+            eng.uploads
+                .insert_unclassified_untyped_cancel(peer, id, false, &[]);
+            let rev = eng
+                .uploads
+                .unclassified_cancel_revision(&peer, &id)
+                .unwrap();
+            assert_eq!(eng.uploads.unclassified_cancel_waiters(&peer, &id), 2);
+            let mut snap = eng.uploads.snapshot_cancel_state(&peer, &id);
+            eng.uploads.classify_untyped_cancel(&peer, &id, false);
+            eng.uploads
+                .mark_snapshot_post_classification(&peer, &id, &mut snap);
+            // Caller B drops while flush's IDB body is suspended:
+            assert!(
+                !eng.uploads
+                    .release_unclassified_untyped_waiter(&peer, &id, rev)
+            );
+            // Flush hits IDB error and rolls back classification:
+            eng.uploads
+                .restore_cancel_state_if_unchanged(&peer, &id, snap);
+            assert_eq!(
+                eng.uploads.unclassified_cancel_waiters(&peer, &id),
+                1,
+                "R79-P2-4: rollback must subtract dropped waiter count (2 -> 1)"
+            );
+            // Remaining Caller A releases on transient read error -> last waiter returns true!
+            assert!(
+                eng.uploads
+                    .release_unclassified_untyped_waiter(&peer, &id, rev),
+                "R79-P2-4: remaining caller must see last_unclassified_waiter == true"
+            );
+        }
+
+        // R79-P3-1: Rescuing Pass-1 `ServerDeleteJob`s on Pass-2 `Err` must call `self.wake()`.
+        {
+            let (eng, peer, _) = established_engine_on_localhost().await;
+            let id = [0xCF; 16];
+            {
+                let mut guard = eng.inner.lock().await;
+                let inner = guard.as_mut().unwrap();
+                let c = inner.contact(&peer).unwrap();
+                c.state.history_len = 2;
+                c.state.outbox.push(row(id, 0, false));
+                c.state.outbox.push(row(id, 1, true));
+                inner
+                    .save_with(
+                        &[
+                            (peer, 0, entry(id, Delivery::Pending)),
+                            (peer, 1, entry([0; 16], Delivery::Pending)),
+                        ],
+                        &[],
+                    )
+                    .await
+                    .unwrap();
+                inner
+                    .vault
+                    .save_upload(&peer, &upload(id, 0, UPLOAD_STATE_ANNOUNCED))
+                    .await
+                    .unwrap();
+            }
+            eng.uploads.insert_pending_cancel_non_waiting(peer, id);
+            eng.uploads.insert_pending_cancel_waiting(peer, id);
+            let _ = eng.queue.take_wake();
+            let vgen = eng.vault_gen();
+            let res = {
+                let mut guard = eng.inner.lock().await;
+                let inner = guard.as_mut().unwrap();
+                let fail_next = inner.vault.fail_save_after_hook.clone();
+                *inner.vault.on_save.borrow_mut() = Some(Box::new(move || {
+                    fail_next.set(true);
+                }));
+                eng.drain_pending_cancel_locked(vgen, inner, &peer, id, false)
+                    .await
+            };
+            assert!(res.is_err(), "R79-P3-1: Pass 2 save must fail transiently");
+            assert!(
+                eng.uploads.has_pending_server_delete(&peer, &id),
+                "R79-P3-1: Pass-1 ServerDeleteJob must be rescued into pending_server_deletes"
+            );
+            assert!(
+                eng.queue.take_wake(),
+                "R79-P3-1: rescuing Pass-1 ServerDeleteJob on Pass-2 Err must call self.wake()"
+            );
+        }
+    }
+
+    let _owner = leptos::reactive::owner::Owner::new();
+    block_on(async {
+        forget_only_and_passive_404().await;
+        completed_cancel_guards_and_server_completed().await;
+        coalescing_held_and_wake().await;
+    });
+}

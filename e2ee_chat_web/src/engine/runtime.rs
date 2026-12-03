@@ -46,6 +46,8 @@ pub(super) struct PendingCancelRollback {
 }
 
 type PendingGoneKey = (PublicKey, u64, [u8; 16]);
+type UnclassifiedRedirectKey = (PublicKey, [u8; 16], u64);
+type UnclassifiedRedirectTarget = ([u8; 16], bool);
 
 pub(super) type PooledDeleteCreds = HashMap<
     [u8; 16],
@@ -66,7 +68,7 @@ pub(super) type InFlightPendingServerDeletesHandle =
 pub(super) type InFlightDetachedServerDeletesHandle =
     Rc<RefCell<HashMap<[u8; 16], PeekedPeerServerDelete>>>;
 
-pub(super) type ServerCompletedHandle = Rc<RefCell<HashMap<[u8; 16], HashSet<PublicKey>>>>;
+pub(super) type ServerCompletedHandle = Rc<RefCell<HashMap<[u8; 16], HashSet<Option<PublicKey>>>>>;
 
 pub(super) type PausedForSignInHandle = Rc<RefCell<Vec<(PublicKey, [u8; 16])>>>;
 
@@ -100,6 +102,10 @@ struct PendingCancelEntry {
     /// coalesced siblings can distinguish an in-flight/failed settlement of their own revision
     /// (`R78-P2-1`) from a brand-new unrelated request (`R76-P1-3`).
     classified_from_unclassified: Option<(u64, bool)>,
+    /// Number of coalesced callers from `classified_from_unclassified.0` whose futures dropped
+    /// after speculative classification (`R79-P2-4`), subtracted from `unclassified_waiters` if
+    /// `restore_cancel_state_if_unchanged` rolls back the classification on IDB `Err`.
+    classified_released_waiters: usize,
     non_waiting: bool,
     non_waiting_revision: u64,
 }
@@ -296,6 +302,11 @@ pub(super) struct UploadRegistry {
     /// before `lock_upload_card_generation().await` (`R77-P1-9`) so a committing passive 404
     /// erase does not discard the sole delete credentials.
     active_started_cancels: RefCell<HashMap<StartedCancelKey, usize>>,
+    /// Coalesced cardless `unclassified_untyped` revisions on a `waiting_id` alias that
+    /// `SettleRollback` redirected onto `promoted_id` (`R79-P2-2`), keyed by
+    /// `(peer, waiting_id, unclassified_revision) -> (promoted_id, target_non_waiting)` and
+    /// cleared once `(peer, promoted_id)` settles the targeted role.
+    unclassified_redirects: RefCell<HashMap<UnclassifiedRedirectKey, UnclassifiedRedirectTarget>>,
 }
 
 impl UploadRegistry {
@@ -1196,11 +1207,12 @@ impl UploadRegistry {
         entry.unclassified_untyped = true;
         entry.unclassified_waiters = 1;
         entry.classified_from_unclassified = None;
+        entry.classified_released_waiters = 0;
     }
 
     /// Release one coalesced caller from an active `unclassified_untyped` entry matching
-    /// `expected_rev` (`R77-P1-2`). Returns `true` when this caller was the last remaining waiter
-    /// on `expected_rev` (and therefore owns rolling back the provisional entry).
+    /// `expected_rev` (`R77-P1-2`, `R79-P2-4`). Returns `true` when this caller was the last
+    /// remaining waiter on `expected_rev` (and therefore owns rolling back the provisional entry).
     pub(super) fn release_unclassified_untyped_waiter(
         &self,
         peer: &PublicKey,
@@ -1211,11 +1223,17 @@ impl UploadRegistry {
         let Some(entry) = map.get_mut(&(*peer, *id)) else {
             return false;
         };
-        if !entry.unclassified_untyped || entry.unclassified_revision != expected_rev {
-            return false;
+        if entry.unclassified_untyped && entry.unclassified_revision == expected_rev {
+            entry.unclassified_waiters = entry.unclassified_waiters.saturating_sub(1);
+            return entry.unclassified_waiters == 0;
         }
-        entry.unclassified_waiters = entry.unclassified_waiters.saturating_sub(1);
-        entry.unclassified_waiters == 0
+        if entry
+            .classified_from_unclassified
+            .is_some_and(|(rev, _)| rev == expected_rev)
+        {
+            entry.classified_released_waiters = entry.classified_released_waiters.saturating_add(1);
+        }
+        false
     }
 
     pub(super) fn has_unclassified_untyped_cancel(&self, peer: &PublicKey, id: &[u8; 16]) -> bool {
@@ -1251,6 +1269,7 @@ impl UploadRegistry {
             entry.unclassified_revision = 0;
             entry.unclassified_waiters = 0;
             entry.classified_from_unclassified = Some((rev, non_waiting));
+            entry.classified_released_waiters = 0;
             if non_waiting {
                 if !entry.non_waiting {
                     entry.non_waiting = true;
@@ -1263,6 +1282,48 @@ impl UploadRegistry {
                     .remove(&(*peer, *id));
             }
         }
+    }
+
+    pub(super) fn clear_unclassified_untyped_keep_confirmed(
+        &self,
+        peer: &PublicKey,
+        id: &[u8; 16],
+    ) {
+        let mut map = self.pending_cancellations.borrow_mut();
+        if let Some(entry) = map.get_mut(&(*peer, *id)) {
+            entry.unclassified_untyped = false;
+            entry.unclassified_revision = 0;
+            entry.unclassified_waiters = 0;
+            entry.classified_released_waiters = 0;
+            if !entry.waiting && !entry.non_waiting {
+                map.remove(&(*peer, *id));
+            }
+        }
+    }
+
+    pub(super) fn record_unclassified_redirect(
+        &self,
+        peer: PublicKey,
+        alias_id: [u8; 16],
+        rev: u64,
+        target_id: [u8; 16],
+        target_non_waiting: bool,
+    ) {
+        self.unclassified_redirects
+            .borrow_mut()
+            .insert((peer, alias_id, rev), (target_id, target_non_waiting));
+    }
+
+    pub(super) fn unclassified_redirect(
+        &self,
+        peer: &PublicKey,
+        alias_id: &[u8; 16],
+        rev: u64,
+    ) -> Option<([u8; 16], bool)> {
+        self.unclassified_redirects
+            .borrow()
+            .get(&(*peer, *alias_id, rev))
+            .copied()
     }
 
     pub(super) fn classified_from_unclassified_revision(
@@ -1337,8 +1398,24 @@ impl UploadRegistry {
             return;
         }
         let mut map = self.pending_cancellations.borrow_mut();
+        let snapshot_rev = snapshot
+            .entry
+            .as_ref()
+            .filter(|e| e.unclassified_untyped)
+            .map(|e| e.unclassified_revision);
+        let released = map
+            .get(&(*peer, *id))
+            .filter(|e| {
+                e.classified_from_unclassified
+                    .is_some_and(|(rev, _)| Some(rev) == snapshot_rev)
+            })
+            .map_or(0, |e| e.classified_released_waiters);
         match snapshot.entry {
-            Some(entry) => {
+            Some(mut entry) => {
+                if entry.unclassified_untyped && released > 0 {
+                    entry.unclassified_waiters =
+                        entry.unclassified_waiters.saturating_sub(released);
+                }
                 map.insert((*peer, *id), entry);
             }
             None => {
@@ -1530,6 +1607,9 @@ impl UploadRegistry {
         self.pending_cancellations
             .borrow_mut()
             .remove(&(*peer, *id));
+        self.unclassified_redirects
+            .borrow_mut()
+            .retain(|(p, _, _), (target_id, _)| !(p == peer && target_id == id));
     }
 
     pub(super) fn remove_waiting_pending_cancel(&self, peer: &PublicKey, id: &[u8; 16]) {
@@ -1542,6 +1622,7 @@ impl UploadRegistry {
             entry.unclassified_waiters = 0;
             if matches!(entry.classified_from_unclassified, Some((_, false))) {
                 entry.classified_from_unclassified = None;
+                entry.classified_released_waiters = 0;
             }
             entry.had_shared_file = false;
             entry.had_file_slots.clear();
@@ -1549,6 +1630,10 @@ impl UploadRegistry {
                 map.remove(&(*peer, *id));
             }
         }
+        drop(map);
+        self.unclassified_redirects
+            .borrow_mut()
+            .retain(|(p, _, _), (target_id, is_nw)| !(p == peer && target_id == id && !*is_nw));
     }
 
     pub(super) fn remove_non_waiting_pending_cancel(&self, peer: &PublicKey, id: &[u8; 16]) {
@@ -1557,6 +1642,7 @@ impl UploadRegistry {
             entry.non_waiting = false;
             if matches!(entry.classified_from_unclassified, Some((_, true))) {
                 entry.classified_from_unclassified = None;
+                entry.classified_released_waiters = 0;
             }
             if !entry.waiting {
                 entry.unclassified_untyped = false;
@@ -1565,6 +1651,10 @@ impl UploadRegistry {
                 map.remove(&(*peer, *id));
             }
         }
+        drop(map);
+        self.unclassified_redirects
+            .borrow_mut()
+            .retain(|(p, _, _), (target_id, is_nw)| !(p == peer && target_id == id && *is_nw));
     }
 
     pub(super) fn has_pending_cancel(&self, peer: &PublicKey, id: &[u8; 16]) -> bool {
@@ -1577,6 +1667,9 @@ impl UploadRegistry {
         self.pending_cancellations
             .borrow_mut()
             .retain(|(p, _), _| p != peer);
+        self.unclassified_redirects
+            .borrow_mut()
+            .retain(|(p, _, _), _| p != peer);
     }
 
     pub(super) fn pending_cancels_for_peer(&self, peer: &PublicKey) -> Vec<[u8; 16]> {
@@ -1600,7 +1693,18 @@ impl UploadRegistry {
             .borrow_mut()
             .entry(id)
             .or_default()
-            .insert(peer);
+            .insert(Some(peer));
+    }
+
+    /// Record peerless global completion for `id` (`R79-P2-1`) so `is_server_completed(&id)` stays
+    /// `true` for surviving cross-peer siblings or conditional tag-25 deletes without pinning a
+    /// retired dead peer in `is_server_completed_for_peer`.
+    pub(super) fn mark_server_completed_peerless(&self, id: [u8; 16]) {
+        self.server_completed
+            .borrow_mut()
+            .entry(id)
+            .or_default()
+            .insert(None);
     }
 
     pub(super) fn is_server_completed(&self, id: &[u8; 16]) -> bool {
@@ -1614,7 +1718,7 @@ impl UploadRegistry {
         self.server_completed
             .borrow()
             .get(id)
-            .is_some_and(|peers| peers.contains(peer))
+            .is_some_and(|peers| peers.contains(&Some(*peer)))
     }
 
     pub(super) fn clear_server_completed(&self, id: &[u8; 16]) {
@@ -1624,23 +1728,27 @@ impl UploadRegistry {
     pub(super) fn clear_server_completed_for_peer(&self, peer: &PublicKey, id: &[u8; 16]) {
         let mut map = self.server_completed.borrow_mut();
         if let Some(peers) = map.get_mut(id) {
-            peers.remove(peer);
+            peers.remove(&Some(*peer));
             if peers.is_empty() {
                 map.remove(id);
             }
         }
     }
 
-    /// Retain only peers matching `keep` in `server_completed[id]`, removing the key once empty
-    /// (`R56-P2-4`, `R73-P2-2`).
+    /// Retain only peers matching `keep` (and optional peerless `None` when `keep_peerless`) in
+    /// `server_completed[id]`, removing the key once empty (`R56-P2-4`, `R73-P2-2`, `R79-P2-1`).
     pub(super) fn retain_server_completed_peers(
         &self,
         id: &[u8; 16],
+        keep_peerless: bool,
         mut keep: impl FnMut(&PublicKey) -> bool,
     ) {
         let mut map = self.server_completed.borrow_mut();
         if let Some(peers) = map.get_mut(id) {
-            peers.retain(|p| keep(p));
+            peers.retain(|entry| match entry {
+                Some(p) => keep(p),
+                None => keep_peerless,
+            });
             if peers.is_empty() {
                 map.remove(id);
             }
@@ -1651,7 +1759,7 @@ impl UploadRegistry {
         self.server_completed
             .borrow()
             .iter()
-            .filter_map(|(id, peers)| peers.contains(peer).then_some(*id))
+            .filter_map(|(id, peers)| peers.contains(&Some(*peer)).then_some(*id))
             .collect()
     }
 
@@ -2546,6 +2654,7 @@ impl UploadRegistry {
         self.cancelled_waiting_slots.borrow_mut().clear();
         self.cancelled_held_slots.borrow_mut().clear();
         self.active_started_cancels.borrow_mut().clear();
+        self.unclassified_redirects.borrow_mut().clear();
     }
 
     #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -2761,7 +2870,7 @@ pub(super) fn record_confirmed_deleted_in(
     confirmed_deleted_ids: &RefCell<HashSet<[u8; 16]>>,
     _cancelled: &RefCell<HashSet<[u8; 16]>>,
     paused_for_sign_in: &RefCell<Vec<(PublicKey, [u8; 16])>>,
-    server_completed: &RefCell<HashMap<[u8; 16], HashSet<PublicKey>>>,
+    server_completed: &RefCell<HashMap<[u8; 16], HashSet<Option<PublicKey>>>>,
     pending_server_deletes: &RefCell<HashMap<(PublicKey, [u8; 16]), ServerDeleteJob>>,
     id: [u8; 16],
 ) {

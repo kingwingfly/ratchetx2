@@ -1835,7 +1835,21 @@ impl<V: VaultStore> Engine<V> {
                                                     || u64::from(pending.uploaded) >= total_chunks
                                                     || kept >= total_chunks
                                                 {
-                                                    if has_unconfirmed_durable_delete {
+                                                    let keep_for_cancel = !self
+                                                        .uploads
+                                                        .is_confirmed_deleted(&att_id)
+                                                        && (self.is_started_cancelled_for_contact(
+                                                            inner, peer, &att_id,
+                                                        ) || self
+                                                            .has_active_in_memory_relay_cancel_for_upload(
+                                                                inner, peer, &att_id,
+                                                            ));
+                                                    if has_unconfirmed_durable_delete
+                                                        || keep_for_cancel
+                                                    {
+                                                        if keep_for_cancel {
+                                                            self.uploads.set_restore_needed(true);
+                                                        }
                                                         completed_upload_preserved_for_tag25 = true;
                                                         first_dispatch_needs_file = false;
                                                     } else {
@@ -2010,7 +2024,20 @@ impl<V: VaultStore> Engine<V> {
                                                 }
                                             };
                                             if is_complete {
-                                                if has_unconfirmed_durable_delete {
+                                                let keep_for_cancel = !self
+                                                    .uploads
+                                                    .is_confirmed_deleted(&att_id)
+                                                    && (self.is_started_cancelled_for_contact(
+                                                        inner, peer, &att_id,
+                                                    ) || self
+                                                        .has_active_in_memory_relay_cancel_for_upload(
+                                                            inner, peer, &att_id,
+                                                        ));
+                                                if has_unconfirmed_durable_delete || keep_for_cancel
+                                                {
+                                                    if keep_for_cancel {
+                                                        self.uploads.set_restore_needed(true);
+                                                    }
                                                     completed_upload_preserved_for_tag25 = true;
                                                     first_dispatch_needs_file = false;
                                                 } else {
@@ -5583,9 +5610,13 @@ impl<V: VaultStore> Engine<V> {
                 } else {
                     self.uploads.mark_peer_cancelled(*peer, id);
                 }
-                if !(has_cross_peer_live || inner.has_conditional_attachment_delete(&id)) {
-                    self.retire_server_completed_for_peer(inner, peer, &id, u64::MAX);
-                }
+                self.retire_server_completed_for_peer_with_preserve(
+                    inner,
+                    peer,
+                    &id,
+                    u64::MAX,
+                    has_cross_peer_live,
+                );
                 self.uploads.clear_paused_for_sign_in(peer, &id);
                 self.ui.uploads.update(|uploads| {
                     uploads.retain(|u| {
@@ -6704,6 +6735,37 @@ impl<V: VaultStore> Engine<V> {
         ),
         String,
     > {
+        self.fail_waiting_with_cleanup_matching_with_role_and_status(
+            inner,
+            peer,
+            index,
+            require_awaits_upload,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub(super) async fn fail_waiting_with_cleanup_matching_with_role_and_status(
+        &self,
+        inner: &mut Inner<V>,
+        peer: &PublicKey,
+        index: u64,
+        require_awaits_upload: Option<bool>,
+        require_attachment: bool,
+    ) -> Result<
+        (
+            bool,
+            Vec<(u64, HistoryEntry)>,
+            Vec<u64>,
+            Vec<(u64, HistoryEntry)>,
+            Vec<[u8; 16]>,
+            Vec<[u8; 16]>,
+            BTreeMap<u64, [u8; 16]>,
+            BTreeMap<u64, Vec<[u8; 16]>>,
+        ),
+        String,
+    > {
         let (
             removed_row,
             changed,
@@ -6718,10 +6780,10 @@ impl<V: VaultStore> Engine<V> {
                 let contact = inner
                     .contact(peer)
                     .ok_or_else(|| "no such chat".to_string())?;
-                // R48-P2-11 + R49-P2-3: Retire ONLY the single targeted outbox row at `index`
-                // (honoring `require_awaits_upload` and preferring undispatched rows over
-                // colliding siblings sharing `index`), and only delete `OutgoingRecord` when no
-                // other outbox row remains at `index`.
+                // R48-P2-11 + R49-P2-3 + R79-P2-3: Retire ONLY the single targeted outbox row at
+                // `index` (honoring `require_awaits_upload` and `require_attachment`, preferring
+                // undispatched rows over colliding siblings sharing `index`), and only delete
+                // `OutgoingRecord` when no other outbox row remains at `index`.
                 let match_pos = match require_awaits_upload {
                     Some(want_awaits) => contact
                         .state
@@ -6732,28 +6794,33 @@ impl<V: VaultStore> Engine<V> {
                                 && !o.dispatched
                                 && o.awaits_upload == want_awaits
                                 && (!want_awaits || !o.non_attachment)
+                                && (!require_attachment || !o.non_attachment)
                         })
                         .or_else(|| {
                             contact.state.outbox.iter().position(|o| {
                                 o.history_index == index
                                     && o.awaits_upload == want_awaits
                                     && (!want_awaits || !o.non_attachment)
+                                    && (!require_attachment || !o.non_attachment)
                             })
                         }),
                     None => contact
                         .state
                         .outbox
                         .iter()
-                        .position(|o| o.history_index == index && !o.dispatched)
+                        .position(|o| {
+                            o.history_index == index
+                                && !o.dispatched
+                                && (!require_attachment || !o.non_attachment)
+                        })
                         .or_else(|| {
-                            contact
-                                .state
-                                .outbox
-                                .iter()
-                                .position(|o| o.history_index == index)
+                            contact.state.outbox.iter().position(|o| {
+                                o.history_index == index
+                                    && (!require_attachment || !o.non_attachment)
+                            })
                         }),
                 };
-                if require_awaits_upload.is_some() && match_pos.is_none() {
+                if (require_awaits_upload.is_some() || require_attachment) && match_pos.is_none() {
                     return Ok::<_, String>((
                         false,
                         Vec::new(),
@@ -10957,9 +11024,13 @@ impl<V: VaultStore> Engine<V> {
                 } else {
                     self.uploads.mark_peer_cancelled(*peer, att_id);
                 }
-                if !(cross_peer_live || inner.has_conditional_attachment_delete(&att_id)) {
-                    self.retire_server_completed_for_peer(inner, peer, &att_id, u64::MAX);
-                }
+                self.retire_server_completed_for_peer_with_preserve(
+                    inner,
+                    peer,
+                    &att_id,
+                    u64::MAX,
+                    cross_peer_live,
+                );
                 self.uploads.clear_paused_for_sign_in(peer, &att_id);
                 self.ui.uploads.update(|uploads| {
                     uploads.retain(|u| {
