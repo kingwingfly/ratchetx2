@@ -133,13 +133,11 @@ pub const GREETING_DELIVERY_UNSENT: u32 = 1;
 pub const GREETING_DELIVERY_UNCERTAIN: u32 = 2;
 pub const GREETING_DELIVERY_CONFIRMED: u32 = 3;
 
-/// Explicit upload lifecycle state stored in [`PendingUpload::upload_state`].
-/// Waiting for server sign-in under a client-generated placeholder ID.
-pub const UPLOAD_STATE_WAITING: u32 = 1;
-/// Started on the server, awaiting chat announcement.
-pub const UPLOAD_STATE_STARTED: u32 = 2;
-/// Started on the server and durably announced in chat history/outbox.
-pub const UPLOAD_STATE_ANNOUNCED: u32 = 3;
+/// Explicit upload lifecycle phase stored in [`PendingUpload::phase`] and [`UploadCheckpoint::phase`].
+/// Waiting for server sign-in before `StartUpload` allocates a relay blob.
+pub const UPLOAD_PHASE_WAITING: u32 = 1;
+/// Started on the server AND durably announced in chat history/outbox in one atomic transaction.
+pub const UPLOAD_PHASE_UPLOADING: u32 = 2;
 
 /// Three HKDF-SHA256 subkeys derived from `(vault_id, root_key)` (96 bytes in RAM, zeroized on drop).
 #[derive(Zeroize, ZeroizeOnDrop)]
@@ -994,48 +992,40 @@ pub struct AppState {
     pub pending_attachment_deletes: Vec<PendingAttachmentDelete>,
 }
 
-/// Durable pending relay attachment deletion stored in [`AppState`] (`R38-P2-4`).
-#[derive(Clone, PartialEq, Eq, prost::Message)]
+/// Durable pending relay attachment deletion stored in [`AppState`].
+///
+/// Every cancelled upload, failed undispatched attachment, deleted-chat incomplete upload, or
+/// explicit "Delete from server" action stages one row here atomically with its local state
+/// transition and drains it through the single `drain_pending_deletes` pass.
+#[derive(Clone, PartialEq, Eq, Hash, prost::Message)]
 #[prost(skip_debug)]
 pub struct PendingAttachmentDelete {
-    /// 16-byte attachment ID.
+    /// 16-byte relay attachment ID.
     #[prost(bytes = "vec", tag = "1")]
     pub id: Vec<u8>,
-    /// 32-byte attachment encryption/delete key.
+    /// 32-byte attachment encryption/delete key (empty if unavailable).
     #[prost(bytes = "vec", tag = "2")]
     pub key: Vec<u8>,
-    /// 32-byte live contact peer public key.
+    /// 32-byte live contact peer public key, or empty once detached on chat deletion.
     #[prost(bytes = "vec", tag = "3")]
     pub peer: Vec<u8>,
-    /// Conversation generation of `peer` when staged (`0` if unknown).
+    /// Conversation generation of `peer` when staged (`0` when peerless/detached).
     #[prost(uint64, tag = "4")]
     pub conversation_gen: u64,
     /// Optional history entry index for marking `entry.gone = true` once relay deletion confirms.
     #[prost(uint64, optional, tag = "5")]
     pub history_index: Option<u64>,
-    /// Additional distinct 32-byte candidate delete keys preserved across restaging so a bad key
-    /// never overwrites an existing working credential (`R41-P2-8`).
-    #[prost(bytes = "vec", repeated, tag = "6")]
-    pub extra_keys: Vec<Vec<u8>>,
-    /// Optional 16-byte relay upload token preserved for durable `CancelUpload` cleanup when an
-    /// incomplete upload is cancelled before relay confirmation (`R42-P2-11`).
+    /// Optional 16-byte relay upload token preserved for active upload cancellation.
     #[prost(bytes = "vec", tag = "7")]
     pub upload_token: Vec<u8>,
-    /// Additional distinct 16-byte relay upload tokens preserved across restaging so a stale
-    /// upload token never discards a working upload token (`R44-P2-11`).
-    #[prost(bytes = "vec", repeated, tag = "8")]
-    pub extra_upload_tokens: Vec<Vec<u8>>,
-    /// When `true`, only delete/cancel the attachment on the relay if its upload is still
-    /// incomplete (used when forgetting a chat with an already-announced upload so reloading
-    /// offline still cleans up unfinished uploads without deleting an already-completed blob
-    /// the peer can download, `R49-P2-1`).
+    /// When `true`, only delete the attachment on the relay if its upload is still incomplete
+    /// (used when forgetting a chat with an already-dispatched upload so completed blobs remain
+    /// downloadable by the peer).
     #[prost(bool, tag = "9")]
     pub only_if_incomplete: bool,
-    /// When `true`, all relay delete credentials were permanently `Protocol`-refused and only
-    /// atomic local erasure of `PendingUpload` + this marker remains (`R63-P1-2`), preventing
-    /// reload resurrection without repeating refused RPCs.
-    #[prost(bool, tag = "10")]
-    pub forget_only: bool,
+    /// Server expiry timestamp in Unix ms (`0` if unknown).
+    #[prost(uint64, tag = "11")]
+    pub expires: u64,
 }
 
 impl fmt::Debug for PendingAttachmentDelete {
@@ -1043,14 +1033,12 @@ impl fmt::Debug for PendingAttachmentDelete {
         f.debug_struct("PendingAttachmentDelete")
             .field("id_len", &self.id.len())
             .field("key", &"<redacted>")
-            .field("extra_keys_len", &self.extra_keys.len())
             .field("upload_token", &"<redacted>")
-            .field("extra_upload_tokens_len", &self.extra_upload_tokens.len())
             .field("peer_len", &self.peer.len())
             .field("conversation_gen", &self.conversation_gen)
             .field("history_index", &self.history_index)
             .field("only_if_incomplete", &self.only_if_incomplete)
-            .field("forget_only", &self.forget_only)
+            .field("expires", &self.expires)
             .finish()
     }
 }
@@ -1058,13 +1046,7 @@ impl fmt::Debug for PendingAttachmentDelete {
 impl PendingAttachmentDelete {
     pub fn zeroize_secrets(&mut self) {
         self.key.zeroize();
-        for k in &mut self.extra_keys {
-            k.zeroize();
-        }
         self.upload_token.zeroize();
-        for tok in &mut self.extra_upload_tokens {
-            tok.zeroize();
-        }
     }
 }
 
@@ -1077,7 +1059,7 @@ impl Drop for PendingAttachmentDelete {
 impl ZeroizeOnDrop for PendingAttachmentDelete {}
 
 /// Persisted per-suite fallback OPK probe cooldown deadline (`R13-P2-4`).
-#[derive(Clone, PartialEq, Eq, prost::Message)]
+#[derive(Clone, PartialEq, Eq, Hash, prost::Message)]
 pub struct PqSuiteCooldown {
     #[prost(uint32, tag = "1")]
     pub suite: u32,
@@ -1108,12 +1090,13 @@ impl AppState {
 }
 
 /// Compact upload watermark and commit revision authenticated inside `STATE`.
-#[derive(Clone, PartialEq, Eq, prost::Message)]
+#[derive(Clone, PartialEq, Eq, Hash, prost::Message)]
 pub struct UploadCheckpoint {
     #[prost(bytes = "vec", tag = "1")]
     pub peer: Vec<u8>,
+    /// Immutable 16-byte client attempt ID (primary key of the upload record in IndexedDB).
     #[prost(bytes = "vec", tag = "2")]
-    pub id: Vec<u8>,
+    pub attempt_id: Vec<u8>,
     #[prost(uint32, tag = "3")]
     pub uploaded: u32,
     #[prost(uint32, tag = "4")]
@@ -1122,57 +1105,62 @@ pub struct UploadCheckpoint {
     pub prefix_hash: Vec<u8>,
     #[prost(bytes = "vec", tag = "6")]
     pub sealed_chunk_hash: Vec<u8>,
+    /// Explicit upload lifecycle phase (`UPLOAD_PHASE_WAITING` or `UPLOAD_PHASE_UPLOADING`).
     #[prost(uint32, tag = "7")]
-    pub upload_state: u32,
+    pub phase: u32,
     #[prost(uint64, tag = "8")]
     pub revision: u64,
     #[prost(uint64, tag = "9")]
     pub history_index: u64,
+    /// 16-byte relay-assigned attachment ID (empty while `UPLOAD_PHASE_WAITING`).
+    #[prost(bytes = "vec", tag = "10")]
+    pub relay_id: Vec<u8>,
+    /// Conversation generation of `peer` bound when this upload was created.
+    #[prost(uint64, tag = "11")]
+    pub conversation_gen: u64,
 }
 
 impl UploadCheckpoint {
     fn from_upload(peer: &PublicKey, upload: &PendingUpload, revision: u64) -> Self {
         Self {
             peer: peer.to_vec(),
-            id: upload.id.clone(),
+            attempt_id: upload.attempt_id.clone(),
             uploaded: upload.uploaded,
             encrypted: upload.encrypted,
             prefix_hash: upload.prefix_hash.clone(),
             sealed_chunk_hash: upload.sealed_chunk_hash.clone(),
-            upload_state: upload.upload_state,
+            phase: upload.phase,
             revision,
             history_index: upload.history_index,
+            relay_id: upload.relay_id.clone(),
+            conversation_gen: upload.conversation_gen,
         }
     }
 
-    /// Whether this checkpoint affirmatively proves the upload reached `STARTED`/`ANNOUNCED`
-    /// (including legacy `upload_state == 0` checkpoints carrying chunk progress or verified chunk
-    /// hashes, `R72-P1-2`).
-    pub fn has_started_state(&self) -> bool {
-        matches!(
-            self.upload_state,
-            UPLOAD_STATE_STARTED | UPLOAD_STATE_ANNOUNCED
-        ) || (self.upload_state == 0
-            && (self.uploaded > 0
-                || self.encrypted > 0
-                || !self.prefix_hash.is_empty()
-                || !self.sealed_chunk_hash.is_empty()))
+    pub fn is_uploading(&self) -> bool {
+        self.phase == UPLOAD_PHASE_UPLOADING
+    }
+
+    pub fn is_waiting(&self) -> bool {
+        self.phase == UPLOAD_PHASE_WAITING
     }
 
     fn matches(&self, peer: &PublicKey, upload: &PendingUpload) -> bool {
         self.peer.as_slice() == peer.as_slice()
-            && self.id == upload.id
+            && self.attempt_id == upload.attempt_id
             && self.uploaded == upload.uploaded
             && self.encrypted == upload.encrypted
             && self.prefix_hash == upload.prefix_hash
             && self.sealed_chunk_hash == upload.sealed_chunk_hash
-            && self.upload_state == upload.upload_state
+            && self.phase == upload.phase
             && self.history_index == upload.history_index
+            && self.relay_id == upload.relay_id
+            && self.conversation_gen == upload.conversation_gen
     }
 }
 
 /// Structured authenticated revision binding for an active outbox record `(peer, index)`.
-#[derive(Clone, PartialEq, Eq, prost::Message)]
+#[derive(Clone, PartialEq, Eq, Hash, prost::Message)]
 pub struct OutboxRevision {
     #[prost(bytes = "vec", tag = "1")]
     pub peer: Vec<u8>,
@@ -1183,7 +1171,7 @@ pub struct OutboxRevision {
 }
 
 /// Compact per-peer storage index authenticated inside `STATE`.
-#[derive(Clone, PartialEq, Eq, prost::Message)]
+#[derive(Clone, PartialEq, Eq, Hash, prost::Message)]
 pub struct PeerStorageIndex {
     #[prost(bytes = "vec", tag = "1")]
     pub peer: Vec<u8>,
@@ -1203,7 +1191,7 @@ pub struct PeerStorageIndex {
 }
 
 /// Bitmap tracking which chunk indices of attachment `id` are cached locally in IndexedDB.
-#[derive(Clone, PartialEq, Eq, prost::Message)]
+#[derive(Clone, PartialEq, Eq, Hash, prost::Message)]
 pub struct AttachmentChunks {
     #[prost(bytes = "vec", tag = "1")]
     pub id: Vec<u8>,
@@ -1255,7 +1243,7 @@ impl AttachmentChunks {
 }
 
 /// Pending mailbox write-token revocation staged on chat deletion and flushed on sync.
-#[derive(Clone, PartialEq, Eq, prost::Message)]
+#[derive(Clone, PartialEq, Eq, Hash, prost::Message)]
 pub struct PendingRevoke {
     #[prost(bytes = "vec", tag = "1")]
     pub peer_slot_id: Vec<u8>,
@@ -1340,7 +1328,7 @@ pub fn open_deferred(record_key: &[u8; 32], epoch: u64, sealed: &[u8]) -> Result
 
 /// Saved per-contact security/approval flags cleared during a pending `PqConfig` edit so a
 /// definitive server refusal restores them even across a page reload.
-#[derive(Clone, PartialEq, Eq, prost::Message)]
+#[derive(Clone, PartialEq, Eq, Hash, prost::Message)]
 pub struct PendingPqContactFlag {
     #[prost(bytes = "vec", tag = "1")]
     pub peer: Vec<u8>,
@@ -1556,7 +1544,7 @@ pub struct ContactState {
 }
 
 /// Tombstone for an attachment confirmed deleted or missing on the server (`R22-P3-4`).
-#[derive(Clone, PartialEq, Eq, prost::Message)]
+#[derive(Clone, PartialEq, Eq, Hash, prost::Message)]
 pub struct DeletedAttachment {
     /// 16-byte attachment ID.
     #[prost(bytes = "vec", tag = "1")]
@@ -1567,7 +1555,7 @@ pub struct DeletedAttachment {
 }
 
 /// Persisted structured preview of the most recent message in a chat.
-#[derive(Clone, PartialEq, Eq, prost::Message)]
+#[derive(Clone, PartialEq, Eq, Hash, prost::Message)]
 pub struct LastMessageRecord {
     #[prost(enumeration = "LastMessageKind", tag = "1")]
     pub kind: i32,
@@ -1663,15 +1651,18 @@ pub struct Awaiting {
     pub content_digest: Vec<u8>,
 }
 
-/// An attachment being uploaded, kept so that the upload can go on after the page goes, with
-/// the file chosen again: from `uploaded`, once the file still has the hash it had.
+/// An attachment being uploaded, keyed by its immutable client `attempt_id` so promoting from
+/// `UPLOAD_PHASE_WAITING` to `UPLOAD_PHASE_UPLOADING` updates the exact same record in place.
 #[derive(Clone, PartialEq, prost::Message)]
 #[prost(skip_debug)]
 pub struct PendingUpload {
+    /// Immutable 16-byte client attempt ID (primary key in IndexedDB and `UploadView`).
     #[prost(bytes = "vec", tag = "1")]
-    pub id: Vec<u8>,
+    pub attempt_id: Vec<u8>,
+    /// 16-byte relay upload token (empty while `UPLOAD_PHASE_WAITING`).
     #[prost(bytes = "vec", tag = "2")]
     pub token: Vec<u8>,
+    /// 32-byte attachment encryption key (empty while `UPLOAD_PHASE_WAITING`).
     #[prost(bytes = "vec", tag = "3")]
     pub key: Vec<u8>,
     #[prost(string, tag = "4")]
@@ -1689,60 +1680,42 @@ pub struct PendingUpload {
     /// SHA-256 of the file's first `encrypted` chunks.
     #[prost(bytes = "vec", tag = "9")]
     pub prefix_hash: Vec<u8>,
-    /// The attachment was sent to the chat, which downloads it as it is uploaded.
-    #[prost(bool, tag = "10")]
-    pub announced: bool,
-    /// The history entry of its message, while its upload has not started.
+    /// History entry index owned by this upload in the chat with `peer`.
     #[prost(uint64, tag = "12")]
     pub history_index: u64,
     /// When the server deletes it, in milliseconds since the Unix epoch; 0 if it did not say.
     #[prost(uint64, tag = "13")]
     pub expires: u64,
-    /// Explicit upload lifecycle state (`UPLOAD_STATE_*`).
+    /// Explicit upload lifecycle phase (`UPLOAD_PHASE_WAITING` or `UPLOAD_PHASE_UPLOADING`).
     #[prost(uint32, tag = "14")]
-    pub upload_state: u32,
+    pub phase: u32,
     /// SHA-256 of chunk `uploaded` persisted before encrypting it (`encrypted == uploaded + 1`),
     /// passed to `Upload::resume_with_digests` so resumed uploads verify exact plaintext identity.
     #[prost(bytes = "vec", tag = "15")]
     pub sealed_chunk_hash: Vec<u8>,
+    /// 16-byte relay-assigned attachment ID (empty while `UPLOAD_PHASE_WAITING`).
+    #[prost(bytes = "vec", tag = "16")]
+    pub relay_id: Vec<u8>,
+    /// Conversation generation of `peer` bound at upload creation.
+    #[prost(uint64, tag = "17")]
+    pub conversation_gen: u64,
 }
 
 impl PendingUpload {
-    /// Whether its upload lifecycle state reached `STARTED` or `ANNOUNCED` (even if its upload
-    /// token was later emptied or corrupted, `R22-P2-9`, or on a legacy `upload_state == 0` record
-    /// that already carries authenticated server credentials / announcement / chunk progress,
-    /// `R71-P1-2`).
-    pub fn has_started_state(&self) -> bool {
-        matches!(
-            self.upload_state,
-            UPLOAD_STATE_STARTED | UPLOAD_STATE_ANNOUNCED
-        ) || (self.upload_state == 0
-            && (!self.token.is_empty()
-                || !self.key.is_empty()
-                || self.announced
-                || self.encrypted > 0
-                || self.uploaded > 0
-                || !self.prefix_hash.is_empty()
-                || !self.sealed_chunk_hash.is_empty()))
+    pub fn is_waiting(&self) -> bool {
+        self.phase == UPLOAD_PHASE_WAITING
     }
 
-    /// Whether its upload lifecycle state reached `ANNOUNCED` (even if its upload token was later
-    /// emptied or corrupted, `R22-P2-9`, or on a legacy `upload_state == 0` record with
-    /// `announced == true`, `R71-P1-2`).
-    pub fn has_announced_state(&self) -> bool {
-        self.upload_state == UPLOAD_STATE_ANNOUNCED || (self.upload_state == 0 && self.announced)
+    pub fn is_uploading(&self) -> bool {
+        self.phase == UPLOAD_PHASE_UPLOADING
     }
 
-    /// Whether its upload started, so that the server has it, under its ID.
-    #[cfg(test)]
-    pub fn started(&self) -> bool {
-        self.has_started_state() && !self.token.is_empty()
+    pub fn attempt_id_array(&self) -> Option<[u8; 16]> {
+        self.attempt_id.as_slice().try_into().ok()
     }
 
-    /// Whether the server-assigned attachment pointer has been durably announced in chat history.
-    #[cfg(test)]
-    pub fn is_announced(&self) -> bool {
-        self.has_announced_state() && !self.token.is_empty()
+    pub fn relay_id_array(&self) -> Option<[u8; 16]> {
+        self.relay_id.as_slice().try_into().ok()
     }
 
     fn clear_secrets(&mut self) {
@@ -1812,6 +1785,10 @@ pub struct Outgoing {
     /// discarding a valid attachment (`R43-P2-7`).
     #[prost(uint64, optional, tag = "11")]
     pub attachment_expires: Option<u64>,
+    /// Immutable 16-byte client upload `attempt_id` linking this outbox row directly to its
+    /// [`PendingUpload`] (present for both `WaitingSignIn` and `Uploading` attachment rows).
+    #[prost(bytes = "vec", tag = "12")]
+    pub upload_attempt_id: Vec<u8>,
 }
 
 /// What a message not pushed yet is: its content, encrypted just before it goes.
@@ -2096,21 +2073,51 @@ fn history_bounds(history_len: u64, limit: u64) -> Option<(u64, u64)> {
     Some((first, last))
 }
 
+/// Mutation to apply to a [`PendingUpload`] inside an atomic [`Vault::commit_upload_tx`] transaction.
+pub enum UploadMutation<'a> {
+    /// Leave existing upload records untouched.
+    None,
+    /// Upsert `upload` at `(peer, upload.attempt_id)` with monotonic watermark/phase verification.
+    Upsert {
+        peer: PublicKey,
+        upload: &'a PendingUpload,
+    },
+    /// Delete the upload record and checkpoint at `(peer, attempt_id)`.
+    Delete {
+        peer: PublicKey,
+        attempt_id: [u8; 16],
+    },
+}
+
 fn upsert_upload_checkpoint(
     checkpoints: &mut Vec<UploadCheckpoint>,
     peer: &PublicKey,
     upload: &PendingUpload,
     revision: u64,
 ) -> Result<()> {
+    if !matches!(upload.phase, UPLOAD_PHASE_WAITING | UPLOAD_PHASE_UPLOADING) {
+        return Err(Error::Corrupt(format!(
+            "invalid upload phase {}",
+            upload.phase
+        )));
+    }
+    if upload.attempt_id.len() != 16 {
+        return Err(Error::Corrupt("upload attempt_id must be 16 bytes".into()));
+    }
     let cp = UploadCheckpoint::from_upload(peer, upload, revision);
     if let Some(existing) = checkpoints
         .iter_mut()
-        .find(|c| c.peer.as_slice() == peer.as_slice() && c.id == upload.id)
+        .find(|c| c.peer.as_slice() == peer.as_slice() && c.attempt_id == upload.attempt_id)
     {
-        // R35-P1-1: Never allow a racing or stale save to roll back an upload's durable
-        // encryption or upload watermark, which could otherwise permit AES-GCM nonce reuse after
-        // reload.
-        if upload.encrypted < existing.encrypted || upload.uploaded < existing.uploaded {
+        // Never allow a racing or stale save to roll back an upload's phase, encryption, or upload
+        // watermark, or alter its immutable conversation_gen / relay_id once assigned.
+        if upload.phase < existing.phase
+            || upload.encrypted < existing.encrypted
+            || upload.uploaded < existing.uploaded
+            || (existing.conversation_gen != 0
+                && upload.conversation_gen != existing.conversation_gen)
+            || (!existing.relay_id.is_empty() && upload.relay_id != existing.relay_id)
+        {
             return Err(Error::Corrupt(
                 "refused to roll back upload encryption checkpoint".into(),
             ));
@@ -2127,12 +2134,14 @@ mod upload_checkpoint_monotonic_tests {
     use super::*;
 
     #[test]
-    fn upsert_upload_checkpoint_rejects_encrypted_or_uploaded_rollback() {
+    fn upsert_upload_checkpoint_rejects_encrypted_or_uploaded_or_phase_rollback() {
         let peer = PublicKey::from([0x11u8; 32]);
         let mut checkpoints = Vec::new();
         let mut upload = PendingUpload::default();
-        upload.id = vec![0x22u8; 16];
-        upload.upload_state = UPLOAD_STATE_ANNOUNCED;
+        upload.attempt_id = vec![0x22u8; 16];
+        upload.relay_id = vec![0x33u8; 16];
+        upload.phase = UPLOAD_PHASE_UPLOADING;
+        upload.conversation_gen = 1;
         upload.encrypted = 3;
         upload.uploaded = 2;
         upsert_upload_checkpoint(&mut checkpoints, &peer, &upload, 1).unwrap();
@@ -2164,21 +2173,36 @@ mod upload_checkpoint_monotonic_tests {
             Err(Error::Corrupt(_))
         ));
         assert_eq!(checkpoints[0].uploaded, 3);
+
+        // Rolling back `phase` (`Uploading -> Waiting`) MUST also be rejected.
+        let mut stale_phase = upload.clone();
+        stale_phase.phase = UPLOAD_PHASE_WAITING;
+        assert!(matches!(
+            upsert_upload_checkpoint(&mut checkpoints, &peer, &stale_phase, 5),
+            Err(Error::Corrupt(_))
+        ));
+        assert_eq!(checkpoints[0].phase, UPLOAD_PHASE_UPLOADING);
     }
 }
 
-fn remove_upload_checkpoint(checkpoints: &mut Vec<UploadCheckpoint>, peer: &PublicKey, id: &[u8]) {
-    checkpoints.retain(|c| !(c.peer.as_slice() == peer.as_slice() && c.id.as_slice() == id));
+fn remove_upload_checkpoint(
+    checkpoints: &mut Vec<UploadCheckpoint>,
+    peer: &PublicKey,
+    attempt_id: &[u8],
+) {
+    checkpoints.retain(|c| {
+        !(c.peer.as_slice() == peer.as_slice() && c.attempt_id.as_slice() == attempt_id)
+    });
 }
 
 fn find_upload_checkpoint<'a>(
     checkpoints: &'a [UploadCheckpoint],
     peer: &PublicKey,
-    id: &[u8],
+    attempt_id: &[u8],
 ) -> Option<&'a UploadCheckpoint> {
     checkpoints
         .iter()
-        .find(|c| c.peer.as_slice() == peer.as_slice() && c.id.as_slice() == id)
+        .find(|c| c.peer.as_slice() == peer.as_slice() && c.attempt_id.as_slice() == attempt_id)
 }
 
 fn decode_upload_with_checkpoint(
@@ -2188,7 +2212,7 @@ fn decode_upload_with_checkpoint(
     peer: &PublicKey,
     sealed: &[u8],
 ) -> Option<PendingUpload> {
-    let aad = upload_aad(peer, &cp.id, record_epoch, cp.revision);
+    let aad = upload_aad(peer, &cp.attempt_id, record_epoch, cp.revision);
     let plain = open_bytes(record_key, &aad, sealed)?;
     let upload = PendingUpload::decode(plain.as_slice()).ok()?;
     cp.matches(peer, &upload).then_some(upload)
@@ -3118,23 +3142,20 @@ impl Vault {
         })
     }
 
-    /// Keep `upload` in the chat with `peer`, replacing any previous copy, and bind its
-    /// checkpoint and commit revision into `STATE` in the same transaction.
+    /// Keep `upload` in the chat with `peer`, replacing any previous copy under `upload.attempt_id`,
+    /// and bind its checkpoint and commit revision into `STATE` in the same transaction.
     pub async fn save_upload(&self, peer: &PublicKey, upload: &PendingUpload) -> Result<()> {
-        self.write_upload(peer, &upload.id, Some(upload)).await
+        self.write_upload(peer, &upload.attempt_id, Some(upload))
+            .await
     }
 
-    /// Atomically promote a waiting sign-in upload (`old_id`) into a server-started `new_upload`
-    /// (or delete `old_id` when `new_upload` is `None`) together with the updated `state`,
-    /// `deferred`, `entries`, and `outgoing` in a single IndexedDB RW transaction.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn promote_upload<'a>(
+    /// Atomically apply an [`UploadMutation`] together with updated `state`, `deferred`,
+    /// `entries`, and `outgoing` in a single IndexedDB RW transaction with monotonic CAS.
+    pub async fn commit_upload_tx<'a>(
         &self,
         state: &AppState,
         deferred: &DeferredRecord,
-        peer: &PublicKey,
-        old_id: &[u8],
-        new_upload: Option<&PendingUpload>,
+        upload: UploadMutation<'_>,
         entries: impl IntoIterator<Item = &'a (PublicKey, u64, HistoryEntry)>,
         outgoing: impl IntoIterator<Item = &'a (PublicKey, u64, Option<OutgoingRecord>)>,
     ) -> Result<()> {
@@ -3177,18 +3198,45 @@ impl Vault {
             );
         }
         let mut next_checkpoints = self.upload_checkpoints.borrow().clone();
-        remove_upload_checkpoint(&mut next_checkpoints, peer, old_id);
-        if let Some(new_upload) = new_upload
-            && let Err(e) = upsert_upload_checkpoint(
-                &mut next_checkpoints,
-                peer,
-                new_upload,
-                next_header.revision,
-            )
-        {
-            let _ = transaction.abort();
-            return Err(e);
-        }
+        let upload_op: Option<(String, Option<Vec<u8>>)> = match upload {
+            UploadMutation::None => None,
+            UploadMutation::Upsert { peer, upload } => {
+                if let Err(e) = upsert_upload_checkpoint(
+                    &mut next_checkpoints,
+                    &peer,
+                    upload,
+                    next_header.revision,
+                ) {
+                    let _ = transaction.abort();
+                    return Err(e);
+                }
+                match self.seal_record(
+                    &upload_aad(
+                        &peer,
+                        &upload.attempt_id,
+                        self.record_epoch,
+                        next_header.revision,
+                    ),
+                    upload,
+                ) {
+                    Ok(sealed) => Some((
+                        opaque_upload_key(&self.keys.idb_mac_key, &peer, &upload.attempt_id),
+                        Some(sealed),
+                    )),
+                    Err(e) => {
+                        let _ = transaction.abort();
+                        return Err(e);
+                    }
+                }
+            }
+            UploadMutation::Delete { peer, attempt_id } => {
+                remove_upload_checkpoint(&mut next_checkpoints, &peer, &attempt_id);
+                Some((
+                    opaque_upload_key(&self.keys.idb_mac_key, &peer, &attempt_id),
+                    None,
+                ))
+            }
+        };
 
         let sealed_state = match self.prepare_state_for_commit(
             state,
@@ -3205,38 +3253,15 @@ impl Vault {
                 return Err(e);
             }
         };
-        let sealed_upload = match new_upload {
-            Some(new_upload) => match self.seal_record(
-                &upload_aad(
-                    peer,
-                    &new_upload.id,
-                    self.record_epoch,
-                    next_header.revision,
-                ),
-                new_upload,
-            ) {
-                Ok(s) => Some((
-                    opaque_upload_key(&self.keys.idb_mac_key, peer, &new_upload.id),
-                    s,
-                )),
-                Err(e) => {
-                    let _ = transaction.abort();
-                    return Err(e);
-                }
-            },
-            None => None,
-        };
-        let old_key = opaque_upload_key(&self.keys.idb_mac_key, peer, old_id);
         let write_res: Result<()> = (|| {
-            match sealed_upload {
-                Some((ref new_key, ref sealed)) => {
-                    store.put(&bytes(sealed), Some(&new_key.as_str().into()))?;
-                    if old_key != *new_key {
-                        store.delete(JsValue::from_str(&old_key))?;
+            if let Some((ref key, ref maybe_sealed)) = upload_op {
+                match maybe_sealed {
+                    Some(sealed) => {
+                        store.put(&bytes(sealed), Some(&key.as_str().into()))?;
                     }
-                }
-                None => {
-                    store.delete(JsValue::from_str(&old_key))?;
+                    None => {
+                        store.delete(JsValue::from_str(key))?;
+                    }
                 }
             }
             self.put_prepared_entries(&store, prepared_entries, &next_peer_storage)?;
@@ -3260,10 +3285,9 @@ impl Vault {
         Ok(())
     }
 
-    /// Forget the upload once cancelled or deleted from the server, removing its checkpoint from
-    /// `STATE` in the same transaction.
-    pub async fn forget_upload(&self, peer: &PublicKey, id: &[u8]) -> Result<()> {
-        self.write_upload(peer, id, None).await
+    /// Forget the upload `attempt_id`, removing its checkpoint from `STATE` in the same tx.
+    pub async fn forget_upload(&self, peer: &PublicKey, attempt_id: &[u8]) -> Result<()> {
+        self.write_upload(peer, attempt_id, None).await
     }
 
     /// Advance the revision, seal `upload` under `next.revision` (if `Some`), update
@@ -3271,10 +3295,10 @@ impl Vault {
     async fn write_upload(
         &self,
         peer: &PublicKey,
-        id: &[u8],
+        attempt_id: &[u8],
         upload: Option<&PendingUpload>,
     ) -> Result<()> {
-        let key = opaque_upload_key(&self.keys.idb_mac_key, peer, id);
+        let key = opaque_upload_key(&self.keys.idb_mac_key, peer, attempt_id);
         let (transaction, store, trusted) = self.begin_checked_rw_tx().await?;
         let write = async {
             let state_raw = store
@@ -3298,12 +3322,12 @@ impl Vault {
                 Some(pending) => {
                     upsert_upload_checkpoint(&mut next_checkpoints, peer, pending, next.revision)?;
                     Some(self.seal_record(
-                        &upload_aad(peer, &pending.id, self.record_epoch, next.revision),
+                        &upload_aad(peer, &pending.attempt_id, self.record_epoch, next.revision),
                         pending,
                     )?)
                 }
                 None => {
-                    remove_upload_checkpoint(&mut next_checkpoints, peer, id);
+                    remove_upload_checkpoint(&mut next_checkpoints, peer, attempt_id);
                     None
                 }
             };
@@ -3425,7 +3449,7 @@ impl Vault {
         let store = transaction.object_store(STORE)?;
         let mut requests = Vec::with_capacity(matching.len());
         for (p, cp) in matching {
-            let key = opaque_upload_key(&self.keys.idb_mac_key, &p, &cp.id);
+            let key = opaque_upload_key(&self.keys.idb_mac_key, &p, &cp.attempt_id);
             requests.push((p, cp, store.get(JsValue::from_str(&key))?));
         }
         let mut out = Vec::with_capacity(requests.len());
@@ -3516,7 +3540,11 @@ impl Vault {
         let mut next_checkpoints = self.upload_checkpoints.borrow().clone();
         next_checkpoints.retain(|cp| {
             if cp.peer.as_slice() == peer.as_slice() {
-                keys_to_delete.push(opaque_upload_key(&self.keys.idb_mac_key, peer, &cp.id));
+                keys_to_delete.push(opaque_upload_key(
+                    &self.keys.idb_mac_key,
+                    peer,
+                    &cp.attempt_id,
+                ));
                 false
             } else {
                 true
@@ -3987,18 +4015,14 @@ mod tests {
             peer: vec![0x22; 32],
             conversation_gen: 7,
             history_index: Some(3),
-            extra_keys: vec![vec![0xEF; 32]],
             upload_token: vec![0xF0; 16],
-            extra_upload_tokens: vec![vec![0xF1; 16]],
             only_if_incomplete: false,
-            forget_only: false,
+            expires: 0,
         };
         requires_wipe_on_drop(&pending_del);
         let pdbg = format!("{pending_del:?}");
         assert!(!pdbg.contains("238")); // 0xEE
-        assert!(!pdbg.contains("239")); // 0xEF
         assert!(!pdbg.contains("240")); // 0xF0
-        assert!(!pdbg.contains("241")); // 0xF1
         assert!(pdbg.contains("<redacted>"));
     }
 
@@ -4401,9 +4425,11 @@ mod wasm_tests {
             .expect("vault.save");
 
         // Save an upload and chunks (verifying chunk bitmap + short-circuit on duplicate chunk).
+        let attempt_id = [0x76u8; 16];
         let upload_id = [0x77u8; 16];
         let upload = PendingUpload {
-            id: upload_id.to_vec(),
+            attempt_id: attempt_id.to_vec(),
+            relay_id: upload_id.to_vec(),
             token: vec![1; 16],
             key: vec![2; 32],
             name: "clip.bin".into(),
@@ -4412,11 +4438,11 @@ mod wasm_tests {
             uploaded: 1,
             encrypted: 1,
             prefix_hash: vec![3; 32],
-            announced: true,
             history_index: 0,
             expires: 0,
-            upload_state: UPLOAD_STATE_ANNOUNCED,
+            phase: UPLOAD_PHASE_UPLOADING,
             sealed_chunk_hash: vec![],
+            conversation_gen: 1,
         };
         vault
             .save_upload(&peer, &upload)
@@ -4490,7 +4516,7 @@ mod wasm_tests {
         assert_eq!(reopened.outgoing(&peer, 0).await.unwrap(), outgoing_rec);
         assert_eq!(
             reopened
-                .upload(&peer, &upload_id)
+                .upload(&peer, &attempt_id)
                 .await
                 .unwrap()
                 .unwrap()

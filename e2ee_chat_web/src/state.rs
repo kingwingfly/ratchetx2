@@ -414,14 +414,16 @@ pub enum Body {
 }
 
 /// An upload of an attachment to `peer`, as shown in their chat.
+/// Keyed by immutable client `attempt_id` across both `WaitingSignIn` and `Uploading` phases.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct UploadView {
+    pub attempt_id: [u8; 16],
     pub peer: PublicKey,
     pub conversation_gen: u64,
-    pub id: [u8; 16],
-    /// History entry index associated with an unstarted `UPLOAD_STATE_WAITING` upload, or `None`
-    /// for `UPLOAD_STATE_STARTED` / `UPLOAD_STATE_ANNOUNCED` uploads (`R32-P3-6`, `R33-P3-2`).
-    pub waiting_history_index: Option<u64>,
+    /// History entry index owned by this upload.
+    pub history_index: u64,
+    /// `true` while waiting for server sign-in before `StartUpload` allocates a relay blob.
+    pub waiting_sign_in: bool,
     pub name: String,
     /// Bytes of the file the server has, or that are on their way, of `size`.
     pub done: u64,

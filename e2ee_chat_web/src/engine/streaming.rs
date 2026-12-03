@@ -357,17 +357,21 @@ impl<V: VaultStore> Engine<V> {
         fetching: &Fetching,
         aborted: &dyn Fn() -> bool,
     ) -> Result<Option<(DecryptedChunk, bool)>, String> {
-        // R36-P2-8: Only read or evict the local outgoing upload file cache for our own outgoing
+        // Only read or evict the decoupled sender preview file cache for our own outgoing
         // attachment pointers whose declared size matches any active `PendingUpload`, so a peer
-        // echoing an announced `(id, key)` with a conflicting `pointer.size` can never evict our
-        // valid upload `ChunkSource` or clear `paused_for_sign_in`.
+        // echoing an announced `(id, key)` with a conflicting `pointer.size` can never evict an
+        // active upload's `ChunkSource` or clear `paused_for_sign_in`.
+        let preview_key = (
+            fetching.peer,
+            fetching.conversation_gen,
+            fetching.id,
+            fetching.key_hash,
+        );
         let cached_chunk = if fetching.outgoing
             && fetching
                 .pending_upload_size
                 .is_none_or(|ps| ps == fetching.size)
-            && let Some(file) =
-                self.uploads
-                    .get_file(&(fetching.peer, fetching.id, fetching.key_hash))
+            && let Some(file) = self.uploads.get_preview_file(&preview_key)
         {
             let expected = expected_chunk_len(fetching.size, index, fetching.chunks);
             let valid = if file.size() == fetching.size && expected.is_some() {
@@ -378,29 +382,15 @@ impl<V: VaultStore> Engine<V> {
             } else {
                 None
             };
-            // R36-P2-9: If the vault tore down or the stream/chat was deleted while reading the
-            // local file, abort immediately without evicting or recaching plaintext.
+            // Abort immediately if the vault tore down or the stream/chat was deleted while reading.
             if !self.is_live(vgen) || aborted() || !self.media.contains_stream(token) {
                 return Ok(None);
             }
             if valid.is_none() {
-                // R31-P3-3 + R35-P3-1 + R68-P2-8 + R69-P2-8: Cached started handle is unreadable
-                // or changed size on disk; evict ONLY this exact failing `ChunkSource` handle at
-                // `(peer, id, key_hash)` so a newly chosen replacement handle, any unverified
-                // `pending_resume_files` candidate, and any coexisting `UPLOAD_STATE_WAITING`
-                // file remain untouched, clearing `paused_for_sign_in` only when the exact handle
-                // was evicted and no started-role file remains.
-                let key = (fetching.peer, fetching.id, fetching.key_hash);
-                if self.uploads.remove_file_if_same(&key, &file) {
-                    if !self
-                        .uploads
-                        .has_file_for_role(&fetching.peer, &fetching.id, false)
-                    {
-                        self.uploads
-                            .clear_paused_for_sign_in(&fetching.peer, &fetching.id);
-                    }
-                    self.reconcile_waiting_upload_flags_async(vgen).await;
-                }
+                // Cached preview handle is unreadable or changed size on disk; evict ONLY this
+                // exact failing preview handle without touching active upload handles.
+                self.uploads
+                    .remove_preview_file_if_same(&preview_key, &file);
             }
             valid
         } else {

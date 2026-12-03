@@ -6,12 +6,10 @@
 //! each sub-struct preserves exact re-entrancy and borrow lifetimes (especially across Leptos
 //! signal writes and async boundaries).
 
-use super::attachments::{ChunkSource, DetachedServerDelete, Fetching, ServerDeleteJob};
+use super::attachments::{ChunkSource, Fetching};
 use super::contact::{Contact, DisplayedEntry};
 use super::streaming::Stream;
-use super::{
-    AttachmentKey, CHUNKS_DECRYPTED_KEPT, ChunkOf, DecryptedChunk, Sending, StartChatError,
-};
+use super::{CHUNKS_DECRYPTED_KEPT, ChunkOf, DecryptedChunk, Sending, StartChatError};
 use crate::preview;
 use crate::state::{
     Body, Delivery, Dialog, MessageRow, MessageView, PendingNewChat, SignInFlow,
@@ -31,3282 +29,325 @@ use std::rc::{Rc, Weak};
 // 1. UploadRegistry
 // ---------------------------------------------------------------------------
 
-/// Cancelled promoted upload whose atomic local rollback transaction failed transiently
-/// (`R11-P2-1`): blocks `Engine::flush` from announcing the cancelled pointer and lets `flush`
-/// complete the atomic vault rollback + server `DeleteAttachment` once storage recovers.
-#[derive(Clone, Default)]
-pub(super) struct PendingCancelRollback {
-    pub(super) conversation_gen: u64,
-    pub(super) waiting_id: Option<[u8; 16]>,
-    /// Original waiting outbox/UI card `history_index` before promotion (may differ from the
-    /// promoted map key `promoted_idx` when slot reconstruction allocated a new index, `R72-P2-2`).
-    pub(super) waiting_history_index: Option<u64>,
-    pub(super) pending: crate::vault::PendingUpload,
-    pub(super) failed_entry: crate::vault::HistoryEntry,
+/// Key identifying a decoupled sender preview file handle `(peer, conv_gen, relay_id, key_hash)`.
+pub(super) type PreviewFileKey = (PublicKey, u64, [u8; 16], [u8; 32]);
+
+/// Live control handle for one active upload/promotion/verification task, keyed by immutable
+/// client `attempt_id`. Never authoritative over vault state; used solely for single-flight
+/// execution and cooperative cancellation of in-flight network/file I/O.
+struct ActiveAttempt {
+    peer: PublicKey,
+    #[allow(dead_code)]
+    conversation_gen: u64,
+    relay_id: Option<[u8; 16]>,
+    abort: Rc<Cell<bool>>,
 }
 
-type PendingGoneKey = (PublicKey, u64, [u8; 16]);
-type UnclassifiedRedirectKey = (PublicKey, [u8; 16], u64);
-type UnclassifiedRedirectTarget = ([u8; 16], bool);
-
-pub(super) type PooledDeleteCreds = HashMap<
-    [u8; 16],
-    (
-        Vec<zeroize::Zeroizing<[u8; session::attachment::TOKEN_LENGTH]>>,
-        Vec<zeroize::Zeroizing<[u8; session::attachment::KEY_LENGTH]>>,
-    ),
->;
-
-/// Active attachment upload state: local plaintext file handles, in-flight upload task IDs, and
-/// cancelled upload IDs.
-pub(super) type PendingServerDeletesHandle =
-    Rc<RefCell<HashMap<(PublicKey, [u8; 16]), ServerDeleteJob>>>;
-
-pub(super) type InFlightPendingServerDeletesHandle =
-    Rc<RefCell<HashMap<(PublicKey, [u8; 16]), PeekedPeerServerDelete>>>;
-
-pub(super) type InFlightDetachedServerDeletesHandle =
-    Rc<RefCell<HashMap<[u8; 16], PeekedPeerServerDelete>>>;
-
-pub(super) type ServerCompletedHandle = Rc<RefCell<HashMap<[u8; 16], HashSet<Option<PublicKey>>>>>;
-
-pub(super) type PausedForSignInHandle = Rc<RefCell<Vec<(PublicKey, [u8; 16])>>>;
-
-pub(super) type RefusedDeleteCreds = (
-    Vec<zeroize::Zeroizing<[u8; session::attachment::KEY_LENGTH]>>,
-    Vec<zeroize::Zeroizing<[u8; session::attachment::TOKEN_LENGTH]>>,
-);
-
-pub(super) type RefusedDeleteCredsMap = HashMap<[u8; 16], RefusedDeleteCreds>;
-
-pub(super) type RefusedDeleteCredsHandle = Rc<RefCell<RefusedDeleteCredsMap>>;
-
-#[derive(Clone, Default)]
-struct PendingCancelEntry {
-    /// True when a shared (non-slot-specific) waiting file was held when queued.
-    had_shared_file: bool,
-    /// Exact waiting slot indices whose slot-scoped resume file was held when queued (`R72-P2-3`).
-    had_file_slots: HashSet<u64>,
-    waiting: bool,
-    /// True when `waiting` was armed provisionally solely by an unclassified cardless cancel
-    /// (`R77-P1-2`); cleared by any confirmed waiting enqueue or classification.
-    provisional_waiting: bool,
-    waiting_revision: u64,
-    /// A cardless cancel awaiting inspection of this peer's upload and outbox.
-    unclassified_untyped: bool,
-    unclassified_revision: u64,
-    /// Number of concurrent cardless `cancel_upload` callers coalesced onto `unclassified_revision`.
-    unclassified_waiters: usize,
-    /// When `classify_untyped_cancel` transitions an unclassified entry in place, records
-    /// `(unclassified_revision, classified_as_non_waiting)` until that classified role settles, so
-    /// coalesced siblings can distinguish an in-flight/failed settlement of their own revision
-    /// (`R78-P2-1`) from a brand-new unrelated request (`R76-P1-3`).
-    classified_from_unclassified: Option<(u64, bool)>,
-    /// Number of coalesced callers from `classified_from_unclassified.0` whose futures dropped
-    /// after speculative classification (`R79-P2-4`), subtracted from `unclassified_waiters` if
-    /// `restore_cancel_state_if_unchanged` rolls back the classification on IDB `Err`.
-    classified_released_waiters: usize,
-    non_waiting: bool,
-    non_waiting_revision: u64,
+/// RAII guard holding single-flight ownership of `attempt_id` in [`UploadRegistry::active`].
+pub(super) struct ActiveAttemptGuard<'a> {
+    registry: &'a UploadRegistry,
+    attempt_id: [u8; 16],
+    abort: Rc<Cell<bool>>,
 }
 
-impl PendingCancelEntry {
-    fn queue_waiting(&mut self, revision: u64, shared_file: bool, file_slots: &[u64]) {
-        self.waiting = true;
-        self.provisional_waiting = false;
-        self.waiting_revision = revision;
-        self.had_shared_file |= shared_file;
-        self.had_file_slots.extend(file_slots.iter().copied());
+impl ActiveAttemptGuard<'_> {
+    pub(super) fn is_aborted(&self) -> bool {
+        self.abort.get()
+    }
+
+    pub(super) fn set_relay_id(&self, relay_id: [u8; 16]) {
+        if let Some(entry) = self.registry.active.borrow_mut().get_mut(&self.attempt_id) {
+            entry.relay_id = Some(relay_id);
+        }
     }
 }
 
-/// Snapshot of per-`(peer, id)` cancel state taken before speculative `unclassified_untyped`
-/// classification inside `settle_cancelled_upload_locked_with_role` (`R77-P1-1`), allowing
-/// exact restoration if IDB settlement returns `Err` before committing.
-#[derive(Clone)]
-pub(super) struct PendingCancelSnapshot {
-    entry: Option<PendingCancelEntry>,
-    peer_cancelled: bool,
-    provisional_peer_cancelled: bool,
-    peer_non_waiting_cancelled: bool,
-    post_waiting_revision: Option<u64>,
-    post_non_waiting_revision: Option<u64>,
-    post_unclassified_revision: Option<u64>,
-    post_unclassified_waiters: usize,
+impl Drop for ActiveAttemptGuard<'_> {
+    fn drop(&mut self) {
+        self.registry.active.borrow_mut().remove(&self.attempt_id);
+    }
 }
 
-/// Role and optional waiting-slot index tagging a pending resume file cached across transient
-/// `vault.upload` read failures (`R68-P1-6`, `R70-P1-3`): keeps started files isolated from
-/// waiting files AND prevents a file picked for a stale waiting card `Waiting(Some(old_widx))`
-/// from ever being consumed by a live waiting upload at `other_idx != old_widx`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) enum PendingResumeRole {
-    Started,
-    Waiting(Option<u64>),
-}
-
-type PendingResumeFileKey = (PublicKey, [u8; 16], PendingResumeRole);
-
-/// Credential + scope snapshot of a pending or in-flight relay delete job (`R49-P2-1`, `R50-P2-2`,
-/// `R50-P2-3`, `R68-P2-6`), used by `delete_inner` to pre-resolve fallback keys and durably persist
-/// peerless tag-25 rows inside `forget_peer` even while `sync()` Loop 1 is concurrently awaiting
-/// RPCs, while preserving permanently refused credentials.
-#[derive(Clone)]
-pub(super) struct PeekedPeerServerDelete {
-    pub(super) id: [u8; 16],
-    pub(super) history_index: Option<u64>,
-    pub(super) keys: Vec<zeroize::Zeroizing<[u8; session::attachment::KEY_LENGTH]>>,
-    pub(super) tokens: Vec<zeroize::Zeroizing<[u8; session::attachment::TOKEN_LENGTH]>>,
-    pub(super) rejected_keys: Vec<zeroize::Zeroizing<[u8; session::attachment::KEY_LENGTH]>>,
-    pub(super) rejected_tokens: Vec<zeroize::Zeroizing<[u8; session::attachment::TOKEN_LENGTH]>>,
-    pub(super) only_if_incomplete: bool,
-}
-
-/// Deferred server attachment deletions (and post-confirmation `forget_upload` retries)
-/// retained across offline / 5xx relay windows so `Engine::sync()` completes cleanup and
-/// never strands relay blobs or IDB checkpoints (`R36-P2-5`, `R49-P3-3`).
-type WaitingSlotKey = (PublicKey, Option<u64>, u64, [u8; 16]);
-type HeldSlotKey = (PublicKey, Option<u64>, u64);
-type StartedCancelKey = (PublicKey, Option<u64>, [u8; 16]);
-
+/// Minimal in-memory upload runtime state.
+///
+/// Authoritative durability lives strictly in `Vault` (`PendingUpload` keyed by immutable
+/// `attempt_id`, plus `AppState.pending_attachment_deletes`). This registry holds only ephemeral
+/// browser handles (`ChunkSource`), cooperative abort flags, single-flight guards, and sign-in
+/// wake latches.
 #[derive(Default)]
 pub(super) struct UploadRegistry {
-    /// Files of uploads started or resumed on this page, keyed by `(peer, id, key_hash)`, which
-    /// can continue without re-selecting the file.
-    files: RefCell<HashMap<AttachmentKey, ChunkSource>>,
-    /// Uploads currently running or being resumed.
-    running: RefCell<HashSet<[u8; 16]>>,
-    /// Uploads cancelled, or whose chat was deleted, on this page: running tasks stop before their
-    /// next chunk and are never persisted to the vault again.
-    cancelled: Rc<RefCell<HashSet<[u8; 16]>>>,
-    /// Global non-waiting (started/server-blob) upload cancellations (`R66-P1-2`): makes
-    /// `is_cancelled` / `is_cancelled_for_peer` return `true` for every non-waiting upload sharing
-    /// `id` across all peers while keeping `is_waiting_cancelled_for_peer` unaffected for
-    /// client-local `UPLOAD_STATE_WAITING` placeholders (which allocate a fresh server ID upon
-    /// promotion).
-    non_waiting_cancelled: RefCell<HashSet<[u8; 16]>>,
-    /// Peer-scoped upload cancellations (`R52-P2-4`), used for conditional (`only_if_incomplete`)
-    /// chat-deletion cleanups so deleting Peer A immediately aborts Peer A's in-flight upload task
-    /// without marking the shared attachment ID globally cancelled and blocking Peer B's
-    /// already-completed announcement.
-    peer_cancelled: RefCell<HashSet<(PublicKey, [u8; 16])>>,
-    /// Subset of `peer_cancelled` armed provisionally by an unclassified cardless cancel so a
-    /// second concurrent cardless cancel does not mistake it for a confirmed waiting retry
-    /// (`R77-P1-2`).
-    provisional_peer_cancelled: RefCell<HashSet<(PublicKey, [u8; 16])>>,
-    /// Peer-scoped non-waiting (started/server-blob) upload cancellations (`R67-P2-5`): cancels
-    /// started/non-waiting uploads on `(peer, id)` without affecting cross-peer siblings OR
-    /// same-peer `UPLOAD_STATE_WAITING` placeholders sharing `id`.
-    peer_non_waiting_cancelled: RefCell<HashSet<(PublicKey, [u8; 16])>>,
-    /// Promoted uploads cancelled after promotion whose rollback transaction failed transiently.
-    pending_cancel_rollbacks: RefCell<HashMap<(PublicKey, u64), PendingCancelRollback>>,
-    /// Cancellations requested on this page whose local vault settlement failed transiently
-    /// (`R16-P2-9`, `R45-P2-5`, `R68-P1-5`), retried by `Engine::flush` and `Engine::sync` until
-    /// committed. Retains whether `(peer, id)` owned an in-memory file before cancellation cleared
-    /// caches AND whether the cancellation targets strictly non-waiting uploads so retry never
-    /// morphs into waiting cancellation after a started UI card was already removed.
-    next_cancel_revision: Cell<u64>,
-    pending_cancellations: RefCell<HashMap<(PublicKey, [u8; 16]), PendingCancelEntry>>,
-    /// Uploads whose final `PutChunk` succeeded on the server (`R20-P2-4`, `R21-P2-6`, `R21-P2-8`,
-    /// `R57-P2-3`), keyed by attachment ID to its set of completing peers, so a subsequent local
-    /// chunk-cache or `forget_upload` storage failure never causes `delete_inner` to cancel an
-    /// already-complete attachment for the recipient, and Peer B clearing a colliding ID never
-    /// wipes Peer A's completion record.
-    server_completed: ServerCompletedHandle,
-    /// Attachments confirmed deleted/missing on the server whose local `HistoryEntry.gone = true`
-    /// save failed transiently (`R20-P2-8`), keyed by `(peer, conversation_gen, id)`. The `bool`
-    /// value records whether a confirmed server deletion authorized clearing durable tag 25 once
-    /// `note_gone` commits (`R45-P2-10`); passive 404 observations insert `false` and never
-    /// authorize clearing tag 25. Retried by `sync()` and excluded from unread requeue until
-    /// durably persisted.
-    pending_gone: RefCell<HashMap<PendingGoneKey, bool>>,
-    /// Monotonic request/completion epochs for `restore_uploads_from_vault()` (`R16-P2-10`,
-    /// `R20-P2-7`): incrementing `uploads_restore_epoch` while a restore pass is in flight prevents
-    /// the older pass from overwriting a newer `run_upload` cleanup request with `false`.
-    uploads_restore_epoch: Cell<u64>,
-    uploads_restore_completed: Cell<u64>,
-    /// Whether at least one `UPLOAD_STATE_WAITING` upload (or mid-upload `403`-paused started
-    /// upload, `R32-P2-4`) was parked for server sign-in and has not yet been retried after a
-    /// subsequent origin auth proof (`R28-P2-2`).
+    /// Active single-flight upload/promotion/verification tasks keyed by `attempt_id`.
+    active: RefCell<HashMap<[u8; 16], ActiveAttempt>>,
+    /// Local plaintext `ChunkSource` handles for active or sign-in-paused uploads, keyed by
+    /// immutable `attempt_id` together with owning `peer`.
+    upload_files: RefCell<HashMap<[u8; 16], (PublicKey, ChunkSource)>>,
+    /// Decoupled sender preview cache for reading/streaming our own outgoing attachments without
+    /// re-downloading chunks from the relay. Evicting a broken preview handle NEVER touches
+    /// `upload_files` or `paused_for_sign_in`.
+    preview_files: RefCell<HashMap<PreviewFileKey, ChunkSource>>,
+    /// Single-flight guard for in-flight `DeleteAttachment` RPCs, keyed by `relay_id`.
+    in_flight_deletes: RefCell<HashSet<[u8; 16]>>,
+    /// Active `Uploading` attempts paused specifically on `SignInRequired` that still hold a local
+    /// file in `upload_files` and should auto-resume after sign-in (`attempt_id -> peer`).
+    paused_for_sign_in: RefCell<HashMap<[u8; 16], PublicKey>>,
+    /// Whether `restore_uploads_from_vault` needs to run (or retry after a transient IDB error).
+    restore_needed: Cell<bool>,
+    /// Whether `WaitingSignIn` / `paused_for_sign_in` uploads are latched waiting for sign-in.
     waiting_uploads_wait_sign_in: Cell<bool>,
-    /// One-shot flag consumed by `Engine::sync()` / `start_waiting_uploads()` to promote waiting
-    /// uploads once cross-tab sign-in is proven by an authenticated RPC (`R28-P2-2`).
+    /// Whether `start_waiting_uploads` should run on the next sync tick.
     start_waiting_needed: Cell<bool>,
-    /// Started uploads paused by a same-origin `403 SignInRequired` on `PutChunk` while their
-    /// `ChunkSource` remains in memory, resumed automatically once sign-in succeeds (`R32-P2-4`),
-    /// preserved in deterministic FIFO insertion order (`R35-P3-5`). Entries remain present until
-    /// claimed by a caller acquiring `start_running` (`R35-P2-3`).
-    paused_for_sign_in: PausedForSignInHandle,
-    /// Single-flight guard preventing overlapping `resume_paused_for_sign_in_batch` workers on
-    /// `wasm32` while markers remain in `paused_for_sign_in` (`R35-P2-3`).
-    paused_sign_in_batch_running: Cell<bool>,
-    /// Waiting uploads that received a definitive non-403 server refusal on `StartUpload` so an
-    /// unrelated transient retry on another upload does not repeat refused RPCs (`R32-P3-5`);
-    /// cleared on explicit interactive Resume, cancellation, or chat deletion.
-    refused_waiting_uploads: RefCell<HashSet<(PublicKey, [u8; 16])>>,
-    /// Freshly selected `ChunkSource` handles retained across transient initial `vault.upload`
-    /// read failures in `resume_upload_source_with_mode`, isolated from `files` so unverified
-    /// bytes can never be read by `fetch_attachment` or `load_stream_chunk` (`R33-P2-2`), and
-    /// tagged by role `(peer, id, is_waiting)` so started and waiting files never cross-contaminate
-    /// or leak across non-waiting cancellation/completion (`R68-P1-6`).
-    pending_resume_files: RefCell<HashMap<PendingResumeFileKey, ChunkSource>>,
-    /// Deferred server attachment deletions (and post-confirmation `forget_upload` retries)
-    /// retained across offline / 5xx relay windows so `Engine::sync()` completes cleanup and
-    /// never strands relay blobs or IDB checkpoints (`R36-P2-5`, `R49-P3-3`).
-    pending_server_deletes: PendingServerDeletesHandle,
-    /// Relay-RPC delete snapshots currently drained by `sync()` Loop 1 while awaiting network or
-    /// IDB I/O (`R50-P2-2`), kept visible to `peek_peer_pending_server_deletes` and conditional
-    /// tag-25 clear guards (`R57-P2-9`) so concurrent `delete_inner` / `forget_peer` / conditional
-    /// clears never drop memory-only relay deletes.
-    in_flight_pending_server_deletes: InFlightPendingServerDeletesHandle,
-    /// Confirmed `DropLocalOnly { clear_scope: All, relay_deleted: true }` `(peer, id)` pairs
-    /// currently drained by `sync()` Loop 1 (`R58-P2-2`), kept visible to
-    /// `peek_peer_drop_local_confirmed_ids` until each item settles so concurrent `delete_inner`
-    /// commits cross-peer `deleted_attachments` tombstones atomically inside `forget_peer`.
-    in_flight_drop_local_confirmed_ids: RefCell<HashSet<(PublicKey, [u8; 16])>>,
-    /// Peerless, filename-free in-memory relay deletion retries for already-deleted (or
-    /// deleted-and-recreated) chats (`R37-P2-6`), keyed strictly by attachment ID so retries
-    /// execute outside `Engine::inner` with zero vault/peer touches and wipe on teardown.
-    detached_server_deletes: Rc<RefCell<HashMap<[u8; 16], DetachedServerDelete>>>,
-    /// Detached delete snapshots currently drained by `sync()` Loop 3 while awaiting network RPCs
-    /// (`R58-P2-5`), kept visible to `detached_server_delete_unconditional_ids`,
-    /// `detached_server_delete_creds`, and `PeerlessDeleteRuntime` so concurrent conditional
-    /// tag-25 clears and `delete_inner` never lose unconditional detached delete intent or creds.
-    in_flight_detached_server_deletes: InFlightDetachedServerDeletesHandle,
-    /// Per-ID in-flight relay delete guard shared across foreground `finish_server_deletes`,
-    /// `run_deleted_peer_server_deletes`, and `Engine::sync()` delete loops so concurrent paths
-    /// never issue duplicate RPCs (`R39-P3-2`, `R48-P3-1`).
-    active_server_deletes: Rc<RefCell<HashSet<[u8; 16]>>>,
-    /// Vault-generation-scoped attachment IDs confirmed deleted (or 404) on the relay during this
-    /// unlocked session (`R54-P2-6`, `R54-P2-7`), kept visible to already-drained delete batches
-    /// (such as `sync()` Loop 1/2/3, `unlock`, and `restore_uploads_from_vault`) and cleared on
-    /// teardown/lock.
-    confirmed_deleted_ids: Rc<RefCell<HashSet<[u8; 16]>>>,
-    /// Vault-generation-scoped delete credentials permanently refused by a reachable relay with
-    /// `ErrorKind::Protocol` (`R68-P2-6`), shared across batches (`sync()`, `cancel_upload`,
-    /// `delete_inner`, `restore_uploads_from_vault`) and cleared on teardown/lock so sibling peers
-    /// never re-submit refused credentials.
-    refused_delete_creds: RefusedDeleteCredsHandle,
-    /// Waiting-row-scoped cancellation markers `(peer, history_index, waiting_id) -> active_cancel_count`
-    /// set before dropping `Engine::inner` (`R63-P1-3`, `R63-P2-1`, `R64-P1-4`). While
-    /// `active_cancel_count > 0` (a cancel task is still in flight), `start_waiting_with_mode`
-    /// observes cancellation read-only without prematurely consuming the marker; once the cancel
-    /// task exits (`active_cancel_count == 0`), the marker is removed immediately if `!is_running`
-    /// or cleaned up by `start_waiting_with_mode`'s exit `scopeguard`.
-    cancelled_waiting_slots: RefCell<HashMap<WaitingSlotKey, usize>>,
-    /// Generation-qualified held-message slot cancellations `(peer, conv_gen, history_index)`
-    /// armed synchronously before awaiting `Engine::inner` (`R77-P1-5`) so a racing promotion
-    /// cannot relocate an attachment out from under held-message Cancel.
-    cancelled_held_slots: RefCell<HashMap<HeldSlotKey, usize>>,
-    /// Generation-qualified started-card cancellations `(peer, conv_gen, id)` armed synchronously
-    /// before `lock_upload_card_generation().await` (`R77-P1-9`) so a committing passive 404
-    /// erase does not discard the sole delete credentials.
-    active_started_cancels: RefCell<HashMap<StartedCancelKey, usize>>,
-    /// Coalesced cardless `unclassified_untyped` revisions on a `waiting_id` alias that
-    /// `SettleRollback` redirected onto `promoted_id` (`R79-P2-2`), keyed by
-    /// `(peer, waiting_id, unclassified_revision) -> (promoted_id, target_non_waiting)` and
-    /// cleared once `(peer, promoted_id)` settles the targeted role.
-    unclassified_redirects: RefCell<HashMap<UnclassifiedRedirectKey, UnclassifiedRedirectTarget>>,
+    /// Single-flight guard preventing overlapping `start_waiting_uploads` passes.
+    start_waiting_running: Cell<bool>,
 }
 
 impl UploadRegistry {
-    pub(super) fn insert_file(&self, key: AttachmentKey, file: ChunkSource) {
-        self.files.borrow_mut().insert(key, file);
-    }
-
-    pub(super) fn get_file(&self, key: &AttachmentKey) -> Option<ChunkSource> {
-        self.files.borrow().get(key).cloned()
-    }
-
-    /// Whether a verified `ChunkSource` is currently cached in `self.files` (excluding unverified
-    /// `pending_resume_files` candidates, `R34-P2-3`).
-    #[cfg(test)]
-    pub(super) fn has_verified_file(&self, peer: &PublicKey, id: &[u8; 16]) -> bool {
-        self.files
-            .borrow()
-            .keys()
-            .any(|(p, i, _)| p == peer && i == id)
-    }
-
-    /// Whether a verified started-upload `ChunkSource` (excluding waiting-role files keyed by
-    /// `attachment_key_hash(&[])` and unverified `pending_resume_files` candidates, `R69-P2-6`) is
-    /// currently cached in `self.files`. Used by 0-chunk started-upload first-dispatch guards so a
-    /// coexisting waiting placeholder's plaintext file never authorizes transmitting an unstarted
-    /// pointer with no started upload source.
-    pub(super) fn has_verified_started_file(&self, peer: &PublicKey, id: &[u8; 16]) -> bool {
-        let waiting_key_hash = super::attachment_key_hash(&[]);
-        self.files
-            .borrow()
-            .keys()
-            .any(|(p, i, kh)| p == peer && i == id && *kh != waiting_key_hash)
-    }
-
-    #[cfg(test)]
-    pub(super) fn has_file(&self, peer: &PublicKey, id: &[u8; 16]) -> bool {
-        self.has_verified_file(peer, id)
-            || self
-                .pending_resume_files
-                .borrow()
-                .keys()
-                .any(|(p, i, _)| p == peer && i == id)
-    }
-
-    /// Whether a file (verified or pending-resume) is currently cached specifically for the
-    /// waiting (`is_waiting == true`) or started (`is_waiting == false`) upload role (`R68-P1-6`,
-    /// `R68-P2-2`, `R70-P1-3`).
-    pub(super) fn has_file_for_role(
+    pub(super) fn try_begin_active(
         &self,
-        peer: &PublicKey,
-        id: &[u8; 16],
-        is_waiting: bool,
-    ) -> bool {
-        let waiting_key_hash = super::attachment_key_hash(&[]);
-        if is_waiting {
-            self.files
-                .borrow()
-                .contains_key(&(*peer, *id, waiting_key_hash))
-                || self
-                    .pending_resume_files
-                    .borrow()
-                    .keys()
-                    .any(|(p, i, role)| {
-                        p == peer && i == id && matches!(role, PendingResumeRole::Waiting(_))
-                    })
-        } else {
-            self.files
-                .borrow()
-                .keys()
-                .any(|(p, i, kh)| p == peer && i == id && *kh != waiting_key_hash)
-                || self.pending_resume_files.borrow().contains_key(&(
-                    *peer,
-                    *id,
-                    PendingResumeRole::Started,
-                ))
+        attempt_id: [u8; 16],
+        peer: PublicKey,
+        conversation_gen: u64,
+        relay_id: Option<[u8; 16]>,
+    ) -> Option<ActiveAttemptGuard<'_>> {
+        let mut active = self.active.borrow_mut();
+        if active.contains_key(&attempt_id) {
+            return None;
+        }
+        let abort = Rc::new(Cell::new(false));
+        active.insert(
+            attempt_id,
+            ActiveAttempt {
+                peer,
+                conversation_gen,
+                relay_id,
+                abort: abort.clone(),
+            },
+        );
+        Some(ActiveAttemptGuard {
+            registry: self,
+            attempt_id,
+            abort,
+        })
+    }
+
+    pub(super) fn is_active(&self, attempt_id: &[u8; 16]) -> bool {
+        self.active.borrow().contains_key(attempt_id)
+    }
+
+    pub(super) fn is_relay_id_uploading(&self, relay_id: &[u8; 16]) -> bool {
+        self.active
+            .borrow()
+            .values()
+            .any(|a| a.relay_id.as_ref() == Some(relay_id))
+    }
+
+    pub(super) fn abort_attempt(&self, attempt_id: &[u8; 16]) {
+        if let Some(entry) = self.active.borrow().get(attempt_id) {
+            entry.abort.set(true);
         }
     }
 
-    /// Whether a waiting file (verified or pending-resume matching `history_index` or untyped
-    /// `Waiting(None)`) is currently cached for waiting slot `(peer, id, history_index)`
-    /// (`R70-P1-3`).
-    pub(super) fn has_file_for_waiting_slot(
-        &self,
-        peer: &PublicKey,
-        id: &[u8; 16],
-        history_index: u64,
-    ) -> bool {
-        let waiting_key_hash = super::attachment_key_hash(&[]);
-        let pr = self.pending_resume_files.borrow();
-        self.files
-            .borrow()
-            .contains_key(&(*peer, *id, waiting_key_hash))
-            || pr.contains_key(&(*peer, *id, PendingResumeRole::Waiting(Some(history_index))))
-            || pr.contains_key(&(*peer, *id, PendingResumeRole::Waiting(None)))
-    }
-
-    pub(super) fn insert_pending_resume_file_for_role(
-        &self,
-        peer: PublicKey,
-        id: [u8; 16],
-        role: PendingResumeRole,
-        file: ChunkSource,
-    ) {
-        self.pending_resume_files
-            .borrow_mut()
-            .insert((peer, id, role), file);
-    }
-
-    pub(super) fn insert_pending_resume_file_for_role_if_absent(
-        &self,
-        peer: PublicKey,
-        id: [u8; 16],
-        role: PendingResumeRole,
-        file: ChunkSource,
-    ) {
-        self.pending_resume_files
-            .borrow_mut()
-            .entry((peer, id, role))
-            .or_insert(file);
-    }
-
-    pub(super) fn insert_pending_resume_file(
-        &self,
-        peer: PublicKey,
-        id: [u8; 16],
-        is_waiting: bool,
-        file: ChunkSource,
-    ) {
-        let role = if is_waiting {
-            PendingResumeRole::Waiting(None)
-        } else {
-            PendingResumeRole::Started
-        };
-        self.insert_pending_resume_file_for_role(peer, id, role, file);
-    }
-
-    #[cfg(test)]
-    pub(super) fn get_pending_resume_file(
-        &self,
-        peer: &PublicKey,
-        id: &[u8; 16],
-        is_waiting: bool,
-    ) -> Option<ChunkSource> {
-        let role = if is_waiting {
-            PendingResumeRole::Waiting(None)
-        } else {
-            PendingResumeRole::Started
-        };
-        self.pending_resume_files
-            .borrow()
-            .get(&(*peer, *id, role))
-            .cloned()
-    }
-
-    /// Read a pending waiting resume file that belongs to `history_index` (exact
-    /// `Waiting(Some(history_index))` first, then untyped `Waiting(None)`), NEVER returning a
-    /// handle cached for a different waiting slot (`R70-P1-3`).
-    pub(super) fn get_waiting_pending_resume_file(
-        &self,
-        peer: &PublicKey,
-        id: &[u8; 16],
-        history_index: u64,
-    ) -> Option<ChunkSource> {
-        let pr = self.pending_resume_files.borrow();
-        pr.get(&(*peer, *id, PendingResumeRole::Waiting(Some(history_index))))
-            .or_else(|| pr.get(&(*peer, *id, PendingResumeRole::Waiting(None))))
-            .cloned()
-    }
-
-    pub(super) fn take_pending_resume_file_for_role(
-        &self,
-        peer: &PublicKey,
-        id: &[u8; 16],
-        role: PendingResumeRole,
-    ) -> Option<ChunkSource> {
-        self.pending_resume_files
-            .borrow_mut()
-            .remove(&(*peer, *id, role))
-    }
-
-    pub(super) fn take_all_waiting_pending_resume_files(
-        &self,
-        peer: &PublicKey,
-        id: &[u8; 16],
-    ) -> Vec<(Option<u64>, ChunkSource)> {
-        let mut pr = self.pending_resume_files.borrow_mut();
-        let keys: Vec<(PendingResumeFileKey, Option<u64>)> = pr
-            .keys()
-            .filter_map(|&k| {
-                let (p, i, role) = k;
-                if p == *peer && i == *id {
-                    match role {
-                        PendingResumeRole::Waiting(widx) => Some((k, widx)),
-                        PendingResumeRole::Started => None,
-                    }
-                } else {
-                    None
-                }
-            })
-            .collect();
-        let mut taken = Vec::with_capacity(keys.len());
-        for (k, widx) in keys {
-            if let Some(file) = pr.remove(&k) {
-                taken.push((widx, file));
+    pub(super) fn abort_peer(&self, peer: &PublicKey) {
+        for entry in self.active.borrow().values() {
+            if entry.peer == *peer {
+                entry.abort.set(true);
             }
         }
-        taken
     }
 
-    pub(super) fn take_pending_resume_file(
-        &self,
-        peer: &PublicKey,
-        id: &[u8; 16],
-        is_waiting: bool,
-    ) -> Option<ChunkSource> {
-        let role = if is_waiting {
-            PendingResumeRole::Waiting(None)
-        } else {
-            PendingResumeRole::Started
-        };
-        self.take_pending_resume_file_for_role(peer, id, role)
-    }
-
-    pub(super) fn remove_pending_resume_file_for_role(
-        &self,
-        peer: &PublicKey,
-        id: &[u8; 16],
-        role: PendingResumeRole,
-    ) {
-        self.pending_resume_files
-            .borrow_mut()
-            .remove(&(*peer, *id, role));
-    }
-
-    pub(super) fn remove_pending_resume_file(
-        &self,
-        peer: &PublicKey,
-        id: &[u8; 16],
-        is_waiting: bool,
-    ) {
-        if is_waiting {
-            self.pending_resume_files
-                .borrow_mut()
-                .retain(|(p, i, role), _| {
-                    !(p == peer && i == id && matches!(role, PendingResumeRole::Waiting(_)))
-                });
-        } else {
-            self.pending_resume_files.borrow_mut().remove(&(
-                *peer,
-                *id,
-                PendingResumeRole::Started,
-            ));
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn has_file_for_id(&self, peer: &PublicKey, id: &[u8; 16]) -> bool {
-        self.has_file(peer, id)
-    }
-
-    pub(super) fn remove_file(&self, key: &(PublicKey, [u8; 16], [u8; 32])) {
-        self.files.borrow_mut().remove(key);
-    }
-
-    /// Snapshot waiting-role file presence for `(peer, id)` (`R72-P2-3`): returns
-    /// `(had_shared_file, had_slot_files)` where `had_shared_file` is true when a shared
-    /// `files[(peer, id, hash(&[]))]` or untyped `PendingResumeRole::Waiting(None)` exists, and
-    /// `had_slot_files` lists every exact `s` present in `PendingResumeRole::Waiting(Some(s))`.
-    pub(super) fn waiting_file_presence(
-        &self,
-        peer: &PublicKey,
-        id: &[u8; 16],
-    ) -> (bool, Vec<u64>) {
-        let waiting_key_hash = super::attachment_key_hash(&[]);
-        let mut had_shared = self
-            .files
-            .borrow()
-            .contains_key(&(*peer, *id, waiting_key_hash));
-        let mut slots = Vec::new();
-        for (p, i, role) in self.pending_resume_files.borrow().keys() {
-            if p == peer && i == id {
-                match role {
-                    PendingResumeRole::Waiting(None) => had_shared = true,
-                    PendingResumeRole::Waiting(Some(s)) => slots.push(*s),
-                    PendingResumeRole::Started => {}
-                }
+    pub(super) fn abort_relay_id(&self, relay_id: &[u8; 16]) {
+        for entry in self.active.borrow().values() {
+            if entry.relay_id.as_ref() == Some(relay_id) {
+                entry.abort.set(true);
             }
         }
-        (had_shared, slots)
     }
 
-    /// Remove the cached `ChunkSource` at `key` ONLY if it is still the exact same handle
-    /// (`R69-P2-8`), so a late streaming read error never evicts a newly chosen replacement file
-    /// or touches `pending_resume_files`.
-    pub(super) fn remove_file_if_same(
+    pub(super) fn insert_upload_file(
         &self,
-        key: &(PublicKey, [u8; 16], [u8; 32]),
-        expected: &ChunkSource,
+        attempt_id: [u8; 16],
+        peer: PublicKey,
+        file: ChunkSource,
+    ) {
+        self.upload_files
+            .borrow_mut()
+            .insert(attempt_id, (peer, file));
+    }
+
+    pub(super) fn get_upload_file(&self, attempt_id: &[u8; 16]) -> Option<ChunkSource> {
+        self.upload_files
+            .borrow()
+            .get(attempt_id)
+            .map(|(_, f)| f.clone())
+    }
+
+    pub(super) fn has_upload_file(&self, attempt_id: &[u8; 16]) -> bool {
+        self.upload_files.borrow().contains_key(attempt_id)
+    }
+
+    pub(super) fn remove_upload_file(&self, attempt_id: &[u8; 16]) {
+        self.upload_files.borrow_mut().remove(attempt_id);
+    }
+
+    pub(super) fn remove_upload_file_if_same(
+        &self,
+        attempt_id: &[u8; 16],
+        file: &ChunkSource,
     ) -> bool {
-        let mut files = self.files.borrow_mut();
-        if files
-            .get(key)
-            .is_some_and(|current| current.is_same_handle(expected))
+        let mut map = self.upload_files.borrow_mut();
+        if map
+            .get(attempt_id)
+            .is_some_and(|(_, existing)| existing.is_same_handle(file))
         {
-            files.remove(key);
+            map.remove(attempt_id);
             true
         } else {
             false
         }
     }
 
-    pub(super) fn take_file(&self, key: &(PublicKey, [u8; 16], [u8; 32])) -> Option<ChunkSource> {
-        self.files.borrow_mut().remove(key)
+    pub(super) fn insert_preview_file(&self, key: PreviewFileKey, file: ChunkSource) {
+        self.preview_files.borrow_mut().insert(key, file);
     }
 
-    pub(super) fn remove_non_waiting_files_for_id(&self, peer: &PublicKey, id: &[u8; 16]) {
-        let waiting_key_hash = super::attachment_key_hash(&[]);
-        self.files
-            .borrow_mut()
-            .retain(|(p, i, kh), _| !(p == peer && i == id && *kh != waiting_key_hash));
-        self.pending_resume_files
-            .borrow_mut()
-            .remove(&(*peer, *id, PendingResumeRole::Started));
+    pub(super) fn get_preview_file(&self, key: &PreviewFileKey) -> Option<ChunkSource> {
+        self.preview_files.borrow().get(key).cloned()
     }
 
-    pub(super) fn remove_attachment_files(&self, peer: &PublicKey, id: &[u8; 16]) {
-        self.files
-            .borrow_mut()
-            .retain(|(p, i, _), _| !(p == peer && i == id));
-        self.pending_resume_files
-            .borrow_mut()
-            .retain(|(p, i, _), _| !(p == peer && i == id));
-        // R35-P3-1: Once no local plaintext file handle remains for `(peer, id)`, it can no longer
-        // auto-resume after sign-in; clear any stale `paused_for_sign_in` marker immediately.
-        self.paused_for_sign_in
-            .borrow_mut()
-            .retain(|(p, i)| !(p == peer && i == id));
-    }
-
-    pub(super) fn remove_peer_files(&self, peer: &PublicKey) {
-        self.files.borrow_mut().retain(|(p, _, _), _| p != peer);
-        self.pending_resume_files
-            .borrow_mut()
-            .retain(|(p, _, _), _| p != peer);
-        self.paused_for_sign_in
-            .borrow_mut()
-            .retain(|(p, _)| p != peer);
-    }
-
-    pub(super) fn is_running(&self, id: &[u8; 16]) -> bool {
-        self.running.borrow().contains(id)
-    }
-
-    #[cfg(test)]
-    pub(super) fn snapshot_running(&self) -> HashSet<[u8; 16]> {
-        self.running.borrow().clone()
-    }
-
-    pub(super) fn start_running(&self, id: [u8; 16]) -> bool {
-        self.running.borrow_mut().insert(id)
-    }
-
-    pub(super) fn stop_running(&self, id: &[u8; 16]) {
-        self.running.borrow_mut().remove(id);
-        // R64-P1-4: Once no task is running `id`, reap any zero-refcount waiting-slot cancel
-        // markers left behind while a sibling upload for `id` kept `is_running(id)` true.
-        self.cancelled_waiting_slots
-            .borrow_mut()
-            .retain(|(_, _, _, i), count| !(i == id && *count == 0));
-    }
-
-    pub(super) fn is_cancelled(&self, id: &[u8; 16]) -> bool {
-        self.cancelled.borrow().contains(id)
-            || self.non_waiting_cancelled.borrow().contains(id)
-            || self.confirmed_deleted_ids.borrow().contains(id)
-    }
-
-    pub(super) fn cancelled_handle(&self) -> Rc<RefCell<HashSet<[u8; 16]>>> {
-        self.cancelled.clone()
-    }
-
-    pub(super) fn server_completed_handle(&self) -> ServerCompletedHandle {
-        self.server_completed.clone()
-    }
-
-    pub(super) fn paused_for_sign_in_handle(&self) -> PausedForSignInHandle {
-        self.paused_for_sign_in.clone()
-    }
-
-    pub(super) fn is_cancelled_for_peer(&self, peer: &PublicKey, id: &[u8; 16]) -> bool {
-        self.is_cancelled(id)
-            || self.peer_cancelled.borrow().contains(&(*peer, *id))
-            || self
-                .peer_non_waiting_cancelled
-                .borrow()
-                .contains(&(*peer, *id))
-    }
-
-    /// Whether a client-local `UPLOAD_STATE_WAITING` placeholder upload for `(peer, id)` was
-    /// explicitly cancelled (`R66-P1-2`). Ignores `confirmed_deleted_ids`, `non_waiting_cancelled`,
-    /// and `peer_non_waiting_cancelled` so cancelling or confirming relay deletion of a
-    /// server-allocated blob sharing `id` NEVER cancels a surviving waiting upload (which will
-    /// allocate a fresh server ID upon promotion).
-    pub(super) fn is_waiting_cancelled_for_peer(&self, peer: &PublicKey, id: &[u8; 16]) -> bool {
-        self.cancelled.borrow().contains(id) || self.peer_cancelled.borrow().contains(&(*peer, *id))
-    }
-
-    #[cfg(test)]
-    pub(super) fn is_peer_non_waiting_cancelled(&self, peer: &PublicKey, id: &[u8; 16]) -> bool {
-        self.peer_non_waiting_cancelled
-            .borrow()
-            .contains(&(*peer, *id))
-    }
-
-    /// Only an explicit queued non-waiting request authorizes cancellation settlement.
-    /// A passive 404 or a confirmed deletion can independently stop an upload runner.
-    pub(super) fn has_non_waiting_cancel_for_peer(&self, peer: &PublicKey, id: &[u8; 16]) -> bool {
-        self.has_non_waiting_pending_cancel(peer, id)
-    }
-
-    pub(super) fn mark_peer_non_waiting_cancelled(&self, peer: PublicKey, id: [u8; 16]) {
-        self.peer_non_waiting_cancelled
-            .borrow_mut()
-            .insert((peer, id));
-        self.paused_for_sign_in
-            .borrow_mut()
-            .retain(|(p, i)| !(p == &peer && i == &id));
-        self.pending_resume_files
-            .borrow_mut()
-            .remove(&(peer, id, PendingResumeRole::Started));
-    }
-
-    fn mark_peer_cancelled_preserving_files(&self, peer: PublicKey, id: [u8; 16]) {
-        self.peer_cancelled.borrow_mut().insert((peer, id));
-        self.provisional_peer_cancelled
-            .borrow_mut()
-            .remove(&(peer, id));
-        self.paused_for_sign_in
-            .borrow_mut()
-            .retain(|(p, i)| !(p == &peer && i == &id));
-        self.refused_waiting_uploads
-            .borrow_mut()
-            .retain(|(p, i)| !(p == &peer && i == &id));
-    }
-
-    fn mark_peer_cancelled_provisional(&self, peer: PublicKey, id: [u8; 16]) {
-        if self.peer_cancelled.borrow_mut().insert((peer, id)) {
-            self.provisional_peer_cancelled
-                .borrow_mut()
-                .insert((peer, id));
-        }
-        self.paused_for_sign_in
-            .borrow_mut()
-            .retain(|(p, i)| !(p == &peer && i == &id));
-    }
-
-    pub(super) fn is_peer_cancelled_provisional_only(
+    pub(super) fn remove_preview_file_if_same(
         &self,
-        peer: &PublicKey,
-        id: &[u8; 16],
+        key: &PreviewFileKey,
+        file: &ChunkSource,
     ) -> bool {
-        self.provisional_peer_cancelled
-            .borrow()
-            .contains(&(*peer, *id))
-    }
-
-    pub(super) fn mark_peer_cancelled(&self, peer: PublicKey, id: [u8; 16]) {
-        self.mark_peer_cancelled_preserving_files(peer, id);
-        self.pending_resume_files
-            .borrow_mut()
-            .retain(|(p, i, _), _| !(p == &peer && i == &id));
-    }
-
-    pub(super) fn clear_peer_cancelled(&self, peer: &PublicKey, id: &[u8; 16]) {
-        self.peer_cancelled.borrow_mut().remove(&(*peer, *id));
-        self.provisional_peer_cancelled
-            .borrow_mut()
-            .remove(&(*peer, *id));
-    }
-
-    pub(super) fn begin_waiting_slot_cancel_for_gen(
-        &self,
-        peer: PublicKey,
-        conversation_gen: Option<u64>,
-        history_index: u64,
-        id: [u8; 16],
-    ) {
-        let mut map = self.cancelled_waiting_slots.borrow_mut();
-        *map.entry((peer, conversation_gen, history_index, id))
-            .or_default() += 1;
-    }
-
-    pub(super) fn end_waiting_slot_cancel_for_gen(
-        &self,
-        peer: &PublicKey,
-        conversation_gen: Option<u64>,
-        history_index: u64,
-        id: &[u8; 16],
-    ) {
-        let key = (*peer, conversation_gen, history_index, *id);
-        let mut map = self.cancelled_waiting_slots.borrow_mut();
-        if let Some(count) = map.get_mut(&key) {
-            *count = count.saturating_sub(1);
-            if *count == 0 && !self.is_running(id) {
-                map.remove(&key);
-            }
-        }
-    }
-
-    pub(super) fn finish_waiting_starter(&self, peer: &PublicKey, id: &[u8; 16]) {
-        self.cancelled_waiting_slots
-            .borrow_mut()
-            .retain(|(p, _, _, i), count| !(p == peer && i == id && *count == 0));
-    }
-
-    pub(super) fn is_waiting_slot_cancelling_for_gen(
-        &self,
-        peer: &PublicKey,
-        conversation_gen: u64,
-        history_index: u64,
-        id: &[u8; 16],
-    ) -> bool {
-        let slots = self.cancelled_waiting_slots.borrow();
-        slots.contains_key(&(*peer, Some(conversation_gen), history_index, *id))
-            || slots.contains_key(&(*peer, None, history_index, *id))
-            || self.is_held_slot_cancelling_for_gen(peer, conversation_gen, history_index)
-    }
-
-    pub(super) fn begin_held_slot_cancel_for_gen(
-        &self,
-        peer: PublicKey,
-        conversation_gen: Option<u64>,
-        history_index: u64,
-    ) {
-        let mut map = self.cancelled_held_slots.borrow_mut();
-        *map.entry((peer, conversation_gen, history_index))
-            .or_default() += 1;
-    }
-
-    pub(super) fn end_held_slot_cancel_for_gen(
-        &self,
-        peer: &PublicKey,
-        conversation_gen: Option<u64>,
-        history_index: u64,
-    ) {
-        let key = (*peer, conversation_gen, history_index);
-        let mut map = self.cancelled_held_slots.borrow_mut();
-        if let Some(count) = map.get_mut(&key) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                map.remove(&key);
-            }
-        }
-    }
-
-    pub(super) fn is_held_slot_cancelling_for_gen(
-        &self,
-        peer: &PublicKey,
-        conversation_gen: u64,
-        history_index: u64,
-    ) -> bool {
-        let slots = self.cancelled_held_slots.borrow();
-        slots.contains_key(&(*peer, Some(conversation_gen), history_index))
-            || slots.contains_key(&(*peer, None, history_index))
-    }
-
-    pub(super) fn begin_started_cancel_for_gen(
-        &self,
-        peer: PublicKey,
-        conversation_gen: Option<u64>,
-        id: [u8; 16],
-    ) {
-        let mut map = self.active_started_cancels.borrow_mut();
-        *map.entry((peer, conversation_gen, id)).or_default() += 1;
-    }
-
-    pub(super) fn end_started_cancel_for_gen(
-        &self,
-        peer: &PublicKey,
-        conversation_gen: Option<u64>,
-        id: &[u8; 16],
-    ) {
-        let key = (*peer, conversation_gen, *id);
-        let mut map = self.active_started_cancels.borrow_mut();
-        if let Some(count) = map.get_mut(&key) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                map.remove(&key);
-            }
-        }
-    }
-
-    pub(super) fn has_active_started_cancel_for_id(
-        &self,
-        id: &[u8; 16],
-        matches_peer_gen: impl Fn(&PublicKey, Option<u64>) -> bool,
-    ) -> bool {
-        self.active_started_cancels
-            .borrow()
-            .iter()
-            .any(|((p, g, i), &count)| count > 0 && i == id && matches_peer_gen(p, *g))
-    }
-
-    pub(super) fn is_started_cancelling_for_gen(
-        &self,
-        peer: &PublicKey,
-        conversation_gen: u64,
-        id: &[u8; 16],
-    ) -> bool {
-        let map = self.active_started_cancels.borrow();
-        map.get(&(*peer, Some(conversation_gen), *id))
-            .copied()
-            .unwrap_or(0)
-            > 0
-            || map.get(&(*peer, None, *id)).copied().unwrap_or(0) > 0
-    }
-
-    pub(super) fn active_started_cancels_for_peer(
-        &self,
-        peer: &PublicKey,
-        conversation_gen: Option<u64>,
-    ) -> Vec<[u8; 16]> {
-        self.active_started_cancels
-            .borrow()
-            .iter()
-            .filter_map(|((p, g, id), &count)| {
-                (count > 0
-                    && p == peer
-                    && (g.is_none() || (conversation_gen.is_some() && *g == conversation_gen)))
-                    .then_some(*id)
-            })
-            .collect()
-    }
-
-    pub(super) fn has_any_waiting_slot_cancelling_for_gen(
-        &self,
-        peer: &PublicKey,
-        conversation_gen: u64,
-        id: &[u8; 16],
-    ) -> bool {
-        self.cancelled_waiting_slots
-            .borrow()
-            .keys()
-            .any(|(p, g, _, i)| p == peer && i == id && g.is_none_or(|g| g == conversation_gen))
-    }
-
-    #[cfg(test)]
-    pub(super) fn begin_waiting_slot_cancel(
-        &self,
-        peer: PublicKey,
-        history_index: u64,
-        id: [u8; 16],
-    ) {
-        self.begin_waiting_slot_cancel_for_gen(peer, None, history_index, id);
-    }
-
-    #[cfg(test)]
-    pub(super) fn end_waiting_slot_cancel(
-        &self,
-        peer: &PublicKey,
-        history_index: u64,
-        id: &[u8; 16],
-    ) {
-        self.end_waiting_slot_cancel_for_gen(peer, None, history_index, id);
-    }
-
-    #[cfg(test)]
-    pub(super) fn is_waiting_slot_cancelled(
-        &self,
-        peer: &PublicKey,
-        history_index: u64,
-        id: &[u8; 16],
-    ) -> bool {
-        self.cancelled_waiting_slots
-            .borrow()
-            .keys()
-            .any(|(p, _, idx, i)| p == peer && i == id && *idx == history_index)
-    }
-
-    #[cfg(test)]
-    pub(super) fn has_any_waiting_slot_cancelled(&self, peer: &PublicKey, id: &[u8; 16]) -> bool {
-        self.cancelled_waiting_slots
-            .borrow()
-            .keys()
-            .any(|(p, _, _, i)| p == peer && i == id)
-    }
-
-    #[cfg(test)]
-    pub(super) fn mark_cancelled(&self, id: [u8; 16]) {
-        self.cancelled.borrow_mut().insert(id);
-        self.paused_for_sign_in
-            .borrow_mut()
-            .retain(|(_, i)| i != &id);
-        self.refused_waiting_uploads
-            .borrow_mut()
-            .retain(|(_, i)| i != &id);
-        self.pending_resume_files
-            .borrow_mut()
-            .retain(|(_, i, _), _| i != &id);
-    }
-
-    /// Globally cancel every non-waiting (started/server-blob) upload sharing `id` across all
-    /// peers without affecting client-local `UPLOAD_STATE_WAITING` placeholders (`R66-P1-2`,
-    /// `R68-P1-6`).
-    pub(super) fn mark_non_waiting_cancelled(&self, id: [u8; 16]) {
-        self.non_waiting_cancelled.borrow_mut().insert(id);
-        self.paused_for_sign_in
-            .borrow_mut()
-            .retain(|(_, i)| i != &id);
-        self.pending_resume_files
-            .borrow_mut()
-            .retain(|(_, i, role), _| !(i == &id && matches!(role, PendingResumeRole::Started)));
-    }
-
-    pub(super) fn insert_pending_cancel_rollback(
-        &self,
-        key: (PublicKey, u64),
-        rollback: PendingCancelRollback,
-    ) {
-        self.pending_cancel_rollbacks
-            .borrow_mut()
-            .insert(key, rollback);
-    }
-
-    pub(super) fn get_pending_cancel_rollback(
-        &self,
-        peer: &PublicKey,
-        history_index: u64,
-    ) -> Option<PendingCancelRollback> {
-        self.pending_cancel_rollbacks
-            .borrow()
-            .get(&(*peer, history_index))
-            .cloned()
-    }
-
-    pub(super) fn remove_pending_cancel_rollback(&self, peer: &PublicKey, history_index: u64) {
-        self.pending_cancel_rollbacks
-            .borrow_mut()
-            .remove(&(*peer, history_index));
-    }
-
-    pub(super) fn remove_peer_cancel_rollbacks(&self, peer: &PublicKey) {
-        self.pending_cancel_rollbacks
-            .borrow_mut()
-            .retain(|(p, _), _| p != peer);
-    }
-
-    pub(super) fn has_started_cancel_rollback(&self, peer: &PublicKey, id: &[u8; 16]) -> bool {
-        self.pending_cancel_rollbacks
-            .borrow()
-            .iter()
-            .any(|((p, _), rollback)| {
-                p == peer
-                    && rollback.pending.id.as_slice() == id
-                    && rollback.pending.has_started_state()
-            })
-    }
-
-    pub(super) fn pending_cancel_rollbacks_for_peer(
-        &self,
-        peer: &PublicKey,
-    ) -> Vec<PendingCancelRollback> {
-        self.pending_cancel_rollbacks
-            .borrow()
-            .iter()
-            .filter(|((p, _), _)| p == peer)
-            .map(|(_, rb)| rb.clone())
-            .collect()
-    }
-
-    pub(super) fn find_pending_cancel_rollback_by_upload_id(
-        &self,
-        peer: &PublicKey,
-        id: &[u8; 16],
-    ) -> Option<(u64, PendingCancelRollback)> {
-        self.find_pending_cancel_rollback_by_upload_id_for_slot(peer, id, None)
-    }
-
-    /// Look up a `PendingCancelRollback` matching `(peer, id)`, restricting matches to
-    /// `explicit_waiting_idx` (`rb.waiting_history_index.unwrap_or(promoted_idx) == widx`) when a
-    /// specific waiting card slot is targeted (`R72-P2-2`).
-    pub(super) fn find_pending_cancel_rollback_by_upload_id_for_slot(
-        &self,
-        peer: &PublicKey,
-        id: &[u8; 16],
-        explicit_waiting_idx: Option<u64>,
-    ) -> Option<(u64, PendingCancelRollback)> {
-        self.pending_cancel_rollbacks
-            .borrow()
-            .iter()
-            .find(|((p, idx), rb)| {
-                p == peer
-                    && (rb.waiting_id.as_ref() == Some(id)
-                        || rb.pending.id.as_slice() == id.as_slice())
-                    && explicit_waiting_idx
-                        .is_none_or(|widx| rb.waiting_history_index.unwrap_or(*idx) == widx)
-            })
-            .map(|((_, idx), rb)| (*idx, rb.clone()))
-    }
-
-    fn next_cancel_revision(&self) -> u64 {
-        let revision = self.next_cancel_revision.get().wrapping_add(1);
-        self.next_cancel_revision.set(revision);
-        revision
-    }
-
-    pub(super) fn insert_pending_cancel(&self, peer: PublicKey, id: [u8; 16]) {
-        self.insert_pending_cancel_with_role(peer, id, false, false);
-    }
-
-    pub(super) fn insert_pending_cancel_non_waiting(&self, peer: PublicKey, id: [u8; 16]) {
-        self.insert_pending_cancel_with_role(peer, id, false, true);
-    }
-
-    pub(super) fn insert_pending_cancel_with_file(
-        &self,
-        peer: PublicKey,
-        id: [u8; 16],
-        had_file: bool,
-    ) {
-        self.insert_pending_cancel_waiting_with_slots(peer, id, had_file, &[]);
-    }
-
-    pub(super) fn insert_pending_cancel_with_role(
-        &self,
-        peer: PublicKey,
-        id: [u8; 16],
-        had_file: bool,
-        non_waiting_only: bool,
-    ) {
-        self.insert_pending_cancel_with_role_and_slots(peer, id, had_file, &[], non_waiting_only);
-    }
-
-    /// Slot-scoped variant of [`Self::insert_pending_cancel_with_role`] (`R72-P2-3`): records
-    /// shared waiting file evidence separately from per-slot `PendingResumeRole::Waiting(Some(s))`
-    /// indices so one slot's file can never win another slot's tie-break.
-    pub(super) fn insert_pending_cancel_with_role_and_slots(
-        &self,
-        peer: PublicKey,
-        id: [u8; 16],
-        had_shared_file: bool,
-        had_file_slots: &[u64],
-        non_waiting_only: bool,
-    ) {
-        let mut map = self.pending_cancellations.borrow_mut();
-        let entry = map.entry((peer, id)).or_default();
-        let revision = self.next_cancel_revision();
-        entry.non_waiting_revision = revision;
-        entry.non_waiting = true;
-        if !non_waiting_only {
-            entry.queue_waiting(revision, had_shared_file, had_file_slots);
-        }
-    }
-
-    pub(super) fn insert_pending_cancel_waiting(&self, peer: PublicKey, id: [u8; 16]) {
-        self.insert_pending_cancel_waiting_with_slots(peer, id, false, &[]);
-    }
-
-    pub(super) fn insert_pending_cancel_waiting_with_slots(
-        &self,
-        peer: PublicKey,
-        id: [u8; 16],
-        had_shared_file: bool,
-        had_file_slots: &[u64],
-    ) {
-        let mut map = self.pending_cancellations.borrow_mut();
-        let entry = map.entry((peer, id)).or_default();
-        entry.queue_waiting(self.next_cancel_revision(), had_shared_file, had_file_slots);
-    }
-
-    pub(super) fn insert_unclassified_untyped_cancel(
-        &self,
-        peer: PublicKey,
-        id: [u8; 16],
-        shared_file: bool,
-        file_slots: &[u64],
-    ) {
-        self.mark_peer_cancelled_provisional(peer, id);
-        let mut map = self.pending_cancellations.borrow_mut();
-        let entry = map.entry((peer, id)).or_default();
-        if entry.unclassified_untyped {
-            entry.unclassified_waiters = entry.unclassified_waiters.saturating_add(1);
-            entry.had_shared_file |= shared_file;
-            entry.had_file_slots.extend(file_slots.iter().copied());
-            return;
-        }
-        let revision = self.next_cancel_revision();
-        if !entry.waiting {
-            entry.waiting = true;
-            entry.provisional_waiting = true;
-            entry.waiting_revision = revision;
-        } else if entry.provisional_waiting {
-            entry.waiting_revision = revision;
-        }
-        entry.had_shared_file |= shared_file;
-        entry.had_file_slots.extend(file_slots.iter().copied());
-        entry.unclassified_revision = revision;
-        entry.unclassified_untyped = true;
-        entry.unclassified_waiters = 1;
-        entry.classified_from_unclassified = None;
-        entry.classified_released_waiters = 0;
-    }
-
-    /// Release one coalesced caller from an active `unclassified_untyped` entry matching
-    /// `expected_rev` (`R77-P1-2`, `R79-P2-4`). Returns `true` when this caller was the last
-    /// remaining waiter on `expected_rev` (and therefore owns rolling back the provisional entry).
-    pub(super) fn release_unclassified_untyped_waiter(
-        &self,
-        peer: &PublicKey,
-        id: &[u8; 16],
-        expected_rev: u64,
-    ) -> bool {
-        let mut map = self.pending_cancellations.borrow_mut();
-        let Some(entry) = map.get_mut(&(*peer, *id)) else {
-            return false;
-        };
-        if entry.unclassified_untyped && entry.unclassified_revision == expected_rev {
-            entry.unclassified_waiters = entry.unclassified_waiters.saturating_sub(1);
-            return entry.unclassified_waiters == 0;
-        }
-        if entry
-            .classified_from_unclassified
-            .is_some_and(|(rev, _)| rev == expected_rev)
+        let mut map = self.preview_files.borrow_mut();
+        if map
+            .get(key)
+            .is_some_and(|existing| existing.is_same_handle(file))
         {
-            entry.classified_released_waiters = entry.classified_released_waiters.saturating_add(1);
-        }
-        false
-    }
-
-    pub(super) fn has_unclassified_untyped_cancel(&self, peer: &PublicKey, id: &[u8; 16]) -> bool {
-        self.unclassified_cancel_revision(peer, id).is_some()
-    }
-
-    pub(super) fn has_any_unclassified_untyped_cancel(&self, id: &[u8; 16]) -> bool {
-        self.pending_cancellations
-            .borrow()
-            .iter()
-            .any(|((_, i), e)| i == id && e.unclassified_untyped)
-    }
-
-    pub(super) fn unclassified_cancel_revision(
-        &self,
-        peer: &PublicKey,
-        id: &[u8; 16],
-    ) -> Option<u64> {
-        self.pending_cancellations
-            .borrow()
-            .get(&(*peer, *id))
-            .filter(|e| e.unclassified_untyped)
-            .map(|e| e.unclassified_revision)
-    }
-
-    pub(super) fn classify_untyped_cancel(
-        &self,
-        peer: &PublicKey,
-        id: &[u8; 16],
-        non_waiting: bool,
-    ) {
-        if let Some(entry) = self
-            .pending_cancellations
-            .borrow_mut()
-            .get_mut(&(*peer, *id))
-            && entry.unclassified_untyped
-        {
-            let rev = entry.unclassified_revision;
-            entry.unclassified_untyped = false;
-            entry.unclassified_revision = 0;
-            entry.unclassified_waiters = 0;
-            entry.classified_from_unclassified = Some((rev, non_waiting));
-            entry.classified_released_waiters = 0;
-            if non_waiting {
-                if !entry.non_waiting {
-                    entry.non_waiting = true;
-                    entry.non_waiting_revision = self.next_cancel_revision();
-                }
-            } else if entry.waiting {
-                entry.provisional_waiting = false;
-                self.provisional_peer_cancelled
-                    .borrow_mut()
-                    .remove(&(*peer, *id));
-            }
-        }
-    }
-
-    pub(super) fn clear_unclassified_untyped_keep_confirmed(
-        &self,
-        peer: &PublicKey,
-        id: &[u8; 16],
-    ) {
-        let mut map = self.pending_cancellations.borrow_mut();
-        if let Some(entry) = map.get_mut(&(*peer, *id)) {
-            entry.unclassified_untyped = false;
-            entry.unclassified_revision = 0;
-            entry.unclassified_waiters = 0;
-            entry.classified_released_waiters = 0;
-            if !entry.waiting && !entry.non_waiting {
-                map.remove(&(*peer, *id));
-            }
-        }
-        drop(map);
-        if self
-            .provisional_peer_cancelled
-            .borrow_mut()
-            .remove(&(*peer, *id))
-        {
-            self.peer_cancelled.borrow_mut().remove(&(*peer, *id));
-        }
-    }
-
-    pub(super) fn record_unclassified_redirect(
-        &self,
-        peer: PublicKey,
-        alias_id: [u8; 16],
-        rev: u64,
-        target_id: [u8; 16],
-        target_non_waiting: bool,
-    ) {
-        self.unclassified_redirects
-            .borrow_mut()
-            .insert((peer, alias_id, rev), (target_id, target_non_waiting));
-    }
-
-    pub(super) fn unclassified_redirect(
-        &self,
-        peer: &PublicKey,
-        alias_id: &[u8; 16],
-        rev: u64,
-    ) -> Option<([u8; 16], bool)> {
-        self.unclassified_redirects
-            .borrow()
-            .get(&(*peer, *alias_id, rev))
-            .copied()
-    }
-
-    pub(super) fn classified_from_unclassified_revision(
-        &self,
-        peer: &PublicKey,
-        id: &[u8; 16],
-    ) -> Option<u64> {
-        self.pending_cancellations
-            .borrow()
-            .get(&(*peer, *id))
-            .and_then(|e| e.classified_from_unclassified.map(|(rev, _)| rev))
-    }
-
-    pub(super) fn unclassified_cancel_waiters(&self, peer: &PublicKey, id: &[u8; 16]) -> usize {
-        self.pending_cancellations
-            .borrow()
-            .get(&(*peer, *id))
-            .filter(|e| e.unclassified_untyped)
-            .map_or(0, |e| e.unclassified_waiters)
-    }
-
-    pub(super) fn snapshot_cancel_state(
-        &self,
-        peer: &PublicKey,
-        id: &[u8; 16],
-    ) -> PendingCancelSnapshot {
-        PendingCancelSnapshot {
-            entry: self
-                .pending_cancellations
-                .borrow()
-                .get(&(*peer, *id))
-                .cloned(),
-            peer_cancelled: self.peer_cancelled.borrow().contains(&(*peer, *id)),
-            provisional_peer_cancelled: self
-                .provisional_peer_cancelled
-                .borrow()
-                .contains(&(*peer, *id)),
-            peer_non_waiting_cancelled: self
-                .peer_non_waiting_cancelled
-                .borrow()
-                .contains(&(*peer, *id)),
-            post_waiting_revision: None,
-            post_non_waiting_revision: None,
-            post_unclassified_revision: None,
-            post_unclassified_waiters: 0,
-        }
-    }
-
-    pub(super) fn mark_snapshot_post_classification(
-        &self,
-        peer: &PublicKey,
-        id: &[u8; 16],
-        snapshot: &mut PendingCancelSnapshot,
-    ) {
-        snapshot.post_waiting_revision = self.waiting_cancel_revision(peer, id);
-        snapshot.post_non_waiting_revision = self.non_waiting_cancel_revision(peer, id);
-        snapshot.post_unclassified_revision = self.unclassified_cancel_revision(peer, id);
-        snapshot.post_unclassified_waiters = self.unclassified_cancel_waiters(peer, id);
-    }
-
-    pub(super) fn restore_cancel_state_if_unchanged(
-        &self,
-        peer: &PublicKey,
-        id: &[u8; 16],
-        snapshot: PendingCancelSnapshot,
-    ) {
-        if self.waiting_cancel_revision(peer, id) != snapshot.post_waiting_revision
-            || self.non_waiting_cancel_revision(peer, id) != snapshot.post_non_waiting_revision
-            || self.unclassified_cancel_revision(peer, id) != snapshot.post_unclassified_revision
-            || self.unclassified_cancel_waiters(peer, id) != snapshot.post_unclassified_waiters
-        {
-            return;
-        }
-        let mut map = self.pending_cancellations.borrow_mut();
-        let snapshot_rev = snapshot
-            .entry
-            .as_ref()
-            .filter(|e| e.unclassified_untyped)
-            .map(|e| e.unclassified_revision);
-        let released = map
-            .get(&(*peer, *id))
-            .filter(|e| {
-                e.classified_from_unclassified
-                    .is_some_and(|(rev, _)| Some(rev) == snapshot_rev)
-            })
-            .map_or(0, |e| e.classified_released_waiters);
-        match snapshot.entry {
-            Some(mut entry) => {
-                if entry.unclassified_untyped && released > 0 {
-                    entry.unclassified_waiters =
-                        entry.unclassified_waiters.saturating_sub(released);
-                }
-                map.insert((*peer, *id), entry);
-            }
-            None => {
-                map.remove(&(*peer, *id));
-            }
-        }
-        drop(map);
-        if snapshot.peer_cancelled {
-            self.peer_cancelled.borrow_mut().insert((*peer, *id));
+            map.remove(key);
+            true
         } else {
-            self.peer_cancelled.borrow_mut().remove(&(*peer, *id));
-        }
-        if snapshot.provisional_peer_cancelled {
-            self.provisional_peer_cancelled
-                .borrow_mut()
-                .insert((*peer, *id));
-        } else {
-            self.provisional_peer_cancelled
-                .borrow_mut()
-                .remove(&(*peer, *id));
-        }
-        if snapshot.peer_non_waiting_cancelled {
-            self.peer_non_waiting_cancelled
-                .borrow_mut()
-                .insert((*peer, *id));
-        } else {
-            self.peer_non_waiting_cancelled
-                .borrow_mut()
-                .remove(&(*peer, *id));
+            false
         }
     }
 
-    pub(super) fn waiting_cancel_revision(&self, peer: &PublicKey, id: &[u8; 16]) -> Option<u64> {
-        self.pending_cancellations
-            .borrow()
-            .get(&(*peer, *id))
-            .filter(|e| e.waiting)
-            .map(|e| e.waiting_revision)
-    }
-
-    pub(super) fn non_waiting_cancel_revision(
-        &self,
-        peer: &PublicKey,
-        id: &[u8; 16],
-    ) -> Option<u64> {
-        self.pending_cancellations
-            .borrow()
-            .get(&(*peer, *id))
-            .filter(|e| e.non_waiting)
-            .map(|e| e.non_waiting_revision)
-    }
-
-    pub(super) fn downgrade_pending_cancel_to_waiting_only(&self, peer: &PublicKey, id: &[u8; 16]) {
-        if let Some(entry) = self
-            .pending_cancellations
+    pub(super) fn remove_preview_files_for_relay_id(&self, peer: &PublicKey, relay_id: &[u8; 16]) {
+        self.preview_files
             .borrow_mut()
-            .get_mut(&(*peer, *id))
-            && entry.waiting
-        {
-            entry.non_waiting = false;
-        }
+            .retain(|(p, _, id, _), _| !(p == peer && id == relay_id));
     }
 
-    pub(super) fn downgrade_pending_cancel_to_non_waiting_only(
-        &self,
-        peer: &PublicKey,
-        id: &[u8; 16],
-    ) {
-        self.classify_untyped_cancel(peer, id, true);
-        self.remove_waiting_pending_cancel(peer, id);
+    pub(super) fn try_begin_delete(&self, relay_id: [u8; 16]) -> bool {
+        self.in_flight_deletes.borrow_mut().insert(relay_id)
     }
 
-    pub(super) fn is_pending_cancel_waiting_only(&self, peer: &PublicKey, id: &[u8; 16]) -> bool {
-        self.pending_cancellations
-            .borrow()
-            .get(&(*peer, *id))
-            .is_some_and(|e| e.waiting && !e.non_waiting && !e.unclassified_untyped)
+    pub(super) fn end_delete(&self, relay_id: &[u8; 16]) {
+        self.in_flight_deletes.borrow_mut().remove(relay_id);
     }
 
-    pub(super) fn is_pending_cancel_non_waiting_only(
-        &self,
-        peer: &PublicKey,
-        id: &[u8; 16],
-    ) -> bool {
-        self.pending_cancellations
-            .borrow()
-            .get(&(*peer, *id))
-            .is_some_and(|e| e.non_waiting && !e.waiting)
+    pub(super) fn is_delete_in_flight(&self, relay_id: &[u8; 16]) -> bool {
+        self.in_flight_deletes.borrow().contains(relay_id)
     }
 
-    /// Whether ANY non-waiting pending cancellation exists for `(peer, id)` — either
-    /// `non_waiting_only` or combined waiting + non-waiting (`R72-P2-5`).
-    pub(super) fn has_non_waiting_pending_cancel(&self, peer: &PublicKey, id: &[u8; 16]) -> bool {
-        self.pending_cancellations
-            .borrow()
-            .get(&(*peer, *id))
-            .is_some_and(|e| e.non_waiting)
+    pub(super) fn mark_paused_for_sign_in(&self, attempt_id: [u8; 16], peer: PublicKey) {
+        self.paused_for_sign_in
+            .borrow_mut()
+            .insert(attempt_id, peer);
     }
 
-    pub(super) fn has_any_non_waiting_pending_cancel(&self, id: &[u8; 16]) -> bool {
-        self.pending_cancellations
+    pub(super) fn clear_paused_for_sign_in(&self, attempt_id: &[u8; 16]) {
+        self.paused_for_sign_in.borrow_mut().remove(attempt_id);
+    }
+
+    pub(super) fn is_paused_for_sign_in(&self, attempt_id: &[u8; 16]) -> bool {
+        self.paused_for_sign_in.borrow().contains_key(attempt_id)
+    }
+
+    pub(super) fn has_any_paused_for_sign_in(&self) -> bool {
+        !self.paused_for_sign_in.borrow().is_empty()
+    }
+
+    pub(super) fn paused_for_sign_in_entries(&self) -> Vec<([u8; 16], PublicKey)> {
+        self.paused_for_sign_in
             .borrow()
             .iter()
-            .any(|((_, i), e)| i == id && e.non_waiting)
-    }
-
-    pub(super) fn has_waiting_pending_cancel(&self, peer: &PublicKey, id: &[u8; 16]) -> bool {
-        self.pending_cancellations
-            .borrow()
-            .get(&(*peer, *id))
-            .is_some_and(|e| e.waiting)
-    }
-
-    pub(super) fn has_confirmed_waiting_pending_cancel(
-        &self,
-        peer: &PublicKey,
-        id: &[u8; 16],
-    ) -> bool {
-        self.pending_cancellations
-            .borrow()
-            .get(&(*peer, *id))
-            .is_some_and(|e| e.waiting && !e.provisional_waiting)
-    }
-
-    pub(super) fn is_provisional_waiting_pending_cancel(
-        &self,
-        peer: &PublicKey,
-        id: &[u8; 16],
-    ) -> bool {
-        self.pending_cancellations
-            .borrow()
-            .get(&(*peer, *id))
-            .is_some_and(|e| e.waiting && e.provisional_waiting)
-    }
-
-    #[cfg(test)]
-    pub(super) fn pending_cancel_had_file(&self, peer: &PublicKey, id: &[u8; 16]) -> bool {
-        self.pending_cancellations
-            .borrow()
-            .get(&(*peer, *id))
-            .is_some_and(|e| e.had_shared_file || !e.had_file_slots.is_empty())
-    }
-
-    #[cfg(test)]
-    pub(super) fn has_file_or_pending_cancel_file(&self, peer: &PublicKey, id: &[u8; 16]) -> bool {
-        self.has_file_for_id(peer, id) || self.pending_cancel_had_file(peer, id)
-    }
-
-    /// Waiting-role-scoped variant of `has_file_or_pending_cancel_file` (`R69-P2-7`) used for
-    /// legacy empty-ID waiting-slot tie-breaking so a started upload's file or non-waiting pending
-    /// cancel never boosts a competing waiting placeholder sharing `id`.
-    #[cfg(test)]
-    pub(super) fn has_waiting_file_or_pending_cancel_file(
-        &self,
-        peer: &PublicKey,
-        id: &[u8; 16],
-    ) -> bool {
-        self.has_file_for_role(peer, id, true)
-            || self
-                .pending_cancellations
-                .borrow()
-                .get(&(*peer, *id))
-                .is_some_and(|e| e.waiting && (e.had_shared_file || !e.had_file_slots.is_empty()))
-    }
-
-    /// Slot-scoped variant of `has_waiting_file_or_pending_cancel_file` (`R71-P2-3`, `R72-P2-3`):
-    /// counts ONLY a live waiting `File`, an untyped `PendingResumeRole::Waiting(None)`, an
-    /// exact-slot `PendingResumeRole::Waiting(Some(history_index))`, or waiting-role pending
-    /// cancel file evidence for shared or exact `history_index`, so a file picked for stale slot 7
-    /// can never outrank slot 8's legitimate owner.
-    pub(super) fn has_waiting_file_or_pending_cancel_file_for_slot(
-        &self,
-        peer: &PublicKey,
-        id: &[u8; 16],
-        history_index: u64,
-    ) -> bool {
-        self.has_file_for_waiting_slot(peer, id, history_index)
-            || self
-                .pending_cancellations
-                .borrow()
-                .get(&(*peer, *id))
-                .is_some_and(|e| {
-                    e.waiting && (e.had_shared_file || e.had_file_slots.contains(&history_index))
-                })
-    }
-
-    #[cfg(test)]
-    pub(super) fn remove_pending_cancel(&self, peer: &PublicKey, id: &[u8; 16]) {
-        self.pending_cancellations
-            .borrow_mut()
-            .remove(&(*peer, *id));
-        self.unclassified_redirects
-            .borrow_mut()
-            .retain(|(p, _, _), (target_id, _)| !(p == peer && target_id == id));
-    }
-
-    pub(super) fn remove_waiting_pending_cancel(&self, peer: &PublicKey, id: &[u8; 16]) {
-        let mut map = self.pending_cancellations.borrow_mut();
-        if let Some(entry) = map.get_mut(&(*peer, *id)) {
-            entry.waiting = false;
-            entry.provisional_waiting = false;
-            entry.unclassified_untyped = false;
-            entry.unclassified_revision = 0;
-            entry.unclassified_waiters = 0;
-            if matches!(entry.classified_from_unclassified, Some((_, false))) {
-                entry.classified_from_unclassified = None;
-                entry.classified_released_waiters = 0;
-            }
-            entry.had_shared_file = false;
-            entry.had_file_slots.clear();
-            if !entry.non_waiting {
-                map.remove(&(*peer, *id));
-            }
-        }
-        drop(map);
-        self.unclassified_redirects
-            .borrow_mut()
-            .retain(|(p, _, _), (target_id, is_nw)| !(p == peer && target_id == id && !*is_nw));
-    }
-
-    pub(super) fn remove_non_waiting_pending_cancel(&self, peer: &PublicKey, id: &[u8; 16]) {
-        let mut map = self.pending_cancellations.borrow_mut();
-        if let Some(entry) = map.get_mut(&(*peer, *id)) {
-            entry.non_waiting = false;
-            if matches!(entry.classified_from_unclassified, Some((_, true))) {
-                entry.classified_from_unclassified = None;
-                entry.classified_released_waiters = 0;
-            }
-            if !entry.waiting {
-                entry.unclassified_untyped = false;
-                entry.unclassified_revision = 0;
-                entry.unclassified_waiters = 0;
-                map.remove(&(*peer, *id));
-            }
-        }
-        drop(map);
-        self.unclassified_redirects
-            .borrow_mut()
-            .retain(|(p, _, _), (target_id, is_nw)| !(p == peer && target_id == id && *is_nw));
-    }
-
-    pub(super) fn has_pending_cancel(&self, peer: &PublicKey, id: &[u8; 16]) -> bool {
-        self.pending_cancellations
-            .borrow()
-            .contains_key(&(*peer, *id))
-    }
-
-    pub(super) fn remove_peer_pending_cancels(&self, peer: &PublicKey) {
-        self.pending_cancellations
-            .borrow_mut()
-            .retain(|(p, _), _| p != peer);
-        self.unclassified_redirects
-            .borrow_mut()
-            .retain(|(p, _, _), _| p != peer);
-    }
-
-    pub(super) fn pending_cancels_for_peer(&self, peer: &PublicKey) -> Vec<[u8; 16]> {
-        self.pending_cancellations
-            .borrow()
-            .keys()
-            .filter_map(|(p, id)| (p == peer).then_some(*id))
+            .map(|(aid, peer)| (*aid, *peer))
             .collect()
-    }
-
-    pub(super) fn pending_cancels(&self) -> Vec<(PublicKey, [u8; 16])> {
-        self.pending_cancellations
-            .borrow()
-            .keys()
-            .copied()
-            .collect()
-    }
-
-    pub(super) fn mark_server_completed(&self, peer: PublicKey, id: [u8; 16]) {
-        self.server_completed
-            .borrow_mut()
-            .entry(id)
-            .or_default()
-            .insert(Some(peer));
-    }
-
-    /// Record peerless global completion for `id` (`R79-P2-1`) so `is_server_completed(&id)` stays
-    /// `true` for surviving cross-peer siblings or conditional tag-25 deletes without pinning a
-    /// retired dead peer in `is_server_completed_for_peer`.
-    pub(super) fn mark_server_completed_peerless(&self, id: [u8; 16]) {
-        self.server_completed
-            .borrow_mut()
-            .entry(id)
-            .or_default()
-            .insert(None);
-    }
-
-    pub(super) fn is_server_completed(&self, id: &[u8; 16]) -> bool {
-        self.server_completed
-            .borrow()
-            .get(id)
-            .is_some_and(|peers| !peers.is_empty())
-    }
-
-    pub(super) fn is_server_completed_for_peer(&self, peer: &PublicKey, id: &[u8; 16]) -> bool {
-        self.server_completed
-            .borrow()
-            .get(id)
-            .is_some_and(|peers| peers.contains(&Some(*peer)))
-    }
-
-    pub(super) fn has_peerless_server_completed(&self, id: &[u8; 16]) -> bool {
-        self.server_completed
-            .borrow()
-            .get(id)
-            .is_some_and(|peers| peers.contains(&None))
-    }
-
-    pub(super) fn has_detached_server_delete(&self, id: &[u8; 16]) -> bool {
-        self.detached_server_deletes.borrow().contains_key(id)
-    }
-
-    pub(super) fn has_conditional_detached_server_delete(&self, id: &[u8; 16]) -> bool {
-        self.detached_server_deletes
-            .borrow()
-            .get(id)
-            .is_some_and(|j| j.kind.is_conditional())
-            || self
-                .in_flight_detached_server_deletes
-                .borrow()
-                .get(id)
-                .is_some_and(|j| j.only_if_incomplete)
-    }
-
-    pub(super) fn clear_server_completed(&self, id: &[u8; 16]) {
-        self.server_completed.borrow_mut().remove(id);
-    }
-
-    pub(super) fn clear_server_completed_for_peer(&self, peer: &PublicKey, id: &[u8; 16]) {
-        let mut map = self.server_completed.borrow_mut();
-        if let Some(peers) = map.get_mut(id) {
-            peers.remove(&Some(*peer));
-            if peers.is_empty() {
-                map.remove(id);
-            }
-        }
-    }
-
-    pub(super) fn clear_peerless_server_completed(&self, id: &[u8; 16]) {
-        let mut map = self.server_completed.borrow_mut();
-        if let Some(peers) = map.get_mut(id) {
-            peers.remove(&None);
-            if peers.is_empty() {
-                map.remove(id);
-            }
-        }
-    }
-
-    /// Retain only peers matching `keep` (and optional peerless `None` when `keep_peerless`) in
-    /// `server_completed[id]`, removing the key once empty (`R56-P2-4`, `R73-P2-2`, `R79-P2-1`).
-    pub(super) fn retain_server_completed_peers(
-        &self,
-        id: &[u8; 16],
-        keep_peerless: bool,
-        mut keep: impl FnMut(&PublicKey) -> bool,
-    ) {
-        let mut map = self.server_completed.borrow_mut();
-        if let Some(peers) = map.get_mut(id) {
-            peers.retain(|entry| match entry {
-                Some(p) => keep(p),
-                None => keep_peerless,
-            });
-            if peers.is_empty() {
-                map.remove(id);
-            }
-        }
-    }
-
-    pub(super) fn server_completed_for_peer(&self, peer: &PublicKey) -> Vec<[u8; 16]> {
-        self.server_completed
-            .borrow()
-            .iter()
-            .filter_map(|(id, peers)| peers.contains(&Some(*peer)).then_some(*id))
-            .collect()
-    }
-
-    pub(super) fn insert_pending_gone(
-        &self,
-        peer: PublicKey,
-        conv_gen: u64,
-        id: [u8; 16],
-        clear_durable: bool,
-    ) {
-        let mut map = self.pending_gone.borrow_mut();
-        let entry = map.entry((peer, conv_gen, id)).or_insert(false);
-        *entry |= clear_durable;
-    }
-
-    pub(super) fn remove_pending_gone(&self, peer: &PublicKey, conv_gen: u64, id: &[u8; 16]) {
-        self.pending_gone
-            .borrow_mut()
-            .remove(&(*peer, conv_gen, *id));
-    }
-
-    pub(super) fn remove_peer_pending_gone(&self, peer: &PublicKey) {
-        self.pending_gone
-            .borrow_mut()
-            .retain(|(p, _, _), _| p != peer);
-    }
-
-    pub(super) fn pending_gone(&self) -> Vec<(PublicKey, u64, [u8; 16], bool)> {
-        self.pending_gone
-            .borrow()
-            .iter()
-            .map(|(&(p, g, id), &clear)| (p, g, id, clear))
-            .collect()
-    }
-
-    pub(super) fn pending_gone_ids_for_peer(
-        &self,
-        peer: &PublicKey,
-        conv_gen: u64,
-    ) -> HashSet<[u8; 16]> {
-        self.pending_gone
-            .borrow()
-            .keys()
-            .filter_map(|(p, g, id)| (p == peer && *g == conv_gen).then_some(*id))
-            .collect()
-    }
-
-    pub(super) fn set_restore_needed(&self, needed: bool) {
-        if needed {
-            let next = self.uploads_restore_epoch.get().wrapping_add(1);
-            self.uploads_restore_epoch.set(next);
-            if next == self.uploads_restore_completed.get() {
-                self.uploads_restore_epoch.set(next.wrapping_add(1));
-            }
-        } else {
-            self.uploads_restore_completed
-                .set(self.uploads_restore_epoch.get());
-        }
-    }
-
-    pub(super) fn restore_epoch(&self) -> u64 {
-        self.uploads_restore_epoch.get()
-    }
-
-    pub(super) fn finish_restore(&self, started_epoch: u64, incomplete: bool) {
-        if incomplete {
-            self.set_restore_needed(true);
-        } else if self.uploads_restore_epoch.get() == started_epoch {
-            self.uploads_restore_completed.set(started_epoch);
-        }
     }
 
     pub(super) fn restore_needed(&self) -> bool {
-        self.uploads_restore_completed.get() != self.uploads_restore_epoch.get()
+        self.restore_needed.get()
+    }
+
+    pub(super) fn set_restore_needed(&self, value: bool) {
+        self.restore_needed.set(value);
     }
 
     pub(super) fn waiting_uploads_wait_sign_in(&self) -> bool {
         self.waiting_uploads_wait_sign_in.get()
     }
 
-    pub(super) fn set_waiting_uploads_wait_sign_in(&self, waits: bool) -> bool {
-        self.waiting_uploads_wait_sign_in.replace(waits)
-    }
-
-    pub(super) fn mark_start_waiting_needed(&self) {
-        self.start_waiting_needed.set(true);
+    pub(super) fn set_waiting_uploads_wait_sign_in(&self, value: bool) -> bool {
+        self.waiting_uploads_wait_sign_in.replace(value)
     }
 
     pub(super) fn start_waiting_needed(&self) -> bool {
         self.start_waiting_needed.get()
     }
 
-    pub(super) fn take_start_waiting_needed(&self) -> bool {
-        self.start_waiting_needed.replace(false)
+    pub(super) fn mark_start_waiting_needed(&self) {
+        self.start_waiting_needed.set(true);
     }
 
-    pub(super) fn mark_paused_for_sign_in(&self, peer: PublicKey, id: [u8; 16]) {
-        if !self.is_cancelled_for_peer(&peer, &id) {
-            let mut list = self.paused_for_sign_in.borrow_mut();
-            if !list.contains(&(peer, id)) {
-                list.push((peer, id));
-            }
-        }
+    pub(super) fn clear_start_waiting_needed(&self) {
+        self.start_waiting_needed.set(false);
     }
 
-    pub(super) fn clear_paused_for_sign_in(&self, peer: &PublicKey, id: &[u8; 16]) -> bool {
-        let mut list = self.paused_for_sign_in.borrow_mut();
-        if let Some(pos) = list.iter().position(|(p, i)| p == peer && i == id) {
-            list.remove(pos);
-            true
-        } else {
-            false
-        }
+    pub(super) fn try_begin_start_waiting(&self) -> bool {
+        !self.start_waiting_running.replace(true)
     }
 
-    pub(super) fn is_paused_for_sign_in(&self, peer: &PublicKey, id: &[u8; 16]) -> bool {
-        self.paused_for_sign_in.borrow().contains(&(*peer, *id))
+    pub(super) fn end_start_waiting(&self) {
+        self.start_waiting_running.set(false);
     }
 
-    pub(super) fn has_paused_for_sign_in(&self) -> bool {
-        !self.paused_for_sign_in.borrow().is_empty()
-    }
-
-    /// Snapshot currently sign-in-paused uploads in deterministic insertion order without
-    /// draining them, so each entry stays owned until a caller actually acquires `start_running`
-    /// (`R35-P2-3`, `R35-P3-5`).
-    pub(super) fn snapshot_paused_for_sign_in(&self) -> Vec<(PublicKey, [u8; 16])> {
-        self.paused_for_sign_in.borrow().clone()
-    }
-
-    pub(super) fn try_begin_paused_sign_in_batch(&self) -> bool {
-        !self.paused_sign_in_batch_running.replace(true)
-    }
-
-    pub(super) fn end_paused_sign_in_batch(&self) {
-        self.paused_sign_in_batch_running.set(false);
-    }
-
-    pub(super) fn mark_waiting_refused(&self, peer: PublicKey, id: [u8; 16]) {
-        self.refused_waiting_uploads.borrow_mut().insert((peer, id));
-    }
-
-    pub(super) fn is_waiting_refused(&self, peer: &PublicKey, id: &[u8; 16]) -> bool {
-        self.refused_waiting_uploads
-            .borrow()
-            .contains(&(*peer, *id))
-    }
-
-    pub(super) fn clear_waiting_refused(&self, peer: &PublicKey, id: &[u8; 16]) {
-        self.refused_waiting_uploads
-            .borrow_mut()
-            .remove(&(*peer, *id));
-    }
-
-    pub(super) fn clear_peer_upload_tracking(&self, peer: &PublicKey) {
-        self.paused_for_sign_in
-            .borrow_mut()
-            .retain(|(p, _)| p != peer);
-        self.refused_waiting_uploads
-            .borrow_mut()
-            .retain(|(p, _)| p != peer);
-        self.cancelled_waiting_slots
+    /// Abort active uploads and clear all in-memory upload/preview handles for a deleted `peer`.
+    pub(super) fn clear_peer(&self, peer: &PublicKey) {
+        self.abort_peer(peer);
+        self.upload_files.borrow_mut().retain(|_, (p, _)| p != peer);
+        self.preview_files
             .borrow_mut()
             .retain(|(p, _, _, _), _| p != peer);
-        self.cancelled_held_slots
-            .borrow_mut()
-            .retain(|(p, _, _), _| p != peer);
-        self.active_started_cancels
-            .borrow_mut()
-            .retain(|(p, _, _), _| p != peer);
-        self.provisional_peer_cancelled
-            .borrow_mut()
-            .retain(|(p, _)| p != peer);
-    }
-
-    pub(super) fn has_pending_server_delete(&self, peer: &PublicKey, id: &[u8; 16]) -> bool {
-        self.pending_server_deletes
-            .borrow()
-            .contains_key(&(*peer, *id))
-    }
-
-    /// Take an active unconditional relay-delete job (`CancelUpload` / `CancelUploadToken` /
-    /// `DeleteCompleted`) queued for `(peer, id)` so `drain_pending_cancel_locked` executes it
-    /// before `cancel_upload` returns `Ok` (`R81-P1-1`).
-    pub(super) fn take_unconditional_pending_server_delete(
-        &self,
-        peer: &PublicKey,
-        id: &[u8; 16],
-    ) -> Option<ServerDeleteJob> {
-        let mut map = self.pending_server_deletes.borrow_mut();
-        let should_take = map.get(&(*peer, *id)).is_some_and(|job| {
-            !job.kind.is_conditional()
-                && !matches!(
-                    job.kind,
-                    super::attachments::ServerDeleteKind::ForgetOnly
-                        | super::attachments::ServerDeleteKind::DropLocalOnly { .. }
-                        | super::attachments::ServerDeleteKind::RecheckPendingCredentials { .. }
-                )
-        });
-        if should_take {
-            map.remove(&(*peer, *id))
-        } else {
-            None
-        }
-    }
-
-    pub(super) fn has_pending_drop_local_only(&self, peer: &PublicKey, id: &[u8; 16]) -> bool {
-        self.pending_server_deletes
-            .borrow()
-            .get(&(*peer, *id))
-            .is_some_and(|job| {
-                matches!(
-                    job.kind,
-                    super::attachments::ServerDeleteKind::DropLocalOnly { .. }
-                )
-            })
-    }
-
-    pub(super) fn insert_pending_server_delete(&self, peer: PublicKey, mut job: ServerDeleteJob) {
-        if self.confirmed_deleted_ids.borrow().contains(&job.id) {
-            upgrade_job_for_confirmed_deleted(&mut job);
-        }
-        insert_pending_server_delete_into(&self.pending_server_deletes, peer, job);
-    }
-
-    pub(super) fn confirmed_deleted_ids_handle(&self) -> Rc<RefCell<HashSet<[u8; 16]>>> {
-        self.confirmed_deleted_ids.clone()
-    }
-
-    pub(super) fn is_confirmed_deleted(&self, id: &[u8; 16]) -> bool {
-        self.confirmed_deleted_ids.borrow().contains(id)
-    }
-
-    pub(super) fn confirmed_deleted_ids_snapshot(&self) -> HashSet<[u8; 16]> {
-        self.confirmed_deleted_ids.borrow().clone()
-    }
-
-    /// Record a confirmed relay deletion (200/404) for `id` in this vault generation (`R54-P2-6`,
-    /// `R54-P2-7`, `R66-P1-2`): record `id` in `confirmed_deleted_ids` (making non-waiting
-    /// `is_cancelled(&id)` return `true` while keeping `is_waiting_cancelled_for_peer` unaffected
-    /// for local `UPLOAD_STATE_WAITING` placeholders), clear `server_completed`, and upgrade every
-    /// queued same-ID job in `pending_server_deletes`.
-    pub(super) fn record_confirmed_deleted(&self, id: [u8; 16]) {
-        self.confirmed_deleted_ids.borrow_mut().insert(id);
         self.paused_for_sign_in
             .borrow_mut()
-            .retain(|(_, i)| i != &id);
-        self.pending_resume_files
-            .borrow_mut()
-            .retain(|(_, i, role), _| !(i == &id && matches!(role, PendingResumeRole::Started)));
-        self.clear_server_completed(&id);
-        self.upgrade_pending_server_deletes_for_confirmed_deleted(&id);
-    }
-
-    pub(super) fn refused_delete_creds_handle(&self) -> RefusedDeleteCredsHandle {
-        self.refused_delete_creds.clone()
-    }
-
-    pub(super) fn record_refused_delete_creds(
-        &self,
-        id: [u8; 16],
-        keys: &[zeroize::Zeroizing<[u8; session::attachment::KEY_LENGTH]>],
-        tokens: &[zeroize::Zeroizing<[u8; session::attachment::TOKEN_LENGTH]>],
-    ) {
-        record_refused_delete_creds_in(&self.refused_delete_creds, id, keys, tokens);
-    }
-
-    pub(super) fn snapshot_refused_delete_creds(&self) -> RefusedDeleteCredsMap {
-        self.refused_delete_creds.borrow().clone()
-    }
-
-    /// Read the currently recorded permanently `Protocol`-refused delete credentials for `id`
-    /// (`R69-P2-2`), enabling O(1) per-ID live refreshes inside delete loops and foreground paths.
-    pub(super) fn refused_delete_creds_for_id(&self, id: &[u8; 16]) -> RefusedDeleteCreds {
-        self.refused_delete_creds
-            .borrow()
-            .get(id)
-            .cloned()
-            .unwrap_or_default()
-    }
-
-    /// Whether ANY runtime upload, cancellation, rollback, server-delete, detached-delete,
-    /// confirmed-delete, refused-credential, or file state references `id` across ALL peers
-    /// (`R69-P1-2`). When `exclude_waiting_owner` is `Some((peer, waiting_id))`, ignores ONLY
-    /// `(peer, waiting_id)`'s own unstarted waiting-only runtime state so `start_waiting_with_mode`
-    /// can safely decide whether a colliding `new_id == waiting` relay allocation is unowned by
-    /// any relay-backed/deleted/cross-peer state before cancelling it.
-    pub(super) fn has_any_active_or_queued_id(
-        &self,
-        id: &[u8; 16],
-        exclude_waiting_owner: Option<(&PublicKey, &[u8; 16])>,
-    ) -> bool {
-        let is_excl =
-            |p: &PublicKey| exclude_waiting_owner.is_some_and(|(ep, eid)| p == ep && id == eid);
-        let waiting_key_hash = super::attachment_key_hash(&[]);
-        self.cancelled.borrow().contains(id)
-            || self.non_waiting_cancelled.borrow().contains(id)
-            || self.confirmed_deleted_ids.borrow().contains(id)
-            || self.active_server_deletes.borrow().contains(id)
-            || self.is_server_completed(id)
-            || self.refused_delete_creds.borrow().contains_key(id)
-            || self.detached_server_deletes.borrow().contains_key(id)
-            || self
-                .in_flight_detached_server_deletes
-                .borrow()
-                .contains_key(id)
-            || self.peer_cancelled.borrow().iter().any(|(_, i)| i == id)
-            || self
-                .peer_non_waiting_cancelled
-                .borrow()
-                .iter()
-                .any(|(_, i)| i == id)
-            || self
-                .pending_cancellations
-                .borrow()
-                .iter()
-                .any(|((p, i), e)| i == id && (!is_excl(p) || e.non_waiting))
-            || self.pending_cancel_rollbacks.borrow().values().any(|rb| {
-                rb.pending.id.as_slice() == id.as_slice() || rb.waiting_id.as_ref() == Some(id)
-            })
-            || self
-                .pending_server_deletes
-                .borrow()
-                .keys()
-                .any(|(_, i)| i == id)
-            || self
-                .in_flight_pending_server_deletes
-                .borrow()
-                .keys()
-                .any(|(_, i)| i == id)
-            || self
-                .in_flight_drop_local_confirmed_ids
-                .borrow()
-                .iter()
-                .any(|(_, i)| i == id)
-            || self.pending_gone.borrow().keys().any(|(_, _, i)| i == id)
-            || self
-                .paused_for_sign_in
-                .borrow()
-                .iter()
-                .any(|(_, i)| i == id)
-            || self
-                .refused_waiting_uploads
-                .borrow()
-                .iter()
-                .any(|(p, i)| i == id && !is_excl(p))
-            || self
-                .files
-                .borrow()
-                .keys()
-                .any(|(p, i, kh)| i == id && !(is_excl(p) && *kh == waiting_key_hash))
-            || self
-                .pending_resume_files
-                .borrow()
-                .keys()
-                .any(|(p, i, role)| {
-                    i == id && !(is_excl(p) && matches!(role, PendingResumeRole::Waiting(_)))
-                })
-            || self
-                .cancelled_waiting_slots
-                .borrow()
-                .keys()
-                .any(|(p, _, _, i)| i == id && !is_excl(p))
-            || self
-                .active_started_cancels
-                .borrow()
-                .keys()
-                .any(|(_, _, i)| i == id)
-    }
-
-    /// Upgrade an already-queued `(peer, id)` job in `pending_server_deletes` once another loop in
-    /// the same `sync()` pass confirms `deleted_on_server` for `id` (`R51-P3-4`), so a queued
-    /// conditional `DropLocalOnly { ConditionalOnly, needs_note_gone: false, relay_deleted: false }`
-    /// or relay-RPC retry is promoted to `DropLocalOnly { All, needs_note_gone: is_live_or_iso,
-    /// relay_deleted: true }` before `sync()` discards its `ServerDeleteBatchReport`.
-    pub(super) fn upgrade_pending_server_delete_for_confirmed_deleted(
-        &self,
-        peer: &PublicKey,
-        id: &[u8; 16],
-        is_live_or_iso: bool,
-    ) -> bool {
-        let mut map = self.pending_server_deletes.borrow_mut();
-        let Some(job) = map.get_mut(&(*peer, *id)) else {
-            return false;
-        };
-        match &mut job.kind {
-            super::attachments::ServerDeleteKind::DropLocalOnly {
-                clear_scope,
-                needs_note_gone,
-                relay_deleted,
-                passive_404,
-            } => {
-                if !*relay_deleted && is_live_or_iso {
-                    *needs_note_gone = true;
-                }
-                *clear_scope = super::attachments::DurableClearScope::All;
-                *relay_deleted = true;
-                *passive_404 = false;
-            }
-            _ => {
-                job.kind = super::attachments::ServerDeleteKind::DropLocalOnly {
-                    clear_scope: super::attachments::DurableClearScope::All,
-                    needs_note_gone: is_live_or_iso,
-                    relay_deleted: true,
-                    passive_404: false,
-                };
-            }
-        }
-        true
-    }
-
-    /// Upgrade EVERY queued job in `pending_server_deletes` whose ID was confirmed deleted on the
-    /// relay (`R51-P3-4`, `R52-P2-6`, `R53-P2-14`), including rowless/orphan jobs that have no
-    /// durable tag-25 row, deriving `is_live_or_iso` directly from `job.target`.
-    pub(super) fn upgrade_pending_server_deletes_for_confirmed_deleted(&self, id: &[u8; 16]) {
-        upgrade_pending_server_deletes_in(&self.pending_server_deletes, id);
-    }
-
-    /// Batch version of [`Self::upgrade_pending_server_deletes_for_confirmed_deleted`].
-    pub(super) fn upgrade_all_pending_server_deletes_for_confirmed_deleted(
-        &self,
-        confirmed_deleted_ids: &HashSet<[u8; 16]>,
-    ) {
-        if confirmed_deleted_ids.is_empty() {
-            return;
-        }
-        for id in confirmed_deleted_ids {
-            upgrade_pending_server_deletes_in(&self.pending_server_deletes, id);
-        }
-    }
-
-    pub(super) fn pending_server_deletes_handle(&self) -> PendingServerDeletesHandle {
-        self.pending_server_deletes.clone()
-    }
-
-    pub(super) fn in_flight_pending_server_deletes_handle(
-        &self,
-    ) -> InFlightPendingServerDeletesHandle {
-        self.in_flight_pending_server_deletes.clone()
-    }
-
-    pub(super) fn in_flight_detached_server_deletes_handle(
-        &self,
-    ) -> InFlightDetachedServerDeletesHandle {
-        self.in_flight_detached_server_deletes.clone()
-    }
-
-    /// Return attachment IDs of queued OR Loop-1 in-flight `DropLocalOnly { clear_scope: All,
-    /// relay_deleted: true }` jobs for `peer` (`R57-P2-8`, `R58-P2-2`), so `delete_inner` commits
-    /// cross-peer `deleted_attachments` tombstones atomically inside `forget_peer` instead of
-    /// relying solely on a volatile retry.
-    pub(super) fn peek_peer_drop_local_confirmed_ids(&self, peer: &PublicKey) -> Vec<[u8; 16]> {
-        let mut out: HashSet<[u8; 16]> = self
-            .pending_server_deletes
-            .borrow()
-            .iter()
-            .filter_map(|((p, _), job)| {
-                (p == peer
-                    && matches!(
-                        job.kind,
-                        super::attachments::ServerDeleteKind::DropLocalOnly {
-                            clear_scope: super::attachments::DurableClearScope::All,
-                            relay_deleted: true,
-                            ..
-                        }
-                    ))
-                .then_some(job.id)
-            })
-            .collect();
-        for (p, id) in self.in_flight_drop_local_confirmed_ids.borrow().iter() {
-            if p == peer {
-                out.insert(*id);
-            }
-        }
-        // R59-P2-5 + R60-P2-2: Also include any queued or Loop-1 in-flight authorized delete owned
-        // by `peer` whose ID has already been confirmed deleted so concurrent `delete_inner` writes
-        // surviving peers' tombstones atomically and skips restaging stale peerless deletes.
-        let confirmed = self.confirmed_deleted_ids.borrow();
-        for ((p, id), job) in self.pending_server_deletes.borrow().iter() {
-            if p == peer
-                && confirmed.contains(id)
-                && !matches!(
-                    job.kind,
-                    super::attachments::ServerDeleteKind::ForgetOnly
-                        | super::attachments::ServerDeleteKind::RecheckPendingCredentials { .. }
-                        | super::attachments::ServerDeleteKind::DropLocalOnly {
-                            clear_scope: super::attachments::DurableClearScope::None,
-                            ..
-                        }
-                )
-            {
-                out.insert(*id);
-            }
-        }
-        for (p, id) in self.in_flight_pending_server_deletes.borrow().keys() {
-            if p == peer && confirmed.contains(id) {
-                out.insert(*id);
-            }
-        }
-        out.into_iter().collect()
-    }
-
-    /// Promote a Loop-1 in-flight job for `(peer, id)` to confirmed-deleted local-only tracking
-    /// (`R59-P2-5`), removing its stale relay-RPC snapshot so concurrent `delete_inner` sees it in
-    /// `peek_peer_drop_local_confirmed_ids` and never restages it as a fresh peerless delete.
-    pub(super) fn mark_in_flight_drop_local_confirmed(&self, peer: PublicKey, id: [u8; 16]) {
-        self.in_flight_pending_server_deletes
-            .borrow_mut()
-            .remove(&(peer, id));
-        self.in_flight_drop_local_confirmed_ids
-            .borrow_mut()
-            .insert((peer, id));
-    }
-
-    /// Snapshot credentials, `history_index`, and conditional flag of every relay-RPC
-    /// `pending_server_deletes` AND currently drained Loop-1 `in_flight_pending_server_deletes`
-    /// job for `peer` WITHOUT removing them (so `delete_inner` can pre-resolve fallback keys and
-    /// persist them atomically into peerless tag-25 rows inside `forget_peer` while preserving
-    /// them on `forget_peer` rollback, `R49-P2-1`, `R50-P2-2`, `R50-P2-3`).
-    pub(super) fn peek_peer_pending_server_deletes(
-        &self,
-        peer: &PublicKey,
-    ) -> Vec<PeekedPeerServerDelete> {
-        let mut by_id: HashMap<[u8; 16], PeekedPeerServerDelete> = HashMap::new();
-        let mut merge_entry = |entry: PeekedPeerServerDelete| {
-            if let Some(existing) = by_id.get_mut(&entry.id) {
-                existing.history_index = existing.history_index.or(entry.history_index);
-                existing.only_if_incomplete &= entry.only_if_incomplete;
-                for k in entry.keys {
-                    super::attachments::push_unique_delete_key(&mut existing.keys, k);
-                }
-                for tok in entry.tokens {
-                    super::attachments::push_unique_upload_token(&mut existing.tokens, tok);
-                }
-                for rk in entry.rejected_keys {
-                    super::attachments::push_unique_delete_key(&mut existing.rejected_keys, rk);
-                }
-                for rt in entry.rejected_tokens {
-                    super::attachments::push_unique_upload_token(&mut existing.rejected_tokens, rt);
-                }
-            } else {
-                by_id.insert(entry.id, entry);
-            }
-        };
-        for ((p, _), job) in self.pending_server_deletes.borrow().iter() {
-            if p == peer
-                && let Some(snap) = extract_peeked_server_delete(job)
-            {
-                merge_entry(snap);
-            }
-        }
-        for ((p, _), snap) in self.in_flight_pending_server_deletes.borrow().iter() {
-            if p == peer {
-                merge_entry(snap.clone());
-            }
-        }
-        by_id.into_values().collect()
-    }
-
-    pub(super) fn take_pending_server_deletes(&self) -> Vec<(PublicKey, ServerDeleteJob)> {
-        self.pending_server_deletes
-            .borrow_mut()
-            .drain()
-            .map(|((peer, _), job)| (peer, job))
-            .collect()
-    }
-
-    /// Record every relay-RPC job (and confirmed `DropLocalOnly { clear_scope: All, relay_deleted:
-    /// true }` job, `R58-P2-2`) in `batch` into in-flight tracking (`R50-P2-2`, `R55-P2-12`) so
-    /// concurrent `delete_inner` observes post-normalization unconditional intent, pooled sibling
-    /// credentials, and confirmed local-only cleanup IDs while Loop 1 awaits earlier RPCs.
-    pub(super) fn record_in_flight_pending_server_deletes(
-        &self,
-        batch: &[(PublicKey, ServerDeleteJob)],
-    ) {
-        let mut in_flight = self.in_flight_pending_server_deletes.borrow_mut();
-        let mut in_flight_drop_local = self.in_flight_drop_local_confirmed_ids.borrow_mut();
-        for (peer, job) in batch {
-            if matches!(
-                job.kind,
-                super::attachments::ServerDeleteKind::DropLocalOnly {
-                    clear_scope: super::attachments::DurableClearScope::All,
-                    relay_deleted: true,
-                    ..
-                }
-            ) {
-                in_flight_drop_local.insert((*peer, job.id));
-            }
-            if let Some(snap) = extract_peeked_server_delete(job) {
-                if let Some(existing) = in_flight.get_mut(&(*peer, snap.id)) {
-                    existing.history_index = existing.history_index.or(snap.history_index);
-                    existing.only_if_incomplete &= snap.only_if_incomplete;
-                    for k in snap.keys {
-                        super::attachments::push_unique_delete_key(&mut existing.keys, k);
-                    }
-                    for tok in snap.tokens {
-                        super::attachments::push_unique_upload_token(&mut existing.tokens, tok);
-                    }
-                    for rk in snap.rejected_keys {
-                        super::attachments::push_unique_delete_key(&mut existing.rejected_keys, rk);
-                    }
-                    for rt in snap.rejected_tokens {
-                        super::attachments::push_unique_upload_token(
-                            &mut existing.rejected_tokens,
-                            rt,
-                        );
-                    }
-                } else {
-                    in_flight.insert((*peer, snap.id), snap);
-                }
-            }
-        }
-    }
-
-    /// Drain `pending_server_deletes` while recording every relay-RPC job in
-    /// `in_flight_pending_server_deletes` until processed (`R50-P2-2`).
-    #[cfg(all(test, not(target_arch = "wasm32")))]
-    pub(super) fn take_pending_server_deletes_tracked(&self) -> Vec<(PublicKey, ServerDeleteJob)> {
-        let drained = self.take_pending_server_deletes();
-        self.record_in_flight_pending_server_deletes(&drained);
-        drained
-    }
-
-    /// Normalize a batch of `ServerDeleteJob`s against durable tag 25 and any queued
-    /// `detached_server_deletes` (`R55-P2-12`, `R64-P1-3`) so Loop 1 / restore inherits detached
-    /// unconditional intent and credentials AND upgrades conditional detached deletes in place
-    /// BEFORE any relay RPC or local pruning executes.
-    pub(super) fn peek_peer_rejected_delete_creds(
-        &self,
-        peer: &PublicKey,
-    ) -> RefusedDeleteCredsMap {
-        let mut out = RefusedDeleteCredsMap::new();
-        for ((p, _), job) in self.pending_server_deletes.borrow().iter() {
-            if p != peer {
-                continue;
-            }
-            let (rkeys, rtoks) = out.entry(job.id).or_default();
-            for k in &job.pre_rejected_keys {
-                super::attachments::push_unique_delete_key(rkeys, k.clone());
-            }
-            for tok in &job.pre_rejected_upload_tokens {
-                super::attachments::push_unique_upload_token(rtoks, tok.clone());
-            }
-            if let super::attachments::ServerDeleteKind::RecheckPendingCredentials {
-                rejected_keys,
-                rejected_upload_tokens,
-                ..
-            } = &job.kind
-            {
-                for k in rejected_keys {
-                    super::attachments::push_unique_delete_key(rkeys, k.clone());
-                }
-                for tok in rejected_upload_tokens {
-                    super::attachments::push_unique_upload_token(rtoks, tok.clone());
-                }
-            }
-        }
-        for ((p, _), snap) in self.in_flight_pending_server_deletes.borrow().iter() {
-            if p != peer {
-                continue;
-            }
-            if !snap.rejected_keys.is_empty() || !snap.rejected_tokens.is_empty() {
-                let (rkeys, rtoks) = out.entry(snap.id).or_default();
-                for k in &snap.rejected_keys {
-                    super::attachments::push_unique_delete_key(rkeys, k.clone());
-                }
-                for tok in &snap.rejected_tokens {
-                    super::attachments::push_unique_upload_token(rtoks, tok.clone());
-                }
-            }
-        }
-        out.retain(|_, (ks, ts)| !ks.is_empty() || !ts.is_empty());
-        out
-    }
-
-    pub(super) fn normalize_server_delete_jobs_with_detached(
-        &self,
-        durable_unconditional_ids: &HashSet<[u8; 16]>,
-        jobs: &mut [&mut ServerDeleteJob],
-    ) -> HashSet<[u8; 16]> {
-        let mut detached = self.detached_server_deletes.borrow_mut();
-        let in_flight_detached = self.in_flight_detached_server_deletes.borrow();
-        let refused_creds = self.refused_delete_creds.borrow();
-        super::normalize_server_delete_jobs_with_detached(
-            durable_unconditional_ids,
-            jobs,
-            Some(&mut detached),
-            Some(&in_flight_detached),
-            Some(&refused_creds),
-        )
-    }
-
-    pub(super) fn pending_server_delete_unconditional_ids(&self) -> HashSet<[u8; 16]> {
-        self.pending_server_deletes
-            .borrow()
-            .values()
-            .filter(|job| job.kind.has_unconditional_delete_intent())
-            .map(|job| job.id)
-            .collect()
-    }
-
-    pub(super) fn detached_server_delete_unconditional_ids(&self) -> HashSet<[u8; 16]> {
-        let mut out: HashSet<[u8; 16]> = self
-            .detached_server_deletes
-            .borrow()
-            .iter()
-            .filter(|(_, job)| !job.kind.is_conditional())
-            .map(|(id, _)| *id)
-            .collect();
-        for (id, snap) in self.in_flight_detached_server_deletes.borrow().iter() {
-            if !snap.only_if_incomplete {
-                out.insert(*id);
-            }
-        }
-        out
-    }
-
-    pub(super) fn in_flight_pending_server_delete_unconditional_ids(&self) -> HashSet<[u8; 16]> {
-        self.in_flight_pending_server_deletes
-            .borrow()
-            .values()
-            .filter(|snap| !snap.only_if_incomplete)
-            .map(|snap| snap.id)
-            .collect()
-    }
-
-    pub(super) fn record_in_flight_detached_server_deletes(&self, batch: &[DetachedServerDelete]) {
-        let mut in_flight = self.in_flight_detached_server_deletes.borrow_mut();
-        for job in batch {
-            let snap = extract_peeked_detached_server_delete(job);
-            if let Some(existing) = in_flight.get_mut(&snap.id) {
-                existing.only_if_incomplete &= snap.only_if_incomplete;
-                for k in snap.keys {
-                    super::attachments::push_unique_delete_key(&mut existing.keys, k);
-                }
-                for tok in snap.tokens {
-                    super::attachments::push_unique_upload_token(&mut existing.tokens, tok);
-                }
-                for rk in snap.rejected_keys {
-                    super::attachments::push_unique_delete_key(&mut existing.rejected_keys, rk);
-                }
-                for rt in snap.rejected_tokens {
-                    super::attachments::push_unique_upload_token(&mut existing.rejected_tokens, rt);
-                }
-            } else {
-                in_flight.insert(snap.id, snap);
-            }
-        }
-    }
-
-    pub(super) fn finish_in_flight_detached_server_delete(&self, id: &[u8; 16]) {
-        self.in_flight_detached_server_deletes
-            .borrow_mut()
-            .remove(id);
-    }
-
-    pub(super) fn clear_in_flight_detached_server_deletes(&self) {
-        self.in_flight_detached_server_deletes.borrow_mut().clear();
-    }
-
-    pub(super) fn detached_server_delete_creds(&self) -> PooledDeleteCreds {
-        let mut out = PooledDeleteCreds::new();
-        for (id, job) in self.detached_server_deletes.borrow().iter() {
-            let (tokens, keys) = out.entry(*id).or_default();
-            match &job.kind {
-                super::attachments::DetachedServerDeleteKind::CancelUpload(upload)
-                | super::attachments::DetachedServerDeleteKind::CancelUploadIfIncomplete(upload) => {
-                    super::attachments::push_unique_upload_token(
-                        tokens,
-                        zeroize::Zeroizing::new(*upload.token()),
-                    );
-                    super::attachments::push_unique_delete_key(
-                        keys,
-                        zeroize::Zeroizing::new(*upload.key()),
-                    );
-                }
-                super::attachments::DetachedServerDeleteKind::CancelUploadToken(upload)
-                | super::attachments::DetachedServerDeleteKind::CancelUploadTokenIfIncomplete(
-                    upload,
-                ) => {
-                    super::attachments::push_unique_upload_token(
-                        tokens,
-                        zeroize::Zeroizing::new(*upload.token()),
-                    );
-                }
-                super::attachments::DetachedServerDeleteKind::DeleteCompleted(key)
-                | super::attachments::DetachedServerDeleteKind::DeleteCompletedIfIncomplete(key) => {
-                    super::attachments::push_unique_delete_key(keys, key.clone());
-                }
-                super::attachments::DetachedServerDeleteKind::HarvestRecheck { .. } => {}
-            }
-            for tok in &job.fallback_upload_tokens {
-                super::attachments::push_unique_upload_token(tokens, tok.clone());
-            }
-            for key in &job.fallback_delete_keys {
-                super::attachments::push_unique_delete_key(keys, key.clone());
-            }
-        }
-        for (id, snap) in self.in_flight_detached_server_deletes.borrow().iter() {
-            let (tokens, keys) = out.entry(*id).or_default();
-            for tok in &snap.tokens {
-                super::attachments::push_unique_upload_token(tokens, tok.clone());
-            }
-            for key in &snap.keys {
-                super::attachments::push_unique_delete_key(keys, key.clone());
-            }
-        }
-        out
-    }
-
-    pub(super) fn finish_in_flight_pending_server_delete(&self, peer: &PublicKey, id: &[u8; 16]) {
-        self.in_flight_pending_server_deletes
-            .borrow_mut()
-            .remove(&(*peer, *id));
-        self.in_flight_drop_local_confirmed_ids
-            .borrow_mut()
-            .remove(&(*peer, *id));
-    }
-
-    pub(super) fn clear_in_flight_pending_server_deletes(&self) {
-        self.in_flight_pending_server_deletes.borrow_mut().clear();
-        self.in_flight_drop_local_confirmed_ids.borrow_mut().clear();
-    }
-
-    pub(super) fn take_peer_pending_server_deletes(
-        &self,
-        peer: &PublicKey,
-    ) -> Vec<ServerDeleteJob> {
-        let mut map = self.pending_server_deletes.borrow_mut();
-        let keys: Vec<(PublicKey, [u8; 16])> =
-            map.keys().filter(|(p, _)| p == peer).copied().collect();
-        keys.into_iter().filter_map(|k| map.remove(&k)).collect()
-    }
-
-    pub(super) fn remove_peer_pending_server_deletes(&self, peer: &PublicKey) {
-        self.pending_server_deletes
-            .borrow_mut()
-            .retain(|(p, _), _| p != peer);
-    }
-
-    pub(super) fn detached_server_deletes_handle(
-        &self,
-    ) -> Rc<RefCell<HashMap<[u8; 16], DetachedServerDelete>>> {
-        self.detached_server_deletes.clone()
-    }
-
-    pub(super) fn active_server_deletes_handle(&self) -> Rc<RefCell<HashSet<[u8; 16]>>> {
-        self.active_server_deletes.clone()
-    }
-
-    pub(super) fn insert_detached_server_delete(&self, job: DetachedServerDelete) {
-        insert_detached_server_delete_into(&self.detached_server_deletes, job);
-    }
-
-    pub(super) fn take_detached_server_deletes(&self) -> Vec<DetachedServerDelete> {
-        self.detached_server_deletes
-            .borrow_mut()
-            .drain()
-            .map(|(_, job)| job)
-            .collect()
-    }
-
-    #[cfg(all(test, not(target_arch = "wasm32")))]
-    pub(super) fn pending_server_delete_peers(&self) -> Vec<PublicKey> {
-        self.pending_server_deletes
-            .borrow()
-            .keys()
-            .map(|(p, _)| *p)
-            .collect()
-    }
-
-    #[cfg(all(test, not(target_arch = "wasm32")))]
-    pub(super) fn detached_server_delete_count(&self) -> usize {
-        self.detached_server_deletes.borrow().len()
-    }
-
-    pub(super) fn try_begin_server_delete(&self, id: [u8; 16]) -> bool {
-        self.active_server_deletes.borrow_mut().insert(id)
-    }
-
-    pub(super) fn end_server_delete(&self, id: &[u8; 16]) {
-        self.active_server_deletes.borrow_mut().remove(id);
-    }
-
-    pub(super) fn is_server_delete_active(&self, id: &[u8; 16]) -> bool {
-        self.active_server_deletes.borrow().contains(id)
+            .retain(|_, p| p != peer);
     }
 
     pub(super) fn clear_on_teardown(&self) {
-        self.files.borrow_mut().clear();
-        self.running.borrow_mut().clear();
-        self.cancelled.borrow_mut().clear();
-        self.non_waiting_cancelled.borrow_mut().clear();
-        self.peer_cancelled.borrow_mut().clear();
-        self.provisional_peer_cancelled.borrow_mut().clear();
-        self.peer_non_waiting_cancelled.borrow_mut().clear();
-        self.pending_cancel_rollbacks.borrow_mut().clear();
-        self.pending_cancellations.borrow_mut().clear();
-        self.server_completed.borrow_mut().clear();
-        self.pending_gone.borrow_mut().clear();
-        self.uploads_restore_epoch.set(0);
-        self.uploads_restore_completed.set(0);
+        for entry in self.active.borrow().values() {
+            entry.abort.set(true);
+        }
+        self.active.borrow_mut().clear();
+        self.upload_files.borrow_mut().clear();
+        self.preview_files.borrow_mut().clear();
+        self.in_flight_deletes.borrow_mut().clear();
+        self.paused_for_sign_in.borrow_mut().clear();
+        self.restore_needed.set(false);
         self.waiting_uploads_wait_sign_in.set(false);
         self.start_waiting_needed.set(false);
-        self.paused_for_sign_in.borrow_mut().clear();
-        self.paused_sign_in_batch_running.set(false);
-        self.refused_waiting_uploads.borrow_mut().clear();
-        self.pending_resume_files.borrow_mut().clear();
-        self.pending_server_deletes.borrow_mut().clear();
-        self.in_flight_pending_server_deletes.borrow_mut().clear();
-        self.in_flight_drop_local_confirmed_ids.borrow_mut().clear();
-        self.detached_server_deletes.borrow_mut().clear();
-        self.in_flight_detached_server_deletes.borrow_mut().clear();
-        self.active_server_deletes.borrow_mut().clear();
-        self.confirmed_deleted_ids.borrow_mut().clear();
-        self.refused_delete_creds.borrow_mut().clear();
-        self.cancelled_waiting_slots.borrow_mut().clear();
-        self.cancelled_held_slots.borrow_mut().clear();
-        self.active_started_cancels.borrow_mut().clear();
-        self.unclassified_redirects.borrow_mut().clear();
+        self.start_waiting_running.set(false);
     }
 
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(super) fn file_peers(&self) -> Vec<PublicKey> {
-        self.files.borrow().keys().map(|(p, _, _)| *p).collect()
+        let mut peers: Vec<PublicKey> = self
+            .upload_files
+            .borrow()
+            .values()
+            .map(|(p, _)| *p)
+            .collect();
+        peers.extend(self.preview_files.borrow().keys().map(|(p, _, _, _)| *p));
+        peers
     }
-}
-
-fn extract_peeked_server_delete(job: &ServerDeleteJob) -> Option<PeekedPeerServerDelete> {
-    use super::attachments::ServerDeleteKind;
-    let mut keys = Vec::new();
-    let mut tokens = Vec::new();
-    let mut rejected_keys = job.pre_rejected_keys.clone();
-    let mut rejected_tokens = job.pre_rejected_upload_tokens.clone();
-    let only_if_incomplete = match &job.kind {
-        ServerDeleteKind::CancelUpload(u) => {
-            super::attachments::push_unique_upload_token(
-                &mut tokens,
-                zeroize::Zeroizing::new(*u.token()),
-            );
-            super::attachments::push_unique_delete_key(
-                &mut keys,
-                zeroize::Zeroizing::new(*u.key()),
-            );
-            false
-        }
-        ServerDeleteKind::CancelUploadToken(u) => {
-            super::attachments::push_unique_upload_token(
-                &mut tokens,
-                zeroize::Zeroizing::new(*u.token()),
-            );
-            false
-        }
-        ServerDeleteKind::CancelUploadTokenIfIncomplete(u) => {
-            super::attachments::push_unique_upload_token(
-                &mut tokens,
-                zeroize::Zeroizing::new(*u.token()),
-            );
-            true
-        }
-        ServerDeleteKind::DeleteCompleted(k) => {
-            super::attachments::push_unique_delete_key(&mut keys, k.clone());
-            false
-        }
-        ServerDeleteKind::DeleteCompletedIfIncomplete(k) => {
-            super::attachments::push_unique_delete_key(&mut keys, k.clone());
-            true
-        }
-        ServerDeleteKind::RecheckPendingCredentials {
-            only_if_incomplete: false,
-            rejected_keys: rk,
-            rejected_upload_tokens: rt,
-        } => {
-            for k in rk {
-                super::attachments::push_unique_delete_key(&mut rejected_keys, k.clone());
-            }
-            for tok in rt {
-                super::attachments::push_unique_upload_token(&mut rejected_tokens, tok.clone());
-            }
-            // R63-P1-1 + R68-P2-6: Expose unconditional `RecheckPendingCredentials` intent AND
-            // permanently refused credentials to `delete_inner`, Loop-1 in-flight tracking, and
-            // `has_in_memory_unconditional_delete` even when no untried credentials exist yet.
-            return Some(PeekedPeerServerDelete {
-                id: job.id,
-                history_index: job.history_index,
-                keys: Vec::new(),
-                tokens: Vec::new(),
-                rejected_keys,
-                rejected_tokens,
-                only_if_incomplete: false,
-            });
-        }
-        ServerDeleteKind::ForgetOnly
-        | ServerDeleteKind::RecheckPendingCredentials {
-            only_if_incomplete: true,
-            ..
-        }
-        | ServerDeleteKind::DropLocalOnly { .. } => return None,
-    };
-    for k in &job.fallback_delete_keys {
-        super::attachments::push_unique_delete_key(&mut keys, k.clone());
-    }
-    for tok in &job.fallback_upload_tokens {
-        super::attachments::push_unique_upload_token(&mut tokens, tok.clone());
-    }
-    if keys.is_empty() && tokens.is_empty() {
-        return None;
-    }
-    Some(PeekedPeerServerDelete {
-        id: job.id,
-        history_index: job.history_index,
-        keys,
-        tokens,
-        rejected_keys,
-        rejected_tokens,
-        only_if_incomplete,
-    })
-}
-
-fn extract_peeked_detached_server_delete(job: &DetachedServerDelete) -> PeekedPeerServerDelete {
-    use super::attachments::DetachedServerDeleteKind;
-    let mut keys = Vec::new();
-    let mut tokens = Vec::new();
-    let only_if_incomplete = match &job.kind {
-        DetachedServerDeleteKind::CancelUpload(u) => {
-            super::attachments::push_unique_upload_token(
-                &mut tokens,
-                zeroize::Zeroizing::new(*u.token()),
-            );
-            super::attachments::push_unique_delete_key(
-                &mut keys,
-                zeroize::Zeroizing::new(*u.key()),
-            );
-            false
-        }
-        DetachedServerDeleteKind::CancelUploadIfIncomplete(u) => {
-            super::attachments::push_unique_upload_token(
-                &mut tokens,
-                zeroize::Zeroizing::new(*u.token()),
-            );
-            super::attachments::push_unique_delete_key(
-                &mut keys,
-                zeroize::Zeroizing::new(*u.key()),
-            );
-            true
-        }
-        DetachedServerDeleteKind::CancelUploadToken(u) => {
-            super::attachments::push_unique_upload_token(
-                &mut tokens,
-                zeroize::Zeroizing::new(*u.token()),
-            );
-            false
-        }
-        DetachedServerDeleteKind::CancelUploadTokenIfIncomplete(u) => {
-            super::attachments::push_unique_upload_token(
-                &mut tokens,
-                zeroize::Zeroizing::new(*u.token()),
-            );
-            true
-        }
-        DetachedServerDeleteKind::DeleteCompleted(k) => {
-            super::attachments::push_unique_delete_key(&mut keys, k.clone());
-            false
-        }
-        DetachedServerDeleteKind::DeleteCompletedIfIncomplete(k) => {
-            super::attachments::push_unique_delete_key(&mut keys, k.clone());
-            true
-        }
-        DetachedServerDeleteKind::HarvestRecheck { only_if_incomplete } => *only_if_incomplete,
-    };
-    for k in &job.fallback_delete_keys {
-        super::attachments::push_unique_delete_key(&mut keys, k.clone());
-    }
-    for tok in &job.fallback_upload_tokens {
-        super::attachments::push_unique_upload_token(&mut tokens, tok.clone());
-    }
-    PeekedPeerServerDelete {
-        id: job.id,
-        history_index: None,
-        keys,
-        tokens,
-        rejected_keys: job.pre_rejected_keys.clone(),
-        rejected_tokens: job.pre_rejected_upload_tokens.clone(),
-        only_if_incomplete,
-    }
-}
-
-pub(super) fn upgrade_job_for_confirmed_deleted(job: &mut ServerDeleteJob) {
-    let is_live_or_iso = matches!(
-        job.target,
-        super::attachments::DeleteJobTarget::LiveContact(_)
-            | super::attachments::DeleteJobTarget::IsolatedContact(_)
-    );
-    match &mut job.kind {
-        super::attachments::ServerDeleteKind::DropLocalOnly {
-            clear_scope,
-            needs_note_gone,
-            relay_deleted,
-            passive_404,
-        } => {
-            if !*relay_deleted && is_live_or_iso {
-                *needs_note_gone = true;
-            }
-            *clear_scope = super::attachments::DurableClearScope::All;
-            *relay_deleted = true;
-            *passive_404 = false;
-        }
-        _ => {
-            job.kind = super::attachments::ServerDeleteKind::DropLocalOnly {
-                clear_scope: super::attachments::DurableClearScope::All,
-                needs_note_gone: is_live_or_iso,
-                relay_deleted: true,
-                passive_404: false,
-            };
-        }
-    }
-}
-
-pub(super) fn upgrade_pending_server_deletes_in(
-    map_cell: &RefCell<HashMap<(PublicKey, [u8; 16]), ServerDeleteJob>>,
-    target_id: &[u8; 16],
-) {
-    let mut map = map_cell.borrow_mut();
-    for ((_, id), job) in map.iter_mut() {
-        if id != target_id {
-            continue;
-        }
-        upgrade_job_for_confirmed_deleted(job);
-    }
-}
-
-pub(super) fn record_confirmed_deleted_in(
-    confirmed_deleted_ids: &RefCell<HashSet<[u8; 16]>>,
-    _cancelled: &RefCell<HashSet<[u8; 16]>>,
-    paused_for_sign_in: &RefCell<Vec<(PublicKey, [u8; 16])>>,
-    server_completed: &RefCell<HashMap<[u8; 16], HashSet<Option<PublicKey>>>>,
-    pending_server_deletes: &RefCell<HashMap<(PublicKey, [u8; 16]), ServerDeleteJob>>,
-    id: [u8; 16],
-) {
-    confirmed_deleted_ids.borrow_mut().insert(id);
-    paused_for_sign_in.borrow_mut().retain(|(_, i)| i != &id);
-    server_completed.borrow_mut().remove(&id);
-    upgrade_pending_server_deletes_in(pending_server_deletes, &id);
-}
-
-pub(super) fn record_refused_delete_creds_in(
-    refused_delete_creds: &RefusedDeleteCredsHandle,
-    id: [u8; 16],
-    keys: &[zeroize::Zeroizing<[u8; session::attachment::KEY_LENGTH]>],
-    tokens: &[zeroize::Zeroizing<[u8; session::attachment::TOKEN_LENGTH]>],
-) {
-    if keys.is_empty() && tokens.is_empty() {
-        return;
-    }
-    let mut map = refused_delete_creds.borrow_mut();
-    let (rk, rt) = map.entry(id).or_default();
-    for k in keys {
-        super::attachments::push_unique_delete_key(rk, k.clone());
-    }
-    for tok in tokens {
-        super::attachments::push_unique_upload_token(rt, tok.clone());
-    }
-}
-
-pub(super) fn insert_pending_server_delete_into(
-    map_cell: &RefCell<HashMap<(PublicKey, [u8; 16]), ServerDeleteJob>>,
-    peer: PublicKey,
-    mut job: ServerDeleteJob,
-) {
-    use super::attachments::{DeleteJobTarget, ServerDeleteKind};
-    fn kind_rank(kind: &ServerDeleteKind) -> u8 {
-        match kind {
-            ServerDeleteKind::CancelUpload(_)
-            | ServerDeleteKind::CancelUploadToken(_)
-            | ServerDeleteKind::DeleteCompleted(_) => 5,
-            ServerDeleteKind::CancelUploadTokenIfIncomplete(_)
-            | ServerDeleteKind::DeleteCompletedIfIncomplete(_) => 4,
-            // R63-P1-1: Confirmed full relay-deleted `DropLocalOnly` (`relay_deleted: true,
-            // clear_scope: All`) outranks `RecheckPendingCredentials`, while non-relay-deleted or
-            // narrower `DropLocalOnly` retries rank BELOW `RecheckPendingCredentials` so they never
-            // erase untried credentials.
-            ServerDeleteKind::DropLocalOnly {
-                relay_deleted: true,
-                clear_scope: super::attachments::DurableClearScope::All,
-                ..
-            } => 3,
-            ServerDeleteKind::RecheckPendingCredentials { .. } => 2,
-            ServerDeleteKind::DropLocalOnly { .. } => 1,
-            ServerDeleteKind::ForgetOnly => 0,
-        }
-    }
-    fn absorb_kind_credentials(
-        kind: ServerDeleteKind,
-        fallback_keys: &mut Vec<zeroize::Zeroizing<[u8; session::attachment::KEY_LENGTH]>>,
-        fallback_tokens: &mut Vec<zeroize::Zeroizing<[u8; session::attachment::TOKEN_LENGTH]>>,
-    ) {
-        match kind {
-            ServerDeleteKind::CancelUpload(u) => {
-                super::attachments::push_unique_upload_token(
-                    fallback_tokens,
-                    zeroize::Zeroizing::new(*u.token()),
-                );
-                super::attachments::push_unique_delete_key(
-                    fallback_keys,
-                    zeroize::Zeroizing::new(*u.key()),
-                );
-            }
-            ServerDeleteKind::CancelUploadToken(u)
-            | ServerDeleteKind::CancelUploadTokenIfIncomplete(u) => {
-                super::attachments::push_unique_upload_token(
-                    fallback_tokens,
-                    zeroize::Zeroizing::new(*u.token()),
-                );
-            }
-            ServerDeleteKind::DeleteCompleted(k)
-            | ServerDeleteKind::DeleteCompletedIfIncomplete(k) => {
-                super::attachments::push_unique_delete_key(fallback_keys, k);
-            }
-            ServerDeleteKind::DropLocalOnly { .. }
-            | ServerDeleteKind::RecheckPendingCredentials { .. }
-            | ServerDeleteKind::ForgetOnly => {}
-        }
-    }
-    // R44-P2-12 + R49-P2-1 + R49-P3-3: Merge credentials, `forget_after_delete`, `history_index`,
-    // and deletion intent when an entry for `(peer, job.id)` already exists so racing tasks never
-    // clobber fallback keys/tokens or downgrade an unconditional delete or unconditional clear.
-    let mut map = map_cell.borrow_mut();
-    if let Some(prev) = map.remove(&(peer, job.id)) {
-        job.forget_after_delete |= prev.forget_after_delete;
-        job.history_index = job.history_index.or(prev.history_index);
-        if matches!(job.target, DeleteJobTarget::Orphan)
-            && !matches!(prev.target, DeleteJobTarget::Orphan)
-        {
-            job.target = prev.target;
-        }
-        for k in prev.fallback_delete_keys {
-            super::attachments::push_unique_delete_key(&mut job.fallback_delete_keys, k);
-        }
-        for tok in prev.fallback_upload_tokens {
-            super::attachments::push_unique_upload_token(&mut job.fallback_upload_tokens, tok);
-        }
-        let any_unconditional = prev.kind.has_unconditional_delete_intent()
-            || job.kind.has_unconditional_delete_intent();
-        // R64-P2-6 + R65-P2-4: Collect permanently `Protocol`-refused credentials from any
-        // `RecheckPendingCredentials` OR `pre_rejected_*` side BEFORE rank merging so a higher-rank
-        // runnable job merged over a recheck strips already-refused keys/tokens and retains them in
-        // `pre_rejected_*` (or reverts to `RecheckPendingCredentials` if none survive).
-        let mut recheck_rejected_keys: Vec<
-            zeroize::Zeroizing<[u8; session::attachment::KEY_LENGTH]>,
-        > = Vec::new();
-        let mut recheck_rejected_tokens: Vec<
-            zeroize::Zeroizing<[u8; session::attachment::TOKEN_LENGTH]>,
-        > = Vec::new();
-        for keys in [&prev.pre_rejected_keys, &job.pre_rejected_keys] {
-            for k in keys {
-                super::attachments::push_unique_delete_key(&mut recheck_rejected_keys, k.clone());
-            }
-        }
-        for toks in [
-            &prev.pre_rejected_upload_tokens,
-            &job.pre_rejected_upload_tokens,
-        ] {
-            for tok in toks {
-                super::attachments::push_unique_upload_token(
-                    &mut recheck_rejected_tokens,
-                    tok.clone(),
-                );
-            }
-        }
-        for kind in [&prev.kind, &job.kind] {
-            if let ServerDeleteKind::RecheckPendingCredentials {
-                rejected_keys,
-                rejected_upload_tokens,
-                ..
-            } = kind
-            {
-                for k in rejected_keys {
-                    super::attachments::push_unique_delete_key(
-                        &mut recheck_rejected_keys,
-                        k.clone(),
-                    );
-                }
-                for tok in rejected_upload_tokens {
-                    super::attachments::push_unique_upload_token(
-                        &mut recheck_rejected_tokens,
-                        tok.clone(),
-                    );
-                }
-            }
-        }
-        let prev_rank = kind_rank(&prev.kind);
-        let job_rank = kind_rank(&job.kind);
-        if prev_rank > job_rank {
-            let downgraded = std::mem::replace(&mut job.kind, prev.kind);
-            absorb_kind_credentials(
-                downgraded,
-                &mut job.fallback_delete_keys,
-                &mut job.fallback_upload_tokens,
-            );
-        } else {
-            if let (
-                ServerDeleteKind::DropLocalOnly {
-                    clear_scope: prev_clear,
-                    needs_note_gone: prev_gone,
-                    relay_deleted: prev_deleted,
-                    passive_404: prev_passive,
-                },
-                ServerDeleteKind::DropLocalOnly {
-                    clear_scope,
-                    needs_note_gone,
-                    relay_deleted,
-                    passive_404,
-                },
-            ) = (&prev.kind, &mut job.kind)
-            {
-                // R50-P2-1 + R57-P2-12: Monotonically merge `DurableClearScope`
-                // (`None < ConditionalOnly < All`) so a passive `None` retry merged with
-                // `ConditionalOnly` never escalates to `All`, keeping `passive_404` set only while
-                // `clear_scope == None`.
-                *clear_scope = (*clear_scope).max(*prev_clear);
-                *needs_note_gone |= *prev_gone;
-                *relay_deleted |= *prev_deleted;
-                *passive_404 = (*passive_404 || *prev_passive)
-                    && *clear_scope == super::attachments::DurableClearScope::None;
-            } else if let (
-                ServerDeleteKind::RecheckPendingCredentials {
-                    only_if_incomplete: prev_cond,
-                    rejected_keys: prev_keys,
-                    rejected_upload_tokens: prev_tokens,
-                },
-                ServerDeleteKind::RecheckPendingCredentials {
-                    only_if_incomplete,
-                    rejected_keys,
-                    rejected_upload_tokens,
-                },
-            ) = (&prev.kind, &mut job.kind)
-            {
-                *only_if_incomplete &= *prev_cond;
-                for k in prev_keys {
-                    super::attachments::push_unique_delete_key(rejected_keys, k.clone());
-                }
-                for tok in prev_tokens {
-                    super::attachments::push_unique_upload_token(
-                        rejected_upload_tokens,
-                        tok.clone(),
-                    );
-                }
-            }
-            absorb_kind_credentials(
-                prev.kind,
-                &mut job.fallback_delete_keys,
-                &mut job.fallback_upload_tokens,
-            );
-        }
-        // R63-P1-1: Preserve unconditional delete intent independently of job rank so merging a
-        // conditional rank-4 job with an unconditional `RecheckPendingCredentials` always upgrades
-        // the resulting job to unconditional.
-        if any_unconditional {
-            job.kind.upgrade_to_unconditional();
-        }
-        if !job.kind.is_local_only()
-            && (!recheck_rejected_keys.is_empty() || !recheck_rejected_tokens.is_empty())
-        {
-            if !super::attachments::trim_server_delete_job_against_rejected_lists(
-                &mut job,
-                &recheck_rejected_keys,
-                &recheck_rejected_tokens,
-            ) {
-                job.fallback_delete_keys.clear();
-                job.fallback_upload_tokens.clear();
-                job.pre_rejected_keys.clear();
-                job.pre_rejected_upload_tokens.clear();
-                job.kind = ServerDeleteKind::RecheckPendingCredentials {
-                    only_if_incomplete: !any_unconditional,
-                    rejected_keys: recheck_rejected_keys,
-                    rejected_upload_tokens: recheck_rejected_tokens,
-                };
-            } else {
-                job.pre_rejected_keys = recheck_rejected_keys;
-                job.pre_rejected_upload_tokens = recheck_rejected_tokens;
-            }
-        } else if let ServerDeleteKind::RecheckPendingCredentials {
-            rejected_keys,
-            rejected_upload_tokens,
-            ..
-        } = &mut job.kind
-        {
-            for k in recheck_rejected_keys {
-                super::attachments::push_unique_delete_key(rejected_keys, k);
-            }
-            for tok in recheck_rejected_tokens {
-                super::attachments::push_unique_upload_token(rejected_upload_tokens, tok);
-            }
-            job.pre_rejected_keys.clear();
-            job.pre_rejected_upload_tokens.clear();
-        } else if job.kind.is_local_only() {
-            job.pre_rejected_keys.clear();
-            job.pre_rejected_upload_tokens.clear();
-        }
-    }
-    map.insert((peer, job.id), job);
-}
-
-pub(super) fn insert_detached_server_delete_into(
-    map: &RefCell<HashMap<[u8; 16], DetachedServerDelete>>,
-    mut job: DetachedServerDelete,
-) {
-    use super::attachments::DetachedServerDeleteKind;
-    // R38-P3-2 + R43-P2-11 + R44-P2-12 + R66-P2-7: Never silently drop detached deletes above an
-    // arbitrary cap; merge distinct fallback keys, upload tokens, deletion intent (unconditional
-    // delete always takes precedence over conditional `*IfIncomplete` in either insertion order),
-    // and permanently `Protocol`-refused `pre_rejected_*` lists so merging never resurrects
-    // already-refused credentials.
-    let mut borrowed = map.borrow_mut();
-    let mut rejected_keys = std::mem::take(&mut job.pre_rejected_keys);
-    let mut rejected_tokens = std::mem::take(&mut job.pre_rejected_upload_tokens);
-    let mut any_unconditional = !job.kind.is_conditional();
-    if let Some(prev) = borrowed.remove(&job.id) {
-        let prev_unconditional = !prev.kind.is_conditional();
-        any_unconditional |= prev_unconditional;
-        if prev_unconditional {
-            job.kind = match job.kind {
-                DetachedServerDeleteKind::CancelUploadIfIncomplete(u) => {
-                    DetachedServerDeleteKind::CancelUpload(u)
-                }
-                DetachedServerDeleteKind::CancelUploadTokenIfIncomplete(u) => {
-                    DetachedServerDeleteKind::CancelUploadToken(u)
-                }
-                DetachedServerDeleteKind::DeleteCompletedIfIncomplete(k) => {
-                    DetachedServerDeleteKind::DeleteCompleted(k)
-                }
-                DetachedServerDeleteKind::HarvestRecheck { .. } => {
-                    DetachedServerDeleteKind::HarvestRecheck {
-                        only_if_incomplete: false,
-                    }
-                }
-                other => other,
-            };
-        }
-        for k in prev.pre_rejected_keys {
-            super::attachments::push_unique_delete_key(&mut rejected_keys, k);
-        }
-        for tok in prev.pre_rejected_upload_tokens {
-            super::attachments::push_unique_upload_token(&mut rejected_tokens, tok);
-        }
-        for k in prev.fallback_delete_keys {
-            super::attachments::push_unique_delete_key(&mut job.fallback_delete_keys, k);
-        }
-        for tok in prev.fallback_upload_tokens {
-            super::attachments::push_unique_upload_token(&mut job.fallback_upload_tokens, tok);
-        }
-        match prev.kind {
-            DetachedServerDeleteKind::CancelUpload(u)
-            | DetachedServerDeleteKind::CancelUploadIfIncomplete(u) => {
-                super::attachments::push_unique_upload_token(
-                    &mut job.fallback_upload_tokens,
-                    zeroize::Zeroizing::new(*u.token()),
-                );
-                super::attachments::push_unique_delete_key(
-                    &mut job.fallback_delete_keys,
-                    zeroize::Zeroizing::new(*u.key()),
-                );
-            }
-            DetachedServerDeleteKind::CancelUploadToken(u)
-            | DetachedServerDeleteKind::CancelUploadTokenIfIncomplete(u) => {
-                super::attachments::push_unique_upload_token(
-                    &mut job.fallback_upload_tokens,
-                    zeroize::Zeroizing::new(*u.token()),
-                );
-            }
-            DetachedServerDeleteKind::DeleteCompleted(k)
-            | DetachedServerDeleteKind::DeleteCompletedIfIncomplete(k) => {
-                super::attachments::push_unique_delete_key(&mut job.fallback_delete_keys, k);
-            }
-            DetachedServerDeleteKind::HarvestRecheck { .. } => {}
-        }
-    }
-    if (!rejected_keys.is_empty()
-        || !rejected_tokens.is_empty()
-        || matches!(job.kind, DetachedServerDeleteKind::HarvestRecheck { .. }))
-        && !super::attachments::trim_detached_server_delete_past_rejected(
-            &mut job,
-            &rejected_keys,
-            &rejected_tokens,
-        )
-    {
-        // R68-P1-3: Never drop a detached delete when merged `pre_rejected_*` exhausts its
-        // current in-memory credentials — demote to `HarvestRecheck` preserving unconditional
-        // intent and merged refusals so Loop 3 harvests any remaining vault credentials or prunes
-        // durable peerless tag-25 rows without repeating refused RPCs.
-        job.fallback_delete_keys.clear();
-        job.fallback_upload_tokens.clear();
-        job.kind = DetachedServerDeleteKind::HarvestRecheck {
-            only_if_incomplete: !any_unconditional,
-        };
-    }
-    job.pre_rejected_keys = rejected_keys;
-    job.pre_rejected_upload_tokens = rejected_tokens;
-    borrowed.insert(job.id, job);
 }
 
 // ---------------------------------------------------------------------------
@@ -4000,6 +1041,7 @@ impl StartupFlow {
         next
     }
 
+    #[cfg(test)]
     pub(super) fn wait_origin_auth_proven(&self) -> oneshot::Receiver<()> {
         let (tx, rx) = oneshot::channel();
         // R36-P3-5: Prune dropped receivers before appending so repeated local failures before an
@@ -4829,48 +1871,68 @@ mod tests {
     use zeroize::Zeroizing;
 
     #[test]
-    fn upload_registry_tracks_files_running_cancelled_and_teardown() {
+    fn upload_registry_tracks_attempts_files_previews_abort_and_teardown() {
         let reg = UploadRegistry::default();
         let peer_a = [0x11u8; 32];
         let peer_b = [0x22u8; 32];
-        let id_a = [0xAAu8; 16];
-        let id_b = [0xBBu8; 16];
+        let attempt_a = [0xAAu8; 16];
+        let attempt_b = [0xBBu8; 16];
+        let relay_a = [0xA1u8; 16];
         let hash = [0xCCu8; 32];
 
-        reg.insert_file(
-            (peer_a, id_a, hash),
-            ChunkSource::from_bytes("a.bin", "application/octet-stream", vec![1, 2]),
-        );
-        reg.insert_file(
-            (peer_b, id_b, hash),
-            ChunkSource::from_bytes("b.bin", "application/octet-stream", vec![3, 4]),
-        );
-        assert!(reg.has_file(&peer_a, &id_a));
-        assert!(reg.get_file(&(peer_a, id_a, hash)).is_some());
+        let file_a = ChunkSource::from_bytes("a.bin", "application/octet-stream", vec![1, 2]);
+        let file_b = ChunkSource::from_bytes("b.bin", "application/octet-stream", vec![3, 4]);
+        reg.insert_upload_file(attempt_a, peer_a, file_a.clone());
+        reg.insert_upload_file(attempt_b, peer_b, file_b.clone());
+        reg.insert_preview_file((peer_a, 1, relay_a, hash), file_a.clone());
+        assert!(reg.has_upload_file(&attempt_a));
+        assert!(reg.get_upload_file(&attempt_a).is_some());
+        assert!(reg.get_preview_file(&(peer_a, 1, relay_a, hash)).is_some());
 
-        assert!(reg.start_running(id_a));
-        assert!(
-            !reg.start_running(id_a),
-            "duplicate start must return false"
-        );
-        assert!(reg.is_running(&id_a));
-        assert!(reg.snapshot_running().contains(&id_a));
-        reg.stop_running(&id_a);
-        assert!(!reg.is_running(&id_a));
+        // Single-flight ActiveAttemptGuard + cooperative abort flag.
+        {
+            let guard_a = reg
+                .try_begin_active(attempt_a, peer_a, 1, None)
+                .expect("first begin succeeds");
+            assert!(
+                reg.try_begin_active(attempt_a, peer_a, 1, None).is_none(),
+                "duplicate begin must fail"
+            );
+            assert!(reg.is_active(&attempt_a));
+            assert!(!reg.is_relay_id_uploading(&relay_a));
+            guard_a.set_relay_id(relay_a);
+            assert!(reg.is_relay_id_uploading(&relay_a));
+            assert!(!guard_a.is_aborted());
+            reg.abort_relay_id(&relay_a);
+            assert!(guard_a.is_aborted());
+        }
+        assert!(!reg.is_active(&attempt_a));
+        assert!(!reg.is_relay_id_uploading(&relay_a));
 
-        reg.mark_cancelled(id_a);
-        assert!(reg.is_cancelled(&id_a));
-        assert!(!reg.is_cancelled(&id_b));
+        // Preview eviction never affects upload_files.
+        assert!(reg.remove_preview_file_if_same(&(peer_a, 1, relay_a, hash), &file_a));
+        assert!(reg.has_upload_file(&attempt_a));
 
-        reg.remove_peer_files(&peer_a);
-        assert!(!reg.has_file(&peer_a, &id_a));
-        assert!(reg.has_file(&peer_b, &id_b));
+        // Peer cleanup removes only peer_a's handles.
+        reg.mark_paused_for_sign_in(attempt_a, peer_a);
+        reg.clear_peer(&peer_a);
+        assert!(!reg.has_upload_file(&attempt_a));
+        assert!(!reg.is_paused_for_sign_in(&attempt_a));
+        assert!(reg.has_upload_file(&attempt_b));
 
-        reg.start_running(id_b);
+        // Teardown aborts active attempts and clears all state.
+        let guard_b = reg
+            .try_begin_active(attempt_b, peer_b, 2, None)
+            .expect("begin b");
+        reg.mark_paused_for_sign_in(attempt_b, peer_b);
+        assert!(reg.try_begin_delete(relay_a));
         reg.clear_on_teardown();
-        assert!(!reg.has_file(&peer_b, &id_b));
-        assert!(!reg.is_running(&id_b));
-        assert!(!reg.is_cancelled(&id_a));
+        assert!(guard_b.is_aborted());
+        drop(guard_b);
+        assert!(!reg.has_upload_file(&attempt_b));
+        assert!(!reg.is_active(&attempt_b));
+        assert!(!reg.is_paused_for_sign_in(&attempt_b));
+        assert!(!reg.is_delete_in_flight(&relay_a));
     }
 
     #[test]
