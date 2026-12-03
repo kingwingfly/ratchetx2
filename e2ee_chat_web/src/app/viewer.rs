@@ -18,7 +18,7 @@ use crate::{
     preview::{self, DiffLine, Kind},
     search::{Search, VirtualLines, VirtualTextIndex},
     state::{Attachment, RemoteFile, Streamed},
-    util::{js_error, percent_decode, sanitize_filename, size, size_u64},
+    util::{js_error, percent_decode, sanitize_filename, size_u64},
     workers,
 };
 
@@ -186,9 +186,13 @@ pub(super) fn Viewer() -> impl IntoView {
     let title = move || {
         ui.viewer
             .with(|attachment| {
-                attachment
-                    .as_ref()
-                    .map(|a| format!("{} · {}", sanitize_filename(&a.name), size(a.data.len())))
+                attachment.as_ref().map(|a| {
+                    format!(
+                        "{} · {}",
+                        sanitize_filename(&a.name),
+                        size_u64(a.data.len() as u64)
+                    )
+                })
             })
             .or_else(|| {
                 ui.streaming.with(|streamed| {

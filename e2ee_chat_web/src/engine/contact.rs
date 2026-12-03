@@ -1121,6 +1121,12 @@ pub(super) fn pq_incompatible_isolated_token_hashes(
 /// Restore each contact independently. Validate from borrowed fields so every failure retains
 /// the original session, including its pinning state. An earlier corrupt record never hides a
 /// later healthy valid contact for the same `peer`.
+/// Combine two attachment expiry timestamps (Unix ms, where `0` means unknown/unbounded):
+/// `0` dominates (never shortens an unknown/unbounded deadline), otherwise take the maximum.
+pub(super) fn combine_expiry(a: u64, b: u64) -> u64 {
+    if a == 0 || b == 0 { 0 } else { a.max(b) }
+}
+
 /// Record attachment `id` as durably deleted/missing on the server inside `state` (`R21-P2-10`,
 /// `R23-P2-3`, `R46-P2-14`), usable for both active [`Contact`]s and `isolated_contacts`.
 pub(super) fn record_deleted_attachment_in_state(
@@ -1142,8 +1148,9 @@ pub(super) fn record_deleted_attachment_in_state(
         .iter_mut()
         .find(|existing| existing.id.as_slice() == id.as_slice())
     {
-        if expires > 0 && existing.expires != expires {
-            existing.expires = expires;
+        let combined = combine_expiry(existing.expires, expires);
+        if existing.expires != combined {
+            existing.expires = combined;
             changed = true;
         }
         return changed;

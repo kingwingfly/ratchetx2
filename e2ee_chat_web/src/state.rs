@@ -935,6 +935,8 @@ impl SignIn {
 pub struct FileView {
     /// Its message's entry in the history.
     pub index: u64,
+    /// Conversation generation of the chat when this file entry was loaded.
+    pub conversation_gen: u64,
     /// When it was sent or received.
     pub at: u64,
     pub outgoing: bool,

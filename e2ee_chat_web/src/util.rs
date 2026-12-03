@@ -394,12 +394,6 @@ pub fn size_u64(bytes: u64) -> String {
     }
 }
 
-/// A size in bytes, for people. Delegates to [`size_u64`] so callers migrating off `usize` share
-/// identical formatting.
-pub fn size(bytes: usize) -> String {
-    size_u64(bytes as u64)
-}
-
 /// An error and its causes, e.g. "protocol error: malformed message: ...", as
 /// an error's kind alone rarely says what to do.
 ///
@@ -600,8 +594,6 @@ mod test {
         assert_eq!(size_u64(1_u64 << 40), "1.1 TB");
         assert_eq!(size_u64(5 * (1_u64 << 40)), "5.5 TB");
         assert!(size_u64(u64::MAX).ends_with(" TB"));
-        // Legacy usize wrapper matches size_u64.
-        assert_eq!(size(12_345), size_u64(12_345));
     }
 
     #[test]

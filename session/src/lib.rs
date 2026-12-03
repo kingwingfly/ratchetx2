@@ -772,10 +772,7 @@ impl<'de> serde::Deserialize<'de> for RawManifestDigestSpk {
             type Value = RawManifestDigestSpk;
 
             fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                write!(
-                    f,
-                    "a 2- or 3-element tuple (digest, signed_prekey[, confirmed])"
-                )
+                write!(f, "a 3-element tuple (digest, signed_prekey, confirmed)")
             }
 
             fn visit_seq<A>(self, mut seq: A) -> core::result::Result<Self::Value, A::Error>
@@ -788,9 +785,9 @@ impl<'de> serde::Deserialize<'de> for RawManifestDigestSpk {
                 let spk: PublicKey = seq
                     .next_element()?
                     .ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
-                // Accept both 2-element `(digest, spk)` from earlier snapshots (defaulting to
-                // `confirmed = true`) and 3-element `(digest, spk, confirmed)` (`R11-P2-8`).
-                let confirmed: bool = seq.next_element()?.unwrap_or(true);
+                let confirmed: bool = seq
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(2, &self))?;
                 if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
                     return Err(serde::de::Error::invalid_length(4, &self));
                 }
@@ -798,10 +795,6 @@ impl<'de> serde::Deserialize<'de> for RawManifestDigestSpk {
             }
         }
 
-        // Match `serialize_digest_spk_map`'s `serialize_tuple(3)` so non-self-describing binary
-        // formats (`postcard`, `bincode`) read 3 elements without expecting a per-entry length
-        // prefix, while self-describing formats still delegate to `SeqAccess` and accept legacy
-        // 2-element `(digest, spk)` tuples (`R12-P2-1`).
         deserializer.deserialize_tuple(3, Visitor)
     }
 }
@@ -845,50 +838,6 @@ struct RawClientState {
     manifest_digest_spks: Vec<RawManifestDigestSpk>,
 }
 
-#[cfg(any(feature = "prost", feature = "serde"))]
-fn backfill_legacy_manifest_digest_spks(
-    recent: &[[u8; 32]],
-    confirmed: &[[u8; 32]],
-    prekeys: &LocalPrekeys,
-    map: &mut BTreeMap<[u8; 32], (PublicKey, bool)>,
-) {
-    if recent.is_empty() {
-        return;
-    }
-    let Some(cur_spk) = prekeys.current_signed_prekey() else {
-        return;
-    };
-    if map.is_empty() {
-        if confirmed.is_empty() {
-            let start = recent.len().saturating_sub(MAX_RECENT_MANIFEST_DIGESTS);
-            for &digest in &recent[start..] {
-                map.insert(digest, (cur_spk, true));
-            }
-        } else {
-            for &digest in confirmed {
-                if recent.contains(&digest) {
-                    map.insert(digest, (cur_spk, true));
-                }
-            }
-        }
-    }
-    // R11-P2-6: Always backfill up to `MAX_UNCONFIRMED_RETAINED_SPK_DIGESTS` newest unbound
-    // non-confirmed digests in `recent` as `(cur_spk, false)` even when `map` is already
-    // non-empty (e.g. a snapshot containing confirmed bindings plus an unbound ambiguous attempt).
-    let mut unconfirmed_bound = map.values().filter(|(_, c)| !*c).count();
-    for &digest in recent.iter().rev() {
-        if unconfirmed_bound >= MAX_UNCONFIRMED_RETAINED_SPK_DIGESTS {
-            break;
-        }
-        if !confirmed.contains(&digest)
-            && let std::collections::btree_map::Entry::Vacant(e) = map.entry(digest)
-        {
-            e.insert((cur_spk, false));
-            unconfirmed_bound += 1;
-        }
-    }
-}
-
 #[cfg(feature = "serde")]
 impl TryFrom<RawClientState> for ClientState {
     type Error = Error;
@@ -903,14 +852,6 @@ impl TryFrom<RawClientState> for ClientState {
                 return Err(ErrorKind::MalformedState.into());
             }
         }
-        // R10-P2-3: Preserve unbound confirmed (and bounded unconfirmed) digests restored from
-        // pre-binding snapshots until the current signed prekey at restore time retires.
-        backfill_legacy_manifest_digest_spks(
-            &raw.recent_manifest_digests,
-            &raw.confirmed_manifest_digests,
-            &raw.prekeys,
-            &mut manifest_digest_spks,
-        );
         let state = Self {
             identity: raw.identity,
             prekeys: raw.prekeys,
@@ -1036,14 +977,6 @@ impl TryFrom<&proto::ClientState> for ClientState {
             .map(LocalPrekeys::try_from)
             .transpose()?
             .unwrap_or_default();
-        // R10-P2-3: Preserve unbound confirmed (and bounded unconfirmed) digests restored from
-        // pre-binding v2 protobufs until the signed prekey present at restore time retires.
-        backfill_legacy_manifest_digest_spks(
-            &recent_manifest_digests,
-            &confirmed_manifest_digests,
-            &prekeys,
-            &mut manifest_digest_spks,
-        );
         let pq_config = PqConfig {
             pq_enabled: !state.pq_disabled,
             preferred_suite,
@@ -5564,39 +5497,6 @@ mod test {
             "R10-P2-3: commit must trim excess unconfirmed digests to <= 16 + 4"
         );
 
-        // --- Part 3 (R10-P2-3): Pre-binding protobuf snapshot with empty `manifest_digest_spks`
-        //     backfills confirmed digests (<= 16) + bounded unconfirmed digests (<= 4) without
-        //     permanently pinning 144 digests to `current_signed_prekey`. ---
-        #[cfg(feature = "prost")]
-        {
-            let mut wire = proto::ClientState::from(client2.state());
-            wire.manifest_digest_spks.clear();
-            wire.recent_manifest_digests.clear();
-            wire.confirmed_manifest_digests.clear();
-            for i in 0..30u8 {
-                let d = [i.wrapping_add(1); 32];
-                wire.recent_manifest_digests.push(d.to_vec());
-                if i < 16 {
-                    wire.confirmed_manifest_digests.push(d.to_vec());
-                }
-            }
-            let restored = ClientState::try_from(&wire).unwrap();
-            let confirmed_bound = restored
-                .manifest_digest_spks
-                .values()
-                .filter(|(_, c)| *c)
-                .count();
-            let unconfirmed_bound = restored
-                .manifest_digest_spks
-                .values()
-                .filter(|(_, c)| !*c)
-                .count();
-            assert_eq!(confirmed_bound, 16);
-            assert_eq!(unconfirmed_bound, MAX_UNCONFIRMED_RETAINED_SPK_DIGESTS);
-            let restored_client = Client::restore((), restored);
-            assert!(restored_client.has_spare_manifest_digest_slot_for_publish(&[], &[]));
-        }
-
         // --- Part 4 (R10-P2-4): Serde struct field order of BOTH `ClientState` (Serialize) and
         //     `RawClientState` (Deserialize) places `manifest_digest_spks` LAST (index 12) so
         //     positional Serde formats remain compatible with 12-field `60bf9b5` snapshots. ---
@@ -5850,50 +5750,8 @@ mod test {
     }
 
     #[test]
-    fn r11_p2_6_p2_7_p2_8_backfill_retry_reserve_and_two_tuple_serde() {
-        // --- Part 1 (R11-P2-6): Non-empty `manifest_digest_spks` (Round-9 snapshot with confirmed
-        //     bindings + unbound ambiguous digest `u0`) still backfills `u0` as `(cur_spk, false)`
-        //     so `u0` survives 16 in-place renewals + one rotation until `cur_spk` retires. ---
-        #[cfg(feature = "prost")]
-        {
-            let mut client = Client::new(());
-            let pa = client.prepare_publish_v2("relay.example", 2, 2).unwrap();
-            let spk_a = pa.classical.signed_prekey;
-            client.commit_publish_v2(pa);
-            let pb = client.prepare_publish_v2("relay.example", 2, 2).unwrap();
-            let spk_b = pb.classical.signed_prekey;
-            let b0 = pb.manifest_digest;
-            client.commit_publish_v2(pb);
-
-            let mut wire = proto::ClientState::from(client.state());
-            let u0 = [0xabu8; 32];
-            // Keep confirmed `b0` bound in `manifest_digest_spks` (non-empty map!), leave `u0`
-            // unbound in `recent_manifest_digests` (exact Round-9 `f7b194c` state).
-            assert!(!wire.manifest_digest_spks.is_empty());
-            wire.recent_manifest_digests.push(u0.to_vec());
-            let restored = ClientState::try_from(&wire).unwrap();
-            assert_eq!(
-                restored.manifest_digest_spks.get(&u0),
-                Some(&(spk_b, false)),
-                "R11-P2-6: unbound ambiguous digest u0 in non-empty Round-9 map must backfill as (cur_spk, false)"
-            );
-            assert_eq!(restored.manifest_digest_spks.get(&b0), Some(&(spk_b, true)));
-            let mut rc = Client::restore((), restored);
-            for _ in 0..16 {
-                let p = rc
-                    .prepare_publish_v2_preserving("relay.example", 1, 1, &[spk_a], &[])
-                    .unwrap();
-                rc.commit_publish_v2_preserving(p, &[spk_a], &[]);
-            }
-            let pc = rc.prepare_publish_v2("relay.example", 2, 2).unwrap();
-            rc.commit_publish_v2(pc);
-            assert!(
-                rc.recent_manifest_digests().contains(&u0),
-                "R11-P2-6: backfilled u0 must survive 16 renewals + rotation while SPK B is retained"
-            );
-        }
-
-        // --- Part 2 (R11-P2-7): Accumulating 144 confirmed digests on a single SPK (0 deferred
+    fn r11_p2_7_p2_8_retry_reserve_and_strict_three_tuple_serde() {
+        // --- Part 1 (R11-P2-7): Accumulating 144 confirmed digests on a single SPK (0 deferred
         //     pins) MUST NOT permanently block rotation or renewal; meanwhile 128 deferred + 16
         //     confirmed on SPK_1 = 144 still defers cleanly (`R9-P2-5`). ---
         let mut client2 = Client::new(());
@@ -6034,10 +5892,11 @@ mod test {
 
             let d = [0x12u8; 32];
             let s = [0x34u8; 32];
-            let two =
+            assert!(
                 RawManifestDigestSpk::deserialize(TupleDe(vec![Elem::Bytes(d), Elem::Bytes(s)]))
-                    .unwrap();
-            assert_eq!(two.0, (d, s, true));
+                    .is_err(),
+                "2-element legacy tuple must be rejected"
+            );
 
             let three = RawManifestDigestSpk::deserialize(TupleDe(vec![
                 Elem::Bytes(d),

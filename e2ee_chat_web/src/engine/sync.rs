@@ -903,7 +903,7 @@ impl<V: VaultStore> Engine<V> {
                 return false;
             }
         }
-        self.drain_pending_deletes().await;
+        self.kick_pending_deletes(false).await;
         if !self.is_live(vgen) {
             return false;
         }
@@ -1076,7 +1076,7 @@ impl<V: VaultStore> Engine<V> {
             }
         }
         if self.is_live(vgen) {
-            self.drain_pending_deletes().await;
+            self.kick_pending_deletes(false).await;
         }
         if !self.is_live(vgen) {
             return false;
@@ -1729,7 +1729,7 @@ impl<V: VaultStore> Engine<V> {
                     }
                     drop(peer_guard);
                     if self.is_live(vgen) {
-                        self.drain_pending_deletes().await;
+                        self.kick_pending_deletes(true).await;
                     }
                     continue;
                 }
@@ -2035,7 +2035,7 @@ impl<V: VaultStore> Engine<V> {
                 }
                 drop(peer_guard);
                 if self.is_live(vgen) {
-                    self.drain_pending_deletes().await;
+                    self.kick_pending_deletes(true).await;
                 }
             }
         }

@@ -44,13 +44,13 @@ struct ActiveAttempt {
 }
 
 /// RAII guard holding single-flight ownership of `attempt_id` in [`UploadRegistry::active`].
-pub(super) struct ActiveAttemptGuard<'a> {
-    registry: &'a UploadRegistry,
+pub(super) struct ActiveAttemptGuard {
+    registry: Rc<UploadRegistry>,
     attempt_id: [u8; 16],
     abort: Rc<Cell<bool>>,
 }
 
-impl ActiveAttemptGuard<'_> {
+impl ActiveAttemptGuard {
     pub(super) fn is_aborted(&self) -> bool {
         self.abort.get()
     }
@@ -62,7 +62,7 @@ impl ActiveAttemptGuard<'_> {
     }
 }
 
-impl Drop for ActiveAttemptGuard<'_> {
+impl Drop for ActiveAttemptGuard {
     fn drop(&mut self) {
         self.registry.active.borrow_mut().remove(&self.attempt_id);
     }
@@ -90,6 +90,12 @@ pub(super) struct UploadRegistry {
     /// Set when a drain skips a row whose `relay_id` already has an in-flight delete, so the
     /// active drainer re-scans once that RPC finishes instead of stranding the new row.
     delete_drain_dirty: Cell<bool>,
+    /// Single-flight guard preventing overlapping background delete drainers.
+    delete_drain_running: Cell<bool>,
+    /// Consecutive transient-failure passes of the delete drainer (drives exponential backoff).
+    delete_drain_failures: Cell<u32>,
+    /// Monotonic ms timestamp before which periodic `sync()` skips kicking the delete drainer.
+    delete_drain_backoff_until_ms: Cell<u64>,
     /// Authoritative relay terminal events (`RelayNotFound` / `RelayPermanentError`) whose vault
     /// commit failed transiently; retried before ordinary restore and blocks first dispatch.
     pending_terminations:
@@ -109,12 +115,12 @@ pub(super) struct UploadRegistry {
 
 impl UploadRegistry {
     pub(super) fn try_begin_active(
-        &self,
+        self: &Rc<Self>,
         attempt_id: [u8; 16],
         peer: PublicKey,
         conversation_gen: u64,
         relay_id: Option<[u8; 16]>,
-    ) -> Option<ActiveAttemptGuard<'_>> {
+    ) -> Option<ActiveAttemptGuard> {
         let mut active = self.active.borrow_mut();
         if active.contains_key(&attempt_id) {
             return None;
@@ -130,7 +136,7 @@ impl UploadRegistry {
             },
         );
         Some(ActiveAttemptGuard {
-            registry: self,
+            registry: Rc::clone(self),
             attempt_id,
             abort,
         })
@@ -267,6 +273,36 @@ impl UploadRegistry {
         self.delete_drain_dirty.get()
     }
 
+    pub(super) fn try_begin_delete_drain(&self) -> bool {
+        !self.delete_drain_running.replace(true)
+    }
+
+    pub(super) fn end_delete_drain(&self) {
+        self.delete_drain_running.set(false);
+    }
+
+    pub(super) fn delete_drain_backoff_until_ms(&self) -> u64 {
+        self.delete_drain_backoff_until_ms.get()
+    }
+
+    pub(super) fn reset_delete_drain_backoff(&self) {
+        self.delete_drain_failures.set(0);
+        self.delete_drain_backoff_until_ms.set(0);
+    }
+
+    pub(super) fn record_delete_drain_transient_failure(&self) {
+        let failures = self.delete_drain_failures.get().saturating_add(1).min(5);
+        self.delete_drain_failures.set(failures);
+        // 2s, 4s, 8s, 16s, 30s capped exponential backoff.
+        let delay_ms = (2_000u64 << (failures - 1)).min(30_000);
+        self.delete_drain_backoff_until_ms
+            .set(monotonic_now_ms().saturating_add(delay_ms));
+    }
+
+    pub(super) fn has_any_pending_terminations(&self) -> bool {
+        !self.pending_terminations.borrow().is_empty()
+    }
+
     pub(super) fn record_pending_termination(
         &self,
         attempt_id: [u8; 16],
@@ -388,6 +424,9 @@ impl UploadRegistry {
         self.preview_files.borrow_mut().clear();
         self.in_flight_deletes.borrow_mut().clear();
         self.delete_drain_dirty.set(false);
+        self.delete_drain_running.set(false);
+        self.delete_drain_failures.set(0);
+        self.delete_drain_backoff_until_ms.set(0);
         self.paused_for_sign_in.borrow_mut().clear();
         self.pending_terminations.borrow_mut().clear();
         self.restore_needed.set(false);
@@ -1931,7 +1970,7 @@ mod tests {
 
     #[test]
     fn upload_registry_tracks_attempts_files_previews_abort_and_teardown() {
-        let reg = UploadRegistry::default();
+        let reg = Rc::new(UploadRegistry::default());
         let peer_a = [0x11u8; 32];
         let peer_b = [0x22u8; 32];
         let attempt_a = [0xAAu8; 16];

@@ -260,7 +260,7 @@ pub struct Engine<V = Vault> {
     /// Monotonic timestamp (ms) since the page has been hidden or out of focus, if it is.
     away_since: Cell<Option<u64>>,
     /// Active attachment uploads, local file sources, and cancellation state.
-    uploads: UploadRegistry,
+    uploads: Rc<UploadRegistry>,
     /// Active service-worker media streams, decrypted chunk LRU cache, and inflight chunk waiters.
     media: MediaStreams,
     /// Outbox FIFO queue, sync wake flag, sign-in holds, approval backoff, and per-peer flush locks.
@@ -611,7 +611,7 @@ impl<V: VaultStore> Engine<V> {
             shutting_down: Rc::new(Cell::new(false)),
             ws_close: RefCell::new(None),
             away_since: Cell::new(None),
-            uploads: UploadRegistry::default(),
+            uploads: Rc::new(UploadRegistry::default()),
             media: MediaStreams::default(),
             queue: SendQueue::default(),
             startup: StartupFlow::default(),
@@ -1648,12 +1648,7 @@ impl Engine<Vault> {
         }
         self.clone().run(vgen);
         self.clone().listen(vgen);
-        {
-            let engine = self.clone();
-            spawn_local(async move {
-                engine.drain_pending_deletes().await;
-            });
-        }
+        self.kick_pending_deletes(true).await;
         let engine = self.clone();
         glue::serve_media(move |request| {
             let engine = engine.clone();
@@ -2601,12 +2596,9 @@ impl<V: VaultStore> Engine<V> {
                 }
                 !inner.state.pending_attachment_deletes.is_empty()
             };
-        #[cfg(not(target_arch = "wasm32"))]
         if has_pending_deletes && self.is_live(vgen) {
-            self.drain_pending_deletes().await;
+            self.kick_pending_deletes(true).await;
         }
-        #[cfg(target_arch = "wasm32")]
-        let _ = has_pending_deletes;
         Ok(())
     }
 
@@ -3624,48 +3616,6 @@ impl<V: VaultStore> Inner<V> {
                         Err(e) => return Err(e),
                     }
                     end = start;
-                }
-                let mut legacy_outbox_indices: Vec<u64> = Vec::new();
-                for c in self.contacts.iter().filter(|c| c.peer == peer) {
-                    for o in &c.state.outbox {
-                        if !o.non_attachment
-                            && !o.sealed
-                            && o.attachment_id.len() != 16
-                            && !legacy_outbox_indices.contains(&o.history_index)
-                        {
-                            legacy_outbox_indices.push(o.history_index);
-                        }
-                    }
-                }
-                for iso in self
-                    .isolated_contacts
-                    .iter()
-                    .filter(|iso| iso.peer.as_slice() == peer.as_slice())
-                {
-                    for o in &iso.outbox {
-                        if !o.non_attachment
-                            && !o.sealed
-                            && o.attachment_id.len() != 16
-                            && !legacy_outbox_indices.contains(&o.history_index)
-                        {
-                            legacy_outbox_indices.push(o.history_index);
-                        }
-                    }
-                }
-                for idx in legacy_outbox_indices {
-                    match self.vault.outgoing(&peer, idx).await {
-                        Ok(rec) => {
-                            let kind = crate::vault::ZeroizingKind::from_bytes(&rec.content);
-                            if let Some(Kind::Attachment(ptr)) =
-                                kind.as_ref().and_then(|k| k.as_ref())
-                                && let Ok(id) = <[u8; 16]>::try_from(ptr.id.as_slice())
-                            {
-                                ids.insert(id);
-                            }
-                        }
-                        Err(crate::vault::Error::Corrupt(_)) => {}
-                        Err(e) => return Err(e),
-                    }
                 }
                 if !ids.is_empty() {
                     index.insert_peer_set(peer, ids);

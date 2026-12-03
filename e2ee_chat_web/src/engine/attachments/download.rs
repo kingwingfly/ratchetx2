@@ -940,6 +940,7 @@ impl<V: VaultStore> Engine<V> {
                 };
                 files.push(FileView {
                     index,
+                    conversation_gen: contact.state.conversation_gen,
                     at: message.at,
                     outgoing: message.outgoing,
                     deletable,

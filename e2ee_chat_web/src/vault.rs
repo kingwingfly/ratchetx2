@@ -65,8 +65,6 @@ const HEADER: &str = "vault";
 const STATE: &str = "state";
 /// `localStorage` key storing the monotonic v3 rollback anchor (`v3:{max_revision}:{vault_id_hex}`).
 const ROLLBACK_ANCHOR_KEY: &str = "e2ee-chat.vault.anchor.v3";
-/// Legacy v1/v2 `localStorage` anchor key cleared on [`Vault::destroy`].
-const LEGACY_ROLLBACK_ANCHOR_KEY: &str = "e2ee-chat.vault.anchor.v1";
 
 /// Vault v3 schema version (XChaCha20-Poly1305, KEK-wrapped root key, HKDF subkeys, opaque HMAC keys).
 pub const VAULT_VERSION_V3: u32 = 3;
@@ -518,27 +516,23 @@ fn read_rollback_anchor() -> Option<RollbackAnchor> {
     }
 }
 
-/// Whether `localStorage` currently retains any non-empty v3 or legacy v1/v2 rollback anchor
-/// entry (valid or tampered), indicating a vault previously existed in this browser.
+/// Whether `localStorage` currently retains any non-empty v3 rollback anchor entry (valid or
+/// tampered), indicating a vault previously existed in this browser.
 fn has_rollback_anchor_entry() -> bool {
     #[cfg(target_arch = "wasm32")]
     {
         let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) else {
             return false;
         };
-        [ROLLBACK_ANCHOR_KEY, LEGACY_ROLLBACK_ANCHOR_KEY]
-            .into_iter()
-            .any(|key| {
-                storage
-                    .get_item(key)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|raw| !raw.trim().is_empty())
-            })
+        storage
+            .get_item(ROLLBACK_ANCHOR_KEY)
+            .ok()
+            .flatten()
+            .is_some_and(|raw| !raw.trim().is_empty())
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let _ = (ROLLBACK_ANCHOR_KEY, LEGACY_ROLLBACK_ANCHOR_KEY);
+        let _ = ROLLBACK_ANCHOR_KEY;
         false
     }
 }
@@ -558,11 +552,10 @@ fn clear_rollback_anchor() {
     #[cfg(target_arch = "wasm32")]
     if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
         let _ = storage.remove_item(ROLLBACK_ANCHOR_KEY);
-        let _ = storage.remove_item(LEGACY_ROLLBACK_ANCHOR_KEY);
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let _ = (ROLLBACK_ANCHOR_KEY, LEGACY_ROLLBACK_ANCHOR_KEY);
+        let _ = ROLLBACK_ANCHOR_KEY;
     }
 }
 
@@ -1789,6 +1782,12 @@ pub struct Outgoing {
     /// [`PendingUpload`] (present for both `WaitingSignIn` and `Uploading` attachment rows).
     #[prost(bytes = "vec", tag = "12")]
     pub upload_attempt_id: Vec<u8>,
+    /// Persisted marker set when an outbox row is a requeued resend of an attachment whose pointer
+    /// was already announced/delivered to the peer in an earlier session (even if `HistoryEntry`
+    /// was reset back to `Delivery::Pending`). Prevents local chat deletion, held-row cancellation,
+    /// or resend refusal from destroying the completed relay blob.
+    #[prost(bool, tag = "13")]
+    pub previously_announced: bool,
 }
 
 /// What a message not pushed yet is: its content, encrypted just before it goes.
@@ -3377,6 +3376,12 @@ impl Vault {
         self.ensure_lock_owned()?;
         let key = opaque_upload_key(&self.keys.idb_mac_key, peer, id);
         let Some(sealed) = get(&self.database, &key).await? else {
+            self.ensure_lock_owned()?;
+            if find_upload_checkpoint(&self.upload_checkpoints.borrow(), peer, id).is_some() {
+                return Err(Error::Corrupt(
+                    "upload record missing for tracked upload checkpoint".into(),
+                ));
+            }
             return Ok(None);
         };
         self.ensure_lock_owned()?;
@@ -4248,16 +4253,6 @@ mod wasm_tests {
             .expect("localStorage set_item");
     }
 
-    fn get_raw_local_storage(key: &str) -> Option<String> {
-        web_sys::window()
-            .expect("browser window")
-            .local_storage()
-            .expect("localStorage access")
-            .expect("localStorage available")
-            .get_item(key)
-            .expect("localStorage get_item")
-    }
-
     async fn raw_idb_put(records: &[(&str, &[u8])]) {
         let db = open().await.expect("open IndexedDB");
         let tx = db
@@ -4296,7 +4291,6 @@ mod wasm_tests {
             VaultPresence::None
         );
         assert!(raw_local_storage_anchor().is_none());
-        assert!(get_raw_local_storage(LEGACY_ROLLBACK_ANCHOR_KEY).is_none());
         assert!(raw_idb_keys().await.is_empty());
     }
 
@@ -4594,8 +4588,7 @@ mod wasm_tests {
             Err(Error::Storage(_))
         ));
 
-        // Destroy clears BOTH v1 and v3 rollback anchors.
-        set_raw_local_storage(LEGACY_ROLLBACK_ANCHOR_KEY, "v1:1:1:00");
+        // Destroy clears the v3 rollback anchor.
         drop(reopened);
         clean_browser_vault().await;
     }

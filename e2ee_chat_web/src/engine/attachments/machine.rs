@@ -465,6 +465,7 @@ pub(super) enum RelayDeleteOutcome {
 /// 2. Rows matching `(id, peer, conversation_gen, history_index, key, upload_token)` deduplicate
 ///    in place with `only_if_incomplete &= row.only_if_incomplete` (unconditional dominates).
 /// 3. Returns `true` if retained, `false` only if `limit` is reached after pruning expired entries.
+#[must_use]
 pub(in crate::engine) fn enqueue_pending_delete(
     queue: &mut Vec<PendingAttachmentDelete>,
     mut row: PendingAttachmentDelete,
@@ -483,9 +484,7 @@ pub(in crate::engine) fn enqueue_pending_delete(
             && d.upload_token == row.upload_token
     }) {
         existing.only_if_incomplete &= row.only_if_incomplete;
-        if row.expires != 0 && (existing.expires == 0 || row.expires < existing.expires) {
-            existing.expires = row.expires;
-        }
+        existing.expires = crate::engine::contact::combine_expiry(existing.expires, row.expires);
         return true;
     }
     // Also merge if same `(id, peer, conversation_gen, history_index)` and one credential set is a
@@ -507,9 +506,7 @@ pub(in crate::engine) fn enqueue_pending_delete(
             existing.upload_token = std::mem::take(&mut row.upload_token);
         }
         existing.only_if_incomplete &= row.only_if_incomplete;
-        if row.expires != 0 && (existing.expires == 0 || row.expires < existing.expires) {
-            existing.expires = row.expires;
-        }
+        existing.expires = crate::engine::contact::combine_expiry(existing.expires, row.expires);
         return true;
     }
     if queue.len() >= limit && server_now > 0 {
@@ -535,7 +532,7 @@ pub(super) fn detach_peer_pending_deletes(
             peerless.peer.clear();
             peerless.conversation_gen = 0;
             peerless.history_index = None;
-            enqueue_pending_delete(
+            let _ = enqueue_pending_delete(
                 &mut detached,
                 peerless,
                 0,
