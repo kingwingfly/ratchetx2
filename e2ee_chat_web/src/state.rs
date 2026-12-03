@@ -973,6 +973,9 @@ pub struct Ui {
     /// Attachments known to be gone from the server during this session, by chat and history entry,
     /// so open file browsers reflect 404s, cancellations, and deletions immediately.
     pub gone: RwSignal<HashSet<(PublicKey, u64)>>,
+    /// Monotonic counter bumped whenever an attachment entry is added, promoted from a waiting
+    /// placeholder, or retired, so an open `Dialog::Files` reloads fresh pointers and delete targets.
+    pub files_revision: RwSignal<u64>,
     pub me: RwSignal<Option<Me>>,
     pub contacts: RwSignal<Vec<ContactView>>,
     /// Corrupt contact records isolated on unlock, awaiting confirmed deletion.
@@ -1022,6 +1025,7 @@ impl Ui {
             uploads: RwSignal::new(vec![]),
             held: RwSignal::new(HashSet::new()),
             gone: RwSignal::new(HashSet::new()),
+            files_revision: RwSignal::new(0),
             me: RwSignal::new(None),
             contacts: RwSignal::new(vec![]),
             isolated_contacts: RwSignal::new(vec![]),

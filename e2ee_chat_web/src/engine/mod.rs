@@ -545,6 +545,16 @@ impl HistoryAttachmentIdIndex {
     pub(super) fn contains(&self, id: &[u8; 16]) -> bool {
         self.counts.contains_key(id)
     }
+
+    pub(super) fn peers_with_id(&self, id: &[u8; 16]) -> Vec<PublicKey> {
+        if !self.counts.contains_key(id) {
+            return Vec::new();
+        }
+        self.by_peer
+            .iter()
+            .filter_map(|(peer, ids)| ids.contains(id).then_some(*peer))
+            .collect()
+    }
 }
 
 /// Which server RPC surface produced a protocol error, controlling whether `Unimplemented`
@@ -1685,16 +1695,36 @@ impl<V: VaultStore> Engine<V> {
         if !self.is_live(vgen) {
             return Err("locked".into());
         }
-        // Saved, so it goes in a later sync if not now.
-        if let Err(e) = self.flush(&peer).await
-            && self.is_live(vgen)
+        // Saved durably to IndexedDB: on wasm32, schedule the peer flush detached so a stalled
+        // `PushV2` never blocks `Engine::drain` from persisting later submitted messages.
+        #[cfg(target_arch = "wasm32")]
         {
-            self.ui.link.set(Link::Offline(e));
+            if let Some(engine) = self.handle.upgrade() {
+                spawn_local(async move {
+                    if let Err(e) = engine.flush(&peer).await
+                        && engine.is_live(vgen)
+                    {
+                        engine.ui.link.set(Link::Offline(e));
+                    }
+                    if engine.is_live(vgen) {
+                        engine.wake();
+                    }
+                });
+            }
+            Ok(index)
         }
-        if self.is_live(vgen) {
-            self.wake();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Err(e) = self.flush(&peer).await
+                && self.is_live(vgen)
+            {
+                self.ui.link.set(Link::Offline(e));
+            }
+            if self.is_live(vgen) {
+                self.wake();
+            }
+            Ok(index)
         }
-        Ok(index)
     }
 
     /// Whether `peer` is currently displayed on screen with its history loaded and no conflicting
@@ -3809,6 +3839,12 @@ impl<V: VaultStore> Engine<V> {
         {
             return;
         }
+        let has_file_view = views.iter().any(|v| {
+            matches!(
+                v.body,
+                crate::state::Body::Remote(_) | crate::state::Body::File(_)
+            )
+        });
         let me = inner.client.identity_key();
         let added_rows = self.open_chat.upsert_new_rows(*peer, views);
         if !added_rows.is_empty() {
@@ -3816,6 +3852,11 @@ impl<V: VaultStore> Engine<V> {
                 messages.extend(added_rows);
                 order_rows(messages, &me, peer);
             });
+            if has_file_view {
+                self.ui.files_revision.update(|v| {
+                    *v = v.wrapping_add(1);
+                });
+            }
         }
     }
 

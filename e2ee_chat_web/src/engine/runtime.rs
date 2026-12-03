@@ -92,10 +92,17 @@ pub(super) struct UploadRegistry {
     delete_drain_dirty: Cell<bool>,
     /// Single-flight guard preventing overlapping background delete drainers.
     delete_drain_running: Cell<bool>,
+    /// Monotonic counter incremented on external immediate kicks (`kick_pending_deletes(true)`)
+    /// so an in-flight drainer whose snapshot became empty still re-scans once for new work.
+    delete_drain_kick_epoch: Cell<u64>,
     /// Consecutive transient-failure passes of the delete drainer (drives exponential backoff).
     delete_drain_failures: Cell<u32>,
     /// Monotonic ms timestamp before which periodic `sync()` skips kicking the delete drainer.
     delete_drain_backoff_until_ms: Cell<u64>,
+    /// Consecutive transient-failure passes of waiting-upload promotion (drives backoff).
+    start_waiting_failures: Cell<u32>,
+    /// Monotonic ms timestamp before which periodic `sync()` skips retrying failed promotions.
+    start_waiting_backoff_until_ms: Cell<u64>,
     /// Authoritative relay terminal events (`RelayNotFound` / `RelayPermanentError`) whose vault
     /// commit failed transiently; retried before ordinary restore and blocks first dispatch.
     pending_terminations:
@@ -281,6 +288,33 @@ impl UploadRegistry {
         self.delete_drain_running.set(false);
     }
 
+    pub(super) fn bump_delete_drain_kick_epoch(&self) {
+        self.delete_drain_kick_epoch
+            .set(self.delete_drain_kick_epoch.get().wrapping_add(1));
+    }
+
+    pub(super) fn delete_drain_kick_epoch(&self) -> u64 {
+        self.delete_drain_kick_epoch.get()
+    }
+
+    pub(super) fn start_waiting_backoff_until_ms(&self) -> u64 {
+        self.start_waiting_backoff_until_ms.get()
+    }
+
+    pub(super) fn reset_start_waiting_backoff(&self) {
+        self.start_waiting_failures.set(0);
+        self.start_waiting_backoff_until_ms.set(0);
+    }
+
+    pub(super) fn record_start_waiting_transient_failure(&self) {
+        let failures = self.start_waiting_failures.get().saturating_add(1).min(5);
+        self.start_waiting_failures.set(failures);
+        // 2s, 4s, 8s, 16s, 30s capped exponential backoff.
+        let delay_ms = (2_000u64 << (failures - 1)).min(30_000);
+        self.start_waiting_backoff_until_ms
+            .set(monotonic_now_ms().saturating_add(delay_ms));
+    }
+
     pub(super) fn delete_drain_backoff_until_ms(&self) -> u64 {
         self.delete_drain_backoff_until_ms.get()
     }
@@ -425,8 +459,11 @@ impl UploadRegistry {
         self.in_flight_deletes.borrow_mut().clear();
         self.delete_drain_dirty.set(false);
         self.delete_drain_running.set(false);
+        self.delete_drain_kick_epoch.set(0);
         self.delete_drain_failures.set(0);
         self.delete_drain_backoff_until_ms.set(0);
+        self.start_waiting_failures.set(0);
+        self.start_waiting_backoff_until_ms.set(0);
         self.paused_for_sign_in.borrow_mut().clear();
         self.pending_terminations.borrow_mut().clear();
         self.restore_needed.set(false);

@@ -130,8 +130,7 @@ impl<V: VaultStore> Engine<V> {
         if !self.is_live(vgen) {
             return Err("locked".into());
         }
-        let size = file.size();
-        let (server, conv_gen) = {
+        let (_server, conv_gen) = {
             let guard = self.lock_inner().await;
             if !self.is_live(vgen) {
                 return Err("locked".into());
@@ -153,296 +152,310 @@ impl<V: VaultStore> Engine<V> {
             }
             (inner.server.clone(), contact.state.conversation_gen)
         };
-        let signs_in_here = same_server(&server, &origin());
-        let mut retried_after_auth = false;
-        let upload = loop {
-            let auth_epoch = self.startup.origin_auth_epoch();
-            let started =
-                session::start_upload_with(&Fetch::client_without_refused_hook(&server), size)
-                    .await;
-            if !self.is_live(vgen) {
-                return Err("locked".into());
-            }
-            match started {
-                Ok(upload) => {
-                    if signs_in_here {
-                        self.on_origin_auth_proven_async(vgen).await;
-                        if !self.is_live(vgen) {
-                            return Err("locked".into());
-                        }
-                    }
-                    break upload;
-                }
-                Err(e) if e.kind() == ErrorKind::SignInRequired && signs_in_here => {
-                    if !retried_after_auth && self.startup.origin_auth_epoch() != auth_epoch {
-                        retried_after_auth = true;
-                        continue;
-                    }
-                    self.park_waiting_upload(vgen, peer, conv_gen, file).await?;
-                    if self.is_live(vgen) {
-                        if self.startup.origin_auth_epoch() != auth_epoch {
-                            self.uploads.set_waiting_uploads_wait_sign_in(false);
-                            self.uploads.mark_start_waiting_needed();
-                            self.wake();
-                        } else {
-                            self.ask_sign_in();
-                        }
-                    }
-                    return Ok(());
-                }
-                Err(e) if e.kind() == ErrorKind::SignInRequired => {
-                    return Err(format!(
-                        "{} could not be sent: {NOT_SIGNED_IN_HERE}",
-                        file.name()
-                    ));
-                }
-                Err(e) => {
-                    if signs_in_here && e.is_server_refusal() {
-                        self.on_origin_auth_proven_async(vgen).await;
-                    }
-                    return Err(describe(&e));
-                }
-            }
-        };
 
-        let attempt_id = new_attempt_id()?;
-        let Some(active_guard) =
-            self.uploads
-                .try_begin_active(attempt_id, peer, conv_gen, Some(*upload.id()))
-        else {
-            return Err("upload already running".into());
-        };
+        // On wasm32, persist a durable `UPLOAD_PHASE_WAITING` placeholder in IndexedDB BEFORE any
+        // network RPC (`StartUpload` / `PushV2`), then promote and upload chunks in a detached
+        // task so `Engine::drain` immediately persists later submitted messages in FIFO order.
+        #[cfg(target_arch = "wasm32")]
+        {
+            let attempt_id = self
+                .park_waiting_upload(vgen, peer, conv_gen, file, false)
+                .await?;
+            let Some(active_guard) = self
+                .uploads
+                .try_begin_active(attempt_id, peer, conv_gen, None)
+            else {
+                return Ok(());
+            };
+            let engine = self.clone();
+            spawn_local(async move {
+                match engine
+                    .promote_and_run_waiting_with_guard(
+                        vgen,
+                        peer,
+                        attempt_id,
+                        false,
+                        Some(active_guard),
+                    )
+                    .await
+                {
+                    Ok(()) => {}
+                    Err(e) if e == WAITS_SIGN_IN => {}
+                    Err(e) if engine.is_live(vgen) => {
+                        engine.ui.notify(e);
+                    }
+                    Err(_) => {}
+                }
+            });
+            Ok(())
+        }
 
-        // Atomically commit `PendingUpload(Uploading) + HistoryEntry + Outgoing + OutgoingRecord`.
-        let commit_result: Result<PendingUpload, CommitNewUploadErr> = {
-            let mut guard = self.lock_inner().await;
-            if !self.is_live(vgen) {
-                Err(CommitNewUploadErr::Locked)
-            } else if let Some(inner) = guard.as_mut() {
-                let relay_collides = if self.uploads.is_delete_in_flight(upload.id()) {
-                    Ok(true)
-                } else {
-                    inner.has_relay_upload_id_collision(upload.id()).await
-                };
-                match relay_collides {
-                    Ok(true) => Err(CommitNewUploadErr::Collided(
-                        "the server returned a duplicate attachment ID".into(),
-                    )),
-                    Err(e) => Err(CommitNewUploadErr::Unresolved(e)),
-                    Ok(false) => {
-                        let valid_contact = inner.contacts.iter().any(|c| {
-                            c.peer == peer
-                                && c.state.conversation_gen == conv_gen
-                                && !c.state.request
-                                && !c.state.provisional
-                                && !c.state.quarantined
-                        });
-                        if !valid_contact {
-                            Err(CommitNewUploadErr::ContactGone)
-                        } else if expires_elapsed(
-                            upload.expires().unwrap_or_default(),
-                            inner.client.clock().now(),
-                        ) {
-                            Err(CommitNewUploadErr::Storage(
-                                "the server returned an already-expired upload".into(),
-                            ))
-                        } else {
-                            let pointer = AttachmentPointer {
-                                id: upload.id().to_vec(),
-                                key: upload.key().to_vec(),
-                                size,
-                                name: file.name(),
-                                mime: file.mime(),
-                                expires: upload.expires().unwrap_or_default(),
-                            };
-                            let kind = Kind::Attachment(pointer);
-                            let content_digest = content_kind_digest_of(&kind);
-                            let content_bytes = kind.to_bytes();
-                            let at = now();
-                            let entry = HistoryEntry {
-                                outgoing: true,
-                                at,
-                                content: Some(Content {
-                                    clock: 0,
-                                    kind: Some(kind),
-                                    events: None,
-                                }),
-                                delivery: Delivery::Pending.into(),
-                                place: 0,
-                                ..HistoryEntry::default()
-                            };
-                            let contact = inner.contact(&peer).expect("checked valid_contact");
-                            let saved_history_len = contact.state.history_len;
-                            let saved_acked_ranges = contact.state.acked_ranges.clone();
-                            let saved_last_activity = contact.state.last_activity;
-                            let saved_last_message = contact.state.last_message.clone();
-                            let saved_outbox = contact.state.outbox.clone();
-                            let next_idx = contact.next_history_index();
-                            match next_idx {
-                                Err(e) => Err(CommitNewUploadErr::Storage(e.to_string())),
-                                Ok(index) => {
-                                    contact.mark_index_acked(index);
-                                    contact.state.last_activity = at;
-                                    contact.record_last_message(&entry);
-                                    contact.state.outbox.push(Outgoing {
-                                        history_index: index,
-                                        sealed: false,
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let server = _server;
+            let size = file.size();
+            let signs_in_here = same_server(&server, &origin());
+            let mut retried_after_auth = false;
+            let upload = loop {
+                let auth_epoch = self.startup.origin_auth_epoch();
+                let started =
+                    session::start_upload_with(&Fetch::client_without_refused_hook(&server), size)
+                        .await;
+                if !self.is_live(vgen) {
+                    return Err("locked".into());
+                }
+                match started {
+                    Ok(upload) => {
+                        if signs_in_here {
+                            self.on_origin_auth_proven_async(vgen).await;
+                            if !self.is_live(vgen) {
+                                return Err("locked".into());
+                            }
+                        }
+                        break upload;
+                    }
+                    Err(e) if e.kind() == ErrorKind::SignInRequired && signs_in_here => {
+                        if !retried_after_auth && self.startup.origin_auth_epoch() != auth_epoch {
+                            retried_after_auth = true;
+                            continue;
+                        }
+                        self.park_waiting_upload(vgen, peer, conv_gen, file, true)
+                            .await?;
+                        if self.is_live(vgen) {
+                            if self.startup.origin_auth_epoch() != auth_epoch {
+                                self.uploads.set_waiting_uploads_wait_sign_in(false);
+                                self.uploads.reset_start_waiting_backoff();
+                                self.uploads.mark_start_waiting_needed();
+                                self.wake();
+                            } else {
+                                self.ask_sign_in();
+                            }
+                        }
+                        return Ok(());
+                    }
+                    Err(e) if e.kind() == ErrorKind::SignInRequired => {
+                        return Err(format!(
+                            "{} could not be sent: {NOT_SIGNED_IN_HERE}",
+                            file.name()
+                        ));
+                    }
+                    Err(e) => {
+                        if signs_in_here && e.is_server_refusal() {
+                            self.on_origin_auth_proven_async(vgen).await;
+                        }
+                        return Err(describe(&e));
+                    }
+                }
+            };
+
+            let attempt_id = new_attempt_id()?;
+            let Some(active_guard) =
+                self.uploads
+                    .try_begin_active(attempt_id, peer, conv_gen, Some(*upload.id()))
+            else {
+                return Err("upload already running".into());
+            };
+
+            // Atomically commit `PendingUpload(Uploading) + HistoryEntry + Outgoing + OutgoingRecord`.
+            let commit_result: Result<PendingUpload, CommitNewUploadErr> = {
+                let mut guard = self.lock_inner().await;
+                if !self.is_live(vgen) {
+                    Err(CommitNewUploadErr::Locked)
+                } else if let Some(inner) = guard.as_mut() {
+                    let relay_collides = if self.uploads.is_delete_in_flight(upload.id()) {
+                        Ok(true)
+                    } else {
+                        inner.has_relay_upload_id_collision(upload.id()).await
+                    };
+                    match relay_collides {
+                        Ok(true) => Err(CommitNewUploadErr::Collided(
+                            "the server returned a duplicate attachment ID".into(),
+                        )),
+                        Err(e) => Err(CommitNewUploadErr::Unresolved(e)),
+                        Ok(false) => {
+                            let valid_contact = inner.contacts.iter().any(|c| {
+                                c.peer == peer
+                                    && c.state.conversation_gen == conv_gen
+                                    && !c.state.request
+                                    && !c.state.provisional
+                                    && !c.state.quarantined
+                            });
+                            if !valid_contact {
+                                Err(CommitNewUploadErr::ContactGone)
+                            } else if expires_elapsed(
+                                upload.expires().unwrap_or_default(),
+                                inner.client.clock().now(),
+                            ) {
+                                Err(CommitNewUploadErr::Storage(
+                                    "the server returned an already-expired upload".into(),
+                                ))
+                            } else {
+                                let pointer = AttachmentPointer {
+                                    id: upload.id().to_vec(),
+                                    key: upload.key().to_vec(),
+                                    size,
+                                    name: file.name(),
+                                    mime: file.mime(),
+                                    expires: upload.expires().unwrap_or_default(),
+                                };
+                                let kind = Kind::Attachment(pointer);
+                                let content_digest = content_kind_digest_of(&kind);
+                                let content_bytes = kind.to_bytes();
+                                let at = now();
+                                let entry = HistoryEntry {
+                                    outgoing: true,
+                                    at,
+                                    content: Some(Content {
                                         clock: 0,
-                                        awaits_upload: false,
-                                        content_digest,
-                                        dispatched: false,
-                                        attachment_id: upload.id().to_vec(),
-                                        non_attachment: false,
-                                        attachment_expires: Some(
-                                            upload.expires().unwrap_or_default(),
-                                        ),
-                                        upload_attempt_id: attempt_id.to_vec(),
-                                        previously_announced: false,
-                                    });
-                                    let pending = PendingUpload {
-                                        attempt_id: attempt_id.to_vec(),
-                                        relay_id: upload.id().to_vec(),
-                                        token: upload.token().to_vec(),
-                                        key: upload.key().to_vec(),
-                                        name: file.name(),
-                                        mime: file.mime(),
-                                        size,
-                                        uploaded: 0,
-                                        encrypted: 0,
-                                        prefix_hash: Sha256::digest([]).to_vec(),
-                                        history_index: index,
-                                        expires: upload.expires().unwrap_or_default(),
-                                        phase: UPLOAD_PHASE_UPLOADING,
-                                        sealed_chunk_hash: Vec::new(),
-                                        conversation_gen: conv_gen,
-                                    };
-                                    let entries = [(peer, index, entry.clone())];
-                                    let outgoing_recs = [(
-                                        peer,
-                                        index,
-                                        Some(OutgoingRecord::unsealed(content_bytes)),
-                                    )];
-                                    match inner
-                                        .commit_upload_tx(
-                                            UploadMutation::Upsert {
-                                                peer,
-                                                upload: &pending,
-                                            },
-                                            &entries,
-                                            &outgoing_recs,
-                                        )
-                                        .await
-                                    {
-                                        Ok(()) => {
-                                            if self.is_live(vgen) {
-                                                self.uploads.insert_upload_file(
-                                                    attempt_id,
+                                        kind: Some(kind),
+                                        events: None,
+                                    }),
+                                    delivery: Delivery::Pending.into(),
+                                    place: 0,
+                                    ..HistoryEntry::default()
+                                };
+                                let contact = inner.contact(&peer).expect("checked valid_contact");
+                                let saved_history_len = contact.state.history_len;
+                                let saved_acked_ranges = contact.state.acked_ranges.clone();
+                                let saved_last_activity = contact.state.last_activity;
+                                let saved_last_message = contact.state.last_message.clone();
+                                let saved_outbox = contact.state.outbox.clone();
+                                let next_idx = contact.next_history_index();
+                                match next_idx {
+                                    Err(e) => Err(CommitNewUploadErr::Storage(e.to_string())),
+                                    Ok(index) => {
+                                        contact.mark_index_acked(index);
+                                        contact.state.last_activity = at;
+                                        contact.record_last_message(&entry);
+                                        contact.state.outbox.push(Outgoing {
+                                            history_index: index,
+                                            sealed: false,
+                                            clock: 0,
+                                            awaits_upload: false,
+                                            content_digest,
+                                            dispatched: false,
+                                            attachment_id: upload.id().to_vec(),
+                                            non_attachment: false,
+                                            attachment_expires: Some(
+                                                upload.expires().unwrap_or_default(),
+                                            ),
+                                            upload_attempt_id: attempt_id.to_vec(),
+                                            previously_announced: false,
+                                        });
+                                        let pending = PendingUpload {
+                                            attempt_id: attempt_id.to_vec(),
+                                            relay_id: upload.id().to_vec(),
+                                            token: upload.token().to_vec(),
+                                            key: upload.key().to_vec(),
+                                            name: file.name(),
+                                            mime: file.mime(),
+                                            size,
+                                            uploaded: 0,
+                                            encrypted: 0,
+                                            prefix_hash: Sha256::digest([]).to_vec(),
+                                            history_index: index,
+                                            expires: upload.expires().unwrap_or_default(),
+                                            phase: UPLOAD_PHASE_UPLOADING,
+                                            sealed_chunk_hash: Vec::new(),
+                                            conversation_gen: conv_gen,
+                                        };
+                                        let entries = [(peer, index, entry.clone())];
+                                        let outgoing_recs = [(
+                                            peer,
+                                            index,
+                                            Some(OutgoingRecord::unsealed(content_bytes)),
+                                        )];
+                                        match inner
+                                            .commit_upload_tx(
+                                                UploadMutation::Upsert {
                                                     peer,
-                                                    file.clone(),
-                                                );
-                                                self.uploads.insert_preview_file(
-                                                    (
+                                                    upload: &pending,
+                                                },
+                                                &entries,
+                                                &outgoing_recs,
+                                            )
+                                            .await
+                                        {
+                                            Ok(()) => {
+                                                if self.is_live(vgen) {
+                                                    self.uploads.insert_upload_file(
+                                                        attempt_id,
                                                         peer,
-                                                        conv_gen,
-                                                        *upload.id(),
-                                                        attachment_key_hash(upload.key()),
-                                                    ),
-                                                    file.clone(),
-                                                );
-                                                let server_now = inner.client.clock().now();
-                                                let view = inner.contact(&peer).map(|c| {
-                                                    c.message_at(index, entry, server_now)
-                                                });
-                                                if let Some(view) = view {
-                                                    self.show_new(inner, &peer, vec![view]);
+                                                        file.clone(),
+                                                    );
+                                                    self.uploads.insert_preview_file(
+                                                        (
+                                                            peer,
+                                                            conv_gen,
+                                                            *upload.id(),
+                                                            attachment_key_hash(upload.key()),
+                                                        ),
+                                                        file.clone(),
+                                                    );
+                                                    let server_now = inner.client.clock().now();
+                                                    let view = inner.contact(&peer).map(|c| {
+                                                        c.message_at(index, entry, server_now)
+                                                    });
+                                                    if let Some(view) = view {
+                                                        self.show_new(inner, &peer, vec![view]);
+                                                    }
+                                                    self.refresh_contacts(inner);
+                                                    self.ui.files_revision.update(|v| {
+                                                        *v = v.wrapping_add(1);
+                                                    });
+                                                    self.show_upload_view(
+                                                        peer,
+                                                        &pending,
+                                                        UploadState::Running,
+                                                    );
+                                                    Ok(pending)
+                                                } else {
+                                                    Err(CommitNewUploadErr::Locked)
                                                 }
-                                                self.refresh_contacts(inner);
-                                                self.show_upload_view(
-                                                    peer,
-                                                    &pending,
-                                                    UploadState::Running,
-                                                );
-                                                Ok(pending)
-                                            } else {
-                                                Err(CommitNewUploadErr::Locked)
                                             }
-                                        }
-                                        Err(e) => {
-                                            if let Some(contact) = inner.contact(&peer) {
-                                                contact.state.history_len = saved_history_len;
-                                                contact.state.acked_ranges = saved_acked_ranges;
-                                                contact.state.last_activity = saved_last_activity;
-                                                contact.state.last_message = saved_last_message;
-                                                contact.state.outbox = saved_outbox;
+                                            Err(e) => {
+                                                if let Some(contact) = inner.contact(&peer) {
+                                                    contact.state.history_len = saved_history_len;
+                                                    contact.state.acked_ranges = saved_acked_ranges;
+                                                    contact.state.last_activity =
+                                                        saved_last_activity;
+                                                    contact.state.last_message = saved_last_message;
+                                                    contact.state.outbox = saved_outbox;
+                                                }
+                                                Err(CommitNewUploadErr::Storage(describe(&e)))
                                             }
-                                            Err(CommitNewUploadErr::Storage(describe(&e)))
                                         }
                                     }
                                 }
                             }
                         }
                     }
+                } else {
+                    Err(CommitNewUploadErr::Locked)
                 }
-            } else {
-                Err(CommitNewUploadErr::Locked)
-            }
-        };
+            };
 
-        let pending = match commit_result {
-            Ok(pending) => pending,
-            Err(CommitNewUploadErr::Locked) => return Err("locked".into()),
-            Err(CommitNewUploadErr::Collided(e) | CommitNewUploadErr::Unresolved(e)) => {
-                // NEVER cancel a colliding or unverified relay ID!
-                return Err(e);
-            }
-            Err(CommitNewUploadErr::ContactGone) => {
-                self.cancel_allocated_upload_or_stage_peerless(vgen, &server, upload)
-                    .await;
-                return Err("no such chat".into());
-            }
-            Err(CommitNewUploadErr::Storage(e)) => {
-                if self.is_live(vgen) {
+            let pending = match commit_result {
+                Ok(pending) => pending,
+                Err(CommitNewUploadErr::Locked) => return Err("locked".into()),
+                Err(CommitNewUploadErr::Collided(e) | CommitNewUploadErr::Unresolved(e)) => {
+                    // NEVER cancel a colliding or unverified relay ID!
+                    return Err(e);
+                }
+                Err(CommitNewUploadErr::ContactGone) => {
                     self.cancel_allocated_upload_or_stage_peerless(vgen, &server, upload)
                         .await;
+                    return Err("no such chat".into());
                 }
-                return Err(e);
-            }
-        };
+                Err(CommitNewUploadErr::Storage(e)) => {
+                    if self.is_live(vgen) {
+                        self.cancel_allocated_upload_or_stage_peerless(vgen, &server, upload)
+                            .await;
+                    }
+                    return Err(e);
+                }
+            };
 
-        // On wasm32, run the initial flush and chunk upload loop in a detached `spawn_local` task
-        // (moving the `'static` single-flight `active_guard`) so `Engine::drain` immediately
-        // persists subsequent queued text/file messages into IndexedDB even if `PutChunk` or
-        // `PushV2` stalls. Keep synchronous execution on native hosts for deterministic tests.
-        #[cfg(target_arch = "wasm32")]
-        {
-            let engine = self.clone();
-            spawn_local(async move {
-                let _ = engine.flush(&peer).await;
-                if !engine.is_live(vgen) || active_guard.is_aborted() {
-                    return;
-                }
-                if let Err(e) = engine
-                    .run_upload_chunks_with_guard(
-                        vgen,
-                        peer,
-                        conv_gen,
-                        pending,
-                        upload,
-                        file,
-                        VerifiedResume::fresh(),
-                        &active_guard,
-                        false,
-                    )
-                    .await
-                    && engine.is_live(vgen)
-                {
-                    engine.ui.notify(e);
-                }
-            });
-            Ok(())
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
             // Immediately flush so the peer receives the pointer and can download/stream live as
             // chunks upload (`active_guard` is held so 0-chunk head is allowed to dispatch!).
             let _ = self.flush(&peer).await;
@@ -469,13 +482,15 @@ impl<V: VaultStore> Engine<V> {
     }
 
     /// Park an attachment in `UPLOAD_PHASE_WAITING` atomically with its placeholder `HistoryEntry`
-    /// and `Outgoing { awaits_upload: true }` when `StartUpload` requires sign-in.
-    async fn park_waiting_upload(
+    /// and `Outgoing { awaits_upload: true }` (either awaiting sign-in when `hold_for_sign_in` is
+    /// `true`, or awaiting immediate background `StartUpload` promotion on `wasm32`).
+    pub(in crate::engine) async fn park_waiting_upload(
         &self,
         vgen: u64,
         peer: PublicKey,
         conv_gen: u64,
         file: ChunkSource,
+        hold_for_sign_in: bool,
     ) -> Result<[u8; 16], String> {
         let attempt_id = new_attempt_id()?;
         let mut guard = self.lock_inner().await;
@@ -584,11 +599,13 @@ impl<V: VaultStore> Engine<V> {
             return Err("locked".into());
         }
         self.uploads.insert_upload_file(attempt_id, peer, file);
-        self.uploads.set_waiting_uploads_wait_sign_in(true);
-        self.uploads.mark_start_waiting_needed();
-        self.ui.held.update(|held| {
-            held.insert((peer, index));
-        });
+        if hold_for_sign_in {
+            self.uploads.set_waiting_uploads_wait_sign_in(true);
+            self.uploads.mark_start_waiting_needed();
+            self.ui.held.update(|held| {
+                held.insert((peer, index));
+            });
+        }
         let server_now = inner.client.clock().now();
         let view = inner
             .contact(&peer)
@@ -597,7 +614,15 @@ impl<V: VaultStore> Engine<V> {
             self.show_new(inner, &peer, vec![view]);
         }
         self.refresh_contacts(inner);
-        self.show_upload_view(peer, &pending, UploadState::Paused(WAITS_SIGN_IN.into()));
+        self.ui.files_revision.update(|v| {
+            *v = v.wrapping_add(1);
+        });
+        let initial_state = if hold_for_sign_in {
+            UploadState::Paused(WAITS_SIGN_IN.into())
+        } else {
+            UploadState::Running
+        };
+        self.show_upload_view(peer, &pending, initial_state);
         Ok(attempt_id)
     }
 
@@ -640,7 +665,9 @@ impl<V: VaultStore> Engine<V> {
                         if live_gen != Some(pending.conversation_gen) {
                             continue;
                         }
-                        if !self.uploads.has_upload_file(&attempt_id) {
+                        if !self.uploads.has_upload_file(&attempt_id)
+                            || self.uploads.is_active(&attempt_id)
+                        {
                             continue;
                         }
                         if pending.is_waiting() || self.uploads.is_paused_for_sign_in(&attempt_id) {
@@ -672,6 +699,7 @@ impl<V: VaultStore> Engine<V> {
                             Err(_) => {
                                 // Re-arm without calling `wake()` so polling backoff is preserved.
                                 self.uploads.mark_start_waiting_needed();
+                                self.uploads.record_start_waiting_transient_failure();
                                 return false;
                             }
                         }
@@ -681,6 +709,7 @@ impl<V: VaultStore> Engine<V> {
                 Err(_) => {
                     // Transient IDB failure: re-arm without calling `wake()` to keep polling backoff.
                     self.uploads.mark_start_waiting_needed();
+                    self.uploads.record_start_waiting_transient_failure();
                     Err(())
                 }
             }
@@ -756,6 +785,9 @@ impl<V: VaultStore> Engine<V> {
         if !self.is_live(vgen) {
             return Err("locked".into());
         }
+        if !background {
+            self.uploads.reset_start_waiting_backoff();
+        }
         // Locate `(peer, pending)` under `Engine::inner`.
         let (peer, pending) = {
             let guard = self.lock_inner().await;
@@ -777,6 +809,7 @@ impl<V: VaultStore> Engine<V> {
                 Err(e) => {
                     if background && self.uploads.has_upload_file(&attempt_id) {
                         self.uploads.mark_start_waiting_needed();
+                        self.uploads.record_start_waiting_transient_failure();
                     }
                     return Err(describe(&e));
                 }
@@ -889,12 +922,24 @@ impl<V: VaultStore> Engine<V> {
 
     /// Promote a `UPLOAD_PHASE_WAITING` upload in-place under its immutable `attempt_id` to
     /// `UPLOAD_PHASE_UPLOADING`, then flush & upload all chunks.
-    async fn promote_and_run_waiting(
+    pub(in crate::engine) async fn promote_and_run_waiting(
         self: &Rc<Self>,
         vgen: u64,
         peer: PublicKey,
         attempt_id: [u8; 16],
         background: bool,
+    ) -> Result<(), String> {
+        self.promote_and_run_waiting_with_guard(vgen, peer, attempt_id, background, None)
+            .await
+    }
+
+    async fn promote_and_run_waiting_with_guard(
+        self: &Rc<Self>,
+        vgen: u64,
+        peer: PublicKey,
+        attempt_id: [u8; 16],
+        background: bool,
+        existing_guard: Option<ActiveAttemptGuard>,
     ) -> Result<(), String> {
         let (server, conv_gen, pending, file) = {
             let guard = self.lock_inner().await;
@@ -908,6 +953,7 @@ impl<V: VaultStore> Engine<V> {
                 Err(e) => {
                     if self.uploads.has_upload_file(&attempt_id) {
                         self.uploads.mark_start_waiting_needed();
+                        self.uploads.record_start_waiting_transient_failure();
                     }
                     return Err(describe(&e));
                 }
@@ -938,7 +984,22 @@ impl<V: VaultStore> Engine<V> {
                 file,
             )
         };
-        if self.uploads.is_active(&attempt_id) {
+        let active_guard = match existing_guard {
+            Some(guard) => guard,
+            None => {
+                if self.uploads.is_active(&attempt_id) {
+                    return Ok(());
+                }
+                let Some(guard) = self
+                    .uploads
+                    .try_begin_active(attempt_id, peer, conv_gen, None)
+                else {
+                    return Ok(());
+                };
+                guard
+            }
+        };
+        if active_guard.is_aborted() {
             return Ok(());
         }
         if file.size() != pending.size {
@@ -947,13 +1008,6 @@ impl<V: VaultStore> Engine<V> {
             self.show_upload_view(peer, &pending, UploadState::Paused(msg.clone()));
             return Err(msg);
         }
-
-        let Some(active_guard) = self
-            .uploads
-            .try_begin_active(attempt_id, peer, conv_gen, None)
-        else {
-            return Ok(());
-        };
         self.show_upload_view(peer, &pending, UploadState::Running);
 
         let signs_in_here = same_server(&server, &origin());
@@ -990,7 +1044,11 @@ impl<V: VaultStore> Engine<V> {
                         return Ok(());
                     }
                     self.uploads.set_waiting_uploads_wait_sign_in(true);
+                    self.uploads.reset_start_waiting_backoff();
                     self.uploads.mark_start_waiting_needed();
+                    self.ui.held.update(|held| {
+                        held.insert((peer, pending.history_index));
+                    });
                     self.show_upload_view(
                         peer,
                         &pending,
@@ -1001,6 +1059,16 @@ impl<V: VaultStore> Engine<V> {
                     }
                     return Err(WAITS_SIGN_IN.into());
                 }
+                Err(e) if e.kind() == ErrorKind::SignInRequired => {
+                    let msg = format!("{} could not be sent: {NOT_SIGNED_IN_HERE}", pending.name);
+                    if !active_guard.is_aborted() {
+                        self.ui.held.update(|held| {
+                            held.insert((peer, pending.history_index));
+                        });
+                        self.show_upload_view(peer, &pending, UploadState::Paused(msg.clone()));
+                    }
+                    return Err(msg);
+                }
                 Err(e) => {
                     if signs_in_here && e.is_server_refusal() {
                         self.on_origin_auth_proven_async(vgen).await;
@@ -1009,7 +1077,11 @@ impl<V: VaultStore> Engine<V> {
                     if !active_guard.is_aborted() {
                         if !e.is_server_refusal() && self.uploads.has_upload_file(&attempt_id) {
                             self.uploads.mark_start_waiting_needed();
+                            self.uploads.record_start_waiting_transient_failure();
                         }
+                        self.ui.held.update(|held| {
+                            held.insert((peer, pending.history_index));
+                        });
                         self.show_upload_view(peer, &pending, UploadState::Paused(msg.clone()));
                     }
                     return Err(msg);
@@ -1057,6 +1129,7 @@ impl<V: VaultStore> Engine<V> {
                             match loaded_waiting {
                                 Err(e) => {
                                     self.uploads.mark_start_waiting_needed();
+                                    self.uploads.record_start_waiting_transient_failure();
                                     Err(CommitNewUploadErr::Storage(e))
                                 }
                                 Ok(opt) => {
@@ -1142,6 +1215,7 @@ impl<V: VaultStore> Engine<V> {
                                     match existing_entry {
                                         Err(e) => {
                                             self.uploads.mark_start_waiting_needed();
+                                            self.uploads.record_start_waiting_transient_failure();
                                             Err(CommitNewUploadErr::Storage(e))
                                         }
                                         Ok(entry_opt) => {
@@ -1216,6 +1290,8 @@ impl<V: VaultStore> Engine<V> {
                                                             ),
                                                             file.clone(),
                                                         );
+                                                        self.uploads.reset_start_waiting_backoff();
+                                                        self.reconcile_waiting_sign_in_latch(inner);
                                                         self.ui.held.update(|held| {
                                                             held.remove(&(peer, idx));
                                                         });
@@ -1224,6 +1300,9 @@ impl<V: VaultStore> Engine<V> {
                                                             &peer,
                                                             &[(idx, entry)],
                                                         );
+                                                        self.ui.files_revision.update(|v| {
+                                                            *v = v.wrapping_add(1);
+                                                        });
                                                         self.show_upload_view(
                                                             peer,
                                                             &promoted,
@@ -1239,6 +1318,8 @@ impl<V: VaultStore> Engine<V> {
                                                         contact.state.outbox = saved_outbox;
                                                     }
                                                     self.uploads.mark_start_waiting_needed();
+                                                    self.uploads
+                                                        .record_start_waiting_transient_failure();
                                                     Err(CommitNewUploadErr::Storage(describe(&e)))
                                                 }
                                             }
@@ -1257,8 +1338,24 @@ impl<V: VaultStore> Engine<V> {
         let promoted = match promote_res {
             Ok(p) => p,
             Err(CommitNewUploadErr::Locked) => return Err("locked".into()),
-            Err(CommitNewUploadErr::Collided(e) | CommitNewUploadErr::Unresolved(e)) => {
+            Err(CommitNewUploadErr::Collided(e)) => {
                 if !active_guard.is_aborted() {
+                    self.ui.held.update(|held| {
+                        held.insert((peer, pending.history_index));
+                    });
+                    self.show_upload_view(peer, &pending, UploadState::Paused(e.clone()));
+                }
+                return Err(e);
+            }
+            Err(CommitNewUploadErr::Unresolved(e)) => {
+                if !active_guard.is_aborted() {
+                    if self.uploads.has_upload_file(&attempt_id) {
+                        self.uploads.mark_start_waiting_needed();
+                        self.uploads.record_start_waiting_transient_failure();
+                    }
+                    self.ui.held.update(|held| {
+                        held.insert((peer, pending.history_index));
+                    });
                     self.show_upload_view(peer, &pending, UploadState::Paused(e.clone()));
                 }
                 return Err(e);
@@ -1273,6 +1370,9 @@ impl<V: VaultStore> Engine<V> {
                     self.cancel_allocated_upload_or_stage_peerless(vgen, &server, upload)
                         .await;
                     if !active_guard.is_aborted() {
+                        self.ui.held.update(|held| {
+                            held.insert((peer, pending.history_index));
+                        });
                         self.show_upload_view(peer, &pending, UploadState::Paused(e.clone()));
                     }
                 }
@@ -1747,7 +1847,7 @@ impl<V: VaultStore> Engine<V> {
 
     /// Apply a terminal event (`UserCancel`, `RelayNotFound`, `RelayPermanentError`) to
     /// `(peer, attempt_id)` using the pure [`transition_attempt`] reducer and ONE atomic vault tx.
-    async fn apply_attempt_termination(
+    pub(in crate::engine) async fn apply_attempt_termination(
         &self,
         vgen: u64,
         peer: PublicKey,
@@ -1757,7 +1857,7 @@ impl<V: VaultStore> Engine<V> {
         let (needs_delete_drain, should_flush) = {
             // Serialize with any in-flight `PushV2` for this peer (Rank 1 -> Rank 5) so an
             // already-relayed pointer announcement commits `Delivery::Sent` before termination
-            // inspects `outbox`, and release `peer_flush_lock` strictly BEFORE `drain_pending_deletes`.
+            // inspects `outbox`, and release `peer_flush_lock` strictly BEFORE `kick_pending_deletes`.
             let peer_lock = self.queue.peer_flush_lock(&peer);
             let _peer_guard = peer_lock.lock().await;
             let mut guard = self.lock_inner().await;
@@ -1765,247 +1865,8 @@ impl<V: VaultStore> Engine<V> {
                 return Err("locked".into());
             }
             let inner = guard.as_mut().ok_or("locked")?;
-            let Some(cp) = inner
-                .vault
-                .tracked_upload_checkpoints(Some(&peer))
-                .into_iter()
-                .find(|c| c.attempt_id.as_slice() == attempt_id.as_slice())
-            else {
-                self.uploads.abort_attempt(&attempt_id);
-                self.uploads.clear_pending_termination(&attempt_id);
-                self.uploads.remove_upload_file(&attempt_id);
-                self.uploads.clear_paused_for_sign_in(&attempt_id);
-                self.reconcile_waiting_sign_in_latch(inner);
-                self.remove_upload_view(&attempt_id);
-                return Ok(());
-            };
-            let outbox_link = outbox_link_for(inner, &peer, cp.history_index);
-            let loaded = match inner.vault.upload(&peer, &attempt_id).await {
-                Ok(v) => v,
-                Err(crate::vault::Error::Corrupt(_)) => None,
-                Err(e) => return Err(describe(&e)),
-            };
-            let state = match loaded
-                .as_ref()
-                .and_then(|p| AttemptState::from_pending(p, outbox_link))
-            {
-                Some(s) => s,
-                None => {
-                    // Corrupt `PendingUpload`: synthesize state from authenticated `UploadCheckpoint`.
-                    if cp.is_waiting() {
-                        AttemptState::WaitingSignIn {
-                            history_index: cp.history_index,
-                            total_chunks: 1,
-                        }
-                    } else {
-                        AttemptState::Uploading {
-                            history_index: cp.history_index,
-                            total_chunks: cp.encrypted.max(cp.uploaded).saturating_add(1),
-                            uploaded: cp.uploaded,
-                            encrypted: cp.encrypted,
-                            outbox: outbox_link,
-                        }
-                    }
-                }
-            };
-            let tr = transition_attempt(state, event);
-            if tr.effects.is_empty() {
-                self.uploads.clear_pending_termination(&attempt_id);
-                return Ok(());
-            }
-
-            let relay_id_bytes = loaded
-                .as_ref()
-                .map(|p| p.relay_id.clone())
-                .unwrap_or_else(|| cp.relay_id.clone());
-            let relay_id_arr = <[u8; 16]>::try_from(relay_id_bytes.as_slice()).ok();
-            let mut key_bytes = loaded.as_ref().map(|p| p.key.clone()).unwrap_or_default();
-            let upload_token_bytes = loaded.as_ref().map(|p| p.token.clone()).unwrap_or_default();
-            let mut expires = loaded.as_ref().map_or(0, |p| p.expires);
-
-            let live_same_gen = inner
-                .contacts
-                .iter()
-                .any(|c| c.peer == peer && c.state.conversation_gen == cp.conversation_gen);
-
-            let fail_outbox = tr.effects.contains(&AttemptEffect::FailUndispatchedOutbox);
-            let mark_gone = tr.effects.contains(&AttemptEffect::MarkHistoryGone);
-            let loaded_entry = if live_same_gen && (fail_outbox || mark_gone) {
-                match inner.vault.entry(&peer, cp.history_index).await {
-                    Ok(v) => v,
-                    Err(crate::vault::Error::Corrupt(_)) => None,
-                    Err(e) => return Err(describe(&e)),
-                }
-            } else {
-                None
-            };
-
-            let saved_outbox = inner.contact(&peer).map(|c| c.state.outbox.clone());
-            let saved_deleted = inner
-                .contact(&peer)
-                .map(|c| c.state.deleted_attachments.clone());
-            let saved_pending_deletes = inner.state.pending_attachment_deletes.clone();
-
-            let mut history_updates: Vec<(PublicKey, u64, HistoryEntry)> = Vec::new();
-            let mut outbox_updates: Vec<(PublicKey, u64, Option<OutgoingRecord>)> = Vec::new();
-            let mut removed_outbox = false;
-
-            if live_same_gen {
-                if fail_outbox
-                    && let Some(contact) = inner.contact(&peer)
-                    && let Some(pos) = contact
-                        .state
-                        .outbox
-                        .iter()
-                        .position(|o| o.history_index == cp.history_index && !o.dispatched)
-                {
-                    contact.state.outbox.remove(pos);
-                    outbox_updates.push((peer, cp.history_index, None));
-                    removed_outbox = true;
-                }
-
-                if let Some(mut entry) = loaded_entry {
-                    if let Some(Kind::Attachment(ptr)) =
-                        entry.content.as_ref().and_then(|c| c.kind.as_ref())
-                    {
-                        if key_bytes.is_empty() && ptr.id == relay_id_bytes {
-                            key_bytes = ptr.key.clone();
-                        }
-                        if expires == 0 {
-                            expires = ptr.expires;
-                        }
-                    }
-                    if fail_outbox && entry.delivery() == Delivery::Pending {
-                        entry.set_delivery(Delivery::Failed);
-                    }
-                    entry.gone = true;
-                    history_updates.push((peer, cp.history_index, entry));
-                }
-                let server_now = inner.client.clock().now();
-                if mark_gone
-                    && let Some(rid) = relay_id_arr
-                    && let Some(contact) = inner.contact(&peer)
-                {
-                    contact.record_deleted_attachment(&rid, expires, server_now);
-                }
-            }
-
-            let mut enqueued_delete = false;
-            for eff in &tr.effects {
-                if let AttemptEffect::EnqueueRelayDelete {
-                    only_if_incomplete,
-                    peerless,
-                } = *eff
-                    && relay_id_bytes.len() == 16
-                    && (key_bytes.len() == 32 || upload_token_bytes.len() == 16)
-                {
-                    let server_now = inner.client.clock().now();
-                    if !(expires > 0 && expires <= server_now) {
-                        let row = PendingAttachmentDelete {
-                            id: relay_id_bytes.clone(),
-                            key: key_bytes.clone(),
-                            peer: if peerless || !live_same_gen {
-                                Vec::new()
-                            } else {
-                                peer.to_vec()
-                            },
-                            conversation_gen: if peerless || !live_same_gen {
-                                0
-                            } else {
-                                cp.conversation_gen
-                            },
-                            history_index: (!peerless && live_same_gen).then_some(cp.history_index),
-                            upload_token: upload_token_bytes.clone(),
-                            only_if_incomplete,
-                            expires,
-                        };
-                        if !enqueue_pending_delete(
-                            &mut inner.state.pending_attachment_deletes,
-                            row,
-                            server_now,
-                            HARD_MAX_PENDING_ATTACHMENT_DELETES,
-                        ) {
-                            if let Some(saved) = saved_outbox
-                                && let Some(c) = inner.contact(&peer)
-                            {
-                                c.state.outbox = saved;
-                            }
-                            if let Some(saved) = saved_deleted
-                                && let Some(c) = inner.contact(&peer)
-                            {
-                                c.state.deleted_attachments = saved;
-                            }
-                            inner.state.pending_attachment_deletes = saved_pending_deletes;
-                            return Err(
-                                "too many pending attachment deletions; reconnect to sync and retry."
-                                    .into(),
-                            );
-                        }
-                        enqueued_delete = true;
-                    }
-                }
-            }
-
-            let upload_mut = if tr.effects.contains(&AttemptEffect::DeletePendingUpload) {
-                UploadMutation::Delete { peer, attempt_id }
-            } else {
-                UploadMutation::None
-            };
-
-            if let Err(e) = inner
-                .commit_upload_tx(upload_mut, &history_updates, &outbox_updates)
-                .await
-            {
-                if let Some(saved) = saved_outbox
-                    && let Some(c) = inner.contact(&peer)
-                {
-                    c.state.outbox = saved;
-                }
-                if let Some(saved) = saved_deleted
-                    && let Some(c) = inner.contact(&peer)
-                {
-                    c.state.deleted_attachments = saved;
-                }
-                inner.state.pending_attachment_deletes = saved_pending_deletes;
-                return Err(describe(&e));
-            }
-            if !self.is_live(vgen) {
-                return Err("locked".into());
-            }
-
-            // Signal abort INSIDE `Engine::inner` strictly AFTER commit succeeds so every racing
-            // task (resume/promote/PutChunk) observes `is_aborted() == true` and cannot resurrect
-            // the card or re-insert file handles, while a failed commit never freezes a Running card.
-            self.uploads.abort_attempt(&attempt_id);
-            self.uploads.clear_pending_termination(&attempt_id);
-            self.uploads.remove_upload_file(&attempt_id);
-            self.uploads.clear_paused_for_sign_in(&attempt_id);
-            self.reconcile_waiting_sign_in_latch(inner);
-            self.remove_upload_view(&attempt_id);
-            if let Some(rid) = relay_id_arr {
-                self.uploads.remove_preview_files_for_relay_id(&peer, &rid);
-                self.media.remove_attachment_chunks(&peer, &rid);
-            }
-            self.ui.held.update(|held| {
-                held.remove(&(peer, cp.history_index));
-            });
-            if removed_outbox {
-                self.queue.clear_peer_sign_in_wait(&peer);
-            }
-            if live_same_gen {
-                self.ui.gone.update(|gone| {
-                    gone.insert((peer, cp.history_index));
-                });
-                if !history_updates.is_empty() {
-                    let ui_changes: Vec<(u64, HistoryEntry)> = history_updates
-                        .iter()
-                        .map(|(_, idx, e)| (*idx, e.clone()))
-                        .collect();
-                    self.show_changes(inner, &peer, &ui_changes);
-                }
-            }
-            let has_relayed_in_flight = inner.in_flight_push.get(&peer).is_some_and(|f| f.relayed);
-            (enqueued_delete, removed_outbox || has_relayed_in_flight)
+            self.apply_attempt_termination_locked(vgen, inner, peer, attempt_id, event)
+                .await?
         };
 
         if needs_delete_drain {
@@ -2017,10 +1878,282 @@ impl<V: VaultStore> Engine<V> {
         Ok(())
     }
 
+    /// Inner termination transaction invoked while ALREADY holding both `peer_flush_lock` (R1)
+    /// and `Engine::inner` (R5). Returns `(needs_delete_drain, should_flush)`.
+    async fn apply_attempt_termination_locked(
+        &self,
+        vgen: u64,
+        inner: &mut Inner<V>,
+        peer: PublicKey,
+        attempt_id: [u8; 16],
+        event: AttemptEvent,
+    ) -> Result<(bool, bool), String> {
+        let Some(cp) = inner
+            .vault
+            .tracked_upload_checkpoints(Some(&peer))
+            .into_iter()
+            .find(|c| c.attempt_id.as_slice() == attempt_id.as_slice())
+        else {
+            self.uploads.abort_attempt(&attempt_id);
+            self.uploads.clear_pending_termination(&attempt_id);
+            self.uploads.remove_upload_file(&attempt_id);
+            self.uploads.clear_paused_for_sign_in(&attempt_id);
+            self.reconcile_waiting_sign_in_latch(inner);
+            self.remove_upload_view(&attempt_id);
+            return Ok((false, false));
+        };
+        let outbox_link = outbox_link_for(inner, &peer, cp.history_index);
+        let loaded = match inner.vault.upload(&peer, &attempt_id).await {
+            Ok(v) => v,
+            Err(crate::vault::Error::Corrupt(_)) => None,
+            Err(e) => return Err(describe(&e)),
+        };
+        let state = match loaded
+            .as_ref()
+            .and_then(|p| AttemptState::from_pending(p, outbox_link))
+        {
+            Some(s) => s,
+            None => {
+                // Corrupt `PendingUpload`: synthesize state from authenticated `UploadCheckpoint`.
+                if cp.is_waiting() {
+                    AttemptState::WaitingSignIn {
+                        history_index: cp.history_index,
+                        total_chunks: 1,
+                    }
+                } else {
+                    AttemptState::Uploading {
+                        history_index: cp.history_index,
+                        total_chunks: cp.encrypted.max(cp.uploaded).saturating_add(1),
+                        uploaded: cp.uploaded,
+                        encrypted: cp.encrypted,
+                        outbox: outbox_link,
+                    }
+                }
+            }
+        };
+        let tr = transition_attempt(state, event);
+        if tr.effects.is_empty() {
+            self.uploads.clear_pending_termination(&attempt_id);
+            return Ok((false, false));
+        }
+
+        let relay_id_bytes = loaded
+            .as_ref()
+            .map(|p| p.relay_id.clone())
+            .unwrap_or_else(|| cp.relay_id.clone());
+        let relay_id_arr = <[u8; 16]>::try_from(relay_id_bytes.as_slice()).ok();
+        let mut key_bytes = loaded.as_ref().map(|p| p.key.clone()).unwrap_or_default();
+        let upload_token_bytes = loaded.as_ref().map(|p| p.token.clone()).unwrap_or_default();
+        let mut expires = loaded.as_ref().map_or(0, |p| p.expires);
+
+        let live_same_gen = inner
+            .contacts
+            .iter()
+            .any(|c| c.peer == peer && c.state.conversation_gen == cp.conversation_gen);
+
+        let fail_outbox = tr.effects.contains(&AttemptEffect::FailUndispatchedOutbox);
+        let mark_gone = tr.effects.contains(&AttemptEffect::MarkHistoryGone);
+        let loaded_entry = if live_same_gen && (fail_outbox || mark_gone) {
+            match inner.vault.entry(&peer, cp.history_index).await {
+                Ok(v) => v,
+                Err(crate::vault::Error::Corrupt(_)) => None,
+                Err(e) => return Err(describe(&e)),
+            }
+        } else {
+            None
+        };
+
+        let saved_outbox = inner.contact(&peer).map(|c| c.state.outbox.clone());
+        let saved_deleted = inner
+            .contact(&peer)
+            .map(|c| c.state.deleted_attachments.clone());
+        let saved_pending_deletes = inner.state.pending_attachment_deletes.clone();
+
+        let mut history_updates: Vec<(PublicKey, u64, HistoryEntry)> = Vec::new();
+        let mut outbox_updates: Vec<(PublicKey, u64, Option<OutgoingRecord>)> = Vec::new();
+        let mut removed_outbox = false;
+
+        if live_same_gen {
+            let relayed_in_flight = inner
+                .in_flight_push
+                .get(&peer)
+                .is_some_and(|f| f.history_index == cp.history_index && f.relayed);
+            // Retire any undispatched outbox row (including a `previously_announced` resend when
+            // `mark_gone` confirms the relay blob is dead or unconditionally cancelled) so trailing
+            // FIFO messages never wedge behind a dead head.
+            if (fail_outbox || mark_gone)
+                && !relayed_in_flight
+                && let Some(contact) = inner.contact(&peer)
+                && let Some(pos) = contact.state.outbox.iter().position(|o| {
+                    o.history_index == cp.history_index
+                        && !o.dispatched
+                        && (cp.is_waiting() || o.attachment_id == relay_id_bytes)
+                })
+            {
+                contact.state.outbox.remove(pos);
+                let has_remaining = contact
+                    .state
+                    .outbox
+                    .iter()
+                    .any(|o| o.history_index == cp.history_index);
+                if !has_remaining {
+                    outbox_updates.push((peer, cp.history_index, None));
+                }
+                removed_outbox = true;
+            }
+
+            if let Some(mut entry) = loaded_entry {
+                if let Some(Kind::Attachment(ptr)) =
+                    entry.content.as_ref().and_then(|c| c.kind.as_ref())
+                {
+                    if key_bytes.is_empty() && ptr.id == relay_id_bytes {
+                        key_bytes = ptr.key.clone();
+                    }
+                    if expires == 0 {
+                        expires = ptr.expires;
+                    }
+                }
+                if (fail_outbox || removed_outbox) && entry.delivery() == Delivery::Pending {
+                    entry.set_delivery(Delivery::Failed);
+                }
+                entry.gone = true;
+                history_updates.push((peer, cp.history_index, entry));
+            }
+            let server_now = inner.client.clock().now();
+            if mark_gone
+                && let Some(rid) = relay_id_arr
+                && let Some(contact) = inner.contact(&peer)
+            {
+                contact.record_deleted_attachment(&rid, expires, server_now);
+            }
+        }
+
+        let mut enqueued_delete = false;
+        for eff in &tr.effects {
+            if let AttemptEffect::EnqueueRelayDelete {
+                only_if_incomplete,
+                peerless,
+            } = *eff
+                && relay_id_bytes.len() == 16
+                && (key_bytes.len() == 32 || upload_token_bytes.len() == 16)
+            {
+                let server_now = inner.client.clock().now();
+                if !(expires > 0 && expires <= server_now) {
+                    let row = PendingAttachmentDelete {
+                        id: relay_id_bytes.clone(),
+                        key: key_bytes.clone(),
+                        peer: if peerless || !live_same_gen {
+                            Vec::new()
+                        } else {
+                            peer.to_vec()
+                        },
+                        conversation_gen: if peerless || !live_same_gen {
+                            0
+                        } else {
+                            cp.conversation_gen
+                        },
+                        history_index: (!peerless && live_same_gen).then_some(cp.history_index),
+                        upload_token: upload_token_bytes.clone(),
+                        only_if_incomplete,
+                        expires,
+                    };
+                    if !enqueue_pending_delete(
+                        &mut inner.state.pending_attachment_deletes,
+                        row,
+                        server_now,
+                        HARD_MAX_PENDING_ATTACHMENT_DELETES,
+                    ) {
+                        if let Some(saved) = saved_outbox
+                            && let Some(c) = inner.contact(&peer)
+                        {
+                            c.state.outbox = saved;
+                        }
+                        if let Some(saved) = saved_deleted
+                            && let Some(c) = inner.contact(&peer)
+                        {
+                            c.state.deleted_attachments = saved;
+                        }
+                        inner.state.pending_attachment_deletes = saved_pending_deletes;
+                        return Err(
+                            "too many pending attachment deletions; reconnect to sync and retry."
+                                .into(),
+                        );
+                    }
+                    enqueued_delete = true;
+                }
+            }
+        }
+
+        let upload_mut = if tr.effects.contains(&AttemptEffect::DeletePendingUpload) {
+            UploadMutation::Delete { peer, attempt_id }
+        } else {
+            UploadMutation::None
+        };
+
+        if let Err(e) = inner
+            .commit_upload_tx(upload_mut, &history_updates, &outbox_updates)
+            .await
+        {
+            if let Some(saved) = saved_outbox
+                && let Some(c) = inner.contact(&peer)
+            {
+                c.state.outbox = saved;
+            }
+            if let Some(saved) = saved_deleted
+                && let Some(c) = inner.contact(&peer)
+            {
+                c.state.deleted_attachments = saved;
+            }
+            inner.state.pending_attachment_deletes = saved_pending_deletes;
+            return Err(describe(&e));
+        }
+        if !self.is_live(vgen) {
+            return Err("locked".into());
+        }
+
+        // Signal abort INSIDE `Engine::inner` strictly AFTER commit succeeds so every racing
+        // task (resume/promote/PutChunk) observes `is_aborted() == true` and cannot resurrect
+        // the card or re-insert file handles, while a failed commit never freezes a Running card.
+        self.uploads.abort_attempt(&attempt_id);
+        self.uploads.clear_pending_termination(&attempt_id);
+        self.uploads.remove_upload_file(&attempt_id);
+        self.uploads.clear_paused_for_sign_in(&attempt_id);
+        self.reconcile_waiting_sign_in_latch(inner);
+        self.remove_upload_view(&attempt_id);
+        if let Some(rid) = relay_id_arr {
+            self.uploads.remove_preview_files_for_relay_id(&peer, &rid);
+            self.media.remove_attachment_chunks(&peer, &rid);
+        }
+        self.ui.held.update(|held| {
+            held.remove(&(peer, cp.history_index));
+        });
+        if removed_outbox {
+            self.queue.clear_peer_sign_in_wait(&peer);
+        }
+        if live_same_gen {
+            self.ui.gone.update(|gone| {
+                gone.insert((peer, cp.history_index));
+            });
+            if !history_updates.is_empty() {
+                let ui_changes: Vec<(u64, HistoryEntry)> = history_updates
+                    .iter()
+                    .map(|(_, idx, e)| (*idx, e.clone()))
+                    .collect();
+                self.show_changes(inner, &peer, &ui_changes);
+            }
+            self.ui.files_revision.update(|v| {
+                *v = v.wrapping_add(1);
+            });
+        }
+        let has_relayed_in_flight = inner.in_flight_push.get(&peer).is_some_and(|f| f.relayed);
+        Ok((enqueued_delete, removed_outbox || has_relayed_in_flight))
+    }
+
     /// Cancel a held outgoing message at `(peer, index, expected_gen)` so trailing messages go.
     ///
-    /// If the held outbox row belongs to an active upload attempt (`upload_attempt_id`), delegates
-    /// directly to [`Self::cancel_upload_attempt`].
+    /// Makes the upload-cancellation vs outbox-settlement decision atomically under
+    /// `peer_flush_lock` (R1) + `Engine::inner` (R5) so a concurrent flush cannot dispatch a
+    /// promoted pointer between inspection and cancellation.
     pub async fn cancel_held(
         &self,
         peer: PublicKey,
@@ -2031,61 +2164,7 @@ impl<V: VaultStore> Engine<V> {
         if !self.is_live(vgen) {
             return Err("locked".into());
         }
-        let delegated_attempt: Option<[u8; 16]> = {
-            let guard = self.lock_inner().await;
-            if !self.is_live(vgen) {
-                return Err("locked".into());
-            }
-            let inner = guard.as_ref().ok_or("locked")?;
-            let Some(contact) = inner.contacts.iter().find(|c| c.peer == peer) else {
-                if expected_gen != 0 {
-                    return Err("chat changed".into());
-                }
-                self.ui.held.update(|held| {
-                    held.remove(&(peer, index));
-                });
-                return Ok(());
-            };
-            if expected_gen != 0 && contact.state.conversation_gen != expected_gen {
-                return Err("chat changed".into());
-            }
-            let outbox_attempt = contact.state.outbox.iter().find_map(|o| {
-                if o.history_index != index || o.dispatched || o.previously_announced {
-                    return None;
-                }
-                if let Ok(aid) = <[u8; 16]>::try_from(o.upload_attempt_id.as_slice()) {
-                    return Some(aid);
-                }
-                if !o.non_attachment {
-                    return inner
-                        .vault
-                        .tracked_upload_checkpoints(Some(&peer))
-                        .into_iter()
-                        .find(|cp| {
-                            cp.conversation_gen == contact.state.conversation_gen
-                                && cp.history_index == index
-                                && (o.attachment_id.is_empty() || cp.relay_id == o.attachment_id)
-                        })
-                        .and_then(|cp| <[u8; 16]>::try_from(cp.attempt_id.as_slice()).ok());
-                }
-                None
-            });
-            outbox_attempt.filter(|aid| {
-                inner
-                    .vault
-                    .tracked_upload_checkpoints(Some(&peer))
-                    .iter()
-                    .any(|cp| cp.attempt_id.as_slice() == aid.as_slice())
-            })
-        };
-        if let Some(attempt_id) = delegated_attempt {
-            self.cancel_upload_attempt(attempt_id).await?;
-            // Fall through: if the final `PutChunk` retired the checkpoint while cancellation
-            // waited for `peer_flush_lock`, the completed undispatched outbox row must still be
-            // cancelled below (otherwise `pos` is `None` and this returns `Ok(())` immediately).
-        }
 
-        // Non-attachment held message, OR completed-upload attachment still held in outbox.
         let (needs_delete_drain, should_flush) = {
             let peer_lock = self.queue.peer_flush_lock(&peer);
             let _peer_guard = peer_lock.lock().await;
@@ -2139,7 +2218,52 @@ impl<V: VaultStore> Engine<V> {
             };
 
             let target_outgoing = inner.contact(&peer).unwrap().state.outbox[pos].clone();
-            if target_outgoing.dispatched {
+            let tracked_attempt = if !target_outgoing.dispatched
+                && !target_outgoing.previously_announced
+            {
+                let candidate = <[u8; 16]>::try_from(target_outgoing.upload_attempt_id.as_slice())
+                    .ok()
+                    .or_else(|| {
+                        if !target_outgoing.non_attachment {
+                            inner
+                                .vault
+                                .tracked_upload_checkpoints(Some(&peer))
+                                .into_iter()
+                                .find(|cp| {
+                                    cp.conversation_gen == conv_gen
+                                        && cp.history_index == index
+                                        && (target_outgoing.attachment_id.is_empty()
+                                            || cp.relay_id == target_outgoing.attachment_id)
+                                })
+                                .and_then(|cp| <[u8; 16]>::try_from(cp.attempt_id.as_slice()).ok())
+                        } else {
+                            None
+                        }
+                    });
+                candidate.filter(|aid| {
+                    inner
+                        .vault
+                        .tracked_upload_checkpoints(Some(&peer))
+                        .iter()
+                        .any(|cp| {
+                            cp.attempt_id.as_slice() == aid.as_slice()
+                                && cp.conversation_gen == conv_gen
+                        })
+                })
+            } else {
+                None
+            };
+
+            if let Some(attempt_id) = tracked_attempt {
+                self.apply_attempt_termination_locked(
+                    vgen,
+                    inner,
+                    peer,
+                    attempt_id,
+                    AttemptEvent::UserCancel,
+                )
+                .await?
+            } else if target_outgoing.dispatched {
                 // Already dispatched once before retry hit `SignInRequired`: settle via
                 // `Step::Unknown` semantics (retire durable head, preserve blob and receipt
                 // tracking, clear sign-in wait, and advance trailing FIFO messages).
@@ -2227,7 +2351,7 @@ impl<V: VaultStore> Engine<V> {
                 let mut stage_ptr: Option<(Vec<u8>, Vec<u8>, u64)> = None;
 
                 if let Some(mut entry) = loaded_entry {
-                    if entry.delivery() == Delivery::Pending {
+                    if !already_sent && entry.delivery() == Delivery::Pending {
                         entry.set_delivery(Delivery::Failed);
                     }
                     if !already_sent
@@ -2237,7 +2361,9 @@ impl<V: VaultStore> Engine<V> {
                         entry.gone = true;
                         stage_ptr = Some((ptr.id.clone(), ptr.key.clone(), ptr.expires));
                     }
-                    history_updates.push((peer, index, entry));
+                    if !already_sent {
+                        history_updates.push((peer, index, entry));
+                    }
                 } else if !already_sent && let Some(ptr) = fallback_ptr {
                     stage_ptr = Some((ptr.id.clone(), ptr.key.clone(), ptr.expires));
                 }
@@ -2317,6 +2443,9 @@ impl<V: VaultStore> Engine<V> {
                         });
                     }
                     self.show_changes(inner, &peer, &ui_changes);
+                    self.ui.files_revision.update(|v| {
+                        *v = v.wrapping_add(1);
+                    });
                 }
                 (enqueued_delete, true)
             }
@@ -2496,7 +2625,8 @@ impl<V: VaultStore> Engine<V> {
                     let saved_pending = inner.state.pending_attachment_deletes.clone();
                     let mut history_updates = Vec::new();
                     let mut outbox_updates = Vec::new();
-                    let mut undispatched = false;
+                    let mut removed_any_outbox = false;
+                    let mut removed_undispatched_fresh = false;
                     let relayed_in_flight = inner
                         .in_flight_push
                         .get(&peer)
@@ -2509,49 +2639,74 @@ impl<V: VaultStore> Engine<V> {
                             .iter()
                             .position(|o| o.history_index == cp.history_index && !o.dispatched)
                     {
-                        contact.state.outbox.remove(pos);
-                        outbox_updates.push((peer, cp.history_index, None));
-                        undispatched = true;
+                        let removed_row = contact.state.outbox.remove(pos);
+                        removed_any_outbox = true;
+                        removed_undispatched_fresh = !removed_row.previously_announced;
+                        let has_remaining = contact
+                            .state
+                            .outbox
+                            .iter()
+                            .any(|o| o.history_index == cp.history_index);
+                        if !has_remaining {
+                            outbox_updates.push((peer, cp.history_index, None));
+                        }
                     }
+                    let cp_is_deleted = cp.is_uploading()
+                        && inner
+                            .contacts
+                            .iter()
+                            .find(|c| c.peer == peer)
+                            .is_some_and(|c| c.is_attachment_deleted(&cp.relay_id));
                     if let Some(mut entry) = entry_opt {
+                        let mut ptr_is_expired = false;
                         if cp.is_uploading()
                             && let Some(Kind::Attachment(ptr)) =
                                 entry.content.as_ref().and_then(|c| c.kind.as_ref())
                             && ptr.id == cp.relay_id
-                            && ptr.key.len() == 32
-                            && !(ptr.expires > 0 && ptr.expires <= server_now)
                         {
-                            if !enqueue_pending_delete(
-                                &mut inner.state.pending_attachment_deletes,
-                                PendingAttachmentDelete {
-                                    id: ptr.id.clone(),
-                                    key: ptr.key.clone(),
-                                    peer: peer.to_vec(),
-                                    conversation_gen: cp.conversation_gen,
-                                    history_index: Some(cp.history_index),
-                                    upload_token: Vec::new(),
-                                    only_if_incomplete: !undispatched,
-                                    expires: ptr.expires,
-                                },
-                                server_now,
-                                HARD_MAX_PENDING_ATTACHMENT_DELETES,
-                            ) {
-                                if let Some(ob) = saved_outbox
-                                    && let Some(c) = inner.contact(&peer)
-                                {
-                                    c.state.outbox = ob;
+                            ptr_is_expired = ptr.expires > 0 && ptr.expires <= server_now;
+                            if ptr.key.len() == 32 && !ptr_is_expired && !cp_is_deleted {
+                                if !enqueue_pending_delete(
+                                    &mut inner.state.pending_attachment_deletes,
+                                    PendingAttachmentDelete {
+                                        id: ptr.id.clone(),
+                                        key: ptr.key.clone(),
+                                        peer: peer.to_vec(),
+                                        conversation_gen: cp.conversation_gen,
+                                        history_index: Some(cp.history_index),
+                                        upload_token: Vec::new(),
+                                        only_if_incomplete: !removed_undispatched_fresh,
+                                        expires: ptr.expires,
+                                    },
+                                    server_now,
+                                    HARD_MAX_PENDING_ATTACHMENT_DELETES,
+                                ) {
+                                    if let Some(ob) = saved_outbox
+                                        && let Some(c) = inner.contact(&peer)
+                                    {
+                                        c.state.outbox = ob;
+                                    }
+                                    inner.state.pending_attachment_deletes = saved_pending;
+                                    had_transient_err = true;
+                                    needs_delete_drain = true;
+                                    continue;
                                 }
-                                inner.state.pending_attachment_deletes = saved_pending;
-                                had_transient_err = true;
                                 needs_delete_drain = true;
-                                continue;
                             }
-                            needs_delete_drain = true;
                         }
-                        if undispatched {
-                            entry.set_delivery(Delivery::Failed);
-                            entry.gone = true;
-                            history_updates.push((peer, cp.history_index, entry));
+                        if removed_undispatched_fresh || ptr_is_expired || cp_is_deleted {
+                            let mut changed = false;
+                            if removed_any_outbox && entry.delivery() == Delivery::Pending {
+                                entry.set_delivery(Delivery::Failed);
+                                changed = true;
+                            }
+                            if !entry.gone {
+                                entry.gone = true;
+                                changed = true;
+                            }
+                            if changed {
+                                history_updates.push((peer, cp.history_index, entry));
+                            }
                         }
                     }
                     if inner
@@ -2580,18 +2735,26 @@ impl<V: VaultStore> Engine<V> {
                             self.uploads.remove_preview_files_for_relay_id(&peer, &rid);
                             self.media.remove_attachment_chunks(&peer, &rid);
                         }
+                        if removed_any_outbox {
+                            self.queue.clear_peer_sign_in_wait(&peer);
+                        }
                         self.ui.held.update(|held| {
                             held.remove(&(peer, cp.history_index));
                         });
                         if !history_updates.is_empty() {
-                            self.ui.gone.update(|gone| {
-                                gone.insert((peer, cp.history_index));
-                            });
+                            if history_updates.iter().any(|(_, _, e)| e.gone) {
+                                self.ui.gone.update(|gone| {
+                                    gone.insert((peer, cp.history_index));
+                                });
+                            }
                             let ui_changes: Vec<(u64, HistoryEntry)> = history_updates
                                 .iter()
                                 .map(|(_, idx, e)| (*idx, e.clone()))
                                 .collect();
                             self.show_changes(inner, &peer, &ui_changes);
+                            self.ui.files_revision.update(|v| {
+                                *v = v.wrapping_add(1);
+                            });
                         }
                     }
                     continue;
@@ -2729,6 +2892,7 @@ impl<V: VaultStore> Engine<V> {
                         .get(&peer)
                         .is_some_and(|f| f.history_index == pending.history_index && f.relayed);
                     let entry_is_gone = loaded_entry.as_ref().is_some_and(|e| e.gone);
+                    let mut removed_any_outbox = false;
                     let mut removed_undispatched_fresh = false;
                     if !relayed_in_flight
                         && let Some(contact) = inner.contact(&peer)
@@ -2738,13 +2902,30 @@ impl<V: VaultStore> Engine<V> {
                             })
                     {
                         let removed_row = contact.state.outbox.remove(pos);
+                        removed_any_outbox = true;
                         removed_undispatched_fresh = !removed_row.previously_announced;
-                        outbox_updates.push((peer, pending.history_index, None));
-                        if let Some(mut entry) = loaded_entry {
+                        let has_remaining = contact
+                            .state
+                            .outbox
+                            .iter()
+                            .any(|o| o.history_index == pending.history_index);
+                        if !has_remaining {
+                            outbox_updates.push((peer, pending.history_index, None));
+                        }
+                    }
+                    if let Some(mut entry) = loaded_entry
+                        && (removed_undispatched_fresh || is_expired || is_deleted)
+                    {
+                        let mut changed = false;
+                        if removed_any_outbox && entry.delivery() == Delivery::Pending {
                             entry.set_delivery(Delivery::Failed);
-                            if !removed_row.previously_announced || is_expired || is_deleted {
-                                entry.gone = true;
-                            }
+                            changed = true;
+                        }
+                        if !entry.gone {
+                            entry.gone = true;
+                            changed = true;
+                        }
+                        if changed {
                             history_updates.push((peer, pending.history_index, entry));
                         }
                     }
@@ -2806,18 +2987,26 @@ impl<V: VaultStore> Engine<V> {
                             self.uploads.remove_preview_files_for_relay_id(&peer, &rid);
                             self.media.remove_attachment_chunks(&peer, &rid);
                         }
+                        if removed_any_outbox {
+                            self.queue.clear_peer_sign_in_wait(&peer);
+                        }
                         self.ui.held.update(|held| {
                             held.remove(&(peer, pending.history_index));
                         });
                         if !history_updates.is_empty() {
-                            self.ui.gone.update(|gone| {
-                                gone.insert((peer, pending.history_index));
-                            });
+                            if history_updates.iter().any(|(_, _, e)| e.gone) {
+                                self.ui.gone.update(|gone| {
+                                    gone.insert((peer, pending.history_index));
+                                });
+                            }
                             let ui_changes: Vec<(u64, HistoryEntry)> = history_updates
                                 .iter()
                                 .map(|(_, idx, e)| (*idx, e.clone()))
                                 .collect();
                             self.show_changes(inner, &peer, &ui_changes);
+                            self.ui.files_revision.update(|v| {
+                                *v = v.wrapping_add(1);
+                            });
                         }
                     }
                     continue;

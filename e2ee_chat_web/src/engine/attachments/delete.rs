@@ -349,6 +349,9 @@ impl<V: VaultStore> Engine<V> {
                                     .map(|(_, idx, e)| (*idx, e.clone()))
                                     .collect();
                                 self.show_changes(inner, &peer, &ui_changes);
+                                self.ui.files_revision.update(|v| {
+                                    *v = v.wrapping_add(1);
+                                });
                             }
                             Ok((server, row, !outbox_updates.is_empty()))
                         }
@@ -410,6 +413,7 @@ impl<V: VaultStore> Engine<V> {
         }
         if immediate {
             self.uploads.reset_delete_drain_backoff();
+            self.uploads.bump_delete_drain_kick_epoch();
             self.uploads.mark_delete_drain_dirty();
         }
         let now_ms = crate::util::monotonic_now_ms();
@@ -456,6 +460,7 @@ impl<V: VaultStore> Engine<V> {
         let mut any_progress = false;
         let mut any_transient = false;
         loop {
+            let start_epoch = self.uploads.delete_drain_kick_epoch();
             self.uploads.clear_delete_drain_dirty();
             let (server, mut rows) = {
                 let guard = self.lock_inner().await;
@@ -536,7 +541,10 @@ impl<V: VaultStore> Engine<V> {
                     }
                 }
             }
-            if !self.is_live(vgen) || !ran_any || !self.uploads.delete_drain_dirty() {
+            let externally_kicked = self.uploads.delete_drain_kick_epoch() != start_epoch;
+            if !self.is_live(vgen)
+                || (!externally_kicked && (!ran_any || !self.uploads.delete_drain_dirty()))
+            {
                 break;
             }
         }
@@ -666,9 +674,26 @@ impl<V: VaultStore> Engine<V> {
             }
         }
 
-        // Reconcile any sibling live or isolated chat whose outbox or upload checkpoint references
-        // this confirmed-deleted `relay_id`, so another chat cannot later dispatch or resume the
-        // dead blob.
+        // Reconcile any sibling live or isolated chat whose outbox, upload checkpoint, or
+        // persisted history references this confirmed-deleted `relay_id`, so another chat cannot
+        // later dispatch, resume, or unread-resend the dead blob.
+        let history_ref_peers = match inner.ensure_history_attachment_ids_index().await {
+            Ok(index) => index.peers_with_id(&relay_id),
+            Err(_) => {
+                inner.state.pending_attachment_deletes = saved_pending;
+                for (p, del) in saved_contacts_deleted {
+                    if let Some(c) = inner.contact(&p) {
+                        c.state.deleted_attachments = del;
+                    }
+                }
+                for (p, ob) in saved_contacts_outbox {
+                    if let Some(c) = inner.contact(&p) {
+                        c.state.outbox = ob;
+                    }
+                }
+                return false;
+            }
+        };
         let matching_cp_peers: Vec<(PublicKey, u64)> = inner
             .vault
             .tracked_upload_checkpoints(None)
@@ -690,10 +715,11 @@ impl<V: VaultStore> Engine<V> {
                 .outbox
                 .iter()
                 .any(|o| o.attachment_id.as_slice() == relay_id.as_slice());
+            let has_history_ref = history_ref_peers.contains(&contact.peer);
             if has_cp {
                 sibling_checkpoint_matched = true;
             }
-            if has_outbox_ref || has_cp {
+            if has_outbox_ref || has_cp || has_history_ref {
                 if !affected_live_peers.contains(&contact.peer) {
                     affected_live_peers.push(contact.peer);
                 }
@@ -705,7 +731,13 @@ impl<V: VaultStore> Engine<V> {
                         .push((contact.peer, contact.state.deleted_attachments.clone()));
                     saved_contacts_outbox.push((contact.peer, contact.state.outbox.clone()));
                 }
-                let mut sibling_exp = combined_expires;
+                let mut sibling_exp = if has_history_ref && !has_outbox_ref {
+                    // Preserve an unbounded tombstone when matched via history alone so a shorter
+                    // expiry from another chat's delete row cannot prematurely expire it.
+                    0
+                } else {
+                    combined_expires
+                };
                 for o in &contact.state.outbox {
                     if o.attachment_id.as_slice() == relay_id.as_slice() {
                         sibling_exp = crate::engine::contact::combine_expiry(
@@ -718,16 +750,22 @@ impl<V: VaultStore> Engine<V> {
             }
         }
         for (iso_idx, iso) in inner.isolated_contacts.iter_mut().enumerate() {
-            let has_ref = iso
+            let has_outbox_ref = iso
                 .outbox
                 .iter()
-                .any(|o| o.attachment_id.as_slice() == relay_id.as_slice())
-                || matching_cp_peers.iter().any(|(p, g)| {
-                    p.as_slice() == iso.peer.as_slice() && *g == iso.conversation_gen
-                });
-            if has_ref {
+                .any(|o| o.attachment_id.as_slice() == relay_id.as_slice());
+            let has_cp = matching_cp_peers
+                .iter()
+                .any(|(p, g)| p.as_slice() == iso.peer.as_slice() && *g == iso.conversation_gen);
+            let has_history_ref = PublicKey::try_from(iso.peer.as_slice())
+                .is_ok_and(|p| history_ref_peers.contains(&p));
+            if has_outbox_ref || has_cp || has_history_ref {
                 saved_isolated_deleted.push((iso_idx, iso.deleted_attachments.clone()));
-                let mut iso_exp = combined_expires;
+                let mut iso_exp = if has_history_ref && !has_outbox_ref {
+                    0
+                } else {
+                    combined_expires
+                };
                 for o in &iso.outbox {
                     if o.attachment_id.as_slice() == relay_id.as_slice() {
                         iso_exp = crate::engine::contact::combine_expiry(
@@ -857,6 +895,11 @@ impl<V: VaultStore> Engine<V> {
         // Push per-row UI updates for any displayed chat.
         for (peer, idx, entry) in &history_updates {
             self.show_changes(inner, peer, &[(*idx, entry.clone())]);
+        }
+        if !history_updates.is_empty() {
+            self.ui.files_revision.update(|v| {
+                *v = v.wrapping_add(1);
+            });
         }
         !outbox_updates.is_empty()
     }
@@ -1080,6 +1123,9 @@ impl<V: VaultStore> Engine<V> {
                 .map(|(_, idx, e)| (*idx, e.clone()))
                 .collect();
             self.show_changes(inner, peer, &ui_changes);
+            self.ui.files_revision.update(|v| {
+                *v = v.wrapping_add(1);
+            });
         }
         if !outbox_updates.is_empty() {
             self.queue.clear_peer_sign_in_wait(peer);

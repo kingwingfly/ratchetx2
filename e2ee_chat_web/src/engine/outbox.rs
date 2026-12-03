@@ -199,6 +199,7 @@ impl<V: VaultStore> Engine<V> {
         let mut changed = false;
         let mut result: Result<(), String> = Ok(());
         let mut needs_delete_drain = false;
+        let mut observed_existing_delete = false;
         let mut signs_in_here = false;
         let mut tried_grant_flush = false;
         let mut hit_sign_in_required = false;
@@ -733,9 +734,10 @@ impl<V: VaultStore> Engine<V> {
 
                         if has_unconditional_delete {
                             // Unconfirmed pending delete (possibly from another chat with a
-                            // different/unverified key): pause dispatch and drain deletes without
-                            // prematurely failing this chat's upload until relay confirmation.
-                            needs_delete_drain = true;
+                            // different/unverified key): pause dispatch and drain deletes with
+                            // backoff without prematurely failing this chat's upload until relay
+                            // confirmation.
+                            observed_existing_delete = true;
                             step = NextPush::Done;
                             break;
                         }
@@ -901,6 +903,7 @@ impl<V: VaultStore> Engine<V> {
                                     });
                                 if !unconfirmed_digest_reject
                                     && !outgoing.non_attachment
+                                    && !outgoing.previously_announced
                                     && !stayed_delivered
                                 {
                                     let attempt_opt =
@@ -970,6 +973,7 @@ impl<V: VaultStore> Engine<V> {
                                     if !was_dispatched
                                         && !unconfirmed_digest_reject
                                         && !outgoing.non_attachment
+                                        && !outgoing.previously_announced
                                         && !stayed_delivered
                                     {
                                         let attempt_opt = <[u8; 16]>::try_from(
@@ -1129,6 +1133,7 @@ impl<V: VaultStore> Engine<V> {
                                 if !was_dispatched
                                     && !unconfirmed_digest_reject
                                     && !outgoing.non_attachment
+                                    && !outgoing.previously_announced
                                     && !stayed_delivered
                                 {
                                     let attempt_opt =
@@ -2444,8 +2449,12 @@ impl<V: VaultStore> Engine<V> {
         // Release `peer_flush_lock` (R1) BEFORE `finish_server_deletes` so post-confirmation
         // `drop_upload_for_target` can acquire R1 cleanly without self-deadlock (Invariant B).
         drop(peer_guard);
-        if needs_delete_drain && self.is_live(vgen) {
-            self.kick_pending_deletes(true).await;
+        if self.is_live(vgen) {
+            if needs_delete_drain {
+                self.kick_pending_deletes(true).await;
+            } else if observed_existing_delete {
+                self.kick_pending_deletes(false).await;
+            }
         }
         result.map(|()| changed)
     }
@@ -2510,6 +2519,7 @@ impl<V: VaultStore> Engine<V> {
         let cleared_farewells = self.startup.set_farewells_wait_sign_in(false);
         let cleared_waiting_uploads = self.uploads.set_waiting_uploads_wait_sign_in(false);
         if cleared_waiting_uploads {
+            self.uploads.reset_start_waiting_backoff();
             self.uploads.mark_start_waiting_needed();
         }
         self.startup.reset_declined();
@@ -2607,7 +2617,7 @@ impl<V: VaultStore> Engine<V> {
     /// Returns `Ok(Some(staged_delete))`, `Ok(None)` if vault locked, or `Err(msg)` on transient
     /// storage failure.
     #[allow(clippy::too_many_arguments)]
-    async fn settle_dead_undispatched_outbox_head(
+    pub(super) async fn settle_dead_undispatched_outbox_head(
         &self,
         vgen: u64,
         inner: &mut Inner<V>,
@@ -2707,37 +2717,40 @@ impl<V: VaultStore> Engine<V> {
             return Ok(None);
         }
 
+        let defer_gone_until_relay_confirm = stage_relay_delete && outgoing.previously_announced;
         let mut persisted: Vec<(u64, HistoryEntry)> = Vec::new();
         let mut mark_ui_gone = false;
-        if entry_matches && let Some(mut entry) = entry_opt.as_mut().and_then(|g| g.take()) {
-            if !matches!(
-                entry.delivery(),
-                Delivery::Sent | Delivery::Read | Delivery::Downloaded
-            ) {
-                entry.set_delivery(Delivery::Failed);
+        if !defer_gone_until_relay_confirm {
+            if entry_matches && let Some(mut entry) = entry_opt.as_mut().and_then(|g| g.take()) {
+                if !matches!(
+                    entry.delivery(),
+                    Delivery::Sent | Delivery::Read | Delivery::Downloaded
+                ) {
+                    entry.set_delivery(Delivery::Failed);
+                }
+                entry.gone = true;
+                mark_ui_gone = true;
+                persisted.push((idx, entry));
+            } else if entry_opt.is_none() {
+                let mut tombstone = inner
+                    .build_failed_tombstone_entry(
+                        peer,
+                        idx,
+                        outgoing.sealed,
+                        outgoing.awaits_upload,
+                        outgoing.non_attachment,
+                        &outgoing.attachment_id,
+                        &outgoing.content_digest,
+                    )
+                    .await
+                    .map_err(|e| describe(&e))?;
+                if !self.is_live(vgen) {
+                    return Ok(None);
+                }
+                tombstone.gone = true;
+                mark_ui_gone = true;
+                persisted.push((idx, tombstone));
             }
-            entry.gone = true;
-            mark_ui_gone = true;
-            persisted.push((idx, entry));
-        } else if entry_opt.is_none() {
-            let mut tombstone = inner
-                .build_failed_tombstone_entry(
-                    peer,
-                    idx,
-                    outgoing.sealed,
-                    outgoing.awaits_upload,
-                    outgoing.non_attachment,
-                    &outgoing.attachment_id,
-                    &outgoing.content_digest,
-                )
-                .await
-                .map_err(|e| describe(&e))?;
-            if !self.is_live(vgen) {
-                return Ok(None);
-            }
-            tombstone.gone = true;
-            mark_ui_gone = true;
-            persisted.push((idx, tombstone));
         }
 
         let staged_delete = inner
@@ -2927,7 +2940,9 @@ impl<V: VaultStore> Engine<V> {
                 }
             }
             let was_pending = entry.delivery() == Delivery::Pending;
-            entry.set_delivery(entry.delivery().after(step));
+            if !(step == Step::Refused && outgoing.previously_announced) {
+                entry.set_delivery(entry.delivery().after(step));
+            }
             if step == Step::Refused {
                 if !entry.gone
                     && matches!(
@@ -4815,7 +4830,7 @@ impl<V: VaultStore> Inner<V> {
                                     });
                                 }
                             }
-                        } else {
+                        } else if !was_previously_announced {
                             entry.set_delivery(entry.delivery().after(Step::Refused));
                         }
                         vec![(index, entry)]
@@ -5165,7 +5180,9 @@ impl<V: VaultStore> Inner<V> {
             let mut stayed_delivered = item.previously_announced;
             let mut entry_ptr: Option<([u8; 16], Vec<u8>, u64)> = None;
             if entry_matches && let Some(mut entry) = entry_opt.as_mut().and_then(|g| g.take()) {
-                entry.set_delivery(entry.delivery().after(Step::Refused));
+                if !item.previously_announced {
+                    entry.set_delivery(entry.delivery().after(Step::Refused));
+                }
                 self.heal_missing_attachment_key_from_outgoing(
                     peer,
                     idx,
@@ -5668,7 +5685,7 @@ impl<V: VaultStore> Inner<V> {
             .await
     }
 
-    async fn rebuild_outbox(
+    pub(super) async fn rebuild_outbox(
         &mut self,
         peer: &PublicKey,
         again: BTreeSet<u64>,

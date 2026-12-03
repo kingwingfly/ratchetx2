@@ -985,7 +985,10 @@ impl<V: VaultStore> Engine<V> {
         // remains latched (`!waiting_uploads_wait_sign_in`), so transient offline/IDB failures
         // during signed-out interactive Resume never send redundant 403s or rewrite post-reload
         // waiting cards before sign-in succeeds.
-        if self.uploads.start_waiting_needed() && !self.uploads.waiting_uploads_wait_sign_in() {
+        if self.uploads.start_waiting_needed()
+            && !self.uploads.waiting_uploads_wait_sign_in()
+            && crate::util::monotonic_now_ms() >= self.uploads.start_waiting_backoff_until_ms()
+        {
             active |= Box::pin(self.start_waiting_uploads()).await;
             if !self.is_live(vgen) {
                 return false;

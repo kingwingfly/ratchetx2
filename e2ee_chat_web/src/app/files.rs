@@ -284,9 +284,17 @@ pub(super) fn FileBrowser(peer: PublicKey) -> impl IntoView {
         .map(|contact| contact.label())
         .unwrap_or_default();
     let files = RwSignal::new(None::<Result<Vec<FileView>, String>>);
-    spawn_local(async move {
-        let listed = engine().files(peer).await;
-        files.try_set(Some(listed));
+    let load_seq = StoredValue::new(0u64);
+    Effect::new(move |_| {
+        let _rev = ui.files_revision.get();
+        let seq = load_seq.get_value().wrapping_add(1);
+        load_seq.set_value(seq);
+        spawn_local(async move {
+            let listed = engine().files(peer).await;
+            if load_seq.try_get_value() == Some(seq) {
+                files.try_set(Some(listed));
+            }
+        });
     });
     // What was deleted from the server since, by history entry, which `files` does not say:
     // listed again, as the shelf changes, it stays deleted.
