@@ -4150,8 +4150,10 @@ impl<V: VaultStore> Engine<V> {
                         )
                         .await
                     } else {
-                        self.forget_upload_if_target_matches(vgen, &del_peer, &del_id, del_target)
-                            .await
+                        self.forget_upload_if_target_matches_guarding_durable(
+                            vgen, &del_peer, &del_id, del_target, true, true,
+                        )
+                        .await
                     };
                     if !self.is_live(vgen) {
                         return Ok(());
@@ -6300,8 +6302,12 @@ impl<V: VaultStore> Engine<V> {
         waiting_only_upload_ids.retain(|id| !started_upload_ids.contains(id));
         let targets_non_waiting = |id: &[u8; 16]| {
             self.uploads.has_non_waiting_pending_cancel(&peer, id)
-                || live_conv_gen
-                    .is_some_and(|g| self.uploads.is_started_cancelling_for_gen(&peer, g, id))
+                || match live_conv_gen {
+                    Some(g) => self.uploads.is_started_cancelling_for_gen(&peer, g, id),
+                    None => self
+                        .uploads
+                        .has_active_started_cancel_for_id(id, |p, g| *p == peer && g.is_none()),
+                }
                 || (self.uploads.has_unclassified_untyped_cancel(&peer, id)
                     && (!waiting_only_upload_ids.contains(id)
                         || self.uploads.is_server_completed_for_peer(&peer, id)))
@@ -7556,6 +7562,15 @@ impl<V: VaultStore> Engine<V> {
                     attachments::upload_for_cancel_token(cancel_id, tok),
                 ));
             } else if let Some((name, key)) = retained_cancel_delete_keys.remove(&cancel_id) {
+                if let Some(pending) = cancel_vault_upload
+                    && let Some(pending_key) = attachments::copy_zeroizing_array::<32>(&pending.key)
+                    && pending_key.as_slice() != key.as_slice()
+                {
+                    attachments::push_unique_delete_key(
+                        fallback_keys_by_id.entry(cancel_id).or_default(),
+                        pending_key,
+                    );
+                }
                 completed_delete_ids.insert(cancel_id);
                 completed_deletes.push((name, cancel_id, key));
             } else {
@@ -7572,6 +7587,16 @@ impl<V: VaultStore> Engine<V> {
                         attachments::push_unique_delete_key(
                             fallback_keys_by_id.entry(cancel_id).or_default(),
                             extra,
+                        );
+                    }
+                    if let Some(pending) = cancel_vault_upload
+                        && let Some(pending_key) =
+                            attachments::copy_zeroizing_array::<32>(&pending.key)
+                        && pending_key.as_slice() != primary.as_slice()
+                    {
+                        attachments::push_unique_delete_key(
+                            fallback_keys_by_id.entry(cancel_id).or_default(),
+                            pending_key,
                         );
                     }
                     completed_delete_ids.insert(cancel_id);
@@ -9020,6 +9045,26 @@ impl<V: VaultStore> Engine<V> {
         for id in &unconditional_cancel_ids {
             self.uploads.mark_non_waiting_cancelled(*id);
             self.uploads.clear_server_completed(id);
+        }
+        // R80-P2-3: Retire dead `Some(peer)` from `server_completed` for every remaining attachment
+        // not unconditionally deleted so recreating a chat with `peer` cannot inherit stale
+        // per-peer completion, while preserving peerless global completion for surviving peers or
+        // conditional deletes.
+        for id in self.uploads.server_completed_for_peer(&peer) {
+            let preserve_global = !self.uploads.is_confirmed_deleted(&id)
+                && (inner.has_conditional_attachment_delete(&id)
+                    || !inner.contacts.is_empty()
+                    || !inner.isolated_contacts.is_empty()
+                    || detached_harvest_rechecks
+                        .iter()
+                        .any(|j| j.id == id && j.kind.is_conditional()));
+            self.retire_server_completed_for_peer_with_preserve(
+                inner,
+                &peer,
+                &id,
+                u64::MAX,
+                preserve_global,
+            );
         }
         self.purge_peer_transient_state(&peer);
         self.uploads.remove_peer_files(&peer);

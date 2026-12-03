@@ -4554,8 +4554,11 @@ impl<V: VaultStore> Engine<V> {
         // (`only_if_incomplete = cross_peer_live`); under `same_peer_live`, forget immediately ONLY
         // when positively proven server-complete (never discarding an incomplete readable upload's
         // token/checkpoint) and no live outbox, running uploader, or unconfirmed tag-25 row needs it.
-        let keep_for_durable = !self.uploads.is_confirmed_deleted(&att_id)
+        let has_in_memory_relay_cancel =
+            self.has_active_in_memory_relay_cancel_for_upload(inner, peer, &att_id);
+        let keep_for_durable_tag25 = !self.uploads.is_confirmed_deleted(&att_id)
             && inner.has_any_durable_pending_attachment_delete(peer, &att_id);
+        let keep_for_durable = keep_for_durable_tag25 || has_in_memory_relay_cancel;
         // R68-P2-8: Never erase a live same-peer `UPLOAD_STATE_WAITING` `PendingUpload` (explicit
         // OR legacy empty-ID) or wipe its waiting file/card when failing an unresumable non-waiting
         // outbox row sharing `att_id`.
@@ -4669,6 +4672,9 @@ impl<V: VaultStore> Engine<V> {
         if !self.is_live(vgen) {
             return Ok(None);
         }
+        if has_in_memory_relay_cancel {
+            self.uploads.set_restore_needed(true);
+        }
         let progressed = removed_outbox || did_forget;
         // R50-P2-12 + R51-P1-1 + R55-P2-5 + R58-P1-1 + R60-P1-2: Mark ONLY `(peer, att_id)`
         // peer-cancelled — and NEVER mark peer-cancelled or evict decrypted media caches when
@@ -4682,11 +4688,15 @@ impl<V: VaultStore> Engine<V> {
                     self.uploads.mark_peer_cancelled(*peer, att_id);
                 }
             }
-            let preserve_completion = !self.uploads.is_confirmed_deleted(&att_id)
-                && (cross_peer_complete
-                    || (keep_for_durable && inner.has_conditional_attachment_delete(&att_id)));
-            if !preserve_completion {
-                self.retire_server_completed_for_peer(
+            let keep_peer_completion = !self.uploads.is_confirmed_deleted(&att_id)
+                && ((keep_for_durable_tag25
+                    && inner.has_conditional_attachment_delete(&att_id)
+                    && !did_forget)
+                    || has_in_memory_relay_cancel);
+            if !keep_peer_completion {
+                let preserve_global =
+                    !self.uploads.is_confirmed_deleted(&att_id) && cross_peer_complete;
+                self.retire_server_completed_for_peer_with_preserve(
                     inner,
                     peer,
                     &att_id,
@@ -4695,6 +4705,7 @@ impl<V: VaultStore> Engine<V> {
                     } else {
                         u64::MAX
                     },
+                    preserve_global,
                 );
             }
             self.uploads.clear_paused_for_sign_in(peer, &att_id);
@@ -5340,6 +5351,7 @@ impl<V: VaultStore> Engine<V> {
             has_other_live_outbox,
             has_cross_peer_live,
             peer_has_live_waiting_upload,
+            has_in_memory_relay_cancel,
         ) = inner
             .with_contact_tx(peer, async |inner| {
                 let mut hist = Vec::new();
@@ -5471,10 +5483,13 @@ impl<V: VaultStore> Engine<V> {
                     } else {
                         vec![(*peer, idx, None)]
                     };
+                let has_in_memory_relay_cancel = att_id.is_some_and(|id| {
+                    self.has_active_in_memory_relay_cancel_for_upload(inner, peer, &id)
+                });
                 let keep_upload_for_durable_delete = att_id.is_some_and(|id| {
                     !self.uploads.is_confirmed_deleted(&id)
                         && inner.has_any_durable_pending_attachment_delete(peer, &id)
-                });
+                }) || has_in_memory_relay_cancel;
                 // R67-P1-3: Never erase a live same-peer `UPLOAD_STATE_WAITING` `PendingUpload`
                 // (explicit OR legacy empty-ID) when settling an expired/tombstoned non-waiting
                 // outbox row sharing `id`.
@@ -5571,11 +5586,15 @@ impl<V: VaultStore> Engine<V> {
                     has_same_peer_live,
                     has_cross_peer_live,
                     peer_has_live_waiting_upload,
+                    has_in_memory_relay_cancel,
                 ))
             })
             .await?;
         if !self.is_live(vgen) {
             return Ok(None);
+        }
+        if has_in_memory_relay_cancel {
+            self.uploads.set_restore_needed(true);
         }
         self.release_if_unheld(inner, peer, idx);
         // R23-P3-1 + R43-P2-8: Mirror newly persisted `entry.gone = true` into reactive
@@ -11045,8 +11064,14 @@ impl<V: VaultStore> Engine<V> {
             } else {
                 self.remove_attachment_caches(peer, &att_id);
             }
-            let keep_upload_for_durable_delete = !self.uploads.is_confirmed_deleted(&att_id)
-                && inner.has_any_durable_pending_attachment_delete(peer, &att_id);
+            let has_in_memory_relay_cancel =
+                self.has_active_in_memory_relay_cancel_for_upload(inner, peer, &att_id);
+            let keep_upload_for_durable_delete = (!self.uploads.is_confirmed_deleted(&att_id)
+                && inner.has_any_durable_pending_attachment_delete(peer, &att_id))
+                || has_in_memory_relay_cancel;
+            if has_in_memory_relay_cancel && self.is_live(vgen) {
+                self.uploads.set_restore_needed(true);
+            }
             // R62-P2-11 + R63-P3-2 + R68-P2-4: Enqueue a peer-scoped `ForgetOnly` retry when
             // `forget_upload` fails transiently OR when a transient `vault.upload` read error
             // prevented confirming whether a dead started checkpoint shares `att_id` with an

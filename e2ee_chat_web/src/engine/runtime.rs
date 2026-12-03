@@ -935,7 +935,7 @@ impl UploadRegistry {
             .filter_map(|((p, g, id), &count)| {
                 (count > 0
                     && p == peer
-                    && (g.is_none() || conversation_gen.is_none() || *g == conversation_gen))
+                    && (g.is_none() || (conversation_gen.is_some() && *g == conversation_gen)))
                     .then_some(*id)
             })
             .collect()
@@ -1298,6 +1298,14 @@ impl UploadRegistry {
             if !entry.waiting && !entry.non_waiting {
                 map.remove(&(*peer, *id));
             }
+        }
+        drop(map);
+        if self
+            .provisional_peer_cancelled
+            .borrow_mut()
+            .remove(&(*peer, *id))
+        {
+            self.peer_cancelled.borrow_mut().remove(&(*peer, *id));
         }
     }
 
