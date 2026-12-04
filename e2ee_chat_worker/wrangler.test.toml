@@ -12,7 +12,7 @@ bucket_name = "e2ee-chat-test"
 
 [[durable_objects.bindings]]
 name = "IDENTITIES"
-class_name = "IdentityV2"
+class_name = "IdentityV3"
 
 [[durable_objects.bindings]]
 name = "ATTACHMENTS"
@@ -21,6 +21,11 @@ class_name = "AttachmentV2"
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["IdentityV2", "AttachmentV2"]
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["IdentityV3"]
+deleted_classes = ["IdentityV2"]
 
 [[ratelimits]]
 name = "AUTH_RATE_LIMITER"
@@ -46,7 +51,6 @@ simple = { limit = 30, period = 60 }
 RETENTION_DAYS = "30"
 FILE_RETENTION_DAYS = "90"
 SESSION_DAYS = "30"
-PQ_ENABLED = "true"
 PASSWORD = "test-server-password"
 AUTH_KEY = "test-cookie-signing-key-for-workerd"
 CONFORMANCE_TOKEN = "test-conformance-token"

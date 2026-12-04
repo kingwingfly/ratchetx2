@@ -27,13 +27,14 @@ directory = "../e2ee_chat_web/dist"
 binding = "BUCKET"
 bucket_name = "e2ee-chat"
 
-# The server's state, in SQLite-backed Durable Objects, as the Free plan requires: an `IdentityV2`
-# per identity key (manifest, prekeys, inbox, write-token grants, inline unified mailbox, and
-# pre-authenticated WebSockets; zero R2 dependency), and an `AttachmentV2` per attachment. Each
-# deletes what expires with an alarm.
+# The server's state, in SQLite-backed Durable Objects (Workers Paid plan 30 s DO CPU budget for
+# Pure-PQC v3 verification): an `IdentityV3` per 32-byte `account_id` (delegation certificate,
+# capability manifest, RFC 9162 Merkle OPK batches, inbox, write-token grants, inline unified
+# mailbox, and HMAC-SHA512 authenticated hibernating WebSockets; zero R2 dependency), and an
+# `AttachmentV2` per attachment. Each deletes what expires with an alarm.
 [[durable_objects.bindings]]
 name = "IDENTITIES"
-class_name = "IdentityV2"
+class_name = "IdentityV3"
 
 [[durable_objects.bindings]]
 name = "ATTACHMENTS"
@@ -42,6 +43,11 @@ class_name = "AttachmentV2"
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["IdentityV2", "AttachmentV2"]
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["IdentityV3"]
+deleted_classes = ["IdentityV2"]
 
 # GA per-colo, eventually consistent rate limiters (Free-plan eligible).
 # Because counters are per-colo, operators MUST configure a high-entropy random PASSWORD
@@ -77,13 +83,6 @@ SESSION_DAYS = "30"
 # Canonical audience (`host[:port]`) matching your custom domain in `routes` above. Defaults to
 # the request URL origin if omitted; set explicitly in production:
 # SERVER_ID = "chat.example.com"
-# Runtime post-quantum toggle:
-# - PQ_ENABLED = "false" advertises pq_enabled: false, x-e2ee-pq: 0, and empty supported_suites.
-#   PublishV2 accepts signed OFF manifests (refusing PQ-ON publishes), ClaimBundle offers classical
-#   fallback, and GetManifest serves read-only signed manifests. ListInitialMessages,
-#   AckInitialMessages, PushV2, FetchSigned, AckMessages, RegisterWriteToken, and RevokeWriteToken
-#   stay active so clients can drain in-flight handshakes and messages and continue signed reads.
-PQ_ENABLED = "true"
 
 # The secrets PASSWORD, which clients sign in with (use >= 128 bits of entropy, e.g.
 # `openssl rand -base64 24`), and AUTH_KEY, which signs their sign-ins' cookies: set with

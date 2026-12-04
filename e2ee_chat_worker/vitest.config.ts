@@ -33,5 +33,6 @@ export default defineConfig({
   ],
   test: {
     include: ["tests/workerd/**/*.test.ts"],
+    testTimeout: 60_000,
   },
 });

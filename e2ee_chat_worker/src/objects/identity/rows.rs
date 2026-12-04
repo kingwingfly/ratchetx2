@@ -1,8 +1,16 @@
-//! Rows returned by canonical `SCHEMA_V5` identity SQLite queries.
+//! Rows returned by canonical `SCHEMA_V6` identity SQLite queries.
 
+use pq_identity::{
+    AccountId, DelegationCert, MERKLE_HASH_LENGTH, OpPublicKey, OpSignature, RootPublicKey,
+};
+use prost::Message as _;
 use serde::Deserialize;
-use storage::{Bytes, PublicKey, StoredInitialMessageV2, StoredMessage, StoredPqPrekey};
+use storage::{
+    Bytes, IdentityCertRecord, NotifyAuthRecord, StoredCapabilityManifestV3,
+    StoredInitialMessageV3, StoredMessageV3, StoredSpkV3,
+};
 use worker::{Error, Result};
+use zeroize::Zeroize;
 
 use crate::objects::sql::Blob;
 
@@ -12,25 +20,323 @@ pub(super) fn fixed_blob<const N: usize>(blob: Blob, name: &str) -> Result<[u8; 
         .map_err(|_| Error::RustError(format!("corrupt stored {name} length")))
 }
 
+pub(super) fn encode_cert_blob(cert: &DelegationCert) -> Vec<u8> {
+    protocol::handshake_v3::DelegationCert::from(cert).encode_to_vec()
+}
+
+pub(super) fn decode_cert_blob(blob: &[u8]) -> Result<DelegationCert> {
+    let proto = protocol::handshake_v3::DelegationCert::decode(blob)
+        .map_err(|e| Error::RustError(format!("corrupt stored delegation cert: {e}")))?;
+    DelegationCert::try_from(&proto)
+        .map_err(|e| Error::RustError(format!("corrupt stored delegation cert fields: {e}")))
+}
+
 #[derive(Deserialize)]
 pub(super) struct SchemaVersionRow {
     pub(super) schema_version: u64,
 }
 
 #[derive(Deserialize)]
-pub(super) struct WatermarkRow {
-    pub(super) last_refill_ts: u64,
-}
-
-#[derive(Deserialize)]
-pub(super) struct PrekeyRow {
-    pub(super) position: u64,
-    pub(super) prekey: Blob,
-}
-
-#[derive(Deserialize)]
 pub(super) struct CountRow {
     pub(super) count: u64,
+}
+
+#[derive(Deserialize)]
+pub(super) struct OldestRow {
+    pub(super) oldest: Option<u64>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct CertSeqRow {
+    #[allow(dead_code)]
+    pub(super) cert_seq: u64,
+}
+
+#[derive(Deserialize)]
+pub(super) struct IdentityCertRow {
+    pub(super) root_pk: Blob,
+    pub(super) cert_seq: u64,
+    pub(super) op_pk: Blob,
+    pub(super) issued_at: u64,
+    pub(super) expires_at: u64,
+    pub(super) cert_body_digest: Blob,
+    pub(super) cert_blob: Blob,
+    pub(super) revoked_before_seq: u64,
+    pub(super) notify_key: Blob,
+    pub(super) notify_key_gen: u64,
+    pub(super) max_batch_id: u64,
+}
+
+impl Drop for IdentityCertRow {
+    fn drop(&mut self) {
+        self.notify_key.0.zeroize();
+    }
+}
+
+impl TryFrom<IdentityCertRow> for IdentityCertRecord {
+    type Error = Error;
+
+    fn try_from(mut row: IdentityCertRow) -> Result<Self> {
+        let root_pk = RootPublicKey::from_bytes(fixed_blob(
+            std::mem::replace(&mut row.root_pk, Blob(Vec::new())),
+            "root_pk",
+        )?);
+        let op_pk = OpPublicKey::from_slice(&row.op_pk)
+            .map_err(|_| Error::RustError("corrupt stored op_pk length".into()))?;
+        let cert_body_digest = fixed_blob(
+            std::mem::replace(&mut row.cert_body_digest, Blob(Vec::new())),
+            "cert_body_digest",
+        )?;
+        let cert = decode_cert_blob(&row.cert_blob)?;
+        let mut notify_key = [0u8; storage::NOTIFY_KEY_LENGTH];
+        if row.notify_key.len() != storage::NOTIFY_KEY_LENGTH {
+            return Err(Error::RustError("corrupt stored notify_key length".into()));
+        }
+        notify_key.copy_from_slice(&row.notify_key);
+        Ok(Self {
+            root_pk,
+            cert_seq: row.cert_seq,
+            op_pk,
+            issued_at: row.issued_at,
+            expires_at: row.expires_at,
+            cert_body_digest,
+            cert,
+            revoked_before_seq: row.revoked_before_seq,
+            notify_key,
+            notify_key_gen: row.notify_key_gen,
+            max_batch_id: row.max_batch_id,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct NotifyAuthRow {
+    pub(super) notify_key: Blob,
+    pub(super) notify_key_gen: u64,
+}
+
+impl Drop for NotifyAuthRow {
+    fn drop(&mut self) {
+        self.notify_key.0.zeroize();
+    }
+}
+
+impl TryFrom<NotifyAuthRow> for NotifyAuthRecord {
+    type Error = Error;
+
+    fn try_from(row: NotifyAuthRow) -> Result<Self> {
+        if row.notify_key.len() != storage::NOTIFY_KEY_LENGTH {
+            return Err(Error::RustError("corrupt stored notify_key length".into()));
+        }
+        let mut notify_key = [0u8; storage::NOTIFY_KEY_LENGTH];
+        notify_key.copy_from_slice(&row.notify_key);
+        Ok(Self {
+            notify_key,
+            notify_key_gen: row.notify_key_gen,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct CertHeaderRow {
+    pub(super) cert_seq: u64,
+    pub(super) revoked_before_seq: u64,
+    pub(super) cert_blob: Blob,
+    pub(super) max_batch_id: u64,
+}
+
+#[derive(Deserialize)]
+pub(super) struct SupersededCertRow {
+    pub(super) cert_blob: Blob,
+    pub(super) superseded_at: u64,
+}
+
+#[derive(Deserialize)]
+pub(super) struct ManifestRow {
+    pub(super) version: u32,
+    pub(super) audience: String,
+    pub(super) account_id: Blob,
+    pub(super) cert_seq: u64,
+    pub(super) manifest_seq: u64,
+    pub(super) generation: u64,
+    pub(super) issued_at: u64,
+    pub(super) expires_at: u64,
+    pub(super) spk_id: Blob,
+    pub(super) prev_spk_id: Option<Blob>,
+    pub(super) spk_ek: Blob,
+    pub(super) spk_sig: Blob,
+    pub(super) manifest_sig: Blob,
+    pub(super) manifest_blob: Blob,
+}
+
+impl ManifestRow {
+    pub(super) fn into_manifest_and_spk(self) -> Result<(StoredCapabilityManifestV3, StoredSpkV3)> {
+        let account_id = AccountId::from_bytes(fixed_blob(self.account_id, "account_id")?);
+        let spk_id = fixed_blob(self.spk_id, "spk_id")?;
+        let manifest_sig = OpSignature::from_slice(&self.manifest_sig)
+            .map_err(|_| Error::RustError("corrupt stored manifest_sig length".into()))?;
+        let spk_sig = OpSignature::from_slice(&self.spk_sig)
+            .map_err(|_| Error::RustError("corrupt stored spk_sig length".into()))?;
+        let manifest = StoredCapabilityManifestV3 {
+            version: self.version,
+            audience: self.audience,
+            account_id,
+            cert_seq: self.cert_seq,
+            manifest_seq: self.manifest_seq,
+            generation: self.generation,
+            issued_at: self.issued_at,
+            expires_at: self.expires_at,
+            spk_id,
+            signature: manifest_sig,
+            manifest_blob: Bytes::from(self.manifest_blob.into_vec()),
+        };
+        let spk = StoredSpkV3 {
+            generation: self.generation,
+            spk_id,
+            spk_ek: Bytes::from(self.spk_ek.into_vec()),
+            spk_sig,
+        };
+        Ok((manifest, spk))
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct ManifestGenSpkRow {
+    pub(super) generation: u64,
+    pub(super) spk_id: Blob,
+}
+
+#[derive(Deserialize)]
+pub(super) struct RetainedSpkRow {
+    pub(super) spk_id: Blob,
+    pub(super) prev_spk_id: Option<Blob>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct OpkBatchRootRow {
+    pub(super) batch_id: u64,
+    pub(super) merkle_root: Blob,
+}
+
+#[derive(Deserialize)]
+pub(super) struct OpkBatchRow {
+    pub(super) leaf_count: u32,
+    pub(super) merkle_root: Blob,
+    pub(super) batch_sig: Blob,
+    pub(super) leaf_hashes: Blob,
+}
+
+impl OpkBatchRow {
+    pub(super) fn decode_leaf_hashes(&self) -> Result<Vec<[u8; MERKLE_HASH_LENGTH]>> {
+        let expected_bytes = (self.leaf_count as usize).saturating_mul(MERKLE_HASH_LENGTH);
+        if self.leaf_hashes.len() != expected_bytes {
+            return Err(Error::RustError("corrupt stored leaf_hashes length".into()));
+        }
+        let (chunks, rem) = self.leaf_hashes.as_chunks::<MERKLE_HASH_LENGTH>();
+        if !rem.is_empty() {
+            return Err(Error::RustError("corrupt stored leaf_hashes length".into()));
+        }
+        Ok(chunks.to_vec())
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct OpkLeafRow {
+    pub(super) batch_id: u64,
+    pub(super) leaf_index: u32,
+    pub(super) opk_id: Blob,
+    pub(super) opk_ek: Blob,
+}
+
+#[derive(Deserialize)]
+pub(super) struct OpkIdRow {
+    pub(super) opk_id: Blob,
+}
+
+#[derive(Deserialize)]
+pub(super) struct ClaimBudgetRow {
+    pub(super) window_start: u64,
+    pub(super) claims: u64,
+}
+
+#[derive(Deserialize)]
+pub(super) struct InboxIdRow {
+    pub(super) id: u64,
+}
+
+#[derive(Deserialize)]
+pub(super) struct InboxIdempotencyRow {
+    pub(super) id: u64,
+    pub(super) enqueued_at: u64,
+    pub(super) payload_hash: Blob,
+}
+
+#[derive(Deserialize)]
+pub(super) struct InboxMetaRow {
+    pub(super) id: u64,
+    pub(super) byte_len: u64,
+}
+
+#[derive(Deserialize)]
+pub(super) struct InboxRow {
+    pub(super) id: u64,
+    pub(super) enqueued_at: u64,
+    pub(super) version: u32,
+    pub(super) sender_account_id: Blob,
+    pub(super) handshake_id: Blob,
+    pub(super) manifest_digest: Blob,
+    pub(super) spk_id: Blob,
+    pub(super) ct_spk: Blob,
+    pub(super) opk_id: Option<Blob>,
+    pub(super) ct_opk: Option<Blob>,
+    pub(super) ek_a1: Blob,
+    pub(super) first_header: Blob,
+    pub(super) first_content: Blob,
+    pub(super) byte_len: u32,
+}
+
+impl InboxRow {
+    pub(super) fn into_stored(self, recipient: AccountId) -> Result<StoredInitialMessageV3> {
+        Ok(StoredInitialMessageV3 {
+            id: self.id,
+            enqueued_at: self.enqueued_at,
+            version: self.version,
+            sender_account_id: AccountId::from_bytes(fixed_blob(
+                self.sender_account_id,
+                "sender_account_id",
+            )?),
+            recipient_account_id: recipient,
+            handshake_id: fixed_blob(self.handshake_id, "handshake_id")?,
+            manifest_digest: fixed_blob(self.manifest_digest, "manifest_digest")?,
+            spk_id: fixed_blob(self.spk_id, "spk_id")?,
+            ct_spk: Bytes::from(self.ct_spk.into_vec()),
+            opk_id: self.opk_id.map(|b| fixed_blob(b, "opk_id")).transpose()?,
+            ct_opk: self.ct_opk.map(|b| Bytes::from(b.into_vec())),
+            ek_a1: Bytes::from(self.ek_a1.into_vec()),
+            first_header: Bytes::from(self.first_header.into_vec()),
+            first_content: Bytes::from(self.first_content.into_vec()),
+            byte_len: self.byte_len,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct AckedInitialRow {
+    pub(super) id: u64,
+    pub(super) enqueued_at: u64,
+    pub(super) sender_account_id: Blob,
+    pub(super) handshake_id: Blob,
+    pub(super) payload_hash: Blob,
+}
+
+#[derive(Deserialize)]
+pub(super) struct ExpiresAtRow {
+    pub(super) expires_at: u64,
+}
+
+#[derive(Deserialize)]
+pub(super) struct EvictedUntilRow {
+    pub(super) acked_initial_evicted_until: u64,
 }
 
 #[derive(Deserialize)]
@@ -102,207 +408,24 @@ pub(super) struct SequenceRow {
 }
 
 #[derive(Deserialize)]
-pub(super) struct MessageRow {
+pub(super) struct MailboxRow {
     pub(super) sequence: u64,
     pub(super) token_hash: Blob,
     pub(super) header: Blob,
     pub(super) content: Blob,
-    pub(super) initial_message: Option<Blob>,
+    pub(super) carried_initial: Option<Blob>,
 }
 
-impl TryFrom<MessageRow> for StoredMessage {
+impl TryFrom<MailboxRow> for StoredMessageV3 {
     type Error = Error;
 
-    fn try_from(row: MessageRow) -> Result<Self> {
+    fn try_from(row: MailboxRow) -> Result<Self> {
         Ok(Self {
             sequence: row.sequence,
             token_hash: fixed_blob(row.token_hash, "token_hash")?,
             header: Bytes::from(row.header.into_vec()),
             content: Bytes::from(row.content.into_vec()),
-            initial_message: row.initial_message.map(|b| Bytes::from(b.into_vec())),
+            carried_initial: row.carried_initial.map(|b| Bytes::from(b.into_vec())),
         })
     }
-}
-
-#[derive(Deserialize)]
-pub(super) struct OldestRow {
-    pub(super) oldest: Option<u64>,
-}
-
-#[derive(Deserialize)]
-pub(super) struct AckedInitialRow {
-    pub(super) id: u64,
-    pub(super) sender: Blob,
-    pub(super) ephemeral_key: Blob,
-    pub(super) payload_hash: Blob,
-}
-
-#[derive(Deserialize)]
-pub(super) struct ExpiresAtRow {
-    pub(super) expires_at: u64,
-}
-
-#[derive(Deserialize)]
-pub(super) struct EvictedUntilRow {
-    pub(super) acked_initial_evicted_until: u64,
-}
-
-#[derive(Deserialize)]
-pub(super) struct ManifestSeqRow {
-    #[allow(dead_code)]
-    pub(super) manifest_seq: u64,
-}
-
-#[derive(Deserialize)]
-pub(super) struct ManifestSpkRow {
-    pub(super) manifest_seq: u64,
-    pub(super) signed_prekey: Blob,
-    pub(super) prev_signed_prekey: Option<Blob>,
-}
-
-#[derive(Deserialize)]
-pub(super) struct RetainedSpkRow {
-    pub(super) signed_prekey: Blob,
-    pub(super) prev_signed_prekey: Option<Blob>,
-}
-
-#[derive(Deserialize)]
-pub(super) struct ManifestRow {
-    pub(super) audience: String,
-    pub(super) identity_key: Blob,
-    pub(super) manifest_seq: u64,
-    pub(super) generation: u64,
-    pub(super) issued_at: u64,
-    pub(super) expires_at: u64,
-    pub(super) pq_enabled: u64,
-    pub(super) strict_pq: u64,
-    pub(super) pq_ratchet_supported: u64,
-    pub(super) offered_suites: Blob,
-    pub(super) signed_prekey: Blob,
-    pub(super) signed_prekey_signature: Option<Blob>,
-    pub(super) pq_last_resort_commitments: Blob,
-    pub(super) signature: Blob,
-}
-
-#[derive(Deserialize)]
-pub(super) struct IdBlobRow {
-    pub(super) prekey_id: Blob,
-}
-
-#[derive(Deserialize)]
-pub(super) struct PqLastResortRow {
-    pub(super) suite: u64,
-    pub(super) prekey_id: Blob,
-    pub(super) encapsulation_key: Blob,
-    pub(super) signature: Blob,
-}
-
-impl TryFrom<PqLastResortRow> for StoredPqPrekey {
-    type Error = Error;
-
-    fn try_from(row: PqLastResortRow) -> Result<Self> {
-        Ok(Self {
-            suite: row.suite as u8,
-            id: fixed_blob(row.prekey_id, "prekey_id")?,
-            encapsulation_key: Bytes::from(row.encapsulation_key.into_vec()),
-            signature: fixed_blob(row.signature, "pq signature")?,
-        })
-    }
-}
-
-#[derive(Deserialize)]
-pub(super) struct PqOneTimeRow {
-    pub(super) position: u64,
-    pub(super) suite: u64,
-    pub(super) prekey_id: Blob,
-    pub(super) encapsulation_key: Blob,
-    pub(super) signature: Blob,
-}
-
-impl TryFrom<PqOneTimeRow> for StoredPqPrekey {
-    type Error = Error;
-
-    fn try_from(row: PqOneTimeRow) -> Result<Self> {
-        Ok(Self {
-            suite: row.suite as u8,
-            id: fixed_blob(row.prekey_id, "prekey_id")?,
-            encapsulation_key: Bytes::from(row.encapsulation_key.into_vec()),
-            signature: fixed_blob(row.signature, "pq signature")?,
-        })
-    }
-}
-
-#[derive(Deserialize)]
-pub(super) struct OpkBudgetRow {
-    pub(super) window_start: u64,
-    pub(super) claims: u64,
-}
-
-#[derive(Deserialize)]
-pub(super) struct IdRow {
-    pub(super) id: u64,
-}
-
-#[derive(Deserialize)]
-pub(super) struct InitialPayloadRow {
-    pub(super) id: u64,
-    pub(super) payload_hash: Blob,
-}
-
-#[derive(Deserialize)]
-pub(super) struct InitialMessageRow {
-    pub(super) id: u64,
-    pub(super) version: u64,
-    pub(super) sender: Blob,
-    pub(super) ephemeral_key: Blob,
-    pub(super) signed_prekey: Blob,
-    pub(super) one_time_prekey: Option<Blob>,
-    pub(super) header: Blob,
-    pub(super) content: Blob,
-    pub(super) pq_suite: Option<u64>,
-    pub(super) pq_last_resort: u64,
-    pub(super) pq_prekey_id: Option<Blob>,
-    pub(super) pq_ciphertext: Option<Blob>,
-    pub(super) manifest_digest: Option<Blob>,
-}
-
-impl InitialMessageRow {
-    pub(super) fn into_stored(self, recipient: PublicKey) -> Result<StoredInitialMessageV2> {
-        Ok(StoredInitialMessageV2 {
-            id: self.id,
-            version: self.version as u32,
-            sender: fixed_blob(self.sender, "sender")?,
-            recipient,
-            ephemeral_key: fixed_blob(self.ephemeral_key, "ephemeral_key")?,
-            signed_prekey: fixed_blob(self.signed_prekey, "signed_prekey")?,
-            one_time_prekey: self
-                .one_time_prekey
-                .map(|b| fixed_blob(b, "one_time_prekey"))
-                .transpose()?,
-            header: Bytes::from(self.header.into_vec()),
-            content: Bytes::from(self.content.into_vec()),
-            pq_suite: self.pq_suite.map(|s| s as u8),
-            pq_last_resort: self.pq_last_resort != 0,
-            pq_prekey_id: self
-                .pq_prekey_id
-                .map(|b| fixed_blob(b, "pq_prekey_id"))
-                .transpose()?,
-            pq_ciphertext: self.pq_ciphertext.map(|b| Bytes::from(b.into_vec())),
-            manifest_digest: self
-                .manifest_digest
-                .map(|b| fixed_blob(b, "manifest_digest"))
-                .transpose()?,
-        })
-    }
-}
-
-#[derive(Deserialize)]
-pub(super) struct SuiteCountRow {
-    pub(super) suite: u64,
-    pub(super) count: u64,
-}
-
-#[derive(Deserialize)]
-pub(super) struct SuiteRow {
-    pub(super) suite: u64,
 }

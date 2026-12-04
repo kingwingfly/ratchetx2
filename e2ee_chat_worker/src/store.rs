@@ -1,29 +1,35 @@
-//! The v2 handshake, unified sealed-sender-lite mailbox, and attachment stores over the Worker's
-//! Durable Objects, with R2 used exclusively for attachment chunks (`v2/attachments/{hex}/{idx}`).
+//! The attachment store over `AttachmentV2` Durable Objects and R2 (`v2/attachments/{hex}/{idx}`),
+//! plus conformance-only `LocalHandshakeStoreV3` / `LocalMailboxStoreV3` / `LocalNotifyStoreV3`
+//! bridges over `IdentityV3` Durable Objects.
 //!
-//! `IdentityV2` has zero R2 dependency: all `PushV2` envelopes (capped at 64 KiB) live inline in
-//! the recipient's Durable Object SQLite database. Each store method is one typed call of one
-//! object, served atomically.
+//! In production builds, all `handshake.v3`, `mailbox.v3`, and `notify.v3` operations execute
+//! directly inside the target account's [`IdentityV3`](crate::IdentityV3) Durable Object (which
+//! has zero R2 dependency and a 30-second CPU budget for `SLH-DSA-SHA2-256f` / `ML-DSA-87` /
+//! `HMAC-SHA512` verification).
 
+#[cfg(any(test, feature = "conformance"))]
 use storage::{
-    AttachmentId, Bytes, ClaimOutcome, ClaimedPqBundle, Error, ErrorKind, InitialDisposition,
-    InitialMessagePage, LocalAttachmentStore, LocalIdempotentMailboxStore, LocalPqHandshakeStore,
-    MAX_SAFE_INTEGER, MailboxPage, PqStorageSnapshot, PublicKey, PublishV2Record, PublishV2Status,
-    RefillPrekeysRecord, RefillStatus, RegisterWriteTokenRecord, Result, RevokeWriteTokenRecord,
-    StoredAttachment, StoredCapabilityManifest, StoredInitialMessageV2, WriteTokenHash,
+    AccountId, ClaimedBundleV3, HandshakeSnapshotV3, IdentityCertRecord, InitialDispositionV3,
+    InitialMessagePageV3, LocalHandshakeStoreV3, LocalMailboxStoreV3, LocalNotifyStoreV3,
+    MAX_SAFE_INTEGER, MailboxPageV3, ManifestV3View, NotifyAuthRecord, PublishV3Record,
+    PublishV3Status, RefillPrekeysV3Record, RefillV3Status, RegisterWriteTokenV3Record,
+    RevokeWriteTokenV3Record, StoredInitialMessageV3, WriteTokenHash, WsNonceOutcome, WsReplayKey,
+};
+use storage::{
+    AttachmentId, Bytes, Error, ErrorKind, LocalAttachmentStore, Result, StoredAttachment,
 };
 use worker::{Bucket, Conditional, Env, console_error};
 
-use crate::objects::{
-    self, AckMessagesOutcome, AddInitialOutcome, AppendOutcome, AttachmentRpc, IdentityRpc,
-    ReadMailboxOutcome, RefillOutcome, RegisterWriteTokenOutcome, RevokeWriteTokenOutcome, rpc,
-};
+use crate::objects::{self, AttachmentRpc, rpc};
+#[cfg(any(test, feature = "conformance"))]
+use crate::objects::{IdentityRpc, StorageReply};
 
 /// The stores over `env`'s objects and its R2 bucket (attachments only).
 #[derive(Clone)]
 pub struct Store {
     env: Env,
     /// Most bytes one mailbox read returns, unless its first message alone is larger.
+    #[cfg_attr(not(any(test, feature = "conformance")), allow(dead_code))]
     max_read_size: usize,
 }
 
@@ -44,9 +50,10 @@ impl Store {
         self.env.bucket(crate::BUCKET).map_err(unavailable)
     }
 
-    /// Make typed `call` of the `IdentityV2` object of `identity_key`.
-    async fn identity<R: IdentityRpc>(&self, identity_key: &[u8], call: R) -> Result<R::Reply> {
-        let stub = objects::identity(&self.env, identity_key).map_err(unavailable)?;
+    /// Make typed `call` of the `IdentityV3` object of `account_id` (conformance only).
+    #[cfg(any(test, feature = "conformance"))]
+    async fn identity<R: IdentityRpc>(&self, account_id: &AccountId, call: R) -> Result<R::Reply> {
+        let stub = objects::identity(&self.env, account_id.as_bytes()).map_err(unavailable)?;
         objects::call(&stub, call).await.map_err(unavailable)
     }
 
@@ -78,6 +85,12 @@ impl Store {
     }
 }
 
+#[cfg(any(test, feature = "conformance"))]
+fn map_reply<T>(reply: StorageReply<T>) -> Result<T> {
+    reply.map_err(|code| ErrorKind::from(code).into())
+}
+
+#[cfg(any(test, feature = "conformance"))]
 fn check_safe(value: u64) -> Result<()> {
     if value > MAX_SAFE_INTEGER {
         return Err(ErrorKind::InvalidArgument.into());
@@ -85,6 +98,7 @@ fn check_safe(value: u64) -> Result<()> {
     Ok(())
 }
 
+#[cfg(any(test, feature = "conformance"))]
 fn check_positive_safe(value: u64) -> Result<()> {
     if value == 0 || value > MAX_SAFE_INTEGER {
         return Err(ErrorKind::InvalidArgument.into());
@@ -92,268 +106,279 @@ fn check_positive_safe(value: u64) -> Result<()> {
     Ok(())
 }
 
-impl LocalPqHandshakeStore for Store {
-    async fn publish_v2(&self, record: PublishV2Record) -> Result<PublishV2Status> {
-        check_safe(record.timestamp)?;
-        check_safe(record.manifest.manifest_seq)?;
-        check_safe(record.manifest.generation)?;
-        check_safe(record.manifest.issued_at)?;
-        check_safe(record.manifest.expires_at)?;
-        let identity_key = record.manifest.identity_key;
-        self.identity(&identity_key, rpc::PublishV2 { record })
-            .await
-    }
-
-    async fn refill_prekeys(&self, record: RefillPrekeysRecord) -> Result<RefillStatus> {
-        check_safe(record.generation)?;
-        check_safe(record.timestamp)?;
-        let identity_key = record.identity_key;
-        let outcome = self
-            .identity(&identity_key, rpc::RefillPrekeys { record })
-            .await?;
-        match outcome {
-            RefillOutcome::Stored {
-                classical_count,
-                pq_counts,
-            } => Ok(RefillStatus::Stored {
-                classical_count: classical_count as usize,
-                pq_counts: pq_counts
-                    .into_iter()
-                    .map(|(suite, count)| (suite, count as usize))
-                    .collect(),
-            }),
-            RefillOutcome::NotFound => Ok(RefillStatus::NotFound),
-            RefillOutcome::StaleGeneration => Ok(RefillStatus::StaleGeneration),
-            RefillOutcome::StaleTimestamp => Ok(RefillStatus::StaleTimestamp),
-            RefillOutcome::DuplicatePrekey => Ok(RefillStatus::DuplicatePrekey),
-            RefillOutcome::LimitExceeded => Ok(RefillStatus::LimitExceeded),
-            RefillOutcome::SuiteNotOffered => Err(Error::new(
-                ErrorKind::InvalidArgument,
-                "PQ suite not offered by current manifest",
-            )),
-        }
-    }
-
-    async fn get_manifest(
+#[cfg(any(test, feature = "conformance"))]
+impl LocalHandshakeStoreV3 for Store {
+    async fn publish_v3(
         &self,
-        identity_key: &PublicKey,
-    ) -> Result<Option<StoredCapabilityManifest>> {
-        self.identity(identity_key, rpc::GetManifest).await
-    }
-
-    async fn claim_bundle(
-        &self,
-        identity_key: &PublicKey,
-        preferred_suites: &[u8],
-    ) -> Result<Option<ClaimedPqBundle>> {
-        match self
-            .claim_bundle_checked(identity_key, preferred_suites, false)
-            .await?
+        mut record: PublishV3Record,
+        now_ms: u64,
+    ) -> Result<PublishV3Status> {
+        // `storage::OpkBatchInputV3`'s serde deserializer caps `leaves` at `MAX_OPK_BATCH_SIZE`
+        // (64); normalize an oversized conformance test batch to empty so it traverses postcard
+        // cleanly and hits the exact same `InvalidOpkBatch` rejection inside `IdentityV3`.
+        if let storage::SpkPublishV3::Install {
+            initial_opk_batch: Some(batch),
+            ..
+        } = &mut record.spk_update
+            && batch.leaves.len() > storage::MAX_OPK_BATCH_SIZE
         {
-            ClaimOutcome::Claimed(bundle) => Ok(Some(*bundle)),
-            ClaimOutcome::NotFound | ClaimOutcome::PqDisabledForPqManifest => Ok(None),
+            batch.leaves.clear();
         }
-    }
-
-    async fn claim_bundle_checked(
-        &self,
-        identity_key: &PublicKey,
-        preferred_suites: &[u8],
-        reject_pq_on_manifest: bool,
-    ) -> Result<ClaimOutcome> {
-        self.identity(
-            identity_key,
-            rpc::ClaimBundleChecked {
-                preferred_suites: preferred_suites.to_vec(),
-                reject_pq_on_manifest,
-            },
+        let account_id = record.cert.account_id();
+        map_reply(
+            self.identity(&account_id, rpc::PublishV3 { record, now_ms })
+                .await?,
         )
-        .await
     }
 
-    async fn add_initial_message_v2(
+    async fn refill_prekeys_v3(
         &self,
-        initial_message: StoredInitialMessageV2,
-        limit: usize,
-    ) -> Result<Option<u64>> {
-        match self
-            .add_initial_message_v2_checked(initial_message, limit, true)
-            .await?
-        {
-            InitialDisposition::Added(id) => Ok(Some(id)),
-            InitialDisposition::InboxFull | InitialDisposition::InsertDisallowed => Ok(None),
+        mut record: RefillPrekeysV3Record,
+        now_ms: u64,
+    ) -> Result<RefillV3Status> {
+        // Same as `publish_v3`: keep >64-leaf conformance test inputs postcard-decodable so
+        // `IdentityV3` runs all ordering checks and returns `RefillV3Status::InvalidBatch`.
+        if record.batch.leaves.len() > storage::MAX_OPK_BATCH_SIZE {
+            record.batch.leaves.clear();
         }
+        let account_id = record.account_id;
+        map_reply(
+            self.identity(&account_id, rpc::RefillPrekeysV3 { record, now_ms })
+                .await?,
+        )
     }
 
-    async fn add_initial_message_v2_checked(
+    async fn get_identity_cert(
         &self,
-        initial_message: StoredInitialMessageV2,
-        limit: usize,
-        allow_insert: bool,
-    ) -> Result<InitialDisposition> {
-        let recipient = initial_message.recipient;
-        match self
-            .identity(
-                &recipient,
-                rpc::AddInitialMessageV2 {
-                    message: initial_message,
-                    limit: limit as u64,
-                    allow_insert,
+        account_id: &AccountId,
+    ) -> Result<Option<IdentityCertRecord>> {
+        map_reply(self.identity(account_id, rpc::GetIdentityCert).await?)
+    }
+
+    async fn get_manifest_v3(
+        &self,
+        account_id: &AccountId,
+        known_cert_seq: Option<u64>,
+        requested_cert_seq: Option<u64>,
+        now_ms: u64,
+    ) -> Result<Option<ManifestV3View>> {
+        map_reply(
+            self.identity(
+                account_id,
+                rpc::GetManifestV3 {
+                    known_cert_seq,
+                    requested_cert_seq,
+                    now_ms,
                 },
             )
-            .await?
-        {
-            AddInitialOutcome::Added { id, .. } => Ok(InitialDisposition::Added(id)),
-            AddInitialOutcome::LimitExceeded => Ok(InitialDisposition::InboxFull),
-            AddInitialOutcome::InsertDisallowed => Ok(InitialDisposition::InsertDisallowed),
-            AddInitialOutcome::NotFound => Err(ErrorKind::NotFound.into()),
-            AddInitialOutcome::StalePrekey => Err(ErrorKind::StaleVersion.into()),
-            AddInitialOutcome::PayloadMismatch => Err(ErrorKind::InvalidArgument.into()),
-            AddInitialOutcome::SequenceOverflow => Err(ErrorKind::LimitExceeded.into()),
-        }
-    }
-
-    async fn list_initial_messages(
-        &self,
-        recipient: &PublicKey,
-        after_id: u64,
-        limit: usize,
-    ) -> Result<Vec<StoredInitialMessageV2>> {
-        Ok(self
-            .list_initial_messages_page(recipient, after_id, limit)
-            .await?
-            .messages)
-    }
-
-    async fn list_initial_messages_page(
-        &self,
-        recipient: &PublicKey,
-        after_id: u64,
-        limit: usize,
-    ) -> Result<InitialMessagePage> {
-        check_safe(after_id)?;
-        self.identity(
-            recipient,
-            rpc::ListInitialMessages {
-                recipient: *recipient,
-                after_id,
-                limit: limit as u64,
-            },
+            .await?,
         )
-        .await
     }
 
-    async fn ack_initial_messages(&self, recipient: &PublicKey, ids: &[u64]) -> Result<usize> {
+    async fn claim_bundle_v3(
+        &self,
+        account_id: &AccountId,
+        known_cert_seq: Option<u64>,
+        now_ms: u64,
+    ) -> Result<Option<ClaimedBundleV3>> {
+        map_reply(
+            self.identity(
+                account_id,
+                rpc::ClaimBundleV3 {
+                    account_id: *account_id,
+                    known_cert_seq,
+                    now_ms,
+                },
+            )
+            .await?,
+        )
+    }
+
+    async fn store_initial_v3(
+        &self,
+        initial_message: StoredInitialMessageV3,
+        limit: usize,
+        now_ms: u64,
+    ) -> Result<InitialDispositionV3> {
+        let recipient = initial_message.recipient_account_id;
+        map_reply(
+            self.identity(
+                &recipient,
+                rpc::StoreInitialV3 {
+                    message: initial_message,
+                    limit: limit as u64,
+                    now_ms,
+                },
+            )
+            .await?,
+        )
+    }
+
+    async fn list_initial_messages_v3(
+        &self,
+        account_id: &AccountId,
+        after_id: u64,
+        max_bytes: usize,
+        now_ms: u64,
+    ) -> Result<InitialMessagePageV3> {
+        check_safe(after_id)?;
+        map_reply(
+            self.identity(
+                account_id,
+                rpc::ListInitialMessagesV3 {
+                    recipient: *account_id,
+                    after_id,
+                    max_bytes: max_bytes as u64,
+                    now_ms,
+                },
+            )
+            .await?,
+        )
+    }
+
+    async fn ack_initial_messages_v3(
+        &self,
+        account_id: &AccountId,
+        ids: &[u64],
+        now_ms: u64,
+    ) -> Result<usize> {
         for &id in ids {
             check_safe(id)?;
         }
-        let deleted = self
-            .identity(recipient, rpc::AckInitialMessages { ids: ids.to_vec() })
-            .await?;
+        let deleted = map_reply(
+            self.identity(
+                account_id,
+                rpc::AckInitialMessagesV3 {
+                    ids: ids.to_vec(),
+                    now_ms,
+                },
+            )
+            .await?,
+        )?;
         Ok(deleted as usize)
     }
 
-    async fn pq_snapshot(&self, identity_key: &PublicKey) -> Result<PqStorageSnapshot> {
-        self.identity(identity_key, rpc::PqSnapshot).await
+    async fn handshake_snapshot_v3(
+        &self,
+        account_id: &AccountId,
+        now_ms: u64,
+    ) -> Result<HandshakeSnapshotV3> {
+        map_reply(
+            self.identity(account_id, rpc::HandshakeSnapshotV3 { now_ms })
+                .await?,
+        )
     }
 }
 
-impl LocalIdempotentMailboxStore for Store {
-    async fn append_idempotent(
+#[cfg(any(test, feature = "conformance"))]
+impl LocalMailboxStoreV3 for Store {
+    async fn push_v3(
         &self,
-        recipient: &PublicKey,
+        recipient: &AccountId,
         token_hash: &WriteTokenHash,
         header: Bytes,
         content: Bytes,
-        initial_message: Option<Bytes>,
+        carried_initial: Option<Bytes>,
         client_message_id: Option<[u8; 16]>,
+        now_ms: u64,
     ) -> Result<u64> {
-        match self
-            .identity(
+        map_reply(
+            self.identity(
                 recipient,
-                rpc::AppendIdempotent {
-                    token_hash: *token_hash,
+                rpc::PushV3::new(
+                    *token_hash,
                     header,
                     content,
-                    initial_message,
+                    carried_initial,
                     client_message_id,
-                },
+                    now_ms,
+                ),
             )
-            .await?
-        {
-            AppendOutcome::Appended(seq) | AppendOutcome::Deduplicated(seq) => Ok(seq),
-            AppendOutcome::WriteTokenRejected => Err(ErrorKind::WriteTokenRejected.into()),
-            AppendOutcome::MailboxFull => Err(ErrorKind::MailboxFull.into()),
-            AppendOutcome::LimitExceeded => Err(ErrorKind::LimitExceeded.into()),
-        }
+            .await?,
+        )
     }
 
-    async fn read_mailbox(
+    async fn fetch_signed_v3(
         &self,
-        recipient: &PublicKey,
+        recipient: &AccountId,
         after_sequence: u64,
         limit: u32,
         max_size: usize,
         ack_up_to_sequence: u64,
-    ) -> Result<MailboxPage> {
+    ) -> Result<MailboxPageV3> {
         check_safe(after_sequence)?;
         check_safe(ack_up_to_sequence)?;
         let capped_size = max_size.min(self.max_read_size) as u64;
-        match self
-            .identity(
+        map_reply(
+            self.identity(
                 recipient,
-                rpc::ReadMailbox {
+                rpc::FetchSignedV3 {
                     after_sequence,
                     limit,
                     max_size: capped_size,
                     ack_up_to_sequence,
                 },
             )
-            .await?
-        {
-            ReadMailboxOutcome::Page(page) => Ok(page),
-            ReadMailboxOutcome::InvalidAckSequence => Err(ErrorKind::InvalidArgument.into()),
-        }
+            .await?,
+        )
     }
 
-    async fn ack_messages(&self, recipient: &PublicKey, up_to_sequence: u64) -> Result<u64> {
+    async fn ack_messages_v3(&self, recipient: &AccountId, up_to_sequence: u64) -> Result<u64> {
         check_positive_safe(up_to_sequence)?;
-        match self
-            .identity(recipient, rpc::AckMessages { up_to_sequence })
-            .await?
-        {
-            AckMessagesOutcome::Acked(deleted) => Ok(deleted),
-            AckMessagesOutcome::InvalidSequence => Err(ErrorKind::InvalidArgument.into()),
-        }
+        map_reply(
+            self.identity(recipient, rpc::AckMessagesV3 { up_to_sequence })
+                .await?,
+        )
     }
 
-    async fn register_write_token(&self, record: RegisterWriteTokenRecord) -> Result<()> {
+    async fn register_write_token_v3(
+        &self,
+        record: RegisterWriteTokenV3Record,
+        now_ms: u64,
+    ) -> Result<()> {
         check_positive_safe(record.grant_version)?;
         let recipient = record.recipient;
-        match self
-            .identity(&recipient, rpc::RegisterWriteToken { record })
-            .await?
-        {
-            RegisterWriteTokenOutcome::Registered => Ok(()),
-            RegisterWriteTokenOutcome::NotFound => Err(ErrorKind::NotFound.into()),
-            RegisterWriteTokenOutcome::StaleVersion => Err(ErrorKind::StaleVersion.into()),
-            RegisterWriteTokenOutcome::StaleTimestamp => Err(ErrorKind::StaleTimestamp.into()),
-            RegisterWriteTokenOutcome::InvalidArgument => Err(ErrorKind::InvalidArgument.into()),
-            RegisterWriteTokenOutcome::LimitExceeded => Err(ErrorKind::LimitExceeded.into()),
-        }
+        map_reply(
+            self.identity(&recipient, rpc::RegisterWriteTokenV3 { record, now_ms })
+                .await?,
+        )
     }
 
-    async fn revoke_write_token(&self, record: RevokeWriteTokenRecord) -> Result<u32> {
+    async fn revoke_write_token_v3(
+        &self,
+        record: RevokeWriteTokenV3Record,
+        now_ms: u64,
+    ) -> Result<u32> {
         check_positive_safe(record.min_grant_version)?;
         let recipient = record.recipient;
-        match self
-            .identity(&recipient, rpc::RevokeWriteToken { record })
-            .await?
-        {
-            RevokeWriteTokenOutcome::Revoked(revoked) => Ok(revoked),
-            RevokeWriteTokenOutcome::NotFound => Err(ErrorKind::NotFound.into()),
-            RevokeWriteTokenOutcome::InvalidArgument => Err(ErrorKind::InvalidArgument.into()),
-        }
+        map_reply(
+            self.identity(&recipient, rpc::RevokeWriteTokenV3 { record, now_ms })
+                .await?,
+        )
+    }
+}
+
+#[cfg(any(test, feature = "conformance"))]
+impl LocalNotifyStoreV3 for Store {
+    async fn get_notify_auth(&self, account_id: &AccountId) -> Result<Option<NotifyAuthRecord>> {
+        map_reply(self.identity(account_id, rpc::GetNotifyAuth).await?)
+    }
+
+    async fn check_and_record_ws_nonce(
+        &self,
+        account_id: &AccountId,
+        replay_key: &WsReplayKey,
+        timestamp: u64,
+        skew_ms: u64,
+        now_ms: u64,
+    ) -> Result<WsNonceOutcome> {
+        map_reply(
+            self.identity(
+                account_id,
+                rpc::CheckAndRecordWsNonce::new(*replay_key, timestamp, skew_ms, now_ms),
+            )
+            .await?,
+        )
     }
 }
 

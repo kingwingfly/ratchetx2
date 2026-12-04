@@ -12,7 +12,6 @@ declare namespace Cloudflare {
     RETENTION_DAYS: string;
     FILE_RETENTION_DAYS: string;
     SESSION_DAYS: string;
-    PQ_ENABLED: string;
     PASSWORD: string;
     AUTH_KEY: string;
     CONFORMANCE_TOKEN: string;

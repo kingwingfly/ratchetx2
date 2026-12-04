@@ -164,7 +164,26 @@ pub(crate) trait SqlExec {
         bindings: Vec<SqlStorageValue>,
     ) -> Result<Option<T>>;
 
-    fn transaction_sync<T>(&self, f: impl FnOnce(&Self) -> Result<T>) -> Result<T>;
+    /// Executes `f` atomically inside one synchronous SQLite transaction, rolling back every
+    /// statement when `f` panics, returns `Err(worker::Error)`, or returns `Ok(Err(_))`.
+    fn transaction_sync_result<T, E>(
+        &self,
+        f: impl FnOnce(&Self) -> Result<std::result::Result<T, E>>,
+    ) -> Result<std::result::Result<T, E>>
+    where
+        Self: Sized;
+
+    /// Executes `f` atomically inside one synchronous SQLite transaction, rolling back every
+    /// statement when `f` returns `Err(_)` or panics.
+    fn transaction_sync<T>(&self, f: impl FnOnce(&Self) -> Result<T>) -> Result<T>
+    where
+        Self: Sized,
+    {
+        match self.transaction_sync_result(|sql| f(sql).map(Ok::<T, std::convert::Infallible>))? {
+            Ok(value) => Ok(value),
+            Err(never) => match never {},
+        }
+    }
 }
 
 #[wasm_bindgen]
@@ -220,17 +239,20 @@ impl SqlExec for WorkerSql<'_> {
         Ok(self.query::<T>(statement, bindings)?.into_iter().next())
     }
 
-    fn transaction_sync<T>(&self, f: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
+    fn transaction_sync_result<T, E>(
+        &self,
+        f: impl FnOnce(&Self) -> Result<std::result::Result<T, E>>,
+    ) -> Result<std::result::Result<T, E>> {
         let storage = self.0.storage();
         let raw: &TransactionalStorage = storage.as_raw().unchecked_ref();
-        let mut output = None;
+        let mut output: Option<Result<std::result::Result<T, E>>> = None;
         let mut operation = Some(f);
         let transaction = raw.storage_transaction_sync(&mut || {
             let run = operation
                 .take()
                 .ok_or_else(|| JsValue::from_str("transaction already ran"))?;
             let result = run(self);
-            let failed = result.is_err();
+            let failed = matches!(&result, Err(_) | Ok(Err(_)));
             output = Some(result);
             if failed {
                 // Throw across the JS boundary so SQLite rolls back every statement.
@@ -240,8 +262,9 @@ impl SqlExec for WorkerSql<'_> {
         });
         match (transaction, output) {
             (_, Some(Err(error))) => Err(error),
+            (_, Some(Ok(Err(domain_error)))) => Ok(Err(domain_error)),
             (Err(error), _) => Err(error.into()),
-            (Ok(_), Some(Ok(value))) => Ok(value),
+            (Ok(_), Some(Ok(Ok(value)))) => Ok(Ok(value)),
             (Ok(_), None) => Err(Error::RustError("transaction callback did not run".into())),
         }
     }
@@ -362,7 +385,10 @@ mod native_test {
             Ok(self.query::<T>(statement, bindings)?.into_iter().next())
         }
 
-        fn transaction_sync<T>(&self, f: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
+        fn transaction_sync_result<T, E>(
+            &self,
+            f: impl FnOnce(&Self) -> Result<std::result::Result<T, E>>,
+        ) -> Result<std::result::Result<T, E>> {
             let prev_depth = self.savepoint_depth.get();
             let depth = prev_depth + 1;
             self.savepoint_depth.set(depth);
@@ -405,7 +431,7 @@ mod native_test {
 
             let result = f(self);
             match result {
-                Ok(value) => {
+                Ok(Ok(value)) => {
                     let release = self
                         .conn
                         .borrow()
@@ -414,10 +440,18 @@ mod native_test {
                         Ok(()) => {
                             guard.armed = false;
                             self.savepoint_depth.set(prev_depth);
-                            Ok(value)
+                            Ok(Ok(value))
                         }
                         Err(err) => Err(sqlite_err(err)),
                     }
+                }
+                Ok(Err(domain_err)) => {
+                    let _ = self.conn.borrow().execute_batch(&format!(
+                        "ROLLBACK TO SAVEPOINT {sp}; RELEASE SAVEPOINT {sp};"
+                    ));
+                    guard.armed = false;
+                    self.savepoint_depth.set(prev_depth);
+                    Ok(Err(domain_err))
                 }
                 Err(err) => {
                     let _ = self.conn.borrow().execute_batch(&format!(
@@ -1031,6 +1065,45 @@ mod tests {
                     .unwrap()
                     .count,
                 2
+            );
+
+            // Typed domain errors `Ok(Err(_))` inside `transaction_sync_result` MUST roll back
+            // every prior write rather than committing them.
+            let domain_err = sql
+                .transaction_sync_result(|tx| {
+                    tx.exec("INSERT INTO items VALUES (20)", vec![])?;
+                    tx.exec("INSERT INTO items VALUES (21)", vec![])?;
+                    Ok(Err::<(), &'static str>("typed domain error"))
+                })
+                .unwrap();
+            assert_eq!(domain_err, Err("typed domain error"));
+            assert_eq!(
+                sql.query_one::<CountRow>("SELECT count(*) AS count FROM items", vec![])
+                    .unwrap()
+                    .count,
+                2
+            );
+
+            // Nested `transaction_sync_result` `Ok(Err(_))` rolls back only the inner savepoint.
+            let outer_ok = sql
+                .transaction_sync_result(
+                    |outer| -> Result<std::result::Result<u64, &'static str>> {
+                        outer.exec("INSERT INTO items VALUES (30)", vec![])?;
+                        let inner = outer.transaction_sync_result(|inner| {
+                            inner.exec("INSERT INTO items VALUES (31)", vec![])?;
+                            Ok(Err::<(), &'static str>("inner domain error"))
+                        })?;
+                        assert_eq!(inner, Err("inner domain error"));
+                        Ok(Ok(30))
+                    },
+                )
+                .unwrap();
+            assert_eq!(outer_ok, Ok(30));
+            assert_eq!(
+                sql.query_one::<CountRow>("SELECT count(*) AS count FROM items", vec![])
+                    .unwrap()
+                    .count,
+                3
             );
         }
     }

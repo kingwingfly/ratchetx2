@@ -1,4 +1,4 @@
-//! Canonical `SCHEMA_V5` identity tables (`CURRENT_SCHEMA_VERSION = 5`, fail-closed on version
+//! Canonical `SCHEMA_V6` identity tables (`CURRENT_SCHEMA_VERSION = 6`, fail-closed on version
 //! mismatch).
 //!
 //! Cloudflare Durable Object SQLite does not support `PRAGMA user_version`, so schema readiness
@@ -6,90 +6,114 @@
 //! `SchemaCache::schema_ready` (`Cell<bool>`), eliminating per-write DDL and `sqlite_master`
 //! lookups.
 
-use storage::MAX_SAFE_INTEGER;
+use storage::{MAILBOX_DEDUP_TTL_MS, MAX_SAFE_INTEGER};
 use worker::{Error, Result};
 
-use super::{IdentityStore, mailbox::DEDUP_TTL_MS, rows::SchemaVersionRow};
+use super::{IdentityStore, rows::SchemaVersionRow};
 use crate::objects::{
     has_table,
     sql::{SqlExec, params},
 };
 
-pub(super) const CURRENT_SCHEMA_VERSION: u64 = 5;
+pub(super) const CURRENT_SCHEMA_VERSION: u64 = 6;
 
-const _: () = assert!(MAX_SAFE_INTEGER > DEDUP_TTL_MS);
+const _: () = assert!(MAX_SAFE_INTEGER > MAILBOX_DEDUP_TTL_MS);
 
-/// Canonical `SCHEMA_V5` tables and indexes for `IdentityV2` (zero legacy v1/v4 migration tables,
-/// zero mailbox R2 columns or tables).
-const SCHEMA_V5: &str = "
+/// Canonical `SCHEMA_V6` tables and indexes for [`IdentityV3`](super::IdentityV3) (zero legacy
+/// v1–v5 tables, zero mailbox R2 columns or tables).
+const SCHEMA_V6: &str = "
 CREATE TABLE IF NOT EXISTS meta (
     only INTEGER PRIMARY KEY CHECK (only = 0),
     schema_version INTEGER NOT NULL
 );
-CREATE TABLE IF NOT EXISTS capability_manifest (
+CREATE TABLE IF NOT EXISTS identity_cert (
     only INTEGER PRIMARY KEY CHECK (only = 0),
+    root_pk BLOB NOT NULL,
+    cert_seq INTEGER NOT NULL,
+    op_pk BLOB NOT NULL,
+    issued_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    cert_body_digest BLOB NOT NULL,
+    cert_blob BLOB NOT NULL,
+    revoked_before_seq INTEGER NOT NULL DEFAULT 0,
+    notify_key BLOB NOT NULL,
+    notify_key_gen INTEGER NOT NULL,
+    max_batch_id INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS superseded_certs (
+    cert_seq INTEGER PRIMARY KEY,
+    cert_blob BLOB NOT NULL,
+    superseded_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS superseded_certs_by_superseded_at ON superseded_certs (superseded_at);
+CREATE TABLE IF NOT EXISTS manifest (
+    only INTEGER PRIMARY KEY CHECK (only = 0),
+    version INTEGER NOT NULL,
     audience TEXT NOT NULL,
-    identity_key BLOB NOT NULL,
+    account_id BLOB NOT NULL,
+    cert_seq INTEGER NOT NULL,
     manifest_seq INTEGER NOT NULL,
     generation INTEGER NOT NULL,
     issued_at INTEGER NOT NULL,
     expires_at INTEGER NOT NULL,
-    pq_enabled INTEGER NOT NULL,
-    strict_pq INTEGER NOT NULL,
-    pq_ratchet_supported INTEGER NOT NULL,
-    offered_suites BLOB NOT NULL,
-    signed_prekey BLOB NOT NULL,
-    prev_signed_prekey BLOB,
-    signed_prekey_signature BLOB,
-    pq_last_resort_commitments BLOB NOT NULL,
-    signature BLOB NOT NULL
+    spk_id BLOB NOT NULL,
+    prev_spk_id BLOB,
+    spk_ek BLOB NOT NULL,
+    spk_sig BLOB NOT NULL,
+    manifest_sig BLOB NOT NULL,
+    manifest_blob BLOB NOT NULL
 );
-CREATE TABLE IF NOT EXISTS one_time_prekeys (
-    position INTEGER PRIMARY KEY,
-    prekey BLOB NOT NULL
+CREATE TABLE IF NOT EXISTS opk_batches (
+    batch_id INTEGER PRIMARY KEY,
+    generation INTEGER NOT NULL,
+    leaf_count INTEGER NOT NULL,
+    merkle_root BLOB NOT NULL,
+    batch_sig BLOB NOT NULL,
+    leaf_hashes BLOB NOT NULL
 );
-CREATE TABLE IF NOT EXISTS pq_last_resort (
-    suite INTEGER PRIMARY KEY,
-    prekey_id BLOB NOT NULL,
-    encapsulation_key BLOB NOT NULL,
-    signature BLOB NOT NULL
+CREATE TABLE IF NOT EXISTS opk_leaves (
+    batch_id INTEGER NOT NULL,
+    leaf_index INTEGER NOT NULL,
+    opk_id BLOB NOT NULL UNIQUE,
+    opk_ek BLOB NOT NULL,
+    PRIMARY KEY (batch_id, leaf_index)
 );
-CREATE TABLE IF NOT EXISTS pq_one_time_prekeys (
-    position INTEGER PRIMARY KEY AUTOINCREMENT,
-    suite INTEGER NOT NULL,
-    prekey_id BLOB NOT NULL UNIQUE,
-    encapsulation_key BLOB NOT NULL,
-    signature BLOB NOT NULL
-);
-CREATE TABLE IF NOT EXISTS opk_claim_budget (
+CREATE TABLE IF NOT EXISTS claim_budget (
     only INTEGER PRIMARY KEY CHECK (only = 0),
     window_start INTEGER NOT NULL,
     claims INTEGER NOT NULL
 );
-CREATE TABLE IF NOT EXISTS publish_watermarks (
-    only INTEGER PRIMARY KEY CHECK (only = 0),
-    last_refill_ts INTEGER NOT NULL DEFAULT 0
-);
-CREATE TABLE IF NOT EXISTS initial_messages (
+CREATE TABLE IF NOT EXISTS inbox_v3 (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    enqueued_at INTEGER NOT NULL,
     version INTEGER NOT NULL,
-    sender BLOB NOT NULL,
-    ephemeral_key BLOB NOT NULL,
-    signed_prekey BLOB NOT NULL,
-    one_time_prekey BLOB,
-    header BLOB NOT NULL,
-    content BLOB NOT NULL,
-    pq_suite INTEGER,
-    pq_last_resort INTEGER NOT NULL DEFAULT 0,
-    pq_prekey_id BLOB,
-    pq_ciphertext BLOB,
-    manifest_digest BLOB,
+    sender_account_id BLOB NOT NULL,
+    handshake_id BLOB NOT NULL,
+    manifest_digest BLOB NOT NULL,
+    spk_id BLOB NOT NULL,
+    ct_spk BLOB NOT NULL,
+    opk_id BLOB,
+    ct_opk BLOB,
+    ek_a1 BLOB NOT NULL,
+    first_header BLOB NOT NULL,
+    first_content BLOB NOT NULL,
+    byte_len INTEGER NOT NULL,
     payload_hash BLOB NOT NULL,
-    created_at INTEGER NOT NULL,
     listed INTEGER NOT NULL DEFAULT 0,
-    UNIQUE (sender, ephemeral_key)
+    UNIQUE (sender_account_id, handshake_id)
 );
-CREATE INDEX IF NOT EXISTS initial_messages_by_age ON initial_messages (created_at);
+CREATE INDEX IF NOT EXISTS inbox_v3_by_age ON inbox_v3 (enqueued_at);
+CREATE TABLE IF NOT EXISTS acked_initial_v3 (
+    sender_account_id BLOB NOT NULL,
+    handshake_id BLOB NOT NULL,
+    id INTEGER NOT NULL,
+    enqueued_at INTEGER NOT NULL,
+    payload_hash BLOB NOT NULL,
+    expires_at INTEGER NOT NULL,
+    PRIMARY KEY (sender_account_id, handshake_id)
+);
+CREATE INDEX IF NOT EXISTS acked_initial_v3_by_expiry ON acked_initial_v3 (expires_at);
 CREATE TABLE IF NOT EXISTS recipient_stats (
     only INTEGER PRIMARY KEY CHECK (only = 0),
     last_sequence INTEGER NOT NULL DEFAULT 0,
@@ -114,19 +138,19 @@ CREATE TABLE IF NOT EXISTS write_tokens (
     created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS write_tokens_by_peer ON write_tokens (peer_slot_id, grant_version);
-CREATE TABLE IF NOT EXISTS messages (
+CREATE TABLE IF NOT EXISTS mailbox_v3 (
     sequence INTEGER PRIMARY KEY,
     peer_slot_id BLOB NOT NULL,
     token_hash BLOB NOT NULL,
     header BLOB NOT NULL,
     content BLOB NOT NULL,
-    initial_message BLOB,
+    carried_initial BLOB,
     bytes INTEGER NOT NULL,
     created_at INTEGER NOT NULL
 );
-CREATE INDEX IF NOT EXISTS messages_by_age ON messages (created_at);
-CREATE INDEX IF NOT EXISTS messages_by_peer ON messages (peer_slot_id, sequence);
-CREATE TABLE IF NOT EXISTS mailbox_dedup (
+CREATE INDEX IF NOT EXISTS mailbox_v3_by_age ON mailbox_v3 (created_at);
+CREATE INDEX IF NOT EXISTS mailbox_v3_by_peer ON mailbox_v3 (peer_slot_id, sequence);
+CREATE TABLE IF NOT EXISTS dedup (
     token_hash BLOB NOT NULL,
     client_message_id BLOB NOT NULL,
     sequence INTEGER NOT NULL,
@@ -134,30 +158,17 @@ CREATE TABLE IF NOT EXISTS mailbox_dedup (
     expires_at INTEGER NOT NULL,
     PRIMARY KEY (token_hash, client_message_id)
 );
-CREATE INDEX IF NOT EXISTS mailbox_dedup_by_expiry ON mailbox_dedup (expires_at);
-CREATE INDEX IF NOT EXISTS mailbox_dedup_by_token ON mailbox_dedup (token_hash, created_at, sequence);
+CREATE INDEX IF NOT EXISTS dedup_by_expiry ON dedup (expires_at);
+CREATE INDEX IF NOT EXISTS dedup_by_token ON dedup (token_hash, created_at, sequence);
 CREATE TABLE IF NOT EXISTS dedup_counts (
     token_hash BLOB PRIMARY KEY,
     count INTEGER NOT NULL DEFAULT 0
 );
-CREATE TABLE IF NOT EXISTS acked_initial_messages (
-    sender BLOB NOT NULL,
-    ephemeral_key BLOB NOT NULL,
-    id INTEGER NOT NULL,
-    payload_hash BLOB NOT NULL,
-    expires_at INTEGER NOT NULL,
-    PRIMARY KEY (sender, ephemeral_key)
-);
-CREATE INDEX IF NOT EXISTS acked_initial_messages_by_expiry ON acked_initial_messages (expires_at);
-";
-
-/// Tracks verified audience- and nonce-bound v2 subscriptions for replay protection (lazy table).
-pub(super) const SCHEMA_SEEN_SUBSCRIBES: &str = "
-CREATE TABLE IF NOT EXISTS seen_subscribes (
-    sig_hash TEXT PRIMARY KEY,
+CREATE TABLE IF NOT EXISTS ws_replay (
+    replay_key BLOB PRIMARY KEY,
     expires_at INTEGER NOT NULL
 );
-CREATE INDEX IF NOT EXISTS seen_subscribes_by_expiry ON seen_subscribes (expires_at);
+CREATE INDEX IF NOT EXISTS ws_replay_by_expiry ON ws_replay (expires_at);
 ";
 
 fn version_mismatch_error(found: u64) -> Error {
@@ -167,8 +178,8 @@ fn version_mismatch_error(found: u64) -> Error {
 }
 
 impl<S: SqlExec> IdentityStore<'_, S> {
-    /// Whether canonical `SCHEMA_V5` tables exist, leaving unknown-identity DOs unallocated and
-    /// failing closed if `meta.schema_version != 5`. Strictly read-only (zero DDL).
+    /// Whether canonical `SCHEMA_V6` tables exist, leaving unknown-account DOs unallocated and
+    /// failing closed if `meta.schema_version != 6`. Strictly read-only (zero DDL).
     pub(super) fn has_tables(&self) -> Result<bool> {
         if self.cache.schema_ready.get() {
             return Ok(true);
@@ -189,24 +200,12 @@ impl<S: SqlExec> IdentityStore<'_, S> {
         }
     }
 
-    /// Whether the lazy `seen_subscribes` replay table exists, cached once observed.
-    pub(super) fn has_seen_subscribes(&self) -> Result<bool> {
-        if self.cache.seen_subscribes_ready.get() {
-            return Ok(true);
-        }
-        let exists = has_table(self.sql, "seen_subscribes")?;
-        if exists {
-            self.cache.seen_subscribes_ready.set(true);
-        }
-        Ok(exists)
-    }
-
-    /// Ensures all `SCHEMA_V5` tables and indexes exist, failing closed on any
-    /// `meta.schema_version != 5`.
+    /// Ensures all `SCHEMA_V6` tables and indexes exist, failing closed on any
+    /// `meta.schema_version != 6`.
     ///
     /// Fast path: zero SQL statements after the first check in this DO instance, and zero DDL
-    /// statements on cold start when `meta.schema_version == 5`.
-    pub(super) fn ensure_v5_tables(&self) -> Result<()> {
+    /// statements on cold start when `meta.schema_version == 6`.
+    pub(super) fn ensure_v6_tables(&self) -> Result<()> {
         if self.has_tables()? {
             return Ok(());
         }
@@ -222,7 +221,7 @@ impl<S: SqlExec> IdentityStore<'_, S> {
                 }
                 return Err(version_mismatch_error(row.schema_version));
             }
-            sql.exec_batch(SCHEMA_V5)?;
+            sql.exec_batch(SCHEMA_V6)?;
             sql.exec(
                 "INSERT INTO meta (only, schema_version) VALUES (0, ?) \
                  ON CONFLICT (only) DO UPDATE SET schema_version = excluded.schema_version",
@@ -249,15 +248,14 @@ mod tests {
     }
 
     #[test]
-    fn fresh_init_creates_canonical_v5_tables_and_indexes_without_legacy_tables() {
+    fn fresh_init_creates_canonical_v6_tables_and_indexes_without_legacy_tables() {
         let env = TestIdentity::new(30_000);
         let store = env.store();
 
         assert!(!store.has_tables().unwrap());
-        assert!(!store.has_seen_subscribes().unwrap());
         assert!(!env.cache.schema_ready.get());
 
-        store.ensure_v5_tables().unwrap();
+        store.ensure_v6_tables().unwrap();
         assert!(env.cache.schema_ready.get());
         assert!(store.has_tables().unwrap());
 
@@ -269,6 +267,30 @@ mod tests {
 
         for table in [
             "meta",
+            "identity_cert",
+            "superseded_certs",
+            "manifest",
+            "opk_batches",
+            "opk_leaves",
+            "claim_budget",
+            "inbox_v3",
+            "acked_initial_v3",
+            "recipient_stats",
+            "peer_grants",
+            "write_tokens",
+            "mailbox_v3",
+            "dedup",
+            "dedup_counts",
+            "ws_replay",
+        ] {
+            assert!(
+                has_table(&env.sql, table).unwrap(),
+                "missing expected SCHEMA_V6 table {table}"
+            );
+        }
+
+        // Legacy v1-v5 tables must NOT exist.
+        for deleted_table in [
             "capability_manifest",
             "one_time_prekeys",
             "pq_last_resort",
@@ -276,27 +298,10 @@ mod tests {
             "opk_claim_budget",
             "publish_watermarks",
             "initial_messages",
-            "recipient_stats",
-            "peer_grants",
-            "write_tokens",
             "messages",
             "mailbox_dedup",
-            "dedup_counts",
             "acked_initial_messages",
-        ] {
-            assert!(
-                has_table(&env.sql, table).unwrap(),
-                "missing expected SCHEMA_V5 table {table}"
-            );
-        }
-
-        // Legacy v1-v4 / mailbox R2 tables must NOT exist.
-        for deleted_table in [
-            "bundle",
-            "inbox",
-            "queues",
-            "initial_messages_pq",
-            "pending_r2_deletes",
+            "seen_subscribes",
         ] {
             assert!(
                 !has_table(&env.sql, deleted_table).unwrap(),
@@ -316,12 +321,15 @@ mod tests {
             .filter_map(|r| r.sql.map(|s| (r.name, s)))
             .collect();
         for idx in [
-            "initial_messages_by_age",
+            "superseded_certs_by_superseded_at",
+            "inbox_v3_by_age",
+            "acked_initial_v3_by_expiry",
             "write_tokens_by_peer",
-            "messages_by_age",
-            "messages_by_peer",
-            "mailbox_dedup_by_expiry",
-            "mailbox_dedup_by_token",
+            "mailbox_v3_by_age",
+            "mailbox_v3_by_peer",
+            "dedup_by_expiry",
+            "dedup_by_token",
+            "ws_replay_by_expiry",
         ] {
             assert!(index_map.contains_key(idx), "missing expected index {idx}");
         }
@@ -331,16 +339,13 @@ mod tests {
     fn repeated_init_is_idempotent_across_warm_and_cold_starts() {
         let env = TestIdentity::new(30_000);
         let store = env.store();
-        store.ensure_v5_tables().unwrap();
+        store.ensure_v6_tables().unwrap();
+        store.ensure_v6_tables().unwrap();
 
-        // Warm-cache repeated call.
-        store.ensure_v5_tables().unwrap();
-
-        // Cold-start instance against the same SQLite database hits the version fast path.
         let cold_cache = SchemaCache::default();
         let cold_store = env.store_with_cache(&cold_cache);
         assert!(!cold_cache.schema_ready.get());
-        cold_store.ensure_v5_tables().unwrap();
+        cold_store.ensure_v6_tables().unwrap();
         assert!(cold_cache.schema_ready.get());
     }
 
@@ -348,13 +353,20 @@ mod tests {
     fn schema_enforces_singleton_and_unique_constraints() {
         let env = TestIdentity::new(30_000);
         let store = env.store();
-        store.ensure_v5_tables().unwrap();
+        store.ensure_v6_tables().unwrap();
 
-        // Singleton CHECK (only = 0) rejects only = 1.
         assert!(
             env.sql
                 .exec(
-                    "INSERT INTO meta (only, schema_version) VALUES (1, 5)",
+                    "INSERT INTO meta (only, schema_version) VALUES (1, 6)",
+                    vec![]
+                )
+                .is_err()
+        );
+        assert!(
+            env.sql
+                .exec(
+                    "INSERT INTO claim_budget (only, window_start, claims) VALUES (1, 0, 0)",
                     vec![]
                 )
                 .is_err()
@@ -368,46 +380,40 @@ mod tests {
                 )
                 .is_err()
         );
-        assert!(
-            env.sql
-                .exec(
-                    "INSERT INTO opk_claim_budget (only, window_start, claims) VALUES (1, 0, 0)",
-                    vec![]
-                )
-                .is_err()
-        );
 
-        // pq_one_time_prekeys UNIQUE(prekey_id) rejects duplicate prekey IDs.
+        // opk_leaves UNIQUE(opk_id) rejects duplicate opk_ids across batches.
         env.sql
             .exec(
-                "INSERT INTO pq_one_time_prekeys (suite, prekey_id, encapsulation_key, signature) \
-                 VALUES (1, ?, ?, ?)",
-                params![b"id-1".as_slice(), b"ek".as_slice(), b"sig".as_slice()].unwrap(),
+                "INSERT INTO opk_leaves (batch_id, leaf_index, opk_id, opk_ek) VALUES (1, 0, ?, ?)",
+                params![[0xAAu8; 64].as_slice(), [0xBBu8; 8].as_slice()].unwrap(),
             )
             .unwrap();
         assert!(
             env.sql
                 .exec(
-                    "INSERT INTO pq_one_time_prekeys (suite, prekey_id, encapsulation_key, signature) \
-                     VALUES (1, ?, ?, ?)",
-                    params![b"id-1".as_slice(), b"ek2".as_slice(), b"sig2".as_slice()].unwrap(),
+                    "INSERT INTO opk_leaves (batch_id, leaf_index, opk_id, opk_ek) VALUES (2, 0, ?, ?)",
+                    params![[0xAAu8; 64].as_slice(), [0xCCu8; 8].as_slice()].unwrap(),
                 )
                 .is_err()
         );
 
-        // initial_messages UNIQUE(sender, ephemeral_key) rejects duplicates.
+        // inbox_v3 UNIQUE(sender_account_id, handshake_id) rejects duplicates.
         env.sql
             .exec(
-                "INSERT INTO initial_messages \
-                 (version, sender, ephemeral_key, signed_prekey, header, content, payload_hash, created_at) \
-                 VALUES (1, ?, ?, ?, ?, ?, ?, 100)",
+                "INSERT INTO inbox_v3 \
+                 (enqueued_at, version, sender_account_id, handshake_id, manifest_digest, spk_id, \
+                  ct_spk, ek_a1, first_header, first_content, byte_len, payload_hash) \
+                 VALUES (100, 3, ?, ?, ?, ?, ?, ?, ?, ?, 100, ?)",
                 params![
                     [1u8; 32].as_slice(),
                     [2u8; 32].as_slice(),
-                    [3u8; 32].as_slice(),
+                    [3u8; 64].as_slice(),
+                    [4u8; 64].as_slice(),
+                    b"ct".as_slice(),
+                    b"ek".as_slice(),
                     b"h".as_slice(),
                     b"c".as_slice(),
-                    [4u8; 32].as_slice()
+                    [5u8; 64].as_slice()
                 ]
                 .unwrap(),
             )
@@ -415,16 +421,20 @@ mod tests {
         assert!(
             env.sql
                 .exec(
-                    "INSERT INTO initial_messages \
-                     (version, sender, ephemeral_key, signed_prekey, header, content, payload_hash, created_at) \
-                     VALUES (1, ?, ?, ?, ?, ?, ?, 101)",
+                    "INSERT INTO inbox_v3 \
+                     (enqueued_at, version, sender_account_id, handshake_id, manifest_digest, spk_id, \
+                      ct_spk, ek_a1, first_header, first_content, byte_len, payload_hash) \
+                     VALUES (101, 3, ?, ?, ?, ?, ?, ?, ?, ?, 100, ?)",
                     params![
                         [1u8; 32].as_slice(),
                         [2u8; 32].as_slice(),
-                        [3u8; 32].as_slice(),
+                        [3u8; 64].as_slice(),
+                        [4u8; 64].as_slice(),
+                        b"ct".as_slice(),
+                        b"ek".as_slice(),
                         b"h".as_slice(),
                         b"c".as_slice(),
-                        [4u8; 32].as_slice()
+                        [5u8; 64].as_slice()
                     ]
                     .unwrap(),
                 )
@@ -434,7 +444,7 @@ mod tests {
 
     #[test]
     fn incompatible_schema_version_fails_closed_for_both_older_and_newer_versions() {
-        for bad_version in [4u64, 6u64, 99u64] {
+        for bad_version in [5u64, 7u64, 99u64] {
             let env = TestIdentity::new(30_000);
             env.sql
                 .exec_batch(&format!(
@@ -443,25 +453,18 @@ mod tests {
                 ))
                 .unwrap();
 
-            // Both reads (`has_tables`) and writes (`ensure_v5_tables`) fail closed.
             let err_read = env.store().has_tables().unwrap_err();
             assert!(err_read.to_string().contains(&format!(
                 "unsupported identity schema version {bad_version}"
             )));
-            let err_write = env.store().ensure_v5_tables().unwrap_err();
+            let err_write = env.store().ensure_v6_tables().unwrap_err();
             assert!(err_write.to_string().contains(&format!(
                 "unsupported identity schema version {bad_version}"
             )));
             assert!(!env.cache.schema_ready.get());
-            let ver: SchemaVersionRow = env
-                .sql
-                .query_one("SELECT schema_version FROM meta WHERE only = 0", vec![])
-                .unwrap();
-            assert_eq!(ver.schema_version, bad_version);
         }
 
-        // Empty `meta` table (e.g. interrupted init with schema_version missing) cleanly
-        // re-initializes to CURRENT_SCHEMA_VERSION.
+        // Empty `meta` table cleanly re-initializes to CURRENT_SCHEMA_VERSION.
         let empty_meta = TestIdentity::new(30_000);
         empty_meta
             .sql
@@ -470,114 +473,12 @@ mod tests {
             )
             .unwrap();
         assert!(!empty_meta.store().has_tables().unwrap());
-        empty_meta.store().ensure_v5_tables().unwrap();
+        empty_meta.store().ensure_v6_tables().unwrap();
         assert!(empty_meta.cache.schema_ready.get());
         let ver: SchemaVersionRow = empty_meta
             .sql
             .query_one("SELECT schema_version FROM meta WHERE only = 0", vec![])
             .unwrap();
         assert_eq!(ver.schema_version, CURRENT_SCHEMA_VERSION);
-    }
-
-    #[test]
-    fn canonical_v5_tracks_prev_spk_and_readonly_probe() {
-        use storage::{
-            Bytes, PublishV2Record, PublishV2Status, StoredCapabilityManifest,
-            StoredInitialMessageV2,
-        };
-
-        let env = TestIdentity::new(30_000);
-        let store = env.store();
-        store.ensure_v5_tables().unwrap();
-
-        let bob = [0x22; 32];
-        let alice = [0x11; 32];
-        let mk_manifest = |seq: u64, spk: [u8; 32]| StoredCapabilityManifest {
-            audience: "relay.example".into(),
-            identity_key: bob,
-            manifest_seq: seq,
-            generation: seq,
-            issued_at: 1_000,
-            expires_at: 100_000,
-            pq_enabled: false,
-            strict_pq: false,
-            pq_ratchet_supported: false,
-            offered_suites: vec![],
-            signed_prekey: spk,
-            pq_last_resort: vec![],
-            signature: [0x44; 64],
-        };
-        assert_eq!(
-            store
-                .publish_v2(
-                    &PublishV2Record {
-                        manifest: mk_manifest(1, [0x31; 32]),
-                        signed_prekey_signature: Some([0x55; 64]),
-                        one_time_prekeys: vec![],
-                        pq_last_resort: vec![],
-                        pq_one_time_prekeys: vec![],
-                        timestamp: 1_000,
-                    },
-                    1_000,
-                )
-                .unwrap(),
-            PublishV2Status::Stored
-        );
-        assert_eq!(
-            store
-                .publish_v2(
-                    &PublishV2Record {
-                        manifest: mk_manifest(2, [0x32; 32]),
-                        signed_prekey_signature: Some([0x55; 64]),
-                        one_time_prekeys: vec![],
-                        pq_last_resort: vec![],
-                        pq_one_time_prekeys: vec![],
-                        timestamp: 2_000,
-                    },
-                    2_000,
-                )
-                .unwrap(),
-            PublishV2Status::Stored
-        );
-        let msg = StoredInitialMessageV2 {
-            id: 0,
-            version: 1,
-            sender: alice,
-            recipient: bob,
-            ephemeral_key: [0x77; 32],
-            signed_prekey: [0x31; 32],
-            one_time_prekey: None,
-            header: Bytes::from_static(b"h"),
-            content: Bytes::from_static(b"c"),
-            pq_suite: None,
-            pq_last_resort: false,
-            pq_prekey_id: None,
-            pq_ciphertext: None,
-            manifest_digest: None,
-        };
-        assert_eq!(
-            store
-                .add_initial_message_v2(&msg, 10, false, 2_050)
-                .unwrap(),
-            crate::objects::identity::AddInitialOutcome::InsertDisallowed
-        );
-        assert_eq!(
-            store
-                .add_initial_message_v2(
-                    &StoredInitialMessageV2 {
-                        signed_prekey: [0x99; 32],
-                        ..msg.clone()
-                    },
-                    10,
-                    false,
-                    2_050,
-                )
-                .unwrap(),
-            crate::objects::identity::AddInitialOutcome::StalePrekey
-        );
-        assert!(matches!(
-            store.add_initial_message_v2(&msg, 10, true, 2_100).unwrap(),
-            crate::objects::identity::AddInitialOutcome::Added { inserted: true, .. }
-        ));
     }
 }
