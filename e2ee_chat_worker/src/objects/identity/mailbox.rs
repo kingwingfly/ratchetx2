@@ -384,7 +384,7 @@ impl<S: SqlExec> IdentityStore<'_, S> {
 
                 // Step 2: materialize ONLY the exact rows within `limit` and `max_size`.
                 let rows: Vec<MailboxRow> = sql.query(
-                    "SELECT sequence, token_hash, header, content, carried_initial \
+                    "SELECT created_at, sequence, token_hash, header, content, carried_initial \
                      FROM mailbox_v3 \
                      WHERE sequence > ? AND sequence <= ? AND created_at >= ? \
                      ORDER BY sequence",
@@ -943,10 +943,10 @@ mod tests {
                 signature: sig,
                 manifest_blob: Bytes::from_static(b"manifest"),
             };
-            assert_eq!(
-                env.store()
+            assert!(matches!(env.store()
                     .publish_v3(
                         PublishV3Record {
+                            mutation:storage::testing::test_mutation(0,0,0),
                             cert: cert.clone(),
                             manifest,
                             spk_update: SpkPublishV3::Install {
@@ -959,12 +959,7 @@ mod tests {
                         },
                         now_ms,
                     )
-                    .unwrap(),
-                PublishV3Status::Stored {
-                    notify_key_gen: 1,
-                    cert_digest: cert.cert_digest()
-                }
-            );
+                    .unwrap(), PublishV3Status::Stored(receipt) if receipt.notify_key_gen == 1 && receipt.cert_digest.as_ref() == cert.cert_digest()));
             bob
         }
 

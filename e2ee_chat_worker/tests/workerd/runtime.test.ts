@@ -45,6 +45,8 @@ import {
   signAckMessagesV3,
   signFetchSignedV3,
   signInCookie,
+  decodePbFields,
+  signGetOwnStateV3,
   signListInitialV3,
   signPublishV3,
   signRefillPrekeysV3,
@@ -403,6 +405,7 @@ describe("workerd Pure-PQC v3 runtime", () => {
       ["/handshake.v3.HandshakeService/GetServerInfoV3", 1024, false],
       ["/handshake.v3.HandshakeService/GetManifestV3", 4 * 1024, false],
       ["/handshake.v3.HandshakeService/ClaimBundleV3", 4 * 1024, true],
+      ["/handshake.v3.HandshakeService/GetOwnStateV3", 12 * 1024, false],
       ["/handshake.v3.HandshakeService/ListInitialMessagesV3", 12 * 1024, false],
       ["/handshake.v3.HandshakeService/AckInitialMessagesV3", 16 * 1024, false],
       ["/handshake.v3.HandshakeService/SendInitialV3", 32 * 1024, true],
@@ -480,8 +483,9 @@ describe("workerd Pure-PQC v3 runtime", () => {
       certExpiresAt: now + CERT_TTL_MS,
       timestamp: now + 100,
       manifestSeq: 2,
+      base: {cert_seq: 1, manifest_seq: 1, max_batch_id: 1},
       generation: 1,
-      notifyKey: notifyKey1,
+      notifyKey: new Uint8Array(32).fill(0x12),
       mode: "resign",
       spkEkB64: pub1.spkEkB64,
       batches: [pub1.initialBatch!],
@@ -586,6 +590,16 @@ describe("workerd Pure-PQC v3 runtime", () => {
       liveBatches: 1,
     });
 
+    const ownerId = decodePbFields(refill2.request).find(f => f.fieldNumber === 7)!.bytes!;
+    const owner = await connectPost("/handshake.v3.HandshakeService/GetOwnStateV3",
+      await signGetOwnStateV3(bob.rootSeed, 1001, 1, ownerId), cookie);
+    expect(owner.status).toBe(200);
+    const snapshot = decodePbFields(new Uint8Array(await owner.arrayBuffer()));
+    expect(snapshot.find(f => f.fieldNumber === 9)?.varint).toBe(2n);
+    const savedReceipt = snapshot.find(f => f.fieldNumber === 13)!.bytes!;
+    const retry = await connectPost("/handshake.v3.HandshakeService/RefillPrekeysV3", refill2.request, cookie);
+    expect(new Uint8Array(await retry.arrayBuffer())).toEqual(savedReceipt);
+
     // 4f. Normal rotation: cert_seq=2, new op_seed=1002, compromise_revoke=false, mode="resign"
     //     (keeps SPK gen=1 and re-signs SPK + live OPK batch 2 under op_seed=1002!).
     const pub2 = await signPublishV3({
@@ -596,6 +610,7 @@ describe("workerd Pure-PQC v3 runtime", () => {
       certExpiresAt: now + CERT_TTL_MS,
       timestamp: now + 600,
       manifestSeq: 3,
+      base: {cert_seq: 1, manifest_seq: 2, max_batch_id: 2},
       generation: 1,
       compromiseRevoke: false,
       notifyKey: notifyKey2,
@@ -741,6 +756,7 @@ describe("workerd Pure-PQC v3 runtime", () => {
       certExpiresAt: now + CERT_TTL_MS,
       timestamp: now + 1_000,
       manifestSeq: 4,
+      base: {cert_seq: 2, manifest_seq: 3, max_batch_id: 2},
       generation: 1,
       compromiseRevoke: true,
       notifyKey: notifyKey3,
@@ -787,6 +803,7 @@ describe("workerd Pure-PQC v3 runtime", () => {
       certExpiresAt: now + CERT_TTL_MS,
       timestamp: now + 1_200,
       manifestSeq: 5,
+      base: {cert_seq: 3, manifest_seq: 4, max_batch_id: 2},
       generation: 2,
       compromiseRevoke: false,
       notifyKey: notifyKey4,
@@ -1585,6 +1602,7 @@ describe("workerd Pure-PQC v3 runtime", () => {
       certExpiresAt: now + CERT_TTL_MS,
       timestamp: Date.now(),
       manifestSeq: 2,
+      base: {cert_seq: 1, manifest_seq: 1, max_batch_id: 1},
       generation: 1,
       notifyKey: notifyKeyGen2,
       mode: "resign",

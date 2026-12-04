@@ -1242,7 +1242,7 @@ pub struct PendingRevoke {
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct DeferredInitial {
     #[prost(message, optional, tag = "1")]
-    pub initial: Option<session::protocol::handshake_v3::InitialMessageV3>,
+    pub initial: Option<session::protocol::handshake_v3::ListedInitialV3>,
     #[prost(uint64, tag = "2")]
     pub deferred_at: u64,
 }
@@ -1268,7 +1268,7 @@ pub struct DeferredEnvelope {
     #[prost(message, optional, tag = "3")]
     pub message: Option<party::EncryptedMessage>,
     #[prost(message, optional, tag = "4")]
-    pub initial_message: Option<session::protocol::handshake_v3::InitialMessageV3>,
+    pub initial_message: Option<session::protocol::handshake_v3::ListedInitialV3>,
     #[prost(uint64, tag = "5")]
     pub deferred_at: u64,
 }
@@ -1835,7 +1835,7 @@ impl ZeroizeOnDrop for FileRecord {}
 #[derive(Clone, PartialEq, prost::Message)]
 #[prost(skip_debug)]
 pub struct Farewell {
-    /// Encoded `protocol::mailbox_v3::PushV3Request` preserving carried `InitialMessageV3`
+    /// Encoded `protocol::mailbox_v3::PushV3Request` preserving carried `InitialBodyV3`
     /// and the 32-byte `write_token`.
     #[prost(bytes = "vec", tag = "3")]
     pub push_v3: Vec<u8>,

@@ -3080,6 +3080,7 @@ impl<V: VaultStore> Inner<V> {
                 entry
                     .initial
                     .as_ref()
+                    .and_then(|w| w.body.as_ref())
                     .is_none_or(|w| w.sender_account_id.as_ref() != peer.as_bytes())
             })
             .cloned()

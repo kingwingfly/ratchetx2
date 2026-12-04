@@ -15,6 +15,8 @@ pub const MIB: usize = 1024 * KIB;
 pub const GET_SERVER_INFO_V3_MAX_BODY: usize = KIB;
 /// `handshake.v3/GetManifestV3`: `(account_id[32], known_cert_seq, requested_cert_seq)`.
 pub const GET_MANIFEST_V3_MAX_BODY: usize = 4 * KIB;
+/// The signed active-key owner read.
+pub const GET_OWN_STATE_V3_MAX_BODY: usize = 12 * KIB;
 /// `handshake.v3/ClaimBundleV3`: `(account_id[32], known_cert_seq)`.
 pub const CLAIM_BUNDLE_V3_MAX_BODY: usize = 4 * KIB;
 /// `handshake.v3/ListInitialMessagesV3`: 4,627-byte `ML-DSA-87` signature, cursor and
@@ -42,7 +44,7 @@ pub const REVOKE_WRITE_TOKEN_V3_MAX_BODY: usize = 12 * KIB;
 /// initial message of at most [`MAX_INITIAL_MESSAGE_SIZE`] (88 KiB combined) and framing.
 pub const PUSH_V3_MAX_BODY: usize = 96 * KIB;
 
-/// Largest encoded `InitialMessageV3`, standalone or carried: 24 KiB.
+/// Largest encoded `InitialBodyV3`, standalone or carried: 24 KiB.
 pub const MAX_INITIAL_MESSAGE_SIZE: usize = 24 * KIB;
 /// Largest `header + content` of an inline mailbox message: 64 KiB.
 pub const MAX_INLINE_MESSAGE_SIZE: usize = 64 * KIB;

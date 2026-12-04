@@ -70,6 +70,7 @@ pub trait AttachmentRpc: RpcCall {}
 pub enum ConnectV3Method {
     GetManifestV3,
     ClaimBundleV3,
+    GetOwnStateV3,
     ListInitialMessagesV3,
     AckInitialMessagesV3,
     SendInitialV3,
@@ -90,6 +91,7 @@ impl TryFrom<ProcedureV3> for ConnectV3Method {
             ProcedureV3::GetServerInfoV3 => Err(()),
             ProcedureV3::GetManifestV3 => Ok(Self::GetManifestV3),
             ProcedureV3::ClaimBundleV3 => Ok(Self::ClaimBundleV3),
+            ProcedureV3::GetOwnStateV3 => Ok(Self::GetOwnStateV3),
             ProcedureV3::ListInitialMessagesV3 => Ok(Self::ListInitialMessagesV3),
             ProcedureV3::AckInitialMessagesV3 => Ok(Self::AckInitialMessagesV3),
             ProcedureV3::SendInitialV3 => Ok(Self::SendInitialV3),
@@ -109,6 +111,7 @@ impl From<ConnectV3Method> for ProcedureV3 {
         match method {
             ConnectV3Method::GetManifestV3 => Self::GetManifestV3,
             ConnectV3Method::ClaimBundleV3 => Self::ClaimBundleV3,
+            ConnectV3Method::GetOwnStateV3 => Self::GetOwnStateV3,
             ConnectV3Method::ListInitialMessagesV3 => Self::ListInitialMessagesV3,
             ConnectV3Method::AckInitialMessagesV3 => Self::AckInitialMessagesV3,
             ConnectV3Method::SendInitialV3 => Self::SendInitialV3,
@@ -284,7 +287,7 @@ pub mod rpc {
     #[derive(Debug, Serialize, Deserialize)]
     pub struct ConnectV3 {
         pub method: ConnectV3Method,
-        pub server_id: String,
+        pub server_id: protocol::NormalizedAudience,
         pub account_id: [u8; 32],
         #[serde(with = "serde_bytes")]
         pub body: Vec<u8>,
@@ -301,7 +304,7 @@ pub mod rpc {
     #[cfg(any(test, feature = "conformance"))]
     #[derive(Debug, Serialize, Deserialize)]
     pub struct PublishV3 {
-        pub record: PublishV3Record,
+        pub record: Box<PublishV3Record>,
         pub now_ms: u64,
     }
     #[cfg(any(test, feature = "conformance"))]
@@ -315,6 +318,15 @@ pub mod rpc {
     }
     #[cfg(any(test, feature = "conformance"))]
     impl_identity_rpc!(RefillPrekeysV3 => RefillPrekeysV3, Reply = StorageReply<RefillV3Status>);
+
+    #[cfg(any(test, feature = "conformance"))]
+    #[derive(Debug, Serialize, Deserialize)]
+    pub struct GetOwnStateV3 {
+        pub cert_seq: u64,
+        pub operation_id: Option<[u8; 16]>,
+    }
+    #[cfg(any(test, feature = "conformance"))]
+    impl_identity_rpc!(GetOwnStateV3 => GetOwnStateV3, Reply = StorageReply<storage::owner::OwnerSnapshot>);
 
     #[cfg(any(test, feature = "conformance"))]
     #[derive(Debug, Serialize, Deserialize)]
@@ -345,7 +357,7 @@ pub mod rpc {
     #[cfg(any(test, feature = "conformance"))]
     #[derive(Debug, Serialize, Deserialize)]
     pub struct StoreInitialV3 {
-        pub message: StoredInitialMessageV3,
+        pub message: Box<StoredInitialMessageV3>,
         pub limit: u64,
         pub now_ms: u64,
     }
@@ -519,6 +531,8 @@ pub enum IdentityCall {
     #[cfg(any(test, feature = "conformance"))]
     RefillPrekeysV3(rpc::RefillPrekeysV3),
     #[cfg(any(test, feature = "conformance"))]
+    GetOwnStateV3(rpc::GetOwnStateV3),
+    #[cfg(any(test, feature = "conformance"))]
     GetIdentityCert(rpc::GetIdentityCert),
     #[cfg(any(test, feature = "conformance"))]
     GetManifestV3(rpc::GetManifestV3),
@@ -646,7 +660,7 @@ mod tests {
     fn identity_call_connect_v3_and_attachment_tags_roundtrip() {
         let encoded = rpc::ConnectV3 {
             method: ConnectV3Method::PublishV3,
-            server_id: "relay.example".into(),
+            server_id: protocol::NormalizedAudience::parse("relay.example").unwrap(),
             account_id: [0x11; 32],
             body: vec![1, 2, 3],
         }

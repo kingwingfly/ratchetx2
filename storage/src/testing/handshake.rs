@@ -52,6 +52,7 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
         store
             .refill_prekeys_v3(
                 RefillPrekeysV3Record {
+                    mutation: crate::testing::test_mutation(0, 0, 0),
                     cert_seq: 1,
                     account_id: bob,
                     batch: test_opk_batch(1, 1, 2, 0x50, 0x60),
@@ -82,6 +83,7 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
         store
             .publish_v3(
                 PublishV3Record {
+                    mutation: crate::testing::test_mutation(0, 0, 0),
                     cert: cert1.clone(),
                     manifest: manifest1.clone(),
                     spk_update: SpkPublishV3::KeepAndResign {
@@ -109,6 +111,7 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
         store
             .publish_v3(
                 PublishV3Record {
+                    mutation: crate::testing::test_mutation(0, 0, 0),
                     cert: expired_cert,
                     manifest: manifest1.clone(),
                     spk_update: SpkPublishV3::Install {
@@ -128,10 +131,10 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
 
     // 3. Valid initial publish with 3-leaf OPK batch (batch_id = 1) succeeds.
     let batch1 = test_opk_batch(1, 1, 3, 0x51, 0x61);
-    assert_eq!(
-        store
+    assert!(matches!(store
             .publish_v3(
                 PublishV3Record {
+                    mutation:crate::testing::test_mutation(0,0,0),
                     cert: cert1.clone(),
                     manifest: manifest1.clone(),
                     spk_update: SpkPublishV3::Install {
@@ -145,12 +148,7 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
                 now,
             )
             .await
-            .unwrap(),
-        PublishV3Status::Stored {
-            notify_key_gen: 1,
-            cert_digest: cert1.cert_digest()
-        }
-    );
+            .unwrap(), PublishV3Status::Stored(receipt) if receipt.notify_key_gen == 1 && receipt.cert_digest.as_ref() == cert1.cert_digest()));
 
     let id_rec = store.get_identity_cert(&bob).await.unwrap().unwrap();
     assert_eq!(id_rec.cert_seq, 1);
@@ -187,6 +185,7 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
         store
             .publish_v3(
                 PublishV3Record {
+                    mutation: crate::testing::test_mutation(1, 1, 1),
                     cert: equiv_cert,
                     manifest: test_manifest(bob, 1, 2, &spk1, now, 0x42),
                     spk_update: SpkPublishV3::KeepAndResign {
@@ -208,6 +207,7 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
         store
             .publish_v3(
                 PublishV3Record {
+                    mutation: crate::testing::test_mutation(1, 1, 1),
                     cert: cert1.clone(),
                     manifest: test_manifest(bob, 1, 2, &spk1, now, 0x42),
                     spk_update: SpkPublishV3::KeepAndResign {
@@ -229,6 +229,7 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
         store
             .publish_v3(
                 PublishV3Record {
+                    mutation: crate::testing::test_mutation(1, 1, 1),
                     cert: cert1.clone(),
                     manifest: manifest1.clone(),
                     spk_update: SpkPublishV3::KeepAndResign {
@@ -251,6 +252,7 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
         store
             .refill_prekeys_v3(
                 RefillPrekeysV3Record {
+                    mutation: crate::testing::test_mutation(1, 1, 1),
                     cert_seq: 1,
                     account_id: bob,
                     batch: test_opk_batch(2, 99, 2, 0x52, 0x62),
@@ -267,6 +269,7 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
         store
             .refill_prekeys_v3(
                 RefillPrekeysV3Record {
+                    mutation: crate::testing::test_mutation(1, 1, 1),
                     cert_seq: 1,
                     account_id: bob,
                     batch: test_opk_batch(1, 1, 2, 0x52, 0x62),
@@ -285,6 +288,7 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
         store
             .refill_prekeys_v3(
                 RefillPrekeysV3Record {
+                    mutation: crate::testing::test_mutation(1, 1, 1),
                     cert_seq: 1,
                     account_id: bob,
                     batch: bad_root_batch,
@@ -308,6 +312,7 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
         store
             .refill_prekeys_v3(
                 RefillPrekeysV3Record {
+                    mutation: crate::testing::test_mutation(1, 1, 1),
                     cert_seq: 1,
                     account_id: bob,
                     batch: dup_batch,
@@ -327,6 +332,7 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
         store
             .refill_prekeys_v3(
                 RefillPrekeysV3Record {
+                    mutation: crate::testing::test_mutation(1, 1, 1),
                     cert_seq: 1,
                     account_id: bob,
                     batch: empty_batch,
@@ -346,6 +352,7 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
         store
             .refill_prekeys_v3(
                 RefillPrekeysV3Record {
+                    mutation: crate::testing::test_mutation(1, 1, 1),
                     cert_seq: 1,
                     account_id: bob,
                     batch: oversized_batch,
@@ -365,6 +372,7 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
         store
             .refill_prekeys_v3(
                 RefillPrekeysV3Record {
+                    mutation: crate::testing::test_mutation(1, 1, 1),
                     cert_seq: 1,
                     account_id: bob,
                     batch: batch2.clone(),
@@ -377,10 +385,10 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
             .unwrap(),
         RefillV3Status::LimitExceeded
     );
-    assert_eq!(
-        store
+    assert!(matches!(store
             .refill_prekeys_v3(
                 RefillPrekeysV3Record {
+                    mutation:crate::testing::test_mutation(1,1,1),
                     cert_seq: 1,
                     account_id: bob,
                     batch: batch2.clone(),
@@ -390,12 +398,7 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
                 now,
             )
             .await
-            .unwrap(),
-        RefillV3Status::Stored {
-            remaining_opks: 8,
-            live_batches: 2,
-        }
-    );
+            .unwrap(), RefillV3Status::Stored(receipt) if receipt.remaining_opks == 8 && receipt.live_batches == 2));
 
     // 6. Claim all 3 leaves of batch 1 (exhausting & deleting batch 1) while checking exact RFC 9162
     //    Merkle proofs for every leaf AND `known_cert_seq` cert omission.
@@ -436,6 +439,7 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
         store
             .publish_v3(
                 PublishV3Record {
+                    mutation: crate::testing::test_mutation(1, 1, 2),
                     cert: cert2.clone(),
                     manifest: manifest2.clone(),
                     spk_update: SpkPublishV3::KeepAndResign {
@@ -459,6 +463,7 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
         store
             .publish_v3(
                 PublishV3Record {
+                    mutation: crate::testing::test_mutation(1, 1, 2),
                     cert: cert2.clone(),
                     manifest: manifest2.clone(),
                     spk_update: SpkPublishV3::KeepAndResign {
@@ -486,6 +491,7 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
         store
             .publish_v3(
                 PublishV3Record {
+                    mutation: crate::testing::test_mutation(1, 1, 2),
                     cert: cert2.clone(),
                     manifest: manifest2.clone(),
                     spk_update: SpkPublishV3::KeepAndResign {
@@ -520,10 +526,10 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
 
     // Valid graceful cert rotation keeping SPK gen 1, re-signing live batch 2 AND tolerating
     // concurrently-exhausted batch 1 in batch_resignatures!
-    assert_eq!(
-        store
+    assert!(matches!(store
             .publish_v3(
                 PublishV3Record {
+                    mutation:crate::testing::test_mutation(1,1,2),
                     cert: cert2.clone(),
                     manifest: manifest2.clone(),
                     spk_update: SpkPublishV3::KeepAndResign {
@@ -552,12 +558,7 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
                 rot1_at,
             )
             .await
-            .unwrap(),
-        PublishV3Status::Stored {
-            notify_key_gen: 2,
-            cert_digest: cert2.cert_digest()
-        }
-    );
+            .unwrap(), PublishV3Status::Stored(receipt) if receipt.notify_key_gen == 2 && receipt.cert_digest.as_ref() == cert2.cert_digest()));
 
     // Claiming all 5 leaves of batch 2 returns the NEW re-signed spk_sig & batch_sig and valid proofs!
     for expected_idx in 0u32..5 {
@@ -588,6 +589,7 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
         store
             .refill_prekeys_v3(
                 RefillPrekeysV3Record {
+                    mutation: crate::testing::test_mutation(2, 2, 2),
                     cert_seq: 2,
                     account_id: bob,
                     batch: test_opk_batch(2, 1, 1, 0x59, 0x69),
@@ -638,6 +640,7 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
         store
             .publish_v3(
                 PublishV3Record {
+                    mutation: crate::testing::test_mutation(2, 2, 2),
                     cert: cert1.clone(),
                     manifest: test_manifest(bob, 1, 3, &spk1, rot1_at + 1, 0x43),
                     spk_update: SpkPublishV3::KeepAndResign {
@@ -660,10 +663,10 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
     //    the revocation floor monotonic!
     let rot2_at = rot1_at + 20_000;
     let cert3 = test_cert(bob_root, 0x13, 3, rot2_at, rot2_at + DEFAULT_CERT_TTL_MS);
-    assert_eq!(
-        store
+    assert!(matches!(store
             .publish_v3(
                 PublishV3Record {
+                    mutation:crate::testing::test_mutation(2,2,2),
                     cert: cert3.clone(),
                     manifest: test_manifest(bob, 3, 3, &spk1, rot2_at, 0x43),
                     spk_update: SpkPublishV3::KeepAndResign {
@@ -677,12 +680,7 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
                 rot2_at,
             )
             .await
-            .unwrap(),
-        PublishV3Status::Stored {
-            notify_key_gen: 3,
-            cert_digest: cert3.cert_digest()
-        }
-    );
+            .unwrap(), PublishV3Status::Stored(receipt) if receipt.notify_key_gen == 3 && receipt.cert_digest.as_ref() == cert3.cert_digest()));
     // cert 2 is currently in superseded_certs.
     assert!(
         store
@@ -702,10 +700,10 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
         revoke_at,
         revoke_at + DEFAULT_CERT_TTL_MS,
     );
-    assert_eq!(
-        store
+    assert!(matches!(store
             .publish_v3(
                 PublishV3Record {
+                    mutation:crate::testing::test_mutation(3,3,2),
                     cert: cert4.clone(),
                     manifest: test_manifest(bob, 4, 4, &spk1, revoke_at, 0x44),
                     spk_update: SpkPublishV3::KeepAndResign {
@@ -719,12 +717,7 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
                 revoke_at,
             )
             .await
-            .unwrap(),
-        PublishV3Status::Stored {
-            notify_key_gen: 4,
-            cert_digest: cert4.cert_digest()
-        }
-    );
+            .unwrap(), PublishV3Status::Stored(receipt) if receipt.notify_key_gen == 4 && receipt.cert_digest.as_ref() == cert4.cert_digest()));
     let rev_view = store
         .get_manifest_v3(&bob, Some(4), Some(3), revoke_at)
         .await
@@ -745,10 +738,10 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
     // Graceful rotation 4 -> 5 preserves `revoked_before_seq == 4` and moves cert 4 to superseded.
     let rot4_at = revoke_at + 10_000;
     let cert5 = test_cert(bob_root, 0x15, 5, rot4_at, rot4_at + DEFAULT_CERT_TTL_MS);
-    assert_eq!(
-        store
+    assert!(matches!(store
             .publish_v3(
                 PublishV3Record {
+                    mutation:crate::testing::test_mutation(4,4,2),
                     cert: cert5.clone(),
                     manifest: test_manifest(bob, 5, 5, &spk1, rot4_at, 0x45),
                     spk_update: SpkPublishV3::KeepAndResign {
@@ -762,12 +755,7 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
                 rot4_at,
             )
             .await
-            .unwrap(),
-        PublishV3Status::Stored {
-            notify_key_gen: 5,
-            cert_digest: cert5.cert_digest()
-        }
-    );
+            .unwrap(), PublishV3Status::Stored(receipt) if receipt.notify_key_gen == 5 && receipt.cert_digest.as_ref() == cert5.cert_digest()));
     let post_rev_view = store
         .get_manifest_v3(&bob, Some(5), Some(4), rot4_at)
         .await
@@ -781,10 +769,10 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
     // 10. 32/hr OPK claim budget enforcement & window reset.
     let budget_start = rot4_at + 2 * OPK_CLAIM_BUDGET_WINDOW_MS;
     let batch3 = test_opk_batch(3, 1, 40, 0x53, 0x63);
-    assert_eq!(
-        store
+    assert!(matches!(store
             .refill_prekeys_v3(
                 RefillPrekeysV3Record {
+                    mutation:crate::testing::test_mutation(5,5,2),
                     cert_seq: 5,
                     account_id: bob,
                     batch: batch3,
@@ -794,12 +782,7 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
                 budget_start,
             )
             .await
-            .unwrap(),
-        RefillV3Status::Stored {
-            remaining_opks: 40,
-            live_batches: 1,
-        }
-    );
+            .unwrap(), RefillV3Status::Stored(receipt) if receipt.remaining_opks == 40 && receipt.live_batches == 1));
     for i in 0..MAX_OPK_CLAIMS_PER_HOUR {
         let claimed = store
             .claim_bundle_v3(&bob, Some(5), budget_start + i)
@@ -896,7 +879,7 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
         proto_no_opk.raw_byte_len(),
         32 + 64 + 64 + 1568 + 1568 + 64 + 64
     );
-    proto_no_opk.byte_len = (proto_no_opk.raw_byte_len() + 23) as u32;
+    proto_no_opk.byte_len = proto_no_opk.validate_and_resolve_byte_len().unwrap();
     let InitialDispositionV3::Added {
         id: proto_no_opk_id,
         ..
@@ -928,7 +911,7 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
             .kind(),
         ErrorKind::InvalidArgument
     );
-    with_opk.byte_len = (with_opk.raw_byte_len() + 28) as u32;
+    with_opk.byte_len = with_opk.validate_and_resolve_byte_len().unwrap();
     let InitialDispositionV3::Added {
         id: opk_init_id, ..
     } = store.store_initial_v3(with_opk, 10, now).await.unwrap()
@@ -943,8 +926,13 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
         1
     );
 
-    let msg1 = test_initial_message(alice, bob, spk1.spk_id, 0x81, 4_000);
-    let msg1_len = msg1.raw_byte_len();
+    let mut msg1 = test_initial_message(alice, bob, spk1.spk_id, 0x81, 20_000);
+    let extra = MAX_INITIAL_MESSAGE_SIZE - msg1.validate_and_resolve_byte_len().unwrap() as usize;
+    msg1.first_content = Bytes::from(vec![0x81; 20_000 + extra]);
+    assert_eq!(
+        msg1.validate_and_resolve_byte_len().unwrap() as usize,
+        MAX_INITIAL_MESSAGE_SIZE
+    );
     let InitialDispositionV3::Added {
         id: id1,
         enqueued_at: enq1,
@@ -954,6 +942,7 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
     };
     assert!(id1 > opk_init_id);
     assert_eq!(enq1, now);
+    let msg1_len = msg1.listed_len(id1, enq1) as usize;
 
     // Idempotent retry at a later timestamp preserves original id and enqueued_at!
     assert_eq!(
@@ -1020,10 +1009,11 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
         .unwrap();
     assert!(tiny_page.messages.is_empty());
     assert!(tiny_page.has_more);
+    assert_eq!(tiny_page.required_bytes as usize, msg1_len + 2);
 
     // - Budget fitting strictly 1 message returns ONLY msg1 (`has_more = true`), leaving msg2 unlisted!
     let one_page = store
-        .list_initial_messages_v3(&bob, 0, msg1_len + 100, now + 15_000)
+        .list_initial_messages_v3(&bob, 0, msg1_len + 2, now + 15_000)
         .await
         .unwrap();
     assert_eq!(one_page.messages.len(), 1);
@@ -1036,10 +1026,10 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
     // `msg1` (listed = true) MUST survive for explicit ACK, while `msg2` (listed = false) is purged!
     let spk2 = test_spk(2, 0x22, 0x32);
     let spk3 = test_spk(3, 0x23, 0x33);
-    assert_eq!(
-        store
+    assert!(matches!(store
             .publish_v3(
                 PublishV3Record {
+                    mutation:crate::testing::test_mutation(5,5,3),
                     cert: cert5.clone(),
                     manifest: test_manifest(bob, 5, 6, &spk2, now + 20_000, 0x46),
                     spk_update: SpkPublishV3::Install {
@@ -1053,16 +1043,11 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
                 now + 20_000,
             )
             .await
-            .unwrap(),
-        PublishV3Status::Stored {
-            notify_key_gen: 6,
-            cert_digest: cert5.cert_digest()
-        }
-    );
-    assert_eq!(
-        store
+            .unwrap(), PublishV3Status::Stored(receipt) if receipt.notify_key_gen == 6 && receipt.cert_digest.as_ref() == cert5.cert_digest()));
+    assert!(matches!(store
             .publish_v3(
                 PublishV3Record {
+                    mutation:crate::testing::test_mutation(5,6,3),
                     cert: cert5.clone(),
                     manifest: test_manifest(bob, 5, 7, &spk3, now + 21_000, 0x47),
                     spk_update: SpkPublishV3::Install {
@@ -1076,12 +1061,7 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
                 now + 21_000,
             )
             .await
-            .unwrap(),
-        PublishV3Status::Stored {
-            notify_key_gen: 7,
-            cert_digest: cert5.cert_digest()
-        }
-    );
+            .unwrap(), PublishV3Status::Stored(receipt) if receipt.notify_key_gen == 7 && receipt.cert_digest.as_ref() == cert5.cert_digest()));
     // `msg2` was purged -> retry returns StaleVersion (retired spk1).
     assert_eq!(
         store

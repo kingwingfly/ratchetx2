@@ -39,18 +39,12 @@ pub async fn notify_store_v3_at<S: LocalHandshakeStoreV3 + LocalNotifyStoreV3>(
 
     // 2. PublishV3 initializes private `(notify_key, notify_key_gen = 1)` and rotates it on republish.
     let key_1 = [0x11; 32];
-    assert_eq!(
-        store
+    assert!(matches!(store
             .publish_v3(test_initial_publish(bob_root, now, None, key_1), now)
             .await
-            .unwrap(),
-        PublishV3Status::Stored {
-            notify_key_gen: 1,
-            cert_digest: test_initial_publish(bob_root, now, None, key_1)
+            .unwrap(), PublishV3Status::Stored(receipt) if receipt.notify_key_gen == 1 && receipt.cert_digest.as_ref() == test_initial_publish(bob_root, now, None, key_1)
                 .cert
-                .cert_digest()
-        }
-    );
+                .cert_digest()));
     assert_eq!(
         store.get_notify_auth(&bob).await.unwrap(),
         Some(NotifyAuthRecord {
@@ -69,10 +63,10 @@ pub async fn notify_store_v3_at<S: LocalHandshakeStoreV3 + LocalNotifyStoreV3>(
         now,
         now + pq_identity::DEFAULT_CERT_TTL_MS,
     );
-    assert_eq!(
-        store
+    assert!(matches!(store
             .publish_v3(
                 PublishV3Record {
+                    mutation:crate::testing::test_mutation(1,1,0),
                     cert: cert1.clone(),
                     manifest: test_manifest(bob, 1, 2, &spk1, now + 1_000, 0x42),
                     spk_update: SpkPublishV3::KeepAndResign {
@@ -86,12 +80,7 @@ pub async fn notify_store_v3_at<S: LocalHandshakeStoreV3 + LocalNotifyStoreV3>(
                 now + 1_000,
             )
             .await
-            .unwrap(),
-        PublishV3Status::Stored {
-            notify_key_gen: 2,
-            cert_digest: cert1.cert_digest()
-        }
-    );
+            .unwrap(), PublishV3Status::Stored(receipt) if receipt.notify_key_gen == 2 && receipt.cert_digest.as_ref() == cert1.cert_digest()));
     assert_eq!(
         store.get_notify_auth(&bob).await.unwrap(),
         Some(NotifyAuthRecord {

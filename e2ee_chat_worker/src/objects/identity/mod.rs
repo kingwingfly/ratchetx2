@@ -333,6 +333,18 @@ impl LocalHandshakeStoreV3 for DoStore<'_> {
             .map_err(sql_err)?
     }
 
+    async fn get_own_state_v3(
+        &self,
+        account_id: &AccountId,
+        cert_seq: u64,
+        operation_id: Option<[u8; 16]>,
+    ) -> StorageResult<storage::owner::OwnerSnapshot> {
+        self.check_account(account_id)?;
+        self.do_obj
+            .with_store(|store| Ok(store.get_own_state_v3(cert_seq, operation_id)))
+            .map_err(sql_err)?
+    }
+
     async fn get_identity_cert(
         &self,
         account_id: &AccountId,
@@ -586,8 +598,8 @@ impl IdentityV3 {
                     .map_err(sql_err)
             })
             .await?;
-        if let PublishV3Status::Stored { notify_key_gen, .. } = status {
-            self.evict_old_notify_gen(notify_key_gen);
+        if let PublishV3Status::Stored(receipt) = &status {
+            self.evict_old_notify_gen(receipt.notify_key_gen);
         }
         Ok(status)
     }
@@ -717,7 +729,7 @@ impl IdentityV3 {
     async fn handle_connect_v3(&self, mut req: rpc::ConnectV3) -> Result<ConnectReply> {
         let procedure = ProcedureV3::from(req.method);
         let expected_account_id = AccountId::from_bytes(req.account_id);
-        let server_id = std::mem::take(&mut req.server_id);
+        let server_id = req.server_id.clone();
         let body = protocol::zeroizing_bytes(std::mem::take(&mut req.body));
         drop(req);
 
@@ -762,12 +774,16 @@ impl IdentityV3 {
             }
             #[cfg(any(test, feature = "conformance"))]
             IdentityCall::PublishV3(req) => answer_rpc::<rpc::PublishV3>(Ok(self
-                .exec_publish_v3(req.record, req.now_ms)
+                .exec_publish_v3(*req.record, req.now_ms)
                 .await
                 .map_err(|e| e.kind().into()))),
             #[cfg(any(test, feature = "conformance"))]
             IdentityCall::RefillPrekeysV3(req) => answer_rpc::<rpc::RefillPrekeysV3>(Ok(self
                 .with_store(|store| Ok(store.refill_prekeys_v3(req.record, req.now_ms)))?
+                .map_err(|e| e.kind().into()))),
+            #[cfg(any(test, feature = "conformance"))]
+            IdentityCall::GetOwnStateV3(req) => answer_rpc::<rpc::GetOwnStateV3>(Ok(self
+                .with_store(|store| Ok(store.get_own_state_v3(req.cert_seq, req.operation_id)))?
                 .map_err(|e| e.kind().into()))),
             #[cfg(any(test, feature = "conformance"))]
             IdentityCall::GetIdentityCert(_) => answer_rpc::<rpc::GetIdentityCert>(Ok(self
@@ -791,7 +807,7 @@ impl IdentityV3 {
                 .map_err(|e| e.kind().into()))),
             #[cfg(any(test, feature = "conformance"))]
             IdentityCall::StoreInitialV3(req) => answer_rpc::<rpc::StoreInitialV3>(Ok(self
-                .exec_store_initial_v3(req.message, req.limit, req.now_ms)
+                .exec_store_initial_v3(*req.message, req.limit, req.now_ms)
                 .await
                 .map_err(|e| e.kind().into()))),
             #[cfg(any(test, feature = "conformance"))]
@@ -1061,10 +1077,10 @@ mod tests {
                 signature: spk.spk_sig.clone(),
                 manifest_blob: Bytes::from_static(b"m1"),
             };
-            assert_eq!(
-                store
+            assert!(matches!(store
                     .publish_v3(
                         PublishV3Record {
+                            mutation:storage::testing::test_mutation(0,0,0),
                             cert: cert1.clone(),
                             manifest: manifest1.clone(),
                             spk_update: SpkPublishV3::Install {
@@ -1077,12 +1093,7 @@ mod tests {
                         },
                         now,
                     )
-                    .unwrap(),
-                PublishV3Status::Stored {
-                    notify_key_gen: 1,
-                    cert_digest: cert1.cert_digest()
-                }
-            );
+                    .unwrap(), PublishV3Status::Stored(receipt) if receipt.notify_key_gen == 1 && receipt.cert_digest.as_ref() == cert1.cert_digest()));
 
             // Rotate cert1 -> cert2 so superseded_certs gets a 35-day deadline!
             let rot = now + 5_000;
@@ -1099,10 +1110,10 @@ mod tests {
             let mut manifest2 = manifest1;
             manifest2.cert_seq = 2;
             manifest2.manifest_seq = 2;
-            assert_eq!(
-                store
+            assert!(matches!(store
                     .publish_v3(
                         PublishV3Record {
+                            mutation:storage::testing::test_mutation(1,1,0),
                             cert: cert2.clone(),
                             manifest: manifest2,
                             spk_update: SpkPublishV3::KeepAndResign {
@@ -1115,12 +1126,7 @@ mod tests {
                         },
                         rot,
                     )
-                    .unwrap(),
-                PublishV3Status::Stored {
-                    notify_key_gen: 2,
-                    cert_digest: cert2.cert_digest()
-                }
-            );
+                    .unwrap(), PublishV3Status::Stored(receipt) if receipt.notify_key_gen == 2 && receipt.cert_digest.as_ref() == cert2.cert_digest()));
             assert_eq!(
                 store.compute_earliest_deadline(None).unwrap(),
                 Some(rot + SUPERSEDED_CERT_RETENTION_MS)

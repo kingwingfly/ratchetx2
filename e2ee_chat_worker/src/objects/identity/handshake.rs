@@ -34,6 +34,51 @@ const SELECT_IDENTITY_CERT: &str = "SELECT root_pk, cert_seq, op_pk, issued_at, 
      cert_blob, revoked_before_seq, notify_key, notify_key_gen, max_batch_id \
      FROM identity_cert WHERE only = 0";
 
+fn stored_receipt<S: SqlExec>(
+    sql: &S,
+    id: &[u8; 16],
+) -> WorkerResult<Option<storage::owner::MutationReceipt>> {
+    use prost::Message;
+    sql.query_opt::<ReceiptRow>(
+        "SELECT receipt FROM mutation_receipts WHERE operation_id=?",
+        params![id.as_slice()]?,
+    )?
+    .map(|r| {
+        storage::owner::MutationReceipt::decode(r.receipt.as_ref())
+            .map_err(|e| WorkerError::RustError(e.to_string()))
+    })
+    .transpose()
+}
+
+fn save_receipt<S: SqlExec>(
+    sql: &S,
+    receipt: &storage::owner::MutationReceipt,
+) -> WorkerResult<()> {
+    use prost::Message;
+    sql.exec(
+        "INSERT INTO mutation_receipts(operation_id,receipt) VALUES (?,?)",
+        params![
+            receipt.operation_id.as_ref(),
+            receipt.encode_to_vec().as_slice()
+        ]?,
+    )
+}
+
+fn owner_refs<S: SqlExec>(sql: &S) -> WorkerResult<storage::owner::OwnerSnapshot> {
+    let row: IdentityCertRow = sql.query_one(SELECT_IDENTITY_CERT, vec![])?;
+    let manifest: ManifestRow = sql.query_one("SELECT * FROM manifest WHERE only=0", vec![])?;
+    let (manifest, _) = manifest.into_manifest_and_spk()?;
+    storage::owner::OwnerSnapshot::from_active(
+        &decode_cert_blob(&row.cert_blob)?,
+        &manifest,
+        row.max_batch_id,
+        row.revoked_before_seq,
+        row.notify_key_gen,
+        row.notify_key.as_ref(),
+    )
+    .map_err(|e| WorkerError::RustError(e.to_string()))
+}
+
 fn insert_opk_batch_sql<S: SqlExec>(sql: &S, batch: &ValidatedBatch) -> WorkerResult<()> {
     let hashes = batch.tree.leaf_hashes().concat();
     sql.exec(
@@ -328,6 +373,13 @@ impl<S: SqlExec> IdentityStore<'_, S> {
                 } else {
                     None
                 };
+                let stamp = record.mutation.clone();
+                if let Some(row) = &old
+                    && record.cert.cert_seq() >= row.cert_seq
+                    && let Some(r) = stored_receipt(sql, &stamp.operation_id)?
+                {
+                    return Ok(stamp.replay(r).map(PublishV3Status::Stored));
+                }
                 let cert = old
                     .as_ref()
                     .map(|r| decode_cert_blob(&r.cert_blob))
@@ -342,15 +394,18 @@ impl<S: SqlExec> IdentityStore<'_, S> {
                     Ok(Err(status)) => return Ok(Ok(status)),
                     Err(err) => return Ok(Err(err)),
                 };
-                let status = plan.status();
+                let receipt = plan
+                    .receipt(&stamp)
+                    .map_err(|e| WorkerError::RustError(e.to_string()))?;
                 if !ready {
                     super::schema::create_schema(sql)?;
                 }
                 apply_publish(sql, plan, old.as_ref(), now_ms)?;
-                Ok(Ok(status))
+                save_receipt(sql, &receipt)?;
+                Ok(Ok(PublishV3Status::Stored(Box::new(receipt))))
             })
             .map_err(sql_err)??;
-        if matches!(status, PublishV3Status::Stored { .. }) {
+        if matches!(status, PublishV3Status::Stored(_)) {
             self.cache.schema_ready.set(true);
         }
         Ok(status)
@@ -371,13 +426,20 @@ impl<S: SqlExec> IdentityStore<'_, S> {
         self.sql
             .transaction_sync_result(|sql| {
                 let Some(row) = sql.query_opt::<RefillBaseRow>(
-                    "SELECT identity_cert.cert_seq, max_batch_id, generation, spk_ek \
+                    "SELECT identity_cert.cert_seq, manifest_seq, max_batch_id, generation, spk_ek \
                  FROM identity_cert JOIN manifest USING (only) WHERE only = 0",
                     vec![],
                 )?
                 else {
                     return Ok(Ok(RefillV3Status::NotFound));
                 };
+                if row.cert_seq != record.cert_seq {
+                    return Ok(Ok(RefillV3Status::StaleCertSeq));
+                }
+                let stamp = record.mutation.clone();
+                if let Some(r) = stored_receipt(sql, &stamp.operation_id)? {
+                    return Ok(stamp.replay(r).map(RefillV3Status::Stored));
+                }
                 let rows: Vec<FingerprintRow> =
                     sql.query("SELECT kem_fingerprint FROM opk_leaves", vec![])?;
                 let live = rows
@@ -390,9 +452,12 @@ impl<S: SqlExec> IdentityStore<'_, S> {
                 )?;
                 let batch = match rules::refill(
                     record,
-                    row.cert_seq,
+                    &storage::owner::OwnerBase::active(
+                        row.cert_seq,
+                        row.manifest_seq,
+                        row.max_batch_id,
+                    ),
                     row.generation,
-                    row.max_batch_id,
                     row.spk_ek.as_ref(),
                     count.count as usize,
                     &live,
@@ -405,12 +470,43 @@ impl<S: SqlExec> IdentityStore<'_, S> {
                     params![batch.batch_id]?,
                 )?;
                 insert_opk_batch_sql(sql, &batch)?;
-                Ok(Ok(RefillV3Status::Stored {
-                    remaining_opks: live.len() + batch.remaining_leaves.len(),
-                    live_batches: count.count as usize + 1,
-                }))
+                let receipt = owner_refs(sql)?.receipt_for(
+                    &stamp,
+                    Some(batch.descriptor().into()),
+                    (live.len() + batch.remaining_leaves.len()) as u32,
+                    count.count as u32 + 1,
+                );
+                save_receipt(sql, &receipt)?;
+                Ok(Ok(RefillV3Status::Stored(Box::new(receipt))))
             })
             .map_err(sql_err)?
+    }
+
+    pub(super) fn get_own_state_v3(
+        &self,
+        cert_seq: u64,
+        operation_id: Option<[u8; 16]>,
+    ) -> StorageResult<storage::owner::OwnerSnapshot> {
+        if !self.has_tables().map_err(sql_err)? {
+            return Err(StorageErrorKind::NotFound.into());
+        }
+        self.sql.transaction_sync_result(|sql|{
+            let mut snapshot=owner_refs(sql)?;
+            if snapshot.cert_seq!=cert_seq {return Ok(Err(StorageErrorKind::StaleCertSeq.into()));}
+            snapshot.receipt=operation_id.map(|id| stored_receipt(sql,&id)).transpose()?.flatten();
+            let live:Vec<OpkBatchRootRow>=sql.query("SELECT generation,batch_id,leaf_count,merkle_root FROM opk_batches WHERE batch_sig IS NOT NULL ORDER BY batch_id",vec![])?;
+            for row in live {
+                let d=row.descriptor()?;
+                let indices:Vec<LeafIndexRow>=sql.query("SELECT leaf_index FROM opk_leaves WHERE batch_id=? ORDER BY leaf_index",params![d.batch_id]?)?;
+                let mut mask=0u64;
+                for leaf in indices {
+                    if leaf.leaf_index>=d.leaf_count || leaf.leaf_index>=64{return Err(WorkerError::RustError("invalid live leaf index".into()));}
+                    mask|=1u64<<leaf.leaf_index;
+                }
+                snapshot.batches.push(storage::owner::LiveBatch{descriptor:Some(d.into()), remaining_leaves:mask});
+            }
+            Ok(Ok(snapshot))
+        }).map_err(sql_err)?
     }
 
     pub(super) fn get_identity_cert(&self) -> StorageResult<Option<IdentityCertRecord>> {
@@ -795,6 +891,7 @@ impl<S: SqlExec> IdentityStore<'_, S> {
                      RETURNING id",
                     bindings,
                 )?;
+                sql.exec("UPDATE inbox_v3 SET byte_len=? WHERE id=?",params![message.listed_len(inserted.id,now_ms),inserted.id]?)?;
                 if inserted.id > MAX_SAFE_INTEGER {
                     return Ok(Err(StorageErrorKind::LimitExceeded.into()));
                 }
@@ -827,7 +924,7 @@ impl<S: SqlExec> IdentityStore<'_, S> {
         let cutoff = now_ms.saturating_sub(INBOX_TTL_MS);
         let budget = max_bytes.min(MAX_LIST_INITIAL_BYTES as u64);
 
-        let (rows, has_more) = self
+        let (rows, has_more, required_bytes) = self
             .sql
             .transaction_sync(|sql| {
                 sql.exec(
@@ -843,15 +940,15 @@ impl<S: SqlExec> IdentityStore<'_, S> {
                     params![after_id, cutoff]?,
                 )?;
                 if metas.is_empty() {
-                    return Ok((Vec::new(), false));
+                    return Ok((Vec::new(), false, 0));
                 }
 
                 let mut selected_count = 0usize;
                 let mut used_bytes = 0u64;
                 let mut last_selected_id = 0u64;
-                for meta in &metas {
+                for (index, meta) in metas.iter().enumerate() {
                     if let Some(next_bytes) = used_bytes.checked_add(meta.byte_len)
-                        && next_bytes <= budget
+                        && next_bytes + 2 * u64::from(index + 1 < metas.len()) <= budget
                     {
                         used_bytes = next_bytes;
                         selected_count += 1;
@@ -863,7 +960,11 @@ impl<S: SqlExec> IdentityStore<'_, S> {
 
                 let has_more = selected_count < metas.len();
                 if selected_count == 0 {
-                    return Ok((Vec::new(), has_more));
+                    return Ok((
+                        Vec::new(),
+                        has_more,
+                        metas[0].byte_len as u32 + 2 * u32::from(metas.len() > 1),
+                    ));
                 }
 
                 // Step 2: materialize ONLY the selected prefix and mark ONLY those rows `listed = 1`.
@@ -881,7 +982,7 @@ impl<S: SqlExec> IdentityStore<'_, S> {
                      WHERE id > ? AND id <= ? AND enqueued_at > ?",
                     params![after_id, last_selected_id, cutoff]?,
                 )?;
-                Ok((rows, has_more))
+                Ok((rows, has_more, 0))
             })
             .map_err(sql_err)?;
 
@@ -890,7 +991,11 @@ impl<S: SqlExec> IdentityStore<'_, S> {
             .map(|row| row.into_stored(recipient))
             .collect::<WorkerResult<Vec<_>>>()
             .map_err(|e| StorageError::new(StorageErrorKind::Corrupt, e.to_string()))?;
-        Ok(InitialMessagePageV3 { messages, has_more })
+        Ok(InitialMessagePageV3 {
+            messages,
+            has_more,
+            required_bytes,
+        })
     }
 
     pub(super) fn ack_initial_messages_v3(&self, ids: &[u64], now_ms: u64) -> StorageResult<u64> {
@@ -1194,6 +1299,7 @@ mod tests {
         let commit = store
             .publish_v3(
                 PublishV3Record {
+                    mutation: storage::testing::test_mutation(0, 0, 0),
                     cert: cert1.clone(),
                     manifest: manifest1,
                     spk_update: SpkPublishV3::Install {
@@ -1207,12 +1313,8 @@ mod tests {
                 now,
             )
             .unwrap();
-        assert_eq!(
-            commit,
-            PublishV3Status::Stored {
-                notify_key_gen: 1,
-                cert_digest: cert1.cert_digest()
-            }
+        assert!(
+            matches!(commit, PublishV3Status::Stored(receipt) if receipt.notify_key_gen == 1 && receipt.cert_digest.as_ref() == cert1.cert_digest())
         );
 
         let snap = store.handshake_snapshot_v3(now).unwrap();
@@ -1251,6 +1353,7 @@ mod tests {
             store
                 .refill_prekeys_v3(
                     RefillPrekeysV3Record {
+                        mutation: storage::testing::test_mutation(1, 1, 1),
                         cert_seq: 1,
                         account_id: bob,
                         batch: test_opk_batch(1, 1, 1, 0x99, 0x88),
@@ -1278,6 +1381,7 @@ mod tests {
         store
             .publish_v3(
                 PublishV3Record {
+                    mutation: storage::testing::test_mutation(0, 0, 0),
                     cert: cert1.clone(),
                     manifest: test_manifest(bob, 1, 1, &spk1, now, 0x41),
                     spk_update: SpkPublishV3::Install {
@@ -1298,6 +1402,7 @@ mod tests {
         let commit2 = store
             .publish_v3(
                 PublishV3Record {
+                    mutation: storage::testing::test_mutation(1, 1, 1),
                     cert: cert2.clone(),
                     manifest: test_manifest(bob, 2, 2, &spk1, rot1, 0x42),
                     spk_update: SpkPublishV3::KeepAndResign {
@@ -1317,12 +1422,8 @@ mod tests {
                 rot1,
             )
             .unwrap();
-        assert_eq!(
-            commit2,
-            PublishV3Status::Stored {
-                notify_key_gen: 2,
-                cert_digest: cert2.cert_digest()
-            }
+        assert!(
+            matches!(commit2, PublishV3Status::Stored(receipt) if receipt.notify_key_gen == 2 && receipt.cert_digest.as_ref() == cert2.cert_digest())
         );
 
         let view = store
@@ -1342,6 +1443,7 @@ mod tests {
         let commit3 = store
             .publish_v3(
                 PublishV3Record {
+                    mutation: storage::testing::test_mutation(2, 2, 1),
                     cert: cert3.clone(),
                     manifest: test_manifest(bob, 3, 3, &spk1, rot2, 0x43),
                     spk_update: SpkPublishV3::KeepAndResign {
@@ -1361,12 +1463,8 @@ mod tests {
                 rot2,
             )
             .unwrap();
-        assert_eq!(
-            commit3,
-            PublishV3Status::Stored {
-                notify_key_gen: 3,
-                cert_digest: cert3.cert_digest()
-            }
+        assert!(
+            matches!(commit3, PublishV3Status::Stored(receipt) if receipt.notify_key_gen == 3 && receipt.cert_digest.as_ref() == cert3.cert_digest())
         );
 
         let after_revoke = store
@@ -1398,6 +1496,7 @@ mod tests {
         store
             .publish_v3(
                 PublishV3Record {
+                    mutation: storage::testing::test_mutation(0, 0, 0),
                     cert: cert1.clone(),
                     manifest: test_manifest(bob, 1, 1, &spk1, now, 0x41),
                     spk_update: SpkPublishV3::Install {
@@ -1414,7 +1513,7 @@ mod tests {
 
         let msg1 = test_initial(alice, bob, spk1.spk_id, 0x81, 4_000);
         let msg2 = test_initial(alice, bob, spk1.spk_id, 0x82, 4_000);
-        let msg1_len = msg1.raw_byte_len() as u64;
+        let msg1_len = u64::from(msg1.listed_len(1, now)) + 2;
         let (InitialDispositionV3::Added { id: id1, .. }, true) =
             store.store_initial_v3(msg1, 10, now).unwrap()
         else {
@@ -1447,6 +1546,7 @@ mod tests {
         store
             .publish_v3(
                 PublishV3Record {
+                    mutation: storage::testing::test_mutation(1, 1, 0),
                     cert: cert1.clone(),
                     manifest: test_manifest(bob, 1, 2, &spk2, now + 300, 0x42),
                     spk_update: SpkPublishV3::Install {
@@ -1463,6 +1563,7 @@ mod tests {
         store
             .publish_v3(
                 PublishV3Record {
+                    mutation: storage::testing::test_mutation(1, 2, 0),
                     cert: cert1.clone(),
                     manifest: test_manifest(bob, 1, 3, &spk3, now + 400, 0x43),
                     spk_update: SpkPublishV3::Install {

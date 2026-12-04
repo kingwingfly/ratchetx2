@@ -25,6 +25,20 @@ pub mod mailbox;
 #[cfg(feature = "memory")]
 pub mod memory;
 pub mod notify;
+/// Canonical owner operation bases, receipts and snapshots shared with the wire protocol.
+#[allow(missing_docs)]
+pub mod owner;
+#[allow(dead_code)]
+mod party {
+    pub mod v3 {
+        include!(concat!(env!("OUT_DIR"), "/party.v3.rs"));
+    }
+}
+mod initial_wire {
+    pub mod v3 {
+        include!(concat!(env!("OUT_DIR"), "/handshake.v3.rs"));
+    }
+}
 pub mod rules;
 #[cfg(feature = "serde")]
 pub(crate) mod serde_helpers;
@@ -362,6 +376,7 @@ mod unit_tests {
             manifest_blob: Bytes::from_static(b"manifest"),
         };
         let publish = PublishV3Record {
+            mutation: crate::testing::test_mutation(0, 0, 0),
             cert: cert.clone(),
             manifest,
             spk_update: SpkPublishV3::KeepAndResign {
@@ -493,6 +508,7 @@ mod serde_tests {
         roundtrip(&resign);
 
         roundtrip(&PublishV3Record {
+            mutation: crate::testing::test_mutation(0, 0, 0),
             cert: cert.clone(),
             manifest: manifest.clone(),
             spk_update: SpkPublishV3::Install {
@@ -504,6 +520,7 @@ mod serde_tests {
             timestamp: 1_000_100,
         });
         roundtrip(&PublishV3Record {
+            mutation: crate::testing::test_mutation(0, 0, 0),
             cert: cert.clone(),
             manifest: manifest.clone(),
             spk_update: SpkPublishV3::KeepAndResign {
@@ -514,24 +531,31 @@ mod serde_tests {
             notify_key: [0xCD; 32].into(),
             timestamp: 1_000_200,
         });
-        roundtrip(&PublishV3Status::Stored {
-            notify_key_gen: 2,
-            cert_digest: cert.cert_digest(),
-        });
+        roundtrip(&PublishV3Status::Stored(Box::new(
+            crate::owner::MutationReceipt {
+                notify_key_gen: 2,
+                cert_digest: bytes::Bytes::copy_from_slice(&cert.cert_digest()),
+                ..Default::default()
+            },
+        )));
         roundtrip(&PublishV3Status::CertEquivocation);
         roundtrip(&PublishV3Status::MissingBatchResign);
 
         roundtrip(&RefillPrekeysV3Record {
+            mutation: crate::testing::test_mutation(0, 0, 0),
             cert_seq: 1,
             account_id,
             batch,
             max_live_opks: 128,
             timestamp: 1_000_300,
         });
-        roundtrip(&RefillV3Status::Stored {
-            remaining_opks: 2,
-            live_batches: 1,
-        });
+        roundtrip(&RefillV3Status::Stored(Box::new(
+            crate::owner::MutationReceipt {
+                remaining_opks: 2,
+                live_batches: 1,
+                ..Default::default()
+            },
+        )));
         roundtrip(&RefillV3Status::StaleBatchId);
 
         let claimed_opk = ClaimedOpkV3 {
@@ -592,6 +616,7 @@ mod serde_tests {
         });
         roundtrip(&InitialDispositionV3::InboxFull);
         roundtrip(&InitialMessagePageV3 {
+            required_bytes: 0,
             messages: vec![initial],
             has_more: true,
         });
@@ -608,6 +633,7 @@ mod serde_tests {
 
         let token_hash = hash_write_token(&[0x88; 32]);
         let msg = StoredMessageV3 {
+            enqueued_at: 1000,
             sequence: 7,
             token_hash,
             header: Bytes::from_static(b"hdr"),

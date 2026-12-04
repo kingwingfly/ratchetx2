@@ -109,6 +109,7 @@ impl MailboxStoreV3 for MemoryStore {
                 peer_slot_id,
                 bytes: incoming_bytes,
                 message: StoredMessageV3 {
+                    enqueued_at: now_ms,
                     sequence: next,
                     token_hash: *token_hash,
                     header,

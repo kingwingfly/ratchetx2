@@ -23,7 +23,7 @@ use leptos::prelude::*;
 use pq_identity::{AccountId, RootPublicKey};
 use prost::Message as _;
 use session::protocol::content::Hello;
-use session::protocol::handshake_v3::{GetManifestV3Request, InitialMessageV3, LocalHandshakeV3};
+use session::protocol::handshake_v3::{GetManifestV3Request, ListedInitialV3, LocalHandshakeV3};
 use session::{ErrorKind, PrekeyId, ProvisionalInitialOutcome, ReconcileOutcome, Session};
 use std::collections::{BTreeSet, HashSet};
 
@@ -49,8 +49,8 @@ enum RefillLockedOutcome {
     NeedsRotation(CertRotationReason),
 }
 
-/// Incoming wire initial message type (`handshake.v3.InitialMessageV3`).
-pub(super) type Incoming = InitialMessageV3;
+/// Incoming wire initial message type (`handshake.v3.InitialBodyV3`).
+pub(super) type Incoming = ListedInitialV3;
 
 /// Maximum pending carried initials queued per contact before rejecting further entries.
 const MAX_PENDING_CARRIED_INITIALS: usize = 2 * 64;
@@ -89,20 +89,18 @@ pub(super) struct JoinCarriedOutcome {
     pub(super) grant_peers: BTreeSet<AccountId>,
 }
 
-/// Stage a single carried `InitialMessageV3` into `state.pending_carried_initials`, returning
+/// Stage a single carried `InitialBodyV3` into `state.pending_carried_initials`, returning
 /// `Ok(true)` if stored (or already present) and `Ok(false)` if the queue reached
 /// [`MAX_PENDING_CARRIED_INITIALS`].
 pub(super) fn stage_carried_initial_one(
     state: &mut ContactState,
     message: &Incoming,
 ) -> Result<bool, String> {
-    message.validate().map_err(|e| describe(&e))?;
+    message.checked_body().map_err(|e| describe(&e))?;
     let mut normalized = message.clone();
     normalized.id = 0;
     let bytes = normalized.encode_to_vec();
-    if bytes.len() > session::protocol::limits::MAX_INITIAL_MESSAGE_SIZE {
-        return Err("Carried initial message exceeds 24 KiB limit.".into());
-    }
+
     let pending = &mut state.pending_carried_initials;
     if pending.contains(&bytes) {
         return Ok(true);
@@ -135,12 +133,12 @@ pub(super) fn sanitize_deferred_initials(
             wire.id = 0;
             modified = true;
         }
-        if wire.validate().is_err() {
+        let Ok(body) = wire.checked_body() else {
             removed += 1;
             modified = true;
             continue;
-        }
-        let digest = wire.carried_digest();
+        };
+        let digest = body.carried_digest();
         let deferred_at = if entry.deferred_at == 0 {
             if now_ms != 0 {
                 modified = true;
@@ -175,6 +173,7 @@ pub(super) fn sanitize_deferred_initials(
 }
 
 fn initial_spk_and_digest(wire: &Incoming) -> Option<(PrekeyId, [u8; 64])> {
+    let wire = wire.checked_body().ok()?;
     let spk_id: PrekeyId = wire.spk_id.as_ref().try_into().ok()?;
     let digest: [u8; 64] = wire.manifest_digest.as_ref().try_into().ok()?;
     Some((spk_id, digest))
@@ -188,7 +187,7 @@ pub(super) fn record_carried_timestamps(
     now_ms: u64,
 ) {
     for bytes in pending_carried {
-        let Some(wire) = session::protocol::mailbox_v3::decode_carried_initial(bytes) else {
+        let Some(wire) = Incoming::decode(bytes.as_slice()).ok() else {
             continue;
         };
         let Some((spk_id, _)) = initial_spk_and_digest(&wire) else {
@@ -218,7 +217,7 @@ pub(super) fn prune_carried_timestamps_for_contacts<'a>(
     let mut active_spks: HashSet<PrekeyId> = HashSet::new();
     for contact in contacts {
         for bytes in &contact.state.pending_carried_initials {
-            if let Some(wire) = session::protocol::mailbox_v3::decode_carried_initial(bytes)
+            if let Some(wire) = Incoming::decode(bytes.as_slice()).ok()
                 && let Some((spk_id, _)) = initial_spk_and_digest(&wire)
             {
                 active_spks.insert(spk_id);
@@ -270,7 +269,7 @@ pub(super) fn preserved_deferred_prekeys<V: VaultStore>(
 
     for contact in &inner.contacts {
         for bytes in &contact.state.pending_carried_initials {
-            if let Some(wire) = session::protocol::mailbox_v3::decode_carried_initial(bytes)
+            if let Some(wire) = Incoming::decode(bytes.as_slice()).ok()
                 && let Some((spk_id, digest)) = initial_spk_and_digest(&wire)
             {
                 let within_window = inner
@@ -334,7 +333,7 @@ pub(super) fn prune_invalid_inbox_acks(pending: &mut Vec<u64>) -> usize {
     before - pending.len()
 }
 
-/// Outcome of the lock-free 3-phase `accept_one_initial_v3` pipeline for one `InitialMessageV3`.
+/// Outcome of the lock-free 3-phase `accept_one_initial_v3` pipeline for one `InitialBodyV3`.
 enum AcceptOneOutcome {
     /// Accepted, committed into `inner`, and ready to be saved + ACKed.
     Accepted,
@@ -373,8 +372,11 @@ impl<V: VaultStore> Inner<V> {
         Ok(())
     }
 
-    /// Record OPK consumption or SPK-only fallback probing for an accepted `InitialMessageV3`.
+    /// Record OPK consumption or SPK-only fallback probing for an accepted `InitialBodyV3`.
     fn note_accepted_initial_opk(&mut self, wire: &Incoming) {
+        let Ok(wire) = wire.checked_body() else {
+            return;
+        };
         const MAX_TRACKED_OPK_CLAIMS: usize = 1024;
         let current_spk = self.client.current_spk_id();
         let on_current_spk = current_spk
@@ -605,7 +607,7 @@ impl<V: VaultStore> Engine<V> {
     }
 
     /// Unified lock-free 3-phase initial receive pipeline (standalone inbox, deferred inbox, or
-    /// carried mailbox `InitialMessageV3`):
+    /// carried mailbox `InitialBodyV3`):
     ///
     /// 1. Under `self.inner`: `begin_accept_initial_v3` (zero mutations; OPK unconsumed).
     /// 2. Outside ALL locks: `fetch_and_verify_sender_cert_v3` (all 6 §5.2 checks).
@@ -1387,7 +1389,7 @@ impl<V: VaultStore> Engine<V> {
         Ok(grant_peers)
     }
 
-    /// Lock-free join of carried `InitialMessageV3`s queued on `peer`. Releases `self.inner`
+    /// Lock-free join of carried `InitialBodyV3`s queued on `peer`. Releases `self.inner`
     /// while verifying sender certificates via `GetManifestV3` so no lock is ever held across I/O.
     pub(super) async fn join_carried(
         &self,
@@ -1416,7 +1418,7 @@ impl<V: VaultStore> Engine<V> {
         let mut remaining: Vec<Vec<u8>> = Vec::new();
 
         for raw in carried_bytes {
-            let Some(wire) = session::protocol::mailbox_v3::decode_carried_initial(&raw) else {
+            let Some(wire) = Incoming::decode(raw.as_slice()).ok() else {
                 batch.dirty = true;
                 continue;
             };
@@ -2311,7 +2313,7 @@ impl<V: VaultStore> Engine<V> {
     /// Start a new Pure-PQC v3 chat with the peer identified by 64-byte root public key `key`
     /// (86-char unpadded base64url).
     ///
-    /// Enforces `< 31 days` operational cert runway before originating `InitialMessageV3`
+    /// Enforces `< 31 days` operational cert runway before originating `InitialBodyV3`
     /// (§3.3 / §5.2), releases `self.inner` across all network RPCs, and persists the newly
     /// established session to Vault v4 BEFORE transmitting.
     pub async fn start_chat(
@@ -2369,7 +2371,7 @@ impl<V: VaultStore> Engine<V> {
         drop(guard);
 
         // §3.3 / §5.2: Force operational signing key renewal when `< 31 days` runway remains
-        // strictly BEFORE claiming a bundle or originating a new `InitialMessageV3`.
+        // strictly BEFORE claiming a bundle or originating a new `InitialBodyV3`.
         if let Err(err) = self.ensure_cert_runway_for_initial(vgen).await {
             if !self.is_live(vgen) || self.is_submission_cancelled(submission_id) {
                 return Err(StartChatError::Cancelled);

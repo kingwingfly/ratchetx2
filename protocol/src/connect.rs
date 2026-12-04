@@ -32,10 +32,10 @@ use crate::{
     handshake_v3::{
         AckInitialMessagesV3Request, AckInitialMessagesV3Response, ClaimBundleV3Request,
         ClaimBundleV3Response, ErrorDetail, ErrorReason, GetManifestV3Request,
-        GetManifestV3Response, GetServerInfoV3Request, GetServerInfoV3Response,
-        ListInitialMessagesV3Request, ListInitialMessagesV3Response, LocalHandshakeV3,
-        PublishV3Request, PublishV3Response, RefillPrekeysV3Request, RefillPrekeysV3Response,
-        SendInitialV3Request, SendInitialV3Response,
+        GetManifestV3Response, GetOwnStateV3Request, GetOwnStateV3Response, GetServerInfoV3Request,
+        GetServerInfoV3Response, ListInitialMessagesV3Request, ListInitialMessagesV3Response,
+        LocalHandshakeV3, PublishV3Request, PublishV3Response, RefillPrekeysV3Request,
+        RefillPrekeysV3Response, SendInitialV3Request, SendInitialV3Response,
     },
     limits,
     mailbox_v3::{
@@ -133,6 +133,8 @@ define_procedures! {
         GetManifestV3 => "/handshake.v3.HandshakeService/GetManifestV3",
         /// [`LocalHandshakeV3::claim_bundle_v3`].
         ClaimBundleV3 => "/handshake.v3.HandshakeService/ClaimBundleV3",
+        /// [`LocalHandshakeV3::get_own_state_v3`].
+        GetOwnStateV3 => "/handshake.v3.HandshakeService/GetOwnStateV3",
         /// [`LocalHandshakeV3::list_initial_messages_v3`].
         ListInitialMessagesV3 => "/handshake.v3.HandshakeService/ListInitialMessagesV3",
         /// [`LocalHandshakeV3::ack_initial_messages_v3`].
@@ -163,6 +165,7 @@ impl ProcedureV3 {
             Self::GetServerInfoV3 => limits::GET_SERVER_INFO_V3_MAX_BODY,
             Self::GetManifestV3 => limits::GET_MANIFEST_V3_MAX_BODY,
             Self::ClaimBundleV3 => limits::CLAIM_BUNDLE_V3_MAX_BODY,
+            Self::GetOwnStateV3 => limits::GET_OWN_STATE_V3_MAX_BODY,
             Self::ListInitialMessagesV3 => limits::LIST_INITIAL_MESSAGES_V3_MAX_BODY,
             Self::AckInitialMessagesV3 => limits::ACK_INITIAL_MESSAGES_V3_MAX_BODY,
             Self::SendInitialV3 => limits::SEND_INITIAL_V3_MAX_BODY,
@@ -180,7 +183,8 @@ impl ProcedureV3 {
     pub const fn is_signed(self) -> bool {
         matches!(
             self,
-            Self::ListInitialMessagesV3
+            Self::GetOwnStateV3
+                | Self::ListInitialMessagesV3
                 | Self::AckInitialMessagesV3
                 | Self::PublishV3
                 | Self::RefillPrekeysV3
@@ -291,6 +295,9 @@ pub async fn handle_v3(
         }
         ProcedureV3::ClaimBundleV3 => {
             reply(decode(body).map(|r| handshake.claim_bundle_v3(r))).await
+        }
+        ProcedureV3::GetOwnStateV3 => {
+            reply(decode(body).map(|r| handshake.get_own_state_v3(r))).await
         }
         ProcedureV3::ListInitialMessagesV3 => {
             reply(decode(body).map(|r| handshake.list_initial_messages_v3(r))).await
@@ -465,6 +472,12 @@ impl<P: LocalPost> LocalHandshakeV3 for ConnectClient<P> {
         self.call(ProcedureV3::GetServerInfoV3, request).await
     }
 
+    async fn get_own_state_v3(
+        &self,
+        request: GetOwnStateV3Request,
+    ) -> Result<GetOwnStateV3Response> {
+        self.call(ProcedureV3::GetOwnStateV3, request).await
+    }
     async fn get_manifest_v3(
         &self,
         request: GetManifestV3Request,
@@ -945,7 +958,7 @@ mod test {
 
     #[test]
     fn v3_paths_follow_the_compiled_services() {
-        assert_eq!(ProcedureV3::ALL.len(), 13);
+        assert_eq!(ProcedureV3::ALL.len(), 14);
         let services = descriptor_paths(&["proto/handshake_v3.proto", "proto/mailbox_v3.proto"]);
         let mut paths = ProcedureV3::ALL.map(|procedure| procedure.path().to_string());
         paths.sort();
@@ -973,6 +986,7 @@ mod test {
             (GetServerInfoV3, K),
             (GetManifestV3, 4 * K),
             (ClaimBundleV3, 4 * K),
+            (GetOwnStateV3, 12 * K),
             (ListInitialMessagesV3, 12 * K),
             (AckInitialMessagesV3, 16 * K),
             (SendInitialV3, 32 * K),
@@ -1019,8 +1033,14 @@ mod test {
 
         use crate::{handshake_v3::HandshakeV3Server, mailbox_v3::MailboxV3Server};
 
-        let handshake = HandshakeV3Server::new(MemoryStore::default(), "connect.test");
-        let mailbox = MailboxV3Server::new(MemoryStore::default(), "connect.test");
+        let handshake = HandshakeV3Server::new(
+            MemoryStore::default(),
+            crate::NormalizedAudience::parse("connect.test").unwrap(),
+        );
+        let mailbox = MailboxV3Server::new(
+            MemoryStore::default(),
+            crate::NormalizedAudience::parse("connect.test").unwrap(),
+        );
         let response = handle_v3(
             &handshake,
             &mailbox,

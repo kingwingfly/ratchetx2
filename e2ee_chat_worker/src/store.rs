@@ -126,8 +126,14 @@ impl LocalHandshakeStoreV3 for Store {
         }
         let account_id = record.cert.account_id();
         map_reply(
-            self.identity(&account_id, rpc::PublishV3 { record, now_ms })
-                .await?,
+            self.identity(
+                &account_id,
+                rpc::PublishV3 {
+                    record: Box::new(record),
+                    now_ms,
+                },
+            )
+            .await?,
         )
     }
 
@@ -148,6 +154,23 @@ impl LocalHandshakeStoreV3 for Store {
         )
     }
 
+    async fn get_own_state_v3(
+        &self,
+        account_id: &AccountId,
+        cert_seq: u64,
+        operation_id: Option<[u8; 16]>,
+    ) -> Result<storage::owner::OwnerSnapshot> {
+        map_reply(
+            self.identity(
+                account_id,
+                rpc::GetOwnStateV3 {
+                    cert_seq,
+                    operation_id,
+                },
+            )
+            .await?,
+        )
+    }
     async fn get_identity_cert(
         &self,
         account_id: &AccountId,
@@ -205,7 +228,7 @@ impl LocalHandshakeStoreV3 for Store {
             self.identity(
                 &recipient,
                 rpc::StoreInitialV3 {
-                    message: initial_message,
+                    message: Box::new(initial_message),
                     limit: limit as u64,
                     now_ms,
                 },

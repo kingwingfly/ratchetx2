@@ -21,10 +21,28 @@ fn total_live_opks(batches: &BTreeMap<u64, ValidatedBatch>) -> usize {
     batches.values().map(|b| b.remaining_leaves.len()).sum()
 }
 
+fn owner_refs(a: &AccountState) -> Result<crate::owner::OwnerSnapshot> {
+    crate::owner::OwnerSnapshot::from_active(
+        &a.cert.cert,
+        &a.manifest,
+        a.cert.max_batch_id,
+        a.cert.revoked_before_seq,
+        a.cert.notify_key_gen,
+        a.cert.notify_key.as_slice(),
+    )
+}
+
 impl HandshakeStoreV3 for MemoryStore {
     async fn publish_v3(&self, record: PublishV3Record, now_ms: u64) -> Result<PublishV3Status> {
         let account_id = record.manifest.account_id;
         let mut inner = self.inner.lock();
+        let stamp = record.mutation.clone();
+        if let Some(a) = inner.accounts.get(&account_id)
+            && record.cert.cert_seq() >= a.cert.cert_seq
+            && let Some(r) = a.receipts.get(&stamp.operation_id)
+        {
+            return stamp.replay(r.clone()).map(PublishV3Status::Stored);
+        }
         let base = inner.accounts.get(&account_id).map(|a| PublishBase {
             cert: &a.cert.cert,
             manifest_seq: a.manifest.manifest_seq,
@@ -49,7 +67,7 @@ impl HandshakeStoreV3 for MemoryStore {
             Ok(p) => p,
             Err(status) => return Ok(status),
         };
-        let status = plan.status();
+        let receipt = plan.receipt(&stamp)?;
         let cert = AccountCertState {
             root_pk: plan.cert.root_pk(),
             cert_seq: plan.cert.cert_seq(),
@@ -117,6 +135,7 @@ impl HandshakeStoreV3 for MemoryStore {
             inner.accounts.insert(
                 account_id,
                 AccountState {
+                    receipts: BTreeMap::new(),
                     cert,
                     manifest: plan.manifest,
                     spk,
@@ -128,7 +147,13 @@ impl HandshakeStoreV3 for MemoryStore {
                 },
             );
         }
-        Ok(status)
+        inner
+            .accounts
+            .get_mut(&account_id)
+            .expect("published account")
+            .receipts
+            .insert(stamp.operation_id, receipt.clone());
+        Ok(PublishV3Status::Stored(Box::new(receipt)))
     }
 
     async fn refill_prekeys_v3(
@@ -144,6 +169,13 @@ impl HandshakeStoreV3 for MemoryStore {
         let Some(a) = inner.accounts.get_mut(&record.account_id) else {
             return Ok(RefillV3Status::NotFound);
         };
+        if record.cert_seq != a.cert.cert_seq {
+            return Ok(RefillV3Status::StaleCertSeq);
+        }
+        let stamp = record.mutation.clone();
+        if let Some(r) = a.receipts.get(&stamp.operation_id) {
+            return stamp.replay(r.clone()).map(RefillV3Status::Stored);
+        }
         let live = a
             .opk_batches
             .values()
@@ -152,9 +184,12 @@ impl HandshakeStoreV3 for MemoryStore {
             .collect::<Result<BTreeSet<_>>>()?;
         match rules::refill(
             record,
-            a.cert.cert_seq,
+            &crate::owner::OwnerBase::active(
+                a.cert.cert_seq,
+                a.manifest.manifest_seq,
+                a.cert.max_batch_id,
+            ),
             a.spk.generation,
-            a.cert.max_batch_id,
             &a.spk.spk_ek,
             a.opk_batches.len(),
             &live,
@@ -162,14 +197,45 @@ impl HandshakeStoreV3 for MemoryStore {
             Ok(batch) => {
                 a.cert.max_batch_id = batch.batch_id;
                 let remaining_opks = live.len() + batch.remaining_leaves.len();
+                let receipt = owner_refs(a)?.receipt_for(
+                    &stamp,
+                    Some(batch.descriptor().into()),
+                    remaining_opks as u32,
+                    a.opk_batches.len() as u32 + 1,
+                );
                 a.opk_batches.insert(batch.batch_id, batch);
-                Ok(RefillV3Status::Stored {
-                    remaining_opks,
-                    live_batches: a.opk_batches.len(),
-                })
+                a.receipts.insert(stamp.operation_id, receipt.clone());
+                Ok(RefillV3Status::Stored(Box::new(receipt)))
             }
             Err(status) => Ok(status),
         }
+    }
+
+    async fn get_own_state_v3(
+        &self,
+        account_id: &AccountId,
+        cert_seq: u64,
+        operation_id: Option<[u8; 16]>,
+    ) -> Result<crate::owner::OwnerSnapshot> {
+        let inner = self.inner.lock();
+        let a = inner.accounts.get(account_id).ok_or(ErrorKind::NotFound)?;
+        if cert_seq != a.cert.cert_seq {
+            return Err(ErrorKind::StaleCertSeq.into());
+        }
+        let mut snapshot = owner_refs(a)?;
+        snapshot.receipt = operation_id.and_then(|id| a.receipts.get(&id).cloned());
+        snapshot.batches = a
+            .opk_batches
+            .values()
+            .map(|b| crate::owner::LiveBatch {
+                descriptor: Some(b.descriptor().into()),
+                remaining_leaves: b
+                    .remaining_leaves
+                    .keys()
+                    .fold(0, |mask, index| mask | (1u64 << index)),
+            })
+            .collect();
+        Ok(snapshot)
     }
 
     async fn get_identity_cert(
@@ -413,6 +479,7 @@ impl HandshakeStoreV3 for MemoryStore {
         inbox.next_id = next_id;
         initial_message.id = next_id;
         initial_message.enqueued_at = now_ms;
+        initial_message.byte_len = initial_message.listed_len(next_id, now_ms);
         inbox.initial_messages.push(InboxEntry {
             listed: false,
             payload_hash,
@@ -450,10 +517,10 @@ impl HandshakeStoreV3 for MemoryStore {
         // Select rows strictly within `min(max_bytes, 1 MiB)` BEFORE marking `listed = true`.
         let mut selected_count = 0usize;
         let mut used_bytes = 0usize;
-        for entry in remaining.iter() {
+        for (index, entry) in remaining.iter().enumerate() {
             let entry_bytes = entry.message.byte_len as usize;
             if let Some(next_bytes) = used_bytes.checked_add(entry_bytes)
-                && next_bytes <= budget
+                && next_bytes + 2 * usize::from(index + 1 < remaining.len()) <= budget
             {
                 used_bytes = next_bytes;
                 selected_count += 1;
@@ -469,7 +536,16 @@ impl HandshakeStoreV3 for MemoryStore {
             messages.push(entry.message.clone());
         }
 
-        Ok(InitialMessagePageV3 { messages, has_more })
+        let required_bytes = if has_more && messages.is_empty() {
+            remaining[0].message.byte_len + 2 * u32::from(remaining.len() > 1)
+        } else {
+            0
+        };
+        Ok(InitialMessagePageV3 {
+            messages,
+            has_more,
+            required_bytes,
+        })
     }
 
     async fn ack_initial_messages_v3(

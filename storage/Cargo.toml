@@ -8,7 +8,12 @@ repository.workspace = true
 description = "Typed Pure-PQC v3 storage for the handshake, mailbox, notification, and attachment servers, with pluggable backends."
 publish = false
 
+[build-dependencies]
+prost-build.workspace = true
+protox.workspace = true
+
 [dependencies]
+prost.workspace = true
 bytes.workspace = true
 parking_lot = { version = "0.13", optional = true }
 pq_identity = { path = "../pq_identity" }

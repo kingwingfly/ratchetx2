@@ -241,10 +241,10 @@ pub fn verify_signed<R: SignedRequest>(
         return Err(ErrorKind::InvalidSignature.into());
     }
     check_recent(request.signed_timestamp(), now)?;
-    active.check_live(now)?;
     if request.signed_cert_seq() != active.cert_seq {
         return Err(ErrorKind::StaleCertSeq.into());
     }
+    active.check_live(now)?;
     let input = request.signing_input()?;
     active
         .op_pk

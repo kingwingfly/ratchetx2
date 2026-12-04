@@ -10,7 +10,7 @@ syntax = "proto3";
 // || <operation fields>`.
 package mailbox.v3;
 
-import "handshake_v3.proto";
+import "initial.proto";
 import "party.proto";
 
 // Append a message to a recipient's unified queue, authorized by a deniable write token.
@@ -20,7 +20,7 @@ message PushV3Request {
   // Encrypted ratchet message (header <= 8 KiB; header + content <= 64 KiB).
   party.v3.EncryptedMessage message = 2;
   // Optional carried initial message (id = 0, enqueued_at = 0; encoded <= 24 KiB).
-  handshake.v3.InitialMessageV3 initial_message = 3;
+  handshake.v3.InitialBodyV3 initial_message = 3;
   // Optional 16-byte idempotency ID scoped to (token_hash, client_message_id).
   bytes client_message_id = 4;
   // Mandatory 32-byte write token.
@@ -42,7 +42,9 @@ message EnvelopeV3 {
   // Encrypted ratchet message.
   party.v3.EncryptedMessage message = 3;
   // Optional carried initial message, with its relay-assigned enqueued_at.
-  handshake.v3.InitialMessageV3 initial_message = 4;
+  handshake.v3.InitialBodyV3 initial_message = 4;
+  // Trusted relay insertion time.
+  uint64 enqueued_at = 5;
 }
 
 // Recipient-signed fetch with an optional piggybacked prefix ACK

@@ -144,6 +144,7 @@ pub(crate) fn test_initial_publish(
     let spk = test_spk(1, 0x21, 0x31);
     let manifest = test_manifest(account_id, 1, 1, &spk, now_ms, 0x41);
     PublishV3Record {
+        mutation: crate::testing::test_mutation(0, 0, 0),
         cert,
         manifest,
         spk_update: SpkPublishV3::Install {
@@ -184,5 +185,25 @@ pub(crate) fn test_initial_message(
         first_header: Bytes::from(vec![tag.wrapping_add(3); 64]),
         first_content: Bytes::from(vec![tag.wrapping_add(4); content_len]),
         byte_len: 0,
+    }
+}
+
+/// Construct a distinct logical operation for a storage conformance command.
+pub fn test_mutation(
+    cert_seq: u64,
+    manifest_seq: u64,
+    max_batch_id: u64,
+) -> crate::owner::MutationStamp {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(1);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    crate::owner::MutationStamp {
+        operation_id: u128::from(n).to_be_bytes(),
+        effect_digest: [n as u8; 64],
+        expected_base: if cert_seq == 0 {
+            crate::owner::OwnerBase::genesis()
+        } else {
+            crate::owner::OwnerBase::active(cert_seq, manifest_seq, max_batch_id)
+        },
     }
 }

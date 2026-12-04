@@ -16,6 +16,7 @@ mod conformance_pqc;
 mod objects;
 mod store;
 
+use protocol::NormalizedAudience;
 use std::{cell::Cell, time::Duration};
 
 use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
@@ -186,7 +187,8 @@ fn extract_route_account_id(method: ConnectV3Method, body: &[u8]) -> Option<Acco
         | ConnectV3Method::ClaimBundleV3
         | ConnectV3Method::SendInitialV3
         | ConnectV3Method::PushV3 => RouteTag1Account::decode(body).ok()?.account_id,
-        ConnectV3Method::ListInitialMessagesV3
+        ConnectV3Method::GetOwnStateV3
+        | ConnectV3Method::ListInitialMessagesV3
         | ConnectV3Method::AckInitialMessagesV3
         | ConnectV3Method::PublishV3
         | ConnectV3Method::RefillPrekeysV3
@@ -246,7 +248,7 @@ impl Procedure for ProcedureV3 {
                 ));
             }
             let reply = GetServerInfoV3Response {
-                server_id,
+                server_id: server_id.into_string(),
                 protocol_version: PROTOCOL_VERSION,
                 server_time: Date::now().as_millis(),
             };
@@ -500,14 +502,17 @@ fn respond(response: connect::Response) -> Result<Response> {
 }
 
 /// The configured relay audience, falling back to the request's origin.
-pub(crate) fn server_id(env: &Env, request: &Request) -> Result<String> {
+pub(crate) fn server_id(env: &Env, request: &Request) -> Result<NormalizedAudience> {
     let configured = env.var("SERVER_ID").ok().map(|v| v.to_string());
     normalize_server_id(configured.as_deref(), &request.url()?)
 }
 
-fn normalize_server_id(configured: Option<&str>, request_url: &worker::Url) -> Result<String> {
+fn normalize_server_id(
+    configured: Option<&str>,
+    request_url: &worker::Url,
+) -> Result<NormalizedAudience> {
     if let Some(id) = configured.map(str::trim).filter(|id| !id.is_empty()) {
-        return protocol::normalize_audience(id)
+        return NormalizedAudience::parse(id)
             .map_err(|_| worker::Error::RustError("invalid SERVER_ID".into()));
     }
     if !matches!(request_url.scheme(), "http" | "https" | "ws" | "wss")
@@ -518,22 +523,8 @@ fn normalize_server_id(configured: Option<&str>, request_url: &worker::Url) -> R
             "invalid request URL audience".into(),
         ));
     }
-    protocol::normalize_audience(&request_url.origin().ascii_serialization())
+    NormalizedAudience::parse(&request_url.origin().ascii_serialization())
         .map_err(|_| worker::Error::RustError("invalid request URL audience".into()))
-}
-
-/// Keep a canonical authority unambiguous when the subscription verifier normalizes it again.
-/// A bare authority would lose an explicit HTTP port 443 or HTTPS port 80.
-pub(crate) fn subscribe_audience(authority: String) -> String {
-    if authority.contains("://") {
-        authority
-    } else if authority.ends_with(":443") {
-        format!("http://{authority}")
-    } else if authority.ends_with(":80") {
-        format!("https://{authority}")
-    } else {
-        authority
-    }
 }
 
 /// Parsed v3 WebSocket subscription header: clean negotiated subprotocol token, decoded
@@ -744,7 +735,7 @@ async fn subscribe(request: Request, env: &Env) -> Result<Response> {
         return with_security_headers(Response::error("malformed subscription", 400)?);
     }
     let expected_authority = server_id(env, &request)?;
-    if sub.audience != expected_authority {
+    if sub.audience != expected_authority.as_str() {
         return with_security_headers(Response::error("invalid subscription", 401)?);
     }
     let now_ms = Date::now().as_millis();
@@ -770,7 +761,7 @@ async fn subscribe(request: Request, env: &Env) -> Result<Response> {
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str())),
         &account_id,
-        &expected_authority,
+        expected_authority.as_str(),
         parsed.selected_protocol,
         &parsed.canonical_b64,
         auth_info.map(|(claims, _)| claims.expires),
@@ -975,7 +966,7 @@ pub(crate) mod tests {
                 Some(Route::Attachment(procedure))
             );
         }
-        assert_eq!(ProcedureV3::ALL.len(), 13);
+        assert_eq!(ProcedureV3::ALL.len(), 14);
         for procedure in ProcedureV3::ALL {
             assert_eq!(resolve_route(procedure.path()), Some(Route::V3(procedure)));
         }
@@ -1389,15 +1380,22 @@ pub(crate) mod tests {
             ("ws://Example.com:80", "example.com"),
         ] {
             assert_eq!(
-                normalize_server_id(Some("  "), &Url::parse(url).unwrap()).unwrap(),
+                normalize_server_id(Some("  "), &Url::parse(url).unwrap())
+                    .unwrap()
+                    .as_str(),
                 expected
             );
             let other = Url::parse("https://other.example").unwrap();
-            assert_eq!(normalize_server_id(Some(url), &other).unwrap(), expected);
+            assert_eq!(
+                normalize_server_id(Some(url), &other).unwrap().as_str(),
+                expected
+            );
         }
         let other = Url::parse("https://other.example").unwrap();
         assert_eq!(
-            normalize_server_id(Some(" BÜCHER.example:443 "), &other).unwrap(),
+            normalize_server_id(Some(" BÜCHER.example:443 "), &other)
+                .unwrap()
+                .as_str(),
             "xn--bcher-kva.example"
         );
         assert!(normalize_server_id(Some("https://user@relay.example"), &other).is_err());
@@ -1421,10 +1419,9 @@ pub(crate) mod tests {
             let url_aud = NormalizedAudience::parse(url).unwrap();
             let signed = SubscribeRequest::sign(&notify_key, 1, &acct, &url_aud, now).unwrap();
             let authority = normalize_server_id(None, &Url::parse(url).unwrap()).unwrap();
-            let verify_aud =
-                NormalizedAudience::parse(&subscribe_audience(authority.clone())).unwrap();
+            let verify_aud = NormalizedAudience::from_authority(authority.as_str()).unwrap();
             assert!(signed.verify(&notify_key, 1, &verify_aud, now).is_ok());
-            assert_eq!(signed.audience, authority);
+            assert_eq!(signed.audience, authority.as_str());
             assert!(plain_host.verify(&notify_key, 1, &verify_aud, now).is_err());
         }
     }

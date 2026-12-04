@@ -6,6 +6,7 @@
 //! certificates, `ML-DSA-87` signed requests/manifests/prekeys, `ML-KEM-1024` SPK/OPK Merkle
 //! batches, and `HMAC-SHA512` WebSocket subscriptions without any TypeScript crypto or ECC code.
 
+use protocol::handshake_v3::{OwnerBase, new_operation_id};
 use std::{cell::RefCell, collections::HashMap};
 
 use base64::{Engine, prelude::BASE64_STANDARD};
@@ -20,7 +21,7 @@ use protocol::{
     auth::AuthContext,
     handshake_v3::{
         AckInitialMessagesV3Request, CapabilityManifestV3, ClaimBundleV3Response,
-        DelegationCert as ProtoDelegationCert, GetManifestV3Response, InitialMessageV3,
+        DelegationCert as ProtoDelegationCert, GetManifestV3Response, InitialBodyV3,
         ListInitialMessagesV3Request, OpkBatchResignatureV3, PublishV3Request,
         RefillPrekeysV3Request, SendInitialV3Request, SpkInstallV3, SpkResignV3,
         publish_v3_request::SpkUpdate,
@@ -134,6 +135,7 @@ enum PqcAction {
         token_hex: String,
     },
     SignPublishV3 {
+        expected_base: OwnerBase,
         root_seed: u32,
         op_seed: u32,
         cert_seq: u64,
@@ -163,6 +165,7 @@ enum PqcAction {
         sign_with_op_seed: Option<u32>,
     },
     SignRefillPrekeysV3 {
+        expected_base: OwnerBase,
         root_seed: u32,
         op_seed: u32,
         cert_seq: u64,
@@ -171,6 +174,14 @@ enum PqcAction {
         generation: u64,
         batch_id: u64,
         opk_count: usize,
+    },
+    SignGetOwnStateV3 {
+        root_seed: u32,
+        op_seed: u32,
+        cert_seq: u64,
+        audience: String,
+        timestamp: u64,
+        operation_id: Option<String>,
     },
     SignListInitialV3 {
         root_seed: u32,
@@ -322,6 +333,7 @@ fn dispatch_action(action: PqcAction) -> std::result::Result<serde_json::Value, 
             }))
         }
         PqcAction::SignPublishV3 {
+            expected_base,
             root_seed,
             op_seed,
             cert_seq,
@@ -453,6 +465,8 @@ fn dispatch_action(action: PqcAction) -> std::result::Result<serde_json::Value, 
                 spk_update,
                 compromise_revoke,
                 &notify_key,
+                new_operation_id().map_err(|e| e.to_string())?,
+                expected_base,
             )
             .map_err(|e| format!("PublishV3Request::sign: {e}"))?;
             let proto_cert: ProtoDelegationCert = (&cert).into();
@@ -468,6 +482,7 @@ fn dispatch_action(action: PqcAction) -> std::result::Result<serde_json::Value, 
             }))
         }
         PqcAction::SignRefillPrekeysV3 {
+            expected_base,
             root_seed,
             op_seed,
             cert_seq,
@@ -491,14 +506,38 @@ fn dispatch_action(action: PqcAction) -> std::result::Result<serde_json::Value, 
             let batch = prekeys
                 .add_opk_batch(&account_id, &signer, opk_count)
                 .map_err(|e| format!("add_opk_batch: {e}"))?;
-            let request = RefillPrekeysV3Request::sign(&signer, &auth, (&batch).into())
-                .map_err(|e| format!("RefillPrekeysV3Request::sign: {e}"))?;
+            let request = RefillPrekeysV3Request::sign(
+                &signer,
+                &auth,
+                (&batch).into(),
+                new_operation_id().map_err(|e| e.to_string())?,
+                expected_base,
+            )
+            .map_err(|e| format!("RefillPrekeysV3Request::sign: {e}"))?;
             Ok(serde_json::json!({
                 "request_b64": b64_encode(&request.encode_to_vec()),
                 "batch_id": batch.batch_id,
                 "leaf_count": batch.leaf_count,
                 "merkle_root_hex": crate::hex(&batch.merkle_root),
             }))
+        }
+        PqcAction::SignGetOwnStateV3 {
+            root_seed,
+            op_seed,
+            cert_seq,
+            audience,
+            timestamp,
+            operation_id,
+        } => {
+            let (_, auth) = make_auth(root_seed, cert_seq, &audience, timestamp)?;
+            let id = operation_id
+                .as_deref()
+                .map(decode_hex_arr::<16>)
+                .transpose()?;
+            let req =
+                protocol::handshake_v3::GetOwnStateV3Request::sign(&op_key(op_seed), &auth, id)
+                    .map_err(|e| e.to_string())?;
+            Ok(serde_json::json!({"request_b64":b64_encode(&req.encode_to_vec())}))
         }
         PqcAction::SignListInitialV3 {
             root_seed,
@@ -673,9 +712,7 @@ fn dispatch_action(action: PqcAction) -> std::result::Result<serde_json::Value, 
             if pad_content_bytes > first_content.len() {
                 first_content.resize(pad_content_bytes, seed_byte.wrapping_add(5));
             }
-            let initial = InitialMessageV3 {
-                id: 0,
-                enqueued_at: 0,
+            let initial = InitialBodyV3 {
                 version: PROTOCOL_VERSION,
                 sender_account_id: Bytes::copy_from_slice(sender_id.as_bytes()),
                 manifest_digest: Bytes::copy_from_slice(&manifest_digest),

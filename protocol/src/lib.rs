@@ -22,7 +22,12 @@ pub use error::{Error, ErrorKind, Result};
 pub use pq_identity::{self, AccountId};
 pub use zeroize::Zeroizing;
 
-/// Prost's generated `mailbox.v3` code references `super::super::handshake::v3::InitialMessageV3`.
+/// Prost's generated `mailbox.v3` code references `super::super::handshake::v3::InitialBodyV3`.
+mod owner {
+    pub(crate) mod v3 {
+        pub use storage::owner::OwnerBase;
+    }
+}
 mod handshake {
     pub(crate) mod v3 {
         pub use crate::handshake_v3::proto::*;
@@ -51,12 +56,29 @@ const _: () = assert!(MAX_SAFE_INTEGER == pq_identity::MAX_SAFE_INTEGER);
 /// Keep this value when signing or verifying multiple requests for the same relay. For
 /// example, `http://relay.example:443` retains its port after the scheme is removed.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(
+    any(feature = "serde", feature = "connect"),
+    derive(serde::Serialize, serde::Deserialize),
+    serde(try_from = "String", into = "String")
+)]
 pub struct NormalizedAudience(String);
 
 impl NormalizedAudience {
     /// Parse a configured host or HTTP(S) / WS(S) URL using [`normalize_audience`].
     pub fn parse(raw: &str) -> Result<Self> {
         normalize_audience(raw).map(Self)
+    }
+
+    /// Decode an already canonical `host[:port]`. An explicit port is part of the identity.
+    pub fn from_authority(raw: &str) -> Result<Self> {
+        if raw.is_empty() || raw.contains(['/', '?', '#', '@']) || raw.trim() != raw {
+            return Err(ErrorKind::Malformed.into());
+        }
+        let normalized = canonical_authority(raw, Some(0), true)?;
+        if normalized != raw {
+            return Err(ErrorKind::Malformed.into());
+        }
+        Ok(Self(normalized))
     }
 
     /// Borrow the canonical audience used in signed requests.
@@ -102,7 +124,7 @@ impl TryFrom<String> for NormalizedAudience {
     type Error = Error;
 
     fn try_from(raw: String) -> Result<Self> {
-        Self::parse(&raw)
+        Self::from_authority(&raw)
     }
 }
 
@@ -139,6 +161,13 @@ pub fn normalize_audience(raw: &str) -> Result<String> {
         None => (trimmed, None),
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    canonical_authority(authority, default_port, false)
+}
+fn canonical_authority(
+    authority: &str,
+    default_port: Option<u16>,
+    preserve_port: bool,
+) -> Result<String> {
     // A bracketed IPv6 host ends in ']' unless a port follows it.
     let (host, port) = match authority.rsplit_once(':') {
         Some((host, port)) if !authority.ends_with(']') => (host, port),
@@ -152,7 +181,9 @@ pub fn normalize_audience(raw: &str) -> Result<String> {
             return Err(ErrorKind::Malformed.into());
         }
         let port: u16 = port.parse().map_err(|_| ErrorKind::Malformed)?;
-        if Some(port) == default_port || (default_port.is_none() && matches!(port, 80 | 443)) {
+        if !preserve_port
+            && (Some(port) == default_port || (default_port.is_none() && matches!(port, 80 | 443)))
+        {
             host.to_string()
         } else {
             format!("{host}:{port}")
@@ -218,7 +249,7 @@ pub(crate) fn try_random<const N: usize>() -> Result<[u8; N]> {
 /// Verifies that an incoming `actual` audience string is non-empty, within
 /// [`MAX_AUDIENCE_LENGTH`], and matches the canonicalized `expected_audience`.
 pub(crate) fn verify_audience(actual: &str, expected_audience: &str) -> Result<()> {
-    let expected = NormalizedAudience::parse(expected_audience)?;
+    let expected = NormalizedAudience::from_authority(expected_audience)?;
     if actual.is_empty() || actual.len() > MAX_AUDIENCE_LENGTH {
         return Err(ErrorKind::Malformed.into());
     }

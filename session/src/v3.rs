@@ -14,9 +14,9 @@ use protocol::{
     auth::AuthContext,
     handshake_v3::{
         AckInitialMessagesV3Request, CapabilityManifestV3, ClaimBundleV3Request,
-        GetManifestV3Request, GetServerInfoV3Request, GetServerInfoV3Response, InitialMessageV3,
-        ListInitialMessagesV3Request, ListInitialMessagesV3Response, LocalHandshakeV3,
-        SendInitialV3Request, SendInitialV3Response,
+        GetManifestV3Request, GetServerInfoV3Request, GetServerInfoV3Response, InitialBodyV3,
+        ListInitialMessagesV3Request, ListInitialMessagesV3Response, ListedInitialV3,
+        LocalHandshakeV3, SendInitialV3Request, SendInitialV3Response,
     },
     limits::MAX_ACK_INITIAL_IDS,
     mailbox_v3::{
@@ -107,7 +107,7 @@ pub struct PreparedInitiateV3<M> {
     /// Newly established pure-PQC v3 session (Turn-1 message #0 already consumed by the initial
     /// message; next `Session::encrypt` emits Turn-1 message #1).
     pub session: Session<M>,
-    /// `SendInitialV3Request` carrying `InitialMessageV3` (~10–18 KB, NO inline `cert_A`).
+    /// `SendInitialV3Request` carrying `InitialBodyV3` (~10–18 KB, NO inline `cert_A`).
     pub request: SendInitialV3Request,
     /// Deterministic 32-byte `handshake_id` for retries, tombstones, and tie-breaking.
     pub handshake_id: [u8; HANDSHAKE_ID_LENGTH],
@@ -119,11 +119,11 @@ pub struct PreparedInitiateV3<M> {
 /// Result of [`Client::begin_accept_initial_v3`] (Step 1 of unified provisional initial receive).
 #[derive(Debug)]
 pub enum ProvisionalInitialOutcome {
-    /// This exact `InitialMessageV3` (`carried_digest`) was already committed previously (e.g.
+    /// This exact `InitialBodyV3` (`carried_digest`) was already committed previously (e.g.
     /// delivered both via standalone inbox and via one or more carried `PushV3` envelopes, or
     /// replayed after a post-persist/pre-ack crash).
     Duplicate {
-        /// 64-byte `SHA-512` digest of the normalized initial message (`InitialMessageV3::carried_digest`).
+        /// 64-byte `SHA-512` digest of the normalized initial message (`InitialBodyV3::carried_digest`).
         initial_digest: [u8; 64],
     },
     /// Outer bounds, SPK-only replay check, `ML-KEM-1024` decapsulation, and `first_message` AEAD
@@ -195,7 +195,7 @@ impl ProvisionalInboundInitial {
         self.inbox_id
     }
 
-    /// Canonical 64-byte `SHA-512` deduplication digest (`InitialMessageV3::carried_digest`).
+    /// Canonical 64-byte `SHA-512` deduplication digest (`InitialBodyV3::carried_digest`).
     #[must_use]
     pub const fn initial_digest(&self) -> &[u8; 64] {
         &self.initial_digest
@@ -242,7 +242,7 @@ impl VerifiedInboundInitial {
     }
 }
 
-/// Committed result of accepting an `InitialMessageV3` via [`Client::commit_accept_initial_v3`] /
+/// Committed result of accepting an `InitialBodyV3` via [`Client::commit_accept_initial_v3`] /
 /// [`Client::accept_initial_v3`].
 ///
 /// Its [`Debug`] implementation redacts `first_message` plaintext bytes.
@@ -297,8 +297,8 @@ pub enum AcceptInitialOutcome<M> {
 /// [`parse_listed_initial_messages_v3`].
 #[derive(Debug, Clone)]
 pub struct ListedInitialMessages {
-    /// Structurally valid pending [`InitialMessageV3`]s, oldest first.
-    pub messages: Vec<InitialMessageV3>,
+    /// Structurally valid pending [`InitialBodyV3`]s, oldest first.
+    pub messages: Vec<ListedInitialV3>,
     /// Inbox IDs of malformed entries that can never be accepted and are safe to acknowledge.
     pub malformed_ids: Vec<u64>,
     /// Highest validated inbox ID (`1..=MAX_SAFE_INTEGER`) observed on this page for cursor
@@ -343,7 +343,7 @@ pub struct AcceptedInboxBatch<M> {
 pub struct MailboxPage {
     /// Envelopes in strictly ascending `sequence` order (`> mailbox_cursor`,
     /// `<= MAX_SAFE_INTEGER`), each carrying a 64-byte `SHA-512` `token_hash`, inline encrypted
-    /// message, and optional carried [`InitialMessageV3`].
+    /// message, and optional carried [`InitialBodyV3`].
     pub messages: Vec<EnvelopeV3>,
     /// Whether additional messages remain on the server after the last returned envelope.
     pub has_more: bool,
@@ -881,7 +881,7 @@ pub fn parse_listed_initial_messages_v3(
             continue;
         }
         next_after_id = Some(next_after_id.map_or(wire.id, |prev| prev.max(wire.id)));
-        if wire.enqueued_at == 0 || wire.validate().is_err() {
+        if wire.checked_body().is_err() {
             malformed_ids.push(wire.id);
         } else {
             messages.push(wire.clone());
@@ -903,7 +903,7 @@ impl<H> Client<H> {
     /// - Re-checks Bob's manifest and cert expiry against `(local_now, server_now)`.
     /// - Runs `x3dh` v3 (`TH_pre`, `HKDF-SHA512`, 128 B `AD`, `TH_full`, `sig_A`,
     ///   `InitialInnerPayload`), initializes `Party::init_initiator`, encrypts
-    ///   `InitialInnerPayload` as Turn-1 message `#0`, builds `InitialMessageV3` (~10–18 KB, NO
+    ///   `InitialInnerPayload` as Turn-1 message `#0`, builds `InitialBodyV3` (~10–18 KB, NO
     ///   inline `cert_A`), updates Bob's pin, and returns [`PreparedInitiateV3`].
     pub fn finish_prepare_initiate_v3<M>(
         &mut self,
@@ -913,7 +913,7 @@ impl<H> Client<H> {
     ) -> Result<PreparedInitiateV3<M>> {
         let (local_now, server_now) = self.clock.trusted_clock_pair()?;
 
-        // Refuse originating a new InitialMessageV3 if < 31 days runway left (§3.3 / §5.2).
+        // Refuse originating a new InitialBodyV3 if < 31 days runway left (§3.3 / §5.2).
         if !self.state.active_cert.has_initial_runway(server_now)
             || !self.state.active_cert.has_initial_runway(local_now)
         {
@@ -960,7 +960,7 @@ impl<H> Client<H> {
         let inner_bytes = Zeroizing::new(init.inner_payload.encode()?);
         let first_message = party.encrypt(&inner_bytes)?;
 
-        let wire_initial = InitialMessageV3::new(&init.message, first_message);
+        let wire_initial = InitialBodyV3::new(&init.message, first_message);
         wire_initial.validate()?;
         let carried_bytes = wire_initial.encode_to_vec();
 
@@ -1032,7 +1032,7 @@ impl<H> Client<H> {
     }
 
     /// Step 1 of Bob's unified provisional receive path (works identically for standalone inbox
-    /// `InitialMessageV3` AND mailbox-carried `EnvelopeV3.initial_message`):
+    /// `InitialBodyV3` AND mailbox-carried `EnvelopeV3.initial_message`):
     ///
     /// - Validates cheap bounds and checks `SHA-512` `carried_digest` deduplication.
     /// - Runs `LocalPrekeys::accept_provisional` (OPK UNCONSUMED, SPK-only replay checked but NOT
@@ -1043,14 +1043,10 @@ impl<H> Client<H> {
     pub fn begin_accept_initial_v3(
         &self,
         audience: &str,
-        wire_initial: &InitialMessageV3,
+        delivery: &ListedInitialV3,
     ) -> Result<ProvisionalInitialOutcome> {
         let norm_audience = NormalizedAudience::parse(audience)?;
-        wire_initial.validate()?;
-        if wire_initial.enqueued_at == 0 || wire_initial.enqueued_at > MAX_SAFE_INTEGER {
-            return Err(ErrorKind::InvalidInitialMessage.into());
-        }
-
+        let wire_initial = delivery.checked_body()?;
         let initial_digest = wire_initial.carried_digest();
         if self.state.is_initial_processed(&initial_digest) {
             return Ok(ProvisionalInitialOutcome::Duplicate { initial_digest });
@@ -1113,8 +1109,8 @@ impl<H> Client<H> {
                 provisional,
                 party,
                 inner,
-                enqueued_at: wire_initial.enqueued_at,
-                inbox_id: wire_initial.id,
+                enqueued_at: delivery.enqueued_at,
+                inbox_id: delivery.id,
                 initial_digest,
                 audience: norm_audience.into_string(),
                 incoming_session_seq,
@@ -1682,16 +1678,16 @@ impl<H: LocalHandshakeV3> Client<H> {
         Ok(total)
     }
 
-    /// Unified provisional receive for a single `InitialMessageV3` (standalone inbox OR carried
+    /// Unified provisional receive for a single `InitialBodyV3` (standalone inbox OR carried
     /// inside a mailbox envelope): runs Step 1 -> Step 2 (`GetManifestV3` + all 6 §5.2 checks) ->
     /// Step 3 (atomic commit).
     pub async fn accept_initial_v3<M>(
         &mut self,
         audience: &str,
-        wire_initial: &InitialMessageV3,
+        delivery: &ListedInitialV3,
         mailbox: M,
     ) -> Result<AcceptInitialOutcome<M>> {
-        let provisional = match self.begin_accept_initial_v3(audience, wire_initial)? {
+        let provisional = match self.begin_accept_initial_v3(audience, delivery)? {
             ProvisionalInitialOutcome::Duplicate { initial_digest } => {
                 return Ok(AcceptInitialOutcome::Duplicate { initial_digest });
             }
@@ -1713,7 +1709,7 @@ impl<H: LocalHandshakeV3> Client<H> {
         Ok(AcceptInitialOutcome::Accepted(Box::new(accepted)))
     }
 
-    /// Unified provisional receive for an optional carried `InitialMessageV3` attached to a
+    /// Unified provisional receive for an optional carried `InitialBodyV3` attached to a
     /// fetched [`EnvelopeV3`], deduplicating by `SHA-512` (`carried_digest`).
     ///
     /// Returns `Ok(None)` when `envelope.initial_message` is `None`.
@@ -1727,7 +1723,12 @@ impl<H: LocalHandshakeV3> Client<H> {
             return Ok(None);
         };
         Ok(Some(
-            self.accept_initial_v3(audience, carried, mailbox).await?,
+            self.accept_initial_v3(
+                audience,
+                &carried.clone().delivered(0, envelope.enqueued_at),
+                mailbox,
+            )
+            .await?,
         ))
     }
 
@@ -1762,13 +1763,17 @@ impl<H: LocalHandshakeV3> Client<H> {
             if !can_ack(msg.id) {
                 continue;
             }
-            let digest = msg.carried_digest();
+            let Ok(body) = msg.checked_body() else {
+                ack_ids.push(msg.id);
+                continue;
+            };
+            let digest = body.carried_digest();
             if !batch_digests.insert(digest) {
                 replayed_ids.push(msg.id);
                 ack_ids.push(msg.id);
                 continue;
             }
-            let claimed_sender = protocol::account_id(&msg.sender_account_id)
+            let claimed_sender = protocol::account_id(&body.sender_account_id)
                 .unwrap_or_else(|_| AccountId::from_bytes([0u8; 32]));
             match self.accept_initial_v3(audience, msg, mailbox.clone()).await {
                 Ok(AcceptInitialOutcome::Accepted(item)) => {

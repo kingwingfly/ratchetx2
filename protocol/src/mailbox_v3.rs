@@ -20,7 +20,7 @@ use crate::{
     check_positive_safe_integer, check_safe_integer,
     error::Result,
     fixed,
-    handshake_v3::InitialMessageV3,
+    handshake_v3::InitialBodyV3,
 };
 
 #[allow(missing_docs)]
@@ -64,10 +64,13 @@ pub fn hash_write_token(token: &[u8; WRITE_TOKEN_LENGTH]) -> [u8; WRITE_TOKEN_HA
 
 /// Decodes a carried initial message from mailbox storage, as encoded with its relay-assigned
 /// `enqueued_at` at push time.
-pub fn decode_carried_initial(bytes: &[u8]) -> Option<InitialMessageV3> {
-    let mut message = InitialMessageV3::decode(bytes).ok()?;
-    message.id = 0;
-    Some(message)
+pub fn decode_carried_initial(bytes: &[u8]) -> Option<InitialBodyV3> {
+    if bytes.len() > crate::limits::MAX_INITIAL_MESSAGE_SIZE {
+        return None;
+    }
+    let body = InitialBodyV3::decode(bytes).ok()?;
+    body.validate().ok()?;
+    Some(body)
 }
 
 impl Drop for PushV3Request {
@@ -366,8 +369,7 @@ mod server {
         #[builder(start_fn)]
         store: S,
         /// Canonical relay audience bound into signed requests.
-        #[builder(into)]
-        server_id: String,
+        server_id: crate::NormalizedAudience,
         /// Size and pagination limits.
         #[builder(default)]
         limits: MailboxV3Limits,
@@ -379,7 +381,7 @@ mod server {
     impl<S> MailboxV3Server<S> {
         /// A v3 mailbox server over `store` for `server_id`, with default limits and the system
         /// clock.
-        pub fn new(store: S, server_id: impl Into<String>) -> Self {
+        pub fn new(store: S, server_id: crate::NormalizedAudience) -> Self {
             Self::builder(store).server_id(server_id).build()
         }
 
@@ -401,6 +403,7 @@ mod server {
         for stored in stored {
             let envelope = EnvelopeV3 {
                 sequence: stored.sequence,
+                enqueued_at: stored.enqueued_at,
                 token_hash: Bytes::copy_from_slice(&stored.token_hash),
                 message: Some(EncryptedMessage {
                     header: stored.header,
@@ -451,8 +454,7 @@ mod server {
             write_token: &[u8],
             client_message_id: &[u8],
             message: Option<EncryptedMessage>,
-            initial: Option<InitialMessageV3>,
-            now: u64,
+            initial: Option<InitialBodyV3>,
         ) -> Result<PreparedPush> {
             let recipient = account_id(recipient)?;
             let token: Zeroizing<[u8; WRITE_TOKEN_LENGTH]> = Zeroizing::new(fixed(write_token)?);
@@ -470,9 +472,8 @@ mod server {
                 return Err(ErrorKind::LimitExceeded.into());
             }
             let carried_initial = match initial {
-                Some(mut initial) => {
+                Some(initial) => {
                     validate_sent_initial(&initial)?;
-                    initial.enqueued_at = now;
                     if initial.encoded_len() > self.limits.max_initial_message_size {
                         return Err(ErrorKind::LimitExceeded.into());
                     }
@@ -507,7 +508,6 @@ mod server {
                 &client_message_id,
                 message,
                 initial,
-                now,
             );
             drop((recipient, client_message_id));
             let prepared = match write_token.try_into_mut() {
@@ -555,7 +555,8 @@ mod server {
             request: FetchSignedV3Request,
         ) -> Result<FetchSignedV3Response> {
             let now = self.clock.now();
-            let recipient = authenticate(&self.store, &request, &self.server_id, now).await?;
+            let recipient =
+                authenticate(&self.store, &request, self.server_id.as_str(), now).await?;
             check_safe_integer(request.after_sequence)?;
             check_safe_integer(request.ack_up_to_sequence)?;
             let limit = match request.limit {
@@ -588,7 +589,8 @@ mod server {
             request: AckMessagesV3Request,
         ) -> Result<AckMessagesV3Response> {
             let now = self.clock.now();
-            let recipient = authenticate(&self.store, &request, &self.server_id, now).await?;
+            let recipient =
+                authenticate(&self.store, &request, self.server_id.as_str(), now).await?;
             check_positive_safe_integer(request.up_to_sequence)?;
             let deleted = self
                 .store
@@ -602,7 +604,8 @@ mod server {
             request: RegisterWriteTokenV3Request,
         ) -> Result<RegisterWriteTokenV3Response> {
             let now = self.clock.now();
-            let recipient = authenticate(&self.store, &request, &self.server_id, now).await?;
+            let recipient =
+                authenticate(&self.store, &request, self.server_id.as_str(), now).await?;
             check_positive_safe_integer(request.grant_version)?;
             self.store
                 .register_write_token_v3(
@@ -625,7 +628,8 @@ mod server {
             request: RevokeWriteTokenV3Request,
         ) -> Result<RevokeWriteTokenV3Response> {
             let now = self.clock.now();
-            let recipient = authenticate(&self.store, &request, &self.server_id, now).await?;
+            let recipient =
+                authenticate(&self.store, &request, self.server_id.as_str(), now).await?;
             check_positive_safe_integer(request.min_grant_version)?;
             let token_hash = if request.token_hash.is_empty() {
                 None

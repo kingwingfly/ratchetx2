@@ -54,6 +54,12 @@ impl LocalHandshakeV3 for FlakyHandshake {
         self.inner.claim_bundle_v3(request).await
     }
 
+    async fn get_own_state_v3(
+        &self,
+        request: protocol::handshake_v3::GetOwnStateV3Request,
+    ) -> protocol::Result<protocol::handshake_v3::OwnerSnapshot> {
+        self.inner.get_own_state_v3(request).await
+    }
     async fn get_manifest_v3(
         &self,
         request: GetManifestV3Request,
@@ -498,7 +504,7 @@ async fn runway_50d_renewal_trigger_and_31d_initiation_refusal() {
         .await
         .expect("day 50 still has 40 days runway >= 31d");
 
-    // Day 59 + 1 second: 30.9999 days remaining (< 31 days) -> MUST refuse new InitialMessageV3!
+    // Day 59 + 1 second: 30.9999 days remaining (< 31 days) -> MUST refuse new InitialBodyV3!
     env.clock.advance(9 * DAY_MS + 1_000);
     alice.clock().observe(env.clock.now());
     bob.clock().observe(env.clock.now());
@@ -862,6 +868,12 @@ async fn fetch_and_verify_sender_cert_runs_cheap_checks_before_slh_dsa_and_propa
         ) -> protocol::Result<ClaimBundleV3Response> {
             unreachable!()
         }
+        async fn get_own_state_v3(
+            &self,
+            _: protocol::handshake_v3::GetOwnStateV3Request,
+        ) -> protocol::Result<protocol::handshake_v3::OwnerSnapshot> {
+            unreachable!()
+        }
         async fn get_manifest_v3(
             &self,
             _: GetManifestV3Request,
@@ -1086,7 +1098,7 @@ async fn fetch_and_verify_sender_cert_runs_cheap_checks_before_slh_dsa_and_propa
 #[tokio::test]
 async fn begin_accept_initial_rejects_manifest_digest_spk_id_mismatch() {
     use party::Party;
-    use protocol::handshake_v3::InitialMessageV3;
+    use protocol::handshake_v3::InitialBodyV3;
     use ratchetx2::KemSeed;
     use session::claim_peer_bundle_v3;
 
@@ -1156,8 +1168,7 @@ async fn begin_accept_initial_rejects_manifest_digest_spk_id_mismatch() {
     .unwrap();
     let inner_bytes = init.inner_payload.encode().unwrap();
     let first_message = party.encrypt(&inner_bytes).unwrap();
-    let mut wire = InitialMessageV3::new(&init.message, first_message);
-    wire.enqueued_at = env.clock.now();
+    let wire = InitialBodyV3::new(&init.message, first_message).delivered(0, env.clock.now());
 
     let err = bob
         .begin_accept_initial_v3(AUDIENCE, &wire)

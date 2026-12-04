@@ -239,7 +239,7 @@ pub enum ErrorKind {
     #[error("delegation certificate superseded")]
     CertSuperseded,
     /// This client's active delegation certificate has fewer than 31 days of remaining runway;
-    /// renew it before originating a new `InitialMessageV3`.
+    /// renew it before originating a new `InitialBodyV3`.
     #[error("delegation certificate renewal required before initiating")]
     CertRenewalRequired,
     /// The server rejected a request, or a local protocol precondition failed.

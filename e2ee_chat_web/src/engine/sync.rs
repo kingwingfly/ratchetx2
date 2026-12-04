@@ -30,7 +30,7 @@ use prost::Message as _;
 use session::HANDSHAKE_ID_LENGTH;
 use session::ReconcileOutcome;
 use session::protocol::handshake_v3::{
-    InitialMessageV3 as WireInitialMessageV3, LocalHandshakeV3, SendInitialV3Request,
+    ListedInitialV3 as WireInitialMessageV3, LocalHandshakeV3, SendInitialV3Request,
 };
 use session::protocol::mailbox_v3::WRITE_TOKEN_HASH_LENGTH;
 use session::protocol::mailbox_v3::{LocalMailboxV3, PushV3Request};
@@ -2434,8 +2434,10 @@ impl<V: VaultStore> Engine<V> {
                         .iter()
                         .any(|e| e.peer.as_slice() == peer.as_bytes());
                     if peer_has_buffered {
-                        let initial_message =
-                            env.initial_message.filter(|wire| wire.validate().is_ok());
+                        let initial_message = env
+                            .initial_message
+                            .filter(|wire| wire.validate().is_ok())
+                            .map(|body| body.delivered(0, env.enqueued_at));
                         let buffered = push_deferred_envelope(
                             &mut inner.deferred_envelopes,
                             &peer,
@@ -2466,7 +2468,7 @@ impl<V: VaultStore> Engine<V> {
                     {
                         match stage_carried_initial_one(
                             &mut inner.contacts[contact_idx].state,
-                            wire_init,
+                            &wire_init.clone().delivered(0, env.enqueued_at),
                         ) {
                             Ok(true) => {
                                 peers_with_staged_carried.insert(peer);
@@ -2542,7 +2544,9 @@ impl<V: VaultStore> Engine<V> {
                             let deferred_init = if staged_carried_init {
                                 None
                             } else {
-                                env.initial_message.filter(|wire| wire.validate().is_ok())
+                                env.initial_message
+                                    .filter(|wire| wire.validate().is_ok())
+                                    .map(|body| body.delivered(0, env.enqueued_at))
                             };
                             let buffered = push_deferred_envelope(
                                 &mut inner.deferred_envelopes,
@@ -3063,7 +3067,7 @@ impl<V: VaultStore> Engine<V> {
                 let valid_wire = inner.deferred_envelopes[idx]
                     .initial_message
                     .as_ref()
-                    .filter(|wire| wire.validate().is_ok())
+                    .filter(|wire| wire.checked_body().is_ok())
                     .cloned();
                 match valid_wire {
                     Some(wire) => {

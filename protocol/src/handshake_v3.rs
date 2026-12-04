@@ -13,11 +13,12 @@ use core::fmt;
 use bytes::Bytes;
 use party::EncryptedMessage;
 use pq_identity::{
-    AccountId, CERT_DIGEST_LENGTH, MAX_OPK_BATCH_SIZE, MERKLE_HASH_LENGTH, ML_KEM_1024_EK_LENGTH,
-    OpPublicKey, OpSecretKey, OpSignature, OpkMerkleProof, PREKEY_ID_LENGTH,
+    AccountId, MAX_OPK_BATCH_SIZE, MERKLE_HASH_LENGTH, ML_KEM_1024_EK_LENGTH, OpPublicKey,
+    OpSecretKey, OpSignature, OpkMerkleProof, PREKEY_ID_LENGTH,
 };
 use prost::Message as _;
 use sha2::{Digest, Sha512};
+#[cfg(feature = "server")]
 use subtle::ConstantTimeEq;
 use x3dh::{
     ClaimedOpk, PublishedOpkBatch, PublishedOpkLeaf, PublishedSpk, RawPrekeyBundle, VerifiedBundle,
@@ -40,6 +41,17 @@ pub(crate) mod proto {
     include!(concat!(env!("OUT_DIR"), "/handshake.v3.rs"));
 }
 
+pub use storage::owner::{
+    BatchDescriptor, LiveBatch, MutationReceipt, OwnerBase, OwnerSnapshot, notify_key_commitment,
+};
+/// Committed publish result.
+pub type PublishV3Response = MutationReceipt;
+/// Committed refill result.
+pub type RefillPrekeysV3Response = MutationReceipt;
+/// Authenticated owner response.
+pub type GetOwnStateV3Response = OwnerSnapshot;
+/// Distinct FIPS 204 owner read context.
+pub const GET_OWN_STATE_CONTEXT: &[u8] = b"handshake.v3/get-own-state";
 pub use proto::{publish_v3_request::SpkUpdate, *};
 #[cfg(feature = "server")]
 pub(crate) use server::validate_sent_initial;
@@ -56,7 +68,7 @@ pub const ACK_INITIAL_MESSAGES_CONTEXT: &[u8] = b"handshake.v3/ack-initial-messa
 pub const PUBLISH_CONTEXT: &[u8] = b"handshake.v3/publish";
 /// FIPS 204 context of [`RefillPrekeysV3Request`] signatures.
 pub const REFILL_PREKEYS_CONTEXT: &[u8] = b"handshake.v3/refill-prekeys";
-/// Domain separator of [`InitialMessageV3::carried_digest`].
+/// Domain separator of [`InitialBodyV3::carried_digest`].
 pub const CARRIED_INITIAL_DIGEST_DOMAIN: &[u8] = b"handshake.v3/initial-digest\0";
 
 /// Length of an `ML-KEM-1024` ciphertext.
@@ -77,6 +89,11 @@ pub trait LocalHandshakeV3 {
     /// Non-consuming read of an account's manifest and certificates.
     async fn get_manifest_v3(&self, request: GetManifestV3Request)
     -> Result<GetManifestV3Response>;
+    /// Read a snapshot under the currently active operational key.
+    async fn get_own_state_v3(
+        &self,
+        request: GetOwnStateV3Request,
+    ) -> Result<GetOwnStateV3Response>;
     /// Atomically claim an account's prekey bundle.
     async fn claim_bundle_v3(&self, request: ClaimBundleV3Request)
     -> Result<ClaimBundleV3Response>;
@@ -230,7 +247,7 @@ impl CapabilityManifestV3 {
         expected_audience: &str,
         expected_account_id: &AccountId,
     ) -> Result<()> {
-        let expected = NormalizedAudience::parse(expected_audience)?;
+        let expected = NormalizedAudience::from_authority(expected_audience)?;
         Ok(SignedManifest::try_from(self)?.verify_signature(
             op_pk,
             expected.as_str(),
@@ -507,13 +524,11 @@ impl GetManifestV3Response {
 // ---------------------------------------------------------------------------------------------
 // Initial messages.
 
-impl InitialMessageV3 {
+impl InitialBodyV3 {
     /// The outer initial message of `message` (as `x3dh` initiates it) with its encrypted
     /// `first_message`, ready to send (`id = 0`, `enqueued_at = 0`).
     pub fn new(message: &x3dh::InitialMessage, first_message: EncryptedMessage) -> Self {
         Self {
-            id: 0,
-            enqueued_at: 0,
             version: message.version,
             sender_account_id: Bytes::copy_from_slice(message.sender_account_id.as_bytes()),
             manifest_digest: Bytes::copy_from_slice(&message.manifest_digest),
@@ -539,8 +554,6 @@ impl InitialMessageV3 {
         if self.version != PROTOCOL_VERSION {
             return Err(ErrorKind::Malformed.into());
         }
-        check_safe_integer(self.id)?;
-        check_safe_integer(self.enqueued_at)?;
         crate::account_id(&self.sender_account_id)?;
         let _: [u8; MANIFEST_DIGEST_LENGTH] = fixed(&self.manifest_digest)?;
         let _: [u8; PREKEY_ID_LENGTH] = fixed(&self.spk_id)?;
@@ -573,24 +586,40 @@ impl InitialMessageV3 {
     /// `id` and `enqueued_at`, for deduplicating carried and standalone deliveries:
     /// `SHA-512("handshake.v3/initial-digest\0" || encoding with id = 0 and enqueued_at = 0)`.
     pub fn carried_digest(&self) -> [u8; 64] {
-        let normalized = Self {
-            id: 0,
-            enqueued_at: 0,
-            ..self.clone()
-        };
         Sha512::new()
             .chain_update(CARRIED_INITIAL_DIGEST_DOMAIN)
-            .chain_update(normalized.encode_to_vec())
+            .chain_update(self.encode_to_vec())
             .finalize()
             .into()
     }
 }
 
-impl TryFrom<&InitialMessageV3> for x3dh::InitialMessage {
+impl ListedInitialV3 {
+    /// Checked delivery body and relay stamp.
+    pub fn checked_body(&self) -> Result<&InitialBodyV3> {
+        check_safe_integer(self.id)?;
+        check_positive_safe_integer(self.enqueued_at)?;
+        let body = self.body.as_ref().ok_or(ErrorKind::Malformed)?;
+        body.validate()?;
+        Ok(body)
+    }
+}
+impl InitialBodyV3 {
+    /// Attach a trusted relay delivery stamp.
+    pub fn delivered(self, id: u64, enqueued_at: u64) -> ListedInitialV3 {
+        ListedInitialV3 {
+            id,
+            enqueued_at,
+            body: Some(self),
+        }
+    }
+}
+
+impl TryFrom<&InitialBodyV3> for x3dh::InitialMessage {
     type Error = Error;
 
     /// Checks field lengths; [`x3dh::InitialMessage::validate`] checks the rest.
-    fn try_from(message: &InitialMessageV3) -> Result<Self> {
+    fn try_from(message: &InitialBodyV3) -> Result<Self> {
         let (opk_id, ct_opk) = match (message.opk_id.is_empty(), message.ct_opk.is_empty()) {
             (true, true) => (None, None),
             (false, false) => (Some(fixed(&message.opk_id)?), Some(boxed(&message.ct_opk)?)),
@@ -633,25 +662,120 @@ impl_signed_request!(
 );
 
 impl_signed_request!(
-    RefillPrekeysV3Request,
-    REFILL_PREKEYS_CONTEXT,
+    GetOwnStateV3Request,
+    GET_OWN_STATE_CONTEXT,
     |request, out| {
-        let batch = request.batch.as_ref().ok_or(ErrorKind::Malformed)?;
-        push_batch_commitment(&mut out, batch)?;
+        if !request.operation_id.is_empty() {
+            let _: [u8; 16] = fixed(&request.operation_id)?;
+        }
+        out.push_len_bytes_be(&request.operation_id)?;
     }
 );
 
+impl GetOwnStateV3Request {
+    /// Sign an owner read with the active key, optionally querying one operation.
+    pub fn sign(
+        signer: &OpSecretKey,
+        auth: &AuthContext,
+        operation_id: Option<[u8; 16]>,
+    ) -> Result<Self> {
+        let (audience, account_id, cert_seq, timestamp) = auth_fields(auth)?;
+        let mut req = Self {
+            audience,
+            account_id,
+            cert_seq,
+            timestamp,
+            operation_id: operation_id.map_or_else(Bytes::new, |id| Bytes::copy_from_slice(&id)),
+            signature: Bytes::new(),
+        };
+        req.signature = sign_request(&req, signer)?;
+        Ok(req)
+    }
+}
+
+fn effect_prefix(
+    kind: &[u8],
+    audience: &str,
+    account: &[u8],
+    cert_seq: u64,
+    base: Option<&OwnerBase>,
+) -> Result<SigningBuf> {
+    let base = base.filter(|b| b.valid()).ok_or(ErrorKind::Malformed)?;
+    let mut out = SigningBuf::with_domain(b"handshake.v3/effect-digest\0", 256);
+    out.push_len_bytes_be(kind)?;
+    out.push_audience_be(audience)?;
+    out.push_bytes(&fixed::<32>(account)?);
+    out.push_u64_be(cert_seq);
+    out.push_u64_be(base.cert_seq);
+    out.push_u64_be(base.manifest_seq);
+    out.push_u8(u8::from(base.max_batch_id.is_some()));
+    if let Some(n) = base.max_batch_id {
+        out.push_u64_be(n);
+    }
+    Ok(out)
+}
+
+impl RefillPrekeysV3Request {
+    /// SHA-512 commitment independent of the retry timestamp and hedged signatures.
+    pub fn effect_digest(&self) -> Result<[u8; 64]> {
+        let mut out = effect_prefix(
+            REFILL_PREKEYS_CONTEXT,
+            &self.audience,
+            &self.account_id,
+            self.cert_seq,
+            self.expected_base.as_ref(),
+        )?;
+        push_batch_commitment(&mut out, self.batch.as_ref().ok_or(ErrorKind::Malformed)?)?;
+        Ok(Sha512::digest(out.as_slice()).into())
+    }
+}
+impl PublishV3Request {
+    /// SHA-512 commitment to the publish's semantic effect.
+    pub fn effect_digest(&self) -> Result<[u8; 64]> {
+        let mut out = effect_prefix(
+            PUBLISH_CONTEXT,
+            &self.audience,
+            &self.account_id,
+            self.cert_seq,
+            self.expected_base.as_ref(),
+        )?;
+        let cert =
+            pq_identity::DelegationCert::try_from(self.cert.as_ref().ok_or(ErrorKind::Malformed)?)?;
+        out.push_bytes(&cert.cert_body_digest());
+        out.push_bytes(
+            &self
+                .manifest
+                .as_ref()
+                .ok_or(ErrorKind::Malformed)?
+                .digest()?,
+        );
+        out.push_u8(u8::from(self.compromise_revoke));
+        if self.notify_key.len() != 32 {
+            return Err(ErrorKind::Malformed.into());
+        }
+        out.push_bytes(&notify_key_commitment(&self.notify_key));
+        push_spk_effect(self, &mut out)?;
+        Ok(Sha512::digest(out.as_slice()).into())
+    }
+}
+
+impl_signed_request!(
+    RefillPrekeysV3Request,
+    REFILL_PREKEYS_CONTEXT,
+    |request, out| {
+        out.push_bytes(&fixed::<16>(&request.operation_id)?);
+        out.push_bytes(&request.effect_digest()?);
+    }
+);
 impl_signed_request!(PublishV3Request, PUBLISH_CONTEXT, |request, out| {
-    let cert = request.cert.as_ref().ok_or(ErrorKind::Malformed)?;
-    let cert = pq_identity::DelegationCert::try_from(cert)?;
-    let cert_digest: [u8; CERT_DIGEST_LENGTH] = cert.cert_digest();
-    let manifest = request.manifest.as_ref().ok_or(ErrorKind::Malformed)?;
-    let notify_key: Zeroizing<[u8; NOTIFY_KEY_LENGTH]> =
-        Zeroizing::new(fixed(&request.notify_key)?);
-    out.push_bytes(&cert_digest);
-    out.push_bytes(&manifest.digest()?);
-    out.push_u8(u8::from(request.compromise_revoke));
-    out.push_bytes(notify_key.as_slice());
+    out.push_bytes(
+        &pq_identity::DelegationCert::try_from(request.cert.as_ref().ok_or(ErrorKind::Malformed)?)?
+            .cert_digest(),
+    );
+    out.push_bytes(&fixed::<16>(&request.operation_id)?);
+    out.push_bytes(&request.effect_digest()?);
+});
+fn push_spk_effect(request: &PublishV3Request, out: &mut SigningBuf) -> Result<()> {
     match request.spk_update.as_ref().ok_or(ErrorKind::Malformed)? {
         SpkUpdate::Install(install) => {
             let spk = install.spk.as_ref().ok_or(ErrorKind::Malformed)?;
@@ -662,7 +786,7 @@ impl_signed_request!(PublishV3Request, PUBLISH_CONTEXT, |request, out| {
             match &install.initial_opk_batch {
                 Some(batch) => {
                     out.push_u8(1);
-                    push_batch_commitment(&mut out, batch)?;
+                    push_batch_commitment(out, batch)?;
                 }
                 None => out.push_u8(0),
             }
@@ -676,7 +800,9 @@ impl_signed_request!(PublishV3Request, PUBLISH_CONTEXT, |request, out| {
             out.push_u8(2);
             out.push_bytes(&spk_id);
             out.push_count_be(resign.batch_resignatures.len())?;
-            for batch in &resign.batch_resignatures {
+            let mut batches: Vec<_> = resign.batch_resignatures.iter().collect();
+            batches.sort_unstable_by_key(|b| b.batch_id);
+            for batch in batches {
                 let merkle_root: [u8; MERKLE_HASH_LENGTH] = fixed(&batch.merkle_root)?;
                 out.push_u64_be(batch.batch_id);
                 out.push_u32_be(batch.leaf_count);
@@ -684,7 +810,15 @@ impl_signed_request!(PublishV3Request, PUBLISH_CONTEXT, |request, out| {
             }
         }
     }
-});
+    Ok(())
+}
+
+/// Generate an independent random operation ID.
+pub fn new_operation_id() -> Result<[u8; 16]> {
+    let mut id = [0; 16];
+    getrandom::fill(&mut id).map_err(|_| ErrorKind::Malformed)?;
+    Ok(id)
+}
 
 /// `u64be(batch_id) || u64be(generation) || u32be(leaf_count) || merkle_root[64]`.
 fn push_batch_commitment(out: &mut SigningBuf, batch: &OpkBatchV3) -> Result<()> {
@@ -760,13 +894,21 @@ impl AckInitialMessagesV3Request {
 impl RefillPrekeysV3Request {
     /// A request appending `batch` (as [`x3dh::LocalPrekeys::add_opk_batch`] mints it), signed
     /// by `signer` as `auth` says.
-    pub fn sign(signer: &OpSecretKey, auth: &AuthContext, batch: OpkBatchV3) -> Result<Self> {
+    pub fn sign(
+        signer: &OpSecretKey,
+        auth: &AuthContext,
+        batch: OpkBatchV3,
+        operation_id: [u8; 16],
+        expected_base: OwnerBase,
+    ) -> Result<Self> {
         let (audience, account_id, cert_seq, timestamp) = auth_fields(auth)?;
         let mut request = Self {
             audience,
             account_id,
             cert_seq,
             timestamp,
+            operation_id: Bytes::copy_from_slice(&operation_id),
+            expected_base: Some(expected_base),
             batch: Some(batch),
             signature: Bytes::new(),
         };
@@ -791,6 +933,8 @@ impl PublishV3Request {
         spk_update: SpkUpdate,
         compromise_revoke: bool,
         notify_key: &[u8; NOTIFY_KEY_LENGTH],
+        operation_id: [u8; 16],
+        expected_base: OwnerBase,
     ) -> Result<Self> {
         check_positive_safe_integer(timestamp)?;
         if signer.public_key().as_bytes() != cert.op_pk_bytes() {
@@ -807,6 +951,8 @@ impl PublishV3Request {
             notify_key: crate::zeroizing_bytes(notify_key.to_vec()),
             signature: Bytes::new(),
             spk_update: Some(spk_update),
+            operation_id: Bytes::copy_from_slice(&operation_id),
+            expected_base: Some(expected_base),
         };
         request.signature = sign_request(&request, signer)?;
         Ok(request)
@@ -818,6 +964,7 @@ impl Drop for PublishV3Request {
         // Detach sibling `Bytes` handles first so a zero-copy prost decode from an owned buffer
         // leaves `notify_key` uniquely owned and wipes it in place.
         self.audience.clear();
+        self.operation_id = Bytes::new();
         self.account_id = Bytes::new();
         self.cert = None;
         self.manifest = None;
@@ -904,8 +1051,7 @@ mod server {
         #[builder(start_fn)]
         store: S,
         /// Canonical relay audience bound into signed requests and manifests.
-        #[builder(into)]
-        server_id: String,
+        server_id: crate::NormalizedAudience,
         /// Per-request and per-account limits.
         #[builder(default)]
         limits: HandshakeV3Limits,
@@ -920,7 +1066,7 @@ mod server {
     impl<S> HandshakeV3Server<S> {
         /// A v3 handshake server over `store` for `server_id`, with default limits, the system
         /// clock and no certificate cache.
-        pub fn new(store: S, server_id: impl Into<String>) -> Self {
+        pub fn new(store: S, server_id: crate::NormalizedAudience) -> Self {
             Self::builder(store).server_id(server_id).build()
         }
 
@@ -1019,31 +1165,17 @@ mod server {
     }
 
     /// Validates a client-sent initial message (`id = 0`, `enqueued_at = 0`) for `recipient`.
-    pub(crate) fn validate_sent_initial(message: &InitialMessageV3) -> Result<()> {
-        if message.id != 0 || message.enqueued_at != 0 {
-            return Err(ErrorKind::Malformed.into());
-        }
+    pub(crate) fn validate_sent_initial(message: &InitialBodyV3) -> Result<()> {
         message.validate()
     }
 
-    /// The bytes one listed initial message costs in a `ListInitialMessagesV3Response`, with
-    /// the largest relay-assigned `id` and `enqueued_at`.
-    fn listed_len(message: &InitialMessageV3) -> usize {
-        let listed = InitialMessageV3 {
-            id: crate::MAX_SAFE_INTEGER,
-            enqueued_at: crate::MAX_SAFE_INTEGER,
-            ..message.clone()
-        };
-        prost::encoding::message::encoded_len(1, &listed)
-    }
-
     fn stored_initial(
-        message: InitialMessageV3,
+        message: InitialBodyV3,
         recipient: AccountId,
     ) -> Result<StoredInitialMessageV3> {
         validate_sent_initial(&message)?;
-        let byte_len = u32::try_from(listed_len(&message).min(MAX_INITIAL_MESSAGE_SIZE))
-            .map_err(|_| ErrorKind::LimitExceeded)?;
+        let byte_len =
+            u32::try_from(message.encoded_len()).map_err(|_| ErrorKind::LimitExceeded)?;
         let handshake_id = message.handshake_id()?;
         let first = message.first_message.ok_or(ErrorKind::Malformed)?;
         Ok(StoredInitialMessageV3 {
@@ -1067,10 +1199,8 @@ mod server {
         })
     }
 
-    fn initial_from_storage(message: StoredInitialMessageV3) -> InitialMessageV3 {
-        InitialMessageV3 {
-            id: message.id,
-            enqueued_at: message.enqueued_at,
+    fn initial_from_storage(message: StoredInitialMessageV3) -> ListedInitialV3 {
+        InitialBodyV3 {
             version: message.version,
             sender_account_id: Bytes::copy_from_slice(message.sender_account_id.as_bytes()),
             manifest_digest: Bytes::copy_from_slice(&message.manifest_digest),
@@ -1086,6 +1216,7 @@ mod server {
                 content: message.first_content,
             }),
         }
+        .delivered(message.id, message.enqueued_at)
     }
 
     /// Pre-checks a submitted certificate against the stored one before any expensive
@@ -1199,7 +1330,7 @@ mod server {
             _request: GetServerInfoV3Request,
         ) -> Result<GetServerInfoV3Response> {
             Ok(GetServerInfoV3Response {
-                server_id: self.server_id.clone(),
+                server_id: self.server_id.as_str().to_owned(),
                 protocol_version: PROTOCOL_VERSION,
                 server_time: self.clock.now(),
             })
@@ -1234,6 +1365,26 @@ mod server {
             })
         }
 
+        async fn get_own_state_v3(
+            &self,
+            request: GetOwnStateV3Request,
+        ) -> Result<GetOwnStateV3Response> {
+            let account = authenticate(
+                &self.store,
+                &request,
+                self.server_id.as_str(),
+                self.clock.now(),
+            )
+            .await?;
+            let id = (!request.operation_id.is_empty())
+                .then(|| fixed(&request.operation_id))
+                .transpose()?;
+            Ok(self
+                .store
+                .get_own_state_v3(&account, request.cert_seq, id)
+                .await?)
+        }
+
         async fn claim_bundle_v3(
             &self,
             request: ClaimBundleV3Request,
@@ -1257,7 +1408,8 @@ mod server {
             request: ListInitialMessagesV3Request,
         ) -> Result<ListInitialMessagesV3Response> {
             let now = self.clock.now();
-            let account_id = authenticate(&self.store, &request, &self.server_id, now).await?;
+            let account_id =
+                authenticate(&self.store, &request, self.server_id.as_str(), now).await?;
             check_safe_integer(request.after_id)?;
             let max_bytes = match request.max_bytes {
                 0 => MAX_LIST_INITIAL_BYTES,
@@ -1274,6 +1426,7 @@ mod server {
                     .map(initial_from_storage)
                     .collect(),
                 has_more: page.has_more,
+                required_bytes: page.required_bytes,
             })
         }
 
@@ -1285,7 +1438,8 @@ mod server {
                 return Err(ErrorKind::LimitExceeded.into());
             }
             let now = self.clock.now();
-            let account_id = authenticate(&self.store, &request, &self.server_id, now).await?;
+            let account_id =
+                authenticate(&self.store, &request, self.server_id.as_str(), now).await?;
             for &id in &request.ids {
                 check_positive_safe_integer(id)?;
             }
@@ -1320,7 +1474,7 @@ mod server {
         async fn publish_v3(&self, request: PublishV3Request) -> Result<PublishV3Response> {
             let now = self.clock.now();
             // Cheap request checks.
-            verify_audience(&request.audience, &self.server_id)?;
+            verify_audience(&request.audience, self.server_id.as_str())?;
             let account_id = account_id(&request.account_id)?;
             check_recent(request.timestamp, now)?;
             let cert = pq_identity::DelegationCert::try_from(
@@ -1349,11 +1503,10 @@ mod server {
                 .verify(PUBLISH_CONTEXT, &input, &request.signature)
                 .map_err(|e| Error::new(ErrorKind::InvalidSignature, e))?;
             drop(input);
-            manifest.verify(&op_pk, &self.server_id, &account_id)?;
+            manifest.verify(&op_pk, self.server_id.as_str(), &account_id)?;
             if manifest.cert_seq != cert.cert_seq() {
                 return Err(ErrorKind::Malformed.into());
             }
-            manifest.check_window(now)?;
             let spk_update = self.verify_spk_update(update, manifest, &op_pk, &account_id)?;
 
             // Finally the delegation certificate's SLH-DSA-SHA2-256f signature, unless this very
@@ -1369,8 +1522,12 @@ mod server {
                 }
             }
 
-            let cert_seq = cert.cert_seq();
             let record = PublishV3Record {
+                mutation: storage::owner::MutationStamp {
+                    operation_id: fixed(&request.operation_id)?,
+                    effect_digest: request.effect_digest()?,
+                    expected_base: request.expected_base.ok_or(ErrorKind::Malformed)?,
+                },
                 cert,
                 manifest: manifest_to_storage(manifest)?,
                 spk_update,
@@ -1380,17 +1537,11 @@ mod server {
             };
             drop(request);
             match self.store.publish_v3(record, now).await? {
-                PublishV3Status::Stored {
-                    notify_key_gen,
-                    cert_digest,
-                } => Ok(PublishV3Response {
-                    cert_digest: Bytes::copy_from_slice(&cert_digest),
-                    notify_key_gen,
-                    cert_seq,
-                }),
+                PublishV3Status::Stored(receipt) => Ok(*receipt),
                 PublishV3Status::CertRollback | PublishV3Status::CertEquivocation => {
                     Err(ErrorKind::CertEquivocation.into())
                 }
+                PublishV3Status::ManifestExpired => Err(ErrorKind::StaleTimestamp.into()),
                 PublishV3Status::CertExpired => Err(ErrorKind::CertExpired.into()),
                 PublishV3Status::StaleManifestSeq | PublishV3Status::StaleBatchId => {
                     Err(ErrorKind::StaleVersion.into())
@@ -1410,7 +1561,7 @@ mod server {
         ) -> Result<RefillPrekeysV3Response> {
             let now = self.clock.now();
             let (account_id, record) =
-                authenticate_record(&self.store, &request, &self.server_id, now).await?;
+                authenticate_record(&self.store, &request, self.server_id.as_str(), now).await?;
             let batch =
                 PublishedOpkBatch::try_from(request.batch.as_ref().ok_or(ErrorKind::Malformed)?)?;
             batch.verify(&record.op_pk, &account_id)?;
@@ -1419,6 +1570,11 @@ mod server {
                 .store
                 .refill_prekeys_v3(
                     RefillPrekeysV3Record {
+                        mutation: storage::owner::MutationStamp {
+                            operation_id: fixed(&request.operation_id)?,
+                            effect_digest: request.effect_digest()?,
+                            expected_base: request.expected_base.ok_or(ErrorKind::Malformed)?,
+                        },
                         cert_seq: request.cert_seq,
                         account_id,
                         batch: batch_to_storage(&batch),
@@ -1429,13 +1585,7 @@ mod server {
                 )
                 .await?;
             match status {
-                RefillV3Status::Stored {
-                    remaining_opks,
-                    live_batches,
-                } => Ok(RefillPrekeysV3Response {
-                    remaining_opks: u32::try_from(remaining_opks).unwrap_or(u32::MAX),
-                    live_batches: u32::try_from(live_batches).unwrap_or(u32::MAX),
-                }),
+                RefillV3Status::Stored(receipt) => Ok(*receipt),
                 RefillV3Status::StaleCertSeq => Err(ErrorKind::StaleCertSeq.into()),
                 RefillV3Status::NotFound => Err(ErrorKind::NotFound.into()),
                 RefillV3Status::StaleGeneration | RefillV3Status::StaleBatchId => {

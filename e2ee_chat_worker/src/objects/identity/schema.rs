@@ -21,6 +21,11 @@ const _: () = assert!(MAX_SAFE_INTEGER > MAILBOX_DEDUP_TTL_MS);
 
 /// Canonical `SCHEMA_V7` tables and indexes for [`IdentityV3`](super::IdentityV3) (zero legacy
 /// v1–v6 tables, zero mailbox R2 columns or tables).
+const RECEIPTS: &str = "CREATE TABLE IF NOT EXISTS mutation_receipts (
+    operation_id BLOB PRIMARY KEY CHECK(length(operation_id)=16),
+    receipt BLOB NOT NULL
+);";
+
 const SCHEMA_V7: &str = "
 CREATE TABLE IF NOT EXISTS meta (
     only INTEGER PRIMARY KEY CHECK (only = 0),
@@ -195,6 +200,7 @@ fn version_mismatch_error(found: u64) -> Error {
 
 pub(super) fn create_schema<S: SqlExec>(sql: &S) -> Result<()> {
     sql.exec_batch(SCHEMA_V7)?;
+    sql.exec_batch(RECEIPTS)?;
     sql.exec(
         "INSERT INTO meta (only, schema_version) VALUES (0, ?) \
          ON CONFLICT(only) DO UPDATE SET schema_version = excluded.schema_version",
@@ -204,7 +210,7 @@ pub(super) fn create_schema<S: SqlExec>(sql: &S) -> Result<()> {
 
 impl<S: SqlExec> IdentityStore<'_, S> {
     /// Whether canonical `SCHEMA_V7` tables exist, leaving unknown-account DOs unallocated and
-    /// failing closed if `meta.schema_version != 7`. Strictly read-only (zero DDL).
+    /// failing closed if `meta.schema_version != 7`. A previously deployed v7 inbox is migrated once.
     pub(super) fn has_tables(&self) -> Result<bool> {
         if self.cache.schema_ready.get() {
             return Ok(true);
@@ -217,6 +223,36 @@ impl<S: SqlExec> IdentityStore<'_, S> {
             vec![],
         )? {
             Some(row) if row.schema_version == CURRENT_SCHEMA_VERSION => {
+                // Stage 2 used the same v7 public inventory. Upgrade its pending inbox rows
+                // in bounded chunks before serving pages or comparing body commitments.
+                if !has_table(self.sql, "mutation_receipts")? {
+                    self.sql.transaction_sync(|sql| {
+                        let mut after = 0u64;
+                        loop {
+                            let rows: Vec<super::rows::InboxRow> = sql.query(
+                                "SELECT * FROM inbox_v3 WHERE id>? ORDER BY id LIMIT 16",
+                                params![after]?,
+                            )?;
+                            if rows.is_empty() {
+                                break;
+                            }
+                            for row in rows {
+                                let msg =
+                                    row.into_stored(pq_identity::AccountId::from_bytes([0; 32]))?;
+                                after = msg.id;
+                                sql.exec(
+                                    "UPDATE inbox_v3 SET byte_len=?,payload_hash=? WHERE id=?",
+                                    params![
+                                        msg.listed_len(msg.id, msg.enqueued_at),
+                                        storage::initial_v3_payload_hash(&msg).as_slice(),
+                                        msg.id
+                                    ]?,
+                                )?;
+                            }
+                        }
+                        sql.exec_batch(RECEIPTS)
+                    })?;
+                }
                 self.cache.schema_ready.set(true);
                 Ok(true)
             }

@@ -1,5 +1,6 @@
 #![cfg(all(feature = "connect", feature = "server"))]
 
+use protocol::handshake_v3::{OwnerBase, new_operation_id};
 use std::sync::{
     Arc, OnceLock,
     atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -18,7 +19,7 @@ use protocol::{
     connect::{CONTENT_TYPE, ConnectClient, LocalPost, ProcedureV3, handle_v3},
     handshake_v3::{
         AckInitialMessagesV3Request, CapabilityManifestV3, ClaimBundleV3Request,
-        GetManifestV3Request, GetServerInfoV3Request, HandshakeV3Server, InitialMessageV3,
+        GetManifestV3Request, GetServerInfoV3Request, HandshakeV3Server, InitialBodyV3,
         ListInitialMessagesV3Request, LocalHandshakeV3, PublishV3Request, RefillPrekeysV3Request,
         SendInitialV3Request, SpkInstallV3, SpkUpdate,
     },
@@ -67,6 +68,14 @@ impl storage::LocalHandshakeStoreV3 for SharedStore {
         HandshakeStoreV3::refill_prekeys_v3(&*self.0, record, now_ms).await
     }
 
+    async fn get_own_state_v3(
+        &self,
+        account_id: &AccountId,
+        cert_seq: u64,
+        operation_id: Option<[u8; 16]>,
+    ) -> storage::Result<storage::owner::OwnerSnapshot> {
+        HandshakeStoreV3::get_own_state_v3(&*self.0, account_id, cert_seq, operation_id).await
+    }
     async fn get_identity_cert(
         &self,
         account_id: &AccountId,
@@ -395,12 +404,12 @@ impl TestRig {
         let store = SharedStore::new();
         let cache = Arc::new(CountingCache::default());
         let handshake = HandshakeV3Server::builder(store.clone())
-            .server_id(SERVER_ID)
+            .server_id(audience())
             .clock(clock.clone())
             .cert_cache(cache.clone() as Arc<dyn CertVerifyCache>)
             .build();
         let mailbox = MailboxV3Server::builder(store.clone())
-            .server_id(SERVER_ID)
+            .server_id(audience())
             .clock(clock)
             .build();
         let client = ConnectClient::new(InProcessV3 { handshake, mailbox });
@@ -443,6 +452,8 @@ async fn full_inventory_rotation_fits_the_publish_wire_budget() {
         SpkUpdate::Install((&published).into()),
         false,
         &[1; 32],
+        new_operation_id().unwrap(),
+        OwnerBase::genesis(),
     )
     .unwrap();
     rig.client.publish_v3(genesis).await.unwrap();
@@ -450,7 +461,14 @@ async fn full_inventory_rotation_fits_the_publish_wire_budget() {
     let auth = AuthContext::new(&audience(), bob.account_id, 1, BASE_TIME);
     for _ in 1..protocol::limits::MAX_BATCH_RESIGNATURES {
         let batch = keys.add_opk_batch(&bob.account_id, &bob.op1, 1).unwrap();
-        let request = RefillPrekeysV3Request::sign(&bob.op1, &auth, (&batch).into()).unwrap();
+        let request = RefillPrekeysV3Request::sign(
+            &bob.op1,
+            &auth,
+            (&batch).into(),
+            new_operation_id().unwrap(),
+            OwnerBase::active(1, 1, batch.batch_id - 1),
+        )
+        .unwrap();
         rig.client.refill_prekeys_v3(request).await.unwrap();
     }
     let rotation = keys
@@ -466,6 +484,8 @@ async fn full_inventory_rotation_fits_the_publish_wire_budget() {
         SpkUpdate::Resign((&rotation).into()),
         false,
         &[2; 32],
+        new_operation_id().unwrap(),
+        OwnerBase::active(1, 1, 16),
     )
     .unwrap();
     assert!(request.encoded_len() <= ProcedureV3::PublishV3.max_body());
@@ -513,6 +533,8 @@ async fn publish_graceful_rotation_resign_revocation_manifest_lookup_and_cert_ca
                 SpkUpdate::Install((&gen1).into()),
                 false,
                 &nk1,
+                new_operation_id().unwrap(),
+                OwnerBase::genesis(),
             )
             .unwrap(),
         )
@@ -531,6 +553,8 @@ async fn publish_graceful_rotation_resign_revocation_manifest_lookup_and_cert_ca
                 &bob.op1,
                 &AuthContext::new(&audience(), bob.account_id, 1, BASE_TIME),
                 (&batch2).into(),
+                new_operation_id().unwrap(),
+                OwnerBase::active(1, 1, 1),
             )
             .unwrap(),
         )
@@ -593,6 +617,8 @@ async fn publish_graceful_rotation_resign_revocation_manifest_lookup_and_cert_ca
                 SpkUpdate::Resign((&resign1).into()),
                 true,
                 &[0xA2; 32],
+                new_operation_id().unwrap(),
+                OwnerBase::active(1, 1, 2),
             )
             .unwrap(),
         )
@@ -628,6 +654,8 @@ async fn publish_graceful_rotation_resign_revocation_manifest_lookup_and_cert_ca
                 SpkUpdate::Resign((&partial_resign).into()),
                 false,
                 &[0xA2; 32],
+                new_operation_id().unwrap(),
+                OwnerBase::active(1, 1, 2),
             )
             .unwrap(),
         )
@@ -660,6 +688,8 @@ async fn publish_graceful_rotation_resign_revocation_manifest_lookup_and_cert_ca
                 SpkUpdate::Resign((&full_resign).into()),
                 false,
                 &[0xA2; 32],
+                new_operation_id().unwrap(),
+                OwnerBase::active(1, 1, 2),
             )
             .unwrap(),
         )
@@ -741,6 +771,8 @@ async fn publish_graceful_rotation_resign_revocation_manifest_lookup_and_cert_ca
                 SpkUpdate::Resign((&resign1).into()),
                 false,
                 &[0xA3; 32],
+                new_operation_id().unwrap(),
+                OwnerBase::active(2, 2, 2),
             )
             .unwrap(),
         )
@@ -769,6 +801,8 @@ async fn publish_graceful_rotation_resign_revocation_manifest_lookup_and_cert_ca
                 SpkUpdate::Resign((&full_resign).into()),
                 false,
                 &[0xA3; 32],
+                new_operation_id().unwrap(),
+                OwnerBase::active(2, 2, 2),
             )
             .unwrap(),
         )
@@ -838,6 +872,8 @@ async fn publish_graceful_rotation_resign_revocation_manifest_lookup_and_cert_ca
                 SpkUpdate::Resign((&resign3).into()),
                 true,
                 &[0xA4; 32],
+                new_operation_id().unwrap(),
+                OwnerBase::active(2, 2, 2),
             )
             .unwrap(),
         )
@@ -904,6 +940,8 @@ async fn publish_graceful_rotation_resign_revocation_manifest_lookup_and_cert_ca
                 SpkUpdate::Resign((&resign3).into()),
                 false,
                 &[0xA5; 32],
+                new_operation_id().unwrap(),
+                OwnerBase::active(3, 3, 2),
             )
             .unwrap(),
         )
@@ -937,6 +975,8 @@ async fn superseded_cert_expires_after_35_day_retention() {
                 SpkUpdate::Install((&gen1).into()),
                 false,
                 &[0xB1; 32],
+                new_operation_id().unwrap(),
+                OwnerBase::genesis(),
             )
             .unwrap(),
         )
@@ -966,6 +1006,8 @@ async fn superseded_cert_expires_after_35_day_retention() {
                 SpkUpdate::Resign((&resign).into()),
                 false,
                 &[0xB2; 32],
+                new_operation_id().unwrap(),
+                OwnerBase::active(1, 1, 1),
             )
             .unwrap(),
         )
@@ -1029,6 +1071,8 @@ async fn real_x3dh_initial_delivery_byte_budgeted_listing_and_cert_by_reference(
                 SpkUpdate::Install((&a_gen).into()),
                 false,
                 &[0xC1; 32],
+                new_operation_id().unwrap(),
+                OwnerBase::genesis(),
             )
             .unwrap(),
         )
@@ -1056,6 +1100,8 @@ async fn real_x3dh_initial_delivery_byte_budgeted_listing_and_cert_by_reference(
                 SpkUpdate::Install((&b_gen).into()),
                 false,
                 &[0xC2; 32],
+                new_operation_id().unwrap(),
+                OwnerBase::genesis(),
             )
             .unwrap(),
         )
@@ -1099,7 +1145,7 @@ async fn real_x3dh_initial_delivery_byte_budgeted_listing_and_cert_by_reference(
         let first_msg = alice_party
             .encrypt(&init.inner_payload.encode().unwrap())
             .unwrap();
-        let wire_initial = InitialMessageV3::new(&init.message, first_msg);
+        let wire_initial = InitialBodyV3::new(&init.message, first_msg);
         // Verify zero 50 KB cert inline: fits comfortably inside 24 KiB MAX_INITIAL_MESSAGE_SIZE!
         assert!(wire_initial.encoded_len() < 15_000);
         if i == 0 {
@@ -1143,6 +1189,8 @@ async fn real_x3dh_initial_delivery_byte_budgeted_listing_and_cert_by_reference(
                 SpkUpdate::Resign((&a_resign).into()),
                 false,
                 &[0xC3; 32],
+                new_operation_id().unwrap(),
+                OwnerBase::active(1, 1, 1),
             )
             .unwrap(),
         )
@@ -1179,7 +1227,7 @@ async fn real_x3dh_initial_delivery_byte_budgeted_listing_and_cert_by_reference(
     assert_eq!(received.iter().map(|m| m.id).collect::<Vec<_>>(), sent_ids);
 
     // Bob accepts initial #0 end-to-end, fetching Alice's superseded cert1 by reference!
-    let msg0 = &received[0];
+    let msg0 = received[0].checked_body().unwrap();
     let x3dh_init = x3dh::InitialMessage::try_from(msg0).unwrap();
     let prov = bob_prekeys
         .accept_provisional(&bob.root_sk.public_key(), SERVER_ID, &x3dh_init)
@@ -1216,7 +1264,7 @@ async fn real_x3dh_initial_delivery_byte_budgeted_listing_and_cert_by_reference(
         &alice.account_id,
         Some(&alice.root_sk.public_key()),
         None,
-        msg0.enqueued_at,
+        received[0].enqueued_at,
         alice_view.revoked_before_seq,
         sup_at,
     )
@@ -1241,9 +1289,7 @@ async fn real_x3dh_initial_delivery_byte_budgeted_listing_and_cert_by_reference(
     assert_eq!(acked.deleted, 3);
 
     // Oversized initial (> 24 KiB) is rejected.
-    let mut huge = received[0].clone();
-    huge.id = 0;
-    huge.enqueued_at = 0;
+    let mut huge = msg0.clone();
     huge.first_message.as_mut().unwrap().content = Bytes::from(vec![0; MAX_INITIAL_MESSAGE_SIZE]);
     let err = rig
         .client
@@ -1282,6 +1328,8 @@ async fn mailbox_push_carried_initial_fetch_prefix_ack_and_write_token_revocatio
                 SpkUpdate::Install((&gen1).into()),
                 false,
                 &[0xD1; 32],
+                new_operation_id().unwrap(),
+                OwnerBase::genesis(),
             )
             .unwrap(),
         )
@@ -1327,10 +1375,8 @@ async fn mailbox_push_carried_initial_fetch_prefix_ack_and_write_token_revocatio
         .unwrap();
 
     // PushV3 carrying BOTH a large inline message (~60 KiB <= 64 KiB) AND a carried
-    // InitialMessageV3 (~12 KiB <= 24 KiB; combined ~72 KiB fits cleanly inside 96 KiB max_body!).
-    let carried = InitialMessageV3 {
-        id: 0,
-        enqueued_at: 0,
+    // InitialBodyV3 (~12 KiB <= 24 KiB; combined ~72 KiB fits cleanly inside 96 KiB max_body!).
+    let carried = InitialBodyV3 {
         version: PROTOCOL_VERSION,
         sender_account_id: Bytes::copy_from_slice(alice().account_id.as_bytes()),
         manifest_digest: Bytes::from_static(&[2; 64]),
@@ -1415,7 +1461,7 @@ async fn mailbox_push_carried_initial_fetch_prefix_ack_and_write_token_revocatio
     assert!(!page1.has_more);
     assert_eq!(page1.messages[0].token_hash.as_ref(), &token_hash);
     let got_carried = page1.messages[0].initial_message.as_ref().unwrap();
-    assert_eq!(got_carried.enqueued_at, BASE_TIME);
+    assert_eq!(page1.messages[0].enqueued_at, BASE_TIME);
     assert_eq!(got_carried.carried_digest(), carried_digest);
 
     // Piggybacked prefix ACK on FetchSignedV3 atomically deletes sequence <= 1 before reading.
@@ -1544,6 +1590,8 @@ async fn notify_v3_auth_replay_rotation_and_capacity_enforcement() {
                 SpkUpdate::Install((&gen1).into()),
                 false,
                 &nk1,
+                new_operation_id().unwrap(),
+                OwnerBase::genesis(),
             )
             .unwrap(),
         )
@@ -1602,6 +1650,8 @@ async fn notify_v3_auth_replay_rotation_and_capacity_enforcement() {
                 SpkUpdate::Install(SpkInstallV3::from(&gen2)),
                 false,
                 &nk2,
+                new_operation_id().unwrap(),
+                OwnerBase::active(1, 1, 1),
             )
             .unwrap(),
         )
@@ -1696,6 +1746,8 @@ async fn publish_runs_cheap_and_mldsa_checks_before_slh_dsa_and_push_enforces_ex
                 SpkUpdate::Install((&gen1).into()),
                 false,
                 &[0xF1; 32],
+                new_operation_id().unwrap(),
+                OwnerBase::genesis(),
             )
             .unwrap(),
         )
@@ -1732,6 +1784,8 @@ async fn publish_runs_cheap_and_mldsa_checks_before_slh_dsa_and_push_enforces_ex
         SpkUpdate::Install((&gen1).into()),
         false,
         &[0xF2; 32],
+        new_operation_id().unwrap(),
+        OwnerBase::genesis(),
     )
     .unwrap();
     wrong_acct_req.account_id = Bytes::copy_from_slice(alice().account_id.as_bytes());
@@ -1760,6 +1814,8 @@ async fn publish_runs_cheap_and_mldsa_checks_before_slh_dsa_and_push_enforces_ex
                 SpkUpdate::Install((&gen1).into()),
                 false,
                 &[0xF3; 32],
+                new_operation_id().unwrap(),
+                OwnerBase::genesis(),
             )
             .unwrap(),
         )
@@ -1793,6 +1849,8 @@ async fn publish_runs_cheap_and_mldsa_checks_before_slh_dsa_and_push_enforces_ex
                 SpkUpdate::Install((&bad_gen).into()),
                 false,
                 &[0xF4; 32],
+                new_operation_id().unwrap(),
+                OwnerBase::genesis(),
             )
             .unwrap(),
         )
@@ -1822,6 +1880,8 @@ async fn publish_runs_cheap_and_mldsa_checks_before_slh_dsa_and_push_enforces_ex
                 SpkUpdate::Install((&gen1).into()),
                 false,
                 &[0xF5; 32],
+                new_operation_id().unwrap(),
+                OwnerBase::genesis(),
             )
             .unwrap(),
         )
@@ -1845,9 +1905,7 @@ async fn publish_runs_cheap_and_mldsa_checks_before_slh_dsa_and_push_enforces_ex
         .unwrap();
 
     // Exact 64 KiB header+content + ~20 KiB carried initial succeeds!
-    let carried_ok = InitialMessageV3 {
-        id: 0,
-        enqueued_at: 0,
+    let carried_ok = InitialBodyV3 {
         version: PROTOCOL_VERSION,
         sender_account_id: Bytes::copy_from_slice(alice().account_id.as_bytes()),
         manifest_digest: Bytes::from_static(&[2; 64]),
@@ -1895,9 +1953,9 @@ async fn publish_runs_cheap_and_mldsa_checks_before_slh_dsa_and_push_enforces_ex
         .unwrap_err();
     assert_eq!(too_big_inline.kind(), ErrorKind::LimitExceeded);
 
-    // Carried initial with non-zero id fails with Malformed.
+    // Carried initial with an invalid version fails with Malformed.
     let mut stamped = carried_ok;
-    stamped.id = 9;
+    stamped.version = 2;
     let bad_carried = rig
         .client
         .push_v3(PushV3Request {
@@ -1927,4 +1985,123 @@ fn live_cert(
         now,
     )
     .unwrap()
+}
+
+#[tokio::test]
+async fn owner_retries_recover_receipts_across_partial_and_exhausted_batches() {
+    use protocol::handshake_v3::{GetOwnStateV3Request, notify_key_commitment};
+    let rig = TestRig::new();
+    let bob = bob();
+    let mut keys = LocalPrekeys::new();
+    let spk = keys.generate(&bob.account_id, &bob.op1, 0).unwrap();
+    let m = make_manifest(
+        bob.account_id,
+        &bob.op1,
+        1,
+        1,
+        1,
+        &spk.spk.spk_id,
+        BASE_TIME,
+    );
+    let id = new_operation_id().unwrap();
+    let publish = |time, key| {
+        PublishV3Request::sign(
+            &bob.op1,
+            &audience(),
+            time,
+            &bob.cert1,
+            m.clone(),
+            SpkUpdate::Install((&spk).into()),
+            false,
+            &key,
+            id,
+            OwnerBase::genesis(),
+        )
+        .unwrap()
+    };
+    let receipt = rig
+        .client
+        .publish_v3(publish(BASE_TIME, [4; 32]))
+        .await
+        .unwrap();
+    assert_eq!(
+        receipt,
+        rig.client
+            .publish_v3(publish(BASE_TIME + 1, [4; 32]))
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        rig.client
+            .publish_v3(publish(BASE_TIME, [5; 32]))
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Malformed
+    );
+    let batch = keys.add_opk_batch(&bob.account_id, &bob.op1, 2).unwrap();
+    let base = OwnerBase::active(1, 1, 0);
+    let id = new_operation_id().unwrap();
+    let auth = |seq, time| AuthContext::new(&audience(), bob.account_id, seq, time);
+    let refill = |time, id| {
+        RefillPrekeysV3Request::sign(&bob.op1, &auth(1, time), (&batch).into(), id, base).unwrap()
+    };
+    let stored = rig
+        .client
+        .refill_prekeys_v3(refill(BASE_TIME, id))
+        .await
+        .unwrap();
+    for mask in [3, 2, 0] {
+        let read = GetOwnStateV3Request::sign(&bob.op1, &auth(1, BASE_TIME), Some(id)).unwrap();
+        let view = rig.client.get_own_state_v3(read).await.unwrap();
+        assert_eq!(view.receipt.as_ref(), Some(&stored));
+        assert_eq!(view.batches.first().map_or(0, |b| b.remaining_leaves), mask);
+        assert_eq!(view.max_batch_id, 1);
+        assert_eq!(
+            view.notify_key_commitment.as_ref(),
+            notify_key_commitment(&[4; 32])
+        );
+        assert_eq!(
+            rig.client
+                .refill_prekeys_v3(refill(BASE_TIME + 1, id))
+                .await
+                .unwrap(),
+            stored
+        );
+        if mask != 0 {
+            rig.client
+                .claim_bundle_v3(ClaimBundleV3Request {
+                    account_id: Bytes::copy_from_slice(bob.account_id.as_bytes()),
+                    known_cert_seq: 1,
+                })
+                .await
+                .unwrap();
+        }
+    }
+    assert_eq!(
+        rig.client
+            .refill_prekeys_v3(refill(BASE_TIME, new_operation_id().unwrap()))
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::StaleVersion
+    );
+    let candidate_read = GetOwnStateV3Request::sign(&bob.op2, &auth(1, BASE_TIME), None).unwrap();
+    assert_eq!(
+        rig.client
+            .get_own_state_v3(candidate_read)
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidSignature
+    );
+    let expired = bob.cert1.expires_at() + MAX_CLOCK_SKEW;
+    rig.set_now(expired);
+    for (seq, reason) in [(2, ErrorKind::StaleCertSeq), (1, ErrorKind::CertExpired)] {
+        let read = GetOwnStateV3Request::sign(&bob.op1, &auth(seq, expired), None).unwrap();
+        assert_eq!(
+            rig.client.get_own_state_v3(read).await.unwrap_err().kind(),
+            reason
+        );
+    }
 }

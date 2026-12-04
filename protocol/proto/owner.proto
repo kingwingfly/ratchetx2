@@ -1,0 +1,54 @@
+syntax = "proto3";
+package owner.v3;
+
+// Zero cert and manifest sequences with no watermark identify Genesis. For a published
+// account the watermark can be omitted only on a cert-advancing install with zero OPKs.
+message OwnerBase {
+  uint64 cert_seq = 1;
+  uint64 manifest_seq = 2;
+  optional uint64 max_batch_id = 3;
+}
+
+message BatchDescriptor {
+  uint64 generation = 1;
+  uint64 batch_id = 2;
+  uint32 leaf_count = 3;
+  bytes merkle_root = 4;
+}
+
+message LiveBatch {
+  BatchDescriptor descriptor = 1;
+  fixed64 remaining_leaves = 2;
+}
+
+// Atomic outcome, retained independently of the current generation and OPK inventory.
+message MutationReceipt {
+  uint64 notify_key_gen = 1;
+  uint64 cert_seq = 2;
+  bytes cert_digest = 3;
+  uint64 manifest_seq = 4;
+  bytes manifest_digest = 5;
+  uint64 max_batch_id = 6;
+  uint64 revoked_before_seq = 7;
+  bytes operation_id = 8;
+  bytes effect_digest = 9;
+  BatchDescriptor batch = 10;
+  uint32 remaining_opks = 11;
+  uint32 live_batches = 12;
+}
+
+message OwnerSnapshot {
+  uint64 cert_seq = 1;
+  bytes cert_digest = 2;
+  bytes cert_body_digest = 3;
+  uint64 manifest_seq = 4;
+  bytes manifest_digest = 5;
+  uint64 generation = 6;
+  bytes spk_id = 7;
+  uint64 revoked_before_seq = 8;
+  uint64 max_batch_id = 9;
+  uint64 notify_key_gen = 10;
+  bytes notify_key_commitment = 11;
+  repeated LiveBatch batches = 12;
+  MutationReceipt receipt = 13;
+}

@@ -156,11 +156,19 @@ pub struct PublishPlan {
 
 impl PublishPlan {
     /// Canonical result returned after applying this plan.
-    pub fn status(&self) -> PublishV3Status {
-        PublishV3Status::Stored {
-            notify_key_gen: self.notify_key_gen,
-            cert_digest: self.cert.cert_digest(),
-        }
+    pub fn receipt(
+        &self,
+        stamp: &crate::owner::MutationStamp,
+    ) -> Result<crate::owner::MutationReceipt> {
+        let snapshot = crate::owner::OwnerSnapshot::from_active(
+            &self.cert,
+            &self.manifest,
+            self.max_batch_id,
+            self.revoked_before_seq,
+            self.notify_key_gen,
+            self.notify_key.as_slice(),
+        )?;
+        Ok(snapshot.receipt_for(stamp, None, 0, 0))
     }
 }
 
@@ -207,6 +215,9 @@ pub fn publish(
     {
         return Ok(Err(Status::CertExpired));
     }
+    if m.issued_at > now.saturating_add(MAX_CLOCK_SKEW_MS) || m.expires_at <= now {
+        return Ok(Err(Status::ManifestExpired));
+    }
     let cert_seq = record.cert.cert_seq();
     let mut change = CertChange::Keep;
     if let Some(old) = base {
@@ -230,6 +241,24 @@ pub fn publish(
                 CertChange::Supersede
             };
         }
+    }
+    let current = base.map_or_else(crate::owner::OwnerBase::genesis, |b| {
+        crate::owner::OwnerBase::active(b.cert.cert_seq(), b.manifest_seq, b.max_batch_id)
+    });
+    let empty_rotation = change != CertChange::Keep
+        && matches!(
+            &record.spk_update,
+            SpkPublishV3::Install {
+                initial_opk_batch: None,
+                ..
+            }
+        );
+    if !record
+        .mutation
+        .expected_base
+        .matches(&current, empty_rotation)
+    {
+        return Ok(Err(Status::StaleManifestSeq));
     }
     if base
         .map_or(0, |b| b.manifest_seq)
@@ -342,20 +371,22 @@ pub fn publish(
 /// Recheck the authenticated certificate sequence, inventory and allocation watermark on refill.
 pub fn refill(
     record: RefillPrekeysV3Record,
-    cert_seq: u64,
+    base: &crate::owner::OwnerBase,
     generation: u64,
-    max_batch_id: u64,
     spk_ek: &[u8],
     live_batches: usize,
     live: &BTreeSet<[u8; 64]>,
 ) -> std::result::Result<ValidatedBatch, RefillV3Status> {
-    if record.cert_seq != cert_seq {
+    if record.cert_seq != base.cert_seq {
         return Err(RefillV3Status::StaleCertSeq);
+    }
+    if &record.mutation.expected_base != base {
+        return Err(RefillV3Status::StaleBatchId);
     }
     if record.batch.generation != generation {
         return Err(RefillV3Status::StaleGeneration);
     }
-    if record.batch.batch_id <= max_batch_id {
+    if record.batch.batch_id <= base.max_batch_id.unwrap_or(0) {
         return Err(RefillV3Status::StaleBatchId);
     }
     if !(1..=MAX_OPK_BATCH_SIZE).contains(&record.batch.leaves.len()) {

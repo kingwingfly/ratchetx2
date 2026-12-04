@@ -1,3 +1,4 @@
+use super::{OwnerBase, new_operation_id};
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
@@ -376,8 +377,14 @@ fn list_ack_and_refill_requests_bind_every_field() {
     );
 
     // RefillPrekeysV3Request
-    let refill_req =
-        RefillPrekeysV3Request::sign(&f.op_sk, &auth(f), (&f.refill_batch).into()).unwrap();
+    let refill_req = RefillPrekeysV3Request::sign(
+        &f.op_sk,
+        &auth(f),
+        (&f.refill_batch).into(),
+        new_operation_id().unwrap(),
+        OwnerBase::genesis(),
+    )
+    .unwrap();
     assert_eq!(
         verify_signed(&refill_req, "relay.example", &active, NOW).unwrap(),
         f.account_id
@@ -431,6 +438,8 @@ fn publish_request_binds_every_field_redacts_and_zeroizes_notify_key() {
         SpkUpdate::Install((&f.published).into()),
         false,
         &notify_key,
+        new_operation_id().unwrap(),
+        OwnerBase::genesis(),
     )
     .unwrap();
     assert_eq!(
@@ -511,6 +520,8 @@ fn publish_request_binds_every_field_redacts_and_zeroizes_notify_key() {
         SpkUpdate::Resign((&f.resigned).into()),
         false,
         &notify_key,
+        new_operation_id().unwrap(),
+        OwnerBase::genesis(),
     )
     .unwrap();
     assert_eq!(
@@ -574,6 +585,8 @@ fn publish_request_binds_every_field_redacts_and_zeroizes_notify_key() {
             SpkUpdate::Install((&f.published).into()),
             false,
             &notify_key,
+            new_operation_id().unwrap(),
+            OwnerBase::genesis()
         )
         .unwrap_err()
         .kind(),
@@ -590,9 +603,7 @@ fn publish_request_binds_every_field_redacts_and_zeroizes_notify_key() {
 
 #[test]
 fn initial_message_validation_and_carried_digest_invariants() {
-    let base = InitialMessageV3 {
-        id: 0,
-        enqueued_at: 0,
+    let base = InitialBodyV3 {
         version: PROTOCOL_VERSION,
         sender_account_id: Bytes::from_static(&[1; 32]),
         manifest_digest: Bytes::from_static(&[2; 64]),
@@ -610,13 +621,45 @@ fn initial_message_validation_and_carried_digest_invariants() {
     assert_eq!(base.handshake_id().unwrap().len(), 32);
 
     // Relay-stamped `id` and `enqueued_at` do not alter `carried_digest`.
-    let stamped = InitialMessageV3 {
-        id: 77,
-        enqueued_at: NOW,
-        ..base.clone()
-    };
-    assert_eq!(base.carried_digest(), stamped.carried_digest());
+    let stamped = base.clone().delivered(77, NOW);
+    assert_eq!(
+        base.carried_digest(),
+        stamped.checked_body().unwrap().carried_digest()
+    );
 
+    // Maximum application bytes plus the authenticated inner header fit in the independent outer cap.
+    assert_eq!(x3dh::MAX_USER_PAYLOAD_LEN, 8192);
+    assert_eq!(
+        x3dh::INITIAL_INNER_HEADER_LENGTH + x3dh::MAX_USER_PAYLOAD_LEN,
+        12_895
+    );
+    let mut boundary = base.clone();
+    let content_len = |b: &InitialBodyV3| b.first_message.as_ref().unwrap().content.len();
+    boundary.first_message.as_mut().unwrap().content =
+        Bytes::from(vec![0; x3dh::MAX_INITIAL_INNER_ENCODED_LEN + 16]);
+    assert!(boundary.encoded_len() < MAX_INITIAL_MESSAGE_SIZE);
+    // Both the content and its enclosing message acquire one more varint length byte.
+    let max_content =
+        content_len(&boundary) + MAX_INITIAL_MESSAGE_SIZE - boundary.encoded_len() - 2;
+    boundary.first_message.as_mut().unwrap().content = Bytes::from(vec![0; max_content]);
+    assert_eq!(boundary.encoded_len(), 24_576);
+    boundary.validate().unwrap();
+    let delivery = boundary.clone().delivered(128, NOW);
+    let page = ListInitialMessagesV3Response {
+        messages: vec![delivery.clone()],
+        has_more: true,
+        required_bytes: 0,
+    };
+    assert_eq!(
+        page.encoded_len(),
+        prost::encoding::message::encoded_len(1, &delivery) + 2
+    );
+    assert!(delivery.checked_body().is_ok());
+    boundary.first_message.as_mut().unwrap().content = Bytes::from(vec![0; max_content + 1]);
+    assert_eq!(
+        boundary.validate().unwrap_err().kind(),
+        ErrorKind::LimitExceeded
+    );
     // Half-present OPK (only opk_id or only ct_opk) is Malformed.
     let mut half = base.clone();
     half.ct_opk = Bytes::new();
@@ -629,11 +672,14 @@ fn initial_message_validation_and_carried_digest_invariants() {
     let mut bad_ver = base.clone();
     bad_ver.version = 2;
     assert_eq!(bad_ver.validate().unwrap_err().kind(), ErrorKind::Malformed);
-    let mut bad_id = base.clone();
+    let mut bad_id = stamped;
     bad_id.id = MAX_SAFE_INTEGER + 1;
-    assert_eq!(bad_id.validate().unwrap_err().kind(), ErrorKind::Malformed);
+    assert_eq!(
+        bad_id.checked_body().unwrap_err().kind(),
+        ErrorKind::Malformed
+    );
 
-    // Oversized header or oversized total encoded InitialMessageV3 is LimitExceeded.
+    // Oversized header or oversized total encoded InitialBodyV3 is LimitExceeded.
     let mut big_hdr = base.clone();
     big_hdr.first_message.as_mut().unwrap().header = Bytes::from(vec![0; MAX_HEADER_SIZE + 1]);
     assert_eq!(

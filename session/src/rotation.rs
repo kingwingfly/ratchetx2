@@ -23,6 +23,7 @@
 //!    ambiguous network failure or `StaleCertSeq`.
 
 use core::fmt;
+use protocol::handshake_v3::{OwnerBase, new_operation_id};
 
 use bytes::Bytes;
 use pq_identity::{
@@ -385,7 +386,7 @@ impl<H> Client<H> {
     }
 
     /// Returns `true` when the active `DelegationCert` still has at least 31 days of runway
-    /// before `expires_at` (required to originate a new `InitialMessageV3`).
+    /// before `expires_at` (required to originate a new `InitialBodyV3`).
     #[must_use]
     pub fn has_initial_runway(&self) -> bool {
         self.has_initial_runway_at(self.clock.now())
@@ -512,6 +513,16 @@ impl<H> Client<H> {
             SpkUpdate::Resign(SpkResignV3::from(&resign)),
             compromise_revoke,
             &notify_key,
+            new_operation_id()?,
+            if prev_manifest_seq == 0 {
+                OwnerBase::genesis()
+            } else {
+                OwnerBase::active(
+                    signed.cert.cert_seq() - 1,
+                    prev_manifest_seq,
+                    self.state.prekeys.next_batch_id().saturating_sub(1),
+                )
+            },
         )?;
 
         let cert_seq = signed.cert.cert_seq();
@@ -616,8 +627,7 @@ impl<H> Client<H> {
                 manifest,
                 SpkUpdate::Install(SpkInstallV3::from(&published)),
                 compromise_revoke,
-                &notify_key,
-            )?;
+                &notify_key, new_operation_id()?, if prev_manifest_seq==0 {OwnerBase::genesis()}else{OwnerBase {cert_seq:signed.cert.cert_seq()-1,manifest_seq:prev_manifest_seq,max_batch_id:published.opk_batch.as_ref().map(|b|b.batch_id-1)}})?;
             Ok((manifest_digest, notify_key, request))
         })();
 
@@ -1038,8 +1048,7 @@ impl<H> Client<H> {
                 manifest,
                 SpkUpdate::Install(SpkInstallV3::from(&published)),
                 false,
-                &notify_key,
-            )?;
+                &notify_key, new_operation_id()?, if prev_manifest_seq==0 {OwnerBase::genesis()}else{OwnerBase::active(self.active_cert().cert_seq(),prev_manifest_seq,published.opk_batch.as_ref().map_or(self.state.prekeys.next_batch_id().saturating_sub(1), |b|b.batch_id-1))})?;
             Ok((manifest_digest, notify_key, request))
         })();
 
@@ -1163,6 +1172,12 @@ impl<H> Client<H> {
             &self.state.active_op_key,
             &auth,
             OpkBatchV3::from(&batch),
+            new_operation_id()?,
+            OwnerBase::active(
+                self.active_cert().cert_seq(),
+                self.state.manifest_seq,
+                batch_id - 1,
+            ),
         ) {
             Ok(req) => req,
             Err(err) => {
@@ -1215,6 +1230,15 @@ impl<H> Client<H> {
             &self.state.active_op_key,
             &auth,
             batch,
+            protocol::fixed(&original.operation_id)?,
+            OwnerBase::active(
+                self.active_cert_seq(),
+                self.state.manifest_seq,
+                original
+                    .expected_base
+                    .and_then(|base| base.max_batch_id)
+                    .ok_or(ErrorKind::InvalidArgument)?,
+            ),
         )?)
     }
 

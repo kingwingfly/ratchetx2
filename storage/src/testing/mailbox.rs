@@ -78,21 +78,15 @@ pub async fn mailbox_store_v3_at<S: LocalHandshakeStoreV3 + LocalMailboxStoreV3>
     );
 
     // Publish Bob's v3 identity cert & manifest.
-    assert_eq!(
-        store
+    assert!(matches!(store
             .publish_v3(
                 test_initial_publish(bob_root, now_ms, None, [0x77; 32]),
                 now_ms
             )
             .await
-            .unwrap(),
-        PublishV3Status::Stored {
-            notify_key_gen: 1,
-            cert_digest: test_initial_publish(bob_root, now_ms, None, [0x77; 32])
+            .unwrap(), PublishV3Status::Stored(receipt) if receipt.notify_key_gen == 1 && receipt.cert_digest.as_ref() == test_initial_publish(bob_root, now_ms, None, [0x77; 32])
                 .cert
-                .cert_digest()
-        }
-    );
+                .cert_digest()));
 
     // 1b. Zero and stale timestamps on register_write_token_v3 are rejected (`StaleTimestamp`).
     for bad_ts in [
@@ -303,6 +297,7 @@ pub async fn mailbox_store_v3_at<S: LocalHandshakeStoreV3 + LocalMailboxStoreV3>
     assert_eq!(
         page1.messages,
         vec![StoredMessageV3 {
+            enqueued_at: now_ms,
             sequence: 1,
             token_hash: tok_a1,
             header: Bytes::from_static(b"h1"),

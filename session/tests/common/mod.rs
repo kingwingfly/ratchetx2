@@ -62,6 +62,14 @@ impl storage::LocalHandshakeStoreV3 for SharedStore {
         HandshakeStoreV3::refill_prekeys_v3(&*self.0, record, now_ms).await
     }
 
+    async fn get_own_state_v3(
+        &self,
+        account_id: &AccountId,
+        cert_seq: u64,
+        operation_id: Option<[u8; 16]>,
+    ) -> storage::Result<storage::owner::OwnerSnapshot> {
+        HandshakeStoreV3::get_own_state_v3(&*self.0, account_id, cert_seq, operation_id).await
+    }
     async fn get_identity_cert(
         &self,
         account_id: &AccountId,
@@ -296,6 +304,12 @@ impl LocalHandshakeV3 for TestHandshake {
         self.0.claim_bundle_v3(request).await
     }
 
+    async fn get_own_state_v3(
+        &self,
+        request: protocol::handshake_v3::GetOwnStateV3Request,
+    ) -> protocol::Result<protocol::handshake_v3::OwnerSnapshot> {
+        self.0.get_own_state_v3(request).await
+    }
     async fn get_manifest_v3(
         &self,
         request: GetManifestV3Request,
@@ -461,13 +475,13 @@ impl TestEnv {
         let store = SharedStore::new();
         let handshake = TestHandshake(Arc::new(
             HandshakeV3Server::builder(store.clone())
-                .server_id(AUDIENCE)
+                .server_id(protocol::NormalizedAudience::parse(AUDIENCE).unwrap())
                 .clock(clock.protocol_clock())
                 .build(),
         ));
         let mailbox = TestMailbox(Arc::new(
             MailboxV3Server::builder(store.clone())
-                .server_id(AUDIENCE)
+                .server_id(protocol::NormalizedAudience::parse(AUDIENCE).unwrap())
                 .clock(clock.protocol_clock())
                 .build(),
         ));

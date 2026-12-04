@@ -208,7 +208,18 @@ impl Trace {
         m
     }
 
-    fn publish(&self, record: PublishV3Record) -> PublishV3Status {
+    fn publish(&self, mut record: PublishV3Record) -> PublishV3Status {
+        if let Some(c) = self.sqlite.store().get_identity_cert().unwrap() {
+            let m = self
+                .sqlite
+                .store()
+                .get_manifest_v3(None, None, NOW)
+                .unwrap()
+                .unwrap()
+                .manifest;
+            record.mutation =
+                storage::testing::test_mutation(c.cert_seq, m.manifest_seq, c.max_batch_id);
+        }
         let now = record.timestamp;
         self.compare(
             self.memory
@@ -224,6 +235,7 @@ impl Trace {
     fn genesis(&self, batch: Option<OpkBatchInputV3>) -> PublishV3Record {
         let cert = test_cert(self.root, 3, 1, NOW, NOW + DEFAULT_CERT_TTL_MS);
         PublishV3Record {
+            mutation: storage::testing::test_mutation(0, 0, 0),
             cert,
             manifest: test_manifest(self.root.account_id(), 1, 1, &self.spk, NOW, 4),
             spk_update: SpkPublishV3::Install {
@@ -237,7 +249,25 @@ impl Trace {
     }
 
     fn refill(&self, batch: OpkBatchInputV3, cert_seq: u64) -> RefillV3Status {
+        let snapshot = self
+            .sqlite
+            .store()
+            .get_own_state_v3(
+                self.sqlite
+                    .store()
+                    .get_identity_cert()
+                    .unwrap()
+                    .unwrap()
+                    .cert_seq,
+                None,
+            )
+            .unwrap();
         let r = RefillPrekeysV3Record {
+            mutation: storage::testing::test_mutation(
+                cert_seq,
+                snapshot.manifest_seq,
+                snapshot.max_batch_id,
+            ),
             account_id: self.root.account_id(),
             cert_seq,
             batch,
@@ -326,12 +356,8 @@ fn publish_refill_interleaving_and_first_certificate_are_atomic() {
     assert_eq!(t.publish(r.clone()), PublishV3Status::StaleManifestSeq);
     assert!(!t.sqlite.store().has_tables().unwrap());
     r.manifest.manifest_seq = 1;
-    assert_eq!(
-        t.publish(r.clone()),
-        PublishV3Status::Stored {
-            notify_key_gen: 1,
-            cert_digest: canonical
-        }
+    assert!(
+        matches!(t.publish(r.clone()), PublishV3Status::Stored(receipt) if receipt.notify_key_gen == 1 && receipt.cert_digest.as_ref() == canonical)
     );
     let descriptor = OpkBatchResignV3 {
         generation: 1,
@@ -353,12 +379,8 @@ fn publish_refill_interleaving_and_first_certificate_are_atomic() {
         pq_identity::RootSignature::from_slice(&vec![0x12; ROOT_SIGNATURE_LENGTH]).unwrap(),
     );
     assert_ne!(canonical, r.cert.cert_digest());
-    assert_eq!(
-        t.publish(r.clone()),
-        PublishV3Status::Stored {
-            notify_key_gen: 2,
-            cert_digest: canonical
-        }
+    assert!(
+        matches!(t.publish(r.clone()), PublishV3Status::Stored(receipt) if receipt.notify_key_gen == 2 && receipt.cert_digest.as_ref() == canonical)
     );
     r.cert = test_cert(t.root, 9, 1, NOW, NOW + DEFAULT_CERT_TTL_MS);
     r.manifest.manifest_seq = 3;
@@ -381,14 +403,11 @@ fn publish_refill_interleaving_and_first_certificate_are_atomic() {
     assert_eq!(t.publish(bad), PublishV3Status::BatchResignMismatch);
     assert!(matches!(
         t.publish(r),
-        PublishV3Status::Stored {
-            notify_key_gen: 3,
-            ..
-        }
+        PublishV3Status::Stored(receipt) if receipt.notify_key_gen == 3
     ));
     let refill = test_opk_batch(2, 1, 1, 5, 6);
     assert_eq!(t.refill(refill.clone(), 1), RefillV3Status::StaleCertSeq);
-    assert!(matches!(t.refill(refill, 2), RefillV3Status::Stored { .. }));
+    assert!(matches!(t.refill(refill, 2), RefillV3Status::Stored(_)));
 }
 
 #[test]
@@ -417,7 +436,7 @@ fn resignatures_for_exhausted_batches_match_the_original_descriptor() {
     r.spk_update = resign([0; 64]);
     assert_eq!(t.publish(r.clone()), PublishV3Status::BatchResignMismatch);
     r.spk_update = resign(batch.merkle_root);
-    assert!(matches!(t.publish(r), PublishV3Status::Stored { .. }));
+    assert!(matches!(t.publish(r), PublishV3Status::Stored(_)));
 }
 
 #[test]
@@ -426,10 +445,7 @@ fn rolling_claims_expiry_and_inventory_limits() {
     let hour = storage::OPK_CLAIM_BUDGET_WINDOW_MS;
     let mut r = t.genesis(Some(test_opk_batch(1, 1, 64, 1, 2)));
     r.manifest.expires_at = NOW + 2 * hour;
-    assert!(matches!(
-        t.publish(r.clone()),
-        PublishV3Status::Stored { .. }
-    ));
+    assert!(matches!(t.publish(r.clone()), PublishV3Status::Stored(_)));
     let mut alias = test_opk_batch(2, 1, 1, 3, 4);
     alias.leaves[0].opk_ek = t.spk.spk_ek.clone();
     alias.leaves[0].opk_id = opk_id(&t.spk.spk_ek).unwrap();
@@ -438,12 +454,8 @@ fn rolling_claims_expiry_and_inventory_limits() {
         .root();
     assert_eq!(t.refill(alias, 1), RefillV3Status::DuplicatePrekey);
     for id in 2..=16 {
-        assert_eq!(
-            t.refill(test_opk_batch(id, 1, 64, 7, 8), 1),
-            RefillV3Status::Stored {
-                remaining_opks: id as usize * 64,
-                live_batches: id as usize
-            }
+        assert!(
+            matches!(t.refill(test_opk_batch(id, 1, 64, 7, 8), 1), RefillV3Status::Stored(receipt) if receipt.remaining_opks == id as u32 * 64 && receipt.live_batches == id as u32)
         );
     }
     assert_eq!(
@@ -625,4 +637,62 @@ fn failed_cleanup_alarm_leaves_rotation_retryable() {
         NOW,
     )
     .unwrap();
+}
+
+#[test]
+fn owner_snapshot_and_receipt_survive_every_claim_and_a_cold_store() {
+    let t = Trace::new(30);
+    t.publish(t.genesis(None));
+    let id = t.root.account_id();
+    let stamp = storage::testing::test_mutation(1, 1, 0);
+    let record = RefillPrekeysV3Record {
+        mutation: stamp.clone(),
+        cert_seq: 1,
+        account_id: id,
+        batch: test_opk_batch(1, 1, 2, 3, 4),
+        max_live_opks: 64,
+        timestamp: NOW,
+    };
+    let apply = |r: RefillPrekeysV3Record| {
+        t.compare(
+            t.memory
+                .refill_prekeys_v3(r.clone(), NOW)
+                .now_or_never()
+                .unwrap(),
+            t.sqlite.store().refill_prekeys_v3(r, NOW),
+            NOW,
+        )
+    };
+    let receipt = apply(record.clone()).unwrap();
+    let mut displaced = record.clone();
+    displaced.mutation = storage::testing::test_mutation(1, 1, 0);
+    displaced.batch = test_opk_batch(2, 1, 2, 5, 6);
+    displaced.max_live_opks = 2;
+    assert_eq!(apply(displaced).unwrap(), RefillV3Status::StaleBatchId);
+    for mask in [3, 2, 0] {
+        let view = t
+            .compare(
+                t.memory
+                    .get_own_state_v3(&id, 1, Some(stamp.operation_id))
+                    .now_or_never()
+                    .unwrap(),
+                t.sqlite
+                    .store()
+                    .get_own_state_v3(1, Some(stamp.operation_id)),
+                NOW,
+            )
+            .unwrap();
+        assert_eq!(view.batches.first().map_or(0, |b| b.remaining_leaves), mask);
+        assert_eq!(
+            receipt,
+            RefillV3Status::Stored(Box::new(view.receipt.unwrap()))
+        );
+        assert_eq!(apply(record.clone()).unwrap(), receipt);
+        if mask > 0 {
+            t.claim(NOW).unwrap();
+        }
+    }
+    let mut conflict = record;
+    conflict.mutation.effect_digest[0] ^= 1;
+    assert_eq!(apply(conflict), Err(StorageErrorKind::InvalidArgument));
 }

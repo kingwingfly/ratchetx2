@@ -16,3 +16,10 @@ The services run over plain HTTP with the [Connect protocol](https://connectrpc.
 - **serde**: derive `serde::Serialize` and `serde::Deserialize` on the message types.
 - **server**: the servers' logic (`handshake_v3::HandshakeV3Server`, `mailbox_v3::MailboxV3Server`, `attachment::AttachmentServer`, `notify_v3::authenticate_subscription`).
 - **connect**: Connect clients over any HTTP client, and call handling inside any HTTP server (module `connect`); no I/O of its own, so it builds for `wasm32-unknown-unknown`.
+
+
+The initial greeting admits 8,192 application bytes. Its authenticated inner header adds
+4,703 bytes, giving a maximum 12,895-byte inner plaintext. The independent 24,576-byte
+limit applies to the encoded `InitialBodyV3`, including the KEM fields and encrypted first
+message. Inbox delivery adds a relay ID, enqueue time and protobuf framing. Listing charges
+these bytes and the encoded `has_more` flag. Mailbox delivery uses the envelope's enqueue time.

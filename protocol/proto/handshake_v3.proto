@@ -10,7 +10,8 @@ syntax = "proto3";
 // u64be(timestamp) || <operation fields>`.
 package handshake.v3;
 
-import "party.proto";
+import public "initial.proto";
+import "owner.proto";
 
 // Why an authenticated call was refused, carried as a Connect error detail so clients can tell
 // "renew the certificate" from "re-sign with the current certificate" apart.
@@ -149,33 +150,6 @@ message ClaimedOpkV3 {
   bytes batch_sig = 9;
 }
 
-// Alice's outer v3 initial message. The sender's delegation certificate is fetched by reference
-// with GetManifestV3; sig_A travels only inside the encrypted first message.
-message InitialMessageV3 {
-  // Stable relay-assigned inbox ID (0 when sending, positive when listed).
-  uint64 id = 1;
-  // Relay-assigned enqueue time in milliseconds since the Unix epoch (0 when sending).
-  uint64 enqueued_at = 2;
-  // Handshake version (3).
-  uint32 version = 3;
-  // Sender's account routing handle (32 bytes).
-  bytes sender_account_id = 4;
-  // SHA-512 digest of the recipient's verified capability manifest (64 bytes).
-  bytes manifest_digest = 5;
-  // Identifier of the recipient's signed prekey used (64 bytes).
-  bytes spk_id = 6;
-  // ML-KEM-1024 ciphertext to the signed prekey (1,568 bytes).
-  bytes ct_spk = 7;
-  // Identifier of the recipient's one-time prekey used (64 bytes), or empty.
-  bytes opk_id = 8;
-  // ML-KEM-1024 ciphertext to the one-time prekey (1,568 bytes), or empty.
-  bytes ct_opk = 9;
-  // Sender's Turn-1 receiving ML-KEM-1024 encapsulation key (1,568 bytes).
-  bytes ek_a1 = 10;
-  // Turn-1 message #0 carrying the encrypted InitialInnerPayload.
-  party.v3.EncryptedMessage first_message = 11;
-}
-
 // Query the relay's audience, protocol version and clock.
 message GetServerInfoV3Request {}
 
@@ -268,9 +242,11 @@ message ListInitialMessagesV3Request {
 // Reply to ListInitialMessagesV3Request.
 message ListInitialMessagesV3Response {
   // Pending initial messages, oldest first.
-  repeated InitialMessageV3 messages = 1;
+  repeated ListedInitialV3 messages = 1;
   // Whether more initial messages remain after the last one returned.
   bool has_more = 2;
+  // Minimum budget to return the first entry, when the page is too small.
+  uint32 required_bytes = 3;
 }
 
 // Recipient-signed deletion of acknowledged initial messages
@@ -301,7 +277,7 @@ message SendInitialV3Request {
   // Recipient's account routing handle (32 bytes).
   bytes recipient_account_id = 1;
   // The initial message, with id = 0 and enqueued_at = 0 (encoded <= 24 KiB).
-  InitialMessageV3 message = 2;
+  InitialBodyV3 message = 2;
 }
 
 // Reply to SendInitialV3Request.
@@ -359,17 +335,10 @@ message PublishV3Request {
   bytes notify_key = 10;
   // ML-DSA-87 signature by cert.op_pk (4,627 bytes).
   bytes signature = 11;
+  bytes operation_id = 12;
+  owner.v3.OwnerBase expected_base = 13;
 }
 
-// Reply to PublishV3Request.
-message PublishV3Response {
-  // Full digest of the first certificate accepted at this sequence.
-  bytes cert_digest = 3;
-  // New generation of the notify key (incremented on every publish).
-  uint64 notify_key_gen = 1;
-  // Active certificate sequence number after the publish.
-  uint64 cert_seq = 2;
-}
 
 // Append a signed one-time prekey batch to the active generation
 // (ctx "handshake.v3/refill-prekeys").
@@ -383,17 +352,22 @@ message RefillPrekeysV3Request {
   // Request time in milliseconds since the Unix epoch (within clock skew).
   uint64 timestamp = 4;
   // The new batch (batch_id above every earlier batch).
+  bytes operation_id = 7;
+  owner.v3.OwnerBase expected_base = 8;
   OpkBatchV3 batch = 5;
   // ML-DSA-87 signature (4,627 bytes).
   bytes signature = 6;
 }
 
-// Reply to RefillPrekeysV3Request.
-message RefillPrekeysV3Response {
-  // Remaining one-time prekeys across live batches.
-  uint32 remaining_opks = 1;
-  // Number of live batches.
-  uint32 live_batches = 2;
+
+// Authenticated strictly by the active operational key, under handshake.v3/get-own-state.
+message GetOwnStateV3Request {
+  string audience = 1;
+  bytes account_id = 2;
+  uint64 cert_seq = 3;
+  uint64 timestamp = 4;
+  bytes operation_id = 5;
+  bytes signature = 6;
 }
 
 // The v3 pure post-quantum handshake service.
@@ -402,6 +376,8 @@ service HandshakeService {
   rpc GetServerInfoV3(GetServerInfoV3Request) returns (GetServerInfoV3Response);
   // Non-consuming read of an account's manifest and certificates.
   rpc GetManifestV3(GetManifestV3Request) returns (GetManifestV3Response);
+  // Read one authoritative owner snapshot and an optional committed receipt.
+  rpc GetOwnStateV3(GetOwnStateV3Request) returns (owner.v3.OwnerSnapshot);
   // Atomically claim an account's prekey bundle.
   rpc ClaimBundleV3(ClaimBundleV3Request) returns (ClaimBundleV3Response);
   // Non-destructively list pending initial messages within a byte budget.
@@ -411,7 +387,7 @@ service HandshakeService {
   // Leave an initial message in a recipient's inbox.
   rpc SendInitialV3(SendInitialV3Request) returns (SendInitialV3Response);
   // Publish or rotate the certificate, manifest, prekeys and notify key.
-  rpc PublishV3(PublishV3Request) returns (PublishV3Response);
+  rpc PublishV3(PublishV3Request) returns (owner.v3.MutationReceipt);
   // Append a one-time prekey batch.
-  rpc RefillPrekeysV3(RefillPrekeysV3Request) returns (RefillPrekeysV3Response);
+  rpc RefillPrekeysV3(RefillPrekeysV3Request) returns (owner.v3.MutationReceipt);
 }

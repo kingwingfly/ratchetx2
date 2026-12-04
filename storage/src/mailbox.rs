@@ -10,6 +10,8 @@ use crate::{PeerSlotId, Result, WriteTokenHash};
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct StoredMessageV3 {
+    /// Trusted relay insertion time.
+    pub enqueued_at: u64,
     /// Position in the recipient's unified queue, starting at 1.
     pub sequence: u64,
     /// `SHA-512(b"mailbox.v3/write-token\0" || write_token)` that authorized this message

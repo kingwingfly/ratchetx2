@@ -270,7 +270,16 @@ pub(super) struct ClaimTimestampRow {
     pub(super) claimed_at: u64,
 }
 #[derive(Deserialize)]
+pub(super) struct ReceiptRow {
+    pub(super) receipt: Blob,
+}
+#[derive(Deserialize)]
+pub(super) struct LeafIndexRow {
+    pub(super) leaf_index: u32,
+}
+#[derive(Deserialize)]
 pub(super) struct RefillBaseRow {
+    pub(super) manifest_seq: u64,
     pub(super) cert_seq: u64,
     pub(super) max_batch_id: u64,
     pub(super) generation: u64,
@@ -427,6 +436,7 @@ pub(super) struct SequenceRow {
 
 #[derive(Deserialize)]
 pub(super) struct MailboxRow {
+    pub(super) created_at: u64,
     pub(super) sequence: u64,
     pub(super) token_hash: Blob,
     pub(super) header: Blob,
@@ -439,6 +449,7 @@ impl TryFrom<MailboxRow> for StoredMessageV3 {
 
     fn try_from(row: MailboxRow) -> Result<Self> {
         Ok(Self {
+            enqueued_at: row.created_at,
             sequence: row.sequence,
             token_hash: fixed_blob(row.token_hash, "token_hash")?,
             header: Bytes::from(row.header.into_vec()),

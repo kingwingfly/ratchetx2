@@ -27,9 +27,6 @@ pub const ML_KEM_1024_CT_LENGTH: usize = 1_568;
 /// `SHA-512(b"pqake.v3/hid\0" || ct_spk[1568] || has_opk_u8 || ct_opk)[..32]`.
 pub const HANDSHAKE_ID_DOMAIN: &[u8] = b"pqake.v3/hid\0";
 
-/// Domain separator for canonical `SHA-512` inbox payload idempotency digests.
-pub const INITIAL_V3_PAYLOAD_HASH_DOMAIN: &[u8] = b"initial_v3/payload_hash\0";
-
 /// Compute the deterministic 32-byte v3 handshake ID:
 /// `SHA-512(b"pqake.v3/hid\0" || ct_spk[1568] || has_opk_u8 || ct_opk)[..32]`.
 pub fn compute_handshake_id(ct_spk: &[u8], ct_opk: Option<&[u8]>) -> Result<HandshakeId> {
@@ -62,37 +59,12 @@ pub fn compute_handshake_id(ct_spk: &[u8], ct_opk: Option<&[u8]>) -> Result<Hand
 /// and ACK-tombstone equality checks on `(sender_account_id, handshake_id)`.
 #[must_use]
 pub fn initial_v3_payload_hash(msg: &StoredInitialMessageV3) -> [u8; 64] {
-    let mut h = Sha512::new();
-    h.update(INITIAL_V3_PAYLOAD_HASH_DOMAIN);
-    h.update(msg.version.to_be_bytes());
-    h.update(msg.sender_account_id.as_bytes());
-    h.update(msg.recipient_account_id.as_bytes());
-    h.update(msg.handshake_id);
-    h.update(msg.manifest_digest);
-    h.update(msg.spk_id);
-    h.update((msg.ct_spk.len() as u32).to_be_bytes());
-    h.update(&msg.ct_spk);
-    match (&msg.opk_id, &msg.ct_opk) {
-        (Some(opk_id), Some(ct_opk)) => {
-            h.update([1u8]);
-            h.update(opk_id);
-            h.update((ct_opk.len() as u32).to_be_bytes());
-            h.update(ct_opk);
-        }
-        _ => {
-            h.update([0u8]);
-        }
-    }
-    h.update((msg.ek_a1.len() as u32).to_be_bytes());
-    h.update(&msg.ek_a1);
-    h.update((msg.first_header.len() as u32).to_be_bytes());
-    h.update(&msg.first_header);
-    h.update((msg.first_content.len() as u32).to_be_bytes());
-    h.update(&msg.first_content);
-    let digest = h.finalize();
-    let mut out = [0u8; 64];
-    out.copy_from_slice(digest.as_slice());
-    out
+    use prost::Message;
+    Sha512::new()
+        .chain_update(b"handshake.v3/initial-digest\0")
+        .chain_update(msg.body().encode_to_vec())
+        .finalize()
+        .into()
 }
 
 /// Active identity certificate row stored in `identity_cert` (`SCHEMA_V7`).
@@ -393,6 +365,8 @@ impl SpkPublishV3 {
 #[derive(Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PublishV3Record {
+    /// Signed logical operation and predecessor.
+    pub mutation: crate::owner::MutationStamp,
     /// Verified v3 delegation certificate binding `root_pk` to `op_pk` at `cert_seq`.
     pub cert: DelegationCert,
     /// Verified v3 capability manifest signed by `cert.op_pk`.
@@ -432,17 +406,11 @@ impl fmt::Debug for PublishV3Record {
 }
 
 /// Outcome of [`LocalHandshakeStoreV3::publish_v3`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum PublishV3Status {
     /// Committed atomically; returns the new strictly increasing `notify_key_gen`.
-    Stored {
-        /// New monotonic `notify_key_gen` (`>= 1`) after this publish.
-        notify_key_gen: u64,
-        /// Full digest of the canonical certificate retained at this sequence.
-        #[cfg_attr(feature = "serde", serde(with = "crate::serde_helpers::bytes_64"))]
-        cert_digest: [u8; 64],
-    },
+    Stored(Box<crate::owner::MutationReceipt>),
     /// Notify credential was reused on a new publish.
     ReusedNotifyKey,
     /// Rejected because `cert.cert_seq()` is strictly less than the stored `cert_seq`.
@@ -452,6 +420,8 @@ pub enum PublishV3Status {
     CertEquivocation,
     /// Rejected because the certificate is expired or not yet valid at `now_ms`.
     CertExpired,
+    /// The proposed manifest is outside its validity window.
+    ManifestExpired,
     /// Rejected because `manifest.manifest_seq` was not 1 at genesis or the exact successor afterward.
     StaleManifestSeq,
     /// Rejected because `compromise_revoke == true` was supplied without advancing `cert_seq`.
@@ -475,6 +445,8 @@ pub enum PublishV3Status {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct RefillPrekeysV3Record {
+    /// Signed logical operation and predecessor.
+    pub mutation: crate::owner::MutationStamp,
     /// Certificate sequence authenticated by the relay.
     pub cert_seq: u64,
     /// Account routing handle (`32` bytes).
@@ -488,16 +460,11 @@ pub struct RefillPrekeysV3Record {
 }
 
 /// Outcome of [`LocalHandshakeStoreV3::refill_prekeys_v3`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum RefillV3Status {
     /// Batch validated and stored atomically; persistent `max_batch_id` updated.
-    Stored {
-        /// Total remaining live OPK leaves across all live batches.
-        remaining_opks: usize,
-        /// Number of live OPK batches currently stored.
-        live_batches: usize,
-    },
+    Stored(Box<crate::owner::MutationReceipt>),
     /// No identity cert / manifest exists for this account.
     NotFound,
     /// The authenticating certificate is no longer active.
@@ -635,6 +602,37 @@ pub struct StoredInitialMessageV3 {
 }
 
 impl StoredInitialMessageV3 {
+    fn body(&self) -> crate::initial_wire::v3::InitialBodyV3 {
+        crate::initial_wire::v3::InitialBodyV3 {
+            version: self.version,
+            sender_account_id: Bytes::copy_from_slice(self.sender_account_id.as_bytes()),
+            manifest_digest: Bytes::copy_from_slice(&self.manifest_digest),
+            spk_id: Bytes::copy_from_slice(&self.spk_id),
+            ct_spk: self.ct_spk.clone(),
+            opk_id: self
+                .opk_id
+                .as_ref()
+                .map_or_else(Bytes::new, |id| Bytes::copy_from_slice(id)),
+            ct_opk: self.ct_opk.clone().unwrap_or_default(),
+            ek_a1: self.ek_a1.clone(),
+            first_message: Some(crate::party::v3::EncryptedMessage {
+                header: self.first_header.clone(),
+                content: self.first_content.clone(),
+            }),
+        }
+    }
+
+    /// Exact repeated-message entry cost after the relay assigns the ID and time.
+    pub fn listed_len(&self, id: u64, enqueued_at: u64) -> u32 {
+        prost::encoding::message::encoded_len(
+            1,
+            &crate::initial_wire::v3::ListedInitialV3 {
+                id,
+                enqueued_at,
+                body: Some(self.body()),
+            },
+        ) as u32
+    }
     /// Minimum raw payload byte length across the wire fields of an `InitialMessageV3`
     /// (`sender_account_id[32] + manifest_digest[64] + spk_id[64]` plus variable ciphertext,
     /// encapsulation key, optional OPK, and encrypted first-message fields).
@@ -668,16 +666,10 @@ impl StoredInitialMessageV3 {
         if !bool::from(expected_hid.as_slice().ct_eq(self.handshake_id.as_slice())) {
             return Err(ErrorKind::InvalidArgument.into());
         }
-        let min_bytes = self.raw_byte_len();
-        let resolved = if self.byte_len == 0 {
-            min_bytes
-        } else {
-            let declared = self.byte_len as usize;
-            if declared < min_bytes {
-                return Err(ErrorKind::InvalidArgument.into());
-            }
-            declared
-        };
+        let resolved = prost::Message::encoded_len(&self.body());
+        if self.byte_len != 0 && self.byte_len as usize != resolved {
+            return Err(ErrorKind::InvalidArgument.into());
+        }
         if resolved > MAX_INITIAL_MESSAGE_SIZE {
             return Err(ErrorKind::InvalidArgument.into());
         }
@@ -708,6 +700,8 @@ pub struct InitialMessagePageV3 {
     /// Pending initial messages fitting strictly within `min(max_bytes, MAX_LIST_INITIAL_BYTES)`
     /// (only these returned messages are marked `listed = true`).
     pub messages: Vec<StoredInitialMessageV3>,
+    /// Exact first-entry budget when the first entry cannot fit.
+    pub required_bytes: u32,
     /// Whether additional unexpired initial messages remain strictly after the last returned item.
     pub has_more: bool,
 }
@@ -754,6 +748,14 @@ pub trait LocalHandshakeStoreV3 {
         record: RefillPrekeysV3Record,
         now_ms: u64,
     ) -> Result<RefillV3Status>;
+
+    /// Read one consistent snapshot, rechecking the authenticated active certificate sequence.
+    async fn get_own_state_v3(
+        &self,
+        account_id: &AccountId,
+        cert_seq: u64,
+        operation_id: Option<[u8; 16]>,
+    ) -> Result<crate::owner::OwnerSnapshot>;
 
     /// Internal lookup of an account's active [`IdentityCertRecord`] (for authenticated server/DO
     /// RPC verification). Must not allocate storage for unknown accounts. NEVER expose

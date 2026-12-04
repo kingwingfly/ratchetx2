@@ -235,6 +235,7 @@ export interface SignedPublishV3 {
 }
 
 export async function signPublishV3(params: {
+  base?: { cert_seq: number; manifest_seq: number; max_batch_id: number | null };
   rootSeed: number;
   opSeed: number;
   certSeq: number;
@@ -264,6 +265,7 @@ export async function signPublishV3(params: {
     initial_batch: { batch_id: number; leaf_count: number; merkle_root_hex: string } | null;
   }>({
     action: "sign_publish_v3",
+    expected_base: params.base ?? {cert_seq: 0, manifest_seq: 0, max_batch_id: null},
     root_seed: params.rootSeed,
     op_seed: params.opSeed,
     cert_seq: params.certSeq,
@@ -326,6 +328,7 @@ export async function signRefillPrekeysV3(params: {
     merkle_root_hex: string;
   }>({
     action: "sign_refill_prekeys_v3",
+    expected_base: { cert_seq: params.certSeq, manifest_seq: 2, max_batch_id: 1 },
     root_seed: params.rootSeed,
     op_seed: params.opSeed,
     cert_seq: params.certSeq,
@@ -341,6 +344,14 @@ export async function signRefillPrekeysV3(params: {
     leafCount: res.leaf_count,
     merkleRootHex: res.merkle_root_hex,
   };
+}
+
+export async function signGetOwnStateV3(rootSeed: number, opSeed: number, certSeq: number, operationId: Uint8Array): Promise<Uint8Array> {
+  const res = await pqcCall<{ request_b64: string }>({
+    action: "sign_get_own_state_v3", root_seed: rootSeed, op_seed: opSeed, cert_seq: certSeq,
+    audience: AUDIENCE, timestamp: Date.now(), operation_id: hex(operationId),
+  });
+  return base64Decode(res.request_b64);
 }
 
 export async function signListInitialV3(params: {
@@ -695,8 +706,8 @@ export function decodeRefillPrekeysV3Response(bytes: Uint8Array): {
   let remainingOpks = 0;
   let liveBatches = 0;
   for (const field of decodePbFields(bytes)) {
-    if (field.fieldNumber === 1 && field.varint !== undefined) remainingOpks = Number(field.varint);
-    if (field.fieldNumber === 2 && field.varint !== undefined) liveBatches = Number(field.varint);
+    if (field.fieldNumber === 11 && field.varint !== undefined) remainingOpks = Number(field.varint);
+    if (field.fieldNumber === 12 && field.varint !== undefined) liveBatches = Number(field.varint);
   }
   return { remainingOpks, liveBatches };
 }
@@ -738,9 +749,13 @@ export function decodeListInitialMessagesV3Response(bytes: Uint8Array): {
       for (const mf of decodePbFields(field.bytes)) {
         if (mf.fieldNumber === 1 && mf.varint !== undefined) id = mf.varint;
         if (mf.fieldNumber === 2 && mf.varint !== undefined) enqueuedAt = mf.varint;
-        if (mf.fieldNumber === 3 && mf.varint !== undefined) version = Number(mf.varint);
-        if (mf.fieldNumber === 4 && mf.bytes) senderAccountId = mf.bytes;
-        if (mf.fieldNumber === 6 && mf.bytes) spkId = mf.bytes;
+        if (mf.fieldNumber === 3 && mf.bytes) {
+          for (const bf of decodePbFields(mf.bytes)) {
+            if (bf.fieldNumber === 3 && bf.varint !== undefined) version = Number(bf.varint);
+            if (bf.fieldNumber === 4 && bf.bytes) senderAccountId = bf.bytes;
+            if (bf.fieldNumber === 6 && bf.bytes) spkId = bf.bytes;
+          }
+        }
       }
       messages.push({ id, enqueuedAt, version, senderAccountId, spkId });
     } else if (field.fieldNumber === 2 && field.varint !== undefined) {
@@ -784,6 +799,7 @@ export function decodeFetchSignedV3Response(bytes: Uint8Array): {
       let tokenHash = new Uint8Array(0);
       let header: Uint8Array | undefined;
       let content: Uint8Array | undefined;
+      let enqueuedAt = 0n;
       let carriedInitial: DecodedInitialMessageV3 | undefined;
       for (const ef of decodePbFields(field.bytes)) {
         if (ef.fieldNumber === 1 && ef.varint !== undefined) sequence = ef.varint;
@@ -794,6 +810,7 @@ export function decodeFetchSignedV3Response(bytes: Uint8Array): {
             if (mf.fieldNumber === 2 && mf.bytes) content = mf.bytes;
           }
         }
+        if (ef.fieldNumber === 5 && ef.varint !== undefined) enqueuedAt = ef.varint;
         if (ef.fieldNumber === 4 && ef.bytes) {
           let id = 0n;
           let enqueuedAt = 0n;
@@ -810,6 +827,7 @@ export function decodeFetchSignedV3Response(bytes: Uint8Array): {
           carriedInitial = { id, enqueuedAt, version, senderAccountId, spkId };
         }
       }
+      if (carriedInitial) carriedInitial.enqueuedAt = enqueuedAt;
       messages.push({ sequence, tokenHash, header, content, carriedInitial });
     } else if (field.fieldNumber === 2 && field.varint !== undefined) {
       hasMore = field.varint !== 0n;

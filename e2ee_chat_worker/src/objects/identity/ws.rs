@@ -7,7 +7,7 @@ use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
 use pq_identity::AccountId;
 use prost::Message as _;
 use protocol::{
-    ErrorKind as ProtocolErrorKind, MAX_CLOCK_SKEW, NormalizedAudience,
+    ErrorKind as ProtocolErrorKind, MAX_CLOCK_SKEW,
     limits::NOTIFICATIONS_MAX_DECODED_BYTES,
     notify_v3::{Notification, SUBSCRIBE_NONCE_LENGTH, SubscribeRequest},
 };
@@ -355,14 +355,10 @@ impl IdentityV3 {
         let Ok(expected_authority) = crate::server_id(&self.env, request) else {
             return Response::error("malformed subscription audience", 400);
         };
-        if forwarded_audience != expected_authority {
+        if forwarded_audience != expected_authority.as_str() {
             return Response::error("invalid subscription audience", 401);
         }
-        let Ok(expected_aud) =
-            NormalizedAudience::parse(&crate::subscribe_audience(expected_authority))
-        else {
-            return Response::error("malformed subscription audience", 400);
-        };
+        let expected_aud = expected_authority;
 
         let selected_protocol = match request.headers().get(HEADER_WS_SUBPROTOCOL)?.as_deref() {
             Some(WS_SUBPROTOCOL_V3) => WS_SUBPROTOCOL_V3,
@@ -676,10 +672,10 @@ mod tests {
                 signature: sig,
                 manifest_blob: Bytes::from_static(b"manifest"),
             };
-            assert_eq!(
-                env.store()
+            assert!(matches!(env.store()
                     .publish_v3(
                         PublishV3Record {
+                            mutation:storage::testing::test_mutation(0,0,0),
                             cert: cert.clone(),
                             manifest,
                             spk_update: SpkPublishV3::Install {
@@ -692,12 +688,7 @@ mod tests {
                         },
                         now,
                     )
-                    .unwrap(),
-                PublishV3Status::Stored {
-                    notify_key_gen: 1,
-                    cert_digest: cert.cert_digest()
-                }
-            );
+                    .unwrap(), PublishV3Status::Stored(receipt) if receipt.notify_key_gen == 1 && receipt.cert_digest.as_ref() == cert.cert_digest()));
             bob
         }
 

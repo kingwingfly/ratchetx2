@@ -37,7 +37,7 @@ use protocol::{
     MAX_SAFE_INTEGER,
     attachment::{LocalAttachments, StartUploadRequest},
     content::{Content, Hello, Kind as ContentKind},
-    handshake_v3::{InitialMessageV3, NOTIFY_KEY_LENGTH, SendInitialV3Request},
+    handshake_v3::{InitialBodyV3, NOTIFY_KEY_LENGTH, SendInitialV3Request},
     limits::{MAX_HEADER_SIZE, MAX_INITIAL_MESSAGE_SIZE, MAX_INLINE_MESSAGE_SIZE},
     mailbox_v3::{
         CLIENT_MESSAGE_ID_LENGTH, PEER_SLOT_ID_LENGTH, PushV3Request, WRITE_TOKEN_HASH_LENGTH,
@@ -80,7 +80,7 @@ pub const MAX_PENDING_REGISTER_GRANTS: usize = 4;
 /// Maximum per-peer certificate pins retained in [`ClientState`].
 pub const MAX_PEER_PINS: usize = 4_096;
 
-/// Maximum committed inbound `InitialMessageV3::carried_digest` entries retained for deduplicating
+/// Maximum committed inbound `InitialBodyV3::carried_digest` entries retained for deduplicating
 /// carried mailbox initials and post-persist/pre-ack inbox crash replays.
 pub const MAX_PROCESSED_INITIAL_DIGESTS: usize = 256;
 
@@ -610,7 +610,7 @@ pub struct ClientState {
     /// Per-peer root key pins, anti-rollback pins, and cached verified certificates.
     #[cfg_attr(feature = "serde", serde(serialize_with = "serialize_peer_pins"))]
     pub(crate) peer_pins: BTreeMap<AccountId, PeerCertPin>,
-    /// Bounded FIFO of `SHA-512` `InitialMessageV3::carried_digest` values for committed inbound
+    /// Bounded FIFO of `SHA-512` `InitialBodyV3::carried_digest` values for committed inbound
     /// initial messages (standalone inbox and carried mailbox initials alike).
     #[cfg_attr(
         feature = "serde",
@@ -1861,7 +1861,7 @@ fn now() -> u64 {
 // Sealed message, DecryptedMessage, Session, and SessionState.
 
 /// A message encrypted for the peer by [`Session::encrypt`], bound to the sealing session's
-/// directional deniable write token and optional carried `InitialMessageV3` (`<= 24 KiB`).
+/// directional deniable write token and optional carried `InitialBodyV3` (`<= 24 KiB`).
 ///
 /// Enforces `header + content <= MAX_INLINE_MESSAGE_SIZE` (64 KiB) and carried initial
 /// `<= MAX_INITIAL_MESSAGE_SIZE` (24 KiB) strictly BEFORE sealing/persisting.
@@ -1873,7 +1873,7 @@ pub struct Sealed {
     pub message: EncryptedMessage,
     /// Directional deniable 32-byte write token captured from the sealing session at encrypt time.
     pub write_token: Zeroizing<[u8; WRITE_TOKEN_LENGTH]>,
-    /// Encoded carried [`InitialMessageV3`] (`<= 24 KiB`) captured while `!known_by_peer`, or
+    /// Encoded carried [`InitialBodyV3`] (`<= 24 KiB`) captured while `!known_by_peer`, or
     /// `None` once the peer is known to have the session.
     pub initial_message: Option<Bytes>,
 }
@@ -2055,7 +2055,7 @@ pub(crate) struct Active {
     pub(crate) known_by_peer: bool,
     /// Whether `me` initiated this session (enforces strict role-ordered 128-byte AD validation).
     pub(crate) initiated_by_me: bool,
-    /// Encoded `InitialMessageV3` carried until `known_by_peer` (`<= 24 KiB`; empty once known).
+    /// Encoded `InitialBodyV3` carried until `known_by_peer` (`<= 24 KiB`; empty once known).
     #[cfg_attr(
         feature = "serde",
         serde(
@@ -2281,7 +2281,7 @@ impl SessionState {
                 Some(active.initiated_by_me),
             )?;
             if !active.initial_message.is_empty() {
-                let decoded = InitialMessageV3::decode(active.initial_message.as_slice())
+                let decoded = InitialBodyV3::decode(active.initial_message.as_slice())
                     .map_err(|_| Error::from(ErrorKind::MalformedState))?;
                 decoded
                     .validate()

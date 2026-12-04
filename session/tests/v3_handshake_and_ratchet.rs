@@ -195,7 +195,13 @@ async fn alice_bob_spk_only_and_replay_rejection() {
     // Mutating `first_message` changes `carried_digest` while keeping `ct_spk` unchanged,
     // exercising the underlying `SHA-512(ct_spk)` SPK-only replay cache in `LocalPrekeys`!
     let mut replayed_ct_spk = wire_initial.clone();
-    if let Some(first) = replayed_ct_spk.first_message.as_mut() {
+    if let Some(first) = replayed_ct_spk
+        .body
+        .as_mut()
+        .unwrap()
+        .first_message
+        .as_mut()
+    {
         let mut content = first.content.to_vec();
         content[0] ^= 0x01;
         first.content = content.into();
@@ -240,7 +246,7 @@ async fn carried_initial_recovery_and_sha512_dedup() {
         .await
         .expect("send initial");
 
-    // Use the exact `PushV3` path by sealing two Turn-1 messages (both carrying InitialMessageV3).
+    // Use the exact `PushV3` path by sealing two Turn-1 messages (both carrying InitialBodyV3).
     let sealed_1 = alice_sess.encrypt(b"turn1-msg-1").expect("encrypt 1");
     let sealed_2 = alice_sess.encrypt(b"turn1-msg-2").expect("encrypt 2");
     let req_1 = sealed_1.push_v3_request(&bob.account_id());
@@ -285,7 +291,7 @@ async fn carried_initial_recovery_and_sha512_dedup() {
     assert_eq!(bob.current_opk_count(), 3);
     let mut bob_sess = accepted.session;
 
-    // Envelope #2 carries the exact same InitialMessageV3 -> SHA-512 dedup hits immediately
+    // Envelope #2 carries the exact same InitialBodyV3 -> SHA-512 dedup hits immediately
     // (no second OPK consumed, no error!).
     let outcome_2 = bob
         .accept_carried_initial_v3(AUDIENCE, &envelopes[1], env.mailbox.clone())

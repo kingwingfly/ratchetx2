@@ -4171,7 +4171,7 @@ impl<V: VaultStore> Engine<V> {
         background: bool,
     ) -> Result<RekeyOutcome, String> {
         // §3.3 / §5.2: Force operational signing key renewal when `< 31 days` runway remains
-        // strictly BEFORE claiming a bundle or originating a new `InitialMessageV3`.
+        // strictly BEFORE claiming a bundle or originating a new `InitialBodyV3`.
         if let Err(err) = self.ensure_cert_runway_for_initial(vgen).await {
             if !self.is_live(vgen) {
                 return Ok(RekeyOutcome::Aborted);

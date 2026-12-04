@@ -513,7 +513,7 @@ impl<V: VaultStore> Engine<V> {
     }
 
     /// Force operational signing key renewal when `< 31 days` of runway remain (or a pending cert
-    /// awaits reconciliation) strictly BEFORE originating a new `InitialMessageV3` (§3.3 / §5.2).
+    /// awaits reconciliation) strictly BEFORE originating a new `InitialBodyV3` (§3.3 / §5.2).
     pub(super) async fn ensure_cert_runway_for_initial(&self, vgen: u64) -> Result<(), String> {
         let needs_renewal = {
             let guard = self.lock_inner().await;

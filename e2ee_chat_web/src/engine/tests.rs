@@ -30,7 +30,7 @@ use pq_identity::{
 };
 use session::protocol::connect::{ConnectClient, LocalPost};
 use session::protocol::handshake_v3::{
-    ClaimBundleV3Response, GetManifestV3Response, InitialMessageV3, PublishV3Response, SpkUpdate,
+    ClaimBundleV3Response, GetManifestV3Response, ListedInitialV3, PublishV3Response, SpkUpdate,
 };
 use session::protocol::{MAX_SAFE_INTEGER, limits::MAX_INITIAL_MESSAGE_SIZE};
 use session::{
@@ -94,7 +94,7 @@ fn v3_handshake_pair(
     Client<Connect>,
     Session<Connect>,
     Session<Connect>,
-    InitialMessageV3,
+    ListedInitialV3,
 ) {
     let alice_sk = fixture_alice_root();
     let bob_sk = fixture_bob_root();
@@ -115,6 +115,7 @@ fn v3_handshake_pair(
             cert_digest: Default::default(),
             notify_key_gen: 1,
             cert_seq: 1,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -128,6 +129,7 @@ fn v3_handshake_pair(
                 cert_digest: Default::default(),
                 notify_key_gen: 1,
                 cert_seq: 1,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -153,9 +155,12 @@ fn v3_handshake_pair(
     let prepared = alice
         .finish_prepare_initiate_v3(claimed, &hello, Fetch::client(TEST_SERVER))
         .unwrap();
-    let mut wire = prepared.request.message.clone().unwrap();
-    wire.id = 1;
-    wire.enqueued_at = now_ms;
+    let wire = prepared
+        .request
+        .message
+        .clone()
+        .unwrap()
+        .delivered(1, now_ms);
 
     let prov = match bob.begin_accept_initial_v3(TEST_AUDIENCE, &wire).unwrap() {
         session::ProvisionalInitialOutcome::Provisional(p) => p,
@@ -745,6 +750,7 @@ fn cert_rotation_lifecycle_graceful_compromise_reconcile_and_runway_checks() {
                 cert_digest: Default::default(),
                 notify_key_gen: 1,
                 cert_seq: 1,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -759,7 +765,7 @@ fn cert_rotation_lifecycle_graceful_compromise_reconcile_and_runway_checks() {
     assert!(client.needs_cert_renewal());
     assert!(client.has_initial_runway());
 
-    // Advance to < 31 days remaining -> originating a new InitialMessageV3 MUST renew first!
+    // Advance to < 31 days remaining -> originating a new InitialBodyV3 MUST renew first!
     let low_runway = t0 + DEFAULT_CERT_TTL_MS - MIN_INITIAL_RUNWAY_MS + 1;
     clock_ms.store(low_runway, Ordering::Relaxed);
     assert!(!client.has_initial_runway());
@@ -809,6 +815,7 @@ fn cert_rotation_lifecycle_graceful_compromise_reconcile_and_runway_checks() {
                 cert_digest: Default::default(),
                 notify_key_gen: 3,
                 cert_seq: 3,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -900,9 +907,15 @@ fn inbox_acks_deferred_initials_carried_initials_and_preserved_prekeys() {
     }];
     let (spks, digests) = preserved_deferred_prekeys(&inner, now_ms + 1_000);
     assert_eq!(spks.len(), 1);
-    assert_eq!(spks[0].as_slice(), wire.spk_id.as_ref());
+    assert_eq!(
+        spks[0].as_slice(),
+        wire.checked_body().unwrap().spk_id.as_ref()
+    );
     assert_eq!(digests.len(), 1);
-    assert_eq!(digests[0].as_slice(), wire.manifest_digest.as_ref());
+    assert_eq!(
+        digests[0].as_slice(),
+        wire.checked_body().unwrap().manifest_digest.as_ref()
+    );
 
     // Expired deferred initials outside DEFERRED_REPLAY_WINDOW_MS are not pinned.
     let (spks_old, digests_old) =
@@ -1242,6 +1255,7 @@ mod cert_rotation_recovery_tests {
                     cert_digest: Default::default(),
                     notify_key_gen: 1,
                     cert_seq: 1,
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -1388,6 +1402,7 @@ mod cert_rotation_recovery_tests {
                             cert_digest: Default::default(),
                             notify_key_gen: next_ng,
                             cert_seq: req.cert_seq,
+                            ..Default::default()
                         }
                         .encode_to_vec(),
                     ))
@@ -1405,6 +1420,7 @@ mod cert_rotation_recovery_tests {
                         RefillPrekeysV3Response {
                             remaining_opks: 40,
                             live_batches: 1,
+                            ..Default::default()
                         }
                         .encode_to_vec(),
                     ))
@@ -1436,6 +1452,7 @@ mod cert_rotation_recovery_tests {
                     Ok((
                         200,
                         ListInitialMessagesV3Response {
+                            required_bytes: 0,
                             messages: Vec::new(),
                             has_more: false,
                         }
@@ -1608,6 +1625,7 @@ mod cert_rotation_recovery_tests {
                             cert_digest: Default::default(),
                             notify_key_gen: 2,
                             cert_seq: req.cert_seq,
+                            ..Default::default()
                         }
                         .encode_to_vec(),
                     ))
@@ -1676,6 +1694,7 @@ mod cert_rotation_recovery_tests {
                             cert_digest: Default::default(),
                             notify_key_gen: 2,
                             cert_seq: req.cert_seq,
+                            ..Default::default()
                         }
                         .encode_to_vec(),
                     ))
@@ -1757,6 +1776,7 @@ mod cert_rotation_recovery_tests {
                 ProcedureV3::ListInitialMessagesV3 => Ok((
                     200,
                     ListInitialMessagesV3Response {
+                        required_bytes: 0,
                         messages: Vec::new(),
                         has_more: false,
                     }

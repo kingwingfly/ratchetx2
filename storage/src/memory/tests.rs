@@ -62,10 +62,10 @@ async fn register_account(store: &MemoryStore, root_pk: pq_identity::RootPublicK
         signature: op_sig,
         manifest_blob: Bytes::from_static(b"m1"),
     };
-    assert_eq!(
-        store
+    assert!(matches!(store
             .publish_v3(
                 PublishV3Record {
+                    mutation:crate::testing::test_mutation(0,0,0),
                     cert: cert.clone(),
                     manifest,
                     spk_update: SpkPublishV3::Install {
@@ -79,12 +79,7 @@ async fn register_account(store: &MemoryStore, root_pk: pq_identity::RootPublicK
                 now_ms,
             )
             .await
-            .unwrap(),
-        PublishV3Status::Stored {
-            notify_key_gen: 1,
-            cert_digest: cert.cert_digest()
-        }
-    );
+            .unwrap(), PublishV3Status::Stored(receipt) if receipt.notify_key_gen == 1 && receipt.cert_digest.as_ref() == cert.cert_digest()));
 }
 
 async fn register_grant(
@@ -658,10 +653,10 @@ fn real_crypto_end_to_end_publish_resign_and_merkle_claim_verification() {
             manifest_blob: Bytes::from_static(b"m1"),
         };
 
-        assert_eq!(
-            store
+        assert!(matches!(store
                 .publish_v3(
                     PublishV3Record {
+                        mutation:crate::testing::test_mutation(0,0,0),
                         cert: cert_1.clone(),
                         manifest: manifest_1,
                         spk_update: SpkPublishV3::Install {
@@ -686,12 +681,7 @@ fn real_crypto_end_to_end_publish_resign_and_merkle_claim_verification() {
                     now,
                 )
                 .await
-                .unwrap(),
-            PublishV3Status::Stored {
-                notify_key_gen: 1,
-                cert_digest: cert_1.cert_digest()
-            }
-        );
+                .unwrap(), PublishV3Status::Stored(receipt) if receipt.notify_key_gen == 1 && receipt.cert_digest.as_ref() == cert_1.cert_digest()));
 
         // Claim 2 leaves under cert_1 and cryptographically verify via `pq_identity::verify_opk_batch_claim`!
         for _ in 0..2 {
@@ -753,10 +743,10 @@ fn real_crypto_end_to_end_publish_resign_and_merkle_claim_verification() {
             manifest_blob: Bytes::from_static(b"m2"),
         };
 
-        assert_eq!(
-            store
+        assert!(matches!(store
                 .publish_v3(
                     PublishV3Record {
+                        mutation:crate::testing::test_mutation(1,1,1),
                         cert: cert_2.clone(),
                         manifest: manifest_2,
                         spk_update: SpkPublishV3::KeepAndResign {
@@ -776,12 +766,7 @@ fn real_crypto_end_to_end_publish_resign_and_merkle_claim_verification() {
                     rot_now,
                 )
                 .await
-                .unwrap(),
-            PublishV3Status::Stored {
-                notify_key_gen: 2,
-                cert_digest: cert_2.cert_digest()
-            }
-        );
+                .unwrap(), PublishV3Status::Stored(receipt) if receipt.notify_key_gen == 2 && receipt.cert_digest.as_ref() == cert_2.cert_digest()));
 
         // Claim the remaining 5 leaves under cert_2 and verify EVERY leaf cryptographically under op_pk_2!
         for _ in 0..5 {
@@ -851,7 +836,7 @@ fn list_initial_messages_respects_1_mib_hard_ceiling() {
             ct_spk[0] = i;
             let ct_spk = Bytes::from(ct_spk);
             let hid = crate::compute_handshake_id(&ct_spk, None).unwrap();
-            let msg = crate::StoredInitialMessageV3 {
+            let mut msg = crate::StoredInitialMessageV3 {
                 id: 0,
                 enqueued_at: 0,
                 version: V3_PROTOCOL_VERSION,
@@ -866,8 +851,12 @@ fn list_initial_messages_respects_1_mib_hard_ceiling() {
                 ek_a1: Bytes::from(vec![0x22; ML_KEM_1024_EK_LENGTH]),
                 first_header: Bytes::from(vec![0x33; 64]),
                 first_content: Bytes::from(vec![0x44; 1024]),
-                byte_len: 16 * 1024,
+                byte_len: 0,
             };
+            // Pad the actual stamped and framed entry to just below 16 KiB.
+            let padding = 16 * 1024 - 2 - msg.listed_len(u64::from(i) + 1, now) as usize;
+            msg.first_content = Bytes::from(vec![0x44; 1024 + padding]);
+            assert_eq!(msg.listed_len(u64::from(i) + 1, now), 16 * 1024 - 2);
             assert!(matches!(
                 store.store_initial_v3(msg, 100, now).await.unwrap(),
                 InitialDispositionV3::Added { .. }
@@ -882,7 +871,7 @@ fn list_initial_messages_respects_1_mib_hard_ceiling() {
         assert_eq!(page1.messages.len(), 64);
         assert!(page1.has_more);
         let total_bytes: usize = page1.messages.iter().map(|m| m.byte_len as usize).sum();
-        assert_eq!(total_bytes, MAX_LIST_INITIAL_BYTES);
+        assert_eq!(total_bytes + 2 * 64, MAX_LIST_INITIAL_BYTES);
 
         // Verify ONLY the first 64 rows were marked `listed = true`; rows 65..=70 stay `listed = false`!
         {
@@ -1078,6 +1067,7 @@ fn attachment_store_impl_available() {
             store
                 .refill_prekeys_v3(
                     RefillPrekeysV3Record {
+                        mutation: crate::testing::test_mutation(0, 0, 0),
                         cert_seq: 1,
                         account_id: pq_identity::AccountId::from_bytes([0; 32]),
                         batch: OpkBatchInputV3 {
