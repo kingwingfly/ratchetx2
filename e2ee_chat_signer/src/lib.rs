@@ -3,8 +3,9 @@
 //!
 //! # Security Scope
 //!
-//! This crate intentionally exposes **only** two operations:
+//! This crate intentionally exposes three operations:
 //! - [`OP_SLH_KEYGEN`] (`"slh_keygen"`): generate a fresh `SLH-DSA-SHA2-256f` root keypair.
+//! - [`OP_SLH_VALIDATE_ROOT`] recovers the public key after full seed-to-root validation.
 //! - [`OP_SLH_SIGN_CERT`] (`"slh_sign_cert"`): validate exact v3 `DelegationCert` `cert_body_bytes`
 //!   (`2,684 B`, `version == 3`, `MAX_SAFE_INTEGER` & `<= 95`-day TTL bounds, and `root_pk`
 //!   matching the supplied `root_sk`) before running hedged FIPS 205 `SLH-DSA-SHA2-256f` signing
@@ -33,6 +34,16 @@ pub const READY: &str = "ready";
 
 /// Worker op-code to generate a new `SLH-DSA-SHA2-256f` root keypair.
 pub const OP_SLH_KEYGEN: &str = "slh_keygen";
+
+/// Worker op-code to verify a serialized root and return its public key.
+pub const OP_SLH_VALIDATE_ROOT: &str = "slh_validate_root";
+
+/// Recompute the public root from the secret seeds and check the embedded root.
+pub fn slh_validate_root(bytes: &[u8]) -> Result<[u8; ROOT_PUBLIC_KEY_LENGTH], String> {
+    RootSecretKey::from_bytes(bytes)
+        .map(|sk| sk.public_key().to_bytes())
+        .map_err(|e| e.to_string())
+}
 
 /// Worker op-code to validate and sign a canonical v3 `DelegationCert` body.
 pub const OP_SLH_SIGN_CERT: &str = "slh_sign_cert";
@@ -90,8 +101,9 @@ pub mod wire {
     use zeroize::Zeroizing;
 
     use crate::{
-        CERT_BODY_LENGTH, OP_SLH_KEYGEN, OP_SLH_SIGN_CERT, ROOT_PUBLIC_KEY_LENGTH,
-        ROOT_SECRET_KEY_LENGTH, ROOT_SIGNATURE_LENGTH, slh_keygen, slh_sign_cert,
+        CERT_BODY_LENGTH, OP_SLH_KEYGEN, OP_SLH_SIGN_CERT, OP_SLH_VALIDATE_ROOT,
+        ROOT_PUBLIC_KEY_LENGTH, ROOT_SECRET_KEY_LENGTH, ROOT_SIGNATURE_LENGTH, slh_keygen,
+        slh_sign_cert, slh_validate_root,
     };
 
     /// Encoded worker reply frame ready for `DedicatedWorkerGlobalScope::post_message[_with_transfer]`.
@@ -100,9 +112,6 @@ pub mod wire {
         pub frame: Array,
         /// Optional transfer list of `ArrayBuffer`s to move zero-copy to the caller.
         pub transfer: Option<Array>,
-        /// Output views holding secret or sensitive material to wipe if `post_message_with_transfer`
-        /// fails.
-        pub sensitive_views: Vec<Uint8Array>,
     }
 
     /// Request ID for malformed frames whose first slot is not a scalar u32.
@@ -122,28 +131,28 @@ pub mod wire {
         Ok(number as u32)
     }
 
-    fn copy_exact_and_zero(
-        view: &Uint8Array,
-        expected_len: usize,
-        field: &str,
-    ) -> Result<Zeroizing<Vec<u8>>, String> {
-        let len = view.length() as usize;
+    /// Read an exact, independently transferable byte slot. Subviews and shared memory are invalid.
+    pub fn exact_view(value: JsValue, expected_len: usize) -> Result<Uint8Array, String> {
+        let view = value
+            .dyn_into::<Uint8Array>()
+            .map_err(|_| "expected Uint8Array")?;
         let buffer = view.buffer();
         if !buffer.is_instance_of::<js_sys::ArrayBuffer>()
             || view.byte_offset() != 0
             || view.byte_length() != buffer.byte_length()
-            || len != expected_len
+            || view.length() as usize != expected_len
         {
-            wipe_js_buffer(buffer.into());
-            return Err(format!(
-                "invalid {field}: expected a dedicated {expected_len}-byte buffer"
-            ));
+            return Err(format!("expected a dedicated {expected_len}-byte buffer"));
         }
-        let mut out = Zeroizing::new(vec![0u8; len]);
-        view.copy_to(&mut out);
-        // Zero transferred JS buffer immediately after copying into zeroizing Rust memory.
-        view.fill(0, 0, view.length());
-        Ok(out)
+        Ok(view)
+    }
+
+    fn take_bytes(value: JsValue, len: usize) -> Result<Zeroizing<Vec<u8>>, String> {
+        let view = exact_view(value, len)?;
+        let mut bytes = Zeroizing::new(vec![0; len]);
+        view.copy_to(&mut bytes);
+        wipe_js_buffer(view.into());
+        Ok(bytes)
     }
 
     fn is_shared_array_buffer(value: &JsValue) -> bool {
@@ -176,9 +185,43 @@ pub mod wire {
         }
     }
 
-    fn wipe_remaining_slots(array: &Array, start: u32) {
-        for idx in start..array.length() {
-            wipe_js_buffer(array.get(idx));
+    /// Scrub a raw top-level buffer or every buffer in a frame, including its ID and status.
+    pub fn wipe_frame(value: &JsValue) {
+        if let Some(array) = value.dyn_ref::<Array>() {
+            for slot in array.iter() {
+                wipe_js_buffer(slot);
+            }
+        } else {
+            wipe_js_buffer(value.clone());
+        }
+    }
+
+    /// A parsed signer frame owns its JS buffers until its synchronous handler returns.
+    pub struct Frame {
+        /// Validated scalar request or reply identifier.
+        pub id: u32,
+        /// Slots borrowed for this handler only.
+        pub slots: Array,
+    }
+
+    impl Frame {
+        /// Reject and scrub malformed frames before exposing their slots.
+        pub fn parse(value: JsValue) -> Result<Self, String> {
+            let Some(array) = value.dyn_ref::<Array>() else {
+                wipe_frame(&value);
+                return Err("malformed signer frame".into());
+            };
+            let id = parse_u32(&array.get(0), "id").inspect_err(|_| wipe_frame(&value))?;
+            Ok(Self {
+                id,
+                slots: array.clone(),
+            })
+        }
+    }
+
+    impl Drop for Frame {
+        fn drop(&mut self) {
+            wipe_frame(self.slots.as_ref());
         }
     }
 
@@ -190,7 +233,6 @@ pub mod wire {
                 &JsValue::from_str(message),
             ),
             transfer: None,
-            sensitive_views: Vec::new(),
         }
     }
 
@@ -201,29 +243,19 @@ pub mod wire {
     /// - `[id, "slh_keygen"]` -> `[id, true, root_sk[128], root_pk[64]]`
     /// - `[id, "slh_sign_cert", root_sk[128], cert_body_bytes[2684]]` -> `[id, true, sig[49856]]`
     pub fn process_request(data: JsValue) -> WireReply {
-        let array = match data.dyn_into::<Array>() {
-            Ok(array) => array,
-            Err(non_array) => {
-                wipe_js_buffer(non_array);
-                return error_reply(INVALID_REQUEST_ID, "malformed signer request frame");
-            }
+        let frame = match Frame::parse(data) {
+            Ok(frame) => frame,
+            Err(e) => return error_reply(INVALID_REQUEST_ID, &e),
         };
-        let id = match parse_u32(&array.get(0), "request id") {
-            Ok(id) => id,
-            Err(err) => {
-                wipe_remaining_slots(&array, 0);
-                return error_reply(INVALID_REQUEST_ID, &err);
-            }
-        };
+        let id = frame.id;
+        let array = &frame.slots;
         let Some(op) = array.get(1).as_string() else {
-            wipe_remaining_slots(&array, 1);
             return error_reply(id, "missing op-code in signer request");
         };
 
         match op.as_str() {
             OP_SLH_KEYGEN => {
                 if array.length() != 2 {
-                    wipe_remaining_slots(&array, 2);
                     return error_reply(id, "malformed slh_keygen request frame");
                 }
                 match slh_keygen() {
@@ -241,7 +273,23 @@ pub mod wire {
                         WireReply {
                             frame,
                             transfer: Some(transfer),
-                            sensitive_views: vec![sk_out, pk_out],
+                        }
+                    }
+                    Err(err) => error_reply(id, &err),
+                }
+            }
+            OP_SLH_VALIDATE_ROOT => {
+                if array.length() != 3 {
+                    return error_reply(id, "malformed slh_validate_root request frame");
+                }
+                match take_bytes(array.get(2), ROOT_SECRET_KEY_LENGTH)
+                    .and_then(|bytes| slh_validate_root(&bytes))
+                {
+                    Ok(pk) => {
+                        let out = Uint8Array::from(pk.as_slice());
+                        WireReply {
+                            frame: Array::of3(&JsValue::from(id), &JsValue::TRUE, &out),
+                            transfer: Some(Array::of1(&out.buffer())),
                         }
                     }
                     Err(err) => error_reply(id, &err),
@@ -249,39 +297,16 @@ pub mod wire {
             }
             OP_SLH_SIGN_CERT => {
                 if array.length() != 4 {
-                    wipe_remaining_slots(&array, 2);
                     return error_reply(id, "malformed slh_sign_cert request frame");
                 }
-
-                // Process both buffers even when the first one fails validation.
-                let sk_res = array
-                    .get(2)
-                    .dyn_into::<Uint8Array>()
-                    .map_err(|val| {
-                        wipe_js_buffer(val);
-                        "missing root_sk buffer in slh_sign_cert request".to_string()
-                    })
-                    .and_then(|view| copy_exact_and_zero(&view, ROOT_SECRET_KEY_LENGTH, "root_sk"));
-                let body_res = array
-                    .get(3)
-                    .dyn_into::<Uint8Array>()
-                    .map_err(|val| {
-                        wipe_js_buffer(val);
-                        "missing cert_body_bytes buffer in slh_sign_cert request".to_string()
-                    })
-                    .and_then(|view| {
-                        copy_exact_and_zero(&view, CERT_BODY_LENGTH, "cert_body_bytes")
-                    });
-
-                let root_sk = match sk_res {
-                    Ok(v) => v,
+                let root_sk = match take_bytes(array.get(2), ROOT_SECRET_KEY_LENGTH) {
+                    Ok(bytes) => bytes,
                     Err(err) => return error_reply(id, &err),
                 };
-                let cert_body = match body_res {
-                    Ok(v) => v,
+                let cert_body = match take_bytes(array.get(3), CERT_BODY_LENGTH) {
+                    Ok(bytes) => bytes,
                     Err(err) => return error_reply(id, &err),
                 };
-
                 let signed = slh_sign_cert(&root_sk, &cert_body);
                 drop(root_sk);
                 drop(cert_body);
@@ -297,16 +322,12 @@ pub mod wire {
                         WireReply {
                             frame,
                             transfer: Some(transfer),
-                            sensitive_views: vec![sig_out],
                         }
                     }
                     Err(err) => error_reply(id, &err),
                 }
             }
-            _ => {
-                wipe_remaining_slots(&array, 2);
-                error_reply(id, "unsupported signer op-code")
-            }
+            _ => error_reply(id, "unsupported signer op-code"),
         }
     }
 }

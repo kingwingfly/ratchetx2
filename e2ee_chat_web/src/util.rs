@@ -242,6 +242,15 @@ pub fn root_pk_from_text(text: &str) -> Option<RootPublicKey> {
     .find_map(|bytes| RootPublicKey::from_slice(&bytes).ok())
 }
 
+/// Decode the literal, canonical fragment value before any URL unescaping.
+pub fn root_pk_from_invite(value: &str) -> Option<RootPublicKey> {
+    if value.len() != 86 {
+        return None;
+    }
+    let key = RootPublicKey::from_slice(&BASE64_URL_SAFE_NO_PAD.decode(value).ok()?).ok()?;
+    (root_pk_to_url(&key) == value).then_some(key)
+}
+
 /// A 64-byte root public key in unpadded URL-safe base64 (exact 86 chars), for invitation links.
 pub fn root_pk_to_url(key: &RootPublicKey) -> String {
     BASE64_URL_SAFE_NO_PAD.encode(key.as_bytes())

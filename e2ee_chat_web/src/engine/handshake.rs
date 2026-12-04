@@ -10,7 +10,7 @@ use super::{
     same_server,
 };
 use crate::content::{Content, Deleted, Events, Kind, stamp};
-use crate::state::{Delivery, MessageView};
+use crate::state::Delivery;
 use crate::transport::{Connect, Fetch};
 use crate::util::{describe, now, root_pk_from_text, short};
 use crate::vault::{
@@ -95,20 +95,59 @@ pub(super) fn stage_carried_initial_one(
     state: &mut ContactState,
     message: &Incoming,
 ) -> Result<bool, String> {
-    message.checked_body().map_err(|e| describe(&e))?;
-    let mut normalized = message.clone();
-    normalized.id = 0;
-    let bytes = normalized.encode_to_vec();
-
+    let digest = message
+        .checked_body()
+        .map_err(|e| describe(&e))?
+        .carried_digest();
     let pending = &mut state.pending_carried_initials;
-    if pending.contains(&bytes) {
-        return Ok(true);
+    for raw in pending.iter_mut() {
+        if let Some((key, mut existing)) = queued_carried(raw)
+            && key == digest
+        {
+            if message.enqueued_at < existing.enqueued_at {
+                existing.enqueued_at = message.enqueued_at;
+                *raw = existing.encode_to_vec();
+            }
+            return Ok(true);
+        }
     }
     if pending.len() >= MAX_PENDING_CARRIED_INITIALS {
         return Ok(false);
     }
-    pending.push(bytes);
+    let mut delivery = message.clone();
+    delivery.id = 0;
+    pending.push(delivery.encode_to_vec());
     Ok(true)
+}
+
+fn queued_carried(raw: &[u8]) -> Option<([u8; 64], Incoming)> {
+    let mut wire = Incoming::decode(raw).ok()?;
+    wire.id = 0;
+    let digest = wire.checked_body().ok()?.carried_digest();
+    Some((digest, wire))
+}
+
+/// Rebuild the digest index for queues from earlier v4 saves, preserving first-seen order.
+pub(super) fn normalize_carried_queue(pending: &mut Vec<Vec<u8>>) -> bool {
+    let mut positions = std::collections::HashMap::<[u8; 64], usize>::new();
+    let mut kept = Vec::<Incoming>::new();
+    for raw in pending.iter() {
+        let Some((digest, wire)) = queued_carried(raw) else {
+            continue;
+        };
+        if let Some(&index) = positions.get(&digest) {
+            kept[index].enqueued_at = kept[index].enqueued_at.min(wire.enqueued_at);
+        } else if kept.len() < MAX_PENDING_CARRIED_INITIALS {
+            positions.insert(digest, kept.len());
+            kept.push(wire);
+        }
+    }
+    let normalized: Vec<_> = kept.iter().map(prost::Message::encode_to_vec).collect();
+    if *pending == normalized {
+        return false;
+    }
+    *pending = normalized;
+    true
 }
 
 /// Validate, normalize (`id = 0`), deduplicate by `carried_digest`, cap, and timestamp deferred
@@ -148,6 +187,9 @@ pub(super) fn sanitize_deferred_initials(
         };
         if let Some(pos) = seen_digests.iter().position(|d| *d == digest) {
             let existing = &mut cleaned[pos];
+            if let Some(first) = &mut existing.initial {
+                first.enqueued_at = first.enqueued_at.min(wire.enqueued_at);
+            }
             if deferred_at != 0 && (existing.deferred_at == 0 || deferred_at < existing.deferred_at)
             {
                 existing.deferred_at = deferred_at;
@@ -208,14 +250,14 @@ pub(super) fn record_carried_timestamps(
 /// any contact's `pending_carried_initials`. Returns how many entries were removed.
 pub(super) fn prune_carried_timestamps_for_contacts<'a>(
     timestamps: &mut Vec<CarriedDeferredTimestamp>,
-    contacts: impl IntoIterator<Item = &'a Contact>,
+    contacts: impl IntoIterator<Item = &'a ContactState>,
 ) -> usize {
     if timestamps.is_empty() {
         return 0;
     }
     let mut active_spks: HashSet<PrekeyId> = HashSet::new();
     for contact in contacts {
-        for bytes in &contact.state.pending_carried_initials {
+        for bytes in &contact.pending_carried_initials {
             if let Some(wire) = Incoming::decode(bytes.as_slice()).ok()
                 && let Some((spk_id, _)) = initial_spk_and_digest(&wire)
             {
@@ -302,14 +344,14 @@ pub(super) fn preserved_deferred_prekeys<V: VaultStore>(
     (spks, digests)
 }
 
-#[derive(Default)]
-pub(super) struct InitialBatch {
-    dirty: bool,
-    records: Vec<(AccountId, u64, HistoryEntry)>,
-    views: Vec<(AccountId, MessageView, DisplayedEntry)>,
-    requeue: BTreeSet<AccountId>,
-    grant_peers: BTreeSet<AccountId>,
-    touched_peers: BTreeSet<AccountId>,
+/// Private working state for one verified delivery. Only the affected contact is forked.
+struct InitialAcceptance<V> {
+    candidate: Inner<V>,
+    peer: AccountId,
+    first: (AccountId, u64, HistoryEntry),
+    requeue: Option<super::outbox::RequeueOutcome>,
+    grant: bool,
+    new_contact: bool,
 }
 
 fn is_valid_inbox_ack_id(id: u64) -> bool {
@@ -335,7 +377,7 @@ pub(super) fn prune_invalid_inbox_acks(pending: &mut Vec<u64>) -> usize {
 /// Outcome of the lock-free 3-phase `accept_one_initial_v3` pipeline for one `InitialBodyV3`.
 enum AcceptOneOutcome {
     /// Accepted, committed into `inner`, and ready to be saved + ACKed.
-    Accepted,
+    Accepted { peer: AccountId, grant: bool },
     /// Already committed earlier (`SHA-512` `carried_digest` dedup); safe to ACK/drop.
     Duplicate,
     /// Permanently invalid or policy-rejected (OPK was NEVER consumed); safe to ACK/drop.
@@ -357,18 +399,60 @@ impl<V: VaultStore> Inner<V> {
         Ok(())
     }
 
-    pub(super) async fn save_inbox_changes(
-        &mut self,
-        history: Vec<(AccountId, u64, HistoryEntry)>,
-        outbox: Vec<(AccountId, u64, Option<OutgoingRecord>)>,
-    ) -> Result<(), String> {
-        if let Err(e) = self.save_with(&history, &outbox).await {
-            self.unsaved.extend(history);
-            self.unsaved_outbox.extend(outbox);
-            self.unsaved_state = true;
-            return Err(describe(&e));
+    fn initial_candidate(&self, peer: AccountId) -> Result<Self, String> {
+        let saved = session::proto::ClientState::from(self.client.state());
+        let state = session::ClientState::try_from(&saved).map_err(|e| describe(&e))?;
+        let client = session::Client::restore(Fetch::client(&self.server), state)
+            .with_clock(self.client.clock().clone());
+        let mut contacts = Vec::new();
+        if let Some(c) = self.contacts.iter().find(|c| c.peer == peer) {
+            let (session, state) = c.snapshot();
+            let session = session::SessionState::try_from(&session).map_err(|e| describe(&e))?;
+            contacts.push(Contact {
+                peer,
+                root_pk: c.root_pk,
+                state,
+                deferred_carried: c.deferred_carried,
+                session: Session::restore(Fetch::client(&self.server), session),
+            });
         }
-        Ok(())
+        let mut state = self.state.clone();
+        if contacts.is_empty() {
+            state.next_conversation_gen = state.next_conversation_gen.max(
+                self.contacts
+                    .iter()
+                    .map(|c| c.state.conversation_gen)
+                    .max()
+                    .unwrap_or(0)
+                    .checked_add(1)
+                    .ok_or("conversation generation overflow")?,
+            );
+        }
+        let mut candidate = Self::new(
+            self.vault.clone(),
+            self.server.clone(),
+            self.audience.clone(),
+            state,
+            client,
+            contacts,
+            self.deferred_record(),
+        );
+        candidate.relay_opk_queue.clone_from(&self.relay_opk_queue);
+        candidate
+            .relay_claimed_opks
+            .clone_from(&self.relay_claimed_opks);
+        candidate
+            .accepted_opks_since_baseline
+            .clone_from(&self.accepted_opks_since_baseline);
+        candidate.opk_fallback_probe_pending = self.opk_fallback_probe_pending;
+        candidate.opk_fallback_probe_cooldown_until = self.opk_fallback_probe_cooldown_until;
+        if let Some(push) = self.in_flight_push.get(&peer) {
+            candidate.in_flight_push.insert(peer, *push);
+        }
+        candidate
+            .deferred_acks_after_save
+            .clone_from(&self.deferred_acks_after_save);
+        Ok(candidate)
     }
 
     /// Record OPK consumption or SPK-only fallback probing for an accepted `InitialBodyV3`.
@@ -403,6 +487,107 @@ impl<V: VaultStore> Inner<V> {
             self.state.used_one_time_prekeys = self.state.used_one_time_prekeys.max(REFILL_USED);
             self.opk_fallback_probe_pending = true;
         }
+    }
+}
+
+fn remove_carried(state: &mut ContactState, digest: &[u8; 64]) {
+    state
+        .pending_carried_initials
+        .retain(|raw| queued_carried(raw).is_some_and(|(key, _)| &key != digest));
+}
+
+fn remove_deferred(entries: &mut Vec<DeferredInitial>, digest: &[u8; 64]) {
+    entries.retain(|entry| {
+        entry
+            .initial
+            .as_ref()
+            .and_then(|w| w.checked_body().ok())
+            .is_some_and(|body| &body.carried_digest() != digest)
+    });
+}
+
+enum InitialPlanError {
+    Policy(session::Error),
+    Local(String),
+}
+
+impl From<String> for InitialPlanError {
+    fn from(error: String) -> Self {
+        Self::Local(error)
+    }
+}
+
+impl<V: VaultStore> InitialAcceptance<V> {
+    async fn plan(
+        mut candidate: Inner<V>,
+        accepted: session::AcceptedInitial<Connect>,
+        wire: &Incoming,
+    ) -> Result<Self, InitialPlanError> {
+        let peer = accepted.sender_account_id;
+        let root_pk = accepted.sender_root_pk;
+        let new_contact = candidate.contacts.is_empty();
+        let mut grant = false;
+        let mut needs_requeue = false;
+        if let Some(contact) = candidate.contact(&peer) {
+            if contact.root_pk != root_pk {
+                return Err(InitialPlanError::Policy(ErrorKind::UnexpectedPeer.into()));
+            }
+            let took_over = contact
+                .replace_session(accepted.session)
+                .map_err(InitialPlanError::Policy)?;
+            contact.state.security_alert = SECURITY_ALERT_NONE;
+            needs_requeue = took_over && contact.state.needs_requeue_sealed;
+            grant = !contact.state.request && !contact.state.provisional;
+            if grant {
+                candidate.stage_write_token_grant(&peer, accepted.inbound_token_hash, took_over)?;
+            }
+        } else {
+            let conversation_gen = candidate.allocate_conversation_gen();
+            if conversation_gen == u64::MAX {
+                return Err("conversation generation overflow".to_owned().into());
+            }
+            candidate.contacts.push(Contact {
+                peer,
+                root_pk,
+                session: accepted.session,
+                deferred_carried: 0,
+                state: ContactState {
+                    peer: peer.as_bytes().to_vec(),
+                    root_pk: root_pk.as_bytes().to_vec(),
+                    request: true,
+                    greeting_delivery: GREETING_DELIVERY_CONFIRMED,
+                    conversation_gen,
+                    ..Default::default()
+                },
+            });
+        }
+
+        let now = candidate.client.clock().now();
+        let contact = candidate.contact(&peer).expect("planned contact");
+        let content = Content::from_bytes(&accepted.first_message);
+        if let Some(Kind::Hello(ref hello)) = content.kind {
+            contact.session.check_peer_hello(hello);
+        }
+        let (index, first) = contact
+            .add_received_at(content, false, now)
+            .map_err(str::to_owned)?;
+        remove_carried(&mut contact.state, &accepted.initial_digest);
+        remove_deferred(&mut candidate.deferred_initials, &accepted.initial_digest);
+        candidate.note_accepted_initial_opk(wire);
+        stage_inbox_ack(&mut candidate.state.pending_inbox_acks, wire.id);
+        let requeue = if needs_requeue {
+            Some(candidate.requeue_sealed(&peer).await?)
+        } else {
+            None
+        };
+        Ok(Self {
+            candidate,
+            peer,
+            first: (peer, index, first),
+            requeue,
+            grant,
+            new_contact,
+        })
     }
 }
 
@@ -616,322 +801,304 @@ impl<V: VaultStore> Engine<V> {
     ///
     /// 1. Under `self.inner`: `begin_accept_initial_v3` (zero mutations; OPK unconsumed).
     /// 2. Outside ALL locks: `fetch_and_verify_sender_cert_v3` (all 6 §5.2 checks).
-    /// 3. Under `self.inner`: `commit_accept_initial_v3` + apply to contact / `InitialBatch`.
+    /// 3. Under `self.inner`: `commit_accept_initial_v3` and persist the prospective state and history atomically.
     async fn accept_one_initial_v3(
         &self,
         vgen: u64,
         wire: &Incoming,
         expected_peer: Option<&AccountId>,
-        batch: &mut InitialBatch,
-    ) -> AcceptOneOutcome {
-        // Step 1: Provisional decapsulation & AEAD under `self.inner` (zero mutations).
-        let (prov, server, clock, existing_pin) = {
-            let guard = self.lock_inner().await;
-            if !self.is_live(vgen) {
-                return AcceptOneOutcome::Aborted;
-            }
-            let Some(inner) = guard.as_ref() else {
-                return AcceptOneOutcome::Aborted;
-            };
-            match inner.client.begin_accept_initial_v3(&inner.audience, wire) {
-                Ok(ProvisionalInitialOutcome::Duplicate { .. }) => {
-                    return AcceptOneOutcome::Duplicate;
-                }
-                Ok(ProvisionalInitialOutcome::Provisional(prov)) => {
-                    let sender_id = prov.sender_account_id();
-                    if sender_id == inner.client.account_id() {
-                        self.ui
-                            .log("ignored incoming initial message from own account");
-                        return AcceptOneOutcome::PermanentDrop;
-                    }
-                    if let Some(expected) = expected_peer
-                        && sender_id != *expected
-                    {
-                        self.ui.log(format!(
-                            "ignored carried initial from {} inside {}'s mailbox slot",
-                            short(&sender_id),
-                            short(expected)
-                        ));
-                        return AcceptOneOutcome::PermanentDrop;
-                    }
-                    let existing_pin = inner.client.peer_pin(&sender_id).cloned();
-                    let server = inner.server.clone();
-                    let clock = inner.client.clock().clone();
-                    (prov, server, clock, existing_pin)
-                }
-                Err(e) => {
-                    if e.is_transient_inbox_error() {
-                        return AcceptOneOutcome::TransientKeep;
-                    }
-                    self.ui.log(format!(
-                        "ignored invalid incoming initial message: {}",
-                        describe(&e)
-                    ));
-                    return AcceptOneOutcome::PermanentDrop;
-                }
-            }
-        };
+    ) -> Result<AcceptOneOutcome, String> {
+        let mut delivery = wire.clone();
+        loop {
+            let wire = &delivery;
+            // The carried copy can acquire an earlier trusted stamp while the manifest is in flight.
+            // Reverify at that time before consuming its prekey or retiring the queue entry.
 
-        let sender_id = prov.sender_account_id();
-
-        // Step 2: Fetch & verify sender `DelegationCert` outside ALL locks (§5.2).
-        let verified = match session::fetch_and_verify_sender_cert_v3(
-            &Fetch::client(&server),
-            *prov,
-            existing_pin.as_ref(),
-            &clock,
-        )
-        .await
-        {
-            Ok(v) => v,
-            Err(e) => {
+            let (prov, server, clock, existing_pin) = {
+                let guard = self.lock_inner().await;
                 if !self.is_live(vgen) {
-                    return AcceptOneOutcome::Aborted;
+                    return Ok(AcceptOneOutcome::Aborted);
                 }
-                self.check_protocol_error(ProtocolRpcScope::CoreV3, &e);
-                if e.kind() == ErrorKind::ClockSkew {
-                    self.warn_clock_skew(clock.offset_ms());
-                }
-                if e.is_transient_inbox_error() {
-                    self.ui.log(format!(
-                        "deferring initial message from {} until sender certificate can be verified: {}",
-                        short(&sender_id),
-                        describe(&e)
-                    ));
-                    return AcceptOneOutcome::TransientKeep;
-                }
-                // Permanent rejection: record security alert on any existing contact (OPK unconsumed).
-                {
-                    let mut guard = self.lock_inner().await;
-                    if !self.is_live(vgen) {
-                        return AcceptOneOutcome::Aborted;
+                let Some(inner) = guard.as_ref() else {
+                    return Ok(AcceptOneOutcome::Aborted);
+                };
+                match inner.client.begin_accept_initial_v3(&inner.audience, wire) {
+                    Ok(ProvisionalInitialOutcome::Duplicate { .. }) => {
+                        return Ok(AcceptOneOutcome::Duplicate);
                     }
-                    if let Some(inner) = guard.as_mut()
-                        && let Some(contact) = inner.contact(&sender_id)
-                        && contact.record_policy_error(e.kind())
-                    {
-                        batch.dirty = true;
-                    }
-                }
-                self.ui.log(format!(
-                    "rejected initial message from {}: {}",
-                    short(&sender_id),
-                    describe(&e)
-                ));
-                return AcceptOneOutcome::PermanentDrop;
-            }
-        };
-
-        if !self.is_live(vgen) {
-            return AcceptOneOutcome::Aborted;
-        }
-
-        // Step 3: Commit OPK consumption / SPK replay & update contact under `self.inner`.
-        let mut guard = self.lock_inner().await;
-        if !self.is_live(vgen) {
-            return AcceptOneOutcome::Aborted;
-        }
-        let Some(inner) = guard.as_mut() else {
-            return AcceptOneOutcome::Aborted;
-        };
-        let accepted = match inner
-            .client
-            .commit_accept_initial_v3(verified, Fetch::client(&inner.server))
-        {
-            Ok(a) => a,
-            Err(e) if e.kind() == ErrorKind::DuplicateMessage => {
-                return AcceptOneOutcome::Duplicate;
-            }
-            Err(e) if e.kind() == ErrorKind::LimitExceeded => {
-                return AcceptOneOutcome::TransientKeep;
-            }
-            Err(e) => {
-                if let Some(contact) = inner.contact(&sender_id)
-                    && contact.record_policy_error(e.kind())
-                {
-                    batch.dirty = true;
-                }
-                self.ui.log(format!(
-                    "could not commit initial message from {}: {}",
-                    short(&sender_id),
-                    describe(&e)
-                ));
-                return AcceptOneOutcome::PermanentDrop;
-            }
-        };
-
-        inner.note_accepted_initial_opk(wire);
-        self.apply_accepted_initial(inner, accepted, batch);
-        batch.dirty = true;
-        AcceptOneOutcome::Accepted
-    }
-
-    fn apply_accepted_initial(
-        &self,
-        inner: &mut Inner<V>,
-        accepted: session::AcceptedInitial<Connect>,
-        batch: &mut InitialBatch,
-    ) {
-        let peer = accepted.sender_account_id;
-        let root_pk = accepted.sender_root_pk;
-        let server_now = inner.client.clock().now();
-        let incoming_token_hash = accepted.inbound_token_hash;
-        let first_message = accepted.first_message;
-        let session = accepted.session;
-
-        let contact = match inner.contacts.iter().position(|c| c.peer == peer) {
-            Some(index) => {
-                if inner.contacts[index].root_pk != root_pk {
-                    self.ui.log(format!(
-                        "rejected initial message from {}: root identity key mismatch",
-                        short(&peer)
-                    ));
-                    return;
-                }
-                let auto_register_grant = match inner.contacts[index].replace_session(session) {
-                    Ok(took_over) => {
-                        inner.contacts[index].state.security_alert = SECURITY_ALERT_NONE;
-                        if took_over && inner.contacts[index].state.needs_requeue_sealed {
-                            batch.requeue.insert(peer);
+                    Ok(ProvisionalInitialOutcome::Provisional(prov)) => {
+                        let sender_id = prov.sender_account_id();
+                        if sender_id == inner.client.account_id() {
+                            self.ui
+                                .log("ignored incoming initial message from own account");
+                            return Ok(AcceptOneOutcome::PermanentDrop);
                         }
-                        (!inner.contacts[index].state.request
-                            && !inner.contacts[index].state.provisional)
-                            .then_some(took_over)
+                        if let Some(expected) = expected_peer
+                            && sender_id != *expected
+                        {
+                            self.ui.log(format!(
+                                "ignored carried initial from {} inside {}'s mailbox slot",
+                                short(&sender_id),
+                                short(expected)
+                            ));
+                            return Ok(AcceptOneOutcome::PermanentDrop);
+                        }
+                        let existing_pin = inner.client.peer_pin(&sender_id).cloned();
+                        let server = inner.server.clone();
+                        let clock = inner.client.clock().clone();
+                        (prov, server, clock, existing_pin)
                     }
                     Err(e) => {
+                        if e.is_transient_inbox_error() {
+                            return Ok(AcceptOneOutcome::TransientKeep);
+                        }
                         self.ui.log(format!(
-                            "rejected incoming session from {}: {}",
-                            short(&peer),
+                            "ignored invalid incoming initial message: {}",
                             describe(&e)
                         ));
-                        inner.contacts[index].record_policy_error(e.kind());
-                        return;
+                        return Ok(AcceptOneOutcome::PermanentDrop);
                     }
-                };
-                if let Some(pin_active) = auto_register_grant
-                    && inner
-                        .stage_write_token_grant(&peer, incoming_token_hash, pin_active)
-                        .is_ok()
-                {
-                    batch.grant_peers.insert(peer);
                 }
-                &mut inner.contacts[index]
-            }
-            None => {
-                let conversation_gen = inner.allocate_conversation_gen();
-                let contact = Contact {
-                    peer,
-                    root_pk,
-                    session,
-                    deferred_carried: 0,
-                    state: ContactState {
-                        peer: peer.as_bytes().to_vec(),
-                        root_pk: root_pk.as_bytes().to_vec(),
-                        request: true,
-                        greeting_delivery: GREETING_DELIVERY_CONFIRMED,
-                        conversation_gen,
-                        ..Default::default()
-                    },
-                };
-                self.ui.log(format!("chat request from {}", short(&peer)));
-                inner.contacts.push(contact);
-                inner.contacts.last_mut().expect("just pushed")
-            }
-        };
+            };
 
-        batch.touched_peers.insert(peer);
-        let content = Content::from_bytes(&first_message);
-        if let Some(Kind::Hello(ref hello)) = content.kind {
-            let _ = contact.session.check_peer_hello(hello);
-        }
-        let (index, entry) = match contact.add_received_at(content, false, server_now) {
-            Ok(record) => record,
-            Err(reason) => {
-                self.ui.log(format!(
-                    "Skipped initial message history entry for {}. {reason}",
-                    short(&peer)
-                ));
-                return;
+            let sender_id = prov.sender_account_id();
+
+            // Step 2: Fetch & verify sender `DelegationCert` outside ALL locks (§5.2).
+            let digest = *prov.initial_digest();
+            let evidence = session::fetch_and_verify_sender_cert_v3(
+                &Fetch::client(&server),
+                *prov,
+                existing_pin.as_ref(),
+                &clock,
+            )
+            .await;
+            let mut guard = self.lock_inner().await;
+            if !self.is_live(vgen) {
+                return Ok(AcceptOneOutcome::Aborted);
             }
-        };
-        if self.ui.open.get_untracked() == Some(peer) {
-            let (counts_unread, clock) = entry_read_tracking(&entry);
-            batch.views.push((
-                peer,
-                contact.message_at(index, entry.clone(), server_now),
-                DisplayedEntry {
-                    index,
-                    counts_unread,
-                    clock,
-                },
-            ));
+            let inner = guard.as_mut().ok_or("locked")?;
+            let queued = inner
+                .contacts
+                .iter()
+                .find(|c| c.peer == sender_id)
+                .and_then(|c| {
+                    c.state
+                        .pending_carried_initials
+                        .iter()
+                        .filter_map(|raw| queued_carried(raw))
+                        .find(|(d, _)| *d == digest)
+                        .map(|(_, w)| w.enqueued_at)
+                });
+            if expected_peer.is_some() && queued.is_none() {
+                return Ok(AcceptOneOutcome::Duplicate);
+            }
+            if let Some(earliest) = queued
+                && earliest < wire.enqueued_at
+            {
+                delivery.enqueued_at = earliest;
+                continue;
+            }
+            let verified = match evidence {
+                Ok(v) => v,
+                Err(e) => {
+                    self.check_protocol_error(ProtocolRpcScope::CoreV3, &e);
+                    if e.kind() == ErrorKind::ClockSkew {
+                        self.warn_clock_skew(clock.offset_ms());
+                    }
+                    return self.reject_initial(vgen, inner, sender_id, e).await;
+                }
+            };
+            let mut candidate = inner.initial_candidate(sender_id)?;
+            let accepted = match candidate
+                .client
+                .commit_accept_initial_v3(verified, Fetch::client(&server))
+            {
+                Ok(a) => a,
+                Err(e) => return self.reject_initial(vgen, inner, sender_id, e).await,
+            };
+            let acceptance = match InitialAcceptance::plan(candidate, accepted, wire).await {
+                Ok(plan) => plan,
+                Err(InitialPlanError::Local(error)) => return Err(error),
+                Err(InitialPlanError::Policy(error)) => {
+                    return self.reject_initial(vgen, inner, sender_id, error).await;
+                }
+            };
+            let (peer, grant) = (acceptance.peer, acceptance.grant);
+            self.commit_initial(vgen, inner, acceptance).await?;
+            return Ok(AcceptOneOutcome::Accepted { peer, grant });
         }
-        batch.records.push((peer, index, entry));
     }
 
-    pub(super) async fn save_initial_batch(
+    async fn reject_initial(
         &self,
+        vgen: u64,
         inner: &mut Inner<V>,
-        mut batch: InitialBatch,
-    ) -> Result<(), String> {
-        let vgen = self.vault_gen();
-        let mut outgoing = vec![];
-        let mut changed = vec![];
-        let mut requeued_outcomes = vec![];
-        for peer in batch.requeue {
-            match inner.requeue_sealed(&peer).await {
-                Ok(outcome) => {
-                    if !self.is_live(vgen) {
-                        return Ok(());
-                    }
-                    outcome.log_missing(&self.ui, &peer);
-                    outgoing.extend(outcome.outbox.clone());
-                    batch.records.extend(records(&peer, &outcome.history));
-                    changed.push((peer, outcome.history.clone()));
-                    requeued_outcomes.push((peer, outcome));
-                }
-                Err(e) => {
-                    if !self.is_live(vgen) {
-                        return Ok(());
-                    }
-                    self.ui.log(format!(
-                        "could not requeue pending messages for {} (will retry): {e}",
-                        short(&peer)
-                    ));
-                }
-            }
+        sender: AccountId,
+        error: session::Error,
+    ) -> Result<AcceptOneOutcome, String> {
+        if error.kind() == ErrorKind::DuplicateMessage {
+            return Ok(AcceptOneOutcome::Duplicate);
         }
-        inner.save_inbox_changes(batch.records, outgoing).await?;
-        if !self.is_live(vgen) {
-            return Ok(());
+        if error.is_transient_inbox_error() {
+            self.ui.log(format!(
+                "deferring initial message from {}: {}",
+                short(&sender),
+                describe(&error)
+            ));
+            return Ok(AcceptOneOutcome::TransientKeep);
         }
-        for (peer, outcome) in &requeued_outcomes {
-            self.finalize_requeue_gone(vgen, inner, peer, outcome).await;
-            if !self.is_live(vgen) {
-                return Ok(());
-            }
-        }
-        for (peer, history) in changed {
-            self.show_changes(inner, &peer, &history);
-        }
-        if let Some(open) = self.ui.open.get_untracked() {
-            let mut views = Vec::new();
-            let mut displayed_entries = Vec::new();
-            for (peer, view, displayed) in batch.views {
-                if peer == open {
-                    views.push(view);
-                    displayed_entries.push(displayed);
-                }
-            }
-            let showed_views = !views.is_empty();
-            self.show_new(inner, &open, views);
-            if showed_views {
-                self.acknowledge_appended_displayed(inner, &open, &displayed_entries)
-                    .await;
+        if let Some(contact) = inner.contact(&sender)
+            && contact.record_policy_error(error.kind())
+        {
+            inner.save_state().await.map_err(|e| describe(&e))?;
+            if self.is_live(vgen) {
+                self.refresh_contacts(inner);
             }
         }
         if self.is_live(vgen) {
-            self.refresh_contacts(inner);
+            self.ui.log(format!(
+                "rejected initial message from {}: {}",
+                short(&sender),
+                describe(&error)
+            ));
+        }
+        Ok(AcceptOneOutcome::PermanentDrop)
+    }
+
+    async fn commit_initial(
+        &self,
+        vgen: u64,
+        live: &mut Inner<V>,
+        acceptance: InitialAcceptance<V>,
+    ) -> Result<(), String> {
+        let InitialAcceptance {
+            mut candidate,
+            peer,
+            first,
+            requeue,
+            grant: _,
+            new_contact,
+        } = acceptance;
+        let mut state = candidate.app_state();
+        let mut contacts = super::stored_contacts(&live.contacts);
+        let prospective = state.contacts.pop().expect("planned contact");
+        if let Some(pos) = live.contacts.iter().position(|c| c.peer == peer) {
+            contacts[pos] = prospective;
+        } else {
+            contacts.push(prospective);
+        }
+        state.contacts = contacts;
+        let mut deferred = candidate.deferred_record();
+        prune_carried_timestamps_for_contacts(&mut deferred.carried_timestamps, &state.contacts);
+        let mut entries = vec![first];
+        let mut outbox = &[][..];
+        if let Some(outcome) = &requeue {
+            entries.extend(records(&peer, &outcome.history));
+            outbox = &outcome.outbox;
+        }
+        if !self.is_live(vgen) {
+            return Err("locked".into());
+        }
+        live.save_snapshot(state, &deferred, &entries, outbox)
+            .await
+            .map_err(|e| describe(&e))?;
+        if !self.is_live(vgen) {
+            return Err("locked".into());
+        }
+
+        // The writer guard still excludes every other save. Installation is now infallible.
+        candidate.state.pending_inbox_acks = std::mem::take(&mut live.state.pending_inbox_acks);
+        live.state = candidate.state;
+        live.client = candidate.client;
+        live.relay_claimed_opks = candidate.relay_claimed_opks;
+        live.accepted_opks_since_baseline = candidate.accepted_opks_since_baseline;
+        live.opk_fallback_probe_pending = candidate.opk_fallback_probe_pending;
+        live.deferred_initials = deferred.entries;
+        live.carried_deferred_timestamps = deferred.carried_timestamps;
+        let contact = candidate.contacts.pop().expect("planned contact");
+        if let Some(existing) = live.contact(&peer) {
+            *existing = contact;
+        } else {
+            live.contacts.push(contact);
+        }
+        if new_contact {
+            self.ui.log(format!("chat request from {}", short(&peer)));
+        }
+        if let Some(outcome) = &requeue {
+            outcome.log_missing(&self.ui, &peer);
+            self.show_changes(live, &peer, &outcome.history);
+            self.finalize_requeue_gone(vgen, live, &peer, outcome).await;
+        }
+        if self.is_live(vgen) && self.ui.open.get_untracked() == Some(peer) {
+            let (_, index, entry) = &entries[0];
+            let server_now = live.client.clock().now();
+            let view = live.contact(&peer).expect("installed contact").message_at(
+                *index,
+                entry.clone(),
+                server_now,
+            );
+            let (counts_unread, clock) = entry_read_tracking(entry);
+            self.show_new(live, &peer, vec![view]);
+            self.acknowledge_appended_displayed(
+                live,
+                &peer,
+                &[DisplayedEntry {
+                    index: *index,
+                    counts_unread,
+                    clock,
+                }],
+            )
+            .await;
+        }
+        if self.is_live(vgen) {
+            self.refresh_contacts(live);
+        }
+        Ok(())
+    }
+
+    /// Persist ACKs and retirement of already processed or permanently rejected deliveries.
+    async fn retire_initials(
+        &self,
+        vgen: u64,
+        ids: &[u64],
+        wire: Option<&Incoming>,
+        carried_peer: Option<&AccountId>,
+    ) -> Result<(), String> {
+        let mut guard = self.lock_inner().await;
+        if !self.is_live(vgen) {
+            return Err("locked".into());
+        }
+        let live = guard.as_mut().ok_or("locked")?;
+        let mut state = live.app_state();
+        for &id in ids {
+            stage_inbox_ack(&mut state.pending_inbox_acks, id);
+        }
+        let mut deferred = live.deferred_record();
+        let contact_index =
+            carried_peer.and_then(|p| live.contacts.iter().position(|c| &c.peer == p));
+        if let Some(wire) = wire {
+            let digest = wire
+                .checked_body()
+                .map_err(|e| describe(&e))?
+                .carried_digest();
+            if let Some(index) = contact_index {
+                remove_carried(&mut state.contacts[index], &digest);
+            } else if carried_peer.is_none() && wire.id == 0 {
+                remove_deferred(&mut deferred.entries, &digest);
+            }
+            prune_carried_timestamps_for_contacts(
+                &mut deferred.carried_timestamps,
+                &state.contacts,
+            );
+        }
+        let queue = contact_index.map(|i| state.contacts[i].pending_carried_initials.clone());
+        live.save_snapshot(state, &deferred, &[], &[])
+            .await
+            .map_err(|e| describe(&e))?;
+        live.deferred_initials = deferred.entries;
+        live.carried_deferred_timestamps = deferred.carried_timestamps;
+        if let (Some(i), Some(queue)) = (contact_index, queue) {
+            live.contacts[i].state.pending_carried_initials = queue;
         }
         Ok(())
     }
@@ -1198,64 +1365,36 @@ impl<V: VaultStore> Engine<V> {
             let has_more = inbox.has_more;
             let next_after_id = inbox.next_after_id;
 
-            let mut batch = InitialBatch::default();
-            let mut ids_to_ack: Vec<u64> = inbox.malformed_ids;
+            let mut ids_to_ack = inbox.malformed_ids;
             if !ids_to_ack.is_empty() {
                 self.ui.log(format!(
                     "discarded {} malformed initial message(s) from inbox",
                     ids_to_ack.len()
                 ));
             }
-
+            let mut dirty = false;
             for wire in &inbox.messages {
-                match self
-                    .accept_one_initial_v3(vgen, wire, None, &mut batch)
-                    .await
-                {
-                    AcceptOneOutcome::Accepted
-                    | AcceptOneOutcome::Duplicate
-                    | AcceptOneOutcome::PermanentDrop => {
-                        ids_to_ack.push(wire.id);
+                match self.accept_one_initial_v3(vgen, wire, None).await? {
+                    AcceptOneOutcome::Accepted { peer, grant } => {
+                        dirty = true;
+                        inbox_peers.insert(peer);
+                        if grant {
+                            all_grant_peers.insert(peer);
+                        }
                     }
-                    AcceptOneOutcome::TransientKeep => {
-                        any_transient_unacked = true;
+                    AcceptOneOutcome::Duplicate | AcceptOneOutcome::PermanentDrop => {
+                        ids_to_ack.push(wire.id)
                     }
-                    AcceptOneOutcome::Aborted => {
-                        return Ok((false, BTreeSet::new(), false));
-                    }
+                    AcceptOneOutcome::TransientKeep => any_transient_unacked = true,
+                    AcceptOneOutcome::Aborted => return Ok((false, BTreeSet::new(), false)),
                 }
             }
-
-            let dirty = {
-                let mut guard = self.lock_inner().await;
-                if !self.is_live(vgen) {
-                    return Ok((false, BTreeSet::new(), false));
-                }
-                let Some(inner) = guard.as_mut() else {
-                    break;
-                };
-                for id in ids_to_ack {
-                    if stage_inbox_ack(&mut inner.state.pending_inbox_acks, id) {
-                        batch.dirty = true;
-                    }
-                }
-                if batch.dirty {
-                    any_progress = true;
-                    let grant_peers = std::mem::take(&mut batch.grant_peers);
-                    let touched_peers = std::mem::take(&mut batch.touched_peers);
-                    self.save_initial_batch(inner, batch).await?;
-                    if !self.is_live(vgen) {
-                        return Ok((false, BTreeSet::new(), false));
-                    }
-                    all_grant_peers.extend(grant_peers);
-                    inbox_peers.extend(touched_peers);
-                    true
-                } else {
-                    false
-                }
-            };
-
+            if !ids_to_ack.is_empty() {
+                self.retire_initials(vgen, &ids_to_ack, None, None).await?;
+                dirty = true;
+            }
             if dirty {
+                any_progress = true;
                 if !self.is_live(vgen) {
                     return Ok((false, BTreeSet::new(), false));
                 }
@@ -1330,163 +1469,94 @@ impl<V: VaultStore> Engine<V> {
         &self,
         vgen: u64,
     ) -> Result<BTreeSet<AccountId>, String> {
-        let (entries, mut dirty) = {
+        let entries = {
             let mut guard = self.lock_inner().await;
             if !self.is_live(vgen) {
                 return Ok(BTreeSet::new());
             }
-            let Some(inner) = guard.as_mut() else {
-                return Ok(BTreeSet::new());
-            };
-            let (pruned, modified) =
-                sanitize_deferred_initials(&mut inner.deferred_initials, now());
-            if pruned > 0 {
-                self.ui.log(format!(
-                    "Removed {pruned} invalid, duplicate, or excess deferred initial message(s)."
-                ));
+            let inner = guard.as_mut().ok_or("locked")?;
+            let (_, modified) = sanitize_deferred_initials(&mut inner.deferred_initials, now());
+            if modified {
+                inner.save_state().await.map_err(|e| describe(&e))?;
             }
-            let entries = std::mem::take(&mut inner.deferred_initials);
-            (entries, pruned > 0 || modified)
+            inner.deferred_initials.clone()
         };
-        if entries.is_empty() && !dirty {
-            return Ok(BTreeSet::new());
-        }
-
-        let mut batch = InitialBatch {
-            dirty,
-            ..Default::default()
-        };
-        let mut remaining = Vec::new();
-
-        for entry in entries {
-            let Some(wire) = entry.initial.as_ref() else {
-                batch.dirty = true;
-                continue;
-            };
-            match self
-                .accept_one_initial_v3(vgen, wire, None, &mut batch)
-                .await
-            {
-                AcceptOneOutcome::Accepted
-                | AcceptOneOutcome::Duplicate
-                | AcceptOneOutcome::PermanentDrop => {
-                    batch.dirty = true;
+        let mut grants = BTreeSet::new();
+        for wire in entries.iter().filter_map(|entry| entry.initial.as_ref()) {
+            match self.accept_one_initial_v3(vgen, wire, None).await? {
+                AcceptOneOutcome::Accepted { peer, grant } => {
+                    if grant {
+                        grants.insert(peer);
+                    }
                 }
-                AcceptOneOutcome::TransientKeep => {
-                    remaining.push(entry);
+                AcceptOneOutcome::Duplicate | AcceptOneOutcome::PermanentDrop => {
+                    self.retire_initials(vgen, &[], Some(wire), None).await?;
                 }
-                AcceptOneOutcome::Aborted => {
-                    return Ok(BTreeSet::new());
-                }
+                AcceptOneOutcome::TransientKeep => (),
+                AcceptOneOutcome::Aborted => break,
             }
         }
-
-        let mut guard = self.lock_inner().await;
-        if !self.is_live(vgen) {
-            return Ok(BTreeSet::new());
-        }
-        let Some(inner) = guard.as_mut() else {
-            return Ok(BTreeSet::new());
-        };
-        if !remaining.is_empty() {
-            remaining.extend(std::mem::take(&mut inner.deferred_initials));
-            let _ = sanitize_deferred_initials(&mut remaining, now());
-            inner.deferred_initials = remaining;
-        }
-        if !batch.dirty {
-            dirty = false;
-            let _ = dirty;
-            return Ok(BTreeSet::new());
-        }
-        let grant_peers = std::mem::take(&mut batch.grant_peers);
-        self.save_initial_batch(inner, batch).await?;
-        Ok(grant_peers)
+        Ok(grants)
     }
 
-    /// Lock-free join of carried `InitialBodyV3`s queued on `peer`. Releases `self.inner`
-    /// while verifying sender certificates via `GetManifestV3` so no lock is ever held across I/O.
+    /// Verify queued bodies without removing them from snapshots taken during the fetch.
     pub(super) async fn join_carried(
         &self,
         vgen: u64,
         peer: &AccountId,
     ) -> Result<JoinCarriedOutcome, String> {
-        let carried_bytes = {
-            let mut guard = self.lock_inner().await;
+        let queue = {
+            let guard = self.lock_inner().await;
             if !self.is_live(vgen) {
                 return Ok(JoinCarriedOutcome::default());
             }
-            let Some(inner) = guard.as_mut() else {
+            let Some(contact) = guard
+                .as_ref()
+                .and_then(|i| i.contacts.iter().find(|c| c.peer == *peer))
+            else {
                 return Ok(JoinCarriedOutcome::default());
             };
-            let Some(contact) = inner.contact(peer) else {
-                return Ok(JoinCarriedOutcome::default());
-            };
-            if contact.state.pending_carried_initials.is_empty() {
-                contact.deferred_carried = 0;
-                return Ok(JoinCarriedOutcome::default());
-            }
-            std::mem::take(&mut contact.state.pending_carried_initials)
+            contact.state.pending_carried_initials.clone()
         };
-
-        let mut batch = InitialBatch::default();
-        let mut remaining: Vec<Vec<u8>> = Vec::new();
-
-        for raw in carried_bytes {
-            let Some(wire) = Incoming::decode(raw.as_slice()).ok() else {
-                batch.dirty = true;
+        let mut result = JoinCarriedOutcome::default();
+        let mut deferred = HashSet::new();
+        for raw in queue {
+            let Some((digest, wire)) = queued_carried(&raw) else {
                 continue;
             };
-            match self
-                .accept_one_initial_v3(vgen, &wire, Some(peer), &mut batch)
-                .await
-            {
-                AcceptOneOutcome::Accepted
-                | AcceptOneOutcome::Duplicate
-                | AcceptOneOutcome::PermanentDrop => {
-                    batch.dirty = true;
+            match self.accept_one_initial_v3(vgen, &wire, Some(peer)).await? {
+                AcceptOneOutcome::Accepted { peer, grant } => {
+                    if grant {
+                        result.grant_peers.insert(peer);
+                    }
+                }
+                AcceptOneOutcome::Duplicate | AcceptOneOutcome::PermanentDrop => {
+                    self.retire_initials(vgen, &[], Some(&wire), Some(peer))
+                        .await?;
                 }
                 AcceptOneOutcome::TransientKeep => {
-                    remaining.push(raw);
+                    deferred.insert(digest);
                 }
-                AcceptOneOutcome::Aborted => {
-                    return Ok(JoinCarriedOutcome::default());
-                }
+                AcceptOneOutcome::Aborted => return Ok(result),
             }
         }
-
-        let mut guard = self.lock_inner().await;
-        if !self.is_live(vgen) {
-            return Ok(JoinCarriedOutcome::default());
-        }
-        let Some(inner) = guard.as_mut() else {
-            return Ok(JoinCarriedOutcome::default());
-        };
-        let has_deferred = !remaining.is_empty();
-        if let Some(contact) = inner.contact(peer) {
-            let existing = std::mem::take(&mut contact.state.pending_carried_initials);
-            for raw in existing {
-                if !remaining.contains(&raw) && remaining.len() < MAX_PENDING_CARRIED_INITIALS {
-                    remaining.push(raw);
-                }
-            }
-            contact.deferred_carried = remaining.len();
-            contact.state.pending_carried_initials = remaining;
-        }
-        if prune_carried_timestamps_for_contacts(
-            &mut inner.carried_deferred_timestamps,
-            &inner.contacts,
-        ) > 0
+        if let Some(contact) = self
+            .lock_inner()
+            .await
+            .as_mut()
+            .and_then(|i| i.contact(peer))
         {
-            batch.dirty = true;
+            contact.deferred_carried = contact
+                .state
+                .pending_carried_initials
+                .iter()
+                .take_while(|raw| {
+                    queued_carried(raw).is_some_and(|(digest, _)| deferred.contains(&digest))
+                })
+                .count();
+            result.has_deferred = !contact.state.pending_carried_initials.is_empty();
         }
-        let grant_peers = std::mem::take(&mut batch.grant_peers);
-        if batch.dirty {
-            self.save_initial_batch(inner, batch).await?;
-        }
-        Ok(JoinCarriedOutcome {
-            has_deferred,
-            grant_peers,
-        })
+        Ok(result)
     }
 
     /// Reconcile an interrupted local SPK publish or pending cert rotation against the relay via
@@ -1623,14 +1693,18 @@ impl<V: VaultStore> Engine<V> {
 
             match publish_res {
                 Ok(resp) => {
+                    let current = inner.has_pending_operation(&request.operation_id);
                     inner
                         .client
                         .commit_publish_v3(prepared, &resp)
                         .map_err(|e| describe(&e))?;
+                    if !current {
+                        return Ok(PublishLockedOutcome::Skipped);
+                    }
                     inner.state.published_at = now();
                     inner.state.used_one_time_prekeys = 0;
                     inner.state.needs_publish = false;
-                    inner.last_server_opks = Some(ONE_TIME_PREKEYS as u32);
+                    inner.last_server_opks = Some(resp.remaining_opks);
                     inner.relay_opk_queue = None;
                     inner.relay_claimed_opks.clear();
                     inner.accepted_opks_since_baseline.clear();
@@ -1830,10 +1904,14 @@ impl<V: VaultStore> Engine<V> {
 
         match refill_res {
             Ok(resp) => {
+                let current = inner.has_pending_operation(&request.operation_id);
                 inner
                     .client
                     .commit_refill_v3(prepared, &resp)
                     .map_err(|e| describe(&e))?;
+                if !current {
+                    return Ok(RefillLockedOutcome::Done);
+                }
                 inner.state.used_one_time_prekeys = 0;
                 inner.last_server_opks = Some(resp.remaining_opks);
                 inner.accepted_opks_since_baseline.clear();

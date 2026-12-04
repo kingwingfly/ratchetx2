@@ -4306,16 +4306,15 @@ mod wasm_tests {
         )
         .expect("construct session client");
         let inner = Inner::new(
-            FailingUploadVault,
+            std::rc::Rc::new(FailingUploadVault),
             server,
             "localhost".into(),
-            root_sk,
             AppState::default(),
             client,
             Vec::new(),
             DeferredRecord::default(),
         );
-        let eng = Engine::with_inner(Ui::new(), inner);
+        let eng = Engine::with_inner(Ui::new(), inner, &root_sk);
         let peer = AccountId::from_bytes([0x42u8; 32]);
         let attempt_id = [0x43u8; 16];
         let parts = js_sys::Array::new();

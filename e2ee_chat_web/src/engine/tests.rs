@@ -224,6 +224,8 @@ type ChunkMap = HashMap<(AccountId, Vec<u8>, u32), Vec<u8>>;
 
 #[derive(Default)]
 struct MemoryVault {
+    #[cfg(not(target_arch = "wasm32"))]
+    pause_save: RefCell<Option<futures_channel::oneshot::Receiver<()>>>,
     state: RefCell<AppState>,
     deferred: RefCell<DeferredRecord>,
     entries: RefCell<HashMap<(AccountId, u64), HistoryEntry>>,
@@ -273,6 +275,13 @@ impl VaultStore for MemoryVault {
         entries: impl IntoIterator<Item = &'a (AccountId, u64, HistoryEntry)>,
         outgoing: impl IntoIterator<Item = &'a (AccountId, u64, Option<OutgoingRecord>)>,
     ) -> crate::vault::Result<()> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let paused = self.pause_save.take();
+            if let Some(paused) = paused {
+                let _ = paused.await;
+            }
+        }
         if self.fail_save.get() {
             return Err(crate::vault::Error::Storage("save failed".into()));
         }
@@ -526,7 +535,6 @@ impl VaultStore for MemoryVault {
 
 fn make_unlocked_inner(now_ms: u64) -> (Inner<MemoryVault>, AccountId) {
     let (alice, bob, alice_session, _, _) = v3_handshake_pair(now_ms);
-    let alice_sk = fixture_alice_root();
     let bob_peer = bob.account_id();
     let bob_root = bob.root_pk();
 
@@ -545,7 +553,7 @@ fn make_unlocked_inner(now_ms: u64) -> (Inner<MemoryVault>, AccountId) {
     };
     let state = AppState {
         client: Some(alice.state().into()),
-        root_sk: alice_sk.to_bytes().to_vec(),
+        sealed_identity_root: vec![0x82; 168],
         server: TEST_SERVER.into(),
         name: "Alice".into(),
         contacts: stored_contacts(std::slice::from_ref(&contact)),
@@ -554,10 +562,9 @@ fn make_unlocked_inner(now_ms: u64) -> (Inner<MemoryVault>, AccountId) {
     let vault = MemoryVault::default();
     vault.state.replace(state.clone());
     let inner = Inner::new(
-        vault,
+        std::rc::Rc::new(vault),
         TEST_SERVER.into(),
         TEST_AUDIENCE.into(),
-        alice_sk,
         state,
         alice,
         vec![contact],
@@ -678,6 +685,18 @@ fn invitation_link_uses_86_char_root_pk_preserves_server_caps_url_and_rejects_he
         })
     );
 
+    for key in [
+        format!("{encoded_key}=="),
+        format!("+{}", &encoded_key[1..]),
+        format!("/{}", &encoded_key[1..]),
+        format!("{}B", &encoded_key[..85]),
+        format!("%41{}", &encoded_key[1..]),
+    ] {
+        assert!(
+            parse_invitation_hash(&format!("#chat={key}&server=https://relay.example")).is_none()
+        );
+    }
+    assert!(parse_invitation_hash(&format!("#chat={encoded_key}&server=javascript:bad")).is_none());
     // Same-origin server omits `&server=`.
     let same_origin = build_invitation_link("https://relay.example.com", &me);
     assert!(!same_origin.contains("&server="));
@@ -729,10 +748,9 @@ fn validate_start_chat_server_enforces_matching_relay() {
 }
 
 #[test]
-fn vault_v4_restore_validates_root_pk_account_id_and_128_byte_ad_and_zeroizes_root_sk() {
+fn vault_v4_restore_validates_root_pk_account_id_and_128_byte_ad_and_preserves_sealed_root() {
     let now_ms = 1_700_000_000_000;
     let (alice, bob, alice_session, _, _) = v3_handshake_pair(now_ms);
-    let alice_sk = fixture_alice_root();
     let bob_peer = bob.account_id();
     let bob_root = bob.root_pk();
 
@@ -768,14 +786,12 @@ fn vault_v4_restore_validates_root_pk_account_id_and_128_byte_ad_and_zeroizes_ro
     assert!(contacts.is_empty());
     assert_eq!(warnings.len(), 1);
 
-    // AppState::zeroize_secrets() wipes root_sk completely.
     let mut app_state = AppState {
-        root_sk: alice_sk.to_bytes().to_vec(),
+        sealed_identity_root: vec![0x81; 168],
         ..Default::default()
     };
-    assert_eq!(app_state.root_sk.len(), pq_identity::ROOT_SECRET_KEY_LENGTH);
     app_state.zeroize_secrets();
-    assert!(app_state.root_sk.iter().all(|&b| b == 0));
+    assert_eq!(app_state.sealed_identity_root, vec![0x81; 168]);
 }
 
 #[test]
@@ -908,6 +924,44 @@ fn inbox_acks_deferred_initials_carried_initials_and_preserved_prekeys() {
     assert!(stage_carried_initial_one(&mut cstate, &wire).unwrap());
     assert_eq!(cstate.pending_carried_initials.len(), 1);
     assert!(cstate.pending_carried_initials[0].len() <= MAX_INITIAL_MESSAGE_SIZE);
+
+    use prost::Message as _;
+    // Every distinct ciphertext gets one place, including the last place in a full queue.
+    let mut distinct = wire.clone();
+    for n in 1..128u8 {
+        let body = distinct.body.as_mut().unwrap();
+        let mut encrypted = wire.checked_body().unwrap().ct_spk.to_vec();
+        encrypted[0] ^= n;
+        body.ct_spk = encrypted.into();
+        assert!(stage_carried_initial_one(&mut cstate, &distinct).unwrap());
+    }
+    assert_eq!(cstate.pending_carried_initials.len(), 128);
+    let mut earlier = wire.clone();
+    earlier.id += 1;
+    earlier.enqueued_at -= 1;
+    assert!(stage_carried_initial_one(&mut cstate, &earlier).unwrap());
+    assert!(stage_carried_initial_one(&mut cstate, &wire).unwrap());
+    let retained = ListedInitialV3::decode(cstate.pending_carried_initials[0].as_slice()).unwrap();
+    assert_eq!(
+        (retained.id, retained.enqueued_at),
+        (0, earlier.enqueued_at)
+    );
+    distinct.body.as_mut().unwrap().sender_account_id = vec![0xfe; 32].into();
+    assert!(!stage_carried_initial_one(&mut cstate, &distinct).unwrap());
+    earlier.enqueued_at -= 1;
+    cstate
+        .pending_carried_initials
+        .push(earlier.encode_to_vec());
+    assert!(super::handshake::normalize_carried_queue(
+        &mut cstate.pending_carried_initials
+    ));
+    assert_eq!(cstate.pending_carried_initials.len(), 128);
+    assert_eq!(
+        ListedInitialV3::decode(cstate.pending_carried_initials[0].as_slice())
+            .unwrap()
+            .enqueued_at,
+        earlier.enqueued_at
+    );
 
     // Sanitize deferred initials normalizes id=0 and deduplicates by carried_digest.
     let mut deferred = vec![
@@ -1138,6 +1192,75 @@ fn accept_contact_request_and_open_tracker_and_engine_teardown() {
     assert!(engine.is_shutting_down());
 }
 
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen_test::wasm_bindgen_test]
+async fn pagehide_during_real_indexeddb_write_drops_root_before_writer_resumes() {
+    use crate::{glue, kdf_worker, signer, vault::Vault};
+    use std::rc::Rc;
+    if !glue::owns_lock() {
+        assert_eq!(
+            glue::take_lock("e2ee-chat").await,
+            glue::LockStatus::Acquired
+        );
+    }
+    Vault::destroy().await.unwrap();
+    let _kdf = kdf_worker::install_test_kdf_worker();
+    let key = fixture_alice_root();
+    let (client, _) = make_v3_client(&key, crate::util::now());
+    let mut state = AppState {
+        client: Some(client.state().into()),
+        ..Default::default()
+    };
+    let root = Rc::new(signer::RootCell::default()).handle(0);
+    root.install_test_key(&key);
+    let cancel = kdf_worker::KdfCancelToken::new();
+    let vault = Vault::create(b"pagehide writer", &mut state, &root, &cancel)
+        .await
+        .unwrap();
+    root.clear();
+    state.client.take();
+    let engine = Engine::with_inner(
+        Ui::new(),
+        Inner::new(
+            Rc::new(vault),
+            TEST_SERVER.into(),
+            TEST_AUDIENCE.into(),
+            state,
+            client,
+            Vec::new(),
+            DeferredRecord::default(),
+        ),
+        &key,
+    );
+    let generation = engine.vault_gen();
+    let mut writer = Box::pin(async {
+        let mut guard = engine.lock_inner().await;
+        let live = guard.as_mut().unwrap();
+        live.state.name = "uncommitted".into();
+        live.save(&[]).await
+    });
+    assert!(futures::poll!(&mut writer).is_pending());
+    assert!(engine.inner.try_lock().is_none());
+    engine.teardown_on_pagehide();
+    assert!(!engine.is_live(generation));
+    assert!(
+        engine
+            .root
+            .handle(engine.vault_gen())
+            .with_bytes(|_| ())
+            .is_err()
+    );
+    assert!(writer.await.is_err());
+    assert!(engine.lock_inner().await.is_none());
+    let open_root = Rc::new(signer::RootCell::default()).handle(0);
+    let (vault, saved, _, _) = Vault::unlock(b"pagehide writer", &open_root, &cancel)
+        .await
+        .unwrap();
+    assert!(saved.name.is_empty());
+    drop(vault);
+    Vault::destroy().await.unwrap();
+}
+
 #[test]
 fn requeue_sealed_drops_only_missing_originals_and_preserves_valid_entries() {
     let now_ms = 1_700_000_000_000;
@@ -1290,19 +1413,366 @@ mod cert_rotation_recovery_tests {
             published_at: crate::util::now(),
             ..AppState::default()
         };
-        let root_sk_copy = RootSecretKey::from_bytes(root_sk.to_bytes().as_slice()).unwrap();
+
         let inner = Inner::new(
-            MemoryVault::default(),
+            std::rc::Rc::new(MemoryVault::default()),
             TEST_SERVER.into(),
             TEST_AUDIENCE.into(),
-            root_sk_copy,
             state,
             client,
             Vec::new(),
             DeferredRecord::default(),
         );
-        let eng = Engine::with_inner(Ui::new(), inner);
+        let eng = Engine::with_inner(Ui::new(), inner, &root_sk);
         (eng, root_sk, clock_ms, manifest_resp, initial_view)
+    }
+
+    fn reopen(
+        vault: Rc<MemoryVault>,
+        root: &RootSecretKey,
+        clock: ServerClock,
+    ) -> Rc<Engine<MemoryVault>> {
+        let mut state = vault.state.borrow().clone();
+        let client = Client::restore(
+            Fetch::client(TEST_SERVER),
+            session::ClientState::try_from(&state.client.take().unwrap()).unwrap(),
+        )
+        .with_clock(clock);
+        let (contacts, warnings) = restore_contacts(
+            std::mem::take(&mut state.contacts),
+            &client.root_pk(),
+            TEST_SERVER,
+        );
+        assert!(warnings.is_empty());
+        let deferred = vault.deferred.borrow().clone();
+        Engine::with_inner(
+            Ui::new(),
+            Inner::new(
+                vault,
+                TEST_SERVER.into(),
+                TEST_AUDIENCE.into(),
+                state,
+                client,
+                contacts,
+                deferred,
+            ),
+            root,
+        )
+    }
+
+    #[test]
+    fn pagehide_revokes_root_and_queued_signer_handle_while_vault_writer_is_suspended() {
+        let (engine, _, _, _, _) = make_published_engine(crate::util::now());
+        let gen_before = engine.vault_gen();
+        let transfer = engine.root.handle(gen_before);
+        assert!(transfer.public_key().is_ok());
+        let (release, held) = futures_channel::oneshot::channel();
+        futures::executor::block_on(async {
+            let writer = async {
+                let mut guard = engine.lock_inner().await;
+                let inner = guard.as_mut().unwrap();
+                inner.vault.pause_save.replace(Some(held));
+                inner.save(&[]).await
+            };
+            futures::pin_mut!(writer);
+            assert!(futures::poll!(&mut writer).is_pending());
+            assert!(engine.inner.try_lock().is_none());
+            engine.teardown_on_pagehide();
+            assert!(!engine.is_live(gen_before));
+            assert!(transfer.with_bytes(|_| ()).is_err());
+            // Even a handle for the new generation has no bytes to transfer.
+            assert!(
+                engine
+                    .root
+                    .handle(engine.vault_gen())
+                    .with_bytes(|_| ())
+                    .is_err()
+            );
+            release.send(()).unwrap();
+            let _ = writer.await;
+            assert!(engine.lock_inner().await.is_none());
+        });
+    }
+
+    #[test]
+    fn interrupted_compromise_publish_reopens_and_sync_replays_identical_revocation() {
+        let (engine, root, _, manifest, view) = make_published_engine(crate::util::now());
+        let attempts = Rc::new(RefCell::new(Vec::new()));
+        let captured = attempts.clone();
+        let owner_reads = Rc::new(Cell::new(0));
+        let reads = owner_reads.clone();
+        let _relay = mock_fetch(
+            move |_, path, body| match ProcedureV3::from_path(path).unwrap() {
+                ProcedureV3::GetManifestV3 => Ok((200, manifest.encode_to_vec())),
+                ProcedureV3::GetOwnStateV3 => {
+                    let req = session::protocol::handshake_v3::GetOwnStateV3Request::decode(
+                        body.as_slice(),
+                    )
+                    .unwrap();
+                    assert_eq!(req.cert_seq, 1);
+                    reads.set(reads.get() + 1);
+                    let mut answer = view.clone();
+                    answer.receipt = None;
+                    Ok((200, answer.encode_to_vec()))
+                }
+                ProcedureV3::PublishV3 => {
+                    let req = PublishV3Request::decode(body.as_slice()).unwrap();
+                    assert!(req.compromise_revoke);
+                    captured
+                        .borrow_mut()
+                        .push((req.operation_id.clone(), req.effect_digest().unwrap()));
+                    if captured.borrow().len() == 1 {
+                        return Ok(connect_err(
+                            session::protocol::ErrorKind::Storage,
+                            "offline",
+                        ));
+                    }
+                    let receipt = publish_view(&req).receipt.unwrap();
+                    assert_eq!(receipt.revoked_before_seq, 2);
+                    Ok((200, receipt.encode_to_vec()))
+                }
+                proc => panic!("unexpected owner RPC {proc:?}"),
+            },
+        );
+        futures::executor::block_on(async {
+            engine.rotate_operational_key(true, true).await.unwrap_err();
+            let (vault, clock) = {
+                let guard = engine.lock_inner().await;
+                let live = guard.as_ref().unwrap();
+                (live.vault.clone(), live.client.clock().clone())
+            };
+            drop(engine);
+            let restored = reopen(vault, &root, clock);
+            restored.rotate_operational_key(false, false).await.unwrap();
+            let guard = restored.lock_inner().await;
+            let live = guard.as_ref().unwrap();
+            assert_eq!(live.client.active_cert_seq(), 2);
+            assert!(live.client.pending_mutation().is_none());
+        });
+        let attempts = attempts.borrow();
+        assert_eq!(attempts.len(), 2);
+        assert_eq!(attempts[0], attempts[1]);
+        assert!(owner_reads.get() >= 2);
+    }
+
+    struct InboxFixture {
+        engine: Rc<Engine<MemoryVault>>,
+        root: RootSecretKey,
+        peer: AccountId,
+        messages: Vec<ListedInitialV3>,
+        sender: GetManifestV3Response,
+    }
+
+    impl InboxFixture {
+        fn new() -> Self {
+            use session::protocol::handshake_v3::ClaimedOpkV3;
+            let now = crate::util::now();
+            let root = fixture_bob_root();
+            let (mut bob, _) = make_v3_client(&root, now);
+            let (mut alice, _) = make_v3_client(&fixture_alice_root(), now);
+            let publication = alice.prepare_publish_v3(TEST_AUDIENCE, 1).unwrap();
+            let sender = GetManifestV3Response {
+                cert_seq: 1,
+                cert: publication.request.cert.clone(),
+                manifest: publication.request.manifest.clone(),
+                ..Default::default()
+            };
+            let receipt = publish_view(&publication.request).receipt.unwrap();
+            alice.commit_publish_v3(publication, &receipt).unwrap();
+
+            let publication = bob.prepare_publish_v3(TEST_AUDIENCE, 1).unwrap();
+            let Some(SpkUpdate::Install(install)) = publication.request.spk_update.as_ref() else {
+                panic!("install")
+            };
+            let batch = install.initial_opk_batch.as_ref().unwrap();
+            let leaf = &batch.leaves[0];
+            let mut claim = ClaimBundleV3Response {
+                cert_seq: 1,
+                manifest: publication.request.manifest.clone(),
+                cert: publication.request.cert.clone(),
+                spk: install.spk.clone(),
+                opk: Some(ClaimedOpkV3 {
+                    batch_id: batch.batch_id,
+                    generation: batch.generation,
+                    leaf_count: 1,
+                    opk_id: leaf.opk_id.clone(),
+                    opk_ek: leaf.opk_ek.clone(),
+                    merkle_root: batch.merkle_root.clone(),
+                    batch_sig: batch.batch_sig.clone(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let receipt = publish_view(&publication.request).receipt.unwrap();
+            bob.commit_publish_v3(publication, &receipt).unwrap();
+            let mut messages = Vec::new();
+            for id in 1..=2 {
+                let bundle = futures::executor::block_on(session::claim_peer_bundle_v3(
+                    &ConnectClient::new(MockPost(claim.clone())),
+                    alice.claim_ticket(TEST_AUDIENCE, &bob.root_pk()).unwrap(),
+                    alice.clock(),
+                ))
+                .unwrap();
+                let greeting = Kind::Hello(make_v3_hello(format!("greeting {id}"), id)).to_bytes();
+                let prepared = alice
+                    .finish_prepare_initiate_v3(bundle, &greeting, Fetch::client(TEST_SERVER))
+                    .unwrap();
+                messages.push(prepared.request.message.unwrap().delivered(id, now));
+                claim.opk = None;
+            }
+            let peer = alice.account_id();
+            let inner = Inner::new(
+                Rc::new(MemoryVault::default()),
+                TEST_SERVER.into(),
+                TEST_AUDIENCE.into(),
+                AppState::default(),
+                bob,
+                Vec::new(),
+                DeferredRecord::default(),
+            );
+            let engine = Engine::with_inner(Ui::new(), inner, &root);
+            Self {
+                engine,
+                root,
+                peer,
+                messages,
+                sender,
+            }
+        }
+    }
+
+    #[test]
+    fn second_manifest_fetch_allows_an_unrelated_save_and_reopen_without_losing_first_greeting() {
+        let InboxFixture {
+            engine,
+            root,
+            peer,
+            messages,
+            sender,
+        } = InboxFixture::new();
+        let listed = ListInitialMessagesV3Response {
+            messages: messages.clone(),
+            ..Default::default()
+        };
+        let calls = Rc::new(Cell::new(0));
+        let count = calls.clone();
+        let mock = crate::transport::mock_fetch_async(move |_, path, _| {
+            let (data, block) = match ProcedureV3::from_path(&path).unwrap() {
+                ProcedureV3::ListInitialMessagesV3 => (listed.encode_to_vec(), false),
+                ProcedureV3::GetManifestV3 => {
+                    count.set(count.get() + 1);
+                    (sender.encode_to_vec(), count.get() == 2)
+                }
+                proc => panic!("unexpected inbox RPC {proc:?}"),
+            };
+            async move {
+                if block {
+                    futures::future::pending::<()>().await;
+                }
+                Ok((200, data))
+            }
+        });
+        futures::executor::block_on(async {
+            let (vault, clock) = {
+                let mut drain = Box::pin(engine.take_initial_messages());
+                assert!(futures::poll!(&mut drain).is_pending());
+                assert_eq!(calls.get(), 2);
+                let mut guard = engine
+                    .inner
+                    .try_lock()
+                    .expect("GetManifestV3 must release the writer");
+                let live = guard.as_mut().unwrap();
+                assert_eq!(live.vault.save_count.get(), 1);
+                assert_eq!(live.state.pending_inbox_acks, [1]);
+                live.state.name = "interleaved save".into();
+                live.save(&[]).await.unwrap();
+                (live.vault.clone(), live.client.clock().clone())
+            };
+            drop(mock);
+            drop(engine);
+            let restored = reopen(vault, &root, clock);
+            let guard = restored.lock_inner().await;
+            let live = guard.as_ref().unwrap();
+            assert_eq!(live.state.name, "interleaved save");
+            assert_eq!(live.state.pending_inbox_acks, [1]);
+            assert_eq!(live.contacts[0].state.history_len, 1);
+            assert!(matches!(
+                live.client
+                    .begin_accept_initial_v3(TEST_AUDIENCE, &messages[0])
+                    .unwrap(),
+                session::ProvisionalInitialOutcome::Duplicate { .. }
+            ));
+            assert!(matches!(
+                live.client
+                    .begin_accept_initial_v3(TEST_AUDIENCE, &messages[1])
+                    .unwrap(),
+                session::ProvisionalInitialOutcome::Provisional(_)
+            ));
+            assert_eq!(live.vault.entries.borrow().len(), 1);
+            let entry = live.vault.entry(&peer, 0).await.unwrap().unwrap();
+            assert!(
+                matches!(entry.content.unwrap().kind, Some(Kind::Hello(h)) if h.name == "greeting 1")
+            );
+        });
+    }
+
+    #[test]
+    fn aborted_initial_transaction_keeps_opk_pin_history_and_ack_retryable() {
+        let InboxFixture {
+            engine,
+            messages,
+            sender,
+            ..
+        } = InboxFixture::new();
+        let first = messages[0].clone();
+        let _mock = mock_fetch(move |_, path, body| {
+            Ok((
+                200,
+                match ProcedureV3::from_path(path).unwrap() {
+                    ProcedureV3::ListInitialMessagesV3 => ListInitialMessagesV3Response {
+                        messages: vec![first.clone()],
+                        ..Default::default()
+                    }
+                    .encode_to_vec(),
+                    ProcedureV3::GetManifestV3 => sender.encode_to_vec(),
+                    ProcedureV3::AckInitialMessagesV3 => {
+                        let req = AckInitialMessagesV3Request::decode(body.as_slice()).unwrap();
+                        assert_eq!(req.ids, [1]);
+                        AckInitialMessagesV3Response { deleted: 1 }.encode_to_vec()
+                    }
+                    proc => panic!("unexpected inbox RPC {proc:?}"),
+                },
+            ))
+        });
+        futures::executor::block_on(async {
+            let before = {
+                let g = engine.lock_inner().await;
+                let live = g.as_ref().unwrap();
+                live.vault.fail_save.set(true);
+                live.app_state()
+            };
+            assert!(engine.take_initial_messages().await.is_err());
+            {
+                let g = engine.lock_inner().await;
+                let live = g.as_ref().unwrap();
+                assert_eq!(live.app_state(), before);
+                assert!(live.vault.entries.borrow().is_empty());
+                assert!(live.vault.state.borrow().pending_inbox_acks.is_empty());
+                assert!(matches!(
+                    live.client
+                        .begin_accept_initial_v3(TEST_AUDIENCE, &messages[0])
+                        .unwrap(),
+                    session::ProvisionalInitialOutcome::Provisional(_)
+                ));
+                live.vault.fail_save.set(false);
+            }
+            engine.take_initial_messages().await.unwrap();
+            let g = engine.lock_inner().await;
+            let live = g.as_ref().unwrap();
+            assert_eq!(live.contacts[0].state.history_len, 1);
+            assert_eq!(live.vault.entries.borrow().len(), 1);
+            assert!(live.state.pending_inbox_acks.is_empty());
+        });
     }
 
     fn make_signed_server_manifest(

@@ -1485,6 +1485,7 @@ dependencies = [
  "csv",
  "e2ee_chat_kdf",
  "e2ee_chat_preview",
+ "e2ee_chat_signer",
  "flate2",
  "form_urlencoded",
  "futures",

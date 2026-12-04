@@ -8,7 +8,7 @@ use crate::transport::Fetch;
 use crate::util::{describe, monotonic_now_ms, now};
 use crate::vault::SECURITY_ALERT_NONE;
 use bytes::Bytes;
-use pq_identity::{AccountId, RootSecretKey};
+use pq_identity::AccountId;
 use session::protocol::handshake_v3::{GetManifestV3Request, LocalHandshakeV3};
 use session::{ErrorKind, ReconcileOutcome};
 
@@ -46,6 +46,14 @@ pub(super) enum CertRecoveryNeed {
     /// (`publish_lock`, `inbox_lock`, `grant_sync_lock`, `mailbox_lock`) BEFORE calling
     /// [`Engine::rotate_operational_key_for_reason`].
     RotateThenRetry(CertRotationReason),
+}
+
+impl<V: VaultStore> super::Inner<V> {
+    pub(super) fn has_pending_operation(&self, id: &[u8]) -> bool {
+        self.client
+            .pending_mutation()
+            .is_some_and(|pending| pending.operation_id.as_slice() == id)
+    }
 }
 
 impl<V: VaultStore> Engine<V> {
@@ -254,34 +262,25 @@ impl<V: VaultStore> Engine<V> {
             }
         }
 
-        // Phase 2: Prepare candidate `DelegationCertBody` under `self.inner` and copy `root_sk`
-        // (ZeroizeOnDrop), then release ALL locks before calling `slh_signer`!
-        let (prepared_cert, root_sk) = {
+        // Prepare the body under the writer guard. The signer reads the root only after startup.
+        let prepared_cert = {
             let guard = self.lock_inner().await;
             if !self.is_live(vgen) {
                 return Err("locked".into());
             }
             let inner = guard.as_ref().ok_or("locked")?;
-            let prepared = inner
+            inner
                 .client
                 .prepare_cert_rotation(server_cert_seq)
-                .map_err(|e| describe(&e))?;
-            let root_sk = RootSecretKey::from_bytes(inner.root_sk.to_bytes().as_slice())
-                .map_err(|_| "corrupt root signing key".to_string())?;
-            (prepared, root_sk)
+                .map_err(|e| describe(&e))?
         };
-
-        // Phase 3: Off-thread SLH-DSA-SHA2-256f signing outside EVERY lock.
-        let sig =
-            crate::signer::slh_sign_cert_async(&root_sk, prepared_cert.cert_body_bytes(), None)
-                .await
-                .map_err(|e| match e {
-                    crate::signer::SignerError::Cancelled => {
-                        "Key rotation was cancelled.".to_string()
-                    }
-                    other => other.to_string(),
-                })?;
-        drop(root_sk);
+        let sig = crate::signer::slh_sign_cert_async(
+            &self.root.handle(vgen),
+            prepared_cert.cert_body_bytes(),
+            None,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
         if !self.is_live(vgen) {
             return Err("locked".into());
         }
@@ -380,33 +379,30 @@ impl<V: VaultStore> Engine<V> {
         match publish_res {
             Ok(resp) => {
                 let new_cert_seq = staged.cert_seq;
+                let compromise_revoke = staged.compromise_revoke;
+                let current = inner.has_pending_operation(&request.operation_id);
+                let refill_after_recovery = inner
+                    .client
+                    .pending_mutation()
+                    .is_some_and(session::PendingMutation::is_recovery_install);
                 inner
                     .client
                     .commit_pending_cert(staged, &resp)
                     .map_err(|e| describe(&e))?;
+                if !current {
+                    return Ok(());
+                }
                 inner.state.needs_publish = false;
                 if installed_new_gen {
                     inner.state.published_at = now();
                     inner.state.used_one_time_prekeys = 0;
-                    if let Some(session::protocol::handshake_v3::SpkUpdate::Install(i)) =
-                        &request.spk_update
-                    {
-                        inner.last_server_opks = Some(
-                            i.initial_opk_batch
-                                .as_ref()
-                                .map_or(0, |b| b.leaves.len() as u32),
-                        );
-                    }
+                    inner.last_server_opks = Some(resp.remaining_opks);
                     inner.relay_opk_queue = None;
                     inner.relay_claimed_opks.clear();
                     inner.accepted_opks_since_baseline.clear();
                     inner.opk_fallback_probe_pending = false;
                     inner.opk_fallback_probe_cooldown_until = 0;
                 }
-                let refill_after_recovery = installed_new_gen
-                    && request
-                        .expected_base
-                        .is_some_and(|base| base.cert_seq > 0 && base.max_batch_id.is_none());
                 if refill_after_recovery {
                     inner
                         .client
@@ -552,17 +548,6 @@ impl<V: VaultStore> Engine<V> {
             return Err("locked".into());
         }
         let transport = Fetch::client_without_refused_hook(&server);
-        let installed_count = match &request {
-            session::OwnerRequest::Publish(r) => match &r.spk_update {
-                Some(session::protocol::handshake_v3::SpkUpdate::Install(i)) => Some(
-                    i.initial_opk_batch
-                        .as_ref()
-                        .map_or(0, |b| b.leaves.len() as u32),
-                ),
-                _ => None,
-            },
-            _ => None,
-        };
         let refill = matches!(request, session::OwnerRequest::Refill(_));
         let receipt = match request {
             session::OwnerRequest::Publish(r) => {
@@ -583,11 +568,11 @@ impl<V: VaultStore> Engine<V> {
             .apply_mutation_receipt(&receipt)
             .map_err(|e| describe(&e))?;
         if applied {
-            if let Some(count) =
-                installed_count.or_else(|| refill.then_some(receipt.remaining_opks))
-            {
-                inner.last_server_opks = Some(count);
-            }
+            inner.last_server_opks = Some(receipt.remaining_opks);
+            inner.state.used_one_time_prekeys = 0;
+            inner.accepted_opks_since_baseline.clear();
+            inner.relay_claimed_opks.clear();
+            inner.relay_opk_queue = None;
             if !refill {
                 inner.state.published_at = now();
                 inner.state.needs_publish = false;

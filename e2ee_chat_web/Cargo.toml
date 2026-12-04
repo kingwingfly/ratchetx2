@@ -10,6 +10,7 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+e2ee_chat_signer = { path = "../e2ee_chat_signer" }
 base64.workspace = true
 bytes.workspace = true
 chacha20poly1305.workspace = true

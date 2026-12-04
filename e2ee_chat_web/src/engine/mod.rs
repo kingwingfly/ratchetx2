@@ -19,12 +19,13 @@ use crate::content::Kind;
 use crate::glue::LockStatus;
 use crate::kdf_worker::KdfCancelToken;
 use crate::notify::CloseHandle;
+use crate::signer::{RootCell, SignerError};
 use crate::state::{
     ContactView, Dialog, Link, Me, MessageView, PendingNewChat, Phase, SignIn, SignInSuccessAction,
     Ui, UnavailableReason, order, order_rows,
 };
 use crate::transport::{Connect, Fetch};
-use crate::util::{describe, root_pk_from_text, root_pk_to_url, short, size_u64, sleep};
+use crate::util::{describe, root_pk_from_invite, root_pk_to_url, short, size_u64, sleep};
 use crate::vault::{
     AppState, CarriedDeferredTimestamp, ContactState, DeferredEnvelope, DeferredInitial,
     DeferredRecord, HistoryEntry, OutgoingRecord, PendingRevoke, PendingUpload, UploadMutation,
@@ -38,7 +39,7 @@ use futures_util::lock::Mutex;
 use handshake::encrypt_session_farewells;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use pq_identity::{AccountId, RootPublicKey, RootSecretKey};
+use pq_identity::{AccountId, RootPublicKey};
 #[cfg(test)]
 use runtime::OpenTracker;
 use runtime::{
@@ -85,6 +86,15 @@ pub enum VaultOpenError {
     Cancelled,
     /// Creation or unlock failed for a user-visible reason.
     Failed(String),
+}
+
+impl From<SignerError> for VaultOpenError {
+    fn from(error: SignerError) -> Self {
+        match error {
+            SignerError::Cancelled => Self::Cancelled,
+            other => Self::Failed(other.to_string()),
+        }
+    }
 }
 
 /// Structured error returned by [`Engine::start_chat`] so the UI can offer actionable prompts.
@@ -167,6 +177,7 @@ pub struct Engine<V = Vault> {
     handle: std::rc::Weak<Self>,
     ui: Ui,
     inner: Rc<Mutex<Option<Inner<V>>>>,
+    root: Rc<RootCell>,
     /// Serializes unified `mailbox.v3` fetch/ack passes without holding `self.inner` across RTTs.
     mailbox_lock: Mutex<()>,
     /// Serializes `handshake.v3` inbox `list`/`process`/`ack` pagination without holding
@@ -327,7 +338,7 @@ pub(super) struct InFlightPush {
 
 /// The unlocked client.
 pub(super) struct Inner<V = Vault> {
-    vault: V,
+    vault: Rc<V>,
     /// Monotonic `glue::lock_generation()` captured when this `Inner` was constructed so any
     /// persistence attempt that outlives `pagehide` fails closed even before touching `V`.
     lock_generation: u64,
@@ -335,10 +346,6 @@ pub(super) struct Inner<V = Vault> {
     server: String,
     /// Canonical expected server audience derived from `server` via `expected_audience_from_url`.
     audience: String,
-    /// Long-term `SLH-DSA-SHA2-256f` root secret key (128 B, `ZeroizeOnDrop`), wiped on lock /
-    /// `pagehide` when `Inner` drops. Used exclusively to sign delegation certificates off-thread
-    /// in the `slh_signer` Web Worker.
-    root_sk: RootSecretKey,
     /// Last known server-stored ML-KEM-1024 OPK count (baseline at last publish or refill
     /// response, before subtracting `state.used_one_time_prekeys`).
     last_server_opks: Option<u32>,
@@ -354,7 +361,7 @@ pub(super) struct Inner<V = Vault> {
     opk_fallback_probe_pending: bool,
     /// Unix ms timestamp before which SPK-only greetings will not trigger another refill probe.
     opk_fallback_probe_cooldown_until: u64,
-    /// What is saved besides the client, root_sk, and contacts, which are kept below.
+    /// What is saved besides the client and contacts, which are kept below.
     state: AppState,
     /// Encrypted inbox initials retained in the separate `deferred` vault sidecar record.
     deferred_initials: Vec<DeferredInitial>,
@@ -496,9 +503,14 @@ impl Engine<Vault> {
 #[allow(dead_code)]
 impl<V: VaultStore> Engine<V> {
     /// Construct an already-unlocked engine backed by `inner` for deterministic async tests.
-    pub(super) fn with_inner(ui: Ui, inner: Inner<V>) -> Rc<Self> {
+    pub(super) fn with_inner(
+        ui: Ui,
+        inner: Inner<V>,
+        root: &pq_identity::RootSecretKey,
+    ) -> Rc<Self> {
         let engine = Self::empty(ui);
-        engine.bump_vault_generation();
+        let generation = engine.bump_vault_generation();
+        engine.root.handle(generation).install_test_key(root);
         engine
             .startup
             .set_can_sign_in_here(same_server(&inner.server, &origin()));
@@ -516,6 +528,7 @@ impl<V: VaultStore> Engine<V> {
             handle: handle.clone(),
             ui,
             inner: Rc::new(Mutex::new(None)),
+            root: Rc::new(RootCell::default()),
             mailbox_lock: Mutex::new(()),
             inbox_lock: Mutex::new(()),
             publish_lock: Mutex::new(()),
@@ -576,6 +589,7 @@ impl<V: VaultStore> Engine<V> {
     pub(super) fn bump_vault_generation(&self) -> u64 {
         let next = self.vault_generation.get().wrapping_add(1).max(1);
         self.vault_generation.set(next);
+        self.root.reset(next);
         self.inbox_drained_clean.set(false);
         next
     }
@@ -1204,6 +1218,7 @@ impl Engine<Vault> {
             ));
         };
         let vgen = self.begin_open_generation().await?;
+        let root = scopeguard::guard(self.root.handle(vgen), |root| root.clear());
         let checked = checked_name(&name).map_err(VaultOpenError::Failed)?;
         let raw_server = server.trim();
         let current_origin = origin();
@@ -1230,12 +1245,7 @@ impl Engine<Vault> {
 
         // Off-thread SLH-DSA-SHA2-256f root keygen + initial cert_seq=1 signing via `slh_signer`
         // (strictly serialized against `vault_kdf` so the two heavy workers never overlap).
-        let (root_sk, root_pk) = crate::signer::slh_keygen_async(Some(&cancel))
-            .await
-            .map_err(|e| match e {
-                crate::signer::SignerError::Cancelled => VaultOpenError::Cancelled,
-                other => VaultOpenError::Failed(other.to_string()),
-            })?;
+        let root_pk = crate::signer::slh_keygen_async(&root, Some(&cancel)).await?;
         if !self.is_live(vgen) || cancel.is_cancelled() {
             return Err(VaultOpenError::Cancelled);
         }
@@ -1243,7 +1253,7 @@ impl Engine<Vault> {
         let prepared_cert = session::prepare_initial_cert(root_pk, clock.now())
             .map_err(|e| VaultOpenError::Failed(describe(&e)))?;
         let sig = crate::signer::slh_sign_cert_async(
-            &root_sk,
+            &root,
             prepared_cert.cert_body_bytes(),
             Some(&cancel),
         )
@@ -1273,13 +1283,12 @@ impl Engine<Vault> {
 
         let mut state = AppState {
             client: Some(client.state().into()),
-            root_sk: root_sk.to_bytes().to_vec(),
             server,
             name: checked,
             next_conversation_gen: 1,
             ..AppState::default()
         };
-        let vault_res = Vault::create(passphrase.as_bytes(), &state, &cancel).await;
+        let vault_res = Vault::create(passphrase.as_bytes(), &mut state, &root, &cancel).await;
         state.zeroize_secrets();
         let vault = vault_res.map_err(|e| match e {
             crate::vault::Error::Cancelled => VaultOpenError::Cancelled,
@@ -1299,17 +1308,15 @@ impl Engine<Vault> {
         }
         let state = AppState {
             client: None,
-            root_sk: Vec::new(),
             ..state
         };
         if !self
             .unlocked(
                 vgen,
                 Inner::new(
-                    vault,
+                    Rc::new(vault),
                     address,
                     audience,
-                    root_sk,
                     state,
                     client,
                     vec![],
@@ -1321,10 +1328,11 @@ impl Engine<Vault> {
         {
             return Err(VaultOpenError::Cancelled);
         }
+        scopeguard::ScopeGuard::into_inner(root);
         Ok(())
     }
 
-    /// Unlock the vault with `passphrase`. Never invokes `slh_signer`.
+    /// Unlock the vault and validate its encoded identity root in the signer worker.
     pub async fn unlock(
         self: &Rc<Self>,
         passphrase: Zeroizing<String>,
@@ -1339,12 +1347,14 @@ impl Engine<Vault> {
             ));
         };
         let vgen = self.begin_open_generation().await?;
-        let (vault, mut state, mut deferred) = Vault::unlock(passphrase.as_bytes(), &cancel)
-            .await
-            .map_err(|e| match e {
-                crate::vault::Error::Cancelled => VaultOpenError::Cancelled,
-                other => VaultOpenError::Failed(describe(&other)),
-            })?;
+        let root = scopeguard::guard(self.root.handle(vgen), |root| root.clear());
+        let (vault, mut state, mut deferred, migrated) =
+            Vault::unlock(passphrase.as_bytes(), &root, &cancel)
+                .await
+                .map_err(|e| match e {
+                    crate::vault::Error::Cancelled => VaultOpenError::Cancelled,
+                    other => VaultOpenError::Failed(describe(&other)),
+                })?;
         drop(passphrase);
         if !self.is_live(vgen) || cancel.is_cancelled() {
             state.zeroize_secrets();
@@ -1355,12 +1365,6 @@ impl Engine<Vault> {
             state.zeroize_secrets();
             VaultOpenError::Failed("the server address saved in the vault is invalid".to_string())
         })?;
-        let root_sk_bytes = Zeroizing::new(std::mem::take(&mut state.root_sk));
-        let root_sk = RootSecretKey::from_bytes(&root_sk_bytes).map_err(|_| {
-            state.zeroize_secrets();
-            VaultOpenError::Failed("the vault root signing key is missing or corrupt".to_string())
-        })?;
-        drop(root_sk_bytes);
         let client = state.client.take().ok_or_else(|| {
             state.zeroize_secrets();
             VaultOpenError::Failed("the vault has no identity".to_string())
@@ -1371,11 +1375,17 @@ impl Engine<Vault> {
         })?;
         let client = Client::restore(Fetch::client(&address), client_state)
             .with_clock(transport::clock(&address));
-        if root_sk.public_key() != client.root_pk() {
-            state.zeroize_secrets();
-            return Err(VaultOpenError::Failed(
-                "the vault root signing key does not match the identity certificate".to_string(),
-            ));
+        crate::signer::slh_validate_root_async(&root, client.root_pk(), Some(&cancel)).await?;
+        if !self.is_live(vgen) || cancel.is_cancelled() {
+            return Err(VaultOpenError::Cancelled);
+        }
+        if migrated {
+            state.client = Some(client.state().into());
+            vault
+                .save(&state, &deferred, &[], &[])
+                .await
+                .map_err(|e| VaultOpenError::Failed(describe(&e)))?;
+            state.client.take();
         }
         let (mut contacts, warnings) = restore_contacts(
             std::mem::take(&mut state.contacts),
@@ -1386,18 +1396,30 @@ impl Engine<Vault> {
         let pruned = handshake::prune_invalid_inbox_acks(&mut state.pending_inbox_acks);
         let (pruned_deferred, modified_deferred) =
             handshake::sanitize_deferred_initials(&mut deferred.entries, now_ms);
+        let mut normalized_carried = false;
+        for contact in &mut contacts {
+            normalized_carried |=
+                handshake::normalize_carried_queue(&mut contact.state.pending_carried_initials);
+        }
         let pruned_carried_ts = handshake::prune_carried_timestamps_for_contacts(
             &mut deferred.carried_timestamps,
-            contacts.iter(),
+            contacts.iter().map(|c| &c.state),
         );
         let pruned_envelopes =
             sync::prune_deferred_envelopes(&mut deferred.envelopes, &mut contacts, now_ms);
         let mut inner = Inner::new(
-            vault, address, audience, root_sk, state, client, contacts, deferred,
+            Rc::new(vault),
+            address,
+            audience,
+            state,
+            client,
+            contacts,
+            deferred,
         );
         if pruned > 0
             || pruned_deferred > 0
             || modified_deferred
+            || normalized_carried
             || pruned_carried_ts > 0
             || pruned_envelopes > 0
         {
@@ -1438,6 +1460,7 @@ impl Engine<Vault> {
                 "Vault unlocked. Skipped {warning_count} corrupt contact record(s)."
             ));
         }
+        scopeguard::ScopeGuard::into_inner(root);
         Ok(())
     }
 
@@ -2755,10 +2778,9 @@ impl<V: VaultStore> Inner<V> {
 
     #[allow(clippy::too_many_arguments)]
     fn new(
-        vault: V,
+        vault: Rc<V>,
         server: String,
         audience: String,
-        root_sk: RootSecretKey,
         mut state: AppState,
         client: Client<Connect>,
         contacts: Vec<Contact>,
@@ -2774,7 +2796,6 @@ impl<V: VaultStore> Inner<V> {
             lock_generation: crate::glue::lock_generation(),
             server,
             audience,
-            root_sk,
             state,
             deferred_initials: deferred.entries,
             carried_deferred_timestamps: deferred.carried_timestamps,
@@ -3052,7 +3073,6 @@ impl<V: VaultStore> Inner<V> {
     fn app_state(&self) -> AppState {
         let mut state = AppState {
             client: Some(self.client.state().into()),
-            root_sk: self.root_sk.to_bytes().to_vec(),
             contacts: stored_contacts(&self.contacts),
             opk_fallback_probe_pending: self.opk_fallback_probe_pending,
             opk_fallback_probe_cooldown_until: self.opk_fallback_probe_cooldown_until,
@@ -3088,7 +3108,10 @@ impl<V: VaultStore> Inner<V> {
         let mut carried_timestamps = self.carried_deferred_timestamps.clone();
         handshake::prune_carried_timestamps_for_contacts(
             &mut carried_timestamps,
-            self.contacts.iter().filter(|c| c.peer != *peer),
+            self.contacts
+                .iter()
+                .filter(|c| c.peer != *peer)
+                .map(|c| &c.state),
         );
         let envelopes = self
             .deferred_envelopes
@@ -3142,6 +3165,18 @@ impl<V: VaultStore> Inner<V> {
     ) -> crate::vault::Result<()> {
         let state = self.app_state();
         let deferred = self.deferred_record();
+        self.save_snapshot(state, &deferred, entries, outgoing)
+            .await
+    }
+
+    /// Commit a prospective snapshot and all its rows in the same revision.
+    async fn save_snapshot(
+        &mut self,
+        state: AppState,
+        deferred: &DeferredRecord,
+        entries: &[(AccountId, u64, HistoryEntry)],
+        outgoing: &[(AccountId, u64, Option<OutgoingRecord>)],
+    ) -> crate::vault::Result<()> {
         if !crate::glue::owns_lock() || crate::glue::lock_generation() != self.lock_generation {
             return Err(crate::vault::Error::Storage(
                 "page is closing; tab lock released".into(),
@@ -3150,7 +3185,7 @@ impl<V: VaultStore> Inner<V> {
         self.vault
             .save(
                 &state,
-                &deferred,
+                deferred,
                 self.unsaved.iter().chain(entries),
                 self.unsaved_outbox.iter().chain(outgoing),
             )
@@ -3651,11 +3686,8 @@ pub fn parse_invitation_hash(hash: &str) -> Option<Dialog> {
     let mut server = None;
     for pair in hash.trim_start_matches('#').split('&') {
         match pair.split_once('=') {
-            Some(("chat", value)) if !value.is_empty() => {
-                let decoded = percent_encoding::percent_decode_str(value)
-                    .decode_utf8()
-                    .ok()?;
-                root_pk = Some(root_pk_from_text(&decoded)?);
+            Some(("chat", value)) => {
+                root_pk = Some(root_pk_from_invite(value)?);
             }
             Some(("name", value)) => {
                 if let Ok(decoded) = percent_encoding::percent_decode_str(value).decode_utf8() {

@@ -59,6 +59,32 @@ fn wire_keygen_sign_cert_and_buffer_zeroing_hygiene() {
     pk_u8.copy_to(&mut pk_bytes);
     let root_pk = RootPublicKey::from_bytes(pk_bytes);
 
+    for corrupt in [false, true] {
+        let candidate = sk_u8.slice(0, sk_u8.length());
+        if corrupt {
+            candidate.set_index(0, candidate.get_index(0) ^ 1);
+        }
+        let request = Array::of3(
+            &7.into(),
+            &e2ee_chat_signer::OP_SLH_VALIDATE_ROOT.into(),
+            &candidate,
+        );
+        let reply = wire::process_request(request.into());
+        assert!(is_all_zero(&candidate));
+        assert_eq!(reply.frame.get(1).as_bool(), Some(!corrupt));
+        if !corrupt {
+            assert_eq!(
+                reply
+                    .frame
+                    .get(2)
+                    .dyn_into::<Uint8Array>()
+                    .unwrap()
+                    .to_vec(),
+                pk_bytes
+            );
+        }
+    }
+
     let op_pk = OpSecretKey::try_generate().expect("op keygen").public_key();
     let issued_at: u64 = 1_760_000_000_000;
     let body = DelegationCertBody::new_with_default_ttl(root_pk, &op_pk, 1, issued_at)

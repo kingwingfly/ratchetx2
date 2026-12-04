@@ -5,8 +5,9 @@
 //! `slh_signer` never runs concurrently with another signer call or with Argon2id `vault_kdf`.
 //!
 //! Supported operations are strictly scoped to:
-//! - `"slh_keygen"` — generate a 128-byte `SLH-DSA-SHA2-256f` [`RootSecretKey`] and 64-byte
+//! - `"slh_keygen"` — generate a 128-byte `SLH-DSA-SHA2-256f` root key and 64-byte
 //!   [`RootPublicKey`].
+//! - `"slh_validate_root"` — verify the serialized root and return its public key.
 //! - `"slh_sign_cert"` — sign a validated 2,684-byte v3 `DelegationCertBody` under FIPS 205
 //!   context `b"ratchetx2.delegation.v3"`, returning a heap-boxed 49,856-byte [`RootSignature`].
 //!
@@ -15,7 +16,6 @@
 //! `worker.terminate()` is called unconditionally on finish, error, timeout, cancellation, future
 //! drop, or `pagehide`.
 
-#[cfg(target_arch = "wasm32")]
 use std::rc::Rc;
 use std::{
     cell::{Cell, RefCell},
@@ -23,14 +23,14 @@ use std::{
     fmt,
 };
 
-#[cfg(not(target_arch = "wasm32"))]
-use pq_identity::DELEGATION_CERT_CONTEXT;
+#[cfg(test)]
+use pq_identity::RootSecretKey;
 use pq_identity::{
-    CERT_BODY_LENGTH, RootPublicKey, RootSecretKey, RootSignature,
+    CERT_BODY_LENGTH, ROOT_SECRET_KEY_LENGTH, RootPublicKey, RootSignature, SecretBytes,
     validate_cert_body_bytes_for_root,
 };
 #[cfg(target_arch = "wasm32")]
-use pq_identity::{ROOT_PUBLIC_KEY_LENGTH, ROOT_SECRET_KEY_LENGTH, ROOT_SIGNATURE_LENGTH};
+use pq_identity::{ROOT_PUBLIC_KEY_LENGTH, ROOT_SIGNATURE_LENGTH};
 #[cfg(target_arch = "wasm32")]
 use zeroize::Zeroizing;
 
@@ -122,185 +122,191 @@ pub(crate) fn active_signer_count() -> usize {
     ACTIVE_SIGNER.with(|map| map.borrow().len())
 }
 
-/// Generate a fresh `SLH-DSA-SHA2-256f` root keypair asynchronously.
-///
-/// - On `wasm32`, runs inside a freshly spawned ephemeral `O3` `slh_signer` dedicated Web Worker,
-///   serialized behind [`heavy_worker_lock`] so it never overlaps Argon2id `vault_kdf`, and
-///   unconditionally terminates the worker on finish/error/cancel/timeout/drop/`pagehide`.
-/// - On host targets, runs [`RootSecretKey::try_generate`] directly via `pq_identity`.
-pub async fn slh_keygen_async(
-    cancel: Option<&KdfCancelToken>,
-) -> Result<(RootSecretKey, RootPublicKey), SignerError> {
-    if cancel.is_some_and(KdfCancelToken::is_cancelled) || crate::glue::lock_released() {
-        return Err(SignerError::Cancelled);
+/// The only owner of the encoded signing root, including while unlock verification is pending.
+#[derive(Default)]
+pub(crate) struct RootCell {
+    generation: Cell<u64>,
+    bytes: RefCell<Option<SecretBytes<ROOT_SECRET_KEY_LENGTH>>>,
+    verified: Cell<Option<RootPublicKey>>,
+}
+
+impl RootCell {
+    pub fn reset(&self, generation: u64) {
+        self.generation.set(generation);
+        self.verified.set(None);
+        self.bytes.borrow_mut().take();
     }
 
-    let heavy_lock = heavy_worker_lock();
-    let Some(_heavy_guard) = lock_heavy_worker_cancellable(
-        &heavy_lock,
-        cancel,
-        |cb| {
-            let id = next_active_id();
-            ACTIVE_SIGNER.with(|map| {
-                map.borrow_mut().insert(id, cb);
-            });
-            id
-        },
-        |id| {
-            ACTIVE_SIGNER.with(|map| {
-                map.borrow_mut().remove(&id);
-            });
-        },
-    )
-    .await
-    else {
-        return Err(SignerError::Cancelled);
-    };
-    if cancel.is_some_and(KdfCancelToken::is_cancelled) || crate::glue::lock_released() {
-        return Err(SignerError::Cancelled);
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let active_id = next_active_id();
-        let aborted = std::rc::Rc::new(Cell::new(false));
-        let aborted_cb = aborted.clone();
-        let token_clone = cancel.cloned();
-        ACTIVE_SIGNER.with(|map| {
-            map.borrow_mut().insert(
-                active_id,
-                Box::new(move || {
-                    aborted_cb.set(true);
-                    if let Some(t) = token_clone {
-                        t.cancel();
-                    }
-                }),
-            );
-        });
-        let _cleanup = scopeguard::guard(active_id, |id| {
-            ACTIVE_SIGNER.with(|map| {
-                map.borrow_mut().remove(&id);
-            });
-        });
-        if aborted.get()
-            || cancel.is_some_and(KdfCancelToken::is_cancelled)
-            || crate::glue::lock_released()
-        {
-            return Err(SignerError::Cancelled);
+    pub fn handle(self: &Rc<Self>, generation: u64) -> RootHandle {
+        RootHandle {
+            cell: self.clone(),
+            generation,
         }
-        let sk = RootSecretKey::try_generate()
-            .map_err(|e| SignerError::Worker(format!("root key generation failed: {e}")))?;
-        let pk = sk.public_key();
-        if aborted.get()
-            || cancel.is_some_and(KdfCancelToken::is_cancelled)
-            || crate::glue::lock_released()
-        {
-            return Err(SignerError::Cancelled);
-        }
-        Ok((sk, pk))
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    {
-        wasm_impl::keygen_in_worker(cancel).await
     }
 }
 
-/// Sign a validated 2,684-byte v3 `DelegationCertBody` using `root_sk` asynchronously.
-///
-/// Validates exact v3 certificate body invariants and root-key binding BEFORE spawning the worker.
-/// On `wasm32`, transfers both `ArrayBuffer`s to a freshly spawned ephemeral `O3` `slh_signer`
-/// Web Worker, zeroes JS views on all paths, enforces a 60-second timeout, and unconditionally
-/// terminates the worker on finish/error/cancel/timeout/drop/`pagehide`.
-pub async fn slh_sign_cert_async(
-    root_sk: &RootSecretKey,
-    cert_body_bytes: &[u8; CERT_BODY_LENGTH],
-    cancel: Option<&KdfCancelToken>,
-) -> Result<RootSignature, SignerError> {
-    let expected_pk = root_sk.public_key();
-    validate_cert_body_bytes_for_root(cert_body_bytes, &expected_pk).map_err(|e| {
-        SignerError::InvalidRequest(format!("invalid delegation certificate body: {e}"))
-    })?;
+/// Queued operations hold only a generation-bound handle. Bytes enter JS synchronously when
+/// the signer is ready to receive its transfer.
+#[derive(Clone)]
+pub(crate) struct RootHandle {
+    cell: Rc<RootCell>,
+    generation: u64,
+}
 
-    if cancel.is_some_and(KdfCancelToken::is_cancelled) || crate::glue::lock_released() {
-        return Err(SignerError::Cancelled);
+impl RootHandle {
+    fn check(&self) -> Result<(), SignerError> {
+        if self.cell.generation.get() != self.generation || crate::glue::lock_released() {
+            return Err(SignerError::Cancelled);
+        }
+        Ok(())
     }
 
-    let heavy_lock = heavy_worker_lock();
-    let Some(_heavy_guard) = lock_heavy_worker_cancellable(
-        &heavy_lock,
+    pub fn stage(&self, bytes: SecretBytes<ROOT_SECRET_KEY_LENGTH>) -> Result<(), SignerError> {
+        self.check()?;
+        let mut slot = self.cell.bytes.borrow_mut();
+        if slot.is_some() {
+            return Err(SignerError::InvalidRequest("root already installed".into()));
+        }
+        *slot = Some(bytes);
+        Ok(())
+    }
+
+    pub fn clear(&self) {
+        if self.cell.generation.get() == self.generation {
+            self.cell.reset(self.generation);
+        }
+    }
+
+    pub fn public_key(&self) -> Result<RootPublicKey, SignerError> {
+        self.check()?;
+        self.cell.verified.get().ok_or(SignerError::Cancelled)
+    }
+
+    pub fn with_bytes<T>(
+        &self,
+        f: impl FnOnce(&[u8; ROOT_SECRET_KEY_LENGTH]) -> T,
+    ) -> Result<T, SignerError> {
+        self.check()?;
+        self.cell
+            .bytes
+            .borrow()
+            .as_ref()
+            .map(|sk| f(sk.as_bytes()))
+            .ok_or(SignerError::Cancelled)
+    }
+
+    fn install_verified(
+        &self,
+        expected: RootPublicKey,
+        verified: RootPublicKey,
+    ) -> Result<(), SignerError> {
+        self.check()?;
+        if verified != expected {
+            return Err(SignerError::Worker(
+                "root signing key does not match the account".into(),
+            ));
+        }
+        self.cell.verified.set(Some(verified));
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn install_test_key(&self, sk: &RootSecretKey) {
+        self.stage(SecretBytes::new(sk.to_bytes())).unwrap();
+        self.install_verified(sk.public_key(), sk.public_key())
+            .unwrap();
+    }
+}
+
+async fn signer_lock<'a>(
+    lock: &'a futures_util::lock::Mutex<()>,
+    cancel: Option<&KdfCancelToken>,
+) -> Result<futures_util::lock::MutexGuard<'a, ()>, SignerError> {
+    let guard = lock_heavy_worker_cancellable(
+        lock,
         cancel,
         |cb| {
             let id = next_active_id();
-            ACTIVE_SIGNER.with(|map| {
-                map.borrow_mut().insert(id, cb);
-            });
+            ACTIVE_SIGNER.with(|map| map.borrow_mut().insert(id, cb));
             id
         },
         |id| {
-            ACTIVE_SIGNER.with(|map| {
-                map.borrow_mut().remove(&id);
-            });
+            ACTIVE_SIGNER.with(|map| map.borrow_mut().remove(&id));
         },
     )
-    .await
-    else {
-        return Err(SignerError::Cancelled);
-    };
+    .await;
     if cancel.is_some_and(KdfCancelToken::is_cancelled) || crate::glue::lock_released() {
         return Err(SignerError::Cancelled);
     }
+    guard.ok_or(SignerError::Cancelled)
+}
 
+pub(crate) async fn slh_keygen_async(
+    root: &RootHandle,
+    cancel: Option<&KdfCancelToken>,
+) -> Result<RootPublicKey, SignerError> {
+    let lock = heavy_worker_lock();
+    let pk = {
+        let _guard = signer_lock(&lock, cancel).await?;
+        root.check()?;
+        #[cfg(target_arch = "wasm32")]
+        {
+            wasm_impl::keygen_in_worker(root.clone(), cancel).await?
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (sk, pk) = e2ee_chat_signer::slh_keygen().map_err(SignerError::Worker)?;
+            root.stage(sk)?;
+            RootPublicKey::from_bytes(pk)
+        }
+    };
+    slh_validate_root_async(root, pk, cancel).await?;
+    Ok(pk)
+}
+
+pub(crate) async fn slh_validate_root_async(
+    root: &RootHandle,
+    expected: RootPublicKey,
+    cancel: Option<&KdfCancelToken>,
+) -> Result<(), SignerError> {
+    let lock = heavy_worker_lock();
+    let _guard = signer_lock(&lock, cancel).await?;
+    #[cfg(target_arch = "wasm32")]
+    let verified = wasm_impl::validate_in_worker(root, cancel).await?;
+    #[cfg(not(target_arch = "wasm32"))]
+    let verified = RootPublicKey::from_bytes(
+        root.with_bytes(|sk| e2ee_chat_signer::slh_validate_root(sk))?
+            .map_err(SignerError::Worker)?,
+    );
+    root.install_verified(expected, verified)
+}
+
+pub(crate) async fn slh_sign_cert_async(
+    root: &RootHandle,
+    cert_body_bytes: &[u8; CERT_BODY_LENGTH],
+    cancel: Option<&KdfCancelToken>,
+) -> Result<RootSignature, SignerError> {
+    validate_cert_body_bytes_for_root(cert_body_bytes, &root.public_key()?).map_err(|e| {
+        SignerError::InvalidRequest(format!("invalid delegation certificate body: {e}"))
+    })?;
+    let lock = heavy_worker_lock();
+    let _guard = signer_lock(&lock, cancel).await?;
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let active_id = next_active_id();
-        let aborted = std::rc::Rc::new(Cell::new(false));
-        let aborted_cb = aborted.clone();
-        let token_clone = cancel.cloned();
-        ACTIVE_SIGNER.with(|map| {
-            map.borrow_mut().insert(
-                active_id,
-                Box::new(move || {
-                    aborted_cb.set(true);
-                    if let Some(t) = token_clone {
-                        t.cancel();
-                    }
-                }),
-            );
-        });
-        let _cleanup = scopeguard::guard(active_id, |id| {
-            ACTIVE_SIGNER.with(|map| {
-                map.borrow_mut().remove(&id);
-            });
-        });
-        if aborted.get()
-            || cancel.is_some_and(KdfCancelToken::is_cancelled)
-            || crate::glue::lock_released()
-        {
-            return Err(SignerError::Cancelled);
-        }
-        let sig = root_sk
-            .try_sign(DELEGATION_CERT_CONTEXT, cert_body_bytes)
-            .map_err(|e| SignerError::Worker(format!("root certificate signing failed: {e}")))?;
-        if aborted.get()
-            || cancel.is_some_and(KdfCancelToken::is_cancelled)
-            || crate::glue::lock_released()
-        {
-            return Err(SignerError::Cancelled);
-        }
-        Ok(sig)
+        root.with_bytes(|sk| e2ee_chat_signer::slh_sign_cert(sk, cert_body_bytes))?
+            .map_err(SignerError::Worker)
     }
-
     #[cfg(target_arch = "wasm32")]
     {
-        let sk_bytes = root_sk.to_bytes();
-        wasm_impl::sign_cert_in_worker(&sk_bytes, cert_body_bytes, cancel).await
+        wasm_impl::sign_cert_in_worker(root, cert_body_bytes, cancel).await
     }
 }
 
 #[cfg(target_arch = "wasm32")]
 mod wasm_impl {
     use super::*;
+
+    use e2ee_chat_signer::wire::{Frame, exact_view, wipe_frame};
 
     fn next_req_id() -> u32 {
         NEXT_REQ_ID.with(|cell| {
@@ -334,11 +340,36 @@ mod wasm_impl {
         crate::workers::resolve_worker_script(SIGNER_WORKER_KEY).map_err(SignerError::Worker)
     }
 
-    /// Best-effort zeroing of any JS `Uint8Array` value carried in a worker frame.
-    fn wipe_js_u8(val: &JsValue) {
-        if let Ok(u8_arr) = val.clone().dyn_into::<Uint8Array>() {
-            u8_arr.fill(0, 0, u8_arr.length());
+    thread_local! {
+        // A transferred reply can already be queued on the main thread when a worker terminates.
+        static SCRUB_LATE: Closure<dyn FnMut(MessageEvent)> =
+            Closure::new(|event: MessageEvent| wipe_frame(&event.data()));
+    }
+
+    pub(super) fn parse_reply<T>(
+        data: JsValue,
+        expected_id: u32,
+        ready: bool,
+        parse_success: &impl Fn(&Array) -> Result<T, SignerError>,
+    ) -> Option<Result<T, SignerError>> {
+        let frame = match Frame::parse(data) {
+            Ok(frame) => frame,
+            Err(e) => return Some(Err(SignerError::Worker(e))),
+        };
+        if frame.id != expected_id {
+            return None;
         }
+        Some(match frame.slots.get(1).as_bool() {
+            Some(true) if ready => parse_success(&frame.slots),
+            Some(false) if frame.slots.length() == 3 => Err(SignerError::Worker(
+                frame
+                    .slots
+                    .get(2)
+                    .as_string()
+                    .unwrap_or_else(|| "root signer operation failed".into()),
+            )),
+            _ => Err(SignerError::Worker("malformed signer reply".into())),
+        })
     }
 
     struct WorkerCleanup<T> {
@@ -346,6 +377,7 @@ mod wasm_impl {
         active_id: u64,
         timer_handle: Cell<Option<i32>>,
         ready: Cell<bool>,
+        posted: Cell<bool>,
         terminated: Cell<bool>,
         ready_tx: RefCell<Option<oneshot::Sender<()>>>,
         result_tx: RefCell<Option<oneshot::Sender<Result<T, SignerError>>>>,
@@ -378,8 +410,12 @@ mod wasm_impl {
                 ACTIVE_SIGNER.with(|map| {
                     map.borrow_mut().remove(&self.active_id);
                 });
-                self.worker.set_onmessage(None);
-                self.worker.set_onmessageerror(None);
+                SCRUB_LATE.with(|scrub| {
+                    self.worker
+                        .set_onmessage(Some(scrub.as_ref().unchecked_ref()));
+                    self.worker
+                        .set_onmessageerror(Some(scrub.as_ref().unchecked_ref()));
+                });
                 self.worker.set_onerror(None);
                 self.worker.terminate();
             }
@@ -392,7 +428,7 @@ mod wasm_impl {
 
     async fn run_ephemeral<T: 'static>(
         cancel: Option<&KdfCancelToken>,
-        build_request: impl FnOnce(u32) -> (Array, Option<Array>, Vec<Uint8Array>),
+        build_request: impl FnOnce(u32) -> Result<(Array, Option<Array>), SignerError>,
         parse_success: impl Fn(&Array) -> Result<T, SignerError> + 'static,
     ) -> Result<T, SignerError> {
         let script = resolve_signer_script()?;
@@ -410,6 +446,7 @@ mod wasm_impl {
             active_id,
             timer_handle: Cell::new(None),
             ready: Cell::new(false),
+            posted: Cell::new(false),
             terminated: Cell::new(false),
             ready_tx: RefCell::new(Some(ready_tx)),
             result_tx: RefCell::new(Some(result_tx)),
@@ -444,86 +481,37 @@ mod wasm_impl {
                 c.finish(Err(SignerError::Timeout));
             })
         };
-        if let Some(window) = web_sys::window()
-            && let Ok(handle) = window.set_timeout_with_callback_and_timeout_and_arguments_0(
+        let handle = web_sys::window()
+            .ok_or(SignerError::Cancelled)?
+            .set_timeout_with_callback_and_timeout_and_arguments_0(
                 on_timeout.as_ref().unchecked_ref(),
                 timeout_ms(),
             )
-        {
-            cleanup.timer_handle.set(Some(handle));
-        }
+            .map_err(|e| SignerError::Worker(js_error(e)))?;
+        cleanup.timer_handle.set(Some(handle));
 
         let on_message = {
             let c = cleanup.clone();
             Closure::<dyn FnMut(MessageEvent)>::new(move |event: MessageEvent| {
                 let data = event.data();
                 if c.is_terminated() {
-                    if let Ok(arr) = data.dyn_into::<Array>() {
-                        for i in 2..arr.length() {
-                            wipe_js_u8(&arr.get(i));
-                        }
-                    }
+                    wipe_frame(&data);
                     return;
                 }
                 if data.as_string().as_deref() == Some("ready") {
                     c.mark_ready();
                     return;
                 }
-                let Ok(arr) = data.dyn_into::<Array>() else {
-                    c.finish(Err(SignerError::Worker(
-                        "malformed reply from root signer worker".to_string(),
-                    )));
-                    return;
-                };
-                if arr.length() < 3 {
-                    for i in 0..arr.length() {
-                        wipe_js_u8(&arr.get(i));
-                    }
-                    c.finish(Err(SignerError::Worker(
-                        "malformed reply from root signer worker".to_string(),
-                    )));
-                    return;
-                }
-                let reply_id = arr.get(0).as_f64();
-                if reply_id != Some(f64::from(req_id)) {
-                    for i in 2..arr.length() {
-                        wipe_js_u8(&arr.get(i));
-                    }
-                    return;
-                }
-                match arr.get(1).as_bool() {
-                    Some(true) => {
-                        let parsed = parse_success(&arr);
-                        for i in 2..arr.length() {
-                            wipe_js_u8(&arr.get(i));
-                        }
-                        c.finish(parsed);
-                    }
-                    Some(false) => {
-                        let msg = arr
-                            .get(2)
-                            .as_string()
-                            .unwrap_or_else(|| "root signer operation failed".to_string());
-                        for i in 2..arr.length() {
-                            wipe_js_u8(&arr.get(i));
-                        }
-                        c.finish(Err(SignerError::Worker(msg)));
-                    }
-                    None => {
-                        for i in 2..arr.length() {
-                            wipe_js_u8(&arr.get(i));
-                        }
-                        c.finish(Err(SignerError::Worker(
-                            "malformed status from root signer worker".to_string(),
-                        )));
-                    }
+                if let Some(result) = parse_reply(data, req_id, c.posted.get(), &parse_success) {
+                    c.finish(result);
                 }
             })
         };
 
         let on_message_error = {
             let c = cleanup.clone();
-            Closure::<dyn FnMut(MessageEvent)>::new(move |_event: MessageEvent| {
+            Closure::<dyn FnMut(MessageEvent)>::new(move |event: MessageEvent| {
+                wipe_frame(&event.data());
                 c.finish(Err(SignerError::Worker(
                     "root signer reply could not be decoded".to_string(),
                 )));
@@ -557,15 +545,14 @@ mod wasm_impl {
             return result_rx.await.unwrap_or(Err(SignerError::Cancelled));
         }
 
-        let (msg, transfer, sensitive_views) = build_request(req_id);
+        let (msg, transfer) = build_request(req_id)?;
+        cleanup.posted.set(true);
         let send_res = match &transfer {
             Some(list) => worker.post_message_with_transfer(&msg, list),
             None => worker.post_message(&msg),
         };
         if let Err(err) = send_res {
-            for view in &sensitive_views {
-                view.fill(0, 0, view.length());
-            }
+            wipe_frame(msg.as_ref());
             cleanup.finish(Err(SignerError::Worker(js_error(err))));
             return result_rx.await.unwrap_or(Err(SignerError::Cancelled));
         }
@@ -579,102 +566,99 @@ mod wasm_impl {
         outcome
     }
 
+    fn public_key(slot: JsValue) -> Result<RootPublicKey, SignerError> {
+        let mut pk = [0; ROOT_PUBLIC_KEY_LENGTH];
+        exact_view(slot, pk.len())
+            .map_err(SignerError::Worker)?
+            .copy_to(&mut pk);
+        Ok(RootPublicKey::from_bytes(pk))
+    }
+
     pub(super) async fn keygen_in_worker(
+        root: RootHandle,
         cancel: Option<&KdfCancelToken>,
-    ) -> Result<(RootSecretKey, RootPublicKey), SignerError> {
+    ) -> Result<RootPublicKey, SignerError> {
         run_ephemeral(
             cancel,
-            |req_id| {
-                let msg = Array::of2(&JsValue::from(req_id), &JsValue::from_str("slh_keygen"));
-                (msg, None, Vec::new())
+            |id| {
+                Ok((
+                    Array::of2(&id.into(), &e2ee_chat_signer::OP_SLH_KEYGEN.into()),
+                    None,
+                ))
+            },
+            move |arr| {
+                if arr.length() != 4 {
+                    return Err(SignerError::Worker("malformed keygen reply".into()));
+                }
+                let pk = public_key(arr.get(3))?;
+                let mut sk = Zeroizing::new([0; ROOT_SECRET_KEY_LENGTH]);
+                exact_view(arr.get(2), sk.len())
+                    .map_err(SignerError::Worker)?
+                    .copy_to(sk.as_mut_slice());
+                root.stage(SecretBytes::new(sk))?;
+                Ok(pk)
+            },
+        )
+        .await
+    }
+
+    pub(super) async fn validate_in_worker(
+        root: &RootHandle,
+        cancel: Option<&KdfCancelToken>,
+    ) -> Result<RootPublicKey, SignerError> {
+        run_ephemeral(
+            cancel,
+            |id| {
+                let sk = root.with_bytes(|sk| Uint8Array::from(sk.as_slice()))?;
+                Ok((
+                    Array::of3(
+                        &id.into(),
+                        &e2ee_chat_signer::OP_SLH_VALIDATE_ROOT.into(),
+                        &sk,
+                    ),
+                    Some(Array::of1(&sk.buffer())),
+                ))
             },
             |arr| {
-                if arr.length() != 4 {
+                if arr.length() != 3 {
                     return Err(SignerError::Worker(
-                        "root signer worker returned wrong keygen reply arity".to_string(),
+                        "malformed root validation reply".into(),
                     ));
                 }
-                let sk_u8 = arr.get(2).dyn_into::<Uint8Array>().map_err(|_| {
-                    SignerError::Worker(
-                        "root signer worker returned invalid secret key buffer".to_string(),
-                    )
-                })?;
-                let pk_u8 = arr.get(3).dyn_into::<Uint8Array>().map_err(|_| {
-                    SignerError::Worker(
-                        "root signer worker returned invalid public key buffer".to_string(),
-                    )
-                })?;
-                if sk_u8.length() as usize != ROOT_SECRET_KEY_LENGTH
-                    || pk_u8.length() as usize != ROOT_PUBLIC_KEY_LENGTH
-                {
-                    return Err(SignerError::Worker(
-                        "root signer worker returned wrong key lengths".to_string(),
-                    ));
-                }
-                let mut sk_raw = Zeroizing::new([0u8; ROOT_SECRET_KEY_LENGTH]);
-                let mut pk_raw = [0u8; ROOT_PUBLIC_KEY_LENGTH];
-                sk_u8.copy_to(sk_raw.as_mut_slice());
-                pk_u8.copy_to(&mut pk_raw);
-                // Zero transferred JS buffers immediately (also wiped defensively by outer handler).
-                sk_u8.fill(0, 0, sk_u8.length());
-                pk_u8.fill(0, 0, pk_u8.length());
-
-                let sk = RootSecretKey::from_bytes(sk_raw.as_slice()).map_err(|e| {
-                    SignerError::Worker(format!("root signer returned invalid secret key: {e}"))
-                })?;
-                let pk = RootPublicKey::from_bytes(pk_raw);
-                if sk.public_key() != pk {
-                    return Err(SignerError::Worker(
-                        "root signer returned mismatched root keypair".to_string(),
-                    ));
-                }
-                Ok((sk, pk))
+                public_key(arr.get(2))
             },
         )
         .await
     }
 
     pub(super) async fn sign_cert_in_worker(
-        root_sk: &[u8; ROOT_SECRET_KEY_LENGTH],
+        root: &RootHandle,
         cert_body_bytes: &[u8; CERT_BODY_LENGTH],
         cancel: Option<&KdfCancelToken>,
     ) -> Result<RootSignature, SignerError> {
         run_ephemeral(
             cancel,
-            |req_id| {
-                let sk_u8 = Uint8Array::from(root_sk.as_slice());
-                let body_u8 = Uint8Array::from(cert_body_bytes.as_slice());
-                let msg = Array::new_with_length(4);
-                msg.set(0, JsValue::from(req_id));
-                msg.set(1, JsValue::from_str("slh_sign_cert"));
-                msg.set(2, sk_u8.clone().into());
-                msg.set(3, body_u8.clone().into());
-                let transfer = Array::of2(&sk_u8.buffer(), &body_u8.buffer());
-                (msg, Some(transfer), vec![sk_u8, body_u8])
+            |id| {
+                let sk = root.with_bytes(|sk| Uint8Array::from(sk.as_slice()))?;
+                let body = Uint8Array::from(cert_body_bytes.as_slice());
+                Ok((
+                    Array::of4(
+                        &id.into(),
+                        &e2ee_chat_signer::OP_SLH_SIGN_CERT.into(),
+                        &sk,
+                        &body,
+                    ),
+                    Some(Array::of2(&sk.buffer(), &body.buffer())),
+                ))
             },
             |arr| {
                 if arr.length() != 3 {
-                    return Err(SignerError::Worker(
-                        "root signer worker returned wrong sign reply arity".to_string(),
-                    ));
+                    return Err(SignerError::Worker("malformed signing reply".into()));
                 }
-                let sig_u8 = arr.get(2).dyn_into::<Uint8Array>().map_err(|_| {
-                    SignerError::Worker(
-                        "root signer worker returned invalid signature buffer".to_string(),
-                    )
-                })?;
-                if sig_u8.length() as usize != ROOT_SIGNATURE_LENGTH {
-                    return Err(SignerError::Worker(
-                        "root signer worker returned wrong signature length".to_string(),
-                    ));
-                }
-                // Copy directly into heap Vec to avoid placing 49,856 bytes on the WASM stack.
-                let mut sig_vec = vec![0u8; ROOT_SIGNATURE_LENGTH];
-                sig_u8.copy_to(&mut sig_vec);
-                sig_u8.fill(0, 0, sig_u8.length());
-                RootSignature::from_vec(sig_vec).map_err(|e| {
-                    SignerError::Worker(format!("root signer returned invalid signature: {e}"))
-                })
+                let sig =
+                    exact_view(arr.get(2), ROOT_SIGNATURE_LENGTH).map_err(SignerError::Worker)?;
+                RootSignature::from_vec(sig.to_vec())
+                    .map_err(|e| SignerError::Worker(e.to_string()))
             },
         )
         .await
@@ -719,9 +703,10 @@ mod tests {
     #[test]
     fn host_signer_keygen_and_sign_cert_roundtrip_and_cancel() {
         let token = KdfCancelToken::new();
-        let (root_sk, root_pk) =
-            futures::executor::block_on(slh_keygen_async(Some(&token))).expect("keygen");
-        assert_eq!(root_sk.public_key(), root_pk);
+        let root_sk = Rc::new(RootCell::default()).handle(0);
+        let root_pk =
+            futures::executor::block_on(slh_keygen_async(&root_sk, Some(&token))).expect("keygen");
+        assert_eq!(root_sk.public_key().unwrap(), root_pk);
         assert_eq!(active_signer_count(), 0);
 
         let op_sk = OpSecretKey::try_generate().expect("op key");
@@ -738,7 +723,7 @@ mod tests {
                 .expect("sign cert");
         root_pk
             .verify(
-                DELEGATION_CERT_CONTEXT,
+                pq_identity::DELEGATION_CERT_CONTEXT,
                 body_bytes.as_slice(),
                 sig.as_slice(),
             )
@@ -749,7 +734,7 @@ mod tests {
         let cancelled = KdfCancelToken::new();
         cancelled.cancel();
         assert_eq!(
-            futures::executor::block_on(slh_keygen_async(Some(&cancelled))).unwrap_err(),
+            futures::executor::block_on(slh_keygen_async(&root_sk, Some(&cancelled))).unwrap_err(),
             SignerError::Cancelled
         );
         assert_eq!(
@@ -763,8 +748,8 @@ mod tests {
         );
 
         // Mismatched root_pk in cert_body_bytes is rejected upfront.
-        let (other_sk, _) =
-            futures::executor::block_on(slh_keygen_async(None)).expect("second keygen");
+        let other_sk = Rc::new(RootCell::default()).handle(0);
+        futures::executor::block_on(slh_keygen_async(&other_sk, None)).unwrap();
         assert!(matches!(
             futures::executor::block_on(slh_sign_cert_async(&other_sk, &body_bytes, None)),
             Err(SignerError::InvalidRequest(_))
@@ -778,6 +763,36 @@ mod wasm_tests {
     use pq_identity::{DelegationCertBody, OpSecretKey};
     use wasm_bindgen_test::*;
 
+    #[wasm_bindgen_test]
+    fn malformed_and_stray_replies_scrub_entire_backing_store() {
+        use js_sys::DataView;
+        let bytes = Uint8Array::new_with_length(128);
+        let parse =
+            |_: &Array| -> Result<(), SignerError> { panic!("malformed reply parsed as success") };
+        bytes.fill(91, 0, 128);
+        assert!(
+            wasm_impl::parse_reply(bytes.buffer().into(), 1, true, &parse)
+                .unwrap()
+                .is_err()
+        );
+        assert!(bytes.to_vec().iter().all(|&n| n == 0));
+        bytes.fill(92, 0, 128);
+        let slot_zero = Array::of3(
+            &DataView::new(&bytes.buffer(), 8, 10),
+            &JsValue::TRUE,
+            &0.into(),
+        );
+        assert!(
+            wasm_impl::parse_reply(slot_zero.into(), 1, true, &parse)
+                .unwrap()
+                .is_err()
+        );
+        assert!(bytes.to_vec().iter().all(|&n| n == 0));
+        bytes.fill(93, 0, 128);
+        let late = Array::of3(&2.into(), &JsValue::TRUE, &bytes.subarray(1, 4));
+        assert!(wasm_impl::parse_reply(late.into(), 1, true, &parse).is_none());
+        assert!(bytes.to_vec().iter().all(|&n| n == 0));
+    }
     #[wasm_bindgen_test]
     async fn slh_signer_worker_transfers_buffers_enforces_timeout_and_cancel() {
         // Test worker implementing `slh_sign_cert` protocol (zeroing transferred views and
@@ -814,11 +829,14 @@ mod wasm_tests {
         )
         .expect("cert body");
         let body_bytes = body.to_body_bytes();
-        let sig = slh_sign_cert_async(&root_sk, &body_bytes, None)
+        let marker = root_sk.to_bytes()[0] ^ body_bytes[0];
+        let handle = Rc::new(RootCell::default()).handle(0);
+        handle.install_test_key(&root_sk);
+        let sig = slh_sign_cert_async(&handle, &body_bytes, None)
             .await
             .expect("sign_cert worker roundtrip");
         assert_eq!(sig.as_slice().len(), ROOT_SIGNATURE_LENGTH);
-        assert_eq!(sig.as_slice()[0], root_sk.to_bytes()[0] ^ body_bytes[0]);
+        assert_eq!(sig.as_slice()[0], marker);
         assert_eq!(active_signer_count(), 0);
         drop(_guard);
 
@@ -830,7 +848,7 @@ mod wasm_tests {
             "#,
         );
         let prev_timeout = TEST_TIMEOUT_MS.with(|c| c.replace(Some(50)));
-        let err = slh_sign_cert_async(&root_sk, &body_bytes, None)
+        let err = slh_sign_cert_async(&handle, &body_bytes, None)
             .await
             .unwrap_err();
         TEST_TIMEOUT_MS.with(|c| c.set(prev_timeout));
@@ -839,7 +857,7 @@ mod wasm_tests {
 
         // Synchronous `cancel_active()` terminates an in-flight worker.
         let token = KdfCancelToken::new();
-        let fut = slh_sign_cert_async(&root_sk, &body_bytes, Some(&token));
+        let fut = slh_sign_cert_async(&handle, &body_bytes, Some(&token));
         let cancel_task = async {
             crate::util::sleep(15).await;
             cancel_active();

@@ -6,7 +6,7 @@
 //! - `vault`: the [`VaultHeader`] (v4), in the clear: Argon2id parameters & salt, schema version
 //!   (`4`), monotonic CAS `revision`, static 16-byte `vault_id`, and 72-byte `wrapped_root_key`.
 //! - `state`: the [`AppState`], encrypted under `state_key` with AAD
-//!   `b"state/v4\0" || encoded(VaultHeader)`, holding `root_sk`, identity/certs/prekeys, contacts,
+//!   `b"state/v4\0" || encoded(VaultHeader)`, holding `sealed_identity_root`, identity/certs/prekeys, contacts,
 //!   upload checkpoints (with commit revisions), structured outbox revisions, compact `peer_storage`
 //!   indices, pending write-token revokes, random non-zero `record_epoch`, and the SHA-256 digest
 //!   of the deferred sidecar.
@@ -41,10 +41,10 @@ use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use idb::{Database, DatabaseEvent, Factory, ObjectStoreParams, TransactionMode};
 use js_sys::Uint8Array;
-use pq_identity::AccountId;
+use pq_identity::{AccountId, ROOT_SECRET_KEY_LENGTH, RootPublicKey, SecretBytes};
 use prost::Message;
 use session::{Sealed, protocol::mailbox_v3::PushV3Request};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha512};
 use wasm_bindgen::JsValue;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -159,6 +159,48 @@ impl VaultKeys {
             record_key,
             idb_mac_key,
         }
+    }
+}
+
+/// Short-lived HKDF-SHA512 subkey used only while creating or opening the vault.
+struct IdentityWrapKey(Zeroizing<[u8; 32]>);
+
+impl IdentityWrapKey {
+    fn derive(vault_id: &[u8], encryption_root: &[u8; 32]) -> Self {
+        let mut key = Zeroizing::new([0; 32]);
+        Hkdf::<Sha512>::new(Some(vault_id), encryption_root)
+            .expand(b"ratchetx2/vault/v4/identity-root", key.as_mut_slice())
+            .expect("32-byte HKDF output");
+        Self(key)
+    }
+
+    fn aad(vault_id: &[u8], pk: &RootPublicKey) -> Vec<u8> {
+        [b"identity-root/v4\0".as_slice(), vault_id, pk.as_bytes()].concat()
+    }
+
+    fn seal(&self, vault_id: &[u8], pk: &RootPublicKey, bytes: &[u8]) -> Result<Vec<u8>> {
+        if bytes.len() != ROOT_SECRET_KEY_LENGTH {
+            return Err(Error::Corrupt("invalid identity signing key length".into()));
+        }
+        try_seal_bytes(&self.0, &Self::aad(vault_id, pk), bytes)
+    }
+
+    fn open(
+        &self,
+        vault_id: &[u8],
+        pk: &RootPublicKey,
+        sealed: &[u8],
+    ) -> Result<SecretBytes<ROOT_SECRET_KEY_LENGTH>> {
+        if sealed.len() != NONCE_LEN + ROOT_SECRET_KEY_LENGTH + TAG_LEN {
+            return Err(Error::Corrupt(
+                "invalid sealed identity signing key length".into(),
+            ));
+        }
+        let plain = open_bytes(&self.0, &Self::aad(vault_id, pk), sealed)
+            .ok_or_else(|| Error::Corrupt("identity signing key failed authentication".into()))?;
+        let mut bytes = Zeroizing::new([0; ROOT_SECRET_KEY_LENGTH]);
+        bytes.copy_from_slice(&plain);
+        Ok(SecretBytes::new(bytes))
     }
 }
 
@@ -650,10 +692,10 @@ impl VaultHeader {
     /// Create a fresh v3 header with random salt, random 16B `vault_id`, and a random 32B
     /// `root_key` wrapped under the Argon2id KEK derived via the ephemeral `vault_kdf` worker (on
     /// `wasm32`) or `e2ee_chat_kdf` (on host). Immediately drops both `kek` and `root_key`.
-    pub async fn create_with_passphrase_async(
+    async fn create_with_passphrase_async(
         passphrase: &[u8],
         cancel: &KdfCancelToken,
-    ) -> Result<(Self, VaultKeys)> {
+    ) -> Result<(Self, VaultKeys, IdentityWrapKey)> {
         Self::create_with_params_async(
             passphrase,
             ARGON2_DEFAULT_MEMORY,
@@ -670,7 +712,7 @@ impl VaultHeader {
         iterations: u32,
         parallelism: u32,
         cancel: &KdfCancelToken,
-    ) -> Result<(Self, VaultKeys)> {
+    ) -> Result<(Self, VaultKeys, IdentityWrapKey)> {
         let mut salt = vec![0u8; 16];
         getrandom::fill(&mut salt)
             .map_err(|e| Error::Storage(format!("random salt generation failed: {e}")))?;
@@ -706,8 +748,8 @@ impl VaultHeader {
         drop(kek);
         header.validate()?;
         let keys = VaultKeys::derive(&header.vault_id, &root_key);
-        drop(root_key);
-        Ok((header, keys))
+        let identity = IdentityWrapKey::derive(&header.vault_id, &root_key);
+        Ok((header, keys, identity))
     }
 
     #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -814,7 +856,10 @@ impl VaultHeader {
 
     /// Unwrap `wrapped_root_key` with `kek`, drop `kek` and `root_key`, and return the three
     /// HKDF-SHA256 subkeys.
-    fn unwrap_keys_with_kek(&self, kek: Zeroizing<[u8; 32]>) -> Result<VaultKeys> {
+    fn unwrap_keys_with_kek(
+        &self,
+        kek: Zeroizing<[u8; 32]>,
+    ) -> Result<(VaultKeys, IdentityWrapKey)> {
         let wrap_aad = root_key_wrap_aad(self);
         let unwrapped =
             open_bytes(&kek, &wrap_aad, &self.wrapped_root_key).ok_or(Error::WrongPassphrase)?;
@@ -828,17 +873,17 @@ impl VaultHeader {
         root_key.copy_from_slice(unwrapped.as_slice());
         drop(unwrapped);
         let keys = VaultKeys::derive(&self.vault_id, &root_key);
-        drop(root_key);
-        Ok(keys)
+        let identity = IdentityWrapKey::derive(&self.vault_id, &root_key);
+        Ok((keys, identity))
     }
 
     /// Unwrap `wrapped_root_key` asynchronously via the ephemeral `vault_kdf` worker (on `wasm32`)
     /// or `e2ee_chat_kdf` (on host), validating header bounds BEFORE spawning the worker.
-    pub async fn unwrap_keys_async(
+    async fn unwrap_keys_async(
         &self,
         passphrase: &[u8],
         cancel: &KdfCancelToken,
-    ) -> Result<VaultKeys> {
+    ) -> Result<(VaultKeys, IdentityWrapKey)> {
         self.validate()?;
         let kek = derive_kek_async(
             passphrase,
@@ -857,7 +902,7 @@ impl VaultHeader {
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn unwrap_keys(&self, passphrase: &[u8]) -> Result<VaultKeys> {
         let kek = self.derive_kek(passphrase)?;
-        self.unwrap_keys_with_kek(kek)
+        self.unwrap_keys_with_kek(kek).map(|(keys, _)| keys)
     }
 }
 
@@ -980,10 +1025,16 @@ pub struct AppState {
     /// attachment message permanently fails or drops.
     #[prost(message, repeated, tag = "25")]
     pub pending_attachment_deletes: Vec<PendingAttachmentDelete>,
-    /// 128-byte `SLH-DSA-SHA2-256f` root signing key persisted strictly inside encrypted Vault v4
-    /// `STATE` and wiped by [`AppState::zeroize_secrets`].
+    /// Immutable nonce, ciphertext and tag for the separately sealed identity signing root.
+    #[prost(bytes = "vec", tag = "27")]
+    pub sealed_identity_root: Vec<u8>,
+}
+
+// Only the unlock migration reads the previous draft's field 26. AppState cannot serialize it.
+#[derive(prost::Message, Zeroize, ZeroizeOnDrop)]
+struct LegacyIdentityRoot {
     #[prost(bytes = "vec", tag = "26")]
-    pub root_sk: Vec<u8>,
+    bytes: Vec<u8>,
 }
 
 /// Durable pending relay attachment deletion stored in [`AppState`].
@@ -1055,7 +1106,6 @@ impl ZeroizeOnDrop for PendingAttachmentDelete {}
 impl AppState {
     /// Wipe secret key material and sensitive buffers held in this protobuf copy.
     pub fn zeroize_secrets(&mut self) {
-        self.root_sk.zeroize();
         // `session::proto::ClientState` derives `ZeroizeOnDrop`.
         drop(self.client.take());
         for contact in &mut self.contacts {
@@ -2037,6 +2087,50 @@ mod upload_checkpoint_monotonic_tests {
     use super::*;
 
     #[test]
+    fn sealed_identity_root_binds_vault_and_account_and_survives_rewrap() {
+        let root_key = [0x31; 32];
+        let id = [0x21; 16];
+        let pk = RootPublicKey::from_bytes([0xa7; 64]);
+        let sk = [0xb3; ROOT_SECRET_KEY_LENGTH];
+        let identity = IdentityWrapKey::derive(&id, &root_key);
+        let sealed = identity.seal(&id, &pk, &sk).unwrap();
+        assert_eq!(sealed.len(), NONCE_LEN + ROOT_SECRET_KEY_LENGTH + TAG_LEN);
+        assert_eq!(
+            IdentityWrapKey::derive(&id, &root_key)
+                .open(&id, &pk, &sealed)
+                .unwrap()
+                .as_bytes(),
+            &sk
+        );
+        assert!(identity.open(&[1; 16], &pk, &sealed).is_err());
+        assert!(
+            identity
+                .open(&id, &RootPublicKey::from_bytes([1; 64]), &sealed)
+                .is_err()
+        );
+        assert!(
+            IdentityWrapKey::derive(&id, &[3; 32])
+                .open(&id, &pk, &sealed)
+                .is_err()
+        );
+        let keys = VaultKeys::derive(&id, &root_key);
+        assert!(open_bytes(&keys.state_key, &IdentityWrapKey::aad(&id, &pk), &sealed).is_none());
+        assert!(open_bytes(&keys.record_key, &IdentityWrapKey::aad(&id, &pk), &sealed).is_none());
+        let bytes = AppState {
+            sealed_identity_root: sealed,
+            ..Default::default()
+        }
+        .encode_to_vec();
+        assert!(!bytes.windows(sk.len()).any(|w| w == sk));
+        assert!(
+            LegacyIdentityRoot::decode(bytes.as_slice())
+                .unwrap()
+                .bytes
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn upsert_upload_checkpoint_rejects_encrypted_or_uploaded_or_phase_rollback() {
         let peer = AccountId::from_bytes([0x11u8; 32]);
         let mut checkpoints = Vec::new();
@@ -2394,12 +2488,19 @@ impl Vault {
     /// [`Vault::destroy`] for explicit reset) and aborts if cancelled before commit.
     pub async fn create(
         passphrase: &[u8],
-        state: &AppState,
+        state: &mut AppState,
+        root: &crate::signer::RootHandle,
         cancel: &KdfCancelToken,
     ) -> Result<Self> {
         let lock_generation = crate::glue::lock_generation();
         ensure_vault_lock_owned(lock_generation)?;
-        let (header, keys) = VaultHeader::create_with_passphrase_async(passphrase, cancel).await?;
+        let (header, keys, identity) =
+            VaultHeader::create_with_passphrase_async(passphrase, cancel).await?;
+        let pk = root.public_key().map_err(|_| Error::Cancelled)?;
+        state.sealed_identity_root = root
+            .with_bytes(|bytes| identity.seal(&header.vault_id, &pk, bytes))
+            .map_err(|_| Error::Cancelled)??;
+        drop(identity);
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -2483,8 +2584,9 @@ impl Vault {
     /// digest verification.
     pub async fn unlock(
         passphrase: &[u8],
+        root: &crate::signer::RootHandle,
         cancel: &KdfCancelToken,
-    ) -> Result<(Self, AppState, DeferredRecord)> {
+    ) -> Result<(Self, AppState, DeferredRecord, bool)> {
         let lock_generation = crate::glue::lock_generation();
         ensure_vault_lock_owned(lock_generation)?;
         let database = open().await?;
@@ -2515,7 +2617,7 @@ impl Vault {
         let anchor = read_rollback_anchor();
         check_unlock_against_anchor(anchor.as_ref(), &header)?;
 
-        let keys = header.unwrap_keys_async(passphrase, cancel).await?;
+        let (keys, identity) = header.unwrap_keys_async(passphrase, cancel).await?;
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -2528,6 +2630,21 @@ impl Vault {
             return Err(Error::Corrupt("vault state missing record_epoch".into()));
         }
 
+        let pk = state
+            .client
+            .as_ref()
+            .and_then(|c| RootPublicKey::from_slice(&c.root_pk).ok())
+            .ok_or_else(|| Error::Corrupt("missing identity public key".into()))?;
+        let migrate = state.sealed_identity_root.is_empty();
+        if migrate {
+            let legacy = LegacyIdentityRoot::decode(plain.as_slice())
+                .map_err(|e| Error::Corrupt(e.to_string()))?;
+            state.sealed_identity_root = identity.seal(&header.vault_id, &pk, &legacy.bytes)?;
+        }
+        drop(plain);
+        let encoded = identity.open(&header.vault_id, &pk, &state.sealed_identity_root)?;
+        drop(identity);
+        root.stage(encoded).map_err(|_| Error::Cancelled)?;
         let deferred_key = opaque_deferred_key(&keys.idb_mac_key);
         let sealed_deferred = get(&database, &deferred_key).await?;
         ensure_vault_lock_owned(lock_generation)?;
@@ -2567,7 +2684,7 @@ impl Vault {
             peer_storage: RefCell::new(peer_storage),
             next_conversation_gen: Cell::new(next_conversation_gen),
         };
-        Ok((vault, state, deferred))
+        Ok((vault, state, deferred, migrate))
     }
 
     /// Open an IndexedDB RW transaction and enforce lock ownership, generation match, plus
@@ -3879,11 +3996,11 @@ mod tests {
         assert!(upload.token.is_empty() && upload.key.is_empty());
 
         let mut app_state = AppState {
-            root_sk: vec![0x99; 128],
+            sealed_identity_root: vec![0x99; 168],
             ..AppState::default()
         };
         app_state.zeroize_secrets();
-        assert!(app_state.root_sk.is_empty());
+        assert_eq!(app_state.sealed_identity_root, vec![0x99; 168]);
 
         let recipient = AccountId::from_bytes([0x55; 32]);
         let outgoing = OutgoingRecord {
@@ -4209,6 +4326,10 @@ mod wasm_tests {
     #[wasm_bindgen_test]
     async fn vault_v4_create_save_opaque_keys_chunks_uploads_forget_and_destroy() {
         let _kdf = crate::kdf_worker::install_test_kdf_worker();
+        let sk = pq_identity::RootSecretKey::from_seeds(&[1; 32], &[2; 32], &[3; 32]);
+        let root = std::rc::Rc::new(crate::signer::RootCell::default()).handle(0);
+        root.install_test_key(&sk);
+        let open_root = std::rc::Rc::new(crate::signer::RootCell::default()).handle(0);
         let cancel = KdfCancelToken::new();
         clean_browser_vault().await;
 
@@ -4222,23 +4343,28 @@ mod wasm_tests {
             let _released = LockReleaseGuard::released();
             assert!(!crate::glue::owns_lock());
             assert!(matches!(
-                Vault::create(b"locked-out", &AppState::default(), &cancel).await,
+                Vault::create(b"locked-out", &mut AppState::default(), &root, &cancel).await,
                 Err(Error::Storage(_))
             ));
             assert!(matches!(
-                Vault::unlock(b"locked-out", &cancel).await,
+                Vault::unlock(b"locked-out", &open_root, &cancel).await,
                 Err(Error::Storage(_))
             ));
             assert!(matches!(Vault::destroy().await, Err(Error::Storage(_))));
         }
         assert!(crate::glue::owns_lock());
 
-        let initial_state = AppState {
+        let mut identity = session::proto::ClientState::default();
+        identity
+            .root_pk
+            .extend_from_slice(sk.public_key().as_bytes());
+        let mut initial_state = AppState {
+            client: Some(identity),
             name: "Alice".to_string(),
             server: "https://chat.example.com".to_string(),
             ..AppState::default()
         };
-        let vault = Vault::create(b"correct-horse-battery", &initial_state, &cancel)
+        let vault = Vault::create(b"correct-horse-battery", &mut initial_state, &root, &cancel)
             .await
             .expect("Vault::create");
         assert_eq!(
@@ -4402,15 +4528,20 @@ mod wasm_tests {
 
         // Wrong passphrase fails cleanly without disturbing stored records.
         assert!(matches!(
-            Vault::unlock(b"wrong-passphrase", &cancel).await,
+            Vault::unlock(b"wrong-passphrase", &open_root, &cancel).await,
             Err(Error::WrongPassphrase)
         ));
 
         // Reopen with correct passphrase and verify every record round-trips.
-        let (reopened, restored_state, restored_deferred) =
-            Vault::unlock(b"correct-horse-battery", &cancel)
+        let (reopened, restored_state, restored_deferred, migrated) =
+            Vault::unlock(b"correct-horse-battery", &open_root, &cancel)
                 .await
                 .expect("Vault::unlock");
+        assert!(!migrated);
+        assert_eq!(
+            restored_state.sealed_identity_root,
+            updated_state.sealed_identity_root
+        );
         assert_eq!(restored_state.name, "Alice Updated");
         assert_eq!(restored_state.pending_revokes.len(), 1);
         assert_ne!(restored_state.record_epoch, 0);
@@ -4507,6 +4638,10 @@ mod wasm_tests {
     #[wasm_bindgen_test]
     async fn vault_v4_rejects_incompatible_version_pre_kdf_and_rollback_anchor() {
         let _kdf = crate::kdf_worker::install_test_kdf_worker();
+        let sk = pq_identity::RootSecretKey::from_seeds(&[1; 32], &[2; 32], &[3; 32]);
+        let root = std::rc::Rc::new(crate::signer::RootCell::default()).handle(0);
+        root.install_test_key(&sk);
+        let open_root = std::rc::Rc::new(crate::signer::RootCell::default()).handle(0);
         let cancel = KdfCancelToken::new();
         clean_browser_vault().await;
 
@@ -4531,27 +4666,32 @@ mod wasm_tests {
             VaultPresence::IncompatibleVersion(3)
         );
         assert!(matches!(
-            Vault::unlock(b"any", &cancel).await,
+            Vault::unlock(b"any", &open_root, &cancel).await,
             Err(Error::IncompatibleVersion(3))
         ));
 
         // Create a real v4 vault, advance revision to 2, then tamper anchor to test rejection.
         clean_browser_vault().await;
-        let vault = Vault::create(b"passphrase-rollback", &AppState::default(), &cancel)
-            .await
-            .expect("create");
+        let vault = Vault::create(
+            b"passphrase-rollback",
+            &mut AppState::default(),
+            &root,
+            &cancel,
+        )
+        .await
+        .expect("create");
         let vault_id_hex = hex(&vault.header.borrow().vault_id);
         drop(vault);
 
         set_raw_local_storage(ROLLBACK_ANCHOR_KEY, &format!("v4:9:{vault_id_hex}"));
         assert!(matches!(
-            Vault::unlock(b"passphrase-rollback", &cancel).await,
+            Vault::unlock(b"passphrase-rollback", &open_root, &cancel).await,
             Err(Error::Corrupt(msg)) if msg.contains("behind anchor 9")
         ));
 
         set_raw_local_storage(ROLLBACK_ANCHOR_KEY, &format!("v4:1:{}", "ff".repeat(16)));
         assert!(matches!(
-            Vault::unlock(b"passphrase-rollback", &cancel).await,
+            Vault::unlock(b"passphrase-rollback", &open_root, &cancel).await,
             Err(Error::Corrupt(msg)) if msg.contains("vault_id does not match")
         ));
 
@@ -4569,7 +4709,7 @@ mod wasm_tests {
         db.close();
         assert!(matches!(Vault::inspect().await, Err(Error::Corrupt(_))));
         assert!(matches!(
-            Vault::create(b"new-pass", &AppState::default(), &cancel).await,
+            Vault::create(b"new-pass", &mut AppState::default(), &root, &cancel).await,
             Err(Error::Corrupt(_))
         ));
 

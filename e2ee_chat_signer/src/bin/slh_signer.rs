@@ -38,9 +38,7 @@ mod worker {
             None => scope.post_message(&reply.frame),
         };
         if send_res.is_err() {
-            for view in &reply.sensitive_views {
-                view.fill(0, 0, view.length());
-            }
+            wire::wipe_frame(reply.frame.as_ref());
             let id = reply.frame.get(0);
             let err = Array::of3(
                 &id,
