@@ -24,31 +24,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // zeroize on drop, use `Vec<u8>` (never `Bytes`, which cannot be zeroized), and
             // provide hand-written secret-redacting `Debug` implementations in `src/proto.rs`.
             .message_attribute(
-                ".session.v3.DelegationCert",
-                "#[derive(::zeroize::Zeroize, ::zeroize::ZeroizeOnDrop)]",
-            )
-            .message_attribute(
-                ".session.v3.PeerCertPin",
-                "#[derive(::zeroize::Zeroize, ::zeroize::ZeroizeOnDrop)]",
-            )
-            .message_attribute(
-                ".session.v3.ManifestDigestSpk",
-                "#[derive(::zeroize::Zeroize, ::zeroize::ZeroizeOnDrop)]",
-            )
-            .message_attribute(
-                ".session.v3.ClientState",
-                "#[derive(::zeroize::Zeroize, ::zeroize::ZeroizeOnDrop)]",
-            )
-            .message_attribute(
-                ".session.v3.EarlierSession",
-                "#[derive(::zeroize::Zeroize, ::zeroize::ZeroizeOnDrop)]",
-            )
-            .message_attribute(
-                ".session.v3.PendingGrant",
-                "#[derive(::zeroize::Zeroize, ::zeroize::ZeroizeOnDrop)]",
-            )
-            .message_attribute(
-                ".session.v3.SessionState",
+                ".session.v3",
                 "#[derive(::zeroize::Zeroize, ::zeroize::ZeroizeOnDrop)]",
             )
             .skip_debug(["."]);

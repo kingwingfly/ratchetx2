@@ -381,9 +381,7 @@ async fn known_cert_seq_cache_skip_avoids_50kb_downloads() {
     // 1. First ClaimBundleV3: Alice has no pin for Bob yet -> downloads full 50 KB cert.
     let claim1 = claim_peer_bundle_v3(
         &env.handshake,
-        AUDIENCE,
-        &bob.root_pk(),
-        alice.peer_pin(&bob.account_id()),
+        alice.claim_ticket(AUDIENCE, &bob.root_pk()).unwrap(),
         alice.clock(),
     )
     .await
@@ -404,9 +402,7 @@ async fn known_cert_seq_cache_skip_avoids_50kb_downloads() {
     // 2. Second ClaimBundleV3 and GetManifestV3: relay omits 50 KB cert!
     let claim2 = claim_peer_bundle_v3(
         &env.handshake,
-        AUDIENCE,
-        &bob.root_pk(),
-        alice.peer_pin(&bob.account_id()),
+        alice.claim_ticket(AUDIENCE, &bob.root_pk()).unwrap(),
         alice.clock(),
     )
     .await

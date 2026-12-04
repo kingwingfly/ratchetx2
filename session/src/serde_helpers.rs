@@ -130,29 +130,6 @@ pub(crate) mod zeroizing_32 {
     }
 }
 
-pub(crate) mod opt_zeroizing_32 {
-    use super::*;
-
-    #[derive(Serialize, Deserialize)]
-    struct Wrap(#[serde(with = "zeroizing_32")] Zeroizing<[u8; 32]>);
-
-    pub(crate) fn serialize<S: Serializer>(
-        value: &Option<Zeroizing<[u8; 32]>>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        match value {
-            Some(inner) => serializer.serialize_some(&Wrap(inner.clone())),
-            None => serializer.serialize_none(),
-        }
-    }
-
-    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Option<Zeroizing<[u8; 32]>>, D::Error> {
-        Ok(Option::<Wrap>::deserialize(deserializer)?.map(|w| w.0))
-    }
-}
-
 pub(crate) mod op_secret_key {
     use super::*;
 
@@ -174,43 +151,8 @@ pub(crate) mod op_secret_key {
     }
 }
 
-pub(crate) mod opt_op_secret_key {
-    use super::*;
-
-    #[derive(Serialize, Deserialize)]
-    struct Wrap(#[serde(with = "op_secret_key")] OpSecretKey);
-
-    pub(crate) fn serialize<S: Serializer>(
-        key: &Option<OpSecretKey>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        match key {
-            Some(inner) => serializer.serialize_some(&Wrap(inner.clone())),
-            None => serializer.serialize_none(),
-        }
-    }
-
-    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Option<OpSecretKey>, D::Error> {
-        Ok(Option::<Wrap>::deserialize(deserializer)?.map(|w| w.0))
-    }
-}
-
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Bytes64Wrap(#[serde(with = "bytes_64")] pub(crate) [u8; 64]);
-
-pub(crate) fn serialize_vec_bytes_64<S: Serializer>(
-    values: &[[u8; 64]],
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    use serde::ser::SerializeSeq as _;
-    let mut seq = serializer.serialize_seq(Some(values.len()))?;
-    for v in values {
-        seq.serialize_element(&Bytes64Wrap(*v))?;
-    }
-    seq.end()
-}
 
 pub(crate) fn deserialize_bounded_vec_bytes_64<'de, D: Deserializer<'de>, const MAX: usize>(
     deserializer: D,

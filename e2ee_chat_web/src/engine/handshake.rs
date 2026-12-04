@@ -18,12 +18,11 @@ use crate::vault::{
     GREETING_DELIVERY_UNCERTAIN, GREETING_DELIVERY_UNSENT, HistoryEntry, IndexRange,
     OutgoingRecord, PendingRevoke, SECURITY_ALERT_NONE, SealedEvents,
 };
-use bytes::Bytes;
 use leptos::prelude::*;
 use pq_identity::{AccountId, RootPublicKey};
 use prost::Message as _;
 use session::protocol::content::Hello;
-use session::protocol::handshake_v3::{GetManifestV3Request, ListedInitialV3, LocalHandshakeV3};
+use session::protocol::handshake_v3::{ListedInitialV3, LocalHandshakeV3};
 use session::{ErrorKind, PrekeyId, ProvisionalInitialOutcome, ReconcileOutcome, Session};
 use std::collections::{BTreeSet, HashSet};
 
@@ -491,7 +490,10 @@ impl<V: VaultStore> Engine<V> {
                     }
                 }
                 Err(e) if e.needs_resign() || e.needs_cert_renewal() => {
-                    match self.plan_cert_recovery_without_rotating(vgen, &e).await? {
+                    match self
+                        .plan_cert_recovery_without_rotating(vgen, &e, req.cert_seq)
+                        .await?
+                    {
                         CertRecoveryNeed::RotateThenRetry(reason) => {
                             if allow_rotation {
                                 return Ok(Some(reason));
@@ -513,6 +515,7 @@ impl<V: VaultStore> Engine<V> {
                                     .map_err(|err| describe(&err))?
                             };
                             req = resigned;
+                            let retry_seq = req.cert_seq;
                             let retry_res = Fetch::client(&server)
                                 .ack_initial_messages_v3(req)
                                 .await
@@ -539,7 +542,9 @@ impl<V: VaultStore> Engine<V> {
                                     if retry_err.needs_cert_renewal()
                                         && allow_rotation
                                         && let CertRecoveryNeed::RotateThenRetry(reason) = self
-                                            .plan_cert_recovery_without_rotating(vgen, &retry_err)
+                                            .plan_cert_recovery_without_rotating(
+                                                vgen, &retry_err, retry_seq,
+                                            )
                                             .await?
                                     {
                                         return Ok(Some(reason));
@@ -736,6 +741,9 @@ impl<V: VaultStore> Engine<V> {
             Ok(a) => a,
             Err(e) if e.kind() == ErrorKind::DuplicateMessage => {
                 return AcceptOneOutcome::Duplicate;
+            }
+            Err(e) if e.kind() == ErrorKind::LimitExceeded => {
+                return AcceptOneOutcome::TransientKeep;
             }
             Err(e) => {
                 if let Some(contact) = inner.contact(&sender_id)
@@ -1074,7 +1082,10 @@ impl<V: VaultStore> Engine<V> {
                         if (e.needs_resign() || e.needs_cert_renewal()) && !retried_list_cert =>
                     {
                         retried_list_cert = true;
-                        match self.plan_cert_recovery_without_rotating(vgen, &e).await? {
+                        match self
+                            .plan_cert_recovery_without_rotating(vgen, &e, list_req.cert_seq)
+                            .await?
+                        {
                             CertRecoveryNeed::RotateThenRetry(reason) => {
                                 drop(inbox_guard.take());
                                 self.rotate_operational_key_for_reason(reason).await?;
@@ -1104,6 +1115,7 @@ impl<V: VaultStore> Engine<V> {
                                         .map_err(|err| describe(&err))?
                                 };
                                 list_req = resigned;
+                                let retry_seq = list_req.cert_seq;
                                 let retry_res: session::Result<_> = if let Some((rx, settled)) =
                                     cancel.as_mut()
                                 {
@@ -1137,7 +1149,9 @@ impl<V: VaultStore> Engine<V> {
                                     }
                                     Err(retry_err) if retry_err.needs_cert_renewal() => {
                                         if let CertRecoveryNeed::RotateThenRetry(reason) = self
-                                            .plan_cert_recovery_without_rotating(vgen, &retry_err)
+                                            .plan_cert_recovery_without_rotating(
+                                                vgen, &retry_err, retry_seq,
+                                            )
                                             .await?
                                         {
                                             drop(inbox_guard.take());
@@ -1481,103 +1495,28 @@ impl<V: VaultStore> Engine<V> {
         &self,
         vgen: u64,
     ) -> Result<ReconcilePendingPublish, String> {
-        let (server, audience, account_id, known_cert_seq) = {
-            let guard = self.lock_inner().await;
-            if !self.is_live(vgen) {
-                return Ok(ReconcilePendingPublish::NoOp);
-            }
-            let Some(inner) = guard.as_ref() else {
-                return Ok(ReconcilePendingPublish::NoOp);
-            };
-            if !inner.client.has_unreconciled_publish() && !inner.client.has_pending_cert() {
-                return Ok(ReconcilePendingPublish::NoOp);
-            }
-            (
-                inner.server.clone(),
-                inner.audience.clone(),
-                inner.client.account_id(),
-                inner.client.active_cert_seq(),
-            )
-        };
-
-        let resp = match Fetch::client_without_refused_hook(&server)
-            .get_manifest_v3(GetManifestV3Request {
-                account_id: Bytes::copy_from_slice(account_id.as_bytes()),
-                known_cert_seq,
-                requested_cert_seq: 0,
-            })
-            .await
         {
-            Ok(r) => r,
-            Err(e) => {
-                let se = session::Error::from(e);
-                if se.kind() == ErrorKind::NotFound {
-                    return Ok(ReconcilePendingPublish::NoOp);
-                }
-                self.check_protocol_error(ProtocolRpcScope::CoreV3, &se);
-                return Err(describe(&se));
+            let guard = self.lock_inner().await;
+            if !self.is_live(vgen)
+                || !guard
+                    .as_ref()
+                    .is_some_and(|inner| inner.client.pending_mutation().is_some())
+            {
+                return Ok(ReconcilePendingPublish::NoOp);
             }
-        };
-        if !self.is_live(vgen) {
-            return Ok(ReconcilePendingPublish::NoOp);
         }
-
-        let mut guard = self.lock_inner().await;
-        if !self.is_live(vgen) {
-            return Ok(ReconcilePendingPublish::NoOp);
-        }
-        let Some(inner) = guard.as_mut() else {
-            return Ok(ReconcilePendingPublish::NoOp);
-        };
-        match inner.client.reconcile_with_manifest_v3(&resp, &audience) {
-            Ok(ReconcileOutcome::PendingCertPromoted { cert_seq }) => {
-                inner.state.needs_publish = false;
-                if inner.state.published_at == 0 {
-                    inner.state.published_at = now();
-                }
-                let _ = inner.save_state().await;
-                if self.is_live(vgen) {
-                    self.startup.on_publish_succeeded();
-                    self.refresh_me(inner);
-                    self.close_ws_for_notify_key_reload();
-                    self.ui.log(format!(
-                        "reconciled operational signing key rotation (cert #{cert_seq})"
-                    ));
-                }
-                Ok(ReconcilePendingPublish::Landed)
-            }
-            Ok(ReconcileOutcome::ActiveMatchesServer {
-                publish_landed: true,
-                ..
-            }) => {
-                inner.state.needs_publish = false;
-                inner.state.published_at = now();
-                let _ = inner.save_state().await;
-                if self.is_live(vgen) {
-                    self.startup.on_publish_succeeded();
-                    self.refresh_me(inner);
-                    self.close_ws_for_notify_key_reload();
-                }
-                Ok(ReconcilePendingPublish::Landed)
-            }
-            Ok(ReconcileOutcome::ActiveMatchesServer {
-                publish_landed: false,
-                ..
-            }) => Ok(ReconcilePendingPublish::NoOp),
-            Ok(ReconcileOutcome::RotationRequired {
+        match self.reconcile_own_manifest_only(vgen).await? {
+            ReconcileOutcome::RotationRequired {
                 server_cert_seq,
                 needs_new_spk_generation,
                 ..
-            }) => Ok(ReconcilePendingPublish::NeedsRotation(
+            } => Ok(ReconcilePendingPublish::NeedsRotation(
                 CertRotationReason::ServerAhead {
                     server_cert_seq,
                     force_new_generation: needs_new_spk_generation,
                 },
             )),
-            Err(e) => {
-                self.check_protocol_error(ProtocolRpcScope::CoreV3, &e);
-                Err(describe(&e))
-            }
+            _ => Ok(ReconcilePendingPublish::Landed),
         }
     }
 
@@ -1628,7 +1567,7 @@ impl<V: VaultStore> Engine<V> {
                 }
             };
             if let Err(save_err) = inner.save(&[]).await {
-                inner.client.rollback_publish_v3_on_refusal(prepared);
+                inner.client.cancel_publish_before_send(prepared);
                 return Err(describe(&save_err));
             }
             if !self.is_live(vgen) {
@@ -1721,7 +1660,7 @@ impl<V: VaultStore> Engine<V> {
                         self.warn_clock_skew(inner.client.clock().offset_ms());
                     }
                     if e.is_server_refusal() {
-                        inner.client.rollback_publish_v3_on_refusal(prepared);
+                        // Keep the durably staged keys until owner reconciliation.
                         let _ = inner.save_state().await;
                         if !self.is_live(vgen) {
                             return Ok(PublishLockedOutcome::Skipped);
@@ -1735,7 +1674,10 @@ impl<V: VaultStore> Engine<V> {
                             }
                         }
                     }
-                    if e.needs_resign() || e.needs_cert_renewal() {
+                    if e.needs_resign()
+                        || e.needs_cert_renewal()
+                        || e.kind() == ErrorKind::StaleVersion
+                    {
                         Some(e)
                     } else {
                         return Err(describe(&e));
@@ -1746,7 +1688,7 @@ impl<V: VaultStore> Engine<V> {
 
         if let Some(cert_err) = cert_err_for_recovery {
             return match self
-                .plan_cert_recovery_without_rotating(vgen, &cert_err)
+                .plan_cert_recovery_without_rotating(vgen, &cert_err, request.cert_seq)
                 .await?
             {
                 CertRecoveryNeed::RotateThenRetry(reason) => {
@@ -1765,7 +1707,7 @@ impl<V: VaultStore> Engine<V> {
         vgen: u64,
         count: usize,
     ) -> Result<RefillLockedOutcome, String> {
-        let (prepared, server, signs_in_here, mut request) = {
+        let (mut prepared, server, signs_in_here, mut request) = {
             let mut guard = self.lock_inner().await;
             if !self.is_live(vgen) {
                 return Ok(RefillLockedOutcome::Done);
@@ -1778,7 +1720,7 @@ impl<V: VaultStore> Engine<V> {
                 .prepare_refill_v3(&inner.audience, count)
                 .map_err(|e| describe(&e))?;
             if let Err(save_err) = inner.save(&[]).await {
-                inner.client.rollback_refill_v3_on_refusal(prepared);
+                inner.client.cancel_refill_before_send(prepared);
                 return Err(describe(&save_err));
             }
             if !self.is_live(vgen) {
@@ -1801,24 +1743,52 @@ impl<V: VaultStore> Engine<V> {
         }
         let mut needed_rotation: Option<CertRotationReason> = None;
         if let Err(ref e) = refill_res
-            && e.needs_resign()
+            && (e.needs_resign() || e.kind() == ErrorKind::StaleVersion)
         {
-            match self.plan_cert_recovery_without_rotating(vgen, e).await {
+            match self
+                .plan_cert_recovery_without_rotating(vgen, e, request.cert_seq)
+                .await
+            {
                 Ok(CertRecoveryNeed::ResignReady) if self.is_live(vgen) => {
-                    let resigned = {
-                        let guard = self.lock_inner().await;
-                        guard
-                            .as_ref()
-                            .and_then(|inner| inner.client.resign_refill_prekeys_v3(&request).ok())
-                    };
-                    if let Some(resigned) = resigned {
-                        request = resigned;
-                        refill_res = session::transmit_refill_v3_with(
-                            &Fetch::client_without_refused_hook(&server),
-                            &request,
-                        )
-                        .await;
+                    let mut guard = self.lock_inner().await;
+                    if !self.is_live(vgen) {
+                        return Ok(RefillLockedOutcome::Done);
                     }
+                    let inner = guard.as_mut().ok_or("locked")?;
+                    if inner.client.pending_mutation().is_some() {
+                        request = inner
+                            .client
+                            .resign_refill_prekeys_v3(&request)
+                            .map_err(|e| describe(&e))?;
+                    } else {
+                        // The owner snapshot consumed the receipt or fenced the old base.
+                        // Refill only the deficit remaining after that reconciliation.
+                        let deficit = refill_batch_count(
+                            inner.state.used_one_time_prekeys,
+                            inner.last_server_opks,
+                        );
+                        if deficit == 0 {
+                            return Ok(RefillLockedOutcome::Done);
+                        }
+                        prepared = inner
+                            .client
+                            .prepare_refill_v3(&inner.audience, deficit)
+                            .map_err(|e| describe(&e))?;
+                        if let Err(e) = inner.save_state().await {
+                            inner.client.cancel_refill_before_send(prepared);
+                            return Err(describe(&e));
+                        }
+                        request = prepared.request.clone();
+                    }
+                    drop(guard);
+                    if !self.is_live(vgen) {
+                        return Ok(RefillLockedOutcome::Done);
+                    }
+                    refill_res = session::transmit_refill_v3_with(
+                        &Fetch::client_without_refused_hook(&server),
+                        &request,
+                    )
+                    .await;
                 }
                 Ok(CertRecoveryNeed::RotateThenRetry(reason)) => {
                     needed_rotation = Some(reason);
@@ -1832,8 +1802,9 @@ impl<V: VaultStore> Engine<V> {
         if needed_rotation.is_none()
             && let Err(ref e) = refill_res
             && e.needs_cert_renewal()
-            && let Ok(CertRecoveryNeed::RotateThenRetry(reason)) =
-                self.plan_cert_recovery_without_rotating(vgen, e).await
+            && let Ok(CertRecoveryNeed::RotateThenRetry(reason)) = self
+                .plan_cert_recovery_without_rotating(vgen, e, request.cert_seq)
+                .await
         {
             needed_rotation = Some(reason);
         }
@@ -1859,7 +1830,10 @@ impl<V: VaultStore> Engine<V> {
 
         match refill_res {
             Ok(resp) => {
-                inner.client.commit_refill_v3(prepared);
+                inner
+                    .client
+                    .commit_refill_v3(prepared, &resp)
+                    .map_err(|e| describe(&e))?;
                 inner.state.used_one_time_prekeys = 0;
                 inner.last_server_opks = Some(resp.remaining_opks);
                 inner.accepted_opks_since_baseline.clear();
@@ -1876,7 +1850,7 @@ impl<V: VaultStore> Engine<V> {
             Err(e) => {
                 self.check_protocol_error(ProtocolRpcScope::CoreV3, &e);
                 if e.is_server_refusal() {
-                    inner.client.rollback_refill_v3_on_refusal(prepared);
+                    // Keep the durably staged keys until owner reconciliation.
                     let _ = inner.save_state().await;
                     if !self.is_live(vgen) {
                         return Ok(RefillLockedOutcome::Done);
@@ -1966,7 +1940,7 @@ impl<V: VaultStore> Engine<V> {
                     || inner.state.needs_publish
                     || needs_initial
                     || manifest_near_expiry
-                    || inner.client.has_unreconciled_publish();
+                    || inner.client.pending_mutation().is_some();
                 let scheduled_full = allow_scheduled_rotation
                     && self.inbox_drained_clean.get()
                     && inner.state.pending_inbox_acks.is_empty()
@@ -2389,25 +2363,26 @@ impl<V: VaultStore> Engine<V> {
         let (claimed, server_url, clock, signs_in_here) = {
             let mut retried_claim_after_auth = false;
             loop {
-                let (server_url, audience, existing_pin, clock, signs_in_here) = {
+                let (server_url, ticket, clock, signs_in_here) = {
                     let inner = guard
                         .as_ref()
                         .ok_or_else(|| StartChatError::Other("locked".into()))?;
                     let server_url = inner.server.clone();
                     let audience = inner.audience.clone();
-                    let existing_pin = inner.client.peer_pin(&peer).cloned();
+                    let ticket = inner
+                        .client
+                        .claim_ticket(&audience, &root_pk)
+                        .map_err(|e| StartChatError::Other(e.to_string()))?;
                     let clock = inner.client.clock().clone();
                     let signs_in_here = same_server(&server_url, &origin());
-                    (server_url, audience, existing_pin, clock, signs_in_here)
+                    (server_url, ticket, clock, signs_in_here)
                 };
                 drop(guard);
 
                 let claim_auth_epoch = self.startup.origin_auth_epoch();
                 let claim_res = session::claim_peer_bundle_v3(
                     &Fetch::client_without_refused_hook(&server_url),
-                    &audience,
-                    &root_pk,
-                    existing_pin.as_ref(),
+                    ticket,
                     &clock,
                 )
                 .await;
@@ -2433,7 +2408,7 @@ impl<V: VaultStore> Engine<V> {
                             }
                             inner.check_outgoing_peer(&peer)?;
                             if inner.contacts.iter().any(|c| c.peer == peer) {
-                                let _ = inner.client.upsert_peer_pin(claimed.updated_pin);
+                                let _ = inner.client.upsert_peer_pin(claimed.updated_pin().clone());
                                 return self
                                     .finish_existing_contact_start_chat(
                                         guard,
@@ -2509,7 +2484,7 @@ impl<V: VaultStore> Engine<V> {
             let mut greeting = hello.to_bytes();
             stamp(&mut greeting, 1);
 
-            let target_prekey_generation = claimed.bundle.raw().generation;
+            let target_prekey_generation = claimed.bundle().raw().generation;
             let prepared = inner
                 .client
                 .finish_prepare_initiate_v3(claimed, &greeting, Fetch::client(&inner.server))

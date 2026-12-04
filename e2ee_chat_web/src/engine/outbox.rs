@@ -4186,7 +4186,7 @@ impl<V: VaultStore> Engine<V> {
                 return Ok(RekeyOutcome::Aborted);
             }
             // Snapshot immutable inputs under `self.inner`, then drop `guard` before `ClaimBundleV3`.
-            let (server, audience, peer_root_pk, existing_pin, clock, expected_conversation_gen) = {
+            let (server, ticket, clock, expected_conversation_gen) = {
                 let guard = self.lock_inner().await;
                 if !self.is_live(vgen) {
                     return Ok(RekeyOutcome::Aborted);
@@ -4205,9 +4205,10 @@ impl<V: VaultStore> Engine<V> {
                 }
                 (
                     inner.server.clone(),
-                    inner.audience.clone(),
-                    contact.root_pk,
-                    inner.client.peer_pin(peer).cloned(),
+                    inner
+                        .client
+                        .claim_ticket(&inner.audience, &contact.root_pk)
+                        .map_err(|e| e.to_string())?,
                     inner.client.clock().clone(),
                     contact.state.conversation_gen,
                 )
@@ -4216,9 +4217,7 @@ impl<V: VaultStore> Engine<V> {
             let claim_auth_epoch = self.startup.origin_auth_epoch();
             let claim_res = session::claim_peer_bundle_v3(
                 &Fetch::client_without_refused_hook(&server),
-                &audience,
-                &peer_root_pk,
-                existing_pin.as_ref(),
+                ticket,
                 &clock,
             )
             .await;
@@ -4290,7 +4289,7 @@ impl<V: VaultStore> Engine<V> {
             let mut hello = greeting.to_bytes();
             stamp(&mut hello, inner.contacts[index].state.clock);
 
-            let target_prekey_generation = claimed.bundle.raw().generation;
+            let target_prekey_generation = claimed.bundle().raw().generation;
             let prepared = {
                 let client = &mut inner.client;
                 let contact = &mut inner.contacts[index];

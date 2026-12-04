@@ -37,9 +37,9 @@ impl fmt::Debug for PeerCertPin {
     }
 }
 
-impl fmt::Debug for ManifestDigestSpk {
+impl fmt::Debug for ManifestBinding {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ManifestDigestSpk")
+        f.debug_struct("ManifestBinding")
             .field("digest_len", &self.digest.len())
             .field("spk_id_len", &self.spk_id.len())
             .field("confirmed", &self.confirmed)
@@ -53,26 +53,13 @@ impl fmt::Debug for ClientState {
         f.debug_struct("ClientState")
             .field("root_pk_len", &self.root_pk.len())
             .field("active_cert", &self.active_cert)
-            .field("has_pending_cert", &self.pending_cert.is_some())
+            .field("has_pending_mutation", &self.pending_mutation.is_some())
             .field("notify_key_gen", &self.notify_key_gen)
-            .field(
-                "has_pending_notify_key",
-                &!self.pending_notify_key.is_empty(),
-            )
             .field("prekeys", &self.prekeys)
             .field("last_timestamp", &self.last_timestamp)
-            .field("publishing", &self.publishing)
             .field("manifest_seq", &self.manifest_seq)
             .field("prekey_generation", &self.prekey_generation)
-            .field(
-                "recent_manifest_digests",
-                &self.recent_manifest_digests.len(),
-            )
-            .field(
-                "confirmed_manifest_digests",
-                &self.confirmed_manifest_digests.len(),
-            )
-            .field("manifest_digest_spks", &self.manifest_digest_spks.len())
+            .field("manifest_bindings", &self.manifest_bindings.len())
             .field("mailbox_cursor", &self.mailbox_cursor)
             .field("pending_mailbox_ack", &self.pending_mailbox_ack)
             .field("next_grant_version", &self.next_grant_version)
@@ -102,7 +89,7 @@ impl fmt::Debug for SessionState {
             .field("party", &self.party)
             .field("handshake_id_len", &self.handshake_id.len())
             .field("known_by_peer", &self.known_by_peer)
-            .field("initiated_by_me", &self.initiated_by_me)
+            .field("role", &self.role)
             .field("initial_message_len", &self.initial_message.len())
             .field("others", &self.others)
             .field("me_root_pk_len", &self.me_root_pk.len())
@@ -127,6 +114,14 @@ impl fmt::Debug for EarlierSession {
         f.debug_struct("EarlierSession")
             .field("party", &self.party)
             .field("inbound_token_hash_len", &self.inbound_token_hash.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for PendingMutation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingMutation")
+            .field("operation", &self.operation)
             .finish_non_exhaustive()
     }
 }

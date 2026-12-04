@@ -28,8 +28,7 @@ impl Error {
         self.kind
     }
 
-    /// Whether the server definitively refused the request. Only this outcome permits rolling
-    /// back private prekeys or staged certificates prepared for publication.
+    /// Whether the relay refused this transmission. An earlier transmission may have committed.
     pub fn is_server_refusal(&self) -> bool {
         self.server_refusal
     }
@@ -84,6 +83,7 @@ impl Error {
                 | ErrorKind::InvalidResponse
                 | ErrorKind::SignInRequired
                 | ErrorKind::ClockSkew
+                | ErrorKind::LimitExceeded
         )
     }
 

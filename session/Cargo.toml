@@ -43,7 +43,7 @@ default = ["protox"]
 # Compile the .proto files with protox, so protoc is not needed.
 protox = ["dep:protox", "party/protox", "protocol/protox"]
 # Serialize the client's and the sessions' states, to keep them between runs.
-serde = ["dep:serde", "pq_identity/serde", "party/serde", "x3dh/serde"]
+serde = ["dep:serde", "protocol/serde", "pq_identity/serde", "party/serde", "x3dh/serde"]
 # The states as protobuf messages too, from proto/session.proto (package session.v3).
 prost = [
     "dep:prost-build",

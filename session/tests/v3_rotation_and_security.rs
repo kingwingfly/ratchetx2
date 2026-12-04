@@ -172,8 +172,8 @@ async fn provisional_receive_consumes_nothing_on_every_failure_mode() {
         .unwrap();
     let alt_cert = DelegationCert::from_body_and_signature(alt_body, alt_sig);
     let err = verify_sender_cert_offline(provisional(), alt_cert, None, 0, None)
-        .expect_err("cert_digest mismatch rejected as CertEquivocation");
-    assert_eq!(err.kind(), ErrorKind::CertEquivocation);
+        .expect_err("unauthenticated cert digest mismatch");
+    assert_eq!(err.kind(), ErrorKind::InvalidInitialMessage);
     assert_eq!(bob.current_opk_count(), 4);
 
     // 2c. Check 4 failure: revoked cert (`revoked_before_seq = 2` for `cert_seq = 1`).
@@ -626,13 +626,10 @@ async fn cert_expired_stale_cert_seq_recovery_and_vault_rollback() {
     // -------------------------------------------------------------------------
     // Part B: Vault rollback (`server_cert_seq > local_cert_seq` without pending_cert)!
     // -------------------------------------------------------------------------
-    let mut dave_v1 = env.published_client(dave_root(), 4).await;
+    let mut dave_v1 = env.client_from_root(dave_root());
     // Simulate another device / newer vault advancing the relay to `cert_seq = 2` (with
     // `manifest_seq = 2, generation = 2`) while `dave_v1` stays rolled back at `cert_seq = 1`.
-    let mut dave_other = env.client_from_root(dave_root());
-    // Bump `dave_other`'s local manifest_seq/generation past 1 so its `PublishV3(cert_seq=2)`
-    // advances cleanly past `dave_v1`'s initial publish (`manifest_seq=1, generation=1`).
-    let _ = dave_other.prepare_publish_v3(AUDIENCE, 4).unwrap();
+    let mut dave_other = env.published_client(dave_root(), 4).await;
     let dave_prep2 = dave_other.prepare_cert_rotation(Some(1)).unwrap();
     let dave_signed2 = dave_prep2.sign_with_root(dave_root()).unwrap();
     let dave_staged2 = dave_other
@@ -669,12 +666,28 @@ async fn cert_expired_stale_cert_seq_recovery_and_vault_rollback() {
     let dave_staged3 = dave_v1
         .stage_pending_cert_with_new_generation(AUDIENCE, dave_signed3, 0, false)
         .unwrap();
+    #[cfg(feature = "prost")]
+    let before_ack = session::proto::ClientState::from(dave_v1.state());
     let resp3 = transmit_publish_v3_with(&env.handshake, &dave_staged3.request)
         .await
         .unwrap();
     dave_v1.commit_pending_cert(dave_staged3, &resp3).unwrap();
     assert_eq!(dave_v1.active_cert_seq(), 3);
-    dave_v1.sync_batch_id_floor(2).unwrap();
+    assert_eq!(resp3.max_batch_id, 2);
+    #[cfg(feature = "prost")]
+    {
+        let mut lost = restore_client(&env, &before_ack);
+        assert!(matches!(
+            lost.reconcile_with_server(AUDIENCE).await.unwrap(),
+            ReconcileOutcome::PendingCertPromoted { cert_seq: 3 }
+        ));
+        let session::OwnerRequest::Refill(next) = lost.pending_request().unwrap().unwrap() else {
+            panic!()
+        };
+        assert_eq!(next.cert_seq, 3);
+        assert_eq!(next.expected_base.unwrap().max_batch_id, Some(2));
+        assert_eq!(next.batch.unwrap().batch_id, 3);
+    }
     let dave_refill = dave_v1.refill_prekeys_v3(AUDIENCE, 4).await.unwrap();
     assert_eq!(dave_refill.remaining_opks, 4);
     let _ = dave_v1
@@ -950,7 +963,7 @@ async fn fetch_and_verify_sender_cert_runs_cheap_checks_before_slh_dsa_and_propa
     let err = fetch_and_verify_sender_cert_v3(&scripted_corrupt, *prov_fresh, None, bob.clock())
         .await
         .expect_err("cheap Check 2 must run before SLH-DSA verify");
-    assert_eq!(err.kind(), ErrorKind::CertEquivocation);
+    assert_eq!(err.kind(), ErrorKind::InvalidInitialMessage);
 
     // 1b. Uncached peer + matching cert digest with expired `enqueued_at`:
     //     MUST fail cheap Check 4 (`CertExpired`) BEFORE SLH-DSA verify!
@@ -1021,7 +1034,7 @@ async fn fetch_and_verify_sender_cert_runs_cheap_checks_before_slh_dsa_and_propa
     let err = fetch_and_verify_sender_cert_v3(&scripted_rot, prov(), None, bob.clock())
         .await
         .expect_err("cheap Check 2 must run before SLH-DSA verify on both certs");
-    assert_eq!(err.kind(), ErrorKind::CertEquivocation);
+    assert_eq!(err.kind(), ErrorKind::InvalidInitialMessage);
 
     // 3. Follow-up `revoked_before_seq` validation & propagation when `cache_matches_seq == true`
     //    and Alice rotated (`resp.cert_seq = 2 > cert_seq_a = 1`):
@@ -1110,9 +1123,7 @@ async fn begin_accept_initial_rejects_manifest_digest_spk_id_mismatch() {
     // both manifest #1 and manifest #2 in `recent_manifest_digests` with `manifest_digest_spks`).
     let claim_1 = claim_peer_bundle_v3(
         &env.handshake,
-        AUDIENCE,
-        &bob.root_pk(),
-        None,
+        alice.claim_ticket(AUDIENCE, &bob.root_pk()).unwrap(),
         alice.clock(),
     )
     .await
@@ -1120,21 +1131,19 @@ async fn begin_accept_initial_rejects_manifest_digest_spk_id_mismatch() {
     bob.publish_v3(AUDIENCE, 4).await.unwrap();
     let claim_2 = claim_peer_bundle_v3(
         &env.handshake,
-        AUDIENCE,
-        &bob.root_pk(),
-        None,
+        alice.claim_ticket(AUDIENCE, &bob.root_pk()).unwrap(),
         alice.clock(),
     )
     .await
     .unwrap();
-    let cross_bundle = claim_1.bundle;
+    let cross_bundle = claim_1.bundle();
     let mut stored = session::proto::ClientState::from(bob.state());
     let binding = stored
-        .manifest_digest_spks
+        .manifest_bindings
         .iter_mut()
         .find(|b| b.digest == cross_bundle.raw().manifest_digest)
         .unwrap();
-    binding.spk_id = claim_2.bundle.raw().spk.spk_id.to_vec();
+    binding.spk_id = claim_2.bundle().raw().spk.spk_id.to_vec();
     let bob = session::Client::restore(
         env.handshake.clone(),
         session::ClientState::try_from(&stored).unwrap(),
@@ -1174,4 +1183,303 @@ async fn begin_accept_initial_rejects_manifest_digest_spk_id_mismatch() {
         .begin_accept_initial_v3(AUDIENCE, &wire)
         .expect_err("manifest_digest bound to SPK #2 must not accept decapsulation under SPK #1");
     assert_eq!(err.kind(), ErrorKind::DowngradeDetected);
+}
+
+#[tokio::test]
+async fn claim_ticket_preserves_inventory_on_runway_refusal_and_rechecks_live_pin() {
+    let env = TestEnv::new();
+    let mut alice = env.published_client(alice_root(), 2).await;
+    let mut bob = env.published_client(bob_root(), 2).await;
+    let ticket = alice.claim_ticket(AUDIENCE, &bob.root_pk()).unwrap();
+    let claimed = session::claim_peer_bundle_v3(&env.handshake, ticket, alice.clock())
+        .await
+        .unwrap();
+    let mut advanced = claimed.updated_pin().clone();
+    let revoke = bob
+        .rotate_cert_with_root(AUDIENCE, bob_root(), true)
+        .await
+        .unwrap();
+    advanced
+        .apply_live_cert(bob.active_cert(), revoke.revoked_before_seq)
+        .unwrap();
+    alice.upsert_peer_pin(advanced).unwrap();
+    let e = alice
+        .finish_prepare_initiate_v3(claimed, b"", env.mailbox.clone())
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::CertRevoked);
+    env.clock.advance(60 * DAY_MS);
+    alice.clock().observe(env.clock.now());
+    bob.clock().observe(env.clock.now());
+    let inventory = || bob.owner_state_request(AUDIENCE).unwrap();
+    let before = env.handshake.get_own_state_v3(inventory()).await.unwrap();
+    assert_eq!(
+        alice
+            .prepare_initiate_v3(AUDIENCE, &bob.root_pk(), b"", env.mailbox.clone())
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::CertRenewalRequired
+    );
+    assert_eq!(
+        env.handshake.get_own_state_v3(inventory()).await.unwrap(),
+        before
+    );
+}
+
+#[tokio::test]
+async fn pin_limit_preserves_opk_and_spk_replay_and_keeps_greetings_unacknowledged() {
+    let env = TestEnv::new();
+    let mut alice = env.published_client(alice_root(), 0).await;
+    let mut bob = env.published_client(bob_root(), 1).await;
+    for i in 0..session::MAX_PEER_PINS {
+        let mut pk = [0; 64];
+        pk[..8].copy_from_slice(&(i as u64).to_be_bytes());
+        bob.pin_peer_root_pk(pq_identity::RootPublicKey::from_bytes(pk))
+            .unwrap();
+    }
+    for payload in [b"opk".as_slice(), b"spk"] {
+        alice
+            .initiate_v3(AUDIENCE, &bob.root_pk(), payload, env.mailbox.clone())
+            .await
+            .unwrap();
+    }
+    let page = bob.list_initial_messages_v3(AUDIENCE, 0, 0).await.unwrap();
+    assert_eq!(page.messages.len(), 2);
+    for _ in 0..2 {
+        let batch = bob
+            .accept_listed_v3(AUDIENCE, &page, env.mailbox.clone())
+            .await;
+        assert!(batch.ack_ids.is_empty());
+        assert!(batch.accepted.is_empty());
+        assert_eq!(batch.transient_errors.len(), 2);
+        assert!(
+            batch
+                .transient_errors
+                .iter()
+                .all(|(_, _, e)| e.kind() == ErrorKind::LimitExceeded)
+        );
+        assert_eq!(bob.current_opk_count(), 1);
+    }
+}
+
+#[cfg(feature = "prost")]
+fn restore_client(env: &TestEnv, state: &session::proto::ClientState) -> common::TestClient {
+    Client::restore(
+        env.handshake.clone(),
+        session::ClientState::try_from(state).unwrap(),
+    )
+    .with_clock(env.clock.server_clock())
+}
+
+#[cfg(feature = "prost")]
+#[tokio::test]
+async fn restored_compromise_prepare_send_ack_and_websocket_hint_are_idempotent() {
+    let env = TestEnv::new();
+    let mut owner = env.published_client(alice_root(), 2).await;
+    let candidate = owner
+        .prepare_cert_rotation(None)
+        .unwrap()
+        .sign_with_root(alice_root())
+        .unwrap();
+    let prepared = owner.stage_pending_cert(AUDIENCE, candidate, true).unwrap();
+    let disk = session::proto::ClientState::from(owner.state());
+    let mut restored = restore_client(&env, &disk);
+    let session::OwnerRequest::Publish(retry) = restored.pending_request().unwrap().unwrap() else {
+        panic!()
+    };
+    assert!(retry.compromise_revoke);
+    assert_eq!(retry.operation_id, prepared.request.operation_id);
+    let receipt = env.handshake.publish_v3(*retry).await.unwrap();
+    let mut wrong = receipt.clone();
+    wrong.revoked_before_seq = 0;
+    assert_eq!(
+        restored.apply_mutation_receipt(&wrong).unwrap_err().kind(),
+        ErrorKind::InvalidResponse
+    );
+    assert!(restored.has_pending_cert());
+    assert_eq!(restored.active_cert_seq(), 1);
+    let mut lost = restore_client(&env, &disk);
+    assert!(matches!(
+        lost.reconcile_with_server(AUDIENCE).await.unwrap(),
+        ReconcileOutcome::PendingCertPromoted { cert_seq: 2 }
+    ));
+    assert!(!lost.apply_mutation_receipt(&receipt).unwrap());
+    assert!(!lost.expiry_requires_rotation(1));
+    assert!(lost.expiry_requires_rotation(2));
+    assert_eq!(lost.notify_key_gen(), receipt.notify_key_gen);
+    assert!(restored.apply_mutation_receipt(&receipt).unwrap());
+    let after = restore_client(&env, &session::proto::ClientState::from(restored.state()));
+    assert!(after.pending_mutation().is_none());
+    assert_eq!(after.active_cert_seq(), 2);
+    let state = env
+        .handshake
+        .get_own_state_v3(after.owner_state_request(AUDIENCE).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(state.revoked_before_seq, 2);
+}
+
+#[cfg(feature = "prost")]
+#[tokio::test]
+async fn restored_refill_receipt_survives_exhaustion_and_preserves_delayed_private_leaves() {
+    let env = TestEnv::new();
+    let mut owner = env.published_client(alice_root(), 0).await;
+    let prepared = owner.prepare_refill_v3(AUDIENCE, 2).unwrap();
+    let disk = session::proto::ClientState::from(owner.state());
+    let receipt = owner.transmit_refill_v3(&prepared.request).await.unwrap();
+    for _ in 0..2 {
+        env.handshake
+            .claim_bundle_v3(ClaimBundleV3Request {
+                account_id: owner.account_id().as_bytes().to_vec().into(),
+                known_cert_seq: 1,
+            })
+            .await
+            .unwrap();
+    }
+    let mut restored = restore_client(&env, &disk);
+    let snapshot = env
+        .handshake
+        .get_own_state_v3(restored.owner_state_request(AUDIENCE).unwrap())
+        .await
+        .unwrap();
+    assert!(snapshot.batches.is_empty());
+    assert_eq!(snapshot.receipt.as_ref(), Some(&receipt));
+    restored
+        .apply_owner_snapshot(&restored.owner_state_request(AUDIENCE).unwrap(), &snapshot)
+        .unwrap();
+    assert_eq!(restored.current_opk_count(), 2);
+    assert!(restored.pending_mutation().is_none());
+    assert!(!restored.apply_mutation_receipt(&receipt).unwrap());
+    let next = restored.refill_prekeys_v3(AUDIENCE, 1).await.unwrap();
+    assert_eq!(next.max_batch_id, receipt.max_batch_id + 1);
+}
+
+#[cfg(feature = "prost")]
+#[tokio::test]
+async fn idle_rollback_and_missing_claimable_seed_require_empty_fresh_generation() {
+    let env = TestEnv::new();
+    let mut newer = env.published_client(alice_root(), 3).await;
+    let disk = session::proto::ClientState::from(newer.state());
+    newer.refill_prekeys_v3(AUDIENCE, 2).await.unwrap();
+    let mut rollback = restore_client(&env, &disk);
+    assert!(rollback.pending_mutation().is_none());
+    // A competing write moved the batch watermark without changing the cert or SPK.
+    rollback.reconcile_with_server(AUDIENCE).await.unwrap();
+    let Some(session::OwnerRequest::Publish(install)) = rollback.pending_request().unwrap() else {
+        panic!()
+    };
+    assert_eq!(install.expected_base.unwrap().max_batch_id, Some(2));
+    assert_eq!(install.manifest.as_ref().unwrap().generation, 2);
+    assert!(
+        matches!(&install.spk_update,Some(protocol::handshake_v3::SpkUpdate::Install(i)) if i.initial_opk_batch.is_none())
+    );
+    let old_key = newer.state().notify_key_gen();
+    let recovery = rollback.resume_mutation().await.unwrap().unwrap();
+    assert!(recovery.notify_key_gen > old_key);
+    assert_eq!(recovery.max_batch_id, 2);
+    assert_eq!(
+        rollback
+            .refill_prekeys_v3(AUDIENCE, 2)
+            .await
+            .unwrap()
+            .max_batch_id,
+        3
+    );
+    let mut partial = session::proto::ClientState::from(rollback.state());
+    let generation = partial
+        .prekeys
+        .as_mut()
+        .unwrap()
+        .generations
+        .last_mut()
+        .unwrap();
+    generation.any_opk_consumed = Some(true);
+    generation.opk_batches[0].remaining_opks.pop();
+    let mut missing = restore_client(&env, &partial);
+    missing.reconcile_with_server(AUDIENCE).await.unwrap();
+    assert!(
+        matches!(missing.pending_request().unwrap(),Some(session::OwnerRequest::Publish(r)) if r.manifest.as_ref().unwrap().generation==3)
+    );
+}
+
+#[cfg(feature = "prost")]
+#[tokio::test]
+async fn displaced_compromise_intent_rebases_the_candidate_after_a_competing_refill() {
+    let env = TestEnv::new();
+    let mut owner = env.published_client(alice_root(), 1).await;
+    let mut writer = restore_client(&env, &session::proto::ClientState::from(owner.state()));
+    let candidate = owner
+        .prepare_cert_rotation(None)
+        .unwrap()
+        .sign_with_root(alice_root())
+        .unwrap();
+    let cert_digest = candidate.cert().cert_digest();
+    let original = owner.stage_pending_cert(AUDIENCE, candidate, true).unwrap();
+    writer.refill_prekeys_v3(AUDIENCE, 1).await.unwrap();
+    assert_eq!(
+        owner
+            .transmit_publish_v3(&original.request)
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::StaleVersion
+    );
+    let mut recovered = restore_client(&env, &session::proto::ClientState::from(owner.state()));
+    recovered.reconcile_with_server(AUDIENCE).await.unwrap();
+    let session::OwnerRequest::Publish(rebased) = recovered.pending_request().unwrap().unwrap()
+    else {
+        panic!()
+    };
+    assert!(rebased.compromise_revoke);
+    assert_ne!(rebased.operation_id, original.request.operation_id);
+    assert_eq!(rebased.expected_base.unwrap().max_batch_id, Some(2));
+    assert_eq!(recovered.pending_cert().unwrap().cert_digest(), cert_digest);
+    assert!(
+        matches!(&rebased.spk_update, Some(protocol::handshake_v3::SpkUpdate::Install(i)) if i.initial_opk_batch.is_none())
+    );
+    let mut reopened = restore_client(&env, &session::proto::ClientState::from(recovered.state()));
+    let receipt = reopened.resume_mutation().await.unwrap().unwrap();
+    assert_eq!(receipt.revoked_before_seq, 2);
+}
+
+#[cfg(feature = "prost")]
+#[tokio::test]
+async fn notify_rollback_repairs_the_credential_without_replacing_covered_inventory() {
+    use protocol::handshake_v3::{SpkUpdate, notify_key_commitment};
+    let env = TestEnv::new();
+    let owner = env.published_client(alice_root(), 2).await;
+    let mut disk = session::proto::ClientState::from(owner.state());
+    disk.notify_key[0] ^= 1;
+    disk.notify_key_gen = 0;
+    let mut rollback = restore_client(&env, &disk);
+    rollback.reconcile_with_server(AUDIENCE).await.unwrap();
+    let session::OwnerRequest::Publish(update) = rollback.pending_request().unwrap().unwrap()
+    else {
+        panic!()
+    };
+    assert!(matches!(update.spk_update, Some(SpkUpdate::Resign(_))));
+    let fresh = notify_key_commitment(&update.notify_key);
+    let receipt = rollback.resume_mutation().await.unwrap().unwrap();
+    let snapshot = env
+        .handshake
+        .get_own_state_v3(rollback.owner_state_request(AUDIENCE).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(receipt.notify_key_gen, 2);
+    assert_eq!(snapshot.notify_key_commitment.as_ref(), fresh);
+    assert_eq!(snapshot.spk_id.as_ref(), owner.current_spk_id().unwrap());
+    assert_eq!(snapshot.batches[0].remaining_leaves, 3);
+}
+
+#[cfg(feature = "prost")]
+#[tokio::test]
+async fn idle_refill_stale_version_repairs_and_refills_at_the_authoritative_watermark() {
+    let env = TestEnv::new();
+    let mut writer = env.published_client(alice_root(), 2).await;
+    let mut older = restore_client(&env, &session::proto::ClientState::from(writer.state()));
+    writer.refill_prekeys_v3(AUDIENCE, 1).await.unwrap();
+    let receipt = older.refill_prekeys_v3(AUDIENCE, 2).await.unwrap();
+    assert_eq!(receipt.max_batch_id, 3);
+    assert_eq!(receipt.batch.unwrap().generation, 2);
+    assert!(older.pending_mutation().is_none());
 }

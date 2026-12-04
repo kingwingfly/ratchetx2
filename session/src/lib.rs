@@ -8,8 +8,10 @@
 pub mod attachment;
 mod clock;
 pub mod error;
+mod owner;
 #[cfg(feature = "prost")]
 pub mod proto;
+pub use owner::*;
 pub mod rotation;
 mod safety;
 #[cfg(feature = "serde")]
@@ -101,13 +103,24 @@ const CLIENT_MESSAGE_ID_DOMAIN: &[u8] = b"session.v3/client-message-id\0";
 /// Framing overhead added by `party::Party::encrypt`: `nonce[32] + GCM tag[16] + HMAC-SHA512[64]`.
 const PARTY_AEAD_OVERHEAD: usize = 32 + 16 + 64;
 
-/// Saved FIFO slot, digest, and optional `(spk_id, confirmed)` binding evicted while staging a
-/// manifest digest so rollback restores exact prior state.
-pub(crate) type EvictedManifestDigest = (
-    usize,
-    [u8; MANIFEST_DIGEST_LENGTH],
-    Option<(PrekeyId, bool)>,
-);
+/// A signed manifest and the only SPK it authorizes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ManifestBinding {
+    #[cfg_attr(feature = "serde", serde(with = "serde_helpers::bytes_64"))]
+    digest: [u8; MANIFEST_DIGEST_LENGTH],
+    #[cfg_attr(feature = "serde", serde(with = "serde_helpers::bytes_64"))]
+    spk_id: PrekeyId,
+    status: ManifestStatus,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+enum ManifestStatus {
+    Staged,
+    Confirmed,
+}
+
+pub(crate) type EvictedManifestDigest = (usize, ManifestBinding);
 
 /// Lock-free attachment upload initiation (equivalent to [`Client::start_upload`] without
 /// borrowing [`Client`]).
@@ -528,6 +541,7 @@ fn merge_pending_grants(
 /// [`Client::from_initial_cert`] when root signing happens off-thread in the browser `slh_signer`
 /// Web Worker, or [`Client::restore`] to resume from persisted [`ClientState`].
 pub struct Client<H> {
+    live_batch_ids: Option<(protocol::handshake_v3::OwnerBase, Vec<u64>)>,
     pub(crate) handshake: H,
     pub(crate) state: ClientState,
     pub(crate) root_pk: RootPublicKey,
@@ -560,9 +574,9 @@ pub struct ClientState {
     #[cfg_attr(feature = "serde", serde(with = "serde_helpers::op_secret_key"))]
     pub(crate) active_op_key: OpSecretKey,
     pub(crate) active_cert: DelegationCert,
-    #[cfg_attr(feature = "serde", serde(with = "serde_helpers::opt_op_secret_key"))]
-    pub(crate) pending_op_key: Option<OpSecretKey>,
-    pub(crate) pending_cert: Option<DelegationCert>,
+    pub(crate) pending_mutation: Option<PendingMutation>,
+    pub(crate) relay_cert_seq: u64,
+    pub(crate) max_batch_id: Option<u64>,
     /// Stable private 32-byte peer-slot key (NEVER derived from rotating `op_sk`).
     #[cfg_attr(feature = "serde", serde(with = "serde_helpers::zeroizing_32"))]
     pub(crate) peer_slot_key: Zeroizing<[u8; PEER_SLOT_KEY_LENGTH]>,
@@ -571,36 +585,14 @@ pub struct ClientState {
     pub(crate) notify_key: Zeroizing<[u8; NOTIFY_KEY_LENGTH]>,
     /// Monotonic generation of `notify_key` confirmed by the relay (`0` before first publish).
     pub(crate) notify_key_gen: u64,
-    /// Staged fresh `notify_key` awaiting `PublishV3` confirmation or reconciliation.
-    #[cfg_attr(feature = "serde", serde(with = "serde_helpers::opt_zeroizing_32"))]
-    pub(crate) pending_notify_key: Option<Zeroizing<[u8; NOTIFY_KEY_LENGTH]>>,
     /// Bob's local `ML-KEM-1024` prekey generations and RFC 9162 OPK batches.
     pub(crate) prekeys: LocalPrekeys,
     pub(crate) last_timestamp: u64,
-    /// Whether an SPK-installing `PublishV3` is in flight / unreconciled.
-    pub(crate) publishing: bool,
     /// Strictly increasing `CapabilityManifestV3.manifest_seq`.
     pub(crate) manifest_seq: u64,
     /// Strictly increasing SPK `generation` counter (decoupled from `cert_seq`).
     pub(crate) prekey_generation: u64,
-    /// 64-byte `SHA-512` digests of recent locally signed `CapabilityManifestV3`s.
-    #[cfg_attr(
-        feature = "serde",
-        serde(serialize_with = "serde_helpers::serialize_vec_bytes_64")
-    )]
-    pub(crate) recent_manifest_digests: Vec<[u8; MANIFEST_DIGEST_LENGTH]>,
-    /// 64-byte `SHA-512` digests of manifests confirmed stored on the relay.
-    #[cfg_attr(
-        feature = "serde",
-        serde(serialize_with = "serde_helpers::serialize_vec_bytes_64")
-    )]
-    pub(crate) confirmed_manifest_digests: Vec<[u8; MANIFEST_DIGEST_LENGTH]>,
-    /// Mapping from retained manifest digest to `(spk_id, confirmed)`.
-    #[cfg_attr(
-        feature = "serde",
-        serde(serialize_with = "serialize_manifest_digest_spks")
-    )]
-    pub(crate) manifest_digest_spks: BTreeMap<[u8; MANIFEST_DIGEST_LENGTH], (PrekeyId, bool)>,
+    manifest_bindings: Vec<ManifestBinding>,
     /// Unified mailbox high-water sequence number last committed locally.
     pub(crate) mailbox_cursor: u64,
     /// Unified mailbox sequence number committed locally awaiting server prefix ACK (`0` if none).
@@ -628,18 +620,21 @@ impl fmt::Debug for ClientState {
         f.debug_struct("ClientState")
             .field("root_pk", &self.root_pk)
             .field("active_cert", &self.active_cert)
-            .field("has_pending_cert", &self.pending_cert.is_some())
+            .field("has_pending_cert", &self.pending_cert().is_some())
             .field("notify_key_gen", &self.notify_key_gen)
-            .field("has_pending_notify_key", &self.pending_notify_key.is_some())
+            .field(
+                "has_pending_notify_key",
+                &self
+                    .pending_mutation
+                    .as_ref()
+                    .is_some_and(|p| p.publish().is_some()),
+            )
             .field("prekeys", &self.prekeys)
             .field("last_timestamp", &self.last_timestamp)
-            .field("publishing", &self.publishing)
+            .field("pending_mutation", &self.pending_mutation.is_some())
             .field("manifest_seq", &self.manifest_seq)
             .field("prekey_generation", &self.prekey_generation)
-            .field(
-                "recent_manifest_digests",
-                &self.recent_manifest_digests.len(),
-            )
+            .field("recent_manifest_digests", &self.manifest_bindings.len())
             .field("mailbox_cursor", &self.mailbox_cursor)
             .field("pending_mailbox_ack", &self.pending_mailbox_ack)
             .field("next_grant_version", &self.next_grant_version)
@@ -670,20 +665,19 @@ impl ClientState {
             root_pk,
             active_op_key,
             active_cert,
-            pending_op_key: None,
-            pending_cert: None,
+            pending_mutation: None,
+            relay_cert_seq: 0,
+            max_batch_id: None,
             peer_slot_key,
             notify_key: Zeroizing::new([0u8; NOTIFY_KEY_LENGTH]),
             notify_key_gen: 0,
-            pending_notify_key: None,
+
             prekeys: LocalPrekeys::new(),
             last_timestamp: 0,
-            publishing: false,
+
             manifest_seq: 0,
             prekey_generation: 0,
-            recent_manifest_digests: Vec::new(),
-            confirmed_manifest_digests: Vec::new(),
-            manifest_digest_spks: BTreeMap::new(),
+            manifest_bindings: Vec::new(),
             mailbox_cursor: 0,
             pending_mailbox_ack: 0,
             next_grant_version: 1,
@@ -715,17 +709,18 @@ impl ClientState {
     /// Pending [`DelegationCert`] staged during an in-flight rotation, if any.
     #[must_use]
     pub fn pending_cert(&self) -> Option<&DelegationCert> {
-        self.pending_cert.as_ref()
+        self.pending_mutation
+            .as_ref()
+            .and_then(PendingMutation::candidate)
+            .map(|c| &c.cert)
     }
 
     /// Highest `cert_seq` present locally across `{active_cert, pending_cert}`.
     #[must_use]
     pub fn highest_local_cert_seq(&self) -> u64 {
-        self.active_cert.cert_seq().max(
-            self.pending_cert
-                .as_ref()
-                .map_or(0, DelegationCert::cert_seq),
-        )
+        self.active_cert
+            .cert_seq()
+            .max(self.pending_cert().map_or(0, DelegationCert::cert_seq))
     }
 
     /// Confirmed generation counter of `notify_key` (`0` before first `PublishV3` commits).
@@ -807,208 +802,98 @@ impl ClientState {
         Ok(())
     }
 
-    fn is_digest_for_retained_spk(&self, digest: &[u8; MANIFEST_DIGEST_LENGTH]) -> bool {
-        self.manifest_digest_spks
-            .get(digest)
-            .is_some_and(|&(spk_id, confirmed)| confirmed && self.prekeys.contains_spk_id(&spk_id))
-    }
-
-    fn is_unconfirmed_digest_for_retained_spk(
-        &self,
-        digest: &[u8; MANIFEST_DIGEST_LENGTH],
-    ) -> bool {
-        self.manifest_digest_spks
-            .get(digest)
-            .is_some_and(|&(spk_id, confirmed)| !confirmed && self.prekeys.contains_spk_id(&spk_id))
-    }
-
-    /// Whether recording another manifest digest can fit within [`MAX_RETAINED_MANIFEST_DIGESTS`]
-    /// without evicting any digest listed in `preserve`.
-    #[must_use]
-    pub fn has_spare_manifest_digest_slot(
-        &self,
-        preserve: &[[u8; MANIFEST_DIGEST_LENGTH]],
-    ) -> bool {
-        let preserved_in_recent = self
-            .recent_manifest_digests
+    /// Whether a publish can preserve the supplied in-flight messages' manifest references.
+    pub fn has_spare_manifest_digest_slot(&self, preserve: &[[u8; 64]]) -> bool {
+        self.manifest_bindings
             .iter()
-            .filter(|d| preserve.contains(d))
+            .filter(|b| preserve.contains(&b.digest))
+            .count()
+            < MAX_RETAINED_MANIFEST_DIGESTS
+    }
+    fn eviction_index(&self, preserve: &[[u8; 64]], hard: bool) -> Option<usize> {
+        let bindings = &self.manifest_bindings[..self.manifest_bindings.len().saturating_sub(1)];
+        let unconfirmed = bindings
+            .iter()
+            .filter(|b| {
+                b.status == ManifestStatus::Staged && self.prekeys.contains_spk_id(&b.spk_id)
+            })
             .count();
-        preserved_in_recent < MAX_RETAINED_MANIFEST_DIGESTS
-    }
-
-    pub(crate) fn record_confirmed_manifest_digest(
-        &mut self,
-        digest: [u8; MANIFEST_DIGEST_LENGTH],
-        spk_id: Option<PrekeyId>,
-    ) {
-        if let Some(pos) = self
-            .confirmed_manifest_digests
+        bindings
             .iter()
-            .position(|d| *d == digest)
-        {
-            self.confirmed_manifest_digests.remove(pos);
-        }
-        self.confirmed_manifest_digests.push(digest);
-        while self.confirmed_manifest_digests.len() > MAX_RECENT_MANIFEST_DIGESTS {
-            self.confirmed_manifest_digests.remove(0);
-        }
-        if let Some(spk) = spk_id {
-            self.manifest_digest_spks.insert(digest, (spk, true));
-        } else if let Some(entry) = self.manifest_digest_spks.get_mut(&digest) {
-            entry.1 = true;
-        }
-        if !self.recent_manifest_digests.contains(&digest) {
-            self.recent_manifest_digests.push(digest);
-            while self.recent_manifest_digests.len() > MAX_STORED_MANIFEST_DIGESTS {
-                let evict_idx = self.evict_excess_manifest_digest_idx(&[]);
-                let removed = self.recent_manifest_digests.remove(evict_idx);
-                self.manifest_digest_spks.remove(&removed);
-            }
-        }
+            .enumerate()
+            .filter(|(_, b)| !preserve.contains(&b.digest))
+            .filter_map(|(i, b)| {
+                let retained = self.prekeys.contains_spk_id(&b.spk_id);
+                let priority = match (retained, b.status) {
+                    (false, ManifestStatus::Staged) => 0,
+                    (false, ManifestStatus::Confirmed) => 1,
+                    (true, ManifestStatus::Staged)
+                        if hard || unconfirmed >= MAX_UNCONFIRMED_RETAINED_SPK_DIGESTS =>
+                    {
+                        2
+                    }
+                    _ if hard => 3,
+                    _ => return None,
+                };
+                Some((priority, i))
+            })
+            .min()
+            .map(|(_, i)| i)
     }
-
-    fn evict_excess_manifest_digest_idx(&self, preserve: &[[u8; MANIFEST_DIGEST_LENGTH]]) -> usize {
-        let candidate_end = self.recent_manifest_digests.len().saturating_sub(1);
-        let candidates = &self.recent_manifest_digests[..candidate_end];
-        candidates
-            .iter()
-            .position(|d| {
-                !preserve.contains(d)
-                    && !self.is_digest_for_retained_spk(d)
-                    && !self.is_unconfirmed_digest_for_retained_spk(d)
-                    && !self.confirmed_manifest_digests.contains(d)
-            })
-            .or_else(|| {
-                candidates.iter().position(|d| {
-                    !preserve.contains(d)
-                        && !self.is_digest_for_retained_spk(d)
-                        && !self.is_unconfirmed_digest_for_retained_spk(d)
-                })
-            })
-            .or_else(|| {
-                candidates.iter().position(|d| {
-                    !preserve.contains(d) && self.is_unconfirmed_digest_for_retained_spk(d)
-                })
-            })
-            .or_else(|| {
-                candidates.iter().position(|d| {
-                    !preserve.contains(d) && !self.confirmed_manifest_digests.contains(d)
-                })
-            })
-            .or_else(|| candidates.iter().position(|d| !preserve.contains(d)))
-            .unwrap_or(0)
-    }
-
-    pub(crate) fn stage_manifest_digest(
+    fn stage_manifest_digest(
         &mut self,
-        digest: [u8; MANIFEST_DIGEST_LENGTH],
-        spk_id: Option<PrekeyId>,
-        preserve: &[[u8; MANIFEST_DIGEST_LENGTH]],
+        digest: [u8; 64],
+        spk_id: PrekeyId,
+        preserve: &[[u8; 64]],
     ) -> Vec<EvictedManifestDigest> {
-        if let Some(pos) = self
-            .recent_manifest_digests
-            .iter()
-            .position(|d| *d == digest)
-        {
-            self.recent_manifest_digests.remove(pos);
+        if self.manifest_bindings.iter().any(|b| b.digest == digest) {
+            return Vec::new();
         }
-        self.recent_manifest_digests.push(digest);
-        if let Some(spk) = spk_id {
-            self.manifest_digest_spks
-                .entry(digest)
-                .or_insert((spk, false));
+        self.manifest_bindings.push(ManifestBinding {
+            digest,
+            spk_id,
+            status: ManifestStatus::Staged,
+        });
+        if self.manifest_bindings.len() > MAX_STORED_MANIFEST_DIGESTS {
+            let i = self.eviction_index(preserve, true).unwrap_or(0);
+            return vec![(i, self.manifest_bindings.remove(i))];
         }
-        let mut evicted = Vec::new();
-        while self.recent_manifest_digests.len() > MAX_STORED_MANIFEST_DIGESTS {
-            let evict_idx = self.evict_excess_manifest_digest_idx(preserve);
-            let removed = self.recent_manifest_digests.remove(evict_idx);
-            let removed_spk = self.manifest_digest_spks.remove(&removed);
-            evicted.push((evict_idx, removed, removed_spk));
-        }
-        evicted
+        Vec::new()
     }
-
-    pub(crate) fn prune_manifest_digests_preserving(
-        &mut self,
-        preserve: &[[u8; MANIFEST_DIGEST_LENGTH]],
-    ) {
-        loop {
-            let candidate_end = self.recent_manifest_digests.len().saturating_sub(1);
-            let non_preserved_count = self
-                .recent_manifest_digests
-                .iter()
-                .filter(|d| !preserve.contains(d))
-                .count();
-            if non_preserved_count <= MAX_RECENT_MANIFEST_DIGESTS {
-                break;
-            }
-            let unconfirmed_spk_count = self
-                .recent_manifest_digests
-                .iter()
-                .filter(|d| !preserve.contains(d) && self.is_unconfirmed_digest_for_retained_spk(d))
-                .count();
-            let Some(evict_idx) = self.recent_manifest_digests[..candidate_end]
-                .iter()
-                .position(|d| {
-                    !preserve.contains(d)
-                        && !self.is_digest_for_retained_spk(d)
-                        && !self.is_unconfirmed_digest_for_retained_spk(d)
-                        && !self.confirmed_manifest_digests.contains(d)
-                })
-                .or_else(|| {
-                    self.recent_manifest_digests[..candidate_end]
-                        .iter()
-                        .position(|d| {
-                            !preserve.contains(d)
-                                && !self.is_digest_for_retained_spk(d)
-                                && !self.is_unconfirmed_digest_for_retained_spk(d)
-                        })
-                })
-                .or_else(|| {
-                    (unconfirmed_spk_count > MAX_UNCONFIRMED_RETAINED_SPK_DIGESTS).then(|| {
-                        self.recent_manifest_digests[..candidate_end]
-                            .iter()
-                            .position(|d| {
-                                !preserve.contains(d)
-                                    && self.is_unconfirmed_digest_for_retained_spk(d)
-                            })
-                    })?
-                })
-            else {
+    fn record_confirmed_manifest_digest(&mut self, digest: [u8; 64], spk_id: PrekeyId) {
+        self.stage_manifest_digest(digest, spk_id, &[]);
+        if let Some(binding) = self
+            .manifest_bindings
+            .iter_mut()
+            .find(|b| b.digest == digest)
+        {
+            binding.status = ManifestStatus::Confirmed;
+        }
+    }
+    fn prune_manifest_digests_preserving(&mut self, preserve: &[[u8; 64]]) {
+        while self
+            .manifest_bindings
+            .iter()
+            .filter(|b| !preserve.contains(&b.digest))
+            .count()
+            > MAX_RECENT_MANIFEST_DIGESTS
+            || self.manifest_bindings.len() > MAX_RETAINED_MANIFEST_DIGESTS
+        {
+            let Some(i) = self.eviction_index(
+                preserve,
+                self.manifest_bindings.len() > MAX_RETAINED_MANIFEST_DIGESTS,
+            ) else {
                 break;
             };
-            let removed = self.recent_manifest_digests.remove(evict_idx);
-            self.manifest_digest_spks.remove(&removed);
-        }
-        while self.recent_manifest_digests.len() > MAX_RETAINED_MANIFEST_DIGESTS {
-            let evict_idx = self.evict_excess_manifest_digest_idx(preserve);
-            let removed = self.recent_manifest_digests.remove(evict_idx);
-            self.manifest_digest_spks.remove(&removed);
+            self.manifest_bindings.remove(i);
         }
     }
-
-    pub(crate) fn rollback_manifest_digest(
-        &mut self,
-        added: [u8; MANIFEST_DIGEST_LENGTH],
-        evicted: &[EvictedManifestDigest],
-    ) {
-        if self.recent_manifest_digests.last() == Some(&added) {
-            self.recent_manifest_digests.pop();
-            if !self.recent_manifest_digests.contains(&added) {
-                self.manifest_digest_spks.remove(&added);
-            }
-        }
-        for &(pos, restored, restored_spk) in evicted.iter().rev() {
-            if self.recent_manifest_digests.len() < MAX_STORED_MANIFEST_DIGESTS
-                && !self.recent_manifest_digests.contains(&restored)
-            {
-                let idx = pos.min(self.recent_manifest_digests.len());
-                self.recent_manifest_digests.insert(idx, restored);
-                if let Some(spk_entry) = restored_spk {
-                    self.manifest_digest_spks.insert(restored, spk_entry);
-                }
-            }
+    fn rollback_manifest_digest(&mut self, added: [u8; 64], evicted: &[EvictedManifestDigest]) {
+        self.manifest_bindings
+            .retain(|b| b.digest != added || b.status == ManifestStatus::Confirmed);
+        for &(i, b) in evicted.iter().rev() {
+            self.manifest_bindings
+                .insert(i.min(self.manifest_bindings.len()), b);
         }
     }
 
@@ -1022,19 +907,13 @@ impl ClientState {
         if self.active_cert.op_pk_bytes() != self.active_op_key.public_key().as_bytes() {
             return Err(ErrorKind::MalformedState.into());
         }
-        if self.pending_op_key.is_some() != self.pending_cert.is_some() {
-            return Err(ErrorKind::MalformedState.into());
+        if let Some(p) = &self.pending_mutation {
+            p.validate(self)?;
         }
-        if let (Some(pending_key), Some(pending_cert)) = (&self.pending_op_key, &self.pending_cert)
+        if self.relay_cert_seq > MAX_SAFE_INTEGER
+            || self.max_batch_id.is_some_and(|b| b > MAX_SAFE_INTEGER)
         {
-            pending_cert
-                .validate_cheap(Some(&account_id), Some(&self.root_pk))
-                .map_err(|_| Error::from(ErrorKind::MalformedState))?;
-            if pending_cert.op_pk_bytes() != pending_key.public_key().as_bytes()
-                || pending_cert.cert_seq() <= self.active_cert.cert_seq()
-            {
-                return Err(ErrorKind::MalformedState.into());
-            }
+            return Err(ErrorKind::MalformedState.into());
         }
         if self.last_timestamp > MAX_SAFE_INTEGER
             || self.manifest_seq > MAX_SAFE_INTEGER
@@ -1045,14 +924,16 @@ impl ClientState {
             || self.pending_mailbox_ack > self.mailbox_cursor
             || self.next_grant_version == 0
             || self.next_grant_version > MAX_SAFE_INTEGER
-            || self.recent_manifest_digests.len() > MAX_STORED_MANIFEST_DIGESTS
-            || self.confirmed_manifest_digests.len() > MAX_RECENT_MANIFEST_DIGESTS
-            || self.manifest_digest_spks.len() > MAX_STORED_MANIFEST_DIGESTS
-            || self
-                .manifest_digest_spks
-                .keys()
-                .any(|d| !self.recent_manifest_digests.contains(d))
-            || (self.manifest_seq > 0 && self.recent_manifest_digests.is_empty())
+            || self.manifest_bindings.len() > MAX_STORED_MANIFEST_DIGESTS
+            || self.manifest_bindings.iter().enumerate().any(|(i, b)| {
+                self.manifest_bindings[..i]
+                    .iter()
+                    .any(|p| p.digest == b.digest)
+            })
+            || (self.manifest_seq > 0
+                && self.relay_cert_seq == self.active_cert.cert_seq()
+                && self.max_batch_id.is_some()
+                && self.manifest_bindings.is_empty())
             || self.peer_pins.len() > MAX_PEER_PINS
             || self.processed_initial_digests.len() > MAX_PROCESSED_INITIAL_DIGESTS
         {
@@ -1076,33 +957,6 @@ impl ClientState {
         }
         Ok(())
     }
-}
-
-#[cfg(feature = "serde")]
-#[derive(serde::Serialize, serde::Deserialize)]
-struct ManifestDigestSpkWire {
-    #[serde(with = "serde_helpers::bytes_64")]
-    digest: [u8; MANIFEST_DIGEST_LENGTH],
-    #[serde(with = "serde_helpers::bytes_64")]
-    spk_id: PrekeyId,
-    confirmed: bool,
-}
-
-#[cfg(feature = "serde")]
-fn serialize_manifest_digest_spks<S: serde::Serializer>(
-    map: &BTreeMap<[u8; MANIFEST_DIGEST_LENGTH], (PrekeyId, bool)>,
-    serializer: S,
-) -> core::result::Result<S::Ok, S::Error> {
-    use serde::ser::SerializeSeq as _;
-    let mut seq = serializer.serialize_seq(Some(map.len()))?;
-    for (&digest, &(spk_id, confirmed)) in map {
-        seq.serialize_element(&ManifestDigestSpkWire {
-            digest,
-            spk_id,
-            confirmed,
-        })?;
-    }
-    seq.end()
 }
 
 #[cfg(feature = "serde")]
@@ -1139,33 +993,22 @@ struct RawClientState {
     #[serde(with = "serde_helpers::op_secret_key")]
     active_op_key: OpSecretKey,
     active_cert: DelegationCert,
-    #[serde(with = "serde_helpers::opt_op_secret_key")]
-    pending_op_key: Option<OpSecretKey>,
-    pending_cert: Option<DelegationCert>,
+    pending_mutation: Option<PendingMutation>,
+    relay_cert_seq: u64,
+    max_batch_id: Option<u64>,
     #[serde(with = "serde_helpers::zeroizing_32")]
     peer_slot_key: Zeroizing<[u8; PEER_SLOT_KEY_LENGTH]>,
     #[serde(with = "serde_helpers::zeroizing_32")]
     notify_key: Zeroizing<[u8; NOTIFY_KEY_LENGTH]>,
     notify_key_gen: u64,
-    #[serde(with = "serde_helpers::opt_zeroizing_32")]
-    pending_notify_key: Option<Zeroizing<[u8; NOTIFY_KEY_LENGTH]>>,
     prekeys: LocalPrekeys,
     last_timestamp: u64,
-    publishing: bool,
     manifest_seq: u64,
     prekey_generation: u64,
     #[serde(
-        deserialize_with = "serde_helpers::deserialize_bounded_vec_bytes_64::<_, MAX_STORED_MANIFEST_DIGESTS>"
-    )]
-    recent_manifest_digests: Vec<[u8; MANIFEST_DIGEST_LENGTH]>,
-    #[serde(
-        deserialize_with = "serde_helpers::deserialize_bounded_vec_bytes_64::<_, MAX_RECENT_MANIFEST_DIGESTS>"
-    )]
-    confirmed_manifest_digests: Vec<[u8; MANIFEST_DIGEST_LENGTH]>,
-    #[serde(
         deserialize_with = "serde_helpers::deserialize_bounded_vec::<_, _, MAX_STORED_MANIFEST_DIGESTS>"
     )]
-    manifest_digest_spks: Vec<ManifestDigestSpkWire>,
+    manifest_bindings: Vec<ManifestBinding>,
     mailbox_cursor: u64,
     pending_mailbox_ack: u64,
     next_grant_version: u64,
@@ -1182,15 +1025,6 @@ impl TryFrom<RawClientState> for ClientState {
     type Error = Error;
 
     fn try_from(raw: RawClientState) -> Result<Self> {
-        let mut manifest_digest_spks = BTreeMap::new();
-        for entry in raw.manifest_digest_spks {
-            if manifest_digest_spks
-                .insert(entry.digest, (entry.spk_id, entry.confirmed))
-                .is_some()
-            {
-                return Err(ErrorKind::MalformedState.into());
-            }
-        }
         let mut peer_pins = BTreeMap::new();
         for pin in raw.peer_pins {
             let id = pin.account_id();
@@ -1202,20 +1036,17 @@ impl TryFrom<RawClientState> for ClientState {
             root_pk: raw.root_pk,
             active_op_key: raw.active_op_key,
             active_cert: raw.active_cert,
-            pending_op_key: raw.pending_op_key,
-            pending_cert: raw.pending_cert,
+            pending_mutation: raw.pending_mutation,
+            relay_cert_seq: raw.relay_cert_seq,
+            max_batch_id: raw.max_batch_id,
             peer_slot_key: raw.peer_slot_key,
             notify_key: raw.notify_key,
             notify_key_gen: raw.notify_key_gen,
-            pending_notify_key: raw.pending_notify_key,
             prekeys: raw.prekeys,
             last_timestamp: raw.last_timestamp,
-            publishing: raw.publishing,
             manifest_seq: raw.manifest_seq,
             prekey_generation: raw.prekey_generation,
-            recent_manifest_digests: raw.recent_manifest_digests,
-            confirmed_manifest_digests: raw.confirmed_manifest_digests,
-            manifest_digest_spks,
+            manifest_bindings: raw.manifest_bindings,
             mailbox_cursor: raw.mailbox_cursor,
             pending_mailbox_ack: raw.pending_mailbox_ack,
             next_grant_version: raw.next_grant_version,
@@ -1328,40 +1159,23 @@ impl From<&ClientState> for proto::ClientState {
             root_pk: state.root_pk.as_bytes().to_vec(),
             active_op_key_seed: state.active_op_key.to_seed().to_vec(),
             active_cert: Some((&state.active_cert).into()),
-            pending_op_key_seed: state
-                .pending_op_key
-                .as_ref()
-                .map_or_else(Vec::new, |k| k.to_seed().to_vec()),
-            pending_cert: state.pending_cert.as_ref().map(Into::into),
+            pending_mutation: state.pending_mutation.as_ref().map(Into::into),
+            relay_cert_seq: state.relay_cert_seq,
+            max_batch_id: state.max_batch_id,
             peer_slot_key: state.peer_slot_key.to_vec(),
             notify_key: state.notify_key.to_vec(),
             notify_key_gen: state.notify_key_gen,
-            pending_notify_key: state
-                .pending_notify_key
-                .as_ref()
-                .map_or_else(Vec::new, |k| k.to_vec()),
             prekeys: Some((&state.prekeys).into()),
             last_timestamp: state.last_timestamp,
-            publishing: state.publishing,
             manifest_seq: state.manifest_seq,
             prekey_generation: state.prekey_generation,
-            recent_manifest_digests: state
-                .recent_manifest_digests
+            manifest_bindings: state
+                .manifest_bindings
                 .iter()
-                .map(|d| d.to_vec())
-                .collect(),
-            confirmed_manifest_digests: state
-                .confirmed_manifest_digests
-                .iter()
-                .map(|d| d.to_vec())
-                .collect(),
-            manifest_digest_spks: state
-                .manifest_digest_spks
-                .iter()
-                .map(|(digest, &(spk_id, confirmed))| proto::ManifestDigestSpk {
-                    digest: digest.to_vec(),
-                    spk_id: spk_id.to_vec(),
-                    confirmed,
+                .map(|b| proto::ManifestBinding {
+                    digest: b.digest.to_vec(),
+                    spk_id: b.spk_id.to_vec(),
+                    confirmed: b.status == ManifestStatus::Confirmed,
                 })
                 .collect(),
             mailbox_cursor: state.mailbox_cursor,
@@ -1382,9 +1196,7 @@ impl TryFrom<&proto::ClientState> for ClientState {
     type Error = Error;
 
     fn try_from(state: &proto::ClientState) -> Result<Self> {
-        if state.recent_manifest_digests.len() > MAX_STORED_MANIFEST_DIGESTS
-            || state.confirmed_manifest_digests.len() > MAX_RECENT_MANIFEST_DIGESTS
-            || state.manifest_digest_spks.len() > MAX_STORED_MANIFEST_DIGESTS
+        if state.manifest_bindings.len() > MAX_STORED_MANIFEST_DIGESTS
             || state.peer_pins.len() > MAX_PEER_PINS
             || state.processed_initial_digests.len() > MAX_PROCESSED_INITIAL_DIGESTS
         {
@@ -1400,18 +1212,10 @@ impl TryFrom<&proto::ClientState> for ClientState {
                 .as_ref()
                 .ok_or(ErrorKind::MalformedState)?,
         )?;
-        let pending_op_key = if state.pending_op_key_seed.is_empty() {
-            None
-        } else {
-            Some(
-                OpSecretKey::from_seed_slice(&state.pending_op_key_seed)
-                    .map_err(|_| Error::from(ErrorKind::MalformedState))?,
-            )
-        };
-        let pending_cert = state
-            .pending_cert
+        let pending_mutation = state
+            .pending_mutation
             .as_ref()
-            .map(DelegationCert::try_from)
+            .map(PendingMutation::try_from)
             .transpose()?;
         let peer_slot_key = Zeroizing::new(
             <[u8; PEER_SLOT_KEY_LENGTH]>::try_from(state.peer_slot_key.as_slice())
@@ -1421,49 +1225,35 @@ impl TryFrom<&proto::ClientState> for ClientState {
             <[u8; NOTIFY_KEY_LENGTH]>::try_from(state.notify_key.as_slice())
                 .map_err(|_| Error::from(ErrorKind::MalformedState))?,
         );
-        let pending_notify_key = if state.pending_notify_key.is_empty() {
-            None
-        } else {
-            Some(Zeroizing::new(
-                <[u8; NOTIFY_KEY_LENGTH]>::try_from(state.pending_notify_key.as_slice())
-                    .map_err(|_| Error::from(ErrorKind::MalformedState))?,
-            ))
-        };
         let prekeys = state
             .prekeys
             .as_ref()
             .map(LocalPrekeys::try_from)
             .transpose()?
             .unwrap_or_default();
-        let recent_manifest_digests = state
-            .recent_manifest_digests
+        let manifest_bindings = state
+            .manifest_bindings
             .iter()
-            .map(|d| {
-                <[u8; MANIFEST_DIGEST_LENGTH]>::try_from(d.as_slice())
-                    .map_err(|_| Error::from(ErrorKind::MalformedState))
+            .map(|b| {
+                Ok(ManifestBinding {
+                    digest: b
+                        .digest
+                        .as_slice()
+                        .try_into()
+                        .map_err(|_| ErrorKind::MalformedState)?,
+                    spk_id: b
+                        .spk_id
+                        .as_slice()
+                        .try_into()
+                        .map_err(|_| ErrorKind::MalformedState)?,
+                    status: if b.confirmed {
+                        ManifestStatus::Confirmed
+                    } else {
+                        ManifestStatus::Staged
+                    },
+                })
             })
             .collect::<Result<Vec<_>>>()?;
-        let confirmed_manifest_digests = state
-            .confirmed_manifest_digests
-            .iter()
-            .map(|d| {
-                <[u8; MANIFEST_DIGEST_LENGTH]>::try_from(d.as_slice())
-                    .map_err(|_| Error::from(ErrorKind::MalformedState))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let mut manifest_digest_spks = BTreeMap::new();
-        for entry in &state.manifest_digest_spks {
-            let digest = <[u8; MANIFEST_DIGEST_LENGTH]>::try_from(entry.digest.as_slice())
-                .map_err(|_| Error::from(ErrorKind::MalformedState))?;
-            let spk_id = PrekeyId::try_from(entry.spk_id.as_slice())
-                .map_err(|_| Error::from(ErrorKind::MalformedState))?;
-            if manifest_digest_spks
-                .insert(digest, (spk_id, entry.confirmed))
-                .is_some()
-            {
-                return Err(ErrorKind::MalformedState.into());
-            }
-        }
         let mut peer_pins = BTreeMap::new();
         for raw_pin in &state.peer_pins {
             let pin = PeerCertPin::try_from(raw_pin)?;
@@ -1480,24 +1270,28 @@ impl TryFrom<&proto::ClientState> for ClientState {
             processed_initial_digests.push_back(d);
         }
 
+        // Older committed protobufs did not store a relay counter. Their active key can
+        // discover the authoritative batch watermark before the next mutation.
+        let relay_cert_seq = if state.relay_cert_seq == 0 && state.manifest_seq != 0 {
+            active_cert.cert_seq()
+        } else {
+            state.relay_cert_seq
+        };
         let restored = Self {
             root_pk,
             active_op_key,
             active_cert,
-            pending_op_key,
-            pending_cert,
+            pending_mutation,
+            relay_cert_seq,
+            max_batch_id: state.max_batch_id,
             peer_slot_key,
             notify_key,
             notify_key_gen: state.notify_key_gen,
-            pending_notify_key,
             prekeys,
             last_timestamp: state.last_timestamp,
-            publishing: state.publishing,
             manifest_seq: state.manifest_seq,
             prekey_generation: state.prekey_generation,
-            recent_manifest_digests,
-            confirmed_manifest_digests,
-            manifest_digest_spks,
+            manifest_bindings,
             mailbox_cursor: state.mailbox_cursor,
             pending_mailbox_ack: state.pending_mailbox_ack,
             next_grant_version: state.next_grant_version,
@@ -1562,6 +1356,7 @@ impl<H> Client<H> {
         let account_id = root_pk.account_id();
         Self {
             handshake,
+            live_batch_ids: None,
             state,
             root_pk,
             account_id,
@@ -1597,13 +1392,13 @@ impl<H> Client<H> {
     /// Pending [`DelegationCert`] staged during an in-flight rotation, if any.
     #[must_use]
     pub fn pending_cert(&self) -> Option<&DelegationCert> {
-        self.state.pending_cert.as_ref()
+        self.state.pending_cert()
     }
 
     /// Whether a certificate rotation is currently staged in `{pending_op_key, pending_cert}`.
     #[must_use]
     pub fn has_pending_cert(&self) -> bool {
-        self.state.pending_cert.is_some()
+        self.state.pending_cert().is_some()
     }
 
     /// Confirmed `notify_key_gen` (`0` before first `PublishV3` commits).
@@ -1632,20 +1427,34 @@ impl<H> Client<H> {
 
     /// Monotonic `CapabilityManifestV3.manifest_seq` last prepared/published.
     #[must_use]
-    pub const fn manifest_seq(&self) -> u64 {
-        self.state.manifest_seq
+    pub fn manifest_seq(&self) -> u64 {
+        self.state
+            .pending_mutation
+            .as_ref()
+            .and_then(PendingMutation::publish)
+            .and_then(|p| p.manifest.as_ref())
+            .map_or(self.state.manifest_seq, |m| m.manifest_seq)
     }
 
     /// Monotonic SPK `generation` last prepared/published (independent of `cert_seq`).
     #[must_use]
-    pub const fn prekey_generation(&self) -> u64 {
-        self.state.prekey_generation
+    pub fn prekey_generation(&self) -> u64 {
+        self.state
+            .pending_mutation
+            .as_ref()
+            .and_then(PendingMutation::publish)
+            .and_then(|p| p.manifest.as_ref())
+            .map_or(self.state.prekey_generation, |m| m.generation)
     }
 
     /// Whether an SPK-installing `PublishV3` awaits confirmation or reconciliation.
     #[must_use]
-    pub const fn has_unreconciled_publish(&self) -> bool {
-        self.state.publishing
+    pub fn has_unreconciled_publish(&self) -> bool {
+        self.state
+            .pending_mutation
+            .as_ref()
+            .and_then(PendingMutation::publish)
+            .is_some()
     }
 
     /// Active (latest) local `spk_id`, if any prekey generation exists.
@@ -1781,7 +1590,7 @@ impl<H> Client<H> {
     ///
     /// Fails with [`ErrorKind::Protocol`] if `notify_key_gen == 0` (no confirmed `PublishV3` yet).
     pub fn subscription_for_audience(&self, audience: &str) -> Result<SubscribeRequest> {
-        self.subscription_for_canonical_audience(&NormalizedAudience::parse(audience)?)
+        self.subscription_for_canonical_audience(&owner::audience(audience)?)
     }
 
     /// Build a `notify.v3` [`SubscribeRequest`] for an already-normalized [`NormalizedAudience`].
@@ -2044,6 +1853,27 @@ impl fmt::Debug for SessionState {
     }
 }
 
+/// Local role in the original authenticated handshake.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum Role {
+    /// Originated the greeting.
+    Initiator = 1,
+    /// Authenticated and accepted the greeting.
+    Responder = 2,
+}
+#[cfg(feature = "prost")]
+impl TryFrom<i32> for Role {
+    type Error = Error;
+    fn try_from(value: i32) -> Result<Self> {
+        match value {
+            1 => Ok(Self::Initiator),
+            2 => Ok(Self::Responder),
+            _ => Err(ErrorKind::MalformedState.into()),
+        }
+    }
+}
+
 /// Active sending/receiving session inside [`SessionState`].
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub(crate) struct Active {
@@ -2054,7 +1884,7 @@ pub(crate) struct Active {
     /// Whether the peer is known to have this session (peer initiated it or answered on it).
     pub(crate) known_by_peer: bool,
     /// Whether `me` initiated this session (enforces strict role-ordered 128-byte AD validation).
-    pub(crate) initiated_by_me: bool,
+    pub(crate) role: Role,
     /// Encoded `InitialBodyV3` carried until `known_by_peer` (`<= 24 KiB`; empty once known).
     #[cfg_attr(
         feature = "serde",
@@ -2081,7 +1911,7 @@ impl fmt::Debug for Active {
             .field("party", &self.party)
             .field("handshake_id_prefix", &&self.id[..8])
             .field("known_by_peer", &self.known_by_peer)
-            .field("initiated_by_me", &self.initiated_by_me)
+            .field("role", &self.role)
             .field("initial_message_len", &self.initial_message.len())
             .field("peer_session_seq", &self.peer_session_seq)
             .finish_non_exhaustive()
@@ -2091,6 +1921,7 @@ impl fmt::Debug for Active {
 /// An earlier archived session inside [`SessionState`], which only decrypts.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub(crate) struct Earlier {
+    pub(crate) role: Role,
     pub(crate) party: Party,
     #[cfg_attr(feature = "serde", serde(with = "serde_helpers::bytes_64"))]
     pub(crate) inbound_token_hash: [u8; WRITE_TOKEN_HASH_LENGTH],
@@ -2110,6 +1941,7 @@ impl fmt::Debug for Earlier {
 impl From<Active> for Earlier {
     fn from(active: Active) -> Self {
         Self {
+            role: active.role,
             party: active.party,
             inbound_token_hash: active.inbound_token_hash,
         }
@@ -2150,16 +1982,7 @@ pub(crate) enum LastAction {
 /// Validate strict 128-byte role-ordered session associated data:
 /// `AD = account_id_initiator[32] || account_id_responder[32] || TH_pre[64]`.
 ///
-/// - When `initiated_by_me == Some(true)`: requires `AD[0..32] == me_id && AD[32..64] == peer_id`.
-/// - When `initiated_by_me == Some(false)`: requires `AD[0..32] == peer_id && AD[32..64] == me_id`.
-/// - When `initiated_by_me == None` (archived earlier session): requires exact role-ordered pair
-///   `(me_id, peer_id)` or `(peer_id, me_id)`.
-fn check_v3_party_ad(
-    ad: &[u8],
-    me_id: &AccountId,
-    peer_id: &AccountId,
-    initiated_by_me: Option<bool>,
-) -> Result<()> {
+fn check_v3_party_ad(ad: &[u8], me_id: &AccountId, peer_id: &AccountId, role: Role) -> Result<()> {
     if ad.len() != x3dh::ASSOCIATED_DATA_LENGTH {
         return Err(ErrorKind::MalformedState.into());
     }
@@ -2168,10 +1991,9 @@ fn check_v3_party_ad(
         && bool::from(resp_bytes.ct_eq(peer_id.as_bytes()));
     let peer_is_init = bool::from(init_bytes.ct_eq(peer_id.as_bytes()))
         && bool::from(resp_bytes.ct_eq(me_id.as_bytes()));
-    let valid = match initiated_by_me {
-        Some(true) => me_is_init,
-        Some(false) => peer_is_init,
-        None => me_is_init || peer_is_init,
+    let valid = match role {
+        Role::Initiator => me_is_init,
+        Role::Responder => peer_is_init,
     };
     if !valid {
         return Err(ErrorKind::MalformedState.into());
@@ -2257,7 +2079,12 @@ impl SessionState {
             }
         }
         for earlier in &self.others {
-            check_v3_party_ad(earlier.party.associated_data(), &me_id, &peer_id, None)?;
+            check_v3_party_ad(
+                earlier.party.associated_data(),
+                &me_id,
+                &peer_id,
+                earlier.role,
+            )?;
         }
         if let Some(active) = &self.active {
             if active.id == [0u8; HANDSHAKE_ID_LENGTH]
@@ -2266,7 +2093,7 @@ impl SessionState {
             {
                 return Err(ErrorKind::MalformedState.into());
             }
-            if !active.initiated_by_me
+            if active.role == Role::Responder
                 && (!active.known_by_peer || !active.initial_message.is_empty())
             {
                 return Err(ErrorKind::MalformedState.into());
@@ -2278,7 +2105,7 @@ impl SessionState {
                 active.party.associated_data(),
                 &me_id,
                 &peer_id,
-                Some(active.initiated_by_me),
+                active.role,
             )?;
             if !active.initial_message.is_empty() {
                 let decoded = InitialBodyV3::decode(active.initial_message.as_slice())
@@ -2404,10 +2231,7 @@ impl From<&SessionState> for proto::SessionState {
                 .active
                 .as_ref()
                 .is_some_and(|active| active.known_by_peer),
-            initiated_by_me: state
-                .active
-                .as_ref()
-                .is_some_and(|active| active.initiated_by_me),
+            role: state.active.as_ref().map_or(0, |a| a.role as i32),
             initial_message: state
                 .active
                 .as_ref()
@@ -2417,6 +2241,7 @@ impl From<&SessionState> for proto::SessionState {
                 .others
                 .iter()
                 .map(|earlier| proto::EarlierSession {
+                    role: earlier.role as i32,
                     party: Some((&earlier.party).into()),
                     inbound_token_hash: earlier.inbound_token_hash.to_vec(),
                 })
@@ -2486,13 +2311,13 @@ impl TryFrom<&proto::SessionState> for SessionState {
                     &proto_party.associated_data,
                     &me_id,
                     &peer_id,
-                    Some(state.initiated_by_me),
+                    Role::try_from(state.role)?,
                 )?;
                 Some(Active {
                     party: Party::try_from(proto_party)?,
                     id: fixed_arr(&state.handshake_id)?,
                     known_by_peer: state.known_by_peer,
-                    initiated_by_me: state.initiated_by_me,
+                    role: Role::try_from(state.role)?,
                     initial_message: state.initial_message.clone(),
                     send_write_token: WriteToken(fixed_arr(&state.send_write_token)?),
                     inbound_token_hash: fixed_arr(&state.inbound_token_hash)?,
@@ -2504,7 +2329,7 @@ impl TryFrom<&proto::SessionState> for SessionState {
                     || !state.send_write_token.is_empty()
                     || !state.inbound_token_hash.is_empty()
                     || state.known_by_peer
-                    || state.initiated_by_me
+                    || state.role != 0
                     || !state.initial_message.is_empty()
                     || state.active_peer_session_seq != 0
                 {
@@ -2533,8 +2358,14 @@ impl TryFrom<&proto::SessionState> for SessionState {
             .iter()
             .map(|earlier| {
                 let proto_party = earlier.party.as_ref().ok_or(ErrorKind::MalformedState)?;
-                check_v3_party_ad(&proto_party.associated_data, &me_id, &peer_id, None)?;
+                check_v3_party_ad(
+                    &proto_party.associated_data,
+                    &me_id,
+                    &peer_id,
+                    Role::try_from(earlier.role)?,
+                )?;
                 Ok(Earlier {
+                    role: Role::try_from(earlier.role)?,
                     party: Party::try_from(proto_party)?,
                     inbound_token_hash: fixed_arr(&earlier.inbound_token_hash)?,
                 })
@@ -2815,7 +2646,7 @@ impl<M> Session<M> {
         let is_own_initial = (1..=MAX_SAFE_INTEGER).contains(&hello.session_seq)
             && self.state.peer_session_seq == hello.session_seq
             && self.state.active.as_ref().is_some_and(|active| {
-                !active.initiated_by_me && active.peer_session_seq == hello.session_seq
+                active.role == Role::Responder && active.peer_session_seq == hello.session_seq
             });
         if self.state.peer_session_seq > 0 {
             let stale = hello.session_seq == 0
@@ -2891,7 +2722,7 @@ impl<M> Session<M> {
         }
         let state = &mut self.state;
         if let Some(active) = &new.active
-            && !active.initiated_by_me
+            && active.role == Role::Responder
         {
             let high_water = state.peer_session_seq;
             let incoming_seq = active.peer_session_seq;
@@ -2908,7 +2739,7 @@ impl<M> Session<M> {
 
         let incoming_grants = mem::take(&mut new.pending_register_grants);
         let took_over = if let Some(active) = new.active.take() {
-            let started_here = active.initiated_by_me;
+            let started_here = active.role == Role::Initiator;
             if !started_here && active.peer_session_seq > state.peer_session_seq {
                 state.peer_session_seq = active.peer_session_seq;
             }

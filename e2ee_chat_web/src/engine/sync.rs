@@ -203,7 +203,10 @@ impl<V: VaultStore> Engine<V> {
                 match res {
                     Err(e) if e.needs_resign() && !resigned => {
                         resigned = true;
-                        match self.plan_cert_recovery_without_rotating(vgen, &e).await {
+                        match self
+                            .plan_cert_recovery_without_rotating(vgen, &e, request.cert_seq)
+                            .await
+                        {
                             Ok(CertRecoveryNeed::ResignReady) => {}
                             Ok(CertRecoveryNeed::RotateThenRetry(reason)) => {
                                 if self
@@ -231,8 +234,9 @@ impl<V: VaultStore> Engine<V> {
                     }
                     Err(e) if e.needs_cert_renewal() && !renewed => {
                         renewed = true;
-                        if let Ok(CertRecoveryNeed::RotateThenRetry(reason)) =
-                            self.plan_cert_recovery_without_rotating(vgen, &e).await
+                        if let Ok(CertRecoveryNeed::RotateThenRetry(reason)) = self
+                            .plan_cert_recovery_without_rotating(vgen, &e, request.cert_seq)
+                            .await
                             && self.rotate_operational_key_for_reason(reason).await.is_ok()
                         {
                             let guard = self.lock_inner().await;
@@ -432,7 +436,10 @@ impl<V: VaultStore> Engine<V> {
                 match res {
                     Err(e) if e.needs_resign() && !resigned => {
                         resigned = true;
-                        match self.plan_cert_recovery_without_rotating(vgen, &e).await {
+                        match self
+                            .plan_cert_recovery_without_rotating(vgen, &e, request.cert_seq)
+                            .await
+                        {
                             Ok(CertRecoveryNeed::ResignReady) => {}
                             Ok(CertRecoveryNeed::RotateThenRetry(reason)) => {
                                 drop(grant_guard.take());
@@ -465,8 +472,9 @@ impl<V: VaultStore> Engine<V> {
                     }
                     Err(e) if e.needs_cert_renewal() && !renewed => {
                         renewed = true;
-                        if let Ok(CertRecoveryNeed::RotateThenRetry(reason)) =
-                            self.plan_cert_recovery_without_rotating(vgen, &e).await
+                        if let Ok(CertRecoveryNeed::RotateThenRetry(reason)) = self
+                            .plan_cert_recovery_without_rotating(vgen, &e, request.cert_seq)
+                            .await
                         {
                             drop(grant_guard.take());
                             let rot_ok =
@@ -576,7 +584,10 @@ impl<V: VaultStore> Engine<V> {
                 match res {
                     Err(e) if e.needs_resign() && !resigned => {
                         resigned = true;
-                        match self.plan_cert_recovery_without_rotating(vgen, &e).await {
+                        match self
+                            .plan_cert_recovery_without_rotating(vgen, &e, request.cert_seq)
+                            .await
+                        {
                             Ok(CertRecoveryNeed::ResignReady) => {}
                             Ok(CertRecoveryNeed::RotateThenRetry(reason)) => {
                                 drop(grant_guard.take());
@@ -609,8 +620,9 @@ impl<V: VaultStore> Engine<V> {
                     }
                     Err(e) if e.needs_cert_renewal() && !renewed => {
                         renewed = true;
-                        if let Ok(CertRecoveryNeed::RotateThenRetry(reason)) =
-                            self.plan_cert_recovery_without_rotating(vgen, &e).await
+                        if let Ok(CertRecoveryNeed::RotateThenRetry(reason)) = self
+                            .plan_cert_recovery_without_rotating(vgen, &e, request.cert_seq)
+                            .await
                         {
                             drop(grant_guard.take());
                             let rot_ok =
@@ -776,7 +788,7 @@ impl<V: VaultStore> Engine<V> {
                 if !self.is_live(vgen) {
                     return;
                 }
-                let (signs_in_here, notify_ready, has_unreconciled_notify_key, subscribed) = {
+                let (signs_in_here, notify_ready, subscribed) = {
                     let mut guard = self.lock_inner().await;
                     if !self.is_live(vgen) {
                         return;
@@ -786,8 +798,6 @@ impl<V: VaultStore> Engine<V> {
                     };
                     let signs_in_here = same_server(&inner.server, &origin());
                     let notify_ready = inner.client.notify_key_gen() > 0;
-                    let has_unreconciled =
-                        inner.client.has_pending_cert() || inner.client.has_unreconciled_publish();
                     let subscribed = if notify_ready {
                         Some(
                             inner
@@ -799,7 +809,7 @@ impl<V: VaultStore> Engine<V> {
                     } else {
                         None
                     };
-                    (signs_in_here, notify_ready, has_unreconciled, subscribed)
+                    (signs_in_here, notify_ready, subscribed)
                 };
                 if !self.is_live(vgen) {
                     return;
@@ -881,9 +891,7 @@ impl<V: VaultStore> Engine<V> {
                 }
                 // On 401/immediate close or explicit `NotifyKeyRotated`, reconcile own manifest so
                 // any committed `pending_notify_key` is promoted before opening the new socket.
-                if (key_rotated || (!ever_opened && has_unreconciled_notify_key))
-                    && self.is_live(vgen)
-                {
+                if (key_rotated || !ever_opened) && self.is_live(vgen) {
                     if let Ok(ReconcileOutcome::RotationRequired {
                         server_cert_seq,
                         needs_new_spk_generation,
@@ -2254,7 +2262,10 @@ impl<V: VaultStore> Engine<V> {
                 match res {
                     Err(e) if e.needs_resign() && !resigned => {
                         resigned = true;
-                        match self.plan_cert_recovery_without_rotating(vgen, &e).await {
+                        match self
+                            .plan_cert_recovery_without_rotating(vgen, &e, fetch_req.cert_seq)
+                            .await
+                        {
                             Ok(CertRecoveryNeed::ResignReady) => {
                                 let guard = self.lock_inner().await;
                                 if !self.is_live(vgen) {
@@ -2302,8 +2313,9 @@ impl<V: VaultStore> Engine<V> {
                     }
                     Err(e) if e.needs_cert_renewal() && !renewed => {
                         renewed = true;
-                        if let Ok(CertRecoveryNeed::RotateThenRetry(reason)) =
-                            self.plan_cert_recovery_without_rotating(vgen, &e).await
+                        if let Ok(CertRecoveryNeed::RotateThenRetry(reason)) = self
+                            .plan_cert_recovery_without_rotating(vgen, &e, fetch_req.cert_seq)
+                            .await
                         {
                             drop(mailbox_guard.take());
                             let rot_ok =
@@ -2846,7 +2858,10 @@ impl<V: VaultStore> Engine<V> {
                     match res {
                         Err(e) if e.needs_resign() && !resigned => {
                             resigned = true;
-                            match self.plan_cert_recovery_without_rotating(vgen, &e).await {
+                            match self
+                                .plan_cert_recovery_without_rotating(vgen, &e, ack_req.cert_seq)
+                                .await
+                            {
                                 Ok(CertRecoveryNeed::ResignReady) => {}
                                 Ok(CertRecoveryNeed::RotateThenRetry(reason)) => {
                                     drop(mailbox_guard.take());
@@ -2878,8 +2893,9 @@ impl<V: VaultStore> Engine<V> {
                         }
                         Err(e) if e.needs_cert_renewal() && !renewed => {
                             renewed = true;
-                            if let Ok(CertRecoveryNeed::RotateThenRetry(reason)) =
-                                self.plan_cert_recovery_without_rotating(vgen, &e).await
+                            if let Ok(CertRecoveryNeed::RotateThenRetry(reason)) = self
+                                .plan_cert_recovery_without_rotating(vgen, &e, ack_req.cert_seq)
+                                .await
                             {
                                 drop(mailbox_guard.take());
                                 let rot_ok =

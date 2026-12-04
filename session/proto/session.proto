@@ -47,13 +47,46 @@ message PeerCertPin {
 }
 
 // Binding between a locally signed CapabilityManifestV3 digest and its ML-KEM-1024 signed prekey.
-message ManifestDigestSpk {
+message ManifestBinding {
   // SHA-512 digest of the signed CapabilityManifestV3 (64 bytes).
   bytes digest = 1;
   // 64-byte spk_id bound by that manifest.
   bytes spk_id = 2;
   // Whether this manifest digest has been confirmed stored on the relay.
   bool confirmed = 3;
+}
+
+// The complete immutable journal entry retained across a lost mutation response.
+message PendingMutation {
+  // 16-byte random operation ID.
+  bytes operation_id = 1;
+  // Predecessor certificate sequence.
+  uint64 base_cert_seq = 2;
+  // Predecessor manifest sequence.
+  uint64 base_manifest_seq = 3;
+  // Authoritative predecessor allocation watermark, if known.
+  optional uint64 base_max_batch_id = 4;
+  // Canonical SHA-512 effect digest.
+  bytes effect_digest = 5;
+  // Kind of the persisted effect.
+  enum Operation {
+    // Reject on restore.
+    UNSPECIFIED = 0;
+    // Publish under the current operational key.
+    PUBLISH_SPK = 1;
+    // Append a batch of OPKs.
+    REFILL = 2;
+    // Rotate while retaining earlier delivery eligibility.
+    ROTATE_GRACEFUL = 3;
+    // Rotate and revoke every lower sequence.
+    ROTATE_COMPROMISE_REVOKE = 4;
+  }
+  // Durable operation and rotation policy.
+  Operation operation = 6;
+  // The canonical PublishV3Request or RefillPrekeysV3Request, including the staged notify key.
+  bytes request = 7;
+  // Secret seed present only for rotations.
+  bytes candidate_op_key_seed = 8;
 }
 
 // A v3 client's persisted state: root public key, {active, pending} ML-DSA-87 operational keys
@@ -66,34 +99,26 @@ message ClientState {
   bytes active_op_key_seed = 2;
   // Active signed DelegationCert matching active_op_key_seed.
   DelegationCert active_cert = 3;
-  // Optional pending ML-DSA-87 operational secret key seed (32 bytes) during cert rotation. Secret.
-  bytes pending_op_key_seed = 4;
-  // Optional pending signed DelegationCert matching pending_op_key_seed during cert rotation.
-  DelegationCert pending_cert = 5;
+  reserved 4,5;
   // Stable private 32-byte peer_slot_key (never derived from rotating op_sk). Secret.
   bytes peer_slot_key = 6;
   // Active private 32-byte notify_key for WebSocket /notifications HMAC-SHA512 auth. Secret.
   bytes notify_key = 7;
   // Monotonic generation of notify_key confirmed by the relay (0 before first publish).
   uint64 notify_key_gen = 8;
-  // Optional staged 32-byte notify_key awaiting PublishV3 confirmation. Secret.
-  bytes pending_notify_key = 9;
+  reserved 9;
   // Local ML-KEM-1024 prekey generations and RFC 9162 OPK batches.
   x3dh.v3.LocalPrekeys prekeys = 10;
   // Milliseconds since the Unix epoch of the last signed request.
   uint64 last_timestamp = 11;
-  // Whether the last SPK-installing PublishV3 awaits confirmation or reconciliation.
-  bool publishing = 12;
+  reserved 12;
   // Monotonic CapabilityManifestV3 sequence number.
   uint64 manifest_seq = 13;
   // Monotonic SPK generation counter.
   uint64 prekey_generation = 14;
-  // SHA-512 digests (64 bytes each) of recent locally signed CapabilityManifestV3s.
-  repeated bytes recent_manifest_digests = 15;
-  // SHA-512 digests (64 bytes each) of CapabilityManifestV3s confirmed stored on the relay.
-  repeated bytes confirmed_manifest_digests = 16;
-  // Mapping from retained manifest digest to (spk_id, confirmed).
-  repeated ManifestDigestSpk manifest_digest_spks = 17;
+  reserved 15,16;
+  // Ordered signed manifest references, each bound to exactly one SPK.
+  repeated ManifestBinding manifest_bindings = 17;
   // Unified mailbox high-water sequence number last committed locally.
   uint64 mailbox_cursor = 18;
   // Unified mailbox sequence number committed locally and awaiting server prefix ACK (0 if none).
@@ -104,6 +129,22 @@ message ClientState {
   repeated PeerCertPin peer_pins = 21;
   // Bounded FIFO of SHA-512 carried_digest values (64 bytes each) for committed inbound initials.
   repeated bytes processed_initial_digests = 22;
+  // Pending durable owner operation, if any.
+  PendingMutation pending_mutation = 23;
+  // Last verified relay certificate sequence.
+  uint64 relay_cert_seq = 24;
+  // Last confirmed allocation watermark.
+  optional uint64 max_batch_id = 25;
+}
+
+// Local role in the original handshake.
+enum Role {
+  // Required roles reject this default.
+  ROLE_UNSPECIFIED = 0;
+  // This account originated the greeting.
+  ROLE_INITIATOR = 1;
+  // This account accepted the greeting.
+  ROLE_RESPONDER = 2;
 }
 
 // An earlier archived session, which only decrypts.
@@ -112,6 +153,8 @@ message EarlierSession {
   party.v3.Party party = 1;
   // SHA-512("mailbox.v3/write-token\0" || wt_peer_to_me) (64 bytes) for O(1) routing.
   bytes inbound_token_hash = 2;
+  // Mandatory authenticated party ordering for this session.
+  Role role = 3;
 }
 
 // A write-token grant staged on a session until registered on the recipient's mailbox relay.
@@ -133,7 +176,9 @@ message SessionState {
   // Whether the peer is known to have the active session.
   bool known_by_peer = 3;
   // Whether this client initiated the active session (validates role-ordered 128-byte AD).
-  bool initiated_by_me = 4;
+  reserved 4;
+  // Mandatory authenticated party ordering for this session.
+  Role role = 17;
   // Encoded InitialMessageV3 carried until known_by_peer (<= 24 KiB; empty once known or retired).
   bytes initial_message = 5;
   // Earlier sessions with the peer, latest first, which only decrypt (at most 3).

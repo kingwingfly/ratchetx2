@@ -212,83 +212,31 @@ impl<V: VaultStore> Engine<V> {
             }
             match probe {
                 Ok(resp) => {
-                    let mut guard = self.lock_inner().await;
-                    if !self.is_live(vgen) {
-                        return Err("locked".into());
-                    }
-                    let inner = guard.as_mut().ok_or("locked")?;
-                    let prev_notify_gen = inner.client.notify_key_gen();
-                    match inner.client.reconcile_with_manifest_v3(&resp, &audience) {
-                        Ok(ReconcileOutcome::PendingCertPromoted { cert_seq }) => {
-                            inner.state.needs_publish = false;
-                            let _ = inner.save_state().await;
-                            if !self.is_live(vgen) {
-                                return Err("locked".into());
-                            }
-                            self.refresh_me(inner);
-                            self.close_ws_for_notify_key_reload();
-                            self.ui.log(format!(
-                                "reconciled promoted operational signing key (cert #{cert_seq})"
-                            ));
-                            let promotion_satisfies = match reason {
-                                CertRotationReason::ScheduledRenewal => {
-                                    !inner.client.needs_cert_renewal()
-                                        && inner.client.has_initial_runway()
-                                }
-                                CertRotationReason::ServerAhead {
-                                    server_cert_seq: s, ..
-                                } => cert_seq > s,
-                                CertRotationReason::ServerCertExpired { expired_cert_seq } => {
-                                    cert_seq > expired_cert_seq
-                                }
-                                CertRotationReason::Manual
-                                | CertRotationReason::CompromiseRevoke => false,
-                            };
-                            if promotion_satisfies {
+                    let expired = match reason {
+                        CertRotationReason::ServerCertExpired { expired_cert_seq } => {
+                            Some(expired_cert_seq)
+                        }
+                        _ => None,
+                    };
+                    let outcome = self
+                        .reconcile_public_owner(vgen, &server, &audience, &resp, expired)
+                        .await?;
+                    match outcome {
+                        ReconcileOutcome::PendingCertPromoted { cert_seq } => {
+                            if !manual {
                                 return Ok(());
                             }
                             server_cert_seq = Some(cert_seq);
                         }
-                        Ok(ReconcileOutcome::ActiveMatchesServer {
-                            cert_seq,
-                            publish_landed,
-                            ..
-                        }) => {
-                            if publish_landed {
-                                inner.state.needs_publish = false;
-                                let _ = inner.save_state().await;
-                                if !self.is_live(vgen) {
-                                    return Err("locked".into());
-                                }
-                                if inner.client.notify_key_gen() != prev_notify_gen {
-                                    self.close_ws_for_notify_key_reload();
-                                }
-                            }
-                            let spk_matches_relay = resp.manifest.as_ref().is_some_and(|m| {
-                                inner
-                                    .client
-                                    .current_spk_id()
-                                    .is_some_and(|id| m.spk_id.as_ref() == id.as_slice())
-                            });
-                            if !publish_landed || !spk_matches_relay {
-                                force_new_generation = true;
-                            }
-                            server_cert_seq = Some(cert_seq);
+                        ReconcileOutcome::ActiveMatchesServer { cert_seq, .. } => {
+                            server_cert_seq = Some(cert_seq)
                         }
-                        Ok(ReconcileOutcome::RotationRequired {
-                            server_cert_seq: s_seq,
-                            needs_new_spk_generation,
+                        ReconcileOutcome::RotationRequired {
+                            server_cert_seq: seq,
                             ..
-                        }) => {
-                            server_cert_seq = Some(s_seq);
-                            force_new_generation |= needs_new_spk_generation;
-                        }
-                        Err(e) => {
-                            self.check_protocol_error(ProtocolRpcScope::CoreV3, &e);
-                            if e.kind() == ErrorKind::ClockSkew {
-                                self.warn_clock_skew(inner.client.clock().offset_ms());
-                            }
-                            return Err(describe(&e));
+                        } => {
+                            server_cert_seq = Some(seq);
+                            force_new_generation = true;
                         }
                     }
                 }
@@ -374,7 +322,7 @@ impl<V: VaultStore> Engine<V> {
             .map_err(|e| describe(&e))?;
 
             if let Err(save_err) = inner.save(&[]).await {
-                inner.client.rollback_pending_cert_on_refusal(staged);
+                inner.client.cancel_pending_cert_before_send(staged);
                 return Err(describe(&save_err));
             }
             if !self.is_live(vgen) {
@@ -440,12 +388,30 @@ impl<V: VaultStore> Engine<V> {
                 if installed_new_gen {
                     inner.state.published_at = now();
                     inner.state.used_one_time_prekeys = 0;
-                    inner.last_server_opks = Some(ONE_TIME_PREKEYS as u32);
+                    if let Some(session::protocol::handshake_v3::SpkUpdate::Install(i)) =
+                        &request.spk_update
+                    {
+                        inner.last_server_opks = Some(
+                            i.initial_opk_batch
+                                .as_ref()
+                                .map_or(0, |b| b.leaves.len() as u32),
+                        );
+                    }
                     inner.relay_opk_queue = None;
                     inner.relay_claimed_opks.clear();
                     inner.accepted_opks_since_baseline.clear();
                     inner.opk_fallback_probe_pending = false;
                     inner.opk_fallback_probe_cooldown_until = 0;
+                }
+                let refill_after_recovery = installed_new_gen
+                    && request
+                        .expected_base
+                        .is_some_and(|base| base.cert_seq > 0 && base.max_batch_id.is_none());
+                if refill_after_recovery {
+                    inner
+                        .client
+                        .prepare_refill_v3(&inner.audience, ONE_TIME_PREKEYS)
+                        .map_err(|e| describe(&e))?;
                 }
                 if let Err(save_err) = inner.save_state().await
                     && self.is_live(vgen)
@@ -472,6 +438,9 @@ impl<V: VaultStore> Engine<V> {
                     ));
                 }
                 drop(guard);
+                if refill_after_recovery {
+                    self.resume_owner_mutation(vgen).await?;
+                }
                 drop(_publish_guard);
                 if self.is_live(vgen) {
                     self.wake();
@@ -484,7 +453,7 @@ impl<V: VaultStore> Engine<V> {
                     self.warn_clock_skew(inner.client.clock().offset_ms());
                 }
                 if e.is_server_refusal() {
-                    inner.client.rollback_pending_cert_on_refusal(staged);
+                    // Keep the durably staged keys until owner reconciliation.
                     let _ = inner.save_state().await;
                     if !self.is_live(vgen) {
                         return Err("locked".into());
@@ -541,13 +510,206 @@ impl<V: VaultStore> Engine<V> {
         Ok(())
     }
 
-    /// Reconcile our own account's `GetManifestV3` WITHOUT acquiring `cert_rotation_lock` or
-    /// `publish_lock` (only acquires leaf lock `Engine::inner (R5)`). Safe to invoke while holding
-    /// `publish_lock (R2)`, `inbox_lock (R3)`, `grant_sync_lock (R4)`, or `mailbox_lock (R4)`.
-    ///
-    /// Promotes a landed `pending_cert` or clears a landed publish, and returns the exact
-    /// [`ReconcileOutcome`] so callers can drop any R2/R3/R4 lock before triggering rotation if
-    /// `ReconcileOutcome::RotationRequired` is reported.
+    /// Transmit the exact durable operation after releasing the engine lock.
+    pub(super) async fn resume_owner_mutation(
+        &self,
+        vgen: u64,
+    ) -> Result<Option<session::protocol::handshake_v3::MutationReceipt>, String> {
+        let (receipt, refill_staged) = self.transmit_owner_journal(vgen).await?;
+        if refill_staged {
+            self.transmit_owner_journal(vgen).await?;
+        }
+        Ok(receipt)
+    }
+
+    async fn transmit_owner_journal(
+        &self,
+        vgen: u64,
+    ) -> Result<
+        (
+            Option<session::protocol::handshake_v3::MutationReceipt>,
+            bool,
+        ),
+        String,
+    > {
+        let (server, request, recovery_install) = {
+            let mut guard = self.lock_inner().await;
+            if !self.is_live(vgen) {
+                return Err("locked".into());
+            }
+            let inner = guard.as_mut().ok_or("locked")?;
+            let Some(r) = inner.client.pending_request().map_err(|e| describe(&e))? else {
+                return Ok((None, false));
+            };
+            let recovery_install = inner
+                .client
+                .pending_mutation()
+                .is_some_and(session::PendingMutation::is_recovery_install);
+            inner.save_state().await.map_err(|e| describe(&e))?;
+            (inner.server.clone(), r, recovery_install)
+        };
+        if !self.is_live(vgen) {
+            return Err("locked".into());
+        }
+        let transport = Fetch::client_without_refused_hook(&server);
+        let installed_count = match &request {
+            session::OwnerRequest::Publish(r) => match &r.spk_update {
+                Some(session::protocol::handshake_v3::SpkUpdate::Install(i)) => Some(
+                    i.initial_opk_batch
+                        .as_ref()
+                        .map_or(0, |b| b.leaves.len() as u32),
+                ),
+                _ => None,
+            },
+            _ => None,
+        };
+        let refill = matches!(request, session::OwnerRequest::Refill(_));
+        let receipt = match request {
+            session::OwnerRequest::Publish(r) => {
+                session::transmit_publish_v3_with(&transport, &r).await
+            }
+            session::OwnerRequest::Refill(r) => {
+                session::transmit_refill_v3_with(&transport, &r).await
+            }
+        }
+        .map_err(|e| describe(&e))?;
+        let mut guard = self.lock_inner().await;
+        if !self.is_live(vgen) {
+            return Err("locked".into());
+        }
+        let inner = guard.as_mut().ok_or("locked")?;
+        let applied = inner
+            .client
+            .apply_mutation_receipt(&receipt)
+            .map_err(|e| describe(&e))?;
+        if applied {
+            if let Some(count) =
+                installed_count.or_else(|| refill.then_some(receipt.remaining_opks))
+            {
+                inner.last_server_opks = Some(count);
+            }
+            if !refill {
+                inner.state.published_at = now();
+                inner.state.needs_publish = false;
+            }
+            if recovery_install {
+                inner
+                    .client
+                    .prepare_refill_v3(&inner.audience, ONE_TIME_PREKEYS)
+                    .map_err(|e| describe(&e))?;
+            }
+            inner.save_state().await.map_err(|e| describe(&e))?;
+        }
+        Ok((Some(receipt), applied && recovery_install))
+    }
+
+    /// Verify public discovery, fetch the active-key owner snapshot, and apply it to the live vault.
+    async fn reconcile_public_owner(
+        &self,
+        vgen: u64,
+        server: &str,
+        audience: &str,
+        public: &session::protocol::handshake_v3::GetManifestV3Response,
+        expired: Option<u64>,
+    ) -> Result<ReconcileOutcome, String> {
+        let (request, previous_seq, previous_gen) = {
+            let mut guard = self.lock_inner().await;
+            if !self.is_live(vgen) {
+                return Err("locked".into());
+            }
+            let inner = guard.as_mut().ok_or("locked")?;
+            let outcome = if let Some(seq) = expired {
+                inner.client.recover_expired_base(public, audience, seq)
+            } else {
+                inner.client.reconcile_with_manifest_v3(public, audience)
+            }
+            .map_err(|e| describe(&e))?;
+            if matches!(outcome, ReconcileOutcome::RotationRequired { .. }) {
+                inner.save_state().await.map_err(|e| describe(&e))?;
+                return Ok(outcome);
+            }
+            (
+                inner
+                    .client
+                    .owner_request_after_discovery(audience, public)
+                    .map_err(|e| describe(&e))?,
+                inner.client.active_cert_seq(),
+                inner.client.notify_key_gen(),
+            )
+        };
+        let signed_seq = request.cert_seq;
+        let result = Fetch::client_without_refused_hook(server)
+            .get_own_state_v3(request.clone())
+            .await;
+        let (outcome, pending) = {
+            let mut guard = self.lock_inner().await;
+            if !self.is_live(vgen) {
+                return Err("locked".into());
+            }
+            let inner = guard.as_mut().ok_or("locked")?;
+            let outcome = match result {
+                Ok(view) => {
+                    let current_query = inner
+                        .client
+                        .pending_mutation()
+                        .map_or(&[][..], |p| p.operation_id.as_slice())
+                        == request.operation_id.as_ref();
+                    let outcome = inner.client.apply_owner_snapshot_with_refill(
+                        &request,
+                        &view,
+                        ONE_TIME_PREKEYS,
+                    );
+                    if current_query && outcome.is_ok() {
+                        inner.last_server_opks = Some(
+                            view.batches
+                                .iter()
+                                .map(|b| b.remaining_leaves.count_ones())
+                                .sum(),
+                        );
+                        inner.state.used_one_time_prekeys = 0;
+                        inner.accepted_opks_since_baseline.clear();
+                    }
+                    outcome
+                }
+                Err(e) if e.kind() == session::protocol::ErrorKind::CertExpired => inner
+                    .client
+                    .recover_expired_base(public, audience, signed_seq),
+                Err(e) => return Err(describe(&session::Error::from(e))),
+            }
+            .map_err(|e| describe(&e))?;
+            inner.save_state().await.map_err(|e| describe(&e))?;
+            (outcome, inner.client.pending_mutation().is_some())
+        };
+        if matches!(outcome, ReconcileOutcome::RotationRequired { .. }) {
+            return Ok(outcome);
+        }
+        if pending {
+            self.resume_owner_mutation(vgen).await?;
+        }
+        let guard = self.lock_inner().await;
+        if !self.is_live(vgen) {
+            return Err("locked".into());
+        }
+        let inner = guard.as_ref().ok_or("locked")?;
+        if previous_gen != inner.client.notify_key_gen() {
+            self.close_ws_for_notify_key_reload();
+            self.refresh_me(inner);
+        }
+        let cert_seq = inner.client.active_cert_seq();
+        if cert_seq > previous_seq {
+            return Ok(ReconcileOutcome::PendingCertPromoted { cert_seq });
+        }
+        if pending {
+            return Ok(ReconcileOutcome::ActiveMatchesServer {
+                cert_seq,
+                publish_landed: true,
+                has_unlanded_pending_cert: false,
+            });
+        }
+        Ok(outcome)
+    }
+
+    /// Reconcile an owner event, including an idle stale-version or notification-key rotation.
     pub(super) async fn reconcile_own_manifest_only(
         &self,
         vgen: u64,
@@ -564,56 +726,31 @@ impl<V: VaultStore> Engine<V> {
                 inner.client.account_id(),
             )
         };
-        let resp = Fetch::client_without_refused_hook(&server)
+        let public = Fetch::client_without_refused_hook(&server)
             .get_manifest_v3(GetManifestV3Request {
                 account_id: Bytes::copy_from_slice(account_id.as_bytes()),
                 known_cert_seq: 0,
                 requested_cert_seq: 0,
             })
-            .await
-            .map_err(session::Error::from)
-            .map_err(|e| describe(&e))?;
-        if !self.is_live(vgen) {
-            return Err("locked".into());
-        }
-        let mut guard = self.lock_inner().await;
-        if !self.is_live(vgen) {
-            return Err("locked".into());
-        }
-        let inner = guard.as_mut().ok_or("locked")?;
-        let prev_notify_gen = inner.client.notify_key_gen();
-        let outcome = inner
-            .client
-            .reconcile_with_manifest_v3(&resp, &audience)
-            .map_err(|e| describe(&e))?;
-        match outcome {
-            ReconcileOutcome::PendingCertPromoted { cert_seq } => {
-                inner.state.needs_publish = false;
-                let _ = inner.save_state().await;
-                if !self.is_live(vgen) {
-                    return Err("locked".into());
-                }
-                self.refresh_me(inner);
-                self.close_ws_for_notify_key_reload();
-                self.ui.log(format!(
-                    "reconciled StaleCertSeq: promoted operational key cert #{cert_seq}"
-                ));
+            .await;
+        match public {
+            Ok(public) => {
+                self.reconcile_public_owner(vgen, &server, &audience, &public, None)
+                    .await
             }
-            ReconcileOutcome::ActiveMatchesServer { publish_landed, .. } => {
-                if publish_landed {
-                    inner.state.needs_publish = false;
-                    let _ = inner.save_state().await;
-                    if !self.is_live(vgen) {
-                        return Err("locked".into());
-                    }
-                    if inner.client.notify_key_gen() != prev_notify_gen {
-                        self.close_ws_for_notify_key_reload();
-                    }
-                }
+            Err(e) if e.kind() == session::protocol::ErrorKind::NotFound => {
+                let r = self
+                    .resume_owner_mutation(vgen)
+                    .await?
+                    .ok_or_else(|| describe(&session::Error::from(e)))?;
+                Ok(ReconcileOutcome::ActiveMatchesServer {
+                    cert_seq: r.cert_seq,
+                    publish_landed: true,
+                    has_unlanded_pending_cert: false,
+                })
             }
-            ReconcileOutcome::RotationRequired { .. } => {}
+            Err(e) => Err(describe(&session::Error::from(e))),
         }
-        Ok(outcome)
     }
 
     /// Inspect a `StaleCertSeq` (`error.needs_resign()`) or `CertExpired`
@@ -624,17 +761,25 @@ impl<V: VaultStore> Engine<V> {
         &self,
         vgen: u64,
         error: &session::Error,
+        signed_cert_seq: u64,
     ) -> Result<CertRecoveryNeed, String> {
         if error.needs_cert_renewal() {
-            let expired_cert_seq = {
-                let guard = self.lock_inner().await;
-                if !self.is_live(vgen) {
-                    return Err("locked".into());
-                }
-                guard.as_ref().ok_or("locked")?.client.active_cert_seq()
-            };
+            let guard = self.lock_inner().await;
+            if !self.is_live(vgen) {
+                return Err("locked".into());
+            }
+            if !guard
+                .as_ref()
+                .ok_or("locked")?
+                .client
+                .expiry_requires_rotation(signed_cert_seq)
+            {
+                return Ok(CertRecoveryNeed::ResignReady);
+            }
             return Ok(CertRecoveryNeed::RotateThenRetry(
-                CertRotationReason::ServerCertExpired { expired_cert_seq },
+                CertRotationReason::ServerCertExpired {
+                    expired_cert_seq: signed_cert_seq,
+                },
             ));
         }
         match self.reconcile_own_manifest_only(vgen).await? {

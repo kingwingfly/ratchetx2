@@ -184,10 +184,32 @@ async fn client_and_session_state_roundtrip_prost_and_strict_ad_validation() {
     // -------------------------------------------------------------------------
     // 1. Flip `initiated_by_me` without changing AD (swaps initiator/responder roles) -> REJECTED!
     let mut swapped_role = proto::SessionState::from(alice_sess.state());
-    swapped_role.initiated_by_me = !swapped_role.initiated_by_me;
+    swapped_role.role = 3 - swapped_role.role;
     let err = session::SessionState::try_from(&swapped_role)
         .expect_err("swapped initiated_by_me role vs AD must be rejected");
     assert_eq!(err.kind(), ErrorKind::MalformedState);
+
+    let mut retired = Session::restore(
+        env.mailbox.clone(),
+        session::SessionState::try_from(&proto::SessionState::from(alice_sess.state())).unwrap(),
+    );
+    retired.retire();
+    let archived = proto::SessionState::from(retired.state());
+    assert_eq!(archived.others[0].role, session::Role::Initiator as i32);
+    for invalid in [0, session::Role::Responder as i32] {
+        let mut bad = archived.clone();
+        bad.others[0].role = invalid;
+        assert_eq!(
+            session::SessionState::try_from(&bad).unwrap_err().kind(),
+            ErrorKind::MalformedState
+        );
+    }
+    let mut missing = proto::ClientState::from(alice.state());
+    missing.manifest_bindings[0].spk_id.clear();
+    assert_eq!(
+        session::ClientState::try_from(&missing).unwrap_err().kind(),
+        ErrorKind::MalformedState
+    );
 
     // 2. Truncate `Party.associated_data` (len != 128) -> REJECTED!
     let mut bad_ad_len = proto::SessionState::from(alice_sess.state());
@@ -244,8 +266,7 @@ async fn serde_rejects_malformed_ad_and_oversized_collections() {
     // Flip `initiated_by_me` inside JSON SessionState -> must fail `try_from` AD role check!
     let mut val: serde_json::Value = serde_json::to_value(alice_sess.state()).expect("to_value");
     let active = val.get_mut("active").unwrap().as_object_mut().unwrap();
-    let orig = active.get("initiated_by_me").unwrap().as_bool().unwrap();
-    active.insert("initiated_by_me".into(), serde_json::Value::Bool(!orig));
+    active.insert("role".into(), serde_json::Value::String("Responder".into()));
     let json = serde_json::to_string(&val).unwrap();
     let res: Result<session::SessionState, _> = serde_json::from_str(&json);
     assert!(

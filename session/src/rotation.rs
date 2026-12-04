@@ -14,25 +14,25 @@
 //!    OPK batch Merkle root via [`x3dh::LocalPrekeys::resign_for_rotation`] (never incrementing
 //!    SPK `generation` and never evicting retained decapsulation keys), mints a fresh private
 //!    32-byte `notify_key`, builds `PublishV3Request` (with `compromise_revoke`), and stores
-//!    `{pending_op_key, pending_cert, pending_notify_key}` while keeping routine RPCs signing
-//!    with `active_op_key`. Persist [`Client::state`] BEFORE transmitting!
+//!    the mode, candidate, request and predecessor in [`crate::PendingMutation`]. Routine RPCs
+//!    use the active key. Persist [`Client::state`] before transmitting.
 //! 4. **Transmit** ([`transmit_publish_v3_with`] / [`Client::transmit_publish_v3`]) outside locks.
 //! 5. **Commit or Reconcile**: call [`Client::commit_pending_cert`] on ACK,
-//!    [`Client::rollback_pending_cert_on_refusal`] on definitive server refusal, or
+//!    [`Client::cancel_pending_cert_before_send`] before first transmission, or
 //!    [`Client::reconcile_with_manifest_v3`] / [`Client::reconcile_with_server`] after an
 //!    ambiguous network failure or `StaleCertSeq`.
 
+use crate::{OwnerMutation, OwnerRequest, RotationMode, owner};
 use core::fmt;
-use protocol::handshake_v3::{OwnerBase, new_operation_id};
+use protocol::handshake_v3::new_operation_id;
 
 use bytes::Bytes;
 use pq_identity::{
     CERT_BODY_LENGTH, DELEGATION_CERT_CONTEXT, DelegationCert, DelegationCertBody,
     MAX_OPK_BATCH_SIZE, OpSecretKey, RootPublicKey, RootSecretKey, RootSignature,
-    opk_batch_signing_bytes,
 };
 use protocol::{
-    MAX_CLOCK_SKEW, MAX_SAFE_INTEGER, NormalizedAudience, PROTOCOL_VERSION,
+    MAX_CLOCK_SKEW, MAX_SAFE_INTEGER, PROTOCOL_VERSION,
     auth::AuthContext,
     handshake_v3::{
         CapabilityManifestV3, GetManifestV3Request, GetManifestV3Response, LocalHandshakeV3,
@@ -166,7 +166,9 @@ impl PreparedCertRotation {
 /// [`Client::stage_pending_cert`] or [`Client::from_initial_cert`].
 ///
 /// Zeroizes `op_key` on drop; [`Debug`] redacts key material.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SignedCertRotation {
+    #[cfg_attr(feature = "serde", serde(with = "crate::serde_helpers::op_secret_key"))]
     pub(crate) op_key: OpSecretKey,
     pub(crate) cert: DelegationCert,
 }
@@ -206,7 +208,7 @@ impl SignedCertRotation {
 /// [`Client::state`].
 ///
 /// Call [`Client::commit_pending_cert`] once `PublishV3` succeeds, or
-/// [`Client::rollback_pending_cert_on_refusal`] if the relay definitively refuses it.
+/// [`Client::cancel_pending_cert_before_send`] if its durable save fails before transmission.
 pub struct PreparedCertPublishV3 {
     /// Signed `PublishV3Request` carrying the new `DelegationCert`, signed manifest, re-signed
     /// SPK + OPK batch roots (or newly installed generation), fresh `notify_key`, and
@@ -221,16 +223,9 @@ pub struct PreparedCertPublishV3 {
     /// Whether compromise revocation was requested (`revoked_before_seq = cert_seq`).
     pub compromise_revoke: bool,
     pub(crate) spk_id: PrekeyId,
-    pub(crate) manifest_digest: [u8; MANIFEST_DIGEST_LENGTH],
-    pub(crate) evicted_manifest_digest: Vec<EvictedManifestDigest>,
-    pub(crate) prev_manifest_seq: u64,
-    pub(crate) prev_prekey_generation: u64,
-    pub(crate) prev_publishing: bool,
-    pub(crate) prev_pending_op_key: Option<OpSecretKey>,
-    pub(crate) prev_pending_cert: Option<DelegationCert>,
-    pub(crate) prev_pending_notify_key: Option<Zeroizing<[u8; NOTIFY_KEY_LENGTH]>>,
-    pub(crate) installed_spk_evicted: Option<EvictedGeneration>,
-    pub(crate) installed_new_generation: bool,
+    evicted_manifest_digest: Vec<EvictedManifestDigest>,
+    installed_spk_evicted: Option<EvictedGeneration>,
+    installed_new_generation: bool,
 }
 
 impl ZeroizeOnDrop for PreparedCertPublishV3 {}
@@ -252,7 +247,7 @@ impl fmt::Debug for PreparedCertPublishV3 {
 ///
 /// Persist [`Client::state`] BEFORE calling [`transmit_publish_v3_with`] /
 /// [`Client::transmit_publish_v3`], then call [`Client::commit_publish_v3`] on success or
-/// [`Client::rollback_publish_v3_on_refusal`] on definitive refusal.
+/// [`Client::cancel_publish_before_send`] if preparation fails before transmission.
 pub struct PreparedPublishV3 {
     /// Signed `PublishV3Request` installing the new SPK generation (and optional initial OPK
     /// batch) plus a fresh `notify_key`.
@@ -263,12 +258,7 @@ pub struct PreparedPublishV3 {
     pub generation: u64,
     /// 64-byte `spk_id` of the newly minted signed prekey.
     pub spk_id: PrekeyId,
-    pub(crate) manifest_digest: [u8; MANIFEST_DIGEST_LENGTH],
-    pub(crate) evicted_manifest_digest: Vec<EvictedManifestDigest>,
-    pub(crate) prev_manifest_seq: u64,
-    pub(crate) prev_prekey_generation: u64,
-    pub(crate) prev_publishing: bool,
-    pub(crate) prev_pending_notify_key: Option<Zeroizing<[u8; NOTIFY_KEY_LENGTH]>>,
+    evicted_manifest_digest: Vec<EvictedManifestDigest>,
     pub(crate) evicted: Option<EvictedGeneration>,
     pub(crate) preserve_spk_ids: Vec<PrekeyId>,
     pub(crate) preserve_manifest_digests: Vec<[u8; MANIFEST_DIGEST_LENGTH]>,
@@ -299,7 +289,7 @@ impl PreparedPublishV3 {
 ///
 /// Persist [`Client::state`] BEFORE calling [`transmit_refill_v3_with`] /
 /// [`Client::transmit_refill_v3`], then call [`Client::commit_refill_v3`] on success or
-/// [`Client::rollback_refill_v3_on_refusal`] on definitive refusal.
+/// [`Client::cancel_refill_before_send`] if preparation fails before transmission.
 #[derive(Debug, Clone)]
 pub struct PreparedRefillV3 {
     /// Signed `RefillPrekeysV3Request` carrying the newly minted RFC 9162 Merkle OPK batch.
@@ -442,9 +432,8 @@ impl<H> Client<H> {
     ///   `generation` and never evicting retained decapsulation keys).
     /// - Generates a fresh private 32-byte `notify_key` and builds a `PublishV3Request` with
     ///   `compromise_revoke`.
-    /// - Stages `{pending_op_key, pending_cert, pending_notify_key}` into [`Client::state`] while
-    ///   keeping `active_op_key` / `active_cert` unchanged so routine RPCs continue signing with
-    ///   `active_op_key` until `PublishV3` commits!
+    /// - Journals the mode, candidate and exact publish effect in [`Client::state`]. Routine RPCs
+    ///   continue signing with the active operational key until the receipt promotes the candidate.
     ///
     /// Persist [`Client::state`] BEFORE transmitting [`PreparedCertPublishV3::request`].
     pub fn stage_pending_cert(
@@ -453,7 +442,7 @@ impl<H> Client<H> {
         signed: SignedCertRotation,
         compromise_revoke: bool,
     ) -> Result<PreparedCertPublishV3> {
-        let norm_audience = NormalizedAudience::parse(audience)?;
+        let norm_audience = owner::audience(audience)?;
         self.validate_candidate_cert(&signed)?;
         if self.state.prekeys.generation_count() == 0 || self.state.prekey_generation == 0 {
             return Err(ErrorKind::Protocol.into());
@@ -467,17 +456,23 @@ impl<H> Client<H> {
             .cert
             .check_freshness_live(timestamp, MAX_CLOCK_SKEW)?;
 
-        let resign = self.state.prekeys.resign_for_rotation(
+        if self.recovery_base_available() {
+            return Err(ErrorKind::StaleVersion.into());
+        }
+        let mut resign = self.state.prekeys.resign_for_rotation(
             &self.account_id,
             &self.state.active_cert.op_public_key(),
             &signed.op_key,
         )?;
+        if let Some((base, live)) = &self.live_batch_ids
+            && *base == self.state.owner_base()
+        {
+            resign.opk_batches.retain(|b| live.contains(&b.batch_id));
+        }
         let generation = resign.spk.generation;
         let spk_id = resign.spk.spk_id;
 
         let prev_manifest_seq = self.state.manifest_seq;
-        let prev_prekey_generation = self.state.prekey_generation;
-        let prev_publishing = self.state.publishing;
         let manifest_seq = prev_manifest_seq
             .checked_add(1)
             .filter(|&s| s <= MAX_SAFE_INTEGER)
@@ -514,25 +509,22 @@ impl<H> Client<H> {
             compromise_revoke,
             &notify_key,
             new_operation_id()?,
-            if prev_manifest_seq == 0 {
-                OwnerBase::genesis()
-            } else {
-                OwnerBase::active(
-                    signed.cert.cert_seq() - 1,
-                    prev_manifest_seq,
-                    self.state.prekeys.next_batch_id().saturating_sub(1),
-                )
-            },
+            self.state.owner_base(),
         )?;
 
         let cert_seq = signed.cert.cert_seq();
-        let prev_pending_op_key = self.state.pending_op_key.replace(signed.op_key);
-        let prev_pending_cert = self.state.pending_cert.replace(signed.cert);
-        let prev_pending_notify_key = self.state.pending_notify_key.replace(notify_key);
-        self.state.manifest_seq = manifest_seq;
+        self.stage_mutation(OwnerMutation::Rotate {
+            mode: if compromise_revoke {
+                RotationMode::CompromiseRevoke
+            } else {
+                RotationMode::Graceful
+            },
+            candidate: Box::new(signed),
+            update: Box::new(request.clone()),
+        })?;
         let evicted_manifest_digest =
             self.state
-                .stage_manifest_digest(manifest_digest, Some(spk_id), &[]);
+                .stage_manifest_digest(manifest_digest, spk_id, &[]);
 
         Ok(PreparedCertPublishV3 {
             request,
@@ -541,14 +533,7 @@ impl<H> Client<H> {
             generation,
             compromise_revoke,
             spk_id,
-            manifest_digest,
             evicted_manifest_digest,
-            prev_manifest_seq,
-            prev_prekey_generation,
-            prev_publishing,
-            prev_pending_op_key,
-            prev_pending_cert,
-            prev_pending_notify_key,
             installed_spk_evicted: None,
             installed_new_generation: false,
         })
@@ -565,8 +550,13 @@ impl<H> Client<H> {
         opk_count: usize,
         compromise_revoke: bool,
     ) -> Result<PreparedCertPublishV3> {
-        let norm_audience = NormalizedAudience::parse(audience)?;
+        let norm_audience = owner::audience(audience)?;
         self.validate_candidate_cert(&signed)?;
+        let compromise_revoke = compromise_revoke || self.pending_compromise();
+        let recovering = self.state.relay_cert_seq != 0
+            && (self.state.relay_cert_seq != self.active_cert_seq()
+                || self.state.max_batch_id.is_none());
+        let opk_count = if recovering { 0 } else { opk_count };
         if opk_count > MAX_OPK_BATCH_SIZE {
             return Err(ErrorKind::InvalidArgument.into());
         }
@@ -578,7 +568,6 @@ impl<H> Client<H> {
 
         let prev_manifest_seq = self.state.manifest_seq;
         let prev_prekey_generation = self.state.prekey_generation;
-        let prev_publishing = self.state.publishing;
         let manifest_seq = prev_manifest_seq
             .checked_add(1)
             .filter(|&s| s <= MAX_SAFE_INTEGER)
@@ -627,11 +616,11 @@ impl<H> Client<H> {
                 manifest,
                 SpkUpdate::Install(SpkInstallV3::from(&published)),
                 compromise_revoke,
-                &notify_key, new_operation_id()?, if prev_manifest_seq==0 {OwnerBase::genesis()}else{OwnerBase {cert_seq:signed.cert.cert_seq()-1,manifest_seq:prev_manifest_seq,max_batch_id:published.opk_batch.as_ref().map(|b|b.batch_id-1)}})?;
+                &notify_key, new_operation_id()?, self.state.owner_base())?;
             Ok((manifest_digest, notify_key, request))
         })();
 
-        let (manifest_digest, notify_key, request) = match built {
+        let (manifest_digest, _notify_key, request) = match built {
             Ok(values) => values,
             Err(err) => {
                 self.state.prekeys.rollback_generation(&spk_id, evicted);
@@ -640,15 +629,18 @@ impl<H> Client<H> {
         };
 
         let cert_seq = signed.cert.cert_seq();
-        let prev_pending_op_key = self.state.pending_op_key.replace(signed.op_key);
-        let prev_pending_cert = self.state.pending_cert.replace(signed.cert);
-        let prev_pending_notify_key = self.state.pending_notify_key.replace(notify_key);
-        self.state.manifest_seq = manifest_seq;
-        self.state.prekey_generation = generation;
-        self.state.publishing = true;
+        self.stage_mutation(OwnerMutation::Rotate {
+            mode: if compromise_revoke {
+                RotationMode::CompromiseRevoke
+            } else {
+                RotationMode::Graceful
+            },
+            candidate: Box::new(signed),
+            update: Box::new(request.clone()),
+        })?;
         let evicted_manifest_digest =
             self.state
-                .stage_manifest_digest(manifest_digest, Some(spk_id), &[]);
+                .stage_manifest_digest(manifest_digest, spk_id, &[]);
 
         Ok(PreparedCertPublishV3 {
             request,
@@ -657,20 +649,16 @@ impl<H> Client<H> {
             generation,
             compromise_revoke,
             spk_id,
-            manifest_digest,
             evicted_manifest_digest,
-            prev_manifest_seq,
-            prev_prekey_generation,
-            prev_publishing,
-            prev_pending_op_key,
-            prev_pending_cert,
-            prev_pending_notify_key,
             installed_spk_evicted: evicted,
             installed_new_generation: true,
         })
     }
 
     fn validate_candidate_cert(&self, signed: &SignedCertRotation) -> Result<()> {
+        if self.pending_mutation().is_some() && !self.recovery_base_available() {
+            return Err(ErrorKind::StaleVersion.into());
+        }
         signed
             .cert
             .validate_cheap(Some(&self.account_id), Some(&self.root_pk))?;
@@ -691,76 +679,34 @@ impl<H> Client<H> {
         prepared: PreparedCertPublishV3,
         response: &PublishV3Response,
     ) -> Result<()> {
-        if response.cert_seq != prepared.cert_seq
-            || response.notify_key_gen == 0
-            || response.notify_key_gen > MAX_SAFE_INTEGER
+        if response.operation_id != prepared.request.operation_id
+            || response.effect_digest.as_ref() != prepared.request.effect_digest()?
         {
             return Err(ErrorKind::InvalidResponse.into());
         }
-        let pending_matches = self
-            .state
-            .pending_cert
-            .as_ref()
-            .is_some_and(|c| c.cert_seq() == prepared.cert_seq);
-        if !pending_matches {
-            return Err(ErrorKind::Protocol.into());
-        }
-        self.state.prekeys.promote_batch_signer(
-            &self.account_id,
-            &self.state.active_cert.op_public_key(),
-            self.state
-                .pending_op_key
-                .as_ref()
-                .ok_or(ErrorKind::Protocol)?,
-        )?;
-        let pending_op = self
-            .state
-            .pending_op_key
-            .take()
-            .ok_or(ErrorKind::Protocol)?;
-        let pending_cert = self.state.pending_cert.take().ok_or(ErrorKind::Protocol)?;
-        self.state.active_op_key = pending_op;
-        self.state.active_cert = pending_cert;
-        if let Some(nk) = self.state.pending_notify_key.take() {
-            self.state.notify_key = nk;
-        }
-        self.state.notify_key_gen = response.notify_key_gen;
-        if prepared.installed_new_generation {
-            self.state.publishing = false;
+        if self.apply_mutation_receipt(response)? {
             self.state.prekeys.prune_to_kept(&[]);
+            self.state.prune_manifest_digests_preserving(&[]);
         }
-        self.state
-            .record_confirmed_manifest_digest(prepared.manifest_digest, Some(prepared.spk_id));
-        self.state.prune_manifest_digests_preserving(&[]);
         Ok(())
     }
 
-    /// Roll back a staged [`PreparedCertPublishV3`] ONLY after [`crate::Error::is_server_refusal`]
-    /// confirms the relay definitively refused `PublishV3` before committing.
-    pub fn rollback_pending_cert_on_refusal(&mut self, prepared: PreparedCertPublishV3) {
-        let matches_current = self
-            .state
-            .pending_cert
-            .as_ref()
-            .is_some_and(|c| c.cert_seq() == prepared.cert_seq)
-            && self.state.manifest_seq == prepared.manifest_seq;
-        if !matches_current {
+    /// Cancel a rotation whose durable save failed before its first transmission.
+    pub fn cancel_pending_cert_before_send(&mut self, prepared: PreparedCertPublishV3) {
+        if !self.cancel_local_preparation(&prepared.request.operation_id) {
             return;
         }
         if prepared.installed_new_generation {
-            let _ = self
-                .state
+            self.state
                 .prekeys
                 .rollback_generation(&prepared.spk_id, prepared.installed_spk_evicted);
-            self.state.prekey_generation = prepared.prev_prekey_generation;
-            self.state.publishing = prepared.prev_publishing;
         }
-        self.state.pending_op_key = prepared.prev_pending_op_key;
-        self.state.pending_cert = prepared.prev_pending_cert;
-        self.state.pending_notify_key = prepared.prev_pending_notify_key;
-        self.state.manifest_seq = prepared.prev_manifest_seq;
-        self.state
-            .rollback_manifest_digest(prepared.manifest_digest, &prepared.evicted_manifest_digest);
+        if let Some(m) = &prepared.request.manifest
+            && let Ok(digest) = m.digest()
+        {
+            self.state
+                .rollback_manifest_digest(digest, &prepared.evicted_manifest_digest);
+        }
     }
 
     /// Reconcile local `{active, pending}` certificate and publish state against a
@@ -774,7 +720,7 @@ impl<H> Client<H> {
         response: &GetManifestV3Response,
         audience: &str,
     ) -> Result<ReconcileOutcome> {
-        let norm_audience = NormalizedAudience::parse(audience)?;
+        let norm_audience = owner::audience(audience)?;
         if response.cert_seq == 0 || response.cert_seq > MAX_SAFE_INTEGER {
             return Err(ErrorKind::InvalidResponse.into());
         }
@@ -792,7 +738,7 @@ impl<H> Client<H> {
                             .as_slice()
                             .ct_eq(self.state.active_cert.cert_digest().as_slice()),
                     );
-                let matches_local_pending = self.state.pending_cert.as_ref().is_some_and(|p| {
+                let matches_local_pending = self.pending_cert().is_some_and(|p| {
                     cert.cert_seq() == p.cert_seq()
                         && bool::from(
                             cert.cert_digest()
@@ -830,124 +776,146 @@ impl<H> Client<H> {
         let relay_digest = manifest.digest()?;
         let relay_spk_id: PrekeyId = protocol::fixed(&manifest.spk_id)?;
 
-        // 3. Check if our staged `pending_cert` landed on the server.
-        if let Some(pending) = &self.state.pending_cert
-            && server_cert.cert_seq() == pending.cert_seq()
-        {
-            if !bool::from(
-                server_cert
-                    .cert_body_digest()
-                    .as_slice()
-                    .ct_eq(pending.cert_body_digest().as_slice()),
-            ) {
-                return Err(ErrorKind::CertEquivocation.into());
-            }
-            if self.state.prekeys.contains_spk_id(&relay_spk_id) {
-                self.state
-                    .record_confirmed_manifest_digest(relay_digest, Some(relay_spk_id));
-            }
-            self.state.prekeys.promote_batch_signer(
-                &self.account_id,
-                &self.state.active_cert.op_public_key(),
-                self.state
-                    .pending_op_key
-                    .as_ref()
-                    .ok_or(ErrorKind::Protocol)?,
-            )?;
-            let pending_op = self
-                .state
-                .pending_op_key
-                .take()
-                .ok_or(ErrorKind::Protocol)?;
-            let pending_cert = self.state.pending_cert.take().ok_or(ErrorKind::Protocol)?;
-            let promoted_seq = pending_cert.cert_seq();
-            self.state.active_op_key = pending_op;
-            self.state.active_cert = pending_cert;
-            if let Some(nk) = self.state.pending_notify_key.take() {
-                self.state.notify_key = nk;
-                self.state.notify_key_gen = self
-                    .state
-                    .notify_key_gen
-                    .saturating_add(1)
-                    .clamp(1, MAX_SAFE_INTEGER);
-            }
-            self.state.manifest_seq = self.state.manifest_seq.max(manifest.manifest_seq);
-            self.state.prekey_generation = self.state.prekey_generation.max(manifest.generation);
-            if Some(relay_spk_id) == self.state.prekeys.current_spk_id() {
-                self.state.publishing = false;
-                self.state.prekeys.prune_to_kept(&[relay_spk_id]);
-                self.state
-                    .prune_manifest_digests_preserving(&[relay_digest]);
-            }
-            return Ok(ReconcileOutcome::PendingCertPromoted {
-                cert_seq: promoted_seq,
-            });
-        }
-
-        // 4. Server active cert matches our local `active_cert`.
-        if server_cert.cert_seq() == self.state.active_cert.cert_seq() {
-            if !bool::from(
-                server_cert
-                    .cert_body_digest()
-                    .as_slice()
-                    .ct_eq(self.state.active_cert.cert_body_digest().as_slice()),
-            ) {
-                return Err(ErrorKind::CertEquivocation.into());
-            }
-            if self.state.prekeys.contains_spk_id(&relay_spk_id) {
-                self.state
-                    .record_confirmed_manifest_digest(relay_digest, Some(relay_spk_id));
-            }
-            let publish_landed = Some(relay_spk_id) == self.state.prekeys.current_spk_id()
-                && manifest.manifest_seq >= self.state.manifest_seq;
-            if publish_landed {
-                self.state.manifest_seq = manifest.manifest_seq;
-                self.state.prekey_generation = manifest.generation;
-                self.state.publishing = false;
-                if let Some(nk) = self.state.pending_notify_key.take() {
-                    self.state.notify_key = nk;
-                    self.state.notify_key_gen = self
-                        .state
-                        .notify_key_gen
-                        .saturating_add(1)
-                        .clamp(1, MAX_SAFE_INTEGER);
-                }
-                self.state.prekeys.prune_to_kept(&[relay_spk_id]);
-                self.state
-                    .prune_manifest_digests_preserving(&[relay_digest]);
-            } else {
-                self.state.manifest_seq = self.state.manifest_seq.max(manifest.manifest_seq);
-                self.state.prekey_generation =
-                    self.state.prekey_generation.max(manifest.generation);
-            }
-            return Ok(ReconcileOutcome::ActiveMatchesServer {
-                cert_seq: server_cert.cert_seq(),
-                publish_landed,
-                has_unlanded_pending_cert: self.state.pending_cert.is_some(),
-            });
-        }
-
-        // 5. Server active cert is strictly older than our local active_cert -> relay rollback!
-        if server_cert.cert_seq() < self.state.active_cert.cert_seq() {
+        if server_cert.cert_seq() < self.active_cert_seq() {
             return Err(ErrorKind::CertEquivocation.into());
         }
-
-        // 6. Server is ahead (a higher cert_seq we don't hold the secret key for):
-        //    update local manifest/generation watermarks and require a fresh cert rotation at
-        //    `max(local_cert_seq, server_cert_seq) + 1`.
+        if let Some(ours) = self
+            .pending_cert()
+            .filter(|c| c.cert_seq() == server_cert.cert_seq())
+            .or_else(|| {
+                (server_cert.cert_seq() == self.active_cert_seq()).then_some(self.active_cert())
+            })
+        {
+            if ours.cert_body_digest() != server_cert.cert_body_digest() {
+                return Err(ErrorKind::CertEquivocation.into());
+            }
+            if self.state.relay_cert_seq == server_cert.cert_seq()
+                && manifest.manifest_seq < self.state.manifest_seq
+            {
+                return Err(ErrorKind::StaleVersion.into());
+            }
+            if self.active_cert_seq() == server_cert.cert_seq() {
+                self.state.active_cert = server_cert.clone();
+                if let Some(OwnerMutation::PublishSpk(request)) = self
+                    .state
+                    .pending_mutation
+                    .as_mut()
+                    .map(|p| &mut p.operation)
+                {
+                    request.cert = Some((&server_cert).into());
+                }
+            } else if let Some(OwnerMutation::Rotate {
+                candidate, update, ..
+            }) = self
+                .state
+                .pending_mutation
+                .as_mut()
+                .map(|p| &mut p.operation)
+                && candidate.cert.cert_digest() != server_cert.cert_digest()
+            {
+                candidate.cert = server_cert.clone();
+                update.cert = Some((&server_cert).into());
+            }
+            // A public manifest selects the active signer. Only an authenticated snapshot
+            // or matching receipt may promote secrets or confirm notification generations.
+            return Ok(ReconcileOutcome::ActiveMatchesServer {
+                cert_seq: server_cert.cert_seq(),
+                publish_landed: false,
+                has_unlanded_pending_cert: self.has_pending_cert(),
+            });
+        }
         if self.state.prekeys.contains_spk_id(&relay_spk_id) {
             self.state
-                .record_confirmed_manifest_digest(relay_digest, Some(relay_spk_id));
+                .record_confirmed_manifest_digest(relay_digest, relay_spk_id);
         }
-        self.state.manifest_seq = self.state.manifest_seq.max(manifest.manifest_seq);
-        self.state.prekey_generation = self.state.prekey_generation.max(manifest.generation);
-        let needs_new_spk_generation = Some(relay_spk_id) != self.state.prekeys.current_spk_id()
-            || self.state.prekeys.current_generation() != Some(manifest.generation);
-        let next_cert_seq = self.next_cert_seq_for_server(server_cert.cert_seq())?;
+        self.state.relay_cert_seq = server_cert.cert_seq();
+        self.state.manifest_seq = manifest.manifest_seq;
+        self.state.prekey_generation = manifest.generation;
+        self.state.max_batch_id = None;
         Ok(ReconcileOutcome::RotationRequired {
             server_cert_seq: server_cert.cert_seq(),
-            next_cert_seq,
-            needs_new_spk_generation,
+            next_cert_seq: self.next_cert_seq_for_server(server_cert.cert_seq())?,
+            needs_new_spk_generation: true,
+        })
+    }
+
+    pub(crate) fn stage_notify_repair(&mut self, raw_audience: &str) -> Result<()> {
+        let audience = owner::audience(raw_audience)?;
+        let timestamp = self.trusted_timestamp()?;
+        let key = &self.state.active_op_key;
+        let spk = self
+            .state
+            .prekeys
+            .resign_active_spk(&self.account_id, key)?;
+        let mut m = CapabilityManifestV3 {
+            version: PROTOCOL_VERSION,
+            audience: audience.as_str().to_owned(),
+            account_id: Bytes::copy_from_slice(self.account_id.as_bytes()),
+            cert_seq: self.active_cert_seq(),
+            manifest_seq: self
+                .state
+                .manifest_seq
+                .checked_add(1)
+                .filter(|n| *n <= MAX_SAFE_INTEGER)
+                .ok_or(ErrorKind::LimitExceeded)?,
+            generation: spk.generation,
+            spk_id: Bytes::copy_from_slice(&spk.spk_id),
+            issued_at: timestamp,
+            expires_at: timestamp
+                .checked_add(DEFAULT_MANIFEST_TTL_MS)
+                .ok_or(ErrorKind::LimitExceeded)?,
+            signature: Bytes::new(),
+        };
+        m.sign(key)?;
+        let digest = m.digest()?;
+        let update = SpkResignV3 {
+            spk_ek: Bytes::copy_from_slice(spk.spk_ek.as_slice()),
+            spk_sig: Bytes::copy_from_slice(spk.signature.as_slice()),
+            batch_resignatures: Vec::new(),
+        };
+        let request = PublishV3Request::sign(
+            key,
+            &audience,
+            timestamp,
+            self.active_cert(),
+            m,
+            SpkUpdate::Resign(update),
+            false,
+            &*generate_notify_key()?,
+            new_operation_id()?,
+            self.state.owner_base(),
+        )?;
+        self.stage_mutation(OwnerMutation::PublishSpk(Box::new(request)))?;
+        self.state.stage_manifest_digest(digest, spk.spk_id, &[]);
+        Ok(())
+    }
+
+    /// Discover an empty-install predecessor after the relay rejects the specified expired key.
+    pub fn recover_expired_base(
+        &mut self,
+        public: &GetManifestV3Response,
+        audience: &str,
+        signed_cert_seq: u64,
+    ) -> Result<ReconcileOutcome> {
+        let result = self.reconcile_with_manifest_v3(public, audience)?;
+        if matches!(result, ReconcileOutcome::RotationRequired { .. })
+            || public.cert_seq != signed_cert_seq
+            || !(self.expiry_requires_rotation(signed_cert_seq)
+                || self
+                    .pending_cert()
+                    .is_some_and(|c| c.cert_seq() == signed_cert_seq))
+        {
+            return Ok(result);
+        }
+        let m = public.manifest.as_ref().ok_or(ErrorKind::InvalidResponse)?;
+        self.state.relay_cert_seq = public.cert_seq;
+        self.state.manifest_seq = m.manifest_seq;
+        self.state.prekey_generation = m.generation;
+        self.state.max_batch_id = None;
+        Ok(ReconcileOutcome::RotationRequired {
+            server_cert_seq: public.cert_seq,
+            next_cert_seq: self.next_cert_seq_for_server(public.cert_seq)?,
+            needs_new_spk_generation: true,
         })
     }
 
@@ -974,8 +942,8 @@ impl<H> Client<H> {
         preserve_spk_ids: &[PrekeyId],
         preserve_manifest_digests: &[[u8; MANIFEST_DIGEST_LENGTH]],
     ) -> Result<PreparedPublishV3> {
-        let norm_audience = NormalizedAudience::parse(audience)?;
-        if self.state.pending_cert.is_some() {
+        let norm_audience = owner::audience(audience)?;
+        if self.pending_mutation().is_some() {
             return Err(ErrorKind::Protocol.into());
         }
         if opk_count > MAX_OPK_BATCH_SIZE {
@@ -1000,15 +968,12 @@ impl<H> Client<H> {
 
         let prev_manifest_seq = self.state.manifest_seq;
         let prev_prekey_generation = self.state.prekey_generation;
-        let prev_publishing = self.state.publishing;
         let manifest_seq = prev_manifest_seq
             .checked_add(1)
             .filter(|&s| s <= MAX_SAFE_INTEGER)
             .ok_or(ErrorKind::Protocol)?;
 
-        if !prev_publishing {
-            self.state.prekeys.prune_to_kept(preserve_spk_ids);
-        }
+        self.state.prekeys.prune_to_kept(preserve_spk_ids);
         let next_gen = prev_prekey_generation
             .max(self.state.prekeys.current_generation().unwrap_or(0))
             .checked_add(1)
@@ -1048,11 +1013,11 @@ impl<H> Client<H> {
                 manifest,
                 SpkUpdate::Install(SpkInstallV3::from(&published)),
                 false,
-                &notify_key, new_operation_id()?, if prev_manifest_seq==0 {OwnerBase::genesis()}else{OwnerBase::active(self.active_cert().cert_seq(),prev_manifest_seq,published.opk_batch.as_ref().map_or(self.state.prekeys.next_batch_id().saturating_sub(1), |b|b.batch_id-1))})?;
+                &notify_key, new_operation_id()?, self.state.owner_base())?;
             Ok((manifest_digest, notify_key, request))
         })();
 
-        let (manifest_digest, notify_key, request) = match built {
+        let (manifest_digest, _notify_key, request) = match built {
             Ok(values) => values,
             Err(err) => {
                 self.state.prekeys.rollback_generation(&spk_id, evicted);
@@ -1060,27 +1025,17 @@ impl<H> Client<H> {
             }
         };
 
-        self.state.manifest_seq = manifest_seq;
-        self.state.prekey_generation = generation;
-        self.state.publishing = true;
-        let prev_pending_notify_key = self.state.pending_notify_key.replace(notify_key);
-        let evicted_manifest_digest = self.state.stage_manifest_digest(
-            manifest_digest,
-            Some(spk_id),
-            preserve_manifest_digests,
-        );
+        self.stage_mutation(OwnerMutation::PublishSpk(Box::new(request.clone())))?;
+        let evicted_manifest_digest =
+            self.state
+                .stage_manifest_digest(manifest_digest, spk_id, preserve_manifest_digests);
 
         Ok(PreparedPublishV3 {
             request,
             manifest_seq,
             generation,
             spk_id,
-            manifest_digest,
             evicted_manifest_digest,
-            prev_manifest_seq,
-            prev_prekey_generation,
-            prev_publishing,
-            prev_pending_notify_key,
             evicted,
             preserve_spk_ids: preserve_spk_ids.to_vec(),
             preserve_manifest_digests: preserve_manifest_digests.to_vec(),
@@ -1095,42 +1050,45 @@ impl<H> Client<H> {
         prepared: PreparedPublishV3,
         response: &PublishV3Response,
     ) -> Result<()> {
-        if response.notify_key_gen == 0 || response.notify_key_gen > MAX_SAFE_INTEGER {
+        if response.operation_id != prepared.request.operation_id
+            || response.effect_digest.as_ref() != prepared.request.effect_digest()?
+        {
             return Err(ErrorKind::InvalidResponse.into());
         }
-        self.state.publishing = false;
-        if let Some(nk) = self.state.pending_notify_key.take() {
-            self.state.notify_key = nk;
+        if self.apply_mutation_receipt(response)? {
+            self.state.prekeys.prune_to_kept(&prepared.preserve_spk_ids);
+            self.state
+                .prune_manifest_digests_preserving(&prepared.preserve_manifest_digests);
         }
-        self.state.notify_key_gen = response.notify_key_gen;
-        self.state
-            .record_confirmed_manifest_digest(prepared.manifest_digest, Some(prepared.spk_id));
-        self.state.prekeys.prune_to_kept(&prepared.preserve_spk_ids);
-        self.state
-            .prune_manifest_digests_preserving(&prepared.preserve_manifest_digests);
         Ok(())
     }
-
-    /// Roll back an SPK-installing [`PreparedPublishV3`] ONLY after [`crate::Error::is_server_refusal`]
-    /// proves the relay rejected it before storing.
-    pub fn rollback_publish_v3_on_refusal(&mut self, prepared: PreparedPublishV3) {
-        if self.state.manifest_seq == prepared.manifest_seq
-            && self
-                .state
-                .prekeys
-                .rollback_generation(&prepared.spk_id, prepared.evicted)
+    /// Cancel a publish whose durable save failed before transmission.
+    pub fn cancel_publish_before_send(&mut self, prepared: PreparedPublishV3) {
+        if !self.cancel_local_preparation(&prepared.request.operation_id) {
+            return;
+        }
+        self.state
+            .prekeys
+            .rollback_generation(&prepared.spk_id, prepared.evicted);
+        if let Some(m) = &prepared.request.manifest
+            && let Ok(d) = m.digest()
         {
-            self.state.prekey_generation = prepared.prev_prekey_generation;
-            self.state.publishing = prepared.prev_publishing;
-            self.state.manifest_seq = prepared.prev_manifest_seq;
-            self.state.pending_notify_key = prepared.prev_pending_notify_key;
-            self.state.rollback_manifest_digest(
-                prepared.manifest_digest,
-                &prepared.evicted_manifest_digest,
-            );
+            self.state
+                .rollback_manifest_digest(d, &prepared.evicted_manifest_digest);
         }
     }
 
+    fn cancel_local_preparation(&mut self, id: &[u8]) -> bool {
+        if self
+            .pending_mutation()
+            .is_some_and(|p| p.operation_id.as_slice() == id)
+        {
+            self.state.pending_mutation = None;
+            true
+        } else {
+            false
+        }
+    }
     /// Prepare a non-rotating OPK batch refill (`RefillPrekeysV3`, `1..=64` OPKs) in the active
     /// SPK generation without rotating the SPK.
     ///
@@ -1140,13 +1098,17 @@ impl<H> Client<H> {
         audience: &str,
         opk_count: usize,
     ) -> Result<PreparedRefillV3> {
-        let norm_audience = NormalizedAudience::parse(audience)?;
+        if self.pending_mutation().is_some() {
+            return Err(ErrorKind::StaleVersion.into());
+        }
+        let norm_audience = owner::audience(audience)?;
         if opk_count == 0 || opk_count > MAX_OPK_BATCH_SIZE {
             return Err(ErrorKind::InvalidArgument.into());
         }
         if self.state.prekey_generation == 0 || self.state.prekeys.generation_count() == 0 {
             return Err(ErrorKind::Protocol.into());
         }
+        let operation_id = new_operation_id()?;
         let prev_last_timestamp = self.state.last_timestamp;
         let timestamp = self.next_timestamp()?;
         let batch = match self.state.prekeys.add_opk_batch(
@@ -1172,12 +1134,8 @@ impl<H> Client<H> {
             &self.state.active_op_key,
             &auth,
             OpkBatchV3::from(&batch),
-            new_operation_id()?,
-            OwnerBase::active(
-                self.active_cert().cert_seq(),
-                self.state.manifest_seq,
-                batch_id - 1,
-            ),
+            operation_id,
+            self.state.owner_base(),
         ) {
             Ok(req) => req,
             Err(err) => {
@@ -1186,6 +1144,7 @@ impl<H> Client<H> {
                 return Err(err.into());
             }
         };
+        self.stage_mutation(OwnerMutation::Refill(Box::new(request.clone())))?;
         Ok(PreparedRefillV3 {
             request,
             generation,
@@ -1194,60 +1153,35 @@ impl<H> Client<H> {
         })
     }
 
-    /// Re-sign an in-flight [`RefillPrekeysV3Request`] once with the promoted `active_op_key` and
-    /// `active_cert.cert_seq()` after a [`ErrorKind::StaleCertSeq`] refusal, preserving the exact
-    /// original `batch_id`, `generation`, leaves, and RFC 9162 Merkle root.
+    /// Refresh the original refill authorization without changing its logical operation.
     pub fn resign_refill_prekeys_v3(
         &self,
         original: &RefillPrekeysV3Request,
     ) -> Result<RefillPrekeysV3Request> {
-        let norm_audience = NormalizedAudience::parse(&original.audience)?;
-        let mut batch = original.batch.clone().ok_or(ErrorKind::InvalidArgument)?;
-        let leaf_count =
-            u32::try_from(batch.leaves.len()).map_err(|_| ErrorKind::InvalidArgument)?;
-        let merkle_root: [u8; 64] = protocol::fixed(&batch.merkle_root)?;
-        let signing_input = opk_batch_signing_bytes(
-            &self.account_id,
-            batch.generation,
-            batch.batch_id,
-            leaf_count,
-            &merkle_root,
-        );
-        let new_batch_sig = self
-            .state
-            .active_op_key
-            .try_sign(pq_identity::OPK_BATCH_SIGN_CONTEXT, &signing_input)?;
-        batch.batch_sig = Bytes::copy_from_slice(new_batch_sig.as_slice());
-
-        let timestamp = self.current_timestamp()?;
-        let auth = AuthContext::new(
-            &norm_audience,
-            self.account_id,
-            self.state.active_cert.cert_seq(),
-            timestamp,
-        );
-        Ok(RefillPrekeysV3Request::sign(
-            &self.state.active_op_key,
-            &auth,
-            batch,
-            protocol::fixed(&original.operation_id)?,
-            OwnerBase::active(
-                self.active_cert_seq(),
-                self.state.manifest_seq,
-                original
-                    .expected_base
-                    .and_then(|base| base.max_batch_id)
-                    .ok_or(ErrorKind::InvalidArgument)?,
-            ),
-        )?)
+        match self.pending_request()? {
+            Some(OwnerRequest::Refill(r)) if r.operation_id == original.operation_id => Ok(*r),
+            _ => Err(ErrorKind::StaleVersion.into()),
+        }
     }
-
-    /// Confirm a prepared OPK refill after the server accepted it.
-    pub fn commit_refill_v3(&mut self, _prepared: PreparedRefillV3) {}
-
-    /// Roll back a prepared OPK refill ONLY after [`crate::Error::is_server_refusal`] confirms the relay
-    /// rejected it before storing.
-    pub fn rollback_refill_v3_on_refusal(&mut self, prepared: PreparedRefillV3) {
+    /// Apply an authenticated receipt to a prepared refill.
+    pub fn commit_refill_v3(
+        &mut self,
+        prepared: PreparedRefillV3,
+        receipt: &RefillPrekeysV3Response,
+    ) -> Result<()> {
+        if prepared.request.operation_id != receipt.operation_id
+            || prepared.request.effect_digest()? != receipt.effect_digest.as_ref()
+        {
+            return Err(ErrorKind::InvalidResponse.into());
+        }
+        self.apply_mutation_receipt(receipt)?;
+        Ok(())
+    }
+    /// Undo a refill whose save failed before any transmission.
+    pub fn cancel_refill_before_send(&mut self, prepared: PreparedRefillV3) {
+        if !self.cancel_local_preparation(&prepared.request.operation_id) {
+            return;
+        }
         self.state
             .prekeys
             .retract_opk_batch(prepared.generation, prepared.batch_id);
@@ -1274,18 +1208,73 @@ impl<H: LocalHandshakeV3> Client<H> {
         transmit_refill_v3_with(&self.handshake, request).await
     }
 
-    /// Fetch this client's own manifest from the relay via `GetManifestV3` and reconcile local
-    /// `{active, pending}` cert and publish state via [`Client::reconcile_with_manifest_v3`].
-    pub async fn reconcile_with_server(&mut self, audience: &str) -> Result<ReconcileOutcome> {
-        let response = self
+    async fn discover_owner(&self) -> Result<GetManifestV3Response> {
+        Ok(self
             .handshake
             .get_manifest_v3(GetManifestV3Request {
                 account_id: Bytes::copy_from_slice(self.account_id.as_bytes()),
-                known_cert_seq: self.state.active_cert.cert_seq(),
+                known_cert_seq: 0,
                 requested_cert_seq: 0,
             })
-            .await?;
-        self.reconcile_with_manifest_v3(&response, audience)
+            .await?)
+    }
+
+    /// Verify and adopt the relay's canonical encoding when a root signed the same body twice.
+    async fn reconcile_canonical_cert(
+        &mut self,
+        audience: &str,
+        seq: u64,
+        digest: &[u8],
+    ) -> Result<()> {
+        let local = self
+            .pending_cert()
+            .filter(|c| c.cert_seq() == seq)
+            .or_else(|| (self.active_cert_seq() == seq).then_some(self.active_cert()));
+        if local.is_some_and(|c| digest != c.cert_digest()) {
+            let public = self.discover_owner().await?;
+            self.reconcile_with_manifest_v3(&public, audience)?;
+        }
+        Ok(())
+    }
+
+    /// Read the current inventory with the active operational key. On a credential refusal,
+    /// use the verified public manifest to discover the relay's canonical signer and predecessor.
+    pub async fn reconcile_with_server(&mut self, audience: &str) -> Result<ReconcileOutcome> {
+        let active = self.owner_state_request(audience)?;
+        let signed_seq = active.cert_seq;
+        let rejected = match self.handshake.get_own_state_v3(active.clone()).await {
+            Ok(view) => {
+                self.reconcile_canonical_cert(audience, view.cert_seq, &view.cert_digest)
+                    .await?;
+                return self.apply_owner_snapshot(&active, &view);
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    protocol::ErrorKind::StaleCertSeq | protocol::ErrorKind::CertExpired
+                ) =>
+            {
+                e.kind()
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let public = self.discover_owner().await?;
+        let outcome = if rejected == protocol::ErrorKind::CertExpired {
+            self.recover_expired_base(&public, audience, signed_seq)?
+        } else {
+            self.reconcile_with_manifest_v3(&public, audience)?
+        };
+        if matches!(outcome, ReconcileOutcome::RotationRequired { .. }) {
+            return Ok(outcome);
+        }
+        let request = self.owner_request_after_discovery(audience, &public)?;
+        match self.handshake.get_own_state_v3(request.clone()).await {
+            Ok(view) => self.apply_owner_snapshot(&request, &view),
+            Err(e) if e.kind() == protocol::ErrorKind::CertExpired => {
+                self.recover_expired_base(&public, audience, public.cert_seq)
+            }
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// Attempt to recover once from a [`ErrorKind::StaleCertSeq`] refusal on an in-flight signed
@@ -1303,7 +1292,7 @@ impl<H: LocalHandshakeV3> Client<H> {
         if self.state.active_cert.cert_seq() > sent_cert_seq {
             return Ok(true);
         }
-        if self.state.pending_cert.is_some() {
+        if self.pending_mutation().is_some() {
             match self.reconcile_with_server(audience).await? {
                 ReconcileOutcome::PendingCertPromoted { cert_seq } if cert_seq > sent_cert_seq => {
                     return Ok(true);
@@ -1314,93 +1303,191 @@ impl<H: LocalHandshakeV3> Client<H> {
         Ok(false)
     }
 
-    /// Convenience synchronous-root cert rotation wrapper: prepares, signs with `root_sk`, stages
-    /// `{active, pending}` with SPK + OPK batch re-signing, transmits `PublishV3`, and commits
-    /// (or rolls back on definitive server refusal).
+    /// Transmit the durably staged operation, using a fresh timestamp for the original effect.
+    pub async fn resume_mutation(&mut self) -> Result<Option<PublishV3Response>> {
+        let Some(request) = self.pending_request()? else {
+            return Ok(None);
+        };
+        let (audience, receipt) = match request {
+            OwnerRequest::Publish(r) => (r.audience.clone(), self.transmit_publish_v3(&r).await?),
+            OwnerRequest::Refill(r) => (r.audience.clone(), self.transmit_refill_v3(&r).await?),
+        };
+        self.reconcile_canonical_cert(&audience, receipt.cert_seq, &receipt.cert_digest)
+            .await?;
+        self.apply_mutation_receipt(&receipt)?;
+        Ok(Some(receipt))
+    }
+
+    /// Discover relay state and rotate using an active inventory or an empty recovery install.
     pub async fn rotate_cert_with_root(
         &mut self,
         audience: &str,
         root_sk: &RootSecretKey,
         compromise_revoke: bool,
     ) -> Result<PublishV3Response> {
-        let prepared_cert = self.prepare_cert_rotation(None)?;
-        let signed = prepared_cert.sign_with_root(root_sk)?;
-        let staged = self.stage_pending_cert(audience, signed, compromise_revoke)?;
-        match self.transmit_publish_v3(&staged.request).await {
-            Ok(response) => {
-                self.commit_pending_cert(staged, &response)?;
-                Ok(response)
-            }
-            Err(err) if err.is_server_refusal() => {
-                self.rollback_pending_cert_on_refusal(staged);
-                Err(err)
-            }
-            Err(err) => Err(err),
-        }
-    }
+        let compromise_revoke = compromise_revoke || self.pending_compromise();
+        let prior_rotation = self.pending_cert().map(|c| c.cert_seq());
+        if prior_rotation.is_some() {
+            let fulfills_intent = !compromise_revoke || self.pending_compromise();
+            let empty_install = self.pending_mutation().and_then(|p| p.publish()).is_some_and(|r|
+                matches!(&r.spk_update, Some(SpkUpdate::Install(i)) if i.initial_opk_batch.is_none()));
 
-    /// Generate and publish a new SPK generation + optional OPK batch (`0..=64` OPKs) + fresh
-    /// `notify_key` via `PublishV3`, committing on ACK or rolling back on definitive refusal.
+            match self.resume_mutation().await {
+                Ok(Some(r)) if fulfills_intent => {
+                    if empty_install {
+                        self.refill_prekeys_v3(audience, MAX_OPK_BATCH_SIZE).await?;
+                    }
+                    return Ok(r);
+                }
+                Ok(_) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::StaleVersion
+                            | ErrorKind::CertExpired
+                            | ErrorKind::StaleCertSeq
+                            | ErrorKind::CertEquivocation
+                    ) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let public = self.discover_owner().await?;
+        let result = self.reconcile_with_manifest_v3(&public, audience)?;
+        let mut empty = matches!(result, ReconcileOutcome::RotationRequired { .. });
+        if !empty {
+            let request = self.owner_request_after_discovery(audience, &public)?;
+            match self.handshake.get_own_state_v3(request.clone()).await {
+                Ok(view) => {
+                    let outcome = self.apply_owner_snapshot(&request, &view)?;
+                    empty = matches!(outcome, ReconcileOutcome::RotationRequired { .. });
+                    if !empty {
+                        let resumed = self.resume_mutation().await?;
+                        let refilled = resumed.as_ref().is_some_and(|r| r.batch.is_some());
+                        if let Some(r) = view.receipt.or(resumed)
+                            && Some(r.cert_seq) == prior_rotation
+                            && (!compromise_revoke || r.revoked_before_seq >= r.cert_seq)
+                        {
+                            if r.remaining_opks == 0 && !refilled && view.batches.is_empty() {
+                                self.refill_prekeys_v3(audience, MAX_OPK_BATCH_SIZE).await?;
+                            }
+                            return Ok(r);
+                        }
+                    }
+                }
+                Err(e) if e.kind() == protocol::ErrorKind::CertExpired => {
+                    let m = public.manifest.as_ref().ok_or(ErrorKind::InvalidResponse)?;
+                    self.state.relay_cert_seq = public.cert_seq;
+                    self.state.manifest_seq = m.manifest_seq;
+                    self.state.prekey_generation = m.generation;
+                    self.state.max_batch_id = None;
+                    empty = true;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let signed = self
+            .prepare_cert_rotation(Some(public.cert_seq))?
+            .sign_with_root(root_sk)?;
+        let staged = if empty {
+            self.stage_pending_cert_with_new_generation(audience, signed, 0, compromise_revoke)?
+        } else {
+            self.stage_pending_cert(audience, signed, compromise_revoke)?
+        };
+        let receipt = self.transmit_publish_v3(&staged.request).await?;
+        self.commit_pending_cert(staged, &receipt)?;
+        if empty {
+            self.refill_prekeys_v3(audience, MAX_OPK_BATCH_SIZE).await?;
+        }
+        Ok(receipt)
+    }
+    /// Publish a new generation and retain the journal through ambiguous outcomes.
     pub async fn publish_v3(
         &mut self,
         audience: &str,
         opk_count: usize,
     ) -> Result<PublishV3Response> {
-        let prepared = self.prepare_publish_v3(audience, opk_count)?;
-        match self.transmit_publish_v3(&prepared.request).await {
-            Ok(response) => {
-                self.commit_publish_v3(prepared, &response)?;
-                Ok(response)
-            }
-            Err(err) if err.is_server_refusal() => {
-                self.rollback_publish_v3_on_refusal(prepared);
-                Err(err)
-            }
-            Err(err) => Err(err),
-        }
+        self.mutate_prekeys(audience, PrekeyChange::Install(opk_count))
+            .await
     }
 
-    /// Mint and publish a non-rotating OPK batch (`1..=64` OPKs) via `RefillPrekeysV3`.
-    ///
-    /// On [`ErrorKind::StaleCertSeq`], reconciles once and re-signs the exact same batch (same
-    /// `batch_id`, `generation`, leaves, and Merkle root) under the promoted `active_op_key`.
+    /// Refill from the last authoritative watermark, reconciling a competing write once.
     pub async fn refill_prekeys_v3(
         &mut self,
         audience: &str,
         opk_count: usize,
     ) -> Result<RefillPrekeysV3Response> {
-        let prepared = self.prepare_refill_v3(audience, opk_count)?;
-        match self.transmit_refill_v3(&prepared.request).await {
-            Ok(response) => {
-                self.commit_refill_v3(prepared);
-                Ok(response)
-            }
-            Err(err) if err.kind() == ErrorKind::StaleCertSeq => {
-                if self
-                    .try_recover_stale_cert_seq(audience, prepared.request.cert_seq)
-                    .await?
-                {
-                    let resigned = self.resign_refill_prekeys_v3(&prepared.request)?;
-                    match self.transmit_refill_v3(&resigned).await {
-                        Ok(response) => {
-                            self.commit_refill_v3(prepared);
-                            return Ok(response);
-                        }
-                        Err(retry_err) if retry_err.is_server_refusal() => {
-                            self.rollback_refill_v3_on_refusal(prepared);
-                            return Err(retry_err);
-                        }
-                        Err(retry_err) => return Err(retry_err),
-                    }
+        self.mutate_prekeys(audience, PrekeyChange::Refill(opk_count))
+            .await
+    }
+
+    async fn mutate_prekeys(
+        &mut self,
+        audience: &str,
+        change: PrekeyChange,
+    ) -> Result<PublishV3Response> {
+        match self.mutate_prekeys_once(audience, change).await {
+            Err(e) if e.kind() == ErrorKind::StaleVersion => {
+                if matches!(
+                    self.reconcile_with_server(audience).await?,
+                    ReconcileOutcome::RotationRequired { .. }
+                ) {
+                    return Err(ErrorKind::CertRenewalRequired.into());
                 }
-                self.rollback_refill_v3_on_refusal(prepared);
-                Err(err)
+                self.mutate_prekeys_once(audience, change).await
             }
-            Err(err) if err.is_server_refusal() => {
-                self.rollback_refill_v3_on_refusal(prepared);
-                Err(err)
+            result => result,
+        }
+    }
+
+    async fn mutate_prekeys_once(
+        &mut self,
+        audience: &str,
+        change: PrekeyChange,
+    ) -> Result<PublishV3Response> {
+        if let Some(p) = self.pending_mutation() {
+            let fulfills = change.matches(&p.operation);
+            if let Some(r) = self.resume_mutation().await?
+                && fulfills
+            {
+                return Ok(r);
             }
-            Err(err) => Err(err),
+        }
+        match change {
+            PrekeyChange::Install(n) => {
+                let prepared = self.prepare_publish_v3(audience, n)?;
+                let r = self.transmit_publish_v3(&prepared.request).await?;
+                self.reconcile_canonical_cert(audience, r.cert_seq, &r.cert_digest)
+                    .await?;
+                self.commit_publish_v3(prepared, &r)?;
+                Ok(r)
+            }
+            PrekeyChange::Refill(n) => {
+                let prepared = self.prepare_refill_v3(audience, n)?;
+                let r = self.transmit_refill_v3(&prepared.request).await?;
+                self.reconcile_canonical_cert(audience, r.cert_seq, &r.cert_digest)
+                    .await?;
+                self.commit_refill_v3(prepared, &r)?;
+                Ok(r)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PrekeyChange {
+    Install(usize),
+    Refill(usize),
+}
+
+impl PrekeyChange {
+    fn matches(self, operation: &OwnerMutation) -> bool {
+        match (self, operation) {
+            (Self::Install(n), OwnerMutation::PublishSpk(r)) => matches!(&r.spk_update,
+                Some(SpkUpdate::Install(i)) if i.initial_opk_batch.as_ref().map_or(0, |b| b.leaves.len()) == n),
+            (Self::Refill(n), OwnerMutation::Refill(r)) => {
+                r.batch.as_ref().is_some_and(|b| b.leaves.len() == n)
+            }
+            _ => false,
         }
     }
 }

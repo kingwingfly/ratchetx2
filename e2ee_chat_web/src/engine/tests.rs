@@ -85,6 +85,69 @@ impl<T: prost::Message> LocalPost for MockPost<T> {
     }
 }
 
+fn publish_view(
+    req: &session::protocol::handshake_v3::PublishV3Request,
+) -> session::protocol::handshake_v3::OwnerSnapshot {
+    use session::protocol::handshake_v3::{
+        BatchDescriptor, LiveBatch, OwnerSnapshot, notify_key_commitment,
+    };
+    let m = req.manifest.as_ref().unwrap();
+    let c = DelegationCert::try_from(req.cert.as_ref().unwrap()).unwrap();
+    let batch = match req.spk_update.as_ref().unwrap() {
+        SpkUpdate::Install(i) => i.initial_opk_batch.as_ref(),
+        _ => None,
+    };
+    let max_batch_id = batch
+        .map(|b| b.batch_id)
+        .or(req.expected_base.unwrap().max_batch_id)
+        .unwrap_or(1);
+    let batches: Vec<_> = batch
+        .map(|b| LiveBatch {
+            descriptor: Some(BatchDescriptor {
+                generation: b.generation,
+                batch_id: b.batch_id,
+                leaf_count: b.leaves.len() as u32,
+                merkle_root: b.merkle_root.clone(),
+            }),
+            remaining_leaves: u64::MAX >> (64 - b.leaves.len()),
+        })
+        .into_iter()
+        .collect();
+    let receipt = PublishV3Response {
+        operation_id: req.operation_id.clone(),
+        effect_digest: req.effect_digest().unwrap().to_vec().into(),
+        notify_key_gen: m.manifest_seq,
+        cert_seq: c.cert_seq(),
+        cert_digest: c.cert_digest().to_vec().into(),
+        manifest_seq: m.manifest_seq,
+        manifest_digest: m.digest().unwrap().to_vec().into(),
+        max_batch_id,
+        revoked_before_seq: if req.compromise_revoke {
+            req.cert_seq
+        } else {
+            0
+        },
+        remaining_opks: batch.map_or(0, |b| b.leaves.len() as u32),
+        live_batches: batches.len() as u32,
+        batch: None,
+    };
+    OwnerSnapshot {
+        cert_body_digest: c.cert_body_digest().to_vec().into(),
+        cert_seq: receipt.cert_seq,
+        cert_digest: receipt.cert_digest.clone(),
+        manifest_digest: receipt.manifest_digest.clone(),
+        manifest_seq: m.manifest_seq,
+        generation: m.generation,
+        spk_id: m.spk_id.clone(),
+        notify_key_gen: receipt.notify_key_gen,
+        notify_key_commitment: notify_key_commitment(&req.notify_key).to_vec().into(),
+        revoked_before_seq: receipt.revoked_before_seq,
+        max_batch_id,
+        batches,
+        receipt: Some(receipt),
+    }
+}
+
 /// Complete a real Pure-PQC v3 handshake in-memory between Alice and Bob and return
 /// `(alice_client, bob_client, alice_session, bob_session, wire_initial)`.
 fn v3_handshake_pair(
@@ -109,30 +172,13 @@ fn v3_handshake_pair(
     };
     let manifest_bob = pub_bob.request.manifest.clone().unwrap();
     let cert_bob = pub_bob.request.cert.clone().unwrap();
-    bob.commit_publish_v3(
-        pub_bob,
-        &PublishV3Response {
-            cert_digest: Default::default(),
-            notify_key_gen: 1,
-            cert_seq: 1,
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let receipt = publish_view(&pub_bob.request).receipt.unwrap();
+    bob.commit_publish_v3(pub_bob, &receipt).unwrap();
 
     // Alice publishes cert_seq=1 too.
     let pub_alice = alice.prepare_publish_v3(TEST_AUDIENCE, 1).unwrap();
-    alice
-        .commit_publish_v3(
-            pub_alice,
-            &PublishV3Response {
-                cert_digest: Default::default(),
-                notify_key_gen: 1,
-                cert_seq: 1,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+    let receipt = publish_view(&pub_alice.request).receipt.unwrap();
+    alice.commit_publish_v3(pub_alice, &receipt).unwrap();
 
     let claim_resp = ClaimBundleV3Response {
         manifest: Some(manifest_bob),
@@ -144,9 +190,7 @@ fn v3_handshake_pair(
     };
     let claimed = futures::executor::block_on(session::claim_peer_bundle_v3(
         &ConnectClient::new(MockPost(claim_resp)),
-        TEST_AUDIENCE,
-        &bob.root_pk(),
-        None,
+        alice.claim_ticket(TEST_AUDIENCE, &bob.root_pk()).unwrap(),
         alice.clock(),
     ))
     .unwrap();
@@ -743,17 +787,8 @@ fn cert_rotation_lifecycle_graceful_compromise_reconcile_and_runway_checks() {
     // Initial publish at t0 establishes SPK generation 1 & notify_key_gen 1.
     let pub1 = client.prepare_publish_v3(TEST_AUDIENCE, 4).unwrap();
     let gen1 = pub1.generation;
-    client
-        .commit_publish_v3(
-            pub1,
-            &PublishV3Response {
-                cert_digest: Default::default(),
-                notify_key_gen: 1,
-                cert_seq: 1,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+    let receipt = publish_view(&pub1.request).receipt.unwrap();
+    client.commit_publish_v3(pub1, &receipt).unwrap();
     assert_eq!(client.active_cert_seq(), 1);
     assert_eq!(client.notify_key_gen(), 1);
     assert!(!client.needs_cert_renewal());
@@ -789,8 +824,14 @@ fn cert_rotation_lifecycle_graceful_compromise_reconcile_and_runway_checks() {
         cert: staged2.request.cert.clone(),
         requested_cert: None,
     };
-    let outcome = client
+    client
         .reconcile_with_manifest_v3(&reconcile_resp, TEST_AUDIENCE)
+        .unwrap();
+    let query = client
+        .owner_request_after_discovery(TEST_AUDIENCE, &reconcile_resp)
+        .unwrap();
+    let outcome = client
+        .apply_owner_snapshot(&query, &publish_view(&staged2.request))
         .unwrap();
     assert_eq!(
         outcome,
@@ -808,17 +849,8 @@ fn cert_rotation_lifecycle_graceful_compromise_reconcile_and_runway_checks() {
         .unwrap();
     assert!(staged3.compromise_revoke);
     assert_eq!(staged3.generation, gen1 + 1);
-    client
-        .commit_pending_cert(
-            staged3,
-            &PublishV3Response {
-                cert_digest: Default::default(),
-                notify_key_gen: 3,
-                cert_seq: 3,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+    let receipt = publish_view(&staged3.request).receipt.unwrap();
+    client.commit_pending_cert(staged3, &receipt).unwrap();
     assert_eq!(client.active_cert_seq(), 3);
     assert_eq!(client.notify_key_gen(), 3);
     assert_eq!(client.prekey_generation(), gen1 + 1);
@@ -1237,6 +1269,7 @@ mod cert_rotation_recovery_tests {
         RootSecretKey,
         Arc<AtomicU64>,
         GetManifestV3Response,
+        session::protocol::handshake_v3::OwnerSnapshot,
     ) {
         let root_sk = fixture_alice_root();
         let (mut client, clock_ms) = make_v3_client(&root_sk, now_ms);
@@ -1248,17 +1281,9 @@ mod cert_rotation_recovery_tests {
             cert: prepared.request.cert.clone(),
             requested_cert: None,
         };
-        client
-            .commit_publish_v3(
-                prepared,
-                &PublishV3Response {
-                    cert_digest: Default::default(),
-                    notify_key_gen: 1,
-                    cert_seq: 1,
-                    ..Default::default()
-                },
-            )
-            .unwrap();
+        let initial_view = publish_view(&prepared.request);
+        let receipt = initial_view.receipt.clone().unwrap();
+        client.commit_publish_v3(prepared, &receipt).unwrap();
         let state = AppState {
             name: "Alice".into(),
             server: TEST_SERVER.into(),
@@ -1277,7 +1302,7 @@ mod cert_rotation_recovery_tests {
             DeferredRecord::default(),
         );
         let eng = Engine::with_inner(Ui::new(), inner);
-        (eng, root_sk, clock_ms, manifest_resp)
+        (eng, root_sk, clock_ms, manifest_resp, initial_view)
     }
 
     fn make_signed_server_manifest(
@@ -1338,7 +1363,8 @@ mod cert_rotation_recovery_tests {
     #[test]
     fn lock_drop_stale_cert_seq_and_cert_expired_recovery_on_fresh_cert_without_deadlock() {
         let now_ms = crate::util::now();
-        let (eng, root_sk, _clock_ms, _initial_manifest) = make_published_engine(now_ms);
+        let (eng, root_sk, _clock_ms, _initial_manifest, initial_view) =
+            make_published_engine(now_ms);
         assert_eq!(
             futures::executor::block_on(async {
                 let g = eng.lock_inner().await;
@@ -1380,9 +1406,11 @@ mod cert_rotation_recovery_tests {
         let publish_count_cb = Rc::clone(&publish_count);
         let ack_mailbox_cb = Rc::clone(&ack_mailbox_called);
 
+        let view = RefCell::new(initial_view);
         let _mock = mock_fetch(move |_server, path, body| {
             let proc = ProcedureV3::from_path(path).expect("known v3 path");
             match proc {
+                ProcedureV3::GetOwnStateV3 => Ok((200, view.borrow().encode_to_vec())),
                 ProcedureV3::GetManifestV3 => Ok((200, relay_manifest_cb.borrow().encode_to_vec())),
                 ProcedureV3::PublishV3 => {
                     let req = PublishV3Request::decode(body.as_slice()).unwrap();
@@ -1398,11 +1426,11 @@ mod cert_rotation_recovery_tests {
                     };
                     Ok((
                         200,
-                        PublishV3Response {
-                            cert_digest: Default::default(),
-                            notify_key_gen: next_ng,
-                            cert_seq: req.cert_seq,
-                            ..Default::default()
+                        {
+                            let v = publish_view(&req);
+                            let r = v.receipt.clone().unwrap();
+                            *view.borrow_mut() = v;
+                            r
                         }
                         .encode_to_vec(),
                     ))
@@ -1417,10 +1445,31 @@ mod cert_rotation_recovery_tests {
                     }
                     Ok((
                         200,
-                        RefillPrekeysV3Response {
-                            remaining_opks: 40,
-                            live_batches: 1,
-                            ..Default::default()
+                        {
+                            let mut v = view.borrow_mut();
+                            let b = req.batch.as_ref().unwrap();
+                            v.max_batch_id = b.batch_id;
+                            let r = RefillPrekeysV3Response {
+                                operation_id: req.operation_id.clone(),
+                                effect_digest: req.effect_digest().unwrap().to_vec().into(),
+                                cert_seq: req.cert_seq,
+                                cert_digest: v.cert_digest.clone(),
+                                manifest_digest: v.manifest_digest.clone(),
+                                manifest_seq: v.manifest_seq,
+                                notify_key_gen: v.notify_key_gen,
+                                max_batch_id: b.batch_id,
+                                remaining_opks: 40,
+                                live_batches: 1,
+                                batch: Some(session::protocol::handshake_v3::BatchDescriptor {
+                                    generation: b.generation,
+                                    batch_id: b.batch_id,
+                                    leaf_count: b.leaves.len() as u32,
+                                    merkle_root: b.merkle_root.clone(),
+                                }),
+                                revoked_before_seq: v.revoked_before_seq,
+                            };
+                            v.receipt = Some(r.clone());
+                            r
                         }
                         .encode_to_vec(),
                     ))
@@ -1585,7 +1634,8 @@ mod cert_rotation_recovery_tests {
         let now_ms = crate::util::now();
 
         // --- Case A: Ambiguous failure during compromise_revoke rotation ---
-        let (eng_a, _root_sk_a, _clock_a, initial_manifest_a) = make_published_engine(now_ms);
+        let (eng_a, _root_sk_a, _clock_a, initial_manifest_a, initial_view) =
+            make_published_engine(now_ms);
         let fail_first_publish = Rc::new(Cell::new(true));
         let observed_spk_updates: Rc<RefCell<Vec<&'static str>>> =
             Rc::new(RefCell::new(Vec::new()));
@@ -1594,9 +1644,11 @@ mod cert_rotation_recovery_tests {
         let fail_cb = Rc::clone(&fail_first_publish);
         let obs_cb = Rc::clone(&observed_spk_updates);
         let manifest_cb = Rc::clone(&manifest_a);
+        let view = RefCell::new(initial_view);
         let _mock_a = mock_fetch(move |_server, path, body| {
             let proc = ProcedureV3::from_path(path).expect("known v3 path");
             match proc {
+                ProcedureV3::GetOwnStateV3 => Ok((200, view.borrow().encode_to_vec())),
                 ProcedureV3::GetManifestV3 => Ok((200, manifest_cb.borrow().encode_to_vec())),
                 ProcedureV3::PublishV3 => {
                     let req = PublishV3Request::decode(body.as_slice()).unwrap();
@@ -1605,6 +1657,10 @@ mod cert_rotation_recovery_tests {
                         Some(SpkUpdate::Resign(_)) => "resign",
                         None => "none",
                     };
+                    assert!(
+                        req.compromise_revoke,
+                        "the resumed rotation retains its revocation floor"
+                    );
                     obs_cb.borrow_mut().push(kind);
                     if fail_cb.replace(false) {
                         return Err(session::protocol::Error::ambiguous_response(
@@ -1621,11 +1677,11 @@ mod cert_rotation_recovery_tests {
                     };
                     Ok((
                         200,
-                        PublishV3Response {
-                            cert_digest: Default::default(),
-                            notify_key_gen: 2,
-                            cert_seq: req.cert_seq,
-                            ..Default::default()
+                        {
+                            let v = publish_view(&req);
+                            let r = v.receipt.clone().unwrap();
+                            *view.borrow_mut() = v;
+                            r
                         }
                         .encode_to_vec(),
                     ))
@@ -1654,14 +1710,15 @@ mod cert_rotation_recovery_tests {
         futures::executor::block_on(async {
             let g = eng_a.lock_inner().await;
             let inner = g.as_ref().unwrap();
-            assert_eq!(inner.client.active_cert_seq(), 3);
+            assert_eq!(inner.client.active_cert_seq(), 2);
             assert!(!inner.client.has_pending_cert());
             assert!(!inner.client.has_unreconciled_publish());
         });
         drop(_mock_a);
 
         // --- Case B: Interrupted `prepare_publish_v3` + day-50 renewal ---
-        let (eng_b, _root_sk_b, clock_b, initial_manifest_b) = make_published_engine(now_ms);
+        let (eng_b, _root_sk_b, clock_b, initial_manifest_b, initial_view) =
+            make_published_engine(now_ms);
         futures::executor::block_on(async {
             let mut g = eng_b.lock_inner().await;
             let inner = g.as_mut().unwrap();
@@ -1676,9 +1733,11 @@ mod cert_rotation_recovery_tests {
         let obs_b_cb = Rc::clone(&observed_b);
         let manifest_b = Rc::new(RefCell::new(initial_manifest_b));
         let manifest_b_cb = Rc::clone(&manifest_b);
+        let view = RefCell::new(initial_view);
         let _mock_b = mock_fetch(move |_server, path, body| {
             let proc = ProcedureV3::from_path(path).expect("known v3 path");
             match proc {
+                ProcedureV3::GetOwnStateV3 => Ok((200, view.borrow().encode_to_vec())),
                 ProcedureV3::GetManifestV3 => Ok((200, manifest_b_cb.borrow().encode_to_vec())),
                 ProcedureV3::PublishV3 => {
                     let req = PublishV3Request::decode(body.as_slice()).unwrap();
@@ -1690,11 +1749,11 @@ mod cert_rotation_recovery_tests {
                     obs_b_cb.borrow_mut().push(kind);
                     Ok((
                         200,
-                        PublishV3Response {
-                            cert_digest: Default::default(),
-                            notify_key_gen: 2,
-                            cert_seq: req.cert_seq,
-                            ..Default::default()
+                        {
+                            let v = publish_view(&req);
+                            let r = v.receipt.clone().unwrap();
+                            *view.borrow_mut() = v;
+                            r
                         }
                         .encode_to_vec(),
                     ))
@@ -1705,7 +1764,7 @@ mod cert_rotation_recovery_tests {
 
         futures::executor::block_on(eng_b.rotate_operational_key(false, false))
             .expect("day-50 renewal after interrupted SPK publish must succeed with Install");
-        assert_eq!(observed_b.borrow().as_slice(), &["install"]);
+        assert_eq!(observed_b.borrow().as_slice(), &["install", "resign"]);
         futures::executor::block_on(async {
             let g = eng_b.lock_inner().await;
             let inner = g.as_ref().unwrap();
@@ -1722,7 +1781,8 @@ mod cert_rotation_recovery_tests {
     #[test]
     fn ack_pending_inbox_v3_resets_retry_flag_across_batches_and_reports_retry_error() {
         let now_ms = crate::util::now();
-        let (eng, _root_sk, _clock_ms, initial_manifest) = make_published_engine(now_ms);
+        let (eng, _root_sk, _clock_ms, initial_manifest, initial_view) =
+            make_published_engine(now_ms);
 
         // Stage 120 inbox ack IDs (2 batches: 100 + 20).
         futures::executor::block_on(async {
@@ -1736,9 +1796,11 @@ mod cert_rotation_recovery_tests {
         let manifest = Rc::new(RefCell::new(initial_manifest));
         let manifest_cb = Rc::clone(&manifest);
 
+        let view = RefCell::new(initial_view);
         let _mock = mock_fetch(move |_server, path, body| {
             let proc = ProcedureV3::from_path(path).expect("known v3 path");
             match proc {
+                ProcedureV3::GetOwnStateV3 => Ok((200, view.borrow().encode_to_vec())),
                 ProcedureV3::GetManifestV3 => Ok((200, manifest_cb.borrow().encode_to_vec())),
                 ProcedureV3::AckInitialMessagesV3 => {
                     let req = AckInitialMessagesV3Request::decode(body.as_slice()).unwrap();

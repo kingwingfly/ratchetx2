@@ -389,6 +389,21 @@ impl LocalPrekeys {
         self.next_batch_id.max(1)
     }
 
+    /// Public descriptors and locally available private-leaf positions in the current generation.
+    pub fn current_batch_inventory(&self) -> impl Iterator<Item = (BatchDescriptor, u64)> + '_ {
+        self.generations
+            .back()
+            .into_iter()
+            .flat_map(|g| g.opk_batches.iter())
+            .map(|b| {
+                let mask = b
+                    .remaining_opks
+                    .values()
+                    .fold(0u64, |mask, (index, _)| mask | (1u64 << index));
+                (b.descriptor, mask)
+            })
+    }
+
     /// Synchronize the local monotonic `batch_id` floor with the relay's `max_batch_id` watermark
     /// (preventing batch-ID replay rejections after a vault restore).
     pub fn advance_batch_id_floor(&mut self, relay_max_batch_id: u64) -> Result<()> {

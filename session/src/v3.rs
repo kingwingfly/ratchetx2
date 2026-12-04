@@ -47,7 +47,7 @@ pub async fn check_server_info_v3_with(
     handshake: &impl LocalHandshakeV3,
     expected_audience: &str,
 ) -> Result<GetServerInfoV3Response> {
-    let norm = NormalizedAudience::parse(expected_audience)?;
+    let norm = crate::owner::audience(expected_audience)?;
     let info = handshake
         .get_server_info_v3(GetServerInfoV3Request {})
         .await?;
@@ -79,24 +79,66 @@ pub struct VerifiedPeerManifest {
     pub cert_skipped_from_cache: bool,
 }
 
+/// Single-use authorization to claim a bundle after the local certificate runway check.
+#[derive(Debug)]
+pub struct ClaimTicket {
+    cert_expires_at: u64,
+    owner: AccountId,
+    audience: NormalizedAudience,
+    peer: RootPublicKey,
+    pin: Option<PeerCertPin>,
+}
+impl<H> Client<H> {
+    /// Check eligibility before dispatching a consumptive bundle claim.
+    pub fn claim_ticket(&self, audience: &str, peer: &RootPublicKey) -> Result<ClaimTicket> {
+        let (local, relay) = self.clock.trusted_clock_pair()?;
+        if !self.has_initial_runway_at(local) || !self.has_initial_runway_at(relay) {
+            return Err(ErrorKind::CertRenewalRequired.into());
+        }
+        self.active_cert()
+            .check_freshness_live(relay, MAX_CLOCK_SKEW)
+            .map_err(|_| ErrorKind::CertRenewalRequired)?;
+        let audience = crate::owner::audience(audience)?;
+        Ok(ClaimTicket {
+            cert_expires_at: self.active_cert().expires_at(),
+            owner: self.account_id,
+            audience,
+            peer: *peer,
+            pin: self.peer_pin(&peer.account_id()).cloned(),
+        })
+    }
+}
+
 /// Verified peer prekey bundle returned by lock-free [`claim_peer_bundle_v3`], ready to complete
 /// synchronously with [`Client::finish_prepare_initiate_v3`] or
 /// [`Client::finish_prepare_start_again_v3`].
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct ClaimedPeerBundle {
+    owner: AccountId,
     /// Verified `x3dh` v3 prekey bundle (`root_pk`, `op_pk`, `generation`, `manifest_digest`,
     /// `SPK_B`, optional RFC 9162-verified `OPK_B`).
-    pub bundle: VerifiedBundle,
+    bundle: VerifiedBundle,
     /// Updated per-peer [`PeerCertPin`] (with cached verified `DelegationCert` and manifest pin).
-    pub updated_pin: PeerCertPin,
+    updated_pin: PeerCertPin,
     /// Canonical normalized relay audience verified against the peer's manifest.
-    pub audience: String,
+    audience: String,
     /// Expiry timestamp of the peer's verified manifest (rechecked in Phase 2).
-    pub manifest_expires_at: u64,
+    manifest_expires_at: u64,
     /// Expiry timestamp of the peer's verified delegation certificate (rechecked in Phase 2).
-    pub cert_expires_at: u64,
+    cert_expires_at: u64,
     /// Whether the relay omitted the 50 KB `DelegationCert` because `known_cert_seq` matched.
     pub cert_skipped_from_cache: bool,
+}
+
+impl ClaimedPeerBundle {
+    /// Verified bundle and its signed public generation.
+    pub fn bundle(&self) -> &VerifiedBundle {
+        &self.bundle
+    }
+    /// Verified peer pin produced by the claim.
+    pub fn updated_pin(&self) -> &PeerCertPin {
+        &self.updated_pin
+    }
 }
 
 /// Result of [`Client::prepare_initiate_v3`] or [`Client::finish_prepare_initiate_v3`]:
@@ -470,7 +512,7 @@ pub async fn get_peer_manifest_v3_with(
     existing_pin: Option<&PeerCertPin>,
     clock: &ServerClock,
 ) -> Result<VerifiedPeerManifest> {
-    let norm_audience = NormalizedAudience::parse(audience)?;
+    let norm_audience = crate::owner::audience(audience)?;
     if let Some(pin) = existing_pin
         && pin.root_pk != *peer_root_pk
     {
@@ -534,12 +576,22 @@ pub async fn get_peer_manifest_v3_with(
 /// [`Client::finish_prepare_start_again_v3`].
 pub async fn claim_peer_bundle_v3(
     handshake: &impl LocalHandshakeV3,
-    audience: &str,
-    peer_root_pk: &RootPublicKey,
-    existing_pin: Option<&PeerCertPin>,
+    ticket: ClaimTicket,
     clock: &ServerClock,
 ) -> Result<ClaimedPeerBundle> {
-    let norm_audience = NormalizedAudience::parse(audience)?;
+    let ClaimTicket {
+        cert_expires_at,
+        owner,
+        audience: norm_audience,
+        peer,
+        pin,
+    } = ticket;
+    let (local, relay) = clock.trusted_clock_pair()?;
+    if cert_expires_at.saturating_sub(local.max(relay)) < crate::MIN_INITIAL_RUNWAY_MS {
+        return Err(ErrorKind::CertRenewalRequired.into());
+    }
+    let peer_root_pk = &peer;
+    let existing_pin = pin.as_ref();
     if let Some(pin) = existing_pin
         && pin.root_pk != *peer_root_pk
     {
@@ -588,6 +640,7 @@ pub async fn claim_peer_bundle_v3(
         })?;
 
     Ok(ClaimedPeerBundle {
+        owner,
         bundle,
         updated_pin,
         audience: norm_audience.into_string(),
@@ -639,7 +692,7 @@ fn verify_sender_cert_core(
             .as_slice()
             .ct_eq(provisional.cert_digest_a().as_slice()),
     ) {
-        return Err(ErrorKind::CertEquivocation.into());
+        return Err(ErrorKind::InvalidInitialMessage.into());
     }
 
     let pq_pin = existing_pin.as_ref().and_then(PeerCertPin::as_pq_cert_pin);
@@ -940,6 +993,34 @@ impl<H> Client<H> {
             return Err(ErrorKind::LimitExceeded.into());
         }
 
+        if claimed.owner != self.account_id {
+            return Err(ErrorKind::UnexpectedPeer.into());
+        }
+        let observed = &claimed.updated_pin;
+        if let Some(live) = self.peer_pin(&observed.account_id()) {
+            if live.root_pk != observed.root_pk {
+                return Err(ErrorKind::UnexpectedPeer.into());
+            }
+            if live.revoked_before_seq > observed.revoked_before_seq
+                && observed.highest_cert_seq < live.revoked_before_seq
+            {
+                return Err(ErrorKind::CertRevoked.into());
+            }
+            if live.revoked_before_seq > observed.revoked_before_seq
+                || live.highest_cert_seq > observed.highest_cert_seq
+                || live.highest_manifest_seq > observed.highest_manifest_seq
+            {
+                return Err(ErrorKind::StaleVersion.into());
+            }
+            if (live.highest_cert_seq == observed.highest_cert_seq
+                && live.cert_body_digest != observed.cert_body_digest)
+                || (live.highest_manifest_seq == observed.highest_manifest_seq
+                    && live.manifest_digest != observed.manifest_digest)
+            {
+                return Err(ErrorKind::CertEquivocation.into());
+            }
+        }
+
         let init = claimed.bundle.initiate(
             &self.state.active_cert,
             &self.state.active_op_key,
@@ -982,7 +1063,7 @@ impl<H> Client<H> {
                 party,
                 id: handshake_id,
                 known_by_peer: false,
-                initiated_by_me: true,
+                role: crate::Role::Initiator,
                 initial_message: carried_bytes,
                 send_write_token,
                 inbound_token_hash,
@@ -1045,7 +1126,7 @@ impl<H> Client<H> {
         audience: &str,
         delivery: &ListedInitialV3,
     ) -> Result<ProvisionalInitialOutcome> {
-        let norm_audience = NormalizedAudience::parse(audience)?;
+        let norm_audience = crate::owner::audience(audience)?;
         let wire_initial = delivery.checked_body()?;
         let initial_digest = wire_initial.carried_digest();
         if self.state.is_initial_processed(&initial_digest) {
@@ -1083,20 +1164,11 @@ impl<H> Client<H> {
         let inner = InitialInnerPayload::decode(&inner_bytes)
             .map_err(|e| Error::new(ErrorKind::InvalidInitialMessage, e))?;
 
-        // Verify the manifest_digest bound into TH_pre belongs to a manifest this client signed,
-        // and if bound to a specific SPK, matches the SPK actually decapsulated.
         if !self
             .state
-            .recent_manifest_digests
-            .contains(&x3dh_initial.manifest_digest)
-        {
-            return Err(ErrorKind::DowngradeDetected.into());
-        }
-        if let Some((expected_spk_id, _)) = self
-            .state
-            .manifest_digest_spks
-            .get(&x3dh_initial.manifest_digest)
-            && *expected_spk_id != x3dh_initial.spk_id
+            .manifest_bindings
+            .iter()
+            .any(|b| b.digest == x3dh_initial.manifest_digest && b.spk_id == x3dh_initial.spk_id)
         {
             return Err(ErrorKind::DowngradeDetected.into());
         }
@@ -1164,6 +1236,11 @@ impl<H> Client<H> {
             .cloned()
             .unwrap_or_else(|| PeerCertPin::from_root_pk(verified.cert.root_pk()));
         merged_pin.merge_from(&verified.updated_pin)?;
+        if !self.state.peer_pins.contains_key(&sender_account_id)
+            && self.state.peer_pins.len() >= crate::MAX_PEER_PINS
+        {
+            return Err(ErrorKind::LimitExceeded.into());
+        }
 
         // Commit OPK consumption / SPK-only replay entry strictly AFTER all checks pass!
         let (agreement, first_message) =
@@ -1186,7 +1263,7 @@ impl<H> Client<H> {
                 party: verified.party,
                 id: handshake_id,
                 known_by_peer: true,
-                initiated_by_me: false,
+                role: crate::Role::Responder,
                 initial_message: Vec::new(),
                 send_write_token,
                 inbound_token_hash,
@@ -1231,7 +1308,7 @@ impl<H> Client<H> {
         after_id: u64,
         max_bytes: u32,
     ) -> Result<ListInitialMessagesV3Request> {
-        let norm = NormalizedAudience::parse(audience)?;
+        let norm = crate::owner::audience(audience)?;
         let auth = self.current_auth_context(&norm)?;
         Ok(ListInitialMessagesV3Request::sign(
             &self.state.active_op_key,
@@ -1261,7 +1338,7 @@ impl<H> Client<H> {
         audience: &str,
         ids: &[u64],
     ) -> Result<Vec<AckInitialMessagesV3Request>> {
-        let norm = NormalizedAudience::parse(audience)?;
+        let norm = crate::owner::audience(audience)?;
         let ids: Vec<u64> = ids.iter().copied().filter(|&id| id != 0).collect();
         if ids.is_empty() {
             return Ok(Vec::new());
@@ -1284,7 +1361,7 @@ impl<H> Client<H> {
         &self,
         original: &AckInitialMessagesV3Request,
     ) -> Result<AckInitialMessagesV3Request> {
-        let norm = NormalizedAudience::parse(&original.audience)?;
+        let norm = crate::owner::audience(&original.audience)?;
         let auth = self.current_auth_context(&norm)?;
         Ok(AckInitialMessagesV3Request::sign(
             &self.state.active_op_key,
@@ -1301,7 +1378,7 @@ impl<H> Client<H> {
         limit: u32,
         max_bytes: u32,
     ) -> Result<FetchSignedV3Request> {
-        let norm = NormalizedAudience::parse(audience)?;
+        let norm = crate::owner::audience(audience)?;
         let req_limit = if limit == 0 { MAX_RECEIVE_PAGE } else { limit };
         let auth = self.current_auth_context(&norm)?;
         Ok(FetchSignedV3Request::sign(
@@ -1320,7 +1397,7 @@ impl<H> Client<H> {
         &self,
         original: &FetchSignedV3Request,
     ) -> Result<FetchSignedV3Request> {
-        let norm = NormalizedAudience::parse(&original.audience)?;
+        let norm = crate::owner::audience(&original.audience)?;
         let auth = self.current_auth_context(&norm)?;
         Ok(FetchSignedV3Request::sign(
             &self.state.active_op_key,
@@ -1372,7 +1449,7 @@ impl<H> Client<H> {
         audience: &str,
         up_to_sequence: u64,
     ) -> Result<AckMessagesV3Request> {
-        let norm = NormalizedAudience::parse(audience)?;
+        let norm = crate::owner::audience(audience)?;
         if up_to_sequence == 0 || up_to_sequence > MAX_SAFE_INTEGER {
             return Err(ErrorKind::InvalidArgument.into());
         }
@@ -1403,7 +1480,7 @@ impl<H> Client<H> {
         grant_version: u64,
         pin_active: bool,
     ) -> Result<RegisterWriteTokenV3Request> {
-        let norm = NormalizedAudience::parse(audience)?;
+        let norm = crate::owner::audience(audience)?;
         if grant_version == 0 || grant_version > MAX_SAFE_INTEGER {
             return Err(ErrorKind::InvalidArgument.into());
         }
@@ -1425,7 +1502,7 @@ impl<H> Client<H> {
         &self,
         original: &RegisterWriteTokenV3Request,
     ) -> Result<RegisterWriteTokenV3Request> {
-        let norm = NormalizedAudience::parse(&original.audience)?;
+        let norm = crate::owner::audience(&original.audience)?;
         let peer_slot_id: [u8; PEER_SLOT_ID_LENGTH] = protocol::fixed(&original.peer_slot_id)?;
         let token_hash: [u8; WRITE_TOKEN_HASH_LENGTH] = protocol::fixed(&original.token_hash)?;
         let auth = self.current_auth_context(&norm)?;
@@ -1448,7 +1525,7 @@ impl<H> Client<H> {
         token_hash: Option<&[u8; WRITE_TOKEN_HASH_LENGTH]>,
         min_grant_version: u64,
     ) -> Result<RevokeWriteTokenV3Request> {
-        let norm = NormalizedAudience::parse(audience)?;
+        let norm = crate::owner::audience(audience)?;
         if min_grant_version == 0 || min_grant_version > MAX_SAFE_INTEGER {
             return Err(ErrorKind::InvalidArgument.into());
         }
@@ -1476,7 +1553,7 @@ impl<H> Client<H> {
                 &original.token_hash,
             )?)
         };
-        let audience = NormalizedAudience::parse(&original.audience)?;
+        let audience = crate::owner::audience(&original.audience)?;
         let auth = self.current_auth_context(&audience)?;
         Ok(RevokeWriteTokenV3Request::sign_with_target_floor(
             &self.state.active_op_key,
@@ -1532,19 +1609,8 @@ impl<H: LocalHandshakeV3> Client<H> {
         user_payload: &[u8],
         mailbox: M,
     ) -> Result<PreparedInitiateV3<M>> {
-        let existing = self
-            .state
-            .peer_pins
-            .get(&peer_root_pk.account_id())
-            .cloned();
-        let claimed = claim_peer_bundle_v3(
-            &self.handshake,
-            audience,
-            peer_root_pk,
-            existing.as_ref(),
-            &self.clock,
-        )
-        .await?;
+        let ticket = self.claim_ticket(audience, peer_root_pk)?;
+        let claimed = claim_peer_bundle_v3(&self.handshake, ticket, &self.clock).await?;
         self.finish_prepare_initiate_v3(claimed, user_payload, mailbox)
     }
 
@@ -1584,19 +1650,8 @@ impl<H: LocalHandshakeV3> Client<H> {
             return Err(ErrorKind::UnexpectedPeer.into());
         }
         let peer_root_pk = session.state.peer_root_pk;
-        let existing = self
-            .state
-            .peer_pins
-            .get(&peer_root_pk.account_id())
-            .cloned();
-        let claimed = claim_peer_bundle_v3(
-            &self.handshake,
-            audience,
-            &peer_root_pk,
-            existing.as_ref(),
-            &self.clock,
-        )
-        .await?;
+        let ticket = self.claim_ticket(audience, &peer_root_pk)?;
+        let claimed = claim_peer_bundle_v3(&self.handshake, ticket, &self.clock).await?;
         self.finish_prepare_start_again_v3(claimed, session, user_payload)
     }
 
