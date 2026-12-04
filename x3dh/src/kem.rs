@@ -1,106 +1,93 @@
-//! Internal ML-KEM provider wrapping `ml-kem` behind optional suite features.
+//! Pure `ML-KEM-1024` (FIPS 203) encapsulation/decapsulation helpers.
 
-use ml_kem::kem::{Decapsulate, KeyExport, TryKeyInit};
+use ml_kem::{
+    DecapsulationKey1024, EncapsulationKey1024,
+    kem::{Decapsulate, KeyExport, TryKeyInit},
+};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::{ErrorKind, PQ_SEED_LENGTH, PQ_SHARED_SECRET_LENGTH, PqSuite, Result};
+use crate::{
+    ErrorKind, ML_KEM_1024_CT_LENGTH, ML_KEM_1024_EK_LENGTH, ML_KEM_1024_SEED_LENGTH,
+    ML_KEM_1024_SS_LENGTH, Result,
+};
 
-/// Dispatches an operation over the enabled [`PqSuite`] parameter sets without duplicating
-/// `MlKem1024`/`MlKem768` arms.
-macro_rules! dispatch_suite {
-    ($suite:expr, |$k:ident| $body:expr) => {
-        match $suite {
-            #[cfg(feature = "ml-kem-1024")]
-            PqSuite::MlKem1024 => {
-                type $k = ml_kem::MlKem1024;
-                $body
-            }
-            #[cfg(feature = "ml-kem-768")]
-            PqSuite::MlKem768 => {
-                type $k = ml_kem::MlKem768;
-                $body
-            }
-            #[allow(unreachable_patterns)]
-            _ => Err(ErrorKind::UnsupportedSuite.into()),
-        }
-    };
+pub(crate) type KemEk = Box<[u8; ML_KEM_1024_EK_LENGTH]>;
+pub(crate) type KemCt = Box<[u8; ML_KEM_1024_CT_LENGTH]>;
+pub(crate) type KemSeed = Zeroizing<[u8; ML_KEM_1024_SEED_LENGTH]>;
+pub(crate) type KemSharedSecret = Zeroizing<[u8; ML_KEM_1024_SS_LENGTH]>;
+
+/// Validate that `ek_bytes` is a 1,568-byte FIPS 203 `ML-KEM-1024` encapsulation key (including
+/// coefficient modulus validation).
+pub(crate) fn validate_ek(ek_bytes: &[u8]) -> Result<()> {
+    if ek_bytes.len() != ML_KEM_1024_EK_LENGTH {
+        return Err(ErrorKind::InvalidPublicKey.into());
+    }
+    EncapsulationKey1024::new_from_slice(ek_bytes)
+        .map(|_| ())
+        .map_err(|_| ErrorKind::InvalidPublicKey.into())
 }
 
-/// Generates a fresh 64-byte FIPS 203 `(d, z)` seed and derives its encapsulation key bytes.
-pub(crate) fn generate_keypair(
-    suite: PqSuite,
-) -> Result<(Vec<u8>, Zeroizing<[u8; PQ_SEED_LENGTH]>)> {
-    if !suite.is_supported() {
-        return Err(ErrorKind::UnsupportedSuite.into());
-    }
-    let mut seed = Zeroizing::new([0u8; PQ_SEED_LENGTH]);
+/// Generate a fresh 64-byte FIPS 203 `(d || z)` seed and derive its 1,568-byte encapsulation key.
+pub(crate) fn generate_keypair() -> Result<(KemEk, KemSeed)> {
+    let mut seed = Zeroizing::new([0u8; ML_KEM_1024_SEED_LENGTH]);
     getrandom::fill(seed.as_mut_slice()).map_err(|_| ErrorKind::Rng)?;
-    let ek = derive_ek(suite, &seed)?;
+    let ek = derive_ek(&seed);
     Ok((ek, seed))
 }
 
-/// Deterministically derives the encapsulation key bytes from a 64-byte FIPS 203 `(d, z)` seed.
-pub(crate) fn derive_ek(suite: PqSuite, seed: &[u8; PQ_SEED_LENGTH]) -> Result<Vec<u8>> {
+/// Deterministically derive the 1,568-byte `ML-KEM-1024` encapsulation key from a 64-byte seed.
+pub(crate) fn derive_ek(seed: &[u8; ML_KEM_1024_SEED_LENGTH]) -> KemEk {
     let seed_arr = Zeroizing::new(ml_kem::Seed::from(*seed));
-    dispatch_suite!(suite, |K| {
-        let dk = ml_kem::DecapsulationKey::<K>::from_seed(*seed_arr);
-        Ok(dk.encapsulation_key().to_bytes().as_slice().to_vec())
-    })
+    let dk = DecapsulationKey1024::from_seed(*seed_arr);
+    let ek_bytes = dk.encapsulation_key().to_bytes();
+    ek_bytes
+        .as_slice()
+        .to_vec()
+        .into_boxed_slice()
+        .try_into()
+        .expect("ML-KEM-1024 encapsulation key is 1,568 bytes")
 }
 
-/// Validates `ek_bytes` per FIPS 203 and encapsulates a fresh 32-byte shared secret.
-pub(crate) fn encapsulate(
-    suite: PqSuite,
-    ek_bytes: &[u8],
-) -> Result<(Vec<u8>, Zeroizing<[u8; PQ_SHARED_SECRET_LENGTH]>)> {
-    if !suite.is_supported() {
-        return Err(ErrorKind::UnsupportedSuite.into());
-    }
-    let mut m = Zeroizing::new([0u8; 32]);
-    getrandom::fill(m.as_mut_slice()).map_err(|_| ErrorKind::Rng)?;
-    encapsulate_deterministic(suite, ek_bytes, &m)
-}
-
-/// Deterministic encapsulation for FIPS 203 KATs and internal use (caller MUST provide
-/// uniformly random `m` in production).
+/// Deterministic `ML-KEM-1024` encapsulation for FIPS 203 KATs and internal use (callers MUST
+/// supply uniformly random `m` in production).
 pub(crate) fn encapsulate_deterministic(
-    suite: PqSuite,
     ek_bytes: &[u8],
     m: &[u8; 32],
-) -> Result<(Vec<u8>, Zeroizing<[u8; PQ_SHARED_SECRET_LENGTH]>)> {
+) -> Result<(KemCt, KemSharedSecret)> {
+    if ek_bytes.len() != ML_KEM_1024_EK_LENGTH {
+        return Err(ErrorKind::InvalidPublicKey.into());
+    }
+    let ek =
+        EncapsulationKey1024::new_from_slice(ek_bytes).map_err(|_| ErrorKind::InvalidPublicKey)?;
     let m_arr = Zeroizing::new(ml_kem::B32::from(*m));
-    dispatch_suite!(suite, |K| {
-        let ek = ml_kem::EncapsulationKey::<K>::new_from_slice(ek_bytes)
-            .map_err(|_| ErrorKind::InvalidPublicKey)?;
-        let (ct, mut ss) = ek.encapsulate_deterministic(&m_arr);
-        let mut out = Zeroizing::new([0u8; PQ_SHARED_SECRET_LENGTH]);
-        out.copy_from_slice(ss.as_slice());
-        ss.zeroize();
-        Ok((ct.as_slice().to_vec(), out))
-    })
+    let (ct, mut ss) = ek.encapsulate_deterministic(&m_arr);
+    let mut out = Zeroizing::new([0u8; ML_KEM_1024_SS_LENGTH]);
+    out.copy_from_slice(ss.as_slice());
+    ss.zeroize();
+    let ct_box: Box<[u8; ML_KEM_1024_CT_LENGTH]> = ct
+        .as_slice()
+        .to_vec()
+        .into_boxed_slice()
+        .try_into()
+        .expect("ML-KEM-1024 ciphertext is 1,568 bytes");
+    Ok((ct_box, out))
 }
 
-/// Decapsulates `ct_bytes` using the 64-byte FIPS 203 `(d, z)` seed.
+/// Decapsulate a 1,568-byte `ML-KEM-1024` ciphertext using a 64-byte FIPS 203 `(d || z)` seed.
 pub(crate) fn decapsulate(
-    suite: PqSuite,
-    seed: &[u8; PQ_SEED_LENGTH],
+    seed: &[u8; ML_KEM_1024_SEED_LENGTH],
     ct_bytes: &[u8],
-) -> Result<Zeroizing<[u8; PQ_SHARED_SECRET_LENGTH]>> {
-    if !suite.is_supported() {
-        return Err(ErrorKind::UnsupportedSuite.into());
-    }
-    if ct_bytes.len() != suite.ct_len() {
+) -> Result<Zeroizing<[u8; ML_KEM_1024_SS_LENGTH]>> {
+    if ct_bytes.len() != ML_KEM_1024_CT_LENGTH {
         return Err(ErrorKind::InvalidCiphertext.into());
     }
     let seed_arr = Zeroizing::new(ml_kem::Seed::from(*seed));
-    dispatch_suite!(suite, |K| {
-        let dk = ml_kem::DecapsulationKey::<K>::from_seed(*seed_arr);
-        let mut ss = dk
-            .decapsulate_slice(ct_bytes)
-            .map_err(|_| ErrorKind::InvalidCiphertext)?;
-        let mut out = Zeroizing::new([0u8; PQ_SHARED_SECRET_LENGTH]);
-        out.copy_from_slice(ss.as_slice());
-        ss.zeroize();
-        Ok(out)
-    })
+    let dk = DecapsulationKey1024::from_seed(*seed_arr);
+    let mut ss = dk
+        .decapsulate_slice(ct_bytes)
+        .map_err(|_| ErrorKind::InvalidCiphertext)?;
+    let mut out = Zeroizing::new([0u8; ML_KEM_1024_SS_LENGTH]);
+    out.copy_from_slice(ss.as_slice());
+    ss.zeroize();
+    Ok(out)
 }

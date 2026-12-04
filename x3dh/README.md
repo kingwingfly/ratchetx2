@@ -1,43 +1,41 @@
-[X3DH](https://signal.org/docs/specifications/x3dh/) (Extended Triple Diffie-Hellman) key agreement, without I/O.
+Pure post-quantum 1-RTT key agreement (`pqake` / `x3dh` v3), without I/O.
 
-Alice and Bob derive the same 32-byte shared secret key and associated data. Identity keys are [xeddsa](../xeddsa) keys; prekeys and Alice's ephemeral key are X25519 keys. How bundles and initial messages travel is up to the caller.
+Alice and Bob establish a NIST Category-5 pure-PQC session using `ML-KEM-1024` (FIPS 203),
+`ML-DSA-87` (FIPS 204), `SLH-DSA-SHA2-256f` root delegation certificates (FIPS 205, via
+[`pq_identity`]), `SHA-512` / `HKDF-SHA512`, and RFC 9162 `SHA-512` Merkle one-time prekey
+batches. Zero elliptic-curve or RSA primitives are used.
 
-Parameters: curve X25519, hash SHA-256, info `"x3dh.v1"`, HKDF salt of 32 zero bytes, public keys encoded as their 32 raw bytes, and associated data `IK_A ‖ IK_B`.
+# Two-Stage Non-Circular Handshake
 
-Bob's [`LocalPrekeys`] keeps the private keys of the last [`KEPT_GENERATIONS`] generations of prekeys only, deleting older ones so they cannot reveal anything later.
-
-Nothing in an initial message shows that it is Alice's: anyone can send one claiming to be. Only Alice can encrypt with the agreement, though, as it takes her identity key's private key, so the X3DH spec has her initial message carry a first ciphertext, and Bob checks that it decrypts. [`LocalPrekeys::accept`] therefore changes nothing; once the ciphertext decrypts, [`LocalPrekeys::confirm`] uses up the one-time prekey and keeps the message from being accepted again, also one without a one-time prekey sent again. Nothing is signed, so neither can prove to others that they talked.
+1. **Stage 1 — Outer Bootstrap (`TH_pre`)**: Alice verifies Bob's [`PrekeyBundle`] (`SPK`
+   signature + optional `OPK` RFC 9162 Merkle inclusion proof and batch signature), encapsulates
+   to `SPK_B` (and optional `OPK_B`), generates her Turn-1 receiving `ML-KEM-1024` keypair
+   `(dk_A1, ek_A1)`, computes `TH_pre` strictly from clear outer fields plus Bob's pinned
+   `root_pk_B`, and derives `(RK_0, CK_A1, HK_A1, NHK_B1, WT_A_to_B, WT_B_to_A)` via
+   `HKDF-SHA512(salt = TH_pre, ikm = ss_spk || ss_opk)` alongside 128-byte role-ordered
+   associated data `AD = account_id_A || account_id_B || TH_pre`.
+2. **Stage 2 — Encrypted Sender Authentication (`TH_full`)**: Alice signs
+   `TH_full = SHA-512(b"pqake.v3/th-full\0" || TH_pre || u64be(cert_seq_A) || cert_digest_A || SHA-512(user_payload))`
+   with her `ML-DSA-87` operational key (`ctx = b"pqake.v3/initiator-auth"`), encodes
+   [`InitialInnerPayload`] (`user_payload.len() <= 8192`), and encrypts it as Turn-1 message `#0`
+   under `CK_A1` / `HK_A1` / `AD`.
+3. **Provisional Responder Flow**: Bob calls [`LocalPrekeys::accept_provisional`], which checks
+   cheap bounds and the per-generation SPK-only replay cache (`SHA-512(ct_spk)`, bounded by
+   [`MAX_CONFIRMED_PER_GENERATION`]) and decapsulates **without** consuming the OPK or mutating
+   replay state. Only after Bob decrypts `first_message`, verifies Alice's `DelegationCert`, and
+   verifies Stage-2 sender auth ([`ProvisionalAccept::verify_sender_auth`]) does he call
+   [`LocalPrekeys::confirm`] to consume the OPK (if used) or record `SHA-512(ct_spk)` (if
+   SPK-only).
 
 # Features
 
-- **prost**: portable, versioned protobuf persistence format for [`LocalPrekeys`], defined in `proto/x3dh.proto` (package `x3dh.v1`) so other languages can read them; [protox](https://crates.io/crates/protox) compiles it, so `protoc` is not needed. The bundle and the initial message are in the protocol's `handshake.proto`.
-- **serde**: derive its traits on [`PrekeyBundle`] and [`InitialMessage`], and on [`LocalPrekeys`], which serializes with its private keys, to keep them between runs.
+- **`prost`**: portable protobuf persistence format for [`LocalPrekeys`] (`package x3dh.v3`) with
+  `ZeroizeOnDrop` and secret-redacting `Debug`, compiled with pure-Rust `protox` so `protoc` is
+  not required.
+- **`prost-protoc`**: same protobuf persistence format compiled using system `protoc` instead of
+  `protox`.
+- **`protox`**: pure-Rust protobuf compiler backend (implies `prost-protoc`).
+- **`serde`**: serialization for handshake structures and [`LocalPrekeys`] (with bounded
+  deserialization validation).
 
-On `wasm32-unknown-unknown`, enable getrandom's `wasm_js` feature in the final application.
-
-# Example
-
-```rust
-use x3dh::{LocalPrekeys, PrekeyBundle};
-use xeddsa::XEdDSAPrivateKey;
-
-let (alice, bob) = (XEdDSAPrivateKey::generate(), XEdDSAPrivateKey::generate());
-let alice_key = alice.compute_public_key().to_bytes();
-let bob_key = bob.compute_public_key().to_bytes();
-
-// Bob generates prekeys and publishes them.
-let mut prekeys = LocalPrekeys::new();
-let published = prekeys.generate(&bob, 10);
-let bundle = PrekeyBundle {
-    signed_prekey: published.signed_prekey,
-    signed_prekey_signature: published.signed_prekey_signature,
-    one_time_prekey: published.one_time_prekeys.first().copied(),
-};
-
-// Alice starts the session and sends `message` to Bob.
-let (message, alice_agreement) = bundle.initiate(&alice, &bob_key).unwrap();
-// Bob accepts it, and once something Alice encrypted with the agreement decrypts, confirms it.
-let (bob_agreement, _signed_prekey) = prekeys.accept(&bob, &alice_key, &message).unwrap();
-assert_eq!(*alice_agreement.secret_key, *bob_agreement.secret_key);
-prekeys.confirm(&message).unwrap();
-```
+On `wasm32-unknown-unknown`, enable `getrandom`'s `wasm_js` feature in the final application.
