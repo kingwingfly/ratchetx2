@@ -1,657 +1,2938 @@
-//! Double Ratchet Algorithm.
-
-mod dh_root;
-mod message;
+//! Pure `ML-KEM-1024` every-turn causal Double Ratchet.
+//!
+//! # Causal Root-Ratchet Invariant
+//!
+//! A party advances its root key `RK` **at most once**, on its **first send after receiving a new
+//! unseen peer encapsulation key** (`pending_kem_step == true`). Consecutive messages sent before
+//! a newer peer turn arrives **never** advance `RK` — they advance only the symmetric sending
+//! chain key `CK_send` and repeat the turn's cached `(target_ek_id, kem_ct, kem_ek, epoch_id)` in
+//! the header.
+//!
+//! Because neither side can advance `RK` twice without hearing from the other, the root-key
+//! sequence `RK_0 -> RK_1 -> RK_2 -> ...` is strictly linear under arbitrary crossing bursts and
+//! out-of-order delivery.
+//!
+//! # Transactional Receive & ML-KEM Implicit Rejection
+//!
+//! FIPS 203 `ML-KEM-1024::Decaps` never returns an error on a corrupted ciphertext — it outputs a
+//! pseudorandom shared secret. Callers therefore execute [`Ratchet::prepare_receive_current`] or
+//! [`Ratchet::prepare_receive_next`] (which operate on a provisional clone without touching
+//! `self`), verify message content AEAD with [`PendingReceive::message_key`], and call
+//! [`PendingReceive::commit`] **strictly after** AEAD succeeds. Dropping [`PendingReceive`] leaves
+//! the live [`Ratchet`] untouched and zeroizes all provisional secrets.
 
 use core::fmt;
+use std::collections::VecDeque;
 
-use dh_root::DhRootRatchet;
-use message::MessageRatchet;
+use subtle::{Choice, ConstantTimeEq};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 #[cfg(any(feature = "serde", feature = "prost"))]
 use crate::error::MalformedState;
 use crate::{
-    error::CryptoError,
-    key::{DH_KEY_LENGTH, DhPrivateKey, HeaderKey, MessageKey, SharedKeys},
+    error::{CryptoError, RatchetError},
+    key::{
+        ChainKey, Digest512, EkId, EpochId, HeaderKey, KEM_CT_LENGTH, KEM_EK_LENGTH,
+        KemEncapsulationKey, KemSeed, MessageKey, RootKey, chain_step_kdf, epoch_id,
+        initial_epoch_id, root_step_kdf, sha512_digest,
+    },
 };
 
-/// Which message chain the next DH-root ratchet step establishes.
+/// Maximum number of local `(ek_id -> dk_seed)` receiving entries retained at once.
 ///
-/// Unifies the previously coupled `dh_step_updates_sender` and `dh_root.update_private_key`
-/// flags so inconsistent boolean combinations are unrepresentable in memory:
-/// - [`NextStep::UpdateSender`]: next DH step updates the sending chain without rotating the
-///   local DH private key.
-/// - [`NextStep::UpdateReceiver`]: next DH step updates the receiving chain and rotates the
-///   local DH private key afterwards.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum NextStep {
-    UpdateSender,
-    UpdateReceiver,
+/// Older entries are zeroized and dropped once a newer peer turn commits against a newer
+/// `local_ek_id` (and capped strictly at `MAX_RETAINED_DK_SEEDS`).
+pub const MAX_RETAINED_DK_SEEDS: usize = 4;
+
+/// Plaintext ratchet header fields carried inside an encrypted message header (`party.v3.Header`).
+#[derive(Clone, PartialEq, Eq)]
+pub struct RatchetHeader {
+    /// 16-byte ID of the peer's receiving encapsulation key targeted by `kem_ct` (`None` on Turn 1).
+    pub target_ek_id: Option<EkId>,
+    /// 1,568-byte `ML-KEM-1024` ciphertext encapsulated to `target_ek_id` (`None` on Turn 1).
+    pub kem_ct: Option<Vec<u8>>,
+    /// 1,568-byte `ML-KEM-1024` encapsulation key of the sender's current receiving keypair.
+    pub kem_ek: Vec<u8>,
+    /// 16-byte deterministic identifier of the sender's current turn epoch.
+    pub epoch_id: EpochId,
+    /// Number of messages sent in the sender's previous sending turn (`0` on Turns 1 and 2).
+    pub previous_chain_length: u32,
+    /// Zero-based index of this message within the sender's current sending turn (`< u32::MAX`).
+    pub message_number: u32,
 }
 
-impl NextStep {
-    #[cfg(any(feature = "serde", feature = "prost"))]
-    const fn from_updates_sender(updates_sender: bool) -> Self {
-        if updates_sender {
-            Self::UpdateSender
-        } else {
-            Self::UpdateReceiver
+impl Zeroize for RatchetHeader {
+    fn zeroize(&mut self) {
+        self.target_ek_id.zeroize();
+        if let Some(ct) = self.kem_ct.as_mut() {
+            ct.zeroize();
         }
-    }
-
-    const fn updates_sender(self) -> bool {
-        matches!(self, Self::UpdateSender)
-    }
-
-    const fn rotates_private_key(self) -> bool {
-        matches!(self, Self::UpdateReceiver)
-    }
-
-    const fn flip(self) -> Self {
-        match self {
-            Self::UpdateSender => Self::UpdateReceiver,
-            Self::UpdateReceiver => Self::UpdateSender,
-        }
+        self.kem_ct = None;
+        self.kem_ek.zeroize();
+        self.epoch_id.zeroize();
+        self.previous_chain_length.zeroize();
+        self.message_number.zeroize();
     }
 }
 
-/// Double ratchet. See the example in [`document`](crate::document).
+impl Drop for RatchetHeader {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for RatchetHeader {}
+
+impl fmt::Debug for RatchetHeader {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RatchetHeader")
+            .field("target_ek_id", &self.target_ek_id)
+            .field("kem_ct_len", &self.kem_ct.as_ref().map(Vec::len))
+            .field("kem_ek_len", &self.kem_ek.len())
+            .field("epoch_id", &self.epoch_id)
+            .field("previous_chain_length", &self.previous_chain_length)
+            .field("message_number", &self.message_number)
+            .finish()
+    }
+}
+
+impl RatchetHeader {
+    /// Validate header structure, `u32::MAX` counter bound, FIPS 203 `kem_ek` encoding, and
+    /// deterministic `epoch_id` binding, returning the sender's 16-byte `ek_id`.
+    pub fn validate(&self) -> Result<EkId, RatchetError> {
+        if self.message_number == u32::MAX {
+            return Err(RatchetError::CounterOverflow);
+        }
+        let parsed_ek = KemEncapsulationKey::from_bytes(&self.kem_ek)
+            .map_err(|_| RatchetError::InvalidHeader)?;
+        let sender_ek_id = parsed_ek.id();
+        match (self.target_ek_id, self.kem_ct.as_deref()) {
+            (None, None) => {
+                if self.previous_chain_length != 0 {
+                    return Err(RatchetError::InvalidHeader);
+                }
+                let expected = initial_epoch_id(&sender_ek_id);
+                if !bool::from(self.epoch_id.ct_eq(&expected)) {
+                    return Err(RatchetError::InvalidHeader);
+                }
+            }
+            (Some(tid), Some(ct)) => {
+                let ct_arr: &[u8; KEM_CT_LENGTH] =
+                    ct.try_into().map_err(|_| RatchetError::InvalidHeader)?;
+                let expected = epoch_id(&tid, ct_arr, &sender_ek_id);
+                if !bool::from(self.epoch_id.ct_eq(&expected)) {
+                    return Err(RatchetError::InvalidHeader);
+                }
+            }
+            _ => return Err(RatchetError::InvalidHeader),
+        }
+        Ok(sender_ek_id)
+    }
+
+    /// Validate a delayed/skipped message header against the skipped chain's `expected_epoch_id`.
+    pub fn validate_for_skipped(&self, expected_epoch_id: &EpochId) -> Result<EkId, RatchetError> {
+        let sender_ek_id = self.validate()?;
+        if !bool::from(self.epoch_id.ct_eq(expected_epoch_id)) {
+            return Err(RatchetError::InvalidHeader);
+        }
+        Ok(sender_ek_id)
+    }
+}
+
+/// Message keys skipped on a single receiving epoch while advancing to a later message.
+#[derive(Clone)]
+pub struct SkippedChainKeys {
+    epoch_id: EpochId,
+    header_key: HeaderKey,
+    keys: Vec<(u32, MessageKey)>,
+}
+
+impl Zeroize for SkippedChainKeys {
+    fn zeroize(&mut self) {
+        self.epoch_id.zeroize();
+        self.header_key.zeroize();
+        for (num, key) in &mut self.keys {
+            num.zeroize();
+            key.zeroize();
+        }
+        self.keys.clear();
+    }
+}
+
+impl Drop for SkippedChainKeys {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for SkippedChainKeys {}
+
+impl fmt::Debug for SkippedChainKeys {
+    /// Shows metadata only, never header or message keys.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SkippedChainKeys")
+            .field("epoch_id", &self.epoch_id)
+            .field("count", &self.keys.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl SkippedChainKeys {
+    /// The 16-byte epoch identifier for these skipped message keys.
+    pub fn epoch_id(&self) -> EpochId {
+        self.epoch_id
+    }
+
+    /// The 32-byte header key associated with this skipped epoch.
+    pub fn header_key(&self) -> &HeaderKey {
+        &self.header_key
+    }
+
+    /// The skipped `(message_number, message_key)` entries in ascending message-number order.
+    pub fn keys(&self) -> &[(u32, MessageKey)] {
+        &self.keys
+    }
+
+    /// Number of skipped message keys in this batch.
+    pub fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    /// Whether this batch contains no skipped message keys.
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+
+    /// Consume this batch and return its `(message_number, Zeroizing<MessageKey>)` entries.
+    pub fn into_keys(mut self) -> Vec<(u32, Zeroizing<MessageKey>)> {
+        let mut drained = Vec::with_capacity(self.keys.len());
+        for (num, key) in &mut self.keys {
+            drained.push((*num, Zeroizing::new(*key)));
+            key.zeroize();
+        }
+        self.keys.clear();
+        drained
+    }
+}
+
+/// Output of a committed one-shot [`Ratchet::send`].
+pub struct SendStep {
+    header_key: HeaderKey,
+    message_key: MessageKey,
+    header: RatchetHeader,
+    did_kem_step: bool,
+}
+
+impl Zeroize for SendStep {
+    fn zeroize(&mut self) {
+        self.header_key.zeroize();
+        self.message_key.zeroize();
+        self.header.zeroize();
+        self.did_kem_step.zeroize();
+    }
+}
+
+impl Drop for SendStep {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for SendStep {}
+
+impl fmt::Debug for SendStep {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SendStep")
+            .field("header", &self.header)
+            .field("did_kem_step", &self.did_kem_step)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SendStep {
+    /// 32-byte header key to encrypt [`Self::header`].
+    pub fn header_key(&self) -> &HeaderKey {
+        &self.header_key
+    }
+
+    /// 32-byte message key to encrypt the message payload.
+    pub fn message_key(&self) -> &MessageKey {
+        &self.message_key
+    }
+
+    /// Plaintext [`RatchetHeader`] for this message.
+    pub fn header(&self) -> &RatchetHeader {
+        &self.header
+    }
+
+    /// Whether this send performed a causal `ML-KEM-1024` root-ratchet step.
+    pub fn did_kem_step(&self) -> bool {
+        self.did_kem_step
+    }
+}
+
+/// Provisional outbound step returned by [`Ratchet::prepare_send`].
 ///
-/// With the `prost` feature, it converts to and from `proto::Ratchet` (portable versioned
-/// persistence), and with `serde` it serializes with all its keys, so a session can be kept
-/// between runs: keep the output secret.
+/// Encrypt the header with [`Self::header_key`] and content with [`Self::message_key`], then call
+/// [`Self::commit`] strictly after AEAD succeeds. Dropping without committing leaves the live
+/// [`Ratchet`] unchanged and zeroizes all staged key material.
+pub struct PendingSend {
+    header_key: HeaderKey,
+    message_key: MessageKey,
+    header: RatchetHeader,
+    did_kem_step: bool,
+    next_state: Ratchet,
+}
+
+impl Zeroize for PendingSend {
+    fn zeroize(&mut self) {
+        self.header_key.zeroize();
+        self.message_key.zeroize();
+        self.header.zeroize();
+        self.did_kem_step.zeroize();
+        self.next_state.zeroize();
+    }
+}
+
+impl Drop for PendingSend {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for PendingSend {}
+
+impl fmt::Debug for PendingSend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingSend")
+            .field("header", &self.header)
+            .field("did_kem_step", &self.did_kem_step)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PendingSend {
+    /// 32-byte header key to encrypt [`Self::header`].
+    pub fn header_key(&self) -> &HeaderKey {
+        &self.header_key
+    }
+
+    /// 32-byte message key to encrypt the message payload.
+    pub fn message_key(&self) -> &MessageKey {
+        &self.message_key
+    }
+
+    /// Plaintext [`RatchetHeader`] for this message.
+    pub fn header(&self) -> &RatchetHeader {
+        &self.header
+    }
+
+    /// Whether this send performs a causal `ML-KEM-1024` root-ratchet step.
+    pub fn did_kem_step(&self) -> bool {
+        self.did_kem_step
+    }
+
+    /// Commit the provisional post-send state into `ratchet`, zeroizing the replaced prior state.
+    pub fn commit(mut self, ratchet: &mut Ratchet) {
+        core::mem::swap(ratchet, &mut self.next_state);
+    }
+}
+
+/// Skipped message keys produced upon committing a [`PendingReceive`].
+pub struct ReceiveCommit {
+    /// Keys skipped at the tail of the previous receiving epoch (if a turn transition occurred).
+    pub skipped_previous: Option<SkippedChainKeys>,
+    /// Keys skipped on the active receiving epoch before the received message.
+    pub skipped_current: Option<SkippedChainKeys>,
+    /// Whether this receive transitioned to a new peer turn (`RK` advanced).
+    pub stepped_turn: bool,
+}
+
+impl Zeroize for ReceiveCommit {
+    fn zeroize(&mut self) {
+        if let Some(prev) = self.skipped_previous.as_mut() {
+            prev.zeroize();
+        }
+        self.skipped_previous = None;
+        if let Some(cur) = self.skipped_current.as_mut() {
+            cur.zeroize();
+        }
+        self.skipped_current = None;
+        self.stepped_turn.zeroize();
+    }
+}
+
+impl Drop for ReceiveCommit {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for ReceiveCommit {}
+
+impl ReceiveCommit {
+    /// Consume this commit result and return `(skipped_previous, skipped_current)` without cloning.
+    pub fn into_skipped(mut self) -> (Option<SkippedChainKeys>, Option<SkippedChainKeys>) {
+        (self.skipped_previous.take(), self.skipped_current.take())
+    }
+}
+
+impl fmt::Debug for ReceiveCommit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReceiveCommit")
+            .field("skipped_previous", &self.skipped_previous)
+            .field("skipped_current", &self.skipped_current)
+            .field("stepped_turn", &self.stepped_turn)
+            .finish()
+    }
+}
+
+/// Provisional inbound step returned by [`Ratchet::prepare_receive_current`] or
+/// [`Ratchet::prepare_receive_next`].
+///
+/// **ML-KEM Implicit Rejection Safety**: Callers MUST authenticate the message content AEAD using
+/// [`Self::message_key`] BEFORE calling [`Self::commit`]. Dropping a [`PendingReceive`] without
+/// committing leaves the live [`Ratchet`] completely untouched and zeroizes all provisional keys.
+pub struct PendingReceive {
+    message_key: MessageKey,
+    skipped_previous: Option<SkippedChainKeys>,
+    skipped_current: Option<SkippedChainKeys>,
+    stepped_turn: bool,
+    next_state: Ratchet,
+}
+
+impl Zeroize for PendingReceive {
+    fn zeroize(&mut self) {
+        self.message_key.zeroize();
+        if let Some(prev) = self.skipped_previous.as_mut() {
+            prev.zeroize();
+        }
+        self.skipped_previous = None;
+        if let Some(cur) = self.skipped_current.as_mut() {
+            cur.zeroize();
+        }
+        self.skipped_current = None;
+        self.stepped_turn.zeroize();
+        self.next_state.zeroize();
+    }
+}
+
+impl Drop for PendingReceive {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for PendingReceive {}
+
+impl fmt::Debug for PendingReceive {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingReceive")
+            .field("skipped_previous", &self.skipped_previous)
+            .field("skipped_current", &self.skipped_current)
+            .field("stepped_turn", &self.stepped_turn)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PendingReceive {
+    /// 32-byte provisional message key for authenticating and decrypting message content.
+    pub fn message_key(&self) -> &MessageKey {
+        &self.message_key
+    }
+
+    /// Skipped keys from the previous receiving epoch, if any.
+    pub fn skipped_previous(&self) -> Option<&SkippedChainKeys> {
+        self.skipped_previous.as_ref()
+    }
+
+    /// Skipped keys from the active receiving epoch, if any.
+    pub fn skipped_current(&self) -> Option<&SkippedChainKeys> {
+        self.skipped_current.as_ref()
+    }
+
+    /// Whether this receive transitions to a new peer turn (`RK` advances on commit).
+    pub fn stepped_turn(&self) -> bool {
+        self.stepped_turn
+    }
+
+    /// Commit the provisional post-receive state into `ratchet`, zeroizing the replaced prior
+    /// state and returning any skipped message keys for storage.
+    pub fn commit(mut self, ratchet: &mut Ratchet) -> ReceiveCommit {
+        core::mem::swap(ratchet, &mut self.next_state);
+        ReceiveCommit {
+            skipped_previous: self.skipped_previous.take(),
+            skipped_current: self.skipped_current.take(),
+            stepped_turn: self.stepped_turn,
+        }
+    }
+}
+
+/// Retained local `ML-KEM-1024` receiving seed indexed by its 16-byte `ek_id`.
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
-pub struct Ratchet {
-    dh_root: DhRootRatchet,
-    message_ratchet_sender: MessageRatchet,
-    message_ratchet_receiver: MessageRatchet,
-    #[zeroize(skip)]
-    next_step: NextStep,
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+struct RetainedDkSeed {
+    id: EkId,
+    seed: KemSeed,
 }
 
-/// Validate chain-presence invariants on deserialized `Ratchet` state.
-#[cfg(any(feature = "serde", feature = "prost"))]
-fn validate_chain_invariants(
-    next_step: NextStep,
-    has_sender_chain: bool,
-    has_receiver_chain: bool,
-) -> Result<(), MalformedState> {
-    match next_step {
-        NextStep::UpdateSender if !has_receiver_chain => Err(MalformedState),
-        NextStep::UpdateReceiver if !has_sender_chain && has_receiver_chain => Err(MalformedState),
-        _ => Ok(()),
+impl PartialEq for RetainedDkSeed {
+    fn eq(&self, other: &Self) -> bool {
+        bool::from(self.id.ct_eq(&other.id) & self.seed.ct_eq(&other.seed))
     }
 }
 
-#[cfg(feature = "serde")]
-#[derive(serde::Serialize)]
-#[serde(rename = "Ratchet")]
-struct RatchetWireRef<'a> {
-    dh_root: dh_root::DhRootRatchetWireRef<'a>,
-    message_ratchet_sender: &'a MessageRatchet,
-    message_ratchet_receiver: &'a MessageRatchet,
-    dh_step_updates_sender: bool,
-}
+impl Eq for RetainedDkSeed {}
 
-#[cfg(feature = "serde")]
-#[derive(serde::Deserialize)]
-#[serde(rename = "Ratchet")]
-struct RatchetUnchecked {
-    dh_root: dh_root::DhRootRatchetWire,
-    message_ratchet_sender: MessageRatchet,
-    message_ratchet_receiver: MessageRatchet,
-    dh_step_updates_sender: bool,
-}
-
-#[cfg(feature = "serde")]
-impl serde::Serialize for Ratchet {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let wire = RatchetWireRef {
-            dh_root: self.dh_root.as_wire(self.next_step.rotates_private_key()),
-            message_ratchet_sender: &self.message_ratchet_sender,
-            message_ratchet_receiver: &self.message_ratchet_receiver,
-            dh_step_updates_sender: self.next_step.updates_sender(),
-        };
-        wire.serialize(serializer)
+impl fmt::Debug for RetainedDkSeed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RetainedDkSeed")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
     }
 }
 
-#[cfg(feature = "serde")]
-impl<'de> serde::Deserialize<'de> for Ratchet {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw = RatchetUnchecked::deserialize(deserializer)?;
-        Self::try_from(raw).map_err(serde::de::Error::custom)
+/// Peer's unseen `ML-KEM-1024` encapsulation key queued for our next causal root step.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+struct PeerEk {
+    id: EkId,
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            serialize_with = "crate::key::serde_helpers::serialize_bytes_slice",
+            deserialize_with = "crate::key::serde_helpers::deserialize_bounded_bytes::<_, KEM_EK_LENGTH>"
+        )
+    )]
+    ek: Vec<u8>,
+}
+
+impl PartialEq for PeerEk {
+    fn eq(&self, other: &Self) -> bool {
+        bool::from(self.id.ct_eq(&other.id) & self.ek.as_slice().ct_eq(other.ek.as_slice()))
     }
 }
 
-#[cfg(feature = "serde")]
-impl TryFrom<RatchetUnchecked> for Ratchet {
-    type Error = MalformedState;
+impl Eq for PeerEk {}
 
-    fn try_from(raw: RatchetUnchecked) -> Result<Self, Self::Error> {
-        let (dh_root, update_private_key) = DhRootRatchet::from_wire(raw.dh_root);
-        if update_private_key != !raw.dh_step_updates_sender {
-            return Err(MalformedState);
+impl fmt::Debug for PeerEk {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PeerEk")
+            .field("id", &self.id)
+            .field("len", &self.ek.len())
+            .finish()
+    }
+}
+
+/// Active sending turn state and its cached repeatable header fields.
+#[derive(Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+struct SendingChain {
+    chain_key: ChainKey,
+    header_key: HeaderKey,
+    message_number: u32,
+    previous_chain_length: u32,
+    epoch_id: EpochId,
+    target_ek_id: Option<EkId>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            serialize_with = "crate::key::serde_helpers::serialize_opt_bytes",
+            deserialize_with = "crate::key::serde_helpers::deserialize_opt_bounded_bytes::<_, KEM_CT_LENGTH>"
+        )
+    )]
+    kem_ct: Option<Vec<u8>>,
+    kem_ek_id: EkId,
+    /// Transient in-memory cache of the expanded 1,568-byte `kem_ek` so repeated sends in the
+    /// same turn do not re-expand from seed. Ignored in `PartialEq` and skipped in serialization.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    cached_kem_ek: Option<Vec<u8>>,
+}
+
+impl Zeroize for SendingChain {
+    fn zeroize(&mut self) {
+        self.chain_key.zeroize();
+        self.header_key.zeroize();
+        self.message_number.zeroize();
+        self.previous_chain_length.zeroize();
+        self.epoch_id.zeroize();
+        self.target_ek_id.zeroize();
+        if let Some(ct) = self.kem_ct.as_mut() {
+            ct.zeroize();
         }
-        let ratchet = Self {
-            dh_root,
-            message_ratchet_sender: raw.message_ratchet_sender,
-            message_ratchet_receiver: raw.message_ratchet_receiver,
-            next_step: NextStep::from_updates_sender(raw.dh_step_updates_sender),
-        };
-        ratchet.validate()?;
-        Ok(ratchet)
+        self.kem_ct = None;
+        self.kem_ek_id.zeroize();
+        if let Some(ek) = self.cached_kem_ek.as_mut() {
+            ek.zeroize();
+        }
+        self.cached_kem_ek = None;
     }
 }
+
+impl Drop for SendingChain {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for SendingChain {}
+
+impl PartialEq for SendingChain {
+    fn eq(&self, other: &Self) -> bool {
+        let ct_eq = match (&self.kem_ct, &other.kem_ct) {
+            (Some(a), Some(b)) => a.as_slice().ct_eq(b.as_slice()),
+            (None, None) => Choice::from(1),
+            _ => Choice::from(0),
+        };
+        let target_eq = match (&self.target_ek_id, &other.target_ek_id) {
+            (Some(a), Some(b)) => a.ct_eq(b),
+            (None, None) => Choice::from(1),
+            _ => Choice::from(0),
+        };
+        bool::from(
+            self.chain_key.ct_eq(&other.chain_key)
+                & self.header_key.ct_eq(&other.header_key)
+                & self.epoch_id.ct_eq(&other.epoch_id)
+                & self.kem_ek_id.ct_eq(&other.kem_ek_id)
+                & target_eq
+                & ct_eq,
+        ) && self.message_number == other.message_number
+            && self.previous_chain_length == other.previous_chain_length
+    }
+}
+
+impl Eq for SendingChain {}
+
+impl fmt::Debug for SendingChain {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SendingChain")
+            .field("message_number", &self.message_number)
+            .field("previous_chain_length", &self.previous_chain_length)
+            .field("epoch_id", &self.epoch_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Active receiving turn state and its pinned epoch metadata.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+struct ReceivingChain {
+    chain_key: ChainKey,
+    header_key: HeaderKey,
+    message_number: u32,
+    previous_chain_length: u32,
+    epoch_id: EpochId,
+    target_ek_id: Option<EkId>,
+    sender_ek_id: EkId,
+    sender_ek_digest: Digest512,
+    ct_digest: Option<Digest512>,
+}
+
+impl PartialEq for ReceivingChain {
+    fn eq(&self, other: &Self) -> bool {
+        let target_eq = match (&self.target_ek_id, &other.target_ek_id) {
+            (Some(a), Some(b)) => a.ct_eq(b),
+            (None, None) => Choice::from(1),
+            _ => Choice::from(0),
+        };
+        let ct_eq = match (&self.ct_digest, &other.ct_digest) {
+            (Some(a), Some(b)) => a.ct_eq(b),
+            (None, None) => Choice::from(1),
+            _ => Choice::from(0),
+        };
+        bool::from(
+            self.chain_key.ct_eq(&other.chain_key)
+                & self.header_key.ct_eq(&other.header_key)
+                & self.epoch_id.ct_eq(&other.epoch_id)
+                & self.sender_ek_id.ct_eq(&other.sender_ek_id)
+                & self.sender_ek_digest.ct_eq(&other.sender_ek_digest)
+                & target_eq
+                & ct_eq,
+        ) && self.message_number == other.message_number
+            && self.previous_chain_length == other.previous_chain_length
+    }
+}
+
+impl Eq for ReceivingChain {}
+
+impl fmt::Debug for ReceivingChain {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReceivingChain")
+            .field("message_number", &self.message_number)
+            .field("previous_chain_length", &self.previous_chain_length)
+            .field("epoch_id", &self.epoch_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ReceivingChain {
+    /// Step the symmetric receiving chain once, updating `chain_key` and returning `MessageKey`.
+    fn step(&mut self) -> Zeroizing<MessageKey> {
+        let (mk, ck_next) = chain_step_kdf(&self.chain_key);
+        self.chain_key.zeroize();
+        self.chain_key = *ck_next;
+        mk
+    }
+
+    /// Collect skipped keys for `[self.message_number .. target_msg_num)`, updating `chain_key`
+    /// and `message_number`.
+    fn skip_to(&mut self, target_msg_num: u32) -> Option<SkippedChainKeys> {
+        if self.message_number >= target_msg_num {
+            return None;
+        }
+        let count = (target_msg_num - self.message_number) as usize;
+        let mut keys = Vec::with_capacity(count);
+        for num in self.message_number..target_msg_num {
+            let mk = self.step();
+            keys.push((num, *mk));
+        }
+        self.message_number = target_msg_num;
+        Some(SkippedChainKeys {
+            epoch_id: self.epoch_id,
+            header_key: self.header_key,
+            keys,
+        })
+    }
+}
+
+/// Causal turn-token phase making invalid `(pending_kem_step, nhk_send, nhk_recv, peer_ek)`
+/// combinations unrepresentable in memory.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+enum TurnPhase {
+    /// `pending_kem_step == false`: waiting to receive the peer's next turn.
+    /// Outbound messages only step `sending_chain` without advancing `RK`.
+    AwaitPeerTurn { next_header_key_recv: HeaderKey },
+    /// `pending_kem_step == true`: received a new unseen `peer_ek`.
+    /// Our very next send advances `RK` using `peer_ek` and encrypts headers with
+    /// `next_header_key_send`.
+    PendingKemStep {
+        peer_ek: PeerEk,
+        next_header_key_send: HeaderKey,
+    },
+}
+
+impl PartialEq for TurnPhase {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::AwaitPeerTurn {
+                    next_header_key_recv: a,
+                },
+                Self::AwaitPeerTurn {
+                    next_header_key_recv: b,
+                },
+            ) => bool::from(a.ct_eq(b)),
+            (
+                Self::PendingKemStep {
+                    peer_ek: a_ek,
+                    next_header_key_send: a_hk,
+                },
+                Self::PendingKemStep {
+                    peer_ek: b_ek,
+                    next_header_key_send: b_hk,
+                },
+            ) => a_ek == b_ek && bool::from(a_hk.ct_eq(b_hk)),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for TurnPhase {}
+
+/// Pure `ML-KEM-1024` every-turn causal Double Ratchet.
+///
+/// Zeroized on drop; [`Debug`](fmt::Debug) never reveals keys or seeds; [`PartialEq`] performs
+/// constant-time state comparison. Supports `serde` and `prost` persistence with full invariant
+/// validation on deserialization.
+#[derive(Clone)]
+pub struct Ratchet {
+    root_key: RootKey,
+    sending_chain: Option<SendingChain>,
+    receiving_chain: Option<ReceivingChain>,
+    phase: TurnPhase,
+    retained_dk_seeds: VecDeque<RetainedDkSeed>,
+}
+
+impl Zeroize for Ratchet {
+    fn zeroize(&mut self) {
+        self.root_key.zeroize();
+        if let Some(sc) = self.sending_chain.as_mut() {
+            sc.zeroize();
+        }
+        self.sending_chain = None;
+        if let Some(rc) = self.receiving_chain.as_mut() {
+            rc.zeroize();
+        }
+        self.receiving_chain = None;
+        self.phase.zeroize();
+        for seed in &mut self.retained_dk_seeds {
+            seed.zeroize();
+        }
+        self.retained_dk_seeds.clear();
+    }
+}
+
+impl Drop for Ratchet {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for Ratchet {}
 
 impl fmt::Debug for Ratchet {
-    /// Shows no keys.
+    /// Shows metadata only, never keys or seeds.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Ratchet").finish_non_exhaustive()
+        f.debug_struct("Ratchet")
+            .field("pending_kem_step", &self.pending_kem_step())
+            .field("has_sending_chain", &self.sending_chain.is_some())
+            .field("has_receiving_chain", &self.receiving_chain.is_some())
+            .field("retained_dk_seeds", &self.retained_dk_seeds.len())
+            .finish_non_exhaustive()
     }
 }
 
 impl PartialEq for Ratchet {
-    /// Standard reflexive, constant-time fieldwise equality between two ratchet states.
+    /// Standard reflexive, constant-time equality between two ratchet states.
     ///
-    /// To check whether Alice and Bob hold complementary paired states, use
+    /// To check whether Alice and Bob hold synchronized complementary states, use
     /// [`Ratchet::is_paired_with`].
     fn eq(&self, other: &Self) -> bool {
-        self.next_step == other.next_step
-            && self.dh_root == other.dh_root
-            && self.message_ratchet_sender == other.message_ratchet_sender
-            && self.message_ratchet_receiver == other.message_ratchet_receiver
+        bool::from(self.root_key.ct_eq(&other.root_key))
+            && self.sending_chain == other.sending_chain
+            && self.receiving_chain == other.receiving_chain
+            && self.phase == other.phase
+            && self.retained_dk_seeds == other.retained_dk_seeds
     }
 }
 
 impl Eq for Ratchet {}
 
 impl Ratchet {
-    /// Whether `self` and `peer` are synchronized complementary sides of the same ratchet:
-    /// matching root key, opposite next-step roles, and `self`'s sending/receiving message
-    /// chains matching `peer`'s receiving/sending chains respectively.
-    pub fn is_paired_with(&self, peer: &Self) -> bool {
-        self.next_step != peer.next_step
-            && bool::from(self.dh_root.root_key_ct_eq(&peer.dh_root))
-            && self.message_ratchet_sender == peer.message_ratchet_receiver
-            && self.message_ratchet_receiver == peer.message_ratchet_sender
-    }
-
-    /// Whether the next DH step establishes the sending chain.
-    pub fn dh_step_updates_sender(&self) -> bool {
-        self.next_step.updates_sender()
-    }
-
-    /// New a party who sends message first, from the shared `keys`.
+    /// Initialize the initiator (Alice) from Pure-PQC v3 handshake outputs:
+    /// `(rk_0, ck_a1, hk_a1, nhk_b1)` and Alice's Turn-1 receiving `ML-KEM-1024` seed
+    /// `local_dk_a1`.
     ///
-    /// Fails if `public_key` (Bob's) is not a valid X25519 public key.
-    pub fn alice(keys: &SharedKeys, public_key: &[u8]) -> Result<Self, CryptoError> {
-        let mut this = Self {
-            dh_root: DhRootRatchet::alice(keys.secret_key),
-            message_ratchet_sender: MessageRatchet::empty(keys.header_key_alice),
-            message_ratchet_receiver: MessageRatchet::empty(keys.header_key_bob),
-            next_step: NextStep::UpdateSender,
-        };
-        this.step_dh_root(public_key)?;
-        Ok(this)
-    }
+    /// Alice starts with Turn 1 sending chain `(ck_a1, hk_a1)` active, `pending_kem_step == false`,
+    /// and `nhk_b1` ready to open Bob's Turn 2 transition header.
+    pub fn init_initiator(
+        rk_0: &RootKey,
+        ck_a1: &ChainKey,
+        hk_a1: &HeaderKey,
+        nhk_b1: &HeaderKey,
+        local_dk_a1: KemSeed,
+    ) -> Self {
+        let ek_a1 = local_dk_a1.encapsulation_key();
+        let ek_id_a1 = ek_a1.id();
+        let epoch_0 = initial_epoch_id(&ek_id_a1);
 
-    /// New a party who waits for the message first, from the shared `keys`.
-    ///
-    /// # Caution
-    /// Bob starts without message chains: `step_dh_root` sets up the receiving chain
-    /// when the first message arrives, and `step_dh_root` again sets up the sending chain.
-    /// Until then, [`Self::step_message_ratchet_sender`] and
-    /// [`Self::step_message_ratchet_receiver`] return `None`.
-    pub fn bob(keys: &SharedKeys, private_key: DhPrivateKey) -> Self {
+        let mut retained_dk_seeds = VecDeque::with_capacity(1);
+        retained_dk_seeds.push_back(RetainedDkSeed {
+            id: ek_id_a1,
+            seed: local_dk_a1,
+        });
+
         Self {
-            dh_root: DhRootRatchet::bob(keys.secret_key, private_key),
-            message_ratchet_sender: MessageRatchet::empty(keys.header_key_bob),
-            message_ratchet_receiver: MessageRatchet::empty(keys.header_key_alice),
-            next_step: NextStep::UpdateReceiver,
+            root_key: *rk_0,
+            sending_chain: Some(SendingChain {
+                chain_key: *ck_a1,
+                header_key: *hk_a1,
+                message_number: 0,
+                previous_chain_length: 0,
+                epoch_id: epoch_0,
+                target_ek_id: None,
+                kem_ct: None,
+                kem_ek_id: ek_id_a1,
+                cached_kem_ek: Some(ek_a1.as_slice().to_vec()),
+            }),
+            receiving_chain: None,
+            phase: TurnPhase::AwaitPeerTurn {
+                next_header_key_recv: *nhk_b1,
+            },
+            retained_dk_seeds,
         }
     }
 
-    /// Get current public key.
-    pub fn public_key(&self) -> [u8; DH_KEY_LENGTH] {
-        self.dh_root.public_key()
+    /// Initialize the responder (Bob) from Pure-PQC v3 handshake outputs:
+    /// `(rk_0, ck_a1, hk_a1, nhk_b1)` and Alice's Turn-1 receiving `ML-KEM-1024` encapsulation key
+    /// `peer_ek_a1`.
+    ///
+    /// Fails with [`CryptoError`] if `peer_ek_a1` is not a valid 1,568-byte FIPS 203
+    /// `ML-KEM-1024` encapsulation key.
+    ///
+    /// Bob starts with Turn 1 receiving chain `(ck_a1, hk_a1)` ready to decrypt Alice's Turn 1
+    /// messages (starting at message #0), `pending_kem_step == true`, and `nhk_b1` queued for
+    /// Bob's first outbound turn (Turn 2).
+    pub fn init_responder(
+        rk_0: &RootKey,
+        ck_a1: &ChainKey,
+        hk_a1: &HeaderKey,
+        nhk_b1: &HeaderKey,
+        peer_ek_a1: impl AsRef<[u8]>,
+    ) -> Result<Self, CryptoError> {
+        let parsed_ek = KemEncapsulationKey::from_bytes(peer_ek_a1.as_ref())?;
+        let peer_ek_id = parsed_ek.id();
+        let peer_ek_digest = Digest512(sha512_digest(parsed_ek.as_slice()));
+        let epoch_0 = initial_epoch_id(&peer_ek_id);
+
+        Ok(Self {
+            root_key: *rk_0,
+            sending_chain: None,
+            receiving_chain: Some(ReceivingChain {
+                chain_key: *ck_a1,
+                header_key: *hk_a1,
+                message_number: 0,
+                previous_chain_length: 0,
+                epoch_id: epoch_0,
+                target_ek_id: None,
+                sender_ek_id: peer_ek_id,
+                sender_ek_digest: peer_ek_digest,
+                ct_digest: None,
+            }),
+            phase: TurnPhase::PendingKemStep {
+                peer_ek: PeerEk {
+                    id: peer_ek_id,
+                    ek: parsed_ek.as_slice().to_vec(),
+                },
+                next_header_key_send: *nhk_b1,
+            },
+            retained_dk_seeds: VecDeque::new(),
+        })
     }
 
-    /// Get current message sending HeaderKey; None until the sending chain is set up.
+    /// Whether the next outbound send will perform a causal `ML-KEM-1024` root step.
+    pub fn pending_kem_step(&self) -> bool {
+        matches!(self.phase, TurnPhase::PendingKemStep { .. })
+    }
+
+    /// Active sending chain header key, or `None` on the responder before its first send.
     pub fn header_key_sender(&self) -> Option<Zeroizing<HeaderKey>> {
-        self.message_ratchet_sender.header_key()
+        self.sending_chain
+            .as_ref()
+            .map(|sc| Zeroizing::new(sc.header_key))
     }
 
-    /// Get current message receiving HeaderKey; None until the receiving chain is set up.
+    /// Queued header key for our next sending turn (`Some` iff [`Self::pending_kem_step`] is
+    /// `true`).
+    pub fn next_header_key_sender(&self) -> Option<Zeroizing<HeaderKey>> {
+        match &self.phase {
+            TurnPhase::PendingKemStep {
+                next_header_key_send,
+                ..
+            } => Some(Zeroizing::new(*next_header_key_send)),
+            TurnPhase::AwaitPeerTurn { .. } => None,
+        }
+    }
+
+    /// Active receiving chain header key, or `None` on the initiator before receiving Turn 2.
     pub fn header_key_receiver(&self) -> Option<Zeroizing<HeaderKey>> {
-        self.message_ratchet_receiver.header_key()
+        self.receiving_chain
+            .as_ref()
+            .map(|rc| Zeroizing::new(rc.header_key))
     }
 
-    /// Get next message receiving HeaderKey.
-    /// Classically, if failed with current HeaderKey when decrypting enc-header,
-    /// one should try next HeaderKey, if succeed, do DhRootRatchet step and cache MessageKey
-    /// for future (for it's message out of order).
-    pub fn next_header_key_receiver(&self) -> Zeroizing<HeaderKey> {
-        self.message_ratchet_receiver.next_header_key()
+    /// Queued header key to open the peer's next turn header BEFORE running ML-KEM decapsulation
+    /// (`Some` iff [`Self::pending_kem_step`] is `false`).
+    pub fn next_header_key_receiver(&self) -> Option<Zeroizing<HeaderKey>> {
+        match &self.phase {
+            TurnPhase::AwaitPeerTurn {
+                next_header_key_recv,
+            } => Some(Zeroizing::new(*next_header_key_recv)),
+            TurnPhase::PendingKemStep { .. } => None,
+        }
     }
 
-    /// Perform ratchet step on message sending ratchet.
-    /// Updating message sending ratchet's ChainKey, and return MessageKey;
-    /// None until the sending chain is set up.
-    pub fn step_message_ratchet_sender(&mut self) -> Option<Zeroizing<MessageKey>> {
-        self.message_ratchet_sender.step()
+    /// Active sending turn's 16-byte `epoch_id`, if a sending chain is established.
+    pub fn sending_epoch_id(&self) -> Option<EpochId> {
+        self.sending_chain.as_ref().map(|sc| sc.epoch_id)
     }
 
-    /// Perform ratchet step on message receiving ratchet.
-    /// Update message receiving ratchet's ChainKey, and return MessageKey;
-    /// None until the receiving chain is set up.
-    pub fn step_message_ratchet_receiver(&mut self) -> Option<Zeroizing<MessageKey>> {
-        self.message_ratchet_receiver.step()
+    /// Active receiving turn's 16-byte `epoch_id`, if a receiving chain is established.
+    pub fn receiving_epoch_id(&self) -> Option<EpochId> {
+        self.receiving_chain.as_ref().map(|rc| rc.epoch_id)
     }
 
-    /// Perform ratchet step on DH-Root ratchet.
-    /// Update DH pair if needed, update root key, and update **one of** message ratchets.
-    ///
-    /// # Caution
-    /// In the Signal document, one dh-root step will update both message sending and receiving chain,
-    /// however, notice that, when initialize Alice, only message sending chain is updated,
-    /// so in this implementation, dh-root step will update message sending and receiving chain in rotation.
-    ///
-    /// In other words, dh-root should step twice when receiving next-header-key encrypted header.
-    ///
-    /// On an invalid peer public key, returns an error and leaves the state unchanged.
-    pub fn step_dh_root(&mut self, public_key: &[u8]) -> Result<(), CryptoError> {
-        self.step_dh_root_with(public_key, &[])
+    /// Next message number to send on the active sending turn, if established.
+    pub fn sending_message_number(&self) -> Option<u32> {
+        self.sending_chain.as_ref().map(|sc| sc.message_number)
     }
 
-    /// Perform a DH-root ratchet step while mixing an additional secret (such as a post-quantum
-    /// KEM shared secret) into the root-key HKDF.
+    /// Next message number expected on the active receiving turn, if established.
+    pub fn receiving_message_number(&self) -> Option<u32> {
+        self.receiving_chain.as_ref().map(|rc| rc.message_number)
+    }
+
+    /// `previous_chain_length` recorded on the active sending turn (`0` before any turn switch).
+    pub fn previous_chain_length(&self) -> u32 {
+        self.sending_chain
+            .as_ref()
+            .map_or(0, |sc| sc.previous_chain_length)
+    }
+
+    /// Number of retained local `ML-KEM-1024` receiving decapsulation seeds
+    /// (`<= MAX_RETAINED_DK_SEEDS`).
+    pub fn retained_dk_seed_count(&self) -> usize {
+        self.retained_dk_seeds.len()
+    }
+
+    /// 16-byte `ek_id` of the newest local receiving keypair, if generated.
+    pub fn active_local_ek_id(&self) -> Option<EkId> {
+        self.retained_dk_seeds.back().map(|entry| entry.id)
+    }
+
+    /// Whether `self` and `peer` are synchronized complementary sides of the same session:
+    /// matching root keys, opposite turn tokens, matching queued next-header keys, and matching
+    /// active sending/receiving chains.
+    pub fn is_paired_with(&self, peer: &Self) -> bool {
+        if self.pending_kem_step() == peer.pending_kem_step() {
+            return false;
+        }
+        if !bool::from(self.root_key.ct_eq(&peer.root_key)) {
+            return false;
+        }
+        let nhk_self_send_matches_peer_recv = match (
+            self.next_header_key_sender(),
+            peer.next_header_key_receiver(),
+        ) {
+            (Some(a), Some(b)) => bool::from(a.ct_eq(&*b)),
+            (None, None) => true,
+            _ => false,
+        };
+        let nhk_self_recv_matches_peer_send = match (
+            self.next_header_key_receiver(),
+            peer.next_header_key_sender(),
+        ) {
+            (Some(a), Some(b)) => bool::from(a.ct_eq(&*b)),
+            (None, None) => true,
+            _ => false,
+        };
+        if !nhk_self_send_matches_peer_recv || !nhk_self_recv_matches_peer_send {
+            return false;
+        }
+        chains_match(&self.sending_chain, &peer.receiving_chain)
+            && chains_match(&peer.sending_chain, &self.receiving_chain)
+    }
+
+    /// Prepare an outbound message transactionally without mutating `self`.
     ///
-    /// When `extra_secret` is empty, this is identical to [`Self::step_dh_root`]. When
-    /// `extra_secret` is non-empty, the root-key HKDF mixes `DH || extra_secret` with distinct
-    /// domain separation (`ratchetx2.v1/hybrid/*`).
+    /// - When [`Self::pending_kem_step`] is `true`, performs exactly one causal `ML-KEM-1024`
+    ///   encapsulation to the peer's unseen `peer_ek`, generates a fresh local receiving keypair,
+    ///   advances `RK`, promotes `HK_s <- NHK_s`, and stores `NHK_r <- NHK_next`.
+    /// - When [`Self::pending_kem_step`] is `false`, NEVER advances `RK` — only steps the active
+    ///   symmetric sending chain and repeats the turn's cached `(target_ek_id, kem_ct, kem_ek,
+    ///   epoch_id)`.
     ///
-    /// On an invalid peer public key or RNG failure, returns an error and leaves the state
-    /// unchanged.
-    pub fn step_dh_root_with(
-        &mut self,
-        public_key: &[u8],
-        extra_secret: &[u8],
-    ) -> Result<(), CryptoError> {
-        let (chain_key, next_header_key) = self.dh_root.step_with(
-            public_key,
-            extra_secret,
-            self.next_step.rotates_private_key(),
-        )?;
-        match self.next_step {
-            NextStep::UpdateSender => {
-                self.message_ratchet_sender = MessageRatchet::from_key(
-                    chain_key,
-                    self.message_ratchet_sender.next_header_key,
-                    next_header_key,
-                )
+    /// Call [`PendingSend::commit`] only after header and content AEAD succeed.
+    pub fn prepare_send(&self) -> Result<PendingSend, RatchetError> {
+        match &self.phase {
+            TurnPhase::PendingKemStep {
+                peer_ek,
+                next_header_key_send,
+            } => {
+                let prev_chain_len = self
+                    .sending_chain
+                    .as_ref()
+                    .map_or(0, |sc| sc.message_number);
+                let parsed_peer_ek = KemEncapsulationKey::from_bytes(&peer_ek.ek)?;
+                let target_ek_id = peer_ek.id;
+                let (kem_ct, ss_kem) = parsed_peer_ek.encapsulate()?;
+                let ct_arr: &[u8; KEM_CT_LENGTH] = kem_ct
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| RatchetError::Crypto(CryptoError))?;
+
+                let new_seed = KemSeed::try_generate()?;
+                let new_ek = new_seed.encapsulation_key();
+                let sender_ek_id = new_ek.id();
+                if self
+                    .retained_dk_seeds
+                    .iter()
+                    .any(|entry| entry.id == sender_ek_id)
+                {
+                    return Err(RatchetError::Crypto(CryptoError));
+                }
+
+                let new_epoch_id = epoch_id(&target_ek_id, ct_arr, &sender_ek_id);
+                let (rk_next, ck_next, nhk_next) =
+                    root_step_kdf(&self.root_key, &ss_kem, &target_ek_id, &sender_ek_id);
+                let turn_hk = *next_header_key_send;
+                let (mk, ck_after_first) = chain_step_kdf(&ck_next);
+
+                let ek_vec = new_ek.as_slice().to_vec();
+                let header = RatchetHeader {
+                    target_ek_id: Some(target_ek_id),
+                    kem_ct: Some(kem_ct.clone()),
+                    kem_ek: ek_vec.clone(),
+                    epoch_id: new_epoch_id,
+                    previous_chain_length: prev_chain_len,
+                    message_number: 0,
+                };
+
+                let mut next_state = self.clone();
+                next_state.root_key.zeroize();
+                next_state.root_key = *rk_next;
+                while next_state.retained_dk_seeds.len() >= MAX_RETAINED_DK_SEEDS {
+                    next_state.retained_dk_seeds.pop_front();
+                }
+                next_state.retained_dk_seeds.push_back(RetainedDkSeed {
+                    id: sender_ek_id,
+                    seed: new_seed,
+                });
+                next_state.sending_chain = Some(SendingChain {
+                    chain_key: *ck_after_first,
+                    header_key: turn_hk,
+                    message_number: 1,
+                    previous_chain_length: prev_chain_len,
+                    epoch_id: new_epoch_id,
+                    target_ek_id: Some(target_ek_id),
+                    kem_ct: Some(kem_ct),
+                    kem_ek_id: sender_ek_id,
+                    cached_kem_ek: Some(ek_vec),
+                });
+                next_state.phase = TurnPhase::AwaitPeerTurn {
+                    next_header_key_recv: *nhk_next,
+                };
+
+                Ok(PendingSend {
+                    header_key: turn_hk,
+                    message_key: *mk,
+                    header,
+                    did_kem_step: true,
+                    next_state,
+                })
             }
-            NextStep::UpdateReceiver => {
-                self.message_ratchet_receiver = MessageRatchet::from_key(
-                    chain_key,
-                    self.message_ratchet_receiver.next_header_key,
-                    next_header_key,
-                )
+            TurnPhase::AwaitPeerTurn { .. } => {
+                let sc = self
+                    .sending_chain
+                    .as_ref()
+                    .ok_or(RatchetError::InvalidHeader)?;
+                let next_msg_num = sc
+                    .message_number
+                    .checked_add(1)
+                    .ok_or(RatchetError::CounterOverflow)?;
+
+                let kem_ek = if let Some(cached) = &sc.cached_kem_ek {
+                    cached.clone()
+                } else {
+                    let seed = self
+                        .retained_dk_seeds
+                        .iter()
+                        .find(|entry| entry.id == sc.kem_ek_id)
+                        .ok_or(RatchetError::InvalidHeader)?;
+                    seed.seed.encapsulation_key().as_slice().to_vec()
+                };
+
+                let (mk, ck_next) = chain_step_kdf(&sc.chain_key);
+                let header = RatchetHeader {
+                    target_ek_id: sc.target_ek_id,
+                    kem_ct: sc.kem_ct.clone(),
+                    kem_ek: kem_ek.clone(),
+                    epoch_id: sc.epoch_id,
+                    previous_chain_length: sc.previous_chain_length,
+                    message_number: sc.message_number,
+                };
+
+                let mut next_state = self.clone();
+                let next_sc = next_state
+                    .sending_chain
+                    .as_mut()
+                    .expect("sending chain checked Some");
+                next_sc.chain_key.zeroize();
+                next_sc.chain_key = *ck_next;
+                next_sc.message_number = next_msg_num;
+                next_sc.cached_kem_ek = Some(kem_ek);
+
+                Ok(PendingSend {
+                    header_key: sc.header_key,
+                    message_key: *mk,
+                    header,
+                    did_kem_step: false,
+                    next_state,
+                })
             }
         }
-        self.next_step = self.next_step.flip();
-        Ok(())
     }
 
-    /// Validate internal state-machine invariants.
+    /// Convenience one-shot send that prepares and immediately commits the sending step.
+    ///
+    /// Callers that perform fallible AEAD encryption (such as `party`) should prefer
+    /// [`Self::prepare_send`] and commit only after AEAD succeeds.
+    pub fn send(&mut self) -> Result<SendStep, RatchetError> {
+        let pending = self.prepare_send()?;
+        let step = SendStep {
+            header_key: pending.header_key,
+            message_key: pending.message_key,
+            header: pending.header.clone(),
+            did_kem_step: pending.did_kem_step,
+        };
+        pending.commit(self);
+        Ok(step)
+    }
+
+    /// Prepare a provisional receive step for a message whose header opened under
+    /// [`Self::header_key_receiver`] (the active receiving epoch).
+    ///
+    /// Verifies that the full `(epoch_id, target_ek_id, kem_ct, kem_ek, previous_chain_length)`
+    /// tuple matches the pinned epoch metadata and advances `receiving_chain` without
+    /// re-decapsulating. Leaves `self` completely untouched until [`PendingReceive::commit`] is
+    /// called after content AEAD succeeds.
+    pub fn prepare_receive_current(
+        &self,
+        header: &RatchetHeader,
+        max_skip: u32,
+    ) -> Result<PendingReceive, RatchetError> {
+        let rc = self
+            .receiving_chain
+            .as_ref()
+            .ok_or(RatchetError::NoReceivingChain)?;
+
+        let next_recv_num = header
+            .message_number
+            .checked_add(1)
+            .ok_or(RatchetError::CounterOverflow)?;
+
+        // Verify the full pinned epoch tuple before advancing the chain.
+        if !bool::from(header.epoch_id.ct_eq(&rc.epoch_id))
+            || header.previous_chain_length != rc.previous_chain_length
+            || header.target_ek_id != rc.target_ek_id
+            || header.kem_ek.len() != KEM_EK_LENGTH
+        {
+            return Err(RatchetError::InvalidHeader);
+        }
+        let ek_digest = Digest512(sha512_digest(&header.kem_ek));
+        if ek_digest != rc.sender_ek_digest {
+            return Err(RatchetError::InvalidHeader);
+        }
+        match (header.kem_ct.as_deref(), rc.ct_digest.as_ref()) {
+            (None, None) => {}
+            (Some(ct), Some(expected_ct_digest)) if ct.len() == KEM_CT_LENGTH => {
+                if Digest512(sha512_digest(ct)) != *expected_ct_digest {
+                    return Err(RatchetError::InvalidHeader);
+                }
+            }
+            _ => return Err(RatchetError::InvalidHeader),
+        }
+
+        if header.message_number < rc.message_number {
+            return Err(RatchetError::OutOfOrderMessage);
+        }
+        let skip_count = header.message_number - rc.message_number;
+        if skip_count > max_skip {
+            return Err(RatchetError::TooManySkipped);
+        }
+
+        let mut next_state = self.clone();
+        let next_rc = next_state
+            .receiving_chain
+            .as_mut()
+            .expect("receiving chain checked Some");
+        let skipped_current = next_rc.skip_to(header.message_number);
+        let mk = next_rc.step();
+        next_rc.message_number = next_recv_num;
+
+        Ok(PendingReceive {
+            message_key: *mk,
+            skipped_previous: None,
+            skipped_current,
+            stepped_turn: false,
+            next_state,
+        })
+    }
+
+    /// Prepare a provisional receive step for a message whose header opened under
+    /// [`Self::next_header_key_receiver`] (a new peer turn transition).
+    ///
+    /// Performs FIPS 203 `ML-KEM-1024` decapsulation and root-key derivation on a cloned
+    /// provisional state, leaving `self` completely untouched. Because ML-KEM implicit rejection
+    /// produces a pseudorandom secret rather than an error on corrupted `kem_ct`, callers MUST
+    /// verify content AEAD using [`PendingReceive::message_key`] BEFORE calling
+    /// [`PendingReceive::commit`].
+    pub fn prepare_receive_next(
+        &self,
+        header: &RatchetHeader,
+        max_skip: u32,
+    ) -> Result<PendingReceive, RatchetError> {
+        let TurnPhase::AwaitPeerTurn {
+            next_header_key_recv,
+        } = &self.phase
+        else {
+            return Err(RatchetError::UnexpectedTurnTransition);
+        };
+
+        let sender_ek_id = header.validate()?;
+        let target_ek_id = header.target_ek_id.ok_or(RatchetError::InvalidHeader)?;
+        let kem_ct = header
+            .kem_ct
+            .as_deref()
+            .ok_or(RatchetError::InvalidHeader)?;
+        let next_recv_num = header
+            .message_number
+            .checked_add(1)
+            .ok_or(RatchetError::CounterOverflow)?;
+
+        // Peer must advertise a fresh receiving key on every turn, distinct from its prior turn
+        // and from our own retained receiving keys.
+        if self
+            .receiving_chain
+            .as_ref()
+            .is_some_and(|rc| rc.sender_ek_id == sender_ek_id)
+            || self
+                .retained_dk_seeds
+                .iter()
+                .any(|entry| entry.id == sender_ek_id)
+        {
+            return Err(RatchetError::InvalidHeader);
+        }
+
+        // Validate previous-chain length and total skip budget before decapsulating.
+        let skip_prev = match &self.receiving_chain {
+            Some(prev_rc) => {
+                if header.previous_chain_length < prev_rc.message_number {
+                    return Err(RatchetError::InvalidHeader);
+                }
+                header.previous_chain_length - prev_rc.message_number
+            }
+            None => {
+                if header.previous_chain_length != 0 {
+                    return Err(RatchetError::InvalidHeader);
+                }
+                0
+            }
+        };
+        let total_skip = skip_prev
+            .checked_add(header.message_number)
+            .ok_or(RatchetError::TooManySkipped)?;
+        if total_skip > max_skip {
+            return Err(RatchetError::TooManySkipped);
+        }
+
+        // Locate the targeted local decapsulation seed and enforce strict forward progression.
+        let pos = self
+            .retained_dk_seeds
+            .iter()
+            .position(|entry| entry.id == target_ek_id)
+            .ok_or(RatchetError::UnknownTargetKey)?;
+        if let Some(prev_tid) = self.receiving_chain.as_ref().and_then(|rc| rc.target_ek_id) {
+            if prev_tid == target_ek_id {
+                return Err(RatchetError::InvalidHeader);
+            }
+            if let Some(prev_pos) = self
+                .retained_dk_seeds
+                .iter()
+                .position(|entry| entry.id == prev_tid)
+                && pos <= prev_pos
+            {
+                return Err(RatchetError::InvalidHeader);
+            }
+        }
+
+        // Decapsulate and derive provisional next-turn keys.
+        let ss_kem = self.retained_dk_seeds[pos].seed.decapsulate(kem_ct)?;
+        let (rk_next, ck_next, nhk_next) =
+            root_step_kdf(&self.root_key, &ss_kem, &target_ek_id, &sender_ek_id);
+
+        let mut next_state = self.clone();
+        let skipped_previous = next_state
+            .receiving_chain
+            .as_mut()
+            .and_then(|prev_rc| prev_rc.skip_to(header.previous_chain_length));
+
+        // Drop retained dk_seeds strictly older than the committed target_ek_id.
+        for _ in 0..pos {
+            next_state.retained_dk_seeds.pop_front();
+        }
+
+        next_state.root_key.zeroize();
+        next_state.root_key = *rk_next;
+
+        let mut new_rc = ReceivingChain {
+            chain_key: *ck_next,
+            header_key: *next_header_key_recv,
+            message_number: 0,
+            previous_chain_length: header.previous_chain_length,
+            epoch_id: header.epoch_id,
+            target_ek_id: Some(target_ek_id),
+            sender_ek_id,
+            sender_ek_digest: Digest512(sha512_digest(&header.kem_ek)),
+            ct_digest: Some(Digest512(sha512_digest(kem_ct))),
+        };
+        let skipped_current = new_rc.skip_to(header.message_number);
+        let mk = new_rc.step();
+        new_rc.message_number = next_recv_num;
+
+        next_state.receiving_chain = Some(new_rc);
+        next_state.phase = TurnPhase::PendingKemStep {
+            peer_ek: PeerEk {
+                id: sender_ek_id,
+                ek: header.kem_ek.clone(),
+            },
+            next_header_key_send: *nhk_next,
+        };
+
+        Ok(PendingReceive {
+            message_key: *mk,
+            skipped_previous,
+            skipped_current,
+            stepped_turn: true,
+            next_state,
+        })
+    }
+
+    /// Validate all structural and cryptographic invariants on deserialized ratchet state.
     #[cfg(any(feature = "serde", feature = "prost"))]
     pub(crate) fn validate(&self) -> Result<(), MalformedState> {
-        validate_chain_invariants(
-            self.next_step,
-            self.message_ratchet_sender.has_chain(),
-            self.message_ratchet_receiver.has_chain(),
-        )
-    }
-}
-
-#[cfg(feature = "prost")]
-impl From<&Ratchet> for crate::proto::Ratchet {
-    fn from(ratchet: &Ratchet) -> Self {
-        Self {
-            dh_root: Some(
-                ratchet
-                    .dh_root
-                    .to_proto(ratchet.next_step.rotates_private_key()),
-            ),
-            sender: Some((&ratchet.message_ratchet_sender).into()),
-            receiver: Some((&ratchet.message_ratchet_receiver).into()),
-            dh_step_updates_sender: ratchet.next_step.updates_sender(),
-        }
-    }
-}
-
-#[cfg(feature = "prost")]
-impl TryFrom<&crate::proto::Ratchet> for Ratchet {
-    type Error = crate::error::MalformedState;
-
-    fn try_from(ratchet: &crate::proto::Ratchet) -> Result<Self, Self::Error> {
-        use crate::error::MalformedState;
-
-        let (dh_root, update_private_key) =
-            DhRootRatchet::from_proto(ratchet.dh_root.as_ref().ok_or(MalformedState)?)?;
-        if update_private_key != !ratchet.dh_step_updates_sender {
+        if self.retained_dk_seeds.len() > MAX_RETAINED_DK_SEEDS {
             return Err(MalformedState);
         }
-        let restored = Self {
-            dh_root,
-            message_ratchet_sender: ratchet.sender.as_ref().ok_or(MalformedState)?.try_into()?,
-            message_ratchet_receiver: ratchet
-                .receiver
-                .as_ref()
-                .ok_or(MalformedState)?
-                .try_into()?,
-            next_step: NextStep::from_updates_sender(ratchet.dh_step_updates_sender),
-        };
-        restored.validate()?;
-        Ok(restored)
+
+        // Validate every retained seed expands to its claimed ek_id and has no duplicates.
+        let mut seen_ids: Vec<EkId> = Vec::with_capacity(self.retained_dk_seeds.len());
+        for entry in &self.retained_dk_seeds {
+            if entry.seed.ek_id() != entry.id || seen_ids.contains(&entry.id) {
+                return Err(MalformedState);
+            }
+            seen_ids.push(entry.id);
+        }
+
+        // Validate sending_chain invariants.
+        if let Some(sc) = &self.sending_chain {
+            if self.retained_dk_seeds.back().map(|e| e.id) != Some(sc.kem_ek_id) {
+                return Err(MalformedState);
+            }
+            match (sc.target_ek_id, sc.kem_ct.as_deref()) {
+                (None, None) => {
+                    if sc.previous_chain_length != 0 {
+                        return Err(MalformedState);
+                    }
+                    if sc.epoch_id != initial_epoch_id(&sc.kem_ek_id) {
+                        return Err(MalformedState);
+                    }
+                }
+                (Some(tid), Some(ct)) => {
+                    if sc.message_number == 0 || seen_ids.contains(&tid) {
+                        return Err(MalformedState);
+                    }
+                    let ct_arr: &[u8; KEM_CT_LENGTH] = ct.try_into().map_err(|_| MalformedState)?;
+                    if sc.epoch_id != epoch_id(&tid, ct_arr, &sc.kem_ek_id) {
+                        return Err(MalformedState);
+                    }
+                }
+                _ => return Err(MalformedState),
+            }
+        } else if !self.retained_dk_seeds.is_empty() {
+            return Err(MalformedState);
+        }
+
+        // Validate receiving_chain invariants.
+        if let Some(rc) = &self.receiving_chain {
+            match (rc.target_ek_id, rc.ct_digest.as_ref()) {
+                (None, None) => {
+                    if rc.previous_chain_length != 0 {
+                        return Err(MalformedState);
+                    }
+                    if rc.epoch_id != initial_epoch_id(&rc.sender_ek_id) {
+                        return Err(MalformedState);
+                    }
+                }
+                (Some(_), Some(_)) => {
+                    if rc.message_number == 0 {
+                        return Err(MalformedState);
+                    }
+                }
+                _ => return Err(MalformedState),
+            }
+            if seen_ids.contains(&rc.sender_ek_id) {
+                return Err(MalformedState);
+            }
+            if let Some(sc) = &self.sending_chain
+                && bool::from(sc.epoch_id.ct_eq(&rc.epoch_id))
+            {
+                return Err(MalformedState);
+            }
+        }
+
+        // Validate cross-chain and phase invariants.
+        match &self.phase {
+            TurnPhase::AwaitPeerTurn { .. } => {
+                let sc = self.sending_chain.as_ref().ok_or(MalformedState)?;
+                if self.receiving_chain.is_none()
+                    && (sc.target_ek_id.is_some() || self.retained_dk_seeds.len() != 1)
+                {
+                    return Err(MalformedState);
+                }
+            }
+            TurnPhase::PendingKemStep { peer_ek, .. } => {
+                let rc = self.receiving_chain.as_ref().ok_or(MalformedState)?;
+                if self.sending_chain.is_none() && rc.target_ek_id.is_some() {
+                    return Err(MalformedState);
+                }
+                if let Some(tid) = rc.target_ek_id
+                    && self.retained_dk_seeds.front().map(|e| e.id) != Some(tid)
+                {
+                    return Err(MalformedState);
+                }
+                let parsed =
+                    KemEncapsulationKey::from_bytes(&peer_ek.ek).map_err(|_| MalformedState)?;
+                let derived_id = parsed.id();
+                if derived_id != peer_ek.id || derived_id != rc.sender_ek_id {
+                    return Err(MalformedState);
+                }
+                if Digest512(sha512_digest(parsed.as_slice())) != rc.sender_ek_digest {
+                    return Err(MalformedState);
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
+/// Check whether one side's sending chain matches the other side's receiving chain.
+fn chains_match(send: &Option<SendingChain>, recv: &Option<ReceivingChain>) -> bool {
+    match (send, recv) {
+        (None, None) => true,
+        (Some(sc), Some(rc)) => {
+            bool::from(
+                sc.chain_key.ct_eq(&rc.chain_key)
+                    & sc.header_key.ct_eq(&rc.header_key)
+                    & sc.epoch_id.ct_eq(&rc.epoch_id)
+                    & sc.kem_ek_id.ct_eq(&rc.sender_ek_id),
+            ) && sc.target_ek_id == rc.target_ek_id
+                && sc.message_number == rc.message_number
+                && sc.previous_chain_length == rc.previous_chain_length
+        }
+        _ => false,
+    }
+}
+
+#[cfg(feature = "serde")]
+mod serde_impl {
+    use std::collections::VecDeque;
+
+    use zeroize::{Zeroize, ZeroizeOnDrop};
+
+    use super::{
+        MAX_RETAINED_DK_SEEDS, PeerEk, Ratchet, ReceivingChain, RetainedDkSeed, SendingChain,
+        TurnPhase,
+    };
+    use crate::{
+        error::MalformedState,
+        key::{HeaderKey, RootKey},
+    };
+
+    #[derive(serde::Serialize)]
+    #[serde(rename = "Ratchet")]
+    struct RatchetWireRef<'a> {
+        root_key: &'a RootKey,
+        sending_chain: &'a Option<SendingChain>,
+        receiving_chain: &'a Option<ReceivingChain>,
+        pending_kem_step: bool,
+        next_header_key_send: Option<&'a HeaderKey>,
+        next_header_key_recv: Option<&'a HeaderKey>,
+        peer_ek: Option<&'a PeerEk>,
+        retained_dk_seeds: &'a VecDeque<RetainedDkSeed>,
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(rename = "Ratchet")]
+    struct RatchetUnchecked {
+        root_key: RootKey,
+        sending_chain: Option<SendingChain>,
+        receiving_chain: Option<ReceivingChain>,
+        pending_kem_step: bool,
+        next_header_key_send: Option<HeaderKey>,
+        next_header_key_recv: Option<HeaderKey>,
+        peer_ek: Option<PeerEk>,
+        #[serde(
+            deserialize_with = "crate::key::serde_helpers::deserialize_bounded_vecdeque::<_, _, MAX_RETAINED_DK_SEEDS>"
+        )]
+        retained_dk_seeds: VecDeque<RetainedDkSeed>,
+    }
+
+    impl Zeroize for RatchetUnchecked {
+        fn zeroize(&mut self) {
+            self.root_key.zeroize();
+            if let Some(sc) = self.sending_chain.as_mut() {
+                sc.zeroize();
+            }
+            self.sending_chain = None;
+            if let Some(rc) = self.receiving_chain.as_mut() {
+                rc.zeroize();
+            }
+            self.receiving_chain = None;
+            self.pending_kem_step.zeroize();
+            self.next_header_key_send.zeroize();
+            self.next_header_key_recv.zeroize();
+            if let Some(pk) = self.peer_ek.as_mut() {
+                pk.zeroize();
+            }
+            self.peer_ek = None;
+            for seed in &mut self.retained_dk_seeds {
+                seed.zeroize();
+            }
+            self.retained_dk_seeds.clear();
+        }
+    }
+
+    impl Drop for RatchetUnchecked {
+        fn drop(&mut self) {
+            self.zeroize();
+        }
+    }
+
+    impl ZeroizeOnDrop for RatchetUnchecked {}
+
+    impl serde::Serialize for Ratchet {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let (pending_kem_step, next_header_key_send, next_header_key_recv, peer_ek) =
+                match &self.phase {
+                    TurnPhase::AwaitPeerTurn {
+                        next_header_key_recv,
+                    } => (false, None, Some(next_header_key_recv), None),
+                    TurnPhase::PendingKemStep {
+                        peer_ek,
+                        next_header_key_send,
+                    } => (true, Some(next_header_key_send), None, Some(peer_ek)),
+                };
+            RatchetWireRef {
+                root_key: &self.root_key,
+                sending_chain: &self.sending_chain,
+                receiving_chain: &self.receiving_chain,
+                pending_kem_step,
+                next_header_key_send,
+                next_header_key_recv,
+                peer_ek,
+                retained_dk_seeds: &self.retained_dk_seeds,
+            }
+            .serialize(serializer)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for Ratchet {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            let raw = RatchetUnchecked::deserialize(deserializer)?;
+            Self::try_from(raw).map_err(serde::de::Error::custom)
+        }
+    }
+
+    impl TryFrom<RatchetUnchecked> for Ratchet {
+        type Error = MalformedState;
+
+        fn try_from(mut raw: RatchetUnchecked) -> Result<Self, Self::Error> {
+            let phase = if raw.pending_kem_step {
+                if raw.next_header_key_recv.is_some() {
+                    return Err(MalformedState);
+                }
+                let next_header_key_send = raw.next_header_key_send.take().ok_or(MalformedState)?;
+                let peer_ek = raw.peer_ek.take().ok_or(MalformedState)?;
+                TurnPhase::PendingKemStep {
+                    peer_ek,
+                    next_header_key_send,
+                }
+            } else {
+                if raw.next_header_key_send.is_some() || raw.peer_ek.is_some() {
+                    return Err(MalformedState);
+                }
+                let next_header_key_recv = raw.next_header_key_recv.take().ok_or(MalformedState)?;
+                TurnPhase::AwaitPeerTurn {
+                    next_header_key_recv,
+                }
+            };
+
+            let ratchet = Self {
+                root_key: raw.root_key,
+                sending_chain: raw.sending_chain.take(),
+                receiving_chain: raw.receiving_chain.take(),
+                phase,
+                retained_dk_seeds: core::mem::take(&mut raw.retained_dk_seeds),
+            };
+            ratchet.validate()?;
+            Ok(ratchet)
+        }
+    }
+}
+
+#[cfg(feature = "prost")]
+mod prost_impl {
+    use std::collections::VecDeque;
+
+    use zeroize::Zeroizing;
+
+    use super::{
+        MAX_RETAINED_DK_SEEDS, PeerEk, Ratchet, ReceivingChain, RetainedDkSeed, SendingChain,
+        TurnPhase,
+    };
+    use crate::{
+        error::MalformedState,
+        key::{Digest512, KEM_CT_LENGTH, KEM_EK_LENGTH, KemSeed},
+        proto,
+    };
+
+    impl From<&Ratchet> for proto::Ratchet {
+        fn from(ratchet: &Ratchet) -> Self {
+            let (pending_kem_step, next_header_key_send, next_header_key_recv, peer_ek) =
+                match &ratchet.phase {
+                    TurnPhase::AwaitPeerTurn {
+                        next_header_key_recv,
+                    } => (false, Vec::new(), next_header_key_recv.to_vec(), None),
+                    TurnPhase::PendingKemStep {
+                        peer_ek,
+                        next_header_key_send,
+                    } => (
+                        true,
+                        next_header_key_send.to_vec(),
+                        Vec::new(),
+                        Some(proto::PeerEncapsulationKey {
+                            id: peer_ek.id.to_vec(),
+                            ek: peer_ek.ek.clone(),
+                        }),
+                    ),
+                };
+
+            Self {
+                root_key: ratchet.root_key.to_vec(),
+                sending_chain: ratchet
+                    .sending_chain
+                    .as_ref()
+                    .map(|sc| proto::SendingChain {
+                        chain_key: sc.chain_key.to_vec(),
+                        header_key: sc.header_key.to_vec(),
+                        message_number: sc.message_number,
+                        previous_chain_length: sc.previous_chain_length,
+                        epoch_id: sc.epoch_id.to_vec(),
+                        target_ek_id: sc.target_ek_id.map_or_else(Vec::new, |id| id.to_vec()),
+                        kem_ct: sc.kem_ct.clone().unwrap_or_default(),
+                        kem_ek_id: sc.kem_ek_id.to_vec(),
+                    }),
+                receiving_chain: ratchet
+                    .receiving_chain
+                    .as_ref()
+                    .map(|rc| proto::ReceivingChain {
+                        chain_key: rc.chain_key.to_vec(),
+                        header_key: rc.header_key.to_vec(),
+                        message_number: rc.message_number,
+                        previous_chain_length: rc.previous_chain_length,
+                        epoch_id: rc.epoch_id.to_vec(),
+                        target_ek_id: rc.target_ek_id.map_or_else(Vec::new, |id| id.to_vec()),
+                        sender_ek_id: rc.sender_ek_id.to_vec(),
+                        sender_ek_digest: rc.sender_ek_digest.0.to_vec(),
+                        ct_digest: rc
+                            .ct_digest
+                            .as_ref()
+                            .map_or_else(Vec::new, |d| d.0.to_vec()),
+                    }),
+                pending_kem_step,
+                next_header_key_send,
+                next_header_key_recv,
+                peer_ek,
+                retained_dk_seeds: ratchet
+                    .retained_dk_seeds
+                    .iter()
+                    .map(|entry| proto::RetainedDkSeed {
+                        id: entry.id.to_vec(),
+                        seed: entry.seed.as_bytes().to_vec(),
+                    })
+                    .collect(),
+            }
+        }
+    }
+
+    impl TryFrom<&proto::Ratchet> for Ratchet {
+        type Error = MalformedState;
+
+        fn try_from(msg: &proto::Ratchet) -> Result<Self, Self::Error> {
+            if msg.retained_dk_seeds.len() > MAX_RETAINED_DK_SEEDS {
+                return Err(MalformedState);
+            }
+
+            let root_key = Zeroizing::new(proto::key(&msg.root_key)?);
+
+            let sending_chain = match &msg.sending_chain {
+                Some(sc) => {
+                    let target_ek_id = if sc.target_ek_id.is_empty() {
+                        None
+                    } else {
+                        Some(proto::key(&sc.target_ek_id)?)
+                    };
+                    let kem_ct = if sc.kem_ct.is_empty() {
+                        None
+                    } else if sc.kem_ct.len() == KEM_CT_LENGTH {
+                        Some(sc.kem_ct.clone())
+                    } else {
+                        return Err(MalformedState);
+                    };
+                    let chain_key = Zeroizing::new(proto::key(&sc.chain_key)?);
+                    let header_key = Zeroizing::new(proto::key(&sc.header_key)?);
+                    Some(SendingChain {
+                        chain_key: *chain_key,
+                        header_key: *header_key,
+                        message_number: sc.message_number,
+                        previous_chain_length: sc.previous_chain_length,
+                        epoch_id: proto::key(&sc.epoch_id)?,
+                        target_ek_id,
+                        kem_ct,
+                        kem_ek_id: proto::key(&sc.kem_ek_id)?,
+                        cached_kem_ek: None,
+                    })
+                }
+                None => None,
+            };
+
+            let receiving_chain = match &msg.receiving_chain {
+                Some(rc) => {
+                    let target_ek_id = if rc.target_ek_id.is_empty() {
+                        None
+                    } else {
+                        Some(proto::key(&rc.target_ek_id)?)
+                    };
+                    let ct_digest = if rc.ct_digest.is_empty() {
+                        None
+                    } else {
+                        Some(Digest512(proto::key(&rc.ct_digest)?))
+                    };
+                    let chain_key = Zeroizing::new(proto::key(&rc.chain_key)?);
+                    let header_key = Zeroizing::new(proto::key(&rc.header_key)?);
+                    Some(ReceivingChain {
+                        chain_key: *chain_key,
+                        header_key: *header_key,
+                        message_number: rc.message_number,
+                        previous_chain_length: rc.previous_chain_length,
+                        epoch_id: proto::key(&rc.epoch_id)?,
+                        target_ek_id,
+                        sender_ek_id: proto::key(&rc.sender_ek_id)?,
+                        sender_ek_digest: Digest512(proto::key(&rc.sender_ek_digest)?),
+                        ct_digest,
+                    })
+                }
+                None => None,
+            };
+
+            let phase = if msg.pending_kem_step {
+                if !msg.next_header_key_recv.is_empty() {
+                    return Err(MalformedState);
+                }
+                let next_header_key_send = Zeroizing::new(proto::key(&msg.next_header_key_send)?);
+                let peer = msg.peer_ek.as_ref().ok_or(MalformedState)?;
+                if peer.ek.len() != KEM_EK_LENGTH {
+                    return Err(MalformedState);
+                }
+                TurnPhase::PendingKemStep {
+                    peer_ek: PeerEk {
+                        id: proto::key(&peer.id)?,
+                        ek: peer.ek.clone(),
+                    },
+                    next_header_key_send: *next_header_key_send,
+                }
+            } else {
+                if !msg.next_header_key_send.is_empty() || msg.peer_ek.is_some() {
+                    return Err(MalformedState);
+                }
+                let next_header_key_recv = Zeroizing::new(proto::key(&msg.next_header_key_recv)?);
+                TurnPhase::AwaitPeerTurn {
+                    next_header_key_recv: *next_header_key_recv,
+                }
+            };
+
+            let mut retained_dk_seeds = VecDeque::with_capacity(msg.retained_dk_seeds.len());
+            for entry in &msg.retained_dk_seeds {
+                let seed_bytes = Zeroizing::new(proto::key(&entry.seed)?);
+                retained_dk_seeds.push_back(RetainedDkSeed {
+                    id: proto::key(&entry.id)?,
+                    seed: KemSeed::from_bytes(*seed_bytes),
+                });
+            }
+
+            let restored = Self {
+                root_key: *root_key,
+                sending_chain,
+                receiving_chain,
+                phase,
+                retained_dk_seeds,
+            };
+            restored.validate()?;
+            Ok(restored)
+        }
     }
 }
 
 #[cfg(test)]
-mod test {
+mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
+    use crate::key::{EPOCH_ID_LENGTH, ek_id};
 
-    fn test_keys() -> SharedKeys {
-        SharedKeys {
-            secret_key: [1; 32],
-            header_key_alice: [2; 32],
-            header_key_bob: [3; 32],
-        }
+    fn test_session() -> (Ratchet, Ratchet) {
+        let rk_0 = [0x11u8; 32];
+        let ck_a1 = [0x22u8; 32];
+        let hk_a1 = [0x33u8; 32];
+        let nhk_b1 = [0x44u8; 32];
+        let dk_a1 = KemSeed::generate();
+        let ek_a1 = dk_a1.encapsulation_key();
+        let alice = Ratchet::init_initiator(&rk_0, &ck_a1, &hk_a1, &nhk_b1, dk_a1);
+        let bob = Ratchet::init_responder(&rk_0, &ck_a1, &hk_a1, &nhk_b1, &ek_a1).unwrap();
+        (alice, bob)
     }
 
-    #[test]
-    fn shared_keys_from_secret_kat() {
-        let derived = SharedKeys::from_secret(&[0x42; 32]);
-        // Verify deterministic HKDF-SHA256 derivation against independent extraction/expansion.
-        let (_, hkdf) = hkdf::Hkdf::<sha2::Sha256>::extract(Some(&[0u8; 32]), &[0x42u8; 32]);
-        let mut expected = [0u8; 96];
-        hkdf.expand(b"ratchetx2.v1", &mut expected).unwrap();
-        assert_eq!(derived.secret_key, expected[0..32]);
-        assert_eq!(derived.header_key_alice, expected[32..64]);
-        assert_eq!(derived.header_key_bob, expected[64..96]);
-        // Distinct keys from distinct inputs.
-        let other = SharedKeys::from_secret(&[0x43; 32]);
-        assert_ne!(derived.secret_key, other.secret_key);
+    /// Minimal in-memory peer simulator tracking skipped keys by `(epoch_id, message_number)` and
+    /// verifying header-key routing and AEAD key equality (simulating `party` v3).
+    struct PeerSim {
+        ratchet: Ratchet,
+        skipped: BTreeMap<(EpochId, u32), (HeaderKey, MessageKey)>,
     }
 
-    #[test]
-    fn partial_eq_is_reflexive_and_is_paired_with_checks_peer_complement() {
-        let keys = test_keys();
-        let mut bob = Ratchet::bob(&keys, DhPrivateKey::generate());
-        let alice = Ratchet::alice(&keys, &bob.public_key()).unwrap();
-
-        // Standard reflexivity on Ratchet.
-        assert_eq!(alice, alice);
-        assert_eq!(bob, bob);
-        assert_ne!(alice, bob);
-        assert!(!alice.is_paired_with(&alice));
-        assert!(!alice.is_paired_with(&bob));
-
-        // After Bob receives Alice's first message, they are paired (complementary, not equal).
-        bob.step_dh_root(&alice.public_key()).unwrap();
-        assert_eq!(bob, bob);
-        assert_ne!(alice, bob);
-        assert!(alice.is_paired_with(&bob));
-        assert!(bob.is_paired_with(&alice));
-
-        // Unrelated session with different root key is NOT paired.
-        let other_keys = SharedKeys::from_secret(&[0x99; 32]);
-        let other_bob = Ratchet::bob(&other_keys, DhPrivateKey::generate());
-        assert!(!alice.is_paired_with(&other_bob));
-    }
-
-    #[test]
-    fn multi_turn_ratchet_derives_matching_keys() {
-        let keys = SharedKeys::from_secret(&[0x11; 32]);
-        let mut bob = Ratchet::bob(&keys, DhPrivateKey::generate());
-        let mut alice = Ratchet::alice(&keys, &bob.public_key()).unwrap();
-
-        // Turn 0: Alice -> Bob
-        bob.step_dh_root(&alice.public_key()).unwrap();
-        assert!(alice.is_paired_with(&bob));
-        assert_eq!(alice.header_key_sender(), bob.header_key_receiver());
-        for _ in 0..3 {
-            assert_eq!(
-                alice.step_message_ratchet_sender().unwrap(),
-                bob.step_message_ratchet_receiver().unwrap()
-            );
+    impl PeerSim {
+        fn new(ratchet: Ratchet) -> Self {
+            Self {
+                ratchet,
+                skipped: BTreeMap::new(),
+            }
         }
 
-        // Subsequent alternating turns: Bob -> Alice -> Bob -> Alice
-        for turn in 0..4 {
-            let (sender, receiver) = if turn % 2 == 0 {
-                (&mut bob, &mut alice)
-            } else {
-                (&mut alice, &mut bob)
+        fn send(&mut self) -> SendStep {
+            let pending = self.ratchet.prepare_send().unwrap();
+            let step = SendStep {
+                header_key: *pending.header_key(),
+                message_key: *pending.message_key(),
+                header: pending.header().clone(),
+                did_kem_step: pending.did_kem_step(),
             };
-            let peer_pub = receiver.public_key();
-            sender.step_dh_root(&peer_pub).unwrap();
-            let sender_pub = sender.public_key();
-            receiver.step_dh_root(&sender_pub).unwrap();
-            assert!(sender.is_paired_with(receiver));
-            assert_eq!(sender.header_key_sender(), receiver.header_key_receiver());
-            for _ in 0..2 {
-                assert_eq!(
-                    sender.step_message_ratchet_sender().unwrap(),
-                    receiver.step_message_ratchet_receiver().unwrap()
-                );
+            pending.commit(&mut self.ratchet);
+            step
+        }
+
+        fn receive(&mut self, msg: &SendStep, max_skip: u32) -> MessageKey {
+            let header = msg.header();
+            let hk = *msg.header_key();
+
+            // 1. Check skipped keys by (epoch_id, message_number).
+            if let Some((stored_hk, stored_mk)) = self
+                .skipped
+                .get(&(header.epoch_id, header.message_number))
+                .copied()
+            {
+                assert_eq!(stored_hk, hk);
+                header.validate_for_skipped(&header.epoch_id).unwrap();
+                assert_eq!(stored_mk, *msg.message_key());
+                self.skipped
+                    .remove(&(header.epoch_id, header.message_number));
+                return stored_mk;
+            }
+
+            // 2. Check active receiving chain header key.
+            if self
+                .ratchet
+                .header_key_receiver()
+                .is_some_and(|cur| *cur == hk)
+            {
+                let pending = self
+                    .ratchet
+                    .prepare_receive_current(header, max_skip)
+                    .unwrap();
+                let mk = *pending.message_key();
+                assert_eq!(mk, *msg.message_key());
+                let commit = pending.commit(&mut self.ratchet);
+                self.store_skipped(commit);
+                return mk;
+            }
+
+            // 3. Check queued next receiving chain header key (pre-decapsulation!).
+            if self
+                .ratchet
+                .next_header_key_receiver()
+                .is_some_and(|next| *next == hk)
+            {
+                let pending = self.ratchet.prepare_receive_next(header, max_skip).unwrap();
+                let mk = *pending.message_key();
+                assert_eq!(mk, *msg.message_key());
+                let commit = pending.commit(&mut self.ratchet);
+                self.store_skipped(commit);
+                return mk;
+            }
+
+            panic!("message header key matched neither skipped, current, nor next header key");
+        }
+
+        fn store_skipped(&mut self, commit: ReceiveCommit) {
+            let (prev, cur) = commit.into_skipped();
+            for batch in [prev, cur].into_iter().flatten() {
+                let epoch = batch.epoch_id();
+                let hk = *batch.header_key();
+                for (num, mk) in batch.into_keys() {
+                    self.skipped.insert((epoch, num), (hk, *mk));
+                }
             }
         }
     }
 
     #[test]
-    fn rejects_non_canonical_low_order_and_zero_dh_keys() {
-        let keys = test_keys();
-        let bob = Ratchet::bob(&keys, DhPrivateKey::generate());
-        let valid_pk = bob.public_key();
-        let mut alice = Ratchet::alice(&keys, &valid_pk).unwrap();
-        let snapshot_pk = alice.public_key();
-        let snapshot_next_hk = alice.next_header_key_receiver();
+    fn init_invariants_and_pairing() {
+        let (alice, bob) = test_session();
+        assert_eq!(alice, alice);
+        assert_eq!(bob, bob);
+        assert_ne!(alice, bob);
+        assert!(alice.is_paired_with(&bob));
+        assert!(bob.is_paired_with(&alice));
+        assert!(!alice.is_paired_with(&alice));
 
-        // Non-canonical: bit 255 set on an otherwise valid public key.
-        let mut high_bit = valid_pk;
-        high_bit[31] |= 0x80;
-        assert_eq!(Ratchet::alice(&keys, &high_bit).unwrap_err(), CryptoError);
-        assert_eq!(alice.step_dh_root(&high_bit).unwrap_err(), CryptoError);
+        assert!(!alice.pending_kem_step());
+        assert!(bob.pending_kem_step());
+        assert_eq!(alice.retained_dk_seed_count(), 1);
+        assert_eq!(bob.retained_dk_seed_count(), 0);
+        assert_eq!(alice.header_key_sender(), bob.header_key_receiver());
+        assert_eq!(
+            alice.next_header_key_receiver(),
+            bob.next_header_key_sender()
+        );
+        assert!(alice.next_header_key_sender().is_none());
+        assert!(bob.next_header_key_receiver().is_none());
+        assert!(alice.header_key_receiver().is_none());
+        assert!(bob.header_key_sender().is_none());
 
-        // Non-canonical: u >= p = 2^255 - 19.
-        let mut field_p = [0xFF; 32];
-        field_p[31] = 0x7F;
-        field_p[0] = 0xED; // u = p (== 0 mod p)
-        assert_eq!(alice.step_dh_root(&field_p).unwrap_err(), CryptoError);
-        field_p[0] = 0xEE; // u = p + 1
-        assert_eq!(alice.step_dh_root(&field_p).unwrap_err(), CryptoError);
-        field_p[0] = 0xFF; // u = 2^255 - 1
-        assert_eq!(alice.step_dh_root(&field_p).unwrap_err(), CryptoError);
-
-        // All-zero and known Curve25519 / twist low-order points.
-        let low_order_keys: [[u8; 32]; 5] = [
-            [0; 32],
-            {
-                let mut k = [0; 32];
-                k[0] = 1;
-                k
-            },
-            // p - 1 (order 2 on twist)
-            {
-                let mut k = [0xFF; 32];
-                k[31] = 0x7F;
-                k[0] = 0xEC;
-                k
-            },
-            // Order-8 Montgomery u-coordinate
-            [
-                0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae, 0x16, 0x56, 0xe3, 0xfa, 0xf1, 0x9f,
-                0xc4, 0x6a, 0xda, 0x09, 0x8d, 0xeb, 0x9c, 0x32, 0xb1, 0xfd, 0x86, 0x62, 0x05, 0x16,
-                0x5f, 0x49, 0xb8, 0x00,
-            ],
-            // Second order-8 Montgomery u-coordinate
-            [
-                0x5f, 0x9c, 0x95, 0xbc, 0xa3, 0x50, 0x8c, 0x24, 0xb1, 0xd0, 0xb1, 0x55, 0x9c, 0x83,
-                0xef, 0x5b, 0x04, 0x44, 0x5c, 0xc4, 0x58, 0x1c, 0x8e, 0x86, 0xd8, 0x22, 0x4e, 0xdd,
-                0xd0, 0x9f, 0x11, 0x57,
-            ],
-        ];
-        for bad in &low_order_keys {
-            assert_eq!(alice.step_dh_root(bad).unwrap_err(), CryptoError);
-        }
-
-        // Wrong length rejected cleanly.
-        assert_eq!(alice.step_dh_root(&[1; 31]).unwrap_err(), CryptoError);
-        assert_eq!(alice.step_dh_root(&[1; 33]).unwrap_err(), CryptoError);
-
-        // State was left completely unchanged on all errors.
-        assert_eq!(alice.public_key(), snapshot_pk);
-        assert_eq!(alice.next_header_key_receiver(), snapshot_next_hk);
+        // Invalid peer_ek rejected cleanly by init_responder.
+        let rk = [1u8; 32];
+        assert_eq!(
+            Ratchet::init_responder(&rk, &rk, &rk, &rk, [0u8; 32]).unwrap_err(),
+            CryptoError
+        );
+        let bad_ek = [0xFFu8; KEM_EK_LENGTH];
+        assert_eq!(
+            Ratchet::init_responder(&rk, &rk, &rk, &rk, bad_ek).unwrap_err(),
+            CryptoError
+        );
     }
 
     #[test]
-    fn step_dh_root_with_domain_separation_and_sync() {
-        let keys = test_keys();
-        let mut bob_classic = Ratchet::bob(&keys, DhPrivateKey::generate());
-        let mut alice_classic = Ratchet::alice(&keys, &bob_classic.public_key()).unwrap();
-        let mut bob_empty = bob_classic.clone();
+    fn multi_turn_conversation_and_header_key_transitions() {
+        let (alice, bob) = test_session();
+        let mut alice = PeerSim::new(alice);
+        let mut bob = PeerSim::new(bob);
 
-        // Empty extra_secret matches classical step_dh_root bit-for-bit on the exact same DH input.
-        bob_classic
-            .step_dh_root(&alice_classic.public_key())
-            .unwrap();
-        bob_empty
-            .step_dh_root_with(&alice_classic.public_key(), &[])
-            .unwrap();
-        assert!(alice_classic.is_paired_with(&bob_classic));
-        assert!(alice_classic.is_paired_with(&bob_empty));
-        let mk_c = bob_classic.step_message_ratchet_receiver().unwrap();
-        let mk_e = bob_empty.step_message_ratchet_receiver().unwrap();
-        assert_eq!(mk_c, mk_e);
-        assert_eq!(alice_classic.step_message_ratchet_sender().unwrap(), mk_c);
+        // Turn 1: Alice sends 3 messages without advancing RK.
+        let rk_turn1 = alice.ratchet.root_key;
+        let a0 = alice.send();
+        let a1 = alice.send();
+        let a2 = alice.send();
+        assert!(!a0.did_kem_step() && !a1.did_kem_step() && !a2.did_kem_step());
+        assert_eq!(alice.ratchet.root_key, rk_turn1);
+        assert!(a0.header().target_ek_id.is_none());
+        assert!(a0.header().kem_ct.is_none());
+        assert_eq!(a0.header().epoch_id, a1.header().epoch_id);
+        assert_eq!(a0.header().kem_ek, a2.header().kem_ek);
+        assert_eq!(a0.header().message_number, 0);
+        assert_eq!(a1.header().message_number, 1);
+        assert_eq!(a2.header().message_number, 2);
 
-        // Clone AFTER Bob's initial receiving step so every branch starts from the EXACT same
-        // DH keypairs (and Bob's send step does NOT rotate his DH private key).
-        let mut bob_hybrid = bob_classic.clone();
-        let mut alice_hybrid = alice_classic.clone();
-        let mut bob_hybrid_other = bob_classic.clone();
-        assert_eq!(bob_classic.public_key(), bob_hybrid.public_key());
+        bob.receive(&a0, 1024);
+        bob.receive(&a1, 1024);
+        bob.receive(&a2, 1024);
+        assert!(alice.ratchet.is_paired_with(&bob.ratchet));
 
-        let pq_secret = [0xA5u8; 32];
-        let other_pq_secret = [0x5Au8; 32];
+        // 8 alternating turns: Bob -> Alice -> Bob -> ...
+        let mut prev_len_alice = 3u32;
+        let mut prev_len_bob = 0u32;
+        for turn in 0..8usize {
+            let is_bob_turn = turn % 2 == 0;
+            let (sender, receiver, expected_prev_len) = if is_bob_turn {
+                (&mut bob, &mut alice, prev_len_bob)
+            } else {
+                (&mut alice, &mut bob, prev_len_alice)
+            };
 
-        bob_classic
-            .step_dh_root(&alice_classic.public_key())
-            .unwrap();
-        alice_classic
-            .step_dh_root(&bob_classic.public_key())
-            .unwrap();
+            let prev_rk = sender.ratchet.root_key;
+            let expected_nhk = receiver.ratchet.next_header_key_receiver().unwrap();
+            let target_local_ek = receiver.ratchet.active_local_ek_id().unwrap();
 
-        bob_hybrid
-            .step_dh_root_with(&alice_hybrid.public_key(), &pq_secret)
-            .unwrap();
-        alice_hybrid
-            .step_dh_root_with(&bob_hybrid.public_key(), &pq_secret)
-            .unwrap();
-        assert!(alice_hybrid.is_paired_with(&bob_hybrid));
+            // First message of turn steps RK once and encrypts header with already-known NHK.
+            let m0 = sender.send();
+            assert!(m0.did_kem_step());
+            assert_ne!(sender.ratchet.root_key, prev_rk);
+            assert_eq!(m0.header_key(), &*expected_nhk);
+            assert_eq!(m0.header().target_ek_id, Some(target_local_ek));
+            assert_eq!(m0.header().kem_ct.as_ref().unwrap().len(), KEM_CT_LENGTH);
+            assert_eq!(m0.header().kem_ek.len(), KEM_EK_LENGTH);
+            assert_eq!(m0.header().previous_chain_length, expected_prev_len);
+            assert_eq!(m0.header().message_number, 0);
 
-        bob_hybrid_other
-            .step_dh_root_with(&alice_hybrid.public_key(), &other_pq_secret)
-            .unwrap();
+            // Second and third messages of the SAME turn never advance RK and repeat turn tuple.
+            let rk_after_step = sender.ratchet.root_key;
+            let m1 = sender.send();
+            let m2 = sender.send();
+            assert!(!m1.did_kem_step() && !m2.did_kem_step());
+            assert_eq!(sender.ratchet.root_key, rk_after_step);
+            assert_eq!(m0.header_key(), m1.header_key());
+            assert_eq!(m0.header_key(), m2.header_key());
+            assert_eq!(m0.header().target_ek_id, m1.header().target_ek_id);
+            assert_eq!(m0.header().kem_ct, m1.header().kem_ct);
+            assert_eq!(m0.header().kem_ek, m1.header().kem_ek);
+            assert_eq!(m0.header().epoch_id, m1.header().epoch_id);
+            assert_eq!(m1.header().message_number, 1);
+            assert_eq!(m2.header().message_number, 2);
 
-        // All three branches used the identical DH pair (bob_classic.public_key() == bob_hybrid.public_key()).
-        assert_eq!(bob_classic.public_key(), bob_hybrid.public_key());
-        assert_eq!(bob_classic.public_key(), bob_hybrid_other.public_key());
+            // Receiver processes all three.
+            receiver.receive(&m0, 1024);
+            receiver.receive(&m1, 1024);
+            receiver.receive(&m2, 1024);
+            assert!(sender.ratchet.is_paired_with(&receiver.ratchet));
+            assert!(receiver.ratchet.retained_dk_seed_count() <= MAX_RETAINED_DK_SEEDS);
+            // Older retained seed dropped once newer turn committed against newer local_ek_id.
+            assert_eq!(receiver.ratchet.retained_dk_seed_count(), 1);
 
-        let mk_bob = bob_hybrid.step_message_ratchet_sender().unwrap();
-        let mk_alice = alice_hybrid.step_message_ratchet_receiver().unwrap();
-        assert_eq!(mk_bob, mk_alice);
-
-        let mk_classic = bob_classic.step_message_ratchet_sender().unwrap();
-        let mk_other = bob_hybrid_other.step_message_ratchet_sender().unwrap();
-        assert_ne!(mk_bob, mk_classic);
-        assert_ne!(mk_bob, mk_other);
-        assert_ne!(mk_classic, mk_other);
+            if is_bob_turn {
+                prev_len_bob = 3;
+            } else {
+                prev_len_alice = 3;
+            }
+        }
     }
 
-    /// `ratchet` saved and restored, once through each format enabled.
-    #[cfg(any(feature = "serde", feature = "prost"))]
-    fn restored(ratchet: &Ratchet) -> Vec<Ratchet> {
-        Vec::from([
-            #[cfg(feature = "serde")]
-            serde_json::from_str(&serde_json::to_string(ratchet).unwrap()).unwrap(),
+    #[test]
+    fn simultaneous_crossing_bursts_never_fork_rk() {
+        let (alice, bob) = test_session();
+        let mut alice = PeerSim::new(alice);
+        let mut bob = PeerSim::new(bob);
+
+        // Turn 1: Alice sends a0, a1, a2. Bob receives a0 only.
+        let a0 = alice.send();
+        let a1 = alice.send();
+        let a2 = alice.send();
+        bob.receive(&a0, 1024);
+
+        // Bob immediately replies with Turn 2 burst b0, b1, b2 (advances Bob RK_0 -> RK_1).
+        let b0 = bob.send();
+        let b1 = bob.send();
+        let b2 = bob.send();
+        assert!(b0.did_kem_step() && !b1.did_kem_step() && !b2.did_kem_step());
+        let bob_rk_1 = bob.ratchet.root_key;
+
+        // Simultaneously, BEFORE receiving Turn 2, Alice sends crossing Turn 1 burst a3, a4, a5!
+        let a3 = alice.send();
+        let a4 = alice.send();
+        let a5 = alice.send();
+        assert!(!a3.did_kem_step() && !a4.did_kem_step() && !a5.did_kem_step());
+        assert_eq!(a3.header().epoch_id, a0.header().epoch_id);
+
+        // Bob receives Alice's crossing Turn 1 messages out of order using retained Turn-1 chain!
+        bob.receive(&a3, 1024);
+        bob.receive(&a5, 1024);
+        bob.receive(&a1, 1024);
+        bob.receive(&a4, 1024);
+        bob.receive(&a2, 1024);
+        assert!(bob.skipped.is_empty());
+        assert_eq!(bob.ratchet.root_key, bob_rk_1);
+
+        // Alice now receives Bob's Turn 2 burst (out of order) -> Alice RK_0 -> RK_1!
+        alice.receive(&b1, 1024);
+        assert_eq!(alice.ratchet.root_key, bob_rk_1);
+        alice.receive(&b0, 1024);
+        alice.receive(&b2, 1024);
+        assert!(alice.ratchet.is_paired_with(&bob.ratchet));
+
+        // Now repeat sustained crossing bursts across 4 more turns with heavy interleaving!
+        let mut in_flight_to_bob = Vec::new();
+        let mut in_flight_to_alice = Vec::new();
+
+        // Turn 3 (Alice): sends a6, a7, a8; Bob receives a6, starts Turn 4; Alice still sends a9, a10!
+        let a6 = alice.send();
+        in_flight_to_bob.push(alice.send()); // a7
+        in_flight_to_bob.push(alice.send()); // a8
+        bob.receive(&a6, 1024);
+
+        let b3 = bob.send(); // Turn 4 (RK_2 -> RK_3)
+        in_flight_to_alice.push(bob.send()); // b4
+        in_flight_to_alice.push(bob.send()); // b5
+
+        // Alice hasn't seen Turn 4 yet -> sends crossing Turn 3 burst a9, a10!
+        in_flight_to_bob.push(alice.send()); // a9
+        in_flight_to_bob.push(alice.send()); // a10
+        assert!(!in_flight_to_bob.last().unwrap().did_kem_step());
+
+        // Alice receives b3 (Turn 4) and immediately starts Turn 5 (a11, a12) BEFORE receiving b4, b5!
+        alice.receive(&b3, 1024);
+        let a11 = alice.send(); // Turn 5 (RK_3 -> RK_4), previous_chain_length == 5 (a6..a10)
+        assert_eq!(a11.header().previous_chain_length, 5);
+        let a12 = alice.send();
+
+        // Bob receives Turn 5 (a12 first, then a11!) BEFORE receiving Turn 3's a7..a10!
+        bob.receive(&a12, 1024);
+        bob.receive(&a11, 1024);
+        // Now deliver ALL delayed crossing Turn 3 messages (a7..a10) in reverse order to Bob!
+        for msg in in_flight_to_bob.iter().rev() {
+            bob.receive(msg, 1024);
+        }
+        // And deliver ALL delayed Turn 4 messages (b4, b5) in reverse order to Alice!
+        for msg in in_flight_to_alice.iter().rev() {
+            alice.receive(msg, 1024);
+        }
+
+        // Exact convergence: zero skipped keys left, RK identical, fully paired!
+        assert!(alice.skipped.is_empty());
+        assert!(bob.skipped.is_empty());
+        assert!(alice.ratchet.is_paired_with(&bob.ratchet));
+    }
+
+    #[test]
+    fn out_of_order_within_and_across_turns() {
+        let (alice, bob) = test_session();
+        let mut alice = PeerSim::new(alice);
+        let mut bob = PeerSim::new(bob);
+
+        // Turn 1: Alice sends 0, 1, 2, 3, 4; Bob receives 4 first -> skips 0, 1, 2, 3.
+        let t1: Vec<_> = (0..5).map(|_| alice.send()).collect();
+        bob.receive(&t1[4], 1024);
+        assert_eq!(bob.skipped.len(), 4);
+        // Deliver 2, 0, 3, 1 out of order.
+        for idx in [2, 0, 3, 1] {
+            bob.receive(&t1[idx], 1024);
+        }
+        assert!(bob.skipped.is_empty());
+
+        // Cross-turn skipping: Alice sends Turn 1 #5, #6 (undelivered yet); Bob replies Turn 2 #0, #1, #2;
+        // Alice receives Turn 2 #2 (skips Turn 2 #0, #1); Alice sends Turn 3 #0, #1;
+        // Bob receives Turn 3 #1 (skips Turn 1 #5, #6 AND Turn 3 #0!).
+        let t1_5 = alice.send();
+        let t1_6 = alice.send();
+        let t2: Vec<_> = (0..3).map(|_| bob.send()).collect();
+        alice.receive(&t2[2], 1024);
+        assert_eq!(alice.skipped.len(), 2);
+
+        let t3_0 = alice.send();
+        let t3_1 = alice.send();
+        assert_eq!(t3_0.header().previous_chain_length, 7);
+
+        bob.receive(&t3_1, 1024);
+        // Bob now holds skipped keys for Turn 1 (#5, #6) AND Turn 3 (#0).
+        assert_eq!(bob.skipped.len(), 3);
+        bob.receive(&t1_6, 1024);
+        bob.receive(&t3_0, 1024);
+        bob.receive(&t1_5, 1024);
+        alice.receive(&t2[0], 1024);
+        alice.receive(&t2[1], 1024);
+
+        assert!(alice.skipped.is_empty());
+        assert!(bob.skipped.is_empty());
+        assert!(alice.ratchet.is_paired_with(&bob.ratchet));
+    }
+
+    #[test]
+    fn lost_first_header_of_turn_recovers_via_repeated_kem_tuple() {
+        let (alice, bob) = test_session();
+        let mut alice = PeerSim::new(alice);
+        let mut bob = PeerSim::new(bob);
+
+        let a0 = alice.send();
+        bob.receive(&a0, 1024);
+
+        // Bob sends Turn 2: b0 (LOST FOREVER), b1, b2, b3.
+        let _b0_lost = bob.send();
+        let b1 = bob.send();
+        let b2 = bob.send();
+        let b3 = bob.send();
+
+        // b2 arrives first at Alice! Header carries full repeated (target_ek_id, kem_ct, kem_ek, epoch_id).
+        alice.receive(&b2, 1024);
+        assert_eq!(alice.skipped.len(), 2); // keys for lost b0 and delayed b1
+        assert_eq!(alice.ratchet.receiving_message_number(), Some(3));
+
+        // Delayed b1 decrypts from skipped keys; b3 decrypts via current chain without re-decapsulating.
+        alice.receive(&b1, 1024);
+        alice.receive(&b3, 1024);
+        assert_eq!(alice.skipped.len(), 1); // only permanently-lost b0 remains
+        assert!(alice.ratchet.is_paired_with(&bob.ratchet));
+    }
+
+    #[test]
+    fn corrupted_kem_ct_implicit_rejection_leaves_state_untouched() {
+        let (mut alice, mut bob) = test_session();
+        let a0 = alice.send().unwrap();
+        bob.prepare_receive_current(a0.header(), 1024)
+            .unwrap()
+            .commit(&mut bob);
+
+        let b0 = bob.send().unwrap();
+        let alice_snapshot = alice.clone();
+
+        // Attacker corrupts 1 bit of kem_ct AND even recomputes epoch_id cleanly.
+        let mut corrupted_header = b0.header().clone();
+        corrupted_header.kem_ct.as_mut().unwrap()[0] ^= 0x80;
+        let sender_ek_arr: &[u8; KEM_EK_LENGTH] =
+            corrupted_header.kem_ek.as_slice().try_into().unwrap();
+        let ct_arr: &[u8; KEM_CT_LENGTH] = corrupted_header
+            .kem_ct
+            .as_deref()
+            .unwrap()
+            .try_into()
+            .unwrap();
+        corrupted_header.epoch_id = epoch_id(
+            corrupted_header.target_ek_id.as_ref().unwrap(),
+            ct_arr,
+            &ek_id(sender_ek_arr),
+        );
+
+        // ML-KEM-1024 implicit rejection produces a pseudorandom key without error.
+        let provisional = alice.prepare_receive_next(&corrupted_header, 1024).unwrap();
+        assert_ne!(provisional.message_key(), b0.message_key());
+
+        // Simulated AEAD check fails -> drop provisional without committing!
+        drop(provisional);
+
+        // Live state is 100% untouched (RK_0, retained_dk_seeds, nhk_recv, pending_kem_step).
+        assert_eq!(alice, alice_snapshot);
+        assert!(!alice.pending_kem_step());
+        assert_eq!(alice.retained_dk_seed_count(), 1);
+
+        // Real uncorrupted b0 now arrives and commits cleanly!
+        let real_pending = alice.prepare_receive_next(b0.header(), 1024).unwrap();
+        assert_eq!(real_pending.message_key(), b0.message_key());
+        real_pending.commit(&mut alice);
+        assert!(alice.is_paired_with(&bob));
+    }
+
+    #[test]
+    fn active_epoch_pin_and_header_validation_reject_tampering() {
+        let (mut alice, mut bob) = test_session();
+        let a0 = alice.send().unwrap();
+        let a1 = alice.send().unwrap();
+
+        // Turn 1: injecting kem_ct/target_ek_id or modifying kem_ek/epoch_id/prev_len fails.
+        let mut injected_turn1 = a0.header().clone();
+        injected_turn1.target_ek_id = Some([0x11; 16]);
+        injected_turn1.kem_ct = Some(vec![0x22; KEM_CT_LENGTH]);
+        assert_eq!(
+            bob.prepare_receive_current(&injected_turn1, 1024)
+                .unwrap_err(),
+            RatchetError::InvalidHeader
+        );
+
+        bob.prepare_receive_current(a0.header(), 1024)
+            .unwrap()
+            .commit(&mut bob);
+
+        // Duplicate a0 on current chain -> OutOfOrderMessage.
+        assert_eq!(
+            bob.prepare_receive_current(a0.header(), 1024).unwrap_err(),
+            RatchetError::OutOfOrderMessage
+        );
+        // Tampered header with old message_number -> InvalidHeader (NOT OutOfOrderMessage!).
+        let mut tampered_old = a0.header().clone();
+        tampered_old.kem_ek[0] ^= 0x01;
+        assert_eq!(
+            bob.prepare_receive_current(&tampered_old, 1024)
+                .unwrap_err(),
+            RatchetError::InvalidHeader
+        );
+
+        // Bob sends Turn 2 (b0, b1).
+        let b0 = bob.send().unwrap();
+        let b1 = bob.send().unwrap();
+
+        // UnexpectedTurnTransition when pending_kem_step == true (Bob is still AwaitPeerTurn,
+        // Alice receives b0 -> PendingKemStep).
+        alice
+            .prepare_receive_next(b0.header(), 1024)
+            .unwrap()
+            .commit(&mut alice);
+        assert_eq!(
+            alice.prepare_receive_next(b1.header(), 1024).unwrap_err(),
+            RatchetError::UnexpectedTurnTransition
+        );
+
+        // Turn 2 active-epoch pinning checks on b1:
+        let alice_snap = alice.clone();
+        let mut bad_ct = b1.header().clone();
+        bad_ct.kem_ct.as_mut().unwrap()[5] ^= 0x01;
+        assert_eq!(
+            alice.prepare_receive_current(&bad_ct, 1024).unwrap_err(),
+            RatchetError::InvalidHeader
+        );
+
+        let mut bad_ek = b1.header().clone();
+        bad_ek.kem_ek[5] ^= 0x01;
+        assert_eq!(
+            alice.prepare_receive_current(&bad_ek, 1024).unwrap_err(),
+            RatchetError::InvalidHeader
+        );
+
+        let mut bad_target = b1.header().clone();
+        bad_target.target_ek_id.as_mut().unwrap()[0] ^= 0x01;
+        assert_eq!(
+            alice
+                .prepare_receive_current(&bad_target, 1024)
+                .unwrap_err(),
+            RatchetError::InvalidHeader
+        );
+
+        let mut bad_epoch = b1.header().clone();
+        bad_epoch.epoch_id[0] ^= 0x01;
+        assert_eq!(
+            alice.prepare_receive_current(&bad_epoch, 1024).unwrap_err(),
+            RatchetError::InvalidHeader
+        );
+
+        let mut bad_prev_len = b1.header().clone();
+        bad_prev_len.previous_chain_length = 99;
+        assert_eq!(
+            alice
+                .prepare_receive_current(&bad_prev_len, 1024)
+                .unwrap_err(),
+            RatchetError::InvalidHeader
+        );
+
+        let mut stripped_ct = b1.header().clone();
+        stripped_ct.target_ek_id = None;
+        stripped_ct.kem_ct = None;
+        assert_eq!(
+            alice
+                .prepare_receive_current(&stripped_ct, 1024)
+                .unwrap_err(),
+            RatchetError::InvalidHeader
+        );
+        assert_eq!(alice, alice_snap);
+
+        // Legitimate b1 still succeeds.
+        alice
+            .prepare_receive_current(b1.header(), 1024)
+            .unwrap()
+            .commit(&mut alice);
+
+        // Alice sends Turn 3 (a2), creating a fresh local seed A3 alongside retained A1.
+        let a2 = alice.send().unwrap();
+        assert_eq!(alice.retained_dk_seed_count(), 2);
+
+        // Test unknown target_ek_id and downgrade to already-committed target_ek_id (A1) on Turn 4.
+        let mut fake_turn4 = b0.header().clone();
+        let fresh_ek = KemSeed::generate().encapsulation_key();
+        fake_turn4.kem_ek = fresh_ek.as_slice().to_vec();
+        fake_turn4.previous_chain_length = 2;
+        // Target A1 again (already committed on Turn 2!) -> must reject!
+        let ct_arr: &[u8; KEM_CT_LENGTH] =
+            fake_turn4.kem_ct.as_deref().unwrap().try_into().unwrap();
+        fake_turn4.epoch_id = epoch_id(
+            fake_turn4.target_ek_id.as_ref().unwrap(),
+            ct_arr,
+            &fresh_ek.id(),
+        );
+        assert_eq!(
+            alice.prepare_receive_next(&fake_turn4, 1024).unwrap_err(),
+            RatchetError::InvalidHeader
+        );
+
+        // Target completely unknown ek_id -> UnknownTargetKey.
+        let unknown_tid = [0xEEu8; 16];
+        fake_turn4.target_ek_id = Some(unknown_tid);
+        fake_turn4.epoch_id = epoch_id(&unknown_tid, ct_arr, &fresh_ek.id());
+        assert_eq!(
+            alice.prepare_receive_next(&fake_turn4, 1024).unwrap_err(),
+            RatchetError::UnknownTargetKey
+        );
+
+        // Peer reusing same kem_ek across turns -> InvalidHeader.
+        let mut reused_peer_ek = b0.header().clone();
+        let a3_id = alice.active_local_ek_id().unwrap();
+        reused_peer_ek.target_ek_id = Some(a3_id);
+        reused_peer_ek.previous_chain_length = 2;
+        let peer_ek_arr: &[u8; KEM_EK_LENGTH] =
+            reused_peer_ek.kem_ek.as_slice().try_into().unwrap();
+        reused_peer_ek.epoch_id = epoch_id(&a3_id, ct_arr, &ek_id(peer_ek_arr));
+        assert_eq!(
+            alice
+                .prepare_receive_next(&reused_peer_ek, 1024)
+                .unwrap_err(),
+            RatchetError::InvalidHeader
+        );
+
+        // TooManySkipped on receive_current and receive_next.
+        let mut far_a1 = a1.header().clone();
+        far_a1.message_number = 50;
+        assert_eq!(
+            bob.prepare_receive_current(&far_a1, 10).unwrap_err(),
+            RatchetError::TooManySkipped
+        );
+        let mut far_a2 = a2.header().clone();
+        far_a2.message_number = 50;
+        assert_eq!(
+            bob.prepare_receive_next(&far_a2, 10).unwrap_err(),
+            RatchetError::TooManySkipped
+        );
+
+        // previous_chain_length < recv_msg_num -> InvalidHeader.
+        let mut short_prev = a2.header().clone();
+        short_prev.previous_chain_length = 0; // Bob already received a0 (msg_num = 1)!
+        assert_eq!(
+            bob.prepare_receive_next(&short_prev, 1024).unwrap_err(),
+            RatchetError::InvalidHeader
+        );
+    }
+
+    #[test]
+    fn header_validation_and_provisional_rollback_edge_cases() {
+        let (alice, mut bob) = test_session();
+
+        // Alice has no receiving chain yet -> prepare_receive_current fails with NoReceivingChain.
+        let a0_pending = alice.prepare_send().unwrap();
+        assert_eq!(
+            alice
+                .prepare_receive_current(a0_pending.header(), 1024)
+                .unwrap_err(),
+            RatchetError::NoReceivingChain
+        );
+
+        // Dropping PendingSend without committing leaves Alice untouched (both non-step and step).
+        let alice_snap = alice.clone();
+        drop(a0_pending);
+        assert_eq!(alice, alice_snap);
+        assert_eq!(alice.sending_message_number(), Some(0));
+
+        // Dropping PendingSend on a causal KEM step leaves Bob untouched.
+        let bob_snap = bob.clone();
+        let b0_pending = bob.prepare_send().unwrap();
+        assert!(b0_pending.did_kem_step());
+        drop(b0_pending);
+        assert_eq!(bob, bob_snap);
+        assert!(bob.pending_kem_step());
+        assert_eq!(bob.retained_dk_seed_count(), 0);
+
+        // Responder sending Turn 2 BEFORE receiving Turn 1 still converges cleanly!
+        let mut alice_sim = PeerSim::new(alice.clone());
+        let mut bob_sim = PeerSim::new(bob.clone());
+        let early_b0 = bob_sim.send();
+        let late_a0 = alice_sim.send();
+        let late_a1 = alice_sim.send();
+        alice_sim.receive(&early_b0, 1024);
+        let a2 = alice_sim.send(); // Turn 3 with previous_chain_length == 2
+        assert_eq!(a2.header().previous_chain_length, 2);
+        bob_sim.receive(&a2, 1024); // skips Turn 1 a0, a1 into skipped_previous
+        bob_sim.receive(&late_a1, 1024);
+        bob_sim.receive(&late_a0, 1024);
+        assert!(bob_sim.skipped.is_empty());
+        assert!(alice_sim.ratchet.is_paired_with(&bob_sim.ratchet));
+
+        // Alice receiving Turn 2 with non-zero previous_chain_length when receiving_chain is None.
+        let mut bad_prev_turn2 = early_b0.header().clone();
+        bad_prev_turn2.previous_chain_length = 1;
+        assert_eq!(
+            alice
+                .prepare_receive_next(&bad_prev_turn2, 1024)
+                .unwrap_err(),
+            RatchetError::InvalidHeader
+        );
+
+        // RatchetHeader::validate and validate_for_skipped edge cases.
+        let valid_turn1 = late_a0.header().clone();
+        valid_turn1.validate().unwrap();
+        valid_turn1
+            .validate_for_skipped(&valid_turn1.epoch_id)
+            .unwrap();
+        let wrong_epoch = [valid_turn1.epoch_id[0] ^ 0xFF; EPOCH_ID_LENGTH];
+        assert_eq!(
+            valid_turn1.validate_for_skipped(&wrong_epoch).unwrap_err(),
+            RatchetError::InvalidHeader
+        );
+
+        let mut turn1_nonzero_prev = valid_turn1.clone();
+        turn1_nonzero_prev.previous_chain_length = 1;
+        assert_eq!(
+            turn1_nonzero_prev.validate().unwrap_err(),
+            RatchetError::InvalidHeader
+        );
+
+        let mut mismatched_opt = early_b0.header().clone();
+        mismatched_opt.kem_ct = None;
+        assert_eq!(
+            mismatched_opt.validate().unwrap_err(),
+            RatchetError::InvalidHeader
+        );
+
+        let mut short_ct = early_b0.header().clone();
+        short_ct.kem_ct.as_mut().unwrap().pop();
+        assert_eq!(
+            short_ct.validate().unwrap_err(),
+            RatchetError::InvalidHeader
+        );
+
+        let mut bad_ek_mod = valid_turn1.clone();
+        bad_ek_mod.kem_ek = vec![0xFFu8; KEM_EK_LENGTH];
+        assert_eq!(
+            bad_ek_mod.validate().unwrap_err(),
+            RatchetError::InvalidHeader
+        );
+
+        // u32 addition overflow in total_skip = skip_prev + header.message_number -> TooManySkipped.
+        bob.prepare_receive_current(late_a0.header(), 1024)
+            .unwrap()
+            .commit(&mut bob);
+        let _b0 = bob.send().unwrap();
+        let mut overflow_skip = a2.header().clone();
+        overflow_skip.previous_chain_length = 10; // skip_prev = 9
+        overflow_skip.message_number = u32::MAX - 2; // 9 + (u32::MAX - 2) overflows u32
+        assert_eq!(
+            bob.prepare_receive_next(&overflow_skip, u32::MAX)
+                .unwrap_err(),
+            RatchetError::TooManySkipped
+        );
+    }
+
+    #[test]
+    fn counter_overflow_u32_max_rejected_cleanly() {
+        let (mut alice, mut bob) = test_session();
+
+        // Sender at u32::MAX - 1 succeeds once and reaches cursor u32::MAX.
+        alice.sending_chain.as_mut().unwrap().message_number = u32::MAX - 1;
+        let last_ok = alice.send().unwrap();
+        assert_eq!(last_ok.header().message_number, u32::MAX - 1);
+        assert_eq!(alice.sending_message_number(), Some(u32::MAX));
+
+        // Next send at u32::MAX MUST fail with CounterOverflow and leave state unchanged!
+        let snap = alice.clone();
+        assert_eq!(
+            alice.prepare_send().unwrap_err(),
+            RatchetError::CounterOverflow
+        );
+        assert_eq!(alice.send().unwrap_err(), RatchetError::CounterOverflow);
+        assert_eq!(alice, snap);
+
+        // Receiver rejects message_number == u32::MAX on both current and next receive.
+        let mut overflow_cur = last_ok.header().clone();
+        overflow_cur.message_number = u32::MAX;
+        assert_eq!(
+            bob.prepare_receive_current(&overflow_cur, 1024)
+                .unwrap_err(),
+            RatchetError::CounterOverflow
+        );
+
+        let b0 = bob.send().unwrap();
+        let mut overflow_next = b0.header().clone();
+        overflow_next.message_number = u32::MAX;
+        assert_eq!(
+            alice
+                .prepare_receive_next(&overflow_next, 1024)
+                .unwrap_err(),
+            RatchetError::CounterOverflow
+        );
+
+        // Receiving a valid Turn 2 resets Alice's next turn to message_number = 0 with
+        // previous_chain_length = u32::MAX (no overflow!).
+        alice
+            .prepare_receive_next(b0.header(), 1024)
+            .unwrap()
+            .commit(&mut alice);
+        let turn3_msg0 = alice.send().unwrap();
+        assert_eq!(turn3_msg0.header().previous_chain_length, u32::MAX);
+        assert_eq!(turn3_msg0.header().message_number, 0);
+    }
+
+    #[test]
+    fn retained_dk_seeds_bounded_and_pruned_on_newer_commit() {
+        let (mut alice, mut bob) = test_session();
+        let a0 = alice.send().unwrap();
+        bob.prepare_receive_current(a0.header(), 1024)
+            .unwrap()
+            .commit(&mut bob);
+
+        // Simulate retaining MAX_RETAINED_DK_SEEDS = 4 entries [K1, K2, K3, K4] on Alice where
+        // K4 is the active sending turn's key and K1..K3 are earlier retained keys.
+        let k1 = alice.retained_dk_seeds[0].clone();
+        let k2_seed = KemSeed::generate();
+        let k3_seed = KemSeed::generate();
+        let k4_seed = KemSeed::generate();
+        let k2 = RetainedDkSeed {
+            id: k2_seed.ek_id(),
+            seed: k2_seed,
+        };
+        let k3_ek = k3_seed.encapsulation_key();
+        let k3 = RetainedDkSeed {
+            id: k3_ek.id(),
+            seed: k3_seed,
+        };
+        let k4_ek = k4_seed.encapsulation_key();
+        let k4 = RetainedDkSeed {
+            id: k4_ek.id(),
+            seed: k4_seed,
+        };
+
+        alice.retained_dk_seeds.clear();
+        alice.retained_dk_seeds.push_back(k1);
+        alice.retained_dk_seeds.push_back(k2);
+        alice.retained_dk_seeds.push_back(k3.clone());
+        alice.retained_dk_seeds.push_back(k4.clone());
+        {
+            let sc = alice.sending_chain.as_mut().unwrap();
+            sc.kem_ek_id = k4.id;
+            sc.epoch_id = initial_epoch_id(&k4.id);
+            sc.cached_kem_ek = Some(k4_ek.as_slice().to_vec());
+        }
+        assert_eq!(alice.retained_dk_seed_count(), MAX_RETAINED_DK_SEEDS);
+
+        // Update Bob's peer_ek to K3 (index 2) so Bob's Turn 2 targets K3!
+        if let TurnPhase::PendingKemStep { peer_ek, .. } = &mut bob.phase {
+            peer_ek.id = k3.id;
+            peer_ek.ek = k3_ek.as_slice().to_vec();
+        }
+        let b0 = bob.send().unwrap();
+        let pending = alice.prepare_receive_next(b0.header(), 1024).unwrap();
+        assert_eq!(pending.message_key(), b0.message_key());
+        pending.commit(&mut alice);
+
+        // K1 and K2 (strictly older than K3) were dropped & zeroized; [K3, K4] remain!
+        assert_eq!(alice.retained_dk_seed_count(), 2);
+        assert_eq!(alice.retained_dk_seeds[0].id, k3.id);
+        assert_eq!(alice.retained_dk_seeds[1].id, k4.id);
+    }
+
+    #[test]
+    fn debug_never_leaks_secrets() {
+        let rk_0 = [0xA1u8; 32];
+        let ck_a1 = [0xB2u8; 32];
+        let hk_a1 = [0xC3u8; 32];
+        let nhk_b1 = [0xD4u8; 32];
+        let dk_a1 = KemSeed::from_bytes([0xE5u8; 64]);
+        let ek_a1 = dk_a1.encapsulation_key();
+
+        let alice = Ratchet::init_initiator(&rk_0, &ck_a1, &hk_a1, &nhk_b1, dk_a1);
+        let bob = Ratchet::init_responder(&rk_0, &ck_a1, &hk_a1, &nhk_b1, &ek_a1).unwrap();
+        let pending_send = alice.prepare_send().unwrap();
+        let pending_recv = bob
+            .prepare_receive_current(pending_send.header(), 1024)
+            .unwrap();
+
+        let outputs = vec![
+            format!("{alice:?}"),
+            format!("{bob:?}"),
+            format!("{pending_send:?}"),
+            format!("{pending_recv:?}"),
             #[cfg(feature = "prost")]
-            Ratchet::try_from(&crate::proto::Ratchet::from(ratchet)).unwrap(),
-        ])
+            format!("{:?}", crate::proto::Ratchet::from(&alice)),
+            #[cfg(feature = "prost")]
+            format!("{:?}", crate::proto::Ratchet::from(&bob)),
+        ];
+        // Decimal representations of the tagged secret bytes (161, 178, 195, 212, 229) must not appear.
+        for text in outputs {
+            for needle in ["161, 161", "178, 178", "195, 195", "212, 212", "229, 229"] {
+                assert!(!text.contains(needle), "secret leaked in Debug: {text}");
+            }
+        }
+    }
+
+    #[cfg(any(feature = "serde", feature = "prost"))]
+    fn roundtrip_all_formats(ratchet: &Ratchet) -> Vec<Ratchet> {
+        let mut out = Vec::new();
+        #[cfg(feature = "serde")]
+        {
+            let json = serde_json::to_string(ratchet).unwrap();
+            let from_json: Ratchet = serde_json::from_str(&json).unwrap();
+            assert_eq!(from_json, *ratchet);
+            out.push(from_json);
+
+            let bytes = postcard::to_allocvec(ratchet).unwrap();
+            let from_pc: Ratchet = postcard::from_bytes(&bytes).unwrap();
+            assert_eq!(from_pc, *ratchet);
+            out.push(from_pc);
+        }
+        #[cfg(feature = "prost")]
+        {
+            use prost::Message as _;
+            let proto = crate::proto::Ratchet::from(ratchet);
+            let encoded = proto.encode_to_vec();
+            let decoded = crate::proto::Ratchet::decode(encoded.as_slice()).unwrap();
+            let from_proto = Ratchet::try_from(&decoded).unwrap();
+            assert_eq!(from_proto, *ratchet);
+            out.push(from_proto);
+        }
+        out
     }
 
     #[test]
     #[cfg(any(feature = "serde", feature = "prost"))]
-    fn restored_ratchets_carry_on() {
-        let keys = test_keys();
-        let mut bob = Ratchet::bob(&keys, DhPrivateKey::generate());
-        let alice = Ratchet::alice(&keys, &bob.public_key()).unwrap();
-        // Bob's chains are still unset, and each restored snapshot equals the original.
-        for restored in restored(&bob) {
-            assert_eq!(restored, bob);
-            assert_eq!(restored.header_key_sender(), None);
-            assert_eq!(restored.header_key_receiver(), None);
+    fn persistence_roundtrips_across_all_lifecycle_phases() {
+        let (mut alice, mut bob) = test_session();
+
+        // Phase 1: fresh init (Alice has no recv chain; Bob has no send chain).
+        let alice_r1 = roundtrip_all_formats(&alice);
+        let bob_r1 = roundtrip_all_formats(&bob);
+        for (a, b) in alice_r1.into_iter().zip(bob_r1) {
+            assert!(a.is_paired_with(&b));
         }
 
-        bob.step_dh_root(&alice.public_key()).unwrap();
-        for (mut alice_r, mut bob_r) in restored(&alice).into_iter().zip(restored(&bob)) {
-            assert_eq!(alice_r, alice);
-            assert_eq!(bob_r, bob);
-            assert!(alice_r.is_paired_with(&bob_r));
-            // So is which chain the next steps update, and with which keys.
-            bob_r.step_dh_root(&alice_r.public_key()).unwrap();
-            alice_r.step_dh_root(&bob_r.public_key()).unwrap();
-            assert!(alice_r.is_paired_with(&bob_r));
+        // Phase 2: Turn 1 message sent & received; Bob sends Turn 2 (both chains active, AwaitPeerTurn).
+        let a0 = alice.send().unwrap();
+        bob.prepare_receive_current(a0.header(), 1024)
+            .unwrap()
+            .commit(&mut bob);
+        let b0 = bob.send().unwrap();
+
+        // Roundtrip Bob right after Turn 2 send, and Alice right after Turn 2 receive (PendingKemStep).
+        alice
+            .prepare_receive_next(b0.header(), 1024)
+            .unwrap()
+            .commit(&mut alice);
+        let alice_r2 = roundtrip_all_formats(&alice);
+        let bob_r2 = roundtrip_all_formats(&bob);
+
+        // Verify restored states continue seamlessly (including lazy cached_kem_ek expansion!).
+        for (mut a, mut b) in alice_r2.into_iter().zip(bob_r2) {
+            assert!(a.is_paired_with(&b));
+            // Bob sends another Turn 2 message after restore (triggers lazy seed->ek expansion!).
+            let b1 = b.send().unwrap();
+            assert!(!b1.did_kem_step());
+            let r_b1 = a.prepare_receive_current(b1.header(), 1024).unwrap();
+            assert_eq!(r_b1.message_key(), b1.message_key());
+            r_b1.commit(&mut a);
+
+            // Alice sends Turn 3 and Bob receives it.
+            let a1 = a.send().unwrap();
+            assert!(a1.did_kem_step());
+            let r_a1 = b.prepare_receive_next(a1.header(), 1024).unwrap();
+            assert_eq!(r_a1.message_key(), a1.message_key());
+            r_a1.commit(&mut b);
+            assert!(a.is_paired_with(&b));
         }
     }
 
     #[test]
     #[cfg(any(feature = "serde", feature = "prost"))]
-    fn rejects_invalid_restored_invariants() {
-        let keys = test_keys();
-        let bob = Ratchet::bob(&keys, DhPrivateKey::generate());
-        let alice = Ratchet::alice(&keys, &bob.public_key()).unwrap();
+    fn rejects_malformed_persisted_states() {
+        let (mut alice, mut bob) = test_session();
+        let a0 = alice.send().unwrap();
+        bob.prepare_receive_current(a0.header(), 1024)
+            .unwrap()
+            .commit(&mut bob);
+        let b0 = bob.send().unwrap();
+        alice
+            .prepare_receive_next(b0.header(), 1024)
+            .unwrap()
+            .commit(&mut alice);
+        let a1 = alice.send().unwrap();
+        bob.prepare_receive_next(a1.header(), 1024)
+            .unwrap()
+            .commit(&mut bob);
 
         #[cfg(feature = "prost")]
         {
-            // Violate dh_root.update_private_key == !dh_step_updates_sender.
+            // 1. Flip pending_kem_step without updating phase fields.
             let mut bad = crate::proto::Ratchet::from(&alice);
-            bad.dh_step_updates_sender = !bad.dh_step_updates_sender;
+            bad.pending_kem_step = !bad.pending_kem_step;
             assert_eq!(Ratchet::try_from(&bad).unwrap_err(), MalformedState);
 
-            // Violate: dh_step_updates_sender == true requires receiver.chain to be Some.
-            let mut bad2 = crate::proto::Ratchet::from(&bob);
-            bad2.dh_step_updates_sender = true;
-            bad2.dh_root.as_mut().unwrap().update_private_key = false;
-            assert_eq!(Ratchet::try_from(&bad2).unwrap_err(), MalformedState);
+            // 2. Wrong root_key length.
+            let mut bad = crate::proto::Ratchet::from(&alice);
+            bad.root_key.pop();
+            assert_eq!(Ratchet::try_from(&bad).unwrap_err(), MalformedState);
 
-            // Violate: dh_step_updates_sender == false cannot have receiver Some and sender None.
-            let mut bob_mid = bob.clone();
-            bob_mid.step_dh_root(&alice.public_key()).unwrap();
-            let mut bad3 = crate::proto::Ratchet::from(&bob_mid);
-            bad3.dh_step_updates_sender = false;
-            bad3.dh_root.as_mut().unwrap().update_private_key = true;
-            assert_eq!(Ratchet::try_from(&bad3).unwrap_err(), MalformedState);
+            // 3. Exceed MAX_RETAINED_DK_SEEDS (5 seeds).
+            let mut bad = crate::proto::Ratchet::from(&alice);
+            while bad.retained_dk_seeds.len() <= MAX_RETAINED_DK_SEEDS {
+                let s = KemSeed::generate();
+                bad.retained_dk_seeds.push(crate::proto::RetainedDkSeed {
+                    id: s.ek_id().to_vec(),
+                    seed: s.as_bytes().to_vec(),
+                });
+            }
+            assert_eq!(Ratchet::try_from(&bad).unwrap_err(), MalformedState);
+
+            // 4. Corrupted retained seed id (mismatching seed expansion).
+            let mut bad = crate::proto::Ratchet::from(&alice);
+            bad.retained_dk_seeds[0].id[0] ^= 0xFF;
+            assert_eq!(Ratchet::try_from(&bad).unwrap_err(), MalformedState);
+
+            // 5. Duplicate retained seed entry.
+            let mut bad = crate::proto::Ratchet::from(&alice);
+            let dup = bad.retained_dk_seeds[0].clone();
+            bad.retained_dk_seeds.push(dup);
+            assert_eq!(Ratchet::try_from(&bad).unwrap_err(), MalformedState);
+
+            // 6. Corrupted sending_chain epoch_id.
+            let mut bad = crate::proto::Ratchet::from(&alice);
+            bad.sending_chain.as_mut().unwrap().epoch_id[0] ^= 0xFF;
+            assert_eq!(Ratchet::try_from(&bad).unwrap_err(), MalformedState);
+
+            // 7. Turn >= 2 sending_chain with message_number == 0.
+            let mut bad = crate::proto::Ratchet::from(&alice);
+            bad.sending_chain.as_mut().unwrap().message_number = 0;
+            assert_eq!(Ratchet::try_from(&bad).unwrap_err(), MalformedState);
+
+            // 8. sending_chain with target_ek_id present but kem_ct empty.
+            let mut bad = crate::proto::Ratchet::from(&alice);
+            bad.sending_chain.as_mut().unwrap().kem_ct.clear();
+            assert_eq!(Ratchet::try_from(&bad).unwrap_err(), MalformedState);
+
+            // 9. Turn >= 2 receiving_chain with message_number == 0.
+            let mut bad = crate::proto::Ratchet::from(&alice);
+            bad.receiving_chain.as_mut().unwrap().message_number = 0;
+            assert_eq!(Ratchet::try_from(&bad).unwrap_err(), MalformedState);
+
+            // 10. receiving_chain with target_ek_id present but ct_digest empty.
+            let mut bad = crate::proto::Ratchet::from(&alice);
+            bad.receiving_chain.as_mut().unwrap().ct_digest.clear();
+            assert_eq!(Ratchet::try_from(&bad).unwrap_err(), MalformedState);
+
+            // 11. Non-canonical FIPS 203 peer_ek in PendingKemStep (Bob).
+            let mut bad = crate::proto::Ratchet::from(&bob);
+            bad.peer_ek.as_mut().unwrap().ek = vec![0xFFu8; KEM_EK_LENGTH];
+            assert_eq!(Ratchet::try_from(&bad).unwrap_err(), MalformedState);
+
+            // 12. peer_ek disagreeing with receiving_chain.sender_ek_digest.
+            let mut bad = crate::proto::Ratchet::from(&bob);
+            bad.receiving_chain.as_mut().unwrap().sender_ek_digest[0] ^= 0xFF;
+            assert_eq!(Ratchet::try_from(&bad).unwrap_err(), MalformedState);
+
+            // 13. PendingKemStep with non-empty next_header_key_recv.
+            let mut bad = crate::proto::Ratchet::from(&bob);
+            bad.next_header_key_recv = vec![0x99u8; 32];
+            assert_eq!(Ratchet::try_from(&bad).unwrap_err(), MalformedState);
+
+            // 14. AwaitPeerTurn with non-empty next_header_key_send.
+            let mut bad = crate::proto::Ratchet::from(&alice);
+            bad.next_header_key_send = vec![0x99u8; 32];
+            assert_eq!(Ratchet::try_from(&bad).unwrap_err(), MalformedState);
+
+            // 15. sending_chain.epoch_id == receiving_chain.epoch_id.
+            let mut bad = crate::proto::Ratchet::from(&alice);
+            let send_epoch = bad.sending_chain.as_ref().unwrap().epoch_id.clone();
+            bad.receiving_chain.as_mut().unwrap().epoch_id = send_epoch;
+            assert_eq!(Ratchet::try_from(&bad).unwrap_err(), MalformedState);
+
+            // 16. PendingKemStep where receiving_chain.target_ek_id != retained_dk_seeds[0].id.
+            let mut bad = crate::proto::Ratchet::from(&bob);
+            bad.receiving_chain.as_mut().unwrap().target_ek_id[0] ^= 0xFF;
+            assert_eq!(Ratchet::try_from(&bad).unwrap_err(), MalformedState);
         }
 
         #[cfg(feature = "serde")]
         {
-            let mut val: serde_json::Value =
-                serde_json::from_str(&serde_json::to_string(&alice).unwrap()).unwrap();
-            val["dh_step_updates_sender"] = serde_json::json!(true);
-            assert!(serde_json::from_value::<Ratchet>(val).is_err());
+            let alice_json = serde_json::to_string(&alice).unwrap();
+            let bob_json = serde_json::to_string(&bob).unwrap();
+
+            // 1. Flip pending_kem_step.
+            let mut v: serde_json::Value = serde_json::from_str(&alice_json).unwrap();
+            v["pending_kem_step"] = serde_json::json!(true);
+            assert!(serde_json::from_value::<Ratchet>(v).is_err());
+
+            // 2. Oversized retained_dk_seeds (> MAX_RETAINED_DK_SEEDS = 4) rejected by bounded visitor!
+            let mut v: serde_json::Value = serde_json::from_str(&alice_json).unwrap();
+            let seed_val = v["retained_dk_seeds"][0].clone();
+            v["retained_dk_seeds"] = serde_json::json!(vec![seed_val; MAX_RETAINED_DK_SEEDS + 1]);
+            assert!(serde_json::from_value::<Ratchet>(v).is_err());
+
+            // 3. Oversized kem_ct (> 1568 bytes) rejected by bounded visitor!
+            let mut v: serde_json::Value = serde_json::from_str(&alice_json).unwrap();
+            v["sending_chain"]["kem_ct"] = serde_json::json!(vec![0u8; KEM_CT_LENGTH + 1]);
+            assert!(serde_json::from_value::<Ratchet>(v).is_err());
+
+            // 4. Oversized peer_ek.ek (> 1568 bytes) rejected by bounded visitor!
+            let mut v: serde_json::Value = serde_json::from_str(&bob_json).unwrap();
+            v["peer_ek"]["ek"] = serde_json::json!(vec![0u8; KEM_EK_LENGTH + 1]);
+            assert!(serde_json::from_value::<Ratchet>(v).is_err());
+
+            // 5. Corrupted peer_ek modulus rejected by validation.
+            let mut v: serde_json::Value = serde_json::from_str(&bob_json).unwrap();
+            v["peer_ek"]["ek"] = serde_json::json!(vec![0xFFu8; KEM_EK_LENGTH]);
+            assert!(serde_json::from_value::<Ratchet>(v).is_err());
+
+            // 6. Corrupted sending_chain epoch_id rejected.
+            let mut v: serde_json::Value = serde_json::from_str(&alice_json).unwrap();
+            let first = v["sending_chain"]["epoch_id"][0].as_u64().unwrap() ^ 0xFF;
+            v["sending_chain"]["epoch_id"][0] = serde_json::json!(first);
+            assert!(serde_json::from_value::<Ratchet>(v).is_err());
         }
     }
 }
