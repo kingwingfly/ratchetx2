@@ -2,7 +2,7 @@
 
 use base64::prelude::*;
 use js_sys::Intl::{DateTimeFormatOptions, DayFormat, MonthFormat, YearFormat};
-use session::PublicKey;
+use pq_identity::{AccountId, RootPublicKey};
 use unicode_general_category::{GeneralCategory, get_general_category};
 use url::{Host, Url};
 use wasm_bindgen::JsCast;
@@ -221,35 +221,37 @@ pub fn validate_relay_url(raw: &str) -> Result<String, String> {
     Ok(origin)
 }
 
-/// A key as the TUI client shows it: standard base64.
-pub fn key_to_text(key: &PublicKey) -> String {
-    BASE64_STANDARD.encode(key)
+/// A 64-byte root public key in unpadded URL-safe base64 (exact 86 chars), matching `#chat=...`.
+pub fn root_pk_to_text(key: &RootPublicKey) -> String {
+    BASE64_URL_SAFE_NO_PAD.encode(key.as_bytes())
 }
 
-/// A key from standard or URL-safe base64, as in invitation links, or hex.
-pub fn key_from_text(text: &str) -> Option<PublicKey> {
+/// Parse a 64-byte root public key from standard or unpadded URL-safe base64.
+/// Legacy hex-key parsing is deliberately NOT supported in Pure-PQC v3.
+pub fn root_pk_from_text(text: &str) -> Option<RootPublicKey> {
     let text = text.trim();
-    // Text in one encoding may decode in another to the wrong length, e.g. 64 hex digits are
-    // also 48 bytes of base64, so the first decoding of a key's length wins.
+    if text.is_empty() {
+        return None;
+    }
     [
-        BASE64_STANDARD.decode(text).ok(),
         BASE64_URL_SAFE_NO_PAD.decode(text).ok(),
-        from_hex(text),
+        BASE64_STANDARD.decode(text).ok(),
     ]
     .into_iter()
     .flatten()
-    .find_map(|bytes| bytes.try_into().ok())
+    .find_map(|bytes| RootPublicKey::from_slice(&bytes).ok())
 }
 
-/// A key in URL-safe base64, for invitation links.
-pub fn key_to_url(key: &PublicKey) -> String {
-    BASE64_URL_SAFE_NO_PAD.encode(key)
+/// A 64-byte root public key in unpadded URL-safe base64 (exact 86 chars), for invitation links.
+pub fn root_pk_to_url(key: &RootPublicKey) -> String {
+    BASE64_URL_SAFE_NO_PAD.encode(key.as_bytes())
 }
 
 pub fn hex(bytes: &[u8]) -> String {
     const_hex::encode(bytes)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn from_hex(text: &str) -> Option<Vec<u8>> {
     if text.starts_with("0x") || text.starts_with("0X") {
         return None;
@@ -258,6 +260,7 @@ pub fn from_hex(text: &str) -> Option<Vec<u8>> {
 }
 
 /// Percent-decode a URI component or fragment, pure Rust for native tests.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn percent_decode(input: &str) -> Option<String> {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -276,10 +279,16 @@ pub fn percent_decode(input: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// The first bytes of a key, to tell keys apart at a glance; not enough to verify one.
-pub fn short(key: &PublicKey) -> String {
-    let hex = hex(&key[..4]);
+/// The first 4 bytes of an [`AccountId`], to tell accounts apart at a glance; not enough to verify
+/// an identity (compare the 60-digit safety number or full 64-byte root key).
+pub fn short(account_id: &AccountId) -> String {
+    let hex = hex(&account_id.as_bytes()[..4]);
     format!("{} {}", &hex[..4], &hex[4..])
+}
+
+/// Full 64-character lowercase hex encoding of an [`AccountId`] routing handle.
+pub fn account_id_hex(account_id: &AccountId) -> String {
+    hex(account_id.as_bytes())
 }
 
 /// Milliseconds since the Unix epoch.
@@ -370,6 +379,15 @@ pub fn day(millis: u64) -> String {
     let options = DateTimeFormatOptions::new();
     options.set_day(DayFormat::Numeric);
     options.set_month(MonthFormat::Short);
+    local_date(millis, &options)
+}
+
+/// The full date of a time including year, e.g. "27 Oct 2026" (used for delegation cert expiry).
+pub fn full_date(millis: u64) -> String {
+    let options = DateTimeFormatOptions::new();
+    options.set_day(DayFormat::Numeric);
+    options.set_month(MonthFormat::Short);
+    options.set_year(YearFormat::Numeric);
     local_date(millis, &options)
 }
 
@@ -736,6 +754,34 @@ mod test {
         let sanitized = sanitize_filename(&long);
         assert!(sanitized.chars().count() <= 200);
         assert!(sanitized.ends_with(".pdf"));
+    }
+
+    #[test]
+    fn root_pk_encoding_is_86_char_base64url_and_rejects_legacy_hex() {
+        let pk = RootPublicKey::from_bytes([0x5Au8; 64]);
+        let url = root_pk_to_url(&pk);
+        assert_eq!(url.len(), 86);
+        assert!(!url.contains('='));
+        assert!(!url.contains('+'));
+        assert!(!url.contains('/'));
+        assert_eq!(root_pk_to_text(&pk), url);
+        assert_eq!(root_pk_from_text(&url), Some(pk));
+        // Standard padded base64 also decodes cleanly.
+        let std_b64 = BASE64_STANDARD.encode(pk.as_bytes());
+        assert_eq!(root_pk_from_text(&std_b64), Some(pk));
+        // Legacy 64-char hex (32B) and 128-char hex (64B) are strictly rejected.
+        assert_eq!(root_pk_from_text(&hex(&[0x5Au8; 32])), None);
+        assert_eq!(root_pk_from_text(&hex(pk.as_bytes())), None);
+        // 32-byte base64 key is rejected (must be exact 64B root_pk).
+        assert_eq!(
+            root_pk_from_text(&BASE64_URL_SAFE_NO_PAD.encode([0x5Au8; 32])),
+            None
+        );
+        assert_eq!(root_pk_from_text(""), None);
+        // AccountId hex is distinct from root_pk.
+        let acct = pk.account_id();
+        assert_eq!(account_id_hex(&acct).len(), 64);
+        assert_eq!(short(&acct).len(), 9);
     }
 
     #[test]

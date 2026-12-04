@@ -1,7 +1,6 @@
 use std::{cell::Cell, rc::Rc};
 
 use leptos::{ev, prelude::*, task::spawn_local};
-use session::PqConfig;
 
 use crate::{
     engine::{StartChatError, VaultOpenError, origin, same_server},
@@ -11,7 +10,7 @@ use crate::{
 };
 
 use super::{
-    common::{ConfirmGuard, Progress, SecretInput, ToggleSwitch, invited_server, lock},
+    common::{ConfirmGuard, Progress, SecretInput, invited_server, lock},
     engine, history,
 };
 
@@ -144,8 +143,6 @@ pub(super) fn SignInDialog() -> impl IntoView {
                                     &pending.key,
                                     pending.name.clone(),
                                     pending.server.as_deref(),
-                                    pending.pq_pinned,
-                                    pending.allow_classical,
                                 )
                                 .await;
                             clear_active(Some(id));
@@ -291,8 +288,6 @@ pub(super) fn CreateVault() -> impl IntoView {
         passphrase_input.clear();
         repeat_input.clear();
     });
-    let pq_compiled = !PqConfig::compiled_suites().is_empty();
-    let pq_enabled = RwSignal::new(pq_compiled);
     let page_origin = origin();
     let invited = invited_server();
     let cross_origin_invited = invited
@@ -304,6 +299,7 @@ pub(super) fn CreateVault() -> impl IntoView {
         if let Some(token) = cancel_token.try_update_value(Option::take).flatten() {
             token.cancel();
         }
+        crate::signer::cancel_active();
     };
     let submit = move |event: ev::SubmitEvent| {
         event.prevent_default();
@@ -330,21 +326,14 @@ pub(super) fn CreateVault() -> impl IntoView {
             return;
         }
         drop(repeated);
-        let enable_pq = pq_enabled.get_untracked();
         let display_name = name.get_untracked();
         let cancel = KdfCancelToken::new();
         cancel_token.set_value(Some(cancel.clone()));
-        progress.start("Deriving encryption key…");
+        progress.start("Generating post-quantum identity & deriving vault key…");
         let engine = engine();
         spawn_local(async move {
             let result = engine
-                .create(
-                    display_name,
-                    secret,
-                    target_server,
-                    enable_pq,
-                    cancel.clone(),
-                )
+                .create(display_name, secret, target_server, cancel.clone())
                 .await;
             let _ = cancel_token.try_update_value(|slot| {
                 if slot.as_ref().is_some_and(|active| active.ptr_eq(&cancel)) {
@@ -433,20 +422,6 @@ pub(super) fn CreateVault() -> impl IntoView {
                     </button>
                 </p>
             </Show>
-            {pq_compiled.then(|| {
-                view! {
-                    <div class="settings-card create-pq">
-                        <ToggleSwitch
-                            id="create-pq"
-                            title="Post-quantum encryption"
-                            description="Protects new chats against future quantum computers."
-                            checked=Signal::derive(move || pq_enabled.get())
-                            disabled=Signal::derive(move || progress.working.get())
-                            on_toggle=move |on| pq_enabled.set(on)
-                        />
-                    </div>
-                }
-            })}
             {progress.view()}
             <div class="actions">
                 <Show when=move || progress.working.get()>
@@ -605,7 +580,7 @@ pub(super) fn IncompatibleVault(version: u32) -> impl IntoView {
                     "This browser holds a vault from format version {version}, which is \
                      incompatible with the current vault format (v{}). Automatic migration is \
                      not supported; reset the vault to create a new identity and start fresh.",
-                    crate::vault::VAULT_VERSION_V3
+                    crate::vault::VAULT_VERSION_V4
                 )}
             </p>
             <p class="warning" role="alert">

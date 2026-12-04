@@ -1,7 +1,7 @@
 use std::{collections::HashSet, sync::Arc};
 
 use leptos::{prelude::*, task::spawn_local};
-use session::PublicKey;
+use pq_identity::AccountId;
 
 use crate::{
     content,
@@ -108,7 +108,7 @@ impl ShelfCounts {
 /// Target metadata for deleting a remote attachment from the server.
 #[derive(Debug, Clone, PartialEq)]
 struct DeleteTarget {
-    peer: PublicKey,
+    peer: AccountId,
     index: u64,
     conversation_gen: u64,
     pointer: content::AttachmentPointer,
@@ -197,7 +197,7 @@ impl FileItemModel {
 
     fn reactive_state(
         &self,
-        peer: PublicKey,
+        peer: AccountId,
         deleted: RwSignal<HashSet<u64>>,
         ui: Ui,
     ) -> FileItemState {
@@ -275,7 +275,7 @@ fn group_by_month(items: &[Arc<FileItemModel>], shelf: Shelf) -> Vec<MonthGroup>
 /// well as their names, and by month, newest first. Media shows as a grid, images as thumbnails;
 /// the rest as a list. Each opens in the viewer.
 #[component]
-pub(super) fn FileBrowser(peer: PublicKey) -> impl IntoView {
+pub(super) fn FileBrowser(peer: AccountId) -> impl IntoView {
     // Closing Files invalidates any in-flight local-file or stream setup started from it.
     on_cleanup(cancel_pending_previews);
     let ui = ui();
@@ -461,7 +461,7 @@ fn delete_button(
 /// have no cover, goes with its name, plus gone/cancelled status and server-delete action matching
 /// list rows.
 fn file_tile(
-    peer: PublicKey,
+    peer: AccountId,
     item: Arc<FileItemModel>,
     deleted: RwSignal<HashSet<u64>>,
 ) -> AnyView {
@@ -516,7 +516,7 @@ fn file_tile(
 
 /// `item` as a row of the file browser's list: its extension, name, size and day, and who sent
 /// it; whether it is stored locally or on the server (or gone/cancelled).
-fn file_row(peer: PublicKey, item: Arc<FileItemModel>, deleted: RwSignal<HashSet<u64>>) -> AnyView {
+fn file_row(peer: AccountId, item: Arc<FileItemModel>, deleted: RwSignal<HashSet<u64>>) -> AnyView {
     let state = item.reactive_state(peer, deleted, ui());
     let source = item.source.clone();
     let details_base = item.details_base();
@@ -560,7 +560,7 @@ fn file_row(peer: PublicKey, item: Arc<FileItemModel>, deleted: RwSignal<HashSet
 /// Its upload, if still going, stops. Once deleted, it is among `deleted`; the entry keeps it.
 #[component]
 fn DeleteFromServer(
-    peer: PublicKey,
+    peer: AccountId,
     index: u64,
     conversation_gen: u64,
     pointer: content::AttachmentPointer,
@@ -639,7 +639,7 @@ mod tests {
         sort: Sort,
         media: Option<&str>,
     ) -> FileView {
-        let peer = [0x11; 32];
+        let peer = AccountId::from_bytes([0x11; 32]);
         FileView {
             index,
             conversation_gen: 1,
@@ -672,7 +672,7 @@ mod tests {
         sort: Sort,
         deletable: bool,
     ) -> FileView {
-        let peer = [0x22; 32];
+        let peer = AccountId::from_bytes([0x22; 32]);
         let pointer = content::AttachmentPointer {
             id: vec![0xAA; 16],
             key: vec![0xBB; 32],
@@ -716,7 +716,7 @@ mod tests {
 
     #[test]
     fn file_item_model_derives_sanitized_metadata_preview_and_delete_target() {
-        let peer = [0x22; 32];
+        let peer = AccountId::from_bytes([0x22; 32]);
         // Remote deletable image within inline preview cap.
         let remote_img = remote_file_view(
             7,

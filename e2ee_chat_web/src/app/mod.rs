@@ -16,20 +16,17 @@ mod tests;
 mod viewer;
 
 pub(crate) use media::{cancel_pending_previews, revoke_all_blob_urls};
-#[cfg(all(test, not(target_arch = "wasm32")))]
-pub(crate) use media::{live_blob_url_count, register_blob_url};
 
 use std::{cell::OnceCell, rc::Rc};
 
 use leptos::{ev, prelude::*, task::spawn_local};
-use session::PqConfig;
 use wasm_bindgen::JsValue;
 
 use crate::{
     engine::{Engine, MAX_FILE_SIZE},
     icon::{Icon, icon},
     state::{Link, Phase, Ui, UnavailableReason},
-    util::{clock, key_to_text, size_u64},
+    util::{clock, root_pk_to_text, size_u64},
 };
 
 use self::{
@@ -288,31 +285,27 @@ fn Welcome() -> impl IntoView {
     let key = Memo::new(move |_| {
         ui.me.with(|me| {
             me.as_ref()
-                .map(|me| key_to_text(&me.key))
+                .map(|me| root_pk_to_text(&me.root_pk))
                 .unwrap_or_default()
         })
     });
-    let handshake = if !PqConfig::compiled_suites().is_empty() {
-        "PQXDH / X3DH"
-    } else {
-        "X3DH"
-    };
     view! {
         <section class="pane welcome">
             <div class="welcome-inner">
                 <div>
-                    <div class="eyebrow">"END-TO-END ENCRYPTED"</div>
+                    <div class="eyebrow">"NIST CATEGORY-5 PURE-PQC"</div>
                     <h1>"Your keys stay in this browser"</h1>
                 </div>
                 <p>
-                    "Messages are encrypted here, with " {handshake} " and a double ratchet, "
-                    "before they leave the page. The server, a Cloudflare Worker, only relays "
-                    "what it cannot read: prekeys and sealed messages in its Durable Objects, the "
-                    "large ones in R2."
+                    "Messages are encrypted here with NIST Category-5 pure post-quantum \
+                     cryptography (SLH-DSA-SHA2-256f, ML-DSA-87, and ML-KEM-1024 continuous \
+                     double ratchet) before they leave the page. The server, a Cloudflare Worker, \
+                     only relays what it cannot read: prekeys and sealed messages in its Durable \
+                     Objects, the large ones in R2."
                 </p>
                 <div>
-                    <div class="section-label">"Your identity key"</div>
-                    <Copyable text=key.into() what="your key" />
+                    <div class="section-label">"Your root identity key"</div>
+                    <Copyable text=key.into() what="your root identity key" />
                     <div class="section-label">"Your invitation link"</div>
                     <InvitationLink />
                     <div class="row">
@@ -370,7 +363,7 @@ fn Dropzone() -> impl IntoView {
                 .open
                 .get_untracked()
                 .and_then(|peer| ui.contact(&peer))
-                .is_some_and(|contact| !contact.request && !contact.is_quarantined())
+                .is_some_and(|contact| !contact.request)
     };
     let _ = window_event_listener(ev::dragenter, move |event| {
         if drag_has_files(&event) {
@@ -415,7 +408,7 @@ fn Dropzone() -> impl IntoView {
                 .open
                 .get()
                 .and_then(|peer| ui.contact(&peer))
-                .is_some_and(|contact| !contact.request && !contact.is_quarantined())
+                .is_some_and(|contact| !contact.request)
     };
     Effect::new(move || {
         let _ = ui.open.get();

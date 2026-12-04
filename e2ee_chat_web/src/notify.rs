@@ -2,8 +2,8 @@
 //! so the client need not poll for it.
 //!
 //! Connects to `/notifications` (with zero identity key in the URL) and presents pre-upgrade
-//! authentication via `Sec-WebSocket-Protocol: e2ee-notify.v2, e2ee-sub.<b64url_nopad(SubscribeRequest)>`.
-//! Verifies `socket.protocol() == "e2ee-notify.v2"` on `on_open`, enforces open and pong liveness
+//! authentication via `Sec-WebSocket-Protocol: e2ee-notify.v3, notify.v3.<b64url_nopad(SubscribeRequest)>`.
+//! Verifies `socket.protocol() == "e2ee-notify.v3"` on `on_open`, enforces open and pong liveness
 //! deadlines, caps incoming frame sizes before copying into WASM memory, and bounds pending
 //! notification buffering against message floods.
 
@@ -12,15 +12,15 @@ use std::{
     rc::Rc,
 };
 
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use futures_channel::{mpsc, oneshot};
 use futures_util::{
     StreamExt,
     future::{Either, select},
 };
 use js_sys::{Array, ArrayBuffer, JsString, Uint8Array};
+use pq_identity::ACCOUNT_ID_LENGTH;
 use prost::Message;
-use session::protocol::notify::{Notification, SubscribeRequest};
+use session::protocol::notify_v3::{Notification, SubscribeRequest};
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 use web_sys::{BinaryType, CloseEvent, MessageEvent, WebSocket};
 
@@ -29,9 +29,7 @@ use crate::util::{js_error, sleep};
 /// Where the Worker takes subscriptions (zero query parameters).
 const PATH: &str = "/notifications";
 /// Negotiated WebSocket subprotocol echoed by the Worker upon pre-auth acceptance.
-pub const SUBPROTOCOL_V2: &str = "e2ee-notify.v2";
-/// Prefix for the second offered subprotocol carrying unpadded base64url `SubscribeRequest`.
-const SUBPROTOCOL_SUB_PREFIX: &str = "e2ee-sub.";
+pub const SUBPROTOCOL_V3: &str = "e2ee-notify.v3";
 /// What keeps the socket open through idle proxies, answered by the Worker without waking it,
 /// and shows the Worker it is open still.
 const PING: &str = "ping";
@@ -52,7 +50,7 @@ const MAX_TEXT_FRAME_UNITS: usize = 64;
 
 /// What happens on a subscription's socket.
 pub enum Event {
-    /// The socket opened and negotiated [`SUBPROTOCOL_V2`].
+    /// The socket opened and negotiated [`SUBPROTOCOL_V3`].
     Open,
     Notification(Notification),
     /// Some notifications were dropped due to backpressure; the caller should run a sync.
@@ -98,7 +96,7 @@ struct FrameState {
 impl FrameState {
     /// Verify the negotiated subprotocol upon `on_open`; returns `true` when accepted.
     fn open(&self, tx: &mut mpsc::Sender<Event>, negotiated_protocol: &str) -> bool {
-        if negotiated_protocol != SUBPROTOCOL_V2 {
+        if negotiated_protocol != SUBPROTOCOL_V3 {
             return false;
         }
         if !self.opened.replace(true) && tx.try_send(Event::Open).is_err_and(|e| e.is_full()) {
@@ -197,6 +195,7 @@ impl CloseHandle {
     }
 
     #[cfg(all(test, not(target_arch = "wasm32")))]
+    #[allow(dead_code)]
     pub(crate) fn test_pair() -> (Self, mpsc::Receiver<Event>) {
         let (handle, _frames, events) = Self::for_test();
         (handle, events)
@@ -223,16 +222,16 @@ fn subscription_url(server: &str) -> String {
     format!("{}{PATH}", socket_address(server))
 }
 
-/// Build the `Sec-WebSocket-Protocol` offer tokens: `["e2ee-notify.v2", "e2ee-sub.<b64url_nopad>"]`.
+/// Build the `Sec-WebSocket-Protocol` offer tokens:
+/// `["e2ee-notify.v3", "notify.v3.<b64url_nopad(SubscribeRequest)>"]`.
 fn subscription_protocols(request: &SubscribeRequest) -> Result<[String; 2], String> {
-    if request.identity_key.len() != 32 {
-        return Err("invalid identity key length for notifications".to_string());
+    if request.account_id.len() != ACCOUNT_ID_LENGTH {
+        return Err("invalid account_id length for notifications".to_string());
     }
-    let encoded = URL_SAFE_NO_PAD.encode(request.encode_to_vec());
-    Ok([
-        SUBPROTOCOL_V2.to_string(),
-        format!("{SUBPROTOCOL_SUB_PREFIX}{encoded}"),
-    ])
+    if request.notify_key_gen == 0 {
+        return Err("notify_key_gen must be positive for notifications".to_string());
+    }
+    Ok([SUBPROTOCOL_V3.to_string(), request.to_header_value()])
 }
 
 impl Subscription {
@@ -240,9 +239,9 @@ impl Subscription {
     /// `request` in `Sec-WebSocket-Protocol` without any identity query parameter.
     pub fn open(server: &str, request: &SubscribeRequest) -> Result<Self, String> {
         let url = subscription_url(server);
-        let [proto_v2, proto_sub] = subscription_protocols(request)?;
+        let [proto_v3, proto_sub] = subscription_protocols(request)?;
         let protocols = Array::of2(
-            &JsValue::from_str(&proto_v2),
+            &JsValue::from_str(&proto_v3),
             &JsValue::from_str(&proto_sub),
         );
         let socket = WebSocket::new_with_str_sequence(&url, &protocols).map_err(js_error)?;
@@ -365,7 +364,7 @@ fn keep_alive(
     pong_slot: Rc<Cell<Option<oneshot::Sender<()>>>>,
 ) {
     wasm_bindgen_futures::spawn_local(async move {
-        // Phase 1: Require `on_open` with negotiated `e2ee-notify.v2` within `OPEN_TIMEOUT_MS`.
+        // Phase 1: Require `on_open` with negotiated `e2ee-notify.v3` within `OPEN_TIMEOUT_MS`.
         let wait_open = select(opened, Box::pin(sleep(OPEN_TIMEOUT_MS)));
         match select(cancel, wait_open).await {
             Either::Left(_) => return,
@@ -443,27 +442,35 @@ mod tests {
         assert!(!url.contains("identity"));
 
         let req = SubscribeRequest {
-            identity_key: Bytes::from_static(&[0xABu8; 32]),
-            timestamp: 1_700_000_000_000,
-            signature: Bytes::from_static(&[0xCDu8; 64]),
             audience: "chat.example.com".to_string(),
+            account_id: Bytes::from_static(&[0xABu8; 32]),
+            notify_key_gen: 1,
+            timestamp: 1_700_000_000_000,
             nonce: Bytes::from_static(&[0xEFu8; 16]),
+            mac: Bytes::from_static(&[0xCDu8; 64]),
         };
         let [p0, p1] = subscription_protocols(&req).unwrap();
-        assert_eq!(p0, "e2ee-notify.v2");
-        let b64 = p1.strip_prefix("e2ee-sub.").expect("e2ee-sub. prefix");
+        assert_eq!(p0, "e2ee-notify.v3");
+        let b64 = p1
+            .strip_prefix(session::protocol::notify_v3::SUBSCRIBE_PROTOCOL_PREFIX)
+            .expect("notify.v3. prefix");
         assert!(!b64.contains('='));
         assert!(!b64.contains('+'));
         assert!(!b64.contains('/'));
-        let decoded = SubscribeRequest::decode(URL_SAFE_NO_PAD.decode(b64).unwrap().as_slice())
-            .expect("decode roundtrip");
+        let decoded = SubscribeRequest::from_header_value(&p1).expect("decode roundtrip");
         assert_eq!(decoded, req);
 
-        let bad = SubscribeRequest {
-            identity_key: Bytes::from_static(&[0u8; 31]),
+        let bad_acct = SubscribeRequest {
+            account_id: Bytes::from_static(&[0u8; 31]),
+            ..req.clone()
+        };
+        assert!(subscription_protocols(&bad_acct).is_err());
+
+        let bad_gen = SubscribeRequest {
+            notify_key_gen: 0,
             ..req
         };
-        assert!(subscription_protocols(&bad).is_err());
+        assert!(subscription_protocols(&bad_gen).is_err());
     }
 
     #[test]
@@ -490,7 +497,7 @@ mod tests {
 
         // Wrong or empty negotiated subprotocol is rejected.
         assert!(!state.open(&mut tx, ""));
-        assert!(!state.open(&mut tx, "e2ee-notify.v1"));
+        assert!(!state.open(&mut tx, "e2ee-notify.v2"));
         assert!(!state.opened.get());
         assert!(rx.try_recv().is_err());
 
@@ -501,7 +508,7 @@ mod tests {
         state.binary(&mut tx, 0, || panic!("pre-open frame read"));
 
         // Matching subprotocol opens the socket and emits Event::Open.
-        assert!(state.open(&mut tx, SUBPROTOCOL_V2));
+        assert!(state.open(&mut tx, SUBPROTOCOL_V3));
         assert!(state.opened.get());
         assert!(matches!(rx.try_recv(), Ok(Event::Open)));
 
@@ -522,13 +529,13 @@ mod tests {
     fn notifications_deliver_sender_blind_events_and_overflow_resyncs() {
         let state = FrameState::default();
         let (mut tx, mut rx) = mpsc::channel(0);
-        assert!(state.open(&mut tx, SUBPROTOCOL_V2));
+        assert!(state.open(&mut tx, SUBPROTOCOL_V3));
         assert!(matches!(rx.try_recv(), Ok(Event::Open)));
 
         let msg_bytes = Notification::message().encode_to_vec();
-        let init_bytes = Notification::initial_message().encode_to_vec();
+        let rotated_bytes = Notification::notify_key_rotated(2).encode_to_vec();
         state.binary(&mut tx, msg_bytes.len(), || msg_bytes.clone());
-        state.binary(&mut tx, init_bytes.len(), || init_bytes.clone());
+        state.binary(&mut tx, rotated_bytes.len(), || rotated_bytes.clone());
 
         match futures::executor::block_on(state.next(&mut rx)) {
             Event::Notification(note) => assert_eq!(note, Notification::message()),
@@ -550,7 +557,7 @@ mod tests {
         let state = FrameState::default();
         let (mut tx, mut rx) = mpsc::channel(0);
         assert!(tx.try_send(Event::Resync).is_ok());
-        assert!(state.open(&mut tx, SUBPROTOCOL_V2));
+        assert!(state.open(&mut tx, SUBPROTOCOL_V3));
         assert!(matches!(
             futures::executor::block_on(state.next(&mut rx)),
             Event::Open

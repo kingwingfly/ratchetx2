@@ -1,11 +1,12 @@
-//! Server notifications, synchronization, write-token grants/revocations, and unified mailbox
-//! receive with cross-peer stall isolation.
+//! Server notifications (`notify.v3`), synchronization, write-token grants/revocations, and
+//! unified `mailbox.v3` receive with cross-peer stall isolation.
 
-use super::contact::{Contact, pq_incompatible_isolated_token_hashes};
+use super::contact::Contact;
 use super::handshake::{
-    DEFERRED_REPLAY_WINDOW_MS, Incoming, record_carried_timestamps, stage_carried_initial_one,
+    DEFERRED_REPLAY_WINDOW_MS, record_carried_timestamps, stage_carried_initial_one,
 };
 use super::outbox::{RekeyOutcome, RequeueOutcome, needs_new_session};
+use super::settings::{CertRecoveryNeed, CertRotationReason};
 use super::{
     AWAY_CHECK, Engine, HIDDEN_GRACE, Inner, POLL_AWAY, POLL_FAST, POLL_LIVE, POLL_SLOW, POLL_STEP,
     ProtocolRpcScope, RESUBSCRIBE_MAX, RESUBSCRIBE_MIN, UNFOCUSED_GRACE, VaultStore, origin,
@@ -13,76 +14,57 @@ use super::{
 };
 use crate::content::{Content, Kind};
 use crate::notify::{Event, Subscription};
-use crate::state::{Link, ServerPqStatus};
+use crate::state::Link;
 use crate::transport::Fetch;
 use crate::util::{describe, monotonic_now_ms, now, short, sleep};
 use crate::vault::{
-    CLASSICAL_APPROVAL_NONE, ContactState, DeferredEnvelope, Farewell, GREETING_DELIVERY_CONFIRMED,
+    ContactState, DeferredEnvelope, Farewell, GREETING_DELIVERY_CONFIRMED,
     GREETING_DELIVERY_UNCERTAIN, GREETING_DELIVERY_UNSENT, HistoryEntry, OutgoingRecord,
-    SECURITY_ALERT_DOWNGRADE, SECURITY_ALERT_NONE, SECURITY_ALERT_PQ_REQUIRED,
+    SECURITY_ALERT_NONE,
 };
 use futures_util::future::{Either, select};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
+use pq_identity::{AccountId, RootPublicKey};
 use prost::Message as _;
-use session::protocol::handshake_v2::{
-    GetManifestRequest, InitialMessageV2 as WireInitialMessageV2, LocalHandshakeV2,
+use session::HANDSHAKE_ID_LENGTH;
+use session::ReconcileOutcome;
+use session::protocol::handshake_v3::{
+    InitialMessageV3 as WireInitialMessageV3, LocalHandshakeV3, SendInitialV3Request,
 };
-use session::protocol::mailbox_v2::{LocalMailboxV2, PushV2Request};
-use session::protocol::notify::{self, Notification};
-use session::{ClientState, ErrorKind, PqSuite, PublicKey, proto};
+use session::protocol::mailbox_v3::WRITE_TOKEN_HASH_LENGTH;
+use session::protocol::mailbox_v3::{LocalMailboxV3, PushV3Request};
+use session::protocol::notify_v3::{self, Notification};
+use session::{ClientState, ErrorKind, PeerCertPin, proto};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 
-/// Maximum raw mailbox envelopes buffered per active/quarantined/rekeying peer.
+/// Maximum raw mailbox envelopes buffered per stalled/rekeying peer.
 pub(super) const MAX_DEFERRED_ENVELOPES_PER_PEER: usize = 64;
-/// Maximum raw mailbox envelopes buffered across all active/quarantined/rekeying peers.
+/// Maximum raw mailbox envelopes buffered across all stalled/rekeying peers.
 pub(super) const MAX_TOTAL_DEFERRED_ENVELOPES: usize = 256;
-/// Maximum raw mailbox envelopes buffered per PQ-incompatible isolated peer (exceeds the relay's
-/// 2,000-message queue cap so isolated peers can be drained without stalling healthy contacts).
-pub(super) const MAX_ISOLATED_DEFERRED_ENVELOPES_PER_PEER: usize = 2048;
-/// Maximum raw mailbox envelopes buffered across all PQ-incompatible isolated peers.
-pub(super) const MAX_TOTAL_ISOLATED_DEFERRED_ENVELOPES: usize = 4096;
 /// Safety bound on unified mailbox pages drained in a single `receive_mailbox` call.
 const MAX_MAILBOX_PAGES: usize = 20;
 
-/// Prune expired (`> DEFERRED_REPLAY_WINDOW_MS`), malformed, or unknown-peer `DeferredEnvelope`s
-/// on unlock or before replay, preserving envelopes belonging to PQ-incompatible isolated contacts
-/// (and envelopes flagged `pq_isolated` that were ACKed while isolated and await replay after a
-/// capable build unlocks) in their own dedicated spool budget without 30-day silent expiry.
-/// Any isolated envelope dropped due to cap overflow increments `evicted_while_isolated` on the
-/// matching contact so the user is informed. Returns how many entries were removed.
+/// Prune expired (`> DEFERRED_REPLAY_WINDOW_MS`), malformed, duplicate, or unknown-peer
+/// `DeferredEnvelope`s on unlock or before replay. Returns how many entries were removed.
 pub(super) fn prune_deferred_envelopes(
     envelopes: &mut Vec<DeferredEnvelope>,
     contacts: &mut [Contact],
-    isolated_contacts: &mut [ContactState],
-    me: &PublicKey,
     now_ms: u64,
 ) -> usize {
     let before = envelopes.len();
-    let pq_isolated_peers: BTreeSet<PublicKey> = isolated_contacts
-        .iter()
-        .filter_map(|state| pq_incompatible_isolated_token_hashes(state, me).map(|(p, _)| p))
-        .collect();
-    let mut seen: BTreeSet<(PublicKey, u64)> = BTreeSet::new();
-    let mut active_per_peer: HashMap<PublicKey, usize> = HashMap::new();
-    let mut active_total: usize = 0;
-    let mut isolated_per_peer: HashMap<PublicKey, usize> = HashMap::new();
-    let mut isolated_total: usize = 0;
-    envelopes.retain_mut(|env| {
-        let Ok(peer) = PublicKey::try_from(env.peer.as_slice()) else {
+    let mut seen: BTreeSet<(AccountId, u64)> = BTreeSet::new();
+    let mut per_peer: HashMap<AccountId, usize> = HashMap::new();
+    let mut total: usize = 0;
+    envelopes.retain(|env| {
+        let Ok(peer) = AccountId::from_slice(env.peer.as_slice()) else {
             return false;
         };
-        let peer_is_isolated = pq_isolated_peers.contains(&peer);
-        if !contacts.iter().any(|c| c.peer == peer) && !peer_is_isolated {
+        if !contacts.iter().any(|c| c.peer == peer) {
             return false;
         }
-        if peer_is_isolated {
-            env.pq_isolated = true;
-        }
-        let is_isolated = env.pq_isolated;
-        if !is_isolated
-            && env.deferred_at != 0
+        if env.deferred_at != 0
             && now_ms.saturating_sub(env.deferred_at) > DEFERRED_REPLAY_WINDOW_MS
         {
             return false;
@@ -90,105 +72,67 @@ pub(super) fn prune_deferred_envelopes(
         if !seen.insert((peer, env.sequence)) {
             return false;
         }
-        if is_isolated {
-            let count = isolated_per_peer.entry(peer).or_insert(0);
-            if *count >= MAX_ISOLATED_DEFERRED_ENVELOPES_PER_PEER
-                || isolated_total >= MAX_TOTAL_ISOLATED_DEFERRED_ENVELOPES
-            {
-                if let Some(iso) = isolated_contacts
-                    .iter_mut()
-                    .find(|c| c.peer.as_slice() == peer.as_slice())
-                {
-                    iso.evicted_while_isolated = iso.evicted_while_isolated.saturating_add(1);
-                } else if let Some(contact) = contacts.iter_mut().find(|c| c.peer == peer) {
-                    contact.state.evicted_while_isolated =
-                        contact.state.evicted_while_isolated.saturating_add(1);
-                }
-                return false;
-            }
-            *count += 1;
-            isolated_total += 1;
-        } else {
-            let count = active_per_peer.entry(peer).or_insert(0);
-            if *count >= MAX_DEFERRED_ENVELOPES_PER_PEER
-                || active_total >= MAX_TOTAL_DEFERRED_ENVELOPES
-            {
-                return false;
-            }
-            *count += 1;
-            active_total += 1;
+        let count = per_peer.entry(peer).or_insert(0);
+        if *count >= MAX_DEFERRED_ENVELOPES_PER_PEER || total >= MAX_TOTAL_DEFERRED_ENVELOPES {
+            return false;
         }
+        *count += 1;
+        total += 1;
         true
     });
     before - envelopes.len()
 }
 
-/// Buffer one raw mailbox envelope for `peer` into `envelopes`, enforcing separate per-peer and
-/// total caps for active (`64`/`256`) vs PQ-isolated (`2048`/`4096`) spools so isolated contacts
-/// never steal active-peer budget. Returns `true` if the envelope was stored or already present,
-/// or `false` if dropped due to cap overflow (caller must record eviction in the same atomic tx).
+/// Buffer one raw mailbox envelope for `peer` into `envelopes`, enforcing per-peer (`64`) and
+/// total (`256`) caps. Returns `true` if stored or already present, `false` on cap overflow.
 pub(super) fn push_deferred_envelope(
     envelopes: &mut Vec<DeferredEnvelope>,
-    peer: &PublicKey,
+    peer: &AccountId,
     sequence: u64,
     message: Option<party::EncryptedMessage>,
-    initial_message: Option<WireInitialMessageV2>,
+    initial_message: Option<WireInitialMessageV3>,
     now_ms: u64,
-    pq_isolated: bool,
 ) -> bool {
     if envelopes
         .iter()
-        .any(|e| e.peer.as_slice() == peer.as_slice() && e.sequence == sequence)
+        .any(|e| e.peer.as_slice() == peer.as_bytes() && e.sequence == sequence)
     {
         return true;
     }
-    let (peer_cap, total_cap) = if pq_isolated {
-        (
-            MAX_ISOLATED_DEFERRED_ENVELOPES_PER_PEER,
-            MAX_TOTAL_ISOLATED_DEFERRED_ENVELOPES,
-        )
-    } else {
-        (
-            MAX_DEFERRED_ENVELOPES_PER_PEER,
-            MAX_TOTAL_DEFERRED_ENVELOPES,
-        )
-    };
     let peer_count = envelopes
         .iter()
-        .filter(|e| e.pq_isolated == pq_isolated && e.peer.as_slice() == peer.as_slice())
+        .filter(|e| e.peer.as_slice() == peer.as_bytes())
         .count();
-    let total_count = envelopes
-        .iter()
-        .filter(|e| e.pq_isolated == pq_isolated)
-        .count();
-    if peer_count >= peer_cap || total_count >= total_cap {
+    if peer_count >= MAX_DEFERRED_ENVELOPES_PER_PEER
+        || envelopes.len() >= MAX_TOTAL_DEFERRED_ENVELOPES
+    {
         return false;
     }
     envelopes.push(DeferredEnvelope {
-        peer: peer.to_vec(),
+        peer: peer.as_bytes().to_vec(),
         sequence,
         message,
         initial_message,
         deferred_at: now_ms,
-        pq_isolated,
     });
     true
 }
 
 impl<V: VaultStore> Engine<V> {
-    /// Lock-free flush of staged `RegisterWriteToken` grants for `peer`: signs each request under
-    /// `self.inner`, drops `self.inner` across the network RPC, then re-acquires `self.inner`,
-    /// validates `is_live(vgen)`, and removes the confirmed grant.
+    /// Lock-free flush of staged `RegisterWriteTokenV3` grants for `peer`: signs each request under
+    /// `self.inner`, drops `self.inner` across the network RPC, handles one-shot `StaleCertSeq`
+    /// re-sign and `CertExpired` renewal, then re-acquires `self.inner`, validates `is_live(vgen)`,
+    /// and removes the confirmed grant.
     pub(super) async fn flush_pending_grants_for_peer(
         &self,
-        peer: &PublicKey,
+        peer: &AccountId,
     ) -> Result<(), String> {
         let vgen = self.vault_gen();
         if !self.is_live(vgen) {
             return Ok(());
         }
         let mut first_err: Option<String> = None;
-        let mut attempted: Vec<([u8; 32], u64)> = Vec::new();
+        let mut attempted: Vec<([u8; WRITE_TOKEN_HASH_LENGTH], u64)> = Vec::new();
         loop {
             if !self.is_live(vgen) {
                 return Ok(());
@@ -213,10 +157,6 @@ impl<V: VaultStore> Engine<V> {
                 else {
                     break;
                 };
-                // R7-P2-1 + R8-P2-3: Re-check `pending_revokes` under the SAME `inner` guard that
-                // selects EACH grant so a concurrent flusher finishing an earlier RPC can never
-                // register a newly staged grant version ahead of a staged `PendingRevoke`, then
-                // release `grant_sync_lock` before issuing `RegisterWriteToken`.
                 let peer_slot_id = inner.client.peer_slot_id(peer);
                 let has_pending_revoke = inner
                     .state
@@ -226,7 +166,7 @@ impl<V: VaultStore> Engine<V> {
                 if has_pending_revoke {
                     None
                 } else {
-                    match inner.client.sign_register_write_token_v2(
+                    match inner.client.sign_register_write_token_v3(
                         &inner.audience,
                         peer,
                         &grant.token_hash,
@@ -244,25 +184,79 @@ impl<V: VaultStore> Engine<V> {
                     }
                 }
             };
-            let Some((server, grant, request)) = next else {
+            let Some((server, grant, mut request)) = next else {
                 self.flush_pending_revoke_for_peer(vgen, peer).await?;
                 continue;
             };
             attempted.push((grant.token_hash, grant.grant_version));
-            let rpc_res: session::Result<()> = Fetch::client(&server)
-                .register_write_token(request)
-                .await
-                .map(|_| ())
-                .map_err(session::Error::from);
+            let mut resigned = false;
+            let mut renewed = false;
+            let rpc_res: session::Result<()> = loop {
+                let res = Fetch::client(&server)
+                    .register_write_token_v3(request.clone())
+                    .await
+                    .map(|_| ())
+                    .map_err(session::Error::from);
+                if !self.is_live(vgen) {
+                    return Ok(());
+                }
+                match res {
+                    Err(e) if e.needs_resign() && !resigned => {
+                        resigned = true;
+                        match self.plan_cert_recovery_without_rotating(vgen, &e).await {
+                            Ok(CertRecoveryNeed::ResignReady) => {}
+                            Ok(CertRecoveryNeed::RotateThenRetry(reason)) => {
+                                if self
+                                    .rotate_operational_key_for_reason(reason)
+                                    .await
+                                    .is_err()
+                                {
+                                    break Err(e);
+                                }
+                            }
+                            Err(_) => break Err(e),
+                        }
+                        let guard = self.lock_inner().await;
+                        if !self.is_live(vgen) {
+                            return Ok(());
+                        }
+                        if let Some(inner) = guard.as_ref()
+                            && let Ok(next_req) =
+                                inner.client.resign_register_write_token_v3(&request)
+                        {
+                            request = next_req;
+                            continue;
+                        }
+                        break Err(e);
+                    }
+                    Err(e) if e.needs_cert_renewal() && !renewed => {
+                        renewed = true;
+                        if let Ok(CertRecoveryNeed::RotateThenRetry(reason)) =
+                            self.plan_cert_recovery_without_rotating(vgen, &e).await
+                            && self.rotate_operational_key_for_reason(reason).await.is_ok()
+                        {
+                            let guard = self.lock_inner().await;
+                            if !self.is_live(vgen) {
+                                return Ok(());
+                            }
+                            if let Some(inner) = guard.as_ref()
+                                && let Ok(next_req) =
+                                    inner.client.resign_register_write_token_v3(&request)
+                            {
+                                request = next_req;
+                                continue;
+                            }
+                        }
+                        break Err(e);
+                    }
+                    other => break other,
+                }
+            };
             if !self.is_live(vgen) {
                 return Ok(());
             }
             let (remove, reconcile_active_stale) = match rpc_res {
                 Ok(()) => (true, false),
-                // Stale/superseded grant version (`grant_version <= revoked_below_version`):
-                // drop non-active archived grants cleanly, but if the ACTIVE session's grant hit
-                // `StaleVersion`, re-stage it with a freshly allocated higher grant version and
-                // keep outbound traffic gated until registration succeeds.
                 Err(e) if e.kind() == ErrorKind::StaleVersion => {
                     first_err = Some(describe(&e));
                     (true, true)
@@ -279,7 +273,7 @@ impl<V: VaultStore> Engine<V> {
                     break;
                 }
                 Err(e) => {
-                    self.check_protocol_error(ProtocolRpcScope::CoreV2, &e);
+                    self.check_protocol_error(ProtocolRpcScope::CoreV3, &e);
                     first_err = Some(describe(&e));
                     break;
                 }
@@ -310,9 +304,6 @@ impl<V: VaultStore> Engine<V> {
                             .and_then(|c| c.session.active_inbound_token_hash())
                             == Some(grant.token_hash);
                     if is_active {
-                        // Re-stage atomically WITHOUT removing the existing pending grant first so
-                        // `merge_pending_grants` replaces the lower version on success while any
-                        // grant-version allocation failure preserves the pending send gate.
                         if inner
                             .stage_write_token_grant(peer, grant.token_hash, true)
                             .is_ok()
@@ -327,8 +318,6 @@ impl<V: VaultStore> Engine<V> {
                                 .remove_pending_grant(&grant.token_hash, grant.grant_version)
                         });
                         if reconcile_active_stale {
-                            // Archived non-active grant or stale concurrent completion whose active
-                            // grant was already confirmed/superseded: do not treat as fatal error.
                             first_err = None;
                         }
                         if removed {
@@ -347,11 +336,11 @@ impl<V: VaultStore> Engine<V> {
         }
     }
 
-    /// Flush staged `RegisterWriteToken` grants across all contacts without holding `self.inner`
+    /// Flush staged `RegisterWriteTokenV3` grants across all contacts without holding `self.inner`
     /// across network RPCs.
     pub(super) async fn flush_pending_grants(&self) -> Result<(), String> {
         let vgen = self.vault_gen();
-        let peers: Vec<PublicKey> = {
+        let peers: Vec<AccountId> = {
             let guard = self.lock_inner().await;
             if !self.is_live(vgen) {
                 return Ok(());
@@ -365,7 +354,6 @@ impl<V: VaultStore> Engine<V> {
                 .filter(|c| {
                     !c.state.provisional
                         && !c.state.request
-                        && !c.state.quarantined
                         && !c.session.pending_register_grants().is_empty()
                 })
                 .map(|c| c.peer)
@@ -386,16 +374,13 @@ impl<V: VaultStore> Engine<V> {
         }
     }
 
-    /// Flush any pending `RevokeWriteToken` targeting `peer`'s slot under `self.grant_sync_lock`
-    /// (waiting for any in-flight `flush_pending_revokes` call to finish first). Must complete
-    /// before sending `RegisterWriteToken` for `peer` so a delayed cancellation revoke never
-    /// deletes a freshly re-registered grant.
+    /// Flush any pending `RevokeWriteTokenV3` targeting `peer`'s slot under `self.grant_sync_lock`.
     pub(super) async fn flush_pending_revoke_for_peer(
         &self,
         vgen: u64,
-        peer: &PublicKey,
+        peer: &AccountId,
     ) -> Result<(), String> {
-        let _grant_guard = self.grant_sync_lock.lock().await;
+        let mut grant_guard = Some(self.grant_sync_lock.lock().await);
         loop {
             if !self.is_live(vgen) {
                 return Ok(());
@@ -418,7 +403,7 @@ impl<V: VaultStore> Engine<V> {
                 else {
                     return Ok(());
                 };
-                match inner.client.sign_revoke_write_token_v2(
+                match inner.client.sign_revoke_write_token_v3(
                     &inner.audience,
                     &slot_id,
                     None,
@@ -433,11 +418,82 @@ impl<V: VaultStore> Engine<V> {
                     }
                 }
             };
-            let (server, revoke, request) = next;
-            let rpc_res: session::Result<_> = Fetch::client(&server)
-                .revoke_write_token(request)
-                .await
-                .map_err(session::Error::from);
+            let (server, revoke, mut request) = next;
+            let mut resigned = false;
+            let mut renewed = false;
+            let rpc_res: session::Result<_> = loop {
+                let res = Fetch::client(&server)
+                    .revoke_write_token_v3(request.clone())
+                    .await
+                    .map_err(session::Error::from);
+                if !self.is_live(vgen) {
+                    return Ok(());
+                }
+                match res {
+                    Err(e) if e.needs_resign() && !resigned => {
+                        resigned = true;
+                        match self.plan_cert_recovery_without_rotating(vgen, &e).await {
+                            Ok(CertRecoveryNeed::ResignReady) => {}
+                            Ok(CertRecoveryNeed::RotateThenRetry(reason)) => {
+                                drop(grant_guard.take());
+                                if self
+                                    .rotate_operational_key_for_reason(reason)
+                                    .await
+                                    .is_err()
+                                {
+                                    break Err(e);
+                                }
+                                if !self.is_live(vgen) {
+                                    return Ok(());
+                                }
+                                grant_guard = Some(self.grant_sync_lock.lock().await);
+                            }
+                            Err(_) => break Err(e),
+                        }
+                        let guard = self.lock_inner().await;
+                        if !self.is_live(vgen) {
+                            return Ok(());
+                        }
+                        if let Some(inner) = guard.as_ref()
+                            && let Ok(next_req) =
+                                inner.client.resign_revoke_write_token_v3(&request)
+                        {
+                            request = next_req;
+                            continue;
+                        }
+                        break Err(e);
+                    }
+                    Err(e) if e.needs_cert_renewal() && !renewed => {
+                        renewed = true;
+                        if let Ok(CertRecoveryNeed::RotateThenRetry(reason)) =
+                            self.plan_cert_recovery_without_rotating(vgen, &e).await
+                        {
+                            drop(grant_guard.take());
+                            let rot_ok =
+                                self.rotate_operational_key_for_reason(reason).await.is_ok();
+                            if !self.is_live(vgen) {
+                                return Ok(());
+                            }
+                            if rot_ok {
+                                grant_guard = Some(self.grant_sync_lock.lock().await);
+                                let guard = self.lock_inner().await;
+                                if !self.is_live(vgen) {
+                                    return Ok(());
+                                }
+                                if let Some(inner) = guard.as_ref()
+                                    && let Ok(next_req) =
+                                        inner.client.resign_revoke_write_token_v3(&request)
+                                {
+                                    request = next_req;
+                                    continue;
+                                }
+                            }
+                        }
+                        break Err(e);
+                    }
+                    other => break other,
+                }
+            };
             if !self.is_live(vgen) {
                 return Ok(());
             }
@@ -445,7 +501,7 @@ impl<V: VaultStore> Engine<V> {
                 Ok(_) => {}
                 Err(e) if e.kind() == ErrorKind::NotFound => {}
                 Err(e) => {
-                    self.check_protocol_error(ProtocolRpcScope::CoreV2, &e);
+                    self.check_protocol_error(ProtocolRpcScope::CoreV3, &e);
                     return Err(describe(&e));
                 }
             }
@@ -466,11 +522,11 @@ impl<V: VaultStore> Engine<V> {
         }
     }
 
-    /// Flush durably staged `RevokeWriteToken` entries from `AppState.pending_revokes` without
+    /// Flush durably staged `RevokeWriteTokenV3` entries from `AppState.pending_revokes` without
     /// holding `self.inner` across network RPCs.
     pub(super) async fn flush_pending_revokes(&self) -> Result<(), String> {
         let vgen = self.vault_gen();
-        let _grant_guard = self.grant_sync_lock.lock().await;
+        let mut grant_guard = Some(self.grant_sync_lock.lock().await);
         loop {
             if !self.is_live(vgen) {
                 return Ok(());
@@ -491,7 +547,7 @@ impl<V: VaultStore> Engine<V> {
                     let _ = inner.save_state().await;
                     continue;
                 };
-                match inner.client.sign_revoke_write_token_v2(
+                match inner.client.sign_revoke_write_token_v3(
                     &inner.audience,
                     &slot_id,
                     None,
@@ -506,11 +562,82 @@ impl<V: VaultStore> Engine<V> {
                     }
                 }
             };
-            let (server, revoke, request) = next;
-            let rpc_res: session::Result<_> = Fetch::client(&server)
-                .revoke_write_token(request)
-                .await
-                .map_err(session::Error::from);
+            let (server, revoke, mut request) = next;
+            let mut resigned = false;
+            let mut renewed = false;
+            let rpc_res: session::Result<_> = loop {
+                let res = Fetch::client(&server)
+                    .revoke_write_token_v3(request.clone())
+                    .await
+                    .map_err(session::Error::from);
+                if !self.is_live(vgen) {
+                    return Ok(());
+                }
+                match res {
+                    Err(e) if e.needs_resign() && !resigned => {
+                        resigned = true;
+                        match self.plan_cert_recovery_without_rotating(vgen, &e).await {
+                            Ok(CertRecoveryNeed::ResignReady) => {}
+                            Ok(CertRecoveryNeed::RotateThenRetry(reason)) => {
+                                drop(grant_guard.take());
+                                if self
+                                    .rotate_operational_key_for_reason(reason)
+                                    .await
+                                    .is_err()
+                                {
+                                    break Err(e);
+                                }
+                                if !self.is_live(vgen) {
+                                    return Ok(());
+                                }
+                                grant_guard = Some(self.grant_sync_lock.lock().await);
+                            }
+                            Err(_) => break Err(e),
+                        }
+                        let guard = self.lock_inner().await;
+                        if !self.is_live(vgen) {
+                            return Ok(());
+                        }
+                        if let Some(inner) = guard.as_ref()
+                            && let Ok(next_req) =
+                                inner.client.resign_revoke_write_token_v3(&request)
+                        {
+                            request = next_req;
+                            continue;
+                        }
+                        break Err(e);
+                    }
+                    Err(e) if e.needs_cert_renewal() && !renewed => {
+                        renewed = true;
+                        if let Ok(CertRecoveryNeed::RotateThenRetry(reason)) =
+                            self.plan_cert_recovery_without_rotating(vgen, &e).await
+                        {
+                            drop(grant_guard.take());
+                            let rot_ok =
+                                self.rotate_operational_key_for_reason(reason).await.is_ok();
+                            if !self.is_live(vgen) {
+                                return Ok(());
+                            }
+                            if rot_ok {
+                                grant_guard = Some(self.grant_sync_lock.lock().await);
+                                let guard = self.lock_inner().await;
+                                if !self.is_live(vgen) {
+                                    return Ok(());
+                                }
+                                if let Some(inner) = guard.as_ref()
+                                    && let Ok(next_req) =
+                                        inner.client.resign_revoke_write_token_v3(&request)
+                                {
+                                    request = next_req;
+                                    continue;
+                                }
+                            }
+                        }
+                        break Err(e);
+                    }
+                    other => break other,
+                }
+            };
             if !self.is_live(vgen) {
                 return Ok(());
             }
@@ -518,7 +645,7 @@ impl<V: VaultStore> Engine<V> {
                 Ok(_) => {}
                 Err(e) if e.kind() == ErrorKind::NotFound => {}
                 Err(e) => {
-                    self.check_protocol_error(ProtocolRpcScope::CoreV2, &e);
+                    self.check_protocol_error(ProtocolRpcScope::CoreV3, &e);
                     return Err(describe(&e));
                 }
             }
@@ -529,9 +656,6 @@ impl<V: VaultStore> Engine<V> {
             let Some(inner) = guard.as_mut() else {
                 return Ok(());
             };
-            // Remove only if the entry still targets the same slot with `min_grant_version`
-            // covered by this RPC (if a subsequent delete bumped `min_grant_version`, keep it
-            // so the next iteration sends the higher floor).
             if let Some(pos) = inner.state.pending_revokes.iter().position(|r| {
                 r.peer_slot_id == revoke.peer_slot_id
                     && r.min_grant_version <= revoke.min_grant_version
@@ -543,8 +667,7 @@ impl<V: VaultStore> Engine<V> {
     }
 
     /// Whether the user is here: the page shown and in focus, or hidden for less than
-    /// [`HIDDEN_GRACE`], or out of focus for less than [`UNFOCUSED_GRACE`]. Notifications are
-    /// for then only, as a WebSocket open is held on the server.
+    /// [`HIDDEN_GRACE`], or out of focus for less than [`UNFOCUSED_GRACE`].
     pub(super) fn present(&self) -> bool {
         if self.shutting_down.get() || crate::glue::lock_released() {
             return false;
@@ -611,7 +734,6 @@ impl<V: VaultStore> Engine<V> {
                         break;
                     }
                     let present = self.present();
-                    // Back: what came meanwhile, at once.
                     if present && !was_present {
                         delay = POLL_FAST;
                         break;
@@ -627,9 +749,9 @@ impl<V: VaultStore> Engine<V> {
         });
     }
 
-    /// Subscribe to this client's notifications while the user is here, until the page goes,
-    /// subscribing again whenever the socket closes, and act on each. Away, the socket closes,
-    /// which tells the server, and opens again on coming back.
+    /// Subscribe to `notify.v3` notifications while the user is here, waiting for `notify_key_gen > 0`
+    /// (first `PublishV3` commit), reloading `notify_key` on `NotifyKeyRotated` or 401/close after
+    /// an ambiguous publish, and reconnecting with exponential backoff.
     pub(super) fn listen(self: Rc<Self>, vgen: u64) {
         spawn_local(async move {
             let mut retry = RESUBSCRIBE_MIN;
@@ -654,7 +776,7 @@ impl<V: VaultStore> Engine<V> {
                 if !self.is_live(vgen) {
                     return;
                 }
-                let (signs_in_here, subscribed) = {
+                let (signs_in_here, notify_ready, has_unreconciled_notify_key, subscribed) = {
                     let mut guard = self.lock_inner().await;
                     if !self.is_live(vgen) {
                         return;
@@ -663,18 +785,34 @@ impl<V: VaultStore> Engine<V> {
                         return;
                     };
                     let signs_in_here = same_server(&inner.server, &origin());
-                    let subscribed = inner
-                        .client
-                        .subscription_for_audience(&inner.audience)
-                        .map_err(|e| describe(&e))
-                        .and_then(|request| Subscription::open(&inner.server, &request));
-                    (signs_in_here, subscribed)
+                    let notify_ready = inner.client.notify_key_gen() > 0;
+                    let has_unreconciled =
+                        inner.client.has_pending_cert() || inner.client.has_unreconciled_publish();
+                    let subscribed = if notify_ready {
+                        Some(
+                            inner
+                                .client
+                                .subscription_for_audience(&inner.audience)
+                                .map_err(|e| describe(&e))
+                                .and_then(|request| Subscription::open(&inner.server, &request)),
+                        )
+                    } else {
+                        None
+                    };
+                    (signs_in_here, notify_ready, has_unreconciled, subscribed)
                 };
                 if !self.is_live(vgen) {
                     return;
                 }
+                if !notify_ready {
+                    // Wait for the initial `PublishV3` to commit and issue `notify_key_gen >= 1`.
+                    sleep(AWAY_CHECK).await;
+                    continue;
+                }
                 let mut left = false;
-                match subscribed {
+                let mut key_rotated = false;
+                let mut ever_opened = false;
+                match subscribed.expect("notify_ready implies subscribed is Some") {
                     Ok(mut subscription) => {
                         *self.ws_close.borrow_mut() = Some(subscription.close_handle());
                         let _clear_ws = scopeguard::guard((), |()| {
@@ -692,21 +830,25 @@ impl<V: VaultStore> Engine<V> {
                             match next.await {
                                 _ if !self.is_live(vgen) => return,
                                 Either::Left((Event::Open, _)) => {
+                                    ever_opened = true;
                                     self.ui.live.set(true);
                                     retry = RESUBSCRIBE_MIN;
-                                    // R29-P1-1: `/notifications` fails closed behind Worker sign-in
-                                    // auth; reaching `Event::Open` on the same origin proves the
-                                    // browser holds a valid sign-in cookie (e.g. cross-tab login).
                                     if signs_in_here {
                                         self.on_origin_auth_proven_async(vgen).await;
                                         if !self.is_live(vgen) {
                                             return;
                                         }
                                     }
-                                    // What came while it was closed has no notification.
                                     self.wake();
                                 }
                                 Either::Left((Event::Notification(notification), _)) => {
+                                    if matches!(
+                                        notification.event,
+                                        Some(notify_v3::Event::NotifyKeyRotated(_))
+                                    ) {
+                                        key_rotated = true;
+                                        break;
+                                    }
                                     self.notified(notification).await
                                 }
                                 Either::Left((Event::Resync, _)) => self.wake(),
@@ -717,7 +859,6 @@ impl<V: VaultStore> Engine<V> {
                                     self.ui.live.set(false);
                                     return;
                                 }
-                                // Away: dropped, the subscription closes its socket.
                                 Either::Right(_) if !self.present() => {
                                     left = true;
                                     break;
@@ -738,6 +879,32 @@ impl<V: VaultStore> Engine<V> {
                 if self.ui.update_required.with_untracked(Option::is_some) {
                     return;
                 }
+                // On 401/immediate close or explicit `NotifyKeyRotated`, reconcile own manifest so
+                // any committed `pending_notify_key` is promoted before opening the new socket.
+                if (key_rotated || (!ever_opened && has_unreconciled_notify_key))
+                    && self.is_live(vgen)
+                {
+                    if let Ok(ReconcileOutcome::RotationRequired {
+                        server_cert_seq,
+                        needs_new_spk_generation,
+                        ..
+                    }) = self.reconcile_own_manifest_only(vgen).await
+                    {
+                        let _ = self
+                            .rotate_operational_key_for_reason(CertRotationReason::ServerAhead {
+                                server_cert_seq,
+                                force_new_generation: needs_new_spk_generation,
+                            })
+                            .await;
+                    }
+                    if !self.is_live(vgen) {
+                        return;
+                    }
+                    retry = RESUBSCRIBE_MIN;
+                    if key_rotated {
+                        continue;
+                    }
+                }
                 if left {
                     retry = RESUBSCRIBE_MIN;
                     continue;
@@ -751,14 +918,14 @@ impl<V: VaultStore> Engine<V> {
         });
     }
 
-    /// Fetch what sender-blind `notification` says arrived; if that fails, sync soon.
+    /// Fetch what sender-blind `notify.v3` notification says arrived; if that fails, sync soon.
     async fn notified(&self, notification: Notification) {
         let vgen = self.vault_gen();
         if !self.is_live(vgen) {
             return;
         }
         let fetched = match notification.event {
-            Some(notify::Event::Message(true)) => match self.receive_mailbox().await {
+            Some(notify_v3::Event::Message(true)) => match self.receive_mailbox().await {
                 Ok(affected_peers) => {
                     for peer in affected_peers {
                         if !self.is_live(vgen) {
@@ -776,16 +943,18 @@ impl<V: VaultStore> Engine<V> {
                 }
                 Err(e) => Err(e),
             },
-            Some(notify::Event::InitialMessage(true)) => match self.take_initial_messages().await {
-                Ok(true) => {
-                    if self.is_live(vgen) {
-                        self.wake();
+            Some(notify_v3::Event::InitialMessage(true)) => {
+                match self.take_initial_messages().await {
+                    Ok(true) => {
+                        if self.is_live(vgen) {
+                            self.wake();
+                        }
+                        Ok(())
                     }
-                    Ok(())
+                    Ok(false) => Ok(()),
+                    Err(e) => Err(e),
                 }
-                Ok(false) => Ok(()),
-                Err(e) => Err(e),
-            },
+            }
             _ => return,
         };
         if fetched.is_err() && self.is_live(vgen) {
@@ -810,86 +979,52 @@ impl<V: VaultStore> Engine<V> {
         self.wake();
     }
 
-    /// Query `GetServerInfo` verifying `server_id` against the client's locally derived expected
-    /// audience (never blindly trusting server-supplied audience strings), releasing `self.inner`
-    /// across the network RPC.
-    pub(super) async fn refresh_server_info(&self, force: bool) {
+    /// Query `GetServerInfoV3` verifying `server_id == normalize(expected_audience)` and
+    /// `protocol_version == 3`, releasing `self.inner` across the network RPC.
+    pub(super) async fn refresh_server_info(&self) {
         let vgen = self.vault_gen();
-        let (server, audience, probe_epoch) = {
-            let mut guard = self.lock_inner().await;
+        let (server, audience) = {
+            let guard = self.lock_inner().await;
             if !self.is_live(vgen) {
                 return;
             }
-            let Some(inner) = guard.as_mut() else {
+            let Some(inner) = guard.as_ref() else {
                 return;
             };
-            if !force && inner.server_pq != ServerPqStatus::Unknown {
-                return;
-            }
-            let probe_epoch = inner.bump_server_pq_epoch();
-            (inner.server.clone(), inner.audience.clone(), probe_epoch)
+            (inner.server.clone(), inner.audience.clone())
         };
-        let info_res = session::check_server_info_with(&Fetch::client(&server), &audience).await;
+        let info_res = session::check_server_info_v3_with(&Fetch::client(&server), &audience).await;
         if !self.is_live(vgen) {
             return;
         }
-        let mut guard = self.lock_inner().await;
-        if !self.is_live(vgen) {
-            return;
-        }
-        let Some(inner) = guard.as_mut() else {
-            return;
-        };
-        if inner.server_pq_epoch != probe_epoch {
-            // A newer `GetServerInfo` probe or authoritative publish/refill outcome already
-            // updated server capabilities while this probe was in flight: discard stale reply.
-            return;
-        }
-        let status = match info_res {
-            Ok(info) if info.pq_enabled => {
-                if !inner.client.clock().is_drift_exceeded() {
+        match info_res {
+            Ok(_) => {
+                let guard = self.lock_inner().await;
+                if let Some(inner) = guard.as_ref()
+                    && !inner.client.clock().is_drift_exceeded()
+                {
                     self.startup.clear_clock_skew_warned();
                 }
-                let suites = info
-                    .supported_suites
-                    .iter()
-                    .filter_map(|&s| u8::try_from(s).ok().and_then(PqSuite::from_u8))
-                    .collect();
-                ServerPqStatus::Enabled {
-                    suites,
-                    pq_ratchet: info.pq_ratchet_supported,
-                }
             }
-            Ok(_) => ServerPqStatus::Disabled,
-            Err(e) if should_require_update_for_rpc(ProtocolRpcScope::CoreV2, &e) => {
+            Err(e) if should_require_update_for_rpc(ProtocolRpcScope::CoreV3, &e) => {
                 self.require_update(describe(&e));
-                return;
             }
             Err(e) if e.kind() == ErrorKind::DowngradeDetected => {
                 self.ui.log(format!(
-                    "server identity mismatch for {}: possible relay impersonation",
-                    inner.audience
+                    "server identity or protocol version mismatch for {audience}: possible relay impersonation or downgrade"
                 ));
                 self.ui.notify(format!(
-                    "Server identity mismatch for {} — refusing to trust server PQ metadata.",
-                    inner.audience
+                    "Server identity or protocol version mismatch for {audience}."
                 ));
-                ServerPqStatus::AudienceMismatch
             }
-            Err(_) => return,
-        };
-        if inner.server_pq != status {
-            inner.server_pq = status;
-            if self.is_live(vgen) {
-                self.ui.me.set(Some(inner.me()));
-            }
+            Err(_) => {}
         }
     }
 
-    /// One round: recover unsaved state, promote waiting uploads after cross-tab sign-in, refresh
-    /// server info, push farewells, flush revocations, take initial messages, publish/refill
-    /// prekeys, flush write-token grants, receive the unified mailbox, and flush per-peer
-    /// outboxes. Returns whether anything happened.
+    /// One round: recover unsaved state, promote waiting uploads after cross-tab sign-in, check
+    /// server info, push farewells, flush revocations, take initial messages, renew operational
+    /// signing cert at day 50 / publish or refill prekeys, flush write-token grants, receive the
+    /// unified mailbox, and flush per-peer outboxes. Returns whether anything happened.
     pub(super) async fn sync(self: &Rc<Self>) -> bool {
         let vgen = self.vault_gen();
         if !self.is_live(vgen) {
@@ -912,9 +1047,6 @@ impl<V: VaultStore> Engine<V> {
         if !self.is_live(vgen) {
             return false;
         }
-        // R37-P3-3: Retry any stream/fetch download receipts deferred on transient `all_kept` or
-        // IDB errors so closing the player immediately after receiving the final server chunk
-        // still verifies chunk completeness and queues the peer receipt before peer flushes below.
         for (dl_peer, dl_index, dl_clock, dl_conv_gen, verify_fetching, allow_fallback) in
             self.media.pending_download_receipts()
         {
@@ -967,10 +1099,6 @@ impl<V: VaultStore> Engine<V> {
         if !self.is_live(vgen) {
             return false;
         }
-        // R29-P1-1: When one or more same-origin channels are latched on sign-in (peer outboxes,
-        // prekey publish, farewells, or waiting uploads), check read-only `GET /auth` so cross-tab
-        // sign-in unlatches every channel in this `sync()` pass even when all outbound RPCs are
-        // paused and `/notifications` is already open or unavailable.
         if self.startup.can_sign_in_here() && self.has_latched_sign_in_wait() {
             if let Ok(Some(_)) = self.check_signed_in().await {
                 if !self.is_live(vgen) {
@@ -985,11 +1113,6 @@ impl<V: VaultStore> Engine<V> {
                 return false;
             }
         }
-        // R28-P2-2 + R31-P2-1: Promote `UPLOAD_STATE_WAITING` uploads once cross-tab sign-in is
-        // proven by an authenticated RPC (or `GET /auth` above), and ONLY when no sign-in wait
-        // remains latched (`!waiting_uploads_wait_sign_in`), so transient offline/IDB failures
-        // during signed-out interactive Resume never send redundant 403s or rewrite post-reload
-        // waiting cards before sign-in succeeds.
         if self.uploads.start_waiting_needed()
             && !self.uploads.waiting_uploads_wait_sign_in()
             && crate::util::monotonic_now_ms() >= self.uploads.start_waiting_backoff_until_ms()
@@ -999,7 +1122,7 @@ impl<V: VaultStore> Engine<V> {
                 return false;
             }
         }
-        self.refresh_server_info(false).await;
+        self.refresh_server_info().await;
         if !self.is_live(vgen) {
             return false;
         }
@@ -1031,10 +1154,25 @@ impl<V: VaultStore> Engine<V> {
         if !self.is_live(vgen) {
             return false;
         }
-        // R8-P2-6: Always run `publish_with_rotation_gate(false, inbox_drained_all)` even when
-        // `ListInitialMessages` failed (`inbox_drained_all == false`) so mandatory day-25 manifest
-        // renewal / unreconciled publish recovery can still renew in place while scheduled SPK
-        // rotation stays deferred and `failure` remains preserved.
+        // Silent background operational signing key renewal at day 50 (or pending-cert reconciliation),
+        // coalesced with manual clicks via `cert_rotation_lock`.
+        let needs_silent_cert_renewal = !self.startup.is_publish_paused() && {
+            let guard = self.lock_inner().await;
+            self.is_live(vgen)
+                && guard.as_ref().is_some_and(|inner| {
+                    inner.client.has_pending_cert() || inner.client.needs_cert_renewal()
+                })
+        };
+        if needs_silent_cert_renewal {
+            if let Err(e) = self.rotate_operational_key(false, false).await {
+                failure.get_or_insert(e);
+            } else {
+                active = true;
+            }
+        }
+        if !self.is_live(vgen) {
+            return false;
+        }
         if let Err(e) = self
             .publish_with_rotation_gate(false, inbox_drained_all)
             .await
@@ -1084,8 +1222,6 @@ impl<V: VaultStore> Engine<V> {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            // R8-12: Drive greeting retries concurrently with mailbox receive and unrelated peer
-            // flushes so one stalled `SendInitialV2` never blocks traffic for established chats.
             use futures_util::stream::StreamExt as _;
             const NATIVE_FLUSH_CONCURRENCY: usize = 4;
             let greetings_fut = self.retry_pending_greetings();
@@ -1154,8 +1290,7 @@ impl<V: VaultStore> Engine<V> {
         active
     }
 
-    /// Schedule a single-flight detached farewell drainer on `wasm32` so a stalled farewell
-    /// `PushV2` never blocks periodic mailbox polling for unrelated chats.
+    /// Schedule a single-flight detached farewell drainer on `wasm32`.
     #[cfg(target_arch = "wasm32")]
     fn kick_farewells(&self, vgen: u64) {
         if !self.is_live(vgen) || !self.queue.try_begin_farewells_drain() {
@@ -1195,9 +1330,7 @@ impl<V: VaultStore> Engine<V> {
         });
     }
 
-    /// Schedule independent per-peer single-flight greeting retry workers on `wasm32` so a stalled
-    /// `SendInitialV2` for one peer never blocks periodic mailbox polling or greeting retries for
-    /// unrelated peers (`R6-8`, `R7-11`).
+    /// Schedule independent per-peer single-flight greeting retry workers on `wasm32`.
     #[cfg(target_arch = "wasm32")]
     async fn kick_pending_greetings(&self, vgen: u64) {
         if !self.is_live(vgen) {
@@ -1215,7 +1348,7 @@ impl<V: VaultStore> Engine<V> {
     }
 
     #[cfg(target_arch = "wasm32")]
-    fn schedule_peer_greeting_retry(&self, vgen: u64, peer: PublicKey) {
+    fn schedule_peer_greeting_retry(&self, vgen: u64, peer: AccountId) {
         if !self.is_live(vgen) || !self.queue.try_begin_bg_greeting(peer) {
             return;
         }
@@ -1263,95 +1396,92 @@ impl<V: VaultStore> Engine<V> {
         });
     }
 
-    /// Retry failed writes, join initials left on disk, and replay eligible deferred envelopes.
+    /// Retry failed writes, join carried/deferred initials outside `self.inner`, and replay
+    /// eligible deferred envelopes.
     pub(super) async fn recover_local_changes(&self) -> Result<bool, String> {
         let vgen = self.vault_gen();
-        let mut guard = self.lock_inner().await;
-        if !self.is_live(vgen) {
-            return Ok(false);
-        }
-        let Some(inner) = guard.as_mut() else {
-            return Ok(false);
-        };
-        if inner.needs_save() {
-            inner.save(&[]).await.map_err(|e| describe(&e))?;
-        }
-        if !self.is_live(vgen) {
-            return Ok(false);
-        }
-        let late = std::mem::take(&mut inner.saved_late);
-        if std::mem::take(&mut inner.contacts_dirty_late) || !late.is_empty() {
-            self.ui.me.set(Some(inner.me()));
-            if let Some(open) = self.ui.open.get_untracked()
-                && late.contains(&open)
-            {
-                self.reconcile_open_chat_read(inner, &open, true).await;
+        let pending = {
+            let mut guard = self.lock_inner().await;
+            if !self.is_live(vgen) {
+                return Ok(false);
+            }
+            let Some(inner) = guard.as_mut() else {
+                return Ok(false);
+            };
+            if inner.needs_save() {
+                inner.save(&[]).await.map_err(|e| describe(&e))?;
             }
             if !self.is_live(vgen) {
                 return Ok(false);
             }
-            self.refresh_contacts(inner);
-        }
-        let mut grant_peers: BTreeSet<PublicKey> = BTreeSet::new();
-        let mut upgrades: BTreeMap<PublicKey, u64> = BTreeMap::new();
-        if let Some((replayed_upgrades, replayed_grants)) =
-            self.replay_deferred_initials(inner).await?
-        {
-            upgrades.extend(replayed_upgrades);
-            grant_peers.extend(replayed_grants);
-        }
+            let late = std::mem::take(&mut inner.saved_late);
+            if std::mem::take(&mut inner.contacts_dirty_late) || !late.is_empty() {
+                self.refresh_me(inner);
+                if let Some(open) = self.ui.open.get_untracked()
+                    && late.contains(&open)
+                {
+                    self.reconcile_open_chat_read(inner, &open, true).await;
+                }
+                if !self.is_live(vgen) {
+                    return Ok(false);
+                }
+                self.refresh_contacts(inner);
+            }
+            inner
+                .contacts
+                .iter()
+                .filter(|c| c.deferred_carried < c.state.pending_carried_initials.len())
+                .map(|c| c.peer)
+                .collect::<Vec<_>>()
+        };
+
+        let mut grant_peers: BTreeSet<AccountId> = BTreeSet::new();
+        grant_peers.extend(self.replay_deferred_initials(vgen).await?);
         if !self.is_live(vgen) {
             return Ok(false);
         }
-        let pending: Vec<_> = inner
-            .contacts
-            .iter()
-            .filter(|c| {
-                c.deferred_carried < c.state.pending_carried_initials.len()
-                    && !c.is_new_quarantined()
-            })
-            .map(|c| c.peer)
-            .collect();
         for peer in &pending {
             if !self.is_live(vgen) {
                 return Ok(false);
             }
-            let join = self.join_carried(inner, peer).await?;
-            if let Some(conv_gen) = join.recommend_upgrade {
-                upgrades.insert(*peer, conv_gen);
-            }
+            let join = self.join_carried(vgen, peer).await?;
             grant_peers.extend(join.grant_peers);
         }
         if !self.is_live(vgen) {
             return Ok(false);
         }
-        // Preserve undecryptable buffered envelopes here because `recover_local_changes` runs
-        // BEFORE `take_initial_messages` in `sync()`: a rekeyed ciphertext whose inbox initial has
-        // not been fetched yet must survive until the subsequent inbox pull joins it.
-        let (replayed_peers, replay_upgrades, replay_grants) = self
-            .replay_deferred_envelopes(inner, None, None, None)
+        let (replayed_peers, replay_grants) = self
+            .replay_deferred_envelopes(vgen, None, None, None)
             .await?;
-        upgrades.extend(replay_upgrades);
         grant_peers.extend(replay_grants);
         let recovered = !pending.is_empty() || !replayed_peers.is_empty();
-        drop(guard);
         for peer in grant_peers {
             if !self.is_live(vgen) {
                 return Ok(false);
             }
             let _ = self.flush_pending_grants_for_peer(&peer).await;
         }
-        for (peer, conv_gen) in upgrades {
-            if !self.is_live(vgen) {
-                return Ok(false);
-            }
-            let _ = self.upgrade_to_pq_auto(peer, conv_gen).await;
-        }
         Ok(recovered)
     }
 
-    /// Push the messages telling peers that their chats were deleted here, see
-    /// [`delete`](Self::delete), releasing `self.inner` across each `PushV2` network RPC.
+    /// Helper invoked after `accept_for_gen` to replay any deferred envelopes for `only_peer`
+    /// without holding `self.inner` across sender-cert verification RPCs.
+    pub(super) async fn replay_deferred_envelopes_for_peer(
+        &self,
+        vgen: u64,
+        only_peer: Option<&AccountId>,
+    ) -> BTreeSet<AccountId> {
+        match self
+            .replay_deferred_envelopes(vgen, only_peer, None, None)
+            .await
+        {
+            Ok((_, grants)) => grants,
+            Err(_) => BTreeSet::new(),
+        }
+    }
+
+    /// Push the messages telling peers that their chats were deleted here, releasing `self.inner`
+    /// across each `PushV3` network RPC.
     pub(super) async fn say_farewells(&self) -> Result<(), String> {
         let vgen = self.vault_gen();
         loop {
@@ -1369,33 +1499,18 @@ impl<V: VaultStore> Engine<V> {
                 let Some(farewell) = inner.state.farewells.first().cloned() else {
                     return Ok(());
                 };
-                let Some(mut v2_req) = farewell_push_v2_request(&farewell) else {
+                let Some(v3_req) = farewell_push_v3_request(&farewell) else {
                     inner.state.farewells.remove(0);
                     inner.save_state().await.map_err(|e| describe(&e))?;
                     continue;
                 };
-                // R15-P2-1 + R16-P2-4: Never transmit a carried classical v1 initial message inside
-                // a farewell (including persisted `fallback_farewells`) once `strict_pq` is active,
-                // or once ordinary local PQ is enabled without an explicit classical exception
-                // recorded on the farewell.
-                if v2_req
-                    .initial_message
-                    .as_ref()
-                    .is_some_and(|w| w.version < 2)
-                    && (inner.client.pq_config().strict_pq
-                        || (inner.local_pq_enabled() && !farewell.allow_classical_initial))
-                {
-                    v2_req.initial_message = None;
-                }
                 let signs_in_here = same_server(&inner.server, &origin());
-                (inner.server.clone(), signs_in_here, farewell, v2_req)
+                (inner.server.clone(), signs_in_here, farewell, v3_req)
             };
-            let (server, signs_in_here, farewell, v2_req) = next;
-            // R24-P1-1: Suppress the global `REFUSED` sign-in hook so a background/stale farewell
-            // 403 cannot hijack an unrelated active `start_chat` or a newly unlocked vault.
+            let (server, signs_in_here, farewell, v3_req) = next;
             let auth_epoch = self.startup.origin_auth_epoch();
             let pushed: session::Result<()> = Fetch::client_without_refused_hook(&server)
-                .push_v2(v2_req)
+                .push_v3(v3_req)
                 .await
                 .map(|_| ())
                 .map_err(session::Error::from);
@@ -1404,11 +1519,7 @@ impl<V: VaultStore> Engine<V> {
             }
             let auth_proven = match pushed {
                 Ok(()) => signs_in_here,
-                // Pushing takes a sign-in: they wait for it, without failing the round.
                 Err(e) if e.kind() == ErrorKind::SignInRequired && signs_in_here => {
-                    // R36-P3-2 + R37-P3-1: If same-origin sign-in succeeded while this pre-cookie
-                    // farewell was in flight (or while awaiting `lock_inner()`), retry immediately
-                    // instead of re-latching sign-in wait or re-opening `Dialog::SignIn`.
                     if self.startup.origin_auth_epoch() != auth_epoch {
                         continue;
                     }
@@ -1424,7 +1535,7 @@ impl<V: VaultStore> Engine<V> {
                                     .state
                                     .farewells
                                     .iter()
-                                    .any(|f| f.push_v2 == farewell.push_v2)
+                                    .any(|f| f.push_v3 == farewell.push_v3)
                             })
                     };
                     if still_queued && self.is_live(vgen) {
@@ -1436,7 +1547,6 @@ impl<V: VaultStore> Engine<V> {
                     }
                     return Ok(());
                 }
-                // Refused for good (including WriteTokenRejected when peer already deleted/revoked).
                 Err(e)
                     if e.is_server_refusal()
                         && matches!(
@@ -1460,7 +1570,7 @@ impl<V: VaultStore> Engine<V> {
                     {
                         self.on_origin_auth_proven_async(vgen).await;
                     }
-                    self.check_protocol_error(ProtocolRpcScope::CoreV2, &e);
+                    self.check_protocol_error(ProtocolRpcScope::CoreV3, &e);
                     return Err(describe(&e));
                 }
             };
@@ -1478,7 +1588,7 @@ impl<V: VaultStore> Engine<V> {
                 .state
                 .farewells
                 .iter()
-                .position(|f| f.push_v2 == farewell.push_v2)
+                .position(|f| f.push_v3 == farewell.push_v3)
             {
                 inner.state.farewells.remove(pos);
                 inner.save_state().await.map_err(|e| describe(&e))?;
@@ -1487,11 +1597,8 @@ impl<V: VaultStore> Engine<V> {
     }
 }
 
-/// Window (28 days, matching the shipped 30-day server inbox retention and strictly shorter than
-/// the server's 35-day `acked_initial_messages` delivery-tombstone TTL with a 7-day margin)
-/// during which a sender may retry an `UNCERTAIN` greeting or probe a `CONFIRMED` greeting after
-/// two peer SPK rotations (`manifest.generation >= target_generation + 2`) and auto-reclaim on
-/// `StaleVersion` without risking resurrecting a declined chat request after tombstones expire.
+/// Window (28 days) during which a sender may retry an `UNCERTAIN` greeting or probe a
+/// `CONFIRMED` greeting after two peer SPK rotations (`manifest.generation >= target_generation + 2`).
 pub(super) const GREETING_AUTO_RECLAIM_WINDOW_MS: u64 = 28 * 24 * 60 * 60 * 1000;
 
 /// Whether a `CONFIRMED` greeting is eligible for a post-2-rotation SPK-eviction probe.
@@ -1503,167 +1610,53 @@ pub(super) fn confirmed_greeting_probe_eligible(state: &ContactState, now_ms: u6
         && now_ms.saturating_sub(state.greeting_sent_at) <= GREETING_AUTO_RECLAIM_WINDOW_MS
 }
 
-/// Whether an `UNCERTAIN` greeting is still within the server's delivery-tombstone TTL window and
-/// therefore safe to retry and auto-reclaim on `StaleVersion`.
+/// Whether an `UNCERTAIN` greeting is still within the server's delivery-tombstone TTL window.
 pub(super) fn uncertain_greeting_reclaim_eligible(state: &ContactState, now_ms: u64) -> bool {
     !state.provisional
         && state.greeting_sent_at > 0
         && now_ms.saturating_sub(state.greeting_sent_at) <= GREETING_AUTO_RECLAIM_WINDOW_MS
 }
 
-/// Verified peer manifest summary returned by [`Engine::probe_confirmed_greeting_spk_rotated`]
-/// (`R20-P1-7`) so callers persist the peer's manifest pin monotonically before deciding whether
-/// to probe or reclaim a session.
+/// Verified peer manifest summary returned by [`Engine::probe_confirmed_greeting_spk_rotated`].
 pub(super) struct SpkRotationProbe {
     pub(super) rotated: bool,
-    pub(super) manifest_seq: u64,
-    pub(super) manifest_digest: [u8; 32],
-    pub(super) pq_enabled: bool,
+    pub(super) updated_pin: PeerCertPin,
 }
 
 impl<V: VaultStore> Engine<V> {
-    /// Non-consuming read-only `GetManifest` probe checking whether `peer`'s current signed
-    /// manifest has rotated at least two generations past `target_generation` (evicting both
-    /// `signed_prekey` and `prev_signed_prekey` on the relay), returning the verified manifest
-    /// metadata (`R20-P1-7`) so callers pin PQ upgrades / detect rollbacks before any subsequent
-    /// reclaim or `ClaimBundle`.
+    /// Non-consuming read-only `GetManifestV3` probe checking whether `peer`'s current signed
+    /// manifest has rotated at least two generations past `target_generation`.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn probe_confirmed_greeting_spk_rotated(
         &self,
         server: &str,
         audience: &str,
-        peer: &PublicKey,
-        greeting_spk: &[u8],
+        peer_root_pk: &RootPublicKey,
+        existing_pin: Option<&PeerCertPin>,
+        greeting_spk_id: &[u8],
         target_generation: u64,
         clock: &session::ServerClock,
     ) -> Option<SpkRotationProbe> {
         if target_generation == 0 {
             return None;
         }
-        let resp = Fetch::client(server)
-            .get_manifest(GetManifestRequest {
-                identity_key: bytes::Bytes::copy_from_slice(peer),
-            })
-            .await
-            .ok()?;
-        let manifest = resp.manifest?;
-        let verified_id =
-            session::protocol::handshake_v2::verify_manifest(&manifest, audience).ok()?;
-        if verified_id != *peer {
-            return None;
-        }
-        let manifest_digest = session::protocol::handshake_v2::manifest_digest(&manifest).ok()?;
-        let (local_now, server_now) = clock.trusted_clock_pair().ok()?;
-        session::protocol::handshake_v2::check_manifest_window_bounded(
-            &manifest, local_now, server_now,
+        let verified = session::get_peer_manifest_v3_with(
+            &Fetch::client(server),
+            audience,
+            peer_root_pk,
+            existing_pin,
+            clock,
         )
+        .await
         .ok()?;
         Some(SpkRotationProbe {
-            rotated: manifest.signed_prekey.as_ref() != greeting_spk
-                && manifest.generation >= target_generation.saturating_add(2),
-            manifest_seq: manifest.manifest_seq,
-            manifest_digest,
-            pq_enabled: manifest.pq_enabled,
+            rotated: verified.manifest.spk_id.as_ref() != greeting_spk_id
+                && verified.manifest.generation >= target_generation.saturating_add(2),
+            updated_pin: verified.updated_pin,
         })
     }
 
-    /// Commit a verified [`SpkRotationProbe`] manifest monotonically onto `peer`'s `PeerPqState`
-    /// under `Engine::inner` (`R20-P1-7`), persisting immediately so a newer signed PQ-ON manifest
-    /// (or detected rollback/equivocation) is never lost before a `StaleVersion` reclaim.
-    /// Returns `false` if the vault generation tore down during `save_state()`.
-    pub(super) async fn apply_verified_probe_manifest(
-        &self,
-        vgen: u64,
-        inner: &mut Inner<V>,
-        peer: &PublicKey,
-        conversation_gen: u64,
-        probe: &SpkRotationProbe,
-    ) -> bool {
-        let Some(contact) = inner
-            .contacts
-            .iter_mut()
-            .find(|c| c.peer == *peer && c.state.conversation_gen == conversation_gen)
-        else {
-            return self.is_live(vgen);
-        };
-        let before_pq = contact.session.peer_pq_state().clone();
-        let before_alert = contact.state.security_alert;
-        let before_prompt = contact.state.classical_approval_needed;
-        let before_q_pinned = contact.state.quarantined_was_pq_pinned;
-        if probe.pq_enabled {
-            // R21-P2-5: An approved `ServerPqDisabled` classical fallback deliberately leaves a
-            // PQ-capable peer unpinned with `allow_classical_exception = true` (`pq.rs:1134`).
-            // Probing the peer's signed PQ-ON manifest must still pin `(seq, digest)` monotonically
-            // against rollback/equivocation without revoking that approved server-disabled
-            // fallback.
-            let was_server_pq_disabled_fallback = !before_pq.pq_pinned
-                && before_pq.peer_pq_capable
-                && before_pq.allow_classical_exception
-                && contact.is_classical_session();
-            let ppq = contact.session.peer_pq_state_mut();
-            if ppq
-                .check_and_pin_manifest(probe.manifest_seq, probe.manifest_digest)
-                .is_ok()
-            {
-                ppq.peer_pq_capable = true;
-                if !was_server_pq_disabled_fallback {
-                    ppq.pq_pinned = true;
-                    ppq.clear_classical_exception();
-                    contact.state.classical_approval_needed = CLASSICAL_APPROVAL_NONE;
-                    // R24-P3-1: Mirror `apply_observed_start_chat_manifests` (`R23-P2-5`): if the
-                    // contact became quarantined while `GetManifest` was in flight, escalate the
-                    // quarantined classical contact to a downgrade alert.
-                    if contact.state.quarantined {
-                        contact.state.quarantined_was_pq_pinned = true;
-                        contact.record_policy_error(ErrorKind::DowngradeDetected);
-                    }
-                }
-            } else {
-                contact.record_policy_error(ErrorKind::DowngradeDetected);
-            }
-        } else if !contact.state.quarantined
-            && !contact.session.peer_pq_state().downgrade_detected
-            && contact.state.security_alert != SECURITY_ALERT_DOWNGRADE
-        {
-            // R21-P2-2: Never clear `peer_pq_capable` via signed PQ-OFF while quarantined or under
-            // an active downgrade alarm (matching `settings.rs` and `outbox.rs`).
-            if contact
-                .session
-                .peer_pq_state_mut()
-                .commit_signed_pq_off_manifest(probe.manifest_seq, probe.manifest_digest)
-                .is_err()
-            {
-                contact.record_policy_error(ErrorKind::DowngradeDetected);
-            }
-        } else {
-            // R22-P2-6: Pin strictly newer verified signed PQ-OFF manifests monotonically directly
-            // onto `contact` (while keeping `peer_pq_capable` and `downgrade_detected` intact) so
-            // subsequent probes or upgrades never accept a rollback below `probe.manifest_seq`.
-            if contact
-                .session
-                .peer_pq_state_mut()
-                .check_and_pin_manifest(probe.manifest_seq, probe.manifest_digest)
-                .is_err()
-            {
-                contact.record_policy_error(ErrorKind::DowngradeDetected);
-            }
-        }
-        let changed = *contact.session.peer_pq_state() != before_pq
-            || contact.state.security_alert != before_alert
-            || contact.state.classical_approval_needed != before_prompt
-            || contact.state.quarantined_was_pq_pinned != before_q_pinned;
-        if changed {
-            if inner.save_state().await.is_err() {
-                inner.unsaved_state = true;
-            }
-            if !self.is_live(vgen) {
-                return false;
-            }
-            self.refresh_contacts(inner);
-        }
-        self.is_live(vgen)
-    }
-
-    async fn greeting_retry_candidates(&self, vgen: u64) -> Vec<PublicKey> {
+    async fn greeting_retry_candidates(&self, vgen: u64) -> Vec<AccountId> {
         let now_ms = now();
         let guard = self.lock_inner().await;
         if !self.is_live(vgen) {
@@ -1678,7 +1671,6 @@ impl<V: VaultStore> Engine<V> {
             .filter(|c| {
                 !c.state.provisional
                     && !c.state.request
-                    && !c.state.quarantined
                     && !c.session.is_known_by_peer()
                     && !c.session.has_pending_active_grant()
                     && ((c.state.greeting_delivery != GREETING_DELIVERY_CONFIRMED
@@ -1687,7 +1679,6 @@ impl<V: VaultStore> Engine<V> {
                                 || uncertain_greeting_reclaim_eligible(&c.state, now_ms))
                             && c.session.pending_initial_request().is_some())
                             || (c.session.needs_new_session()
-                                && c.state.classical_approval_needed == CLASSICAL_APPROVAL_NONE
                                 && c.state.security_alert == SECURITY_ALERT_NONE)))
                         || (c.state.greeting_delivery == GREETING_DELIVERY_CONFIRMED
                             && c.state.outbox.is_empty()
@@ -1699,11 +1690,7 @@ impl<V: VaultStore> Engine<V> {
             .collect()
     }
 
-    /// Lock-free retry of unconfirmed initial greetings (`SendInitialV2`) for outbound chats whose
-    /// initial request failed before reaching the server (even when their outbox is empty), plus
-    /// backoff-throttled post-2-rotation SPK-eviction probes for empty-outbox `CONFIRMED` greetings
-    /// that have not yet been verified delivered or answered. Runs eligible peers with bounded
-    /// concurrency under their own `peer_flush_lock` so one stalled greeting never blocks others.
+    /// Lock-free retry of unconfirmed initial greetings (`SendInitialV3`).
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) async fn retry_pending_greetings(&self) -> Result<bool, String> {
         use futures_util::stream::StreamExt as _;
@@ -1744,7 +1731,7 @@ impl<V: VaultStore> Engine<V> {
     async fn retry_pending_greeting_for_peer(
         &self,
         vgen: u64,
-        peer: PublicKey,
+        peer: AccountId,
     ) -> Result<bool, String> {
         if !self.is_live(vgen) || self.queue.waits_for_sign_in(&peer) {
             return Ok(false);
@@ -1760,18 +1747,21 @@ impl<V: VaultStore> Engine<V> {
             enum GreetingRetryAction {
                 Skip,
                 ReclaimRetired,
-                Send {
-                    server: String,
-                    signs_in_here: bool,
-                    conversation_gen: u64,
-                    session_id: Option<[u8; 32]>,
-                    req: Box<session::protocol::handshake_v2::SendInitialV2Request>,
-                    promoted_from_unsent: bool,
-                    was_confirmed_probe: bool,
-                    target_generation: u64,
-                    audience: String,
-                    clock: session::ServerClock,
-                },
+                Send(Box<GreetingRetrySend>),
+            }
+            struct GreetingRetrySend {
+                server: String,
+                signs_in_here: bool,
+                conversation_gen: u64,
+                session_id: Option<[u8; HANDSHAKE_ID_LENGTH]>,
+                peer_root_pk: RootPublicKey,
+                existing_pin: Option<PeerCertPin>,
+                req: SendInitialV3Request,
+                promoted_from_unsent: bool,
+                was_confirmed_probe: bool,
+                target_generation: u64,
+                audience: String,
+                clock: session::ServerClock,
             }
             let action = {
                 let mut guard = self.lock_inner().await;
@@ -1786,7 +1776,6 @@ impl<V: VaultStore> Engine<V> {
                 };
                 if contact.state.provisional
                     || contact.state.request
-                    || contact.state.quarantined
                     || contact.session.is_known_by_peer()
                     || contact.session.has_pending_active_grant()
                 {
@@ -1797,69 +1786,40 @@ impl<V: VaultStore> Engine<V> {
                         && confirmed_greeting_probe_eligible(&contact.state, now())
                         && !self.queue.is_confirmed_probe_backed_off(&peer)
                         && let Some(req) = contact.session.pending_initial_request()
-                        && (req.message.as_ref().is_some_and(|m| m.version >= 2)
-                            || !super::classical_policy_blocked(
-                                inner.client.pq_config().strict_pq,
-                                inner.local_pq_enabled(),
-                                contact.session.peer_pq_state(),
-                            ))
                     {
-                        GreetingRetryAction::Send {
+                        GreetingRetryAction::Send(Box::new(GreetingRetrySend {
                             server: inner.server.clone(),
                             signs_in_here: same_server(&inner.server, &origin()),
                             conversation_gen: contact.state.conversation_gen,
-                            session_id: contact.session.active_id().copied(),
-                            req: Box::new(req),
+                            session_id: contact.session.active_handshake_id().copied(),
+                            peer_root_pk: contact.root_pk,
+                            existing_pin: inner.client.peer_pin(&peer).cloned(),
+                            req,
                             promoted_from_unsent: false,
                             was_confirmed_probe: true,
                             target_generation: contact.state.greeting_target_generation,
                             audience: inner.audience.clone(),
                             clock: inner.client.clock().clone(),
-                        }
+                        }))
                     } else {
                         GreetingRetryAction::Skip
                     }
                 } else if self.queue.is_approval_backed_off(&peer) {
                     GreetingRetryAction::Skip
                 } else if contact.session.needs_new_session() {
-                    if contact.state.classical_approval_needed == CLASSICAL_APPROVAL_NONE
-                        && contact.state.security_alert == SECURITY_ALERT_NONE
-                    {
+                    if contact.state.security_alert == SECURITY_ALERT_NONE {
                         GreetingRetryAction::ReclaimRetired
                     } else {
                         GreetingRetryAction::Skip
                     }
                 } else if let Some(req) = contact.session.pending_initial_request() {
                     let conversation_gen = contact.state.conversation_gen;
-                    let session_id = contact.session.active_id().copied();
+                    let session_id = contact.session.active_handshake_id().copied();
+                    let peer_root_pk = contact.root_pk;
+                    let existing_pin = inner.client.peer_pin(&peer).cloned();
                     let promoted_from_unsent =
                         contact.state.greeting_delivery == GREETING_DELIVERY_UNSENT;
-                    let req_is_pq = req.message.as_ref().is_some_and(|m| m.version >= 2);
-                    let strict_pq = inner.client.pq_config().strict_pq;
-                    let local_pq = inner.local_pq_enabled();
-                    let blocked_by_pq_policy = !req_is_pq
-                        && super::classical_policy_blocked(
-                            strict_pq,
-                            local_pq,
-                            contact.session.peer_pq_state(),
-                        );
-                    if blocked_by_pq_policy {
-                        // R13-P1-2: Never first transmit or retry a classical greeting once
-                        // `strict_pq` (or local PQ without a classical exception) is enabled.
-                        if strict_pq && contact.state.security_alert != SECURITY_ALERT_PQ_REQUIRED {
-                            if let Some(c) = inner.contact(&peer) {
-                                c.state.security_alert = SECURITY_ALERT_PQ_REQUIRED;
-                            }
-                            if inner.save_state().await.is_err() {
-                                inner.unsaved_state = true;
-                            }
-                            if !self.is_live(vgen) {
-                                return Ok(false);
-                            }
-                            self.refresh_contacts(inner);
-                        }
-                        GreetingRetryAction::Skip
-                    } else if !promoted_from_unsent
+                    if !promoted_from_unsent
                         && !uncertain_greeting_reclaim_eligible(&contact.state, now())
                     {
                         GreetingRetryAction::Skip
@@ -1880,18 +1840,20 @@ impl<V: VaultStore> Engine<V> {
                                 return Ok(false);
                             }
                         }
-                        GreetingRetryAction::Send {
+                        GreetingRetryAction::Send(Box::new(GreetingRetrySend {
                             server: inner.server.clone(),
                             signs_in_here: same_server(&inner.server, &origin()),
                             conversation_gen,
                             session_id,
-                            req: Box::new(req),
+                            peer_root_pk,
+                            existing_pin,
+                            req,
                             promoted_from_unsent,
                             was_confirmed_probe: false,
                             target_generation: 0,
                             audience: inner.audience.clone(),
                             clock: inner.client.clock().clone(),
-                        }
+                        }))
                     }
                 } else {
                     GreetingRetryAction::Skip
@@ -1902,6 +1864,8 @@ impl<V: VaultStore> Engine<V> {
                 signs_in_here,
                 conversation_gen,
                 session_id,
+                peer_root_pk,
+                existing_pin,
                 req,
                 promoted_from_unsent,
                 was_confirmed_probe,
@@ -1939,42 +1903,50 @@ impl<V: VaultStore> Engine<V> {
                         None => Ok(retried_any),
                     };
                 }
-                GreetingRetryAction::Send {
-                    server,
-                    signs_in_here,
-                    conversation_gen,
-                    session_id,
-                    req,
-                    promoted_from_unsent,
-                    was_confirmed_probe,
-                    target_generation,
-                    audience,
-                    clock,
-                } => (
-                    server,
-                    signs_in_here,
-                    conversation_gen,
-                    session_id,
-                    *req,
-                    promoted_from_unsent,
-                    was_confirmed_probe,
-                    target_generation,
-                    audience,
-                    clock,
-                ),
+                GreetingRetryAction::Send(boxed) => {
+                    let GreetingRetrySend {
+                        server,
+                        signs_in_here,
+                        conversation_gen,
+                        session_id,
+                        peer_root_pk,
+                        existing_pin,
+                        req,
+                        promoted_from_unsent,
+                        was_confirmed_probe,
+                        target_generation,
+                        audience,
+                        clock,
+                    } = *boxed;
+                    (
+                        server,
+                        signs_in_here,
+                        conversation_gen,
+                        session_id,
+                        peer_root_pk,
+                        existing_pin,
+                        req,
+                        promoted_from_unsent,
+                        was_confirmed_probe,
+                        target_generation,
+                        audience,
+                        clock,
+                    )
+                }
             };
             if was_confirmed_probe {
-                let greeting_spk = req
+                let greeting_spk_id = req
                     .message
                     .as_ref()
-                    .map(|m| m.signed_prekey.as_ref())
+                    .map(|m| m.spk_id.as_ref())
                     .unwrap_or(&[]);
                 let probe = self
                     .probe_confirmed_greeting_spk_rotated(
                         &server,
                         &audience,
-                        &peer,
-                        greeting_spk,
+                        &peer_root_pk,
+                        existing_pin.as_ref(),
+                        greeting_spk_id,
                         target_generation,
                         &clock,
                     )
@@ -1982,8 +1954,6 @@ impl<V: VaultStore> Engine<V> {
                 if !self.is_live(vgen) {
                     return Ok(false);
                 }
-                // R20-P1-7: Commit any verified manifest learned from the SPK-rotation probe
-                // BEFORE deciding whether to send `SendInitialV2` or reclaim on `StaleVersion`.
                 let still_eligible = {
                     let mut guard = self.lock_inner().await;
                     if !self.is_live(vgen) {
@@ -1991,26 +1961,21 @@ impl<V: VaultStore> Engine<V> {
                     }
                     if let Some(ref probe) = probe
                         && let Some(inner) = guard.as_mut()
-                        && !self
-                            .apply_verified_probe_manifest(
-                                vgen,
-                                inner,
-                                &peer,
-                                conversation_gen,
-                                probe,
-                            )
-                            .await
+                        && inner
+                            .client
+                            .upsert_peer_pin(probe.updated_pin.clone())
+                            .is_ok()
                     {
-                        return Ok(false);
+                        let _ = inner.save_state().await;
+                        if !self.is_live(vgen) {
+                            return Ok(false);
+                        }
+                        self.refresh_contacts(inner);
                     }
                     if !probe.is_some_and(|p| p.rotated) {
                         false
                     } else {
-                        let outgoing_is_pq_check =
-                            req.message.as_ref().is_some_and(|m| m.version >= 2);
                         guard.as_ref().is_some_and(|inner| {
-                            let strict_pq = inner.client.pq_config().strict_pq;
-                            let local_pq = inner.local_pq_enabled();
                             inner
                                 .contacts
                                 .iter()
@@ -2018,18 +1983,11 @@ impl<V: VaultStore> Engine<V> {
                                 .is_some_and(|c| {
                                     !c.state.provisional
                                         && !c.state.request
-                                        && !c.state.quarantined
                                         && c.state.conversation_gen == conversation_gen
                                         && !c.session.needs_new_session()
-                                        && c.session.active_id() == session_id.as_ref()
+                                        && c.session.active_handshake_id() == session_id.as_ref()
                                         && !c.session.is_known_by_peer()
                                         && !c.session.has_pending_active_grant()
-                                        && (outgoing_is_pq_check
-                                            || !super::classical_policy_blocked(
-                                                strict_pq,
-                                                local_pq,
-                                                c.session.peer_pq_state(),
-                                            ))
                                         && confirmed_greeting_probe_eligible(&c.state, now())
                                 })
                         })
@@ -2040,12 +1998,9 @@ impl<V: VaultStore> Engine<V> {
                     return Ok(false);
                 }
             }
-            let outgoing_is_pq = req.message.as_ref().is_some_and(|m| m.version >= 2);
-            // R20-P2-9: Use `client_without_refused_hook` so a stale background greeting 403 for a
-            // superseded or replaced chat never fires the global sign-in refusal hook.
             let auth_epoch = self.startup.origin_auth_epoch();
             let send_res: session::Result<()> = Fetch::client_without_refused_hook(&server)
-                .send_initial_v2(req)
+                .send_initial_v3(req)
                 .await
                 .map(|_| ())
                 .map_err(session::Error::from);
@@ -2061,9 +2016,6 @@ impl<V: VaultStore> Engine<V> {
                 let Some(inner) = guard.as_mut() else {
                     return Ok(false);
                 };
-                // Revalidate exact conversation generation, active session, AND that the peer has
-                // still never demonstrated knowledge of this session so a late `StaleVersion`
-                // after an inbound reply can never retire a now-working session.
                 let matches_session =
                     inner
                         .contacts
@@ -2072,7 +2024,7 @@ impl<V: VaultStore> Engine<V> {
                         .is_some_and(|c| {
                             c.state.conversation_gen == conversation_gen
                                 && !c.session.needs_new_session()
-                                && c.session.active_id() == session_id.as_ref()
+                                && c.session.active_handshake_id() == session_id.as_ref()
                                 && !c.session.is_known_by_peer()
                         });
                 if signs_in_here
@@ -2086,9 +2038,6 @@ impl<V: VaultStore> Engine<V> {
                 match send_res {
                     Ok(()) if matches_session => {
                         if was_confirmed_probe {
-                            // Server confirmed our post-2-rotation probe (`Added { inserted: false }`
-                            // via live row or `acked_initial_messages` tombstone): mark verified so
-                            // we never re-probe this delivered/declined greeting again.
                             if let Some(c) = inner.contact(&peer)
                                 && !c.state.greeting_delivery_verified
                             {
@@ -2129,11 +2078,6 @@ impl<V: VaultStore> Engine<V> {
                                     && uncertain_greeting_reclaim_eligible(&c.state, now()))
                         });
                         if allow_reclaim {
-                            // Recipient retired the signed prekey generation targeted by this
-                            // cached greeting while still inside the delivery-tombstone window:
-                            // clear `dispatched` on sealed items belonging strictly to this
-                            // unreceived session (`R8-P1-3`), retire locally, and immediately claim
-                            // a fresh bundle while preserving queued messages.
                             match inner
                                 .retire_unreceived_session_on_stale_version(
                                     &peer,
@@ -2188,9 +2132,6 @@ impl<V: VaultStore> Engine<V> {
                                 }
                             }
                         }
-                        // R20-P2-9 + R36-P3-2: Gate peer sign-in wait + dialog strictly on
-                        // `matches_session` AND unchanged `origin_auth_epoch` so a stale pre-cookie
-                        // 403 never re-latches sign-in wait or re-opens `Dialog::SignIn`.
                         if e.kind() == ErrorKind::SignInRequired && signs_in_here && matches_session
                         {
                             if self.startup.origin_auth_epoch() != auth_epoch {
@@ -2202,13 +2143,13 @@ impl<V: VaultStore> Engine<V> {
                             }
                             self.refresh_contacts(inner);
                         } else if e.kind() == ErrorKind::SignInRequired && signs_in_here {
-                            // Superseded/deleted session: do not block the replacement chat.
+                            // Superseded/deleted session.
                         } else if was_confirmed_probe {
-                            self.check_send_initial_protocol_error(inner, outgoing_is_pq, &e);
+                            self.check_protocol_error(ProtocolRpcScope::CoreV3, &e);
                             self.queue.record_confirmed_probe_backoff(&peer);
                             self.refresh_contacts(inner);
                         } else {
-                            self.check_send_initial_protocol_error(inner, outgoing_is_pq, &e);
+                            self.check_protocol_error(ProtocolRpcScope::CoreV3, &e);
                             if e.is_server_refusal() {
                                 self.queue.record_approval_backoff(&peer);
                             }
@@ -2251,7 +2192,7 @@ impl<V: VaultStore> Engine<V> {
         }
     }
 
-    pub(super) async fn peers(&self) -> Vec<PublicKey> {
+    pub(super) async fn peers(&self) -> Vec<AccountId> {
         let inner = self.lock_inner().await;
         inner
             .iter()
@@ -2259,23 +2200,13 @@ impl<V: VaultStore> Engine<V> {
             .collect()
     }
 
-    /// Drain this identity's unified `mailbox.v2` queue with cross-peer stall isolation:
-    /// - Maps every contact's `inbound_token_hashes()` -> `peer` for O(1) dispatch.
-    /// - Active peers decrypt immediately; quarantined / deferred-suite / temporarily
-    ///   undecryptable envelopes buffer into `DeferredRecord.envelopes` (64/peer, 256 total,
-    ///   appending `contact.add_evicted()` on overflow in the same atomic transaction).
-    /// - Commits all history, outbox updates, `DeferredRecord`, and `Client::commit_mailbox_page`
-    ///   in ONE atomic `vault.save` transaction, then unconditionally advances the server ACK so
-    ///   no stalled/quarantined peer ever blocks other peers!
-    /// - After draining, joins carried/inbox initials and locally replays buffered envelopes with
-    ///   zero server re-fetch.
-    pub(super) async fn receive_mailbox(&self) -> Result<Vec<PublicKey>, String> {
+    /// Drain this identity's unified `mailbox.v3` queue with cross-peer stall isolation.
+    pub(super) async fn receive_mailbox(&self) -> Result<Vec<AccountId>, String> {
         let vgen = self.vault_gen();
-        let mut affected_peers: BTreeSet<PublicKey> = BTreeSet::new();
-        let mut upgrades: BTreeMap<PublicKey, u64> = BTreeMap::new();
-        let mut peers_needing_replay: BTreeSet<PublicKey> = BTreeSet::new();
+        let mut affected_peers: BTreeSet<AccountId> = BTreeSet::new();
+        let mut peers_needing_replay: BTreeSet<AccountId> = BTreeSet::new();
 
-        let _mailbox_guard = self.mailbox_lock.lock().await;
+        let mut mailbox_guard = Some(self.mailbox_lock.lock().await);
         if !self.is_live(vgen) {
             return Ok(Vec::new());
         }
@@ -2284,9 +2215,7 @@ impl<V: VaultStore> Engine<V> {
             if !self.is_live(vgen) {
                 return Ok(Vec::new());
             }
-            // Phase 1 under `self.inner`: sign `FetchSignedRequest` and release `self.inner`
-            // across the network RTT so UI actions and other peers never stall.
-            let (server, fetch_req, req_limit, piggybacked_ack, expected_cursor) = {
+            let (server, mut fetch_req, mut req_limit, mut piggybacked_ack, mut expected_cursor) = {
                 let guard = self.lock_inner().await;
                 if !self.is_live(vgen) {
                     return Ok(Vec::new());
@@ -2294,7 +2223,7 @@ impl<V: VaultStore> Engine<V> {
                 let Some(inner) = guard.as_ref() else {
                     break;
                 };
-                match inner.client.sign_fetch_mailbox_v2(&inner.audience, 100) {
+                match inner.client.sign_fetch_mailbox_v3(&inner.audience, 100, 0) {
                     Ok(req) => (
                         inner.server.clone(),
                         req.clone(),
@@ -2306,33 +2235,120 @@ impl<V: VaultStore> Engine<V> {
                         if e.kind() == ErrorKind::ClockSkew {
                             self.warn_clock_skew(inner.client.clock().offset_ms());
                         }
-                        self.check_protocol_error(ProtocolRpcScope::CoreV2, &e);
+                        self.check_protocol_error(ProtocolRpcScope::CoreV3, &e);
                         return Err(describe(&e));
                     }
                 }
             };
 
-            let raw_page: session::Result<_> = Fetch::client(&server)
-                .fetch_signed(fetch_req)
-                .await
-                .map_err(session::Error::from);
+            let mut resigned = false;
+            let mut renewed = false;
+            let raw_page: session::Result<_> = loop {
+                let res = Fetch::client(&server)
+                    .fetch_signed_v3(fetch_req.clone())
+                    .await
+                    .map_err(session::Error::from);
+                if !self.is_live(vgen) {
+                    return Ok(Vec::new());
+                }
+                match res {
+                    Err(e) if e.needs_resign() && !resigned => {
+                        resigned = true;
+                        match self.plan_cert_recovery_without_rotating(vgen, &e).await {
+                            Ok(CertRecoveryNeed::ResignReady) => {
+                                let guard = self.lock_inner().await;
+                                if !self.is_live(vgen) {
+                                    return Ok(Vec::new());
+                                }
+                                if let Some(inner) = guard.as_ref()
+                                    && let Ok(next_req) =
+                                        inner.client.resign_fetch_mailbox_v3(&fetch_req)
+                                {
+                                    fetch_req = next_req;
+                                    continue;
+                                }
+                            }
+                            Ok(CertRecoveryNeed::RotateThenRetry(reason)) => {
+                                drop(mailbox_guard.take());
+                                if self
+                                    .rotate_operational_key_for_reason(reason)
+                                    .await
+                                    .is_err()
+                                {
+                                    break Err(e);
+                                }
+                                if !self.is_live(vgen) {
+                                    return Ok(Vec::new());
+                                }
+                                mailbox_guard = Some(self.mailbox_lock.lock().await);
+                                let guard = self.lock_inner().await;
+                                if !self.is_live(vgen) {
+                                    return Ok(Vec::new());
+                                }
+                                if let Some(inner) = guard.as_ref()
+                                    && let Ok(next_req) =
+                                        inner.client.sign_fetch_mailbox_v3(&inner.audience, 100, 0)
+                                {
+                                    req_limit = next_req.limit;
+                                    piggybacked_ack = next_req.ack_up_to_sequence;
+                                    expected_cursor = inner.client.mailbox_cursor();
+                                    fetch_req = next_req;
+                                    continue;
+                                }
+                            }
+                            Err(_) => {}
+                        }
+                        break Err(e);
+                    }
+                    Err(e) if e.needs_cert_renewal() && !renewed => {
+                        renewed = true;
+                        if let Ok(CertRecoveryNeed::RotateThenRetry(reason)) =
+                            self.plan_cert_recovery_without_rotating(vgen, &e).await
+                        {
+                            drop(mailbox_guard.take());
+                            let rot_ok =
+                                self.rotate_operational_key_for_reason(reason).await.is_ok();
+                            if !self.is_live(vgen) {
+                                return Ok(Vec::new());
+                            }
+                            if rot_ok {
+                                mailbox_guard = Some(self.mailbox_lock.lock().await);
+                                let guard = self.lock_inner().await;
+                                if !self.is_live(vgen) {
+                                    return Ok(Vec::new());
+                                }
+                                if let Some(inner) = guard.as_ref()
+                                    && let Ok(next_req) =
+                                        inner.client.sign_fetch_mailbox_v3(&inner.audience, 100, 0)
+                                {
+                                    req_limit = next_req.limit;
+                                    piggybacked_ack = next_req.ack_up_to_sequence;
+                                    expected_cursor = inner.client.mailbox_cursor();
+                                    fetch_req = next_req;
+                                    continue;
+                                }
+                            }
+                        }
+                        break Err(e);
+                    }
+                    other => break other,
+                }
+            };
             if !self.is_live(vgen) {
                 return Ok(Vec::new());
             }
             let response = match raw_page {
                 Ok(resp) => resp,
                 Err(e) => {
-                    self.check_protocol_error(ProtocolRpcScope::CoreV2, &e);
+                    self.check_protocol_error(ProtocolRpcScope::CoreV3, &e);
                     return Err(describe(&e));
                 }
             };
 
-            // Phase 2 under `self.inner`: validate cursor, decrypt/defer envelopes, and commit
-            // atomically before releasing `self.inner` again for any explicit final ACK.
             let mut explicit_ack: Option<(
                 String,
                 u64,
-                session::protocol::mailbox_v2::AckMessagesRequest,
+                session::protocol::mailbox_v3::AckMessagesV3Request,
             )> = None;
             let mut should_break = false;
             {
@@ -2353,7 +2369,7 @@ impl<V: VaultStore> Engine<V> {
                     {
                         Ok(page) => page,
                         Err(e) => {
-                            self.check_protocol_error(ProtocolRpcScope::CoreV2, &e);
+                            self.check_protocol_error(ProtocolRpcScope::CoreV3, &e);
                             return Err(describe(&e));
                         }
                     };
@@ -2365,22 +2381,11 @@ impl<V: VaultStore> Engine<V> {
                     break;
                 }
 
-                let local_pq = inner.local_pq_enabled();
-                let me = inner.client.identity_key();
-                let mut token_map: HashMap<[u8; 32], PublicKey> = HashMap::new();
+                let mut token_map: HashMap<[u8; WRITE_TOKEN_HASH_LENGTH], AccountId> =
+                    HashMap::new();
                 for contact in &inner.contacts {
                     for th in contact.session.inbound_token_hashes() {
                         token_map.insert(th, contact.peer);
-                    }
-                }
-                let mut isolated_token_map: HashMap<[u8; 32], PublicKey> = HashMap::new();
-                for iso in &inner.isolated_contacts {
-                    if let Some((iso_peer, hashes)) =
-                        pq_incompatible_isolated_token_hashes(iso, &me)
-                    {
-                        for th in hashes {
-                            isolated_token_map.entry(th).or_insert(iso_peer);
-                        }
                     }
                 }
 
@@ -2388,63 +2393,32 @@ impl<V: VaultStore> Engine<V> {
                 let has_more = page.has_more;
                 let piggybacked_ack = page.piggybacked_ack;
 
-                // Snapshots for atomic rollback if any step or vault commit fails.
                 let client_snapshot = proto::ClientState::from(inner.client.state());
                 let saved_envelopes = inner.deferred_envelopes.clone();
                 let saved_carried_ts = inner.carried_deferred_timestamps.clone();
-                let saved_isolated_contacts = inner.isolated_contacts.clone();
                 let saved_pending_deletes = inner.state.pending_attachment_deletes.clone();
-                let mut contact_snapshots: HashMap<PublicKey, (proto::SessionState, ContactState)> =
+                let mut contact_snapshots: HashMap<AccountId, (proto::SessionState, ContactState)> =
                     HashMap::new();
 
-                let mut per_peer_entries: BTreeMap<PublicKey, Vec<(u64, HistoryEntry)>> =
+                let mut per_peer_entries: BTreeMap<AccountId, Vec<(u64, HistoryEntry)>> =
                     BTreeMap::new();
-                let mut per_peer_steps: BTreeMap<PublicKey, Vec<super::contact::ReceiptStep>> =
+                let mut per_peer_steps: BTreeMap<AccountId, Vec<super::contact::ReceiptStep>> =
                     BTreeMap::new();
-                let mut per_peer_settled: BTreeMap<PublicKey, Vec<super::contact::SettledOutbox>> =
+                let mut per_peer_settled: BTreeMap<AccountId, Vec<super::contact::SettledOutbox>> =
                     BTreeMap::new();
-                let mut peers_with_staged_carried: BTreeSet<PublicKey> = BTreeSet::new();
-                let mut peer_deleted: BTreeSet<PublicKey> = BTreeSet::new();
-                let mut peer_evicted_counts: HashMap<PublicKey, usize> = HashMap::new();
-                let mut isolated_evicted_counts: HashMap<PublicKey, usize> = HashMap::new();
+                let mut peers_with_staged_carried: BTreeSet<AccountId> = BTreeSet::new();
+                let mut peer_deleted: BTreeSet<AccountId> = BTreeSet::new();
+                let mut peer_evicted_counts: HashMap<AccountId, usize> = HashMap::new();
                 let now_ms = now();
 
                 let mut process_err: Option<String> = None;
                 for env in page.messages {
-                    let Ok(token_hash) = <[u8; 32]>::try_from(env.token_hash.as_ref()) else {
+                    let Ok(token_hash) =
+                        <[u8; WRITE_TOKEN_HASH_LENGTH]>::try_from(env.token_hash.as_ref())
+                    else {
                         continue;
                     };
                     let Some(&peer) = token_map.get(&token_hash) else {
-                        if let Some(&iso_peer) = isolated_token_map.get(&token_hash) {
-                            let initial_message = env.initial_message.filter(|wire| {
-                                Incoming::try_from(wire)
-                                    .is_ok_and(|inc| inner.can_pin_deferred_digest(&inc, now_ms))
-                            });
-                            let buffered = push_deferred_envelope(
-                                &mut inner.deferred_envelopes,
-                                &iso_peer,
-                                env.sequence,
-                                env.message,
-                                initial_message,
-                                now_ms,
-                                true,
-                            );
-                            if !buffered {
-                                // Dedicated isolated spool overflowed: record durable eviction
-                                // on the isolated contact and continue so healthy contacts in
-                                // this mailbox page still commit and advance.
-                                if let Some(iso) = inner
-                                    .isolated_contacts
-                                    .iter_mut()
-                                    .find(|c| c.peer.as_slice() == iso_peer.as_slice())
-                                {
-                                    iso.evicted_while_isolated =
-                                        iso.evicted_while_isolated.saturating_add(1);
-                                }
-                                *isolated_evicted_counts.entry(iso_peer).or_insert(0) += 1;
-                            }
-                        }
-                        // Unknown/revoked token hash: drop silently.
                         continue;
                     };
                     let Some(contact_idx) = inner.contacts.iter().position(|c| c.peer == peer)
@@ -2458,24 +2432,10 @@ impl<V: VaultStore> Engine<V> {
                     let peer_has_buffered = inner
                         .deferred_envelopes
                         .iter()
-                        .any(|e| e.peer.as_slice() == peer.as_slice());
-                    let peer_awaiting_user_or_upgrade =
-                        inner.contacts[contact_idx].state.quarantined
-                            || inner.contacts[contact_idx].is_new_quarantined()
-                            || inner.contacts[contact_idx].deferred_carried > 0
-                            || inner.has_deferred_initial_for(&peer);
-                    let peer_blocked = peer_has_buffered || peer_awaiting_user_or_upgrade;
-
-                    if peer_blocked {
-                        // R9-P1-3: Only gate unsupported-suite carried initials by
-                        // `can_pin_deferred_digest`; NEVER strip a supported-suite carried
-                        // initial from a healthy peer's buffered envelope before ACKing.
-                        let initial_message = env.initial_message.filter(|wire| {
-                            Incoming::try_from(wire).is_ok_and(|inc| {
-                                !inc.pq_suite().is_some_and(|suite| !suite.is_supported())
-                                    || inner.can_pin_deferred_digest(&inc, now_ms)
-                            })
-                        });
+                        .any(|e| e.peer.as_slice() == peer.as_bytes());
+                    if peer_has_buffered {
+                        let initial_message =
+                            env.initial_message.filter(|wire| wire.validate().is_ok());
                         let buffered = push_deferred_envelope(
                             &mut inner.deferred_envelopes,
                             &peer,
@@ -2483,7 +2443,6 @@ impl<V: VaultStore> Engine<V> {
                             env.message,
                             initial_message,
                             now_ms,
-                            false,
                         );
                         if !buffered {
                             match inner.contacts[contact_idx].add_evicted() {
@@ -2497,41 +2456,29 @@ impl<V: VaultStore> Engine<V> {
                                 }
                             }
                         }
-                        if !peer_awaiting_user_or_upgrade {
-                            peers_needing_replay.insert(peer);
-                        }
+                        peers_needing_replay.insert(peer);
                         continue;
                     }
 
-                    // Active peer: stage any carried initial message (bounded per peer without
-                    // failing unrelated peers on the unified mailbox page) and attempt immediate
-                    // decrypt. If staging hits the 128-entry cap, keep `initial_message` attached
-                    // to the `DeferredEnvelope` when buffering so Phase B suppresses destructive
-                    // drops until staged entries drain.
                     let mut staged_carried_init = false;
                     if let Some(ref wire_init) = env.initial_message
-                        && let Ok(inc) = Incoming::try_from(wire_init)
+                        && wire_init.validate().is_ok()
                     {
-                        let allow_stage =
-                            !inc.pq_suite().is_some_and(|suite| !suite.is_supported())
-                                || inner.can_pin_deferred_digest(&inc, now_ms);
-                        if allow_stage {
-                            match stage_carried_initial_one(
-                                &mut inner.contacts[contact_idx].state,
-                                &inc,
-                            ) {
-                                Ok(true) => {
-                                    peers_with_staged_carried.insert(peer);
-                                    peers_needing_replay.insert(peer);
-                                    staged_carried_init = true;
-                                }
-                                Ok(false) => {
-                                    peers_needing_replay.insert(peer);
-                                }
-                                Err(reason) => {
-                                    process_err = Some(reason);
-                                    break;
-                                }
+                        match stage_carried_initial_one(
+                            &mut inner.contacts[contact_idx].state,
+                            wire_init,
+                        ) {
+                            Ok(true) => {
+                                peers_with_staged_carried.insert(peer);
+                                peers_needing_replay.insert(peer);
+                                staged_carried_init = true;
+                            }
+                            Ok(false) => {
+                                peers_needing_replay.insert(peer);
+                            }
+                            Err(reason) => {
+                                process_err = Some(reason);
+                                break;
                             }
                         }
                     }
@@ -2559,16 +2506,7 @@ impl<V: VaultStore> Engine<V> {
                                 }
                             }
                             if let Some(Kind::Hello(ref hello)) = content.kind {
-                                let hc = contact.session.check_peer_hello(hello, local_pq);
-                                if hc.downgrade_detected {
-                                    contact.state.security_alert = SECURITY_ALERT_DOWNGRADE;
-                                    if hc.recommend_start_again
-                                        && !contact.state.request
-                                        && !contact.state.quarantined
-                                    {
-                                        upgrades.insert(peer, contact.state.conversation_gen);
-                                    }
-                                }
+                                contact.session.check_peer_hello(hello);
                             }
                             if matches!(content.kind, Some(Kind::Deleted(_))) && !decrypted.earlier
                             {
@@ -2601,19 +2539,10 @@ impl<V: VaultStore> Engine<V> {
                             }
                         }
                         Err(_) => {
-                            // Buffer temporarily undecryptable envelope (e.g. rekey race) so server
-                            // mailbox cursor advances for all peers while we fetch/join initials next.
-                            // Omit `initial_message` if it was already captured into `per_peer_carried`
-                            // above so `replay_deferred_envelopes` never processes it a second time.
                             let deferred_init = if staged_carried_init {
                                 None
                             } else {
-                                env.initial_message.filter(|wire| {
-                                    Incoming::try_from(wire).is_ok_and(|inc| {
-                                        !inc.pq_suite().is_some_and(|suite| !suite.is_supported())
-                                            || inner.can_pin_deferred_digest(&inc, now_ms)
-                                    })
-                                })
+                                env.initial_message.filter(|wire| wire.validate().is_ok())
                             };
                             let buffered = push_deferred_envelope(
                                 &mut inner.deferred_envelopes,
@@ -2622,7 +2551,6 @@ impl<V: VaultStore> Engine<V> {
                                 env.message,
                                 deferred_init,
                                 now_ms,
-                                false,
                             );
                             if !buffered {
                                 match inner.contacts[contact_idx].add_evicted() {
@@ -2648,22 +2576,20 @@ impl<V: VaultStore> Engine<V> {
                         contact_snapshots,
                         saved_envelopes,
                         saved_carried_ts,
-                        Some(saved_isolated_contacts),
                         saved_pending_deletes,
                     )?;
                     return Err(err);
                 }
 
-                // Stage carried initials, apply delivery steps & requeues across all affected peers.
-                let mut all_records: Vec<(PublicKey, u64, HistoryEntry)> = Vec::new();
-                let mut all_outbox_updates: Vec<(PublicKey, u64, Option<OutgoingRecord>)> =
+                let mut all_records: Vec<(AccountId, u64, HistoryEntry)> = Vec::new();
+                let mut all_outbox_updates: Vec<(AccountId, u64, Option<OutgoingRecord>)> =
                     Vec::new();
-                let mut per_peer_changed: BTreeMap<PublicKey, Vec<(u64, HistoryEntry)>> =
+                let mut per_peer_changed: BTreeMap<AccountId, Vec<(u64, HistoryEntry)>> =
                     BTreeMap::new();
-                let mut requeued_outcomes: Vec<(PublicKey, RequeueOutcome)> = Vec::new();
-                let mut corrupt_receipt_indices: Vec<(PublicKey, Vec<u64>)> = Vec::new();
+                let mut requeued_outcomes: Vec<(AccountId, RequeueOutcome)> = Vec::new();
+                let mut corrupt_receipt_indices: Vec<(AccountId, Vec<u64>)> = Vec::new();
 
-                let touched_peers: BTreeSet<PublicKey> =
+                let touched_peers: BTreeSet<AccountId> =
                     contact_snapshots.keys().copied().collect();
                 for peer in &touched_peers {
                     if peers_with_staged_carried.contains(peer)
@@ -2694,18 +2620,12 @@ impl<V: VaultStore> Engine<V> {
                                     contact_snapshots,
                                     saved_envelopes,
                                     saved_carried_ts,
-                                    Some(saved_isolated_contacts),
                                     saved_pending_deletes,
                                 )?;
                                 return Err(describe(&e));
                             }
                         }
                     }
-                    // R47-P2-9: Validate each `settled_item` against `changed[history_index]`
-                    // using `entry_matches_settled_outbox` before mutating `entry.place` /
-                    // `content.clock` or deriving `is_attachment`, and prune tentative `awaiting`
-                    // strictly by `(history_index, clock)` so a colliding message's `Awaiting`
-                    // entry at a different `place` is never removed.
                     let mut settled_non_attachments: Vec<(u64, u64)> = Vec::new();
                     for settled_item in &settled {
                         let history_index = settled_item.history_index;
@@ -2723,7 +2643,6 @@ impl<V: VaultStore> Engine<V> {
                                         contact_snapshots,
                                         saved_envelopes,
                                         saved_carried_ts,
-                                        Some(saved_isolated_contacts),
                                         saved_pending_deletes,
                                     )?;
                                     return Err(describe(&e));
@@ -2779,7 +2698,6 @@ impl<V: VaultStore> Engine<V> {
                                     contact_snapshots,
                                     saved_envelopes,
                                     saved_carried_ts,
-                                    Some(saved_isolated_contacts),
                                     saved_pending_deletes,
                                 )?;
                                 return Err(e);
@@ -2806,7 +2724,6 @@ impl<V: VaultStore> Engine<V> {
                         contact_snapshots,
                         saved_envelopes,
                         saved_carried_ts,
-                        Some(saved_isolated_contacts),
                         saved_pending_deletes,
                     )?;
                     return Err(describe(&e));
@@ -2819,7 +2736,6 @@ impl<V: VaultStore> Engine<V> {
                         contact_snapshots,
                         saved_envelopes,
                         saved_carried_ts,
-                        Some(saved_isolated_contacts),
                         saved_pending_deletes,
                     )?;
                     return Err(describe(&e));
@@ -2833,23 +2749,13 @@ impl<V: VaultStore> Engine<V> {
                     }
                 }
 
-                // Durable commit succeeded: log evicted counts, update open chat UI & contact views.
                 for (peer, evicted_count) in peer_evicted_counts {
                     let label = inner
                         .contact(&peer)
-                        .map_or_else(|| short(&peer), |c| c.view().label());
+                        .map_or_else(|| short(&peer), |c| c.view_with(false, 0).label());
                     self.ui.log(format!(
                         "{evicted_count} message(s) from {label} could not be decrypted or exceeded the deferred buffer cap"
                     ));
-                }
-                if !isolated_evicted_counts.is_empty() {
-                    for (peer, evicted_count) in isolated_evicted_counts {
-                        self.ui.log(format!(
-                            "{evicted_count} message(s) from unsupported contact {} exceeded the isolated offline buffer",
-                            short(&peer)
-                        ));
-                    }
-                    self.ui.isolated_contacts.set(inner.isolated_views());
                 }
                 for (peer, outcome) in requeued_outcomes {
                     outcome.log_missing(&self.ui, &peer);
@@ -2862,7 +2768,7 @@ impl<V: VaultStore> Engine<V> {
                 for (peer, skipped) in corrupt_receipt_indices {
                     let label = inner
                         .contact(&peer)
-                        .map_or_else(|| short(&peer), |c| c.view().label());
+                        .map_or_else(|| short(&peer), |c| c.view_with(false, 0).label());
                     self.ui.log(format!(
                         "skipped delivery receipt(s) for {} corrupt history entry(ies) in {label}",
                         skipped.len()
@@ -2906,29 +2812,97 @@ impl<V: VaultStore> Engine<V> {
                 }
                 self.refresh_contacts(inner);
 
-                // Sign explicit ACK under `self.inner` on the final page, then run the RPC after
-                // dropping `guard`.
                 if !has_more {
                     should_break = true;
                     let up_to = inner.client.pending_mailbox_ack();
                     if up_to > 0 {
-                        match inner.client.sign_ack_mailbox_v2(&inner.audience, up_to) {
+                        match inner.client.sign_ack_mailbox_v3(&inner.audience, up_to) {
                             Ok(ack_req) => {
                                 explicit_ack = Some((inner.server.clone(), up_to, ack_req));
                             }
                             Err(e) => {
-                                self.check_protocol_error(ProtocolRpcScope::CoreV2, &e);
+                                self.check_protocol_error(ProtocolRpcScope::CoreV3, &e);
                             }
                         }
                     }
                 }
             }
 
-            if let Some((ack_server, up_to, ack_req)) = explicit_ack {
-                let ack_res: session::Result<_> = Fetch::client(&ack_server)
-                    .ack_messages(ack_req)
-                    .await
-                    .map_err(session::Error::from);
+            if let Some((ack_server, up_to, mut ack_req)) = explicit_ack {
+                let mut resigned = false;
+                let mut renewed = false;
+                let ack_res: session::Result<_> = loop {
+                    let res = Fetch::client(&ack_server)
+                        .ack_messages_v3(ack_req.clone())
+                        .await
+                        .map_err(session::Error::from);
+                    if !self.is_live(vgen) {
+                        return Ok(Vec::new());
+                    }
+                    match res {
+                        Err(e) if e.needs_resign() && !resigned => {
+                            resigned = true;
+                            match self.plan_cert_recovery_without_rotating(vgen, &e).await {
+                                Ok(CertRecoveryNeed::ResignReady) => {}
+                                Ok(CertRecoveryNeed::RotateThenRetry(reason)) => {
+                                    drop(mailbox_guard.take());
+                                    if self
+                                        .rotate_operational_key_for_reason(reason)
+                                        .await
+                                        .is_err()
+                                    {
+                                        break Err(e);
+                                    }
+                                    if !self.is_live(vgen) {
+                                        return Ok(Vec::new());
+                                    }
+                                    mailbox_guard = Some(self.mailbox_lock.lock().await);
+                                }
+                                Err(_) => break Err(e),
+                            }
+                            let guard = self.lock_inner().await;
+                            if !self.is_live(vgen) {
+                                return Ok(Vec::new());
+                            }
+                            if let Some(inner) = guard.as_ref()
+                                && let Ok(next_req) = inner.client.resign_ack_mailbox_v3(&ack_req)
+                            {
+                                ack_req = next_req;
+                                continue;
+                            }
+                            break Err(e);
+                        }
+                        Err(e) if e.needs_cert_renewal() && !renewed => {
+                            renewed = true;
+                            if let Ok(CertRecoveryNeed::RotateThenRetry(reason)) =
+                                self.plan_cert_recovery_without_rotating(vgen, &e).await
+                            {
+                                drop(mailbox_guard.take());
+                                let rot_ok =
+                                    self.rotate_operational_key_for_reason(reason).await.is_ok();
+                                if !self.is_live(vgen) {
+                                    return Ok(Vec::new());
+                                }
+                                if rot_ok {
+                                    mailbox_guard = Some(self.mailbox_lock.lock().await);
+                                    let guard = self.lock_inner().await;
+                                    if !self.is_live(vgen) {
+                                        return Ok(Vec::new());
+                                    }
+                                    if let Some(inner) = guard.as_ref()
+                                        && let Ok(next_req) =
+                                            inner.client.resign_ack_mailbox_v3(&ack_req)
+                                    {
+                                        ack_req = next_req;
+                                        continue;
+                                    }
+                                }
+                            }
+                            break Err(e);
+                        }
+                        other => break other,
+                    }
+                };
                 if !self.is_live(vgen) {
                     return Ok(Vec::new());
                 }
@@ -2944,17 +2918,18 @@ impl<V: VaultStore> Engine<V> {
                         }
                     }
                     Err(e) => {
-                        self.check_protocol_error(ProtocolRpcScope::CoreV2, &e);
+                        self.check_protocol_error(ProtocolRpcScope::CoreV3, &e);
                     }
+                }
+                if mailbox_guard.is_none() {
+                    break;
                 }
             }
             if should_break {
                 break;
             }
         }
-        // Sample the committed mailbox cursor before releasing `_mailbox_guard` so the post-inbox
-        // replay pass below only drops undecryptable envelopes up to this watermark (preserving any
-        // newer envelopes concurrently fetched/ACKed after `ListInitialMessages` ran).
+
         let pre_inbox_cursor = if !peers_needing_replay.is_empty() && self.is_live(vgen) {
             let guard = self.lock_inner().await;
             if !self.is_live(vgen) {
@@ -2966,14 +2941,9 @@ impl<V: VaultStore> Engine<V> {
         } else {
             0
         };
-        // Release `mailbox_lock` immediately after finishing `FetchSigned`/`AckMessages` pagination
-        // so incoming WebSocket mailbox notifications for other peers never stall behind inbox
-        // listing, grant flushes, or multi-RPC PQ upgrades.
-        drop(_mailbox_guard);
+        drop(mailbox_guard.take());
 
-        // If any carried initials or buffered envelopes arrived, pull inbox initials, join carried
-        // initials, and locally replay buffered envelopes with zero server re-fetch.
-        let mut grant_peers: BTreeSet<PublicKey> = BTreeSet::new();
+        let mut grant_peers: BTreeSet<AccountId> = BTreeSet::new();
         if !peers_needing_replay.is_empty() {
             if !self.is_live(vgen) {
                 return Ok(Vec::new());
@@ -2988,38 +2958,24 @@ impl<V: VaultStore> Engine<V> {
             if !self.is_live(vgen) {
                 return Ok(Vec::new());
             }
-            let mut guard = self.lock_inner().await;
-            if !self.is_live(vgen) {
-                return Ok(Vec::new());
-            }
-            if let Some(inner) = guard.as_mut() {
-                for peer in &peers_needing_replay {
-                    if !self.is_live(vgen) {
-                        return Ok(Vec::new());
-                    }
-                    if let Ok(join) = self.join_carried(inner, peer).await {
-                        if let Some(conv_gen) = join.recommend_upgrade {
-                            upgrades.insert(*peer, conv_gen);
-                        }
-                        grant_peers.extend(join.grant_peers);
-                    }
-                }
+            for peer in &peers_needing_replay {
                 if !self.is_live(vgen) {
                     return Ok(Vec::new());
                 }
-                // Only discard undecryptable buffered envelopes when inbox listing drained
-                // completely (`!has_more` and no `RetryLater` deferrals), strictly bounded to
-                // `pre_inbox_cursor` and `peers_needing_replay` so concurrently buffered newer
-                // envelopes or unrelated peers are never discarded prematurely.
-                let drop_up_to = inbox_drained_all.then_some(pre_inbox_cursor);
-                if let Ok((replayed, replay_upgrades, replay_grants)) = self
-                    .replay_deferred_envelopes(inner, None, drop_up_to, Some(&peers_needing_replay))
-                    .await
-                {
-                    affected_peers.extend(replayed);
-                    upgrades.extend(replay_upgrades);
-                    grant_peers.extend(replay_grants);
+                if let Ok(join) = self.join_carried(vgen, peer).await {
+                    grant_peers.extend(join.grant_peers);
                 }
+            }
+            if !self.is_live(vgen) {
+                return Ok(Vec::new());
+            }
+            let drop_up_to = inbox_drained_all.then_some(pre_inbox_cursor);
+            if let Ok((replayed, replay_grants)) = self
+                .replay_deferred_envelopes(vgen, None, drop_up_to, Some(&peers_needing_replay))
+                .await
+            {
+                affected_peers.extend(replayed);
+                grant_peers.extend(replay_grants);
             }
         }
 
@@ -3029,226 +2985,212 @@ impl<V: VaultStore> Engine<V> {
             }
             let _ = self.flush_pending_grants_for_peer(&peer).await;
         }
-        for (peer, conv_gen) in upgrades {
-            if !self.is_live(vgen) {
-                return Ok(Vec::new());
-            }
-            let _ = self.upgrade_to_pq_auto(peer, conv_gen).await;
-        }
         Ok(affected_peers.into_iter().collect())
     }
 
-    /// Locally replay buffered `DeferredEnvelope`s (optionally restricted to `only_peer`) for
-    /// contacts that are no longer quarantined and have no pending unsupported-suite initials.
-    /// Requires zero server re-fetch and commits all replayed messages atomically, returning
-    /// `(replayed_peers, upgrades, grant_peers)` so callers flush grants and run upgrades outside
-    /// `self.inner`.
-    ///
-    /// When `drop_undecryptable_up_to_seq` is `None` (e.g. `ListInitialMessages` failed
-    /// transiently, hit `MAX_INBOX_PAGES`, or has not yet run), undecryptable envelopes are
-    /// preserved in `inner.deferred_envelopes`. When `Some(max_seq)`, only undecryptable envelopes
-    /// with `sequence <= max_seq` (and for a peer in `drop_only_peers` if provided, with no
-    /// unstaged carried initials remaining) may be discarded.
+    /// Locally replay buffered `DeferredEnvelope`s (optionally restricted to `only_peer`).
+    /// Releases `self.inner` while joining carried initials via lock-free `join_carried`, then
+    /// decrypts and commits atomically under `self.inner`.
     pub(super) async fn replay_deferred_envelopes(
         &self,
-        inner: &mut Inner<V>,
-        only_peer: Option<&PublicKey>,
+        vgen: u64,
+        only_peer: Option<&AccountId>,
         drop_undecryptable_up_to_seq: Option<u64>,
-        drop_only_peers: Option<&BTreeSet<PublicKey>>,
-    ) -> Result<
-        (
-            BTreeSet<PublicKey>,
-            BTreeMap<PublicKey, u64>,
-            BTreeSet<PublicKey>,
-        ),
-        String,
-    > {
-        if inner.deferred_envelopes.is_empty() {
-            return Ok((BTreeSet::new(), BTreeMap::new(), BTreeSet::new()));
-        }
-        let local_pq = inner.local_pq_enabled();
+        drop_only_peers: Option<&BTreeSet<AccountId>>,
+    ) -> Result<(BTreeSet<AccountId>, BTreeSet<AccountId>), String> {
         let now_ms = now();
-        let collect_eligible = |inner: &Inner<V>| -> BTreeSet<PublicKey> {
-            let mut eligible = BTreeSet::new();
+
+        // Phase A (under `self.inner`): stage carried initials from eligible buffered envelopes.
+        let (peers_to_join, staging_capped_peers) = {
+            let mut guard = self.lock_inner().await;
+            if !self.is_live(vgen) {
+                return Ok((BTreeSet::new(), BTreeSet::new()));
+            }
+            let Some(inner) = guard.as_mut() else {
+                return Ok((BTreeSet::new(), BTreeSet::new()));
+            };
+            if inner.deferred_envelopes.is_empty() {
+                return Ok((BTreeSet::new(), BTreeSet::new()));
+            }
+            let mut initial_eligible = BTreeSet::new();
             for env in &inner.deferred_envelopes {
-                let Ok(peer) = PublicKey::try_from(env.peer.as_slice()) else {
+                let Ok(peer) = AccountId::from_slice(env.peer.as_slice()) else {
                     continue;
                 };
                 if only_peer.is_some_and(|wanted| wanted != &peer) {
                     continue;
                 }
-                let Some(contact) = inner.contacts.iter().find(|c| c.peer == peer) else {
+                if inner.contacts.iter().any(|c| c.peer == peer) {
+                    initial_eligible.insert(peer);
+                }
+            }
+            if initial_eligible.is_empty() {
+                return Ok((BTreeSet::new(), BTreeSet::new()));
+            }
+            let mut carried_indices: Vec<(u64, usize, AccountId)> = inner
+                .deferred_envelopes
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, env)| {
+                    env.initial_message.as_ref()?;
+                    if env.deferred_at != 0
+                        && now_ms.saturating_sub(env.deferred_at) > DEFERRED_REPLAY_WINDOW_MS
+                    {
+                        return None;
+                    }
+                    let peer = AccountId::from_slice(env.peer.as_slice()).ok()?;
+                    initial_eligible
+                        .contains(&peer)
+                        .then_some((env.sequence, idx, peer))
+                })
+                .collect();
+            carried_indices.sort_by_key(|&(seq, idx, _)| (seq, idx));
+
+            let mut peers_with_carried: BTreeSet<AccountId> = BTreeSet::new();
+            let mut staging_capped: BTreeSet<AccountId> = BTreeSet::new();
+            let phase_a_envelopes = inner.deferred_envelopes.clone();
+            let phase_a_carried_ts = inner.carried_deferred_timestamps.clone();
+            let mut phase_a_pending: HashMap<AccountId, Vec<Vec<u8>>> = HashMap::new();
+            let mut phase_a_dirty = false;
+
+            for (_, idx, peer) in carried_indices {
+                if staging_capped.contains(&peer) {
+                    continue;
+                }
+                let Some(contact_idx) = inner.contacts.iter().position(|c| c.peer == peer) else {
                     continue;
                 };
-                let still_blocked = contact.state.quarantined
-                    || contact.is_new_quarantined()
-                    || contact.deferred_carried > 0
-                    || inner.has_deferred_initial_for(&peer)
-                    || inner.is_isolated_peer(&peer);
-                if !still_blocked {
-                    eligible.insert(peer);
+                let valid_wire = inner.deferred_envelopes[idx]
+                    .initial_message
+                    .as_ref()
+                    .filter(|wire| wire.validate().is_ok())
+                    .cloned();
+                match valid_wire {
+                    Some(wire) => {
+                        phase_a_pending.entry(peer).or_insert_with(|| {
+                            inner.contacts[contact_idx]
+                                .state
+                                .pending_carried_initials
+                                .clone()
+                        });
+                        match stage_carried_initial_one(
+                            &mut inner.contacts[contact_idx].state,
+                            &wire,
+                        ) {
+                            Ok(true) => {
+                                inner.deferred_envelopes[idx].initial_message = None;
+                                peers_with_carried.insert(peer);
+                                phase_a_dirty = true;
+                            }
+                            Ok(false) | Err(_) => {
+                                staging_capped.insert(peer);
+                            }
+                        }
+                    }
+                    None => {
+                        inner.deferred_envelopes[idx].initial_message = None;
+                        phase_a_dirty = true;
+                    }
                 }
             }
-            eligible
+            if phase_a_dirty {
+                for peer in &peers_with_carried {
+                    if let Some(contact) = inner.contact(peer) {
+                        let carried = contact.state.pending_carried_initials.clone();
+                        record_carried_timestamps(
+                            &mut inner.carried_deferred_timestamps,
+                            &carried,
+                            now_ms,
+                        );
+                    }
+                }
+                if let Err(e) = inner.save(&[]).await {
+                    inner.deferred_envelopes = phase_a_envelopes;
+                    inner.carried_deferred_timestamps = phase_a_carried_ts;
+                    for (peer, pending) in phase_a_pending {
+                        if let Some(contact) = inner.contact(&peer) {
+                            contact.state.pending_carried_initials = pending;
+                        }
+                    }
+                    return Err(describe(&e));
+                }
+            }
+            let peers_to_join: BTreeSet<AccountId> = initial_eligible
+                .iter()
+                .copied()
+                .filter(|peer| {
+                    peers_with_carried.contains(peer)
+                        || inner.contacts.iter().any(|c| {
+                            c.peer == *peer
+                                && c.deferred_carried < c.state.pending_carried_initials.len()
+                        })
+                })
+                .collect();
+            (peers_to_join, staging_capped)
         };
 
-        let initial_eligible = collect_eligible(inner);
-        if initial_eligible.is_empty() {
-            return Ok((BTreeSet::new(), BTreeMap::new(), BTreeSet::new()));
-        }
-
-        // Phase A (pre-pass): while ALL `DeferredEnvelope`s remain intact in
-        // `inner.deferred_envelopes`, extract and join any carried `initial_message` from eligible
-        // peers' buffered envelopes (in ascending sequence order). This ensures:
-        // 1. `join_carried`'s durable saves never wipe uncommitted `to_replay` envelopes.
-        // 2. An out-of-order carried initial on envelope N+1 joins before decrypting envelope N.
-        // 3. Any peer quarantined or deferred by `join_carried` is excluded on recomputation below
-        //    so its buffered envelopes are preserved rather than dropped.
-        let mut upgrades: BTreeMap<PublicKey, u64> = BTreeMap::new();
-        let mut grant_peers: BTreeSet<PublicKey> = BTreeSet::new();
-        let mut carried_indices: Vec<(u64, usize, PublicKey)> = inner
-            .deferred_envelopes
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, env)| {
-                env.initial_message.as_ref()?;
-                if !env.pq_isolated
-                    && env.deferred_at != 0
-                    && now_ms.saturating_sub(env.deferred_at) > DEFERRED_REPLAY_WINDOW_MS
-                {
-                    return None;
-                }
-                let peer = PublicKey::try_from(env.peer.as_slice()).ok()?;
-                initial_eligible
-                    .contains(&peer)
-                    .then_some((env.sequence, idx, peer))
-            })
-            .collect();
-        carried_indices.sort_by_key(|&(seq, idx, _)| (seq, idx));
-
-        let mut peers_with_carried: BTreeSet<PublicKey> = BTreeSet::new();
-        let mut staging_capped_peers: BTreeSet<PublicKey> = BTreeSet::new();
-        let phase_a_envelopes = inner.deferred_envelopes.clone();
-        let phase_a_carried_ts = inner.carried_deferred_timestamps.clone();
-        let mut phase_a_pending: HashMap<PublicKey, Vec<Vec<u8>>> = HashMap::new();
-        let mut phase_a_dirty = false;
-        for (_, idx, peer) in carried_indices {
-            if staging_capped_peers.contains(&peer) {
-                continue;
-            }
-            let Some(contact_idx) = inner.contacts.iter().position(|c| c.peer == peer) else {
-                continue;
-            };
-            let decoded = inner.deferred_envelopes[idx]
-                .initial_message
-                .as_ref()
-                .and_then(|wire| Incoming::try_from(wire).ok());
-            match decoded {
-                Some(inc) => {
-                    phase_a_pending.entry(peer).or_insert_with(|| {
-                        inner.contacts[contact_idx]
-                            .state
-                            .pending_carried_initials
-                            .clone()
-                    });
-                    match stage_carried_initial_one(&mut inner.contacts[contact_idx].state, &inc) {
-                        Ok(true) => {
-                            inner.deferred_envelopes[idx].initial_message = None;
-                            peers_with_carried.insert(peer);
-                            phase_a_dirty = true;
-                        }
-                        Ok(false) | Err(_) => {
-                            // Pending carried-initial staging hit its 128-entry cap (supported or
-                            // unsupported): stop staging more carried initials for this peer in
-                            // this pass and retain this and later envelopes (and suppress
-                            // destructive drops for earlier envelopes) until staged entries drain.
-                            staging_capped_peers.insert(peer);
-                        }
-                    }
-                }
-                None => {
-                    inner.deferred_envelopes[idx].initial_message = None;
-                    phase_a_dirty = true;
-                }
-            }
-        }
-        if phase_a_dirty {
-            for peer in &peers_with_carried {
-                if let Some(contact) = inner.contact(peer) {
-                    let carried = contact.state.pending_carried_initials.clone();
-                    record_carried_timestamps(
-                        &mut inner.carried_deferred_timestamps,
-                        &carried,
-                        now_ms,
-                    );
-                }
-            }
-            if let Err(e) = inner.save(&[]).await {
-                inner.deferred_envelopes = phase_a_envelopes;
-                inner.carried_deferred_timestamps = phase_a_carried_ts;
-                for (peer, pending) in phase_a_pending {
-                    if let Some(contact) = inner.contact(&peer) {
-                        contact.state.pending_carried_initials = pending;
-                    }
-                }
-                return Err(describe(&e));
-            }
-        }
-        // Join carried initials for ALL eligible peers with unjoined `pending_carried_initials` —
-        // including entries already staged by `receive_mailbox` (whose `DeferredEnvelope` has
-        // `initial_message = None`) — BEFORE Phase B attempts to decrypt buffered envelopes.
-        let peers_to_join: BTreeSet<PublicKey> = initial_eligible
-            .iter()
-            .copied()
-            .filter(|peer| {
-                peers_with_carried.contains(peer)
-                    || inner.contacts.iter().any(|c| {
-                        c.peer == *peer
-                            && c.deferred_carried < c.state.pending_carried_initials.len()
-                    })
-            })
-            .collect();
+        // Join carried initials OUTSIDE `self.inner` so sender-cert RPCs never hold `Engine::inner`.
+        let mut grant_peers: BTreeSet<AccountId> = BTreeSet::new();
         for peer in peers_to_join {
-            let outcome = self.join_carried(inner, &peer).await?;
-            if let Some(conv_gen) = outcome.recommend_upgrade {
-                upgrades.insert(peer, conv_gen);
+            if !self.is_live(vgen) {
+                return Ok((BTreeSet::new(), BTreeSet::new()));
             }
+            let outcome = self.join_carried(vgen, &peer).await?;
             grant_peers.extend(outcome.grant_peers);
         }
-
-        // Recompute eligibility after `join_carried`: exclude any peer that became quarantined or
-        // deferred an unsupported suite so its buffered envelopes remain safely preserved.
-        let eligible_peers = collect_eligible(inner);
-        if eligible_peers.is_empty() {
-            return Ok((BTreeSet::new(), upgrades, grant_peers));
+        if !self.is_live(vgen) {
+            return Ok((BTreeSet::new(), BTreeSet::new()));
         }
 
-        // Phase B (pure in-memory decrypt + single atomic `inner.save_with`): snapshot the clean
-        // post-Phase-A state so any vault error rolls back without clobbering committed joins.
+        // Phase B (under `self.inner`): decrypt & commit eligible envelopes atomically.
+        let mut guard = self.lock_inner().await;
+        if !self.is_live(vgen) {
+            return Ok((BTreeSet::new(), grant_peers));
+        }
+        let Some(inner) = guard.as_mut() else {
+            return Ok((BTreeSet::new(), grant_peers));
+        };
+        if inner.deferred_envelopes.is_empty() {
+            return Ok((BTreeSet::new(), grant_peers));
+        }
+
+        let mut eligible_peers = BTreeSet::new();
+        for env in &inner.deferred_envelopes {
+            let Ok(peer) = AccountId::from_slice(env.peer.as_slice()) else {
+                continue;
+            };
+            if only_peer.is_some_and(|wanted| wanted != &peer) {
+                continue;
+            }
+            if inner
+                .contacts
+                .iter()
+                .any(|c| c.peer == peer && c.deferred_carried == 0)
+            {
+                eligible_peers.insert(peer);
+            }
+        }
+        if eligible_peers.is_empty() {
+            return Ok((BTreeSet::new(), grant_peers));
+        }
+
         let client_snapshot = proto::ClientState::from(inner.client.state());
         let saved_envelopes = inner.deferred_envelopes.clone();
         let saved_carried_ts = inner.carried_deferred_timestamps.clone();
         let saved_pending_deletes = inner.state.pending_attachment_deletes.clone();
-        let mut contact_snapshots: HashMap<PublicKey, (proto::SessionState, ContactState)> =
+        let mut contact_snapshots: HashMap<AccountId, (proto::SessionState, ContactState)> =
             HashMap::new();
 
-        let is_expired_non_isolated = |env: &DeferredEnvelope| -> bool {
-            !env.pq_isolated
-                && env.deferred_at != 0
+        let is_expired = |env: &DeferredEnvelope| -> bool {
+            env.deferred_at != 0
                 && now_ms.saturating_sub(env.deferred_at) > DEFERRED_REPLAY_WINDOW_MS
         };
-        // Any non-expired envelope that still carries an unstaged `initial_message` (e.g. Phase A
-        // hit the 128-entry staging cap) MUST stay in `retained`, along with every subsequent
-        // envelope for that peer, and suppresses destructive drops for ALL envelopes of that peer
-        // (including earlier envelopes `N` that depend on an unstaged carried initial on `N+1`).
-        // Expired non-isolated envelopes are excluded so Phase B cleanly discards them instead of
-        // permanently blocking newer sequences.
-        let mut blocked_from_seq: HashMap<PublicKey, u64> = HashMap::new();
-        let mut peers_with_unstaged_carried: BTreeSet<PublicKey> = staging_capped_peers;
+        let mut blocked_from_seq: HashMap<AccountId, u64> = HashMap::new();
+        let mut peers_with_unstaged_carried: BTreeSet<AccountId> = staging_capped_peers;
         for env in &inner.deferred_envelopes {
             if env.initial_message.is_some()
-                && !is_expired_non_isolated(env)
-                && let Ok(peer) = PublicKey::try_from(env.peer.as_slice())
+                && !is_expired(env)
+                && let Ok(peer) = AccountId::from_slice(env.peer.as_slice())
             {
                 peers_with_unstaged_carried.insert(peer);
                 blocked_from_seq
@@ -3258,12 +3200,11 @@ impl<V: VaultStore> Engine<V> {
             }
         }
 
-        // Partition out eligible envelopes in ascending sequence order.
         let mut to_replay: Vec<DeferredEnvelope> = Vec::new();
         let mut retained: Vec<DeferredEnvelope> = Vec::new();
         for env in std::mem::take(&mut inner.deferred_envelopes) {
-            let parsed_peer = PublicKey::try_from(env.peer.as_slice()).ok();
-            let expired = is_expired_non_isolated(&env);
+            let parsed_peer = AccountId::from_slice(env.peer.as_slice()).ok();
+            let expired = is_expired(&env);
             let blocked_by_unstaged = !expired
                 && parsed_peer.is_some_and(|p| {
                     env.initial_message.is_some()
@@ -3282,23 +3223,20 @@ impl<V: VaultStore> Engine<V> {
         inner.deferred_envelopes = retained;
         to_replay.sort_by_key(|e| e.sequence);
 
-        let mut replayed_peers: BTreeSet<PublicKey> = BTreeSet::new();
-        let mut per_peer_entries: BTreeMap<PublicKey, Vec<(u64, HistoryEntry)>> = BTreeMap::new();
-        let mut per_peer_steps: BTreeMap<PublicKey, Vec<super::contact::ReceiptStep>> =
+        let mut replayed_peers: BTreeSet<AccountId> = BTreeSet::new();
+        let mut per_peer_entries: BTreeMap<AccountId, Vec<(u64, HistoryEntry)>> = BTreeMap::new();
+        let mut per_peer_steps: BTreeMap<AccountId, Vec<super::contact::ReceiptStep>> =
             BTreeMap::new();
-        let mut per_peer_settled: BTreeMap<PublicKey, Vec<super::contact::SettledOutbox>> =
+        let mut per_peer_settled: BTreeMap<AccountId, Vec<super::contact::SettledOutbox>> =
             BTreeMap::new();
-        let mut peer_deleted: BTreeSet<PublicKey> = BTreeSet::new();
-        let mut skipped_counts: HashMap<PublicKey, usize> = HashMap::new();
+        let mut peer_deleted: BTreeSet<AccountId> = BTreeSet::new();
+        let mut skipped_counts: HashMap<AccountId, usize> = HashMap::new();
 
         for env in to_replay {
-            let Ok(peer) = PublicKey::try_from(env.peer.as_slice()) else {
+            let Ok(peer) = AccountId::from_slice(env.peer.as_slice()) else {
                 continue;
             };
-            if !env.pq_isolated
-                && env.deferred_at != 0
-                && now_ms.saturating_sub(env.deferred_at) > DEFERRED_REPLAY_WINDOW_MS
-            {
+            if is_expired(&env) {
                 continue;
             }
             let Some(contact_idx) = inner.contacts.iter().position(|c| c.peer == peer) else {
@@ -3332,16 +3270,7 @@ impl<V: VaultStore> Engine<V> {
                         }
                     }
                     if let Some(Kind::Hello(ref hello)) = content.kind {
-                        let hc = contact.session.check_peer_hello(hello, local_pq);
-                        if hc.downgrade_detected {
-                            contact.state.security_alert = SECURITY_ALERT_DOWNGRADE;
-                            if hc.recommend_start_again
-                                && !contact.state.request
-                                && !contact.state.quarantined
-                            {
-                                upgrades.insert(peer, contact.state.conversation_gen);
-                            }
-                        }
+                        contact.session.check_peer_hello(hello);
                     }
                     if matches!(content.kind, Some(Kind::Deleted(_))) && !decrypted.earlier {
                         contact.session.retire();
@@ -3367,28 +3296,21 @@ impl<V: VaultStore> Engine<V> {
                         && drop_only_peers.is_none_or(|allowed| allowed.contains(&peer))
                         && !peers_with_unstaged_carried.contains(&peer);
                     if allow_drop {
-                        // Peer is active, unquarantined, has no unstaged carried or unsupported
-                        // initials, and this envelope preceded a complete inbox drain; drop
-                        // permanently undecryptable envelope so future messages aren't blocked.
                         *skipped_counts.entry(peer).or_insert(0) += 1;
                     } else {
-                        // Inbox listing was incomplete/concurrently raced or an unstaged carried
-                        // initial is still pending: preserve this acknowledged envelope.
                         inner.deferred_envelopes.push(env);
                     }
                 }
             }
         }
 
-        let mut all_records: Vec<(PublicKey, u64, HistoryEntry)> = Vec::new();
-        let mut all_outbox_updates: Vec<(PublicKey, u64, Option<OutgoingRecord>)> = Vec::new();
-        let mut per_peer_changed: BTreeMap<PublicKey, Vec<(u64, HistoryEntry)>> = BTreeMap::new();
-        let mut requeued_outcomes: Vec<(PublicKey, RequeueOutcome)> = Vec::new();
-        let mut corrupt_receipt_indices: Vec<(PublicKey, Vec<u64>)> = Vec::new();
+        let mut all_records: Vec<(AccountId, u64, HistoryEntry)> = Vec::new();
+        let mut all_outbox_updates: Vec<(AccountId, u64, Option<OutgoingRecord>)> = Vec::new();
+        let mut per_peer_changed: BTreeMap<AccountId, Vec<(u64, HistoryEntry)>> = BTreeMap::new();
+        let mut requeued_outcomes: Vec<(AccountId, RequeueOutcome)> = Vec::new();
+        let mut corrupt_receipt_indices: Vec<(AccountId, Vec<u64>)> = Vec::new();
 
         for peer in &eligible_peers {
-            // R40-P2-10: Snapshot every eligible peer before mutating `awaiting` or running
-            // `requeue_excluding_gone` even when all buffered envelopes for `peer` expired.
             if let Some(c) = inner.contacts.iter().find(|c| c.peer == *peer) {
                 contact_snapshots
                     .entry(*peer)
@@ -3411,16 +3333,12 @@ impl<V: VaultStore> Engine<V> {
                             contact_snapshots,
                             saved_envelopes,
                             saved_carried_ts,
-                            None,
                             saved_pending_deletes,
                         )?;
                         return Err(describe(&e));
                     }
                 }
             }
-            // R47-P2-9: Validate each `settled_item` against `changed[history_index]` using
-            // `entry_matches_settled_outbox` and prune tentative `awaiting` strictly by
-            // `(history_index, clock)`.
             let mut settled_non_attachments: Vec<(u64, u64)> = Vec::new();
             for settled_item in &settled {
                 let history_index = settled_item.history_index;
@@ -3438,7 +3356,6 @@ impl<V: VaultStore> Engine<V> {
                                 contact_snapshots,
                                 saved_envelopes,
                                 saved_carried_ts,
-                                None,
                                 saved_pending_deletes,
                             )?;
                             return Err(describe(&e));
@@ -3493,7 +3410,6 @@ impl<V: VaultStore> Engine<V> {
                             contact_snapshots,
                             saved_envelopes,
                             saved_carried_ts,
-                            None,
                             saved_pending_deletes,
                         )?;
                         return Err(e);
@@ -3517,13 +3433,12 @@ impl<V: VaultStore> Engine<V> {
                 contact_snapshots,
                 saved_envelopes,
                 saved_carried_ts,
-                None,
                 saved_pending_deletes,
             )?;
             return Err(describe(&e));
         }
-        if self.shutting_down.get() || crate::glue::lock_released() {
-            return Ok((BTreeSet::new(), BTreeMap::new(), BTreeSet::new()));
+        if !self.is_live(vgen) {
+            return Ok((BTreeSet::new(), BTreeSet::new()));
         }
         for (p, idx, rec) in &all_outbox_updates {
             if rec.is_none() {
@@ -3534,7 +3449,7 @@ impl<V: VaultStore> Engine<V> {
         for (peer, count) in skipped_counts {
             let label = inner
                 .contact(&peer)
-                .map_or_else(|| short(&peer), |c| c.view().label());
+                .map_or_else(|| short(&peer), |c| c.view_with(false, 0).label());
             self.ui.log(format!(
                 "skipped {count} deferred message(s) from {label} that do not decrypt"
             ));
@@ -3542,19 +3457,18 @@ impl<V: VaultStore> Engine<V> {
         for (peer, skipped) in corrupt_receipt_indices {
             let label = inner
                 .contact(&peer)
-                .map_or_else(|| short(&peer), |c| c.view().label());
+                .map_or_else(|| short(&peer), |c| c.view_with(false, 0).label());
             self.ui.log(format!(
                 "skipped delivery receipt(s) for {} corrupt history entry(ies) in {label}",
                 skipped.len()
             ));
         }
-        let vgen = self.vault_gen();
         for (peer, outcome) in requeued_outcomes {
             outcome.log_missing(&self.ui, &peer);
             self.finalize_requeue_gone(vgen, inner, &peer, &outcome)
                 .await;
             if !self.is_live(vgen) {
-                return Ok((BTreeSet::new(), BTreeMap::new(), BTreeSet::new()));
+                return Ok((BTreeSet::new(), BTreeSet::new()));
             }
         }
         if let Some(open) = self.ui.open.get_untracked() {
@@ -3589,10 +3503,10 @@ impl<V: VaultStore> Engine<V> {
                 }
             }
         }
-        if !self.shutting_down.get() && !crate::glue::lock_released() {
+        if self.is_live(vgen) {
             self.refresh_contacts(inner);
         }
-        Ok((replayed_peers, upgrades, grant_peers))
+        Ok((replayed_peers, grant_peers))
     }
 }
 
@@ -3600,10 +3514,9 @@ impl<V: VaultStore> Engine<V> {
 fn rollback_mailbox_page<V: VaultStore>(
     inner: &mut Inner<V>,
     client_snapshot: proto::ClientState,
-    contact_snapshots: HashMap<PublicKey, (proto::SessionState, ContactState)>,
+    contact_snapshots: HashMap<AccountId, (proto::SessionState, ContactState)>,
     saved_envelopes: Vec<DeferredEnvelope>,
     saved_carried_ts: Vec<crate::vault::CarriedDeferredTimestamp>,
-    saved_isolated_contacts: Option<Vec<ContactState>>,
     saved_pending_deletes: Vec<crate::vault::PendingAttachmentDelete>,
 ) -> Result<(), String> {
     if let Ok(restored_client) = ClientState::try_from(&client_snapshot) {
@@ -3616,20 +3529,17 @@ fn rollback_mailbox_page<V: VaultStore>(
     }
     inner.deferred_envelopes = saved_envelopes;
     inner.carried_deferred_timestamps = saved_carried_ts;
-    if let Some(saved_isolated) = saved_isolated_contacts {
-        inner.isolated_contacts = saved_isolated;
-    }
     inner.state.pending_attachment_deletes = saved_pending_deletes;
     Ok(())
 }
 
-/// Decode a persisted [`Farewell`] into a wire [`PushV2Request`], backfilling a deterministic
+/// Decode a persisted [`Farewell`] into a wire [`PushV3Request`], backfilling a deterministic
 /// `client_message_id` when empty.
-pub(super) fn farewell_push_v2_request(farewell: &Farewell) -> Option<PushV2Request> {
-    if farewell.push_v2.is_empty() {
+pub(super) fn farewell_push_v3_request(farewell: &Farewell) -> Option<PushV3Request> {
+    if farewell.push_v3.is_empty() {
         return None;
     }
-    let mut req = PushV2Request::decode(farewell.push_v2.as_slice()).ok()?;
+    let mut req = PushV3Request::decode(farewell.push_v3.as_slice()).ok()?;
     if req.client_message_id.is_empty()
         && let Some(ref msg) = req.message
     {

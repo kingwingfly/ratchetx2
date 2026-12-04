@@ -1,27 +1,29 @@
 use leptos::{ev, html, prelude::*, task::spawn_local};
-use session::{PublicKey, safety_number};
+use pq_identity::AccountId;
+use session::safety_number;
 use wasm_bindgen_futures::JsFuture;
 
 use crate::{
     content,
-    engine::{StartChatError, invitation_pins_pq, same_server},
+    engine::{StartChatError, same_server},
     glue::start_copy_png,
     icon::{Icon, icon},
     qr::{QUIET_ZONE, QrCode},
-    state::{ClassicalPrompt, ContactView, Dialog, PendingNewChat, Phase},
-    util::{NAME_MAX, hex, key_from_text, key_to_text, sanitize_shared_name, short},
+    state::{ContactView, Dialog, PendingNewChat, Phase, SecurityAlert},
+    util::{
+        NAME_MAX, account_id_hex, hex, root_pk_from_text, root_pk_to_text, sanitize_shared_name,
+        short,
+    },
 };
 
 use super::{
     ActivityList, Toast,
     auth::{CreateVault, Elsewhere, IncompatibleVault, SignInDialog, Unavailable, UnlockVault},
-    chat::{contact_can_upgrade_to_pq, security_badge},
+    chat::security_badge,
     common::{
-        AllowClassical, ConfirmGuard, ContactKey, CopyButton, CopyFeedbackButton, Copyable,
-        InvitationLink, Progress, act_while, avatar_letters, can_allow_classical, close_dialog,
-        default_shared_contact_name, download_blob, flash_copied, invitation_link, pq_available,
-        send, server_pq_disabled, shared_contact_pq_pinned, strict_pq_enabled,
-        upgrade_disabled_tip, writable_recipients,
+        ConfirmGuard, ContactKey, CopyButton, CopyFeedbackButton, Copyable, InvitationLink,
+        Progress, act_while, avatar_letters, close_dialog, default_shared_contact_name,
+        download_blob, flash_copied, invitation_link, send, writable_recipients,
     },
     engine,
     files::FileBrowser,
@@ -59,9 +61,10 @@ pub(super) fn VaultDialog() -> impl IntoView {
     });
     let on_cancel = move |event: ev::Event| {
         restored_new_chat_non_cancelable.set_value(false);
-        // The vault's dialog stays until the vault opens; Escape still cancels any active KDF.
+        // The vault's dialog stays until the vault opens; Escape still cancels any active KDF or signer.
         if ui.phase.get_untracked() != Phase::Unlocked {
             crate::kdf_worker::cancel_active();
+            crate::signer::cancel_active();
             event.prevent_default();
         } else if ui
             .dialog
@@ -159,13 +162,8 @@ pub(super) fn VaultDialog() -> impl IntoView {
                 }
                 (
                     Phase::Unlocked,
-                    Some(Dialog::NewChat {
-                        key,
-                        name,
-                        server,
-                        pq_pinned,
-                    }),
-                ) => view! { <NewChat key name server pq_pinned /> }.into_any(),
+                    Some(Dialog::NewChat { key, name, server }),
+                ) => view! { <NewChat key name server /> }.into_any(),
                 (Phase::Unlocked, Some(Dialog::Identity)) => view! { <Identity /> }.into_any(),
                 (Phase::Unlocked, Some(Dialog::InviteQr { from_identity })) => {
                     view! { <InviteQr from_identity /> }.into_any()
@@ -191,68 +189,43 @@ pub(super) fn VaultDialog() -> impl IntoView {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ClassicalApprovalReason {
-    PeerSignedOff,
-    ServerPqDisabled,
-    ExistingRequest,
-}
-
-fn apply_start_chat_error(
-    err: StartChatError,
-    classical_needed: RwSignal<Option<ClassicalApprovalReason>>,
-    progress: Progress,
-) {
+fn apply_start_chat_error(err: StartChatError, progress: Progress) {
     match err {
         StartChatError::SignInRequired | StartChatError::Cancelled => progress.clear(),
-        StartChatError::ClassicalApprovalRequired => {
-            let _ = classical_needed.try_set(Some(ClassicalApprovalReason::PeerSignedOff));
+        StartChatError::CertRevoked => {
             progress.try_fail(
-                "This peer published a signed manifest disabling post-quantum encryption.",
+                "This peer's operational signing certificate was revoked. Try again once they \
+                 publish a fresh certificate.",
             );
         }
-        StartChatError::ServerPqDisabledApprovalRequired => {
-            let _ = classical_needed.try_set(Some(ClassicalApprovalReason::ServerPqDisabled));
-            progress.try_fail("This server currently has post-quantum encryption disabled.");
-        }
-        StartChatError::ExistingClassicalRequestApprovalRequired => {
-            let _ = classical_needed.try_set(Some(ClassicalApprovalReason::ExistingRequest));
+        StartChatError::CertEquivocation => {
             progress.try_fail(
-                "This pending chat request uses classical (non-post-quantum) encryption.",
+                "Security alert: conflicting or rolled-back signing certificate detected for this peer.",
             );
         }
         StartChatError::DowngradeDetected => {
             progress.try_fail(
-                "Downgrade detected: post-quantum verification failed (missing valid PQ prekeys, \
-                 conflicting classical session, or manifest rollback/equivocation).",
+                "Protocol downgrade detected: pure post-quantum v3 verification failed for this peer.",
             );
         }
         StartChatError::PeerManifestExpired => {
             progress.try_fail(
-                "This peer's signed post-quantum capability manifest has expired. Try \
-                 again after they come online.",
-            );
-        }
-        StartChatError::PqRequired => {
-            progress.try_fail(
-                "Require PQ (strict mode) is enabled, and a post-quantum session could not \
-                 be established with this peer.",
+                "This peer's signed post-quantum capability manifest has expired. Try again after \
+                 they come online.",
             );
         }
         StartChatError::Other(e) => progress.try_fail(e),
     }
 }
 
-/// Compute the effective `(server, pq_pinned)` metadata for `NewChat` based on whether
-/// `current_key` still matches the originally invited key (by trimmed text or decoded key bytes).
-/// Replacing the invited key clears both `server` and `pq_pinned` so unrelated peers are never
-/// falsely PQ-pinned or blocked by another invite's relay mismatch.
-pub(super) fn effective_invite_context(
+/// Compute the effective invited server metadata for `NewChat` based on whether `current_key`
+/// still matches the originally invited 64-byte root public key. Replacing the invited key clears
+/// `server` so unrelated peers are never blocked by another invite's relay mismatch.
+pub(super) fn effective_invite_server(
     invited_key: &str,
     current_key: &str,
     invited_server: Option<&str>,
-    invited_pq_pinned: bool,
-) -> (Option<String>, bool) {
+) -> Option<String> {
     let invited_trimmed = invited_key.trim();
     let current_trimmed = current_key.trim();
     let matches_invited = if invited_trimmed.is_empty() {
@@ -261,70 +234,62 @@ pub(super) fn effective_invite_context(
         true
     } else {
         match (
-            key_from_text(invited_trimmed),
-            key_from_text(current_trimmed),
+            root_pk_from_text(invited_trimmed),
+            root_pk_from_text(current_trimmed),
         ) {
             (Some(a), Some(b)) => a == b,
             _ => false,
         }
     };
     if matches_invited {
-        (invited_server.map(str::to_string), invited_pq_pinned)
+        invited_server.map(str::to_string)
     } else {
-        (None, false)
+        None
     }
 }
 
 #[component]
-fn NewChat(key: String, name: String, server: Option<String>, pq_pinned: bool) -> impl IntoView {
+fn NewChat(key: String, name: String, server: Option<String>) -> impl IntoView {
     let ui = ui();
     let initial_name = sanitize_shared_name(&name);
     let invited_key = StoredValue::new(key.clone());
     let invited_server = StoredValue::new(server);
-    let (init_server, init_pq_pinned) = invited_server
-        .with_value(|srv| effective_invite_context(&key, &key, srv.as_deref(), pq_pinned));
-    engine().new_chat_mounted(
-        key.clone(),
-        initial_name.clone(),
-        init_server,
-        init_pq_pinned,
-    );
+    let init_server =
+        invited_server.with_value(|srv| effective_invite_server(&key, &key, srv.as_deref()));
+    engine().new_chat_mounted(key.clone(), initial_name.clone(), init_server);
     let last_key = StoredValue::new(key.clone());
     let key = RwSignal::new(key);
     let name = RwSignal::new(initial_name);
     let progress = Progress::new();
-    let classical_needed = RwSignal::new(None::<ClassicalApprovalReason>);
     if let Some(feedback) = engine().take_new_chat_feedback() {
-        apply_start_chat_error(feedback, classical_needed, progress);
+        apply_start_chat_error(feedback, progress);
     }
     let effective = Memo::new(move |_| {
         let current_key = key.get();
         invited_key.with_value(|orig_key| {
             invited_server.with_value(|orig_server| {
-                effective_invite_context(orig_key, &current_key, orig_server.as_deref(), pq_pinned)
+                effective_invite_server(orig_key, &current_key, orig_server.as_deref())
             })
         })
     });
     // An invitation for another server than the vault's: the inviter's keys are not on it.
     let elsewhere = Memo::new(move |_| {
-        let (eff_server, _) = effective.get();
-        let server = eff_server?;
+        let server = effective.get()?;
         let my_server = ui.me.with(|me| me.as_ref().map(|me| me.server.clone()))?;
         (!same_server(&server, &my_server)).then_some((server, my_server))
     });
     Effect::new(move || {
         let current_key = key.get();
         let current_name = name.get();
-        let (eff_server, eff_pq_pinned) = effective.get();
+        let eff_server = effective.get();
         let key_changed = last_key.with_value(|prev| *prev != current_key);
         if key_changed {
             last_key.set_value(current_key.clone());
-            classical_needed.set(None);
             if !progress.working.get_untracked() {
                 progress.clear();
             }
         }
-        engine().new_chat_edited(current_key, current_name, eff_server, eff_pq_pinned);
+        engine().new_chat_edited(current_key, current_name, eff_server);
     });
     let active_submit = StoredValue::new(None::<(u64, history::Reservation)>);
     on_cleanup(move || {
@@ -341,7 +306,8 @@ fn NewChat(key: String, name: String, server: Option<String>, pq_pinned: bool) -
             }
         }
     });
-    let start = move |allow_classical: bool| {
+    let submit = move |event: ev::SubmitEvent| {
+        event.prevent_default();
         if progress.working.get_untracked() {
             return;
         }
@@ -351,34 +317,26 @@ fn NewChat(key: String, name: String, server: Option<String>, pq_pinned: bool) -
             ));
             return;
         }
-        classical_needed.set(None);
         let raw_key = key.get_untracked();
-        // Validate locally before reserving browser history so mistyped keys never push a history
-        // entry or discard browser Forward history.
-        let Some(peer) = key_from_text(&raw_key) else {
+        // Validate exact 64-byte root public key locally before reserving browser history.
+        let Some(peer_root_pk) = root_pk_from_text(&raw_key) else {
             progress.fail("that is not an identity key");
             return;
         };
         if ui
             .me
-            .with_untracked(|me| me.as_ref().is_some_and(|me| me.key == peer))
+            .with_untracked(|me| me.as_ref().is_some_and(|me| me.root_pk == peer_root_pk))
         {
             progress.fail("You cannot start a chat with your own identity key.");
             return;
         }
-        if allow_classical && strict_pq_enabled(ui) {
-            apply_start_chat_error(StartChatError::PqRequired, classical_needed, progress);
-            return;
-        }
-        let (eff_server, eff_pq_pinned) = effective.get_untracked();
+        let eff_server = effective.get_untracked();
         progress.start("Fetching their prekeys…");
         let engine = engine();
         let draft = PendingNewChat {
             key: raw_key,
             name: name.get_untracked(),
             server: eff_server,
-            pq_pinned: eff_pq_pinned,
-            allow_classical,
             auto_start: true,
         };
         let submit_id = engine.begin_new_chat_submit(draft.clone());
@@ -391,8 +349,6 @@ fn NewChat(key: String, name: String, server: Option<String>, pq_pinned: bool) -
                     &draft.key,
                     draft.name.clone(),
                     draft.server.as_deref(),
-                    draft.pq_pinned,
-                    draft.allow_classical,
                 )
                 .await;
             let _ = active_submit.try_update_value(|slot| {
@@ -415,8 +371,6 @@ fn NewChat(key: String, name: String, server: Option<String>, pq_pinned: bool) -
                     progress.clear();
                 }
                 Err(StartChatError::SignInRequired) => {
-                    // Retain the gesture-pushed reserved slot across the `NewChat -> SignIn`
-                    // handoff so submitting SignIn reuses it without a `history.back()` race.
                     let still_owned = !cancelled && history::retain_reservation(Some(reservation));
                     progress.clear();
                     if still_owned {
@@ -424,14 +378,12 @@ fn NewChat(key: String, name: String, server: Option<String>, pq_pinned: bool) -
                     }
                 }
                 Err(err) => {
-                    // Retain the gesture-pushed reserved slot while `NewChat` stays open for a
-                    // retry (e.g. "Allow classical"); closing `NewChat` unwinds it cleanly.
                     let still_owned = !cancelled && history::retain_reservation(Some(reservation));
                     let key_unchanged = key
                         .try_get_untracked()
                         .is_some_and(|current| current == draft.key);
                     if still_owned && key_unchanged {
-                        apply_start_chat_error(err, classical_needed, progress);
+                        apply_start_chat_error(err, progress);
                     } else {
                         progress.clear();
                     }
@@ -439,42 +391,15 @@ fn NewChat(key: String, name: String, server: Option<String>, pq_pinned: bool) -
             }
         });
     };
-    let submit = move |event: ev::SubmitEvent| {
-        event.prevent_default();
-        start(false);
-    };
-    let local_pq_enabled = untrack(|| pq_available(ui));
     view! {
         <form on:submit=submit>
             <h2>"New chat"</h2>
             <p>
-                "Paste their identity key. Their prekeys come from the server, and a chat request "
-                "with your name starts the session; messages you send deliver once they accept."
+                "Paste their root identity key. Their prekeys come from the server, and a chat \
+                 request with your name starts a pure post-quantum session; messages you send \
+                 deliver once they accept."
             </p>
-            {move || {
-                let (_, eff_pq_pinned) = effective.get();
-                eff_pq_pinned.then(|| {
-                    if local_pq_enabled {
-                        view! {
-                            <p class="pq-pin-hint">
-                                <span class="sec-badge pq">"PQ pinned"</span>
-                                " This invitation expects post-quantum encryption and will refuse classical downgrades."
-                            </p>
-                        }
-                        .into_any()
-                    } else {
-                        view! {
-                            <p class="warning">
-                                "This invitation expects post-quantum encryption, but post-quantum \
-                                 encryption is disabled or not compiled into this client; starting a \
-                                 chat here will use classical encryption only."
-                            </p>
-                        }
-                        .into_any()
-                    }
-                })
-            }}
-            <label for="peer-key">"Their identity key"</label>
+            <label for="peer-key">"Their root identity key"</label>
             <input
                 id="peer-key"
                 required
@@ -498,44 +423,6 @@ fn NewChat(key: String, name: String, server: Option<String>, pq_pinned: bool) -
                             "They are on " {theirs} ", and your vault on " {yours}
                             ": a chat needs both of you on one server, so it cannot start here."
                         </p>
-                    }
-                })
-            }}
-            {move || {
-                classical_needed.get().map(|reason| {
-                    let strict_pq = strict_pq_enabled(ui);
-                    view! {
-                        <div class="classical-box" role="alert">
-                            <p>
-                                {if strict_pq {
-                                    "Require post-quantum (strict mode) blocks classical exceptions. To allow a classical chat, disable strict mode in Settings first."
-                                } else {
-                                    match reason {
-                                        ClassicalApprovalReason::PeerSignedOff => {
-                                            "The peer explicitly turned post-quantum encryption off. Only allow classical encryption if you expect that."
-                                        }
-                                        ClassicalApprovalReason::ServerPqDisabled => {
-                                            "This server currently has post-quantum encryption disabled. Only allow classical encryption if you expect that."
-                                        }
-                                        ClassicalApprovalReason::ExistingRequest => {
-                                            "This pending chat request was received without post-quantum encryption. Allow classical encryption to accept it, or open the request to upgrade to post-quantum encryption."
-                                        }
-                                    }
-                                }}
-                            </p>
-                            {(!strict_pq).then(|| view! {
-                                <button
-                                    type="button"
-                                    class="btn small"
-                                    disabled=move || {
-                                        progress.working.get() || elsewhere.with(Option::is_some)
-                                    }
-                                    on:click=move |_| start(true)
-                                >
-                                    "Allow classical"
-                                </button>
-                            })}
-                        </div>
                     }
                 })
             }}
@@ -605,8 +492,16 @@ fn Identity() -> impl IntoView {
                 "Others start a chat with your identity key, or by opening or scanning your "
                 "invitation link. Both are public: only this browser can answer."
             </p>
-            <label>"Identity key"</label>
-            <Copyable text=Signal::stored(key_to_text(&me.key)) what="your key" />
+            <label>"Root identity key (SLH-DSA-SHA2-256f)"</label>
+            <Copyable
+                text=Signal::stored(root_pk_to_text(&me.root_pk))
+                what="your root identity key"
+            />
+            <label>"Account ID (relay routing handle)"</label>
+            <Copyable
+                text=Signal::stored(account_id_hex(&me.account_id))
+                what="your account ID"
+            />
             <label>"Invitation link"</label>
             <InvitationLink from_identity=true />
             <label for="my-name">"Your name, which new chats see"</label>
@@ -639,57 +534,32 @@ fn Identity() -> impl IntoView {
 }
 
 #[component]
-fn ContactInfo(peer: PublicKey) -> impl IntoView {
+fn ContactInfo(peer: AccountId) -> impl IntoView {
     let ui = ui();
     let Some((contact, me)) = ui.contact(&peer).zip(ui.me.get_untracked()) else {
         return ().into_any();
     };
+    let peer_root_pk = contact.root_pk;
     let live_contact = move || ui.contact(&peer);
     let is_request = move || live_contact().is_some_and(|c| c.request);
-    let is_quarantined = move || live_contact().is_some_and(|c| c.is_quarantined());
-    let strict_pq = Memo::new(move |_| strict_pq_enabled(ui));
     let name = RwSignal::new(if contact.request {
         sanitize_shared_name(&contact.hello_name)
     } else {
         contact.name.clone()
     });
     let name_edited = RwSignal::new(false);
-    // When approving classical encryption on a newly quarantined chat request unpacks the peer's
-    // `Hello` inside this dialog, prefill the untouched name field with their `hello_name`.
-    Effect::new(move |_| {
-        if let Some(c) = live_contact()
-            && c.request
-            && !name_edited.get_untracked()
-            && name.get_untracked().is_empty()
-        {
-            let clean = sanitize_shared_name(&c.hello_name);
-            if !clean.is_empty() {
-                name.set(clean);
-            }
-        }
-    });
     let confirm_delete = ConfirmGuard::new();
     let initial_conv_gen = contact.conversation_gen;
-    // Disarm delete confirmation if this peer's conversation incarnation changes while open.
-    Effect::new(move |_| {
+    Effect::new(move || {
         if live_contact().map(|c| c.conversation_gen) != Some(initial_conv_gen) {
             confirm_delete.disarm();
         }
     });
-    // Saving, accepting or deleting, which its buttons wait for.
     let busy = RwSignal::new(false);
     let submit = move |event: ev::SubmitEvent| {
         event.prevent_default();
         confirm_delete.disarm();
         let req = is_request();
-        if req && is_quarantined() {
-            ui.notify(if strict_pq.get_untracked() {
-                "Upgrade to PQ (or disable strict PQ mode in Settings) before accepting this request."
-            } else {
-                "Allow classical encryption or upgrade to PQ before accepting this request."
-            });
-            return;
-        }
         let engine = engine();
         let next_name = name.get_untracked();
         act_while(busy, async move {
@@ -762,90 +632,42 @@ fn ContactInfo(peer: PublicKey) -> impl IntoView {
             <p>
                 {intro}
                 " To be sure it is them, compare the safety number with them in person or over "
-                "another channel: it is the same on both sides only if neither key was swapped."
+                "another channel: it is the same on both sides only if neither root key was swapped."
             </p>
             <label>"Encryption"</label>
             {move || {
                 live_contact().map(|c| {
-                    let strict_pq = strict_pq.get();
                     let conv_gen = c.conversation_gen;
-                    let hard_blocked = pq_available(ui) && c.classical_hard_blocked;
-                    let show_allow =
-                        can_allow_classical(c.classical_prompt, strict_pq, hard_blocked)
-                            || (!strict_pq
-                                && pq_available(ui)
-                                && c.request
-                                && !c.allow_classical_exception
-                                && !hard_blocked
-                                && ((!c.has_active_session && c.has_classical_earlier)
-                                    || (c.has_active_session && !c.security.is_pq)));
-                    let show_upgrade = pq_available(ui) && contact_can_upgrade_to_pq(&c);
-                    let show_dismiss = c.has_downgrade() && !c.is_quarantined();
+                    let has_alert = c.alert != SecurityAlert::None;
                     view! {
                         <div class="contact-security">
                             <div class="contact-security-row">
                                 {security_badge(&c, true)}
-                                {c.pq_pinned.then(|| view! { <span class="sec-meta">"PQ pinned"</span> })}
-                                {(c.allow_classical_exception && !strict_pq).then(|| {
-                                    view! { <span class="sec-meta">"Classical allowed"</span> }
-                                })}
-                                {(c.classical_prompt != ClassicalPrompt::None && strict_pq).then(|| {
-                                    view! { <span class="sec-meta">"Strict PQ mode blocks classical exceptions"</span> }
+                                {(c.cert_seq > 0).then(|| {
+                                    view! {
+                                        <span class="sec-meta">{format!("Cert #{}", c.cert_seq)}</span>
+                                    }
                                 })}
                             </div>
-                            {(show_allow || show_upgrade || show_dismiss).then(|| {
+                            {has_alert.then(|| {
                                 view! {
                                     <div class="banner-actions">
-                                        {show_allow.then(|| {
-                                            view! {
-                                                <AllowClassical
-                                                    peer
-                                                    conversation_gen=conv_gen
-                                                    busy
-                                                />
+                                        <button
+                                            type="button"
+                                            class="btn small"
+                                            disabled=move || busy.get()
+                                            on:click=move |_| {
+                                                act_while(busy, async move {
+                                                    engine()
+                                                        .dismiss_security_alert_for_gen(
+                                                            peer, conv_gen,
+                                                        )
+                                                        .await
+                                                });
                                             }
-                                        })}
-                                        {show_upgrade.then(|| {
-                                            view! {
-                                                <button
-                                                    type="button"
-                                                    class="btn primary small"
-                                                    title=move || upgrade_disabled_tip(ui)
-                                                    disabled=move || {
-                                                        busy.get() || server_pq_disabled(ui)
-                                                    }
-                                                    on:click=move |_| {
-                                                        act_while(busy, async move {
-                                                            engine()
-                                                                .upgrade_to_pq_for_gen(peer, conv_gen)
-                                                                .await
-                                                        });
-                                                    }
-                                                >
-                                                    "Upgrade to PQ"
-                                                </button>
-                                            }
-                                        })}
-                                        {show_dismiss.then(|| {
-                                            view! {
-                                                <button
-                                                    type="button"
-                                                    class="btn small"
-                                                    disabled=move || busy.get()
-                                                    on:click=move |_| {
-                                                        act_while(busy, async move {
-                                                            engine()
-                                                                .dismiss_downgrade_for_gen(
-                                                                    peer, conv_gen,
-                                                                )
-                                                                .await
-                                                        });
-                                                    }
-                                                >
-                                                    "Dismiss warning"
-                                                </button>
-                                            }
-                                        })}
+                                        >
+                                            "Dismiss alert"
+                                        </button>
                                     </div>
                                 }
                             })}
@@ -854,16 +676,24 @@ fn ContactInfo(peer: PublicKey) -> impl IntoView {
                 })
             }}
             <label>"Safety number"</label>
-            // Twelve groups of five digits, four to a row, as Signal shows them.
             <div class="key safety">
-                {safety_number(&me.key, &peer)
+                {safety_number(&me.root_pk, &peer_root_pk)
                     .as_bytes()
                     .chunks(5)
                     .map(|group| view! { <span>{String::from_utf8_lossy(group).into_owned()}</span> })
                     .collect_view()}
             </div>
-            <label>"Their identity key"</label>
-            <ContactKey peer can_share=Signal::derive(move || !is_request()) />
+            <label>"Their root identity key"</label>
+            <ContactKey
+                peer
+                root_pk=peer_root_pk
+                can_share=Signal::derive(move || !is_request())
+            />
+            <label>"Their account ID"</label>
+            <Copyable
+                text=Signal::stored(account_id_hex(&peer))
+                what="their account ID"
+            />
             <label for="contact-name">"Their name, for you"</label>
             <input
                 id="contact-name"
@@ -893,11 +723,9 @@ fn ContactInfo(peer: PublicKey) -> impl IntoView {
                 >
                     "Cancel"
                 </button>
-                <Show when=move || !(is_request() && is_quarantined())>
-                    <button class="btn primary" type="submit" disabled=move || busy.get()>
-                        {move || if is_request() { "Accept" } else { "Save" }}
-                    </button>
-                </Show>
+                <button class="btn primary" type="submit" disabled=move || busy.get()>
+                    {move || if is_request() { "Accept" } else { "Save" }}
+                </button>
             </div>
         </form>
     }
@@ -905,9 +733,9 @@ fn ContactInfo(peer: PublicKey) -> impl IntoView {
 }
 
 #[component]
-fn ShareContact(subject: PublicKey) -> impl IntoView {
+fn ShareContact(subject: AccountId) -> impl IntoView {
     let ui = ui();
-    let picked = RwSignal::new(None::<PublicKey>);
+    let picked = RwSignal::new(None::<AccountId>);
     let query = RwSignal::new(String::new());
     let initial_name = ui
         .contact(&subject)
@@ -931,16 +759,10 @@ fn ShareContact(subject: PublicKey) -> impl IntoView {
             .map(|contact| contact.peer)
             .collect::<Vec<_>>()
     });
-    // Only treat a picked peer as active while it remains visible in the current filtered list so
-    // pressing Enter or clicking Share can never send to a hidden selection.
     let selected_recipient = Memo::new(move |_| {
         picked
             .get()
             .filter(|peer| filtered_peers.with(|list| list.contains(peer)))
-    });
-    let will_pin_pq = Memo::new(move |_| {
-        ui.contact(&subject)
-            .is_some_and(|contact| shared_contact_pq_pinned(&contact, server_pq_disabled(ui)))
     });
     let can_submit = move || {
         let Some(recipient_peer) = selected_recipient.get() else {
@@ -950,7 +772,7 @@ fn ShareContact(subject: PublicKey) -> impl IntoView {
             && ui.contact(&subject).is_some_and(|contact| !contact.request)
             && ui
                 .contact(&recipient_peer)
-                .is_some_and(|contact| !contact.request && !contact.is_quarantined())
+                .is_some_and(|contact| !contact.request)
     };
 
     let submit = move |event: ev::SubmitEvent| {
@@ -973,18 +795,17 @@ fn ShareContact(subject: PublicKey) -> impl IntoView {
             ui.notify("That recipient chat is no longer available.");
             return;
         };
-        if recipient_contact.request || recipient_contact.is_quarantined() {
-            ui.notify("Accept or clear quarantine on that chat before sharing a contact to it.");
+        if recipient_contact.request {
+            ui.notify("Accept that chat before sharing a contact to it.");
             return;
         }
         let name = sanitize_shared_name(&shared_name.get_untracked());
-        let pq_pinned = shared_contact_pq_pinned(&subject_contact, server_pq_disabled(ui));
         send(
             recipient_peer,
             content::Kind::Contact(content::Contact {
-                key: subject.to_vec(),
+                key: subject_contact.root_pk.as_bytes().to_vec(),
                 name,
-                pq_pinned,
+                pq_pinned: true,
             }),
         );
         close_dialog();
@@ -1010,7 +831,6 @@ fn ShareContact(subject: PublicKey) -> impl IntoView {
             {move || {
                 ui.contact(&subject).map(|contact| {
                     let letters = avatar_letters(&contact.name, &contact.peer);
-                    let pq = shared_contact_pq_pinned(&contact, server_pq_disabled(ui));
                     view! {
                         <div class="share-preview">
                             <span class="avatar">{letters}</span>
@@ -1018,7 +838,6 @@ fn ShareContact(subject: PublicKey) -> impl IntoView {
                                 <strong>{contact.label()}</strong>
                                 <span>{short(&contact.peer)}</span>
                             </div>
-                            {pq.then(|| view! { <span class="sec-badge pq">"PQ pinned"</span> })}
                         </div>
                     }
                 })
@@ -1057,7 +876,7 @@ fn ShareContact(subject: PublicKey) -> impl IntoView {
                                         live.with(|c| {
                                             c.as_ref()
                                                 .map(|c| avatar_letters(&c.name, &c.peer))
-                                                .unwrap_or_else(|| hex(&peer[..1]))
+                                                .unwrap_or_else(|| hex(&peer.as_bytes()[..1]))
                                         })
                                     }}
                                 </span>
@@ -1098,12 +917,6 @@ fn ShareContact(subject: PublicKey) -> impl IntoView {
                 placeholder="Leave blank to share key only"
                 bind:value=shared_name
             />
-            <Show when=move || will_pin_pq.get()>
-                <p class="pq-pin-hint">
-                    <span class="sec-badge pq">"PQ pinned"</span>
-                    " Includes post-quantum pinning so their new chat refuses classical downgrades."
-                </p>
-            </Show>
             <div class="actions">
                 <button
                     type="button"
@@ -1210,16 +1023,15 @@ fn InviteQr(from_identity: bool) -> impl IntoView {
                 }}
                 {move || {
                     ui.me.get().map(|me| {
-                        let has_pq = invitation_pins_pq(&me);
                         let who = if me.name.is_empty() {
-                            short(&me.key)
+                            short(&me.account_id)
                         } else {
-                            format!("{} · {}", me.name, short(&me.key))
+                            format!("{} · {}", me.name, short(&me.account_id))
                         };
                         view! {
                             <div class="qr-caption">
                                 <span class="qr-who">{who}</span>
-                                {has_pq.then(|| view! { <span class="sec-badge pq">"PQ pinned"</span> })}
+                                <span class="sec-badge pq">"Pure PQC · Cat-5"</span>
                             </div>
                         }
                     })

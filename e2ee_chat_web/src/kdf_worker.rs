@@ -20,6 +20,8 @@ use std::{
     rc::Rc,
 };
 
+use futures_util::future::{Either, select};
+use futures_util::lock::{Mutex, MutexGuard};
 use zeroize::Zeroizing;
 
 #[cfg(target_arch = "wasm32")]
@@ -128,7 +130,7 @@ impl KdfCancelToken {
     }
 
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-    fn register_on_cancel(&self, callback: impl FnOnce() + 'static) {
+    pub(crate) fn register_on_cancel(&self, callback: impl FnOnce() + 'static) {
         if self.is_cancelled() {
             callback();
         } else {
@@ -138,6 +140,9 @@ impl KdfCancelToken {
 }
 
 thread_local! {
+    /// Shared single-flight queue serializing heavy ephemeral crypto workers (`vault_kdf` Argon2id
+    /// and `slh_signer` SLH-DSA-SHA2-256f) so they never overlap in WASM linear memory.
+    static HEAVY_WORKER_LOCK: Rc<Mutex<()>> = Rc::new(Mutex::new(()));
     /// Active KDF termination hooks so `pagehide` (`cancel_active()`) synchronously terminates
     /// every live KDF worker regardless of which UI form spawned it.
     static ACTIVE_KDF: RefCell<HashMap<u64, Box<dyn FnOnce()>>> = RefCell::new(HashMap::new());
@@ -150,6 +155,56 @@ thread_local! {
     static TEST_TIMEOUT_MS: Cell<Option<i32>> = const { Cell::new(None) };
     #[cfg(all(test, target_arch = "wasm32"))]
     static TEST_ONLINE: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// Return the shared heavy-worker mutex serializing `vault_kdf` and `slh_signer`.
+pub(crate) fn heavy_worker_lock() -> Rc<Mutex<()>> {
+    HEAVY_WORKER_LOCK.with(Rc::clone)
+}
+
+/// Acquire a guard on `lock`, racing against `cancel` (if provided) and a `pagehide`/global
+/// cancellation hook registered via `register_global` so cancelled callers never block behind an
+/// unrelated in-flight heavy worker.
+pub(crate) async fn lock_heavy_worker_cancellable<'a>(
+    lock: &'a Mutex<()>,
+    cancel: Option<&KdfCancelToken>,
+    register_global: impl FnOnce(Box<dyn FnOnce()>) -> u64,
+    unregister_global: impl FnOnce(u64),
+) -> Option<MutexGuard<'a, ()>> {
+    if cancel.is_some_and(KdfCancelToken::is_cancelled) {
+        return None;
+    }
+    let (cancel_tx, cancel_rx) = futures_channel::oneshot::channel::<()>();
+    let cancel_tx = Rc::new(RefCell::new(Some(cancel_tx)));
+    let wake_cancel = {
+        let tx = cancel_tx.clone();
+        move || {
+            if let Some(tx) = tx.borrow_mut().take() {
+                let _ = tx.send(());
+            }
+        }
+    };
+    let global_id = register_global(Box::new(wake_cancel.clone()));
+    let _unregister = scopeguard::guard(global_id, unregister_global);
+    if let Some(token) = cancel {
+        token.register_on_cancel(wake_cancel);
+    }
+    if cancel.is_some_and(KdfCancelToken::is_cancelled) {
+        return None;
+    }
+    let lock_fut = lock.lock();
+    futures_util::pin_mut!(lock_fut);
+    match select(lock_fut, cancel_rx).await {
+        Either::Left((guard, _)) => {
+            if cancel.is_some_and(KdfCancelToken::is_cancelled) {
+                drop(guard);
+                None
+            } else {
+                Some(guard)
+            }
+        }
+        Either::Right(_) => None,
+    }
 }
 
 fn next_active_id() -> u64 {
@@ -232,6 +287,31 @@ pub async fn derive_kek_async(
         iterations,
         parallelism,
     )?;
+    if cancel.is_cancelled() {
+        return Err(KdfError::Cancelled);
+    }
+
+    let heavy_lock = heavy_worker_lock();
+    let Some(_heavy_guard) = lock_heavy_worker_cancellable(
+        &heavy_lock,
+        Some(cancel),
+        |cb| {
+            let id = next_active_id();
+            ACTIVE_KDF.with(|map| {
+                map.borrow_mut().insert(id, cb);
+            });
+            id
+        },
+        |id| {
+            ACTIVE_KDF.with(|map| {
+                map.borrow_mut().remove(&id);
+            });
+        },
+    )
+    .await
+    else {
+        return Err(KdfError::Cancelled);
+    };
     if cancel.is_cancelled() {
         return Err(KdfError::Cancelled);
     }

@@ -189,6 +189,7 @@ thread_local! {
 
 /// RAII guard restoring any previous thread-local mock [`Fetch`] responder on drop.
 #[cfg(all(test, not(target_arch = "wasm32")))]
+#[allow(dead_code)]
 pub struct MockFetchGuard {
     previous: Option<MockPostHandler>,
 }
@@ -205,6 +206,7 @@ impl Drop for MockFetchGuard {
 /// Install a thread-local mock responder for `impl LocalPost for Fetch` in native tests.
 /// Any previous responder is restored automatically when the returned guard is dropped.
 #[cfg(all(test, not(target_arch = "wasm32")))]
+#[allow(dead_code)]
 pub fn mock_fetch(
     mut handler: impl FnMut(&str, &str, Vec<u8>) -> protocol::Result<(u16, Vec<u8>)> + 'static,
 ) -> MockFetchGuard {
@@ -222,6 +224,7 @@ pub fn mock_fetch(
 /// releasing the `MOCK_POST` borrow before awaiting the returned future so concurrent RPCs can
 /// progress while specific calls are deterministically suspended on a channel.
 #[cfg(all(test, not(target_arch = "wasm32")))]
+#[allow(dead_code)]
 pub fn mock_fetch_async<F>(
     mut handler: impl FnMut(String, String, Vec<u8>) -> F + 'static,
 ) -> MockFetchGuard

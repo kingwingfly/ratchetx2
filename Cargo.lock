@@ -1225,34 +1225,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "curve25519-dalek"
-version = "5.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5eed333089e2e1c1ac8c6c0398e5e2497b4c9926ca6d0365ed1e099afa5bc23"
-dependencies = [
- "cfg-if",
- "cpufeatures 0.3.1",
- "curve25519-dalek-derive",
- "digest 0.11.3",
- "fiat-crypto",
- "rustc_version",
- "serde",
- "subtle",
- "zeroize",
-]
-
-[[package]]
-name = "curve25519-dalek-derive"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f46882e17999c6cc590af592290432be3bce0428cb0d5f8b6715e4dc7b383eb3"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
 name = "darling"
 version = "0.24.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1529,6 +1501,7 @@ dependencies = [
  "party",
  "percent-encoding",
  "png",
+ "pq_identity",
  "prost",
  "qrcodegen",
  "rqrr",
@@ -1556,7 +1529,9 @@ dependencies = [
  "futures-util",
  "getrandom",
  "hmac",
+ "party",
  "postcard",
+ "pq_identity",
  "prost",
  "protocol",
  "rusqlite",
@@ -1568,28 +1543,7 @@ dependencies = [
  "subtle",
  "wasm-bindgen",
  "worker",
- "xeddsa",
-]
-
-[[package]]
-name = "ed25519"
-version = "3.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "29fcf32e6c73d1079f83ab4d782de2d81620346a5f38c6237a86a22f8368980a"
-dependencies = [
- "signature",
-]
-
-[[package]]
-name = "ed25519-dalek"
-version = "3.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6ebaa1a2bf1290ab3bfe5a7b771d050ebffab2711c19a81691c683a5144a25de"
-dependencies = [
- "curve25519-dalek",
- "ed25519",
- "sha2 0.11.2",
- "subtle",
+ "x3dh",
  "zeroize",
 ]
 
@@ -1710,12 +1664,6 @@ name = "fearless_simd"
 version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6a7107516a8be9a4ffe92495f3dbfe04348be0ad18f17c67a1d846511f99e599"
-
-[[package]]
-name = "fiat-crypto"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 
 [[package]]
 name = "filetime"
@@ -3776,7 +3724,9 @@ dependencies = [
  "bon",
  "bytes",
  "getrandom",
+ "hmac",
  "party",
+ "pq_identity",
  "prost",
  "prost-build",
  "protox",
@@ -3791,7 +3741,6 @@ dependencies = [
  "url",
  "web-time",
  "x3dh",
- "xeddsa",
  "zeroize",
 ]
 
@@ -3933,9 +3882,8 @@ dependencies = [
 
 [[package]]
 name = "ratchetx2"
-version = "0.5.0"
+version = "1.0.0"
 dependencies = [
- "curve25519-dalek",
  "getrandom",
  "hkdf",
  "hmac",
@@ -4216,15 +4164,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "serde-big-array"
-version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "11fc7cc2c76d73e0f27ee52abbd64eec84d46f370c88371120433196934e4b7f"
-dependencies = [
- "serde",
-]
-
-[[package]]
 name = "serde-wasm-bindgen"
 version = "0.6.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4386,25 +4325,27 @@ name = "session"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
- "bon",
  "bytes",
  "getrandom",
  "hkdf",
  "hmac",
  "party",
+ "postcard",
+ "pq_identity",
  "prost",
  "prost-build",
  "protocol",
  "protox",
  "ratchetx2",
  "serde",
+ "serde_json",
  "sha2 0.11.2",
  "storage",
+ "subtle",
  "thiserror 2.0.21",
  "tokio",
  "web-time",
  "x3dh",
- "xeddsa",
  "zeroize",
 ]
 
@@ -4577,15 +4518,14 @@ dependencies = [
  "futures",
  "parking_lot 0.13.0",
  "postcard",
+ "pq_identity",
  "serde",
- "serde-big-array",
  "serde_json",
  "sha2 0.11.2",
  "subtle",
  "thiserror 2.0.21",
  "trait-variant",
- "web-time",
- "xeddsa",
+ "zeroize",
 ]
 
 [[package]]
@@ -5350,45 +5290,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
-name = "x25519-dalek"
-version = "3.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e8131a03190127fb2263afc72b322ecadae46b6ff8c6f399ff5d02f5559af6"
-dependencies = [
- "curve25519-dalek",
- "rand_core",
- "serde",
- "zeroize",
-]
-
-[[package]]
 name = "x3dh"
 version = "0.1.0"
 dependencies = [
+ "const-hex",
  "getrandom",
  "hkdf",
- "hmac",
  "ml-kem",
+ "postcard",
+ "pq_identity",
  "prost",
  "prost-build",
  "protox",
- "serde",
- "serde-big-array",
- "serde_json",
- "sha2 0.11.2",
- "thiserror 2.0.21",
- "x25519-dalek",
- "xeddsa",
- "zeroize",
-]
-
-[[package]]
-name = "xeddsa"
-version = "0.1.0"
-dependencies = [
- "curve25519-dalek",
- "ed25519-dalek",
- "getrandom",
  "serde",
  "serde_json",
  "sha2 0.11.2",

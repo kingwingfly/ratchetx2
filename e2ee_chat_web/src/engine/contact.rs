@@ -5,20 +5,20 @@ use crate::content::{Content, Events, Kind};
 #[cfg(test)]
 use crate::state::message_order_key;
 use crate::state::{
-    Attachment, Body, ClassicalPrompt, ContactView, Delivery, IsolatedContactView, LastMessageKind,
-    LocalFile, MessageView, RemoteFile, SecurityAlert, SecurityView, Step,
+    Attachment, Body, ContactView, Delivery, LastMessageKind, LocalFile, MessageView, RemoteFile,
+    SecurityAlert, SharedContact, Step,
 };
 use crate::transport::{Connect, Fetch};
 use crate::util::{describe, now, sanitize_filename, sanitize_preview_text, short};
 use crate::vault::{
-    Awaiting, CLASSICAL_APPROVAL_NONE, CLASSICAL_APPROVAL_SERVER_PQ_DISABLED,
-    CLASSICAL_APPROVAL_SIGNED_OFF, ContactState, GREETING_DELIVERY_CONFIRMED,
-    GREETING_DELIVERY_UNCERTAIN, GREETING_DELIVERY_UNSENT, HistoryEntry, IndexRange,
-    LastMessageRecord, SECURITY_ALERT_DOWNGRADE, SECURITY_ALERT_MANIFEST_EXPIRED,
-    SECURITY_ALERT_NONE, SECURITY_ALERT_PQ_REQUIRED,
+    Awaiting, ContactState, GREETING_DELIVERY_CONFIRMED, GREETING_DELIVERY_UNCERTAIN,
+    GREETING_DELIVERY_UNSENT, HistoryEntry, IndexRange, LastMessageRecord,
+    SECURITY_ALERT_CERT_EQUIVOCATION, SECURITY_ALERT_CERT_REVOKED, SECURITY_ALERT_DOWNGRADE,
+    SECURITY_ALERT_MANIFEST_EXPIRED,
 };
 use crate::{content, preview};
-use session::{ErrorKind, PublicKey, Session, SessionState, proto};
+use pq_identity::{AccountId, RootPublicKey};
+use session::{ErrorKind, Session, SessionState, proto};
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -87,13 +87,14 @@ pub(super) fn preview_for_entry(entry: &HistoryEntry) -> LastMessageRecord {
                 )
             }
         }
-        Some(Kind::Contact(contact)) => match PublicKey::try_from(contact.key.as_slice()) {
-            Ok(key) => {
+        Some(Kind::Contact(contact)) => match RootPublicKey::from_slice(&contact.key) {
+            Ok(root_pk) => {
+                let account_id = root_pk.account_id();
                 let clean_name = super::sanitize_shared_name(&contact.name);
                 let label = if !clean_name.is_empty() {
                     clean_name
                 } else {
-                    short(&key)
+                    short(&account_id)
                 };
                 make(
                     LastMessageKind::Contact,
@@ -111,10 +112,11 @@ pub(super) fn preview_for_entry(entry: &HistoryEntry) -> LastMessageRecord {
 
 /// Pick the bottom-most message in display order from `entries` and return its sidebar preview.
 #[cfg(test)]
+#[allow(dead_code)]
 pub(super) fn latest_entry_preview(
     entries: &[(u64, HistoryEntry)],
-    me: &PublicKey,
-    peer: &PublicKey,
+    me: &AccountId,
+    peer: &AccountId,
 ) -> Option<LastMessageRecord> {
     let mine_first = me < peer;
     entries
@@ -133,7 +135,8 @@ pub(super) fn keep_last<T>(list: &mut Vec<T>) {
 }
 
 pub(super) struct Contact {
-    pub(super) peer: PublicKey,
+    pub(super) peer: AccountId,
+    pub(super) root_pk: RootPublicKey,
     pub(super) session: Session<Connect>,
     /// Everything but the session, which is in `session`.
     pub(super) state: ContactState,
@@ -147,43 +150,11 @@ pub(super) fn place_of(clock: u64, state: &ContactState) -> u64 {
     content::place(clock, state.peer_last.max(state.read_by_peer), state.clock)
 }
 
-/// Pure quarantine helper: whether a contact's primary session itself is unapproved/quarantined.
-pub(super) fn contact_state_is_new_quarantined(state: &ContactState) -> bool {
-    state.quarantined && state.quarantined_primary
-}
-
-/// Pure quarantine helper: record an incoming quarantined classical initial message on an existing
-/// contact without clearing `quarantined_primary` (preventing a 2nd classical initial from
-/// unblocking `receive()`/`flush()`).
-pub(super) fn record_quarantined_initial_state(
-    state: &mut ContactState,
-    held_session: Option<proto::SessionState>,
-    first_message: Vec<u8>,
-    peer_was_pq_pinned: bool,
-    downgrade_detected: bool,
-    at: u64,
-) {
-    state.quarantined = true;
-    state.quarantined_was_pq_pinned |= peer_was_pq_pinned;
-    state.quarantined_session = held_session;
-    state.quarantined_first_message = first_message;
-    state.last_activity = at;
-    if peer_was_pq_pinned || downgrade_detected {
-        state.security_alert = SECURITY_ALERT_DOWNGRADE;
-    }
-}
-
-/// Pure helper: accept a chat request only when the contact is NOT quarantined.
+/// Accept a chat request, naming the contact `name`.
 pub(super) fn accept_contact_request_state(
     state: &mut ContactState,
     name: &str,
 ) -> Result<(), String> {
-    if state.quarantined {
-        return Err(
-            "Allow classical encryption or upgrade to PQ before accepting this request."
-                .to_string(),
-        );
-    }
     state.request = false;
     state.provisional = false;
     state.name = name.trim().to_string();
@@ -193,7 +164,7 @@ pub(super) fn accept_contact_request_state(
 /// How [`Engine::delete`](super::Engine::delete) should notify a peer when deleting a chat.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum FarewellMode {
-    /// Suppress farewell completely (unaccepted request, quarantined, or unsent/refused greeting).
+    /// Suppress farewell completely (unaccepted request or unsent/refused greeting).
     Suppress,
     /// Send a farewell without any carried `initial_message` (greeting transmission was uncertain).
     WithoutInitial,
@@ -334,14 +305,8 @@ fn merge_acked_batch(ranges: &mut Vec<IndexRange>, batch: Vec<IndexRange>) {
 }
 
 impl Contact {
-    pub(super) fn replace_session(
-        &mut self,
-        incoming: Session<Connect>,
-        local_pq: bool,
-    ) -> session::Result<bool> {
-        let took_over = self
-            .session
-            .accept_replacement_with_policy(incoming, local_pq)?;
+    pub(super) fn replace_session(&mut self, incoming: Session<Connect>) -> session::Result<bool> {
+        let took_over = self.session.accept_replacement(incoming)?;
         if took_over {
             // A peer-initiated session took over as the active session, replacing any unconfirmed
             // local greeting and any superseded fallback farewells on the previous session.
@@ -355,86 +320,20 @@ impl Contact {
 
     pub(super) fn record_policy_error(&mut self, kind: ErrorKind) -> bool {
         self.state.security_alert = match kind {
-            ErrorKind::DowngradeDetected => {
-                let peer_pq = self.session.peer_pq_state_mut();
-                peer_pq.downgrade_detected = true;
-                // R18-P1-1: Clear any prior classical exception or leftover approval prompt so an
-                // active downgrade cannot be bypassed by an earlier exception or dismissal.
-                peer_pq.clear_classical_exception();
-                self.state.classical_approval_needed = CLASSICAL_APPROVAL_NONE;
-                SECURITY_ALERT_DOWNGRADE
+            ErrorKind::CertRevoked => SECURITY_ALERT_CERT_REVOKED,
+            ErrorKind::CertEquivocation => SECURITY_ALERT_CERT_EQUIVOCATION,
+            ErrorKind::CertExpired | ErrorKind::PeerManifestExpired => {
+                SECURITY_ALERT_MANIFEST_EXPIRED
             }
-            ErrorKind::PqRequired => SECURITY_ALERT_PQ_REQUIRED,
+            ErrorKind::DowngradeDetected => SECURITY_ALERT_DOWNGRADE,
             _ => return false,
         };
         true
     }
 
-    /// Whether this contact already has a healthy active post-quantum session.
-    pub(super) fn has_healthy_pq_session(&self) -> bool {
-        !self.session.needs_new_session() && self.session.security().is_some_and(|s| s.is_pq)
-    }
-
-    /// Whether this contact is a brand-new inbound quarantined classical chat (not yet approved).
-    pub(super) fn is_new_quarantined(&self) -> bool {
-        contact_state_is_new_quarantined(&self.state)
-    }
-
-    /// Record an inbound quarantined classical initial message on an existing contact.
-    pub(super) fn record_quarantined_initial(
-        &mut self,
-        held_session: Option<proto::SessionState>,
-        first_message: Vec<u8>,
-        peer_was_pq_pinned: bool,
-        downgrade_detected: bool,
-        at: u64,
-    ) {
-        record_quarantined_initial_state(
-            &mut self.state,
-            held_session,
-            first_message,
-            peer_was_pq_pinned,
-            downgrade_detected,
-            at,
-        );
-        if peer_was_pq_pinned {
-            // R20-P1-5: Propagate authenticated PQ capability pins (e.g. from `Hello.pq_capable`
-            // on an inbound quarantined classical initial) onto the live contact session so
-            // subsequent claims and quarantined initials never lose the PQ pin.
-            self.session.pin_peer_pq();
-        }
-        if peer_was_pq_pinned || downgrade_detected {
-            let peer_pq = self.session.peer_pq_state_mut();
-            peer_pq.downgrade_detected = true;
-            // R19-P1-2: Revoke any pre-downgrade classical exception or pending prompt alongside
-            // recording a downgrade-triggered quarantine.
-            peer_pq.clear_classical_exception();
-            self.state.classical_approval_needed = CLASSICAL_APPROVAL_NONE;
-        }
-    }
-
-    /// Accept a non-quarantined chat request, refusing while quarantined.
+    /// Accept a chat request.
     pub(super) fn accept_request(&mut self, name: &str) -> Result<(), String> {
         accept_contact_request_state(&mut self.state, name)
-    }
-
-    /// Whether this contact's active session (or archived earlier session when `active` was
-    /// discarded, e.g. after a cancelled crossed start) is classical (non-PQ).
-    pub(super) fn is_classical_session(&self) -> bool {
-        self.session
-            .security()
-            .map_or_else(|| self.session.has_classical_earlier(), |s| !s.is_pq)
-    }
-
-    /// Clear quarantine state and active security prompts after establishing a verified PQ session.
-    pub(super) fn clear_quarantine_and_alerts(&mut self) {
-        self.state.quarantined = false;
-        self.state.quarantined_primary = false;
-        self.state.quarantined_was_pq_pinned = false;
-        self.state.quarantined_session = None;
-        self.state.quarantined_first_message.clear();
-        self.state.classical_approval_needed = CLASSICAL_APPROVAL_NONE;
-        self.state.security_alert = SECURITY_ALERT_NONE;
     }
 
     /// What to go back to with [`super::Inner::roll_back`] if saving a change fails.
@@ -442,16 +341,15 @@ impl Contact {
         (self.session.state().into(), self.state.clone())
     }
 
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub(super) fn view(&self) -> ContactView {
-        self.view_with(false)
+        self.view_with(false, 0)
     }
 
-    pub(super) fn view_with(&self, approval_backed_off: bool) -> ContactView {
-        let peer_pq = self.session.peer_pq_state();
-        let active_security = self.session.security();
-        let has_active_session = active_security.is_some();
+    pub(super) fn view_with(&self, approval_backed_off: bool, cert_seq: u64) -> ContactView {
+        let has_active_session = !self.session.needs_new_session();
         let pending_peer = !self.state.request
-            && !self.state.quarantined
             && has_active_session
             && !self.session.is_known_by_peer()
             && (self.state.awaiting_peer_acceptance
@@ -463,25 +361,15 @@ impl Contact {
             pending_peer && self.state.greeting_delivery == GREETING_DELIVERY_UNCERTAIN;
         let awaiting_acceptance = pending_peer && !greeting_unsent && !greeting_uncertain;
         let alert = match self.state.security_alert {
-            SECURITY_ALERT_DOWNGRADE => SecurityAlert::DowngradeDetected,
+            SECURITY_ALERT_CERT_REVOKED => SecurityAlert::CertRevoked,
+            SECURITY_ALERT_CERT_EQUIVOCATION => SecurityAlert::CertEquivocation,
             SECURITY_ALERT_MANIFEST_EXPIRED => SecurityAlert::ManifestExpired,
-            SECURITY_ALERT_PQ_REQUIRED => SecurityAlert::PqRequired,
-            _ if peer_pq.downgrade_detected => SecurityAlert::DowngradeDetected,
+            SECURITY_ALERT_DOWNGRADE => SecurityAlert::DowngradeDetected,
             _ => SecurityAlert::None,
-        };
-        let classical_prompt = if self.state.quarantined {
-            ClassicalPrompt::InboundQuarantined {
-                peer_was_pq_pinned: self.state.quarantined_was_pq_pinned,
-            }
-        } else {
-            match self.state.classical_approval_needed {
-                CLASSICAL_APPROVAL_SIGNED_OFF => ClassicalPrompt::Outbound,
-                CLASSICAL_APPROVAL_SERVER_PQ_DISABLED => ClassicalPrompt::ServerPqDisabled,
-                _ => ClassicalPrompt::None,
-            }
         };
         ContactView {
             peer: self.peer,
+            root_pk: self.root_pk,
             conversation_gen: self.state.conversation_gen,
             name: self.state.name.clone(),
             request: self.state.request,
@@ -496,18 +384,9 @@ impl Contact {
                 .last_message
                 .as_ref()
                 .and_then(LastMessageRecord::to_view),
-            security: SecurityView::from_session(active_security.unwrap_or_default()),
             has_active_session,
-            has_classical_earlier: self.session.has_classical_earlier(),
-            pq_pinned: peer_pq.pq_pinned,
-            peer_pq_capable: peer_pq.peer_pq_capable,
-            allow_classical_exception: peer_pq.allow_classical_exception,
-            downgrade_detected: peer_pq.downgrade_detected,
-            classical_hard_blocked: super::classical_hard_blocked_by_pin_or_downgrade(peer_pq)
-                || self.state.quarantined_was_pq_pinned
-                || self.state.security_alert == SECURITY_ALERT_DOWNGRADE,
+            cert_seq,
             alert,
-            classical_prompt,
         }
     }
 
@@ -549,6 +428,7 @@ impl Contact {
     /// unless the chat is `open`: then it is read, which the peer is told. Returns the entry and
     /// its index. Uses `now()` for tests that construct a standalone [`Contact`].
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(super) fn add_received(
         &mut self,
         content: Content,
@@ -673,10 +553,7 @@ impl Contact {
 
     /// How deleting this contact should handle farewell transmission.
     pub(super) fn farewell_mode(&self) -> FarewellMode {
-        if self.state.request
-            || self.state.quarantined
-            || self.state.greeting_delivery == GREETING_DELIVERY_UNSENT
-        {
+        if self.state.request || self.state.greeting_delivery == GREETING_DELIVERY_UNSENT {
             FarewellMode::Suppress
         } else if self.state.greeting_delivery == GREETING_DELIVERY_UNCERTAIN {
             FarewellMode::WithoutInitial
@@ -978,11 +855,10 @@ impl Contact {
                         })
                     }
                 }
-                Some(Kind::Contact(contact)) => match contact.key.as_slice().try_into() {
-                    Ok(key) => Body::Contact(crate::state::SharedContact {
-                        key,
+                Some(Kind::Contact(contact)) => match RootPublicKey::from_slice(&contact.key) {
+                    Ok(root_pk) => Body::Contact(SharedContact {
+                        root_pk,
                         name: super::sanitize_shared_name(&contact.name),
-                        pq_pinned: contact.pq_pinned,
                     }),
                     Err(_) => Body::Unknown,
                 },
@@ -1041,94 +917,29 @@ fn validate_history(state: &ContactState) -> Result<(), &'static str> {
 
 fn validate_contact_state(
     state: &ContactState,
-    me: &PublicKey,
-) -> Result<(PublicKey, SessionState), String> {
-    let peer = PublicKey::try_from(state.peer.as_slice())
-        .map_err(|_| "malformed identity key".to_string())?;
+    me_root_pk: &RootPublicKey,
+) -> Result<(AccountId, RootPublicKey, SessionState), String> {
+    let peer = AccountId::from_slice(state.peer.as_slice())
+        .map_err(|_| "malformed account id".to_string())?;
+    let root_pk = RootPublicKey::from_slice(state.root_pk.as_slice())
+        .map_err(|_| "malformed root identity key".to_string())?;
+    if root_pk.account_id() != peer {
+        return Err("root identity key does not match contact account id".into());
+    }
     validate_history(state)?;
     let raw_session = state.session.as_ref().ok_or("missing session")?;
+    // `SessionState::try_from` enforces 128-byte role-ordered AD binding on every Party!
     let session = SessionState::try_from(raw_session).map_err(|e| describe(&e))?;
-    if session.peer() != &peer || raw_session.me != me.as_slice() {
+    if session.peer_root_pk() != &root_pk
+        || session.me_root_pk() != me_root_pk
+        || session.peer_account_id() != peer
+        || session.me_account_id() != me_root_pk.account_id()
+    {
         return Err("session identities do not match the contact and vault".into());
     }
-    Ok((peer, session))
+    Ok((peer, root_pk, session))
 }
 
-fn is_unsupported_known_pq_suite(suite: u32) -> bool {
-    u8::try_from(suite)
-        .ok()
-        .and_then(session::PqSuite::from_u8)
-        .is_some_and(|s| !s.is_supported())
-}
-
-/// Whether an isolated contact record failed restoration specifically because its active or
-/// earlier session uses a known ML-KEM suite not compiled into this build (rather than structural
-/// corruption). New greetings from such peers must be deferred rather than acknowledged and lost.
-pub(super) fn is_pq_incompatible_isolated(state: &ContactState, me: &PublicKey) -> bool {
-    if PublicKey::try_from(state.peer.as_slice()).is_err() || validate_history(state).is_err() {
-        return false;
-    }
-    let Some(raw) = state.session.as_ref() else {
-        return false;
-    };
-    if raw.me != me.as_slice() || raw.peer != state.peer {
-        return false;
-    }
-    let active_kem = raw
-        .party
-        .as_ref()
-        .and_then(|p| p.kem_ratchet.as_ref())
-        .is_some_and(|k| is_unsupported_known_pq_suite(k.suite));
-    let earlier_kem = raw.others.iter().any(|o| {
-        o.party
-            .as_ref()
-            .and_then(|p| p.kem_ratchet.as_ref())
-            .is_some_and(|k| is_unsupported_known_pq_suite(k.suite))
-    });
-    let active_sec = raw
-        .active_security
-        .as_ref()
-        .is_some_and(|s| s.is_pq && is_unsupported_known_pq_suite(s.suite));
-    active_kem || earlier_kem || active_sec
-}
-
-/// Extract every valid 32-byte inbound write-token hash from a PQ-incompatible isolated contact's
-/// raw `SessionState` (`inbound_token_hash`, `others[*].inbound_token_hash`, and
-/// `pending_register_grants[*].token_hash`) so unified mailbox receive can defer its envelopes
-/// instead of silently discarding and ACKing them.
-pub(super) fn pq_incompatible_isolated_token_hashes(
-    state: &ContactState,
-    me: &PublicKey,
-) -> Option<(PublicKey, Vec<[u8; 32]>)> {
-    if !is_pq_incompatible_isolated(state, me) {
-        return None;
-    }
-    let peer = PublicKey::try_from(state.peer.as_slice()).ok()?;
-    let raw = state.session.as_ref()?;
-    let mut hashes = Vec::new();
-    if let Ok(h) = <[u8; 32]>::try_from(raw.inbound_token_hash.as_slice()) {
-        hashes.push(h);
-    }
-    for earlier in &raw.others {
-        if let Ok(h) = <[u8; 32]>::try_from(earlier.inbound_token_hash.as_slice())
-            && !hashes.contains(&h)
-        {
-            hashes.push(h);
-        }
-    }
-    for grant in &raw.pending_register_grants {
-        if let Ok(h) = <[u8; 32]>::try_from(grant.token_hash.as_slice())
-            && !hashes.contains(&h)
-        {
-            hashes.push(h);
-        }
-    }
-    Some((peer, hashes))
-}
-
-/// Restore each contact independently. Validate from borrowed fields so every failure retains
-/// the original session, including its pinning state. An earlier corrupt record never hides a
-/// later healthy valid contact for the same `peer`.
 /// Combine two attachment expiry timestamps (Unix ms, where `0` means unknown/unbounded):
 /// `0` dominates (never shortens an unknown/unbounded deadline), otherwise take the maximum.
 pub(super) fn combine_expiry(a: u64, b: u64) -> u64 {
@@ -1136,7 +947,7 @@ pub(super) fn combine_expiry(a: u64, b: u64) -> u64 {
 }
 
 /// Record attachment `id` as durably deleted/missing on the server inside `state` (`R21-P2-10`,
-/// `R23-P2-3`, `R46-P2-14`), usable for both active [`Contact`]s and `isolated_contacts`.
+/// `R23-P2-3`, `R46-P2-14`).
 pub(super) fn record_deleted_attachment_in_state(
     state: &mut ContactState,
     id: &[u8; 16],
@@ -1177,30 +988,32 @@ pub(super) fn record_deleted_attachment_in_state(
     true
 }
 
+/// Restore contacts from Vault v4, validating every contact's 64-byte `root_pk`, derived 32-byte
+/// `AccountId`, and 128-byte role-ordered AD session binding against `me_root_pk`.
 pub(super) fn restore_contacts(
     raw: Vec<ContactState>,
-    me: &PublicKey,
+    me_root_pk: &RootPublicKey,
     address: &str,
-) -> (Vec<Contact>, Vec<ContactState>, Vec<String>) {
+) -> (Vec<Contact>, Vec<String>) {
     let mut contacts = Vec::new();
-    let mut isolated = Vec::new();
     let mut warnings = Vec::new();
     let mut active_peers = HashSet::new();
     for mut state in raw {
-        let peer = PublicKey::try_from(state.peer.as_slice());
+        let peer = AccountId::from_slice(state.peer.as_slice()).ok();
         let restored: Result<_, String> = (|| {
-            let peer = peer.map_err(|_| "malformed identity key".to_string())?;
+            let peer = peer.ok_or_else(|| "malformed account id".to_string())?;
             if active_peers.contains(&peer) {
-                return Err("duplicate identity key".into());
+                return Err("duplicate contact account id".into());
             }
-            validate_contact_state(&state, me)
+            validate_contact_state(&state, me_root_pk)
         })();
         match restored {
-            Ok((peer, session)) => {
+            Ok((peer, root_pk, session)) => {
                 active_peers.insert(peer);
                 state.session = None;
                 contacts.push(Contact {
                     peer,
+                    root_pk,
                     session: Session::restore(Fetch::client(address), session),
                     state,
                     deferred_carried: 0,
@@ -1208,85 +1021,23 @@ pub(super) fn restore_contacts(
             }
             Err(reason) => {
                 let label = match peer {
-                    Ok(peer) => short(&peer),
-                    Err(_) if !state.name.is_empty() => state.name.clone(),
-                    Err(_) => "unknown".into(),
+                    Some(peer) => short(&peer),
+                    None if !state.name.is_empty() => state.name.clone(),
+                    None => "unknown".into(),
                 };
-                warnings.push(format!("Isolated contact {label}: {reason}"));
-                isolated.push(state);
+                warnings.push(format!("Skipped corrupt contact {label}: {reason}"));
             }
         }
     }
-    (contacts, isolated, warnings)
+    (contacts, warnings)
 }
 
-/// Summarize genuinely isolated corrupt contact records for UI inspection and confirmed deletion.
-pub(super) fn isolated_contact_views(
-    isolated: &[ContactState],
-    me: &PublicKey,
-) -> Vec<IsolatedContactView> {
-    let mut views: Vec<IsolatedContactView> = Vec::new();
-    for state in isolated {
-        let peer = PublicKey::try_from(state.peer.as_slice()).ok();
-        let pq_pinned = state
-            .session
-            .as_ref()
-            .and_then(|s| s.peer_pq.as_ref())
-            .is_some_and(|pq| pq.pq_pinned);
-        let mut reason = validate_contact_state(state, me)
-            .err()
-            .unwrap_or_else(|| "corrupt contact record".to_string());
-        if state.evicted_while_isolated > 0 {
-            reason.push_str(&format!(
-                " ({} message(s) exceeded the local offline buffer while unsupported)",
-                state.evicted_while_isolated
-            ));
-        }
-        if let Some(existing) = views.iter_mut().find(|v| v.raw_peer == state.peer) {
-            existing.pq_pinned |= pq_pinned;
-            existing.records += 1;
-            if existing.name.is_empty() && !state.name.trim().is_empty() {
-                existing.name = state.name.trim().to_string();
-                existing.label = match existing.peer {
-                    Some(key) => format!("{} ({})", existing.name, short(&key)),
-                    None => format!("{} (invalid key)", existing.name),
-                };
-            }
-            continue;
-        }
-        let name = state.name.trim().to_string();
-        let label = match (name.as_str(), peer) {
-            ("", Some(key)) => short(&key),
-            (name, Some(key)) => format!("{name} ({})", short(&key)),
-            ("", None) => "Corrupt contact (invalid key)".to_string(),
-            (name, None) => format!("{name} (invalid key)"),
-        };
-        views.push(IsolatedContactView {
-            raw_peer: state.peer.clone(),
-            peer,
-            name,
-            label,
-            reason,
-            pq_pinned,
-            records: 1,
-        });
-    }
-    views
-}
-
-pub(super) fn stored_contacts(active: &[Contact], isolated: &[ContactState]) -> Vec<ContactState> {
-    let peers: HashSet<&[u8]> = active.iter().map(|c| c.peer.as_slice()).collect();
+pub(super) fn stored_contacts(active: &[Contact]) -> Vec<ContactState> {
     active
         .iter()
         .map(|c| ContactState {
             session: Some(c.session.state().into()),
             ..c.state.clone()
         })
-        .chain(
-            isolated
-                .iter()
-                .filter(|c| !peers.contains(c.peer.as_slice()))
-                .cloned(),
-        )
         .collect()
 }

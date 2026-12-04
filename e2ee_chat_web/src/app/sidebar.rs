@@ -1,9 +1,9 @@
 use leptos::prelude::*;
-use session::PublicKey;
+use pq_identity::AccountId;
 
 use crate::{
     icon::{Icon, icon},
-    state::{ClassicalPrompt, ContactView, Dialog, LastMessage, LastMessageKind, SecurityAlert},
+    state::{ContactView, Dialog, LastMessage, LastMessageKind, SecurityAlert},
     util::{clock, short},
 };
 
@@ -44,27 +44,6 @@ pub(super) fn Sidebar() -> impl IntoView {
                 </div>
             </div>
             <nav class="chats">
-                <Show when=move || !ui.isolated_contacts.with(Vec::is_empty)>
-                    <div class="isolated-banner" role="alert">
-                        <span>
-                            {move || {
-                                let count = ui.isolated_contacts.with(Vec::len);
-                                if count == 1 {
-                                    "1 corrupt contact isolated.".to_string()
-                                } else {
-                                    format!("{count} corrupt contacts isolated.")
-                                }
-                            }}
-                        </span>
-                        <button
-                            type="button"
-                            class="btn small"
-                            on:click=move |_| ui.dialog.set(Some(Dialog::Settings))
-                        >
-                            "Review"
-                        </button>
-                    </div>
-                </Show>
                 <For
                     each=move || peers.get()
                     key=|peer| *peer
@@ -78,7 +57,10 @@ pub(super) fn Sidebar() -> impl IntoView {
             </nav>
             <div class="sidebar-foot">
                 <span class="avatar">
-                    {move || me().map(|me| avatar_letters(&me.name, &me.key)).unwrap_or_default()}
+                    {move || {
+                        me().map(|me| avatar_letters(&me.name, &me.account_id))
+                            .unwrap_or_default()
+                    }}
                 </span>
                 <div class="whoami">
                     <strong>
@@ -86,7 +68,7 @@ pub(super) fn Sidebar() -> impl IntoView {
                             me().map(|me| if me.name.is_empty() { "you".into() } else { me.name })
                         }}
                     </strong>
-                    <span>{move || me().map(|me| short(&me.key)).unwrap_or_default()}</span>
+                    <span>{move || me().map(|me| short(&me.account_id)).unwrap_or_default()}</span>
                 </div>
                 <button
                     class="btn icon small"
@@ -229,55 +211,46 @@ fn subtitle_tooltip(subtitle: &ChatItemSubtitle) -> String {
 
 /// Compute sidebar styling flags and subtitle content for a `ChatItem`.
 pub(super) fn chat_item_meta(contact: &ContactView) -> ChatItemMeta {
-    let has_downgrade = contact.has_downgrade();
-    let is_quarantined = contact.is_quarantined();
-    let has_outbound_prompt = matches!(
-        contact.classical_prompt,
-        ClassicalPrompt::Outbound | ClassicalPrompt::ServerPqDisabled
-    );
-    let has_warn_alert = matches!(
-        contact.alert,
-        SecurityAlert::ManifestExpired | SecurityAlert::PqRequired
-    );
-    let warn = !has_downgrade && (is_quarantined || has_outbound_prompt || has_warn_alert);
-    let request_accent = contact.request && !has_downgrade && !warn;
-    let subtitle = if has_downgrade && is_quarantined {
-        ChatItemSubtitle::Status("downgrade detected (quarantined)".to_string())
-    } else if has_downgrade {
-        ChatItemSubtitle::Status("downgrade detected".to_string())
-    } else if is_quarantined {
-        if contact.request {
-            ChatItemSubtitle::Status("classical request (quarantined)".to_string())
-        } else {
-            ChatItemSubtitle::Status("classical chat (quarantined)".to_string())
+    let danger = contact.has_critical_alert();
+    let warn = !danger && contact.alert == SecurityAlert::ManifestExpired;
+    let request_accent = contact.request && !danger && !warn;
+    let subtitle = match contact.alert {
+        SecurityAlert::CertRevoked => {
+            ChatItemSubtitle::Status("signing certificate revoked".to_string())
         }
-    } else if has_outbound_prompt {
-        ChatItemSubtitle::Status("classical approval needed".to_string())
-    } else if contact.alert == SecurityAlert::ManifestExpired {
-        ChatItemSubtitle::Status("peer PQ manifest expired".to_string())
-    } else if contact.alert == SecurityAlert::PqRequired {
-        ChatItemSubtitle::Status("PQ required (paused)".to_string())
-    } else if contact.request {
-        ChatItemSubtitle::Status("wants to chat".to_string())
-    } else if contact.greeting_unsent || contact.greeting_uncertain {
-        ChatItemSubtitle::Status("sending request…".to_string())
-    } else if contact.awaiting_acceptance {
-        ChatItemSubtitle::Status("waiting for acceptance".to_string())
-    } else if let Some(msg) = &contact.last_message {
-        ChatItemSubtitle::Message(msg.clone())
-    } else {
-        ChatItemSubtitle::Status(short(&contact.peer))
+        SecurityAlert::CertEquivocation => {
+            ChatItemSubtitle::Status("certificate equivocation detected".to_string())
+        }
+        SecurityAlert::DowngradeDetected => {
+            ChatItemSubtitle::Status("protocol downgrade detected".to_string())
+        }
+        SecurityAlert::ManifestExpired => {
+            ChatItemSubtitle::Status("peer manifest expired".to_string())
+        }
+        SecurityAlert::None => {
+            if contact.request {
+                ChatItemSubtitle::Status("wants to chat".to_string())
+            } else if contact.greeting_unsent || contact.greeting_uncertain {
+                ChatItemSubtitle::Status("sending request…".to_string())
+            } else if contact.awaiting_acceptance {
+                ChatItemSubtitle::Status("waiting for acceptance".to_string())
+            } else if let Some(msg) = &contact.last_message {
+                ChatItemSubtitle::Message(msg.clone())
+            } else {
+                ChatItemSubtitle::Status(short(&contact.peer))
+            }
+        }
     };
     ChatItemMeta {
         request_accent,
         warn,
-        downgrade: has_downgrade,
+        downgrade: danger,
         subtitle,
     }
 }
 
 #[component]
-fn ChatItem(peer: PublicKey) -> impl IntoView {
+fn ChatItem(peer: AccountId) -> impl IntoView {
     let ui = ui();
     let contact = Memo::new(move |_| ui.contact(&peer));
     let label = Memo::new(move |_| contact.with(|c| c.as_ref().map(ContactView::label)));

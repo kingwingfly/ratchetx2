@@ -7,7 +7,7 @@ use std::{
 use base64::{Engine as _, prelude::BASE64_STANDARD};
 use js_sys::Uint8Array;
 use leptos::{ev, html, prelude::*, task::spawn_local};
-use session::PublicKey;
+use pq_identity::AccountId;
 use wasm_bindgen::{JsCast, closure::Closure};
 use web_sys::{Blob, BlobPropertyBag, IntersectionObserver, IntersectionObserverEntry, Url};
 
@@ -88,7 +88,7 @@ pub(crate) fn live_blob_url_count() -> usize {
     LIVE_BLOB_URLS.with(|urls| urls.borrow().len())
 }
 
-fn is_preview_current(token: u64, peer: PublicKey) -> bool {
+fn is_preview_current(token: u64, peer: AccountId) -> bool {
     PREVIEW_GEN.with(|gen_cell| gen_cell.get() == token) && ui().open.get_untracked() == Some(peer)
 }
 
@@ -777,7 +777,7 @@ mod tests {
     #[test]
     fn inline_media_skips_remote_attachments_marked_gone() {
         let base = RemoteFile {
-            peer: [1; 32],
+            peer: AccountId::from_bytes([1; 32]),
             index: 0,
             pointer: AttachmentPointer {
                 id: vec![2; 16],

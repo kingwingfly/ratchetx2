@@ -7,7 +7,7 @@ use crate::glue::{self, MediaError, MediaRange, MediaRequest};
 use crate::state::Link;
 use crate::util::hex;
 use leptos::prelude::*;
-use session::PublicKey;
+use pq_identity::AccountId;
 use session::attachment::{self, CHUNK_SIZE};
 use std::rc::Rc;
 use zeroize::Zeroizing;
@@ -40,7 +40,7 @@ impl<V: VaultStore> Engine<V> {
     /// plays until [`end_stream`](Self::end_stream).
     pub async fn stream(
         &self,
-        peer: PublicKey,
+        peer: AccountId,
         index: u64,
         pointer: &AttachmentPointer,
         clock: u64,

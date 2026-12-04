@@ -14,7 +14,7 @@ mod tests;
 use std::{cell::RefCell, time::Duration};
 
 use leptos::{ev, prelude::*, task::spawn_local};
-use session::PublicKey;
+use pq_identity::AccountId;
 use wasm_bindgen::JsValue;
 
 use crate::{
@@ -126,7 +126,7 @@ fn apply_history_op(op: &HistoryOp, current_hash: &str) -> bool {
 /// Dismiss chat-scoped overlays (file viewer and per-chat dialogs for any peer other than
 /// `keep_peer`) and invalidate pending file previews so closing or switching chats never leaves
 /// stale modals or late-arriving previews over the new view.
-fn close_chat_overlays(ui: Ui, keep_peer: Option<PublicKey>) {
+fn close_chat_overlays(ui: Ui, keep_peer: Option<AccountId>) {
     cancel_pending_previews();
     if ui.viewer.with_untracked(Option::is_some) {
         ui.viewer.set(None);
@@ -263,7 +263,7 @@ fn execute_ui_action(action: UiAction, dismiss_startup: bool, ui: Ui) {
     }
 }
 
-async fn open_and_reconcile(peer: PublicKey) {
+async fn open_and_reconcile(peer: AccountId) {
     let outcome = engine().open(Some(peer)).await;
     if outcome == OpenOutcome::Ignored {
         let ui = ui();
@@ -329,7 +329,7 @@ pub(super) fn install(ui: Ui) {
         );
     });
 
-    Effect::new(move |prev_open: Option<Option<PublicKey>>| {
+    Effect::new(move |prev_open: Option<Option<AccountId>>| {
         let current = ui.open.get();
         if is_closing() {
             return current;
@@ -375,7 +375,7 @@ pub(super) fn install(ui: Ui) {
 
 /// Invalidate all Forward chat tokens and fragment markers for a deleted peer (even if the user
 /// already navigated back to the list before deletion committed).
-pub(super) fn forget_peer(peer: PublicKey) {
+pub(super) fn forget_peer(peer: AccountId) {
     CHAT_HISTORY.with(|history| history.borrow_mut().on_peer_deleted(peer));
 }
 
@@ -401,7 +401,7 @@ pub(super) fn is_reservation_owned(reservation: Option<Reservation>) -> bool {
 
 /// Commit a reserved chat entry to `peer` (honoring any Back, Forward, native dismissal, or newer
 /// navigation that happened while startup waited on the relay) and open `peer`.
-pub(super) async fn commit_reservation(reservation: Option<Reservation>, peer: PublicKey) {
+pub(super) async fn commit_reservation(reservation: Option<Reservation>, peer: AccountId) {
     let ui = ui();
     let hash = current_location_hash();
     let transition = CHAT_HISTORY.with(|history| {
@@ -482,7 +482,7 @@ pub(super) fn cancel_active_reservation() {
 
 /// Navigate to `peer` (or back to the chat list when `None`), synchronizing browser history
 /// synchronously inside the caller's user-gesture event handler.
-pub(super) fn navigate(peer: Option<PublicKey>) {
+pub(super) fn navigate(peer: Option<AccountId>) {
     let ui = ui();
     let hash = current_location_hash();
     if peer.is_none() {

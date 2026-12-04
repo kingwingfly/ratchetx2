@@ -1,5 +1,5 @@
 use leptos::{ev, html, prelude::*};
-use session::PublicKey;
+use pq_identity::AccountId;
 
 use crate::{
     content,
@@ -34,7 +34,7 @@ fn autofocus_allowed() -> bool {
 
 #[component]
 pub(super) fn Composer(
-    peer: PublicKey,
+    peer: AccountId,
     disabled: Signal<bool>,
     placeholder: Signal<&'static str>,
 ) -> impl IntoView {
