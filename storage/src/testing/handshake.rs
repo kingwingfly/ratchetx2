@@ -52,6 +52,7 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
         store
             .refill_prekeys_v3(
                 RefillPrekeysV3Record {
+                    cert_seq: 1,
                     account_id: bob,
                     batch: test_opk_batch(1, 1, 2, 0x50, 0x60),
                     max_live_opks: 64,
@@ -88,7 +89,7 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
                         batch_resignatures: vec![],
                     },
                     compromise_revoke: false,
-                    notify_key: [0xA1; 32],
+                    notify_key: [0xA1; 32].into(),
                     timestamp: now,
                 },
                 now,
@@ -115,7 +116,7 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
                         initial_opk_batch: None,
                     },
                     compromise_revoke: false,
-                    notify_key: [0xA1; 32],
+                    notify_key: [0xA1; 32].into(),
                     timestamp: now,
                 },
                 now,
@@ -138,14 +139,17 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
                         initial_opk_batch: Some(batch1.clone()),
                     },
                     compromise_revoke: false,
-                    notify_key: [0xA1; 32],
+                    notify_key: [0xA1; 32].into(),
                     timestamp: now,
                 },
                 now,
             )
             .await
             .unwrap(),
-        PublishV3Status::Stored { notify_key_gen: 1 }
+        PublishV3Status::Stored {
+            notify_key_gen: 1,
+            cert_digest: cert1.cert_digest()
+        }
     );
 
     let id_rec = store.get_identity_cert(&bob).await.unwrap().unwrap();
@@ -190,7 +194,7 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
                         batch_resignatures: vec![],
                     },
                     compromise_revoke: false,
-                    notify_key: [0xA2; 32],
+                    notify_key: [0xA2; 32].into(),
                     timestamp: now,
                 },
                 now,
@@ -211,7 +215,7 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
                         batch_resignatures: vec![],
                     },
                     compromise_revoke: true,
-                    notify_key: [0xA2; 32],
+                    notify_key: [0xA2; 32].into(),
                     timestamp: now,
                 },
                 now,
@@ -232,7 +236,7 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
                         batch_resignatures: vec![],
                     },
                     compromise_revoke: false,
-                    notify_key: [0xA2; 32],
+                    notify_key: [0xA2; 32].into(),
                     timestamp: now,
                 },
                 now,
@@ -247,6 +251,7 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
         store
             .refill_prekeys_v3(
                 RefillPrekeysV3Record {
+                    cert_seq: 1,
                     account_id: bob,
                     batch: test_opk_batch(2, 99, 2, 0x52, 0x62),
                     max_live_opks: 100,
@@ -262,6 +267,7 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
         store
             .refill_prekeys_v3(
                 RefillPrekeysV3Record {
+                    cert_seq: 1,
                     account_id: bob,
                     batch: test_opk_batch(1, 1, 2, 0x52, 0x62),
                     max_live_opks: 100,
@@ -279,6 +285,7 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
         store
             .refill_prekeys_v3(
                 RefillPrekeysV3Record {
+                    cert_seq: 1,
                     account_id: bob,
                     batch: bad_root_batch,
                     max_live_opks: 100,
@@ -301,6 +308,7 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
         store
             .refill_prekeys_v3(
                 RefillPrekeysV3Record {
+                    cert_seq: 1,
                     account_id: bob,
                     batch: dup_batch,
                     max_live_opks: 100,
@@ -319,6 +327,7 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
         store
             .refill_prekeys_v3(
                 RefillPrekeysV3Record {
+                    cert_seq: 1,
                     account_id: bob,
                     batch: empty_batch,
                     max_live_opks: 100,
@@ -337,6 +346,7 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
         store
             .refill_prekeys_v3(
                 RefillPrekeysV3Record {
+                    cert_seq: 1,
                     account_id: bob,
                     batch: oversized_batch,
                     max_live_opks: 200,
@@ -355,6 +365,7 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
         store
             .refill_prekeys_v3(
                 RefillPrekeysV3Record {
+                    cert_seq: 1,
                     account_id: bob,
                     batch: batch2.clone(),
                     max_live_opks: 7, // 3 + 5 = 8 > 7
@@ -370,6 +381,7 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
         store
             .refill_prekeys_v3(
                 RefillPrekeysV3Record {
+                    cert_seq: 1,
                     account_id: bob,
                     batch: batch2.clone(),
                     max_live_opks: 64,
@@ -431,7 +443,7 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
                         batch_resignatures: vec![],
                     },
                     compromise_revoke: false,
-                    notify_key: [0xA2; 32],
+                    notify_key: [0xA2; 32].into(),
                     timestamp: rot1_at,
                 },
                 rot1_at,
@@ -452,13 +464,15 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
                     spk_update: SpkPublishV3::KeepAndResign {
                         spk_sig: test_op_sig(0x72),
                         batch_resignatures: vec![OpkBatchResignV3 {
+                            generation: 1,
+                            leaf_count: batch2.leaves.len() as u32,
                             batch_id: 2,
                             merkle_root: wrong_root,
                             batch_sig: test_op_sig(0x82),
                         }],
                     },
                     compromise_revoke: false,
-                    notify_key: [0xA2; 32],
+                    notify_key: [0xA2; 32].into(),
                     timestamp: rot1_at,
                 },
                 rot1_at,
@@ -478,11 +492,15 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
                         spk_sig: test_op_sig(0x72),
                         batch_resignatures: vec![
                             OpkBatchResignV3 {
+                                generation: 1,
+                                leaf_count: batch2.leaves.len() as u32,
                                 batch_id: 2,
                                 merkle_root: batch2.merkle_root,
                                 batch_sig: test_op_sig(0x82),
                             },
                             OpkBatchResignV3 {
+                                generation: 1,
+                                leaf_count: 1,
                                 batch_id: 3,
                                 merkle_root: [0xEE; 64],
                                 batch_sig: test_op_sig(0x83),
@@ -490,7 +508,7 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
                         ],
                     },
                     compromise_revoke: false,
-                    notify_key: [0xA2; 32],
+                    notify_key: [0xA2; 32].into(),
                     timestamp: rot1_at,
                 },
                 rot1_at,
@@ -512,11 +530,15 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
                         spk_sig: test_op_sig(0x72),
                         batch_resignatures: vec![
                             OpkBatchResignV3 {
+                                generation: 1,
+                                leaf_count: batch1.leaves.len() as u32,
                                 batch_id: 1,
                                 merkle_root: batch1.merkle_root,
                                 batch_sig: test_op_sig(0x81),
                             },
                             OpkBatchResignV3 {
+                                generation: 1,
+                                leaf_count: batch2.leaves.len() as u32,
                                 batch_id: 2,
                                 merkle_root: batch2.merkle_root,
                                 batch_sig: test_op_sig(0x82),
@@ -524,14 +546,17 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
                         ],
                     },
                     compromise_revoke: false,
-                    notify_key: [0xA2; 32],
+                    notify_key: [0xA2; 32].into(),
                     timestamp: rot1_at,
                 },
                 rot1_at,
             )
             .await
             .unwrap(),
-        PublishV3Status::Stored { notify_key_gen: 2 }
+        PublishV3Status::Stored {
+            notify_key_gen: 2,
+            cert_digest: cert2.cert_digest()
+        }
     );
 
     // Claiming all 5 leaves of batch 2 returns the NEW re-signed spk_sig & batch_sig and valid proofs!
@@ -563,6 +588,7 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
         store
             .refill_prekeys_v3(
                 RefillPrekeysV3Record {
+                    cert_seq: 2,
                     account_id: bob,
                     batch: test_opk_batch(2, 1, 1, 0x59, 0x69),
                     max_live_opks: 64,
@@ -619,7 +645,7 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
                         batch_resignatures: vec![],
                     },
                     compromise_revoke: false,
-                    notify_key: [0xA3; 32],
+                    notify_key: [0xA3; 32].into(),
                     timestamp: rot1_at + 1,
                 },
                 rot1_at + 1,
@@ -645,14 +671,17 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
                         batch_resignatures: vec![],
                     },
                     compromise_revoke: false,
-                    notify_key: [0xA3; 32],
+                    notify_key: [0xA3; 32].into(),
                     timestamp: rot2_at,
                 },
                 rot2_at,
             )
             .await
             .unwrap(),
-        PublishV3Status::Stored { notify_key_gen: 3 }
+        PublishV3Status::Stored {
+            notify_key_gen: 3,
+            cert_digest: cert3.cert_digest()
+        }
     );
     // cert 2 is currently in superseded_certs.
     assert!(
@@ -684,14 +713,17 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
                         batch_resignatures: vec![],
                     },
                     compromise_revoke: true,
-                    notify_key: [0xA4; 32],
+                    notify_key: [0xA4; 32].into(),
                     timestamp: revoke_at,
                 },
                 revoke_at,
             )
             .await
             .unwrap(),
-        PublishV3Status::Stored { notify_key_gen: 4 }
+        PublishV3Status::Stored {
+            notify_key_gen: 4,
+            cert_digest: cert4.cert_digest()
+        }
     );
     let rev_view = store
         .get_manifest_v3(&bob, Some(4), Some(3), revoke_at)
@@ -724,14 +756,17 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
                         batch_resignatures: vec![],
                     },
                     compromise_revoke: false,
-                    notify_key: [0xA5; 32],
+                    notify_key: [0xA5; 32].into(),
                     timestamp: rot4_at,
                 },
                 rot4_at,
             )
             .await
             .unwrap(),
-        PublishV3Status::Stored { notify_key_gen: 5 }
+        PublishV3Status::Stored {
+            notify_key_gen: 5,
+            cert_digest: cert5.cert_digest()
+        }
     );
     let post_rev_view = store
         .get_manifest_v3(&bob, Some(5), Some(4), rot4_at)
@@ -750,6 +785,7 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
         store
             .refill_prekeys_v3(
                 RefillPrekeysV3Record {
+                    cert_seq: 5,
                     account_id: bob,
                     batch: batch3,
                     max_live_opks: 64,
@@ -1011,34 +1047,40 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
                         initial_opk_batch: None,
                     },
                     compromise_revoke: false,
-                    notify_key: [0xA6; 32],
+                    notify_key: [0xA6; 32].into(),
                     timestamp: now + 20_000,
                 },
                 now + 20_000,
             )
             .await
             .unwrap(),
-        PublishV3Status::Stored { notify_key_gen: 6 }
+        PublishV3Status::Stored {
+            notify_key_gen: 6,
+            cert_digest: cert5.cert_digest()
+        }
     );
     assert_eq!(
         store
             .publish_v3(
                 PublishV3Record {
-                    cert: cert5,
+                    cert: cert5.clone(),
                     manifest: test_manifest(bob, 5, 7, &spk3, now + 21_000, 0x47),
                     spk_update: SpkPublishV3::Install {
                         spk: spk3.clone(),
                         initial_opk_batch: None,
                     },
                     compromise_revoke: false,
-                    notify_key: [0xA7; 32],
+                    notify_key: [0xA7; 32].into(),
                     timestamp: now + 21_000,
                 },
                 now + 21_000,
             )
             .await
             .unwrap(),
-        PublishV3Status::Stored { notify_key_gen: 7 }
+        PublishV3Status::Stored {
+            notify_key_gen: 7,
+            cert_digest: cert5.cert_digest()
+        }
     );
     // `msg2` was purged -> retry returns StaleVersion (retired spk1).
     assert_eq!(

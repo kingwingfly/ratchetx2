@@ -74,6 +74,10 @@ pub struct RevokeWriteTokenV3Record {
     /// `grant_version <= min_grant_version` are rejected with
     /// [`ErrorKind::StaleVersion`](crate::ErrorKind::StaleVersion).
     pub min_grant_version: u64,
+    /// Signed inclusive floor for this hash alone. An omitted bound captures the current
+    /// grant on the first revocation, for clients using the original command.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub target_through_version: Option<u64>,
 }
 
 /// Storage for the Pure-PQC v3 unified sealed-sender-lite mailbox and write-token grant service.

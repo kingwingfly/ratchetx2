@@ -345,6 +345,8 @@ async fn reply<T: Message>(response: Result<impl Future<Output = Result<T>>>) ->
 fn reason(kind: ErrorKind) -> Option<ErrorReason> {
     match kind {
         ErrorKind::CertExpired => Some(ErrorReason::CertExpired),
+        ErrorKind::PeerCertExpired => Some(ErrorReason::PeerCertExpired),
+        ErrorKind::PeerManifestExpired => Some(ErrorReason::PeerManifestExpired),
         ErrorKind::StaleCertSeq => Some(ErrorReason::StaleCertSeq),
         ErrorKind::CertEquivocation => Some(ErrorReason::CertEquivocation),
         _ => None,
@@ -576,6 +578,8 @@ impl CallError {
             .find_map(|detail| ErrorReason::try_from(detail.reason).ok());
         match reason {
             Some(ErrorReason::CertExpired) => ErrorKind::CertExpired,
+            Some(ErrorReason::PeerCertExpired) => ErrorKind::PeerCertExpired,
+            Some(ErrorReason::PeerManifestExpired) => ErrorKind::PeerManifestExpired,
             Some(ErrorReason::StaleCertSeq) => ErrorKind::StaleCertSeq,
             Some(ErrorReason::CertEquivocation) => ErrorKind::CertEquivocation,
             Some(ErrorReason::Unspecified) | None => {
@@ -704,6 +708,7 @@ impl From<ErrorKind> for Code {
                 Self::Unauthenticated
             }
             ErrorKind::StaleTimestamp | ErrorKind::CertEquivocation => Self::FailedPrecondition,
+            ErrorKind::PeerCertExpired | ErrorKind::PeerManifestExpired => Self::FailedPrecondition,
             ErrorKind::StaleVersion => Self::OutOfRange,
             ErrorKind::WriteTokenRejected => Self::Aborted,
             ErrorKind::NotFound => Self::NotFound,

@@ -1,4 +1,4 @@
-//! Rows returned by canonical `SCHEMA_V6` identity SQLite queries.
+//! Rows returned by canonical `SCHEMA_V7` identity SQLite queries.
 
 use pq_identity::{
     AccountId, DelegationCert, MERKLE_HASH_LENGTH, OpPublicKey, OpSignature, RootPublicKey,
@@ -162,7 +162,6 @@ pub(super) struct ManifestRow {
     pub(super) issued_at: u64,
     pub(super) expires_at: u64,
     pub(super) spk_id: Blob,
-    pub(super) prev_spk_id: Option<Blob>,
     pub(super) spk_ek: Blob,
     pub(super) spk_sig: Blob,
     pub(super) manifest_sig: Blob,
@@ -201,7 +200,8 @@ impl ManifestRow {
 }
 
 #[derive(Deserialize)]
-pub(super) struct ManifestGenSpkRow {
+pub(super) struct PublishManifestRow {
+    pub(super) manifest_seq: u64,
     pub(super) generation: u64,
     pub(super) spk_id: Blob,
 }
@@ -214,8 +214,21 @@ pub(super) struct RetainedSpkRow {
 
 #[derive(Deserialize)]
 pub(super) struct OpkBatchRootRow {
+    pub(super) generation: u64,
+    pub(super) leaf_count: u32,
     pub(super) batch_id: u64,
     pub(super) merkle_root: Blob,
+}
+
+impl OpkBatchRootRow {
+    pub(super) fn descriptor(self) -> Result<pq_identity::BatchDescriptor> {
+        Ok(pq_identity::BatchDescriptor {
+            generation: self.generation,
+            batch_id: self.batch_id,
+            leaf_count: self.leaf_count,
+            merkle_root: fixed_blob(self.merkle_root, "merkle_root")?,
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -249,14 +262,19 @@ pub(super) struct OpkLeafRow {
 }
 
 #[derive(Deserialize)]
-pub(super) struct OpkIdRow {
-    pub(super) opk_id: Blob,
+pub(super) struct FingerprintRow {
+    pub(super) kem_fingerprint: Blob,
 }
-
 #[derive(Deserialize)]
-pub(super) struct ClaimBudgetRow {
-    pub(super) window_start: u64,
-    pub(super) claims: u64,
+pub(super) struct ClaimTimestampRow {
+    pub(super) claimed_at: u64,
+}
+#[derive(Deserialize)]
+pub(super) struct RefillBaseRow {
+    pub(super) cert_seq: u64,
+    pub(super) max_batch_id: u64,
+    pub(super) generation: u64,
+    pub(super) spk_ek: Blob,
 }
 
 #[derive(Deserialize)]

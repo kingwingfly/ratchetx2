@@ -242,19 +242,20 @@ impl MailboxStoreV3 for MemoryStore {
             return Err(ErrorKind::StaleTimestamp.into());
         }
 
+        let mut evict = None;
         if let Some(mailbox) = inner.mailboxes.get_mut(&record.recipient) {
-            prune_expired_peer_grants(mailbox, now_ms, self.revocation_tombstone_ttl_ms);
-
             if let Some(existing) = mailbox.write_tokens.get(&record.token_hash)
                 && existing.peer_slot_id != record.peer_slot_id
             {
                 return Err(ErrorKind::InvalidArgument.into());
             }
 
-            if let Some(peer) = mailbox.peer_grants.get(&record.peer_slot_id)
-                && record.grant_version <= peer.revoked_below_version
-            {
-                return Err(ErrorKind::StaleVersion.into());
+            if let Some((slot, targets)) = mailbox.revoked_floors.get(&record.peer_slot_id) {
+                crate::rules::check_grant_version(
+                    record.grant_version,
+                    *slot,
+                    targets.get(&record.token_hash).copied().unwrap_or(0),
+                )?;
             }
 
             if let Some(entry) = mailbox.write_tokens.get_mut(&record.token_hash) {
@@ -269,6 +270,7 @@ impl MailboxStoreV3 for MemoryStore {
                     peer.max_version = peer.max_version.max(record.grant_version);
                     entry.grant_version = entry.grant_version.max(record.grant_version);
                 }
+                prune_expired_peer_grants(mailbox, now_ms, self.revocation_tombstone_ttl_ms);
                 return Ok(());
             }
 
@@ -281,9 +283,32 @@ impl MailboxStoreV3 for MemoryStore {
             {
                 return Err(ErrorKind::LimitExceeded.into());
             }
+            if let Some(peer) = mailbox.peer_grants.get(&record.peer_slot_id)
+                && peer.live_tokens >= MAX_GRANTS_PER_PEER
+            {
+                let pin_new = record.pin_active
+                    && (record.grant_version > peer.max_version
+                        || peer.active_token_hash.is_none());
+                let victim = mailbox
+                    .write_tokens
+                    .values()
+                    .filter(|t| {
+                        t.peer_slot_id == record.peer_slot_id
+                            && (pin_new || Some(t.token_hash) != peer.active_token_hash)
+                    })
+                    .min_by_key(|t| (t.grant_version, t.created_at_ms, t.insert_order))
+                    .expect("a full slot has an unpinned grant");
+                if !pin_new
+                    && (record.grant_version, now_ms) < (victim.grant_version, victim.created_at_ms)
+                {
+                    return Err(ErrorKind::StaleVersion.into());
+                }
+                evict = Some(victim.token_hash);
+            }
         }
 
         let mailbox = inner.mailboxes.entry(record.recipient).or_default();
+        prune_expired_peer_grants(mailbox, now_ms, self.revocation_tombstone_ttl_ms);
         let insert_order = mailbox.next_insert_order;
         mailbox.next_insert_order = mailbox.next_insert_order.wrapping_add(1);
 
@@ -291,16 +316,17 @@ impl MailboxStoreV3 for MemoryStore {
         if peer.live_tokens == 0 {
             mailbox.authorized_peer_count += 1;
         }
-        peer.live_tokens += 1;
+        if let Some(victim) = evict {
+            mailbox.write_tokens.remove(&victim);
+        } else {
+            peer.live_tokens += 1;
+        }
         if record.pin_active
             && (record.grant_version > peer.max_version || peer.active_token_hash.is_none())
         {
             peer.active_token_hash = Some(record.token_hash);
         }
         peer.max_version = peer.max_version.max(record.grant_version);
-        let pinned_active = peer.active_token_hash;
-        let peer_live_tokens = peer.live_tokens;
-
         mailbox.write_tokens.insert(
             record.token_hash,
             WriteTokenEntry {
@@ -311,34 +337,6 @@ impl MailboxStoreV3 for MemoryStore {
                 insert_order,
             },
         );
-
-        // Enforce MAX_GRANTS_PER_PEER, evicting lowest (grant_version, insert_order) rows strictly
-        // excluding the pinned active_token_hash.
-        if peer_live_tokens > MAX_GRANTS_PER_PEER {
-            let mut candidates: Vec<(u64, u64, WriteTokenHash)> = mailbox
-                .write_tokens
-                .values()
-                .filter(|entry| {
-                    entry.peer_slot_id == record.peer_slot_id
-                        && Some(entry.token_hash) != pinned_active
-                })
-                .map(|entry| (entry.grant_version, entry.insert_order, entry.token_hash))
-                .collect();
-            candidates.sort_unstable();
-            let to_evict = peer_live_tokens - MAX_GRANTS_PER_PEER;
-            let mut evicted = 0usize;
-            for (_, _, victim_hash) in candidates.into_iter().take(to_evict) {
-                if mailbox.write_tokens.remove(&victim_hash).is_some() {
-                    evicted += 1;
-                }
-            }
-            if let Some(peer) = mailbox.peer_grants.get_mut(&record.peer_slot_id) {
-                peer.live_tokens = peer.live_tokens.saturating_sub(evicted);
-            }
-            if !mailbox.write_tokens.contains_key(&record.token_hash) {
-                return Err(ErrorKind::StaleVersion.into());
-            }
-        }
 
         Ok(())
     }
@@ -355,21 +353,44 @@ impl MailboxStoreV3 for MemoryStore {
             return Err(ErrorKind::NotFound.into());
         }
 
+        let mailbox = inner.mailboxes.get(&record.recipient);
+        let prior = mailbox.and_then(|m| m.revoked_floors.get(&record.peer_slot_id));
+        let old_slot = prior.map_or(0, |p| p.0);
+        let old_target = record
+            .token_hash
+            .and_then(|h| prior?.1.get(&h).copied())
+            .unwrap_or(0);
+        let current = record
+            .token_hash
+            .and_then(|h| mailbox?.write_tokens.get(&h))
+            .filter(|t| t.peer_slot_id == record.peer_slot_id)
+            .map(|t| t.grant_version);
+        let (slot, target) = crate::rules::revoke_floors(&record, old_slot, old_target, current)?;
+
         let mailbox = inner.mailboxes.entry(record.recipient).or_default();
         prune_expired_peer_grants(mailbox, now_ms, self.revocation_tombstone_ttl_ms);
-
         let had_live_tokens = mailbox
             .peer_grants
             .get(&record.peer_slot_id)
             .is_some_and(|p| p.live_tokens > 0);
+        let floors = mailbox
+            .revoked_floors
+            .entry(record.peer_slot_id)
+            .or_default();
+        floors.0 = slot;
+        floors.1.retain(|_, floor| *floor > slot);
+        if let Some((hash, floor)) = record.token_hash.zip(target) {
+            floors.1.insert(hash, floor);
+        }
 
         let to_remove: Vec<WriteTokenHash> = mailbox
             .write_tokens
             .values()
             .filter(|entry| {
                 entry.peer_slot_id == record.peer_slot_id
-                    && (entry.grant_version <= record.min_grant_version
-                        || record.token_hash == Some(entry.token_hash))
+                    && (entry.grant_version <= slot
+                        || (record.token_hash == Some(entry.token_hash)
+                            && target.is_some_and(|floor| entry.grant_version <= floor)))
             })
             .map(|entry| entry.token_hash)
             .collect();

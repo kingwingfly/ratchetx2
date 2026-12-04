@@ -66,21 +66,24 @@ async fn register_account(store: &MemoryStore, root_pk: pq_identity::RootPublicK
         store
             .publish_v3(
                 PublishV3Record {
-                    cert,
+                    cert: cert.clone(),
                     manifest,
                     spk_update: SpkPublishV3::Install {
                         spk,
                         initial_opk_batch: None,
                     },
                     compromise_revoke: false,
-                    notify_key: [0xA5; 32],
+                    notify_key: [0xA5; 32].into(),
                     timestamp: now_ms,
                 },
                 now_ms,
             )
             .await
             .unwrap(),
-        PublishV3Status::Stored { notify_key_gen: 1 }
+        PublishV3Status::Stored {
+            notify_key_gen: 1,
+            cert_digest: cert.cert_digest()
+        }
     );
 }
 
@@ -192,6 +195,7 @@ fn unknown_account_operations_allocate_zero_state() {
             store
                 .revoke_write_token_v3(
                     RevokeWriteTokenV3Record {
+                        target_through_version: None,
                         recipient: ghost,
                         peer_slot_id: [0x01; 32],
                         token_hash: None,
@@ -658,7 +662,7 @@ fn real_crypto_end_to_end_publish_resign_and_merkle_claim_verification() {
             store
                 .publish_v3(
                     PublishV3Record {
-                        cert: cert_1,
+                        cert: cert_1.clone(),
                         manifest: manifest_1,
                         spk_update: SpkPublishV3::Install {
                             spk: StoredSpkV3 {
@@ -676,14 +680,17 @@ fn real_crypto_end_to_end_publish_resign_and_merkle_claim_verification() {
                             }),
                         },
                         compromise_revoke: false,
-                        notify_key: [0x11; 32],
+                        notify_key: [0x11; 32].into(),
                         timestamp: now,
                     },
                     now,
                 )
                 .await
                 .unwrap(),
-            PublishV3Status::Stored { notify_key_gen: 1 }
+            PublishV3Status::Stored {
+                notify_key_gen: 1,
+                cert_digest: cert_1.cert_digest()
+            }
         );
 
         // Claim 2 leaves under cert_1 and cryptographically verify via `pq_identity::verify_opk_batch_claim`!
@@ -750,25 +757,30 @@ fn real_crypto_end_to_end_publish_resign_and_merkle_claim_verification() {
             store
                 .publish_v3(
                     PublishV3Record {
-                        cert: cert_2,
+                        cert: cert_2.clone(),
                         manifest: manifest_2,
                         spk_update: SpkPublishV3::KeepAndResign {
                             spk_sig: spk_sig_2,
                             batch_resignatures: vec![OpkBatchResignV3 {
+                                generation: 1,
+                                leaf_count: tree.leaf_count(),
                                 batch_id: 1,
                                 merkle_root: tree.root(),
                                 batch_sig: batch_sig_2,
                             }],
                         },
                         compromise_revoke: false,
-                        notify_key: [0x22; 32],
+                        notify_key: [0x22; 32].into(),
                         timestamp: rot_now,
                     },
                     rot_now,
                 )
                 .await
                 .unwrap(),
-            PublishV3Status::Stored { notify_key_gen: 2 }
+            PublishV3Status::Stored {
+                notify_key_gen: 2,
+                cert_digest: cert_2.cert_digest()
+            }
         );
 
         // Claim the remaining 5 leaves under cert_2 and verify EVERY leaf cryptographically under op_pk_2!
@@ -971,6 +983,7 @@ fn revocation_tombstone_expiry_repinning_and_delayed_eviction() {
             store
                 .revoke_write_token_v3(
                     RevokeWriteTokenV3Record {
+                        target_through_version: None,
                         recipient: bob,
                         peer_slot_id: slot_r7,
                         token_hash: None,
@@ -998,6 +1011,7 @@ fn revocation_tombstone_expiry_repinning_and_delayed_eviction() {
             store
                 .revoke_write_token_v3(
                     RevokeWriteTokenV3Record {
+                        target_through_version: None,
                         recipient: bob,
                         peer_slot_id: slot_rev,
                         token_hash: None,
@@ -1029,20 +1043,27 @@ fn revocation_tombstone_expiry_repinning_and_delayed_eviction() {
                 .kind(),
             ErrorKind::StaleVersion
         );
-        // One ms past `REVOCATION_TOMBSTONE_TTL_MS`, empty tombstone is pruned cleanly.
+        // The durable floor still applies after empty grant metadata can be pruned.
         let past_edge = at_edge + 1;
+        let mut retry = RegisterWriteTokenV3Record {
+            recipient: bob,
+            peer_slot_id: slot_rev,
+            token_hash: hash_write_token(&[0x93; 32]),
+            grant_version: 1,
+            pin_active: true,
+            timestamp: past_edge,
+        };
+        assert_eq!(
+            store
+                .register_write_token_v3(retry.clone(), past_edge)
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::StaleVersion
+        );
+        retry.grant_version = 6;
         store
-            .register_write_token_v3(
-                RegisterWriteTokenV3Record {
-                    recipient: bob,
-                    peer_slot_id: slot_rev,
-                    token_hash: hash_write_token(&[0x93; 32]),
-                    grant_version: 1,
-                    pin_active: true,
-                    timestamp: past_edge,
-                },
-                past_edge,
-            )
+            .register_write_token_v3(retry, past_edge)
             .await
             .unwrap();
     });
@@ -1057,6 +1078,7 @@ fn attachment_store_impl_available() {
             store
                 .refill_prekeys_v3(
                     RefillPrekeysV3Record {
+                        cert_seq: 1,
                         account_id: pq_identity::AccountId::from_bytes([0; 32]),
                         batch: OpkBatchInputV3 {
                             batch_id: 1,

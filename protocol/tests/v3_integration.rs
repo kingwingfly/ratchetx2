@@ -418,6 +418,63 @@ impl TestRig {
 }
 
 #[tokio::test]
+async fn full_inventory_rotation_fits_the_publish_wire_budget() {
+    let rig = TestRig::new();
+    let bob = bob();
+    let mut keys = LocalPrekeys::new();
+    let published = keys.generate(&bob.account_id, &bob.op1, 1).unwrap();
+    let manifest = |signer, seq| {
+        make_manifest(
+            bob.account_id,
+            signer,
+            seq,
+            seq,
+            published.spk.generation,
+            &published.spk.spk_id,
+            BASE_TIME,
+        )
+    };
+    let genesis = PublishV3Request::sign(
+        &bob.op1,
+        &audience(),
+        BASE_TIME,
+        &bob.cert1,
+        manifest(&bob.op1, 1),
+        SpkUpdate::Install((&published).into()),
+        false,
+        &[1; 32],
+    )
+    .unwrap();
+    rig.client.publish_v3(genesis).await.unwrap();
+
+    let auth = AuthContext::new(&audience(), bob.account_id, 1, BASE_TIME);
+    for _ in 1..protocol::limits::MAX_BATCH_RESIGNATURES {
+        let batch = keys.add_opk_batch(&bob.account_id, &bob.op1, 1).unwrap();
+        let request = RefillPrekeysV3Request::sign(&bob.op1, &auth, (&batch).into()).unwrap();
+        rig.client.refill_prekeys_v3(request).await.unwrap();
+    }
+    let rotation = keys
+        .resign_for_rotation(&bob.account_id, &bob.op1.public_key(), &bob.op2)
+        .unwrap();
+    assert_eq!(rotation.opk_batches.len(), 16);
+    let request = PublishV3Request::sign(
+        &bob.op2,
+        &audience(),
+        BASE_TIME,
+        &bob.cert2,
+        manifest(&bob.op2, 2),
+        SpkUpdate::Resign((&rotation).into()),
+        false,
+        &[2; 32],
+    )
+    .unwrap();
+    assert!(request.encoded_len() <= ProcedureV3::PublishV3.max_body());
+    let reply = rig.client.publish_v3(request).await.unwrap();
+    assert_eq!(reply.cert_seq, 2);
+    assert_eq!(reply.cert_digest.as_ref(), bob.cert2.cert_digest());
+}
+
+#[tokio::test]
 async fn publish_graceful_rotation_resign_revocation_manifest_lookup_and_cert_cache() {
     let rig = TestRig::new();
     let bob = bob();

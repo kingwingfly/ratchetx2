@@ -1,5 +1,5 @@
 //! Pure-PQC v3 handshake, delegation certificate, RFC 9162 Merkle OPK batch, and inbox storage
-//! records and traits aligned with `IdentityV3` (`SCHEMA_V6`).
+//! records and traits aligned with `IdentityV3` (`SCHEMA_V7`).
 
 use core::fmt;
 
@@ -15,9 +15,8 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::{
     ACCOUNT_ID_LENGTH, CertBodyDigest, ErrorKind, HandshakeId, INBOX_TTL_MS,
-    MANIFEST_DIGEST_LENGTH, MAX_INITIAL_MESSAGE_SIZE, MAX_LIST_INITIAL_BYTES,
-    MAX_OPK_CLAIMS_PER_HOUR, MAX_SAFE_INTEGER, ManifestDigest, MerkleHash, NOTIFY_KEY_LENGTH,
-    OPK_CLAIM_BUDGET_WINDOW_MS, PrekeyId, Result, SUPERSEDED_CERT_RETENTION_MS,
+    MANIFEST_DIGEST_LENGTH, MAX_INITIAL_MESSAGE_SIZE, MAX_LIST_INITIAL_BYTES, MAX_SAFE_INTEGER,
+    ManifestDigest, MerkleHash, NOTIFY_KEY_LENGTH, PrekeyId, Result, SUPERSEDED_CERT_RETENTION_MS,
     V3_PROTOCOL_VERSION,
 };
 
@@ -58,27 +57,6 @@ pub fn compute_handshake_id(ct_spk: &[u8], ct_opk: Option<&[u8]>) -> Result<Hand
     Ok(out)
 }
 
-/// Evaluate the per-recipient hourly OPK claim budget (`32` OPK-consuming claims per hour).
-///
-/// Returns `(allowed, next_window_start, next_claims)`. Callers MUST only persist the updated
-/// `(next_window_start, next_claims)` when an OPK is actually consumed.
-#[must_use]
-pub fn opk_budget_step(current: Option<(u64, u64)>, now_ms: u64) -> (bool, u64, u64) {
-    match current {
-        Some((window_start, claims))
-            if now_ms >= window_start
-                && now_ms.saturating_sub(window_start) < OPK_CLAIM_BUDGET_WINDOW_MS =>
-        {
-            if claims >= MAX_OPK_CLAIMS_PER_HOUR {
-                (false, window_start, claims)
-            } else {
-                (true, window_start, claims + 1)
-            }
-        }
-        _ => (true, now_ms, 1),
-    }
-}
-
 /// Compute the canonical 64-byte `SHA-512` payload digest of a [`StoredInitialMessageV3`]
 /// (excluding store-assigned `id`, `enqueued_at`, and `byte_len`) for bounded-memory idempotency
 /// and ACK-tombstone equality checks on `(sender_account_id, handshake_id)`.
@@ -117,7 +95,7 @@ pub fn initial_v3_payload_hash(msg: &StoredInitialMessageV3) -> [u8; 64] {
     out
 }
 
-/// Active identity certificate row stored in `identity_cert` (`SCHEMA_V6`).
+/// Active identity certificate row stored in `identity_cert` (`SCHEMA_V7`).
 ///
 /// Holds private [`notify_key`](Self::notify_key) material for `/notifications` WebSocket auth;
 /// this record MUST NEVER be returned directly in public manifest or bundle responses, and its
@@ -236,7 +214,7 @@ impl SupersededCertRecord {
     }
 }
 
-/// Active Pure-PQC v3 capability manifest stored in the `manifest` table (`SCHEMA_V6`).
+/// Active Pure-PQC v3 capability manifest stored in the `manifest` table (`SCHEMA_V7`).
 ///
 /// Decouples `cert_seq`, `manifest_seq`, and SPK `generation` so delegation certs, manifests, and
 /// signed prekeys rotate independently.
@@ -340,6 +318,10 @@ pub struct OpkBatchInputV3 {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct OpkBatchResignV3 {
+    /// Signed SPK generation.
+    pub generation: u64,
+    /// Original signed leaf count.
+    pub leaf_count: u32,
     /// Batch identifier of the live OPK batch being re-signed (`1..=max_batch_id`).
     pub batch_id: u64,
     /// Expected 64-byte RFC 9162 Merkle root (verified equal to the stored batch's `merkle_root`).
@@ -347,6 +329,18 @@ pub struct OpkBatchResignV3 {
     pub merkle_root: MerkleHash,
     /// New `ML-DSA-87` batch signature under the active `cert.op_pk`.
     pub batch_sig: OpSignature,
+}
+
+impl OpkBatchResignV3 {
+    /// Immutable descriptor covered by the signature.
+    pub fn descriptor(&self) -> pq_identity::BatchDescriptor {
+        pq_identity::BatchDescriptor {
+            generation: self.generation,
+            batch_id: self.batch_id,
+            leaf_count: self.leaf_count,
+            merkle_root: self.merkle_root,
+        }
+    }
 }
 
 /// SPK and OPK batch transition carried by [`PublishV3Record`].
@@ -370,15 +364,26 @@ pub enum SpkPublishV3 {
         /// Re-signed `ML-DSA-87` signature over the unchanged active SPK under `cert.op_pk`.
         spk_sig: OpSignature,
         /// Re-signatures for outstanding OPK batches (`batch_id -> new batch_sig`, verifying
-        /// matching `merkle_root`). Every live batch MUST be covered whenever `cert_seq` advances;
-        /// entries for batches already exhausted concurrently (`1 <= batch_id <= max_batch_id` and
-        /// no longer live) are ignored cleanly.
+        /// the full immutable descriptor). Every live batch must be covered on a certificate
+        /// change. A matching descriptor for a concurrently exhausted batch is accepted.
         #[cfg_attr(
             feature = "serde",
             serde(with = "crate::serde_helpers::bounded_batch_resigns")
         )]
         batch_resignatures: Vec<OpkBatchResignV3>,
     },
+}
+
+impl SpkPublishV3 {
+    /// Re-signatures whose descriptors must be matched against the active generation.
+    pub fn batch_resignatures(&self) -> &[OpkBatchResignV3] {
+        match self {
+            Self::Install { .. } => &[],
+            Self::KeepAndResign {
+                batch_resignatures, ..
+            } => batch_resignatures,
+        }
+    }
 }
 
 /// Atomic v3 identity, manifest, SPK/OPK, and private `notify_key` publish payload passed to
@@ -401,7 +406,7 @@ pub struct PublishV3Record {
     /// `superseded_certs` with `superseded_at = now_ms`.
     pub compromise_revoke: bool,
     /// Fresh private 32-byte `HMAC-SHA512` key for `/notifications` WebSocket authentication.
-    pub notify_key: [u8; NOTIFY_KEY_LENGTH],
+    pub notify_key: zeroize::Zeroizing<[u8; NOTIFY_KEY_LENGTH]>,
     /// Signed request timestamp in ms since Unix epoch (`1..=MAX_SAFE_INTEGER`).
     pub timestamp: u64,
 }
@@ -434,7 +439,12 @@ pub enum PublishV3Status {
     Stored {
         /// New monotonic `notify_key_gen` (`>= 1`) after this publish.
         notify_key_gen: u64,
+        /// Full digest of the canonical certificate retained at this sequence.
+        #[cfg_attr(feature = "serde", serde(with = "crate::serde_helpers::bytes_64"))]
+        cert_digest: [u8; 64],
     },
+    /// Notify credential was reused on a new publish.
+    ReusedNotifyKey,
     /// Rejected because `cert.cert_seq()` is strictly less than the stored `cert_seq`.
     CertRollback,
     /// Rejected because `cert.cert_seq()` equals the stored `cert_seq` with a different
@@ -442,7 +452,7 @@ pub enum PublishV3Status {
     CertEquivocation,
     /// Rejected because the certificate is expired or not yet valid at `now_ms`.
     CertExpired,
-    /// Rejected because `manifest.manifest_seq` was not strictly greater than the stored one.
+    /// Rejected because `manifest.manifest_seq` was not 1 at genesis or the exact successor afterward.
     StaleManifestSeq,
     /// Rejected because `compromise_revoke == true` was supplied without advancing `cert_seq`.
     InvalidRevocation,
@@ -453,8 +463,7 @@ pub enum PublishV3Status {
     /// Rejected because `cert_seq` rotated with `KeepAndResign` without covering every live OPK
     /// batch in `batch_resignatures`.
     MissingBatchResign,
-    /// Rejected because a batch re-signature had a mismatched `merkle_root`, duplicate `batch_id`,
-    /// or unknown future `batch_id > max_batch_id`.
+    /// Rejected because a batch re-signature had an unknown, duplicate, or mismatched descriptor.
     BatchResignMismatch,
     /// Rejected because the optional initial OPK batch had `batch_id <= max_batch_id`.
     StaleBatchId,
@@ -466,6 +475,8 @@ pub enum PublishV3Status {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct RefillPrekeysV3Record {
+    /// Certificate sequence authenticated by the relay.
+    pub cert_seq: u64,
     /// Account routing handle (`32` bytes).
     pub account_id: AccountId,
     /// Signed RFC 9162 OPK batch (`1..=64` leaves) to append to the active SPK generation.
@@ -489,6 +500,8 @@ pub enum RefillV3Status {
     },
     /// No identity cert / manifest exists for this account.
     NotFound,
+    /// The authenticating certificate is no longer active.
+    StaleCertSeq,
     /// `batch.generation` does not match the active manifest's `generation`.
     StaleGeneration,
     /// `batch.batch_id` is not strictly greater than the persistent `max_batch_id`.

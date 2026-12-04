@@ -52,7 +52,7 @@ pub use ws::{
     WS_SUBPROTOCOL_V3_ALT,
 };
 
-/// How long unread mailbox messages and initial messages are kept, unless `RETENTION_DAYS` says.
+/// Default unread mailbox retention, configurable through `RETENTION_DAYS`.
 pub const DEFAULT_RETENTION_DAYS: u64 = 30;
 /// Number of verified `DelegationCert` digests cached in DO memory for idempotent `PublishV3`
 /// retries (freshness is always rechecked).
@@ -111,7 +111,7 @@ impl<'a, S: SqlExec> IdentityStore<'a, S> {
             let _ = mailbox::apply_deleted_usage(sql, deleted)?;
             sql.exec(
                 "DELETE FROM inbox_v3 WHERE enqueued_at <= ?",
-                params![before]?,
+                params![now_ms.saturating_sub(storage::INBOX_TTL_MS)]?,
             )?;
             sql.exec(
                 "DELETE FROM acked_initial_v3 WHERE expires_at <= ?",
@@ -120,7 +120,7 @@ impl<'a, S: SqlExec> IdentityStore<'a, S> {
         })
     }
 
-    /// Computes the earliest upcoming expiry across all indexed `SCHEMA_V6` tables and live
+    /// Computes the earliest upcoming expiry across all indexed `SCHEMA_V7` tables and live
     /// WebSockets.
     fn compute_earliest_deadline(&self, socket_at: Option<u64>) -> Result<Option<u64>> {
         if !self.has_tables()? {
@@ -138,7 +138,7 @@ impl<'a, S: SqlExec> IdentityStore<'a, S> {
             .sql
             .query_opt::<OldestRow>("SELECT min(enqueued_at) AS oldest FROM inbox_v3", vec![])?
             .and_then(|row| row.oldest)
-            .map(|ts| ts.saturating_add(retention));
+            .map(|ts| ts.saturating_add(storage::INBOX_TTL_MS));
 
         let acked_initial_at = self
             .sql
@@ -576,23 +576,20 @@ impl IdentityV3 {
         record: PublishV3Record,
         now_ms: u64,
     ) -> StorageResult<PublishV3Status> {
-        let commit = self
-            .with_store(|store| Ok(store.publish_v3(record, now_ms)))
-            .map_err(sql_err)??;
-        if let PublishV3Status::Stored { notify_key_gen } = commit.status {
-            // Immediately evict/close all hibernated WebSockets authenticated under older
-            // `notify_key_gen` so a rotated `notify_key` takes effect at once.
+        let sql = self.state.storage().sql();
+        let worker_sql = WorkerSql(&self.state, &sql);
+        let store = IdentityStore::new(&worker_sql, &self.cache, self.retention());
+        let status = store
+            .publish_after_arming(record, now_ms, |deadline| async move {
+                self.update_alarm(AlarmUpdate::PullEarlier(deadline))
+                    .await
+                    .map_err(sql_err)
+            })
+            .await?;
+        if let PublishV3Status::Stored { notify_key_gen, .. } = status {
             self.evict_old_notify_gen(notify_key_gen);
-            if commit.superseded_inserted {
-                let prune_at = now_ms
-                    .saturating_add(SUPERSEDED_CERT_RETENTION_MS)
-                    .min(MAX_SAFE_INTEGER);
-                if let Err(e) = self.update_alarm(AlarmUpdate::PullEarlier(prune_at)).await {
-                    console_error!("cannot schedule superseded_certs prune alarm: {e}");
-                }
-            }
         }
-        Ok(commit.status)
+        Ok(status)
     }
 
     async fn exec_store_initial_v3(
@@ -895,9 +892,11 @@ impl IdentityV3 {
         }
     }
 
-    /// Arm the alarm before inserting an `inbox_v3` row (`enqueued_at + retention_ms`).
+    /// Arm the alarm before inserting an `inbox_v3` row (`enqueued_at + INBOX_TTL_MS`).
     async fn schedule_initial_expiry(&self, now: u64) -> Result<()> {
-        let at = now.saturating_add(self.retention()).min(MAX_SAFE_INTEGER);
+        let at = now
+            .saturating_add(storage::INBOX_TTL_MS)
+            .min(MAX_SAFE_INTEGER);
         self.update_alarm(AlarmUpdate::PullEarlier(at)).await
     }
 
@@ -1066,21 +1065,23 @@ mod tests {
                 store
                     .publish_v3(
                         PublishV3Record {
-                            cert: cert1,
+                            cert: cert1.clone(),
                             manifest: manifest1.clone(),
                             spk_update: SpkPublishV3::Install {
                                 spk: spk.clone(),
                                 initial_opk_batch: None,
                             },
                             compromise_revoke: false,
-                            notify_key: [0xA1; 32],
+                            notify_key: [0xA1; 32].into(),
                             timestamp: now,
                         },
                         now,
                     )
-                    .unwrap()
-                    .status,
-                PublishV3Status::Stored { notify_key_gen: 1 }
+                    .unwrap(),
+                PublishV3Status::Stored {
+                    notify_key_gen: 1,
+                    cert_digest: cert1.cert_digest()
+                }
             );
 
             // Rotate cert1 -> cert2 so superseded_certs gets a 35-day deadline!
@@ -1102,21 +1103,23 @@ mod tests {
                 store
                     .publish_v3(
                         PublishV3Record {
-                            cert: cert2,
+                            cert: cert2.clone(),
                             manifest: manifest2,
                             spk_update: SpkPublishV3::KeepAndResign {
                                 spk_sig: spk.spk_sig,
                                 batch_resignatures: vec![],
                             },
                             compromise_revoke: false,
-                            notify_key: [0xA2; 32],
+                            notify_key: [0xA2; 32].into(),
                             timestamp: rot,
                         },
                         rot,
                     )
-                    .unwrap()
-                    .status,
-                PublishV3Status::Stored { notify_key_gen: 2 }
+                    .unwrap(),
+                PublishV3Status::Stored {
+                    notify_key_gen: 2,
+                    cert_digest: cert2.cert_digest()
+                }
             );
             assert_eq!(
                 store.compute_earliest_deadline(None).unwrap(),
@@ -1176,6 +1179,7 @@ mod tests {
             store
                 .revoke_write_token_v3(
                     &RevokeWriteTokenV3Record {
+                        target_through_version: None,
                         recipient: bob,
                         peer_slot_id: slot,
                         token_hash: None,

@@ -14,15 +14,13 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use bytes::Bytes;
 use parking_lot::Mutex;
-use pq_identity::{
-    AccountId, DelegationCert, OpPublicKey, OpSignature, OpkMerkleTree, RootPublicKey,
-};
+use pq_identity::{AccountId, DelegationCert, OpPublicKey, RootPublicKey};
 use zeroize::Zeroizing;
 
 use crate::{
     AttachmentId, CertBodyDigest, ErrorKind, HandshakeId, INBOX_TTL_MS, MAILBOX_DEDUP_TTL_MS,
     MAX_ACKED_INITIAL_TOMBSTONES, MAX_AUTHORIZED_PEERS, MAX_QUEUE_BYTES, MAX_QUEUE_MESSAGES,
-    MAX_RECIPIENT_BYTES, MAX_SAFE_INTEGER, NOTIFY_KEY_LENGTH, OpkLeafInputV3, PeerSlotId, PrekeyId,
+    MAX_RECIPIENT_BYTES, MAX_SAFE_INTEGER, NOTIFY_KEY_LENGTH, PeerSlotId, PrekeyId,
     REVOCATION_TOMBSTONE_TTL_MS, Result, StoredAttachment, StoredCapabilityManifestV3,
     StoredInitialMessageV3, StoredMessageV3, StoredSpkV3, SupersededCertRecord, WS_REPLAY_CAPACITY,
     WriteTokenHash, WsReplayKey,
@@ -117,7 +115,6 @@ pub struct MemoryStore {
     inner: Mutex<Inner>,
     dedup: DedupLimits,
     quotas: MailboxQuotas,
-    initial_ttl_ms: u64,
     revocation_tombstone_ttl_ms: u64,
     ws_replay_capacity: usize,
 }
@@ -128,7 +125,6 @@ impl Default for MemoryStore {
             inner: Mutex::default(),
             dedup: DedupLimits::default(),
             quotas: MailboxQuotas::default(),
-            initial_ttl_ms: DEFAULT_INITIAL_MESSAGE_TTL_MS,
             revocation_tombstone_ttl_ms: DEFAULT_REVOCATION_TOMBSTONE_TTL_MS,
             ws_replay_capacity: WS_REPLAY_CAPACITY,
         }
@@ -220,15 +216,7 @@ impl fmt::Debug for AccountCertState {
     }
 }
 
-#[derive(Debug, Clone)]
-struct StoredOpkBatch {
-    batch_id: u64,
-    #[allow(dead_code)]
-    generation: u64,
-    tree: OpkMerkleTree,
-    batch_sig: OpSignature,
-    remaining_leaves: BTreeMap<u32, OpkLeafInputV3>,
-}
+use crate::rules::ValidatedBatch as StoredOpkBatch;
 
 #[derive(Debug)]
 struct AccountState {
@@ -238,7 +226,8 @@ struct AccountState {
     spk: StoredSpkV3,
     prev_spk_id: Option<PrekeyId>,
     opk_batches: BTreeMap<u64, StoredOpkBatch>,
-    claim_budget: Option<(u64, u64)>,
+    exhausted: BTreeMap<u64, pq_identity::BatchDescriptor>,
+    claim_timestamps: Vec<u64>,
 }
 
 #[derive(Debug, Default)]
@@ -257,7 +246,6 @@ struct WriteTokenEntry {
     token_hash: WriteTokenHash,
     peer_slot_id: PeerSlotId,
     grant_version: u64,
-    #[allow(dead_code)]
     created_at_ms: u64,
     insert_order: u64,
 }
@@ -277,6 +265,7 @@ struct RecipientMailbox {
     authorized_peer_count: usize,
     next_insert_order: u64,
     peer_grants: HashMap<PeerSlotId, PeerGrant>,
+    revoked_floors: HashMap<PeerSlotId, (u64, HashMap<WriteTokenHash, u64>)>,
     write_tokens: HashMap<WriteTokenHash, WriteTokenEntry>,
     messages: Vec<QueuedMessage>,
 }
@@ -437,3 +426,92 @@ impl Inner {
         Ok(deleted)
     }
 }
+
+#[cfg(feature = "testing")]
+mod inspection {
+    use super::*;
+    use pq_identity::{BatchDescriptor, OpSignature};
+
+    /// Persisted inventory and grant state inspected by cross-backend transition tests.
+    #[derive(Default, Debug, PartialEq, Eq)]
+    pub struct TransitionSnapshot {
+        /// Active SPK and previous SPK ID.
+        pub spk: Option<(StoredSpkV3, Option<PrekeyId>)>,
+        /// Immutable batch descriptors, signatures and ordered leaf commitments.
+        pub batches: Vec<(BatchDescriptor, OpSignature, Vec<[u8; 64]>)>,
+        /// Exhausted descriptors retained for racing re-signatures.
+        pub exhausted: Vec<BatchDescriptor>,
+        /// Remaining leaf indices, IDs and role-independent fingerprints.
+        pub leaves: Vec<(u64, u32, PrekeyId, [u8; 64])>,
+        /// Successful pop times including equal timestamps.
+        pub claims: Vec<u64>,
+        /// Durable slot-wide (None) and targeted (Some) revocation floors.
+        pub floors: Vec<(PeerSlotId, Option<WriteTokenHash>, u64)>,
+        /// Registered grants and their pinned-active status.
+        pub grants: Vec<(PeerSlotId, WriteTokenHash, u64, bool)>,
+        /// Inbox IDs, enqueue times, payload digests and listing flags.
+        pub inbox: Vec<(u64, u64, [u8; 64], bool)>,
+    }
+
+    impl MemoryStore {
+        /// Inspect storage after a command without listing an initial or consuming a prekey.
+        pub fn transition_snapshot(&self, id: &AccountId) -> TransitionSnapshot {
+            let inner = self.inner.lock();
+            let mut snap = TransitionSnapshot::default();
+            if let Some(a) = inner.accounts.get(id) {
+                snap.exhausted = a.exhausted.values().copied().collect();
+                snap.spk = Some((a.spk.clone(), a.prev_spk_id));
+                snap.claims = a.claim_timestamps.clone();
+                snap.claims.sort_unstable();
+                for b in a.opk_batches.values() {
+                    snap.batches.push((
+                        b.descriptor(),
+                        b.batch_sig.clone(),
+                        b.tree.leaf_hashes().to_vec(),
+                    ));
+                    for (&idx, leaf) in &b.remaining_leaves {
+                        snap.leaves.push((
+                            b.batch_id,
+                            idx,
+                            leaf.opk_id,
+                            *crate::rules::fingerprint(&leaf.opk_ek).unwrap().as_bytes(),
+                        ));
+                    }
+                }
+            }
+            if let Some(m) = inner.mailboxes.get(id) {
+                for (&slot, (floor, targets)) in &m.revoked_floors {
+                    snap.floors.push((slot, None, *floor));
+                    snap.floors.extend(
+                        targets
+                            .iter()
+                            .map(|(&hash, &floor)| (slot, Some(hash), floor)),
+                    );
+                }
+                snap.floors.sort_unstable();
+                for t in m.write_tokens.values() {
+                    snap.grants.push((
+                        t.peer_slot_id,
+                        t.token_hash,
+                        t.grant_version,
+                        m.peer_grants[&t.peer_slot_id].active_token_hash == Some(t.token_hash),
+                    ));
+                }
+                snap.grants.sort_unstable();
+            }
+            if let Some(inbox) = inner.inboxes.get(id) {
+                snap.inbox.extend(inbox.initial_messages.iter().map(|r| {
+                    (
+                        r.message.id,
+                        r.message.enqueued_at,
+                        r.payload_hash,
+                        r.listed,
+                    )
+                }));
+            }
+            snap
+        }
+    }
+}
+#[cfg(feature = "testing")]
+pub use inspection::TransitionSnapshot;

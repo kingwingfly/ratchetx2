@@ -1,4 +1,4 @@
-//! Canonical `SCHEMA_V6` identity tables (`CURRENT_SCHEMA_VERSION = 6`, fail-closed on version
+//! Canonical `SCHEMA_V7` identity tables (`CURRENT_SCHEMA_VERSION = 7`, fail-closed on version
 //! mismatch).
 //!
 //! Cloudflare Durable Object SQLite does not support `PRAGMA user_version`, so schema readiness
@@ -15,13 +15,13 @@ use crate::objects::{
     sql::{SqlExec, params},
 };
 
-pub(super) const CURRENT_SCHEMA_VERSION: u64 = 6;
+pub(super) const CURRENT_SCHEMA_VERSION: u64 = 7;
 
 const _: () = assert!(MAX_SAFE_INTEGER > MAILBOX_DEDUP_TTL_MS);
 
-/// Canonical `SCHEMA_V6` tables and indexes for [`IdentityV3`](super::IdentityV3) (zero legacy
-/// v1–v5 tables, zero mailbox R2 columns or tables).
-const SCHEMA_V6: &str = "
+/// Canonical `SCHEMA_V7` tables and indexes for [`IdentityV3`](super::IdentityV3) (zero legacy
+/// v1–v6 tables, zero mailbox R2 columns or tables).
+const SCHEMA_V7: &str = "
 CREATE TABLE IF NOT EXISTS meta (
     only INTEGER PRIMARY KEY CHECK (only = 0),
     schema_version INTEGER NOT NULL
@@ -60,29 +60,45 @@ CREATE TABLE IF NOT EXISTS manifest (
     spk_id BLOB NOT NULL,
     prev_spk_id BLOB,
     spk_ek BLOB NOT NULL,
+    kem_fingerprint BLOB NOT NULL CHECK(length(kem_fingerprint) = 64),
     spk_sig BLOB NOT NULL,
     manifest_sig BLOB NOT NULL,
     manifest_blob BLOB NOT NULL
 );
+CREATE UNIQUE INDEX IF NOT EXISTS manifest_by_kem_fingerprint ON manifest(kem_fingerprint);
 CREATE TABLE IF NOT EXISTS opk_batches (
     batch_id INTEGER PRIMARY KEY,
     generation INTEGER NOT NULL,
-    leaf_count INTEGER NOT NULL,
+    leaf_count INTEGER NOT NULL CHECK(leaf_count BETWEEN 1 AND 64),
     merkle_root BLOB NOT NULL,
-    batch_sig BLOB NOT NULL,
-    leaf_hashes BLOB NOT NULL
+    batch_sig BLOB,
+    leaf_hashes BLOB,
+    CHECK ((batch_sig IS NULL) = (leaf_hashes IS NULL))
 );
+CREATE TRIGGER IF NOT EXISTS opk_batch_descriptor_immutable
+BEFORE UPDATE OF generation, batch_id, leaf_count, merkle_root ON opk_batches
+BEGIN
+    SELECT RAISE(ABORT, 'immutable OPK batch descriptor');
+END;
+CREATE INDEX IF NOT EXISTS live_opk_batches ON opk_batches(batch_id) WHERE batch_sig IS NOT NULL;
 CREATE TABLE IF NOT EXISTS opk_leaves (
     batch_id INTEGER NOT NULL,
     leaf_index INTEGER NOT NULL,
     opk_id BLOB NOT NULL UNIQUE,
     opk_ek BLOB NOT NULL,
+    kem_fingerprint BLOB NOT NULL CHECK(length(kem_fingerprint) = 64),
     PRIMARY KEY (batch_id, leaf_index)
 );
-CREATE TABLE IF NOT EXISTS claim_budget (
-    only INTEGER PRIMARY KEY CHECK (only = 0),
-    window_start INTEGER NOT NULL,
-    claims INTEGER NOT NULL
+CREATE UNIQUE INDEX IF NOT EXISTS opk_leaves_by_kem_fingerprint ON opk_leaves(kem_fingerprint);
+CREATE TABLE IF NOT EXISTS claim_timestamps (
+    claimed_at INTEGER NOT NULL CHECK(claimed_at > 0)
+);
+CREATE INDEX IF NOT EXISTS claim_by_timestamp ON claim_timestamps(claimed_at);
+CREATE TABLE IF NOT EXISTS revoked_token_floors (
+    peer_slot_id BLOB NOT NULL,
+    token_hash BLOB NOT NULL CHECK(length(token_hash) IN (0,64)),
+    floor INTEGER NOT NULL CHECK(floor > 0),
+    PRIMARY KEY (peer_slot_id, token_hash)
 );
 CREATE TABLE IF NOT EXISTS inbox_v3 (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -177,9 +193,18 @@ fn version_mismatch_error(found: u64) -> Error {
     ))
 }
 
+pub(super) fn create_schema<S: SqlExec>(sql: &S) -> Result<()> {
+    sql.exec_batch(SCHEMA_V7)?;
+    sql.exec(
+        "INSERT INTO meta (only, schema_version) VALUES (0, ?) \
+         ON CONFLICT(only) DO UPDATE SET schema_version = excluded.schema_version",
+        params![CURRENT_SCHEMA_VERSION]?,
+    )
+}
+
 impl<S: SqlExec> IdentityStore<'_, S> {
-    /// Whether canonical `SCHEMA_V6` tables exist, leaving unknown-account DOs unallocated and
-    /// failing closed if `meta.schema_version != 6`. Strictly read-only (zero DDL).
+    /// Whether canonical `SCHEMA_V7` tables exist, leaving unknown-account DOs unallocated and
+    /// failing closed if `meta.schema_version != 7`. Strictly read-only (zero DDL).
     pub(super) fn has_tables(&self) -> Result<bool> {
         if self.cache.schema_ready.get() {
             return Ok(true);
@@ -200,12 +225,13 @@ impl<S: SqlExec> IdentityStore<'_, S> {
         }
     }
 
-    /// Ensures all `SCHEMA_V6` tables and indexes exist, failing closed on any
-    /// `meta.schema_version != 6`.
+    /// Ensures all `SCHEMA_V7` tables and indexes exist, failing closed on any
+    /// `meta.schema_version != 7`.
     ///
     /// Fast path: zero SQL statements after the first check in this DO instance, and zero DDL
-    /// statements on cold start when `meta.schema_version == 6`.
-    pub(super) fn ensure_v6_tables(&self) -> Result<()> {
+    /// statements on cold start when `meta.schema_version == 7`.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) fn ensure_v7_tables(&self) -> Result<()> {
         if self.has_tables()? {
             return Ok(());
         }
@@ -221,12 +247,7 @@ impl<S: SqlExec> IdentityStore<'_, S> {
                 }
                 return Err(version_mismatch_error(row.schema_version));
             }
-            sql.exec_batch(SCHEMA_V6)?;
-            sql.exec(
-                "INSERT INTO meta (only, schema_version) VALUES (0, ?) \
-                 ON CONFLICT (only) DO UPDATE SET schema_version = excluded.schema_version",
-                params![CURRENT_SCHEMA_VERSION]?,
-            )?;
+            create_schema(sql)?;
             Ok(())
         })?;
         self.cache.schema_ready.set(true);
@@ -248,14 +269,14 @@ mod tests {
     }
 
     #[test]
-    fn fresh_init_creates_canonical_v6_tables_and_indexes_without_legacy_tables() {
+    fn fresh_init_creates_canonical_v7_tables_and_indexes_without_legacy_tables() {
         let env = TestIdentity::new(30_000);
         let store = env.store();
 
         assert!(!store.has_tables().unwrap());
         assert!(!env.cache.schema_ready.get());
 
-        store.ensure_v6_tables().unwrap();
+        store.ensure_v7_tables().unwrap();
         assert!(env.cache.schema_ready.get());
         assert!(store.has_tables().unwrap());
 
@@ -272,7 +293,8 @@ mod tests {
             "manifest",
             "opk_batches",
             "opk_leaves",
-            "claim_budget",
+            "claim_timestamps",
+            "revoked_token_floors",
             "inbox_v3",
             "acked_initial_v3",
             "recipient_stats",
@@ -285,17 +307,18 @@ mod tests {
         ] {
             assert!(
                 has_table(&env.sql, table).unwrap(),
-                "missing expected SCHEMA_V6 table {table}"
+                "missing expected SCHEMA_V7 table {table}"
             );
         }
 
-        // Legacy v1-v5 tables must NOT exist.
+        // Legacy v1-v6 tables must NOT exist.
         for deleted_table in [
             "capability_manifest",
             "one_time_prekeys",
             "pq_last_resort",
             "pq_one_time_prekeys",
             "opk_claim_budget",
+            "claim_budget",
             "publish_watermarks",
             "initial_messages",
             "messages",
@@ -321,6 +344,10 @@ mod tests {
             .filter_map(|r| r.sql.map(|s| (r.name, s)))
             .collect();
         for idx in [
+            "manifest_by_kem_fingerprint",
+            "opk_leaves_by_kem_fingerprint",
+            "live_opk_batches",
+            "claim_by_timestamp",
             "superseded_certs_by_superseded_at",
             "inbox_v3_by_age",
             "acked_initial_v3_by_expiry",
@@ -339,13 +366,13 @@ mod tests {
     fn repeated_init_is_idempotent_across_warm_and_cold_starts() {
         let env = TestIdentity::new(30_000);
         let store = env.store();
-        store.ensure_v6_tables().unwrap();
-        store.ensure_v6_tables().unwrap();
+        store.ensure_v7_tables().unwrap();
+        store.ensure_v7_tables().unwrap();
 
         let cold_cache = SchemaCache::default();
         let cold_store = env.store_with_cache(&cold_cache);
         assert!(!cold_cache.schema_ready.get());
-        cold_store.ensure_v6_tables().unwrap();
+        cold_store.ensure_v7_tables().unwrap();
         assert!(cold_cache.schema_ready.get());
     }
 
@@ -353,12 +380,15 @@ mod tests {
     fn schema_enforces_singleton_and_unique_constraints() {
         let env = TestIdentity::new(30_000);
         let store = env.store();
-        store.ensure_v6_tables().unwrap();
+        store.ensure_v7_tables().unwrap();
 
+        env.sql.exec(
+            "INSERT INTO opk_batches (batch_id, generation, leaf_count, merkle_root) VALUES (1, 1, 1, zeroblob(64))", vec![],
+        ).unwrap();
         assert!(
             env.sql
                 .exec(
-                    "INSERT INTO meta (only, schema_version) VALUES (1, 6)",
+                    "UPDATE opk_batches SET leaf_count = 2 WHERE batch_id = 1",
                     vec![]
                 )
                 .is_err()
@@ -366,7 +396,15 @@ mod tests {
         assert!(
             env.sql
                 .exec(
-                    "INSERT INTO claim_budget (only, window_start, claims) VALUES (1, 0, 0)",
+                    "INSERT INTO meta (only, schema_version) VALUES (1, 7)",
+                    vec![]
+                )
+                .is_err()
+        );
+        assert!(
+            env.sql
+                .exec(
+                    "INSERT INTO claim_timestamps (claimed_at) VALUES (0)",
                     vec![]
                 )
                 .is_err()
@@ -384,14 +422,14 @@ mod tests {
         // opk_leaves UNIQUE(opk_id) rejects duplicate opk_ids across batches.
         env.sql
             .exec(
-                "INSERT INTO opk_leaves (batch_id, leaf_index, opk_id, opk_ek) VALUES (1, 0, ?, ?)",
+                "INSERT INTO opk_leaves (batch_id, leaf_index, opk_id, opk_ek,kem_fingerprint) VALUES (1, 0, ?, ?,zeroblob(64))",
                 params![[0xAAu8; 64].as_slice(), [0xBBu8; 8].as_slice()].unwrap(),
             )
             .unwrap();
         assert!(
             env.sql
                 .exec(
-                    "INSERT INTO opk_leaves (batch_id, leaf_index, opk_id, opk_ek) VALUES (2, 0, ?, ?)",
+                    "INSERT INTO opk_leaves (batch_id, leaf_index, opk_id, opk_ek,kem_fingerprint) VALUES (2, 0, ?, ?,zeroblob(64))",
                     params![[0xAAu8; 64].as_slice(), [0xCCu8; 8].as_slice()].unwrap(),
                 )
                 .is_err()
@@ -444,7 +482,7 @@ mod tests {
 
     #[test]
     fn incompatible_schema_version_fails_closed_for_both_older_and_newer_versions() {
-        for bad_version in [5u64, 7u64, 99u64] {
+        for bad_version in [6u64, 8u64, 99u64] {
             let env = TestIdentity::new(30_000);
             env.sql
                 .exec_batch(&format!(
@@ -457,7 +495,7 @@ mod tests {
             assert!(err_read.to_string().contains(&format!(
                 "unsupported identity schema version {bad_version}"
             )));
-            let err_write = env.store().ensure_v6_tables().unwrap_err();
+            let err_write = env.store().ensure_v7_tables().unwrap_err();
             assert!(err_write.to_string().contains(&format!(
                 "unsupported identity schema version {bad_version}"
             )));
@@ -473,7 +511,7 @@ mod tests {
             )
             .unwrap();
         assert!(!empty_meta.store().has_tables().unwrap());
-        empty_meta.store().ensure_v6_tables().unwrap();
+        empty_meta.store().ensure_v7_tables().unwrap();
         assert!(empty_meta.cache.schema_ready.get());
         let ver: SchemaVersionRow = empty_meta
             .sql

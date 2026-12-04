@@ -12,7 +12,7 @@ use crate::{MAX_OPK_BATCH_SIZE, OpkBatchResignV3, OpkLeafInputV3};
 
 /// Upper bound on batch re-signatures accepted during `serde` deserialization of a single
 /// `PublishV3Record` to prevent unbounded pre-allocation on untrusted inputs.
-pub(crate) const MAX_BATCH_RESIGNATURES_WIRE: usize = 1024;
+pub(crate) const MAX_BATCH_RESIGNATURES_WIRE: usize = crate::rules::MAX_LIVE_BATCHES;
 
 fn deserialize_array_exact<'de, D: Deserializer<'de>, const N: usize>(
     deserializer: D,

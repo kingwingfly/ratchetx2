@@ -112,6 +112,7 @@ fn v3_handshake_pair(
     bob.commit_publish_v3(
         pub_bob,
         &PublishV3Response {
+            cert_digest: Default::default(),
             notify_key_gen: 1,
             cert_seq: 1,
         },
@@ -124,6 +125,7 @@ fn v3_handshake_pair(
         .commit_publish_v3(
             pub_alice,
             &PublishV3Response {
+                cert_digest: Default::default(),
                 notify_key_gen: 1,
                 cert_seq: 1,
             },
@@ -740,6 +742,7 @@ fn cert_rotation_lifecycle_graceful_compromise_reconcile_and_runway_checks() {
         .commit_publish_v3(
             pub1,
             &PublishV3Response {
+                cert_digest: Default::default(),
                 notify_key_gen: 1,
                 cert_seq: 1,
             },
@@ -803,6 +806,7 @@ fn cert_rotation_lifecycle_graceful_compromise_reconcile_and_runway_checks() {
         .commit_pending_cert(
             staged3,
             &PublishV3Response {
+                cert_digest: Default::default(),
                 notify_key_gen: 3,
                 cert_seq: 3,
             },
@@ -1235,6 +1239,7 @@ mod cert_rotation_recovery_tests {
             .commit_publish_v3(
                 prepared,
                 &PublishV3Response {
+                    cert_digest: Default::default(),
                     notify_key_gen: 1,
                     cert_seq: 1,
                 },
@@ -1380,6 +1385,7 @@ mod cert_rotation_recovery_tests {
                     Ok((
                         200,
                         PublishV3Response {
+                            cert_digest: Default::default(),
                             notify_key_gen: next_ng,
                             cert_seq: req.cert_seq,
                         }
@@ -1599,6 +1605,7 @@ mod cert_rotation_recovery_tests {
                     Ok((
                         200,
                         PublishV3Response {
+                            cert_digest: Default::default(),
                             notify_key_gen: 2,
                             cert_seq: req.cert_seq,
                         }
@@ -1666,6 +1673,7 @@ mod cert_rotation_recovery_tests {
                     Ok((
                         200,
                         PublishV3Response {
+                            cert_digest: Default::default(),
                             notify_key_gen: 2,
                             cert_seq: req.cert_seq,
                         }

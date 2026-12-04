@@ -165,6 +165,13 @@ impl_signed_request!(
             out.push_bytes(&token_hash);
         }
         out.push_u64_be(request.min_grant_version);
+        if let Some(version) = request.target_through_version {
+            check_positive_safe_integer(version)?;
+            if request.token_hash.is_empty() {
+                return Err(crate::ErrorKind::Malformed.into());
+            }
+            out.push_u64_be(version);
+        }
     }
 );
 
@@ -267,6 +274,25 @@ impl RevokeWriteTokenV3Request {
         token_hash: Option<&[u8; WRITE_TOKEN_HASH_LENGTH]>,
         min_grant_version: u64,
     ) -> Result<Self> {
+        Self::sign_with_target_floor(
+            signer,
+            auth,
+            peer_slot_id,
+            token_hash,
+            min_grant_version,
+            None,
+        )
+    }
+
+    /// Sign independent inclusive slot and optional token-specific version floors.
+    pub fn sign_with_target_floor(
+        signer: &OpSecretKey,
+        auth: &AuthContext,
+        peer_slot_id: &[u8; PEER_SLOT_ID_LENGTH],
+        token_hash: Option<&[u8; WRITE_TOKEN_HASH_LENGTH]>,
+        min_grant_version: u64,
+        target_through_version: Option<u64>,
+    ) -> Result<Self> {
         check_positive_safe_integer(min_grant_version)?;
         let (audience, account_id, cert_seq, timestamp) = auth_fields(auth)?;
         let mut request = Self {
@@ -277,6 +303,7 @@ impl RevokeWriteTokenV3Request {
             peer_slot_id: Bytes::copy_from_slice(peer_slot_id),
             token_hash: token_hash.map_or_else(Bytes::new, |hash| Bytes::copy_from_slice(hash)),
             min_grant_version,
+            target_through_version,
             signature: Bytes::new(),
         };
         request.signature = sign_request(&request, signer)?;
@@ -613,6 +640,7 @@ mod server {
                         peer_slot_id: fixed(&request.peer_slot_id)?,
                         token_hash,
                         min_grant_version: request.min_grant_version,
+                        target_through_version: request.target_through_version,
                     },
                     now,
                 )
@@ -769,6 +797,33 @@ mod tests {
         assert_eq!(
             verify_signed(&rev_all, "relay.example", &active, NOW).unwrap(),
             account_id
+        );
+        let mut bounded = RevokeWriteTokenV3Request::sign_with_target_floor(
+            &op_sk,
+            &auth,
+            &slot,
+            Some(&hash),
+            4,
+            Some(12),
+        )
+        .unwrap();
+        assert_eq!(
+            verify_signed(&bounded, "relay.example", &active, NOW).unwrap(),
+            account_id
+        );
+        bounded.target_through_version = Some(13);
+        assert_eq!(
+            verify_signed(&bounded, "relay.example", &active, NOW)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidSignature
+        );
+        bounded.target_through_version = None;
+        assert_eq!(
+            verify_signed(&bounded, "relay.example", &active, NOW)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidSignature
         );
         for (name, mutate) in [
             (

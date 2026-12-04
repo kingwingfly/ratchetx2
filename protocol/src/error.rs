@@ -157,6 +157,8 @@ impl From<storage::Error> for Error {
             storage::ErrorKind::StaleVersion => ErrorKind::StaleVersion,
             storage::ErrorKind::StaleTimestamp => ErrorKind::StaleTimestamp,
             storage::ErrorKind::CertExpired => ErrorKind::CertExpired,
+            storage::ErrorKind::PeerCertExpired => ErrorKind::PeerCertExpired,
+            storage::ErrorKind::PeerManifestExpired => ErrorKind::PeerManifestExpired,
             storage::ErrorKind::StaleCertSeq => ErrorKind::StaleCertSeq,
             storage::ErrorKind::CertEquivocation => ErrorKind::CertEquivocation,
             _ => ErrorKind::Storage,
@@ -185,6 +187,12 @@ pub enum ErrorKind {
     /// must renew it (publish a new certificate) before signing again.
     #[error("delegation certificate expired")]
     CertExpired,
+    /// The claimed peer's delegation certificate is outside its validity interval.
+    #[error("peer certificate expired")]
+    PeerCertExpired,
+    /// The claimed peer's manifest is outside its validity interval.
+    #[error("peer manifest expired")]
+    PeerManifestExpired,
     /// The request was signed under a `cert_seq` that is not the account's active one: the client
     /// should reconcile with `GetManifestV3` and re-sign with its active operational key.
     #[error("stale certificate sequence")]

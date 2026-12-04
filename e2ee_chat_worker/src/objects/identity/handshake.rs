@@ -1,190 +1,217 @@
 //! Pure-PQC v3 handshake, delegation certificate, RFC 9162 Merkle OPK batch, and byte-budgeted
-//! inbox storage operations over `SCHEMA_V6`.
-
-use std::collections::{HashMap, HashSet};
+//! inbox storage operations over `SCHEMA_V7`.
 
 use pq_identity::{
-    AccountId, MAX_CLOCK_SKEW_MS, MAX_OPK_BATCH_SIZE, MAX_SAFE_INTEGER, MERKLE_HASH_LENGTH,
-    ML_KEM_1024_EK_LENGTH, OpSignature, OpkMerkleTree, SUPERSEDED_CERT_RETENTION_MS,
-    opk_id as compute_opk_id, opk_leaf_hash,
+    AccountId, DelegationCert, MAX_SAFE_INTEGER, OpSignature, OpkMerkleTree,
+    SUPERSEDED_CERT_RETENTION_MS,
 };
+use std::collections::BTreeSet;
 use storage::{
     ACKED_INITIAL_TOMBSTONE_TTL_MS, ClaimedBundleV3, ClaimedOpkV3, Error as StorageError,
-    ErrorKind as StorageErrorKind, HandshakeSnapshotV3, IdentityCertRecord, InitialDispositionV3,
-    InitialMessagePageV3, MAX_ACKED_INITIAL_TOMBSTONES, MAX_LIST_INITIAL_BYTES, ManifestV3View,
-    OpkBatchInputV3, OpkLeafInputV3, PrekeyId, PublishV3Record, PublishV3Status,
-    RefillPrekeysV3Record, RefillV3Status, RequestedCertV3, Result as StorageResult, SpkPublishV3,
-    StoredCapabilityManifestV3, StoredInitialMessageV3, V3_PROTOCOL_VERSION,
-    initial_v3_payload_hash, opk_budget_step,
+    ErrorKind as StorageErrorKind, HandshakeSnapshotV3, INBOX_TTL_MS, IdentityCertRecord,
+    InitialDispositionV3, InitialMessagePageV3, MAX_ACKED_INITIAL_TOMBSTONES,
+    MAX_LIST_INITIAL_BYTES, ManifestV3View, PublishV3Record, PublishV3Status,
+    RefillPrekeysV3Record, RefillV3Status, RequestedCertV3, Result as StorageResult,
+    StoredInitialMessageV3, initial_v3_payload_hash,
+    rules::{self, CertChange, PublishBase, PublishPlan, SpkPlan, ValidatedBatch},
 };
 use subtle::ConstantTimeEq;
 use worker::{Error as WorkerError, Result as WorkerResult, SqlStorageValue};
-use zeroize::Zeroizing;
 
-use super::{IdentityStore, rows::*, sql_err};
+use super::{
+    IdentityStore,
+    mailbox::{check_positive_safe_int, check_safe_int},
+    rows::*,
+    sql_err,
+};
 use crate::objects::sql::{SqlExec, checked_integer, params};
 
-/// Maximum `opk_leaves` rows inserted in a single SQL statement (`20 * 4 = 80 <= 100` bindings,
-/// safely below Cloudflare Durable Object SQLite's 100-parameter limit).
+/// Five bindings per leaf fit exactly in Cloudflare's 100-parameter statement limit.
 pub(super) const OPK_LEAF_INSERT_CHUNK_ROWS: usize = 20;
+const _: () = assert!(OPK_LEAF_INSERT_CHUNK_ROWS * 5 <= 100);
 
-const _: () = assert!(OPK_LEAF_INSERT_CHUNK_ROWS * 4 <= 80);
+const SELECT_IDENTITY_CERT: &str = "SELECT root_pk, cert_seq, op_pk, issued_at, expires_at, cert_body_digest, \
+     cert_blob, revoked_before_seq, notify_key, notify_key_gen, max_batch_id \
+     FROM identity_cert WHERE only = 0";
 
-/// Outcome of [`IdentityStore::publish_v3`] including whether a prior cert was moved to
-/// `superseded_certs` (so the DO knows to arm the 35-day retention alarm).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct PublishCommit {
-    pub(super) status: PublishV3Status,
-    pub(super) superseded_inserted: bool,
-}
-
-enum BatchValidationError {
-    InvalidBatch,
-    DuplicatePrekey,
-}
-
-struct ValidatedOpkBatch {
-    batch_id: u64,
-    generation: u64,
-    merkle_root: [u8; MERKLE_HASH_LENGTH],
-    batch_sig: OpSignature,
-    leaf_hashes_blob: Vec<u8>,
-    leaves: Vec<OpkLeafInputV3>,
-}
-
-fn check_safe_int(value: u64) -> StorageResult<()> {
-    if value > MAX_SAFE_INTEGER {
-        return Err(StorageErrorKind::InvalidArgument.into());
-    }
-    Ok(())
-}
-
-fn check_positive_safe_int(value: u64) -> StorageResult<()> {
-    if value == 0 || value > MAX_SAFE_INTEGER {
-        return Err(StorageErrorKind::InvalidArgument.into());
-    }
-    Ok(())
-}
-
-fn validate_manifest_cheap(
-    manifest: &StoredCapabilityManifestV3,
-    expected_cert_seq: u64,
-) -> StorageResult<()> {
-    if manifest.version != V3_PROTOCOL_VERSION {
-        return Err(StorageErrorKind::InvalidArgument.into());
-    }
-    if manifest.audience.is_empty() {
-        return Err(StorageErrorKind::InvalidArgument.into());
-    }
-    if manifest.cert_seq != expected_cert_seq {
-        return Err(StorageErrorKind::InvalidArgument.into());
-    }
-    check_positive_safe_int(manifest.manifest_seq)?;
-    check_positive_safe_int(manifest.generation)?;
-    check_positive_safe_int(manifest.issued_at)?;
-    check_positive_safe_int(manifest.expires_at)?;
-    if manifest.expires_at <= manifest.issued_at {
-        return Err(StorageErrorKind::InvalidArgument.into());
-    }
-    Ok(())
-}
-
-fn validate_and_build_opk_batch(
-    batch: OpkBatchInputV3,
-    existing_live_opk_ids: &HashSet<PrekeyId>,
-    active_spk_id: &PrekeyId,
-) -> std::result::Result<ValidatedOpkBatch, BatchValidationError> {
-    if batch.leaves.is_empty() || batch.leaves.len() > MAX_OPK_BATCH_SIZE {
-        return Err(BatchValidationError::InvalidBatch);
-    }
-
-    let mut seen_in_batch = HashSet::with_capacity(batch.leaves.len());
-    let mut leaf_hashes = Vec::with_capacity(batch.leaves.len());
-    let mut leaf_hashes_blob = Vec::with_capacity(batch.leaves.len() * MERKLE_HASH_LENGTH);
-
-    for (idx, leaf) in batch.leaves.iter().enumerate() {
-        if leaf.opk_ek.len() != ML_KEM_1024_EK_LENGTH {
-            return Err(BatchValidationError::InvalidBatch);
-        }
-        let expected_id =
-            compute_opk_id(&leaf.opk_ek).map_err(|_| BatchValidationError::InvalidBatch)?;
-        if !bool::from(expected_id.as_slice().ct_eq(leaf.opk_id.as_slice())) {
-            return Err(BatchValidationError::InvalidBatch);
-        }
-        if bool::from(leaf.opk_id.as_slice().ct_eq(active_spk_id.as_slice()))
-            || existing_live_opk_ids.contains(&leaf.opk_id)
-            || !seen_in_batch.insert(leaf.opk_id)
-        {
-            return Err(BatchValidationError::DuplicatePrekey);
-        }
-        let leaf_index = u32::try_from(idx).expect("idx < 64 fits in u32");
-        let leaf_hash = opk_leaf_hash(leaf_index, &leaf.opk_id, &leaf.opk_ek)
-            .map_err(|_| BatchValidationError::InvalidBatch)?;
-        leaf_hashes.push(leaf_hash);
-        leaf_hashes_blob.extend_from_slice(&leaf_hash);
-    }
-
-    let tree = OpkMerkleTree::from_leaf_hashes(leaf_hashes)
-        .map_err(|_| BatchValidationError::InvalidBatch)?;
-    if !bool::from(tree.root().as_slice().ct_eq(batch.merkle_root.as_slice())) {
-        return Err(BatchValidationError::InvalidBatch);
-    }
-
-    Ok(ValidatedOpkBatch {
-        batch_id: batch.batch_id,
-        generation: batch.generation,
-        merkle_root: batch.merkle_root,
-        batch_sig: batch.batch_sig,
-        leaf_hashes_blob,
-        leaves: batch.leaves,
-    })
-}
-
-/// Inserts an OPK batch row into `opk_batches` and its leaves into `opk_leaves` in chunks of
-/// `<= OPK_LEAF_INSERT_CHUNK_ROWS` (`20` rows = `80` bindings per statement, strictly below
-/// Cloudflare's 100-binding limit) inside the active transaction.
-fn insert_opk_batch_sql<S: SqlExec>(sql: &S, batch: &ValidatedOpkBatch) -> WorkerResult<()> {
-    let leaf_count = u32::try_from(batch.leaves.len())
-        .map_err(|_| WorkerError::RustError("invalid OPK leaf count".into()))?;
+fn insert_opk_batch_sql<S: SqlExec>(sql: &S, batch: &ValidatedBatch) -> WorkerResult<()> {
+    let hashes = batch.tree.leaf_hashes().concat();
     sql.exec(
         "INSERT INTO opk_batches (batch_id, generation, leaf_count, merkle_root, batch_sig, leaf_hashes) \
          VALUES (?, ?, ?, ?, ?, ?)",
         params![
-            batch.batch_id,
-            batch.generation,
-            leaf_count,
-            batch.merkle_root.as_slice(),
-            batch.batch_sig.as_slice(),
-            batch.leaf_hashes_blob.as_slice()
+            batch.batch_id, batch.generation, batch.tree.leaf_count(),
+            batch.tree.root().as_slice(), batch.batch_sig.as_slice(), hashes.as_slice()
         ]?,
     )?;
-    insert_opk_leaves_chunked_sql(sql, batch.batch_id, &batch.leaves)
+    let rows: Vec<_> = batch.remaining_leaves.iter().collect();
+    for chunk in rows.chunks(OPK_LEAF_INSERT_CHUNK_ROWS) {
+        let groups = vec!["(?,?,?,?,?)"; chunk.len()].join(",");
+        let query = format!(
+            "INSERT INTO opk_leaves (batch_id,leaf_index,opk_id,opk_ek,kem_fingerprint) VALUES {groups}"
+        );
+        let mut bindings = Vec::with_capacity(chunk.len() * 5);
+        for &(index, leaf) in chunk {
+            let fp = rules::fingerprint(&leaf.opk_ek)
+                .map_err(|e| WorkerError::RustError(e.to_string()))?;
+            bindings.extend([
+                checked_integer(batch.batch_id)?,
+                checked_integer(u64::from(*index))?,
+                SqlStorageValue::Blob(leaf.opk_id.to_vec()),
+                SqlStorageValue::Blob(leaf.opk_ek.to_vec()),
+                SqlStorageValue::Blob(fp.as_bytes().to_vec()),
+            ]);
+        }
+        sql.exec(&query, bindings)?;
+    }
+    Ok(())
 }
 
-fn insert_opk_leaves_chunked_sql<S: SqlExec>(
+fn publish_base<'a, S: SqlExec>(
     sql: &S,
-    batch_id: u64,
-    leaves: &[OpkLeafInputV3],
-) -> WorkerResult<()> {
-    for (chunk_idx, chunk) in leaves.chunks(OPK_LEAF_INSERT_CHUNK_ROWS).enumerate() {
-        let base_index = chunk_idx * OPK_LEAF_INSERT_CHUNK_ROWS;
-        let mut query =
-            String::from("INSERT INTO opk_leaves (batch_id, leaf_index, opk_id, opk_ek) VALUES ");
-        let mut bindings = Vec::with_capacity(chunk.len() * 4);
-        for (offset, leaf) in chunk.iter().enumerate() {
-            if offset > 0 {
-                query.push_str(", ");
-            }
-            query.push_str("(?, ?, ?, ?)");
-            let leaf_index = u32::try_from(base_index + offset)
-                .map_err(|_| WorkerError::RustError("leaf index overflow".into()))?;
-            bindings.push(checked_integer(batch_id)?);
-            bindings.push(checked_integer(u64::from(leaf_index))?);
-            bindings.push(SqlStorageValue::Blob(leaf.opk_id.to_vec()));
-            bindings.push(SqlStorageValue::Blob(leaf.opk_ek.to_vec()));
+    record: &PublishV3Record,
+    row: &'a IdentityCertRow,
+    cert: &'a DelegationCert,
+) -> WorkerResult<PublishBase<'a>> {
+    let manifest: PublishManifestRow = sql.query_one(
+        "SELECT generation, manifest_seq, spk_id FROM manifest WHERE only = 0",
+        vec![],
+    )?;
+    let live: Vec<OpkBatchRootRow> = sql.query(
+        "SELECT generation, batch_id, leaf_count, merkle_root FROM opk_batches WHERE batch_sig IS NOT NULL",
+        vec![],
+    )?;
+    let batches = live
+        .into_iter()
+        .map(OpkBatchRootRow::descriptor)
+        .collect::<WorkerResult<Vec<_>>>()?;
+    // A rotation can race a final pop. Fetch only the historical descriptors it names.
+    let mut exhausted = Vec::new();
+    for r in record
+        .spk_update
+        .batch_resignatures()
+        .iter()
+        .take(rules::MAX_LIVE_BATCHES)
+    {
+        if r.batch_id <= row.max_batch_id
+            && !batches.iter().any(|b| b.batch_id == r.batch_id)
+            && let Some(old) = sql.query_opt::<OpkBatchRootRow>(
+                "SELECT generation, batch_id, leaf_count, merkle_root FROM opk_batches \
+                 WHERE batch_id = ? AND batch_sig IS NULL",
+                params![r.batch_id]?,
+            )?
+        {
+            exhausted.push(old.descriptor()?);
         }
-        debug_assert!(bindings.len() <= OPK_LEAF_INSERT_CHUNK_ROWS * 4);
-        sql.exec(&query, bindings)?;
+    }
+    Ok(PublishBase {
+        cert,
+        manifest_seq: manifest.manifest_seq,
+        spk: (manifest.generation, fixed_blob(manifest.spk_id, "spk_id")?),
+        notify: (row.notify_key.as_ref(), row.notify_key_gen),
+        max_batch_id: row.max_batch_id,
+        revoked_before_seq: row.revoked_before_seq,
+        batches,
+        exhausted,
+    })
+}
+
+fn apply_publish<S: SqlExec>(
+    sql: &S,
+    plan: PublishPlan,
+    old: Option<&IdentityCertRow>,
+    now: u64,
+) -> WorkerResult<()> {
+    match plan.change {
+        CertChange::Supersede => {
+            let old = old.expect("supersession has an active certificate");
+            sql.exec(
+                "INSERT INTO superseded_certs (cert_seq, cert_blob, superseded_at, expires_at) \
+                 VALUES (?, ?, ?, ?)",
+                params![old.cert_seq, old.cert_blob.as_ref(), now, old.expires_at]?,
+            )?;
+        }
+        CertChange::Revoke => sql.exec("DELETE FROM superseded_certs", vec![])?,
+        CertChange::Keep => (),
+    }
+    prune_expired_superseded_certs_sql(sql, now)?;
+    let cert = &plan.cert;
+    let blob = encode_cert_blob(cert);
+    sql.exec(
+        "INSERT INTO identity_cert (only, root_pk, cert_seq, op_pk, issued_at, expires_at, \
+             cert_body_digest, cert_blob, revoked_before_seq, notify_key, notify_key_gen, max_batch_id) \
+         VALUES (0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(only) DO UPDATE SET \
+             cert_seq = excluded.cert_seq, op_pk = excluded.op_pk, issued_at = excluded.issued_at, \
+             expires_at = excluded.expires_at, cert_body_digest = excluded.cert_body_digest, \
+             cert_blob = CASE WHEN identity_cert.cert_seq = excluded.cert_seq \
+                 THEN identity_cert.cert_blob ELSE excluded.cert_blob END, \
+             revoked_before_seq = excluded.revoked_before_seq, notify_key = excluded.notify_key, \
+             notify_key_gen = excluded.notify_key_gen, max_batch_id = excluded.max_batch_id",
+        params![
+            cert.root_pk().as_bytes().as_slice(), cert.cert_seq(), cert.op_pk_bytes().as_slice(),
+            cert.issued_at(), cert.expires_at(), cert.cert_body_digest().as_slice(), blob.as_slice(),
+            plan.revoked_before_seq, plan.notify_key.as_slice(), plan.notify_key_gen, plan.max_batch_id
+        ]?,
+    )?;
+    let m = plan.manifest;
+    match plan.spk {
+        SpkPlan::Keep(sig, resigns) => {
+            sql.exec(
+                "UPDATE manifest SET version = ?, audience = ?, account_id = ?, cert_seq = ?, \
+                 manifest_seq = ?, issued_at = ?, expires_at = ?, spk_sig = ?, manifest_sig = ?, \
+                 manifest_blob = ? WHERE only = 0",
+                params![
+                    m.version,
+                    m.audience.as_str(),
+                    m.account_id.as_bytes().as_slice(),
+                    m.cert_seq,
+                    m.manifest_seq,
+                    m.issued_at,
+                    m.expires_at,
+                    sig.as_slice(),
+                    m.signature.as_slice(),
+                    m.manifest_blob.as_ref()
+                ]?,
+            )?;
+            for (id, sig) in resigns {
+                sql.exec(
+                    "UPDATE opk_batches SET batch_sig = ? WHERE batch_id = ?",
+                    params![sig.as_slice(), id]?,
+                )?;
+            }
+        }
+        SpkPlan::Install(spk, batch) => {
+            let fp = rules::fingerprint(&spk.spk_ek)
+                .map_err(|e| WorkerError::RustError(e.to_string()))?;
+            sql.exec(
+                "INSERT INTO manifest (only, version, audience, account_id, cert_seq, manifest_seq, \
+                     generation, issued_at, expires_at, spk_id, spk_ek, kem_fingerprint, spk_sig, \
+                     manifest_sig, manifest_blob) VALUES (0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                 ON CONFLICT(only) DO UPDATE SET version = excluded.version, audience = excluded.audience, \
+                     account_id = excluded.account_id, cert_seq = excluded.cert_seq, manifest_seq = excluded.manifest_seq, \
+                     generation = excluded.generation, issued_at = excluded.issued_at, expires_at = excluded.expires_at, \
+                     prev_spk_id = CASE WHEN manifest.spk_id != excluded.spk_id \
+                         THEN manifest.spk_id ELSE manifest.prev_spk_id END, \
+                     spk_id = excluded.spk_id, spk_ek = excluded.spk_ek, kem_fingerprint = excluded.kem_fingerprint, \
+                     spk_sig = excluded.spk_sig, manifest_sig = excluded.manifest_sig, manifest_blob = excluded.manifest_blob",
+                params![
+                    m.version, m.audience.as_str(), m.account_id.as_bytes().as_slice(), m.cert_seq,
+                    m.manifest_seq, m.generation, m.issued_at, m.expires_at, m.spk_id.as_slice(),
+                    spk.spk_ek.as_ref(), fp.as_bytes().as_slice(), spk.spk_sig.as_slice(),
+                    m.signature.as_slice(), m.manifest_blob.as_ref()
+                ]?,
+            )?;
+            sql.exec("DELETE FROM opk_leaves", vec![])?;
+            sql.exec("DELETE FROM opk_batches", vec![])?;
+            if let Some(batch) = batch {
+                insert_opk_batch_sql(sql, &batch)?;
+            }
+            sql.exec(
+                "DELETE FROM inbox_v3 WHERE listed = 0 AND NOT EXISTS (SELECT 1 FROM manifest m \
+                 WHERE inbox_v3.spk_id = m.spk_id OR inbox_v3.spk_id = m.prev_spk_id)",
+                vec![],
+            )?;
+        }
     }
     Ok(())
 }
@@ -200,19 +227,6 @@ pub(super) fn prune_expired_superseded_certs_sql<S: SqlExec>(
     sql.exec(
         "DELETE FROM superseded_certs WHERE superseded_at <= ?",
         params![cutoff]?,
-    )
-}
-
-fn record_claim_budget_sql<S: SqlExec>(
-    sql: &S,
-    window_start: u64,
-    claims: u64,
-) -> WorkerResult<()> {
-    sql.exec(
-        "INSERT INTO claim_budget (only, window_start, claims) VALUES (0, ?, ?) \
-         ON CONFLICT (only) DO UPDATE SET window_start = excluded.window_start, \
-         claims = excluded.claims",
-        params![window_start, claims]?,
     )
 }
 
@@ -272,589 +286,74 @@ impl<S: SqlExec> IdentityStore<'_, S> {
         prune_expired_superseded_certs_sql(self.sql, now_ms)
     }
 
+    /// Secure a cleanup wakeup before any transaction which could archive the active certificate.
+    pub(super) async fn publish_after_arming<F>(
+        &self,
+        record: PublishV3Record,
+        now: u64,
+        arm: impl FnOnce(u64) -> F,
+    ) -> StorageResult<PublishV3Status>
+    where
+        F: std::future::Future<Output = StorageResult<()>>,
+    {
+        if !record.compromise_revoke && self.has_tables().map_err(sql_err)? {
+            let active = self
+                .sql
+                .query_opt::<CertSeqRow>("SELECT cert_seq FROM identity_cert WHERE only=0", vec![])
+                .map_err(sql_err)?;
+            if active.is_some_and(|r| r.cert_seq < record.cert.cert_seq()) {
+                arm(now
+                    .saturating_add(SUPERSEDED_CERT_RETENTION_MS)
+                    .min(MAX_SAFE_INTEGER))
+                .await?;
+            }
+        }
+        self.publish_v3(record, now)
+    }
+
     /// Atomically publishes or rotates an account's delegation cert, capability manifest, SPK
     /// (new generation or re-signed active generation + live OPK batches), and private
     /// `notify_key`.
     pub(super) fn publish_v3(
         &self,
-        mut record: PublishV3Record,
+        record: PublishV3Record,
         now_ms: u64,
-    ) -> StorageResult<PublishCommit> {
-        let notify_key = Zeroizing::new(record.notify_key);
-        record.zeroize_notify_key();
-
-        check_positive_safe_int(now_ms)?;
-        check_positive_safe_int(record.timestamp)?;
-        record
-            .cert
-            .validate_cheap(Some(&record.manifest.account_id), None)
-            .map_err(|_| StorageErrorKind::InvalidArgument)?;
-        validate_manifest_cheap(&record.manifest, record.cert.cert_seq())?;
-
-        if let Err(err) = record.cert.check_freshness_live(now_ms, MAX_CLOCK_SKEW_MS) {
-            return match err {
-                pq_identity::Error::CertExpired | pq_identity::Error::CertNotYetValid => {
-                    Ok(PublishCommit {
-                        status: PublishV3Status::CertExpired,
-                        superseded_inserted: false,
-                    })
-                }
-                _ => Err(StorageErrorKind::InvalidArgument.into()),
-            };
-        }
-
-        if let SpkPublishV3::Install {
-            ref spk,
-            ref initial_opk_batch,
-        } = record.spk_update
-        {
-            spk.validate()?;
-            if spk.generation != record.manifest.generation
-                || !bool::from(
-                    spk.spk_id
-                        .as_slice()
-                        .ct_eq(record.manifest.spk_id.as_slice()),
-                )
-            {
-                return Err(StorageErrorKind::InvalidArgument.into());
-            }
-            if let Some(batch) = initial_opk_batch {
-                check_positive_safe_int(batch.batch_id)?;
-                check_positive_safe_int(batch.generation)?;
-            }
-        }
-
-        let new_cert_seq = record.cert.cert_seq();
-        let new_body_digest = record.cert.cert_body_digest();
-        let new_root_pk = record.cert.root_pk();
-        let new_op_pk = record.cert.op_public_key();
-        let new_cert_blob = encode_cert_blob(&record.cert);
-
-        // Reject invalid initial-publish shapes BEFORE creating SQLite tables so unknown accounts
-        // stay completely unallocated on error.
-        let tables_exist = self.has_tables().map_err(sql_err)?;
-        if !tables_exist {
-            let SpkPublishV3::Install {
-                spk,
-                initial_opk_batch,
-            } = record.spk_update
-            else {
-                return Ok(PublishCommit {
-                    status: PublishV3Status::InvalidSpkTransition,
-                    superseded_inserted: false,
-                });
-            };
-            let built_batch = if let Some(batch) = initial_opk_batch {
-                if batch.generation != record.manifest.generation {
-                    return Ok(PublishCommit {
-                        status: PublishV3Status::InvalidSpkTransition,
-                        superseded_inserted: false,
-                    });
-                }
-                match validate_and_build_opk_batch(batch, &HashSet::new(), &spk.spk_id) {
-                    Ok(built) => Some(built),
-                    Err(_) => {
-                        return Ok(PublishCommit {
-                            status: PublishV3Status::InvalidOpkBatch,
-                            superseded_inserted: false,
-                        });
-                    }
-                }
-            } else {
-                None
-            };
-
-            self.ensure_v6_tables().map_err(sql_err)?;
-            let revoked_before_seq = if record.compromise_revoke {
-                new_cert_seq
-            } else {
-                0
-            };
-            let max_batch_id = built_batch.as_ref().map_or(0, |b| b.batch_id);
-            let manifest = &record.manifest;
-            self.sql
-                .transaction_sync(|sql| {
-                    sql.exec(
-                        "INSERT INTO identity_cert \
-                         (only, root_pk, cert_seq, op_pk, issued_at, expires_at, cert_body_digest, \
-                          cert_blob, revoked_before_seq, notify_key, notify_key_gen, max_batch_id) \
-                         VALUES (0, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)",
-                        params![
-                            new_root_pk.as_bytes().as_slice(),
-                            new_cert_seq,
-                            new_op_pk.as_bytes().as_slice(),
-                            record.cert.issued_at(),
-                            record.cert.expires_at(),
-                            new_body_digest.as_slice(),
-                            new_cert_blob.as_slice(),
-                            revoked_before_seq,
-                            notify_key.as_slice(),
-                            max_batch_id
-                        ]?,
-                    )?;
-                    sql.exec(
-                        "INSERT INTO manifest \
-                         (only, version, audience, account_id, cert_seq, manifest_seq, generation, \
-                          issued_at, expires_at, spk_id, prev_spk_id, spk_ek, spk_sig, \
-                          manifest_sig, manifest_blob) \
-                         VALUES (0, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)",
-                        params![
-                            manifest.version,
-                            manifest.audience.as_str(),
-                            manifest.account_id.as_bytes().as_slice(),
-                            manifest.cert_seq,
-                            manifest.manifest_seq,
-                            manifest.generation,
-                            manifest.issued_at,
-                            manifest.expires_at,
-                            manifest.spk_id.as_slice(),
-                            spk.spk_ek.as_ref(),
-                            spk.spk_sig.as_slice(),
-                            manifest.signature.as_slice(),
-                            manifest.manifest_blob.as_ref()
-                        ]?,
-                    )?;
-                    if let Some(ref built) = built_batch {
-                        insert_opk_batch_sql(sql, built)?;
-                    }
-                    Ok(())
-                })
-                .map_err(sql_err)?;
-            return Ok(PublishCommit {
-                status: PublishV3Status::Stored { notify_key_gen: 1 },
-                superseded_inserted: false,
-            });
-        }
-
-        self.sql
-            .transaction_sync_result(|sql| -> WorkerResult<StorageResult<PublishCommit>> {
-                let existing_cert = sql.query_opt::<IdentityCertRow>(
-                    "SELECT root_pk, cert_seq, op_pk, issued_at, expires_at, cert_body_digest, \
-                     cert_blob, revoked_before_seq, notify_key, notify_key_gen, max_batch_id \
-                     FROM identity_cert WHERE only = 0",
-                    vec![],
-                )?;
-                let existing_manifest = sql.query_opt::<ManifestRow>(
-                    "SELECT version, audience, account_id, cert_seq, manifest_seq, generation, \
-                     issued_at, expires_at, spk_id, prev_spk_id, spk_ek, spk_sig, manifest_sig, \
-                     manifest_blob FROM manifest WHERE only = 0",
-                    vec![],
-                )?;
-
-                let (Some(existing_cert), Some(existing_manifest)) =
-                    (existing_cert, existing_manifest)
-                else {
-                    // Tables exist (e.g. initialized empty) but no identity_cert yet.
-                    let SpkPublishV3::Install {
-                        spk,
-                        initial_opk_batch,
-                    } = record.spk_update
-                    else {
-                        return Ok(Ok(PublishCommit {
-                            status: PublishV3Status::InvalidSpkTransition,
-                            superseded_inserted: false,
-                        }));
-                    };
-                    let built_batch = if let Some(batch) = initial_opk_batch {
-                        if batch.generation != record.manifest.generation {
-                            return Ok(Ok(PublishCommit {
-                                status: PublishV3Status::InvalidSpkTransition,
-                                superseded_inserted: false,
-                            }));
-                        }
-                        match validate_and_build_opk_batch(batch, &HashSet::new(), &spk.spk_id) {
-                            Ok(built) => Some(built),
-                            Err(_) => {
-                                return Ok(Ok(PublishCommit {
-                                    status: PublishV3Status::InvalidOpkBatch,
-                                    superseded_inserted: false,
-                                }));
-                            }
-                        }
-                    } else {
-                        None
-                    };
-                    let revoked_before_seq = if record.compromise_revoke {
-                        new_cert_seq
-                    } else {
-                        0
-                    };
-                    let max_batch_id = built_batch.as_ref().map_or(0, |b| b.batch_id);
-                    let manifest = &record.manifest;
-                    sql.exec(
-                        "INSERT INTO identity_cert \
-                         (only, root_pk, cert_seq, op_pk, issued_at, expires_at, cert_body_digest, \
-                          cert_blob, revoked_before_seq, notify_key, notify_key_gen, max_batch_id) \
-                         VALUES (0, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)",
-                        params![
-                            new_root_pk.as_bytes().as_slice(),
-                            new_cert_seq,
-                            new_op_pk.as_bytes().as_slice(),
-                            record.cert.issued_at(),
-                            record.cert.expires_at(),
-                            new_body_digest.as_slice(),
-                            new_cert_blob.as_slice(),
-                            revoked_before_seq,
-                            notify_key.as_slice(),
-                            max_batch_id
-                        ]?,
-                    )?;
-                    sql.exec(
-                        "INSERT INTO manifest \
-                         (only, version, audience, account_id, cert_seq, manifest_seq, generation, \
-                          issued_at, expires_at, spk_id, prev_spk_id, spk_ek, spk_sig, \
-                          manifest_sig, manifest_blob) \
-                         VALUES (0, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)",
-                        params![
-                            manifest.version,
-                            manifest.audience.as_str(),
-                            manifest.account_id.as_bytes().as_slice(),
-                            manifest.cert_seq,
-                            manifest.manifest_seq,
-                            manifest.generation,
-                            manifest.issued_at,
-                            manifest.expires_at,
-                            manifest.spk_id.as_slice(),
-                            spk.spk_ek.as_ref(),
-                            spk.spk_sig.as_slice(),
-                            manifest.signature.as_slice(),
-                            manifest.manifest_blob.as_ref()
-                        ]?,
-                    )?;
-                    if let Some(ref built) = built_batch {
-                        insert_opk_batch_sql(sql, built)?;
-                    }
-                    return Ok(Ok(PublishCommit {
-                        status: PublishV3Status::Stored { notify_key_gen: 1 },
-                        superseded_inserted: false,
-                    }));
-                };
-
-                // 1. Root key pinning & full-field `(cert_seq, cert_body_digest)` anti-equivocation.
-                if existing_cert.root_pk.as_ref() != new_root_pk.as_bytes().as_slice() {
-                    return Ok(Ok(PublishCommit {
-                        status: PublishV3Status::CertEquivocation,
-                        superseded_inserted: false,
-                    }));
-                }
-                if new_cert_seq < existing_cert.cert_seq {
-                    return Ok(Ok(PublishCommit {
-                        status: PublishV3Status::CertRollback,
-                        superseded_inserted: false,
-                    }));
-                }
-                let cert_rotated = new_cert_seq > existing_cert.cert_seq;
-                if !cert_rotated {
-                    if !bool::from(
-                        new_body_digest
-                            .as_slice()
-                            .ct_eq(existing_cert.cert_body_digest.as_ref()),
-                    ) {
-                        return Ok(Ok(PublishCommit {
-                            status: PublishV3Status::CertEquivocation,
-                            superseded_inserted: false,
-                        }));
-                    }
-                    if record.compromise_revoke {
-                        return Ok(Ok(PublishCommit {
-                            status: PublishV3Status::InvalidRevocation,
-                            superseded_inserted: false,
-                        }));
-                    }
-                }
-
-                // 2. Strictly monotonic manifest_seq (decoupled from cert_seq and generation).
-                if record.manifest.manifest_seq <= existing_manifest.manifest_seq {
-                    return Ok(Ok(PublishCommit {
-                        status: PublishV3Status::StaleManifestSeq,
-                        superseded_inserted: false,
-                    }));
-                }
-
-                let Some(next_notify_key_gen) = existing_cert
-                    .notify_key_gen
-                    .checked_add(1)
-                    .filter(|&g| g <= MAX_SAFE_INTEGER)
-                else {
-                    return Ok(Err(StorageErrorKind::LimitExceeded.into()));
-                };
-
-                // 3. Validate SPK + OPK batch transition completely BEFORE mutating any state.
-                enum PreparedTransition {
-                    Keep {
-                        spk_sig: OpSignature,
-                        live_resignatures: Vec<(u64, OpSignature)>,
-                    },
-                    Install {
-                        spk: Box<storage::StoredSpkV3>,
-                        batch: Option<ValidatedOpkBatch>,
-                    },
-                }
-
-                let prepared = match record.spk_update {
-                    SpkPublishV3::KeepAndResign {
-                        spk_sig,
-                        batch_resignatures,
-                    } => {
-                        if record.manifest.generation != existing_manifest.generation
-                            || !bool::from(
-                                record
-                                    .manifest
-                                    .spk_id
-                                    .as_slice()
-                                    .ct_eq(existing_manifest.spk_id.as_ref()),
-                            )
-                        {
-                            return Ok(Ok(PublishCommit {
-                                status: PublishV3Status::InvalidSpkTransition,
-                                superseded_inserted: false,
-                            }));
-                        }
-
-                        let live_rows: Vec<OpkBatchRootRow> = sql.query(
-                            "SELECT batch_id, merkle_root FROM opk_batches",
-                            vec![],
-                        )?;
-                        let live_map: HashMap<u64, Vec<u8>> = live_rows
-                            .into_iter()
-                            .map(|r| (r.batch_id, r.merkle_root.into_vec()))
-                            .collect();
-
-                        let mut seen_resign_ids = HashSet::with_capacity(batch_resignatures.len());
-                        let mut live_resignatures = Vec::with_capacity(live_map.len());
-                        for resign in batch_resignatures {
-                            if resign.batch_id == 0
-                                || resign.batch_id > existing_cert.max_batch_id
-                                || !seen_resign_ids.insert(resign.batch_id)
-                            {
-                                return Ok(Ok(PublishCommit {
-                                    status: PublishV3Status::BatchResignMismatch,
-                                    superseded_inserted: false,
-                                }));
-                            }
-                            if let Some(live_root) = live_map.get(&resign.batch_id) {
-                                if !bool::from(
-                                    live_root.as_slice().ct_eq(resign.merkle_root.as_slice()),
-                                ) {
-                                    return Ok(Ok(PublishCommit {
-                                        status: PublishV3Status::BatchResignMismatch,
-                                        superseded_inserted: false,
-                                    }));
-                                }
-                                live_resignatures.push((resign.batch_id, resign.batch_sig));
-                            }
-                            // Batch `1..=max_batch_id` exhausted concurrently: ignore cleanly.
-                        }
-
-                        if cert_rotated {
-                            for live_id in live_map.keys() {
-                                if !seen_resign_ids.contains(live_id) {
-                                    return Ok(Ok(PublishCommit {
-                                        status: PublishV3Status::MissingBatchResign,
-                                        superseded_inserted: false,
-                                    }));
-                                }
-                            }
-                        }
-
-                        PreparedTransition::Keep {
-                            spk_sig,
-                            live_resignatures,
-                        }
-                    }
-                    SpkPublishV3::Install {
-                        spk,
-                        initial_opk_batch,
-                    } => {
-                        if spk.generation <= existing_manifest.generation {
-                            return Ok(Ok(PublishCommit {
-                                status: PublishV3Status::InvalidSpkTransition,
-                                superseded_inserted: false,
-                            }));
-                        }
-                        let built_batch = if let Some(batch) = initial_opk_batch {
-                            if batch.generation != record.manifest.generation {
-                                return Ok(Ok(PublishCommit {
-                                    status: PublishV3Status::InvalidSpkTransition,
-                                    superseded_inserted: false,
-                                }));
-                            }
-                            if batch.batch_id <= existing_cert.max_batch_id {
-                                return Ok(Ok(PublishCommit {
-                                    status: PublishV3Status::StaleBatchId,
-                                    superseded_inserted: false,
-                                }));
-                            }
-                            match validate_and_build_opk_batch(batch, &HashSet::new(), &spk.spk_id)
-                            {
-                                Ok(built) => Some(built),
-                                Err(_) => {
-                                    return Ok(Ok(PublishCommit {
-                                        status: PublishV3Status::InvalidOpkBatch,
-                                        superseded_inserted: false,
-                                    }));
-                                }
-                            }
-                        } else {
-                            None
-                        };
-                        PreparedTransition::Install {
-                            spk: Box::new(spk),
-                            batch: built_batch,
-                        }
-                    }
-                };
-
-                // 4. Commit atomically now that every check succeeded.
-                let mut next_revoked_before_seq = existing_cert.revoked_before_seq;
-                let mut superseded_inserted = false;
-                if cert_rotated {
-                    if record.compromise_revoke {
-                        next_revoked_before_seq = next_revoked_before_seq.max(new_cert_seq);
-                        sql.exec("DELETE FROM superseded_certs", vec![])?;
-                    } else {
-                        sql.exec(
-                            "INSERT INTO superseded_certs (cert_seq, cert_blob, superseded_at, expires_at) \
-                             VALUES (?, ?, ?, ?) \
-                             ON CONFLICT (cert_seq) DO UPDATE SET \
-                              cert_blob = excluded.cert_blob, \
-                              superseded_at = excluded.superseded_at, \
-                              expires_at = excluded.expires_at",
-                            params![
-                                existing_cert.cert_seq,
-                                existing_cert.cert_blob.as_ref(),
-                                now_ms,
-                                existing_cert.expires_at
-                            ]?,
-                        )?;
-                        superseded_inserted = true;
-                        prune_expired_superseded_certs_sql(sql, now_ms)?;
-                    }
+    ) -> StorageResult<PublishV3Status> {
+        let status = self
+            .sql
+            .transaction_sync_result(|sql| {
+                let ready = self.has_tables()?;
+                let old = if ready {
+                    sql.query_opt::<IdentityCertRow>(SELECT_IDENTITY_CERT, vec![])?
                 } else {
-                    prune_expired_superseded_certs_sql(sql, now_ms)?;
-                }
-
-                let next_max_batch_id = match &prepared {
-                    PreparedTransition::Keep { .. } => existing_cert.max_batch_id,
-                    PreparedTransition::Install { batch, .. } => batch
-                        .as_ref()
-                        .map_or(existing_cert.max_batch_id, |b| b.batch_id),
+                    None
                 };
-
-                sql.exec(
-                    "UPDATE identity_cert SET \
-                     cert_seq = ?, op_pk = ?, issued_at = ?, expires_at = ?, \
-                     cert_body_digest = ?, cert_blob = ?, revoked_before_seq = ?, \
-                     notify_key = ?, notify_key_gen = ?, max_batch_id = ? \
-                     WHERE only = 0",
-                    params![
-                        new_cert_seq,
-                        new_op_pk.as_bytes().as_slice(),
-                        record.cert.issued_at(),
-                        record.cert.expires_at(),
-                        new_body_digest.as_slice(),
-                        new_cert_blob.as_slice(),
-                        next_revoked_before_seq,
-                        notify_key.as_slice(),
-                        next_notify_key_gen,
-                        next_max_batch_id
-                    ]?,
-                )?;
-
-                let manifest = &record.manifest;
-                match prepared {
-                    PreparedTransition::Keep {
-                        spk_sig,
-                        live_resignatures,
-                    } => {
-                        sql.exec(
-                            "UPDATE manifest SET \
-                             version = ?, audience = ?, account_id = ?, cert_seq = ?, \
-                             manifest_seq = ?, issued_at = ?, expires_at = ?, \
-                             spk_sig = ?, manifest_sig = ?, manifest_blob = ? \
-                             WHERE only = 0",
-                            params![
-                                manifest.version,
-                                manifest.audience.as_str(),
-                                manifest.account_id.as_bytes().as_slice(),
-                                manifest.cert_seq,
-                                manifest.manifest_seq,
-                                manifest.issued_at,
-                                manifest.expires_at,
-                                spk_sig.as_slice(),
-                                manifest.signature.as_slice(),
-                                manifest.manifest_blob.as_ref()
-                            ]?,
-                        )?;
-                        for (batch_id, new_sig) in live_resignatures {
-                            sql.exec(
-                                "UPDATE opk_batches SET batch_sig = ? WHERE batch_id = ?",
-                                params![new_sig.as_slice(), batch_id]?,
-                            )?;
-                        }
-                    }
-                    PreparedTransition::Install { spk, batch } => {
-                        let prev_spk_id: Option<Vec<u8>> =
-                            if existing_manifest.spk_id.as_ref() != spk.spk_id.as_slice() {
-                                Some(existing_manifest.spk_id.into_vec())
-                            } else {
-                                existing_manifest.prev_spk_id.map(|b| b.into_vec())
-                            };
-                        sql.exec(
-                            "UPDATE manifest SET \
-                             version = ?, audience = ?, account_id = ?, cert_seq = ?, \
-                             manifest_seq = ?, generation = ?, issued_at = ?, expires_at = ?, \
-                             spk_id = ?, prev_spk_id = ?, spk_ek = ?, spk_sig = ?, \
-                             manifest_sig = ?, manifest_blob = ? \
-                             WHERE only = 0",
-                            params![
-                                manifest.version,
-                                manifest.audience.as_str(),
-                                manifest.account_id.as_bytes().as_slice(),
-                                manifest.cert_seq,
-                                manifest.manifest_seq,
-                                manifest.generation,
-                                manifest.issued_at,
-                                manifest.expires_at,
-                                spk.spk_id.as_slice(),
-                                prev_spk_id.as_deref(),
-                                spk.spk_ek.as_ref(),
-                                spk.spk_sig.as_slice(),
-                                manifest.signature.as_slice(),
-                                manifest.manifest_blob.as_ref()
-                            ]?,
-                        )?;
-                        sql.exec("DELETE FROM opk_leaves", vec![])?;
-                        sql.exec("DELETE FROM opk_batches", vec![])?;
-                        if let Some(ref built) = batch {
-                            insert_opk_batch_sql(sql, built)?;
-                        }
-                        // Purge ONLY unlisted (`listed = 0`) inbox initials whose target SPK is
-                        // no longer retained, preserving already-listed rows for explicit ACK or
-                        // ordinary 30-day TTL expiry.
-                        if let Some(ref prev) = prev_spk_id {
-                            sql.exec(
-                                "DELETE FROM inbox_v3 \
-                                 WHERE listed = 0 AND spk_id != ? AND spk_id != ?",
-                                params![spk.spk_id.as_slice(), prev.as_slice()]?,
-                            )?;
-                        } else {
-                            sql.exec(
-                                "DELETE FROM inbox_v3 WHERE listed = 0 AND spk_id != ?",
-                                params![spk.spk_id.as_slice()]?,
-                            )?;
-                        }
-                    }
+                let cert = old
+                    .as_ref()
+                    .map(|r| decode_cert_blob(&r.cert_blob))
+                    .transpose()?;
+                let base = old
+                    .as_ref()
+                    .zip(cert.as_ref())
+                    .map(|(r, c)| publish_base(sql, &record, r, c))
+                    .transpose()?;
+                let plan = match rules::publish(record, base.as_ref(), now_ms) {
+                    Ok(Ok(plan)) => plan,
+                    Ok(Err(status)) => return Ok(Ok(status)),
+                    Err(err) => return Ok(Err(err)),
+                };
+                let status = plan.status();
+                if !ready {
+                    super::schema::create_schema(sql)?;
                 }
-
-                Ok(Ok(PublishCommit {
-                    status: PublishV3Status::Stored {
-                        notify_key_gen: next_notify_key_gen,
-                    },
-                    superseded_inserted,
-                }))
+                apply_publish(sql, plan, old.as_ref(), now_ms)?;
+                Ok(Ok(status))
             })
-            .map_err(sql_err)?
+            .map_err(sql_err)??;
+        if matches!(status, PublishV3Status::Stored { .. }) {
+            self.cache.schema_ready.set(true);
+        }
+        Ok(status)
     }
 
     pub(super) fn refill_prekeys_v3(
@@ -866,80 +365,52 @@ impl<S: SqlExec> IdentityStore<'_, S> {
         check_positive_safe_int(record.timestamp)?;
         check_positive_safe_int(record.batch.batch_id)?;
         check_positive_safe_int(record.batch.generation)?;
-
         if !self.has_tables().map_err(sql_err)? {
             return Ok(RefillV3Status::NotFound);
         }
-
         self.sql
-            .transaction_sync(|sql| {
-                let Some(cert) = sql.query_opt::<CertHeaderRow>(
-                    "SELECT cert_seq, revoked_before_seq, cert_blob, max_batch_id \
-                     FROM identity_cert WHERE only = 0",
+            .transaction_sync_result(|sql| {
+                let Some(row) = sql.query_opt::<RefillBaseRow>(
+                    "SELECT identity_cert.cert_seq, max_batch_id, generation, spk_ek \
+                 FROM identity_cert JOIN manifest USING (only) WHERE only = 0",
                     vec![],
                 )?
                 else {
-                    return Ok(RefillV3Status::NotFound);
+                    return Ok(Ok(RefillV3Status::NotFound));
                 };
-                let Some(manifest) = sql.query_opt::<ManifestGenSpkRow>(
-                    "SELECT generation, spk_id FROM manifest WHERE only = 0",
+                let rows: Vec<FingerprintRow> =
+                    sql.query("SELECT kem_fingerprint FROM opk_leaves", vec![])?;
+                let live = rows
+                    .into_iter()
+                    .map(|r| fixed_blob(r.kem_fingerprint, "kem_fingerprint"))
+                    .collect::<WorkerResult<BTreeSet<_>>>()?;
+                let count: CountRow = sql.query_one(
+                    "SELECT count(*) AS count FROM opk_batches WHERE batch_sig IS NOT NULL",
                     vec![],
-                )?
-                else {
-                    return Ok(RefillV3Status::NotFound);
+                )?;
+                let batch = match rules::refill(
+                    record,
+                    row.cert_seq,
+                    row.generation,
+                    row.max_batch_id,
+                    row.spk_ek.as_ref(),
+                    count.count as usize,
+                    &live,
+                ) {
+                    Ok(batch) => batch,
+                    Err(status) => return Ok(Ok(status)),
                 };
-
-                if record.batch.generation != manifest.generation {
-                    return Ok(RefillV3Status::StaleGeneration);
-                }
-                if record.batch.batch_id <= cert.max_batch_id {
-                    return Ok(RefillV3Status::StaleBatchId);
-                }
-                if record.batch.leaves.is_empty() || record.batch.leaves.len() > MAX_OPK_BATCH_SIZE
-                {
-                    return Ok(RefillV3Status::InvalidBatch);
-                }
-
-                let existing_id_rows: Vec<OpkIdRow> =
-                    sql.query("SELECT opk_id FROM opk_leaves", vec![])?;
-                let current_live = existing_id_rows.len();
-                if current_live.saturating_add(record.batch.leaves.len()) > record.max_live_opks {
-                    return Ok(RefillV3Status::LimitExceeded);
-                }
-
-                let mut existing_ids = HashSet::with_capacity(current_live);
-                for row in existing_id_rows {
-                    existing_ids.insert(fixed_blob(row.opk_id, "opk_id")?);
-                }
-                let active_spk_id: PrekeyId = fixed_blob(manifest.spk_id, "spk_id")?;
-
-                let built =
-                    match validate_and_build_opk_batch(record.batch, &existing_ids, &active_spk_id)
-                    {
-                        Ok(built) => built,
-                        Err(BatchValidationError::InvalidBatch) => {
-                            return Ok(RefillV3Status::InvalidBatch);
-                        }
-                        Err(BatchValidationError::DuplicatePrekey) => {
-                            return Ok(RefillV3Status::DuplicatePrekey);
-                        }
-                    };
-
                 sql.exec(
                     "UPDATE identity_cert SET max_batch_id = ? WHERE only = 0",
-                    params![built.batch_id]?,
+                    params![batch.batch_id]?,
                 )?;
-                insert_opk_batch_sql(sql, &built)?;
-
-                let live_batches: CountRow =
-                    sql.query_one("SELECT count(*) AS count FROM opk_batches", vec![])?;
-                let remaining_opks = current_live + built.leaves.len();
-                Ok(RefillV3Status::Stored {
-                    remaining_opks,
-                    live_batches: live_batches.count as usize,
-                })
+                insert_opk_batch_sql(sql, &batch)?;
+                Ok(Ok(RefillV3Status::Stored {
+                    remaining_opks: live.len() + batch.remaining_leaves.len(),
+                    live_batches: count.count as usize + 1,
+                }))
             })
-            .map_err(sql_err)
+            .map_err(sql_err)?
     }
 
     pub(super) fn get_identity_cert(&self) -> StorageResult<Option<IdentityCertRecord>> {
@@ -948,12 +419,7 @@ impl<S: SqlExec> IdentityStore<'_, S> {
         }
         let Some(row) = self
             .sql
-            .query_opt::<IdentityCertRow>(
-                "SELECT root_pk, cert_seq, op_pk, issued_at, expires_at, cert_body_digest, \
-                 cert_blob, revoked_before_seq, notify_key, notify_key_gen, max_batch_id \
-                 FROM identity_cert WHERE only = 0",
-                vec![],
-            )
+            .query_opt::<IdentityCertRow>(SELECT_IDENTITY_CERT, vec![])
             .map_err(sql_err)?
         else {
             return Ok(None);
@@ -995,7 +461,7 @@ impl<S: SqlExec> IdentityStore<'_, S> {
             .sql
             .query_opt::<ManifestRow>(
                 "SELECT version, audience, account_id, cert_seq, manifest_seq, generation, \
-                 issued_at, expires_at, spk_id, prev_spk_id, spk_ek, spk_sig, manifest_sig, \
+                 issued_at, expires_at, spk_id, spk_ek, spk_sig, manifest_sig, \
                  manifest_blob FROM manifest WHERE only = 0",
                 vec![],
             )
@@ -1083,42 +549,40 @@ impl<S: SqlExec> IdentityStore<'_, S> {
         }
 
         self.sql
-            .transaction_sync(|sql| {
+            .transaction_sync_result(|sql| {
                 let Some(cert_row) = sql.query_opt::<CertHeaderRow>(
                     "SELECT cert_seq, revoked_before_seq, cert_blob, max_batch_id \
                      FROM identity_cert WHERE only = 0",
                     vec![],
                 )?
                 else {
-                    return Ok(None);
+                    return Ok(Ok(None));
                 };
                 let Some(manifest_row) = sql.query_opt::<ManifestRow>(
                     "SELECT version, audience, account_id, cert_seq, manifest_seq, generation, \
-                     issued_at, expires_at, spk_id, prev_spk_id, spk_ek, spk_sig, manifest_sig, \
+                     issued_at, expires_at, spk_id, spk_ek, spk_sig, manifest_sig, \
                      manifest_blob FROM manifest WHERE only = 0",
                     vec![],
                 )?
                 else {
-                    return Ok(None);
+                    return Ok(Ok(None));
                 };
 
                 let (manifest, spk) = manifest_row.into_manifest_and_spk()?;
-                let cert = if known_cert_seq == Some(cert_row.cert_seq) {
-                    None
-                } else {
-                    Some(decode_cert_blob(&cert_row.cert_blob)?)
+                let active = decode_cert_blob(&cert_row.cert_blob)?;
+                let rows: Vec<ClaimTimestampRow> =
+                    sql.query("SELECT claimed_at FROM claim_timestamps", vec![])?;
+                let timestamps: Vec<_> = rows.into_iter().map(|r| r.claimed_at).collect();
+                let window = match rules::claim(&active, &manifest, &timestamps, now_ms) {
+                    Ok(w) => w,
+                    Err(e) => return Ok(Err(e)),
                 };
-
-                let current_budget = sql
-                    .query_opt::<ClaimBudgetRow>(
-                        "SELECT window_start, claims FROM claim_budget WHERE only = 0",
-                        vec![],
-                    )?
-                    .map(|row| (row.window_start, row.claims));
-                let (budget_allows, next_window_start, next_claims) =
-                    opk_budget_step(current_budget, now_ms);
-
-                let opk = if budget_allows {
+                sql.exec(
+                    "DELETE FROM claim_timestamps WHERE claimed_at<=?",
+                    params![window.cutoff]?,
+                )?;
+                let cert = (known_cert_seq != Some(cert_row.cert_seq)).then_some(active);
+                let opk = if window.may_pop {
                     if let Some(leaf) = sql.query_opt::<OpkLeafRow>(
                         "SELECT batch_id, leaf_index, opk_id, opk_ek \
                          FROM opk_leaves ORDER BY batch_id ASC, leaf_index ASC LIMIT 1",
@@ -1138,9 +602,9 @@ impl<S: SqlExec> IdentityStore<'_, S> {
                             params![leaf.batch_id]?,
                         )?;
                         if remaining.count == 0 {
-                            // Delete exhausted batch row while keeping `identity_cert.max_batch_id`.
+                            // Retain the descriptor for rotations racing this final pop.
                             sql.exec(
-                                "DELETE FROM opk_batches WHERE batch_id = ?",
+                                "UPDATE opk_batches SET batch_sig = NULL, leaf_hashes = NULL WHERE batch_id = ?",
                                 params![leaf.batch_id]?,
                             )?;
                         }
@@ -1159,7 +623,10 @@ impl<S: SqlExec> IdentityStore<'_, S> {
                             })?;
                         let opk_id = fixed_blob(leaf.opk_id, "opk_id")?;
 
-                        record_claim_budget_sql(sql, next_window_start, next_claims)?;
+                        sql.exec(
+                            "INSERT INTO claim_timestamps(claimed_at) VALUES (?)",
+                            params![now_ms]?,
+                        )?;
 
                         Some(ClaimedOpkV3 {
                             batch_id: leaf.batch_id,
@@ -1176,7 +643,7 @@ impl<S: SqlExec> IdentityStore<'_, S> {
                     None
                 };
 
-                Ok(Some(ClaimedBundleV3 {
+                Ok(Ok(Some(ClaimedBundleV3 {
                     account_id,
                     cert,
                     cert_seq: cert_row.cert_seq,
@@ -1184,9 +651,9 @@ impl<S: SqlExec> IdentityStore<'_, S> {
                     manifest,
                     spk,
                     opk,
-                }))
+                })))
             })
-            .map_err(sql_err)
+            .map_err(sql_err)?
     }
 
     /// Inserts an initial message into `inbox_v3`, returning `(disposition, inserted)` where
@@ -1206,7 +673,7 @@ impl<S: SqlExec> IdentityStore<'_, S> {
             return Err(StorageErrorKind::NotFound.into());
         }
 
-        let cutoff = now_ms.saturating_sub(self.retention_ms);
+        let cutoff = now_ms.saturating_sub(INBOX_TTL_MS);
         let bindings = params![
             now_ms,
             message.version,
@@ -1357,12 +824,16 @@ impl<S: SqlExec> IdentityStore<'_, S> {
             return Ok(InitialMessagePageV3::default());
         }
 
-        let cutoff = now_ms.saturating_sub(self.retention_ms);
+        let cutoff = now_ms.saturating_sub(INBOX_TTL_MS);
         let budget = max_bytes.min(MAX_LIST_INITIAL_BYTES as u64);
 
         let (rows, has_more) = self
             .sql
             .transaction_sync(|sql| {
+                sql.exec(
+                    "DELETE FROM inbox_v3 WHERE enqueued_at <= ?",
+                    params![cutoff]?,
+                )?;
                 // Step 1: lightweight metadata query (zero blob materialization) to determine the
                 // exact prefix fitting strictly within `budget`.
                 let metas: Vec<InboxMetaRow> = sql.query(
@@ -1494,7 +965,7 @@ impl<S: SqlExec> IdentityStore<'_, S> {
             .sql
             .query_opt::<ManifestRow>(
                 "SELECT version, audience, account_id, cert_seq, manifest_seq, generation, \
-                 issued_at, expires_at, spk_id, prev_spk_id, spk_ek, spk_sig, manifest_sig, \
+                 issued_at, expires_at, spk_id, spk_ek, spk_sig, manifest_sig, \
                  manifest_blob FROM manifest WHERE only = 0",
                 vec![],
             )
@@ -1519,13 +990,16 @@ impl<S: SqlExec> IdentityStore<'_, S> {
         };
         let live_batches: CountRow = self
             .sql
-            .query_one("SELECT count(*) AS count FROM opk_batches", vec![])
+            .query_one(
+                "SELECT count(*) AS count FROM opk_batches WHERE batch_sig IS NOT NULL",
+                vec![],
+            )
             .map_err(sql_err)?;
         let remaining_opks: CountRow = self
             .sql
             .query_one("SELECT count(*) AS count FROM opk_leaves", vec![])
             .map_err(sql_err)?;
-        let inbox_cutoff = now_ms.saturating_sub(self.retention_ms);
+        let inbox_cutoff = now_ms.saturating_sub(INBOX_TTL_MS);
         let pending_initials: CountRow = self
             .sql
             .query_one(
@@ -1561,6 +1035,13 @@ mod tests {
 
     use super::*;
     use crate::objects::identity::TestIdentity;
+    use pq_identity::{MAX_OPK_BATCH_SIZE, ML_KEM_1024_EK_LENGTH};
+    use storage::{
+        OpkBatchInputV3, OpkLeafInputV3, SpkPublishV3, StoredCapabilityManifestV3,
+        V3_PROTOCOL_VERSION,
+    };
+
+    mod parity;
 
     fn test_root_pk(seed: u8) -> RootPublicKey {
         let mut bytes = [seed; ROOT_PUBLIC_KEY_LENGTH];
@@ -1713,21 +1194,26 @@ mod tests {
         let commit = store
             .publish_v3(
                 PublishV3Record {
-                    cert: cert1,
+                    cert: cert1.clone(),
                     manifest: manifest1,
                     spk_update: SpkPublishV3::Install {
                         spk: spk1,
                         initial_opk_batch: Some(batch64.clone()),
                     },
                     compromise_revoke: false,
-                    notify_key: [0xA1; 32],
+                    notify_key: [0xA1; 32].into(),
                     timestamp: now,
                 },
                 now,
             )
             .unwrap();
-        assert_eq!(commit.status, PublishV3Status::Stored { notify_key_gen: 1 });
-        assert!(!commit.superseded_inserted);
+        assert_eq!(
+            commit,
+            PublishV3Status::Stored {
+                notify_key_gen: 1,
+                cert_digest: cert1.cert_digest()
+            }
+        );
 
         let snap = store.handshake_snapshot_v3(now).unwrap();
         assert_eq!(snap.live_batch_count, 1);
@@ -1765,6 +1251,7 @@ mod tests {
             store
                 .refill_prekeys_v3(
                     RefillPrekeysV3Record {
+                        cert_seq: 1,
                         account_id: bob,
                         batch: test_opk_batch(1, 1, 1, 0x99, 0x88),
                         max_live_opks: 128,
@@ -1798,7 +1285,7 @@ mod tests {
                         initial_opk_batch: Some(batch1.clone()),
                     },
                     compromise_revoke: false,
-                    notify_key: [0xA1; 32],
+                    notify_key: [0xA1; 32].into(),
                     timestamp: now,
                 },
                 now,
@@ -1816,23 +1303,27 @@ mod tests {
                     spk_update: SpkPublishV3::KeepAndResign {
                         spk_sig: test_op_sig(0x72),
                         batch_resignatures: vec![OpkBatchResignV3 {
+                            generation: 1,
+                            leaf_count: batch1.leaves.len() as u32,
                             batch_id: 1,
                             merkle_root: batch1.merkle_root,
                             batch_sig: test_op_sig(0x82),
                         }],
                     },
                     compromise_revoke: false,
-                    notify_key: [0xA2; 32],
+                    notify_key: [0xA2; 32].into(),
                     timestamp: rot1,
                 },
                 rot1,
             )
             .unwrap();
         assert_eq!(
-            commit2.status,
-            PublishV3Status::Stored { notify_key_gen: 2 }
+            commit2,
+            PublishV3Status::Stored {
+                notify_key_gen: 2,
+                cert_digest: cert2.cert_digest()
+            }
         );
-        assert!(commit2.superseded_inserted);
 
         let view = store
             .get_manifest_v3(Some(2), Some(1), rot1 + SUPERSEDED_CERT_RETENTION_MS - 1)
@@ -1851,28 +1342,32 @@ mod tests {
         let commit3 = store
             .publish_v3(
                 PublishV3Record {
-                    cert: cert3,
+                    cert: cert3.clone(),
                     manifest: test_manifest(bob, 3, 3, &spk1, rot2, 0x43),
                     spk_update: SpkPublishV3::KeepAndResign {
                         spk_sig: test_op_sig(0x73),
                         batch_resignatures: vec![OpkBatchResignV3 {
+                            generation: 1,
+                            leaf_count: batch1.leaves.len() as u32,
                             batch_id: 1,
                             merkle_root: batch1.merkle_root,
                             batch_sig: test_op_sig(0x83),
                         }],
                     },
                     compromise_revoke: true,
-                    notify_key: [0xA3; 32],
+                    notify_key: [0xA3; 32].into(),
                     timestamp: rot2,
                 },
                 rot2,
             )
             .unwrap();
         assert_eq!(
-            commit3.status,
-            PublishV3Status::Stored { notify_key_gen: 3 }
+            commit3,
+            PublishV3Status::Stored {
+                notify_key_gen: 3,
+                cert_digest: cert3.cert_digest()
+            }
         );
-        assert!(!commit3.superseded_inserted);
 
         let after_revoke = store
             .get_manifest_v3(Some(3), Some(1), rot2)
@@ -1910,7 +1405,7 @@ mod tests {
                         initial_opk_batch: None,
                     },
                     compromise_revoke: false,
-                    notify_key: [0xA1; 32],
+                    notify_key: [0xA1; 32].into(),
                     timestamp: now,
                 },
                 now,
@@ -1959,7 +1454,7 @@ mod tests {
                         initial_opk_batch: None,
                     },
                     compromise_revoke: false,
-                    notify_key: [0xA2; 32],
+                    notify_key: [0xA2; 32].into(),
                     timestamp: now + 300,
                 },
                 now + 300,
@@ -1968,14 +1463,14 @@ mod tests {
         store
             .publish_v3(
                 PublishV3Record {
-                    cert: cert1,
+                    cert: cert1.clone(),
                     manifest: test_manifest(bob, 1, 3, &spk3, now + 400, 0x43),
                     spk_update: SpkPublishV3::Install {
                         spk: spk3,
                         initial_opk_batch: None,
                     },
                     compromise_revoke: false,
-                    notify_key: [0xA3; 32],
+                    notify_key: [0xA3; 32].into(),
                     timestamp: now + 400,
                 },
                 now + 400,

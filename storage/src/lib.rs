@@ -25,6 +25,7 @@ pub mod mailbox;
 #[cfg(feature = "memory")]
 pub mod memory;
 pub mod notify;
+pub mod rules;
 #[cfg(feature = "serde")]
 pub(crate) mod serde_helpers;
 #[cfg(any(test, feature = "testing"))]
@@ -277,6 +278,12 @@ pub enum ErrorKind {
     /// The account's delegation certificate has expired (or is not yet valid).
     #[error("delegation certificate expired")]
     CertExpired,
+    /// The peer certificate is outside its claim validity interval.
+    #[error("peer certificate expired")]
+    PeerCertExpired,
+    /// The peer manifest is outside its claim validity interval.
+    #[error("peer manifest expired")]
+    PeerManifestExpired,
     /// A signed request referenced a stale `cert_seq` that no longer matches the active cert.
     #[error("stale certificate sequence")]
     StaleCertSeq,
@@ -355,50 +362,19 @@ mod unit_tests {
             manifest_blob: Bytes::from_static(b"manifest"),
         };
         let publish = PublishV3Record {
-            cert,
+            cert: cert.clone(),
             manifest,
             spk_update: SpkPublishV3::KeepAndResign {
                 spk_sig: op_sig,
                 batch_resignatures: vec![],
             },
             compromise_revoke: false,
-            notify_key: secret,
+            notify_key: secret.into(),
             timestamp: 1_000,
         };
         let pub_dbg = format!("{publish:?}");
         assert!(pub_dbg.contains("[REDACTED]"));
         assert!(!pub_dbg.contains("165, 165"));
-    }
-
-    #[test]
-    fn opk_budget_step_caps_hourly_claims_and_resets() {
-        let start = 10_000;
-        let mut state = None;
-        for expected in 1..=MAX_OPK_CLAIMS_PER_HOUR {
-            let (allowed, ws, claims) = opk_budget_step(state, start + expected);
-            assert!(allowed);
-            assert_eq!(ws, start + 1);
-            assert_eq!(claims, expected);
-            state = Some((ws, claims));
-        }
-        // Within same 1-hour window after 32 claims -> denied, state unchanged.
-        let (allowed, ws, claims) = opk_budget_step(state, start + OPK_CLAIM_BUDGET_WINDOW_MS);
-        assert!(!allowed);
-        assert_eq!(ws, start + 1);
-        assert_eq!(claims, MAX_OPK_CLAIMS_PER_HOUR);
-
-        // Window rolled over -> allowed again starting at 1.
-        let rolled = start + 1 + OPK_CLAIM_BUDGET_WINDOW_MS;
-        let (allowed, ws, claims) = opk_budget_step(state, rolled);
-        assert!(allowed);
-        assert_eq!(ws, rolled);
-        assert_eq!(claims, 1);
-
-        // Clock regression resets safely.
-        let (allowed, ws, claims) = opk_budget_step(state, start - 5);
-        assert!(allowed);
-        assert_eq!(ws, start - 5);
-        assert_eq!(claims, 1);
     }
 }
 
@@ -508,6 +484,8 @@ mod serde_tests {
         roundtrip(&batch);
 
         let resign = OpkBatchResignV3 {
+            generation: 2,
+            leaf_count: tree.leaf_count(),
             batch_id: 1,
             merkle_root: tree.root(),
             batch_sig: op_sig.clone(),
@@ -522,7 +500,7 @@ mod serde_tests {
                 initial_opk_batch: Some(batch.clone()),
             },
             compromise_revoke: false,
-            notify_key: [0xAB; 32],
+            notify_key: [0xAB; 32].into(),
             timestamp: 1_000_100,
         });
         roundtrip(&PublishV3Record {
@@ -533,14 +511,18 @@ mod serde_tests {
                 batch_resignatures: vec![resign],
             },
             compromise_revoke: true,
-            notify_key: [0xCD; 32],
+            notify_key: [0xCD; 32].into(),
             timestamp: 1_000_200,
         });
-        roundtrip(&PublishV3Status::Stored { notify_key_gen: 2 });
+        roundtrip(&PublishV3Status::Stored {
+            notify_key_gen: 2,
+            cert_digest: cert.cert_digest(),
+        });
         roundtrip(&PublishV3Status::CertEquivocation);
         roundtrip(&PublishV3Status::MissingBatchResign);
 
         roundtrip(&RefillPrekeysV3Record {
+            cert_seq: 1,
             account_id,
             batch,
             max_live_opks: 128,
@@ -646,12 +628,14 @@ mod serde_tests {
             timestamp: 1_700_000_000_000,
         });
         roundtrip(&RevokeWriteTokenV3Record {
+            target_through_version: None,
             recipient: account_id,
             peer_slot_id: [0x02; 32],
             token_hash: Some(token_hash),
             min_grant_version: 42,
         });
         roundtrip(&RevokeWriteTokenV3Record {
+            target_through_version: None,
             recipient: account_id,
             peer_slot_id: [0x02; 32],
             token_hash: None,

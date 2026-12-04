@@ -119,6 +119,8 @@ impl From<protocol::Error> for Error {
             Kind::WriteTokenRejected => ErrorKind::WriteTokenRejected,
             Kind::StaleVersion => ErrorKind::StaleVersion,
             Kind::CertExpired => ErrorKind::CertExpired,
+            Kind::PeerCertExpired => ErrorKind::PeerCertExpired,
+            Kind::PeerManifestExpired => ErrorKind::PeerManifestExpired,
             Kind::StaleCertSeq => ErrorKind::StaleCertSeq,
             Kind::CertEquivocation => ErrorKind::CertEquivocation,
             Kind::Unimplemented => ErrorKind::Unimplemented,
@@ -293,6 +295,9 @@ pub enum ErrorKind {
     /// A peer's signed capability manifest has expired or lies outside clock skew.
     #[error("peer capability manifest has expired")]
     PeerManifestExpired,
+    /// The peer's certificate is outside its claim validity interval.
+    #[error("peer certificate expired")]
+    PeerCertExpired,
     /// The local device clock is invalid or disagrees with the server clock by more than the
     /// trusted drift threshold ([`crate::DEFAULT_MAX_TRUSTED_DRIFT_MS`]).
     #[error("device clock disagrees with server clock")]

@@ -151,7 +151,7 @@ pub(crate) fn test_initial_publish(
             initial_opk_batch,
         },
         compromise_revoke: false,
-        notify_key,
+        notify_key: notify_key.into(),
         timestamp: now_ms,
     }
 }

@@ -1467,7 +1467,7 @@ impl<H> Client<H> {
     }
 
     /// Re-sign an in-flight [`RevokeWriteTokenV3Request`] once with the promoted `active_op_key`
-    /// preserving `peer_slot_id`, `token_hash`, and `min_grant_version`.
+    /// preserving the slot, target hash, and both signed version floors.
     pub fn resign_revoke_write_token_v3(
         &self,
         original: &RevokeWriteTokenV3Request,
@@ -1480,12 +1480,16 @@ impl<H> Client<H> {
                 &original.token_hash,
             )?)
         };
-        self.sign_revoke_write_token_v3(
-            &original.audience,
+        let audience = NormalizedAudience::parse(&original.audience)?;
+        let auth = self.current_auth_context(&audience)?;
+        Ok(RevokeWriteTokenV3Request::sign_with_target_floor(
+            &self.state.active_op_key,
+            &auth,
             &peer_slot_id,
             token_hash.as_ref(),
             original.min_grant_version,
-        )
+            original.target_through_version,
+        )?)
     }
 }
 

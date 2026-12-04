@@ -680,21 +680,23 @@ mod tests {
                 env.store()
                     .publish_v3(
                         PublishV3Record {
-                            cert,
+                            cert: cert.clone(),
                             manifest,
                             spk_update: SpkPublishV3::Install {
                                 spk,
                                 initial_opk_batch: None,
                             },
                             compromise_revoke: false,
-                            notify_key,
+                            notify_key: notify_key.into(),
                             timestamp: now,
                         },
                         now,
                     )
-                    .unwrap()
-                    .status,
-                PublishV3Status::Stored { notify_key_gen: 1 }
+                    .unwrap(),
+                PublishV3Status::Stored {
+                    notify_key_gen: 1,
+                    cert_digest: cert.cert_digest()
+                }
             );
             bob
         }

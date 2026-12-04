@@ -86,7 +86,12 @@ pub async fn mailbox_store_v3_at<S: LocalHandshakeStoreV3 + LocalMailboxStoreV3>
             )
             .await
             .unwrap(),
-        PublishV3Status::Stored { notify_key_gen: 1 }
+        PublishV3Status::Stored {
+            notify_key_gen: 1,
+            cert_digest: test_initial_publish(bob_root, now_ms, None, [0x77; 32])
+                .cert
+                .cert_digest()
+        }
     );
 
     // 1b. Zero and stale timestamps on register_write_token_v3 are rejected (`StaleTimestamp`).
@@ -383,6 +388,7 @@ pub async fn mailbox_store_v3_at<S: LocalHandshakeStoreV3 + LocalMailboxStoreV3>
         store
             .revoke_write_token_v3(
                 RevokeWriteTokenV3Record {
+                    target_through_version: None,
                     recipient: bob,
                     peer_slot_id: peer_a,
                     token_hash: Some(tok_a1),
@@ -416,6 +422,7 @@ pub async fn mailbox_store_v3_at<S: LocalHandshakeStoreV3 + LocalMailboxStoreV3>
         store
             .revoke_write_token_v3(
                 RevokeWriteTokenV3Record {
+                    target_through_version: None,
                     recipient: bob,
                     peer_slot_id: peer_a,
                     token_hash: Some(tok_a5),
@@ -483,6 +490,7 @@ pub async fn mailbox_store_v3_at<S: LocalHandshakeStoreV3 + LocalMailboxStoreV3>
         store
             .revoke_write_token_v3(
                 RevokeWriteTokenV3Record {
+                    target_through_version: None,
                     recipient: bob,
                     peer_slot_id: peer_a,
                     token_hash: None,
@@ -513,6 +521,7 @@ pub async fn mailbox_store_v3_at<S: LocalHandshakeStoreV3 + LocalMailboxStoreV3>
         store
             .revoke_write_token_v3(
                 RevokeWriteTokenV3Record {
+                    target_through_version: None,
                     recipient: bob,
                     peer_slot_id: peer_a,
                     token_hash: None,

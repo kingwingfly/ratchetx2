@@ -143,6 +143,8 @@ message RevokeWriteTokenV3Request {
   uint64 min_grant_version = 7;
   // ML-DSA-87 signature (4,627 bytes).
   bytes signature = 8;
+  // Optional inclusive version floor for token_hash alone, independent of the slot floor.
+  optional uint64 target_through_version = 9;
 }
 
 // Reply to RevokeWriteTokenV3Request.

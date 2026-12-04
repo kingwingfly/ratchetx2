@@ -1131,6 +1131,9 @@ mod server {
                     spk.verify(op_pk, account_id)?;
                     let initial_opk_batch = match &install.initial_opk_batch {
                         Some(batch) => {
+                            if batch.leaves.len() > self.limits.max_live_opks {
+                                return Err(ErrorKind::LimitExceeded.into());
+                            }
                             let batch = PublishedOpkBatch::try_from(batch)?;
                             if batch.generation != manifest.generation {
                                 return Err(ErrorKind::Malformed.into());
@@ -1174,6 +1177,8 @@ mod server {
                         }
                         resigned.verify(op_pk, account_id)?;
                         batch_resignatures.push(OpkBatchResignV3 {
+                            generation: resigned.generation,
+                            leaf_count: resigned.leaf_count,
                             batch_id: resigned.batch_id,
                             merkle_root: resigned.merkle_root,
                             batch_sig: resigned.batch_signature,
@@ -1370,12 +1375,16 @@ mod server {
                 manifest: manifest_to_storage(manifest)?,
                 spk_update,
                 compromise_revoke: request.compromise_revoke,
-                notify_key: *notify_key,
+                notify_key,
                 timestamp: request.timestamp,
             };
             drop(request);
             match self.store.publish_v3(record, now).await? {
-                PublishV3Status::Stored { notify_key_gen } => Ok(PublishV3Response {
+                PublishV3Status::Stored {
+                    notify_key_gen,
+                    cert_digest,
+                } => Ok(PublishV3Response {
+                    cert_digest: Bytes::copy_from_slice(&cert_digest),
                     notify_key_gen,
                     cert_seq,
                 }),
@@ -1386,7 +1395,8 @@ mod server {
                 PublishV3Status::StaleManifestSeq | PublishV3Status::StaleBatchId => {
                     Err(ErrorKind::StaleVersion.into())
                 }
-                PublishV3Status::InvalidRevocation
+                PublishV3Status::ReusedNotifyKey
+                | PublishV3Status::InvalidRevocation
                 | PublishV3Status::InvalidSpkTransition
                 | PublishV3Status::MissingBatchResign
                 | PublishV3Status::BatchResignMismatch
@@ -1409,6 +1419,7 @@ mod server {
                 .store
                 .refill_prekeys_v3(
                     RefillPrekeysV3Record {
+                        cert_seq: request.cert_seq,
                         account_id,
                         batch: batch_to_storage(&batch),
                         max_live_opks: self.limits.max_live_opks,
@@ -1425,6 +1436,7 @@ mod server {
                     remaining_opks: u32::try_from(remaining_opks).unwrap_or(u32::MAX),
                     live_batches: u32::try_from(live_batches).unwrap_or(u32::MAX),
                 }),
+                RefillV3Status::StaleCertSeq => Err(ErrorKind::StaleCertSeq.into()),
                 RefillV3Status::NotFound => Err(ErrorKind::NotFound.into()),
                 RefillV3Status::StaleGeneration | RefillV3Status::StaleBatchId => {
                     Err(ErrorKind::StaleVersion.into())

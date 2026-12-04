@@ -44,7 +44,12 @@ pub async fn notify_store_v3_at<S: LocalHandshakeStoreV3 + LocalNotifyStoreV3>(
             .publish_v3(test_initial_publish(bob_root, now, None, key_1), now)
             .await
             .unwrap(),
-        PublishV3Status::Stored { notify_key_gen: 1 }
+        PublishV3Status::Stored {
+            notify_key_gen: 1,
+            cert_digest: test_initial_publish(bob_root, now, None, key_1)
+                .cert
+                .cert_digest()
+        }
     );
     assert_eq!(
         store.get_notify_auth(&bob).await.unwrap(),
@@ -68,21 +73,24 @@ pub async fn notify_store_v3_at<S: LocalHandshakeStoreV3 + LocalNotifyStoreV3>(
         store
             .publish_v3(
                 PublishV3Record {
-                    cert: cert1,
+                    cert: cert1.clone(),
                     manifest: test_manifest(bob, 1, 2, &spk1, now + 1_000, 0x42),
                     spk_update: SpkPublishV3::KeepAndResign {
                         spk_sig: test_op_sig(0x32),
                         batch_resignatures: vec![],
                     },
                     compromise_revoke: false,
-                    notify_key: key_2,
+                    notify_key: key_2.into(),
                     timestamp: now + 1_000,
                 },
                 now + 1_000,
             )
             .await
             .unwrap(),
-        PublishV3Status::Stored { notify_key_gen: 2 }
+        PublishV3Status::Stored {
+            notify_key_gen: 2,
+            cert_digest: cert1.cert_digest()
+        }
     );
     assert_eq!(
         store.get_notify_auth(&bob).await.unwrap(),

@@ -33,14 +33,14 @@ fn within_mailbox_quotas(snapshot: MailboxQuotaSnapshot, incoming_bytes: u64) ->
         && snapshot.recipient_bytes.saturating_add(incoming_bytes) <= MAX_RECIPIENT_BYTES
 }
 
-fn check_safe_int(value: u64) -> StorageResult<()> {
+pub(super) fn check_safe_int(value: u64) -> StorageResult<()> {
     if value > MAX_SAFE_INTEGER {
         return Err(StorageErrorKind::InvalidArgument.into());
     }
     Ok(())
 }
 
-fn check_positive_safe_int(value: u64) -> StorageResult<()> {
+pub(super) fn check_positive_safe_int(value: u64) -> StorageResult<()> {
     if value == 0 || value > MAX_SAFE_INTEGER {
         return Err(StorageErrorKind::InvalidArgument.into());
     }
@@ -477,10 +477,17 @@ impl<S: SqlExec> IdentityStore<'_, S> {
                      FROM peer_grants WHERE peer_slot_id = ?",
                     params![record.peer_slot_id.as_slice()]?,
                 )?;
-                if let Some(ref p) = peer
-                    && record.grant_version <= p.revoked_below_version
-                {
-                    return Ok(Err(StorageErrorKind::StaleVersion.into()));
+                let floor: CountRow = sql.query_one(
+                    "SELECT coalesce(max(floor), 0) AS count FROM revoked_token_floors \
+                     WHERE peer_slot_id = ? AND token_hash IN (x'', ?)",
+                    params![record.peer_slot_id.as_slice(), record.token_hash.as_slice()]?,
+                )?;
+                if let Err(err) = storage::rules::check_grant_version(
+                    record.grant_version,
+                    peer.as_ref().map_or(0, |p| p.revoked_below_version),
+                    floor.count,
+                ) {
+                    return Ok(Err(err));
                 }
 
                 // Duplicate `token_hash` for the same `peer_slot_id`.
@@ -637,24 +644,44 @@ impl<S: SqlExec> IdentityStore<'_, S> {
                 )?;
                 let had_live_tokens = before_count.count > 0;
 
-                let deleted: Vec<TokenHashRow> = match &record.token_hash {
-                    None => sql.query(
-                        "DELETE FROM write_tokens \
-                         WHERE peer_slot_id = ? AND grant_version <= ? \
-                         RETURNING token_hash",
-                        params![record.peer_slot_id.as_slice(), record.min_grant_version]?,
-                    )?,
-                    Some(hash) => sql.query(
-                        "DELETE FROM write_tokens \
-                         WHERE peer_slot_id = ? AND (token_hash = ? OR grant_version <= ?) \
-                         RETURNING token_hash",
-                        params![
-                            record.peer_slot_id.as_slice(),
-                            hash.as_slice(),
-                            record.min_grant_version
-                        ]?,
-                    )?,
+                let slot = record.peer_slot_id.as_slice();
+                let old_slot: CountRow = sql.query_one(
+                    "SELECT coalesce(max(floor), 0) AS count FROM revoked_token_floors \
+                     WHERE peer_slot_id = ? AND token_hash = x''", params![slot]?,
+                )?;
+                let (old_target, deleted_version) = if let Some(hash) = &record.token_hash {
+                    let deleted: Option<CountRow> = sql.query_opt(
+                        "SELECT grant_version AS count FROM write_tokens WHERE peer_slot_id = ? AND token_hash = ?",
+                        params![slot, hash.as_slice()]?,
+                    )?;
+                    let prior: Option<CountRow> = sql.query_opt(
+                        "SELECT floor AS count FROM revoked_token_floors WHERE peer_slot_id = ? AND token_hash = ?",
+                        params![slot, hash.as_slice()]?,
+                    )?;
+                    (prior.map_or(0, |r| r.count), deleted.map(|r| r.count))
+                } else {
+                    (0, None)
                 };
+                let (slot_floor, target_floor) = match storage::rules::revoke_floors(
+                    record, old_slot.count, old_target, deleted_version,
+                ) {
+                    Ok(floors) => floors,
+                    Err(err) => return Ok(Err(err)),
+                };
+                let upsert = "INSERT INTO revoked_token_floors(peer_slot_id, token_hash, floor) VALUES (?, ?, ?) \
+                              ON CONFLICT(peer_slot_id, token_hash) DO UPDATE SET floor = excluded.floor";
+                sql.exec(upsert, params![slot, &[] as &[u8], slot_floor]?)?;
+                sql.exec(
+                    "DELETE FROM revoked_token_floors WHERE peer_slot_id = ? AND token_hash != x'' AND floor <= ?",
+                    params![slot, slot_floor]?,
+                )?;
+                if let Some((hash, floor)) = record.token_hash.as_ref().zip(target_floor) {
+                    sql.exec(upsert, params![slot, hash.as_slice(), floor]?)?;
+                }
+                let deleted: Vec<TokenHashRow> = sql.query(
+                    "DELETE FROM write_tokens WHERE peer_slot_id = ? AND (grant_version <= ? OR (token_hash = ? AND grant_version <= ?)) \
+                     RETURNING token_hash", params![slot, slot_floor, record.token_hash.as_ref().map(|h| h.as_slice()), target_floor]?,
+                )?;
                 let revoked = deleted.len() as u32;
 
                 let remaining: CountRow = sql.query_one(
@@ -920,21 +947,23 @@ mod tests {
                 env.store()
                     .publish_v3(
                         PublishV3Record {
-                            cert,
+                            cert: cert.clone(),
                             manifest,
                             spk_update: SpkPublishV3::Install {
                                 spk,
                                 initial_opk_batch: None,
                             },
                             compromise_revoke: false,
-                            notify_key: [0x77; 32],
+                            notify_key: [0x77; 32].into(),
                             timestamp: now_ms,
                         },
                         now_ms,
                     )
-                    .unwrap()
-                    .status,
-                PublishV3Status::Stored { notify_key_gen: 1 }
+                    .unwrap(),
+                PublishV3Status::Stored {
+                    notify_key_gen: 1,
+                    cert_digest: cert.cert_digest()
+                }
             );
             bob
         }
@@ -1094,6 +1123,7 @@ mod tests {
                 store
                     .revoke_write_token_v3(
                         &RevokeWriteTokenV3Record {
+                            target_through_version: None,
                             recipient: bob,
                             peer_slot_id: slot(1),
                             token_hash: Some(tok(1)),

@@ -24,6 +24,9 @@ enum ErrorReason {
   ERROR_REASON_STALE_CERT_SEQ = 2;
   // A published delegation certificate rolls back or equivocates the pinned cert_seq.
   ERROR_REASON_CERT_EQUIVOCATION = 3;
+  // Claimed peer certificate or manifest is no longer live.
+  ERROR_REASON_PEER_CERT_EXPIRED = 4;
+  ERROR_REASON_PEER_MANIFEST_EXPIRED = 5;
 }
 
 // Connect error detail (`handshake.v3.ErrorDetail`) attached to typed v3 refusals.
@@ -360,6 +363,8 @@ message PublishV3Request {
 
 // Reply to PublishV3Request.
 message PublishV3Response {
+  // Full digest of the first certificate accepted at this sequence.
+  bytes cert_digest = 3;
   // New generation of the notify key (incremented on every publish).
   uint64 notify_key_gen = 1;
   // Active certificate sequence number after the publish.

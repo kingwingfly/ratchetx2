@@ -30,6 +30,6 @@ default = ["memory"]
 # In-memory backend, for tests and development servers.
 memory = ["dep:parking_lot"]
 # Derive `serde::Serialize` and `serde::Deserialize` on storage records for RPC/DO serialization.
-serde = ["dep:serde", "bytes/serde", "pq_identity/serde"]
+serde = ["dep:serde", "bytes/serde", "pq_identity/serde", "zeroize/serde"]
 # Conformance suites every backend should pass.
 testing = []

@@ -7,7 +7,7 @@ operations on typed records ([`IdentityCertRecord`], [`SupersededCertRecord`],
 [`StoredCapabilityManifestV3`], [`StoredSpkV3`], [`OpkBatchInputV3`], [`ClaimedBundleV3`],
 [`StoredInitialMessageV3`], [`StoredMessageV3`], [`MailboxPageV3`], [`NotifyAuthRecord`],
 [`StoredAttachment`] and its chunks), so each backend can store them in real tables and columns
-aligned with `IdentityV3` (`SCHEMA_V6`).
+aligned with `IdentityV3` (`SCHEMA_V7`).
 
 This crate contains zero elliptic-curve or RSA cryptography dependencies.
 

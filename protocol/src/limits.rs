@@ -55,7 +55,7 @@ pub const MAX_FETCH_BYTES: usize = MIB;
 /// Most inbox IDs in one `AckInitialMessagesV3`.
 pub const MAX_ACK_INITIAL_IDS: usize = 100;
 /// Most batch re-signatures in one `PublishV3` (every outstanding batch of a generation).
-pub const MAX_BATCH_RESIGNATURES: usize = 64;
+pub const MAX_BATCH_RESIGNATURES: usize = x3dh::MAX_OPK_BATCHES_PER_GENERATION;
 
 /// Largest `Sec-WebSocket-Protocol` subscription header the edge accepts on `/notifications`.
 pub const NOTIFICATIONS_MAX_HEADER_BYTES: usize = 2560;

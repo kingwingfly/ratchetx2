@@ -899,12 +899,12 @@ describe("workerd Pure-PQC v3 runtime", () => {
   });
 
   // -------------------------------------------------------------------------
-  // 5. IdentityV3 SCHEMA_V6 mailbox: 64-byte SHA-512 write tokens, PushV3 with
+  // 5. IdentityV3 SCHEMA_V7 mailbox: 64-byte SHA-512 write tokens, PushV3 with
   //    carried initial + quota accounting, zero mailbox R2, eviction,
   //    transactionSync throw-rollback, piggybacked prefix ACK, auth-before-dedup,
   //    and alarm cleanup
   // -------------------------------------------------------------------------
-  it("enforces SCHEMA_V6 mailbox: SHA-512 write tokens, PushV3 carried-initial quota accounting, eviction, rollback, prefix ACK, auth-before-dedup, and alarm cleanup", async () => {
+  it("enforces SCHEMA_V7 mailbox: SHA-512 write tokens, PushV3 carried-initial quota accounting, eviction, rollback, prefix ACK, auth-before-dedup, and alarm cleanup", async () => {
     const cookie = await signInCookie(env.PASSWORD, "198.51.100.20");
     const bob = await pqcIdentity(201);
     const alice = await pqcIdentity(202);
@@ -1044,7 +1044,7 @@ describe("workerd Pure-PQC v3 runtime", () => {
     // Zero mailbox objects ever written to R2.
     expect((await env.BUCKET.list({ prefix: "messages/" })).objects.length).toBe(0);
 
-    // Inspect IdentityV3 DO: SCHEMA_V6 (schema_version == 6), carried-initial bytes charged
+    // Inspect IdentityV3 DO: SCHEMA_V7 (schema_version == 7), carried-initial bytes charged
     // against peer_grants & recipient_stats, and transactionSync throw-rollback.
     const bobStub = env.IDENTITIES.get(env.IDENTITIES.idFromName(bob.accountIdHex));
     const inspection = await runInDurableObject(bobStub, (_inst, state) => {
@@ -1084,7 +1084,7 @@ describe("workerd Pure-PQC v3 runtime", () => {
       );
       return { schemaVersion, totalBytes, peerABytes, threw, rolledBack };
     });
-    expect(inspection.schemaVersion).toBe(6);
+    expect(inspection.schemaVersion).toBe(7);
     expect(inspection.threw).toBe(true);
     expect(inspection.rolledBack).toBe(0);
     // Carried initial bytes (> 7 KiB) MUST be charged against both peer A and recipient totals!
