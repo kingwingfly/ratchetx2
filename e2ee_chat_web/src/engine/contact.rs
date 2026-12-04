@@ -208,6 +208,7 @@ pub(super) enum FarewellMode {
 pub(super) struct ReceiptStep {
     pub(super) history_index: u64,
     pub(super) clock: u64,
+    pub(super) entry_place: u64,
     pub(super) step: Step,
     pub(super) attachment_id: Vec<u8>,
     pub(super) non_attachment: bool,
@@ -621,26 +622,6 @@ impl Contact {
         record_deleted_attachment_in_state(&mut self.state, id, expires, server_now)
     }
 
-    /// Defensively record attachment `id` as durably deleted without shortening an existing
-    /// tombstone or downgrading an unexpirable (`expires == 0`) tombstone to a finite timestamp
-    /// (`R55-P2-8`), for cross-peer tombstoning where `HistoryEntry.gone = true` has not yet been
-    /// committed on this contact.
-    pub(super) fn record_deleted_attachment_defensive(
-        &mut self,
-        id: &[u8; 16],
-        expires: u64,
-        server_now: u64,
-    ) -> bool {
-        record_deleted_attachment_defensive_in_state(&mut self.state, id, expires, server_now)
-    }
-
-    /// Keep tombstone `id` unexpirable (`expires = 0`) when persisting `HistoryEntry.gone = true`
-    /// fails transiently so a subsequent tombstone prune cannot discard it before reconciliation
-    /// (`R23-P2-3`, `R24-P2-3`). Returns `true` if `ContactState.deleted_attachments` changed.
-    pub(super) fn clear_deleted_attachment_expiry(&mut self, id: &[u8; 16]) -> bool {
-        clear_deleted_attachment_expiry_in_state(&mut self.state, id)
-    }
-
     /// Whether attachment `id` has already been recorded as deleted/missing on the server.
     pub(super) fn is_attachment_deleted(&self, id: &[u8]) -> bool {
         self.state
@@ -803,6 +784,7 @@ impl Contact {
                 steps.push(ReceiptStep {
                     history_index: awaiting.history_index,
                     clock: awaiting.place,
+                    entry_place: awaiting.entry_place,
                     step: Step::Read,
                     attachment_id: Vec::new(),
                     non_attachment: !awaiting.attachment,
@@ -815,6 +797,7 @@ impl Contact {
                 steps.push(ReceiptStep {
                     history_index: awaiting.history_index,
                     clock: awaiting.place,
+                    entry_place: awaiting.entry_place,
                     step: Step::Downloaded,
                     attachment_id: Vec::new(),
                     non_attachment: !awaiting.attachment,
@@ -855,6 +838,7 @@ impl Contact {
                 steps.push(ReceiptStep {
                     history_index: outgoing.history_index,
                     clock: outgoing.clock,
+                    entry_place: 0,
                     step: Step::Read,
                     attachment_id: effective_att_id.clone(),
                     non_attachment: outgoing.non_attachment,
@@ -866,6 +850,7 @@ impl Contact {
                 steps.push(ReceiptStep {
                     history_index: outgoing.history_index,
                     clock: outgoing.clock,
+                    entry_place: 0,
                     step: Step::Downloaded,
                     attachment_id: effective_att_id,
                     non_attachment: outgoing.non_attachment,
@@ -882,6 +867,9 @@ impl Contact {
                     read: true,
                     attachment: true,
                     content_digest: outgoing.content_digest.clone(),
+                    entry_place: 0,
+                    cancelled_by_sender: false,
+                    delivery_unconfirmed: false,
                 });
             }
             false
@@ -1141,6 +1129,12 @@ pub(super) fn pq_incompatible_isolated_token_hashes(
 /// Restore each contact independently. Validate from borrowed fields so every failure retains
 /// the original session, including its pinning state. An earlier corrupt record never hides a
 /// later healthy valid contact for the same `peer`.
+/// Combine two attachment expiry timestamps (Unix ms, where `0` means unknown/unbounded):
+/// `0` dominates (never shortens an unknown/unbounded deadline), otherwise take the maximum.
+pub(super) fn combine_expiry(a: u64, b: u64) -> u64 {
+    if a == 0 || b == 0 { 0 } else { a.max(b) }
+}
+
 /// Record attachment `id` as durably deleted/missing on the server inside `state` (`R21-P2-10`,
 /// `R23-P2-3`, `R46-P2-14`), usable for both active [`Contact`]s and `isolated_contacts`.
 pub(super) fn record_deleted_attachment_in_state(
@@ -1154,13 +1148,17 @@ pub(super) fn record_deleted_attachment_in_state(
         .deleted_attachments
         .retain(|existing| existing.expires == 0 || existing.expires > server_now);
     let mut changed = state.deleted_attachments.len() != before_len;
+    if expires > 0 && expires <= server_now {
+        return changed;
+    }
     if let Some(existing) = state
         .deleted_attachments
         .iter_mut()
         .find(|existing| existing.id.as_slice() == id.as_slice())
     {
-        if expires > 0 && existing.expires != expires {
-            existing.expires = expires;
+        let combined = combine_expiry(existing.expires, expires);
+        if existing.expires != combined {
+            existing.expires = combined;
             changed = true;
         }
         return changed;
@@ -1177,72 +1175,6 @@ pub(super) fn record_deleted_attachment_in_state(
         state.deleted_attachments.drain(..excess);
     }
     true
-}
-
-/// Defensively record attachment `id` as durably deleted inside `state` without shortening an
-/// existing tombstone expiry or downgrading unexpirable `expires == 0` to finite (`R55-P2-8`).
-pub(super) fn record_deleted_attachment_defensive_in_state(
-    state: &mut ContactState,
-    id: &[u8; 16],
-    expires: u64,
-    server_now: u64,
-) -> bool {
-    let before_len = state.deleted_attachments.len();
-    state
-        .deleted_attachments
-        .retain(|existing| existing.expires == 0 || existing.expires > server_now);
-    let mut changed = state.deleted_attachments.len() != before_len;
-    if let Some(existing) = state
-        .deleted_attachments
-        .iter_mut()
-        .find(|existing| existing.id.as_slice() == id.as_slice())
-    {
-        let merged = super::combine_attachment_expiry(existing.expires, expires);
-        if existing.expires != merged {
-            existing.expires = merged;
-            changed = true;
-        }
-        return changed;
-    }
-    state
-        .deleted_attachments
-        .push(crate::vault::DeletedAttachment {
-            id: id.to_vec(),
-            expires,
-        });
-    const MAX_DELETED_ATTACHMENTS: usize = 4096;
-    if state.deleted_attachments.len() > MAX_DELETED_ATTACHMENTS {
-        let excess = state.deleted_attachments.len() - MAX_DELETED_ATTACHMENTS;
-        state.deleted_attachments.drain(..excess);
-    }
-    true
-}
-
-/// Keep tombstone `id` unexpirable (`expires = 0`) inside `state` (`R23-P2-3`, `R24-P2-3`,
-/// `R46-P2-14`), usable for both active [`Contact`]s and `isolated_contacts`.
-pub(super) fn clear_deleted_attachment_expiry_in_state(
-    state: &mut ContactState,
-    id: &[u8; 16],
-) -> bool {
-    if let Some(existing) = state
-        .deleted_attachments
-        .iter_mut()
-        .find(|existing| existing.id.as_slice() == id.as_slice())
-    {
-        if existing.expires != 0 {
-            existing.expires = 0;
-            return true;
-        }
-        false
-    } else {
-        state
-            .deleted_attachments
-            .push(crate::vault::DeletedAttachment {
-                id: id.to_vec(),
-                expires: 0,
-            });
-        true
-    }
 }
 
 pub(super) fn restore_contacts(

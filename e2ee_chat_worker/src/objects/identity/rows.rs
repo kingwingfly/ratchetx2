@@ -138,11 +138,6 @@ pub(super) struct AckedInitialRow {
 }
 
 #[derive(Deserialize)]
-pub(super) struct SpkOnlyRow {
-    pub(super) signed_prekey: Blob,
-}
-
-#[derive(Deserialize)]
 pub(super) struct ExpiresAtRow {
     pub(super) expires_at: u64,
 }

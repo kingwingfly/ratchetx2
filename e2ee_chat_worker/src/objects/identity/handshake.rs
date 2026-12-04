@@ -635,34 +635,18 @@ impl<S: SqlExec> IdentityStore<'_, S> {
         let payload_hash = initial_message_payload_hash(message);
         let cutoff = now_ms.saturating_sub(self.retention_ms);
         if !allow_insert {
-            // Strictly read-only disposition probe (zero DDL migrations, zero DML writes).
-            if !self.has_tables_readonly()? {
+            // Strictly read-only disposition probe (zero DDL, zero DML writes).
+            if !self.has_tables()? {
                 return Ok(AddInitialOutcome::NotFound);
             }
-            let has_prev_spk: CountRow = self.sql.query_one(
-                "SELECT count(*) AS count FROM pragma_table_info('capability_manifest') \
-                 WHERE name = 'prev_signed_prekey'",
+            let Some(retained) = self.sql.query_opt::<RetainedSpkRow>(
+                "SELECT signed_prekey, prev_signed_prekey FROM capability_manifest WHERE only = 0",
                 vec![],
-            )?;
-            let (curr_spk, prev_spk) = if has_prev_spk.count > 0 {
-                let Some(retained) = self.sql.query_opt::<RetainedSpkRow>(
-                    "SELECT signed_prekey, prev_signed_prekey FROM capability_manifest WHERE only = 0",
-                    vec![],
-                )?
-                else {
-                    return Ok(AddInitialOutcome::NotFound);
-                };
-                (retained.signed_prekey, retained.prev_signed_prekey)
-            } else {
-                let Some(only) = self.sql.query_opt::<SpkOnlyRow>(
-                    "SELECT signed_prekey FROM capability_manifest WHERE only = 0",
-                    vec![],
-                )?
-                else {
-                    return Ok(AddInitialOutcome::NotFound);
-                };
-                (only.signed_prekey, None)
+            )?
+            else {
+                return Ok(AddInitialOutcome::NotFound);
             };
+            let (curr_spk, prev_spk) = (retained.signed_prekey, retained.prev_signed_prekey);
             if let Some(existing) = self.sql.query_opt::<InitialPayloadRow>(
                 "SELECT id, payload_hash FROM initial_messages \
                  WHERE sender = ? AND ephemeral_key = ? AND created_at >= ?",
@@ -680,22 +664,15 @@ impl<S: SqlExec> IdentityStore<'_, S> {
                 }
                 return Ok(AddInitialOutcome::PayloadMismatch);
             }
-            let has_acked_table: CountRow = self.sql.query_one(
-                "SELECT count(*) AS count FROM sqlite_master \
-                 WHERE type = 'table' AND name = 'acked_initial_messages'",
-                vec![],
-            )?;
-            if has_acked_table.count > 0
-                && let Some(acked) = self.sql.query_opt::<InitialPayloadRow>(
-                    "SELECT id, payload_hash FROM acked_initial_messages \
-                     WHERE sender = ? AND ephemeral_key = ? AND expires_at > ?",
-                    params![
-                        message.sender.as_slice(),
-                        message.ephemeral_key.as_slice(),
-                        now_ms
-                    ]?,
-                )?
-            {
+            if let Some(acked) = self.sql.query_opt::<InitialPayloadRow>(
+                "SELECT id, payload_hash FROM acked_initial_messages \
+                 WHERE sender = ? AND ephemeral_key = ? AND expires_at > ?",
+                params![
+                    message.sender.as_slice(),
+                    message.ephemeral_key.as_slice(),
+                    now_ms
+                ]?,
+            )? {
                 if acked.payload_hash.as_ref() == payload_hash.as_slice() {
                     return Ok(AddInitialOutcome::Added {
                         id: acked.id,
@@ -709,21 +686,13 @@ impl<S: SqlExec> IdentityStore<'_, S> {
                     .as_ref()
                     .is_some_and(|prev| prev.as_ref() == message.signed_prekey.as_slice());
             if !spk_retained {
-                let has_evicted_col: CountRow = self.sql.query_one(
-                    "SELECT count(*) AS count FROM pragma_table_info('recipient_stats') \
-                     WHERE name = 'acked_initial_evicted_until'",
-                    vec![],
-                )?;
-                let evicted_until = if has_evicted_col.count > 0 {
-                    self.sql
-                        .query_opt::<EvictedUntilRow>(
-                            "SELECT acked_initial_evicted_until FROM recipient_stats WHERE only = 0",
-                            vec![],
-                        )?
-                        .map_or(0, |row| row.acked_initial_evicted_until)
-                } else {
-                    0
-                };
+                let evicted_until = self
+                    .sql
+                    .query_opt::<EvictedUntilRow>(
+                        "SELECT acked_initial_evicted_until FROM recipient_stats WHERE only = 0",
+                        vec![],
+                    )?
+                    .map_or(0, |row| row.acked_initial_evicted_until);
                 if evicted_until > now_ms {
                     return Ok(AddInitialOutcome::LimitExceeded);
                 }

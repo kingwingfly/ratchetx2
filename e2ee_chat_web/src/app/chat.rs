@@ -762,9 +762,6 @@ fn message_item(
             .and_then(|signal| signal.try_get())
             .unwrap_or(initial_delivery)
     };
-    let is_remote_attachment = matches!(message.body, Body::Remote(_));
-    let initial_is_waiting_remote =
-        matches!(&message.body, Body::Remote(remote) if remote.pointer.id.is_empty());
     let content = match message.body {
         Body::Text(text) => view! { <div class="bubble">{text}</div> }.into_any(),
         // Small inline files keep stable identity; render directly so delivery ticks never remount them.
@@ -855,7 +852,8 @@ fn message_item(
                         .iter()
                         .find(|u| {
                             u.peer == chat_peer
-                                && u.waiting_history_index == Some(index)
+                                && u.waiting_sign_in
+                                && u.history_index == index
                                 && generation.is_none_or(|g| u.conversation_gen == g)
                         })
                         .is_some_and(|u| {
@@ -904,49 +902,9 @@ fn message_item(
                             aria-label="Cancel it"
                             disabled=move || cancelling.get()
                             on:click=move |_| {
-                                let current_is_waiting_remote = if is_remote_attachment {
-                                    remote_body_signal
-                                        .and_then(|signal| signal.try_get_untracked())
-                                        .map_or(initial_is_waiting_remote, |body| {
-                                            matches!(
-                                                body,
-                                                Body::Remote(ref remote)
-                                                    if remote.pointer.id.is_empty()
-                                            )
-                                        })
-                                } else {
-                                    false
-                                };
-                                let waiting_id = if current_is_waiting_remote {
-                                    ui.uploads.with_untracked(|uploads| {
-                                        uploads
-                                            .iter()
-                                            .find(|u| {
-                                                u.peer == chat_peer
-                                                    && u.waiting_history_index == Some(index)
-                                                    && u.conversation_gen == row_gen
-                                            })
-                                            .map(|u| u.id)
-                                    })
-                                } else {
-                                    None
-                                };
-                                let expect_waiting_attachment =
-                                    current_is_waiting_remote || waiting_id.is_some();
-                                act_while(
-                                    cancelling,
-                                    async move {
-                                        engine()
-                                            .cancel_held_with_waiting_for_gen(
-                                                chat_peer,
-                                                index,
-                                                row_gen,
-                                                waiting_id,
-                                                expect_waiting_attachment,
-                                            )
-                                            .await
-                                    },
-                                )
+                                act_while(cancelling, async move {
+                                    engine().cancel_held(chat_peer, index, row_gen).await
+                                })
                             }
                         >
                             {icon(Icon::Close)}
@@ -1088,7 +1046,7 @@ fn Uploads(peer: PublicKey) -> impl IntoView {
         <div class="uploads">
             <For
                 each=uploads
-                key=|upload| (upload.peer, upload.conversation_gen, upload.id, upload.waiting_history_index)
+                key=|upload| upload.attempt_id
                 children=upload_row
             />
         </div>
@@ -1097,20 +1055,13 @@ fn Uploads(peer: PublicKey) -> impl IntoView {
 
 fn upload_row(initial: UploadView) -> impl IntoView {
     let ui = ui();
-    let (peer, id, waiting_history_index) =
-        (initial.peer, initial.id, initial.waiting_history_index);
-    let conversation_gen = initial.conversation_gen;
+    let attempt_id = initial.attempt_id;
     let name = sanitize_filename(&initial.name);
     let live = Memo::new(move |_| {
         ui.uploads.with(|uploads| {
             uploads
                 .iter()
-                .find(|u| {
-                    u.peer == peer
-                        && u.conversation_gen == conversation_gen
-                        && u.id == id
-                        && u.waiting_history_index == waiting_history_index
-                })
+                .find(|u| u.attempt_id == attempt_id)
                 .cloned()
                 .unwrap_or_else(|| initial.clone())
         })
@@ -1134,17 +1085,9 @@ fn upload_row(initial: UploadView) -> impl IntoView {
         if resuming.get_untracked() {
             return;
         }
-        if engine().has_file_for_card(&peer, &id, waiting_history_index) {
+        if engine().has_file_for_attempt(&attempt_id) {
             act_while(resuming, async move {
-                engine()
-                    .resume_upload_card_for_gen(
-                        peer,
-                        id,
-                        waiting_history_index,
-                        conversation_gen,
-                        None,
-                    )
-                    .await
+                engine().resume_upload_attempt(attempt_id, None).await
             });
         } else if let Some(input) = file_input.get_untracked() {
             input.click();
@@ -1154,26 +1097,12 @@ fn upload_row(initial: UploadView) -> impl IntoView {
         let input: web_sys::HtmlInputElement = event_target(&event);
         if let Some(file) = input.files().and_then(|files| files.get(0)) {
             act_while(resuming, async move {
-                engine()
-                    .resume_upload_card_for_gen(
-                        peer,
-                        id,
-                        waiting_history_index,
-                        conversation_gen,
-                        Some(file),
-                    )
-                    .await
+                engine().resume_upload_attempt(attempt_id, Some(file)).await
             });
         }
         input.set_value("");
     };
-    let cancel = move |_| {
-        act(async move {
-            engine()
-                .cancel_upload_card_for_gen(peer, id, waiting_history_index, conversation_gen)
-                .await
-        })
-    };
+    let cancel = move |_| act(async move { engine().cancel_upload_attempt(attempt_id).await });
     view! {
         <div class="upload">
             <span class="file-icon">{extension(&name)}</span>

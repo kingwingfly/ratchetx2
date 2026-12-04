@@ -110,6 +110,7 @@ impl ShelfCounts {
 struct DeleteTarget {
     peer: PublicKey,
     index: u64,
+    conversation_gen: u64,
     pointer: content::AttachmentPointer,
 }
 
@@ -161,6 +162,7 @@ impl FileItemModel {
             Body::Remote(remote) if file.deletable => Some(DeleteTarget {
                 peer: remote.peer,
                 index: file.index,
+                conversation_gen: file.conversation_gen,
                 pointer: remote.pointer.clone(),
             }),
             _ => None,
@@ -282,9 +284,17 @@ pub(super) fn FileBrowser(peer: PublicKey) -> impl IntoView {
         .map(|contact| contact.label())
         .unwrap_or_default();
     let files = RwSignal::new(None::<Result<Vec<FileView>, String>>);
-    spawn_local(async move {
-        let listed = engine().files(peer).await;
-        files.try_set(Some(listed));
+    let load_seq = StoredValue::new(0u64);
+    Effect::new(move |_| {
+        let _rev = ui.files_revision.get();
+        let seq = load_seq.get_value().wrapping_add(1);
+        load_seq.set_value(seq);
+        spawn_local(async move {
+            let listed = engine().files(peer).await;
+            if load_seq.try_get_value() == Some(seq) {
+                files.try_set(Some(listed));
+            }
+        });
     });
     // What was deleted from the server since, by history entry, which `files` does not say:
     // listed again, as the shelf changes, it stays deleted.
@@ -436,6 +446,7 @@ fn delete_button(
                     <DeleteFromServer
                         peer=target.peer
                         index=target.index
+                        conversation_gen=target.conversation_gen
                         pointer=target.pointer.clone()
                         deleted
                     />
@@ -551,6 +562,7 @@ fn file_row(peer: PublicKey, item: Arc<FileItemModel>, deleted: RwSignal<HashSet
 fn DeleteFromServer(
     peer: PublicKey,
     index: u64,
+    conversation_gen: u64,
     pointer: content::AttachmentPointer,
     deleted: RwSignal<HashSet<u64>>,
 ) -> impl IntoView {
@@ -585,7 +597,10 @@ fn DeleteFromServer(
         let pointer = pointer.clone();
         let safe_name = safe_name.clone();
         spawn_local(async move {
-            match engine().delete_attachment(peer, index, &pointer).await {
+            match engine()
+                .delete_attachment_for_gen(peer, index, conversation_gen, &pointer)
+                .await
+            {
                 Ok(()) => {
                     deleted.try_update(|deleted| deleted.insert(index));
                     ui().notify(format!("{safe_name} is deleted from the server"));
@@ -627,6 +642,7 @@ mod tests {
         let peer = [0x11; 32];
         FileView {
             index,
+            conversation_gen: 1,
             at,
             outgoing: true,
             deletable: false,
@@ -667,6 +683,7 @@ mod tests {
         };
         FileView {
             index,
+            conversation_gen: 1,
             at,
             outgoing: false,
             deletable,

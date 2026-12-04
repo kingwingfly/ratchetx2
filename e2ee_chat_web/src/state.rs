@@ -414,14 +414,16 @@ pub enum Body {
 }
 
 /// An upload of an attachment to `peer`, as shown in their chat.
+/// Keyed by immutable client `attempt_id` across both `WaitingSignIn` and `Uploading` phases.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct UploadView {
+    pub attempt_id: [u8; 16],
     pub peer: PublicKey,
     pub conversation_gen: u64,
-    pub id: [u8; 16],
-    /// History entry index associated with an unstarted `UPLOAD_STATE_WAITING` upload, or `None`
-    /// for `UPLOAD_STATE_STARTED` / `UPLOAD_STATE_ANNOUNCED` uploads (`R32-P3-6`, `R33-P3-2`).
-    pub waiting_history_index: Option<u64>,
+    /// History entry index owned by this upload.
+    pub history_index: u64,
+    /// `true` while waiting for server sign-in before `StartUpload` allocates a relay blob.
+    pub waiting_sign_in: bool,
     pub name: String,
     /// Bytes of the file the server has, or that are on their way, of `size`.
     pub done: u64,
@@ -933,6 +935,8 @@ impl SignIn {
 pub struct FileView {
     /// Its message's entry in the history.
     pub index: u64,
+    /// Conversation generation of the chat when this file entry was loaded.
+    pub conversation_gen: u64,
     /// When it was sent or received.
     pub at: u64,
     pub outgoing: bool,
@@ -969,6 +973,9 @@ pub struct Ui {
     /// Attachments known to be gone from the server during this session, by chat and history entry,
     /// so open file browsers reflect 404s, cancellations, and deletions immediately.
     pub gone: RwSignal<HashSet<(PublicKey, u64)>>,
+    /// Monotonic counter bumped whenever an attachment entry is added, promoted from a waiting
+    /// placeholder, or retired, so an open `Dialog::Files` reloads fresh pointers and delete targets.
+    pub files_revision: RwSignal<u64>,
     pub me: RwSignal<Option<Me>>,
     pub contacts: RwSignal<Vec<ContactView>>,
     /// Corrupt contact records isolated on unlock, awaiting confirmed deletion.
@@ -1018,6 +1025,7 @@ impl Ui {
             uploads: RwSignal::new(vec![]),
             held: RwSignal::new(HashSet::new()),
             gone: RwSignal::new(HashSet::new()),
+            files_revision: RwSignal::new(0),
             me: RwSignal::new(None),
             contacts: RwSignal::new(vec![]),
             isolated_contacts: RwSignal::new(vec![]),

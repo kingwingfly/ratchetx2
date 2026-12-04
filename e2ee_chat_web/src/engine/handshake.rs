@@ -700,7 +700,7 @@ fn preserve_undrained_inbox_prekeys<V: VaultStore>(
 /// `MAX_RETAINED_MANIFEST_DIGESTS - 1` (newest confirmed digests first) so
 /// `prune_manifest_digests_preserving` always evicts the oldest unpinned rolling/unconfirmed digest
 /// instead of falling back to index `0` (the oldest deferred-pinned digest `D_0`).
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 pub(super) fn preserve_undrained_inbox_prekeys_for_commit<V: VaultStore>(
     inner: &Inner<V>,
     inbox_ready_for_eviction: bool,
@@ -1299,7 +1299,22 @@ impl<V: VaultStore> Engine<V> {
     }
 
     pub(super) async fn take_initial_messages(&self) -> Result<bool, String> {
-        self.take_initial_messages_with_replayed()
+        self.take_initial_messages_inner(None)
+            .await
+            .map(|(any_progress, _, _)| any_progress)
+    }
+
+    /// Cancel-safe inbox preflight for `flush_through_index` (`R9-1`): races `cancel` ONLY
+    /// against `inbox_lock.lock()` and `Fetch::list_initial_messages` (before any local mutation).
+    /// Once a page's `ListInitialMessages` response arrives, its `process_inbox_messages`,
+    /// `save_initial_batch`, `ack_pending_inbox_v2`, grants, deferred-envelope replay, and PQ
+    /// upgrades always run to completion without ever dropping an in-flight batch.
+    pub(super) async fn take_initial_messages_until_settled(
+        &self,
+        cancel: &mut futures_channel::oneshot::Receiver<()>,
+        settled: &mut bool,
+    ) -> Result<bool, String> {
+        self.take_initial_messages_inner(Some((cancel, settled)))
             .await
             .map(|(any_progress, _, _)| any_progress)
     }
@@ -1311,6 +1326,13 @@ impl<V: VaultStore> Engine<V> {
     /// leaving any deferred unsupported-suite initial un-ACKed on the server.
     pub(super) async fn take_initial_messages_with_replayed(
         &self,
+    ) -> Result<(bool, BTreeSet<PublicKey>, bool), String> {
+        self.take_initial_messages_inner(None).await
+    }
+
+    async fn take_initial_messages_inner(
+        &self,
+        mut cancel: Option<(&mut futures_channel::oneshot::Receiver<()>, &mut bool)>,
     ) -> Result<(bool, BTreeSet<PublicKey>, bool), String> {
         let vgen = self.vault_gen();
         let mut any_progress = false;
@@ -1325,13 +1347,31 @@ impl<V: VaultStore> Engine<V> {
         // Serialize inbox `list`/`process`/`ack` pagination without holding `self.inner` across
         // network RTTs so concurrent callers cannot race on already-ACKed last-resort-prekey
         // requests and resurrect a deleted chat request.
-        let inbox_guard = self.inbox_lock.lock().await;
+        let inbox_guard = if let Some((rx, settled)) = cancel.as_mut() {
+            let lock_fut = self.inbox_lock.lock();
+            futures_util::pin_mut!(lock_fut);
+            match futures_util::future::select(lock_fut, &mut **rx).await {
+                futures_util::future::Either::Left((guard, _)) => guard,
+                futures_util::future::Either::Right(_) => {
+                    **settled = true;
+                    return Ok((false, BTreeSet::new(), false));
+                }
+            }
+        } else {
+            self.inbox_lock.lock().await
+        };
         if !self.is_live(vgen) {
             return Ok((false, BTreeSet::new(), false));
         }
         for _ in 0..MAX_INBOX_PAGES {
             if !self.is_live(vgen) {
                 return Ok((false, BTreeSet::new(), false));
+            }
+            if let Some((rx, settled)) = cancel.as_mut()
+                && !matches!(rx.try_recv(), Ok(None))
+            {
+                **settled = true;
+                break;
             }
             {
                 let mut guard = self.lock_inner().await;
@@ -1351,6 +1391,12 @@ impl<V: VaultStore> Engine<V> {
             self.ack_pending_inbox_v2(vgen).await?;
             if !self.is_live(vgen) {
                 return Ok((false, BTreeSet::new(), false));
+            }
+            if let Some((rx, settled)) = cancel.as_mut()
+                && !matches!(rx.try_recv(), Ok(None))
+            {
+                **settled = true;
+                break;
             }
             let (server, list_req, cursor_before_list) = {
                 let mut guard = self.lock_inner().await;
@@ -1380,10 +1426,25 @@ impl<V: VaultStore> Engine<V> {
             // returned rows `listed = 1`, so any concurrent/subsequent publish must not evict
             // `oldest_evictable_signed_prekey` until this drain completes cleanly.
             self.inbox_drained_clean.set(false);
-            let raw_inbox: session::Result<_> = Fetch::client(&server)
-                .list_initial_messages(list_req)
-                .await
-                .map_err(session::Error::from);
+            let raw_inbox: session::Result<_> = if let Some((rx, settled)) = cancel.as_mut() {
+                let client = Fetch::client(&server);
+                let list_fut = client.list_initial_messages(list_req);
+                futures_util::pin_mut!(list_fut);
+                match futures_util::future::select(list_fut, &mut **rx).await {
+                    futures_util::future::Either::Left((res, _)) => {
+                        res.map_err(session::Error::from)
+                    }
+                    futures_util::future::Either::Right(_) => {
+                        **settled = true;
+                        break;
+                    }
+                }
+            } else {
+                Fetch::client(&server)
+                    .list_initial_messages(list_req)
+                    .await
+                    .map_err(session::Error::from)
+            };
             if !self.is_live(vgen) {
                 return Ok((false, BTreeSet::new(), false));
             }

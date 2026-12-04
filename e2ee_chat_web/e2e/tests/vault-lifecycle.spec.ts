@@ -1,6 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
 import {
-  LEGACY_ROLLBACK_ANCHOR_KEY,
   ROLLBACK_ANCHOR_KEY,
   TEST_PASSPHRASE,
   createVault,
@@ -348,9 +347,9 @@ test.describe('vault lifecycle', () => {
     page,
   }) => {
     // Load a static same-origin asset first so zero app IndexedDB handles are open while seeding
-    // a real legacy v2 IndexedDB database with an absurd Argon2 memory header (u32::MAX) + v1 anchor.
+    // an incompatible v2 IndexedDB database with an absurd Argon2 memory header (u32::MAX) + v3 anchor.
     await page.goto('/media-worker.js');
-    await page.evaluate(async (legacyAnchorKey) => {
+    await page.evaluate(async (anchorKey) => {
       await new Promise<void>((resolve, reject) => {
         const del = indexedDB.deleteDatabase('e2ee-chat');
         del.onerror = () => reject(del.error);
@@ -390,8 +389,8 @@ test.describe('vault lifecycle', () => {
           };
         };
       });
-      localStorage.setItem(legacyAnchorKey, `v1:1:5:${'ab'.repeat(32)}`);
-    }, LEGACY_ROLLBACK_ANCHOR_KEY);
+      localStorage.setItem(anchorKey, `v3:5:${'ab'.repeat(32)}`);
+    }, ROLLBACK_ANCHOR_KEY);
 
     await page.goto('/');
     const dialog = page.locator('dialog.modal');
@@ -399,7 +398,7 @@ test.describe('vault lifecycle', () => {
     await expect(dialog).toContainText('format version 2');
     await expect(dialog.locator('#password')).toHaveCount(0);
 
-    // 1st click arms ConfirmGuard without deleting legacy vault or anchor yet.
+    // 1st click arms ConfirmGuard without deleting the vault or v3 anchor yet.
     const resetBtn = dialog.getByRole('button', { name: 'Reset vault and start over', exact: true });
     await resetBtn.click();
     const confirmBtn = dialog.getByRole('button', {
@@ -407,19 +406,19 @@ test.describe('vault lifecycle', () => {
       exact: true,
     });
     await expect(confirmBtn).toBeVisible();
-    const legacyStillThere = await page.evaluate(
+    const anchorStillThere = await page.evaluate(
       (k) => localStorage.getItem(k),
-      LEGACY_ROLLBACK_ANCHOR_KEY,
+      ROLLBACK_ANCHOR_KEY,
     );
-    expect(legacyStillThere).not.toBeNull();
+    expect(anchorStillThere).not.toBeNull();
 
-    // 2nd click destroys IDB + legacy & v3 anchors and returns cleanly to CreateVault.
+    // 2nd click destroys IDB + v3 rollback anchor and returns cleanly to CreateVault.
     await confirmBtn.click();
     await expect(dialog.getByRole('heading', { name: 'Create your vault' })).toBeVisible();
-    const legacyAfter = await page.evaluate(
+    const anchorAfter = await page.evaluate(
       (k) => localStorage.getItem(k),
-      LEGACY_ROLLBACK_ANCHOR_KEY,
+      ROLLBACK_ANCHOR_KEY,
     );
-    expect(legacyAfter).toBeNull();
+    expect(anchorAfter).toBeNull();
   });
 });
