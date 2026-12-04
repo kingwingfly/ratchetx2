@@ -45,14 +45,92 @@ pub(crate) const MESSAGE_KEY_DOMAIN: &[u8] = b"ratchetx2.v3/mk\0";
 /// Domain separator for advancing a symmetric chain key via `HMAC-SHA512`.
 pub(crate) const CHAIN_KEY_DOMAIN: &[u8] = b"ratchetx2.v3/ck\0";
 
-/// 32-byte root key (`RK`).
-pub type RootKey = [u8; KEY_LENGTH];
-/// 32-byte symmetric chain key (`CK`).
-pub type ChainKey = [u8; KEY_LENGTH];
-/// 32-byte header encryption key (`HK` / `NHK`).
-pub type HeaderKey = [u8; KEY_LENGTH];
-/// 32-byte per-message encryption key (`MK`).
-pub type MessageKey = [u8; KEY_LENGTH];
+macro_rules! symmetric_key {
+    ($(#[$doc:meta])* $name:ident) => {
+        $(#[$doc])*
+        #[derive(Zeroize)]
+        pub struct $name(Zeroizing<[u8; KEY_LENGTH]>);
+
+        impl $name {
+            /// Borrow the secret bytes for a cryptographic operation.
+            pub fn as_bytes(&self) -> &[u8; KEY_LENGTH] { &self.0 }
+        }
+
+        impl From<[u8; KEY_LENGTH]> for $name {
+            fn from(bytes: [u8; KEY_LENGTH]) -> Self { Self(Zeroizing::new(bytes)) }
+        }
+
+        impl ZeroizeOnDrop for $name {}
+
+        impl fmt::Debug for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.debug_struct(stringify!($name)).finish_non_exhaustive()
+            }
+        }
+
+        impl ConstantTimeEq for $name {
+            fn ct_eq(&self, rhs: &Self) -> subtle::Choice { self.0.ct_eq(&rhs.0[..]) }
+        }
+
+        impl PartialEq for $name {
+            fn eq(&self, rhs: &Self) -> bool { self.ct_eq(rhs).into() }
+        }
+
+        impl Eq for $name {}
+
+        #[cfg(feature = "serde")]
+        impl serde::Serialize for $name {
+            fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                // Preserve the original fixed-width array encoding, including in postcard.
+                self.as_bytes().serialize(s)
+            }
+        }
+
+        #[cfg(feature = "serde")]
+        impl<'de> serde::Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                serde_helpers::deserialize_symmetric_key(d).map(Self)
+            }
+        }
+    };
+}
+
+symmetric_key!(
+    /// 32-byte root key (`RK`).
+    ///
+    /// ```compile_fail,E0277
+    /// fn require_copy<T: Copy>() {}
+    /// require_copy::<ratchetx2::RootKey>();
+    /// ```
+    RootKey
+);
+symmetric_key!(
+    /// 32-byte symmetric chain key (`CK`).
+    ///
+    /// ```compile_fail,E0277
+    /// fn require_copy<T: Copy>() {}
+    /// require_copy::<ratchetx2::ChainKey>();
+    /// ```
+    ChainKey
+);
+symmetric_key!(
+    /// 32-byte header encryption key (`HK` / `NHK`).
+    ///
+    /// ```compile_fail,E0277
+    /// fn require_copy<T: Copy>() {}
+    /// require_copy::<ratchetx2::HeaderKey>();
+    /// ```
+    HeaderKey
+);
+symmetric_key!(
+    /// 32-byte per-message encryption key (`MK`).
+    ///
+    /// ```compile_fail,E0277
+    /// fn require_copy<T: Copy>() {}
+    /// require_copy::<ratchetx2::MessageKey>();
+    /// ```
+    MessageKey
+);
 /// 16-byte deterministic `ML-KEM-1024` encapsulation key identifier.
 pub type EkId = [u8; EK_ID_LENGTH];
 /// 16-byte deterministic ratchet turn epoch identifier.
@@ -109,12 +187,8 @@ pub(crate) fn root_step_kdf(
     ss_kem: &[u8; KEM_SHARED_SECRET_LENGTH],
     target_ek_id: &EkId,
     sender_ek_id: &EkId,
-) -> (
-    Zeroizing<RootKey>,
-    Zeroizing<ChainKey>,
-    Zeroizing<HeaderKey>,
-) {
-    let (mut prk, hkdf) = Hkdf::<Sha512>::extract(Some(rk.as_slice()), ss_kem.as_slice());
+) -> (RootKey, ChainKey, HeaderKey) {
+    let (mut prk, hkdf) = Hkdf::<Sha512>::extract(Some(rk.as_bytes()), ss_kem.as_slice());
     prk.zeroize();
 
     let mut okm = Zeroizing::new([0u8; KEY_LENGTH * 3]);
@@ -134,16 +208,16 @@ pub(crate) fn root_step_kdf(
     rk_next.copy_from_slice(&okm[0..KEY_LENGTH]);
     ck_next.copy_from_slice(&okm[KEY_LENGTH..KEY_LENGTH * 2]);
     nhk_next.copy_from_slice(&okm[KEY_LENGTH * 2..KEY_LENGTH * 3]);
-    (rk_next, ck_next, nhk_next)
+    (RootKey(rk_next), ChainKey(ck_next), HeaderKey(nhk_next))
 }
 
 /// Symmetric chain step using `HMAC-SHA512`:
 /// - `MK = HMAC-SHA512(ck, b"ratchetx2.v3/mk\0")[..32]`
 /// - `CK_next = HMAC-SHA512(ck, b"ratchetx2.v3/ck\0")[..32]`
-pub(crate) fn chain_step_kdf(ck: &ChainKey) -> (Zeroizing<MessageKey>, Zeroizing<ChainKey>) {
-    let mk = hmac_sha512_trunc32(ck, MESSAGE_KEY_DOMAIN);
-    let ck_next = hmac_sha512_trunc32(ck, CHAIN_KEY_DOMAIN);
-    (mk, ck_next)
+pub(crate) fn chain_step_kdf(ck: &ChainKey) -> (MessageKey, ChainKey) {
+    let mk = hmac_sha512_trunc32(ck.as_bytes(), MESSAGE_KEY_DOMAIN);
+    let ck_next = hmac_sha512_trunc32(ck.as_bytes(), CHAIN_KEY_DOMAIN);
+    (MessageKey(mk), ChainKey(ck_next))
 }
 
 fn hmac_sha512_trunc32(key: &[u8; KEY_LENGTH], data: &[u8]) -> Zeroizing<[u8; KEY_LENGTH]> {
@@ -347,6 +421,31 @@ pub(crate) mod serde_helpers {
     use super::{
         Digest512, KEM_EK_LENGTH, KEM_SEED_LENGTH, KemEncapsulationKey, KemSeed, SHA512_LENGTH,
     };
+
+    pub(super) fn deserialize_symmetric_key<'de, D: serde::Deserializer<'de>>(
+        d: D,
+    ) -> Result<Zeroizing<[u8; 32]>, D::Error> {
+        struct KeyVisitor;
+        impl<'de> serde::de::Visitor<'de> for KeyVisitor {
+            type Value = Zeroizing<[u8; 32]>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a 32-byte key")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut out = Zeroizing::new([0; 32]);
+                for (i, byte) in out.iter_mut().enumerate() {
+                    *byte = seq
+                        .next_element()?
+                        .ok_or_else(|| serde::de::Error::invalid_length(i, &self))?;
+                }
+                Ok(out)
+            }
+        }
+        d.deserialize_tuple(32, KeyVisitor)
+    }
 
     impl serde::Serialize for KemEncapsulationKey {
         fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -583,6 +682,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn symmetric_keys_redact_debug_and_wipe_on_drop() {
+        fn check(key: impl fmt::Debug + ZeroizeOnDrop) {
+            let debug = format!("{key:?}");
+            assert!(debug.ends_with("{ .. }"), "{debug}");
+        }
+        check(RootKey::from([173; 32]));
+        check(ChainKey::from([173; 32]));
+        check(HeaderKey::from([173; 32]));
+        check(MessageKey::from([173; 32]));
+    }
+
+    #[test]
     fn ek_id_epoch_id_and_kdf_kats() {
         let seed = KemSeed::from_bytes([0x42u8; KEM_SEED_LENGTH]);
         let ek = seed.encapsulation_key();
@@ -627,10 +738,10 @@ mod tests {
         info.extend_from_slice(&sender_id);
         let mut okm = [0u8; 96];
         hkdf.expand(&info, &mut okm).unwrap();
-        let (rk_next, ck_next, nhk_next) = root_step_kdf(&rk, &ss, &target_id, &sender_id);
-        assert_eq!(*rk_next, okm[0..32]);
-        assert_eq!(*ck_next, okm[32..64]);
-        assert_eq!(*nhk_next, okm[64..96]);
+        let (rk_next, ck_next, nhk_next) = root_step_kdf(&rk.into(), &ss, &target_id, &sender_id);
+        assert_eq!(*rk_next.as_bytes(), okm[0..32]);
+        assert_eq!(*ck_next.as_bytes(), okm[32..64]);
+        assert_eq!(*nhk_next.as_bytes(), okm[64..96]);
 
         // 5. chain_step_kdf KAT: HMAC-SHA512 domain-separated MK & CK_next
         let ck = [0x77u8; KEY_LENGTH];
@@ -640,10 +751,10 @@ mod tests {
         let mut mac_ck = Hmac::<Sha512>::new_from_slice(&ck).unwrap();
         mac_ck.update(b"ratchetx2.v3/ck\0");
         let expected_ck: [u8; 32] = mac_ck.finalize().into_bytes()[..32].try_into().unwrap();
-        let (mk, ck_next) = chain_step_kdf(&ck);
-        assert_eq!(*mk, expected_mk);
-        assert_eq!(*ck_next, expected_ck);
-        assert_ne!(*mk, *ck_next);
+        let (mk, ck_next) = chain_step_kdf(&ck.into());
+        assert_eq!(*mk.as_bytes(), expected_mk);
+        assert_eq!(*ck_next.as_bytes(), expected_ck);
+        assert_ne!(mk.as_bytes(), ck_next.as_bytes());
     }
 
     #[test]

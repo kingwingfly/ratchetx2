@@ -1138,13 +1138,14 @@ async fn begin_accept_initial_rejects_manifest_digest_spk_id_mismatch() {
         .initiate(&cert_a, &op_sk, &bob.root_pk(), AUDIENCE, b"cross-spk")
         .unwrap();
     let mut party = Party::init_initiator(
-        &init.agreement.rk_0,
-        &init.agreement.ck_a1,
-        &init.agreement.hk_a1,
-        &init.agreement.nhk_b1,
+        (*init.agreement.rk_0).into(),
+        (*init.agreement.ck_a1).into(),
+        (*init.agreement.hk_a1).into(),
+        (*init.agreement.nhk_b1).into(),
         KemSeed::from_bytes(*init.local_dk_a1_seed),
         init.agreement.associated_data,
-    );
+    )
+    .unwrap();
     let inner_bytes = init.inner_payload.encode().unwrap();
     let first_message = party.encrypt(&inner_bytes).unwrap();
     let mut wire = InitialMessageV3::new(&init.message, first_message);

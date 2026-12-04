@@ -7,7 +7,10 @@ A [`Party`](party::Party) encrypts and decrypts messages, manages bounded skippe
 and distinguishes duplicate from evicted messages. It performs no I/O; how
 [`EncryptedMessage`](proto::EncryptedMessage)s travel is up to the caller.
 
-The wire format is defined in `proto/party.proto` (package `party.v3`).
+The wire format is defined in `proto/party.proto` (package `party.v3`). Encrypted headers are
+limited to 8 KiB, session associated data to 4 KiB, and standalone protobuf state to 256 KiB.
+When streaming JSON, apply the transport's message size limit to the input reader.
+Serde JSON borrows raw header tokens from slice inputs and buffers them for reader inputs.
 
 # Features
 
@@ -36,8 +39,8 @@ let ad = [0xAA; 128]; // account_id_A[32] || account_id_B[32] || TH_pre[64]
 let dk_a1 = KemSeed::generate();
 let ek_a1 = dk_a1.encapsulation_key();
 
-let mut alice = Party::init_initiator(&rk_0, &ck_a1, &hk_a1, &nhk_b1, dk_a1, ad);
-let mut bob = Party::init_responder(&rk_0, &ck_a1, &hk_a1, &nhk_b1, &ek_a1, ad).unwrap();
+let mut alice = Party::init_initiator(rk_0.into(), ck_a1.into(), hk_a1.into(), nhk_b1.into(), dk_a1, ad).unwrap();
+let mut bob = Party::init_responder(rk_0.into(), ck_a1.into(), hk_a1.into(), nhk_b1.into(), &ek_a1, ad).unwrap();
 
 let msg = alice.encrypt(b"hello post-quantum world").unwrap();
 assert_eq!(bob.decrypt(&msg).unwrap(), b"hello post-quantum world");

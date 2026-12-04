@@ -956,13 +956,13 @@ impl<H> Client<H> {
         )?;
 
         let mut party = Party::init_initiator(
-            &init.agreement.rk_0,
-            &init.agreement.ck_a1,
-            &init.agreement.hk_a1,
-            &init.agreement.nhk_b1,
+            (*init.agreement.rk_0).into(),
+            (*init.agreement.ck_a1).into(),
+            (*init.agreement.hk_a1).into(),
+            (*init.agreement.nhk_b1).into(),
             KemSeed::from_bytes(*init.local_dk_a1_seed),
             init.agreement.associated_data,
-        );
+        )?;
 
         let inner_bytes = Zeroizing::new(init.inner_payload.encode()?);
         let first_message = party.encrypt(&inner_bytes)?;
@@ -1077,10 +1077,10 @@ impl<H> Client<H> {
         )?;
 
         let mut party = Party::init_responder(
-            &provisional.agreement.rk_0,
-            &provisional.agreement.ck_a1,
-            &provisional.agreement.hk_a1,
-            &provisional.agreement.nhk_b1,
+            (*provisional.agreement.rk_0).into(),
+            (*provisional.agreement.ck_a1).into(),
+            (*provisional.agreement.hk_a1).into(),
+            (*provisional.agreement.nhk_b1).into(),
             provisional.peer_ek_a1.as_slice(),
             provisional.agreement.associated_data,
         )

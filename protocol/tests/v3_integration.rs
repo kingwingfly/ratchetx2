@@ -1031,13 +1031,14 @@ async fn real_x3dh_initial_delivery_byte_budgeted_listing_and_cert_by_reference(
             )
             .unwrap();
         let mut alice_party = Party::init_initiator(
-            &init.agreement.rk_0,
-            &init.agreement.ck_a1,
-            &init.agreement.hk_a1,
-            &init.agreement.nhk_b1,
+            (*init.agreement.rk_0).into(),
+            (*init.agreement.ck_a1).into(),
+            (*init.agreement.hk_a1).into(),
+            (*init.agreement.nhk_b1).into(),
             (*init.local_dk_a1_seed).into(),
             init.agreement.associated_data,
-        );
+        )
+        .unwrap();
         let first_msg = alice_party
             .encrypt(&init.inner_payload.encode().unwrap())
             .unwrap();
@@ -1127,10 +1128,10 @@ async fn real_x3dh_initial_delivery_byte_budgeted_listing_and_cert_by_reference(
         .accept_provisional(&bob.root_sk.public_key(), SERVER_ID, &x3dh_init)
         .unwrap();
     let mut bob_party = Party::init_responder(
-        &prov.agreement.rk_0,
-        &prov.agreement.ck_a1,
-        &prov.agreement.hk_a1,
-        &prov.agreement.nhk_b1,
+        (*prov.agreement.rk_0).into(),
+        (*prov.agreement.ck_a1).into(),
+        (*prov.agreement.hk_a1).into(),
+        (*prov.agreement.nhk_b1).into(),
         prov.peer_ek_a1.as_slice(),
         prov.agreement.associated_data,
     )

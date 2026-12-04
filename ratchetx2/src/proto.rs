@@ -6,12 +6,89 @@
 //! they are zeroized on drop, and their [`Debug`](fmt::Debug) shows no secret material.
 
 use core::fmt;
+use zeroize::Zeroize;
 
 use crate::error::MalformedState;
 
-include!(concat!(env!("OUT_DIR"), "/ratchetx2.v3.rs"));
+mod fields {
+    include!(concat!(env!("OUT_DIR"), "/ratchetx2.v3.rs"));
+}
 
-impl fmt::Debug for Ratchet {
+pub(crate) use fields::Ratchet as RatchetFields;
+pub use fields::{PeerEncapsulationKey, ReceivingChain, RetainedDkSeed, SendingChain};
+
+/// Ratchet state with a bounded top-level protobuf decoder.
+pub type Ratchet = BoundedState<fields::Ratchet>;
+
+/// Maximum encoded size of a standalone ratchet or party state.
+pub const MAX_STATE_BYTES: usize = 256 * 1024;
+
+/// A generated persistence message with a byte budget at its protobuf decode entry points.
+#[derive(Clone, Default, Debug, PartialEq, Eq, zeroize::Zeroize)]
+pub struct BoundedState<M>(M);
+
+impl<M> BoundedState<M> {
+    /// Wrap generated state fields.
+    pub fn new(fields: M) -> Self {
+        Self(fields)
+    }
+}
+
+impl<M: zeroize::ZeroizeOnDrop> zeroize::ZeroizeOnDrop for BoundedState<M> {}
+
+impl<M> core::ops::Deref for BoundedState<M> {
+    type Target = M;
+    fn deref(&self) -> &M {
+        &self.0
+    }
+}
+
+impl<M> core::ops::DerefMut for BoundedState<M> {
+    fn deref_mut(&mut self) -> &mut M {
+        &mut self.0
+    }
+}
+
+// prost 0.14 exposes this constructor for custom Message implementations.
+#[allow(deprecated)]
+impl<M: prost::Message> prost::Message for BoundedState<M> {
+    fn encode_raw(&self, buf: &mut impl prost::bytes::BufMut) {
+        self.0.encode_raw(buf);
+    }
+    fn encoded_len(&self) -> usize {
+        self.0.encoded_len()
+    }
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+    fn merge_field(
+        &mut self,
+        tag: u32,
+        wire_type: prost::encoding::WireType,
+        buf: &mut impl prost::bytes::Buf,
+        ctx: prost::encoding::DecodeContext,
+    ) -> Result<(), prost::DecodeError> {
+        self.0.merge_field(tag, wire_type, buf, ctx)
+    }
+    fn merge(&mut self, buf: impl prost::bytes::Buf) -> Result<(), prost::DecodeError> {
+        if buf.remaining() > MAX_STATE_BYTES {
+            return Err(prost::DecodeError::new("encoded state exceeds 256 KiB"));
+        }
+        self.0.merge(buf)
+    }
+    fn merge_length_delimited(
+        &mut self,
+        mut buf: impl prost::bytes::Buf,
+    ) -> Result<(), prost::DecodeError> {
+        let len = prost::decode_length_delimiter(&mut buf)?;
+        if len > buf.remaining() {
+            return Err(prost::DecodeError::new("truncated state"));
+        }
+        self.merge(buf.take(len))
+    }
+}
+
+impl fmt::Debug for fields::Ratchet {
     /// Shows metadata only, never keys or seeds.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Ratchet")

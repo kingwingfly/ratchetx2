@@ -22,6 +22,6 @@ pub use key::{
     KemSeed, KemSharedSecret, MessageKey, RootKey, ek_id, epoch_id, initial_epoch_id,
 };
 pub use ratchet::{
-    MAX_RETAINED_DK_SEEDS, PendingReceive, PendingSend, Ratchet, RatchetHeader, ReceiveCommit,
-    SendStep, SkippedChainKeys,
+    MAX_RECENT_PEER_EK_IDS, MAX_RETAINED_DK_SEEDS, MAX_SKIP, PendingReceive, PendingSend, Ratchet,
+    RatchetHeader, ReceiveCommit, SendStep, SkipLimit, SkippedChainKeys,
 };

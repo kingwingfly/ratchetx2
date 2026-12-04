@@ -14,10 +14,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut protos = vec!["proto/party.proto"];
     let mut includes = vec!["proto"];
     let mut config = prost_build::Config::new();
+    // EncryptedMessage enforces the encrypted-header budget in prost::Message::merge_field.
+    config.extern_path(".party.v3.EncryptedMessage", "crate::EncryptedMessage");
     config.bytes(WIRE);
     // The party's state has its own validated serde impl, on `Party`.
     for message in WIRE {
-        config.type_attribute(message, SERDE);
+        config.type_attribute(message, SERDE).type_attribute(
+            message,
+            r#"#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]"#,
+        );
     }
     if cfg!(feature = "prost") {
         protos.push("proto/party_state.proto");

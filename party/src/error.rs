@@ -82,6 +82,9 @@ pub enum ErrorKind {
     /// The peer's `ML-KEM-1024` encapsulation key is invalid.
     #[error("invalid public key")]
     InvalidPublicKey,
+    /// Session associated data exceeds the 4 KiB limit.
+    #[error("session associated data exceeds 4 KiB")]
+    AssociatedDataTooLong,
     /// Another cryptographic operation failed.
     #[error("crypto error")]
     Crypto,

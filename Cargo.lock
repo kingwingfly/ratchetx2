@@ -3271,6 +3271,7 @@ dependencies = [
  "getrandom",
  "hkdf",
  "hmac",
+ "party",
  "postcard",
  "prost",
  "prost-build",

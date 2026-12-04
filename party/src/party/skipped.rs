@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 use ratchetx2::{EpochId, HeaderKey, MessageKey, SkippedChainKeys};
 use subtle::ConstantTimeEq;
-use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use super::{MAX_SKIP, MAX_SKIPPED_CHAINS};
 #[cfg(any(feature = "serde", feature = "prost"))]
@@ -244,7 +244,7 @@ where
 
 #[cfg(feature = "serde")]
 #[derive(serde::Deserialize)]
-#[serde(rename = "EvictedSet")]
+#[serde(rename = "EvictedSet", deny_unknown_fields)]
 struct EvictedSetUnchecked {
     #[serde(deserialize_with = "deserialize_bounded_vec::<_, _, MAX_EVICTED_RANGES>")]
     ranges: Vec<(u32, u32)>,
@@ -272,14 +272,6 @@ fn deserialize_unique_message_keys<'de, D>(
 where
     D: serde::Deserializer<'de>,
 {
-    struct KeyMapGuard(BTreeMap<u32, MessageKey>);
-    impl Drop for KeyMapGuard {
-        fn drop(&mut self) {
-            for key in self.0.values_mut() {
-                key.zeroize();
-            }
-        }
-    }
     struct UniqueKeysVisitor;
     impl<'de> serde::de::Visitor<'de> for UniqueKeysVisitor {
         type Value = BTreeMap<u32, MessageKey>;
@@ -292,32 +284,29 @@ where
         where
             A: serde::de::MapAccess<'de>,
         {
-            let mut guard = KeyMapGuard(BTreeMap::new());
+            let mut keys = BTreeMap::new();
             while let Some((number, value)) = map.next_entry::<u32, MessageKey>()? {
-                let mut value = Zeroizing::new(value);
                 if number == u32::MAX {
-                    value.zeroize();
                     return Err(serde::de::Error::custom("invalid skipped message number"));
                 }
-                if guard.0.len() >= MAX_SKIP as usize {
-                    value.zeroize();
+                if keys.len() >= MAX_SKIP as usize {
                     return Err(serde::de::Error::custom("too many skipped message keys"));
                 }
-                if guard.0.contains_key(&number) {
-                    value.zeroize();
+                if keys.contains_key(&number) {
                     return Err(serde::de::Error::custom("duplicate skipped message number"));
                 }
-                guard.0.insert(number, *value);
+                keys.insert(number, value);
             }
-            Ok(core::mem::take(&mut guard.0))
+            Ok(keys)
         }
     }
     deserializer.deserialize_map(UniqueKeysVisitor)
 }
 
 /// The message keys skipped in one of the peer's receiving epochs.
-#[cfg_attr(test, derive(Clone, PartialEq, Eq))]
+#[cfg_attr(test, derive(PartialEq, Eq))]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
 pub(super) struct SkippedChain {
     epoch_id: EpochId,
     header_key: HeaderKey,
@@ -369,19 +358,11 @@ impl ZeroizeOnDrop for SkippedChain {}
 impl SkippedChain {
     /// Build a skipped chain entry from a [`SkippedChainKeys`] batch produced by `ratchetx2`.
     pub(super) fn from_batch(batch: SkippedChainKeys) -> Self {
-        let epoch_id = batch.epoch_id();
-        let header_key = *batch.header_key();
-        let mut keys: BTreeMap<u32, MessageKey> = BTreeMap::new();
-        for (num, mk) in batch.into_keys() {
-            if let Some(existing) = keys.get_mut(&num) {
-                existing.zeroize();
-            }
-            keys.insert(num, *mk);
-        }
+        let (epoch_id, header_key, keys) = batch.into_parts();
         Self {
             epoch_id,
             header_key,
-            keys,
+            keys: keys.into_iter().collect(),
             age: 0,
             evicted: EvictedSet::default(),
         }
@@ -399,7 +380,7 @@ impl SkippedChain {
 /// The skipped message keys of the peer's last [`MAX_SKIPPED_CHAINS`] epochs, at most
 /// [`MAX_SKIP`] total keys, indexed by `(epoch_id, message_number)`.
 #[derive(Default)]
-#[cfg_attr(test, derive(Debug, Clone, PartialEq, Eq))]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 #[cfg_attr(
     feature = "serde",
     derive(serde::Serialize, serde::Deserialize),
@@ -448,16 +429,12 @@ impl SkippedKeys {
     }
 
     /// Look up the skipped message key for `(epoch_id, message_number)`.
-    pub(super) fn get(
-        &self,
-        epoch_id: &EpochId,
-        message_number: u32,
-    ) -> Option<Zeroizing<MessageKey>> {
+    pub(super) fn get(&self, epoch_id: &EpochId, message_number: u32) -> Option<&MessageKey> {
         let chain = self
             .chains
             .iter()
             .find(|chain| bool::from(chain.epoch_id.ct_eq(epoch_id)))?;
-        chain.keys.get(&message_number).copied().map(Zeroizing::new)
+        chain.keys.get(&message_number)
     }
 
     /// Whether `(epoch_id, message_number)` was previously evicted.
@@ -530,12 +507,7 @@ impl SkippedKeys {
                 .find(|kept| bool::from(kept.epoch_id.ct_eq(&chain.epoch_id)))
             {
                 Some(kept) => {
-                    for (&num, &key) in &chain.keys {
-                        if let Some(existing) = kept.keys.get_mut(&num) {
-                            existing.zeroize();
-                        }
-                        kept.keys.insert(num, key);
-                    }
+                    kept.keys.append(&mut chain.keys);
                     kept.evicted.merge_from(&chain.evicted);
                     chain.zeroize();
                 }
@@ -643,7 +615,7 @@ impl Extend<SkippedChain> for SkippedKeys {
 
 #[cfg(feature = "serde")]
 #[derive(serde::Deserialize)]
-#[serde(rename = "SkippedKeys")]
+#[serde(rename = "SkippedKeys", deny_unknown_fields)]
 struct SkippedKeysUnchecked {
     #[serde(deserialize_with = "deserialize_bounded_vecdeque::<_, _, MAX_SKIPPED_CHAINS>")]
     chains: VecDeque<SkippedChain>,
@@ -685,7 +657,7 @@ mod state {
     use std::collections::{BTreeMap, VecDeque};
 
     use ratchetx2::{EPOCH_ID_LENGTH, KEY_LENGTH};
-    use zeroize::{Zeroize, Zeroizing};
+    use zeroize::Zeroize;
 
     use super::{EvictedSet, MAX_EVICTED_RANGES, SkippedChain, SkippedKeys};
     use crate::{
@@ -729,13 +701,13 @@ mod state {
                     let (evicted, evicted_below) = chain.evicted.to_proto();
                     proto::SkippedChain {
                         epoch_id: chain.epoch_id.to_vec(),
-                        header_key: chain.header_key.to_vec(),
+                        header_key: chain.header_key.as_bytes().to_vec(),
                         message_keys: chain
                             .keys
                             .iter()
                             .map(|(&message_number, message_key)| proto::MessageKey {
                                 message_number,
-                                key: message_key.to_vec(),
+                                key: message_key.as_bytes().to_vec(),
                             })
                             .collect(),
                         age: chain.age,
@@ -773,7 +745,7 @@ mod state {
             for chain in chains {
                 let mut decoded_chain = SkippedChain {
                     epoch_id: fixed::<EPOCH_ID_LENGTH>(&chain.epoch_id)?,
-                    header_key: *Zeroizing::new(fixed::<KEY_LENGTH>(&chain.header_key)?),
+                    header_key: fixed::<KEY_LENGTH>(&chain.header_key)?.into(),
                     keys: BTreeMap::new(),
                     age: chain.age,
                     evicted: EvictedSet::from_proto(&chain.evicted, chain.evicted_below)?,
@@ -782,10 +754,10 @@ mod state {
                     if message_key.message_number == u32::MAX {
                         return Err(ErrorKind::MalformedState.into());
                     }
-                    let next_key = Zeroizing::new(fixed::<KEY_LENGTH>(&message_key.key)?);
+                    let next_key = fixed::<KEY_LENGTH>(&message_key.key)?.into();
                     if let Some(mut duplicate) = decoded_chain
                         .keys
-                        .insert(message_key.message_number, *next_key)
+                        .insert(message_key.message_number, next_key)
                     {
                         duplicate.zeroize();
                         return Err(ErrorKind::MalformedState.into());

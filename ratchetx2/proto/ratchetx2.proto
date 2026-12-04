@@ -21,10 +21,12 @@ message Ratchet {
   // 32-byte header key used to open the peer's next turn's headers (present iff
   // `pending_kem_step` is false).
   bytes next_header_key_recv = 6;
-  // Peer's unseen ML-KEM-1024 encapsulation key (present iff `pending_kem_step` is true).
+  // Peer's currently queued ML-KEM-1024 encapsulation key (present iff `pending_kem_step` is true).
   PeerEncapsulationKey peer_ek = 7;
   // Bounded list (at most 4) of retained local ML-KEM-1024 decapsulation seeds, oldest first.
   repeated RetainedDkSeed retained_dk_seeds = 8;
+  // Up to 32 concatenated 16-byte peer EK IDs, oldest first. Absent in older v3 snapshots.
+  optional bytes recent_peer_ek_ids = 9;
 }
 
 // State of the active sending turn.

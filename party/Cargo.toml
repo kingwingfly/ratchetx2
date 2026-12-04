@@ -17,6 +17,7 @@ hkdf.workspace = true
 hmac.workspace = true
 prost.workspace = true
 serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true, features = ["raw_value"] }
 sha2.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
@@ -27,6 +28,8 @@ prost-build.workspace = true
 protox = { workspace = true, optional = true }
 
 [dev-dependencies]
+# Compare complete serialized state before and after a failed receive.
+party = { path = ".", default-features = false, features = ["serde"] }
 postcard.workspace = true
 serde_json.workspace = true
 
@@ -35,6 +38,6 @@ default = ["protox"]
 # Compile the .proto files with protox, so protoc is not needed.
 protox = ["dep:protox"]
 # Derive serde on message types and serialize a `Party` (with its keys) between runs.
-serde = ["dep:serde", "bytes/serde", "ratchetx2/serde"]
+serde = ["dep:serde", "dep:serde_json", "bytes/serde", "ratchetx2/serde"]
 # The party's state as protobuf messages too, from proto/party_state.proto.
 prost = ["ratchetx2/prost"]
