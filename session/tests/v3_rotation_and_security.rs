@@ -1108,6 +1108,7 @@ async fn fetch_and_verify_sender_cert_runs_cheap_checks_before_slh_dsa_and_propa
     assert_eq!(verified.updated_pin().highest_cert_seq, 2);
 }
 
+#[cfg(feature = "prost")]
 #[tokio::test]
 async fn begin_accept_initial_rejects_manifest_digest_spk_id_mismatch() {
     use party::Party;
