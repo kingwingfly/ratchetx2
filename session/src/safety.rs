@@ -1,29 +1,31 @@
-//! Safety numbers, as Signal computes them (its numeric fingerprint, version 1).
+//! Pure-PQC v3 out-of-band safety numbers (60-digit numeric fingerprint).
 //!
-//! Each side's half comes from its own identity key alone, made slow to compute, so a
-//! man-in-the-middle must find a key whose half matches each real key's, rather than any pair of
-//! keys whose numbers happen to match.
+//! Each side's 30-digit half is derived independently from its full 64-byte `SLH-DSA-SHA2-256f`
+//! [`RootPublicKey`] via 5,200 rounds of `SHA-512`, then concatenated in lexicographical order so
+//! both peers display the exact same 60 digits if and only if each holds the other's real root
+//! public key.
 
+use pq_identity::{ROOT_PUBLIC_KEY_LENGTH, RootPublicKey};
 use sha2::{Digest, Sha512};
-use x3dh::PublicKey;
 
-/// Rounds of SHA-512 per half, as Signal's.
+/// Rounds of SHA-512 per half, matching Signal's stretching cost.
 const ITERATIONS: usize = 5200;
-/// The fingerprint version, Signal's first.
-const VERSION: [u8; 2] = [0, 0];
-/// The type byte Signal puts before a Curve25519 public key.
-const DJB_TYPE: u8 = 0x05;
-/// What stands in for Signal's stable identifier, its phone number or account ID: here the identity
-/// key is the account, so it only sets these numbers apart from other apps'.
-const STABLE_ID: &[u8] = b"e2ee-chat";
+/// Fingerprint version (`0x00, 0x03`) for Pure-PQC v3 (`SLH-DSA-SHA2-256f` root keys).
+const VERSION: [u8; 2] = [0, 3];
+/// Key-type tag byte for 64-byte `SLH-DSA-SHA2-256f` root public keys.
+const SLH_DSA_256F_TYPE: u8 = 0x03;
+/// Application domain identifier separating these numbers from other apps.
+const STABLE_ID: &[u8] = b"ratchetx2.safety.v3";
 
-/// The safety number of the session between `me` and `peer`: 60 digits, the same on both sides
-/// only if each has the other's real identity key. Compare it out of band, e.g. in person.
-pub fn safety_number(me: &PublicKey, peer: &PublicKey) -> String {
+/// The safety number of the session between `me` and `peer`: 60 decimal digits, identical on both
+/// sides if and only if each holds the other's real 64-byte `SLH-DSA-SHA2-256f` [`RootPublicKey`].
+/// Compare it out of band, e.g. in person.
+#[must_use]
+pub fn safety_number(me: &RootPublicKey, peer: &RootPublicKey) -> String {
     join(half(me, STABLE_ID), half(peer, STABLE_ID))
 }
 
-/// Both halves, the smaller first, so that both sides show the same.
+/// Both halves, the smaller first, so that both sides show the same string.
 fn join(mine: String, theirs: String) -> String {
     if mine < theirs {
         mine + &theirs
@@ -33,10 +35,10 @@ fn join(mine: String, theirs: String) -> String {
 }
 
 /// The 30 digits of `key`, owned by `stable_id`: six groups of five, each from five bytes of its
-/// iterated hash.
-fn half(key: &PublicKey, stable_id: &[u8]) -> String {
-    let mut serialized = [DJB_TYPE; 1 + size_of::<PublicKey>()];
-    serialized[1..].copy_from_slice(key);
+/// iterated `SHA-512` hash.
+fn half(key: &RootPublicKey, stable_id: &[u8]) -> String {
+    let mut serialized = [SLH_DSA_256F_TYPE; 1 + ROOT_PUBLIC_KEY_LENGTH];
+    serialized[1..].copy_from_slice(key.as_bytes());
     let mut hash = Sha512::new()
         .chain_update(VERSION)
         .chain_update(serialized)
@@ -64,24 +66,29 @@ fn half(key: &PublicKey, stable_id: &[u8]) -> String {
 mod test {
     use super::*;
 
-    /// Signal's test vector, from libsignal's `fingerprint.rs`.
     #[test]
-    fn matches_signal() {
-        let alice: PublicKey = *b"\x06\x86\x3b\xc6\x6d\x02\xb4\x0d\x27\xb8\xd4\x9c\xa7\xc0\x9e\x92\
-            \x39\x23\x6f\x9d\x7d\x25\xd6\xfc\xca\x5c\xe1\x3c\x70\x64\xd8\x68";
-        let bob: PublicKey = *b"\xf7\x81\xb6\xfb\x32\xfe\xd9\xba\x1c\xf2\xde\x97\x8d\x4d\x5d\xa2\
-            \x8d\xc3\x40\x46\xae\x81\x44\x02\xb5\xc0\xdb\xd9\x6f\xda\x90\x7b";
-        assert_eq!(
-            join(half(&alice, b"+14152222222"), half(&bob, b"+14153333333")),
-            "300354477692869396892869876765458257569162576843440918079131"
-        );
-    }
+    fn both_sides_show_the_same_and_commit_all_64_bytes() {
+        let alice = RootPublicKey::from_bytes([1u8; ROOT_PUBLIC_KEY_LENGTH]);
+        let bob = RootPublicKey::from_bytes([2u8; ROOT_PUBLIC_KEY_LENGTH]);
+        let sn_ab = safety_number(&alice, &bob);
+        let sn_ba = safety_number(&bob, &alice);
+        assert_eq!(sn_ab, sn_ba);
+        assert_eq!(sn_ab.len(), 60);
+        assert!(sn_ab.bytes().all(|b| b.is_ascii_digit()));
 
-    #[test]
-    fn both_sides_show_the_same() {
-        let (alice, bob) = ([1; 32], [2; 32]);
-        assert_eq!(safety_number(&alice, &bob), safety_number(&bob, &alice));
-        assert_eq!(safety_number(&alice, &bob).len(), 60);
-        assert_ne!(safety_number(&alice, &bob), safety_number(&alice, &[3; 32]));
+        // Flipping a bit in the first half or the second half of the 64-byte root key changes it.
+        let mut bob_flip_lo = bob.to_bytes();
+        bob_flip_lo[0] ^= 1;
+        assert_ne!(
+            sn_ab,
+            safety_number(&alice, &RootPublicKey::from_bytes(bob_flip_lo))
+        );
+
+        let mut bob_flip_hi = bob.to_bytes();
+        bob_flip_hi[63] ^= 1;
+        assert_ne!(
+            sn_ab,
+            safety_number(&alice, &RootPublicKey::from_bytes(bob_flip_hi))
+        );
     }
 }

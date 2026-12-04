@@ -1,7 +1,7 @@
-//! Error types.
+//! Error types for Pure-PQC v3 client session operations.
 //!
 //! Like [`std::io::Error`]: an [`Error`] has an [`ErrorKind`] to match on, and carries the
-//! underlying error, from the lower crates, as its [`source`](std::error::Error::source).
+//! underlying error from the lower crates as its [`source`](std::error::Error::source).
 use std::error::Error as StdError;
 
 /// The error type of this crate.
@@ -12,12 +12,10 @@ pub struct Error {
     source: Option<Box<dyn StdError + Send + Sync>>,
     server_refusal: bool,
     connect_error: bool,
-    server_pq_disabled_approval: bool,
-    signed_pq_off_manifest: Option<(u64, [u8; 32])>,
 }
 
 impl Error {
-    /// New an error of `kind`, caused by `source`.
+    /// Create an error of `kind`, caused by `source`.
     pub fn new(kind: ErrorKind, source: impl Into<Box<dyn StdError + Send + Sync>>) -> Self {
         Self {
             source: Some(source.into()),
@@ -25,46 +23,13 @@ impl Error {
         }
     }
 
-    /// Construct [`ErrorKind::ClassicalApprovalRequired`] specifically because the server reported
-    /// PQ disabled rather than because the peer's signed manifest disabled PQ (`R14-P2-8`).
-    pub(crate) fn server_pq_disabled_approval() -> Self {
-        Self {
-            server_pq_disabled_approval: true,
-            ..ErrorKind::ClassicalApprovalRequired.into()
-        }
-    }
-
-    /// Construct [`ErrorKind::ClassicalApprovalRequired`] carrying the peer's verified newer
-    /// signed PQ-OFF manifest `(manifest_seq, manifest_digest)` so callers can persist the
-    /// verified capability downgrade transition before requesting explicit user consent
-    /// (`R19-P1-1`).
-    pub(crate) fn signed_pq_off_approval(manifest_seq: u64, manifest_digest: [u8; 32]) -> Self {
-        Self {
-            signed_pq_off_manifest: Some((manifest_seq, manifest_digest)),
-            ..ErrorKind::ClassicalApprovalRequired.into()
-        }
-    }
-
-    /// Whether this [`ErrorKind::ClassicalApprovalRequired`] error resulted from the server
-    /// reporting PQ disabled (as opposed to the peer's signed manifest disabling PQ).
-    pub fn is_server_pq_disabled_approval(&self) -> bool {
-        self.server_pq_disabled_approval
-    }
-
-    /// The verified signed PQ-OFF manifest `(manifest_seq, manifest_digest)` carried by a
-    /// [`ErrorKind::ClassicalApprovalRequired`] error, if the peer published a valid signed OFF
-    /// manifest (`R19-P1-1`).
-    pub fn signed_pq_off_manifest(&self) -> Option<(u64, [u8; 32])> {
-        self.signed_pq_off_manifest
-    }
-
     /// The kind of this error.
     pub fn kind(&self) -> ErrorKind {
         self.kind
     }
 
-    /// Whether the server definitively refused the request. Only this outcome permits
-    /// rolling back private prekeys prepared for publication.
+    /// Whether the server definitively refused the request. Only this outcome permits rolling
+    /// back private prekeys or staged certificates prepared for publication.
     pub fn is_server_refusal(&self) -> bool {
         self.server_refusal
     }
@@ -75,9 +40,8 @@ impl Error {
         self.connect_error
     }
 
-    /// Whether this error originated from [`x3dh::ErrorKind::Replayed`] (the initial message's
-    /// ephemeral key was already confirmed in a retained local prekey generation, e.g. on
-    /// post-persist/pre-ack crash replay).
+    /// Whether this error originated from [`x3dh::ErrorKind::Replayed`] (the SPK-only initial
+    /// message's `SHA-512(ct_spk)` was already confirmed in a retained local prekey generation).
     pub fn is_replayed(&self) -> bool {
         self.source
             .as_deref()
@@ -93,6 +57,34 @@ impl Error {
             .as_deref()
             .and_then(|src| src.downcast_ref::<protocol::Error>())
             .is_some_and(|err| err.kind() == protocol::ErrorKind::Malformed)
+    }
+
+    /// Whether the client's active delegation certificate must be renewed (published with a
+    /// fresh `cert_seq`) before signed calls or new initial messages can succeed.
+    pub fn needs_cert_renewal(&self) -> bool {
+        matches!(
+            self.kind,
+            ErrorKind::CertExpired | ErrorKind::CertRenewalRequired
+        )
+    }
+
+    /// Whether a signed call failed because its `cert_seq` did not match the relay's active
+    /// certificate, so the client should reconcile via `GetManifestV3` and re-sign once with
+    /// its promoted active operational key.
+    pub fn needs_resign(&self) -> bool {
+        self.kind == ErrorKind::StaleCertSeq
+    }
+
+    /// Whether this error is a transient transport/server/clock failure during inbox processing
+    /// (meaning the inbox item MUST NOT be acknowledged/deleted yet and should be retried later).
+    pub fn is_transient_inbox_error(&self) -> bool {
+        matches!(
+            self.kind,
+            ErrorKind::Server
+                | ErrorKind::InvalidResponse
+                | ErrorKind::SignInRequired
+                | ErrorKind::ClockSkew
+        )
     }
 
     pub(crate) fn from_protocol_with_kind(kind: ErrorKind, error: protocol::Error) -> Self {
@@ -111,8 +103,6 @@ impl From<ErrorKind> for Error {
             source: None,
             server_refusal: false,
             connect_error: false,
-            server_pq_disabled_approval: false,
-            signed_pq_off_manifest: None,
         }
     }
 }
@@ -124,9 +114,13 @@ impl From<protocol::Error> for Error {
             Kind::InvalidResponse => ErrorKind::InvalidResponse,
             Kind::NotFound => ErrorKind::NotFound,
             Kind::LimitExceeded => ErrorKind::LimitExceeded,
+            Kind::MailboxFull => ErrorKind::MailboxFull,
             Kind::SignInRequired => ErrorKind::SignInRequired,
             Kind::WriteTokenRejected => ErrorKind::WriteTokenRejected,
             Kind::StaleVersion => ErrorKind::StaleVersion,
+            Kind::CertExpired => ErrorKind::CertExpired,
+            Kind::StaleCertSeq => ErrorKind::StaleCertSeq,
+            Kind::CertEquivocation => ErrorKind::CertEquivocation,
             Kind::Unimplemented => ErrorKind::Unimplemented,
             Kind::Malformed | Kind::InvalidSignature | Kind::StaleTimestamp => ErrorKind::Protocol,
             _ => ErrorKind::Server,
@@ -135,14 +129,41 @@ impl From<protocol::Error> for Error {
     }
 }
 
+impl From<pq_identity::Error> for Error {
+    fn from(error: pq_identity::Error) -> Self {
+        use pq_identity::Error as E;
+        let kind = match &error {
+            E::CertExpired | E::CertNotYetValid => ErrorKind::CertExpired,
+            E::CertRevoked => ErrorKind::CertRevoked,
+            E::CertSuperseded => ErrorKind::CertSuperseded,
+            E::CertRollback { .. } | E::CertEquivocation { .. } => ErrorKind::CertEquivocation,
+            E::RootKeyMismatch | E::AccountIdMismatch => ErrorKind::UnexpectedPeer,
+            E::Signature
+            | E::InvalidSignature
+            | E::InvalidRootPublicKey
+            | E::InvalidOpPublicKey
+            | E::InvalidKemPublicKey
+            | E::InvalidMerkleProof
+            | E::InvalidMerkleProofLength { .. }
+            | E::InvalidMerkleLeafIndex { .. }
+            | E::InvalidMerkleBatchSize(_)
+            | E::OpkIdMismatch => ErrorKind::InvalidKeys,
+            _ => ErrorKind::Protocol,
+        };
+        Self::new(kind, error)
+    }
+}
+
 impl From<x3dh::Error> for Error {
     fn from(error: x3dh::Error) -> Self {
         use x3dh::ErrorKind as Kind;
         let kind = match error.kind() {
-            Kind::InvalidPublicKey | Kind::InvalidSignature => ErrorKind::InvalidKeys,
+            Kind::InvalidPublicKey | Kind::InvalidSignature | Kind::InvalidMerkleProof => {
+                ErrorKind::InvalidKeys
+            }
             Kind::UnexpectedIdentity => ErrorKind::UnexpectedPeer,
             Kind::MalformedState => ErrorKind::MalformedState,
-            Kind::UnsupportedSuite => ErrorKind::UnsupportedSuite,
+            Kind::InvalidBatchSize | Kind::BatchLimitReached => ErrorKind::LimitExceeded,
             _ => ErrorKind::InvalidInitialMessage,
         };
         Self::new(kind, error)
@@ -153,10 +174,10 @@ impl From<party::error::Error> for Error {
     fn from(error: party::error::Error) -> Self {
         use party::error::ErrorKind as Kind;
         let kind = match error.kind() {
-            Kind::NoSendingChain => ErrorKind::NoSendingChain,
             Kind::Undecryptable => ErrorKind::Undecryptable,
             Kind::DuplicateMessage => ErrorKind::DuplicateMessage,
             Kind::EvictedMessage => ErrorKind::EvictedMessage,
+            Kind::InvalidPublicKey => ErrorKind::InvalidKeys,
             Kind::MalformedState => ErrorKind::MalformedState,
             _ => ErrorKind::InvalidMessage,
         };
@@ -180,41 +201,60 @@ pub enum ErrorKind {
     /// The client could not read or decode the server's response.
     #[error("invalid server response")]
     InvalidResponse,
-    /// Nobody published keys for this identity.
-    #[error("no keys published for this identity")]
+    /// Nobody published keys for this account, or an attachment is gone.
+    #[error("not found")]
     NotFound,
-    /// The peer's inbox is full, or a message or an attachment is too large.
+    /// The peer's inbox is full, or a message, carried initial, or attachment exceeds its limit.
     #[error("limit exceeded")]
     LimitExceeded,
-    /// The server stores this only for clients signed in to it, e.g. with its password: a pushed
-    /// message, or an attachment.
+    /// The recipient's mailbox backlog quota is temporarily full; callers should retry later.
+    #[error("recipient mailbox full")]
+    MailboxFull,
+    /// The server stores this only for clients signed in to it, e.g. with its password.
     #[error("sign-in required")]
     SignInRequired,
     /// The recipient's mailbox rejected the write token (not yet approved or revoked).
     #[error("write token rejected")]
     WriteTokenRejected,
-    /// A write-token registration's grant version does not exceed the peer's revoked version floor.
-    #[error("stale grant version")]
+    /// A grant version, manifest sequence, generation, or OPK batch ID is stale.
+    #[error("stale version")]
     StaleVersion,
-    /// The server rejected a request, or sent a malformed reply.
+    /// A delegation certificate has expired or is not yet valid.
+    #[error("delegation certificate expired")]
+    CertExpired,
+    /// A signed request used a `cert_seq` that does not match the relay's active certificate;
+    /// reconcile with `GetManifestV3` and re-sign once with the promoted active key.
+    #[error("stale certificate sequence")]
+    StaleCertSeq,
+    /// A delegation certificate rolled back `cert_seq` or equivocated at an equal `cert_seq`.
+    #[error("delegation certificate equivocation or rollback")]
+    CertEquivocation,
+    /// A peer's delegation certificate was revoked by compromise revocation (`cert_seq < revoked_before_seq`).
+    #[error("delegation certificate revoked")]
+    CertRevoked,
+    /// A peer's superseded delegation certificate was used after `superseded_at + clock_skew` or
+    /// is no longer retained on the relay.
+    #[error("delegation certificate superseded")]
+    CertSuperseded,
+    /// This client's active delegation certificate has fewer than 31 days of remaining runway;
+    /// renew it before originating a new `InitialMessageV3`.
+    #[error("delegation certificate renewal required before initiating")]
+    CertRenewalRequired,
+    /// The server rejected a request, or a local protocol precondition failed.
     #[error("protocol error")]
     Protocol,
-    /// The peer's keys are invalid, e.g. a prekey not signed by the peer's identity key.
+    /// The peer's keys, delegation certificate, signed prekey, or OPK Merkle proof is invalid.
     #[error("invalid keys")]
     InvalidKeys,
-    /// The initial message cannot be accepted: its first message does not decrypt, so it is not
-    /// from the peer it claims, or it was accepted already, or its prekeys are gone.
+    /// The initial message cannot be accepted: malformed, first message undecryptable, Stage-2
+    /// sender auth failed, replayed, or prekeys are gone.
     #[error("invalid initial message")]
     InvalidInitialMessage,
-    /// The initial message is not from the expected peer, or a session to
-    /// [keep](crate::Session::keep) is with another peer.
+    /// The initial message, certificate, or session does not belong to the expected peer.
     #[error("not the expected peer")]
     UnexpectedPeer,
-    /// Bob can only send after he has received Alice's first message.
-    #[error("no sending chain yet, wait for the peer's first message")]
-    NoSendingChain,
-    /// The session has none to send on, as the peers kept missing each other: start a new one,
-    /// see [`Session::needs_new_session`](crate::Session::needs_new_session).
+    /// The session has none to send on, as the peers kept missing each other or it was retired:
+    /// start a new one, see [`Session::needs_new_session`](crate::Session::needs_new_session).
     #[error("no session to send on, start a new one")]
     NoSession,
     /// A received message cannot be decrypted.
@@ -233,39 +273,26 @@ pub enum ErrorKind {
     /// A saved client or session state is malformed.
     #[error("malformed saved state")]
     MalformedState,
-    /// The server does not implement this v2 procedure.
+    /// The server does not implement this v3 procedure.
     #[error("procedure not implemented by server")]
     Unimplemented,
-    /// A peer-initiated session was rejected because its `session_seq` was stale (rollback).
+    /// A peer-initiated session was rejected because its `Hello.session_seq` was stale.
     #[error("stale peer-initiated session rejected")]
     StaleSession,
     /// An attachment chunk was requested to be encrypted again with different data or below the
     /// resumed sealed-chunk watermark, which would reuse an AES-GCM nonce.
     #[error("attachment chunk nonce reuse refused")]
     NonceReuse,
-    /// An argument to a local operation was out of range or malformed (e.g. out-of-range chunk
-    /// index, short non-last attachment chunk, or invalid cursor/grant version).
+    /// An argument to a local operation was out of range or malformed.
     #[error("invalid argument")]
     InvalidArgument,
-    /// Local policy requires post-quantum security (strict PQ mode), refusing classical fallback.
-    #[error("post-quantum security is required")]
-    PqRequired,
-    /// A post-quantum downgrade, manifest replay, audience mismatch, missing manifest, or prekey
-    /// stripping attack was detected.
-    #[error("post-quantum downgrade detected")]
+    /// A manifest rollback, equivocation, audience/server mismatch, or unknown manifest digest
+    /// was detected.
+    #[error("downgrade or manifest tampering detected")]
     DowngradeDetected,
-    /// A peer's signed capability manifest is cryptographically valid and not rolled back, but
-    /// its validity window has expired (or lies beyond clock skew), e.g. the peer has been
-    /// offline past its manifest TTL.
+    /// A peer's signed capability manifest has expired or lies outside clock skew.
     #[error("peer capability manifest has expired")]
     PeerManifestExpired,
-    /// Peer published a signed `OFF` manifest (or relay rolled back PQ while peer is unpinned)
-    /// while local PQ is enabled, and no classical exception has been approved yet.
-    #[error("classical fallback requires explicit user approval")]
-    ClassicalApprovalRequired,
-    /// No mutually supported post-quantum suite is available.
-    #[error("unsupported post-quantum suite")]
-    UnsupportedSuite,
     /// The local device clock is invalid or disagrees with the server clock by more than the
     /// trusted drift threshold ([`crate::DEFAULT_MAX_TRUSTED_DRIFT_MS`]).
     #[error("device clock disagrees with server clock")]

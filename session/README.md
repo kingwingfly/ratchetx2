@@ -1,35 +1,35 @@
-The E2EE chat's client flow: X3DH / PQXDH over the [handshake](../protocol) service (`handshake.v2`), then a double ratchet ([party](../party)) over the sealed-sender-lite unified mailbox service (`mailbox.v2`).
+The E2EE chat's Pure-PQC v3 client session engine: NIST Category-5 (`SLH-DSA-SHA2-256f` root + `ML-DSA-87` delegated operational key + `ML-KEM-1024` 1-RTT handshake with RFC 9162 Merkle OPK batches) over [`handshake.v3`](../protocol), then a Pure-PQC double ratchet ([`party`](../party)) over the sealed-sender-lite unified mailbox service (`mailbox.v3`). Zero elliptic-curve or RSA primitives.
 
-- [`Client`] is an identity on a handshake and mailbox relay. It publishes signed capability manifests and prekeys ([`Client::publish_v2`], [`Client::refill_prekeys_v2`]), starts sessions ([`Client::initiate_v2`] / [`Client::prepare_initiate_v2`] or lock-free [`claim_peer_bundle_v2`] + [`Client::finish_prepare_initiate_v2`]), cursor-paginates, synchronously accepts, and acknowledges initial messages ([`Client::list_initial_messages_v2`], [`Client::accept_listed_v2`], [`Client::accept_initial_v2`], [`Client::ack_initial_messages_v2`]), manages per-peer deniable write-token grants ([`Client::register_write_token_v2`], [`Client::revoke_write_token_v2`]), and reads/acknowledges the unified recipient mailbox ([`Client::fetch_mailbox_v2`], [`Client::commit_mailbox_page`], [`Client::ack_mailbox_v2`]).
-- [`Session`] is a conversation with one peer. It encrypts ([`Session::encrypt`], capturing the sealing session's deniable write token and carried initial message onto [`Sealed`]), pushes idempotently ([`Session::push_v2`]), exposes `inbound_token_hashes` for O(1) unified mailbox dispatch ([`Session::inbound_token_hashes`], [`Session::active_inbound_token_hash`]), and decrypts fetched envelopes synchronously ([`Session::decrypt_envelope`]).
+- [`Client`] is a Pure-PQC v3 identity on a handshake and mailbox relay. It manages two-tier `{active, pending}` [`DelegationCert`] rotation and prekey re-signing ([`Client::prepare_cert_rotation`], [`Client::stage_pending_cert`], [`Client::commit_pending_cert`], [`Client::reconcile_with_server`], [`Client::rotate_cert_with_root`]), publishes SPKs, RFC 9162 OPK batches, and signed `CapabilityManifestV3`s ([`Client::publish_v3`], [`Client::refill_prekeys_v3`]), starts sessions ([`Client::initiate_v3`] / [`Client::prepare_initiate_v3`] or lock-free [`claim_peer_bundle_v3`] + [`Client::finish_prepare_initiate_v3`]), runs the unified provisional receive path for standalone inbox and carried mailbox initials ([`Client::list_initial_messages_v3`], [`Client::accept_listed_v3`], [`Client::accept_initial_v3`], [`Client::accept_carried_initial_v3`], [`Client::ack_initial_messages_v3`]), manages directional write-token grants ([`Client::register_write_token_v3`], [`Client::revoke_write_token_v3`]), reads/acknowledges the unified recipient mailbox ([`Client::fetch_mailbox_v3`], [`Client::commit_mailbox_page`], [`Client::ack_mailbox_v3`]), and builds `notify.v3` WebSocket subscriptions ([`Client::subscription_for_audience`]).
+- [`Session`] is a conversation with one peer. It encrypts ([`Session::encrypt`], enforcing `MAX_INLINE_MESSAGE_SIZE` and carried-initial bounds BEFORE advancing the ratchet and capturing the directional write token + carried `InitialMessageV3` onto [`Sealed`]), pushes idempotently ([`Session::push_v3`]), exposes `inbound_token_hashes` for O(1) unified mailbox dispatch ([`Session::inbound_token_hashes`], [`Session::active_inbound_token_hash`]), and decrypts fetched envelopes synchronously ([`Session::decrypt_envelope`]).
 
-Both take any client of the [protocol](../protocol) traits, so the same flow runs over Connect, in-process, or a transport of your own. Each session derives directional deniable 32-byte write tokens from its X3DH/PQXDH shared secret (`HKDF-SHA256(None, SK, "session.v2/write-token\0" || sender || recipient)`); the recipient registers `SHA-256(t_{peer->me})` under an opaque `peer_slot_id` ([`Client::peer_slot_id`]) so the relay remains blind to the sender while enforcing human-approved bulk delivery. Signed v2 requests (`PublishV2`, `RefillPrekeys`, `ListInitialMessages`, `AckInitialMessages`, `FetchSigned`, `AckMessages`, `RegisterWriteToken`, `RevokeWriteToken`) and audience- and nonce-bound notification subscriptions ([`Client::subscription_for_audience`]) are bound to the relay's canonical audience and signed with the server's clock, a [`ServerClock`] that the transport keeps to the server's time from its responses, e.g. their `Date` ([`Client::with_clock`]), as a device's clock may be off. An attachment's upload starts unsigned, with SHA-256 of its delete token, which [`attachment::delete_token`] derives from its key, so that either peer can delete it with [`attachment::delete`], at any time. Alice's initial message carries the session's first message, so Bob can write back as soon as he accepts it.
+Both take any client of the [`protocol`] traits, so the same flow runs over Connect, in-process, or a transport of your own. Each session derives directional 32-byte write tokens (`wt_a_to_b`, `wt_b_to_a`) from its `HKDF-SHA512` master secret; the recipient registers `SHA-512("mailbox.v3/write-token\0" || token)` under a rotation-invariant `peer_slot_id` ([`Client::peer_slot_id`]) derived from a private `peer_slot_key` so the relay remains blind to the sender while enforcing human-approved bulk delivery. Signed v3 RPCs (`PublishV3`, `RefillPrekeysV3`, `ListInitialMessagesV3`, `AckInitialMessagesV3`, `FetchSignedV3`, `AckMessagesV3`, `RegisterWriteTokenV3`, `RevokeWriteTokenV3`) are bound to the relay's canonical audience and signed with `ML-DSA-87` (`active_op_key`) using the [`ServerClock`] kept to the server's time ([`Client::with_clock`]). Notification subscriptions use a private per-account `notify_key` (`HMAC-SHA512`) refreshed on each cert rotation.
 
-Anyone can send an initial message claiming to be anyone, but only the real sender can have encrypted its first message, as X3DH/PQXDH's keys take the sender's identity key: [`Client::accept_initial_v2`] fails unless it decrypts, and then uses up nothing, so a forged initial message changes nothing. Nothing is signed in the handshake itself, so neither peer can prove to others that they talked.
+Alice's `InitialMessageV3` carries her `ML-KEM-1024` ciphertexts, `TH_full`-authenticated `InitialInnerPayload` (encrypted as Turn-1 message #0), and `cert_seq_a` (no 50 KB inline cert). Bob processes both standalone inbox initials and mailbox-carried initials through a single unified provisional path (`begin_accept_initial_v3` -> `fetch_and_verify_sender_cert_v3` -> `commit_accept_initial_v3`), verifying all 6 §5.2 checks — including `SLH-DSA-SHA2-256f` cert validity, `revoked_before_seq`, `superseded_at` grace cutoff, anti-rollback/anti-equivocation pinning, and `ML-DSA-87` signature over `TH_full` — strictly BEFORE consuming any OPK, inserting an SPK-only replay entry, or advancing pins.
 
-When a known peer starts a new session, or this client does, [`Session::keep`] keeps the old one with it (along with its `inbound_token_hash` for O(1) routing), only to decrypt the messages sent on it: as in Signal's session management (Tahini), an earlier session never becomes the one sent on again, so whoever stole its keys cannot draw the chat back to it once the ratchet has locked them out. Of two sessions the peers start at once, both pick the PQ one or the one with the higher ID. If the peers still miss each other, e.g. as an initial message was lost, the session is retired after a few turns, and the next message goes on a new one ([`Session::needs_new_session`], [`Client::start_again_v2`]); so does it when the client [retires](Session::retire) it, e.g. as the peer deleted the chat. Until the peer answers a session this client started, each [`Sealed`] message captures its initial message at seal time, as Signal's clients do, which the peer accepts from the envelope if the one in its inbox was lost. [`DecryptedMessage::earlier`] tells a message that came on an earlier session, e.g. one the peer sent before deleting the chat and starting it again.
+When a known peer starts a new session, or this client does, [`Session::keep`] keeps the old one with it (along with its `inbound_token_hash` for O(1) routing), only to decrypt messages sent on it: an earlier session never becomes the active sending session again. Of two sessions started simultaneously, both peers deterministically select the one with the lexicographically higher 32-byte `handshake_id`. If the peers keep missing each other, the active session is retired after [`MAX_DIRECTION_CHANGES`] turns ([`Session::needs_new_session`], [`Client::start_again_v3`]); so does it when explicitly retired ([`Session::retire`]). Until the peer answers a session this client started, each [`Sealed`] message carries its `InitialMessageV3`, which the peer accepts via the same provisional path if the inbox copy was lost and deduplicates via `SHA-512`. [`DecryptedMessage::earlier`] flags messages decrypted on an earlier session.
 
-Files too large for a message go as attachments ([`attachment`]): [`Client::start_upload`] starts one under a new key, its chunks are encrypted and uploaded, and a message carries the attachment's ID and key, so that its recipients download and decrypt the chunks.
+Files too large for an inline message go as attachments ([`attachment`]): [`Client::start_upload`] starts an `attachment.v1` upload under a new key with a `SHA-256` delete hash derived by [`attachment::delete_token`], chunks are encrypted and uploaded, and either peer can download, decrypt, or delete via [`attachment::delete`].
 
-To check that nobody swapped an identity key between two peers, e.g. a server in the middle, they compare their [`safety_number`] out of band: 60 digits, computed as Signal's are, the same on both sides only if each has the other's real key.
+To verify out of band that no relay swapped a peer's 64-byte `SLH-DSA-SHA2-256f` root public key, peers compare their 60-digit [`safety_number`].
 
-To keep them between runs, save their states ([`Client::state`], [`Session::state`]) and restore them with [`Client::restore`] and [`Session::restore`]. Use the `prost` feature for the portable, versioned protobuf persistence format (or `serde`), as the features below enable. They hold private keys, so keep them secret, e.g. encrypted.
+To persist between runs, save [`Client::state`] and [`Session::state`] and restore with [`Client::restore`] and [`Session::restore`]. Use the `prost` feature for the portable `session.v3` protobuf format (or `serde`); all state structs enforce strict invariants on restore (`AD == 128 B` role-ordered validation, bounded collections), redact secrets in `Debug`, and zeroize on drop.
 
 # Features
 
-- **protox** (default): compile the `.proto` files with [protox](https://crates.io/crates/protox); without it, `protoc` must be installed.
-- **prost**: portable, versioned protobuf persistence format for [`ClientState`] and [`SessionState`], defined in `proto/session.proto` (package `session.v1`), in the `proto` module; they are zeroized on drop.
+- **protox** (default): compile `.proto` files with [protox](https://crates.io/crates/protox); without it, `protoc` must be installed.
+- **prost**: portable, versioned protobuf persistence format for [`ClientState`] and [`SessionState`], defined in `proto/session.proto` (package `session.v3`), in the `proto` module; zeroized on drop.
 - **serde**: serialize [`ClientState`] and [`SessionState`].
 - **connect**: Connect clients over any HTTP client, in `protocol::connect`.
 
-On `wasm32-unknown-unknown`, enable getrandom's `wasm_js` feature in the final application.
+On `wasm32-unknown-unknown`, enable `getrandom`'s `wasm_js` feature (or custom backend) in the final application.
 
 # Example
 
 Over Connect, with the `connect` feature:
 
 ```rust,no_run
-use session::{AcceptedInitial, Client, PeerPqState};
+use session::Client;
 use session::protocol::connect::{ConnectClient, Post};
 
 /// Posts the calls with the HTTP client of your choice, e.g. reqwest, or `fetch` in a browser.
@@ -39,7 +39,7 @@ struct Http;
 impl Post for Http {
     async fn post(&self, path: &str, body: Vec<u8>) -> session::protocol::Result<(u16, Vec<u8>)> {
         // POST `body` to the server's address and `path`, e.g.
-        // https://chat.example.com/mailbox.v2.MailboxService/PushV2, with the headers
+        // https://chat.example.com/mailbox.v3.MailboxService/PushV3, with the headers
         // `Content-Type: application/proto` and `Connect-Protocol-Version: 1`, and return the
         // response's status and body.
 #       unimplemented!()
@@ -49,50 +49,41 @@ impl Post for Http {
 # async fn run() -> session::Result<()> {
 let audience = "chat.example.com";
 let server = ConnectClient::new(Http);
-let mut alice = Client::new(server.clone());
-let mut bob = Client::new(server.clone());
+let (mut alice, _alice_root) = Client::generate(server.clone())?;
+let (mut bob, _bob_root) = Client::generate(server.clone())?;
 
-// Both publish v2 prekeys and signed capability manifests; Alice initiates and pre-registers
-// Bob's reply write token on her relay.
-alice.publish_v2(audience, 10, 10).await?;
-bob.publish_v2(audience, 10, 10).await?;
+// Both publish v3 prekeys (SPK + RFC 9162 OPK batch) and signed CapabilityManifestV3;
+// Alice initiates and pre-registers Bob's reply write token on her relay.
+alice.publish_v3(audience, 16).await?;
+bob.publish_v3(audience, 16).await?;
 let mut alice_session = alice
-    .initiate_v2(
-        audience,
-        &bob.identity_key(),
-        &PeerPqState::default(),
-        b"Hi Bob",
-        server.clone(),
-    )
+    .initiate_v3(audience, &bob.root_pk(), b"Hi Bob", server.clone())
     .await?;
 let alice_ver = alice.allocate_grant_version()?;
 alice
-    .register_write_token_v2(
+    .register_write_token_v3(
         &server,
         audience,
-        &bob.identity_key(),
+        &bob.account_id(),
         &alice_session.active_inbound_token_hash().unwrap(),
         alice_ver,
         true,
     )
     .await?;
 
-// Bob lists and synchronously accepts pending initial messages, persists, acks the inbox,
-// and approves Alice by registering her write token on his relay.
-let listed = bob.list_initial_messages_v2(audience, 0, 10).await?;
-let batch = bob.accept_listed_v2(&listed, server.clone(), |_| PeerPqState::default());
-bob.ack_initial_messages_v2(audience, batch.ack_ids).await?;
-let (_, AcceptedInitial::Accepted { session: mut bob_session, first_message: hi, .. }) =
-    batch.outcomes.into_iter().next().expect("initial message")
-else {
-    unreachable!()
-};
-println!("{}", String::from_utf8_lossy(&hi));
+// Bob lists and accepts pending initial messages via the unified provisional receive path,
+// persists, acks the inbox, and approves Alice by registering her write token on his relay.
+let listed = bob.list_initial_messages_v3(audience, 0, 0).await?;
+let batch = bob.accept_listed_v3(audience, &listed, server.clone()).await;
+bob.ack_initial_messages_v3(audience, batch.ack_ids).await?;
+let accepted = batch.accepted.into_iter().next().expect("initial message");
+let mut bob_session = accepted.session;
+println!("{}", String::from_utf8_lossy(&accepted.first_message));
 let bob_ver = bob.allocate_grant_version()?;
-bob.register_write_token_v2(
+bob.register_write_token_v3(
     &server,
     audience,
-    &alice.identity_key(),
+    &alice.account_id(),
     &bob_session.active_inbound_token_hash().unwrap(),
     bob_ver,
     true,
@@ -101,18 +92,18 @@ bob.register_write_token_v2(
 
 // Alice pushes a sealed message; Bob fetches his unified mailbox, decrypts, commits, and ACKs.
 let question = alice_session.encrypt(b"How are you?")?;
-alice_session.push_v2(&question).await?;
-let page = bob.fetch_mailbox_v2(&server, audience, 100).await?;
+alice_session.push_v3(&question).await?;
+let page = bob.fetch_mailbox_v3(&server, audience, 100, 0).await?;
 for env in &page.messages {
     let decrypted = bob_session.decrypt_envelope(env.message.as_ref().unwrap())?;
     println!("{}", String::from_utf8_lossy(&decrypted.content));
 }
 if let Some(last) = page.last_sequence() {
     bob.commit_mailbox_page(last, last)?;
-    bob.ack_mailbox_v2(&server, audience).await?;
+    bob.ack_mailbox_v3(&server, audience).await?;
 }
 let reply = bob_session.encrypt(b"Hi Alice")?;
-bob_session.push_v2(&reply).await?;
+bob_session.push_v3(&reply).await?;
 # Ok(())
 # }
 ```

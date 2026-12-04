@@ -8,68 +8,106 @@
 pub mod attachment;
 mod clock;
 pub mod error;
-pub mod pq;
 #[cfg(feature = "prost")]
 pub mod proto;
+pub mod rotation;
 mod safety;
+#[cfg(feature = "serde")]
+mod serde_helpers;
+pub mod v3;
 
+use core::fmt;
 use core::mem;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
-use bon::Builder;
 use bytes::Bytes;
 pub use clock::{DEFAULT_MAX_TRUSTED_DRIFT_MS, ServerClock};
 pub use error::{Error, ErrorKind, Result};
-use hkdf::Hkdf;
 use hmac::{Hmac, KeyInit, Mac};
 use party::{EncryptedMessage, Party};
-pub use pq::*;
+pub use pq_identity::{
+    self, AccountId, CERT_BODY_DIGEST_LENGTH, CERT_BODY_LENGTH, CERT_DIGEST_LENGTH,
+    CERT_RENEWAL_AGE_MS, DEFAULT_CERT_TTL_MS, DelegationCert, DelegationCertBody,
+    MIN_INITIAL_RUNWAY_MS, OpPublicKey, OpSecretKey, PEER_SLOT_KEY_LENGTH, ROOT_PUBLIC_KEY_LENGTH,
+    RootPublicKey, RootSecretKey, RootSignature, derive_peer_slot_key,
+};
 use prost::Message as _;
-pub use protocol;
+pub use protocol::{self, NormalizedAudience, normalize_audience};
 use protocol::{
+    MAX_SAFE_INTEGER,
     attachment::{LocalAttachments, StartUploadRequest},
     content::{Content, Hello, Kind as ContentKind},
-    mailbox_v2::{
-        CLIENT_MESSAGE_ID_LENGTH, PEER_SLOT_ID_LENGTH, PushV2Request, WRITE_TOKEN_HASH_LENGTH,
+    handshake_v3::{InitialMessageV3, NOTIFY_KEY_LENGTH, SendInitialV3Request},
+    limits::{MAX_HEADER_SIZE, MAX_INITIAL_MESSAGE_SIZE, MAX_INLINE_MESSAGE_SIZE},
+    mailbox_v3::{
+        CLIENT_MESSAGE_ID_LENGTH, PEER_SLOT_ID_LENGTH, PushV3Request, WRITE_TOKEN_HASH_LENGTH,
         WRITE_TOKEN_LENGTH, decode_carried_initial,
     },
-    notify::SubscribeRequest,
+    notify_v3::SubscribeRequest,
 };
+pub use rotation::*;
 pub use safety::safety_number;
-use sha2::{Digest, Sha256};
-use x3dh::LocalPrekeys;
-pub use x3dh::{PqPrekeyId, PqSuite, PublicKey};
-use xeddsa::XEdDSAPrivateKey;
-#[cfg(any(feature = "prost", feature = "serde"))]
-use xeddsa::XEdDSAPublicKey;
-use zeroize::Zeroizing;
+use sha2::{Digest, Sha512};
+use subtle::ConstantTimeEq;
+pub use v3::*;
+pub use x3dh::{HANDSHAKE_ID_LENGTH, LocalPrekeys, MANIFEST_DIGEST_LENGTH, PrekeyId};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+/// Default validity lifetime for a signed `CapabilityManifestV3`: 30 days in milliseconds.
+pub const DEFAULT_MANIFEST_TTL_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 
 /// Request at most the default mailbox fetch limit per page when `limit == 0`.
 pub(crate) const MAX_RECEIVE_PAGE: u32 = 100;
 
-/// Maximum number of rolling non-preserved locally signed `CapabilityManifest` digests retained in
-/// `ClientState`.
+/// Maximum number of rolling non-preserved locally signed `CapabilityManifestV3` digests retained
+/// in [`ClientState`].
 pub const MAX_RECENT_MANIFEST_DIGESTS: usize = 16;
 
-/// Hard upper bound on `recent_manifest_digests` including digests explicitly preserved for
-/// deferred unsupported-suite initial messages (16 rolling + up to 128 deferred-initial pins).
-/// Maximum manifest digests retained by a client across scheduled rotations (16 rolling
-/// non-preserved slots + up to 128 preserved deferred-initial digests).
+/// Hard upper bound on `recent_manifest_digests` retained in steady state.
 pub const MAX_RETAINED_MANIFEST_DIGESTS: usize = 144;
-/// Maximum manifest digests stored transiently while a publish is in flight
-/// (`MAX_RETAINED_MANIFEST_DIGESTS` + 1 pending digest awaiting relay confirmation) so an
-/// in-flight publish never evicts a digest still referenced by delayed PQ greetings before commit.
+
+/// Maximum manifest digests stored transiently while a publish is in flight.
 pub const MAX_STORED_MANIFEST_DIGESTS: usize = MAX_RETAINED_MANIFEST_DIGESTS + 1;
+
+/// Maximum unconfirmed staged digests bound to still-retained SPKs kept past
+/// [`MAX_RECENT_MANIFEST_DIGESTS`].
+const MAX_UNCONFIRMED_RETAINED_SPK_DIGESTS: usize = 4;
 
 /// Maximum pending write-token registrations retained per session (matches relay per-peer grant
 /// cap).
 pub const MAX_PENDING_REGISTER_GRANTS: usize = 4;
 
-/// Domain-separation prefix for opaque per-peer mailbox slot IDs (`HMAC-SHA256`).
-const PEER_SLOT_DOMAIN: &[u8] = b"session.v2/peer-slot\0";
+/// Maximum per-peer certificate pins retained in [`ClientState`].
+pub const MAX_PEER_PINS: usize = 4_096;
 
-/// Domain-separation prefix for directional deniable write-capability tokens (`HKDF-SHA256`).
-const WRITE_TOKEN_INFO_PREFIX: &[u8] = b"session.v2/write-token\0";
+/// Maximum committed inbound `InitialMessageV3::carried_digest` entries retained for deduplicating
+/// carried mailbox initials and post-persist/pre-ack inbox crash replays.
+pub const MAX_PROCESSED_INITIAL_DIGESTS: usize = 256;
+
+/// Number of earlier sessions with a peer that a [`Session`] keeps, only to decrypt messages sent
+/// on them; see [`Session::keep`].
+pub const KEPT_SESSIONS: usize = 3;
+
+/// How many times the peers may turn between one sending on its active session and the other's
+/// message decrypting only on an earlier one before the active session is retired.
+pub const MAX_DIRECTION_CHANGES: u32 = 5;
+
+/// Domain-separation prefix for opaque per-peer mailbox slot IDs (`HMAC-SHA512`).
+const PEER_SLOT_DOMAIN: &[u8] = b"session.v3/peer-slot\0";
+
+/// Domain-separation prefix for deterministic 16-byte `PushV3` client idempotency IDs (`SHA-512`).
+const CLIENT_MESSAGE_ID_DOMAIN: &[u8] = b"session.v3/client-message-id\0";
+
+/// Framing overhead added by `party::Party::encrypt`: `nonce[32] + GCM tag[16] + HMAC-SHA512[64]`.
+const PARTY_AEAD_OVERHEAD: usize = 32 + 16 + 64;
+
+/// Saved FIFO slot, digest, and optional `(spk_id, confirmed)` binding evicted while staging a
+/// manifest digest so rollback restores exact prior state.
+pub(crate) type EvictedManifestDigest = (
+    usize,
+    [u8; MANIFEST_DIGEST_LENGTH],
+    Option<(PrekeyId, bool)>,
+);
 
 /// Lock-free attachment upload initiation (equivalent to [`Client::start_upload`] without
 /// borrowing [`Client`]).
@@ -100,7 +138,7 @@ pub async fn start_upload_with(
 pub(crate) fn zeroize_bytes(bytes: &mut Bytes) {
     let owned = mem::take(bytes);
     if let Ok(mut buf) = owned.try_into_mut() {
-        zeroize::Zeroize::zeroize(buf.as_mut());
+        Zeroize::zeroize(buf.as_mut());
     }
 }
 
@@ -117,28 +155,301 @@ pub(crate) fn checked_initial_hello(content: &[u8]) -> Result<Option<Hello>> {
     let hello = extract_hello(content);
     if hello
         .as_ref()
-        .is_some_and(|h| h.session_seq > protocol::MAX_SAFE_INTEGER)
+        .is_some_and(|h| h.session_seq > MAX_SAFE_INTEGER)
     {
         return Err(ErrorKind::InvalidInitialMessage.into());
     }
     Ok(hello)
 }
 
-/// Number of earlier sessions with its peer that a [`Session`] keeps, only to decrypt the
-/// messages sent on them; see [`Session::keep`].
-pub const KEPT_SESSIONS: usize = 3;
+/// Generate a fresh 32-byte random `peer_slot_key`.
+fn generate_peer_slot_key() -> Result<Zeroizing<[u8; PEER_SLOT_KEY_LENGTH]>> {
+    let mut key = Zeroizing::new([0u8; PEER_SLOT_KEY_LENGTH]);
+    getrandom::fill(key.as_mut_slice()).map_err(|_| ErrorKind::Protocol)?;
+    Ok(key)
+}
 
-/// How many times the peers may turn between one sending on its session and the other's
-/// message decrypting only on an earlier one, before the session is retired; see
-/// [`Session::keep`].
-pub const MAX_DIRECTION_CHANGES: u32 = 5;
+// -------------------------------------------------------------------------------------------------
+// Per-peer certificate & manifest pin.
+
+/// Per-peer root key pin, full-field delegation-certificate anti-rollback/anti-equivocation pin,
+/// manifest anti-rollback pin, and optional cached verified [`DelegationCert`].
+#[derive(Clone, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(try_from = "RawPeerCertPin")
+)]
+pub struct PeerCertPin {
+    /// Pinned 64-byte `SLH-DSA-SHA2-256f` root public key.
+    pub root_pk: RootPublicKey,
+    /// Highest verified `DelegationCert.cert_seq` observed for this peer (`0` if only `root_pk`
+    /// has been pinned, e.g. from an invite link before contacting the relay).
+    pub highest_cert_seq: u64,
+    /// `SHA-512(cert_body_bytes)` (64 bytes) of the certificate pinned at `highest_cert_seq`
+    /// (`None` iff `highest_cert_seq == 0`).
+    #[cfg_attr(feature = "serde", serde(with = "serde_helpers::opt_bytes_64"))]
+    pub cert_body_digest: Option<[u8; CERT_BODY_DIGEST_LENGTH]>,
+    /// Cached verified `DelegationCert` at `highest_cert_seq`, enabling `known_cert_seq` skip on
+    /// `ClaimBundleV3` and `GetManifestV3`.
+    pub cached_cert: Option<DelegationCert>,
+    /// Highest verified `CapabilityManifestV3.manifest_seq` observed for this peer (`0` if none).
+    pub highest_manifest_seq: u64,
+    /// 64-byte `SHA-512` digest of the manifest at `highest_manifest_seq` (`None` iff `0`).
+    #[cfg_attr(feature = "serde", serde(with = "serde_helpers::opt_bytes_64"))]
+    pub manifest_digest: Option<[u8; MANIFEST_DIGEST_LENGTH]>,
+    /// Monotonic compromise-revocation floor observed for this peer (`0` if none).
+    pub revoked_before_seq: u64,
+}
+
+impl fmt::Debug for PeerCertPin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PeerCertPin")
+            .field("root_pk", &self.root_pk)
+            .field("highest_cert_seq", &self.highest_cert_seq)
+            .field("has_cached_cert", &self.cached_cert.is_some())
+            .field("highest_manifest_seq", &self.highest_manifest_seq)
+            .field("revoked_before_seq", &self.revoked_before_seq)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PeerCertPin {
+    /// Pin a peer's 64-byte `SLH-DSA-SHA2-256f` root public key before any certificate has been
+    /// fetched from the relay (e.g. from an out-of-band invite link or QR code).
+    #[must_use]
+    pub const fn from_root_pk(root_pk: RootPublicKey) -> Self {
+        Self {
+            root_pk,
+            highest_cert_seq: 0,
+            cert_body_digest: None,
+            cached_cert: None,
+            highest_manifest_seq: 0,
+            manifest_digest: None,
+            revoked_before_seq: 0,
+        }
+    }
+
+    /// Construct a pin from an already-verified [`DelegationCert`] and observed revocation floor.
+    pub fn from_verified_cert(cert: DelegationCert, revoked_before_seq: u64) -> Result<Self> {
+        cert.validate_cheap(None, None)?;
+        if revoked_before_seq > MAX_SAFE_INTEGER {
+            return Err(ErrorKind::InvalidArgument.into());
+        }
+        Ok(Self {
+            root_pk: cert.root_pk(),
+            highest_cert_seq: cert.cert_seq(),
+            cert_body_digest: Some(cert.cert_body_digest()),
+            cached_cert: Some(cert),
+            highest_manifest_seq: 0,
+            manifest_digest: None,
+            revoked_before_seq,
+        })
+    }
+
+    /// Derived 32-byte [`AccountId`] for this peer.
+    #[must_use]
+    pub fn account_id(&self) -> AccountId {
+        self.root_pk.account_id()
+    }
+
+    /// `known_cert_seq` safe to send in `ClaimBundleV3` / `GetManifestV3` (`0` unless `cached_cert`
+    /// is populated and matches `highest_cert_seq`).
+    #[must_use]
+    pub fn known_cert_seq(&self) -> u64 {
+        match &self.cached_cert {
+            Some(cert) if self.highest_cert_seq > 0 && cert.cert_seq() == self.highest_cert_seq => {
+                self.highest_cert_seq
+            }
+            _ => 0,
+        }
+    }
+
+    /// Convert to a `pq_identity::CertPin` if at least one certificate has been verified and
+    /// pinned (`highest_cert_seq > 0`).
+    #[must_use]
+    pub fn as_pq_cert_pin(&self) -> Option<pq_identity::CertPin> {
+        let digest = self.cert_body_digest?;
+        if self.highest_cert_seq == 0 {
+            return None;
+        }
+        pq_identity::CertPin::new(self.root_pk, self.highest_cert_seq, digest).ok()
+    }
+
+    /// Validate all structural invariants of this pin.
+    pub fn validate(&self) -> Result<()> {
+        if self.highest_cert_seq > MAX_SAFE_INTEGER
+            || self.highest_manifest_seq > MAX_SAFE_INTEGER
+            || self.revoked_before_seq > MAX_SAFE_INTEGER
+        {
+            return Err(ErrorKind::MalformedState.into());
+        }
+        if self.highest_cert_seq == 0 {
+            if self.cert_body_digest.is_some() || self.cached_cert.is_some() {
+                return Err(ErrorKind::MalformedState.into());
+            }
+        } else {
+            let Some(digest) = self.cert_body_digest else {
+                return Err(ErrorKind::MalformedState.into());
+            };
+            if let Some(cert) = &self.cached_cert {
+                cert.validate_cheap(Some(&self.account_id()), Some(&self.root_pk))
+                    .map_err(|_| Error::from(ErrorKind::MalformedState))?;
+                if cert.cert_seq() != self.highest_cert_seq
+                    || !bool::from(cert.cert_body_digest().as_slice().ct_eq(digest.as_slice()))
+                {
+                    return Err(ErrorKind::MalformedState.into());
+                }
+            }
+        }
+        if (self.highest_manifest_seq == 0) != self.manifest_digest.is_none() {
+            return Err(ErrorKind::MalformedState.into());
+        }
+        Ok(())
+    }
+
+    /// Enforce manifest anti-rollback and anti-equivocation, updating `highest_manifest_seq` and
+    /// `manifest_digest` monotonically on success.
+    pub fn check_and_pin_manifest(
+        &mut self,
+        manifest_seq: u64,
+        digest: [u8; MANIFEST_DIGEST_LENGTH],
+    ) -> Result<()> {
+        if manifest_seq == 0 || manifest_seq > MAX_SAFE_INTEGER {
+            return Err(ErrorKind::DowngradeDetected.into());
+        }
+        if manifest_seq < self.highest_manifest_seq {
+            return Err(ErrorKind::DowngradeDetected.into());
+        }
+        if manifest_seq == self.highest_manifest_seq
+            && self
+                .manifest_digest
+                .is_some_and(|pinned| !bool::from(pinned.as_slice().ct_eq(digest.as_slice())))
+        {
+            return Err(ErrorKind::DowngradeDetected.into());
+        }
+        self.highest_manifest_seq = manifest_seq;
+        self.manifest_digest = Some(digest);
+        Ok(())
+    }
+
+    /// Apply a verified live `DelegationCert` monotonically onto `self`, checking `root_pk`,
+    /// revocation floor, anti-rollback, and full-field anti-equivocation. Returns `true` if
+    /// `highest_cert_seq` advanced.
+    pub fn apply_live_cert(
+        &mut self,
+        cert: &DelegationCert,
+        revoked_before_seq: u64,
+    ) -> Result<bool> {
+        if cert.root_pk() != self.root_pk {
+            return Err(ErrorKind::UnexpectedPeer.into());
+        }
+        if revoked_before_seq > MAX_SAFE_INTEGER {
+            return Err(ErrorKind::InvalidResponse.into());
+        }
+        let effective_revoked = self.revoked_before_seq.max(revoked_before_seq);
+        if cert.cert_seq() < effective_revoked {
+            return Err(ErrorKind::CertRevoked.into());
+        }
+        if let Some(pq_pin) = self.as_pq_cert_pin() {
+            pq_pin.check_live(cert)?;
+        }
+        self.revoked_before_seq = effective_revoked;
+        if cert.cert_seq() > self.highest_cert_seq {
+            self.highest_cert_seq = cert.cert_seq();
+            self.cert_body_digest = Some(cert.cert_body_digest());
+            self.cached_cert = Some(cert.clone());
+            Ok(true)
+        } else {
+            if self.cached_cert.is_none() {
+                self.cached_cert = Some(cert.clone());
+            }
+            Ok(false)
+        }
+    }
+
+    /// Monotonically merge another validated [`PeerCertPin`] for the same peer into `self`,
+    /// rejecting root-key mismatch or equal-sequence equivocation without mutating `self`.
+    pub fn merge_from(&mut self, other: &PeerCertPin) -> Result<()> {
+        other.validate()?;
+        if self.root_pk != other.root_pk {
+            return Err(ErrorKind::UnexpectedPeer.into());
+        }
+        if self.highest_cert_seq > 0
+            && other.highest_cert_seq == self.highest_cert_seq
+            && let (Some(a), Some(b)) = (self.cert_body_digest, other.cert_body_digest)
+            && !bool::from(a.as_slice().ct_eq(b.as_slice()))
+        {
+            return Err(ErrorKind::CertEquivocation.into());
+        }
+        if self.highest_manifest_seq > 0
+            && other.highest_manifest_seq == self.highest_manifest_seq
+            && let (Some(a), Some(b)) = (self.manifest_digest, other.manifest_digest)
+            && !bool::from(a.as_slice().ct_eq(b.as_slice()))
+        {
+            return Err(ErrorKind::DowngradeDetected.into());
+        }
+
+        self.revoked_before_seq = self.revoked_before_seq.max(other.revoked_before_seq);
+        if other.highest_cert_seq > self.highest_cert_seq {
+            self.highest_cert_seq = other.highest_cert_seq;
+            self.cert_body_digest = other.cert_body_digest;
+            self.cached_cert = other.cached_cert.clone();
+        } else if other.highest_cert_seq == self.highest_cert_seq && self.cached_cert.is_none() {
+            self.cached_cert = other.cached_cert.clone();
+        }
+        if other.highest_manifest_seq > self.highest_manifest_seq {
+            self.highest_manifest_seq = other.highest_manifest_seq;
+            self.manifest_digest = other.manifest_digest;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "serde")]
+#[derive(serde::Deserialize)]
+#[serde(rename = "PeerCertPin")]
+struct RawPeerCertPin {
+    root_pk: RootPublicKey,
+    highest_cert_seq: u64,
+    #[serde(with = "serde_helpers::opt_bytes_64")]
+    cert_body_digest: Option<[u8; CERT_BODY_DIGEST_LENGTH]>,
+    cached_cert: Option<DelegationCert>,
+    highest_manifest_seq: u64,
+    #[serde(with = "serde_helpers::opt_bytes_64")]
+    manifest_digest: Option<[u8; MANIFEST_DIGEST_LENGTH]>,
+    revoked_before_seq: u64,
+}
+
+#[cfg(feature = "serde")]
+impl TryFrom<RawPeerCertPin> for PeerCertPin {
+    type Error = Error;
+
+    fn try_from(raw: RawPeerCertPin) -> Result<Self> {
+        let pin = Self {
+            root_pk: raw.root_pk,
+            highest_cert_seq: raw.highest_cert_seq,
+            cert_body_digest: raw.cert_body_digest,
+            cached_cert: raw.cached_cert,
+            highest_manifest_seq: raw.highest_manifest_seq,
+            manifest_digest: raw.manifest_digest,
+            revoked_before_seq: raw.revoked_before_seq,
+        };
+        pin.validate()?;
+        Ok(pin)
+    }
+}
+
+// -------------------------------------------------------------------------------------------------
+// Pending write-token grants (64-byte SHA-512 hashes).
 
 /// A write-token grant staged on a [`Session`] waiting to be registered on the recipient's
-/// mailbox server via [`Client::register_write_token_v2`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// mailbox server via [`Client::register_write_token_v3`].
+#[derive(Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PendingGrant {
-    /// SHA-256 of the peer's deniable write token (`H(t_{peer->me})`).
+    /// `SHA-512("mailbox.v3/write-token\0" || wt_peer_to_me)` (64 bytes).
+    #[cfg_attr(feature = "serde", serde(with = "serde_helpers::bytes_64"))]
     pub token_hash: [u8; WRITE_TOKEN_HASH_LENGTH],
     /// Strictly positive monotonic identity-wide grant version (`1..=MAX_SAFE_INTEGER`) allocated
     /// from [`Client::allocate_grant_version`].
@@ -147,11 +458,19 @@ pub struct PendingGrant {
     pub pin_active: bool,
 }
 
-/// Merge `incoming` pending grants into `existing`, deduplicating by `token_hash` (keeping the
-/// higher `grant_version`, OR-ing `pin_active` on ties), demoting stale `pin_active` flags on
-/// non-active hashes whenever `active_hash` is present, capping at
-/// [`MAX_PENDING_REGISTER_GRANTS`] while strictly preserving `active_hash`, and sorting ascending
-/// by `(grant_version, token_hash)`.
+impl fmt::Debug for PendingGrant {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingGrant")
+            .field("token_hash_prefix", &&self.token_hash[..8])
+            .field("grant_version", &self.grant_version)
+            .field("pin_active", &self.pin_active)
+            .finish()
+    }
+}
+
+/// Merge `incoming` pending grants into `existing`, deduplicating by `token_hash`, preserving
+/// `active_hash`, capping at [`MAX_PENDING_REGISTER_GRANTS`], and sorting ascending by
+/// `(grant_version, token_hash)`.
 fn merge_pending_grants(
     existing: &mut Vec<PendingGrant>,
     incoming: Vec<PendingGrant>,
@@ -196,148 +515,332 @@ fn merge_pending_grants(
     *existing = merged;
 }
 
-/// An identity on a v2 handshake server: publishes prekeys and signed capability manifests,
-/// starts and accepts sessions, and manages the unified recipient mailbox and write-token grants.
+// -------------------------------------------------------------------------------------------------
+// Client and ClientState.
+
+/// A Pure-PQC v3 client identity on a handshake and mailbox relay.
 ///
-/// [`Client::new`] gives it a new random identity key, and [`Client::builder`] can set one:
-/// `Client::builder(handshake).identity(identity).build()`. [`Client::restore`] brings back a
-/// client from its saved [`state`](Client::state).
-#[derive(Debug, Builder)]
+/// Holds `{active, pending}` `ML-DSA-87` operational keys & `SLH-DSA-SHA2-256f` delegation
+/// certificates, a stable `peer_slot_key`, a private `notify_key`, `ML-KEM-1024` local prekeys,
+/// per-peer certificate pins, and unified mailbox watermarks.
+///
+/// Use [`Client::generate`] / [`Client::from_root_key`] for native/tests,
+/// [`Client::from_initial_cert`] when root signing happens off-thread in the browser `slh_signer`
+/// Web Worker, or [`Client::restore`] to resume from persisted [`ClientState`].
 pub struct Client<H> {
-    #[builder(start_fn)]
-    handshake: H,
-    /// The identity key; a new random one unless set.
-    #[builder(
-        name = identity,
-        with = |identity: XEdDSAPrivateKey| ClientState::new(identity),
-        default = ClientState::new(XEdDSAPrivateKey::generate()),
-    )]
-    state: ClientState,
-    #[builder(skip = state.identity.compute_public_key().to_bytes())]
-    identity_key: PublicKey,
-    /// The server's clock, which signs the requests whose time it checks.
-    #[builder(default)]
-    clock: ServerClock,
+    pub(crate) handshake: H,
+    pub(crate) state: ClientState,
+    pub(crate) root_pk: RootPublicKey,
+    pub(crate) account_id: AccountId,
+    pub(crate) clock: ServerClock,
 }
 
-/// What a [`Client`] keeps besides its transport: the identity key, prekeys, signed-request
-/// timestamp, PQ manifest state, unified mailbox cursor/ACK watermark, and monotonic grant
-/// version counter.
+impl<H: fmt::Debug> fmt::Debug for Client<H> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Client")
+            .field("handshake", &self.handshake)
+            .field("account_id", &self.account_id)
+            .field("state", &self.state)
+            .field("clock", &self.clock)
+            .finish()
+    }
+}
+
+/// Persisted Pure-PQC v3 client state.
 ///
-/// Save it to [`restore`](Client::restore) the client later: with `prost` convert it to a
-/// `proto::ClientState` (portable versioned persistence), or serialize it with `serde`. It holds
-/// private keys, so keep it secret.
-#[derive(Debug)]
+/// Zeroizes all secret material (`active_op_key`, `pending_op_key`, `peer_slot_key`, `notify_key`,
+/// `pending_notify_key`, and `prekeys`) on drop; [`Debug`] redacts every secret key.
 #[cfg_attr(
     feature = "serde",
     derive(serde::Serialize, serde::Deserialize),
     serde(try_from = "RawClientState")
 )]
 pub struct ClientState {
-    pub(crate) identity: XEdDSAPrivateKey,
+    pub(crate) root_pk: RootPublicKey,
+    #[cfg_attr(feature = "serde", serde(with = "serde_helpers::op_secret_key"))]
+    pub(crate) active_op_key: OpSecretKey,
+    pub(crate) active_cert: DelegationCert,
+    #[cfg_attr(feature = "serde", serde(with = "serde_helpers::opt_op_secret_key"))]
+    pub(crate) pending_op_key: Option<OpSecretKey>,
+    pub(crate) pending_cert: Option<DelegationCert>,
+    /// Stable private 32-byte peer-slot key (NEVER derived from rotating `op_sk`).
+    #[cfg_attr(feature = "serde", serde(with = "serde_helpers::zeroizing_32"))]
+    pub(crate) peer_slot_key: Zeroizing<[u8; PEER_SLOT_KEY_LENGTH]>,
+    /// Active private 32-byte `notify_key` for `notify.v3` WebSocket `HMAC-SHA512` auth.
+    #[cfg_attr(feature = "serde", serde(with = "serde_helpers::zeroizing_32"))]
+    pub(crate) notify_key: Zeroizing<[u8; NOTIFY_KEY_LENGTH]>,
+    /// Monotonic generation of `notify_key` confirmed by the relay (`0` before first publish).
+    pub(crate) notify_key_gen: u64,
+    /// Staged fresh `notify_key` awaiting `PublishV3` confirmation or reconciliation.
+    #[cfg_attr(feature = "serde", serde(with = "serde_helpers::opt_zeroizing_32"))]
+    pub(crate) pending_notify_key: Option<Zeroizing<[u8; NOTIFY_KEY_LENGTH]>>,
+    /// Bob's local `ML-KEM-1024` prekey generations and RFC 9162 OPK batches.
     pub(crate) prekeys: LocalPrekeys,
     pub(crate) last_timestamp: u64,
-    /// Whether the last publish of the prekeys may have failed, though the server may have
-    /// them, its reply being lost.
+    /// Whether an SPK-installing `PublishV3` is in flight / unreconciled.
     pub(crate) publishing: bool,
-    /// User post-quantum preferences (PQ enabled by default when compiled).
-    pub(crate) pq_config: PqConfig,
-    /// Strictly increasing `CapabilityManifest.manifest_seq` published via v2.
+    /// Strictly increasing `CapabilityManifestV3.manifest_seq`.
     pub(crate) manifest_seq: u64,
-    /// Prekey generation counter published via v2.
+    /// Strictly increasing SPK `generation` counter (decoupled from `cert_seq`).
     pub(crate) prekey_generation: u64,
-    /// SHA-256 digests of recent `CapabilityManifest`s signed by this client (bounded by
-    /// `MAX_RECENT_MANIFEST_DIGESTS`).
-    pub(crate) recent_manifest_digests: Vec<[u8; 32]>,
-    /// SHA-256 digests of `CapabilityManifest`s confirmed stored on the relay (bounded by
-    /// `MAX_RECENT_MANIFEST_DIGESTS`). Prioritized ahead of unconfirmed staged digests so repeated
-    /// failed publish attempts cannot evict the last confirmed relay manifest digest.
+    /// 64-byte `SHA-512` digests of recent locally signed `CapabilityManifestV3`s.
     #[cfg_attr(
         feature = "serde",
-        serde(
-            default,
-            deserialize_with = "deserialize_bounded_vec::<_, _, MAX_RECENT_MANIFEST_DIGESTS>"
-        )
+        serde(serialize_with = "serde_helpers::serialize_vec_bytes_64")
     )]
-    pub(crate) confirmed_manifest_digests: Vec<[u8; 32]>,
+    pub(crate) recent_manifest_digests: Vec<[u8; MANIFEST_DIGEST_LENGTH]>,
+    /// 64-byte `SHA-512` digests of manifests confirmed stored on the relay.
+    #[cfg_attr(
+        feature = "serde",
+        serde(serialize_with = "serde_helpers::serialize_vec_bytes_64")
+    )]
+    pub(crate) confirmed_manifest_digests: Vec<[u8; MANIFEST_DIGEST_LENGTH]>,
+    /// Mapping from retained manifest digest to `(spk_id, confirmed)`.
+    #[cfg_attr(
+        feature = "serde",
+        serde(serialize_with = "serialize_manifest_digest_spks")
+    )]
+    pub(crate) manifest_digest_spks: BTreeMap<[u8; MANIFEST_DIGEST_LENGTH], (PrekeyId, bool)>,
     /// Unified mailbox high-water sequence number last committed locally.
     pub(crate) mailbox_cursor: u64,
-    /// Unified mailbox sequence number committed locally and awaiting server prefix ACK (`0` if none).
+    /// Unified mailbox sequence number committed locally awaiting server prefix ACK (`0` if none).
     pub(crate) pending_mailbox_ack: u64,
     /// Identity-wide monotonic write-token grant version counter (starts at `1`).
     pub(crate) next_grant_version: u64,
-    /// Trailing mapping from retained `CapabilityManifest` digest to `(signed_prekey, confirmed)`,
-    /// placed LAST so positional Serde formats remain compatible with pre-existing snapshots
-    /// (`R10-P2-4`). Keeps both confirmed and bounded ambiguous/staged digests for still-retained
-    /// signed prekeys protected until those signed prekeys retire (`R9-P2-4`, `R10-P2-3`).
+    /// Per-peer root key pins, anti-rollback pins, and cached verified certificates.
+    #[cfg_attr(feature = "serde", serde(serialize_with = "serialize_peer_pins"))]
+    pub(crate) peer_pins: BTreeMap<AccountId, PeerCertPin>,
+    /// Bounded FIFO of `SHA-512` `InitialMessageV3::carried_digest` values for committed inbound
+    /// initial messages (standalone inbox and carried mailbox initials alike).
     #[cfg_attr(
         feature = "serde",
-        serde(default, serialize_with = "serialize_digest_spk_map")
+        serde(serialize_with = "serialize_processed_initial_digests")
     )]
-    pub(crate) manifest_digest_spks: BTreeMap<[u8; 32], (PublicKey, bool)>,
+    pub(crate) processed_initial_digests: VecDeque<[u8; 64]>,
 }
 
-/// Maximum unconfirmed/ambiguous staged digests bound to still-retained signed prekeys kept past
-/// `MAX_RECENT_MANIFEST_DIGESTS` so delayed in-flight publishes survive 16+ in-place renewals while
-/// capping offline retry bloat (`R10-P2-3`).
-const MAX_UNCONFIRMED_RETAINED_SPK_DIGESTS: usize = 4;
+impl ZeroizeOnDrop for ClientState {}
 
-/// Saved FIFO slot, digest, and optional `(signed_prekey, confirmed)` binding evicted while staging
-/// a new manifest digest so `rollback_manifest_digest` can restore exact prior state.
-pub(crate) type EvictedManifestDigest = (usize, [u8; 32], Option<(PublicKey, bool)>);
+impl fmt::Debug for ClientState {
+    /// Redacts `active_op_key`, `pending_op_key`, `peer_slot_key`, `notify_key`, and
+    /// `pending_notify_key`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClientState")
+            .field("root_pk", &self.root_pk)
+            .field("active_cert", &self.active_cert)
+            .field("has_pending_cert", &self.pending_cert.is_some())
+            .field("notify_key_gen", &self.notify_key_gen)
+            .field("has_pending_notify_key", &self.pending_notify_key.is_some())
+            .field("prekeys", &self.prekeys)
+            .field("last_timestamp", &self.last_timestamp)
+            .field("publishing", &self.publishing)
+            .field("manifest_seq", &self.manifest_seq)
+            .field("prekey_generation", &self.prekey_generation)
+            .field(
+                "recent_manifest_digests",
+                &self.recent_manifest_digests.len(),
+            )
+            .field("mailbox_cursor", &self.mailbox_cursor)
+            .field("pending_mailbox_ack", &self.pending_mailbox_ack)
+            .field("next_grant_version", &self.next_grant_version)
+            .field("peer_pins", &self.peer_pins.len())
+            .field(
+                "processed_initial_digests",
+                &self.processed_initial_digests.len(),
+            )
+            .finish_non_exhaustive()
+    }
+}
 
 impl ClientState {
-    fn new(identity: XEdDSAPrivateKey) -> Self {
-        Self {
-            identity,
+    /// Construct a fresh [`ClientState`] from a verified initial `(active_op_key, active_cert)`
+    /// pair and a stable private `peer_slot_key` (derived at vault creation via
+    /// [`pq_identity::derive_peer_slot_key`] or generated from CSPRNG).
+    pub fn from_initial_cert(
+        active_op_key: OpSecretKey,
+        active_cert: DelegationCert,
+        peer_slot_key: Zeroizing<[u8; PEER_SLOT_KEY_LENGTH]>,
+    ) -> Result<Self> {
+        active_cert.validate_cheap(None, None)?;
+        if active_cert.op_pk_bytes() != active_op_key.public_key().as_bytes() {
+            return Err(ErrorKind::InvalidKeys.into());
+        }
+        let root_pk = active_cert.root_pk();
+        let state = Self {
+            root_pk,
+            active_op_key,
+            active_cert,
+            pending_op_key: None,
+            pending_cert: None,
+            peer_slot_key,
+            notify_key: Zeroizing::new([0u8; NOTIFY_KEY_LENGTH]),
+            notify_key_gen: 0,
+            pending_notify_key: None,
             prekeys: LocalPrekeys::new(),
             last_timestamp: 0,
             publishing: false,
-            pq_config: PqConfig::default(),
             manifest_seq: 0,
             prekey_generation: 0,
-            recent_manifest_digests: vec![],
-            confirmed_manifest_digests: vec![],
+            recent_manifest_digests: Vec::new(),
+            confirmed_manifest_digests: Vec::new(),
+            manifest_digest_spks: BTreeMap::new(),
             mailbox_cursor: 0,
             pending_mailbox_ack: 0,
             next_grant_version: 1,
-            manifest_digest_spks: BTreeMap::new(),
+            peer_pins: BTreeMap::new(),
+            processed_initial_digests: VecDeque::new(),
+        };
+        state.validate()?;
+        Ok(state)
+    }
+
+    /// Account's 64-byte `SLH-DSA-SHA2-256f` root public key.
+    #[must_use]
+    pub const fn root_pk(&self) -> RootPublicKey {
+        self.root_pk
+    }
+
+    /// Account's 32-byte [`AccountId`] routing handle.
+    #[must_use]
+    pub fn account_id(&self) -> AccountId {
+        self.root_pk.account_id()
+    }
+
+    /// Currently active [`DelegationCert`].
+    #[must_use]
+    pub fn active_cert(&self) -> &DelegationCert {
+        &self.active_cert
+    }
+
+    /// Pending [`DelegationCert`] staged during an in-flight rotation, if any.
+    #[must_use]
+    pub fn pending_cert(&self) -> Option<&DelegationCert> {
+        self.pending_cert.as_ref()
+    }
+
+    /// Highest `cert_seq` present locally across `{active_cert, pending_cert}`.
+    #[must_use]
+    pub fn highest_local_cert_seq(&self) -> u64 {
+        self.active_cert.cert_seq().max(
+            self.pending_cert
+                .as_ref()
+                .map_or(0, DelegationCert::cert_seq),
+        )
+    }
+
+    /// Confirmed generation counter of `notify_key` (`0` before first `PublishV3` commits).
+    #[must_use]
+    pub const fn notify_key_gen(&self) -> u64 {
+        self.notify_key_gen
+    }
+
+    /// Unified mailbox high-water sequence number last committed locally.
+    #[must_use]
+    pub const fn mailbox_cursor(&self) -> u64 {
+        self.mailbox_cursor
+    }
+
+    /// Unified mailbox sequence number committed locally and awaiting server prefix ACK (`0` if
+    /// none).
+    #[must_use]
+    pub const fn pending_mailbox_ack(&self) -> u64 {
+        self.pending_mailbox_ack
+    }
+
+    /// Next identity-wide monotonic write-token grant version (`>= 1`).
+    #[must_use]
+    pub fn next_grant_version(&self) -> u64 {
+        self.next_grant_version.max(1)
+    }
+
+    /// Read-only map of pinned peer root keys, anti-rollback state, and cached certificates.
+    #[must_use]
+    pub fn peer_pins(&self) -> &BTreeMap<AccountId, PeerCertPin> {
+        &self.peer_pins
+    }
+
+    /// Opaque 32-byte per-peer mailbox slot identifier sent to the relay so the relay stays blind
+    /// to `peer_account_id`:
+    /// `HMAC-SHA512(peer_slot_key, b"session.v3/peer-slot\0" || peer_account_id)[..32]`.
+    ///
+    /// Because `peer_slot_key` is stable and NEVER derived from the rotating operational key
+    /// `op_sk`, certificate rotations never orphan existing write-token grants.
+    #[must_use]
+    pub fn peer_slot_id(&self, peer_account_id: &AccountId) -> [u8; PEER_SLOT_ID_LENGTH] {
+        let mut mac = <Hmac<Sha512> as KeyInit>::new_from_slice(self.peer_slot_key.as_slice())
+            .expect("HMAC accepts keys of any length");
+        mac.update(PEER_SLOT_DOMAIN);
+        mac.update(peer_account_id.as_bytes());
+        let full = mac.finalize().into_bytes();
+        let mut out = [0u8; PEER_SLOT_ID_LENGTH];
+        out.copy_from_slice(&full[..PEER_SLOT_ID_LENGTH]);
+        out
+    }
+
+    pub(crate) fn is_initial_processed(&self, digest: &[u8; 64]) -> bool {
+        self.processed_initial_digests
+            .iter()
+            .any(|d| bool::from(d.as_slice().ct_eq(digest.as_slice())))
+    }
+
+    pub(crate) fn record_processed_initial_digest(&mut self, digest: [u8; 64]) {
+        if self.is_initial_processed(&digest) {
+            return;
         }
+        while self.processed_initial_digests.len() >= MAX_PROCESSED_INITIAL_DIGESTS {
+            self.processed_initial_digests.pop_front();
+        }
+        self.processed_initial_digests.push_back(digest);
     }
 
-    fn is_digest_for_retained_spk(&self, digest: &[u8; 32]) -> bool {
-        self.confirmed_digest_retained_spk(digest).is_some()
+    pub(crate) fn upsert_peer_pin(&mut self, pin: PeerCertPin) -> Result<()> {
+        pin.validate()?;
+        let id = pin.account_id();
+        if let Some(existing) = self.peer_pins.get_mut(&id) {
+            existing.merge_from(&pin)?;
+            return Ok(());
+        }
+        if self.peer_pins.len() >= MAX_PEER_PINS {
+            return Err(ErrorKind::LimitExceeded.into());
+        }
+        self.peer_pins.insert(id, pin);
+        Ok(())
     }
 
-    fn confirmed_digest_retained_spk(&self, digest: &[u8; 32]) -> Option<PublicKey> {
+    fn is_digest_for_retained_spk(&self, digest: &[u8; MANIFEST_DIGEST_LENGTH]) -> bool {
         self.manifest_digest_spks
             .get(digest)
-            .and_then(|&(spk, confirmed)| {
-                (confirmed && self.prekeys.contains_signed_prekey(&spk)).then_some(spk)
-            })
+            .is_some_and(|&(spk_id, confirmed)| confirmed && self.prekeys.contains_spk_id(&spk_id))
     }
 
-    fn digest_retained_spk(&self, digest: &[u8; 32]) -> Option<PublicKey> {
+    fn is_unconfirmed_digest_for_retained_spk(
+        &self,
+        digest: &[u8; MANIFEST_DIGEST_LENGTH],
+    ) -> bool {
         self.manifest_digest_spks
             .get(digest)
-            .and_then(|&(spk, _)| self.prekeys.contains_signed_prekey(&spk).then_some(spk))
+            .is_some_and(|&(spk_id, confirmed)| !confirmed && self.prekeys.contains_spk_id(&spk_id))
     }
 
-    fn is_unconfirmed_digest_for_retained_spk(&self, digest: &[u8; 32]) -> bool {
-        self.manifest_digest_spks
-            .get(digest)
-            .is_some_and(|&(spk, confirmed)| {
-                !confirmed && self.prekeys.contains_signed_prekey(&spk)
-            })
+    /// Whether recording another manifest digest can fit within [`MAX_RETAINED_MANIFEST_DIGESTS`]
+    /// without evicting any digest listed in `preserve`.
+    #[must_use]
+    pub fn has_spare_manifest_digest_slot(
+        &self,
+        preserve: &[[u8; MANIFEST_DIGEST_LENGTH]],
+    ) -> bool {
+        let preserved_in_recent = self
+            .recent_manifest_digests
+            .iter()
+            .filter(|d| preserve.contains(d))
+            .count();
+        preserved_in_recent < MAX_RETAINED_MANIFEST_DIGESTS
     }
 
-    /// Record a manifest digest that has been confirmed stored on the relay (either via a
-    /// confirmed `PublishV2` commit or a verified `GetManifest` reconciliation), optionally
-    /// associating it with the `signed_prekey` bound by that manifest.
     pub(crate) fn record_confirmed_manifest_digest(
         &mut self,
-        digest: [u8; 32],
-        signed_prekey: Option<PublicKey>,
+        digest: [u8; MANIFEST_DIGEST_LENGTH],
+        spk_id: Option<PrekeyId>,
     ) {
         if let Some(pos) = self
             .confirmed_manifest_digests
@@ -350,7 +853,7 @@ impl ClientState {
         while self.confirmed_manifest_digests.len() > MAX_RECENT_MANIFEST_DIGESTS {
             self.confirmed_manifest_digests.remove(0);
         }
-        if let Some(spk) = signed_prekey {
+        if let Some(spk) = spk_id {
             self.manifest_digest_spks.insert(digest, (spk, true));
         } else if let Some(entry) = self.manifest_digest_spks.get_mut(&digest) {
             entry.1 = true;
@@ -365,31 +868,8 @@ impl ClientState {
         }
     }
 
-    /// Choose the lowest-priority index in `recent_manifest_digests[..len - 1]` to evict when the
-    /// manifest digest table exceeds its capacity (`MAX_STORED_MANIFEST_DIGESTS` or
-    /// `MAX_RETAINED_MANIFEST_DIGESTS`), preserving explicitly pinned digests and protecting up to
-    /// [`MAX_RECENT_MANIFEST_DIGESTS`] confirmed digests per retained signed prekey (`R12-P2-2`).
-    fn evict_excess_manifest_digest_idx(&self, preserve: &[[u8; 32]]) -> usize {
+    fn evict_excess_manifest_digest_idx(&self, preserve: &[[u8; MANIFEST_DIGEST_LENGTH]]) -> usize {
         let candidate_end = self.recent_manifest_digests.len().saturating_sub(1);
-        let mut confirmed_per_retained_spk: BTreeMap<PublicKey, usize> = BTreeMap::new();
-        for d in &self.recent_manifest_digests {
-            if let Some(&(spk, confirmed)) = self.manifest_digest_spks.get(d)
-                && confirmed
-                && self.prekeys.contains_signed_prekey(&spk)
-            {
-                *confirmed_per_retained_spk.entry(spk).or_insert(0) += 1;
-            }
-        }
-        let is_surplus_retained_spk = |d: &[u8; 32]| {
-            self.manifest_digest_spks
-                .get(d)
-                .is_some_and(|&(spk, confirmed)| {
-                    confirmed
-                        && confirmed_per_retained_spk
-                            .get(&spk)
-                            .is_some_and(|&count| count > MAX_RECENT_MANIFEST_DIGESTS)
-                })
-        };
         let candidates = &self.recent_manifest_digests[..candidate_end];
         candidates
             .iter()
@@ -413,18 +893,6 @@ impl ClientState {
             })
             .or_else(|| {
                 candidates.iter().position(|d| {
-                    !preserve.contains(d)
-                        && is_surplus_retained_spk(d)
-                        && !self.confirmed_manifest_digests.contains(d)
-                })
-            })
-            .or_else(|| {
-                candidates
-                    .iter()
-                    .position(|d| !preserve.contains(d) && is_surplus_retained_spk(d))
-            })
-            .or_else(|| {
-                candidates.iter().position(|d| {
                     !preserve.contains(d) && !self.confirmed_manifest_digests.contains(d)
                 })
             })
@@ -432,95 +900,11 @@ impl ClientState {
             .unwrap_or(0)
     }
 
-    /// Whether recording another manifest digest can fit within `MAX_RETAINED_MANIFEST_DIGESTS`
-    /// without evicting any digest listed in `preserve`.
-    pub fn has_spare_manifest_digest_slot(&self, preserve: &[[u8; 32]]) -> bool {
-        let preserved_in_recent = self
-            .recent_manifest_digests
-            .iter()
-            .filter(|d| preserve.contains(d))
-            .count();
-        preserved_in_recent < MAX_RETAINED_MANIFEST_DIGESTS
-    }
-
-    /// Count hard-pinned manifest digests in `recent_manifest_digests` (excluding `exclude`) for
-    /// publish-capacity checks: every explicitly preserved digest (`preserve_digests`) counts,
-    /// plus at most [`MAX_RECENT_MANIFEST_DIGESTS`] (16) confirmed digests per retained signed
-    /// prekey in `post_commit_spks`. Capping per-SPK hard pins at 16 preserves automatic deferral
-    /// when 128 deferred pins + 16 confirmed digests fill 144 slots (`R9-P2-5`), while ensuring
-    /// repeated ambiguous retries on one SPK can never permanently deadlock rotation (`R11-P2-7`).
-    pub(crate) fn count_hard_pinned_manifest_digests(
-        &self,
-        post_commit_spks: &[PublicKey],
-        preserve_digests: &[[u8; 32]],
-        exclude: Option<[u8; 32]>,
-    ) -> usize {
-        let mut pinned = 0usize;
-        let mut confirmed_per_spk: BTreeMap<PublicKey, usize> = BTreeMap::new();
-        for d in &self.recent_manifest_digests {
-            if exclude == Some(*d) {
-                continue;
-            }
-            if preserve_digests.contains(d) {
-                pinned += 1;
-            } else if let Some(&(spk, confirmed)) = self.manifest_digest_spks.get(d)
-                && confirmed
-                && post_commit_spks.contains(&spk)
-            {
-                let count = confirmed_per_spk.entry(spk).or_insert(0);
-                if *count < MAX_RECENT_MANIFEST_DIGESTS {
-                    *count += 1;
-                    pinned += 1;
-                }
-            }
-        }
-        pinned
-    }
-
-    /// Exact capacity check for a `PublishV2` attempt with `(preserve_spks, preserve_digests)`,
-    /// accounting for BOTH explicitly preserved digests AND up to [`MAX_RECENT_MANIFEST_DIGESTS`]
-    /// confirmed manifest digests per signed prekey that will remain retained after commit
-    /// (`R9-P2-4`, `R11-P2-7`).
-    ///
-    /// Unconfirmed staged attempts are excluded from this hard refusal limit so repeated offline
-    /// publish retries can never brick future publishes. Non-retry in-place extends reserve 1 slot
-    /// (`< MAX_RETAINED_MANIFEST_DIGESTS - 1`) so the current signed prekey can always rotate.
-    pub fn has_spare_manifest_digest_slot_for_publish(
-        &self,
-        preserve_spks: &[PublicKey],
-        preserve_digests: &[[u8; 32]],
-    ) -> bool {
-        let preserve_oldest = self
-            .prekeys
-            .oldest_evictable_signed_prekey()
-            .is_some_and(|spk| preserve_spks.contains(&spk));
-        let extended = (self.publishing || preserve_oldest) && self.prekeys.generation_count() > 0;
-        let post_commit_spks = if extended {
-            self.prekeys
-                .retained_signed_prekeys_after_prune(preserve_spks)
-        } else {
-            self.prekeys
-                .retained_signed_prekeys_after_rotation(preserve_spks)
-        };
-        let post_commit_pinned =
-            self.count_hard_pinned_manifest_digests(&post_commit_spks, preserve_digests, None);
-        let limit = if extended && !self.publishing {
-            MAX_RETAINED_MANIFEST_DIGESTS - 1
-        } else {
-            MAX_RETAINED_MANIFEST_DIGESTS
-        };
-        post_commit_pinned < limit
-    }
-
-    /// Stage a freshly signed manifest digest WITHOUT evicting any existing rolling digest yet
-    /// (allowing up to `MAX_STORED_MANIFEST_DIGESTS` while a publish is in flight), recording its
-    /// unconfirmed `(digest -> signed_prekey)` binding so delayed in-flight publishes that land
-    /// before a higher-sequence retry stay protected until their SPK retires (`R10-P2-3`).
     pub(crate) fn stage_manifest_digest(
         &mut self,
-        digest: [u8; 32],
-        signed_prekey: Option<PublicKey>,
-        preserve: &[[u8; 32]],
+        digest: [u8; MANIFEST_DIGEST_LENGTH],
+        spk_id: Option<PrekeyId>,
+        preserve: &[[u8; MANIFEST_DIGEST_LENGTH]],
     ) -> Vec<EvictedManifestDigest> {
         if let Some(pos) = self
             .recent_manifest_digests
@@ -530,7 +914,7 @@ impl ClientState {
             self.recent_manifest_digests.remove(pos);
         }
         self.recent_manifest_digests.push(digest);
-        if let Some(spk) = signed_prekey {
+        if let Some(spk) = spk_id {
             self.manifest_digest_spks
                 .entry(digest)
                 .or_insert((spk, false));
@@ -545,12 +929,10 @@ impl ClientState {
         evicted
     }
 
-    /// Trim `recent_manifest_digests` down to at most `MAX_RECENT_MANIFEST_DIGESTS` non-preserved
-    /// digests PLUS explicitly preserved digests (while never evicting confirmed digests bound to
-    /// still-retained signed prekeys and retaining up to `MAX_UNCONFIRMED_RETAINED_SPK_DIGESTS`
-    /// newest ambiguous/staged digests for still-retained signed prekeys, up to
-    /// `MAX_RETAINED_MANIFEST_DIGESTS` total). Called AFTER `prekeys.prune_to_kept`.
-    pub(crate) fn prune_manifest_digests_preserving(&mut self, preserve: &[[u8; 32]]) {
+    pub(crate) fn prune_manifest_digests_preserving(
+        &mut self,
+        preserve: &[[u8; MANIFEST_DIGEST_LENGTH]],
+    ) {
         loop {
             let candidate_end = self.recent_manifest_digests.len().saturating_sub(1);
             let non_preserved_count = self
@@ -606,11 +988,9 @@ impl ClientState {
         }
     }
 
-    /// Pop a previously appended manifest digest and restore any digests it evicted at their
-    /// original FIFO positions.
     pub(crate) fn rollback_manifest_digest(
         &mut self,
-        added: [u8; 32],
+        added: [u8; MANIFEST_DIGEST_LENGTH],
         evicted: &[EvictedManifestDigest],
     ) {
         if self.recent_manifest_digests.last() == Some(&added) {
@@ -632,47 +1012,39 @@ impl ClientState {
         }
     }
 
-    /// This client's post-quantum configuration.
-    pub fn pq_config(&self) -> &PqConfig {
-        &self.pq_config
-    }
-
-    /// Unified mailbox high-water sequence number last committed locally.
-    pub fn mailbox_cursor(&self) -> u64 {
-        self.mailbox_cursor
-    }
-
-    /// Unified mailbox sequence number committed locally and awaiting server prefix ACK (`0` if
-    /// none).
-    pub fn pending_mailbox_ack(&self) -> u64 {
-        self.pending_mailbox_ack
-    }
-
-    /// Next identity-wide monotonic write-token grant version (`>= 1`).
-    pub fn next_grant_version(&self) -> u64 {
-        self.next_grant_version.max(1)
-    }
-
-    /// Opaque 32-byte per-peer slot identifier sent to the mailbox relay so the relay stays blind
-    /// to `peer`: `HMAC-SHA256(identity_sk, b"session.v2/peer-slot\0" || peer)`.
-    pub fn peer_slot_id(&self, peer: &PublicKey) -> [u8; PEER_SLOT_ID_LENGTH] {
-        let sk = self.identity.to_bytes();
-        let mut mac = Hmac::<Sha256>::new_from_slice(sk.as_slice()).expect("HMAC takes any key");
-        mac.update(PEER_SLOT_DOMAIN);
-        mac.update(peer);
-        mac.finalize().into_bytes().into()
-    }
-
-    #[cfg(any(feature = "prost", feature = "serde"))]
-    fn validate(&self) -> Result<()> {
-        if self.last_timestamp > protocol::MAX_SAFE_INTEGER
-            || self.manifest_seq > protocol::MAX_SAFE_INTEGER
-            || self.prekey_generation > protocol::MAX_SAFE_INTEGER
-            || self.mailbox_cursor > protocol::MAX_SAFE_INTEGER
-            || self.pending_mailbox_ack > protocol::MAX_SAFE_INTEGER
+    /// Strictly validate every invariant of [`ClientState`] (called on construction and
+    /// deserialization via both `serde` and `prost`).
+    pub fn validate(&self) -> Result<()> {
+        let account_id = self.root_pk.account_id();
+        self.active_cert
+            .validate_cheap(Some(&account_id), Some(&self.root_pk))
+            .map_err(|_| Error::from(ErrorKind::MalformedState))?;
+        if self.active_cert.op_pk_bytes() != self.active_op_key.public_key().as_bytes() {
+            return Err(ErrorKind::MalformedState.into());
+        }
+        if self.pending_op_key.is_some() != self.pending_cert.is_some() {
+            return Err(ErrorKind::MalformedState.into());
+        }
+        if let (Some(pending_key), Some(pending_cert)) = (&self.pending_op_key, &self.pending_cert)
+        {
+            pending_cert
+                .validate_cheap(Some(&account_id), Some(&self.root_pk))
+                .map_err(|_| Error::from(ErrorKind::MalformedState))?;
+            if pending_cert.op_pk_bytes() != pending_key.public_key().as_bytes()
+                || pending_cert.cert_seq() <= self.active_cert.cert_seq()
+            {
+                return Err(ErrorKind::MalformedState.into());
+            }
+        }
+        if self.last_timestamp > MAX_SAFE_INTEGER
+            || self.manifest_seq > MAX_SAFE_INTEGER
+            || self.prekey_generation > MAX_SAFE_INTEGER
+            || self.notify_key_gen > MAX_SAFE_INTEGER
+            || self.mailbox_cursor > MAX_SAFE_INTEGER
+            || self.pending_mailbox_ack > MAX_SAFE_INTEGER
             || self.pending_mailbox_ack > self.mailbox_cursor
             || self.next_grant_version == 0
-            || self.next_grant_version > protocol::MAX_SAFE_INTEGER
+            || self.next_grant_version > MAX_SAFE_INTEGER
             || self.recent_manifest_digests.len() > MAX_STORED_MANIFEST_DIGESTS
             || self.confirmed_manifest_digests.len() > MAX_RECENT_MANIFEST_DIGESTS
             || self.manifest_digest_spks.len() > MAX_STORED_MANIFEST_DIGESTS
@@ -681,161 +1053,128 @@ impl ClientState {
                 .keys()
                 .any(|d| !self.recent_manifest_digests.contains(d))
             || (self.manifest_seq > 0 && self.recent_manifest_digests.is_empty())
+            || self.peer_pins.len() > MAX_PEER_PINS
+            || self.processed_initial_digests.len() > MAX_PROCESSED_INITIAL_DIGESTS
         {
             return Err(ErrorKind::MalformedState.into());
         }
-        self.pq_config.validate()?;
+        for (key_id, pin) in &self.peer_pins {
+            pin.validate()?;
+            if pin.account_id() != *key_id {
+                return Err(ErrorKind::MalformedState.into());
+            }
+        }
+        for (idx, digest) in self.processed_initial_digests.iter().enumerate() {
+            if self
+                .processed_initial_digests
+                .iter()
+                .take(idx)
+                .any(|prev| prev == digest)
+            {
+                return Err(ErrorKind::MalformedState.into());
+            }
+        }
         Ok(())
     }
 }
 
 #[cfg(feature = "serde")]
-fn deserialize_bounded_vec<'de, D, T, const MAX: usize>(
-    deserializer: D,
-) -> core::result::Result<Vec<T>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: serde::Deserialize<'de>,
-{
-    struct BoundedVecVisitor<T, const MAX: usize>(core::marker::PhantomData<T>);
-
-    impl<'de, T, const MAX: usize> serde::de::Visitor<'de> for BoundedVecVisitor<T, MAX>
-    where
-        T: serde::Deserialize<'de>,
-    {
-        type Value = Vec<T>;
-
-        fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-            write!(f, "a sequence of at most {MAX} items")
-        }
-
-        fn visit_seq<A>(self, mut seq: A) -> core::result::Result<Self::Value, A::Error>
-        where
-            A: serde::de::SeqAccess<'de>,
-        {
-            if let Some(hint) = seq.size_hint()
-                && hint > MAX
-            {
-                return Err(serde::de::Error::custom(format!(
-                    "sequence exceeds maximum length {MAX}"
-                )));
-            }
-            let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(MAX));
-            while let Some(item) = seq.next_element()? {
-                if out.len() >= MAX {
-                    return Err(serde::de::Error::custom(format!(
-                        "sequence exceeds maximum length {MAX}"
-                    )));
-                }
-                out.push(item);
-            }
-            Ok(out)
-        }
-    }
-
-    deserializer.deserialize_seq(BoundedVecVisitor::<T, MAX>(core::marker::PhantomData))
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ManifestDigestSpkWire {
+    #[serde(with = "serde_helpers::bytes_64")]
+    digest: [u8; MANIFEST_DIGEST_LENGTH],
+    #[serde(with = "serde_helpers::bytes_64")]
+    spk_id: PrekeyId,
+    confirmed: bool,
 }
 
 #[cfg(feature = "serde")]
-fn serialize_digest_spk_map<S>(
-    map: &BTreeMap<[u8; 32], (PublicKey, bool)>,
+fn serialize_manifest_digest_spks<S: serde::Serializer>(
+    map: &BTreeMap<[u8; MANIFEST_DIGEST_LENGTH], (PrekeyId, bool)>,
     serializer: S,
-) -> core::result::Result<S::Ok, S::Error>
-where
-    S: serde::Serializer,
-{
+) -> core::result::Result<S::Ok, S::Error> {
     use serde::ser::SerializeSeq as _;
     let mut seq = serializer.serialize_seq(Some(map.len()))?;
-    for (digest, &(spk, confirmed)) in map {
-        seq.serialize_element(&(digest, spk, confirmed))?;
+    for (&digest, &(spk_id, confirmed)) in map {
+        seq.serialize_element(&ManifestDigestSpkWire {
+            digest,
+            spk_id,
+            confirmed,
+        })?;
     }
     seq.end()
 }
 
 #[cfg(feature = "serde")]
-fn default_grant_version() -> u64 {
-    1
+fn serialize_peer_pins<S: serde::Serializer>(
+    map: &BTreeMap<AccountId, PeerCertPin>,
+    serializer: S,
+) -> core::result::Result<S::Ok, S::Error> {
+    use serde::ser::SerializeSeq as _;
+    let mut seq = serializer.serialize_seq(Some(map.len()))?;
+    for pin in map.values() {
+        seq.serialize_element(pin)?;
+    }
+    seq.end()
 }
 
 #[cfg(feature = "serde")]
-struct RawManifestDigestSpk(([u8; 32], PublicKey, bool));
-
-#[cfg(feature = "serde")]
-impl<'de> serde::Deserialize<'de> for RawManifestDigestSpk {
-    fn deserialize<D>(deserializer: D) -> core::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        struct Visitor;
-
-        impl<'de> serde::de::Visitor<'de> for Visitor {
-            type Value = RawManifestDigestSpk;
-
-            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                write!(f, "a 3-element tuple (digest, signed_prekey, confirmed)")
-            }
-
-            fn visit_seq<A>(self, mut seq: A) -> core::result::Result<Self::Value, A::Error>
-            where
-                A: serde::de::SeqAccess<'de>,
-            {
-                let digest: [u8; 32] = seq
-                    .next_element()?
-                    .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
-                let spk: PublicKey = seq
-                    .next_element()?
-                    .ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
-                let confirmed: bool = seq
-                    .next_element()?
-                    .ok_or_else(|| serde::de::Error::invalid_length(2, &self))?;
-                if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
-                    return Err(serde::de::Error::invalid_length(4, &self));
-                }
-                Ok(RawManifestDigestSpk((digest, spk, confirmed)))
-            }
-        }
-
-        deserializer.deserialize_tuple(3, Visitor)
+fn serialize_processed_initial_digests<S: serde::Serializer>(
+    queue: &VecDeque<[u8; 64]>,
+    serializer: S,
+) -> core::result::Result<S::Ok, S::Error> {
+    use serde::ser::SerializeSeq as _;
+    let mut seq = serializer.serialize_seq(Some(queue.len()))?;
+    for &digest in queue {
+        seq.serialize_element(&serde_helpers::Bytes64Wrap(digest))?;
     }
+    seq.end()
 }
 
 #[cfg(feature = "serde")]
 #[derive(serde::Deserialize)]
 #[serde(rename = "ClientState")]
 struct RawClientState {
-    identity: XEdDSAPrivateKey,
+    root_pk: RootPublicKey,
+    #[serde(with = "serde_helpers::op_secret_key")]
+    active_op_key: OpSecretKey,
+    active_cert: DelegationCert,
+    #[serde(with = "serde_helpers::opt_op_secret_key")]
+    pending_op_key: Option<OpSecretKey>,
+    pending_cert: Option<DelegationCert>,
+    #[serde(with = "serde_helpers::zeroizing_32")]
+    peer_slot_key: Zeroizing<[u8; PEER_SLOT_KEY_LENGTH]>,
+    #[serde(with = "serde_helpers::zeroizing_32")]
+    notify_key: Zeroizing<[u8; NOTIFY_KEY_LENGTH]>,
+    notify_key_gen: u64,
+    #[serde(with = "serde_helpers::opt_zeroizing_32")]
+    pending_notify_key: Option<Zeroizing<[u8; NOTIFY_KEY_LENGTH]>>,
     prekeys: LocalPrekeys,
     last_timestamp: u64,
     publishing: bool,
-    #[serde(default)]
-    pq_config: PqConfig,
-    #[serde(default)]
     manifest_seq: u64,
-    #[serde(default)]
     prekey_generation: u64,
     #[serde(
-        default,
-        deserialize_with = "deserialize_bounded_vec::<_, _, MAX_STORED_MANIFEST_DIGESTS>"
+        deserialize_with = "serde_helpers::deserialize_bounded_vec_bytes_64::<_, MAX_STORED_MANIFEST_DIGESTS>"
     )]
-    recent_manifest_digests: Vec<[u8; 32]>,
+    recent_manifest_digests: Vec<[u8; MANIFEST_DIGEST_LENGTH]>,
     #[serde(
-        default,
-        deserialize_with = "deserialize_bounded_vec::<_, _, MAX_RECENT_MANIFEST_DIGESTS>"
+        deserialize_with = "serde_helpers::deserialize_bounded_vec_bytes_64::<_, MAX_RECENT_MANIFEST_DIGESTS>"
     )]
-    confirmed_manifest_digests: Vec<[u8; 32]>,
-    #[serde(default)]
+    confirmed_manifest_digests: Vec<[u8; MANIFEST_DIGEST_LENGTH]>,
+    #[serde(
+        deserialize_with = "serde_helpers::deserialize_bounded_vec::<_, _, MAX_STORED_MANIFEST_DIGESTS>"
+    )]
+    manifest_digest_spks: Vec<ManifestDigestSpkWire>,
     mailbox_cursor: u64,
-    #[serde(default)]
     pending_mailbox_ack: u64,
-    #[serde(default = "default_grant_version")]
     next_grant_version: u64,
-    /// Trailing field so pre-existing positional Serde snapshots (e.g. MessagePack) decode without
-    /// shifting `mailbox_cursor` / `pending_mailbox_ack` / `next_grant_version` (`R10-P2-4`).
+    #[serde(deserialize_with = "serde_helpers::deserialize_bounded_vec::<_, _, MAX_PEER_PINS>")]
+    peer_pins: Vec<PeerCertPin>,
     #[serde(
-        default,
-        deserialize_with = "deserialize_bounded_vec::<_, _, MAX_STORED_MANIFEST_DIGESTS>"
+        deserialize_with = "serde_helpers::deserialize_bounded_vec_bytes_64::<_, MAX_PROCESSED_INITIAL_DIGESTS>"
     )]
-    manifest_digest_spks: Vec<RawManifestDigestSpk>,
+    processed_initial_digests: Vec<[u8; 64]>,
 }
 
 #[cfg(feature = "serde")]
@@ -844,28 +1183,44 @@ impl TryFrom<RawClientState> for ClientState {
 
     fn try_from(raw: RawClientState) -> Result<Self> {
         let mut manifest_digest_spks = BTreeMap::new();
-        for RawManifestDigestSpk((digest, spk, confirmed)) in raw.manifest_digest_spks {
+        for entry in raw.manifest_digest_spks {
             if manifest_digest_spks
-                .insert(digest, (spk, confirmed))
+                .insert(entry.digest, (entry.spk_id, entry.confirmed))
                 .is_some()
             {
                 return Err(ErrorKind::MalformedState.into());
             }
         }
+        let mut peer_pins = BTreeMap::new();
+        for pin in raw.peer_pins {
+            let id = pin.account_id();
+            if peer_pins.insert(id, pin).is_some() {
+                return Err(ErrorKind::MalformedState.into());
+            }
+        }
         let state = Self {
-            identity: raw.identity,
+            root_pk: raw.root_pk,
+            active_op_key: raw.active_op_key,
+            active_cert: raw.active_cert,
+            pending_op_key: raw.pending_op_key,
+            pending_cert: raw.pending_cert,
+            peer_slot_key: raw.peer_slot_key,
+            notify_key: raw.notify_key,
+            notify_key_gen: raw.notify_key_gen,
+            pending_notify_key: raw.pending_notify_key,
             prekeys: raw.prekeys,
             last_timestamp: raw.last_timestamp,
             publishing: raw.publishing,
-            pq_config: raw.pq_config,
             manifest_seq: raw.manifest_seq,
             prekey_generation: raw.prekey_generation,
             recent_manifest_digests: raw.recent_manifest_digests,
             confirmed_manifest_digests: raw.confirmed_manifest_digests,
+            manifest_digest_spks,
             mailbox_cursor: raw.mailbox_cursor,
             pending_mailbox_ack: raw.pending_mailbox_ack,
-            next_grant_version: raw.next_grant_version.max(1),
-            manifest_digest_spks,
+            next_grant_version: raw.next_grant_version,
+            peer_pins,
+            processed_initial_digests: raw.processed_initial_digests.into(),
         };
         state.validate()?;
         Ok(state)
@@ -873,17 +1228,121 @@ impl TryFrom<RawClientState> for ClientState {
 }
 
 #[cfg(feature = "prost")]
+impl From<&DelegationCert> for proto::DelegationCert {
+    fn from(cert: &DelegationCert) -> Self {
+        Self {
+            version: cert.version(),
+            root_pk: cert.root_pk().as_bytes().to_vec(),
+            op_pk: cert.op_pk_bytes().as_slice().to_vec(),
+            cert_seq: cert.cert_seq(),
+            issued_at: cert.issued_at(),
+            expires_at: cert.expires_at(),
+            signature: cert.signature().to_vec(),
+        }
+    }
+}
+
+#[cfg(feature = "prost")]
+impl TryFrom<&proto::DelegationCert> for DelegationCert {
+    type Error = Error;
+
+    fn try_from(cert: &proto::DelegationCert) -> Result<Self> {
+        let parsed = Self::from_raw_parts(
+            cert.version,
+            &cert.root_pk,
+            &cert.op_pk,
+            cert.cert_seq,
+            cert.issued_at,
+            cert.expires_at,
+            &cert.signature,
+        )
+        .map_err(|_| Error::from(ErrorKind::MalformedState))?;
+        parsed
+            .validate_cheap(None, None)
+            .map_err(|_| Error::from(ErrorKind::MalformedState))?;
+        Ok(parsed)
+    }
+}
+
+#[cfg(feature = "prost")]
+impl From<&PeerCertPin> for proto::PeerCertPin {
+    fn from(pin: &PeerCertPin) -> Self {
+        Self {
+            root_pk: pin.root_pk.as_bytes().to_vec(),
+            highest_cert_seq: pin.highest_cert_seq,
+            cert_body_digest: pin.cert_body_digest.map_or_else(Vec::new, |d| d.to_vec()),
+            cached_cert: pin.cached_cert.as_ref().map(Into::into),
+            highest_manifest_seq: pin.highest_manifest_seq,
+            manifest_digest: pin.manifest_digest.map_or_else(Vec::new, |d| d.to_vec()),
+            revoked_before_seq: pin.revoked_before_seq,
+        }
+    }
+}
+
+#[cfg(feature = "prost")]
+impl TryFrom<&proto::PeerCertPin> for PeerCertPin {
+    type Error = Error;
+
+    fn try_from(pin: &proto::PeerCertPin) -> Result<Self> {
+        let root_pk = RootPublicKey::from_slice(&pin.root_pk)
+            .map_err(|_| Error::from(ErrorKind::MalformedState))?;
+        let cert_body_digest = if pin.cert_body_digest.is_empty() {
+            None
+        } else {
+            Some(
+                <[u8; CERT_BODY_DIGEST_LENGTH]>::try_from(pin.cert_body_digest.as_slice())
+                    .map_err(|_| Error::from(ErrorKind::MalformedState))?,
+            )
+        };
+        let cached_cert = pin
+            .cached_cert
+            .as_ref()
+            .map(DelegationCert::try_from)
+            .transpose()?;
+        let manifest_digest = if pin.manifest_digest.is_empty() {
+            None
+        } else {
+            Some(
+                <[u8; MANIFEST_DIGEST_LENGTH]>::try_from(pin.manifest_digest.as_slice())
+                    .map_err(|_| Error::from(ErrorKind::MalformedState))?,
+            )
+        };
+        let restored = Self {
+            root_pk,
+            highest_cert_seq: pin.highest_cert_seq,
+            cert_body_digest,
+            cached_cert,
+            highest_manifest_seq: pin.highest_manifest_seq,
+            manifest_digest,
+            revoked_before_seq: pin.revoked_before_seq,
+        };
+        restored.validate()?;
+        Ok(restored)
+    }
+}
+
+#[cfg(feature = "prost")]
 impl From<&ClientState> for proto::ClientState {
     fn from(state: &ClientState) -> Self {
         Self {
-            identity: state.identity.to_bytes().to_vec(),
+            root_pk: state.root_pk.as_bytes().to_vec(),
+            active_op_key_seed: state.active_op_key.to_seed().to_vec(),
+            active_cert: Some((&state.active_cert).into()),
+            pending_op_key_seed: state
+                .pending_op_key
+                .as_ref()
+                .map_or_else(Vec::new, |k| k.to_seed().to_vec()),
+            pending_cert: state.pending_cert.as_ref().map(Into::into),
+            peer_slot_key: state.peer_slot_key.to_vec(),
+            notify_key: state.notify_key.to_vec(),
+            notify_key_gen: state.notify_key_gen,
+            pending_notify_key: state
+                .pending_notify_key
+                .as_ref()
+                .map_or_else(Vec::new, |k| k.to_vec()),
             prekeys: Some((&state.prekeys).into()),
             last_timestamp: state.last_timestamp,
             publishing: state.publishing,
-            pq_disabled: !state.pq_config.pq_enabled,
-            preferred_pq_suite: u32::from(state.pq_config.preferred_suite.as_u8()),
-            pq_ratchet_disabled: !state.pq_config.pq_ratchet_enabled,
-            strict_pq: state.pq_config.strict_pq,
             manifest_seq: state.manifest_seq,
             prekey_generation: state.prekey_generation,
             recent_manifest_digests: state
@@ -899,17 +1358,21 @@ impl From<&ClientState> for proto::ClientState {
             manifest_digest_spks: state
                 .manifest_digest_spks
                 .iter()
-                .map(
-                    |(digest, &(spk, confirmed))| proto::SignedPrekeyManifestDigest {
-                        digest: digest.to_vec(),
-                        signed_prekey: spk.to_vec(),
-                        unconfirmed: !confirmed,
-                    },
-                )
+                .map(|(digest, &(spk_id, confirmed))| proto::ManifestDigestSpk {
+                    digest: digest.to_vec(),
+                    spk_id: spk_id.to_vec(),
+                    confirmed,
+                })
                 .collect(),
             mailbox_cursor: state.mailbox_cursor,
             pending_mailbox_ack: state.pending_mailbox_ack,
             next_grant_version: state.next_grant_version.max(1),
+            peer_pins: state.peer_pins.values().map(Into::into).collect(),
+            processed_initial_digests: state
+                .processed_initial_digests
+                .iter()
+                .map(|d| d.to_vec())
+                .collect(),
         }
     }
 }
@@ -919,34 +1382,64 @@ impl TryFrom<&proto::ClientState> for ClientState {
     type Error = Error;
 
     fn try_from(state: &proto::ClientState) -> Result<Self> {
-        let identity_bytes = Zeroizing::new(
-            <[u8; xeddsa::PRIVATE_KEY_LENGTH]>::try_from(state.identity.as_slice())
-                .map_err(|_| Error::from(ErrorKind::MalformedState))?,
-        );
-        let identity =
-            XEdDSAPrivateKey::from_bytes(*identity_bytes).ok_or(ErrorKind::MalformedState)?;
-        let preferred_suite = match state.preferred_pq_suite {
-            0 => PqConfig::default_suite(),
-            v => u8::try_from(v)
-                .ok()
-                .and_then(PqSuite::from_u8)
-                .ok_or(ErrorKind::MalformedState)?,
-        };
-        let has_pq = cfg!(any(feature = "ml-kem-1024", feature = "ml-kem-768"));
-        if state.strict_pq && (state.pq_disabled || !has_pq) {
-            return Err(ErrorKind::MalformedState.into());
-        }
         if state.recent_manifest_digests.len() > MAX_STORED_MANIFEST_DIGESTS
             || state.confirmed_manifest_digests.len() > MAX_RECENT_MANIFEST_DIGESTS
             || state.manifest_digest_spks.len() > MAX_STORED_MANIFEST_DIGESTS
+            || state.peer_pins.len() > MAX_PEER_PINS
+            || state.processed_initial_digests.len() > MAX_PROCESSED_INITIAL_DIGESTS
         {
             return Err(ErrorKind::MalformedState.into());
         }
+        let root_pk = RootPublicKey::from_slice(&state.root_pk)
+            .map_err(|_| Error::from(ErrorKind::MalformedState))?;
+        let active_op_key = OpSecretKey::from_seed_slice(&state.active_op_key_seed)
+            .map_err(|_| Error::from(ErrorKind::MalformedState))?;
+        let active_cert = DelegationCert::try_from(
+            state
+                .active_cert
+                .as_ref()
+                .ok_or(ErrorKind::MalformedState)?,
+        )?;
+        let pending_op_key = if state.pending_op_key_seed.is_empty() {
+            None
+        } else {
+            Some(
+                OpSecretKey::from_seed_slice(&state.pending_op_key_seed)
+                    .map_err(|_| Error::from(ErrorKind::MalformedState))?,
+            )
+        };
+        let pending_cert = state
+            .pending_cert
+            .as_ref()
+            .map(DelegationCert::try_from)
+            .transpose()?;
+        let peer_slot_key = Zeroizing::new(
+            <[u8; PEER_SLOT_KEY_LENGTH]>::try_from(state.peer_slot_key.as_slice())
+                .map_err(|_| Error::from(ErrorKind::MalformedState))?,
+        );
+        let notify_key = Zeroizing::new(
+            <[u8; NOTIFY_KEY_LENGTH]>::try_from(state.notify_key.as_slice())
+                .map_err(|_| Error::from(ErrorKind::MalformedState))?,
+        );
+        let pending_notify_key = if state.pending_notify_key.is_empty() {
+            None
+        } else {
+            Some(Zeroizing::new(
+                <[u8; NOTIFY_KEY_LENGTH]>::try_from(state.pending_notify_key.as_slice())
+                    .map_err(|_| Error::from(ErrorKind::MalformedState))?,
+            ))
+        };
+        let prekeys = state
+            .prekeys
+            .as_ref()
+            .map(LocalPrekeys::try_from)
+            .transpose()?
+            .unwrap_or_default();
         let recent_manifest_digests = state
             .recent_manifest_digests
             .iter()
             .map(|d| {
-                <[u8; 32]>::try_from(d.as_slice())
+                <[u8; MANIFEST_DIGEST_LENGTH]>::try_from(d.as_slice())
                     .map_err(|_| Error::from(ErrorKind::MalformedState))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -954,49 +1447,62 @@ impl TryFrom<&proto::ClientState> for ClientState {
             .confirmed_manifest_digests
             .iter()
             .map(|d| {
-                <[u8; 32]>::try_from(d.as_slice())
+                <[u8; MANIFEST_DIGEST_LENGTH]>::try_from(d.as_slice())
                     .map_err(|_| Error::from(ErrorKind::MalformedState))
             })
             .collect::<Result<Vec<_>>>()?;
         let mut manifest_digest_spks = BTreeMap::new();
         for entry in &state.manifest_digest_spks {
-            let digest = <[u8; 32]>::try_from(entry.digest.as_slice())
+            let digest = <[u8; MANIFEST_DIGEST_LENGTH]>::try_from(entry.digest.as_slice())
                 .map_err(|_| Error::from(ErrorKind::MalformedState))?;
-            let spk = PublicKey::try_from(entry.signed_prekey.as_slice())
+            let spk_id = PrekeyId::try_from(entry.spk_id.as_slice())
                 .map_err(|_| Error::from(ErrorKind::MalformedState))?;
             if manifest_digest_spks
-                .insert(digest, (spk, !entry.unconfirmed))
+                .insert(digest, (spk_id, entry.confirmed))
                 .is_some()
             {
                 return Err(ErrorKind::MalformedState.into());
             }
         }
-        let prekeys = state
-            .prekeys
-            .as_ref()
-            .map(LocalPrekeys::try_from)
-            .transpose()?
-            .unwrap_or_default();
-        let pq_config = PqConfig {
-            pq_enabled: !state.pq_disabled,
-            preferred_suite,
-            pq_ratchet_enabled: !state.pq_ratchet_disabled,
-            strict_pq: state.strict_pq,
-        };
+        let mut peer_pins = BTreeMap::new();
+        for raw_pin in &state.peer_pins {
+            let pin = PeerCertPin::try_from(raw_pin)?;
+            let id = pin.account_id();
+            if peer_pins.insert(id, pin).is_some() {
+                return Err(ErrorKind::MalformedState.into());
+            }
+        }
+        let mut processed_initial_digests =
+            VecDeque::with_capacity(state.processed_initial_digests.len());
+        for raw in &state.processed_initial_digests {
+            let d = <[u8; 64]>::try_from(raw.as_slice())
+                .map_err(|_| Error::from(ErrorKind::MalformedState))?;
+            processed_initial_digests.push_back(d);
+        }
+
         let restored = Self {
-            identity,
+            root_pk,
+            active_op_key,
+            active_cert,
+            pending_op_key,
+            pending_cert,
+            peer_slot_key,
+            notify_key,
+            notify_key_gen: state.notify_key_gen,
+            pending_notify_key,
             prekeys,
             last_timestamp: state.last_timestamp,
             publishing: state.publishing,
-            pq_config,
             manifest_seq: state.manifest_seq,
             prekey_generation: state.prekey_generation,
             recent_manifest_digests,
             confirmed_manifest_digests,
+            manifest_digest_spks,
             mailbox_cursor: state.mailbox_cursor,
             pending_mailbox_ack: state.pending_mailbox_ack,
-            next_grant_version: state.next_grant_version.max(1),
-            manifest_digest_spks,
+            next_grant_version: state.next_grant_version,
+            peer_pins,
+            processed_initial_digests,
         };
         restored.validate()?;
         Ok(restored)
@@ -1004,197 +1510,245 @@ impl TryFrom<&proto::ClientState> for ClientState {
 }
 
 impl<H> Client<H> {
-    /// A client with a new random identity key.
-    pub fn new(handshake: H) -> Self {
-        Self::builder(handshake).build()
+    /// Generate a brand-new `SLH-DSA-SHA2-256f` root key, initial `ML-DSA-87` operational key,
+    /// `DelegationCert` (`cert_seq = 1`, 90-day TTL), and stable `peer_slot_key`, returning
+    /// `(Client, RootSecretKey)`.
+    ///
+    /// Suitable for native apps and tests; browser callers should sign in the ephemeral
+    /// `slh_signer` Web Worker and construct via [`Client::from_initial_cert`].
+    pub fn generate(handshake: H) -> Result<(Self, RootSecretKey)> {
+        Self::generate_with_clock(handshake, ServerClock::default())
     }
 
-    /// This client's public identity key, which peers use to reach it.
-    pub fn identity_key(&self) -> PublicKey {
-        self.identity_key
+    /// Like [`Client::generate`], stamping `cert_seq = 1` from `clock`.
+    pub fn generate_with_clock(handshake: H, clock: ServerClock) -> Result<(Self, RootSecretKey)> {
+        let root_sk = RootSecretKey::try_generate()?;
+        let client = Self::from_root_key(handshake, &root_sk, clock)?;
+        Ok((client, root_sk))
     }
 
-    /// A client over `handshake`, from the `state` of an earlier one.
+    /// Construct a fresh [`Client`] from an existing `SLH-DSA-SHA2-256f` `root_sk` by signing an
+    /// initial `cert_seq = 1` delegation certificate at `clock.now()`.
+    pub fn from_root_key(
+        handshake: H,
+        root_sk: &RootSecretKey,
+        clock: ServerClock,
+    ) -> Result<Self> {
+        let issued_at = clock.now();
+        let prepared = prepare_initial_cert(root_sk.public_key(), issued_at)?;
+        let signed = prepared.sign_with_root(root_sk)?;
+        let (op_key, cert) = signed.into_parts();
+        let peer_slot_key = generate_peer_slot_key()?;
+        Self::from_initial_cert(handshake, op_key, cert, peer_slot_key, clock)
+    }
+
+    /// Construct a fresh [`Client`] from an externally signed initial `(active_op_key, active_cert)`
+    /// pair (e.g. produced by the browser `slh_signer` Web Worker) and a stable private
+    /// `peer_slot_key`.
+    pub fn from_initial_cert(
+        handshake: H,
+        active_op_key: OpSecretKey,
+        active_cert: DelegationCert,
+        peer_slot_key: Zeroizing<[u8; PEER_SLOT_KEY_LENGTH]>,
+        clock: ServerClock,
+    ) -> Result<Self> {
+        let state = ClientState::from_initial_cert(active_op_key, active_cert, peer_slot_key)?;
+        Ok(Self::restore(handshake, state).with_clock(clock))
+    }
+
+    /// Restore a [`Client`] over `handshake` from a saved [`ClientState`].
     pub fn restore(handshake: H, state: ClientState) -> Self {
-        let identity_key = state.identity.compute_public_key().to_bytes();
+        let root_pk = state.root_pk;
+        let account_id = root_pk.account_id();
         Self {
             handshake,
             state,
-            identity_key,
+            root_pk,
+            account_id,
             clock: ServerClock::default(),
         }
     }
 
-    /// What to save to [`restore`](Client::restore) this client later. Its prekeys, mailbox
-    /// cursors, and grant version counter change on publish, accept, receive, and grant
-    /// allocation, so save it after those.
+    /// This client's 64-byte `SLH-DSA-SHA2-256f` root public key (carried in invite links & QR
+    /// codes).
+    #[must_use]
+    pub const fn root_pk(&self) -> RootPublicKey {
+        self.root_pk
+    }
+
+    /// This client's 32-byte [`AccountId`] routing handle (`SHA-512("ratchetx2.account.v3\0" || root_pk)[..32]`).
+    #[must_use]
+    pub const fn account_id(&self) -> AccountId {
+        self.account_id
+    }
+
+    /// Active signed [`DelegationCert`].
+    #[must_use]
+    pub fn active_cert(&self) -> &DelegationCert {
+        &self.state.active_cert
+    }
+
+    /// Sequence number of the active [`DelegationCert`].
+    #[must_use]
+    pub const fn active_cert_seq(&self) -> u64 {
+        self.state.active_cert.cert_seq()
+    }
+
+    /// Pending [`DelegationCert`] staged during an in-flight rotation, if any.
+    #[must_use]
+    pub fn pending_cert(&self) -> Option<&DelegationCert> {
+        self.state.pending_cert.as_ref()
+    }
+
+    /// Whether a certificate rotation is currently staged in `{pending_op_key, pending_cert}`.
+    #[must_use]
+    pub fn has_pending_cert(&self) -> bool {
+        self.state.pending_cert.is_some()
+    }
+
+    /// Confirmed `notify_key_gen` (`0` before first `PublishV3` commits).
+    #[must_use]
+    pub const fn notify_key_gen(&self) -> u64 {
+        self.state.notify_key_gen
+    }
+
+    /// Persisted [`ClientState`] to save between runs.
+    #[must_use]
     pub fn state(&self) -> &ClientState {
         &self.state
     }
 
-    /// This client, signing the requests whose time the server checks with `clock`, which the
-    /// transport keeps to the server's time, e.g. from the `Date` of its responses.
+    /// Attach a shared [`ServerClock`] kept in sync with relay responses.
     pub fn with_clock(mut self, clock: ServerClock) -> Self {
         self.clock = clock;
         self
     }
 
-    /// The server's clock, as this client sees it, which signs the requests whose time the
-    /// server checks.
+    /// Borrow the client's [`ServerClock`].
+    #[must_use]
     pub fn clock(&self) -> &ServerClock {
         &self.clock
     }
 
-    /// Current post-quantum security configuration.
-    pub fn pq_config(&self) -> &PqConfig {
-        &self.state.pq_config
-    }
-
-    /// Update this client's post-quantum configuration, validating suite support and `strict_pq`
-    /// invariants.
-    pub fn set_pq_config(&mut self, config: PqConfig) -> Result<()> {
-        if config.pq_enabled && !PqConfig::is_compiled_suite(config.preferred_suite) {
-            return Err(ErrorKind::UnsupportedSuite.into());
-        }
-        config.validate()?;
-        self.state.pq_config = config;
-        Ok(())
-    }
-
-    /// Builder-style helper setting this client's post-quantum configuration.
-    pub fn with_pq_config(mut self, config: PqConfig) -> Result<Self> {
-        self.set_pq_config(config)?;
-        Ok(self)
-    }
-
-    /// Monotonic `CapabilityManifest.manifest_seq` last prepared/published by this client.
-    pub fn manifest_seq(&self) -> u64 {
+    /// Monotonic `CapabilityManifestV3.manifest_seq` last prepared/published.
+    #[must_use]
+    pub const fn manifest_seq(&self) -> u64 {
         self.state.manifest_seq
     }
 
-    /// Whether recording another manifest digest can fit within [`MAX_RETAINED_MANIFEST_DIGESTS`]
-    /// without evicting any digest listed in `preserve`.
-    pub fn has_spare_manifest_digest_slot(&self, preserve: &[[u8; 32]]) -> bool {
-        self.state.has_spare_manifest_digest_slot(preserve)
-    }
-
-    /// Exact capacity check for a `PublishV2` attempt preserving `(preserve_spks, preserve_digests)`
-    /// as well as every manifest digest bound to signed prekeys that will remain retained after
-    /// commit (`R9-P2-4`).
-    pub fn has_spare_manifest_digest_slot_for_publish(
-        &self,
-        preserve_spks: &[PublicKey],
-        preserve_digests: &[[u8; 32]],
-    ) -> bool {
-        self.state
-            .has_spare_manifest_digest_slot_for_publish(preserve_spks, preserve_digests)
-    }
-
-    /// SHA-256 digests of all locally signed `CapabilityManifest`s currently retained by this
-    /// client (both rolling and preserved).
-    pub fn recent_manifest_digests(&self) -> &[[u8; 32]] {
-        &self.state.recent_manifest_digests
-    }
-
-    /// SHA-256 digests of locally signed `CapabilityManifest`s confirmed stored on the relay.
-    pub fn confirmed_manifest_digests(&self) -> &[[u8; 32]] {
-        &self.state.confirmed_manifest_digests
-    }
-
-    /// Whether `digest` is a confirmed manifest digest bound to a currently retained signed prekey
-    /// (`R10-P2-2`).
-    pub fn is_digest_for_retained_spk(&self, digest: &[u8; 32]) -> bool {
-        self.state.is_digest_for_retained_spk(digest)
-    }
-
-    /// The retained signed prekey bound to confirmed manifest `digest`, if any (`R13-P2-3`).
-    pub fn confirmed_digest_retained_spk(&self, digest: &[u8; 32]) -> Option<PublicKey> {
-        self.state.confirmed_digest_retained_spk(digest)
-    }
-
-    /// The retained signed prekey bound to `digest` regardless of whether `digest` has been
-    /// confirmed yet (used to count a newly staged/landed manifest digest against its SPK quota
-    /// before commit/reconciliation flips it to confirmed, `R15-P2-4`).
-    pub fn digest_retained_spk(&self, digest: &[u8; 32]) -> Option<PublicKey> {
-        self.state.digest_retained_spk(digest)
-    }
-
-    /// Whether `spk` is currently among this client's retained signed prekeys.
-    pub fn has_signed_prekey(&self, spk: &PublicKey) -> bool {
-        self.state.prekeys.contains_signed_prekey(spk)
-    }
-
-    /// Whether `digest` is an unconfirmed/ambiguous staged manifest digest bound to a currently
-    /// retained signed prekey (`R10-P2-3`).
-    pub fn is_unconfirmed_digest_for_retained_spk(&self, digest: &[u8; 32]) -> bool {
-        self.state.is_unconfirmed_digest_for_retained_spk(digest)
-    }
-
-    /// Whether the latest local prekey generation currently holds a last-resort PQSPK for `suite`
-    /// (`R10-P2-1`).
-    pub fn has_current_pq_last_resort(&self, suite: PqSuite) -> bool {
-        self.state.prekeys.has_pq_last_resort(suite)
-    }
-
-    /// Prekey generation number last prepared/published via v2 by this client.
-    pub fn prekey_generation(&self) -> u64 {
+    /// Monotonic SPK `generation` last prepared/published (independent of `cert_seq`).
+    #[must_use]
+    pub const fn prekey_generation(&self) -> u64 {
         self.state.prekey_generation
     }
 
+    /// Whether an SPK-installing `PublishV3` awaits confirmation or reconciliation.
+    #[must_use]
+    pub const fn has_unreconciled_publish(&self) -> bool {
+        self.state.publishing
+    }
+
+    /// Active (latest) local `spk_id`, if any prekey generation exists.
+    #[must_use]
+    pub fn current_spk_id(&self) -> Option<PrekeyId> {
+        self.state.prekeys.current_spk_id()
+    }
+
+    /// Number of remaining unused OPKs in the active generation.
+    #[must_use]
+    pub fn current_opk_count(&self) -> usize {
+        self.state.prekeys.current_opk_count()
+    }
+
+    /// Number of outstanding RFC 9162 OPK batches in the active generation.
+    #[must_use]
+    pub fn current_opk_batch_count(&self) -> usize {
+        self.state.prekeys.current_opk_batch_count()
+    }
+
+    /// Synchronize the local monotonic OPK `batch_id` floor with the relay's `max_batch_id`
+    /// watermark (preventing `StaleBatchId` rejections after a vault restore).
+    pub fn sync_batch_id_floor(&mut self, relay_max_batch_id: u64) -> Result<()> {
+        Ok(self
+            .state
+            .prekeys
+            .advance_batch_id_floor(relay_max_batch_id)?)
+    }
+
+    /// Look up a pinned peer's [`PeerCertPin`] by [`AccountId`].
+    #[must_use]
+    pub fn peer_pin(&self, account_id: &AccountId) -> Option<&PeerCertPin> {
+        self.state.peer_pins.get(account_id)
+    }
+
+    /// Pin a peer's 64-byte `SLH-DSA-SHA2-256f` [`RootPublicKey`] (e.g. from an invite link or
+    /// QR code) before contacting the relay.
+    pub fn pin_peer_root_pk(&mut self, root_pk: RootPublicKey) -> Result<&PeerCertPin> {
+        let id = root_pk.account_id();
+        self.state
+            .upsert_peer_pin(PeerCertPin::from_root_pk(root_pk))?;
+        Ok(self
+            .state
+            .peer_pins
+            .get(&id)
+            .expect("peer pin just inserted"))
+    }
+
+    /// Monotonically insert or merge a validated [`PeerCertPin`].
+    pub fn upsert_peer_pin(&mut self, pin: PeerCertPin) -> Result<()> {
+        self.state.upsert_peer_pin(pin)
+    }
+
+    /// Opaque 32-byte per-peer mailbox slot identifier derived from the stable `peer_slot_key`.
+    #[must_use]
+    pub fn peer_slot_id(&self, peer_account_id: &AccountId) -> [u8; PEER_SLOT_ID_LENGTH] {
+        self.state.peer_slot_id(peer_account_id)
+    }
+
     /// Unified mailbox high-water sequence number last committed locally.
-    pub fn mailbox_cursor(&self) -> u64 {
+    #[must_use]
+    pub const fn mailbox_cursor(&self) -> u64 {
         self.state.mailbox_cursor
     }
 
-    /// Unified mailbox sequence number committed locally and awaiting server prefix ACK (`0` if
-    /// none).
-    pub fn pending_mailbox_ack(&self) -> u64 {
+    /// Unified mailbox sequence number committed locally awaiting server prefix ACK (`0` if none).
+    #[must_use]
+    pub const fn pending_mailbox_ack(&self) -> u64 {
         self.state.pending_mailbox_ack
     }
 
     /// Next identity-wide monotonic write-token grant version (`>= 1`), without advancing it.
+    #[must_use]
     pub fn next_grant_version(&self) -> u64 {
         self.state.next_grant_version()
     }
 
-    /// Opaque 32-byte per-peer slot identifier sent to the mailbox relay so the relay stays blind
-    /// to `peer`: `HMAC-SHA256(identity_sk, b"session.v2/peer-slot\0" || peer)`.
-    pub fn peer_slot_id(&self, peer: &PublicKey) -> [u8; PEER_SLOT_ID_LENGTH] {
-        self.state.peer_slot_id(peer)
-    }
-
-    /// Validate and return the next strictly positive identity-wide monotonic write-token grant
-    /// version (`1..MAX_SAFE_INTEGER`) without mutating `next_grant_version`. Call
-    /// [`Self::allocate_grant_version`] after the corresponding durable commit succeeds.
+    /// Validate and return the next strictly positive identity-wide monotonic grant version
+    /// without mutating state.
     pub fn peek_grant_version(&self) -> Result<u64> {
         let version = self.state.next_grant_version.max(1);
         version
             .checked_add(1)
-            .filter(|&n| n <= protocol::MAX_SAFE_INTEGER)
+            .filter(|&n| n <= MAX_SAFE_INTEGER)
             .ok_or(ErrorKind::Protocol)?;
         Ok(version)
     }
 
-    /// Allocate and advance the next strictly positive identity-wide monotonic write-token grant
-    /// version (`1..MAX_SAFE_INTEGER`), so deleting and recreating a chat always exceeds any
-    /// prior `revoked_below_version`.
+    /// Allocate and advance the next strictly positive identity-wide monotonic grant version.
     pub fn allocate_grant_version(&mut self) -> Result<u64> {
         let version = self.state.next_grant_version.max(1);
         let next = version
             .checked_add(1)
-            .filter(|&n| n <= protocol::MAX_SAFE_INTEGER)
+            .filter(|&n| n <= MAX_SAFE_INTEGER)
             .ok_or(ErrorKind::Protocol)?;
         self.state.next_grant_version = next;
         Ok(version)
     }
 
-    /// Advance the unified mailbox cursor (`mailbox_cursor`) and pending server prefix ACK
-    /// watermark (`pending_mailbox_ack`) monotonically after durably processing a fetched page.
-    ///
-    /// Fails with [`ErrorKind::InvalidArgument`] if either sequence exceeds
-    /// [`protocol::MAX_SAFE_INTEGER`] or if `acked_through` exceeds the resulting cursor.
+    /// Advance `mailbox_cursor` and `pending_mailbox_ack` monotonically after durably processing
+    /// a fetched mailbox page.
     pub fn commit_mailbox_page(&mut self, last_seq: u64, acked_through: u64) -> Result<()> {
-        if last_seq > protocol::MAX_SAFE_INTEGER || acked_through > protocol::MAX_SAFE_INTEGER {
+        if last_seq > MAX_SAFE_INTEGER || acked_through > MAX_SAFE_INTEGER {
             return Err(ErrorKind::InvalidArgument.into());
         }
         let new_cursor = self.state.mailbox_cursor.max(last_seq);
@@ -1206,68 +1760,14 @@ impl<H> Client<H> {
         Ok(())
     }
 
-    /// Clear `pending_mailbox_ack` once the server has confirmed deletion up to `acked_up_to`
-    /// (e.g. via a piggybacked `FetchSigned.ack_up_to_sequence` on an empty page).
+    /// Clear `pending_mailbox_ack` once the server has confirmed deletion up to `acked_up_to`.
     pub fn clear_pending_mailbox_ack(&mut self, acked_up_to: u64) {
         if self.state.pending_mailbox_ack <= acked_up_to {
             self.state.pending_mailbox_ack = 0;
         }
     }
 
-    /// Latest local signed prekey, if any generation has been generated.
-    pub fn current_signed_prekey(&self) -> Option<PublicKey> {
-        self.state.prekeys.current_signed_prekey()
-    }
-
-    /// The signed prekey of the oldest retained generation that the next rotating publish would
-    /// evict, if the local prekey store is already at capacity.
-    pub fn oldest_evictable_signed_prekey(&self) -> Option<PublicKey> {
-        self.state.prekeys.oldest_evictable_signed_prekey()
-    }
-
-    /// Number of unused classical one-time prekeys in the latest local generation.
-    pub fn current_one_time_count(&self) -> usize {
-        self.state.prekeys.current_one_time_count()
-    }
-
-    /// Remaining classical one-time prekey capacity in the latest local generation before hitting
-    /// [`x3dh::MAX_ONE_TIME_PER_GENERATION`].
-    pub fn remaining_one_time_headroom(&self) -> usize {
-        self.state.prekeys.remaining_one_time_headroom()
-    }
-
-    /// Remaining total post-quantum one-time prekey capacity in the latest local generation before
-    /// hitting [`x3dh::MAX_ONE_TIME_PER_GENERATION`].
-    pub fn remaining_pq_one_time_headroom(&self) -> usize {
-        self.state.prekeys.remaining_pq_one_time_headroom()
-    }
-
-    /// Number of unused post-quantum one-time prekeys for `suite` in the latest local generation.
-    pub fn current_pq_one_time_count(&self, suite: PqSuite) -> usize {
-        self.state.prekeys.current_pq_one_time_count(suite)
-    }
-
-    /// Build a [`Hello`] greeting reflecting this client's current [`PqConfig`] and `session_seq`.
-    pub fn make_hello(&self, name: impl Into<String>, session_seq: u64) -> Hello {
-        let offered = self.state.pq_config.offered_suites();
-        let pq_capable = self.state.pq_config.pq_enabled && !offered.is_empty();
-        Hello {
-            name: name.into(),
-            pq_capable,
-            max_version: if pq_capable { x3dh::PQXDH_VERSION } else { 1 },
-            session_seq,
-            offered_suites: offered.into_iter().map(|s| u32::from(s.as_u8())).collect(),
-            pq_ratchet_capable: pq_capable && self.state.pq_config.pq_ratchet_enabled,
-        }
-    }
-
-    /// Start uploading an attachment of `size` bytes: a new key, and the service's ID and upload
-    /// token for it. Then [encrypt](attachment::Upload::try_encrypt) and
-    /// [put](attachment::Upload::put) each chunk, and send the ID and key to the recipients in a
-    /// message. The upload token may be kept after, to [cancel](attachment::Upload::cancel) it
-    /// later, deleting the attachment.
-    ///
-    /// Fails with [`ErrorKind::LimitExceeded`] if the service takes no attachment that large.
+    /// Start uploading an attachment of `size` bytes (`attachment.v1` — unchanged symmetric flow).
     pub async fn start_upload(
         &self,
         attachments: &impl LocalAttachments,
@@ -1276,39 +1776,45 @@ impl<H> Client<H> {
         start_upload_with(attachments, size).await
     }
 
-    /// Sign a notification subscription for a configured relay URL or host using its clock.
-    /// Use [`Self::subscription_for_canonical_audience`] with a previously parsed audience.
+    /// Build a `notify.v3` [`SubscribeRequest`] authenticated with `HMAC-SHA512` under this
+    /// client's private `notify_key` and `notify_key_gen` for `audience`.
+    ///
+    /// Fails with [`ErrorKind::Protocol`] if `notify_key_gen == 0` (no confirmed `PublishV3` yet).
     pub fn subscription_for_audience(&self, audience: &str) -> Result<SubscribeRequest> {
-        self.subscription_for_canonical_audience(&protocol::NormalizedAudience::parse(audience)?)
+        self.subscription_for_canonical_audience(&NormalizedAudience::parse(audience)?)
     }
 
-    /// Sign a notification subscription for an already normalized relay audience.
+    /// Build a `notify.v3` [`SubscribeRequest`] for an already-normalized [`NormalizedAudience`].
     pub fn subscription_for_canonical_audience(
         &self,
-        audience: &protocol::NormalizedAudience,
+        audience: &NormalizedAudience,
     ) -> Result<SubscribeRequest> {
-        Ok(SubscribeRequest::sign_for_canonical_audience(
-            &self.state.identity,
+        if self.state.notify_key_gen == 0 {
+            return Err(ErrorKind::Protocol.into());
+        }
+        let timestamp = self.current_timestamp()?;
+        Ok(SubscribeRequest::sign(
+            &self.state.notify_key,
+            self.state.notify_key_gen,
+            &self.account_id,
             audience,
-            self.clock.now(),
+            timestamp,
         )?)
     }
 
     /// Milliseconds since the Unix epoch by the server's [clock](Self::clock), bounded by
-    /// `protocol::MAX_SAFE_INTEGER` without advancing `last_timestamp`.
+    /// `1..=MAX_SAFE_INTEGER` without advancing `last_timestamp`.
     pub(crate) fn current_timestamp(&self) -> Result<u64> {
         let now = self.clock.now();
-        if now > protocol::MAX_SAFE_INTEGER {
+        if now == 0 || now > MAX_SAFE_INTEGER {
             return Err(ErrorKind::Protocol.into());
         }
         Ok(now)
     }
 
-    /// Milliseconds since the Unix epoch from [`ServerClock::trusted_clock_pair`], failing closed
-    /// with [`ErrorKind::ClockSkew`] if the local clock is invalid or disagrees with the server
-    /// clock beyond its trusted drift threshold. Respects monotonicity against `last_timestamp`
-    /// (unless `last_timestamp` lies more than [`protocol::MAX_CLOCK_SKEW`] ahead) without
-    /// mutating `last_timestamp` during prepare.
+    /// Milliseconds since the Unix epoch from [`ServerClock::trusted_clock_pair`], respecting
+    /// monotonicity against `last_timestamp` (unless `last_timestamp` lies beyond `MAX_CLOCK_SKEW`
+    /// ahead) without mutating `last_timestamp`.
     pub(crate) fn trusted_timestamp(&self) -> Result<u64> {
         let (_local, server) = self.clock.trusted_clock_pair()?;
         let ts = if self.state.last_timestamp.saturating_add(1)
@@ -1318,16 +1824,13 @@ impl<H> Client<H> {
         } else {
             server.max(self.state.last_timestamp.saturating_add(1))
         };
-        if ts > protocol::MAX_SAFE_INTEGER {
+        if ts == 0 || ts > MAX_SAFE_INTEGER {
             return Err(ErrorKind::Protocol.into());
         }
         Ok(ts)
     }
 
-    /// Milliseconds since the Unix epoch by the server's [clock](Self::clock), strictly
-    /// increasing (unless a stale persisted `last_timestamp` lies more than
-    /// [`protocol::MAX_CLOCK_SKEW`] ahead of the current clock) and bounded by
-    /// `protocol::MAX_SAFE_INTEGER`.
+    /// Strictly increasing timestamp by the server's clock, advancing `last_timestamp`.
     pub(crate) fn next_timestamp(&mut self) -> Result<u64> {
         let now = self.clock.now();
         let next = if self.state.last_timestamp.saturating_add(1)
@@ -1337,7 +1840,7 @@ impl<H> Client<H> {
         } else {
             now.max(self.state.last_timestamp.saturating_add(1))
         };
-        if next > protocol::MAX_SAFE_INTEGER {
+        if next == 0 || next > MAX_SAFE_INTEGER {
             return Err(ErrorKind::Protocol.into());
         }
         self.state.last_timestamp = next;
@@ -1350,40 +1853,44 @@ fn now() -> u64 {
     web_time::SystemTime::now()
         .duration_since(web_time::UNIX_EPOCH)
         .map_or(0, |elapsed| {
-            u64::try_from(elapsed.as_millis()).unwrap_or(protocol::MAX_SAFE_INTEGER)
+            u64::try_from(elapsed.as_millis()).unwrap_or(MAX_SAFE_INTEGER)
         })
 }
 
+// -------------------------------------------------------------------------------------------------
+// Sealed message, DecryptedMessage, Session, and SessionState.
+
 /// A message encrypted for the peer by [`Session::encrypt`], bound to the sealing session's
-/// deniable write token and optional carried initial message so retries and session rotations
-/// never cross-wire sessions.
+/// directional deniable write token and optional carried `InitialMessageV3` (`<= 24 KiB`).
 ///
-/// Its `Debug` implementation redacts `write_token` and ciphertext bytes, and its `Drop`
-/// implementation zeroizes `write_token` (and uniquely owned carried initial bytes).
+/// Enforces `header + content <= MAX_INLINE_MESSAGE_SIZE` (64 KiB) and carried initial
+/// `<= MAX_INITIAL_MESSAGE_SIZE` (24 KiB) strictly BEFORE sealing/persisting.
+/// Its [`Debug`] redacts `write_token` and ciphertext bytes; its [`Drop`] zeroizes `write_token`
+/// and uniquely owned carried initial bytes.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Sealed {
-    /// The encrypted Double Ratchet message.
+    /// The encrypted Double Ratchet message (`header <= 8 KiB`, `header + content <= 64 KiB`).
     pub message: EncryptedMessage,
-    /// Deniable 32-byte write-capability token captured from the sealing session at encrypt time.
+    /// Directional deniable 32-byte write token captured from the sealing session at encrypt time.
     pub write_token: Zeroizing<[u8; WRITE_TOKEN_LENGTH]>,
-    /// Encoded carried [`protocol::handshake_v2::InitialMessageV2`] captured from the sealing
-    /// session while `!known_by_peer`, or `None` once the peer is known to have that session.
+    /// Encoded carried [`InitialMessageV3`] (`<= 24 KiB`) captured while `!known_by_peer`, or
+    /// `None` once the peer is known to have the session.
     pub initial_message: Option<Bytes>,
 }
 
 impl Drop for Sealed {
     fn drop(&mut self) {
-        zeroize::Zeroize::zeroize(&mut *self.write_token);
+        Zeroize::zeroize(&mut *self.write_token);
         if let Some(mut carried) = self.initial_message.take() {
             zeroize_bytes(&mut carried);
         }
     }
 }
 
-impl zeroize::ZeroizeOnDrop for Sealed {}
+impl ZeroizeOnDrop for Sealed {}
 
-impl core::fmt::Debug for Sealed {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl fmt::Debug for Sealed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Sealed")
             .field("header_len", &self.message.header.len())
             .field("content_len", &self.message.content.len())
@@ -1394,11 +1901,11 @@ impl core::fmt::Debug for Sealed {
 
 impl Sealed {
     /// Deterministic 16-byte client idempotency identifier derived from an encrypted message
-    /// (`SHA-256("session.v2/client-message-id\0" || len(header) || header || len(content) || content)[..16]`),
-    /// stable across retries and restarts without leaking plaintext or keys.
+    /// (`SHA-512("session.v3/client-message-id\0" || len(header) || header || len(content) || content)[..16]`).
+    #[must_use]
     pub fn client_message_id_for(message: &EncryptedMessage) -> [u8; CLIENT_MESSAGE_ID_LENGTH] {
-        let mut hasher = Sha256::new();
-        hasher.update(b"session.v2/client-message-id\0");
+        let mut hasher = Sha512::new();
+        hasher.update(CLIENT_MESSAGE_ID_DOMAIN);
         hasher.update((message.header.len() as u64).to_be_bytes());
         hasher.update(&message.header);
         hasher.update((message.content.len() as u64).to_be_bytes());
@@ -1409,56 +1916,78 @@ impl Sealed {
         id
     }
 
-    /// Deterministic 16-byte client idempotency identifier derived from this sealed ciphertext
-    /// via [`Sealed::client_message_id_for`].
+    /// Deterministic 16-byte client idempotency identifier for this sealed message.
+    #[must_use]
     pub fn client_message_id(&self) -> [u8; CLIENT_MESSAGE_ID_LENGTH] {
         Self::client_message_id_for(&self.message)
     }
 
-    /// Build a sealed-sender-lite [`PushV2Request`] strictly from this [`Sealed`] envelope and
-    /// `recipient` (no `sender`, no `delivery_hash`), using the deterministic
-    /// [`Self::client_message_id`].
-    pub fn push_v2_request(&self, recipient: &PublicKey) -> PushV2Request {
-        self.push_v2_request_with_id(recipient, Some(self.client_message_id()))
+    /// Validate that this sealed envelope fits within `PushV3` limits:
+    /// `header <= MAX_HEADER_SIZE` (8 KiB), `header + content <= MAX_INLINE_MESSAGE_SIZE` (64 KiB),
+    /// and optional carried initial `<= MAX_INITIAL_MESSAGE_SIZE` (24 KiB).
+    pub fn validate_push_v3_limits(&self) -> Result<()> {
+        if self.message.header.len() > MAX_HEADER_SIZE
+            || self
+                .message
+                .header
+                .len()
+                .saturating_add(self.message.content.len())
+                > MAX_INLINE_MESSAGE_SIZE
+        {
+            return Err(ErrorKind::LimitExceeded.into());
+        }
+        if let Some(carried) = &self.initial_message
+            && carried.len() > MAX_INITIAL_MESSAGE_SIZE
+        {
+            return Err(ErrorKind::LimitExceeded.into());
+        }
+        Ok(())
     }
 
-    /// Build a sealed-sender-lite [`PushV2Request`] strictly from this [`Sealed`] envelope and
-    /// `recipient` with an explicit optional 16-byte `client_message_id`.
-    pub fn push_v2_request_with_id(
+    /// Build a sealed-sender-lite [`PushV3Request`] strictly from this [`Sealed`] envelope and
+    /// `recipient_account_id`, using [`Self::client_message_id`].
+    #[must_use]
+    pub fn push_v3_request(&self, recipient_account_id: &AccountId) -> PushV3Request {
+        self.push_v3_request_with_id(recipient_account_id, Some(self.client_message_id()))
+    }
+
+    /// Build a sealed-sender-lite [`PushV3Request`] strictly from this [`Sealed`] envelope and
+    /// `recipient_account_id` with an explicit optional 16-byte `client_message_id`.
+    #[must_use]
+    pub fn push_v3_request_with_id(
         &self,
-        recipient: &PublicKey,
+        recipient_account_id: &AccountId,
         client_message_id: Option<[u8; CLIENT_MESSAGE_ID_LENGTH]>,
-    ) -> PushV2Request {
+    ) -> PushV3Request {
         let initial_message = self
             .initial_message
             .as_deref()
             .and_then(decode_carried_initial);
-        PushV2Request {
-            recipient: Bytes::copy_from_slice(recipient),
+        PushV3Request {
+            recipient_account_id: Bytes::copy_from_slice(recipient_account_id.as_bytes()),
             message: Some(self.message.clone()),
             initial_message,
             client_message_id: client_message_id
                 .map_or_else(Bytes::new, |id| Bytes::copy_from_slice(&id)),
-            write_token: Bytes::copy_from_slice(self.write_token.as_slice()),
+            write_token: protocol::zeroizing_bytes(self.write_token.as_slice().to_vec()),
         }
     }
 }
 
 /// A message decrypted synchronously by [`Session::decrypt_envelope`].
 ///
-/// Its `Debug` implementation redacts decrypted `content` plaintext bytes.
+/// Its [`Debug`] implementation redacts decrypted `content` plaintext bytes.
 #[derive(Clone, PartialEq, Eq)]
 pub struct DecryptedMessage {
     /// Decrypted plaintext content.
     pub content: Vec<u8>,
     /// Whether the message decrypted on an earlier archived session [kept](Session::keep) rather
-    /// than the active one (e.g. sent before a rekey or before deleting the chat and starting
-    /// again).
+    /// than the active one.
     pub earlier: bool,
 }
 
-impl core::fmt::Debug for DecryptedMessage {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl fmt::Debug for DecryptedMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DecryptedMessage")
             .field("content_len", &self.content.len())
             .field("earlier", &self.earlier)
@@ -1466,60 +1995,47 @@ impl core::fmt::Debug for DecryptedMessage {
     }
 }
 
-/// A session with one peer: encrypts and decrypts with a [`Party`] and pushes messages through
-/// the v2 mailbox.
-///
-/// It may hold earlier sessions with the peer too, which only decrypt, see [`Session::keep`].
-///
-/// [`Session::restore`] brings back a session from its saved [`state`](Session::state).
+/// A Pure-PQC v3 conversation with one peer: encrypts and decrypts over the every-turn causal
+/// `ML-KEM-1024` Double Ratchet ([`Party`]) and pushes sealed messages through `mailbox.v3`.
 #[derive(Debug)]
 pub struct Session<M> {
     pub(crate) mailbox: M,
     pub(crate) state: SessionState,
 }
 
-/// What a [`Session`] keeps besides its transport: the double ratchets, both identity keys,
-/// write-token routing material, pending grant registrations, and PQ policy state.
+/// Persisted state of a Pure-PQC v3 [`Session`] with one peer.
 ///
-/// Save it to [`restore`](Session::restore) the session later: with `prost` convert it to a
-/// `proto::SessionState` (portable versioned persistence), or serialize it with `serde`. It holds
-/// the session's keys, so keep it secret; its `Debug` shows none of them.
+/// Zeroizes all ratchet keys and outgoing write tokens on drop; [`Debug`] redacts all secrets.
 #[cfg_attr(
     feature = "serde",
     derive(serde::Serialize, serde::Deserialize),
     serde(try_from = "RawSessionState")
 )]
 pub struct SessionState {
-    /// The session messages are sent on; none once retired, until a new one starts.
     pub(crate) active: Option<Active>,
-    /// Earlier sessions with the peer, latest first, which only decrypt, see [`Session::keep`].
     pub(crate) others: Vec<Earlier>,
-    pub(crate) me: PublicKey,
-    pub(crate) peer: PublicKey,
-    /// What was done last, and how many times the peers turned between sending on the active
-    /// session and receiving on an earlier one, see [`Session::keep`].
+    pub(crate) me_root_pk: RootPublicKey,
+    pub(crate) peer_root_pk: RootPublicKey,
     pub(crate) last: LastAction,
     pub(crate) direction_changes: u32,
-    /// Per-peer post-quantum pinning, downgrade-detection, and `peer_session_seq` state.
-    pub(crate) peer_pq: PeerPqState,
-    /// Next outgoing monotonic `Hello.session_seq` for this peer (`0` treated as `1`).
     pub(crate) next_session_seq: u64,
-    /// Pending write-token registrations queued for this peer (at most
-    /// [`MAX_PENDING_REGISTER_GRANTS`]).
+    pub(crate) peer_session_seq: u64,
     pub(crate) pending_register_grants: Vec<PendingGrant>,
 }
 
-impl core::fmt::Debug for SessionState {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl ZeroizeOnDrop for SessionState {}
+
+impl fmt::Debug for SessionState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SessionState")
             .field("active", &self.active)
             .field("others", &self.others)
-            .field("me", &self.me)
-            .field("peer", &self.peer)
+            .field("me_root_pk", &self.me_root_pk)
+            .field("peer_root_pk", &self.peer_root_pk)
             .field("last", &self.last)
             .field("direction_changes", &self.direction_changes)
-            .field("peer_pq", &self.peer_pq)
             .field("next_session_seq", &self.next_session_seq)
+            .field("peer_session_seq", &self.peer_session_seq)
             .field(
                 "pending_register_grants",
                 &self.pending_register_grants.len(),
@@ -1528,41 +2044,67 @@ impl core::fmt::Debug for SessionState {
     }
 }
 
-/// The session a [`SessionState`] sends on.
-#[derive(Debug)]
+/// Active sending/receiving session inside [`SessionState`].
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub(crate) struct Active {
     pub(crate) party: Party,
-    /// The session's ID, which both peers have: the X3DH/PQXDH ephemeral key of the one who
-    /// started it.
-    pub(crate) id: PublicKey,
-    /// Whether the peer is known to have it: it started it, or a message on it decrypted.
+    /// Deterministic 32-byte `handshake_id` shared by both peers (used for tie-breaking).
+    #[cfg_attr(feature = "serde", serde(with = "serde_helpers::bytes_32"))]
+    pub(crate) id: [u8; HANDSHAKE_ID_LENGTH],
+    /// Whether the peer is known to have this session (peer initiated it or answered on it).
     pub(crate) known_by_peer: bool,
-    /// The initial message (`handshake.v2.InitialMessageV2`, encoded) that started it, which this
-    /// client did: captured onto each [`Sealed`] message until the peer is known to have the
-    /// session, in case the one in its inbox was lost. Empty once known.
+    /// Whether `me` initiated this session (enforces strict role-ordered 128-byte AD validation).
+    pub(crate) initiated_by_me: bool,
+    /// Encoded `InitialMessageV3` carried until `known_by_peer` (`<= 24 KiB`; empty once known).
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            deserialize_with = "serde_helpers::deserialize_bounded_bytes::<_, MAX_INITIAL_MESSAGE_SIZE>"
+        )
+    )]
     pub(crate) initial_message: Vec<u8>,
-    /// Deniable 32-byte write-capability token `t_{me->peer}` authorizing `PushV2` to `peer`.
+    /// Directional 32-byte outgoing write token (`WT_A_to_B` if initiator, `WT_B_to_A` if responder).
     pub(crate) send_write_token: WriteToken,
-    /// `SHA-256(t_{peer->me})` registered on our relay and matched on fetched envelopes for O(1)
-    /// `token_hash -> peer` dispatch.
+    /// 64-byte `SHA-512` hash of the peer's directional write token (`hash(WT_B_to_A)` if
+    /// initiator, `hash(WT_A_to_B)` if responder) for O(1) mailbox dispatch.
+    #[cfg_attr(feature = "serde", serde(with = "serde_helpers::bytes_64"))]
     pub(crate) inbound_token_hash: [u8; WRITE_TOKEN_HASH_LENGTH],
-    /// Negotiated cryptographic security metadata of this active session.
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub(crate) security: SessionSecurity,
     /// Peer's `Hello.session_seq` that created this session (`0` if locally initiated or unset).
-    #[cfg_attr(feature = "serde", serde(default))]
     pub(crate) peer_session_seq: u64,
 }
 
-/// An earlier session of a [`SessionState`], which only decrypts.
-#[derive(Debug)]
+impl ZeroizeOnDrop for Active {}
+
+impl fmt::Debug for Active {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Active")
+            .field("party", &self.party)
+            .field("handshake_id_prefix", &&self.id[..8])
+            .field("known_by_peer", &self.known_by_peer)
+            .field("initiated_by_me", &self.initiated_by_me)
+            .field("initial_message_len", &self.initial_message.len())
+            .field("peer_session_seq", &self.peer_session_seq)
+            .finish_non_exhaustive()
+    }
+}
+
+/// An earlier archived session inside [`SessionState`], which only decrypts.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub(crate) struct Earlier {
     pub(crate) party: Party,
-    /// `SHA-256(t_{peer->me})` copied from [`Active`] so earlier sessions also route O(1) in the
-    /// unified recipient mailbox.
+    #[cfg_attr(feature = "serde", serde(with = "serde_helpers::bytes_64"))]
     pub(crate) inbound_token_hash: [u8; WRITE_TOKEN_HASH_LENGTH],
+}
+
+impl ZeroizeOnDrop for Earlier {}
+
+impl fmt::Debug for Earlier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Earlier")
+            .field("party", &self.party)
+            .field("inbound_token_hash_prefix", &&self.inbound_token_hash[..8])
+            .finish_non_exhaustive()
+    }
 }
 
 impl From<Active> for Earlier {
@@ -1574,57 +2116,23 @@ impl From<Active> for Earlier {
     }
 }
 
-/// A directional deniable write-capability token derived from X3DH/PQXDH's shared secret `SK`:
-/// `HKDF-SHA256(None, SK, b"session.v2/write-token\0" || sender || recipient)`.
-///
-/// Both peers can derive both directions from `SK` (preserving deniability), while the relay only
-/// ever stores `SHA-256(write_token)` under an opaque `peer_slot_id`. Its `Debug` shows nothing
-/// of the token bytes.
-#[derive(Clone, PartialEq, Eq, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
+/// A directional deniable 32-byte write-capability token from `x3dh` v3 (`WT_A_to_B` or
+/// `WT_B_to_A`), zeroized on drop and redacted in [`Debug`].
+#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub(crate) struct WriteToken(pub(crate) [u8; WRITE_TOKEN_LENGTH]);
+pub(crate) struct WriteToken(
+    #[cfg_attr(feature = "serde", serde(with = "serde_helpers::bytes_32"))]
+    pub(crate)  [u8; WRITE_TOKEN_LENGTH],
+);
 
 impl WriteToken {
-    /// Derive the directional write token for messages sent by `sender` to `recipient` under
-    /// X3DH/PQXDH shared secret `secret`.
-    pub(crate) fn derive(secret: &[u8], sender: &PublicKey, recipient: &PublicKey) -> Self {
-        let mut info = [0u8; WRITE_TOKEN_INFO_PREFIX.len() + 64];
-        info[..WRITE_TOKEN_INFO_PREFIX.len()].copy_from_slice(WRITE_TOKEN_INFO_PREFIX);
-        info[WRITE_TOKEN_INFO_PREFIX.len()..WRITE_TOKEN_INFO_PREFIX.len() + 32]
-            .copy_from_slice(sender);
-        info[WRITE_TOKEN_INFO_PREFIX.len() + 32..].copy_from_slice(recipient);
-        let mut key = [0u8; WRITE_TOKEN_LENGTH];
-        Hkdf::<Sha256>::new(None, secret)
-            .expand(&info, &mut key)
-            .expect("32 bytes are a valid HKDF-SHA256 output length");
-        Self(key)
-    }
-
-    /// Derive `(send_write_token = t_{me->peer}, inbound_token_hash = SHA-256(t_{peer->me}))`
-    /// from X3DH/PQXDH shared secret `secret`.
-    pub(crate) fn pair(
-        secret: &[u8],
-        me: &PublicKey,
-        peer: &PublicKey,
-    ) -> (Self, [u8; WRITE_TOKEN_HASH_LENGTH]) {
-        let send = Self::derive(secret, me, peer);
-        let inbound_hash = Self::derive(secret, peer, me).hash();
-        (send, inbound_hash)
-    }
-
-    /// `SHA-256(self)` as stored on the relay and returned on `EnvelopeV2.token_hash`.
-    pub(crate) fn hash(&self) -> [u8; WRITE_TOKEN_HASH_LENGTH] {
-        Sha256::digest(self.0).into()
-    }
-
-    /// Copy out a zeroizing handle to the 32-byte write token.
     pub(crate) fn as_zeroizing(&self) -> Zeroizing<[u8; WRITE_TOKEN_LENGTH]> {
         Zeroizing::new(self.0)
     }
 }
 
-impl core::fmt::Debug for WriteToken {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl fmt::Debug for WriteToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("WriteToken(..)")
     }
 }
@@ -1639,130 +2147,71 @@ pub(crate) enum LastAction {
     ReceivedEarlier,
 }
 
-/// Verify that a `Party`'s associated data binds the exact `(me, peer)` identity pair with length
-/// matching classical X3DH (64 bytes) or PQXDH (96 bytes).
-#[cfg(any(feature = "prost", feature = "serde"))]
-fn check_party_identity_ad(
+/// Validate strict 128-byte role-ordered session associated data:
+/// `AD = account_id_initiator[32] || account_id_responder[32] || TH_pre[64]`.
+///
+/// - When `initiated_by_me == Some(true)`: requires `AD[0..32] == me_id && AD[32..64] == peer_id`.
+/// - When `initiated_by_me == Some(false)`: requires `AD[0..32] == peer_id && AD[32..64] == me_id`.
+/// - When `initiated_by_me == None` (archived earlier session): requires exact role-ordered pair
+///   `(me_id, peer_id)` or `(peer_id, me_id)`.
+fn check_v3_party_ad(
     ad: &[u8],
-    me: &PublicKey,
-    peer: &PublicKey,
-    expected_pq: Option<bool>,
+    me_id: &AccountId,
+    peer_id: &AccountId,
+    initiated_by_me: Option<bool>,
 ) -> Result<()> {
-    let classical_len = 2 * xeddsa::PUBLIC_KEY_LENGTH;
-    let pq_len = x3dh::PQXDH_ASSOCIATED_DATA_LENGTH;
-    match expected_pq {
-        Some(true) if ad.len() != pq_len => return Err(ErrorKind::MalformedState.into()),
-        Some(false) if ad.len() != classical_len => {
-            return Err(ErrorKind::MalformedState.into());
-        }
-        None if ad.len() != classical_len && ad.len() != pq_len => {
-            return Err(ErrorKind::MalformedState.into());
-        }
-        _ => {}
-    }
-    let (first, second) = (&ad[..32], &ad[32..64]);
-    if !((first == me && second == peer) || (first == peer && second == me)) {
+    if ad.len() != x3dh::ASSOCIATED_DATA_LENGTH {
         return Err(ErrorKind::MalformedState.into());
     }
-    Ok(())
-}
-
-#[cfg(any(feature = "prost", feature = "serde"))]
-struct ActiveStateView<'a> {
-    id: &'a PublicKey,
-    peer_session_seq: u64,
-    security: SessionSecurity,
-    party: &'a Party,
-}
-
-#[cfg(any(feature = "prost", feature = "serde"))]
-fn validate_session_state<'a>(
-    me: &PublicKey,
-    peer: &PublicKey,
-    counters: [u64; 3],
-    pinned_manifest_digest: Option<[u8; 32]>,
-    pending_register_grants: &[PendingGrant],
-    earlier: impl ExactSizeIterator<Item = &'a [u8]>,
-    active: Option<ActiveStateView<'a>>,
-) -> Result<()> {
-    let pinned_manifest_seq = counters[1];
-    if [me, peer]
-        .into_iter()
-        .any(|key| !xeddsa::is_canonical_public_key(key) || XEdDSAPublicKey::new(key).is_err())
-        || earlier.len() > KEPT_SESSIONS
-        || pending_register_grants.len() > MAX_PENDING_REGISTER_GRANTS
-        || counters
-            .into_iter()
-            .any(|seq| seq > protocol::MAX_SAFE_INTEGER)
-        || (pinned_manifest_seq == 0 && pinned_manifest_digest.is_some())
-    {
+    let (init_bytes, resp_bytes) = (&ad[..32], &ad[32..64]);
+    let me_is_init = bool::from(init_bytes.ct_eq(me_id.as_bytes()))
+        && bool::from(resp_bytes.ct_eq(peer_id.as_bytes()));
+    let peer_is_init = bool::from(init_bytes.ct_eq(peer_id.as_bytes()))
+        && bool::from(resp_bytes.ct_eq(me_id.as_bytes()));
+    let valid = match initiated_by_me {
+        Some(true) => me_is_init,
+        Some(false) => peer_is_init,
+        None => me_is_init || peer_is_init,
+    };
+    if !valid {
         return Err(ErrorKind::MalformedState.into());
-    }
-    for (idx, grant) in pending_register_grants.iter().enumerate() {
-        if grant.grant_version == 0 || grant.grant_version > protocol::MAX_SAFE_INTEGER {
-            return Err(ErrorKind::MalformedState.into());
-        }
-        if pending_register_grants[..idx]
-            .iter()
-            .any(|prev| prev.token_hash == grant.token_hash)
-        {
-            return Err(ErrorKind::MalformedState.into());
-        }
-    }
-    for ad in earlier {
-        check_party_identity_ad(ad, me, peer, None)?;
-    }
-    if let Some(active) = active {
-        let security = active.security;
-        if !xeddsa::is_canonical_public_key(active.id)
-            || *active.id == [0; 32]
-            || active.peer_session_seq > protocol::MAX_SAFE_INTEGER
-            || security.is_pq != security.suite.is_some()
-            || (!security.is_pq && security.pq_ratchet)
-        {
-            return Err(ErrorKind::MalformedState.into());
-        }
-        check_party_identity_ad(
-            active.party.associated_data(),
-            me,
-            peer,
-            Some(security.is_pq),
-        )?;
-        if security.pq_ratchet != active.party.is_pq_ratchet_active() {
-            return Err(ErrorKind::MalformedState.into());
-        }
-        if let Some(suite_id) = active.party.pq_suite_id()
-            && security.suite.map(PqSuite::as_u8) != Some(suite_id)
-        {
-            return Err(ErrorKind::MalformedState.into());
-        }
     }
     Ok(())
 }
 
 impl SessionState {
-    /// The peer's identity key.
-    pub fn peer(&self) -> &PublicKey {
-        &self.peer
+    /// This client's 64-byte root public key.
+    #[must_use]
+    pub const fn me_root_pk(&self) -> &RootPublicKey {
+        &self.me_root_pk
     }
 
-    /// Per-peer post-quantum pinning, downgrade-detection, and anti-rollback state.
-    pub fn peer_pq_state(&self) -> &PeerPqState {
-        &self.peer_pq
+    /// The peer's 64-byte root public key.
+    #[must_use]
+    pub const fn peer_root_pk(&self) -> &RootPublicKey {
+        &self.peer_root_pk
     }
 
-    /// Cryptographic security level of the active session, if any.
-    pub fn security(&self) -> Option<SessionSecurity> {
-        self.active.as_ref().map(|active| active.security)
+    /// This client's 32-byte [`AccountId`].
+    #[must_use]
+    pub fn me_account_id(&self) -> AccountId {
+        self.me_root_pk.account_id()
     }
 
-    /// `SHA-256(t_{peer->me})` of the active session, if any.
+    /// The peer's 32-byte [`AccountId`].
+    #[must_use]
+    pub fn peer_account_id(&self) -> AccountId {
+        self.peer_root_pk.account_id()
+    }
+
+    /// 64-byte `SHA-512` inbound write-token hash of the active session, if any.
+    #[must_use]
     pub fn active_inbound_token_hash(&self) -> Option<[u8; WRITE_TOKEN_HASH_LENGTH]> {
         self.active.as_ref().map(|active| active.inbound_token_hash)
     }
 
-    /// All inbound write-token hashes (`SHA-256(t_{peer->me})`) for O(1) mailbox dispatch across
-    /// the active session and all kept earlier sessions.
+    /// All inbound write-token hashes (`SHA-512`) across the active and kept earlier sessions for
+    /// O(1) unified mailbox dispatch.
     pub fn inbound_token_hashes(&self) -> impl Iterator<Item = [u8; WRITE_TOKEN_HASH_LENGTH]> + '_ {
         self.active
             .iter()
@@ -1770,8 +2219,7 @@ impl SessionState {
             .chain(self.others.iter().map(|earlier| earlier.inbound_token_hash))
     }
 
-    /// Inbound write-token hashes (`SHA-256(t_{peer->me})`) of all kept earlier (archived)
-    /// sessions.
+    /// Inbound write-token hashes of all kept earlier (archived) sessions.
     pub fn earlier_inbound_token_hashes(
         &self,
     ) -> impl Iterator<Item = [u8; WRITE_TOKEN_HASH_LENGTH]> + '_ {
@@ -1779,45 +2227,83 @@ impl SessionState {
     }
 
     /// Queued write-token registrations awaiting relay confirmation.
+    #[must_use]
     pub fn pending_register_grants(&self) -> &[PendingGrant] {
         &self.pending_register_grants
     }
 
-    /// Validate canonical keys, bounded collections, integer bounds, AD identity-pair bindings,
-    /// pending grants, and PQ metadata invariants.
-    #[cfg(any(feature = "prost", feature = "serde"))]
-    fn validate(&self) -> Result<()> {
-        validate_session_state(
-            &self.me,
-            &self.peer,
-            [
-                self.next_session_seq,
-                self.peer_pq.pinned_manifest_seq,
-                self.peer_pq.peer_session_seq,
-            ],
-            self.peer_pq.pinned_manifest_digest,
-            &self.pending_register_grants,
-            self.others.iter().map(|e| e.party.associated_data()),
-            self.active.as_ref().map(|a| ActiveStateView {
-                id: &a.id,
-                peer_session_seq: a.peer_session_seq,
-                security: a.security,
-                party: &a.party,
-            }),
-        )
+    /// Strictly validate bounded collections, integer limits, pending grants, carried initial
+    /// binding, and 128-byte role-ordered AD on every `Party`.
+    pub fn validate(&self) -> Result<()> {
+        let me_id = self.me_root_pk.account_id();
+        let peer_id = self.peer_root_pk.account_id();
+
+        if self.others.len() > KEPT_SESSIONS
+            || self.pending_register_grants.len() > MAX_PENDING_REGISTER_GRANTS
+            || self.next_session_seq > MAX_SAFE_INTEGER
+            || self.peer_session_seq > MAX_SAFE_INTEGER
+        {
+            return Err(ErrorKind::MalformedState.into());
+        }
+        for (idx, grant) in self.pending_register_grants.iter().enumerate() {
+            if grant.grant_version == 0 || grant.grant_version > MAX_SAFE_INTEGER {
+                return Err(ErrorKind::MalformedState.into());
+            }
+            if self.pending_register_grants[..idx]
+                .iter()
+                .any(|prev| prev.token_hash == grant.token_hash)
+            {
+                return Err(ErrorKind::MalformedState.into());
+            }
+        }
+        for earlier in &self.others {
+            check_v3_party_ad(earlier.party.associated_data(), &me_id, &peer_id, None)?;
+        }
+        if let Some(active) = &self.active {
+            if active.id == [0u8; HANDSHAKE_ID_LENGTH]
+                || active.peer_session_seq > MAX_SAFE_INTEGER
+                || active.initial_message.len() > MAX_INITIAL_MESSAGE_SIZE
+            {
+                return Err(ErrorKind::MalformedState.into());
+            }
+            if !active.initiated_by_me
+                && (!active.known_by_peer || !active.initial_message.is_empty())
+            {
+                return Err(ErrorKind::MalformedState.into());
+            }
+            if active.known_by_peer && !active.initial_message.is_empty() {
+                return Err(ErrorKind::MalformedState.into());
+            }
+            check_v3_party_ad(
+                active.party.associated_data(),
+                &me_id,
+                &peer_id,
+                Some(active.initiated_by_me),
+            )?;
+            if !active.initial_message.is_empty() {
+                let decoded = InitialMessageV3::decode(active.initial_message.as_slice())
+                    .map_err(|_| Error::from(ErrorKind::MalformedState))?;
+                decoded
+                    .validate()
+                    .map_err(|_| Error::from(ErrorKind::MalformedState))?;
+                let sender_id = protocol::account_id(&decoded.sender_account_id)
+                    .map_err(|_| Error::from(ErrorKind::MalformedState))?;
+                let decoded_hid = decoded
+                    .handshake_id()
+                    .map_err(|_| Error::from(ErrorKind::MalformedState))?;
+                if sender_id != me_id || decoded_hid != active.id {
+                    return Err(ErrorKind::MalformedState.into());
+                }
+            }
+        }
+        Ok(())
     }
 
-    /// Keep `earlier`, an earlier session, only to decrypt, dropping the oldest beyond
-    /// [`KEPT_SESSIONS`].
     fn archive(&mut self, earlier: Earlier) {
         self.others.insert(0, earlier);
         self.others.truncate(KEPT_SESSIONS);
     }
 
-    /// A message decrypted on an earlier session. If the peers keep turning between this client
-    /// sending on the active session and the peer's messages decrypting only on earlier ones,
-    /// neither uses the other's: the active session is retired, and the next message goes on a
-    /// new one.
     fn received_earlier(&mut self) {
         if self.last == LastAction::Sent {
             self.direction_changes = self.direction_changes.saturating_add(1);
@@ -1837,19 +2323,16 @@ impl SessionState {
 #[serde(rename = "SessionState")]
 struct RawSessionState {
     active: Option<Active>,
-    #[serde(deserialize_with = "deserialize_bounded_vec::<_, _, KEPT_SESSIONS>")]
+    #[serde(deserialize_with = "serde_helpers::deserialize_bounded_vec::<_, _, KEPT_SESSIONS>")]
     others: Vec<Earlier>,
-    me: PublicKey,
-    peer: PublicKey,
+    me_root_pk: RootPublicKey,
+    peer_root_pk: RootPublicKey,
     last: LastAction,
     direction_changes: u32,
-    #[serde(default)]
-    peer_pq: PeerPqState,
-    #[serde(default)]
     next_session_seq: u64,
+    peer_session_seq: u64,
     #[serde(
-        default,
-        deserialize_with = "deserialize_bounded_vec::<_, _, MAX_PENDING_REGISTER_GRANTS>"
+        deserialize_with = "serde_helpers::deserialize_bounded_vec::<_, _, MAX_PENDING_REGISTER_GRANTS>"
     )]
     pending_register_grants: Vec<PendingGrant>,
 }
@@ -1862,104 +2345,16 @@ impl TryFrom<RawSessionState> for SessionState {
         let state = Self {
             active: raw.active,
             others: raw.others,
-            me: raw.me,
-            peer: raw.peer,
+            me_root_pk: raw.me_root_pk,
+            peer_root_pk: raw.peer_root_pk,
             last: raw.last,
             direction_changes: raw.direction_changes,
-            peer_pq: raw.peer_pq,
             next_session_seq: raw.next_session_seq,
+            peer_session_seq: raw.peer_session_seq,
             pending_register_grants: raw.pending_register_grants,
         };
         state.validate()?;
         Ok(state)
-    }
-}
-
-#[cfg(feature = "prost")]
-impl From<&PeerPqState> for proto::PeerPqState {
-    fn from(state: &PeerPqState) -> Self {
-        Self {
-            pq_pinned: state.pq_pinned,
-            pinned_manifest_seq: state.pinned_manifest_seq,
-            allow_classical_exception: state.allow_classical_exception,
-            downgrade_detected: state.downgrade_detected,
-            peer_pq_capable: state.peer_pq_capable,
-            peer_session_seq: state.peer_session_seq,
-            pinned_manifest_digest: state
-                .pinned_manifest_digest
-                .map_or_else(Vec::new, |d| d.to_vec()),
-        }
-    }
-}
-
-#[cfg(feature = "prost")]
-impl TryFrom<&proto::PeerPqState> for PeerPqState {
-    type Error = Error;
-
-    fn try_from(state: &proto::PeerPqState) -> Result<Self> {
-        let pinned_manifest_digest = if state.pinned_manifest_digest.is_empty() {
-            None
-        } else {
-            Some(
-                <[u8; 32]>::try_from(state.pinned_manifest_digest.as_slice())
-                    .map_err(|_| Error::from(ErrorKind::MalformedState))?,
-            )
-        };
-        if state.pinned_manifest_seq > protocol::MAX_SAFE_INTEGER
-            || state.peer_session_seq > protocol::MAX_SAFE_INTEGER
-            || (state.pinned_manifest_seq == 0 && pinned_manifest_digest.is_some())
-        {
-            return Err(ErrorKind::MalformedState.into());
-        }
-        Ok(Self {
-            pq_pinned: state.pq_pinned,
-            pinned_manifest_seq: state.pinned_manifest_seq,
-            pinned_manifest_digest,
-            allow_classical_exception: state.allow_classical_exception,
-            downgrade_detected: state.downgrade_detected,
-            peer_pq_capable: state.peer_pq_capable,
-            peer_session_seq: state.peer_session_seq,
-        })
-    }
-}
-
-#[cfg(feature = "prost")]
-impl From<&SessionSecurity> for proto::SessionSecurity {
-    fn from(security: &SessionSecurity) -> Self {
-        Self {
-            is_pq: security.is_pq,
-            suite: security.suite.map_or(0, |s| u32::from(s.as_u8())),
-            pq_ratchet: security.pq_ratchet,
-        }
-    }
-}
-
-#[cfg(feature = "prost")]
-impl TryFrom<&proto::SessionSecurity> for SessionSecurity {
-    type Error = Error;
-
-    fn try_from(security: &proto::SessionSecurity) -> Result<Self> {
-        let suite = match security.suite {
-            0 => None,
-            v => Some(
-                u8::try_from(v)
-                    .ok()
-                    .and_then(PqSuite::from_u8)
-                    .ok_or(ErrorKind::MalformedState)?,
-            ),
-        };
-        if security.is_pq {
-            if suite.is_none() {
-                return Err(ErrorKind::MalformedState.into());
-            }
-        } else if suite.is_some() || security.pq_ratchet {
-            return Err(ErrorKind::MalformedState.into());
-        }
-        Ok(Self {
-            is_pq: security.is_pq,
-            suite,
-            pq_ratchet: security.pq_ratchet,
-        })
     }
 }
 
@@ -1984,7 +2379,7 @@ impl TryFrom<&proto::PendingGrant> for PendingGrant {
             .as_slice()
             .try_into()
             .map_err(|_| Error::from(ErrorKind::MalformedState))?;
-        if grant.grant_version == 0 || grant.grant_version > protocol::MAX_SAFE_INTEGER {
+        if grant.grant_version == 0 || grant.grant_version > MAX_SAFE_INTEGER {
             return Err(ErrorKind::MalformedState.into());
         }
         Ok(Self {
@@ -2000,7 +2395,7 @@ impl From<&SessionState> for proto::SessionState {
     fn from(state: &SessionState) -> Self {
         Self {
             party: state.active.as_ref().map(|active| (&active.party).into()),
-            id: state
+            handshake_id: state
                 .active
                 .as_ref()
                 .map(|active| active.id.to_vec())
@@ -2009,6 +2404,10 @@ impl From<&SessionState> for proto::SessionState {
                 .active
                 .as_ref()
                 .is_some_and(|active| active.known_by_peer),
+            initiated_by_me: state
+                .active
+                .as_ref()
+                .is_some_and(|active| active.initiated_by_me),
             initial_message: state
                 .active
                 .as_ref()
@@ -2022,8 +2421,8 @@ impl From<&SessionState> for proto::SessionState {
                     inbound_token_hash: earlier.inbound_token_hash.to_vec(),
                 })
                 .collect(),
-            me: state.me.to_vec(),
-            peer: state.peer.to_vec(),
+            me_root_pk: state.me_root_pk.as_bytes().to_vec(),
+            peer_root_pk: state.peer_root_pk.as_bytes().to_vec(),
             last: match state.last {
                 LastAction::None => proto::LastAction::Unspecified,
                 LastAction::Sent => proto::LastAction::Sent,
@@ -2032,12 +2431,8 @@ impl From<&SessionState> for proto::SessionState {
             }
             .into(),
             direction_changes: state.direction_changes,
-            peer_pq: Some((&state.peer_pq).into()),
             next_session_seq: state.next_session_seq,
-            active_security: state
-                .active
-                .as_ref()
-                .map(|active| (&active.security).into()),
+            peer_session_seq: state.peer_session_seq,
             active_peer_session_seq: state
                 .active
                 .as_ref()
@@ -2066,8 +2461,7 @@ impl TryFrom<&proto::SessionState> for SessionState {
     type Error = Error;
 
     fn try_from(state: &proto::SessionState) -> Result<Self> {
-        /// A fixed 32-byte key or hash field.
-        fn fixed32(bytes: &[u8]) -> Result<[u8; 32]> {
+        fn fixed_arr<const N: usize>(bytes: &[u8]) -> Result<[u8; N]> {
             bytes
                 .try_into()
                 .map_err(|_| ErrorKind::MalformedState.into())
@@ -2079,49 +2473,47 @@ impl TryFrom<&proto::SessionState> for SessionState {
             return Err(ErrorKind::MalformedState.into());
         }
 
-        let me = fixed32(&state.me)?;
-        let peer = fixed32(&state.peer)?;
+        let me_root_pk = RootPublicKey::from_slice(&state.me_root_pk)
+            .map_err(|_| Error::from(ErrorKind::MalformedState))?;
+        let peer_root_pk = RootPublicKey::from_slice(&state.peer_root_pk)
+            .map_err(|_| Error::from(ErrorKind::MalformedState))?;
+        let me_id = me_root_pk.account_id();
+        let peer_id = peer_root_pk.account_id();
 
         let active = match &state.party {
             Some(proto_party) => {
-                let security = match &state.active_security {
-                    Some(sec) => SessionSecurity::try_from(sec)?,
-                    None => SessionSecurity::classical(),
-                };
-                check_party_identity_ad(
+                check_v3_party_ad(
                     &proto_party.associated_data,
-                    &me,
-                    &peer,
-                    Some(security.is_pq),
+                    &me_id,
+                    &peer_id,
+                    Some(state.initiated_by_me),
                 )?;
                 Some(Active {
                     party: Party::try_from(proto_party)?,
-                    id: fixed32(&state.id)?,
+                    id: fixed_arr(&state.handshake_id)?,
                     known_by_peer: state.known_by_peer,
+                    initiated_by_me: state.initiated_by_me,
                     initial_message: state.initial_message.clone(),
-                    send_write_token: WriteToken(fixed32(&state.send_write_token)?),
-                    inbound_token_hash: fixed32(&state.inbound_token_hash)?,
-                    security,
+                    send_write_token: WriteToken(fixed_arr(&state.send_write_token)?),
+                    inbound_token_hash: fixed_arr(&state.inbound_token_hash)?,
                     peer_session_seq: state.active_peer_session_seq,
                 })
             }
             None => {
-                if !state.id.is_empty()
+                if !state.handshake_id.is_empty()
                     || !state.send_write_token.is_empty()
                     || !state.inbound_token_hash.is_empty()
                     || state.known_by_peer
+                    || state.initiated_by_me
                     || !state.initial_message.is_empty()
                     || state.active_peer_session_seq != 0
-                    || state
-                        .active_security
-                        .as_ref()
-                        .is_some_and(|s| s.is_pq || s.suite != 0 || s.pq_ratchet)
                 {
                     return Err(ErrorKind::MalformedState.into());
                 }
                 None
             }
         };
+
         let last = match proto::LastAction::try_from(state.last) {
             Ok(proto::LastAction::Unspecified) => LastAction::None,
             Ok(proto::LastAction::Sent) => LastAction::Sent,
@@ -2129,37 +2521,35 @@ impl TryFrom<&proto::SessionState> for SessionState {
             Ok(proto::LastAction::ReceivedEarlier) => LastAction::ReceivedEarlier,
             Err(_) => return Err(ErrorKind::MalformedState.into()),
         };
-        let peer_pq = state
-            .peer_pq
-            .as_ref()
-            .map(PeerPqState::try_from)
-            .transpose()?
-            .unwrap_or_default();
+
         let pending_register_grants = state
             .pending_register_grants
             .iter()
             .map(PendingGrant::try_from)
             .collect::<Result<Vec<_>>>()?;
+
+        let others = state
+            .others
+            .iter()
+            .map(|earlier| {
+                let proto_party = earlier.party.as_ref().ok_or(ErrorKind::MalformedState)?;
+                check_v3_party_ad(&proto_party.associated_data, &me_id, &peer_id, None)?;
+                Ok(Earlier {
+                    party: Party::try_from(proto_party)?,
+                    inbound_token_hash: fixed_arr(&earlier.inbound_token_hash)?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+
         let restored = Self {
             active,
-            others: state
-                .others
-                .iter()
-                .map(|earlier| {
-                    let proto_party = earlier.party.as_ref().ok_or(ErrorKind::MalformedState)?;
-                    check_party_identity_ad(&proto_party.associated_data, &me, &peer, None)?;
-                    Ok(Earlier {
-                        party: Party::try_from(proto_party)?,
-                        inbound_token_hash: fixed32(&earlier.inbound_token_hash)?,
-                    })
-                })
-                .collect::<Result<_>>()?,
-            me,
-            peer,
+            others,
+            me_root_pk,
+            peer_root_pk,
             last,
             direction_changes: state.direction_changes,
-            peer_pq,
             next_session_seq: state.next_session_seq,
+            peer_session_seq: state.peer_session_seq,
             pending_register_grants,
         };
         restored.validate()?;
@@ -2167,11 +2557,45 @@ impl TryFrom<&proto::SessionState> for SessionState {
     }
 }
 
+fn proto_u32_field_len(value: u32) -> usize {
+    if value == 0 {
+        0
+    } else {
+        1 + prost::encoding::encoded_len_varint(u64::from(value))
+    }
+}
+
+/// Predict the exact encrypted `party.v3.Header` length of the next message sent by `party`
+/// BEFORE mutating the ratchet so oversized messages fail with [`ErrorKind::LimitExceeded`]
+/// without advancing the sending chain counter.
+fn predict_next_encrypted_header_len(party: &Party) -> usize {
+    let ratchet = party.ratchet();
+    let has_kem_ct = ratchet.pending_kem_step() || ratchet.receiving_epoch_id().is_some();
+    let (prev_chain_len, msg_num) = if ratchet.pending_kem_step() {
+        (ratchet.sending_message_number().unwrap_or(0), 0)
+    } else {
+        (
+            ratchet.previous_chain_length(),
+            ratchet.sending_message_number().unwrap_or(0),
+        )
+    };
+    let mut proto_len = (1 + 2 + ratchetx2::KEM_EK_LENGTH) + (1 + 1 + ratchetx2::EPOCH_ID_LENGTH);
+    if has_kem_ct {
+        proto_len += (1 + 1 + ratchetx2::EK_ID_LENGTH) + (1 + 2 + ratchetx2::KEM_CT_LENGTH);
+    }
+    proto_len += proto_u32_field_len(prev_chain_len);
+    proto_len += proto_u32_field_len(msg_num);
+    proto_len + PARTY_AEAD_OVERHEAD
+}
+
 impl<M> Session<M> {
-    /// A session that begins a chat, sending on `active`.
-    pub(crate) fn new(mailbox: M, active: Active, me: PublicKey, peer: PublicKey) -> Self {
+    pub(crate) fn new(
+        mailbox: M,
+        active: Active,
+        me_root_pk: RootPublicKey,
+        peer_root_pk: RootPublicKey,
+    ) -> Self {
         let last = if active.known_by_peer {
-            // Its first message was received.
             LastAction::ReceivedActive
         } else {
             LastAction::None
@@ -2180,54 +2604,67 @@ impl<M> Session<M> {
             mailbox,
             SessionState {
                 active: Some(active),
-                others: vec![],
-                me,
-                peer,
+                others: Vec::new(),
+                me_root_pk,
+                peer_root_pk,
                 last,
                 direction_changes: 0,
-                peer_pq: PeerPqState::default(),
                 next_session_seq: 0,
-                pending_register_grants: vec![],
+                peer_session_seq: 0,
+                pending_register_grants: Vec::new(),
             },
         )
     }
 
-    /// A session over `mailbox`, from the `state` of an earlier one.
+    /// Restore a [`Session`] over `mailbox` from a saved [`SessionState`].
     pub fn restore(mailbox: M, state: SessionState) -> Self {
         Self { mailbox, state }
     }
 
-    /// What to save to [`restore`](Session::restore) this session later. It changes with every
-    /// message encrypted or decrypted, so save it after each.
+    /// Persisted [`SessionState`] to save after every encrypt or decrypt.
+    #[must_use]
     pub fn state(&self) -> &SessionState {
         &self.state
     }
 
-    /// The peer's identity key.
-    pub fn peer(&self) -> &PublicKey {
-        &self.state.peer
+    /// This client's 64-byte root public key.
+    #[must_use]
+    pub const fn me_root_pk(&self) -> &RootPublicKey {
+        &self.state.me_root_pk
     }
 
-    /// This client's identity key.
-    pub fn me(&self) -> &PublicKey {
-        &self.state.me
+    /// The peer's 64-byte root public key.
+    #[must_use]
+    pub const fn peer_root_pk(&self) -> &RootPublicKey {
+        &self.state.peer_root_pk
     }
 
-    /// Whether this session has none to send on, as the peers kept missing each other (see
-    /// [`Session::keep`]) or it was [retired](Session::retire): start a new one with
-    /// [`Client::start_again_v2`] before sending.
+    /// This client's 32-byte [`AccountId`].
+    #[must_use]
+    pub fn me_account_id(&self) -> AccountId {
+        self.state.me_account_id()
+    }
+
+    /// The peer's 32-byte [`AccountId`].
+    #[must_use]
+    pub fn peer_account_id(&self) -> AccountId {
+        self.state.peer_account_id()
+    }
+
+    /// Whether this session has no active party to send on (`start_again_v3` required).
+    #[must_use]
     pub fn needs_new_session(&self) -> bool {
         self.state.active.is_none()
     }
 
-    /// The ID of the session messages are sent on, if any, which both peers have: the X3DH/PQXDH
-    /// ephemeral key of the one who started it.
-    pub fn active_id(&self) -> Option<&PublicKey> {
+    /// Deterministic 32-byte `handshake_id` of the active session, if any.
+    #[must_use]
+    pub fn active_handshake_id(&self) -> Option<&[u8; HANDSHAKE_ID_LENGTH]> {
         self.state.active.as_ref().map(|active| &active.id)
     }
 
-    /// Whether the peer is known to have the active session (the peer initiated it, or a message
-    /// decrypted on it).
+    /// Whether the peer is known to have the active session.
+    #[must_use]
     pub fn is_known_by_peer(&self) -> bool {
         self.state
             .active
@@ -2235,34 +2672,42 @@ impl<M> Session<M> {
             .is_some_and(|active| active.known_by_peer)
     }
 
-    /// Build a wire [`protocol::handshake_v2::SendInitialV2Request`] for the active session's
-    /// carried `initial_message`, if any (used to retry an unconfirmed initial greeting).
-    pub fn pending_initial_request(&self) -> Option<protocol::handshake_v2::SendInitialV2Request> {
+    /// Maximum plaintext byte length that can be sealed by the next [`Session::encrypt`] call
+    /// while staying within [`MAX_INLINE_MESSAGE_SIZE`] (64 KiB), or `None` if retired.
+    #[must_use]
+    pub fn max_inline_plaintext_len(&self) -> Option<usize> {
+        let active = self.state.active.as_ref()?;
+        let header_len = predict_next_encrypted_header_len(&active.party);
+        MAX_INLINE_MESSAGE_SIZE.checked_sub(header_len.saturating_add(PARTY_AEAD_OVERHEAD))
+    }
+
+    /// Build a wire [`SendInitialV3Request`] for the active session's carried `initial_message`,
+    /// if any (used to retry an unconfirmed initial greeting).
+    #[must_use]
+    pub fn pending_initial_request(&self) -> Option<SendInitialV3Request> {
         let raw = &self.state.active.as_ref()?.initial_message;
         if raw.is_empty() {
             return None;
         }
         let wire = decode_carried_initial(raw)?;
-        Some(protocol::handshake_v2::SendInitialV2Request {
-            recipient: Bytes::copy_from_slice(&self.state.peer),
+        Some(SendInitialV3Request {
+            recipient_account_id: Bytes::copy_from_slice(self.peer_account_id().as_bytes()),
             message: Some(wire),
         })
     }
 
-    /// `SHA-256(t_{peer->me})` of the active session, if any (the hash to register on our relay
-    /// via [`Client::register_write_token_v2`]).
+    /// 64-byte `SHA-512` inbound write-token hash of the active session, if any.
+    #[must_use]
     pub fn active_inbound_token_hash(&self) -> Option<[u8; WRITE_TOKEN_HASH_LENGTH]> {
         self.state.active_inbound_token_hash()
     }
 
-    /// All inbound write-token hashes (`SHA-256(t_{peer->me})`) across the active session and all
-    /// kept earlier sessions, for O(1) `EnvelopeV2.token_hash -> peer` dispatch.
+    /// All inbound write-token hashes (`SHA-512`) across active and kept earlier sessions.
     pub fn inbound_token_hashes(&self) -> impl Iterator<Item = [u8; WRITE_TOKEN_HASH_LENGTH]> + '_ {
         self.state.inbound_token_hashes()
     }
 
-    /// Inbound write-token hashes (`SHA-256(t_{peer->me})`) of all kept earlier (archived)
-    /// sessions.
+    /// Inbound write-token hashes of all kept earlier (archived) sessions.
     pub fn earlier_inbound_token_hashes(
         &self,
     ) -> impl Iterator<Item = [u8; WRITE_TOKEN_HASH_LENGTH]> + '_ {
@@ -2270,12 +2715,13 @@ impl<M> Session<M> {
     }
 
     /// Queued write-token registrations awaiting relay confirmation.
+    #[must_use]
     pub fn pending_register_grants(&self) -> &[PendingGrant] {
         &self.state.pending_register_grants
     }
 
-    /// Whether the active session's inbound write token still has a pending registration awaiting
-    /// relay confirmation.
+    /// Whether the active session's inbound write token still has a pending registration.
+    #[must_use]
     pub fn has_pending_active_grant(&self) -> bool {
         self.active_inbound_token_hash().is_some_and(|active_hash| {
             self.state
@@ -2286,10 +2732,9 @@ impl<M> Session<M> {
     }
 
     /// Stage a write-token grant registration on this session, deduplicating by `token_hash` and
-    /// capping at [`MAX_PENDING_REGISTER_GRANTS`] while strictly preserving the active session's
-    /// inbound token hash.
+    /// capping at [`MAX_PENDING_REGISTER_GRANTS`] while preserving the active hash.
     pub fn queue_pending_grant(&mut self, grant: PendingGrant) -> Result<()> {
-        if grant.grant_version == 0 || grant.grant_version > protocol::MAX_SAFE_INTEGER {
+        if grant.grant_version == 0 || grant.grant_version > MAX_SAFE_INTEGER {
             return Err(ErrorKind::InvalidArgument.into());
         }
         let active_hash = self.active_inbound_token_hash();
@@ -2301,8 +2746,7 @@ impl<M> Session<M> {
         Ok(())
     }
 
-    /// Remove any staged pending grant matching `token_hash` with `grant_version <= confirmed_version`
-    /// once [`Client::register_write_token_v2`] succeeds. Returns whether an entry was removed.
+    /// Remove any staged pending grant matching `token_hash` with `grant_version <= confirmed_version`.
     pub fn remove_pending_grant(
         &mut self,
         token_hash: &[u8; WRITE_TOKEN_HASH_LENGTH],
@@ -2320,88 +2764,27 @@ impl<M> Session<M> {
         self.state.pending_register_grants.clear();
     }
 
-    /// Cryptographic security level of the active session, if any.
-    pub fn security(&self) -> Option<SessionSecurity> {
-        self.state.security()
-    }
-
-    /// Whether any archived earlier session in `others` is classical (not PQXDH), e.g. when a
-    /// cancelled crossed start discarded `active` while preserving the peer's classical session.
-    pub fn has_classical_earlier(&self) -> bool {
-        self.state
-            .others
-            .iter()
-            .any(|e| e.party.associated_data().len() != x3dh::PQXDH_ASSOCIATED_DATA_LENGTH)
-    }
-
-    /// Drop all archived classical (non-PQXDH) earlier sessions from `others` and return their
-    /// inbound write-token hashes so accepting/finalizing a PQ contact under `strict_pq` or
-    /// without a classical exception never authorizes or decrypts an unapproved classical session
-    /// (`R13-P1-1`).
-    pub fn prune_classical_earlier(&mut self) -> Vec<[u8; WRITE_TOKEN_HASH_LENGTH]> {
-        let mut dropped = Vec::new();
-        self.state.others.retain(|e| {
-            let is_pq = e.party.associated_data().len() == x3dh::PQXDH_ASSOCIATED_DATA_LENGTH;
-            if !is_pq {
-                dropped.push(e.inbound_token_hash);
-            }
-            is_pq
-        });
-        dropped
-    }
-
-    /// Inbound write-token hashes of archived earlier sessions, excluding classical (non-PQXDH)
-    /// sessions when `allow_classical` is `false` (`R13-P1-1`).
-    pub fn earlier_inbound_token_hashes_for_policy(
-        &self,
-        allow_classical: bool,
-    ) -> impl Iterator<Item = [u8; WRITE_TOKEN_HASH_LENGTH]> + '_ {
-        self.state.others.iter().filter_map(move |e| {
-            if allow_classical
-                || e.party.associated_data().len() == x3dh::PQXDH_ASSOCIATED_DATA_LENGTH
-            {
-                Some(e.inbound_token_hash)
-            } else {
-                None
-            }
-        })
-    }
-
-    /// Per-peer post-quantum pinning, downgrade-detection, and anti-rollback state.
-    pub fn peer_pq_state(&self) -> &PeerPqState {
-        &self.state.peer_pq
-    }
-
-    /// Mutable reference to this session's per-peer post-quantum state (e.g. to approve a
-    /// classical exception or inspect/clear downgrade flags).
-    pub fn peer_pq_state_mut(&mut self) -> &mut PeerPqState {
-        &mut self.state.peer_pq
-    }
-
-    /// Pin this peer as post-quantum capable (e.g. when opening a `#chat=...&pq=1` invite link).
-    pub fn pin_peer_pq(&mut self) {
-        self.state.peer_pq.pin_peer_pq();
-    }
-
-    /// Next outgoing monotonic `Hello.session_seq` for this peer (`>= 1`), without advancing it.
+    /// Next outgoing monotonic `Hello.session_seq` for this peer (`>= 1`).
+    #[must_use]
     pub fn next_session_seq(&self) -> u64 {
         self.state.next_session_seq.max(1)
     }
 
-    /// Allocate and advance the next outgoing `Hello.session_seq`, saturating at
-    /// [`protocol::MAX_SAFE_INTEGER`].
+    /// Allocate and advance the next outgoing `Hello.session_seq`.
     pub fn allocate_session_seq(&mut self) -> u64 {
         let seq = self.next_session_seq();
-        self.state.next_session_seq = seq.saturating_add(1).min(protocol::MAX_SAFE_INTEGER);
+        self.state.next_session_seq = seq.saturating_add(1).min(MAX_SAFE_INTEGER);
         seq
     }
 
-    /// Highest `Hello.session_seq` observed from this peer (`0` until peer sends a positive one).
-    pub fn peer_session_seq(&self) -> u64 {
-        self.state.peer_pq.peer_session_seq
+    /// Highest `Hello.session_seq` observed from this peer.
+    #[must_use]
+    pub const fn peer_session_seq(&self) -> u64 {
+        self.state.peer_session_seq
     }
 
     /// `Hello.session_seq` carried by the active peer-initiated session (`0` if none or unset).
+    #[must_use]
     pub fn active_peer_session_seq(&self) -> u64 {
         self.state
             .active
@@ -2409,56 +2792,49 @@ impl<M> Session<M> {
             .map_or(0, |active| active.peer_session_seq)
     }
 
-    /// Build a [`Hello`] greeting for starting a new session with this peer, automatically
+    /// Build a Pure-PQC v3 [`Hello`] greeting for starting a new session with this peer,
     /// allocating the next monotonic outgoing `session_seq`.
-    pub fn make_hello(&mut self, name: impl Into<String>, pq_config: &PqConfig) -> Hello {
-        let seq = self.allocate_session_seq();
-        let offered = pq_config.offered_suites();
-        let pq_capable = pq_config.pq_enabled && !offered.is_empty();
+    pub fn make_hello(&mut self, name: impl Into<String>) -> Hello {
+        let session_seq = self.allocate_session_seq();
         Hello {
             name: name.into(),
-            pq_capable,
-            max_version: if pq_capable { x3dh::PQXDH_VERSION } else { 1 },
-            session_seq: seq,
-            offered_suites: offered.into_iter().map(|s| u32::from(s.as_u8())).collect(),
-            pq_ratchet_capable: pq_capable && pq_config.pq_ratchet_enabled,
+            pq_capable: true,
+            max_version: protocol::PROTOCOL_VERSION,
+            session_seq,
+            offered_suites: vec![protocol::PROTOCOL_VERSION],
+            pq_ratchet_capable: true,
         }
     }
 
-    /// Validate a peer's decrypted [`Hello`] against this session's [`PeerPqState`] and active
-    /// [`SessionSecurity`].
-    ///
-    /// When called immediately after [`Client::accept_initial_v2`] with the active peer-initiated
-    /// session's own greeting (`hello.session_seq > 0` matching
-    /// `active.peer_session_seq == peer_session_seq`), does not falsely flag
-    /// `stale_session_seq = true` while still enforcing downgrade detection and rejecting `0` or
-    /// any strictly smaller `session_seq`.
-    pub fn check_peer_hello(&mut self, hello: &Hello, local_pq_enabled: bool) -> HelloCheck {
-        let is_own_initial_hello = (1..=protocol::MAX_SAFE_INTEGER).contains(&hello.session_seq)
-            && self.state.peer_pq.peer_session_seq == hello.session_seq
+    /// Validate a peer's decrypted [`Hello`] monotonic `session_seq`, returning `true` if fresh
+    /// (updating `peer_session_seq`) or `false` if stale / out-of-range.
+    pub fn check_peer_hello(&mut self, hello: &Hello) -> bool {
+        if hello.session_seq > MAX_SAFE_INTEGER {
+            return false;
+        }
+        let is_own_initial = (1..=MAX_SAFE_INTEGER).contains(&hello.session_seq)
+            && self.state.peer_session_seq == hello.session_seq
             && self.state.active.as_ref().is_some_and(|active| {
-                active.known_by_peer && active.peer_session_seq == hello.session_seq
+                !active.initiated_by_me && active.peer_session_seq == hello.session_seq
             });
-        // When no active session exists (e.g. a late Hello decrypted on an earlier retired
-        // session), still enforce session_seq monotonicity and PQ pinning without flagging a
-        // false-positive downgrade against a nonexistent classical active session.
-        let effective_security = self.security().unwrap_or(SessionSecurity {
-            is_pq: true,
-            suite: None,
-            pq_ratchet: false,
-        });
-        pq::check_peer_hello_with_allow_same(
-            &mut self.state.peer_pq,
-            effective_security,
-            hello,
-            local_pq_enabled,
-            is_own_initial_hello,
-        )
+        if self.state.peer_session_seq > 0 {
+            let stale = hello.session_seq == 0
+                || if is_own_initial {
+                    hello.session_seq < self.state.peer_session_seq
+                } else {
+                    hello.session_seq <= self.state.peer_session_seq
+                };
+            if stale {
+                return false;
+            }
+        }
+        if hello.session_seq > self.state.peer_session_seq {
+            self.state.peer_session_seq = hello.session_seq;
+        }
+        true
     }
 
-    /// Retire the active session, e.g. as the peer deleted the chat, so it no longer has it:
-    /// messages on it still decrypt, but none go on it; the next goes on a new one, see
-    /// [`Session::needs_new_session`].
+    /// Retire the active session (archiving it into earlier decrypt-only sessions).
     pub fn retire(&mut self) {
         if let Some(active) = self.state.active.take() {
             self.state.archive(active.into());
@@ -2467,236 +2843,83 @@ impl<M> Session<M> {
         self.state.direction_changes = 0;
     }
 
-    /// Discard the active session without archiving it into earlier decryption sessions (e.g. when
-    /// replacing an unapproved quarantined classical session so rejected follow-ups never decrypt).
+    /// Discard the active session without archiving it.
     pub fn discard_active(&mut self) {
         self.state.active = None;
         self.state.last = LastAction::None;
         self.state.direction_changes = 0;
     }
 
-    /// Keep `older`, the chat with the same peer so far, with this session, which the peer or
-    /// this client has just started. The last [`KEPT_SESSIONS`] earlier sessions are kept, only
-    /// to decrypt, such as the messages the peer sent on `older` before starting this one; any
-    /// staged `pending_register_grants` are deduplicated and merged.
+    /// Keep `older`, the chat with the same peer so far, with this newly started/accepted session.
     ///
-    /// Of the sessions, one is active: messages are sent on it, so each peer answers the other
-    /// on it and its ratchet keeps stepping, as Signal's session management (Tahini) does. An
-    /// earlier session never becomes active again, as whoever stole its keys could otherwise
-    /// make this client send on it again, where they read everything, though the ratchet has
-    /// since locked them out of the active one. A session this client starts becomes active.
-    /// One the peer starts does too, unless the active one is this client's and the peer has
-    /// not answered it: then both started one at once, and the one whose ID, the X3DH/PQXDH
-    /// ephemeral key of who started it, is higher wins, on both sides (preferring PQ over
-    /// classical). If the peers still miss each other, e.g. as an initial message was lost or a
-    /// chat deleted, the peer's messages decrypt only on earlier sessions while this client sends
-    /// on the active one; after [`MAX_DIRECTION_CHANGES`] turns between the two, the active
-    /// session is retired, and the next message goes on a new one, see
-    /// [`Session::needs_new_session`].
+    /// On crossed simultaneous starts, both peers deterministically pick the session with the
+    /// lexicographically greater 32-byte `handshake_id`, archiving the loser into earlier
+    /// decrypt-only sessions (up to [`KEPT_SESSIONS`]).
     pub fn keep(&mut self, older: Session<M>) -> Result<()> {
-        if older.state.me != self.state.me || older.state.peer != self.state.peer {
+        if older.state.me_root_pk != self.state.me_root_pk
+            || older.state.peer_root_pk != self.state.peer_root_pk
+        {
             return Err(ErrorKind::UnexpectedPeer.into());
         }
         let new = mem::replace(&mut self.state, older.state);
-        self.merge_incoming_state(new, true).map(|_| ())
+        self.merge_incoming_state(new).map(|_| ())
     }
 
-    /// Merge an incoming newly accepted or locally initiated session `incoming` into `self`
-    /// without swapping first.
+    /// Merge an incoming newly accepted or locally initiated session into `self` without swapping
+    /// first.
     ///
     /// Returns `Ok(true)` if `incoming` became the active session, `Ok(false)` if `incoming` was
-    /// archived as an earlier session (e.g. lost a crossed-start tie-break), or
-    /// `Err(ErrorKind::StaleSession)` / `Err(ErrorKind::DowngradeDetected)` if rejected (leaving
-    /// `self`'s active session intact).
+    /// archived as an earlier session (e.g. lost a crossed-start tie-break on `handshake_id`), or
+    /// `Err(ErrorKind::StaleSession)` if its `Hello.session_seq` rolled back.
     pub fn accept_replacement(&mut self, incoming: Session<M>) -> Result<bool> {
-        self.accept_replacement_with_policy(incoming, true)
-    }
-
-    /// Merge a replacement using the current local PQ setting. Disabling PQ permits a
-    /// classical replacement for this call without granting a persistent classical exception.
-    pub fn accept_replacement_with_policy(
-        &mut self,
-        incoming: Session<M>,
-        local_pq_enabled: bool,
-    ) -> Result<bool> {
-        if incoming.state.me != self.state.me || incoming.state.peer != self.state.peer {
+        if incoming.state.me_root_pk != self.state.me_root_pk
+            || incoming.state.peer_root_pk != self.state.peer_root_pk
+        {
             return Err(ErrorKind::UnexpectedPeer.into());
         }
-        self.merge_incoming_state(incoming.state, local_pq_enabled)
+        self.merge_incoming_state(incoming.state)
     }
 
-    /// Core session-replacement logic enforcing monotonic `peer_session_seq` anti-rollback,
-    /// crossed-start tie-breaking, PQ-pin downgrade defense, and `pending_register_grants` merge.
-    fn merge_incoming_state(
-        &mut self,
-        mut new: SessionState,
-        local_pq_enabled: bool,
-    ) -> Result<bool> {
-        if new.peer_pq.peer_session_seq > protocol::MAX_SAFE_INTEGER
+    fn merge_incoming_state(&mut self, mut new: SessionState) -> Result<bool> {
+        if new.peer_session_seq > MAX_SAFE_INTEGER
             || new
                 .active
                 .as_ref()
-                .is_some_and(|a| a.peer_session_seq > protocol::MAX_SAFE_INTEGER)
+                .is_some_and(|a| a.peer_session_seq > MAX_SAFE_INTEGER)
         {
             return Err(ErrorKind::InvalidInitialMessage.into());
         }
         let state = &mut self.state;
-        if new.peer_pq.pinned_manifest_seq == state.peer_pq.pinned_manifest_seq
-            && let (Some(existing_digest), Some(incoming_digest)) = (
-                state.peer_pq.pinned_manifest_digest,
-                new.peer_pq.pinned_manifest_digest,
-            )
-            && existing_digest != incoming_digest
+        if let Some(active) = &new.active
+            && !active.initiated_by_me
         {
-            return Err(ErrorKind::DowngradeDetected.into());
-        }
-        let prev_manifest_seq = state.peer_pq.pinned_manifest_seq;
-        let prev_allow_classical = state.peer_pq.allow_classical_exception;
-        // R21-P1-2 + R22-P1-2: A classical exception carried by `new` is only fresh when local PQ
-        // is enabled, `new` carries an explicit signed PQ-OFF exception (`!peer_pq_capable`) at a
-        // strictly newer manifest sequence (`new.pinned_manifest_seq > prev_manifest_seq`) so a
-        // locally prepared replacement at the same sequence can never restore revoked consent
-        // (`clear_classical_exception()`), and it never overrides an unmanifested unapproved PQ pin.
-        let incoming_approval_fresh = local_pq_enabled
-            && new.peer_pq.allow_classical_exception
-            && !new.peer_pq.peer_pq_capable
-            && new.peer_pq.pinned_manifest_seq > prev_manifest_seq
-            && (!state.peer_pq.pq_pinned || prev_manifest_seq > 0 || prev_allow_classical);
-        if let Some(active) = &new.active {
-            let started_here = !active.known_by_peer;
-            if !started_here {
-                // Enforce monotonic peer_session_seq once the peer has ever sent a positive one.
-                // `session_seq == 0` is tolerated ONLY while high_water == 0.
-                let high_water = state.peer_pq.peer_session_seq;
-                let incoming_seq = active.peer_session_seq;
-                if high_water > 0 && (incoming_seq == 0 || incoming_seq <= high_water) {
-                    return Err(ErrorKind::StaleSession.into());
-                }
-                // Defense-in-depth: never let a classical peer-initiated session silently
-                // overwrite an actively PQ-pinned peer or bypass a live downgrade alarm
-                // (`R19-P1-3`).
-                if !active.security.is_pq
-                    && local_pq_enabled
-                    && (state.peer_pq.downgrade_detected
-                        || (state.peer_pq.pq_pinned
-                            && (state.peer_pq.peer_pq_capable
-                                || !state.peer_pq.allow_classical_exception)))
-                {
-                    return Err(ErrorKind::DowngradeDetected.into());
-                }
-            } else if active.security.is_pq {
-                // R22-P2-1: Reject a locally prepared PQ replacement built from an older manifest
-                // sequence after `state` already observed a strictly newer signed PQ-OFF manifest
-                // (`!state.peer_pq.peer_pq_capable`). Merging it would retain `state`'s newer
-                // `pinned_manifest_seq` while flipping `peer_pq_capable` back to `true`, breaking
-                // subsequent verification of that same signed PQ-OFF manifest.
-                if new.peer_pq.pinned_manifest_seq > 0
-                    && new.peer_pq.pinned_manifest_seq < state.peer_pq.pinned_manifest_seq
-                    && !state.peer_pq.peer_pq_capable
-                {
-                    return Err(ErrorKind::StaleSession.into());
-                }
-            } else if local_pq_enabled {
-                // R20-P1-3 + R20-P2-1 + R21-P1-2 + R22-P1-2: A locally prepared classical
-                // replacement must never bypass a live downgrade alarm, overwrite an unmanifested
-                // (`seq == 0`) PQ pin without prior approval on `state`, or restore revoked
-                // classical consent from the same or an older manifest sequence.
-                let live_hard_pin = state.peer_pq.pq_pinned
-                    && (state.peer_pq.peer_pq_capable || state.peer_pq.pinned_manifest_seq == 0);
-                let superseded_by_newer_approved_off = (state.peer_pq.pinned_manifest_seq > 0
-                    || state.peer_pq.allow_classical_exception)
-                    && new.peer_pq.pinned_manifest_seq > state.peer_pq.pinned_manifest_seq
-                    && !new.peer_pq.peer_pq_capable
-                    && new.peer_pq.allow_classical_exception;
-                let unapproved_manifested = (state.peer_pq.pq_pinned
-                    || state.peer_pq.pinned_manifest_seq > 0)
-                    && !state.peer_pq.allow_classical_exception
-                    && !incoming_approval_fresh;
-                if state.peer_pq.downgrade_detected
-                    || (live_hard_pin && !superseded_by_newer_approved_off)
-                    || unapproved_manifested
-                {
-                    return Err(ErrorKind::DowngradeDetected.into());
-                }
+            let high_water = state.peer_session_seq;
+            let incoming_seq = active.peer_session_seq;
+            if high_water > 0 && (incoming_seq == 0 || incoming_seq <= high_water) {
+                return Err(ErrorKind::StaleSession.into());
             }
         }
 
         state.next_session_seq = state.next_session_seq.max(new.next_session_seq);
+        state.peer_session_seq = state.peer_session_seq.max(new.peer_session_seq);
         for earlier in mem::take(&mut new.others).into_iter().rev() {
             state.archive(earlier);
         }
 
-        // Merge per-peer PQ metadata monotonically while tracking `peer_pq_capable` according to
-        // manifest sequence order so accepting a newer signed PQ-OFF manifest is not clobbered.
-        let was_pq_pinned = state.peer_pq.pq_pinned;
-        let was_pq_capable = state.peer_pq.peer_pq_capable;
-        let keep_capable_under_downgrade = (state.peer_pq.downgrade_detected
-            || new.peer_pq.downgrade_detected)
-            && state.peer_pq.peer_pq_capable;
-        state.peer_pq.pq_pinned |= new.peer_pq.pq_pinned;
-        if new.peer_pq.pinned_manifest_seq > state.peer_pq.pinned_manifest_seq {
-            state.peer_pq.pinned_manifest_seq = new.peer_pq.pinned_manifest_seq;
-            state.peer_pq.pinned_manifest_digest = new.peer_pq.pinned_manifest_digest;
-            // R23-P2-4: Mirror `R22-P3-1` — never let a signed PQ-OFF manifest clear
-            // `peer_pq_capable` while a live downgrade alarm is active (even when
-            // `local_pq_enabled == false`), otherwise a subsequent `approve_classical_exception()`
-            // would see `!peer_pq_capable` and erase `downgrade_detected`.
-            state.peer_pq.peer_pq_capable = if keep_capable_under_downgrade {
-                true
-            } else {
-                new.peer_pq.peer_pq_capable
-            };
-        } else if new.peer_pq.pinned_manifest_seq == state.peer_pq.pinned_manifest_seq {
-            if state.peer_pq.pinned_manifest_digest.is_none() {
-                state.peer_pq.pinned_manifest_digest = new.peer_pq.pinned_manifest_digest;
-            }
-            state.peer_pq.peer_pq_capable |= new.peer_pq.peer_pq_capable;
-        }
-        if ((!was_pq_pinned && new.peer_pq.pq_pinned)
-            || (!was_pq_capable
-                && new.peer_pq.peer_pq_capable
-                && !(new.peer_pq.allow_classical_exception && !new.peer_pq.pq_pinned)))
-            && !incoming_approval_fresh
-        {
-            state.peer_pq.allow_classical_exception = false;
-        }
-        state.peer_pq.downgrade_detected |= new.peer_pq.downgrade_detected;
-        state.peer_pq.peer_session_seq = state
-            .peer_pq
-            .peer_session_seq
-            .max(new.peer_pq.peer_session_seq);
-
         let incoming_grants = mem::take(&mut new.pending_register_grants);
         let took_over = if let Some(active) = new.active.take() {
-            // One this client started is not known by the peer yet.
-            let started_here = !active.known_by_peer;
-            if active.security.is_pq {
-                state.peer_pq.peer_pq_capable = true;
-                state.peer_pq.allow_classical_exception = false;
-                state.peer_pq.downgrade_detected = false;
-            } else if started_here {
-                // R20-P1-3 + R20-P2-1 + R21-P1-2: Only propagate a fresh `allow_classical_exception`
-                // when no live downgrade alarm or active PQ pin applies, and never implicitly clear
-                // a live `downgrade_detected` flag during classical merge.
-                if !state.peer_pq.downgrade_detected
-                    && (!state.peer_pq.pq_pinned || !state.peer_pq.peer_pq_capable)
-                    && incoming_approval_fresh
-                {
-                    state.peer_pq.allow_classical_exception = true;
-                }
+            let started_here = active.initiated_by_me;
+            if !started_here && active.peer_session_seq > state.peer_session_seq {
+                state.peer_session_seq = active.peer_session_seq;
             }
-            if !started_here && active.peer_session_seq > state.peer_pq.peer_session_seq {
-                state.peer_pq.peer_session_seq = active.peer_session_seq;
-            }
+            // Crossed-start tie-breaking using deterministic 32-byte `handshake_id`:
+            // if both peers initiated concurrently before hearing from the other, both pick the
+            // higher `handshake_id`.
             let takes_over = started_here
-                || state.active.as_ref().is_none_or(|current| {
-                    current.known_by_peer
-                        || match (active.security.is_pq, current.security.is_pq) {
-                            (true, false) => true,
-                            (false, true) => false,
-                            _ => active.id > current.id,
-                        }
-                });
+                || state
+                    .active
+                    .as_ref()
+                    .is_none_or(|current| current.known_by_peer || active.id > current.id);
             if takes_over {
                 if let Some(current) = state.active.replace(active) {
                     state.archive(current.into());
@@ -2709,13 +2932,8 @@ impl<M> Session<M> {
                 state.direction_changes = 0;
                 true
             } else {
-                // Its first message decrypted, on what is now an earlier session.
                 state.archive(active.into());
                 state.received_earlier();
-                if state.active.as_ref().is_some_and(|a| a.security.is_pq) {
-                    state.peer_pq.downgrade_detected = false;
-                    state.peer_pq.allow_classical_exception = false;
-                }
                 false
             }
         } else {
@@ -2731,15 +2949,11 @@ impl<M> Session<M> {
         Ok(took_over)
     }
 
-    /// Synchronously decrypt a fetched `EncryptedMessage` using the active session or any kept
+    /// Synchronously decrypt a fetched [`EncryptedMessage`] using the active session or any kept
     /// earlier session.
     ///
-    /// - On active-session decryption, marks `known_by_peer = true` and clears the active
-    ///   session's carried `initial_message`.
-    /// - On earlier-session decryption, tracks `direction_changes` and retires `active` after
-    ///   [`MAX_DIRECTION_CHANGES`] alternating turns.
-    /// - Surfaces [`ErrorKind::DuplicateMessage`], [`ErrorKind::EvictedMessage`], and
-    ///   [`ErrorKind::Undecryptable`] distinctly.
+    /// On active-session decryption, marks `known_by_peer = true` and clears any carried
+    /// `initial_message`.
     pub fn decrypt_envelope(&mut self, message: &EncryptedMessage) -> Result<DecryptedMessage> {
         let state = &mut self.state;
         let mut error = None;
@@ -2749,7 +2963,7 @@ impl<M> Session<M> {
             match active.party.decrypt(message) {
                 Ok(content) => {
                     active.known_by_peer = true;
-                    active.initial_message = vec![];
+                    active.initial_message.clear();
                     state.last = LastAction::ReceivedActive;
                     return Ok(DecryptedMessage {
                         content,
@@ -2792,15 +3006,34 @@ impl<M> Session<M> {
         }
     }
 
-    /// Encrypt `content` for the peer on the active session, capturing both the active session's
-    /// deniable `send_write_token` and optional carried `initial_message` at seal time so pushing
-    /// after a session rotation or retirement stays bound to the sealing session.
+    /// Encrypt `content` on the active session, enforcing `MAX_INLINE_MESSAGE_SIZE` (64 KiB) and
+    /// `<= 24 KiB` carried initial limits **strictly BEFORE** advancing the Double Ratchet state.
     ///
-    /// Fails with [`ErrorKind::NoSession`] if it has none, see [`Session::needs_new_session`].
+    /// Captures the sealing session's directional `send_write_token` and optional carried
+    /// `initial_message` onto [`Sealed`] so subsequent pushes stay bound to the sealing session.
     pub fn encrypt(&mut self, content: &[u8]) -> Result<Sealed> {
         let state = &mut self.state;
         let active = state.active.as_mut().ok_or(ErrorKind::NoSession)?;
+
+        // Enforce carried initial and inline message size budgets BEFORE mutating `active.party`!
+        if active.initial_message.len() > MAX_INITIAL_MESSAGE_SIZE {
+            return Err(ErrorKind::LimitExceeded.into());
+        }
+        let predicted_header_len = predict_next_encrypted_header_len(&active.party);
+        let predicted_content_len = content
+            .len()
+            .checked_add(PARTY_AEAD_OVERHEAD)
+            .ok_or(ErrorKind::LimitExceeded)?;
+        if predicted_header_len > MAX_HEADER_SIZE
+            || predicted_header_len.saturating_add(predicted_content_len) > MAX_INLINE_MESSAGE_SIZE
+        {
+            return Err(ErrorKind::LimitExceeded.into());
+        }
+
         let message = active.party.encrypt(content)?;
+        debug_assert_eq!(message.header.len(), predicted_header_len);
+        debug_assert_eq!(message.content.len(), predicted_content_len);
+
         let write_token = active.send_write_token.as_zeroizing();
         let initial_message = (!active.initial_message.is_empty())
             .then(|| Bytes::copy_from_slice(&active.initial_message));
@@ -2816,3264 +3049,14 @@ impl<M> Session<M> {
     }
 }
 
-#[cfg(test)]
-mod test {
-    use core::cell::Cell;
-    use std::sync::Arc;
-
-    use protocol::{
-        attachment::AttachmentServer,
-        handshake_v2::{
-            AckInitialMessagesRequest, AckInitialMessagesResponse, ClaimBundleRequest,
-            ClaimBundleResponse, GetManifestRequest, GetManifestResponse, GetServerInfoRequest,
-            GetServerInfoResponse, HandshakeV2Server, ListInitialMessagesRequest,
-            ListInitialMessagesResponse, LocalHandshakeV2, PublishV2Request, PublishV2Response,
-            RefillPrekeysRequest, RefillPrekeysResponse, SendInitialV2Request,
-            SendInitialV2Response, ServerInfoConfig,
-        },
-        mailbox_v2::{
-            AckMessagesRequest, AckMessagesResponse, EnvelopeV2, FetchSignedRequest,
-            FetchSignedResponse, LocalMailboxV2, MailboxV2Server, PushV2Response,
-            RegisterWriteTokenRequest, RegisterWriteTokenResponse, RevokeWriteTokenRequest,
-            RevokeWriteTokenResponse,
-        },
-    };
-    #[cfg(feature = "serde")]
-    use ratchetx2::DhPrivateKey;
-    #[cfg(any(feature = "serde", feature = "ml-kem-1024", feature = "ml-kem-768"))]
-    use ratchetx2::{Ratchet, SharedKeys};
-    use storage::MemoryStore;
-
-    use super::*;
-
-    const AUDIENCE: &str = "relay.example";
-
-    #[derive(Debug, Clone, Default)]
-    struct SharedStore(Arc<MemoryStore>);
-
-    impl storage::LocalPqHandshakeStore for SharedStore {
-        async fn publish_v2(
-            &self,
-            record: storage::PublishV2Record,
-        ) -> storage::Result<storage::PublishV2Status> {
-            storage::PqHandshakeStore::publish_v2(&*self.0, record).await
-        }
-        async fn refill_prekeys(
-            &self,
-            record: storage::RefillPrekeysRecord,
-        ) -> storage::Result<storage::RefillStatus> {
-            storage::PqHandshakeStore::refill_prekeys(&*self.0, record).await
-        }
-        async fn get_manifest(
-            &self,
-            identity_key: &PublicKey,
-        ) -> storage::Result<Option<storage::StoredCapabilityManifest>> {
-            storage::PqHandshakeStore::get_manifest(&*self.0, identity_key).await
-        }
-        async fn claim_bundle(
-            &self,
-            identity_key: &PublicKey,
-            preferred_suites: &[u8],
-        ) -> storage::Result<Option<storage::ClaimedPqBundle>> {
-            storage::PqHandshakeStore::claim_bundle(&*self.0, identity_key, preferred_suites).await
-        }
-        async fn claim_bundle_checked(
-            &self,
-            identity_key: &PublicKey,
-            preferred_suites: &[u8],
-            reject_pq_on_manifest: bool,
-        ) -> storage::Result<storage::ClaimOutcome> {
-            storage::PqHandshakeStore::claim_bundle_checked(
-                &*self.0,
-                identity_key,
-                preferred_suites,
-                reject_pq_on_manifest,
-            )
-            .await
-        }
-        async fn add_initial_message_v2(
-            &self,
-            initial_message: storage::StoredInitialMessageV2,
-            limit: usize,
-        ) -> storage::Result<Option<u64>> {
-            storage::PqHandshakeStore::add_initial_message_v2(&*self.0, initial_message, limit)
-                .await
-        }
-        async fn add_initial_message_v2_checked(
-            &self,
-            initial_message: storage::StoredInitialMessageV2,
-            limit: usize,
-            allow_insert: bool,
-        ) -> storage::Result<storage::InitialDisposition> {
-            storage::PqHandshakeStore::add_initial_message_v2_checked(
-                &*self.0,
-                initial_message,
-                limit,
-                allow_insert,
-            )
-            .await
-        }
-        async fn list_initial_messages(
-            &self,
-            recipient: &PublicKey,
-            after_id: u64,
-            limit: usize,
-        ) -> storage::Result<Vec<storage::StoredInitialMessageV2>> {
-            storage::PqHandshakeStore::list_initial_messages(&*self.0, recipient, after_id, limit)
-                .await
-        }
-        async fn list_initial_messages_page(
-            &self,
-            recipient: &PublicKey,
-            after_id: u64,
-            limit: usize,
-        ) -> storage::Result<storage::InitialMessagePage> {
-            storage::PqHandshakeStore::list_initial_messages_page(
-                &*self.0, recipient, after_id, limit,
-            )
-            .await
-        }
-        async fn ack_initial_messages(
-            &self,
-            recipient: &PublicKey,
-            ids: &[u64],
-        ) -> storage::Result<usize> {
-            storage::PqHandshakeStore::ack_initial_messages(&*self.0, recipient, ids).await
-        }
-        async fn pq_snapshot(
-            &self,
-            identity_key: &PublicKey,
-        ) -> storage::Result<storage::PqStorageSnapshot> {
-            storage::PqHandshakeStore::pq_snapshot(&*self.0, identity_key).await
-        }
-    }
-
-    impl storage::LocalIdempotentMailboxStore for SharedStore {
-        async fn append_idempotent(
-            &self,
-            recipient: &PublicKey,
-            token_hash: &[u8; 32],
-            header: Bytes,
-            content: Bytes,
-            initial_message: Option<Bytes>,
-            client_message_id: Option<[u8; 16]>,
-        ) -> storage::Result<u64> {
-            storage::IdempotentMailboxStore::append_idempotent(
-                &*self.0,
-                recipient,
-                token_hash,
-                header,
-                content,
-                initial_message,
-                client_message_id,
-            )
-            .await
-        }
-        async fn read_mailbox(
-            &self,
-            recipient: &PublicKey,
-            after_sequence: u64,
-            limit: u32,
-            max_size: usize,
-            ack_up_to_sequence: u64,
-        ) -> storage::Result<storage::MailboxPage> {
-            storage::IdempotentMailboxStore::read_mailbox(
-                &*self.0,
-                recipient,
-                after_sequence,
-                limit,
-                max_size,
-                ack_up_to_sequence,
-            )
-            .await
-        }
-        async fn ack_messages(
-            &self,
-            recipient: &PublicKey,
-            up_to_sequence: u64,
-        ) -> storage::Result<u64> {
-            storage::IdempotentMailboxStore::ack_messages(&*self.0, recipient, up_to_sequence).await
-        }
-        async fn register_write_token(
-            &self,
-            record: storage::RegisterWriteTokenRecord,
-        ) -> storage::Result<()> {
-            storage::IdempotentMailboxStore::register_write_token(&*self.0, record).await
-        }
-        async fn revoke_write_token(
-            &self,
-            record: storage::RevokeWriteTokenRecord,
-        ) -> storage::Result<u32> {
-            storage::IdempotentMailboxStore::revoke_write_token(&*self.0, record).await
-        }
-    }
-
-    #[derive(Clone)]
-    struct InProcessHandshake(Arc<HandshakeV2Server<SharedStore>>);
-
-    impl InProcessHandshake {
-        fn new(store: SharedStore) -> Self {
-            Self(Arc::new(HandshakeV2Server::new(
-                store,
-                ServerInfoConfig::new(AUDIENCE),
-            )))
-        }
-    }
-
-    impl LocalHandshakeV2 for InProcessHandshake {
-        async fn get_server_info(
-            &self,
-            r: GetServerInfoRequest,
-        ) -> protocol::Result<GetServerInfoResponse> {
-            self.0.get_server_info(r).await
-        }
-        async fn publish_v2(&self, r: PublishV2Request) -> protocol::Result<PublishV2Response> {
-            self.0.publish_v2(r).await
-        }
-        async fn refill_prekeys(
-            &self,
-            r: RefillPrekeysRequest,
-        ) -> protocol::Result<RefillPrekeysResponse> {
-            self.0.refill_prekeys(r).await
-        }
-        async fn get_manifest(
-            &self,
-            r: GetManifestRequest,
-        ) -> protocol::Result<GetManifestResponse> {
-            self.0.get_manifest(r).await
-        }
-        async fn claim_bundle(
-            &self,
-            r: ClaimBundleRequest,
-        ) -> protocol::Result<ClaimBundleResponse> {
-            self.0.claim_bundle(r).await
-        }
-        async fn send_initial_v2(
-            &self,
-            r: SendInitialV2Request,
-        ) -> protocol::Result<SendInitialV2Response> {
-            self.0.send_initial_v2(r).await
-        }
-        async fn list_initial_messages(
-            &self,
-            r: ListInitialMessagesRequest,
-        ) -> protocol::Result<ListInitialMessagesResponse> {
-            self.0.list_initial_messages(r).await
-        }
-        async fn ack_initial_messages(
-            &self,
-            r: AckInitialMessagesRequest,
-        ) -> protocol::Result<AckInitialMessagesResponse> {
-            self.0.ack_initial_messages(r).await
-        }
-    }
-
-    #[derive(Debug, Clone)]
-    struct InProcessMailbox(Arc<MailboxV2Server<SharedStore>>);
-
-    impl InProcessMailbox {
-        fn new(store: SharedStore) -> Self {
-            Self(Arc::new(MailboxV2Server::new(store, AUDIENCE)))
-        }
-    }
-
-    impl LocalMailboxV2 for InProcessMailbox {
-        async fn push_v2(&self, r: PushV2Request) -> protocol::Result<PushV2Response> {
-            self.0.push_v2(r).await
-        }
-        async fn fetch_signed(
-            &self,
-            r: FetchSignedRequest,
-        ) -> protocol::Result<FetchSignedResponse> {
-            self.0.fetch_signed(r).await
-        }
-        async fn ack_messages(
-            &self,
-            r: AckMessagesRequest,
-        ) -> protocol::Result<AckMessagesResponse> {
-            self.0.ack_messages(r).await
-        }
-        async fn register_write_token(
-            &self,
-            r: RegisterWriteTokenRequest,
-        ) -> protocol::Result<RegisterWriteTokenResponse> {
-            self.0.register_write_token(r).await
-        }
-        async fn revoke_write_token(
-            &self,
-            r: RevokeWriteTokenRequest,
-        ) -> protocol::Result<RevokeWriteTokenResponse> {
-            self.0.revoke_write_token(r).await
-        }
-    }
-
-    /// Register `session`'s active inbound write token on `client`'s mailbox server.
-    async fn register_active_grant<H, M>(
-        client: &mut Client<H>,
-        session: &Session<M>,
-        mailbox: &InProcessMailbox,
-    ) {
-        let token_hash = session.active_inbound_token_hash().unwrap();
-        let ver = client.allocate_grant_version().unwrap();
-        client
-            .register_write_token_v2(mailbox, AUDIENCE, session.peer(), &token_hash, ver, true)
-            .await
-            .unwrap();
-    }
-
-    /// Fetch, decrypt matching envelopes for `session`, commit page, and ACK on server.
-    async fn receive_for<H, M>(
-        client: &mut Client<H>,
-        session: &mut Session<M>,
-        mailbox: &InProcessMailbox,
-    ) -> Vec<Result<DecryptedMessage>> {
-        let page = client
-            .fetch_mailbox_v2(mailbox, AUDIENCE, 100)
-            .await
-            .unwrap();
-        let mut results = Vec::new();
-        let hashes: Vec<[u8; 32]> = session.inbound_token_hashes().collect();
-        for env in &page.messages {
-            let hash: [u8; 32] = env.token_hash.as_ref().try_into().unwrap();
-            if hashes.contains(&hash) {
-                results.push(session.decrypt_envelope(env.message.as_ref().unwrap()));
-            }
-        }
-        if let Some(last) = page.last_sequence() {
-            client.commit_mailbox_page(last, last).unwrap();
-            client.ack_mailbox_v2(mailbox, AUDIENCE).await.unwrap();
-        } else if page.piggybacked_ack > 0 {
-            client.clear_pending_mailbox_ack(page.piggybacked_ack);
-        }
-        results
-    }
-
-    fn contents(results: Vec<Result<DecryptedMessage>>) -> Vec<Vec<u8>> {
-        results.into_iter().map(|r| r.unwrap().content).collect()
-    }
-
-    /// Count messages currently queued in `store` for `recipient`.
-    async fn queued(store: &SharedStore, recipient: &PublicKey) -> usize {
-        storage::IdempotentMailboxStore::read_mailbox(&*store.0, recipient, 0, 100, 1 << 20, 0)
-            .await
-            .unwrap()
-            .messages
-            .len()
-    }
-
-    /// Accept the oldest inbox initial for `client` from `peer`, keeping `session`, acking inbox,
-    /// and registering the new session's inbound write token on `mailbox`.
-    async fn accept_keeping(
-        client: &mut Client<InProcessHandshake>,
-        peer: &PublicKey,
-        session: &mut Session<InProcessMailbox>,
-        mailbox: &InProcessMailbox,
-    ) -> Vec<u8> {
-        let listed = client
-            .list_initial_messages_v2(AUDIENCE, 0, 10)
-            .await
-            .unwrap();
-        let msg = listed
-            .messages
-            .iter()
-            .find(|m| m.sender == *peer)
-            .expect("initial message from peer");
-        let AcceptedInitial::Accepted {
-            session: accepted,
-            first_message,
-            ..
-        } = client
-            .accept_initial_v2(peer, session.peer_pq_state(), msg, mailbox.clone())
-            .unwrap()
-        else {
-            panic!("expected accepted initial");
-        };
-        let new_hash = accepted.active_inbound_token_hash().unwrap();
-        let took_over = session.accept_replacement(accepted).unwrap();
-        let ver = client.allocate_grant_version().unwrap();
-        client
-            .register_write_token_v2(mailbox, AUDIENCE, peer, &new_hash, ver, took_over)
-            .await
-            .unwrap();
-        client
-            .ack_initial_messages_v2(AUDIENCE, vec![msg.id])
-            .await
-            .unwrap();
-        first_message
-    }
-
-    /// Alice and Bob, who have published v2 keys, exchanged grants, and talked ("hi" / "hello").
-    async fn talking(
-        hs: &InProcessHandshake,
-        mb: &InProcessMailbox,
-    ) -> (
-        Client<InProcessHandshake>,
-        Session<InProcessMailbox>,
-        Client<InProcessHandshake>,
-        Session<InProcessMailbox>,
-    ) {
-        let mut alice = Client::new(hs.clone());
-        let mut bob = Client::new(hs.clone());
-        alice.publish_v2(AUDIENCE, 5, 5).await.unwrap();
-        bob.publish_v2(AUDIENCE, 5, 5).await.unwrap();
-
-        let mut alice_session = alice
-            .initiate_v2(
-                AUDIENCE,
-                &bob.identity_key(),
-                &PeerPqState::default(),
-                b"hi",
-                mb.clone(),
-            )
-            .await
-            .unwrap();
-        register_active_grant(&mut alice, &alice_session, mb).await;
-
-        let listed = bob.list_initial_messages_v2(AUDIENCE, 0, 10).await.unwrap();
-        let batch = bob.accept_listed_v2(&listed, mb.clone(), |_| PeerPqState::default());
-        bob.ack_initial_messages_v2(AUDIENCE, batch.ack_ids)
-            .await
-            .unwrap();
-        let (
-            _,
-            AcceptedInitial::Accepted {
-                session: mut bob_session,
-                first_message,
-                ..
-            },
-        ) = batch.outcomes.into_iter().next().unwrap()
-        else {
-            panic!("expected accepted");
-        };
-        assert_eq!(first_message, b"hi");
-        register_active_grant(&mut bob, &bob_session, mb).await;
-
-        bob_session.send_v2(b"hello").await.unwrap();
-        assert_eq!(
-            contents(receive_for(&mut alice, &mut alice_session, mb).await),
-            [b"hello"]
-        );
-        (alice, alice_session, bob, bob_session)
-    }
-
-    /// Whether `a` and `b` send on one session.
-    fn on_one_session<M>(a: &Session<M>, b: &Session<M>) -> bool {
-        matches!(
-            (&a.state.active, &b.state.active),
-            (Some(a), Some(b)) if a.id == b.id
-        )
-    }
-
-    #[cfg(feature = "prost")]
-    fn restored<T, P>(state: &T) -> T
-    where
-        P: prost::Message + Default + for<'a> From<&'a T>,
-        T: for<'a> TryFrom<&'a P, Error = Error>,
-    {
-        let saved = P::from(state).encode_to_vec();
-        T::try_from(&P::decode(saved.as_slice()).unwrap()).unwrap()
-    }
-
-    #[test]
-    fn write_token_derivation_deniability_and_peer_slot_id_opaqueness() {
-        let sk = [0x42u8; 32];
-        let alice = Client::new(());
-        let bob = Client::new(());
-        let carol = Client::new(());
-        let (a_pk, b_pk, c_pk) = (
-            alice.identity_key(),
-            bob.identity_key(),
-            carol.identity_key(),
-        );
-
-        let (a_send, a_in_hash) = WriteToken::pair(&sk, &a_pk, &b_pk);
-        let (b_send, b_in_hash) = WriteToken::pair(&sk, &b_pk, &a_pk);
-
-        // Directional tokens are distinct yet match across peers (and either side can compute both,
-        // preserving deniability).
-        assert_ne!(a_send.0, b_send.0);
-        assert_eq!(a_send.hash(), b_in_hash);
-        assert_eq!(b_send.hash(), a_in_hash);
-        assert_eq!(format!("{a_send:?}"), "WriteToken(..)");
-
-        // Different shared secrets produce independent tokens.
-        let other = WriteToken::derive(&[0x43u8; 32], &a_pk, &b_pk);
-        assert_ne!(other.0, a_send.0);
-
-        // `peer_slot_id` is deterministic per `(identity_sk, peer)`, opaque (never equals `peer`),
-        // and distinct across peers and across identities.
-        let slot_ab = alice.peer_slot_id(&b_pk);
-        let slot_ab_again = alice.peer_slot_id(&b_pk);
-        let slot_ac = alice.peer_slot_id(&c_pk);
-        let slot_ba = bob.peer_slot_id(&a_pk);
-        assert_eq!(slot_ab, slot_ab_again);
-        assert_ne!(slot_ab, b_pk);
-        assert_ne!(slot_ab, slot_ac);
-        assert_ne!(slot_ab, slot_ba);
-    }
-
-    #[tokio::test]
-    async fn sealed_binds_write_token_and_carried_initial_to_sealing_session_and_redacts_debug() {
-        let store = SharedStore::default();
-        let hs = InProcessHandshake::new(store.clone());
-        let mb = InProcessMailbox::new(store);
-        let (mut alice, mut alice_session, mut bob, mut bob_session) = talking(&hs, &mb).await;
-
-        // Alice starts session S2 (unconfirmed: `!known_by_peer`, carries S2's initial) and seals
-        // a message on S2, then immediately rotates to S3 BEFORE pushing S2's sealed message.
-        alice
-            .start_again_v2(AUDIENCE, &mut alice_session, b"s2-hello")
-            .await
-            .unwrap();
-        let s2_id = *alice_session.active_id().unwrap();
-        let s2_sealed = alice_session.encrypt(b"s2-body").unwrap();
-        assert!(s2_sealed.initial_message.is_some());
-
-        // Redacted `Debug` never leaks write_token bytes or header/content ciphertext.
-        let dbg = format!("{s2_sealed:?}");
-        assert!(dbg.contains("Sealed"));
-        assert!(!dbg.contains(&format!("{:?}", &s2_sealed.write_token[..4])));
-
-        // Rotate to S3 and retire!
-        alice
-            .start_again_v2(AUDIENCE, &mut alice_session, b"s3-hello")
-            .await
-            .unwrap();
-        let s3_id = *alice_session.active_id().unwrap();
-        assert_ne!(s2_id, s3_id);
-        alice_session.retire();
-
-        // Building `PushV2Request` from `s2_sealed` even after rotating/retiring MUST still bind
-        // S2's write_token AND S2's carried initial message (NOT S3's or None)!
-        let req = alice_session.push_v2_request(&s2_sealed);
-        assert_eq!(req.write_token.as_ref(), s2_sealed.write_token.as_slice());
-        assert_eq!(
-            req.initial_message.as_ref().unwrap().ephemeral_key.as_ref(),
-            &s2_id
-        );
-        assert_eq!(
-            req.client_message_id.as_ref(),
-            &s2_sealed.client_message_id()
-        );
-
-        // Accept S2 and S3 on Bob and register both grants; S2's grant routes to S2's earlier
-        // session even though S3 is active!
-        let listed = bob.list_initial_messages_v2(AUDIENCE, 0, 10).await.unwrap();
-        assert_eq!(listed.messages.len(), 2);
-        let batch =
-            bob.accept_listed_v2(&listed, mb.clone(), |_| bob_session.peer_pq_state().clone());
-        bob.ack_initial_messages_v2(AUDIENCE, batch.ack_ids)
-            .await
-            .unwrap();
-        for (_, outcome) in batch.outcomes {
-            let AcceptedInitial::Accepted { session: s, .. } = outcome else {
-                panic!("expected accepted");
-            };
-            let h = s.active_inbound_token_hash().unwrap();
-            let took_over = bob_session.accept_replacement(s).unwrap();
-            let ver = bob.allocate_grant_version().unwrap();
-            bob.register_write_token_v2(&mb, AUDIENCE, &alice.identity_key(), &h, ver, took_over)
-                .await
-                .unwrap();
-        }
-        assert_eq!(bob_session.active_id(), Some(&s3_id));
-        // Both S3 (active) and S2 (earlier) inbound token hashes are exposed for O(1) routing.
-        let hashes: Vec<[u8; 32]> = bob_session.inbound_token_hashes().collect();
-        let s2_hash: [u8; 32] = Sha256::digest(s2_sealed.write_token.as_slice()).into();
-        assert!(hashes.contains(&s2_hash));
-        assert_ne!(bob_session.active_inbound_token_hash(), Some(s2_hash));
-
-        // Pushing S2's sealed message succeeds and Bob decrypts it on S2 (marked `earlier = true`).
-        alice_session.push_v2(&s2_sealed).await.unwrap();
-        let rx = receive_for(&mut bob, &mut bob_session, &mb).await;
-        assert_eq!(rx.len(), 1);
-        let msg = rx[0].as_ref().unwrap();
-        assert_eq!(msg.content, b"s2-body");
-        assert!(msg.earlier);
-    }
-
-    #[tokio::test]
-    async fn invalid_mailbox_pages_preserve_cursor_and_pending_ack() {
-        #[derive(Default)]
-        struct ScriptedMailbox {
-            page: Vec<EnvelopeV2>,
-            has_more: bool,
-        }
-
-        impl LocalMailboxV2 for ScriptedMailbox {
-            async fn push_v2(&self, _: PushV2Request) -> protocol::Result<PushV2Response> {
-                unreachable!()
-            }
-            async fn fetch_signed(
-                &self,
-                req: FetchSignedRequest,
-            ) -> protocol::Result<FetchSignedResponse> {
-                assert_eq!(req.limit, 100);
-                Ok(FetchSignedResponse {
-                    messages: self.page.clone(),
-                    has_more: self.has_more,
-                })
-            }
-            async fn ack_messages(
-                &self,
-                _: AckMessagesRequest,
-            ) -> protocol::Result<AckMessagesResponse> {
-                unreachable!()
-            }
-            async fn register_write_token(
-                &self,
-                _: RegisterWriteTokenRequest,
-            ) -> protocol::Result<RegisterWriteTokenResponse> {
-                unreachable!()
-            }
-            async fn revoke_write_token(
-                &self,
-                _: RevokeWriteTokenRequest,
-            ) -> protocol::Result<RevokeWriteTokenResponse> {
-                unreachable!()
-            }
-        }
-
-        let mut bob = Client::new(());
-        bob.commit_mailbox_page(5, 4).unwrap();
-        assert_eq!((bob.mailbox_cursor(), bob.pending_mailbox_ack()), (5, 4));
-
-        let valid_env = |sequence| EnvelopeV2 {
-            sequence,
-            token_hash: Bytes::from_static(&[0xAA; 32]),
-            message: Some(EncryptedMessage::default()),
-            initial_message: None,
-        };
-
-        let bad_pages = [
-            // Oversized page (> requested limit 100).
-            (6..=106).map(valid_env).collect::<Vec<_>>(),
-            // Non-advancing / regressive / duplicate / unsafe sequence numbers.
-            vec![valid_env(5)],
-            vec![valid_env(4)],
-            vec![valid_env(6), valid_env(6)],
-            vec![valid_env(7), valid_env(6)],
-            vec![valid_env(6), valid_env(protocol::MAX_SAFE_INTEGER + 1)],
-            // Bad token_hash length.
-            vec![EnvelopeV2 {
-                token_hash: Bytes::from_static(&[0xAA; 31]),
-                ..valid_env(6)
-            }],
-            // Missing inline message (forbidden under 3A).
-            vec![EnvelopeV2 {
-                message: None,
-                ..valid_env(6)
-            }],
-        ];
-
-        for page in bad_pages {
-            let mb = ScriptedMailbox {
-                page,
-                has_more: false,
-            };
-            assert_eq!(
-                bob.fetch_mailbox_v2(&mb, AUDIENCE, 100)
-                    .await
-                    .unwrap_err()
-                    .kind(),
-                ErrorKind::Protocol
-            );
-            assert_eq!((bob.mailbox_cursor(), bob.pending_mailbox_ack()), (5, 4));
-        }
-
-        // Invalid `commit_mailbox_page` arguments fail without mutating state.
-        assert_eq!(
-            bob.commit_mailbox_page(protocol::MAX_SAFE_INTEGER + 1, 5)
-                .unwrap_err()
-                .kind(),
-            ErrorKind::InvalidArgument
-        );
-        assert_eq!(
-            bob.commit_mailbox_page(6, 7).unwrap_err().kind(),
-            ErrorKind::InvalidArgument
-        );
-        assert_eq!((bob.mailbox_cursor(), bob.pending_mailbox_ack()), (5, 4));
-    }
-
-    #[tokio::test]
-    async fn merging_pending_register_grants_deduplicates_caps_and_preserves_active() {
-        let store = SharedStore::default();
-        let hs = InProcessHandshake::new(store.clone());
-        let mb = InProcessMailbox::new(store);
-        let (mut alice, _, mut bob, mut bob_session) = talking(&hs, &mb).await;
-
-        let active_hash = bob_session.active_inbound_token_hash().unwrap();
-        let h = |b: u8| [b; 32];
-
-        // Queue active grant with version 1 (lowest!) plus 3 older non-active grants.
-        bob_session
-            .queue_pending_grant(PendingGrant {
-                token_hash: active_hash,
-                grant_version: 1,
-                pin_active: true,
-            })
-            .unwrap();
-        for (idx, v) in [(1u8, 10u64), (2, 20), (3, 30)] {
-            bob_session
-                .queue_pending_grant(PendingGrant {
-                    token_hash: h(idx),
-                    grant_version: v,
-                    pin_active: false,
-                })
-                .unwrap();
-        }
-        assert_eq!(
-            bob_session.pending_register_grants().len(),
-            MAX_PENDING_REGISTER_GRANTS
-        );
-
-        // Queueing a 5th non-active grant MUST evict lowest non-active (`h(1)`, v=10), preserving
-        // the active grant even though its version (1) is smaller!
-        bob_session
-            .queue_pending_grant(PendingGrant {
-                token_hash: h(4),
-                grant_version: 40,
-                pin_active: false,
-            })
-            .unwrap();
-        let grants = bob_session.pending_register_grants();
-        assert_eq!(grants.len(), MAX_PENDING_REGISTER_GRANTS);
-        assert!(grants.iter().any(|g| g.token_hash == active_hash));
-        assert!(!grants.iter().any(|g| g.token_hash == h(1)));
-
-        // Merging via `Session::keep` deduplicates by `token_hash` (keeping higher version) and
-        // preserves the cap.
-        alice
-            .initiate_v2(
-                AUDIENCE,
-                &bob.identity_key(),
-                &PeerPqState::default(),
-                b"again",
-                mb.clone(),
-            )
-            .await
-            .unwrap();
-        let listed = bob.list_initial_messages_v2(AUDIENCE, 0, 10).await.unwrap();
-        let AcceptedInitial::Accepted {
-            session: mut bob_newer,
-            ..
-        } = bob
-            .accept_initial_v2(
-                &alice.identity_key(),
-                bob_session.peer_pq_state(),
-                &listed.messages[0],
-                mb,
-            )
-            .unwrap()
-        else {
-            panic!("expected accepted");
-        };
-        let newer_active_hash = bob_newer.active_inbound_token_hash().unwrap();
-        bob_newer
-            .queue_pending_grant(PendingGrant {
-                token_hash: h(2),
-                grant_version: 25, // supersedes v=20 for same h(2)
-                pin_active: false,
-            })
-            .unwrap();
-        bob_newer
-            .queue_pending_grant(PendingGrant {
-                token_hash: newer_active_hash,
-                grant_version: 50,
-                pin_active: true,
-            })
-            .unwrap();
-        bob_newer.keep(bob_session).unwrap();
-
-        let merged = bob_newer.pending_register_grants();
-        assert_eq!(merged.len(), MAX_PENDING_REGISTER_GRANTS);
-        assert!(merged.iter().any(|g| g.token_hash == newer_active_hash));
-        assert!(
-            merged
-                .iter()
-                .any(|g| g.token_hash == h(2) && g.grant_version == 25)
-        );
-        // Sorted ascending by grant_version.
-        assert!(
-            merged
-                .windows(2)
-                .all(|w| w[0].grant_version <= w[1].grant_version)
-        );
-
-        // Removing a confirmed grant removes only matching hash with version <= confirmed.
-        assert!(!bob_newer.remove_pending_grant(&h(2), 24));
-        assert!(bob_newer.remove_pending_grant(&h(2), 25));
-        assert!(
-            !bob_newer
-                .pending_register_grants()
-                .iter()
-                .any(|g| g.token_hash == h(2))
-        );
-
-        // Invalid grant versions (0 or > MAX_SAFE_INTEGER) are rejected.
-        assert_eq!(
-            bob_newer
-                .queue_pending_grant(PendingGrant {
-                    token_hash: h(9),
-                    grant_version: 0,
-                    pin_active: false,
-                })
-                .unwrap_err()
-                .kind(),
-            ErrorKind::InvalidArgument
-        );
-        assert_eq!(
-            bob_newer
-                .queue_pending_grant(PendingGrant {
-                    token_hash: h(9),
-                    grant_version: protocol::MAX_SAFE_INTEGER + 1,
-                    pin_active: false,
-                })
-                .unwrap_err()
-                .kind(),
-            ErrorKind::InvalidArgument
-        );
-    }
-
-    #[tokio::test]
-    async fn sequence_limits_survive_allocation_and_replacement() {
-        let store = SharedStore::default();
-        let hs = InProcessHandshake::new(store.clone());
-        let mb = InProcessMailbox::new(store);
-        let (mut alice, _, mut bob, mut session) = talking(&hs, &mb).await;
-        session.state.next_session_seq = protocol::MAX_SAFE_INTEGER - 1;
-        for expected in [
-            protocol::MAX_SAFE_INTEGER - 1,
-            protocol::MAX_SAFE_INTEGER,
-            protocol::MAX_SAFE_INTEGER,
-        ] {
-            assert_eq!(session.allocate_session_seq(), expected);
-            assert_eq!(session.next_session_seq(), protocol::MAX_SAFE_INTEGER);
-        }
-        let id = *session.active_id().unwrap();
-        for invalid_active in [true, false] {
-            alice
-                .initiate_v2(
-                    AUDIENCE,
-                    &bob.identity_key(),
-                    &PeerPqState::default(),
-                    b"next",
-                    (),
-                )
-                .await
-                .unwrap();
-            let listed = bob.list_initial_messages_v2(AUDIENCE, 0, 10).await.unwrap();
-            let msg = &listed.messages[0];
-            let AcceptedInitial::Accepted {
-                session: mut incoming,
-                ..
-            } = bob
-                .accept_initial_v2(
-                    &alice.identity_key(),
-                    session.peer_pq_state(),
-                    msg,
-                    mb.clone(),
-                )
-                .unwrap()
-            else {
-                panic!("expected accepted");
-            };
-            bob.ack_initial_messages_v2(AUDIENCE, vec![msg.id])
-                .await
-                .unwrap();
-            if invalid_active {
-                incoming.state.active.as_mut().unwrap().peer_session_seq =
-                    protocol::MAX_SAFE_INTEGER + 1;
-            } else {
-                incoming.state.peer_pq.peer_session_seq = protocol::MAX_SAFE_INTEGER + 1;
-            }
-            assert_eq!(
-                session.accept_replacement(incoming).unwrap_err().kind(),
-                ErrorKind::InvalidInitialMessage
-            );
-            assert_eq!(session.active_id(), Some(&id));
-            assert_eq!(session.peer_session_seq(), 0);
-        }
-    }
-
-    #[tokio::test]
-    async fn delivered_messages_leave_the_server_via_piggyback_and_explicit_ack() {
-        let store = SharedStore::default();
-        let hs = InProcessHandshake::new(store.clone());
-        let mb = InProcessMailbox::new(store.clone());
-        let (alice, mut alice_session, mut bob, mut bob_session) = talking(&hs, &mb).await;
-        let (alice_key, bob_key) = (alice.identity_key(), bob.identity_key());
-        assert_eq!(queued(&store, &alice_key).await, 0);
-
-        for content in [b"a", b"b"] {
-            alice_session.send_v2(content).await.unwrap();
-        }
-        let page1 = bob.fetch_mailbox_v2(&mb, AUDIENCE, 100).await.unwrap();
-        assert_eq!(page1.messages.len(), 2);
-        let mut decrypted = Vec::new();
-        for env in &page1.messages {
-            decrypted.push(
-                bob_session
-                    .decrypt_envelope(env.message.as_ref().unwrap())
-                    .unwrap()
-                    .content,
-            );
-        }
-        assert_eq!(decrypted, [b"a", b"b"]);
-        bob.commit_mailbox_page(
-            page1.last_sequence().unwrap(),
-            page1.last_sequence().unwrap(),
-        )
-        .unwrap();
-        // Messages remain on server until ACKed (even across ClientState restore).
-        assert_eq!(queued(&store, &bob_key).await, 2);
-        #[cfg(feature = "prost")]
-        let mut bob = Client::restore(
-            hs.clone(),
-            restored::<ClientState, proto::ClientState>(bob.state()),
-        );
-        assert_eq!(bob.pending_mailbox_ack(), 2);
-
-        // Next `fetch_mailbox_v2` piggybacks `ack_up_to_sequence = 2`!
-        alice_session.send_v2(b"c").await.unwrap();
-        let page2 = bob.fetch_mailbox_v2(&mb, AUDIENCE, 100).await.unwrap();
-        assert_eq!(page2.piggybacked_ack, 2);
-        assert_eq!(page2.messages.len(), 1);
-        assert_eq!(page2.messages[0].sequence, 3);
-        assert_eq!(queued(&store, &bob_key).await, 1);
-        assert_eq!(
-            bob_session
-                .decrypt_envelope(page2.messages[0].message.as_ref().unwrap())
-                .unwrap()
-                .content,
-            b"c"
-        );
-        bob.commit_mailbox_page(3, 3).unwrap();
-
-        // Explicit `ack_mailbox_v2` deletes seq 3 and clears `pending_mailbox_ack`.
-        assert_eq!(bob.ack_mailbox_v2(&mb, AUDIENCE).await.unwrap(), 1);
-        assert_eq!(bob.pending_mailbox_ack(), 0);
-        assert_eq!(queued(&store, &bob_key).await, 0);
-        // No-op when `pending_mailbox_ack == 0`.
-        assert_eq!(bob.ack_mailbox_v2(&mb, AUDIENCE).await.unwrap(), 0);
-
-        // One that decrypts only on an earlier session is ACKed too.
-        alice_session.send_v2(b"late").await.unwrap();
-        bob_session.retire();
-        let rx = receive_for(&mut bob, &mut bob_session, &mb).await;
-        assert_eq!(rx[0].as_ref().unwrap().content, b"late");
-        assert!(rx[0].as_ref().unwrap().earlier);
-        assert_eq!(queued(&store, &bob_key).await, 0);
-    }
-
-    #[tokio::test]
-    async fn duplicate_and_idempotent_push_behave_cleanly() {
-        let store = SharedStore::default();
-        let hs = InProcessHandshake::new(store.clone());
-        let mb = InProcessMailbox::new(store.clone());
-        let (_alice, mut alice_session, mut bob, mut bob_session) = talking(&hs, &mb).await;
-
-        let sealed = alice_session.encrypt(b"twice").unwrap();
-        let seq1 = alice_session.push_v2(&sealed).await.unwrap();
-        // Same client_message_id deduplicates idempotently on the server.
-        let seq2 = alice_session.push_v2(&sealed).await.unwrap();
-        assert_eq!(seq1, seq2);
-        assert_eq!(
-            contents(receive_for(&mut bob, &mut bob_session, &mb).await),
-            [b"twice"]
-        );
-        assert_eq!(queued(&store, &bob.identity_key()).await, 0);
-
-        // Pushed again with a distinct client_message_id after Bob already received it ->
-        // decrypt_envelope returns DuplicateMessage and prefix ACK still removes it.
-        let req = alice_session.push_v2_request_with_id(&sealed, Some([0x77; 16]));
-        mb.push_v2(req).await.unwrap();
-        let rx = receive_for(&mut bob, &mut bob_session, &mb).await;
-        assert_eq!(
-            rx[0].as_ref().unwrap_err().kind(),
-            ErrorKind::DuplicateMessage
-        );
-        assert_eq!(queued(&store, &bob.identity_key()).await, 0);
-    }
-
-    #[tokio::test]
-    async fn alice_and_bob_talk() {
-        let store = SharedStore::default();
-        let hs = InProcessHandshake::new(store.clone());
-        let mb = InProcessMailbox::new(store);
-        let mut alice = Client::new(hs.clone());
-        let mut bob = Client::new(hs);
-        alice.publish_v2(AUDIENCE, 2, 2).await.unwrap();
-        bob.publish_v2(AUDIENCE, 2, 2).await.unwrap();
-
-        let mut alice_session = alice
-            .initiate_v2(
-                AUDIENCE,
-                &bob.identity_key(),
-                &PeerPqState::default(),
-                b"hi",
-                mb.clone(),
-            )
-            .await
-            .unwrap();
-        register_active_grant(&mut alice, &alice_session, &mb).await;
-
-        // Before Bob approves/registers Alice's write token, PushV2 returns WriteTokenRejected!
-        let early_bob = alice_session.encrypt(b"bob").unwrap();
-        let err = alice_session.push_v2(&early_bob).await.unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::WriteTokenRejected);
-        assert!(err.is_server_refusal());
-
-        let listed = bob.list_initial_messages_v2(AUDIENCE, 0, 10).await.unwrap();
-        assert_eq!(listed.messages.len(), 1);
-        let AcceptedInitial::Accepted {
-            session: mut bob_session,
-            first_message: first,
-            ..
-        } = bob
-            .accept_initial_v2(
-                &alice.identity_key(),
-                &PeerPqState::default(),
-                &listed.messages[0],
-                mb.clone(),
-            )
-            .unwrap()
-        else {
-            panic!("expected accepted");
-        };
-        assert_eq!(first, b"hi");
-        bob.ack_initial_messages_v2(AUDIENCE, vec![listed.messages[0].id])
-            .await
-            .unwrap();
-        register_active_grant(&mut bob, &bob_session, &mb).await;
-
-        // Once Bob registers the grant, Alice's retry of `early_bob` succeeds!
-        alice_session.push_v2(&early_bob).await.unwrap();
-        assert_eq!(
-            contents(receive_for(&mut bob, &mut bob_session, &mb).await),
-            [b"bob".to_vec()]
-        );
-        assert!(
-            receive_for(&mut bob, &mut bob_session, &mb)
-                .await
-                .is_empty()
-        );
-
-        bob_session.send_v2(b"hello").await.unwrap();
-        assert_eq!(
-            contents(receive_for(&mut alice, &mut alice_session, &mb).await),
-            [b"hello".to_vec()]
-        );
-
-        // A message encrypted earlier but pushed later still arrives out of order.
-        let late = alice_session.encrypt(b"late").unwrap();
-        alice_session.send_v2(b"early").await.unwrap();
-        alice_session.push_v2(&late).await.unwrap();
-        assert_eq!(
-            contents(receive_for(&mut bob, &mut bob_session, &mb).await),
-            [b"early".to_vec(), b"late".to_vec()]
-        );
-    }
-
-    #[tokio::test]
-    async fn forged_initial_messages_are_refused() {
-        let store = SharedStore::default();
-        let hs = InProcessHandshake::new(store.clone());
-        let mb = InProcessMailbox::new(store);
-        let (mut alice, _alice_session, mut bob, mut bob_session) = talking(&hs, &mb).await;
-
-        let mut alice_again = alice
-            .initiate_v2(
-                AUDIENCE,
-                &bob.identity_key(),
-                &PeerPqState::default(),
-                b"again",
-                mb.clone(),
-            )
-            .await
-            .unwrap();
-        register_active_grant(&mut alice, &alice_again, &mb).await;
-
-        let mut mallory = Client::new(hs);
-        for _ in 0..=KEPT_SESSIONS {
-            mallory
-                .initiate_v2(
-                    AUDIENCE,
-                    &bob.identity_key(),
-                    &PeerPqState::default(),
-                    b"it is me",
-                    mb.clone(),
-                )
-                .await
-                .unwrap();
-        }
-        let mut listed = bob.list_initial_messages_v2(AUDIENCE, 0, 10).await.unwrap();
-        for msg in &mut listed.messages[1..] {
-            msg.sender = alice.identity_key();
-            match &mut msg.kind {
-                InitialMessageKind::Classical { x3dh, .. } => {
-                    x3dh.identity_key = alice.identity_key()
-                }
-                InitialMessageKind::Pq { x3dh, .. } => x3dh.identity_key = alice.identity_key(),
-            }
-        }
-
-        let mut accepted = vec![];
-        for msg in &listed.messages {
-            for _ in 0..2 {
-                match bob.accept_initial_v2(
-                    &alice.identity_key(),
-                    bob_session.peer_pq_state(),
-                    msg,
-                    mb.clone(),
-                ) {
-                    Ok(AcceptedInitial::Accepted {
-                        session,
-                        first_message,
-                        ..
-                    }) => accepted.push((session, first_message)),
-                    Ok(AcceptedInitial::Quarantined { .. }) => panic!("unexpected quarantine"),
-                    Err(e) => assert_eq!(e.kind(), ErrorKind::InvalidInitialMessage),
-                }
-            }
-        }
-        assert_eq!(accepted.len(), 1);
-        let (session, first) = accepted.pop().unwrap();
-        assert_eq!(first, b"again");
-        let older = mem::replace(&mut bob_session, session);
-        bob_session.keep(older).unwrap();
-        register_active_grant(&mut bob, &bob_session, &mb).await;
-
-        alice_again.send_v2(b"on the new one").await.unwrap();
-        assert_eq!(
-            contents(receive_for(&mut bob, &mut bob_session, &mb).await),
-            [b"on the new one"]
-        );
-        bob_session.send_v2(b"me too").await.unwrap();
-        assert_eq!(
-            contents(receive_for(&mut alice, &mut alice_again, &mb).await),
-            [b"me too"]
-        );
-    }
-
-    #[tokio::test]
-    async fn a_new_session_takes_over_at_once() {
-        let store = SharedStore::default();
-        let hs = InProcessHandshake::new(store.clone());
-        let mb = InProcessMailbox::new(store);
-        let (mut alice, mut alice_session, mut bob, mut bob_session) = talking(&hs, &mb).await;
-
-        alice_session.send_v2(b"old").await.unwrap();
-        let mut alice_again = alice
-            .initiate_v2(
-                AUDIENCE,
-                &bob.identity_key(),
-                &PeerPqState::default(),
-                b"new",
-                mb.clone(),
-            )
-            .await
-            .unwrap();
-        register_active_grant(&mut alice, &alice_again, &mb).await;
-
-        let first = accept_keeping(&mut bob, &alice.identity_key(), &mut bob_session, &mb).await;
-        assert_eq!(first, b"new");
-        #[cfg(feature = "prost")]
-        let mut bob_session = Session::restore(
-            mb.clone(),
-            restored::<_, proto::SessionState>(bob_session.state()),
-        );
-
-        let rx = receive_for(&mut bob, &mut bob_session, &mb).await;
-        assert_eq!(rx[0].as_ref().unwrap().content, b"old");
-        assert!(rx[0].as_ref().unwrap().earlier);
-
-        bob_session.send_v2(b"on the new one").await.unwrap();
-        assert_eq!(
-            contents(receive_for(&mut alice, &mut alice_again, &mb).await),
-            [b"on the new one"]
-        );
-    }
-
-    #[tokio::test]
-    async fn a_session_the_peer_never_gets_is_retired_for_a_new_one() {
-        let store = SharedStore::default();
-        let hs = InProcessHandshake::new(store.clone());
-        let mb = InProcessMailbox::new(store);
-        let (mut alice, mut alice_session, mut bob, mut bob_session) = talking(&hs, &mb).await;
-
-        bob.start_again_v2(AUDIENCE, &mut bob_session, b"lost")
-            .await
-            .unwrap();
-        let dropped = alice
-            .list_initial_messages_v2(AUDIENCE, 0, 10)
-            .await
-            .unwrap();
-        assert_eq!(dropped.messages.len(), 1);
-        alice
-            .ack_initial_messages_v2(AUDIENCE, vec![dropped.messages[0].id])
-            .await
-            .unwrap();
-
-        let mut turns = 0;
-        loop {
-            alice_session.send_v2(b"still here").await.unwrap();
-            assert_eq!(
-                contents(receive_for(&mut bob, &mut bob_session, &mb).await),
-                [b"still here"]
-            );
-            if bob_session.needs_new_session() {
-                break;
-            }
-            let _ = bob_session.encrypt(b"lost too").unwrap();
-            turns += 1;
-        }
-        assert!(turns <= MAX_DIRECTION_CHANGES);
-        assert_eq!(
-            bob_session.encrypt(b"no").unwrap_err().kind(),
-            ErrorKind::NoSession
-        );
-
-        bob.start_again_v2(AUDIENCE, &mut bob_session, b"again")
-            .await
-            .unwrap();
-        register_active_grant(&mut bob, &bob_session, &mb).await;
-        let first = accept_keeping(&mut alice, &bob.identity_key(), &mut alice_session, &mb).await;
-        assert_eq!(first, b"again");
-        assert!(on_one_session(&alice_session, &bob_session));
-        bob_session.send_v2(b"hello again").await.unwrap();
-        assert_eq!(
-            contents(receive_for(&mut alice, &mut alice_session, &mb).await),
-            [b"hello again"]
-        );
-        alice_session.send_v2(b"hi").await.unwrap();
-        assert_eq!(
-            contents(receive_for(&mut bob, &mut bob_session, &mb).await),
-            [b"hi"]
-        );
-    }
-
-    #[tokio::test]
-    async fn sessions_started_at_once_end_as_one() {
-        for answered_first in [false, true] {
-            let store = SharedStore::default();
-            let hs = InProcessHandshake::new(store.clone());
-            let mb = InProcessMailbox::new(store);
-            let mut alice = Client::new(hs.clone());
-            let mut bob = Client::new(hs);
-            alice.publish_v2(AUDIENCE, 3, 3).await.unwrap();
-            bob.publish_v2(AUDIENCE, 3, 3).await.unwrap();
-
-            let mut alice_session = alice
-                .initiate_v2(
-                    AUDIENCE,
-                    &bob.identity_key(),
-                    &PeerPqState::default(),
-                    b"hi bob",
-                    mb.clone(),
-                )
-                .await
-                .unwrap();
-            register_active_grant(&mut alice, &alice_session, &mb).await;
-
-            let mut bob_session = bob
-                .initiate_v2(
-                    AUDIENCE,
-                    &alice.identity_key(),
-                    &PeerPqState::default(),
-                    b"hi alice",
-                    mb.clone(),
-                )
-                .await
-                .unwrap();
-            register_active_grant(&mut bob, &bob_session, &mb).await;
-
-            let first =
-                accept_keeping(&mut bob, &alice.identity_key(), &mut bob_session, &mb).await;
-            assert_eq!(first, b"hi bob");
-            let early_b0 = if answered_first {
-                let sealed = bob_session.encrypt(b"b0").unwrap();
-                match bob_session.push_v2(&sealed).await {
-                    Ok(_) => None,
-                    Err(e) if e.kind() == ErrorKind::WriteTokenRejected => Some(sealed),
-                    Err(e) => panic!("unexpected push_v2 error: {e:?}"),
-                }
-            } else {
-                None
-            };
-            let first =
-                accept_keeping(&mut alice, &bob.identity_key(), &mut alice_session, &mb).await;
-            assert_eq!(first, b"hi alice");
-            if let Some(sealed) = early_b0 {
-                // Bob's session won the tie-break; retry succeeds once Alice registers its grant.
-                bob_session.push_v2(&sealed).await.unwrap();
-            }
-            if answered_first {
-                assert_eq!(
-                    contents(receive_for(&mut alice, &mut alice_session, &mb).await),
-                    [b"b0"]
-                );
-            }
-
-            assert!(on_one_session(&alice_session, &bob_session));
-            alice_session.send_v2(b"a1").await.unwrap();
-            bob_session.send_v2(b"b1").await.unwrap();
-            assert_eq!(
-                contents(receive_for(&mut alice, &mut alice_session, &mb).await),
-                [b"b1"]
-            );
-            assert_eq!(
-                contents(receive_for(&mut bob, &mut bob_session, &mb).await),
-                [b"a1"]
-            );
-            alice_session.send_v2(b"a2").await.unwrap();
-            assert_eq!(
-                contents(receive_for(&mut bob, &mut bob_session, &mb).await),
-                [b"a2"]
-            );
-            bob_session.send_v2(b"b2").await.unwrap();
-            assert_eq!(
-                contents(receive_for(&mut alice, &mut alice_session, &mb).await),
-                [b"b2"]
-            );
-            assert!(on_one_session(&alice_session, &bob_session));
-        }
-    }
-
-    #[tokio::test]
-    async fn a_chat_deleted_while_a_session_waits_ends_on_one() {
-        let store = SharedStore::default();
-        let hs = InProcessHandshake::new(store.clone());
-        let mb = InProcessMailbox::new(store);
-        let mut alice = Client::new(hs.clone());
-        let mut bob = Client::new(hs);
-        alice.publish_v2(AUDIENCE, 3, 3).await.unwrap();
-        bob.publish_v2(AUDIENCE, 3, 3).await.unwrap();
-        let (alice_key, bob_key) = (alice.identity_key(), bob.identity_key());
-
-        let mut alice_session = alice
-            .initiate_v2(
-                AUDIENCE,
-                &bob_key,
-                &PeerPqState::default(),
-                b"hi bob",
-                mb.clone(),
-            )
-            .await
-            .unwrap();
-        register_active_grant(&mut alice, &alice_session, &mb).await;
-
-        let deleted = bob
-            .initiate_v2(
-                AUDIENCE,
-                &alice_key,
-                &PeerPqState::default(),
-                b"hi alice",
-                mb.clone(),
-            )
-            .await
-            .unwrap();
-        drop(deleted);
-
-        let listed = bob.list_initial_messages_v2(AUDIENCE, 0, 10).await.unwrap();
-        let AcceptedInitial::Accepted {
-            session: mut bob_session,
-            first_message,
-            ..
-        } = bob
-            .accept_initial_v2(
-                &alice_key,
-                &PeerPqState::default(),
-                &listed.messages[0],
-                mb.clone(),
-            )
-            .unwrap()
-        else {
-            panic!("expected accepted");
-        };
-        assert_eq!(first_message, b"hi bob");
-        bob.ack_initial_messages_v2(AUDIENCE, vec![listed.messages[0].id])
-            .await
-            .unwrap();
-        register_active_grant(&mut bob, &bob_session, &mb).await;
-
-        let first = accept_keeping(&mut alice, &bob_key, &mut alice_session, &mb).await;
-        assert_eq!(first, b"hi alice");
-
-        let mut lost = 0;
-        while !on_one_session(&alice_session, &bob_session) {
-            assert!(lost <= MAX_DIRECTION_CHANGES, "they never settle");
-            if alice_session.needs_new_session() {
-                alice
-                    .start_again_v2(AUDIENCE, &mut alice_session, b"again")
-                    .await
-                    .unwrap();
-                register_active_grant(&mut alice, &alice_session, &mb).await;
-                let first = accept_keeping(&mut bob, &alice_key, &mut bob_session, &mb).await;
-                assert_eq!(first, b"again");
-                continue;
-            }
-            let _ = alice_session.encrypt(b"from alice").unwrap();
-            lost += 1;
-            bob_session.send_v2(b"from bob").await.unwrap();
-            assert_eq!(
-                contents(receive_for(&mut alice, &mut alice_session, &mb).await),
-                [b"from bob"]
-            );
-        }
-        alice_session.send_v2(b"on one").await.unwrap();
-        assert_eq!(
-            contents(receive_for(&mut bob, &mut bob_session, &mb).await),
-            [b"on one"]
-        );
-        bob_session.send_v2(b"at last").await.unwrap();
-        assert_eq!(
-            contents(receive_for(&mut alice, &mut alice_session, &mb).await),
-            [b"at last"]
-        );
-    }
-
-    #[tokio::test]
-    async fn a_chat_the_peer_deleted_starts_again_from_a_retired_session_and_exceeds_revocation() {
-        let store = SharedStore::default();
-        let hs = InProcessHandshake::new(store.clone());
-        let mb = InProcessMailbox::new(store);
-        let (mut alice, mut alice_session, mut bob, bob_session) = talking(&hs, &mb).await;
-
-        // Bob deletes the chat and revokes Alice's grants using a version allocated from
-        // `bob.allocate_grant_version()`.
-        let bob_slot = bob.peer_slot_id(&alice.identity_key());
-        let revoke_ver = bob.allocate_grant_version().unwrap();
-        let revoked = bob
-            .revoke_write_token_v2(&mb, AUDIENCE, &bob_slot, None, revoke_ver)
-            .await
-            .unwrap();
-        assert!(revoked >= 1);
-        drop(bob_session);
-
-        // Alice's old session now gets WriteTokenRejected.
-        assert_eq!(
-            alice_session.send_v2(b"revoked").await.unwrap_err().kind(),
-            ErrorKind::WriteTokenRejected
-        );
-        alice_session.retire();
-        assert!(alice_session.needs_new_session());
-        assert_eq!(
-            alice_session.encrypt(b"no").unwrap_err().kind(),
-            ErrorKind::NoSession
-        );
-
-        // Alice starts again; Bob accepts and registers a fresh grant whose monotonic
-        // `allocate_grant_version()` strictly exceeds `revoke_ver`.
-        alice
-            .start_again_v2(AUDIENCE, &mut alice_session, b"again")
-            .await
-            .unwrap();
-        register_active_grant(&mut alice, &alice_session, &mb).await;
-
-        let listed = bob.list_initial_messages_v2(AUDIENCE, 0, 10).await.unwrap();
-        let AcceptedInitial::Accepted {
-            session: mut bob_session,
-            first_message: first,
-            ..
-        } = bob
-            .accept_initial_v2(
-                &alice.identity_key(),
-                &PeerPqState::default(),
-                &listed.messages[0],
-                mb.clone(),
-            )
-            .unwrap()
-        else {
-            panic!("expected accepted");
-        };
-        assert_eq!(first, b"again");
-        bob.ack_initial_messages_v2(AUDIENCE, vec![listed.messages[0].id])
-            .await
-            .unwrap();
-        let new_ver = bob.allocate_grant_version().unwrap();
-        assert!(new_ver > revoke_ver);
-        bob.register_write_token_v2(
-            &mb,
-            AUDIENCE,
-            &alice.identity_key(),
-            &bob_session.active_inbound_token_hash().unwrap(),
-            new_ver,
-            true,
-        )
-        .await
-        .unwrap();
-
-        alice_session.send_v2(b"still there?").await.unwrap();
-        assert_eq!(
-            contents(receive_for(&mut bob, &mut bob_session, &mb).await),
-            [b"still there?"]
-        );
-        bob_session.send_v2(b"yes").await.unwrap();
-        assert_eq!(
-            contents(receive_for(&mut alice, &mut alice_session, &mb).await),
-            [b"yes"]
-        );
-        assert!(on_one_session(&alice_session, &bob_session));
-    }
-
-    #[tokio::test]
-    async fn carried_initial_and_local_buffer_replay_never_block_other_peers() {
-        let store = SharedStore::default();
-        let hs = InProcessHandshake::new(store.clone());
-        let mb = InProcessMailbox::new(store);
-        let (mut alice, mut alice_session, mut bob, mut bob_session) = talking(&hs, &mb).await;
-
-        // Also establish Carol <-> Bob.
-        let mut carol = Client::new(hs.clone());
-        carol.publish_v2(AUDIENCE, 2, 2).await.unwrap();
-        let mut carol_session = carol
-            .initiate_v2(
-                AUDIENCE,
-                &bob.identity_key(),
-                &PeerPqState::default(),
-                b"hi from carol",
-                mb.clone(),
-            )
-            .await
-            .unwrap();
-        register_active_grant(&mut carol, &carol_session, &mb).await;
-        let listed = bob.list_initial_messages_v2(AUDIENCE, 0, 10).await.unwrap();
-        let AcceptedInitial::Accepted {
-            session: mut bob_carol,
-            ..
-        } = bob
-            .accept_initial_v2(
-                &carol.identity_key(),
-                &PeerPqState::default(),
-                &listed.messages[0],
-                mb.clone(),
-            )
-            .unwrap()
-        else {
-            panic!("expected carol accepted");
-        };
-        bob.ack_initial_messages_v2(AUDIENCE, vec![listed.messages[0].id])
-            .await
-            .unwrap();
-        register_active_grant(&mut bob, &bob_carol, &mb).await;
-
-        // Alice starts a new session S2, Bob loses S2's inbox initial, and suppose Bob had already
-        // registered S2's token or Alice sends with a carried initial; meanwhile Carol sends a
-        // normal message. First test undecryptable envelope from Alice does NOT block Carol!
-        let old_alice_token = alice_session.encrypt(b"dummy").unwrap().write_token.clone();
-        alice
-            .start_again_v2(AUDIENCE, &mut alice_session, b"once more")
-            .await
-            .unwrap();
-        register_active_grant(&mut alice, &alice_session, &mb).await;
-        let dropped = bob.list_initial_messages_v2(AUDIENCE, 0, 10).await.unwrap();
-        bob.ack_initial_messages_v2(AUDIENCE, vec![dropped.messages[0].id])
-            .await
-            .unwrap();
-
-        // Push Alice's S2 message under her already-granted token (carrying S2's initial) followed
-        // by Carol's message.
-        let mut s2_sealed = alice_session.encrypt(b"new-from-alice").unwrap();
-        assert!(s2_sealed.initial_message.is_some());
-        s2_sealed.write_token = old_alice_token;
-        alice_session.push_v2(&s2_sealed).await.unwrap();
-        carol_session.send_v2(b"from-carol").await.unwrap();
-
-        // Bob fetches unified page in one RPC: Alice's envelope fails decrypt locally
-        // (`Undecryptable`) and carries S2's initial, while Carol's envelope decrypts immediately!
-        let page = bob.fetch_mailbox_v2(&mb, AUDIENCE, 100).await.unwrap();
-        assert_eq!(page.messages.len(), 2);
-        let alice_env = &page.messages[0];
-        let carol_env = &page.messages[1];
-        assert_eq!(
-            bob_session
-                .decrypt_envelope(alice_env.message.as_ref().unwrap())
-                .unwrap_err()
-                .kind(),
-            ErrorKind::Undecryptable
-        );
-        assert_eq!(
-            bob_carol
-                .decrypt_envelope(carol_env.message.as_ref().unwrap())
-                .unwrap()
-                .content,
-            b"from-carol"
-        );
-        // Commit & ACK entire unified page immediately (Carol never stalled!).
-        bob.commit_mailbox_page(carol_env.sequence, carol_env.sequence)
-            .unwrap();
-        bob.ack_mailbox_v2(&mb, AUDIENCE).await.unwrap();
-
-        // Replay buffered `alice_env` locally after accepting its carried initial!
-        let carried =
-            InitialMessageV2::try_from(alice_env.initial_message.as_ref().unwrap()).unwrap();
-        let AcceptedInitial::Accepted {
-            session: bob_s2,
-            first_message,
-            ..
-        } = bob
-            .accept_initial_v2(
-                &alice.identity_key(),
-                bob_session.peer_pq_state(),
-                &carried,
-                mb.clone(),
-            )
-            .unwrap()
-        else {
-            panic!("expected carried initial accepted");
-        };
-        assert_eq!(first_message, b"once more");
-        assert!(bob_session.accept_replacement(bob_s2).unwrap());
-        register_active_grant(&mut bob, &bob_session, &mb).await;
-        assert_eq!(
-            bob_session
-                .decrypt_envelope(alice_env.message.as_ref().unwrap())
-                .unwrap()
-                .content,
-            b"new-from-alice"
-        );
-
-        // Once Bob answers on S2, Alice clears `initial_message` and subsequent `Sealed` carries
-        // no initial.
-        bob_session.send_v2(b"got it").await.unwrap();
-        assert_eq!(
-            contents(receive_for(&mut alice, &mut alice_session, &mb).await),
-            [b"got it"]
-        );
-        assert!(alice_session.is_known_by_peer());
-        assert!(
-            alice_session
-                .encrypt(b"plain")
-                .unwrap()
-                .initial_message
-                .is_none()
-        );
-    }
-
-    #[tokio::test]
-    async fn a_message_on_an_earlier_session_shows_so() {
-        let store = SharedStore::default();
-        let hs = InProcessHandshake::new(store.clone());
-        let mb = InProcessMailbox::new(store);
-        let (mut alice, mut alice_session, mut bob, mut bob_session) = talking(&hs, &mb).await;
-
-        alice_session.send_v2(b"old").await.unwrap();
-        alice
-            .start_again_v2(AUDIENCE, &mut alice_session, b"again")
-            .await
-            .unwrap();
-        register_active_grant(&mut alice, &alice_session, &mb).await;
-        accept_keeping(&mut bob, &alice.identity_key(), &mut bob_session, &mb).await;
-        alice_session.send_v2(b"new").await.unwrap();
-
-        let rx = receive_for(&mut bob, &mut bob_session, &mb).await;
-        let earlier: Vec<_> = rx
-            .iter()
-            .map(|r| {
-                let msg = r.as_ref().unwrap();
-                (msg.content.as_slice(), msg.earlier)
-            })
-            .collect();
-        assert_eq!(earlier, [(&b"old"[..], true), (&b"new"[..], false)]);
-    }
-
-    struct LosingReply(InProcessHandshake, Cell<bool>);
-
-    impl LocalHandshakeV2 for LosingReply {
-        async fn get_server_info(
-            &self,
-            r: GetServerInfoRequest,
-        ) -> protocol::Result<GetServerInfoResponse> {
-            self.0.get_server_info(r).await
-        }
-        async fn publish_v2(&self, r: PublishV2Request) -> protocol::Result<PublishV2Response> {
-            let response = self.0.publish_v2(r).await?;
-            if self.1.replace(false) {
-                return Err(protocol::ErrorKind::Connect.into());
-            }
-            Ok(response)
-        }
-        async fn refill_prekeys(
-            &self,
-            r: RefillPrekeysRequest,
-        ) -> protocol::Result<RefillPrekeysResponse> {
-            self.0.refill_prekeys(r).await
-        }
-        async fn get_manifest(
-            &self,
-            r: GetManifestRequest,
-        ) -> protocol::Result<GetManifestResponse> {
-            self.0.get_manifest(r).await
-        }
-        async fn claim_bundle(
-            &self,
-            r: ClaimBundleRequest,
-        ) -> protocol::Result<ClaimBundleResponse> {
-            self.0.claim_bundle(r).await
-        }
-        async fn send_initial_v2(
-            &self,
-            r: SendInitialV2Request,
-        ) -> protocol::Result<SendInitialV2Response> {
-            self.0.send_initial_v2(r).await
-        }
-        async fn list_initial_messages(
-            &self,
-            r: ListInitialMessagesRequest,
-        ) -> protocol::Result<ListInitialMessagesResponse> {
-            self.0.list_initial_messages(r).await
-        }
-        async fn ack_initial_messages(
-            &self,
-            r: AckInitialMessagesRequest,
-        ) -> protocol::Result<AckInitialMessagesResponse> {
-            self.0.ack_initial_messages(r).await
-        }
-    }
-
-    struct SignedOut(InProcessHandshake, Cell<bool>);
-
-    impl LocalHandshakeV2 for SignedOut {
-        async fn get_server_info(
-            &self,
-            r: GetServerInfoRequest,
-        ) -> protocol::Result<GetServerInfoResponse> {
-            self.0.get_server_info(r).await
-        }
-        async fn publish_v2(&self, r: PublishV2Request) -> protocol::Result<PublishV2Response> {
-            if self.1.get() {
-                return Err(protocol::ErrorKind::SignInRequired.into());
-            }
-            self.0.publish_v2(r).await
-        }
-        async fn refill_prekeys(
-            &self,
-            r: RefillPrekeysRequest,
-        ) -> protocol::Result<RefillPrekeysResponse> {
-            self.0.refill_prekeys(r).await
-        }
-        async fn get_manifest(
-            &self,
-            r: GetManifestRequest,
-        ) -> protocol::Result<GetManifestResponse> {
-            self.0.get_manifest(r).await
-        }
-        async fn claim_bundle(
-            &self,
-            r: ClaimBundleRequest,
-        ) -> protocol::Result<ClaimBundleResponse> {
-            self.0.claim_bundle(r).await
-        }
-        async fn send_initial_v2(
-            &self,
-            r: SendInitialV2Request,
-        ) -> protocol::Result<SendInitialV2Response> {
-            self.0.send_initial_v2(r).await
-        }
-        async fn list_initial_messages(
-            &self,
-            r: ListInitialMessagesRequest,
-        ) -> protocol::Result<ListInitialMessagesResponse> {
-            self.0.list_initial_messages(r).await
-        }
-        async fn ack_initial_messages(
-            &self,
-            r: AckInitialMessagesRequest,
-        ) -> protocol::Result<AckInitialMessagesResponse> {
-            self.0.ack_initial_messages(r).await
-        }
-    }
-
-    #[tokio::test]
-    async fn publishing_refused_for_the_sign_in_adds_up_no_keys() {
-        let store = SharedStore::default();
-        let hs = InProcessHandshake::new(store.clone());
-        let mb = InProcessMailbox::new(store);
-        let mut alice = Client::new(hs.clone());
-        let mut bob = Client::new(SignedOut(hs, Cell::new(true)));
-
-        let error = bob.publish_v2(AUDIENCE, 2, 2).await.unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::SignInRequired);
-        assert_eq!(bob.current_one_time_count(), 0);
-        for _ in 0..5 {
-            bob.publish_v2(AUDIENCE, 2, 2).await.unwrap_err();
-        }
-        assert_eq!(bob.current_one_time_count(), 0);
-
-        bob.handshake.1.set(false);
-        bob.publish_v2(AUDIENCE, 2, 2).await.unwrap();
-        let _alice_session = alice
-            .initiate_v2(
-                AUDIENCE,
-                &bob.identity_key(),
-                &PeerPqState::default(),
-                b"hi",
-                mb.clone(),
-            )
-            .await
-            .unwrap();
-        let listed = bob.list_initial_messages_v2(AUDIENCE, 0, 10).await.unwrap();
-        let AcceptedInitial::Accepted { first_message, .. } = bob
-            .accept_initial_v2(
-                &alice.identity_key(),
-                &PeerPqState::default(),
-                &listed.messages[0],
-                mb,
-            )
-            .unwrap()
-        else {
-            panic!("expected accepted");
-        };
-        assert_eq!(first_message, b"hi");
-    }
-
-    #[tokio::test]
-    async fn prekeys_published_without_a_reply_stay_usable() {
-        let store = SharedStore::default();
-        let hs = InProcessHandshake::new(store.clone());
-        let mb = InProcessMailbox::new(store);
-        let mut alice = Client::new(hs.clone());
-        let mut bob = Client::new(LosingReply(hs, Cell::new(true)));
-
-        assert!(bob.publish_v2(AUDIENCE, 1, 1).await.is_err());
-        let _alice_session = alice
-            .initiate_v2(
-                AUDIENCE,
-                &bob.identity_key(),
-                &PeerPqState::default(),
-                b"hi",
-                mb.clone(),
-            )
-            .await
-            .unwrap();
-        bob.publish_v2(AUDIENCE, 1, 1).await.unwrap();
-        bob.publish_v2(AUDIENCE, 1, 1).await.unwrap();
-        let listed = bob.list_initial_messages_v2(AUDIENCE, 0, 10).await.unwrap();
-        let AcceptedInitial::Accepted { first_message, .. } = bob
-            .accept_initial_v2(
-                &alice.identity_key(),
-                &PeerPqState::default(),
-                &listed.messages[0],
-                mb,
-            )
-            .unwrap()
-        else {
-            panic!("expected accepted");
-        };
-        assert_eq!(first_message, b"hi");
-    }
-
-    #[tokio::test]
-    async fn the_active_session_has_an_id_both_peers_share() {
-        let store = SharedStore::default();
-        let hs = InProcessHandshake::new(store.clone());
-        let mb = InProcessMailbox::new(store);
-        let (mut alice, mut alice_session, _bob, bob_session) = talking(&hs, &mb).await;
-        let first = *alice_session.active_id().unwrap();
-        assert_eq!(bob_session.active_id(), Some(&first));
-        alice_session.retire();
-        assert_eq!(alice_session.active_id(), None);
-        alice
-            .start_again_v2(AUDIENCE, &mut alice_session, b"again")
-            .await
-            .unwrap();
-        let second = *alice_session.active_id().unwrap();
-        assert_ne!(second, first);
-    }
-
-    #[tokio::test]
-    async fn a_stolen_earlier_session_is_never_sent_on_again() {
-        let store = SharedStore::default();
-        let hs = InProcessHandshake::new(store.clone());
-        let mb = InProcessMailbox::new(store);
-        let (mut alice, mut stolen, mut bob, mut bob_session) = talking(&hs, &mb).await;
-        alice
-            .publish_v2(AUDIENCE, KEPT_SESSIONS + 2, KEPT_SESSIONS + 2)
-            .await
-            .unwrap();
-        let (alice_key, bob_key) = (alice.identity_key(), bob.identity_key());
-
-        let mut alice_session = alice
-            .initiate_v2(
-                AUDIENCE,
-                &bob_key,
-                &PeerPqState::default(),
-                b"new",
-                mb.clone(),
-            )
-            .await
-            .unwrap();
-        register_active_grant(&mut alice, &alice_session, &mb).await;
-        accept_keeping(&mut bob, &alice_key, &mut bob_session, &mb).await;
-
-        for _ in 0..4 * MAX_DIRECTION_CHANGES {
-            match stolen.send_v2(b"it is me").await {
-                Ok(_) => {}
-                Err(e) if e.kind() == ErrorKind::WriteTokenRejected => break,
-                Err(e) => panic!("unexpected stolen send error: {e:?}"),
-            }
-            let _ = receive_for(&mut bob, &mut bob_session, &mb).await;
-            if bob_session.needs_new_session() {
-                bob.start_again_v2(AUDIENCE, &mut bob_session, b"again")
-                    .await
-                    .unwrap();
-                register_active_grant(&mut bob, &bob_session, &mb).await;
-                accept_keeping(&mut alice, &bob_key, &mut alice_session, &mb).await;
-            }
-            bob_session.send_v2(b"for alice").await.unwrap();
-            let page = alice.fetch_mailbox_v2(&mb, AUDIENCE, 100).await.unwrap();
-            for env in &page.messages {
-                assert!(
-                    stolen
-                        .decrypt_envelope(env.message.as_ref().unwrap())
-                        .is_err()
-                );
-                assert_eq!(
-                    alice_session
-                        .decrypt_envelope(env.message.as_ref().unwrap())
-                        .unwrap()
-                        .content,
-                    b"for alice"
-                );
-            }
-            if let Some(last) = page.last_sequence() {
-                alice.commit_mailbox_page(last, last).unwrap();
-                alice.ack_mailbox_v2(&mb, AUDIENCE).await.unwrap();
-            }
-        }
-        // After enough rotations, stolen's grant or earlier session is evicted.
-        if stolen.send_v2(b"still me").await.is_ok() {
-            let rx = receive_for(&mut bob, &mut bob_session, &mb).await;
-            assert!(rx.is_empty() || rx[0].is_err());
-        }
-    }
-
-    #[tokio::test]
-    async fn only_sessions_with_the_peer_are_kept() {
-        let store = SharedStore::default();
-        let hs = InProcessHandshake::new(store.clone());
-        let mb = InProcessMailbox::new(store);
-        let (_alice, _alice_session, mut bob, mut bob_session) = talking(&hs, &mb).await;
-        let mut carol = Client::new(hs);
-        let carol_session = carol
-            .initiate_v2(
-                AUDIENCE,
-                &bob.identity_key(),
-                &PeerPqState::default(),
-                b"hi",
-                mb.clone(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            bob_session.keep(carol_session).unwrap_err().kind(),
-            ErrorKind::UnexpectedPeer
-        );
-        let listed = bob.list_initial_messages_v2(AUDIENCE, 0, 10).await.unwrap();
-        let AcceptedInitial::Accepted { session, .. } = bob
-            .accept_initial_v2(
-                &carol.identity_key(),
-                &PeerPqState::default(),
-                &listed.messages[0],
-                mb,
-            )
-            .unwrap()
-        else {
-            panic!("expected accepted");
-        };
-        assert_eq!(
-            bob_session.keep(session).unwrap_err().kind(),
-            ErrorKind::UnexpectedPeer
-        );
-    }
-
-    #[test]
-    fn subscriptions_go_by_the_servers_clock_and_bind_audience_and_nonce() {
-        let alice = Client::new(());
-        let behind = now() - 10 * 60 * 1000;
-        let stale = alice.subscription_for_audience(AUDIENCE).unwrap();
-        assert_eq!(
-            stale
-                .verify_for_audience(AUDIENCE, behind)
-                .unwrap_err()
-                .kind(),
-            protocol::ErrorKind::StaleTimestamp
-        );
-        alice.clock().observe(behind);
-        let bound1 = alice
-            .subscription_for_audience("https://München.example:443/")
-            .unwrap();
-        let bound2 = alice
-            .subscription_for_audience("https://München.example:443/")
-            .unwrap();
-        assert_eq!(bound1.nonce.len(), protocol::notify::SUBSCRIBE_NONCE_LENGTH);
-        assert_ne!(bound1.nonce, bound2.nonce);
-        let key = alice.identity_key();
-        assert_eq!(
-            bound1
-                .verify_for_audience("xn--mnchen-3ya.example", behind)
-                .unwrap(),
-            key
-        );
-        assert!(
-            bound1
-                .verify_for_audience("relay-b.example", behind)
-                .is_err()
-        );
-        assert_eq!(
-            alice.subscription_for_audience("").unwrap_err().kind(),
-            ErrorKind::Protocol
-        );
-        for (url, expected) in [
-            ("http://relay.example:443", "relay.example:443"),
-            ("https://relay.example:80", "relay.example:80"),
-        ] {
-            let audience = NormalizedAudience::parse(url).unwrap();
-            let bound = alice
-                .subscription_for_canonical_audience(&audience)
-                .unwrap();
-            assert_eq!(bound.audience, expected);
-            assert_eq!(
-                bound
-                    .verify_for_canonical_audience(&audience, behind)
-                    .unwrap(),
-                key
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn attachments_go_in_chunks() {
-        let attachments = AttachmentServer::new(MemoryStore::default());
-        let alice = Client::new(());
-        let file: Vec<u8> = (0..2 * attachment::CHUNK_SIZE + 10)
-            .map(|i| i as u8)
-            .collect();
-        let upload = alice
-            .start_upload(&attachments, file.len() as u64)
-            .await
-            .unwrap();
-        assert_eq!(upload.chunks(), 3);
-        for (index, part) in (0..).zip(file.chunks(attachment::CHUNK_SIZE)) {
-            let chunk = upload.encrypt(index, part);
-            upload.put(&attachments, index, &chunk).await.unwrap();
-        }
-
-        let mut received = vec![];
-        for index in 0..3 {
-            let chunk = attachment::download_chunk(&attachments, upload.id(), index)
-                .await
-                .unwrap()
-                .unwrap();
-            received.extend(
-                attachment::decrypt_chunk(upload.key(), upload.id(), index, index == 2, &chunk)
-                    .unwrap(),
-            );
-        }
-        assert_eq!(received, file);
-
-        let interrupted = alice
-            .start_upload(&attachments, file.len() as u64)
-            .await
-            .unwrap();
-        let first = interrupted.encrypt(0, &file[..attachment::CHUNK_SIZE]);
-        interrupted.put(&attachments, 0, &first).await.unwrap();
-        let (id, index) = (*interrupted.id(), 1);
-        let chunk = attachment::download_chunk(&attachments, &id, index).await;
-        assert_eq!(chunk.unwrap(), None);
-        let (id, token, chunks) = (
-            *interrupted.id(),
-            *interrupted.token(),
-            interrupted.chunks(),
-        );
-        let key = attachment::Key::new(*interrupted.key());
-        drop(interrupted);
-        let resumed = attachment::Upload::resume_from(id, Zeroizing::new(token), key, chunks, 1);
-        for (index, part) in
-            (1..).zip(file[attachment::CHUNK_SIZE..].chunks(attachment::CHUNK_SIZE))
-        {
-            let chunk = resumed.encrypt(index, part);
-            resumed.put(&attachments, index, &chunk).await.unwrap();
-        }
-        let mut received = vec![];
-        for index in 0..3 {
-            let chunk = attachment::download_chunk(&attachments, &id, index)
-                .await
-                .unwrap()
-                .unwrap();
-            received.extend(
-                attachment::decrypt_chunk(resumed.key(), &id, index, index == 2, &chunk).unwrap(),
-            );
-        }
-        assert_eq!(received, file);
-
-        resumed.cancel(&attachments).await.unwrap();
-        let error = attachment::download_chunk(&attachments, &id, 0)
-            .await
-            .unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::NotFound);
-
-        let unwanted = alice
-            .start_upload(&attachments, file.len() as u64)
-            .await
-            .unwrap();
-        let first = unwanted.encrypt(0, &file[..attachment::CHUNK_SIZE]);
-        unwanted.put(&attachments, 0, &first).await.unwrap();
-        attachment::delete(&attachments, unwanted.id(), unwanted.key())
-            .await
-            .unwrap();
-        let second = unwanted.encrypt(1, &file[attachment::CHUNK_SIZE..][..attachment::CHUNK_SIZE]);
-        let error = unwanted.put(&attachments, 1, &second).await.unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::NotFound);
-        let error = attachment::delete(&attachments, unwanted.id(), unwanted.key())
-            .await
-            .unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::NotFound);
-
-        let size = 51 * attachment::CHUNK_SIZE as u64;
-        let error = alice.start_upload(&attachments, size).await.unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::LimitExceeded);
-    }
-
-    #[tokio::test]
-    #[cfg(feature = "prost")]
-    async fn restored_clients_and_sessions_carry_on() {
-        let store = SharedStore::default();
-        let hs = InProcessHandshake::new(store.clone());
-        let mb = InProcessMailbox::new(store);
-        let mut alice = Client::new(hs.clone());
-        let mut bob = Client::new(hs.clone());
-        alice.publish_v2(AUDIENCE, 2, 2).await.unwrap();
-        bob.publish_v2(AUDIENCE, 2, 2).await.unwrap();
-
-        let alice_session = alice
-            .initiate_v2(
-                AUDIENCE,
-                &bob.identity_key(),
-                &PeerPqState::default(),
-                b"hi",
-                mb.clone(),
-            )
-            .await
-            .unwrap();
-        register_active_grant(&mut alice, &alice_session, &mb).await;
-
-        let mut bob = Client::restore(hs.clone(), restored::<_, proto::ClientState>(bob.state()));
-        let mut alice_session = Session::restore(
-            mb.clone(),
-            restored::<_, proto::SessionState>(alice_session.state()),
-        );
-        let listed = bob.list_initial_messages_v2(AUDIENCE, 0, 10).await.unwrap();
-        let AcceptedInitial::Accepted {
-            session: mut bob_session,
-            first_message: first,
-            ..
-        } = bob
-            .accept_initial_v2(
-                &alice.identity_key(),
-                &PeerPqState::default(),
-                &listed.messages[0],
-                mb.clone(),
-            )
-            .unwrap()
-        else {
-            panic!("expected accepted");
-        };
-        assert_eq!(first, b"hi");
-        let grant_ver = bob.allocate_grant_version().unwrap();
-        bob_session
-            .queue_pending_grant(PendingGrant {
-                token_hash: bob_session.active_inbound_token_hash().unwrap(),
-                grant_version: grant_ver,
-                pin_active: true,
-            })
-            .unwrap();
-
-        // Confirmed initial survives restore and cannot be accepted again (and reports `is_replayed`).
-        let mut bob = Client::restore(hs.clone(), restored::<_, proto::ClientState>(bob.state()));
-        let replay_err = bob
-            .accept_initial_v2(
-                &alice.identity_key(),
-                &PeerPqState::default(),
-                &listed.messages[0],
-                mb.clone(),
-            )
-            .unwrap_err();
-        assert_eq!(replay_err.kind(), ErrorKind::InvalidInitialMessage);
-        assert!(replay_err.is_replayed());
-
-        // Pending grants & inbound_token_hash survive SessionState restore.
-        let mut bob_session = Session::restore(
-            mb.clone(),
-            restored::<_, proto::SessionState>(bob_session.state()),
-        );
-        assert_eq!(bob_session.pending_register_grants().len(), 1);
-        let pg = bob_session.pending_register_grants()[0];
-        bob.register_write_token_v2(
-            &mb,
-            AUDIENCE,
-            &alice.identity_key(),
-            &pg.token_hash,
-            pg.grant_version,
-            pg.pin_active,
-        )
-        .await
-        .unwrap();
-        assert!(bob_session.remove_pending_grant(&pg.token_hash, pg.grant_version));
-
-        alice_session.send_v2(b"there").await.unwrap();
-        assert_eq!(
-            contents(receive_for(&mut bob, &mut bob_session, &mb).await),
-            [b"there".to_vec()]
-        );
-
-        // Unified cursor survives ClientState restore: already-received messages are not re-fetched.
-        let mut bob = Client::restore(hs, restored::<_, proto::ClientState>(bob.state()));
-        assert_eq!(bob.mailbox_cursor(), 1);
-        assert_eq!(bob.next_grant_version(), grant_ver + 1);
-        assert!(
-            receive_for(&mut bob, &mut bob_session, &mb)
-                .await
-                .is_empty()
-        );
-
-        bob_session.send_v2(b"hello").await.unwrap();
-        assert_eq!(
-            contents(receive_for(&mut alice, &mut alice_session, &mb).await),
-            [b"hello".to_vec()]
-        );
-    }
-
-    #[cfg(feature = "serde")]
-    #[tokio::test]
-    async fn serde_validate_rejects_tampered_party_associated_data_and_grants() {
-        let store = SharedStore::default();
-        let hs = InProcessHandshake::new(store.clone());
-        let mb = InProcessMailbox::new(store);
-        let (alice, alice_session, bob, _bob_session) = talking(&hs, &mb).await;
-        let mut carol = Client::new(hs.clone());
-        let mut carol_session = carol
-            .initiate_v2(
-                AUDIENCE,
-                &bob.identity_key(),
-                &PeerPqState::default(),
-                b"carol",
-                mb.clone(),
-            )
-            .await
-            .unwrap();
-
-        let to_raw = |mut s: SessionState| RawSessionState {
-            active: s.active.take(),
-            others: std::mem::take(&mut s.others),
-            me: s.me,
-            peer: s.peer,
-            last: s.last,
-            direction_changes: s.direction_changes,
-            peer_pq: std::mem::take(&mut s.peer_pq),
-            next_session_seq: s.next_session_seq,
-            pending_register_grants: std::mem::take(&mut s.pending_register_grants),
-        };
-
-        // 1. Valid state passes serde TryFrom<RawSessionState>.
-        let valid_state = SessionState::try_from(to_raw(alice_session.state)).unwrap();
-        assert_eq!(valid_state.me, alice.identity_key());
-
-        // 2. Active party with mismatched peer identity in AD is rejected.
-        let mut wrong_peer_raw = to_raw(valid_state);
-        wrong_peer_raw.peer = carol.identity_key();
-        let err = SessionState::try_from(wrong_peer_raw).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::MalformedState);
-
-        // 3. Earlier (`others`) party from a different identity pair (Carol->Bob) is rejected.
-        let (_alice2, alice2_session, _bob2, _bob2_session) = talking(&hs, &mb).await;
-        let mut bad_others_raw = to_raw(alice2_session.state);
-        bad_others_raw
-            .others
-            .push(Earlier::from(carol_session.state.active.take().unwrap()));
-        let err = SessionState::try_from(bad_others_raw).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::MalformedState);
-
-        // 4. Active party with wrong AD length (32 bytes) is rejected.
-        let (_a3, a3_session, _b3, _b3_session) = talking(&hs, &mb).await;
-        let mut bad_len_raw = to_raw(a3_session.state);
-        bad_len_raw.active.as_mut().unwrap().party = Party::new(
-            Ratchet::bob(
-                &SharedKeys::from_secret(&[9u8; 32]),
-                DhPrivateKey::from([10u8; 32]),
-            ),
-            vec![0xBB; 32],
-        );
-        let err = SessionState::try_from(bad_len_raw).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::MalformedState);
-
-        // 5. Duplicate or zero-version pending_register_grants are rejected.
-        let (_a4, a4_session, _b4, _b4_session) = talking(&hs, &mb).await;
-        let mut dup_grant_raw = to_raw(a4_session.state);
-        dup_grant_raw.pending_register_grants = vec![
-            PendingGrant {
-                token_hash: [0x11; 32],
-                grant_version: 1,
-                pin_active: true,
-            },
-            PendingGrant {
-                token_hash: [0x11; 32],
-                grant_version: 2,
-                pin_active: false,
-            },
-        ];
-        assert_eq!(
-            SessionState::try_from(dup_grant_raw).unwrap_err().kind(),
-            ErrorKind::MalformedState
-        );
-    }
-
-    #[cfg(any(feature = "ml-kem-1024", feature = "ml-kem-768"))]
-    #[test]
-    fn accept_initial_v2_rejects_foreign_digest_even_with_empty_recent_digests() {
-        let suite = PqConfig::default_suite();
-        let alice_id = xeddsa::XEdDSAPrivateKey::generate();
-        let bob_id = xeddsa::XEdDSAPrivateKey::generate();
-        let bob_id_copy = xeddsa::XEdDSAPrivateKey::from_bytes(*bob_id.to_bytes()).unwrap();
-        let mut bob = Client::builder(()).identity(bob_id).build();
-        let prep = bob.prepare_publish_v2("relay.example", 2, 2).unwrap();
-        let lr_wire = prep.request.pq_last_resort[0].clone();
-        bob.commit_publish_v2(prep);
-        bob.state.recent_manifest_digests.clear();
-
-        let spk = bob.current_signed_prekey().unwrap();
-        let mut spk_sig = [0u8; 64];
-        spk_sig.copy_from_slice(&bob_id_copy.sign(spk));
-        let mut lr_sig = [0u8; 64];
-        lr_sig.copy_from_slice(&lr_wire.signature);
-        let pq_bundle = x3dh::PqPrekeyBundle {
-            signed_prekey: spk,
-            signed_prekey_signature: Some(spk_sig),
-            one_time_prekey: None,
-            pq_suite: suite,
-            pq_prekey: lr_wire.encapsulation_key.to_vec(),
-            pq_prekey_signature: lr_sig,
-            pq_last_resort: true,
-        };
-        let foreign_digest = [0xCC; 32];
-        let (pq_init, agreement) = pq_bundle
-            .initiate_pq(&alice_id, &bob.identity_key(), Some(&foreign_digest))
-            .unwrap();
-        let ratchet =
-            Ratchet::alice(&SharedKeys::from_secret(&agreement.secret_key), &spk).unwrap();
-        let mut party = Party::new(ratchet, agreement.associated_data);
-        let first_message = party.encrypt(b"foreign").unwrap();
-        let msg = InitialMessageV2 {
-            id: 1,
-            sender: alice_id.compute_public_key().to_bytes(),
-            kind: InitialMessageKind::Pq {
-                x3dh: pq_init,
-                first_message,
-                manifest_digest: Some(foreign_digest),
-            },
-        };
-        assert_eq!(
-            bob.accept_initial_v2(
-                &alice_id.compute_public_key().to_bytes(),
-                &PeerPqState::default(),
-                &msg,
-                (),
-            )
-            .unwrap_err()
-            .kind(),
-            ErrorKind::DowngradeDetected
-        );
-    }
-
-    #[cfg(feature = "prost")]
-    #[test]
-    fn proto_round_trip_preserves_pq_preferences_on_reduced_builds() {
-        let client = Client::new(());
-        let mut raw = proto::ClientState::from(client.state());
-        raw.pq_disabled = false;
-        raw.pq_ratchet_disabled = false;
-        raw.strict_pq = false;
-
-        let restored = ClientState::try_from(&raw).expect("non-strict PQ state restores cleanly");
-        assert!(restored.pq_config.pq_enabled);
-        assert!(restored.pq_config.pq_ratchet_enabled);
-        let reserialized = proto::ClientState::from(&restored);
-        assert!(
-            !reserialized.pq_disabled,
-            "restoring on a classical-only build must not flip persisted pq_disabled to true"
-        );
-        assert!(
-            !reserialized.pq_ratchet_disabled,
-            "restoring on a classical-only build must not flip persisted pq_ratchet_disabled to true"
-        );
-
-        #[cfg(not(any(feature = "ml-kem-1024", feature = "ml-kem-768")))]
-        {
-            let mut strict_raw = raw;
-            strict_raw.strict_pq = true;
-            assert_eq!(
-                ClientState::try_from(&strict_raw).unwrap_err().kind(),
-                ErrorKind::MalformedState
-            );
-        }
-    }
-
-    #[test]
-    fn r7_p2_2_ambiguous_failed_publishes_never_evict_confirmed_relay_manifest_digest() {
-        let mut client = Client::new(());
-        let p1 = client.prepare_publish_v2("relay.example", 2, 2).unwrap();
-        let m1 = p1.request.manifest.clone().unwrap();
-        let d1 = protocol::handshake_v2::manifest_digest(&m1).unwrap();
-        client.commit_publish_v2(p1);
-        assert!(client.state.confirmed_manifest_digests.contains(&d1));
-        assert!(client.state.recent_manifest_digests.contains(&d1));
-
-        // Simulate 20 consecutive ambiguous publish attempts that fail before reaching the relay
-        // (`reconcile_interrupted_publish` observes `m1` on the relay, keeps `publishing = true`,
-        // and each attempt stages a distinct unconfirmed manifest digest).
-        for _ in 0..20 {
-            let prep = client.prepare_publish_v2("relay.example", 1, 1).unwrap();
-            drop(prep);
-            assert!(!client.reconcile_interrupted_publish(Some(&m1), &[], &[]));
-        }
-        // 21st attempt succeeds and commits: `prune_manifest_digests_preserving` trims rolling
-        // digests to 16, evicting unconfirmed staged attempts FIRST and strictly preserving `d1`!
-        let p_ok = client.prepare_publish_v2("relay.example", 1, 1).unwrap();
-        let d_ok = protocol::handshake_v2::manifest_digest(p_ok.request.manifest.as_ref().unwrap())
-            .unwrap();
-        client.commit_publish_v2(p_ok);
-        assert!(
-            client.state.recent_manifest_digests.contains(&d1),
-            "last confirmed relay manifest digest d1 must survive 20+ failed publish attempts"
-        );
-        assert!(client.state.recent_manifest_digests.contains(&d_ok));
-        assert!(client.state.confirmed_manifest_digests.contains(&d1));
-        assert!(client.state.confirmed_manifest_digests.contains(&d_ok));
-        assert!(client.state.recent_manifest_digests.len() <= MAX_RECENT_MANIFEST_DIGESTS);
-
-        #[cfg(feature = "prost")]
-        {
-            let wire = proto::ClientState::from(client.state());
-            let restored = ClientState::try_from(&wire).unwrap();
-            assert_eq!(
-                restored.confirmed_manifest_digests,
-                client.state.confirmed_manifest_digests
-            );
-        }
-    }
-
-    #[test]
-    fn r8_p2_7_has_spare_digest_slot_and_prepare_refuse_unsatisfiable_preserve() {
-        let mut client = Client::new(());
-        let mut pinned = Vec::new();
-        for _ in 0..MAX_RETAINED_MANIFEST_DIGESTS {
-            let prep = client
-                .prepare_publish_v2_preserving("relay.example", 1, 1, &[], &pinned)
-                .unwrap();
-            let d =
-                protocol::handshake_v2::manifest_digest(prep.request.manifest.as_ref().unwrap())
-                    .unwrap();
-            pinned.push(d);
-            client.commit_publish_v2(prep);
-        }
-        assert_eq!(
-            client.recent_manifest_digests().len(),
-            MAX_RETAINED_MANIFEST_DIGESTS
-        );
-        assert!(
-            !client.has_spare_manifest_digest_slot(&pinned),
-            "144 preserved digests leave zero spare slots"
-        );
-        let seq_before = client.manifest_seq();
-        let err = client
-            .prepare_publish_v2_preserving("relay.example", 1, 1, &[], &pinned)
-            .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::LimitExceeded);
-        assert_eq!(client.manifest_seq(), seq_before);
-        assert!(
-            client.recent_manifest_digests().contains(&pinned[0]),
-            "unsatisfiable preserve set must fail before mutating state or evicting index 0"
-        );
-
-        // Even if an unconfirmed 145th digest is staged alongside 144 preserved digests,
-        // `has_spare_manifest_digest_slot` MUST still return false (no off-by-one!).
-        client
-            .state
-            .stage_manifest_digest([0xee; 32], None, &pinned);
-        assert_eq!(
-            client.recent_manifest_digests().len(),
-            MAX_STORED_MANIFEST_DIGESTS
-        );
-        assert!(
-            !client.has_spare_manifest_digest_slot(&pinned),
-            "144 preserved + 1 unconfirmed staged (145 total) still has zero spare slots"
-        );
-        // Dropping 1 pin frees a slot cleanly (`143 < 144`).
-        assert!(client.has_spare_manifest_digest_slot(&pinned[1..]));
-    }
-
-    #[test]
-    fn r9_p2_4_retained_spk_manifest_digests_survive_inplace_publishes_and_rotation() {
-        let mut client = Client::new(());
-        // Generation 1 (SPK A)
-        let pa = client.prepare_publish_v2("relay.example", 2, 2).unwrap();
-        let spk_a = pa.classical.signed_prekey;
-        client.commit_publish_v2(pa);
-
-        // Generation 2 (SPK B, manifest M0)
-        let pb0 = client.prepare_publish_v2("relay.example", 2, 2).unwrap();
-        let spk_b = pb0.classical.signed_prekey;
-        assert_ne!(spk_a, spk_b);
-        let m0 = pb0.request.manifest.clone().unwrap();
-        let d0 = protocol::handshake_v2::manifest_digest(&m0).unwrap();
-        #[cfg(any(feature = "ml-kem-1024", feature = "ml-kem-768"))]
-        let m0_pq_lr = pb0.request.pq_last_resort[0].clone();
-        client.commit_publish_v2(pb0);
-
-        // Perform 16 confirmed in-place publishes on SPK B while SPK A is preserved (undrained
-        // inbox), producing M1..M16 all bound to SPK B.
-        for _ in 0..16 {
-            let p_ext = client
-                .prepare_publish_v2_preserving("relay.example", 1, 1, &[spk_a], &[])
-                .unwrap();
-            assert_eq!(p_ext.classical.signed_prekey, spk_b);
-            client.commit_publish_v2_preserving(p_ext, &[spk_a], &[]);
-        }
-        assert!(client.recent_manifest_digests().contains(&d0));
-
-        // Inbox drains (`preserve = &[]`) and next publish rotates from B -> C (M17).
-        // Relay still accepts SPK B as `prev_signed_prekey`, so M0 MUST stay retained!
-        let pc = client.prepare_publish_v2("relay.example", 2, 2).unwrap();
-        let spk_c = pc.classical.signed_prekey;
-        assert_ne!(spk_c, spk_b);
-        client.commit_publish_v2(pc);
-        assert!(
-            client.recent_manifest_digests().contains(&d0),
-            "R9-P2-4: oldest manifest digest M0 on relay-admissible prev_signed_prekey B must NOT be pruned"
-        );
-
-        #[cfg(feature = "prost")]
-        {
-            let wire = proto::ClientState::from(client.state());
-            let restored = ClientState::try_from(&wire).unwrap();
-            assert_eq!(
-                restored.manifest_digest_spks,
-                client.state.manifest_digest_spks
-            );
-            assert!(restored.recent_manifest_digests.contains(&d0));
-        }
-
-        // Delayed PQ greeting referencing M0 on SPK B must be ACCEPTED (not DowngradeDetected!).
-        #[cfg(any(feature = "ml-kem-1024", feature = "ml-kem-768"))]
-        {
-            let alice_id = XEdDSAPrivateKey::generate();
-            let suite = PqSuite::from_u8(m0_pq_lr.suite as u8).unwrap();
-            let mut lr_sig = [0u8; 64];
-            lr_sig.copy_from_slice(&m0_pq_lr.signature);
-            let pq_bundle = x3dh::PqPrekeyBundle {
-                signed_prekey: spk_b,
-                signed_prekey_signature: None,
-                one_time_prekey: None,
-                pq_suite: suite,
-                pq_prekey: m0_pq_lr.encapsulation_key.to_vec(),
-                pq_prekey_signature: lr_sig,
-                pq_last_resort: true,
-            };
-            let (pq_init, agreement) = pq_bundle
-                .initiate_pq(&alice_id, &client.identity_key(), Some(&d0))
-                .unwrap();
-            let ratchet =
-                Ratchet::alice(&SharedKeys::from_secret(&agreement.secret_key), &spk_b).unwrap();
-            let mut party = Party::new(ratchet, agreement.associated_data);
-            let first_message = party.encrypt(b"delayed-m0").unwrap();
-            let msg = InitialMessageV2 {
-                id: 42,
-                sender: alice_id.compute_public_key().to_bytes(),
-                kind: InitialMessageKind::Pq {
-                    x3dh: pq_init,
-                    first_message,
-                    manifest_digest: Some(d0),
-                },
-            };
-            let res = client.accept_initial_v2(
-                &alice_id.compute_public_key().to_bytes(),
-                &PeerPqState::default(),
-                &msg,
-                (),
-            );
-            assert!(
-                res.is_ok(),
-                "R9-P2-4: delayed PQ greeting for M0 on prev_signed_prekey B must succeed: {res:?}"
-            );
-        }
-
-        // Next rotation C -> D evicts SPK B from LocalPrekeys (and relay prev_signed_prekey), so
-        // B's digests automatically become eligible for rolling trim back down to 16.
-        let pd = client.prepare_publish_v2("relay.example", 2, 2).unwrap();
-        client.commit_publish_v2(pd);
-        assert!(
-            client.recent_manifest_digests().len() <= MAX_RECENT_MANIFEST_DIGESTS,
-            "R9-P2-4: once SPK B is evicted, its digests must prune cleanly back to <= 16"
-        );
-    }
-
-    #[test]
-    fn r10_p2_3_p2_4_unconfirmed_retained_spk_digests_and_positional_serde() {
-        // --- Part 1 (R10-P2-3): Delayed ambiguous publish U_0 on SPK B survives 16+ in-place
-        //     confirmed renewals + one rotation B -> C while SPK B is still `prev_signed_prekey`,
-        //     and prunes cleanly once C -> D evicts SPK B. ---
-        let mut client = Client::new(());
-        let pa = client.prepare_publish_v2("relay.example", 2, 2).unwrap();
-        let spk_a = pa.classical.signed_prekey;
-        client.commit_publish_v2(pa);
-
-        let pb0 = client.prepare_publish_v2("relay.example", 2, 2).unwrap();
-        let spk_b = pb0.classical.signed_prekey;
-        assert_ne!(spk_a, spk_b);
-        client.commit_publish_v2(pb0);
-
-        // Stage an ambiguous in-place attempt U_0 on SPK B and simulate network timeout (do NOT commit).
-        let p_ambig = client
-            .prepare_publish_v2_preserving("relay.example", 1, 1, &[spk_a], &[])
-            .unwrap();
-        assert_eq!(p_ambig.classical.signed_prekey, spk_b);
-        let u0 = p_ambig.manifest_digest;
-        drop(p_ambig);
-        assert!(client.is_unconfirmed_digest_for_retained_spk(&u0));
-        assert!(!client.is_digest_for_retained_spk(&u0));
-
-        // Reconcile sees relay doesn't show U_0 yet, then 16 confirmed in-place publishes succeed on SPK B.
-        assert!(!client.reconcile_interrupted_publish(None, &[spk_a], &[]));
-        for _ in 0..16 {
-            let p_ext = client
-                .prepare_publish_v2_preserving("relay.example", 1, 1, &[spk_a], &[])
-                .unwrap();
-            assert_eq!(p_ext.classical.signed_prekey, spk_b);
-            client.commit_publish_v2_preserving(p_ext, &[spk_a], &[]);
-        }
-        assert!(
-            client.recent_manifest_digests().contains(&u0),
-            "R10-P2-3: delayed ambiguous digest U_0 on SPK B must survive 16 in-place renewals"
-        );
-
-        // Rotate B -> C: SPK B stays `prev_signed_prekey`, so U_0 must STILL be retained!
-        let pc = client.prepare_publish_v2("relay.example", 2, 2).unwrap();
-        client.commit_publish_v2(pc);
-        assert!(
-            client.recent_manifest_digests().contains(&u0),
-            "R10-P2-3: delayed ambiguous digest U_0 on prev_signed_prekey B must survive rotation B -> C"
-        );
-
-        // Rotate C -> D: SPK B is evicted, so U_0 prunes cleanly!
-        let pd = client.prepare_publish_v2("relay.example", 2, 2).unwrap();
-        client.commit_publish_v2(pd);
-        assert!(
-            !client.recent_manifest_digests().contains(&u0),
-            "R10-P2-3: U_0 must prune cleanly once SPK B is evicted by rotation C -> D"
-        );
-
-        // --- Part 2 (R10-P2-3): 145 offline timeouts (unconfirmed staged attempts) NEVER consume
-        //     `has_spare_manifest_digest_slot_for_publish` capacity or brick publishing. ---
-        let mut client2 = Client::new(());
-        let p0 = client2.prepare_publish_v2("relay.example", 2, 2).unwrap();
-        let cur_spk = p0.classical.signed_prekey;
-        client2.commit_publish_v2(p0);
-        for i in 0..145u16 {
-            let mut d = [0u8; 32];
-            d[0..2].copy_from_slice(&i.to_le_bytes());
-            d[31] = 0x55;
-            client2.state.stage_manifest_digest(d, Some(cur_spk), &[]);
-        }
-        assert!(
-            client2.has_spare_manifest_digest_slot_for_publish(&[], &[]),
-            "R10-P2-3: unconfirmed staged digests must NOT exhaust publish digest capacity"
-        );
-        let p1 = client2.prepare_publish_v2("relay.example", 2, 2).unwrap();
-        client2.commit_publish_v2(p1);
-        assert!(
-            client2.recent_manifest_digests().len()
-                <= MAX_RECENT_MANIFEST_DIGESTS + MAX_UNCONFIRMED_RETAINED_SPK_DIGESTS,
-            "R10-P2-3: commit must trim excess unconfirmed digests to <= 16 + 4"
-        );
-
-        // --- Part 4 (R10-P2-4): Serde struct field order of BOTH `ClientState` (Serialize) and
-        //     `RawClientState` (Deserialize) places `manifest_digest_spks` LAST (index 12) so
-        //     positional Serde formats remain compatible with 12-field `60bf9b5` snapshots. ---
-        #[cfg(feature = "serde")]
-        {
-            use serde::{Deserialize, Serialize};
-
-            const EXPECTED_FIELDS: &[&str] = &[
-                "identity",
-                "prekeys",
-                "last_timestamp",
-                "publishing",
-                "pq_config",
-                "manifest_seq",
-                "prekey_generation",
-                "recent_manifest_digests",
-                "confirmed_manifest_digests",
-                "mailbox_cursor",
-                "pending_mailbox_ack",
-                "next_grant_version",
-                "manifest_digest_spks",
-            ];
-
-            #[derive(Debug)]
-            struct StopError;
-            impl core::fmt::Display for StopError {
-                fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                    f.write_str("stop")
-                }
-            }
-            impl std::error::Error for StopError {}
-            impl serde::ser::Error for StopError {
-                fn custom<T: core::fmt::Display>(_: T) -> Self {
-                    Self
-                }
-            }
-            impl serde::de::Error for StopError {
-                fn custom<T: core::fmt::Display>(_: T) -> Self {
-                    Self
-                }
-            }
-
-            struct SerFieldSpy {
-                fields: Vec<&'static str>,
-            }
-            struct StructSpy<'a>(&'a mut Vec<&'static str>);
-            impl serde::ser::SerializeStruct for StructSpy<'_> {
-                type Ok = ();
-                type Error = StopError;
-                fn serialize_field<T: ?Sized + Serialize>(
-                    &mut self,
-                    key: &'static str,
-                    _value: &T,
-                ) -> core::result::Result<(), StopError> {
-                    self.0.push(key);
-                    Ok(())
-                }
-                fn end(self) -> core::result::Result<(), StopError> {
-                    Ok(())
-                }
-            }
-            impl<'a> serde::Serializer for &'a mut SerFieldSpy {
-                type Ok = ();
-                type Error = StopError;
-                type SerializeSeq = serde::ser::Impossible<(), StopError>;
-                type SerializeTuple = serde::ser::Impossible<(), StopError>;
-                type SerializeTupleStruct = serde::ser::Impossible<(), StopError>;
-                type SerializeTupleVariant = serde::ser::Impossible<(), StopError>;
-                type SerializeMap = serde::ser::Impossible<(), StopError>;
-                type SerializeStruct = StructSpy<'a>;
-                type SerializeStructVariant = serde::ser::Impossible<(), StopError>;
-                fn serialize_struct(
-                    self,
-                    _name: &'static str,
-                    _len: usize,
-                ) -> core::result::Result<StructSpy<'a>, StopError> {
-                    Ok(StructSpy(&mut self.fields))
-                }
-                fn serialize_bool(self, _: bool) -> core::result::Result<(), StopError> {
-                    Err(StopError)
-                }
-                fn serialize_i8(self, _: i8) -> core::result::Result<(), StopError> {
-                    Err(StopError)
-                }
-                fn serialize_i16(self, _: i16) -> core::result::Result<(), StopError> {
-                    Err(StopError)
-                }
-                fn serialize_i32(self, _: i32) -> core::result::Result<(), StopError> {
-                    Err(StopError)
-                }
-                fn serialize_i64(self, _: i64) -> core::result::Result<(), StopError> {
-                    Err(StopError)
-                }
-                fn serialize_u8(self, _: u8) -> core::result::Result<(), StopError> {
-                    Err(StopError)
-                }
-                fn serialize_u16(self, _: u16) -> core::result::Result<(), StopError> {
-                    Err(StopError)
-                }
-                fn serialize_u32(self, _: u32) -> core::result::Result<(), StopError> {
-                    Err(StopError)
-                }
-                fn serialize_u64(self, _: u64) -> core::result::Result<(), StopError> {
-                    Err(StopError)
-                }
-                fn serialize_f32(self, _: f32) -> core::result::Result<(), StopError> {
-                    Err(StopError)
-                }
-                fn serialize_f64(self, _: f64) -> core::result::Result<(), StopError> {
-                    Err(StopError)
-                }
-                fn serialize_char(self, _: char) -> core::result::Result<(), StopError> {
-                    Err(StopError)
-                }
-                fn serialize_str(self, _: &str) -> core::result::Result<(), StopError> {
-                    Err(StopError)
-                }
-                fn serialize_bytes(self, _: &[u8]) -> core::result::Result<(), StopError> {
-                    Err(StopError)
-                }
-                fn serialize_none(self) -> core::result::Result<(), StopError> {
-                    Err(StopError)
-                }
-                fn serialize_some<T: ?Sized + Serialize>(
-                    self,
-                    _: &T,
-                ) -> core::result::Result<(), StopError> {
-                    Err(StopError)
-                }
-                fn serialize_unit(self) -> core::result::Result<(), StopError> {
-                    Err(StopError)
-                }
-                fn serialize_unit_struct(
-                    self,
-                    _: &'static str,
-                ) -> core::result::Result<(), StopError> {
-                    Err(StopError)
-                }
-                fn serialize_unit_variant(
-                    self,
-                    _: &'static str,
-                    _: u32,
-                    _: &'static str,
-                ) -> core::result::Result<(), StopError> {
-                    Err(StopError)
-                }
-                fn serialize_newtype_struct<T: ?Sized + Serialize>(
-                    self,
-                    _: &'static str,
-                    _: &T,
-                ) -> core::result::Result<(), StopError> {
-                    Err(StopError)
-                }
-                fn serialize_newtype_variant<T: ?Sized + Serialize>(
-                    self,
-                    _: &'static str,
-                    _: u32,
-                    _: &'static str,
-                    _: &T,
-                ) -> core::result::Result<(), StopError> {
-                    Err(StopError)
-                }
-                fn serialize_seq(
-                    self,
-                    _: Option<usize>,
-                ) -> core::result::Result<Self::SerializeSeq, StopError> {
-                    Err(StopError)
-                }
-                fn serialize_tuple(
-                    self,
-                    _: usize,
-                ) -> core::result::Result<Self::SerializeTuple, StopError> {
-                    Err(StopError)
-                }
-                fn serialize_tuple_struct(
-                    self,
-                    _: &'static str,
-                    _: usize,
-                ) -> core::result::Result<Self::SerializeTupleStruct, StopError> {
-                    Err(StopError)
-                }
-                fn serialize_tuple_variant(
-                    self,
-                    _: &'static str,
-                    _: u32,
-                    _: &'static str,
-                    _: usize,
-                ) -> core::result::Result<Self::SerializeTupleVariant, StopError> {
-                    Err(StopError)
-                }
-                fn serialize_map(
-                    self,
-                    _: Option<usize>,
-                ) -> core::result::Result<Self::SerializeMap, StopError> {
-                    Err(StopError)
-                }
-                fn serialize_struct_variant(
-                    self,
-                    _: &'static str,
-                    _: u32,
-                    _: &'static str,
-                    _: usize,
-                ) -> core::result::Result<Self::SerializeStructVariant, StopError> {
-                    Err(StopError)
-                }
-            }
-
-            let mut ser_spy = SerFieldSpy { fields: Vec::new() };
-            client2.state().serialize(&mut ser_spy).unwrap();
-            assert_eq!(
-                ser_spy.fields.as_slice(),
-                EXPECTED_FIELDS,
-                "R10-P2-4: ClientState Serialize field order must keep manifest_digest_spks LAST"
-            );
-
-            struct DeFieldSpy {
-                fields: Option<&'static [&'static str]>,
-            }
-            impl<'de> serde::Deserializer<'de> for &mut DeFieldSpy {
-                type Error = StopError;
-                fn deserialize_struct<V: serde::de::Visitor<'de>>(
-                    self,
-                    _name: &'static str,
-                    fields: &'static [&'static str],
-                    _visitor: V,
-                ) -> core::result::Result<V::Value, StopError> {
-                    self.fields = Some(fields);
-                    Err(StopError)
-                }
-                serde::forward_to_deserialize_any! {
-                    bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
-                    bytes byte_buf option unit unit_struct newtype_struct seq tuple
-                    tuple_struct map enum identifier ignored_any
-                }
-                fn deserialize_any<V: serde::de::Visitor<'de>>(
-                    self,
-                    _visitor: V,
-                ) -> core::result::Result<V::Value, StopError> {
-                    Err(StopError)
-                }
-            }
-
-            let mut de_spy = DeFieldSpy { fields: None };
-            let _ = RawClientState::deserialize(&mut de_spy);
-            assert_eq!(
-                de_spy.fields,
-                Some(EXPECTED_FIELDS),
-                "R10-P2-4: RawClientState Deserialize field order must keep manifest_digest_spks LAST"
-            );
-        }
-    }
-
-    #[test]
-    fn r11_p2_7_p2_8_retry_reserve_and_strict_three_tuple_serde() {
-        // --- Part 1 (R11-P2-7): Accumulating 144 confirmed digests on a single SPK (0 deferred
-        //     pins) MUST NOT permanently block rotation or renewal; meanwhile 128 deferred + 16
-        //     confirmed on SPK_1 = 144 still defers cleanly (`R9-P2-5`). ---
-        let mut client2 = Client::new(());
-        let p0 = client2.prepare_publish_v2("relay.example", 2, 2).unwrap();
-        let spk_1 = p0.classical.signed_prekey;
-        client2.commit_publish_v2(p0);
-        for i in 0..143u16 {
-            let mut d = [0u8; 32];
-            d[0..2].copy_from_slice(&i.to_le_bytes());
-            d[31] = 0x33;
-            client2
-                .state
-                .record_confirmed_manifest_digest(d, Some(spk_1));
-        }
-        assert_eq!(
-            client2.recent_manifest_digests().len(),
-            MAX_RETAINED_MANIFEST_DIGESTS
-        );
-        assert!(
-            client2.has_spare_manifest_digest_slot_for_publish(&[], &[]),
-            "R11-P2-7: 144 confirmed digests on a single SPK with 0 deferred pins must NOT deadlock rotation"
-        );
-        let p_rot = client2.prepare_publish_v2("relay.example", 2, 2).unwrap();
-        assert_ne!(p_rot.classical.signed_prekey, spk_1);
-        client2.commit_publish_v2(p_rot);
-        assert_eq!(
-            client2.recent_manifest_digests().len(),
-            MAX_RETAINED_MANIFEST_DIGESTS
-        );
-
-        // Control check (`R9-P2-5`): 128 deferred pins + 16 confirmed digests on retained SPK = 144
-        // still reports no spare digest slot.
-        let mut client3 = Client::new(());
-        let p3 = client3.prepare_publish_v2("relay.example", 2, 2).unwrap();
-        let spk_3 = p3.classical.signed_prekey;
-        client3.commit_publish_v2(p3);
-        let mut deferred_128 = Vec::new();
-        for i in 0..128u16 {
-            let mut d = [0u8; 32];
-            d[0..2].copy_from_slice(&i.to_le_bytes());
-            d[31] = 0x44;
-            client3.state.stage_manifest_digest(d, None, &[]);
-            deferred_128.push(d);
-        }
-        for i in 0..16u8 {
-            let d = [0x80 + i; 32];
-            client3
-                .state
-                .record_confirmed_manifest_digest(d, Some(spk_3));
-        }
-        assert!(
-            !client3.has_spare_manifest_digest_slot_for_publish(&[], &deferred_128),
-            "R9-P2-5 control: 128 deferred pins + 16 confirmed retained-SPK digests must still defer"
-        );
-
-        // --- Part 3 (R11-P2-8): `RawManifestDigestSpk` deserializes BOTH 2-element `(digest, spk)`
-        //     (defaulting `confirmed = true`) and 3-element `(digest, spk, confirmed)` tuples. ---
-        #[cfg(feature = "serde")]
-        {
-            use serde::Deserialize;
-            use serde::de::{self, IntoDeserializer};
-
-            #[derive(Debug)]
-            struct SeqErr(String);
-            impl core::fmt::Display for SeqErr {
-                fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                    f.write_str(&self.0)
-                }
-            }
-            impl std::error::Error for SeqErr {}
-            impl de::Error for SeqErr {
-                fn custom<T: core::fmt::Display>(msg: T) -> Self {
-                    Self(msg.to_string())
-                }
-            }
-
-            enum Elem {
-                Bytes([u8; 32]),
-                Bool(bool),
-            }
-            struct ElemDe(Elem);
-            impl<'de> de::Deserializer<'de> for ElemDe {
-                type Error = SeqErr;
-                fn deserialize_any<V: de::Visitor<'de>>(
-                    self,
-                    visitor: V,
-                ) -> core::result::Result<V::Value, SeqErr> {
-                    match self.0 {
-                        Elem::Bytes(b) => b
-                            .into_iter()
-                            .collect::<Vec<u8>>()
-                            .into_deserializer()
-                            .deserialize_seq(visitor),
-                        Elem::Bool(b) => visitor.visit_bool(b),
-                    }
-                }
-                fn deserialize_tuple<V: de::Visitor<'de>>(
-                    self,
-                    _len: usize,
-                    visitor: V,
-                ) -> core::result::Result<V::Value, SeqErr> {
-                    self.deserialize_any(visitor)
-                }
-                serde::forward_to_deserialize_any! {
-                    bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char str string bytes byte_buf
-                    option unit unit_struct newtype_struct seq tuple_struct map struct enum
-                    identifier ignored_any
-                }
-            }
-            struct TupleSeq(std::vec::IntoIter<Elem>);
-            impl<'de> de::SeqAccess<'de> for TupleSeq {
-                type Error = SeqErr;
-                fn next_element_seed<T: de::DeserializeSeed<'de>>(
-                    &mut self,
-                    seed: T,
-                ) -> core::result::Result<Option<T::Value>, SeqErr> {
-                    match self.0.next() {
-                        Some(elem) => seed.deserialize(ElemDe(elem)).map(Some),
-                        None => Ok(None),
-                    }
-                }
-            }
-            struct TupleDe(Vec<Elem>);
-            impl<'de> de::Deserializer<'de> for TupleDe {
-                type Error = SeqErr;
-                fn deserialize_any<V: de::Visitor<'de>>(
-                    self,
-                    visitor: V,
-                ) -> core::result::Result<V::Value, SeqErr> {
-                    visitor.visit_seq(TupleSeq(self.0.into_iter()))
-                }
-                serde::forward_to_deserialize_any! {
-                    bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char str string bytes byte_buf
-                    option unit unit_struct newtype_struct seq tuple tuple_struct map struct enum
-                    identifier ignored_any
-                }
-            }
-
-            let d = [0x12u8; 32];
-            let s = [0x34u8; 32];
-            assert!(
-                RawManifestDigestSpk::deserialize(TupleDe(vec![Elem::Bytes(d), Elem::Bytes(s)]))
-                    .is_err(),
-                "2-element legacy tuple must be rejected"
-            );
-
-            let three = RawManifestDigestSpk::deserialize(TupleDe(vec![
-                Elem::Bytes(d),
-                Elem::Bytes(s),
-                Elem::Bool(false),
-            ]))
-            .unwrap();
-            assert_eq!(three.0, (d, s, false));
-        }
-    }
-
-    #[test]
-    fn r12_p2_1_p2_2_tuple_serde_and_surplus_spk_trim() {
-        // --- Part 1 (R12-P2-1): Non-self-describing binary format (no per-tuple length prefix,
-        //     matching `postcard` / `bincode`) MUST round-trip `RawManifestDigestSpk` via
-        //     `deserialize_tuple(3, ...)` even when `digest[0] == 0x00`! ---
-        #[cfg(feature = "serde")]
-        {
-            use serde::Deserialize;
-            use serde::de;
-
-            #[derive(Debug)]
-            struct BinErr(String);
-            impl core::fmt::Display for BinErr {
-                fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                    f.write_str(&self.0)
-                }
-            }
-            impl std::error::Error for BinErr {}
-            impl de::Error for BinErr {
-                fn custom<T: core::fmt::Display>(msg: T) -> Self {
-                    Self(msg.to_string())
-                }
-            }
-
-            // Minimal strict non-self-describing binary deserializer (exact `postcard` semantics):
-            // - `deserialize_tuple(len)` reads `len` elements with NO length prefix.
-            // - `deserialize_seq` reads a 1-byte length prefix from the stream (failing on a
-            //   lengthless tuple whose first byte is `0x00`!).
-            struct StrictBinDe<'a> {
-                bytes: &'a [u8],
-            }
-            impl<'a> StrictBinDe<'a> {
-                fn take_byte(&mut self) -> core::result::Result<u8, BinErr> {
-                    let (&b, rest) = self
-                        .bytes
-                        .split_first()
-                        .ok_or_else(|| BinErr("eof".into()))?;
-                    self.bytes = rest;
-                    Ok(b)
-                }
-            }
-            struct FixedLenSeq<'a, 'b> {
-                de: &'b mut StrictBinDe<'a>,
-                remaining: usize,
-            }
-            impl<'de, 'b> de::SeqAccess<'de> for FixedLenSeq<'de, 'b> {
-                type Error = BinErr;
-                fn next_element_seed<T: de::DeserializeSeed<'de>>(
-                    &mut self,
-                    seed: T,
-                ) -> core::result::Result<Option<T::Value>, BinErr> {
-                    if self.remaining == 0 {
-                        return Ok(None);
-                    }
-                    self.remaining -= 1;
-                    seed.deserialize(&mut *self.de).map(Some)
-                }
-            }
-            impl<'de> de::Deserializer<'de> for &mut StrictBinDe<'de> {
-                type Error = BinErr;
-                fn deserialize_any<V: de::Visitor<'de>>(
-                    self,
-                    _visitor: V,
-                ) -> core::result::Result<V::Value, BinErr> {
-                    Err(BinErr("non-self-describing".into()))
-                }
-                fn deserialize_bool<V: de::Visitor<'de>>(
-                    self,
-                    visitor: V,
-                ) -> core::result::Result<V::Value, BinErr> {
-                    match self.take_byte()? {
-                        0 => visitor.visit_bool(false),
-                        1 => visitor.visit_bool(true),
-                        b => Err(BinErr(format!("invalid bool {b}"))),
-                    }
-                }
-                fn deserialize_u8<V: de::Visitor<'de>>(
-                    self,
-                    visitor: V,
-                ) -> core::result::Result<V::Value, BinErr> {
-                    visitor.visit_u8(self.take_byte()?)
-                }
-                fn deserialize_tuple<V: de::Visitor<'de>>(
-                    self,
-                    len: usize,
-                    visitor: V,
-                ) -> core::result::Result<V::Value, BinErr> {
-                    visitor.visit_seq(FixedLenSeq {
-                        de: self,
-                        remaining: len,
-                    })
-                }
-                fn deserialize_seq<V: de::Visitor<'de>>(
-                    self,
-                    visitor: V,
-                ) -> core::result::Result<V::Value, BinErr> {
-                    let len = usize::from(self.take_byte()?);
-                    visitor.visit_seq(FixedLenSeq {
-                        de: self,
-                        remaining: len,
-                    })
-                }
-                fn deserialize_ignored_any<V: de::Visitor<'de>>(
-                    self,
-                    _visitor: V,
-                ) -> core::result::Result<V::Value, BinErr> {
-                    Err(BinErr("ignored_any not supported".into()))
-                }
-                serde::forward_to_deserialize_any! {
-                    i8 i16 i32 i64 u16 u32 u64 f32 f64 char str string bytes byte_buf
-                    option unit unit_struct newtype_struct tuple_struct map struct enum identifier
-                }
-            }
-
-            let digest = [0x00u8; 32]; // first byte 0x00 immediately fails `deserialize_seq`!
-            let spk = [0x5au8; 32];
-            let mut wire = Vec::with_capacity(65);
-            wire.extend_from_slice(&digest);
-            wire.extend_from_slice(&spk);
-            wire.push(0); // confirmed = false
-            let mut de = StrictBinDe { bytes: &wire };
-            let decoded = RawManifestDigestSpk::deserialize(&mut de).unwrap();
-            assert_eq!(decoded.0, (digest, spk, false));
-            assert!(de.bytes.is_empty());
-        }
-
-        // --- Part 2 (R12-P2-2): Trimming from 145 -> 144 MUST evict a surplus confirmed digest
-        //     from over-represented SPK B (143 digests) rather than the sole confirmed digest of
-        //     retained SPK A! ---
-        let mut client = Client::new(());
-        let pa = client.prepare_publish_v2("relay.example", 2, 2).unwrap();
-        let spk_a = pa.classical.signed_prekey;
-        let d_a = pa.manifest_digest;
-        client.commit_publish_v2(pa);
-
-        let pb = client.prepare_publish_v2("relay.example", 2, 2).unwrap();
-        let spk_b = pb.classical.signed_prekey;
-        client.commit_publish_v2(pb);
-        for i in 0..142u16 {
-            let mut d = [0u8; 32];
-            d[0..2].copy_from_slice(&i.to_le_bytes());
-            d[31] = 0x77;
-            client
-                .state
-                .record_confirmed_manifest_digest(d, Some(spk_b));
-        }
-        assert_eq!(
-            client.recent_manifest_digests().len(),
-            MAX_RETAINED_MANIFEST_DIGESTS
-        );
-        assert_eq!(client.recent_manifest_digests()[0], d_a);
-        assert!(client.has_spare_manifest_digest_slot_for_publish(&[], &[]));
-
-        // In-place publish on SPK B (preserving SPK A so SPK A stays retained):
-        let pb_next = client
-            .prepare_publish_v2_preserving("relay.example", 1, 1, &[spk_a], &[])
-            .unwrap();
-        assert_eq!(pb_next.classical.signed_prekey, spk_b);
-        client.commit_publish_v2_preserving(pb_next, &[spk_a], &[]);
-        assert_eq!(
-            client.recent_manifest_digests().len(),
-            MAX_RETAINED_MANIFEST_DIGESTS
-        );
-        assert!(
-            client.recent_manifest_digests().contains(&d_a),
-            "R12-P2-2: sole confirmed digest for retained SPK A must survive trim when SPK B has surplus digests"
-        );
-    }
-}
+const _: () = {
+    const fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+    assert_zeroize_on_drop::<ClientState>();
+    assert_zeroize_on_drop::<SessionState>();
+    assert_zeroize_on_drop::<Sealed>();
+    assert_zeroize_on_drop::<PreparedCertRotation>();
+    assert_zeroize_on_drop::<SignedCertRotation>();
+    assert_zeroize_on_drop::<PreparedCertPublishV3>();
+    assert_zeroize_on_drop::<PreparedPublishV3>();
+    assert_zeroize_on_drop::<ProvisionalInboundInitial>();
+};

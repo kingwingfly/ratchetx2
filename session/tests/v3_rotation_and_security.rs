@@ -1,0 +1,1157 @@
+mod common;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use common::{AUDIENCE, DAY_MS, MINUTE_MS, TestEnv, alice_root, bob_root, carol_root, dave_root};
+use pq_identity::{DELEGATION_CERT_CONTEXT, DelegationCert, DelegationCertBody, OpSecretKey};
+use protocol::{
+    MAX_CLOCK_SKEW,
+    handshake_v3::{
+        AckInitialMessagesV3Request, AckInitialMessagesV3Response, ClaimBundleV3Request,
+        ClaimBundleV3Response, GetManifestV3Request, GetManifestV3Response, GetServerInfoV3Request,
+        GetServerInfoV3Response, ListInitialMessagesV3Request, ListInitialMessagesV3Response,
+        LocalHandshakeV3, PublishV3Request, PublishV3Response, RefillPrekeysV3Request,
+        RefillPrekeysV3Response, SendInitialV3Request, SendInitialV3Response,
+    },
+};
+use session::{
+    AcceptInitialOutcome, Client, ErrorKind, PeerCertPin, ProvisionalInitialOutcome,
+    ReconcileOutcome, check_server_info_v3_with, get_peer_manifest_v3_with,
+    transmit_publish_v3_with, verify_sender_cert_offline,
+};
+
+/// Wrapper around `TestHandshake` that injects transient `Server` errors on `GetManifestV3` when
+/// `fail_manifest` is toggled on.
+#[derive(Clone)]
+struct FlakyHandshake {
+    inner: common::TestHandshake,
+    fail_manifest: std::sync::Arc<AtomicBool>,
+}
+
+impl LocalHandshakeV3 for FlakyHandshake {
+    async fn get_server_info_v3(
+        &self,
+        request: GetServerInfoV3Request,
+    ) -> protocol::Result<GetServerInfoV3Response> {
+        self.inner.get_server_info_v3(request).await
+    }
+
+    async fn publish_v3(&self, request: PublishV3Request) -> protocol::Result<PublishV3Response> {
+        self.inner.publish_v3(request).await
+    }
+
+    async fn refill_prekeys_v3(
+        &self,
+        request: RefillPrekeysV3Request,
+    ) -> protocol::Result<RefillPrekeysV3Response> {
+        self.inner.refill_prekeys_v3(request).await
+    }
+
+    async fn claim_bundle_v3(
+        &self,
+        request: ClaimBundleV3Request,
+    ) -> protocol::Result<ClaimBundleV3Response> {
+        self.inner.claim_bundle_v3(request).await
+    }
+
+    async fn get_manifest_v3(
+        &self,
+        request: GetManifestV3Request,
+    ) -> protocol::Result<GetManifestV3Response> {
+        if self.fail_manifest.load(Ordering::SeqCst) {
+            return Err(protocol::Error::from(protocol::ErrorKind::Server));
+        }
+        self.inner.get_manifest_v3(request).await
+    }
+
+    async fn send_initial_v3(
+        &self,
+        request: SendInitialV3Request,
+    ) -> protocol::Result<SendInitialV3Response> {
+        self.inner.send_initial_v3(request).await
+    }
+
+    async fn list_initial_messages_v3(
+        &self,
+        request: ListInitialMessagesV3Request,
+    ) -> protocol::Result<ListInitialMessagesV3Response> {
+        self.inner.list_initial_messages_v3(request).await
+    }
+
+    async fn ack_initial_messages_v3(
+        &self,
+        request: AckInitialMessagesV3Request,
+    ) -> protocol::Result<AckInitialMessagesV3Response> {
+        self.inner.ack_initial_messages_v3(request).await
+    }
+}
+
+#[tokio::test]
+async fn provisional_receive_consumes_nothing_on_every_failure_mode() {
+    let env = TestEnv::new();
+    let mut alice = env.published_client(alice_root(), 4).await;
+    let fail_manifest = std::sync::Arc::new(AtomicBool::new(false));
+    let flaky = FlakyHandshake {
+        inner: env.handshake.clone(),
+        fail_manifest: std::sync::Arc::clone(&fail_manifest),
+    };
+    let mut bob = Client::from_root_key(flaky, bob_root(), env.clock.server_clock()).unwrap();
+    bob.clock().observe(env.clock.now());
+    bob.publish_v3(AUDIENCE, 4).await.unwrap();
+    assert_eq!(bob.current_opk_count(), 4);
+
+    // Alice sends a valid initial to Bob.
+    let _alice_sess = alice
+        .initiate_v3(
+            AUDIENCE,
+            &bob.root_pk(),
+            b"real-initial",
+            env.mailbox.clone(),
+        )
+        .await
+        .unwrap();
+    let listed = bob.list_initial_messages_v3(AUDIENCE, 0, 0).await.unwrap();
+    assert_eq!(listed.messages.len(), 1);
+    let wire = listed.messages[0].clone();
+
+    // 1. Transient relay failure during `accept_listed_v3` puts item in `transient_errors`,
+    // EXCLUDES it from `ack_ids`, and consumes ZERO OPKs!
+    fail_manifest.store(true, Ordering::SeqCst);
+    let transient_batch = bob
+        .accept_listed_v3(AUDIENCE, &listed, env.mailbox.clone())
+        .await;
+    assert!(transient_batch.accepted.is_empty());
+    assert!(transient_batch.rejected.is_empty());
+    assert!(transient_batch.ack_ids.is_empty());
+    assert_eq!(transient_batch.transient_errors.len(), 1);
+    assert_eq!(bob.current_opk_count(), 4);
+    fail_manifest.store(false, Ordering::SeqCst);
+
+    // 2. Step 1 (`begin_accept_initial_v3`) is read-only and leaves OPK unconsumed.
+    let ProvisionalInitialOutcome::Provisional(provisional) = bob
+        .begin_accept_initial_v3(AUDIENCE, &wire)
+        .expect("step 1 provisional")
+    else {
+        panic!("expected Provisional");
+    };
+    assert_eq!(bob.current_opk_count(), 4);
+
+    // 2a. Check 1 failure: pinned wrong root_pk (Carol's root_pk for Alice's AccountId).
+    let wrong_pin = PeerCertPin::from_root_pk(carol_root().public_key());
+    let err = verify_sender_cert_offline(
+        &provisional,
+        alice.active_cert().clone(),
+        Some(&wrong_pin),
+        0,
+        None,
+    )
+    .expect_err("mismatched pinned root_pk rejected");
+    assert_eq!(err.kind(), ErrorKind::UnexpectedPeer);
+    assert_eq!(bob.current_opk_count(), 4);
+
+    // 2b. Check 2 failure: equivocating cert at same cert_seq=1 with a DIFFERENT op_pk!
+    let alt_op = OpSecretKey::try_generate().unwrap();
+    let alt_body = DelegationCertBody::new_with_default_ttl(
+        alice.root_pk(),
+        &alt_op.public_key(),
+        1,
+        env.clock.now(),
+    )
+    .unwrap();
+    let alt_sig = alice_root()
+        .try_sign(DELEGATION_CERT_CONTEXT, alt_body.to_body_bytes().as_slice())
+        .unwrap();
+    let alt_cert = DelegationCert::from_body_and_signature(alt_body, alt_sig);
+    let err = verify_sender_cert_offline(&provisional, alt_cert, None, 0, None)
+        .expect_err("cert_digest mismatch rejected as CertEquivocation");
+    assert_eq!(err.kind(), ErrorKind::CertEquivocation);
+    assert_eq!(bob.current_opk_count(), 4);
+
+    // 2c. Check 4 failure: revoked cert (`revoked_before_seq = 2` for `cert_seq = 1`).
+    let err = verify_sender_cert_offline(&provisional, alice.active_cert().clone(), None, 2, None)
+        .expect_err("revoked cert rejected");
+    assert_eq!(err.kind(), ErrorKind::CertRevoked);
+    assert_eq!(bob.current_opk_count(), 4);
+
+    // 2d. Check 4 failure: superseded cert past cutoff (`enqueued_at > superseded_at + MAX_CLOCK_SKEW`).
+    let early_superseded = wire.enqueued_at.saturating_sub(MAX_CLOCK_SKEW + 1_000);
+    let err = verify_sender_cert_offline(
+        &provisional,
+        alice.active_cert().clone(),
+        None,
+        0,
+        Some(early_superseded),
+    )
+    .expect_err("post-cutoff superseded cert rejected");
+    assert_eq!(err.kind(), ErrorKind::CertSuperseded);
+    assert_eq!(bob.current_opk_count(), 4);
+
+    // 2e. Check 4 failure: cert expired at `enqueued_at`!
+    let mut expired_wire = wire.clone();
+    expired_wire.enqueued_at = alice.active_cert().expires_at() + MAX_CLOCK_SKEW + 1_000;
+    let ProvisionalInitialOutcome::Provisional(expired_prov) = bob
+        .begin_accept_initial_v3(AUDIENCE, &expired_wire)
+        .unwrap()
+    else {
+        panic!("expected Provisional");
+    };
+    let err = verify_sender_cert_offline(&expired_prov, alice.active_cert().clone(), None, 0, None)
+        .expect_err("expired cert at enqueue rejected");
+    assert_eq!(err.kind(), ErrorKind::CertExpired);
+    assert_eq!(bob.current_opk_count(), 4);
+
+    // 3. After ALL those failed provisional attempts, the genuine initial STILL commits cleanly
+    // because the OPK was NEVER consumed before all 6 checks passed!
+    let retry_batch = bob
+        .accept_listed_v3(AUDIENCE, &listed, env.mailbox.clone())
+        .await;
+    assert_eq!(retry_batch.accepted.len(), 1);
+    assert_eq!(retry_batch.accepted[0].first_message, b"real-initial");
+    assert_eq!(bob.current_opk_count(), 3);
+}
+
+#[tokio::test]
+async fn graceful_cert_rotation_split_worker_preserves_in_flight_initials_and_resigns_prekeys() {
+    let env = TestEnv::new();
+    let mut alice = env.published_client(alice_root(), 8).await;
+    let mut bob = env.published_client(bob_root(), 8).await;
+    let mut carol = env.published_client(carol_root(), 8).await;
+
+    let initial_spk_gen = alice.prekey_generation();
+    let initial_spk_id = alice.current_spk_id().expect("alice spk");
+    let slot_for_bob_before = alice.peer_slot_id(&bob.account_id());
+
+    // Alice initiates TWO initials to Bob at T0 (`cert_seq = 1`):
+    // - #1 is enqueued now (BEFORE rotation -> valid pre-superseded in-flight initial).
+    // - #2 is prepared under `cert_seq = 1` now, but delayed until AFTER `superseded_at + skew`
+    //   to simulate a post-cutoff stale-cert initial!
+    let _alice_to_bob = alice
+        .initiate_v3(
+            AUDIENCE,
+            &bob.root_pk(),
+            b"in-flight-before-rotation",
+            env.mailbox.clone(),
+        )
+        .await
+        .unwrap();
+    let delayed_old_cert_prep = alice
+        .prepare_initiate_v3(
+            AUDIENCE,
+            &bob.root_pk(),
+            b"delayed-past-superseded-cutoff",
+            env.mailbox.clone(),
+        )
+        .await
+        .unwrap();
+
+    // Advance clock 10 minutes, then Alice performs the split browser `slh_signer` Web Worker
+    // graceful rotation (`compromise_revoke = false`)!
+    env.clock.advance(10 * MINUTE_MS);
+
+    // Step 1 (Prepare): generates fresh `op_sk_pending` + canonical 2,684-byte `cert_body_bytes`.
+    let prepared = alice.prepare_cert_rotation(None).expect("prepare rotation");
+    assert_eq!(prepared.cert_seq(), 2);
+
+    // Step 2 (Off-thread SLH-DSA-SHA2-256f sign outside locks):
+    let root_sig = alice_root()
+        .try_sign(
+            DELEGATION_CERT_CONTEXT,
+            prepared.cert_body_bytes().as_slice(),
+        )
+        .expect("worker SLH-DSA sign");
+    let signed = prepared
+        .finish_with_signature(root_sig)
+        .expect("finish_with_signature");
+
+    // Step 3 (Stage): re-signs active SPK + every outstanding OPK batch Merkle root, generates
+    // fresh `notify_key`, builds `PublishV3Request`, and leaves routine RPCs signing with
+    // `active_op_key` (`cert_seq = 1`)!
+    let staged = alice
+        .stage_pending_cert(AUDIENCE, signed, false)
+        .expect("stage_pending_cert");
+    assert!(alice.has_pending_cert());
+    assert_eq!(alice.active_cert_seq(), 1);
+    assert_eq!(
+        alice.prekey_generation(),
+        initial_spk_gen,
+        "graceful cert rotation MUST NOT increment SPK generation"
+    );
+    assert_eq!(alice.current_spk_id(), Some(initial_spk_id));
+
+    // Routine signed RPC WHILE pending is staged STILL signs with `active_op_key` (`cert_seq = 1`)
+    // and succeeds on the relay!
+    let _ = alice
+        .list_initial_messages_v3(AUDIENCE, 0, 0)
+        .await
+        .expect("routine RPC during pending rotation signs with active_op_key");
+
+    // Step 4 & 5 (Transmit `PublishV3` + commit):
+    let resp = transmit_publish_v3_with(&env.handshake, &staged.request)
+        .await
+        .expect("transmit PublishV3");
+    assert_eq!(resp.cert_seq, 2);
+    alice.commit_pending_cert(staged, &resp).expect("commit");
+    assert!(!alice.has_pending_cert());
+    assert_eq!(alice.active_cert_seq(), 2);
+    assert_eq!(
+        alice.peer_slot_id(&bob.account_id()),
+        slot_for_bob_before,
+        "peer_slot_id must be invariant across cert rotations"
+    );
+
+    // Bob fetches Alice's latest manifest FIRST so Bob's pin is ALREADY at `highest_cert_seq = 2`!
+    let manifest_res = get_peer_manifest_v3_with(
+        &env.handshake,
+        AUDIENCE,
+        &alice.root_pk(),
+        bob.peer_pin(&alice.account_id()),
+        bob.clock(),
+    )
+    .await
+    .expect("bob fetches alice cert_seq=2");
+    bob.upsert_peer_pin(manifest_res.updated_pin).unwrap();
+    assert_eq!(
+        bob.peer_pin(&alice.account_id()).unwrap().highest_cert_seq,
+        2
+    );
+
+    // Now Bob accepts Alice's pre-`superseded_at` in-flight initial (`cert_seq = 1`)!
+    // Must SUCCEED AND must NOT downgrade Bob's pin below `highest_cert_seq = 2`!
+    let listed = bob.list_initial_messages_v3(AUDIENCE, 0, 0).await.unwrap();
+    assert_eq!(listed.messages.len(), 1);
+    let in_flight_wire = listed.messages[0].clone();
+    let outcome = bob
+        .accept_initial_v3(AUDIENCE, &in_flight_wire, env.mailbox.clone())
+        .await
+        .expect("pre-superseded in-flight initial must be accepted");
+    let AcceptInitialOutcome::Accepted(acc) = outcome else {
+        panic!("expected Accepted");
+    };
+    assert_eq!(acc.cert_seq, 1);
+    assert_eq!(acc.first_message, b"in-flight-before-rotation");
+    assert_eq!(
+        bob.peer_pin(&alice.account_id()).unwrap().highest_cert_seq,
+        2,
+        "accepting superseded in-flight initial MUST NOT downgrade PeerCertPin!"
+    );
+
+    // Meanwhile, a distinct initial prepared under superseded `cert_seq = 1` that is enqueued
+    // AFTER `superseded_at + MAX_CLOCK_SKEW` is REJECTED with `CertSuperseded`!
+    env.clock.advance(MAX_CLOCK_SKEW + 10_000);
+    alice.clock().observe(env.clock.now());
+    bob.clock().observe(env.clock.now());
+    carol.clock().observe(env.clock.now());
+    session::send_initial_v3_with(&env.handshake, &delayed_old_cert_prep.request)
+        .await
+        .expect("relay enqueues delayed initial with post-cutoff enqueued_at");
+    let late_listed = bob
+        .list_initial_messages_v3(AUDIENCE, in_flight_wire.id, 0)
+        .await
+        .unwrap();
+    assert_eq!(late_listed.messages.len(), 1);
+    let sup_err = bob
+        .accept_initial_v3(AUDIENCE, &late_listed.messages[0], env.mailbox.clone())
+        .await
+        .expect_err("post-superseded cutoff initial must fail");
+    assert_eq!(sup_err.kind(), ErrorKind::CertSuperseded);
+
+    // Carol claims Alice's bundle AFTER Alice's rotation — verifying Alice's re-signed SPK and
+    // re-signed OPK batch Merkle root verify under `cert_seq = 2` and establish a live session!
+    let (mut carol_sess, mut alice_sess, hi) = env
+        .establish_session(&mut carol, &mut alice, b"carol-uses-resigned-prekeys")
+        .await;
+    assert_eq!(hi, b"carol-uses-resigned-prekeys");
+    let dec = env
+        .send_and_receive(
+            &mut alice_sess,
+            &mut carol,
+            &mut carol_sess,
+            b"alice-replies-on-cert2",
+        )
+        .await;
+    assert_eq!(dec.content, b"alice-replies-on-cert2");
+}
+
+#[tokio::test]
+async fn compromise_revocation_immediately_rejects_in_flight_initials_even_when_cached() {
+    let env = TestEnv::new();
+    let mut alice = env.published_client(alice_root(), 8).await;
+    let mut bob = env.published_client(bob_root(), 8).await;
+    let mut carol = env.published_client(carol_root(), 8).await;
+
+    // Bob caches Alice's `cert_seq = 1` in his `PeerCertPin` beforehand!
+    let pinned = get_peer_manifest_v3_with(
+        &env.handshake,
+        AUDIENCE,
+        &alice.root_pk(),
+        None,
+        bob.clock(),
+    )
+    .await
+    .unwrap();
+    bob.upsert_peer_pin(pinned.updated_pin).unwrap();
+    assert_eq!(
+        bob.peer_pin(&alice.account_id()).unwrap().known_cert_seq(),
+        1
+    );
+
+    // Alice sends in-flight initials to BOTH Bob (cached) and Carol (uncached) at T0 (`cert_seq = 1`).
+    let _ = alice
+        .initiate_v3(
+            AUDIENCE,
+            &bob.root_pk(),
+            b"compromised-to-bob",
+            env.mailbox.clone(),
+        )
+        .await
+        .unwrap();
+    let _ = alice
+        .initiate_v3(
+            AUDIENCE,
+            &carol.root_pk(),
+            b"compromised-to-carol",
+            env.mailbox.clone(),
+        )
+        .await
+        .unwrap();
+
+    // Advance 1 minute; Alice triggers COMPROMISE REVOCATION (`compromise_revoke = true`)!
+    env.clock.advance(MINUTE_MS);
+    alice
+        .rotate_cert_with_root(AUDIENCE, alice_root(), true)
+        .await
+        .expect("compromise revoke rotation");
+    assert_eq!(alice.active_cert_seq(), 2);
+
+    // Bob (who cached `cert_seq = 1`!) lists and attempts to accept -> REJECTED with `CertRevoked`
+    // and ZERO OPKs consumed!
+    let bob_listed = bob.list_initial_messages_v3(AUDIENCE, 0, 0).await.unwrap();
+    assert_eq!(bob_listed.messages.len(), 1);
+    let bob_err = bob
+        .accept_initial_v3(AUDIENCE, &bob_listed.messages[0], env.mailbox.clone())
+        .await
+        .expect_err("compromised in-flight initial must be rejected even with cached cert");
+    assert_eq!(bob_err.kind(), ErrorKind::CertRevoked);
+    assert_eq!(bob.current_opk_count(), 8);
+    // Also verify `accept_listed_v3` classifies `CertRevoked` as permanent rejection and adds it to `ack_ids`.
+    let bob_batch = bob
+        .accept_listed_v3(AUDIENCE, &bob_listed, env.mailbox.clone())
+        .await;
+    assert_eq!(bob_batch.rejected.len(), 1);
+    assert_eq!(bob_batch.rejected[0].2.kind(), ErrorKind::CertRevoked);
+    assert_eq!(bob_batch.ack_ids.len(), 1);
+    bob.ack_initial_messages_v3(AUDIENCE, bob_batch.ack_ids)
+        .await
+        .unwrap();
+    assert_eq!(bob.current_opk_count(), 8);
+
+    // Carol (uncached) also gets `CertRevoked` and consumes ZERO OPKs!
+    let carol_listed = carol
+        .list_initial_messages_v3(AUDIENCE, 0, 0)
+        .await
+        .unwrap();
+    assert_eq!(carol_listed.messages.len(), 1);
+    let carol_err = carol
+        .accept_initial_v3(AUDIENCE, &carol_listed.messages[0], env.mailbox.clone())
+        .await
+        .expect_err("compromised in-flight initial rejected for uncached peer");
+    assert_eq!(carol_err.kind(), ErrorKind::CertRevoked);
+    assert_eq!(carol.current_opk_count(), 8);
+
+    // A fresh session initiated AFTER revocation under `cert_seq = 2` succeeds!
+    let (_, _, hi) = env
+        .establish_session(&mut alice, &mut bob, b"fresh-cert2-after-revoke")
+        .await;
+    assert_eq!(hi, b"fresh-cert2-after-revoke");
+}
+
+#[tokio::test]
+async fn runway_50d_renewal_trigger_and_31d_initiation_refusal() {
+    let env = TestEnv::new();
+    let mut alice = env.published_client(alice_root(), 4).await;
+    let mut bob = env.published_client(bob_root(), 4).await;
+
+    // Day 0: neither renewal needed nor runway blocked.
+    assert!(!alice.needs_cert_renewal());
+    assert!(alice.has_initial_runway());
+
+    // Day 49: still below 50-day renewal threshold.
+    env.clock.advance(49 * DAY_MS);
+    alice.clock().observe(env.clock.now());
+    bob.clock().observe(env.clock.now());
+    assert!(!alice.needs_cert_renewal());
+    assert!(alice.has_initial_runway());
+
+    // Day 50: `needs_cert_renewal()` triggers true; `has_initial_runway()` is still true (40d left >= 31d).
+    env.clock.advance(DAY_MS);
+    alice.clock().observe(env.clock.now());
+    bob.clock().observe(env.clock.now());
+    // Re-publish Bob's manifest so Bob's 30-day CapabilityManifestV3 is fresh at day 50.
+    bob.publish_v3(AUDIENCE, 4).await.unwrap();
+    assert!(alice.needs_cert_renewal());
+    assert!(alice.has_initial_runway());
+    let _ = alice
+        .initiate_v3(AUDIENCE, &bob.root_pk(), b"day-50-ok", env.mailbox.clone())
+        .await
+        .expect("day 50 still has 40 days runway >= 31d");
+
+    // Day 59 + 1 second: 30.9999 days remaining (< 31 days) -> MUST refuse new InitialMessageV3!
+    env.clock.advance(9 * DAY_MS + 1_000);
+    alice.clock().observe(env.clock.now());
+    bob.clock().observe(env.clock.now());
+    assert!(alice.needs_cert_renewal());
+    assert!(!alice.has_initial_runway());
+    let err = alice
+        .initiate_v3(
+            AUDIENCE,
+            &bob.root_pk(),
+            b"too-close-to-expiry",
+            env.mailbox.clone(),
+        )
+        .await
+        .expect_err("must refuse initiation when < 31 days cert runway left");
+    assert_eq!(err.kind(), ErrorKind::CertRenewalRequired);
+    assert!(err.needs_cert_renewal());
+
+    // After rotating Alice's cert, runway is reset to 90 days and initiation succeeds!
+    alice
+        .rotate_cert_with_root(AUDIENCE, alice_root(), false)
+        .await
+        .expect("renew alice cert");
+    assert!(!alice.needs_cert_renewal());
+    assert!(alice.has_initial_runway());
+    let _ = alice
+        .initiate_v3(AUDIENCE, &bob.root_pk(), b"renewed-ok", env.mailbox.clone())
+        .await
+        .expect("initiation succeeds after renewal");
+}
+
+#[tokio::test]
+async fn cert_expired_stale_cert_seq_recovery_and_vault_rollback() {
+    let env = TestEnv::new();
+    let mut alice = env.published_client(alice_root(), 4).await;
+    let mut bob = env.published_client(bob_root(), 4).await;
+
+    // -------------------------------------------------------------------------
+    // Part A: Lost PublishV3 response -> StaleCertSeq recovery preserving exact operation identity!
+    // -------------------------------------------------------------------------
+    let prepared = alice.prepare_cert_rotation(None).unwrap();
+    let signed = prepared.sign_with_root(alice_root()).unwrap();
+    let staged = alice.stage_pending_cert(AUDIENCE, signed, false).unwrap();
+
+    // Server commits cert_seq = 2, but simulate lost network response: DO NOT call commit_pending_cert!
+    let _server_committed = transmit_publish_v3_with(&env.handshake, &staged.request)
+        .await
+        .expect("server committed cert_seq=2");
+    assert_eq!(alice.active_cert_seq(), 1);
+    assert!(alice.has_pending_cert());
+
+    // Alice calls `refill_prekeys_v3`: first attempt signs with `cert_seq = 1`, server returns
+    // `StaleCertSeq`, Client automatically reconciles via `GetManifestV3`, promotes `pending_cert`
+    // to `cert_seq = 2`, re-signs the EXACT SAME `batch_id` & leaves, and succeeds!
+    let before_opks = alice.current_opk_count();
+    let before_batches = alice.current_opk_batch_count();
+    let refill_resp = alice
+        .refill_prekeys_v3(AUDIENCE, 4)
+        .await
+        .expect("refill recovers transparently from StaleCertSeq");
+    assert_eq!(alice.active_cert_seq(), 2);
+    assert!(!alice.has_pending_cert());
+    assert_eq!(alice.current_opk_count(), before_opks + 4);
+    assert_eq!(alice.current_opk_batch_count(), before_batches + 1);
+    assert_eq!(refill_resp.remaining_opks as usize, before_opks + 4);
+    assert_eq!(refill_resp.live_batches as usize, before_batches + 1);
+
+    // Also test manual low-level `StaleCertSeq` on `AckInitialMessagesV3` preserving exact `ids`!
+    let _ = bob
+        .initiate_v3(AUDIENCE, &alice.root_pk(), b"hi-alice", env.mailbox.clone())
+        .await
+        .unwrap();
+    let listed = alice
+        .list_initial_messages_v3(AUDIENCE, 0, 0)
+        .await
+        .unwrap();
+    let inbox_ids: Vec<u64> = listed.messages.iter().map(|m| m.id).collect();
+    assert_eq!(inbox_ids.len(), 1);
+
+    // Stage cert_seq = 3 and transmit without committing locally.
+    let prep3 = alice.prepare_cert_rotation(None).unwrap();
+    let signed3 = prep3.sign_with_root(alice_root()).unwrap();
+    let staged3 = alice.stage_pending_cert(AUDIENCE, signed3, false).unwrap();
+    let _ = transmit_publish_v3_with(&env.handshake, &staged3.request)
+        .await
+        .unwrap();
+
+    // Manually sign ack with stale `cert_seq = 2` -> server returns `StaleCertSeq` (`needs_resign()`).
+    let stale_ack_req = alice
+        .sign_ack_initial_messages_v3(AUDIENCE, &inbox_ids)
+        .unwrap()
+        .pop()
+        .expect("one ack batch");
+    assert_eq!(stale_ack_req.cert_seq, 2);
+    let err: session::Error = env
+        .handshake
+        .ack_initial_messages_v3(stale_ack_req.clone())
+        .await
+        .expect_err("stale ack rejected")
+        .into();
+    assert_eq!(err.kind(), ErrorKind::StaleCertSeq);
+    assert!(err.needs_resign());
+
+    // Reconcile promotes `pending_cert` (seq=3), and `resign_ack_initial_messages_v3` preserves exact IDs!
+    let outcome = alice.reconcile_with_server(AUDIENCE).await.unwrap();
+    assert_eq!(
+        outcome,
+        ReconcileOutcome::PendingCertPromoted { cert_seq: 3 }
+    );
+    let resigned_ack = alice
+        .resign_ack_initial_messages_v3(&stale_ack_req)
+        .unwrap();
+    assert_eq!(resigned_ack.cert_seq, 3);
+    assert_eq!(resigned_ack.ids, inbox_ids);
+    env.handshake
+        .ack_initial_messages_v3(resigned_ack)
+        .await
+        .expect("resigned ack succeeds");
+
+    // -------------------------------------------------------------------------
+    // Part B: Vault rollback (`server_cert_seq > local_cert_seq` without pending_cert)!
+    // -------------------------------------------------------------------------
+    let mut dave_v1 = env.published_client(dave_root(), 4).await;
+    // Simulate another device / newer vault advancing the relay to `cert_seq = 2` (with
+    // `manifest_seq = 2, generation = 2`) while `dave_v1` stays rolled back at `cert_seq = 1`.
+    let mut dave_other = env.client_from_root(dave_root());
+    // Bump `dave_other`'s local manifest_seq/generation past 1 so its `PublishV3(cert_seq=2)`
+    // advances cleanly past `dave_v1`'s initial publish (`manifest_seq=1, generation=1`).
+    let _ = dave_other.prepare_publish_v3(AUDIENCE, 4).unwrap();
+    let dave_prep2 = dave_other.prepare_cert_rotation(Some(1)).unwrap();
+    let dave_signed2 = dave_prep2.sign_with_root(dave_root()).unwrap();
+    let dave_staged2 = dave_other
+        .stage_pending_cert_with_new_generation(AUDIENCE, dave_signed2, 4, false)
+        .unwrap();
+    let resp2 = transmit_publish_v3_with(&env.handshake, &dave_staged2.request)
+        .await
+        .unwrap();
+    dave_other
+        .commit_pending_cert(dave_staged2, &resp2)
+        .unwrap();
+    assert_eq!(dave_other.active_cert_seq(), 2);
+
+    // Now `dave_v1` still has `cert_seq = 1` (rolled-back vault). `reconcile_with_server` MUST
+    // report `RotationRequired { server_cert_seq: 2, next_cert_seq: 3, needs_new_spk_generation: true }`!
+    let rollback = dave_v1.reconcile_with_server(AUDIENCE).await.unwrap();
+    assert_eq!(
+        rollback,
+        ReconcileOutcome::RotationRequired {
+            server_cert_seq: 2,
+            next_cert_seq: 3,
+            needs_new_spk_generation: true,
+        }
+    );
+    assert_eq!(dave_v1.next_cert_seq_for_server(2).unwrap(), 3);
+
+    // Dave prepares rotation with `server_cert_seq = Some(2)` -> mints `cert_seq = 3`, avoiding
+    // `CertEquivocation` lockout. Since the relay moved past `dave_v1`'s SPK generation, plain
+    // `stage_pending_cert` rejects with `StaleVersion` and `stage_pending_cert_with_new_generation`
+    // (with `opk_count = 0` so no stale `batch_id` can collide) recovers cleanly!
+    let dave_prep3 = dave_v1.prepare_cert_rotation(Some(2)).unwrap();
+    assert_eq!(dave_prep3.cert_seq(), 3);
+    let dave_signed3 = dave_prep3.sign_with_root(dave_root()).unwrap();
+    let dave_staged3 = dave_v1
+        .stage_pending_cert_with_new_generation(AUDIENCE, dave_signed3, 0, false)
+        .unwrap();
+    let resp3 = transmit_publish_v3_with(&env.handshake, &dave_staged3.request)
+        .await
+        .unwrap();
+    dave_v1.commit_pending_cert(dave_staged3, &resp3).unwrap();
+    assert_eq!(dave_v1.active_cert_seq(), 3);
+    dave_v1.sync_batch_id_floor(2).unwrap();
+    let dave_refill = dave_v1.refill_prekeys_v3(AUDIENCE, 4).await.unwrap();
+    assert_eq!(dave_refill.remaining_opks, 4);
+    let _ = dave_v1
+        .list_initial_messages_v3(AUDIENCE, 0, 0)
+        .await
+        .expect("dave recovered cleanly at cert_seq=3");
+
+    // -------------------------------------------------------------------------
+    // Part C: Typed `CertExpired` on routine RPC after 90-day TTL + recovery!
+    // -------------------------------------------------------------------------
+    env.clock.advance(91 * DAY_MS);
+    alice.clock().observe(env.clock.now());
+    let exp_err = alice
+        .list_initial_messages_v3(AUDIENCE, 0, 0)
+        .await
+        .expect_err("expired cert must return typed CertExpired");
+    assert_eq!(exp_err.kind(), ErrorKind::CertExpired);
+    assert!(exp_err.needs_cert_renewal());
+
+    // Alice renews her expired cert (seq = 4) and routine RPCs immediately succeed again!
+    alice
+        .rotate_cert_with_root(AUDIENCE, alice_root(), false)
+        .await
+        .expect("renew expired cert");
+    assert_eq!(alice.active_cert_seq(), 4);
+    let _ = alice
+        .list_initial_messages_v3(AUDIENCE, 0, 0)
+        .await
+        .expect("routine RPC succeeds after renewing expired cert");
+
+    // Check ServerInfoV3 compatibility helper while we're here.
+    let info = check_server_info_v3_with(&env.handshake, AUDIENCE)
+        .await
+        .expect("server info v3");
+    assert_eq!(info.protocol_version, protocol::PROTOCOL_VERSION);
+}
+
+#[tokio::test]
+async fn reconcile_rejects_rollback_and_equivocation_without_mutating_manifest_digests() {
+    use bytes::Bytes;
+    use protocol::{
+        PROTOCOL_VERSION,
+        handshake_v3::{CapabilityManifestV3, DelegationCert as WireCert},
+    };
+
+    let env = TestEnv::new();
+    let mut alice = env.published_client(alice_root(), 4).await;
+    let retained_spk_id = alice.current_spk_id().expect("alice spk");
+
+    // Capture a valid old cert_seq = 1 with a different keypair/manifest to test rollback after
+    // Alice rotates to cert_seq = 2, AND an equivocating cert at cert_seq = 2.
+    alice
+        .rotate_cert_with_root(AUDIENCE, alice_root(), false)
+        .await
+        .expect("rotate alice to seq=2");
+    assert_eq!(alice.active_cert_seq(), 2);
+
+    let before_dbg = format!("{:?}", alice.state());
+
+    // 1. Rolled-back server response (`cert_seq = 1 < active_cert_seq = 2`) carrying a freshly
+    //    signed manifest referencing Alice's retained `spk_id`.
+    let old_op = OpSecretKey::try_generate().unwrap();
+    let old_body = DelegationCertBody::new_with_default_ttl(
+        alice.root_pk(),
+        &old_op.public_key(),
+        1,
+        env.clock.now(),
+    )
+    .unwrap();
+    let old_sig = alice_root()
+        .try_sign(DELEGATION_CERT_CONTEXT, old_body.to_body_bytes().as_slice())
+        .unwrap();
+    let old_cert = DelegationCert::from_body_and_signature(old_body, old_sig);
+    let mut forged_manifest_1 = CapabilityManifestV3 {
+        version: PROTOCOL_VERSION,
+        audience: AUDIENCE.to_owned(),
+        account_id: Bytes::copy_from_slice(alice.account_id().as_bytes()),
+        cert_seq: 1,
+        manifest_seq: 99,
+        generation: alice.prekey_generation(),
+        issued_at: env.clock.now(),
+        expires_at: env.clock.now() + 30 * DAY_MS,
+        spk_id: Bytes::copy_from_slice(&retained_spk_id),
+        signature: Bytes::new(),
+    };
+    forged_manifest_1.sign(&old_op).unwrap();
+
+    let rollback_resp = GetManifestV3Response {
+        manifest: Some(forged_manifest_1),
+        cert_seq: 1,
+        revoked_before_seq: 0,
+        cert: Some(WireCert::from(&old_cert)),
+        requested_cert: None,
+    };
+    let err = alice
+        .reconcile_with_manifest_v3(&rollback_resp, AUDIENCE)
+        .expect_err("rolled-back cert_seq must fail with CertEquivocation");
+    assert_eq!(err.kind(), ErrorKind::CertEquivocation);
+    assert_eq!(
+        format!("{:?}", alice.state()),
+        before_dbg,
+        "rolled-back reconcile MUST NOT mutate recent_manifest_digests or client state"
+    );
+
+    // 2. Equivocating server response at `cert_seq = 2` (same seq as active_cert, different op_pk)
+    //    carrying a freshly signed manifest referencing Alice's retained `spk_id`.
+    let equiv_op = OpSecretKey::try_generate().unwrap();
+    let equiv_body = DelegationCertBody::new_with_default_ttl(
+        alice.root_pk(),
+        &equiv_op.public_key(),
+        2,
+        env.clock.now(),
+    )
+    .unwrap();
+    let equiv_sig = alice_root()
+        .try_sign(
+            DELEGATION_CERT_CONTEXT,
+            equiv_body.to_body_bytes().as_slice(),
+        )
+        .unwrap();
+    let equiv_cert = DelegationCert::from_body_and_signature(equiv_body, equiv_sig);
+    let mut forged_manifest_2 = CapabilityManifestV3 {
+        version: PROTOCOL_VERSION,
+        audience: AUDIENCE.to_owned(),
+        account_id: Bytes::copy_from_slice(alice.account_id().as_bytes()),
+        cert_seq: 2,
+        manifest_seq: 100,
+        generation: alice.prekey_generation(),
+        issued_at: env.clock.now(),
+        expires_at: env.clock.now() + 30 * DAY_MS,
+        spk_id: Bytes::copy_from_slice(&retained_spk_id),
+        signature: Bytes::new(),
+    };
+    forged_manifest_2.sign(&equiv_op).unwrap();
+
+    let equiv_resp = GetManifestV3Response {
+        manifest: Some(forged_manifest_2),
+        cert_seq: 2,
+        revoked_before_seq: 0,
+        cert: Some(WireCert::from(&equiv_cert)),
+        requested_cert: None,
+    };
+    let err2 = alice
+        .reconcile_with_manifest_v3(&equiv_resp, AUDIENCE)
+        .expect_err("equivocating cert_seq=2 must fail with CertEquivocation");
+    assert_eq!(err2.kind(), ErrorKind::CertEquivocation);
+    assert_eq!(
+        format!("{:?}", alice.state()),
+        before_dbg,
+        "equivocating reconcile MUST NOT mutate recent_manifest_digests or client state"
+    );
+}
+
+#[tokio::test]
+async fn fetch_and_verify_sender_cert_runs_cheap_checks_before_slh_dsa_and_propagates_followup_revocation()
+ {
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+
+    use bytes::Bytes;
+    use protocol::{
+        MAX_SAFE_INTEGER,
+        handshake_v3::{DelegationCert as WireCert, RequestedCertV3},
+    };
+    use session::fetch_and_verify_sender_cert_v3;
+
+    #[derive(Clone)]
+    struct ScriptedManifestHandshake {
+        responses: Arc<Mutex<VecDeque<GetManifestV3Response>>>,
+    }
+
+    impl LocalHandshakeV3 for ScriptedManifestHandshake {
+        async fn get_server_info_v3(
+            &self,
+            _: GetServerInfoV3Request,
+        ) -> protocol::Result<GetServerInfoV3Response> {
+            unreachable!()
+        }
+        async fn publish_v3(&self, _: PublishV3Request) -> protocol::Result<PublishV3Response> {
+            unreachable!()
+        }
+        async fn refill_prekeys_v3(
+            &self,
+            _: RefillPrekeysV3Request,
+        ) -> protocol::Result<RefillPrekeysV3Response> {
+            unreachable!()
+        }
+        async fn claim_bundle_v3(
+            &self,
+            _: ClaimBundleV3Request,
+        ) -> protocol::Result<ClaimBundleV3Response> {
+            unreachable!()
+        }
+        async fn get_manifest_v3(
+            &self,
+            _: GetManifestV3Request,
+        ) -> protocol::Result<GetManifestV3Response> {
+            Ok(self
+                .responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("scripted GetManifestV3Response"))
+        }
+        async fn send_initial_v3(
+            &self,
+            _: SendInitialV3Request,
+        ) -> protocol::Result<SendInitialV3Response> {
+            unreachable!()
+        }
+        async fn list_initial_messages_v3(
+            &self,
+            _: ListInitialMessagesV3Request,
+        ) -> protocol::Result<ListInitialMessagesV3Response> {
+            unreachable!()
+        }
+        async fn ack_initial_messages_v3(
+            &self,
+            _: AckInitialMessagesV3Request,
+        ) -> protocol::Result<AckInitialMessagesV3Response> {
+            unreachable!()
+        }
+    }
+
+    fn corrupt_sig(cert: &DelegationCert) -> WireCert {
+        let mut wire = WireCert::from(cert);
+        let mut sig = wire.signature.to_vec();
+        sig[0] ^= 0xFF;
+        wire.signature = Bytes::from(sig);
+        wire
+    }
+
+    let env = TestEnv::new();
+    let mut alice = env.published_client(alice_root(), 4).await;
+    let mut bob = env.published_client(bob_root(), 4).await;
+
+    let alice_cert_1 = alice.active_cert().clone();
+    let _ = alice
+        .initiate_v3(
+            AUDIENCE,
+            &bob.root_pk(),
+            b"cheap-before-slh",
+            env.mailbox.clone(),
+        )
+        .await
+        .unwrap();
+    let listed = bob.list_initial_messages_v3(AUDIENCE, 0, 0).await.unwrap();
+    let wire = listed.messages[0].clone();
+
+    // 1a. Uncached peer + corrupted SLH-DSA signature on active cert:
+    //     MUST fail cheap Check 2 (`CertEquivocation` on `cert_digest_a`) strictly BEFORE
+    //     expensive `SLH-DSA-SHA2-256f` verification (which would return `InvalidKeys`)!
+    let ProvisionalInitialOutcome::Provisional(prov_fresh) =
+        bob.begin_accept_initial_v3(AUDIENCE, &wire).unwrap()
+    else {
+        panic!("expected Provisional");
+    };
+    let scripted_corrupt = ScriptedManifestHandshake {
+        responses: Arc::new(Mutex::new(VecDeque::from([GetManifestV3Response {
+            manifest: None,
+            cert_seq: 1,
+            revoked_before_seq: 0,
+            cert: Some(corrupt_sig(&alice_cert_1)),
+            requested_cert: None,
+        }]))),
+    };
+    let err = fetch_and_verify_sender_cert_v3(&scripted_corrupt, &prov_fresh, None, bob.clock())
+        .await
+        .expect_err("cheap Check 2 must run before SLH-DSA verify");
+    assert_eq!(err.kind(), ErrorKind::CertEquivocation);
+
+    // 1b. Uncached peer + matching cert digest with expired `enqueued_at`:
+    //     MUST fail cheap Check 4 (`CertExpired`) BEFORE SLH-DSA verify!
+    let mut expired_wire = wire.clone();
+    expired_wire.enqueued_at = alice_cert_1.expires_at() + MAX_CLOCK_SKEW + 5_000;
+    let ProvisionalInitialOutcome::Provisional(expired_prov) = bob
+        .begin_accept_initial_v3(AUDIENCE, &expired_wire)
+        .unwrap()
+    else {
+        panic!("expected Provisional");
+    };
+    let scripted_expired = ScriptedManifestHandshake {
+        responses: Arc::new(Mutex::new(VecDeque::from([GetManifestV3Response {
+            manifest: None,
+            cert_seq: 1,
+            revoked_before_seq: 0,
+            cert: Some(WireCert::from(&alice_cert_1)),
+            requested_cert: None,
+        }]))),
+    };
+    let err = fetch_and_verify_sender_cert_v3(&scripted_expired, &expired_prov, None, bob.clock())
+        .await
+        .expect_err("cheap Check 4 must reject expired enqueued_at");
+    assert_eq!(err.kind(), ErrorKind::CertExpired);
+
+    // 2. Rotated peer (`resp.cert_seq = 2 > cert_seq_a = 1`) where BOTH active cert AND requested
+    //    cert have corrupted SLH-DSA signatures AND requested cert has wrong digest -> MUST fail
+    //    cheap Check 2 (`CertEquivocation`) BEFORE running SLH-DSA on either cert!
+    env.clock.advance(MINUTE_MS);
+    alice.clock().observe(env.clock.now());
+    bob.clock().observe(env.clock.now());
+    alice
+        .rotate_cert_with_root(AUDIENCE, alice_root(), false)
+        .await
+        .unwrap();
+    let alice_cert_2 = alice.active_cert().clone();
+
+    let alt_op = OpSecretKey::try_generate().unwrap();
+    let alt_body = DelegationCertBody::new_with_default_ttl(
+        alice.root_pk(),
+        &alt_op.public_key(),
+        1,
+        env.clock.now(),
+    )
+    .unwrap();
+    let alt_cert =
+        DelegationCert::from_body_and_signature(alt_body, alice_cert_1.signature().clone());
+    let ProvisionalInitialOutcome::Provisional(prov) =
+        bob.begin_accept_initial_v3(AUDIENCE, &wire).unwrap()
+    else {
+        panic!("expected Provisional");
+    };
+    let scripted_rot = ScriptedManifestHandshake {
+        responses: Arc::new(Mutex::new(VecDeque::from([GetManifestV3Response {
+            manifest: None,
+            cert_seq: 2,
+            revoked_before_seq: 0,
+            cert: Some(corrupt_sig(&alice_cert_2)),
+            requested_cert: Some(RequestedCertV3 {
+                cert: Some(corrupt_sig(&alt_cert)),
+                superseded_at: env.clock.now(),
+            }),
+        }]))),
+    };
+    let err = fetch_and_verify_sender_cert_v3(&scripted_rot, &prov, None, bob.clock())
+        .await
+        .expect_err("cheap Check 2 must run before SLH-DSA verify on both certs");
+    assert_eq!(err.kind(), ErrorKind::CertEquivocation);
+
+    // 3. Follow-up `revoked_before_seq` validation & propagation when `cache_matches_seq == true`
+    //    and Alice rotated (`resp.cert_seq = 2 > cert_seq_a = 1`):
+    let cached_pin_1 = PeerCertPin::from_verified_cert(alice_cert_1.clone(), 0).unwrap();
+
+    // 3a. Out-of-range `follow_up.revoked_before_seq > MAX_SAFE_INTEGER` rejected as InvalidResponse!
+    let scripted_bad_followup = ScriptedManifestHandshake {
+        responses: Arc::new(Mutex::new(VecDeque::from([
+            GetManifestV3Response {
+                manifest: None,
+                cert_seq: 2,
+                revoked_before_seq: 0,
+                cert: Some(WireCert::from(&alice_cert_2)),
+                requested_cert: None,
+            },
+            GetManifestV3Response {
+                manifest: None,
+                cert_seq: 2,
+                revoked_before_seq: MAX_SAFE_INTEGER + 1,
+                cert: None,
+                requested_cert: Some(RequestedCertV3 {
+                    cert: Some(WireCert::from(&alice_cert_1)),
+                    superseded_at: env.clock.now(),
+                }),
+            },
+        ]))),
+    };
+    let err = fetch_and_verify_sender_cert_v3(
+        &scripted_bad_followup,
+        &prov,
+        Some(&cached_pin_1),
+        bob.clock(),
+    )
+    .await
+    .expect_err("follow_up.revoked_before_seq > MAX_SAFE_INTEGER rejected");
+    assert_eq!(err.kind(), ErrorKind::InvalidResponse);
+
+    // 3b. Valid updated `follow_up.revoked_before_seq = 1` propagates into BOTH
+    //     `VerifiedSenderCert.revoked_before_seq` AND `updated_pin.revoked_before_seq`!
+    let scripted_good_followup = ScriptedManifestHandshake {
+        responses: Arc::new(Mutex::new(VecDeque::from([
+            GetManifestV3Response {
+                manifest: None,
+                cert_seq: 2,
+                revoked_before_seq: 0,
+                cert: Some(WireCert::from(&alice_cert_2)),
+                requested_cert: None,
+            },
+            GetManifestV3Response {
+                manifest: None,
+                cert_seq: 2,
+                revoked_before_seq: 1,
+                cert: None,
+                requested_cert: Some(RequestedCertV3 {
+                    cert: Some(WireCert::from(&alice_cert_1)),
+                    superseded_at: env.clock.now(),
+                }),
+            },
+        ]))),
+    };
+    let verified = fetch_and_verify_sender_cert_v3(
+        &scripted_good_followup,
+        &prov,
+        Some(&cached_pin_1),
+        bob.clock(),
+    )
+    .await
+    .expect("valid follow_up succeeds and propagates revoked_before_seq");
+    assert_eq!(verified.revoked_before_seq, 1);
+    assert_eq!(verified.updated_pin.revoked_before_seq, 1);
+    assert_eq!(verified.updated_pin.highest_cert_seq, 2);
+}
+
+#[tokio::test]
+async fn begin_accept_initial_rejects_manifest_digest_spk_id_mismatch() {
+    use party::Party;
+    use protocol::handshake_v3::InitialMessageV3;
+    use ratchetx2::KemSeed;
+    use session::claim_peer_bundle_v3;
+
+    let env = TestEnv::new();
+    let alice = env.published_client(alice_root(), 4).await;
+    let mut bob = env.published_client(bob_root(), 4).await;
+
+    // Claim Bob's SPK #1 bundle, then rotate Bob to SPK #2 (so Bob retains SPK #1 AND holds
+    // both manifest #1 and manifest #2 in `recent_manifest_digests` with `manifest_digest_spks`).
+    let claim_1 = claim_peer_bundle_v3(
+        &env.handshake,
+        AUDIENCE,
+        &bob.root_pk(),
+        None,
+        alice.clock(),
+    )
+    .await
+    .unwrap();
+    bob.publish_v3(AUDIENCE, 4).await.unwrap();
+    let claim_2 = claim_peer_bundle_v3(
+        &env.handshake,
+        AUDIENCE,
+        &bob.root_pk(),
+        None,
+        alice.clock(),
+    )
+    .await
+    .unwrap();
+    assert_ne!(claim_1.bundle.spk.spk_id, claim_2.bundle.spk.spk_id);
+    assert_ne!(
+        claim_1.bundle.manifest_digest,
+        claim_2.bundle.manifest_digest
+    );
+
+    // Craft an initiation targeting Bob's retained SPK #1 while substituting Bob's manifest #2
+    // digest into `bundle.manifest_digest` (so `TH_pre` and `Party::decrypt` succeed!).
+    let mut cross_bundle = claim_1.bundle;
+    cross_bundle.manifest_digest = claim_2.bundle.manifest_digest;
+
+    // Sign with a fresh Alice client's active key via `x3dh` directly.
+    let op_sk = OpSecretKey::try_generate().unwrap();
+    let body = DelegationCertBody::new_with_default_ttl(
+        alice.root_pk(),
+        &op_sk.public_key(),
+        1,
+        env.clock.now(),
+    )
+    .unwrap();
+    let sig = alice_root()
+        .try_sign(DELEGATION_CERT_CONTEXT, body.to_body_bytes().as_slice())
+        .unwrap();
+    let cert_a = DelegationCert::from_body_and_signature(body, sig);
+
+    let init = cross_bundle
+        .initiate(&cert_a, &op_sk, &bob.root_pk(), AUDIENCE, b"cross-spk")
+        .unwrap();
+    let mut party = Party::init_initiator(
+        &init.agreement.rk_0,
+        &init.agreement.ck_a1,
+        &init.agreement.hk_a1,
+        &init.agreement.nhk_b1,
+        KemSeed::from_bytes(*init.local_dk_a1_seed),
+        init.agreement.associated_data,
+    );
+    let inner_bytes = init.inner_payload.encode().unwrap();
+    let first_message = party.encrypt(&inner_bytes).unwrap();
+    let mut wire = InitialMessageV3::new(&init.message, first_message);
+    wire.enqueued_at = env.clock.now();
+
+    let err = bob
+        .begin_accept_initial_v3(AUDIENCE, &wire)
+        .expect_err("manifest_digest bound to SPK #2 must not accept decapsulation under SPK #1");
+    assert_eq!(err.kind(), ErrorKind::DowngradeDetected);
+}
