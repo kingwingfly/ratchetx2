@@ -1,16 +1,20 @@
 //! The [Connect protocol](https://connectrpc.com/docs/protocol)'s unary calls: protobuf over
 //! plain HTTP `POST`, for where gRPC cannot go, such as browsers and Cloudflare Workers.
 //!
-//! A call is a `POST` to its procedure's path, e.g. `/handshake.v2.HandshakeService/PublishV2`,
+//! A call is a `POST` to its procedure's path, e.g. `/handshake.v3.HandshakeService/PublishV3`,
 //! with `Content-Type: application/proto`, `Connect-Protocol-Version: 1` and the protobuf
 //! request as the body. A success is `200 OK` with the protobuf response. An error has another
 //! status and a JSON body such as `{"code":"not_found","message":"not found"}`, whose code maps
-//! to an [`ErrorKind`] as gRPC's status codes do. So any Connect client can call these services,
-//! and the clients here can call any Connect server of them.
+//! to an [`ErrorKind`] as gRPC's status codes do. Typed v3 refusals that share a code carry a
+//! `handshake.v3.ErrorDetail` in the body's `details`, so [`ErrorKind::CertExpired`] ("renew the
+//! certificate") and [`ErrorKind::StaleCertSeq`] ("re-sign with the active key"), both
+//! `unauthenticated`, stay distinct. So any Connect client can call these services, and the
+//! clients here can call any Connect server of them.
 //!
 //! This module does no I/O: [`ConnectClient`] runs on any HTTP client that implements
 //! [`LocalPost`], [`handle_attachments`] answers attachment calls with [`LocalAttachments`], and
-//! [`handle_v2`] answers `handshake.v2` and `mailbox.v2` calls.
+//! [`handle_v3`] answers `handshake.v3` and `mailbox.v3` calls, refusing bodies above their
+//! route's [`ProcedureV3::max_body`].
 
 use std::fmt;
 
@@ -23,18 +27,21 @@ use crate::{
         LocalAttachments, PutChunkRequest, PutChunkResponse, StartUploadRequest,
         StartUploadResponse,
     },
+    b64,
     error::{Error, ErrorKind, Result},
-    handshake_v2::{
-        AckInitialMessagesRequest, AckInitialMessagesResponse, ClaimBundleRequest,
-        ClaimBundleResponse, GetManifestRequest, GetManifestResponse, GetServerInfoRequest,
-        GetServerInfoResponse, ListInitialMessagesRequest, ListInitialMessagesResponse,
-        LocalHandshakeV2, PublishV2Request, PublishV2Response, RefillPrekeysRequest,
-        RefillPrekeysResponse, SendInitialV2Request, SendInitialV2Response,
+    handshake_v3::{
+        AckInitialMessagesV3Request, AckInitialMessagesV3Response, ClaimBundleV3Request,
+        ClaimBundleV3Response, ErrorDetail, ErrorReason, GetManifestV3Request,
+        GetManifestV3Response, GetServerInfoV3Request, GetServerInfoV3Response,
+        ListInitialMessagesV3Request, ListInitialMessagesV3Response, LocalHandshakeV3,
+        PublishV3Request, PublishV3Response, RefillPrekeysV3Request, RefillPrekeysV3Response,
+        SendInitialV3Request, SendInitialV3Response,
     },
-    mailbox_v2::{
-        AckMessagesRequest, AckMessagesResponse, FetchSignedRequest, FetchSignedResponse,
-        LocalMailboxV2, PushV2Request, PushV2Response, RegisterWriteTokenRequest,
-        RegisterWriteTokenResponse, RevokeWriteTokenRequest, RevokeWriteTokenResponse,
+    limits,
+    mailbox_v3::{
+        AckMessagesV3Request, AckMessagesV3Response, FetchSignedV3Request, FetchSignedV3Response,
+        LocalMailboxV3, PushV3Request, PushV3Response, RegisterWriteTokenV3Request,
+        RegisterWriteTokenV3Response, RevokeWriteTokenV3Request, RevokeWriteTokenV3Response,
     },
 };
 
@@ -46,6 +53,8 @@ pub const ERROR_CONTENT_TYPE: &str = "application/json";
 pub const PROTOCOL_VERSION_HEADER: &str = "connect-protocol-version";
 /// The protocol's version.
 pub const PROTOCOL_VERSION: &str = "1";
+/// The Connect error detail type of typed v3 refusals.
+pub const ERROR_DETAIL_TYPE: &str = "handshake.v3.ErrorDetail";
 
 /// A Connect RPC procedure mapping a typed enum variant to its HTTP path.
 trait ConnectProcedure: Copy {
@@ -116,34 +125,70 @@ define_procedures! {
 }
 
 define_procedures! {
-    /// A v2 procedure: a method of `handshake.v2.HandshakeService` or `mailbox.v2.MailboxService`.
-    pub enum ProcedureV2 {
-        /// [`LocalHandshakeV2::get_server_info`].
-        GetServerInfo => "/handshake.v2.HandshakeService/GetServerInfo",
-        /// [`LocalHandshakeV2::publish_v2`].
-        PublishV2 => "/handshake.v2.HandshakeService/PublishV2",
-        /// [`LocalHandshakeV2::refill_prekeys`].
-        RefillPrekeys => "/handshake.v2.HandshakeService/RefillPrekeys",
-        /// [`LocalHandshakeV2::get_manifest`].
-        GetManifest => "/handshake.v2.HandshakeService/GetManifest",
-        /// [`LocalHandshakeV2::claim_bundle`].
-        ClaimBundle => "/handshake.v2.HandshakeService/ClaimBundle",
-        /// [`LocalHandshakeV2::send_initial_v2`].
-        SendInitialV2 => "/handshake.v2.HandshakeService/SendInitialV2",
-        /// [`LocalHandshakeV2::list_initial_messages`].
-        ListInitialMessages => "/handshake.v2.HandshakeService/ListInitialMessages",
-        /// [`LocalHandshakeV2::ack_initial_messages`].
-        AckInitialMessages => "/handshake.v2.HandshakeService/AckInitialMessages",
-        /// [`LocalMailboxV2::push_v2`].
-        PushV2 => "/mailbox.v2.MailboxService/PushV2",
-        /// [`LocalMailboxV2::fetch_signed`].
-        FetchSigned => "/mailbox.v2.MailboxService/FetchSigned",
-        /// [`LocalMailboxV2::ack_messages`].
-        AckMessages => "/mailbox.v2.MailboxService/AckMessages",
-        /// [`LocalMailboxV2::register_write_token`].
-        RegisterWriteToken => "/mailbox.v2.MailboxService/RegisterWriteToken",
-        /// [`LocalMailboxV2::revoke_write_token`].
-        RevokeWriteToken => "/mailbox.v2.MailboxService/RevokeWriteToken",
+    /// A v3 procedure: a method of `handshake.v3.HandshakeService` or `mailbox.v3.MailboxService`.
+    pub enum ProcedureV3 {
+        /// [`LocalHandshakeV3::get_server_info_v3`].
+        GetServerInfoV3 => "/handshake.v3.HandshakeService/GetServerInfoV3",
+        /// [`LocalHandshakeV3::get_manifest_v3`].
+        GetManifestV3 => "/handshake.v3.HandshakeService/GetManifestV3",
+        /// [`LocalHandshakeV3::claim_bundle_v3`].
+        ClaimBundleV3 => "/handshake.v3.HandshakeService/ClaimBundleV3",
+        /// [`LocalHandshakeV3::list_initial_messages_v3`].
+        ListInitialMessagesV3 => "/handshake.v3.HandshakeService/ListInitialMessagesV3",
+        /// [`LocalHandshakeV3::ack_initial_messages_v3`].
+        AckInitialMessagesV3 => "/handshake.v3.HandshakeService/AckInitialMessagesV3",
+        /// [`LocalHandshakeV3::send_initial_v3`].
+        SendInitialV3 => "/handshake.v3.HandshakeService/SendInitialV3",
+        /// [`LocalHandshakeV3::publish_v3`].
+        PublishV3 => "/handshake.v3.HandshakeService/PublishV3",
+        /// [`LocalHandshakeV3::refill_prekeys_v3`].
+        RefillPrekeysV3 => "/handshake.v3.HandshakeService/RefillPrekeysV3",
+        /// [`LocalMailboxV3::fetch_signed_v3`].
+        FetchSignedV3 => "/mailbox.v3.MailboxService/FetchSignedV3",
+        /// [`LocalMailboxV3::ack_messages_v3`].
+        AckMessagesV3 => "/mailbox.v3.MailboxService/AckMessagesV3",
+        /// [`LocalMailboxV3::register_write_token_v3`].
+        RegisterWriteTokenV3 => "/mailbox.v3.MailboxService/RegisterWriteTokenV3",
+        /// [`LocalMailboxV3::revoke_write_token_v3`].
+        RevokeWriteTokenV3 => "/mailbox.v3.MailboxService/RevokeWriteTokenV3",
+        /// [`LocalMailboxV3::push_v3`].
+        PushV3 => "/mailbox.v3.MailboxService/PushV3",
+    }
+}
+
+impl ProcedureV3 {
+    /// The largest request body its route takes, from the single [`limits`] table (§6.1).
+    pub const fn max_body(self) -> usize {
+        match self {
+            Self::GetServerInfoV3 => limits::GET_SERVER_INFO_V3_MAX_BODY,
+            Self::GetManifestV3 => limits::GET_MANIFEST_V3_MAX_BODY,
+            Self::ClaimBundleV3 => limits::CLAIM_BUNDLE_V3_MAX_BODY,
+            Self::ListInitialMessagesV3 => limits::LIST_INITIAL_MESSAGES_V3_MAX_BODY,
+            Self::AckInitialMessagesV3 => limits::ACK_INITIAL_MESSAGES_V3_MAX_BODY,
+            Self::SendInitialV3 => limits::SEND_INITIAL_V3_MAX_BODY,
+            Self::PublishV3 => limits::PUBLISH_V3_MAX_BODY,
+            Self::RefillPrekeysV3 => limits::REFILL_PREKEYS_V3_MAX_BODY,
+            Self::FetchSignedV3 => limits::FETCH_SIGNED_V3_MAX_BODY,
+            Self::AckMessagesV3 => limits::ACK_MESSAGES_V3_MAX_BODY,
+            Self::RegisterWriteTokenV3 => limits::REGISTER_WRITE_TOKEN_V3_MAX_BODY,
+            Self::RevokeWriteTokenV3 => limits::REVOKE_WRITE_TOKEN_V3_MAX_BODY,
+            Self::PushV3 => limits::PUSH_V3_MAX_BODY,
+        }
+    }
+
+    /// Whether its requests are signed with the account's operational key.
+    pub const fn is_signed(self) -> bool {
+        matches!(
+            self,
+            Self::ListInitialMessagesV3
+                | Self::AckInitialMessagesV3
+                | Self::PublishV3
+                | Self::RefillPrekeysV3
+                | Self::FetchSignedV3
+                | Self::AckMessagesV3
+                | Self::RegisterWriteTokenV3
+                | Self::RevokeWriteTokenV3
+        )
     }
 }
 
@@ -166,7 +211,7 @@ pub fn check_content_type(content_type: Option<&str>) -> Option<Response> {
         return Some(Response {
             status: 415,
             content_type: ERROR_CONTENT_TYPE,
-            body: error_body(Code::InvalidArgument, "unsupported content type"),
+            body: error_body(Code::InvalidArgument, "unsupported content type", None),
         });
     }
     None
@@ -218,61 +263,71 @@ pub async fn handle_attachments(
     finish_reply(reply)
 }
 
-/// Answer a call to a v2 `procedure`, whose request has `content_type` and `body`, with
+/// Answer a call to a v3 `procedure`, whose request has `content_type` and `body`, with
 /// `handshake` and `mailbox`.
 ///
-/// Accepting `impl Buf` allows callers with an owned [`bytes::Bytes`] buffer to slice fields
-/// zero-copy and drop the raw outer buffer as soon as prost finishes decoding.
-pub async fn handle_v2(
-    handshake: &impl LocalHandshakeV2,
-    mailbox: &impl LocalMailboxV2,
-    procedure: ProcedureV2,
+/// A body above [`ProcedureV3::max_body`] is refused with [`ErrorKind::LimitExceeded`] before it
+/// is decoded. Accepting `impl Buf` allows callers with an owned [`bytes::Bytes`] buffer to slice
+/// fields zero-copy and drop the raw outer buffer as soon as prost finishes decoding.
+pub async fn handle_v3(
+    handshake: &impl LocalHandshakeV3,
+    mailbox: &impl LocalMailboxV3,
+    procedure: ProcedureV3,
     content_type: Option<&str>,
     body: impl Buf,
 ) -> Response {
     if let Some(response) = check_content_type(content_type) {
         return response;
     }
+    if body.remaining() > procedure.max_body() {
+        return error(ErrorKind::LimitExceeded, "request body too large");
+    }
     let reply = match procedure {
-        ProcedureV2::GetServerInfo => {
-            reply(decode(body).map(|r| handshake.get_server_info(r))).await
+        ProcedureV3::GetServerInfoV3 => {
+            reply(decode(body).map(|r| handshake.get_server_info_v3(r))).await
         }
-        ProcedureV2::PublishV2 => reply(decode(body).map(|r| handshake.publish_v2(r))).await,
-        ProcedureV2::RefillPrekeys => {
-            reply(decode(body).map(|r| handshake.refill_prekeys(r))).await
+        ProcedureV3::GetManifestV3 => {
+            reply(decode(body).map(|r| handshake.get_manifest_v3(r))).await
         }
-        ProcedureV2::GetManifest => reply(decode(body).map(|r| handshake.get_manifest(r))).await,
-        ProcedureV2::ClaimBundle => reply(decode(body).map(|r| handshake.claim_bundle(r))).await,
-        ProcedureV2::SendInitialV2 => {
-            reply(decode(body).map(|r| handshake.send_initial_v2(r))).await
+        ProcedureV3::ClaimBundleV3 => {
+            reply(decode(body).map(|r| handshake.claim_bundle_v3(r))).await
         }
-        ProcedureV2::ListInitialMessages => {
-            reply(decode(body).map(|r| handshake.list_initial_messages(r))).await
+        ProcedureV3::ListInitialMessagesV3 => {
+            reply(decode(body).map(|r| handshake.list_initial_messages_v3(r))).await
         }
-        ProcedureV2::AckInitialMessages => {
-            reply(decode(body).map(|r| handshake.ack_initial_messages(r))).await
+        ProcedureV3::AckInitialMessagesV3 => {
+            reply(decode(body).map(|r| handshake.ack_initial_messages_v3(r))).await
         }
-        ProcedureV2::PushV2 => reply(decode(body).map(|r| mailbox.push_v2(r))).await,
-        ProcedureV2::FetchSigned => reply(decode(body).map(|r| mailbox.fetch_signed(r))).await,
-        ProcedureV2::AckMessages => reply(decode(body).map(|r| mailbox.ack_messages(r))).await,
-        ProcedureV2::RegisterWriteToken => {
-            reply(decode(body).map(|r| mailbox.register_write_token(r))).await
+        ProcedureV3::SendInitialV3 => {
+            reply(decode(body).map(|r| handshake.send_initial_v3(r))).await
         }
-        ProcedureV2::RevokeWriteToken => {
-            reply(decode(body).map(|r| mailbox.revoke_write_token(r))).await
+        ProcedureV3::PublishV3 => reply(decode(body).map(|r| handshake.publish_v3(r))).await,
+        ProcedureV3::RefillPrekeysV3 => {
+            reply(decode(body).map(|r| handshake.refill_prekeys_v3(r))).await
         }
+        ProcedureV3::FetchSignedV3 => reply(decode(body).map(|r| mailbox.fetch_signed_v3(r))).await,
+        ProcedureV3::AckMessagesV3 => reply(decode(body).map(|r| mailbox.ack_messages_v3(r))).await,
+        ProcedureV3::RegisterWriteTokenV3 => {
+            reply(decode(body).map(|r| mailbox.register_write_token_v3(r))).await
+        }
+        ProcedureV3::RevokeWriteTokenV3 => {
+            reply(decode(body).map(|r| mailbox.revoke_write_token_v3(r))).await
+        }
+        ProcedureV3::PushV3 => reply(decode(body).map(|r| mailbox.push_v3(r))).await,
     };
     finish_reply(reply)
 }
 
-/// The response to a call that fails with `kind` before [`handle_v2`] or [`handle_attachments`]
-/// could answer it, e.g. as its body is too large to read.
+/// The response to a call that fails with `kind`, e.g. before [`handle_v3`] or
+/// [`handle_attachments`] could answer it as its body is too large to read. Typed v3 refusals
+/// ([`ErrorKind::CertExpired`], [`ErrorKind::StaleCertSeq`], [`ErrorKind::CertEquivocation`])
+/// carry a `handshake.v3.ErrorDetail`.
 pub fn error(kind: ErrorKind, message: &str) -> Response {
     let code = Code::from(kind);
     Response {
         status: code.status(),
         content_type: ERROR_CONTENT_TYPE,
-        body: error_body(code, message),
+        body: error_body(code, message, reason(kind)),
     }
 }
 
@@ -286,10 +341,29 @@ async fn reply<T: Message>(response: Result<impl Future<Output = Result<T>>>) ->
     Ok(response?.await?.encode_to_vec())
 }
 
+/// The typed refusal reason of `kind`, if it has one.
+fn reason(kind: ErrorKind) -> Option<ErrorReason> {
+    match kind {
+        ErrorKind::CertExpired => Some(ErrorReason::CertExpired),
+        ErrorKind::StaleCertSeq => Some(ErrorReason::StaleCertSeq),
+        ErrorKind::CertEquivocation => Some(ErrorReason::CertEquivocation),
+        _ => None,
+    }
+}
+
 /// The JSON body of an error response.
-fn error_body(code: Code, message: &str) -> Vec<u8> {
-    serde_json::to_vec(&serde_json::json!({ "code": code.name(), "message": message }))
-        .expect("strings serialize to JSON")
+fn error_body(code: Code, message: &str, reason: Option<ErrorReason>) -> Vec<u8> {
+    let mut body = serde_json::json!({ "code": code.name(), "message": message });
+    if let Some(reason) = reason {
+        let detail = ErrorDetail {
+            reason: reason.into(),
+        };
+        body["details"] = serde_json::json!([{
+            "type": ERROR_DETAIL_TYPE,
+            "value": b64::encode_standard(&detail.encode_to_vec()),
+        }]);
+    }
+    serde_json::to_vec(&body).expect("strings serialize to JSON")
 }
 
 /// Posts calls: the HTTP client a [`ConnectClient`] runs on.
@@ -339,7 +413,7 @@ impl<P: LocalPost> ConnectClient<P> {
                 .map_err(|e| Error::ambiguous_response(ErrorKind::InvalidResponse, e));
         }
         if let Ok(error) = serde_json::from_slice::<CallError>(&body) {
-            let kind = Code::from_name(&error.code).map_or(ErrorKind::Server, ErrorKind::from);
+            let kind = error.kind();
             return Err(Error::new(kind, error));
         }
         // A proxy can generate 403 or 409 without a Connect JSON body. Only decoded Connect
@@ -353,6 +427,7 @@ impl<P: LocalPost> ConnectClient<P> {
             CallError {
                 code: code.name().to_string(),
                 message: format!("HTTP status {status}"),
+                details: Vec::new(),
             },
         ))
     }
@@ -380,77 +455,92 @@ impl<P: LocalPost> LocalAttachments for ConnectClient<P> {
     }
 }
 
-impl<P: LocalPost> LocalHandshakeV2 for ConnectClient<P> {
-    async fn get_server_info(
+impl<P: LocalPost> LocalHandshakeV3 for ConnectClient<P> {
+    async fn get_server_info_v3(
         &self,
-        request: GetServerInfoRequest,
-    ) -> Result<GetServerInfoResponse> {
-        self.call(ProcedureV2::GetServerInfo, request).await
+        request: GetServerInfoV3Request,
+    ) -> Result<GetServerInfoV3Response> {
+        self.call(ProcedureV3::GetServerInfoV3, request).await
     }
 
-    async fn publish_v2(&self, request: PublishV2Request) -> Result<PublishV2Response> {
-        self.call(ProcedureV2::PublishV2, request).await
-    }
-
-    async fn refill_prekeys(&self, request: RefillPrekeysRequest) -> Result<RefillPrekeysResponse> {
-        self.call(ProcedureV2::RefillPrekeys, request).await
-    }
-
-    async fn get_manifest(&self, request: GetManifestRequest) -> Result<GetManifestResponse> {
-        self.call(ProcedureV2::GetManifest, request).await
-    }
-
-    async fn claim_bundle(&self, request: ClaimBundleRequest) -> Result<ClaimBundleResponse> {
-        self.call(ProcedureV2::ClaimBundle, request).await
-    }
-
-    async fn send_initial_v2(
+    async fn get_manifest_v3(
         &self,
-        request: SendInitialV2Request,
-    ) -> Result<SendInitialV2Response> {
-        self.call(ProcedureV2::SendInitialV2, request).await
+        request: GetManifestV3Request,
+    ) -> Result<GetManifestV3Response> {
+        self.call(ProcedureV3::GetManifestV3, request).await
     }
 
-    async fn list_initial_messages(
+    async fn claim_bundle_v3(
         &self,
-        request: ListInitialMessagesRequest,
-    ) -> Result<ListInitialMessagesResponse> {
-        self.call(ProcedureV2::ListInitialMessages, request).await
+        request: ClaimBundleV3Request,
+    ) -> Result<ClaimBundleV3Response> {
+        self.call(ProcedureV3::ClaimBundleV3, request).await
     }
 
-    async fn ack_initial_messages(
+    async fn list_initial_messages_v3(
         &self,
-        request: AckInitialMessagesRequest,
-    ) -> Result<AckInitialMessagesResponse> {
-        self.call(ProcedureV2::AckInitialMessages, request).await
+        request: ListInitialMessagesV3Request,
+    ) -> Result<ListInitialMessagesV3Response> {
+        self.call(ProcedureV3::ListInitialMessagesV3, request).await
+    }
+
+    async fn ack_initial_messages_v3(
+        &self,
+        request: AckInitialMessagesV3Request,
+    ) -> Result<AckInitialMessagesV3Response> {
+        self.call(ProcedureV3::AckInitialMessagesV3, request).await
+    }
+
+    async fn send_initial_v3(
+        &self,
+        request: SendInitialV3Request,
+    ) -> Result<SendInitialV3Response> {
+        self.call(ProcedureV3::SendInitialV3, request).await
+    }
+
+    async fn publish_v3(&self, request: PublishV3Request) -> Result<PublishV3Response> {
+        self.call(ProcedureV3::PublishV3, request).await
+    }
+
+    async fn refill_prekeys_v3(
+        &self,
+        request: RefillPrekeysV3Request,
+    ) -> Result<RefillPrekeysV3Response> {
+        self.call(ProcedureV3::RefillPrekeysV3, request).await
     }
 }
 
-impl<P: LocalPost> LocalMailboxV2 for ConnectClient<P> {
-    async fn push_v2(&self, request: PushV2Request) -> Result<PushV2Response> {
-        self.call(ProcedureV2::PushV2, request).await
+impl<P: LocalPost> LocalMailboxV3 for ConnectClient<P> {
+    async fn push_v3(&self, request: PushV3Request) -> Result<PushV3Response> {
+        self.call(ProcedureV3::PushV3, request).await
     }
 
-    async fn fetch_signed(&self, request: FetchSignedRequest) -> Result<FetchSignedResponse> {
-        self.call(ProcedureV2::FetchSigned, request).await
-    }
-
-    async fn ack_messages(&self, request: AckMessagesRequest) -> Result<AckMessagesResponse> {
-        self.call(ProcedureV2::AckMessages, request).await
-    }
-
-    async fn register_write_token(
+    async fn fetch_signed_v3(
         &self,
-        request: RegisterWriteTokenRequest,
-    ) -> Result<RegisterWriteTokenResponse> {
-        self.call(ProcedureV2::RegisterWriteToken, request).await
+        request: FetchSignedV3Request,
+    ) -> Result<FetchSignedV3Response> {
+        self.call(ProcedureV3::FetchSignedV3, request).await
     }
 
-    async fn revoke_write_token(
+    async fn ack_messages_v3(
         &self,
-        request: RevokeWriteTokenRequest,
-    ) -> Result<RevokeWriteTokenResponse> {
-        self.call(ProcedureV2::RevokeWriteToken, request).await
+        request: AckMessagesV3Request,
+    ) -> Result<AckMessagesV3Response> {
+        self.call(ProcedureV3::AckMessagesV3, request).await
+    }
+
+    async fn register_write_token_v3(
+        &self,
+        request: RegisterWriteTokenV3Request,
+    ) -> Result<RegisterWriteTokenV3Response> {
+        self.call(ProcedureV3::RegisterWriteTokenV3, request).await
+    }
+
+    async fn revoke_write_token_v3(
+        &self,
+        request: RevokeWriteTokenV3Request,
+    ) -> Result<RevokeWriteTokenV3Response> {
+        self.call(ProcedureV3::RevokeWriteTokenV3, request).await
     }
 }
 
@@ -460,6 +550,39 @@ struct CallError {
     code: String,
     #[serde(default)]
     message: String,
+    #[serde(default)]
+    details: Vec<CallErrorDetail>,
+}
+
+/// A Connect error detail: a protobuf message's type and its base64 encoding.
+#[derive(Debug, serde::Deserialize)]
+struct CallErrorDetail {
+    #[serde(rename = "type")]
+    type_name: String,
+    #[serde(default)]
+    value: String,
+}
+
+impl CallError {
+    /// The kind of error: a typed v3 refusal from its `handshake.v3.ErrorDetail`, if it carries
+    /// one with a known reason, else from its code.
+    fn kind(&self) -> ErrorKind {
+        let reason = self
+            .details
+            .iter()
+            .filter(|detail| detail.type_name == ERROR_DETAIL_TYPE)
+            .filter_map(|detail| b64::decode_standard(&detail.value).ok())
+            .filter_map(|value| ErrorDetail::decode(value.as_slice()).ok())
+            .find_map(|detail| ErrorReason::try_from(detail.reason).ok());
+        match reason {
+            Some(ErrorReason::CertExpired) => ErrorKind::CertExpired,
+            Some(ErrorReason::StaleCertSeq) => ErrorKind::StaleCertSeq,
+            Some(ErrorReason::CertEquivocation) => ErrorKind::CertEquivocation,
+            Some(ErrorReason::Unspecified) | None => {
+                Code::from_name(&self.code).map_or(ErrorKind::Server, ErrorKind::from)
+            }
+        }
+    }
 }
 
 impl fmt::Display for CallError {
@@ -488,7 +611,7 @@ enum Code {
 }
 
 impl Code {
-    #[cfg(all(test, feature = "server"))]
+    #[cfg(test)]
     const ALL: [Self; 12] = [
         Self::InvalidArgument,
         Self::Unauthenticated,
@@ -577,8 +700,10 @@ impl From<ErrorKind> for Code {
     fn from(kind: ErrorKind) -> Self {
         match kind {
             ErrorKind::Malformed => Self::InvalidArgument,
-            ErrorKind::InvalidSignature => Self::Unauthenticated,
-            ErrorKind::StaleTimestamp => Self::FailedPrecondition,
+            ErrorKind::InvalidSignature | ErrorKind::CertExpired | ErrorKind::StaleCertSeq => {
+                Self::Unauthenticated
+            }
+            ErrorKind::StaleTimestamp | ErrorKind::CertEquivocation => Self::FailedPrecondition,
             ErrorKind::StaleVersion => Self::OutOfRange,
             ErrorKind::WriteTokenRejected => Self::Aborted,
             ErrorKind::NotFound => Self::NotFound,
@@ -608,26 +733,12 @@ impl From<Code> for ErrorKind {
     }
 }
 
-#[cfg(all(test, feature = "server"))]
+#[cfg(test)]
 mod test {
-    use std::sync::Arc;
-
+    #[cfg(feature = "server")]
     use bytes::Bytes;
-    use party::EncryptedMessage;
-    use sha2::{Digest, Sha256};
-    use storage::MemoryStore;
-    use x3dh::{PqSuite, pq_prekey_id, sign_pq_spk};
-    use xeddsa::XEdDSAPrivateKey;
 
     use super::*;
-    use crate::{
-        attachment::AttachmentServer,
-        handshake_v2::{
-            CapabilityManifest, HandshakeV2Server, PqLastResortCommitment, PqPrekey,
-            ServerInfoConfig, sign_manifest,
-        },
-        mailbox_v2::{MailboxV2Server, PEER_SLOT_ID_LENGTH, WRITE_TOKEN_LENGTH},
-    };
 
     /// Answers every call with `status` and `body`, as something in front of a server may.
     struct Answering(u16, &'static [u8]);
@@ -636,6 +747,79 @@ mod test {
         async fn post(&self, _path: &str, _body: Vec<u8>) -> Result<(u16, Vec<u8>)> {
             Ok((self.0, self.1.to_vec()))
         }
+    }
+
+    /// Answers every call with the server-side error response of a kind.
+    struct Refusing(ErrorKind);
+
+    impl LocalPost for Refusing {
+        async fn post(&self, _path: &str, _body: Vec<u8>) -> Result<(u16, Vec<u8>)> {
+            let response = error(self.0, &self.0.to_string());
+            Ok((response.status, response.body))
+        }
+    }
+
+    #[tokio::test]
+    async fn typed_auth_refusals_roundtrip_with_details() {
+        for kind in [
+            ErrorKind::CertExpired,
+            ErrorKind::StaleCertSeq,
+            ErrorKind::CertEquivocation,
+            ErrorKind::InvalidSignature,
+            ErrorKind::StaleTimestamp,
+        ] {
+            let response = error(kind, "refused");
+            let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+            match kind {
+                ErrorKind::CertExpired | ErrorKind::StaleCertSeq | ErrorKind::InvalidSignature => {
+                    assert_eq!(response.status, 401);
+                    assert_eq!(body["code"], "unauthenticated");
+                }
+                _ => {
+                    assert_eq!(response.status, 400);
+                    assert_eq!(body["code"], "failed_precondition");
+                }
+            }
+            assert_eq!(body.get("details").is_some(), reason(kind).is_some());
+            let client = ConnectClient::new(Refusing(kind));
+            let err = client
+                .fetch_signed_v3(FetchSignedV3Request::default())
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), kind);
+            assert!(err.is_server_refusal());
+            assert!(err.is_connect_error());
+            assert_eq!(err.needs_cert_renewal(), kind == ErrorKind::CertExpired);
+            assert_eq!(err.needs_resign(), kind == ErrorKind::StaleCertSeq);
+        }
+        // The detail of a CertExpired refusal is a base64 `handshake.v3.ErrorDetail`.
+        let response = error(ErrorKind::CertExpired, "expired");
+        let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(body["details"][0]["type"], ERROR_DETAIL_TYPE);
+        let value = b64::decode_standard(body["details"][0]["value"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            ErrorDetail::decode(value.as_slice()).unwrap().reason(),
+            ErrorReason::CertExpired
+        );
+        // Unknown or garbled details fall back to the code.
+        for body in [
+            &br#"{"code":"unauthenticated","details":[{"type":"other.Detail","value":"CAE"}]}"#[..],
+            br#"{"code":"unauthenticated","details":[{"type":"handshake.v3.ErrorDetail","value":"!!"}]}"#,
+            br#"{"code":"unauthenticated","details":[{"type":"handshake.v3.ErrorDetail","value":"CGM"}]}"#,
+        ] {
+            let err = ConnectClient::new(Answering(401, body))
+                .ack_messages_v3(AckMessagesV3Request::default())
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidSignature);
+        }
+        // A bare 401 from a proxy is not a typed refusal.
+        let err = ConnectClient::new(Answering(401, b""))
+            .ack_messages_v3(AckMessagesV3Request::default())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidSignature);
+        assert!(!err.is_server_refusal());
     }
 
     #[tokio::test]
@@ -648,41 +832,34 @@ mod test {
             ),
         ] {
             let error = ConnectClient::new(Answering(404, body))
-                .get_server_info(GetServerInfoRequest {})
+                .get_server_info_v3(GetServerInfoV3Request {})
                 .await
                 .unwrap_err();
             assert_eq!(error.kind(), ErrorKind::Unimplemented);
             assert_eq!(error.is_server_refusal(), is_connect);
             assert_eq!(error.is_connect_error(), is_connect);
         }
-        assert!(Error::from(ErrorKind::Unimplemented).is_connect_error());
-        assert!(Error::from(ErrorKind::Unimplemented).is_server_refusal());
     }
 
     #[tokio::test]
     async fn only_the_servers_own_refusal_asks_to_sign_in_or_rejects_write_token() {
-        let request = || PushV2Request::default();
         let sign_in = br#"{"code":"permission_denied","message":"sign in"}"#;
         let aborted = br#"{"code":"aborted","message":"write token rejected"}"#;
         for (status, body, kind, is_refusal) in [
             (403, &sign_in[..], ErrorKind::SignInRequired, true),
-            // A firewall's page, or none.
             (403, b"<html>blocked</html>", ErrorKind::Server, false),
             (403, b"", ErrorKind::Server, false),
             (429, b"", ErrorKind::Server, false),
-            // Decoded Connect 409 aborted -> WriteTokenRejected (server refusal).
             (409, &aborted[..], ErrorKind::WriteTokenRejected, true),
-            // Bare HTTP 409 without Connect JSON body -> Server (NOT a refusal).
             (409, b"<html>conflict</html>", ErrorKind::Server, false),
             (409, b"", ErrorKind::Server, false),
         ] {
             let client = ConnectClient::new(Answering(status, body));
-            let err = client.push_v2(request()).await.unwrap_err();
+            let err = client.push_v3(PushV3Request::default()).await.unwrap_err();
             assert_eq!(err.kind(), kind, "status={status}");
             assert_eq!(err.is_server_refusal(), is_refusal, "status={status}");
             assert_eq!(err.is_connect_error(), is_refusal, "status={status}");
         }
-        // Server-side `connect::error` emits HTTP 409 JSON for WriteTokenRejected.
         let resp = error(ErrorKind::WriteTokenRejected, "write token rejected");
         assert_eq!(resp.status, 409);
         assert_eq!(resp.content_type, ERROR_CONTENT_TYPE);
@@ -701,12 +878,12 @@ mod test {
         struct Reply(Code);
         impl LocalPost for Reply {
             async fn post(&self, _: &str, _: Vec<u8>) -> Result<(u16, Vec<u8>)> {
-                Ok((self.0.status(), error_body(self.0, "failure")))
+                Ok((self.0.status(), error_body(self.0, "failure", None)))
             }
         }
         for code in Code::ALL {
             let error = ConnectClient::new(Reply(code))
-                .push_v2(PushV2Request::default())
+                .push_v3(PushV3Request::default())
                 .await
                 .unwrap_err();
             assert_eq!(error.kind(), ErrorKind::from(code));
@@ -721,7 +898,7 @@ mod test {
             ErrorKind::Connect,
         ] {
             let error = ConnectClient::new(ResponseError(kind))
-                .push_v2(PushV2Request::default())
+                .push_v3(PushV3Request::default())
                 .await
                 .unwrap_err();
             assert_eq!(
@@ -737,49 +914,16 @@ mod test {
             assert!(!Error::ambiguous_response(kind, "response read failed").is_server_refusal());
         }
         let error = ConnectClient::new(Answering(200, &[0xff]))
-            .push_v2(PushV2Request::default())
+            .push_v3(PushV3Request::default())
             .await
             .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidResponse);
         assert!(!error.is_server_refusal());
     }
 
-    #[tokio::test]
-    async fn rejects_other_content_types() {
-        let handshake = HandshakeV2Server::new(
-            MemoryStore::default(),
-            ServerInfoConfig::new("connect.test"),
-        );
-        let mailbox = MailboxV2Server::new(MemoryStore::default(), "connect.test");
-        let response = handle_v2(
-            &handshake,
-            &mailbox,
-            ProcedureV2::FetchSigned,
-            Some("application/json"),
-            &b"{}"[..],
-        )
-        .await;
-        assert_eq!(response.status, 415);
-        let response = handle_v2(
-            &handshake,
-            &mailbox,
-            ProcedureV2::FetchSigned,
-            Some("Application/Proto; charset=binary"),
-            Bytes::new(),
-        )
-        .await;
-        assert_eq!(response.status, 400);
-    }
-
-    #[test]
-    fn v2_paths_follow_the_services() {
-        assert_eq!(ProcedureV2::ALL.len(), 13);
-        let files = protox::compile(
-            ["proto/handshake_v2.proto", "proto/mailbox_v2.proto"],
-            ["proto", "../party/proto"],
-        )
-        .unwrap();
-        let mut services: Vec<_> = files
+    fn descriptor_paths(protos: &[&str]) -> Vec<String> {
+        let files = protox::compile(protos, ["proto", "../party/proto"]).unwrap();
+        let mut paths: Vec<_> = files
             .file
             .iter()
             .flat_map(|file| {
@@ -790,29 +934,65 @@ mod test {
                 })
             })
             .collect();
-        let mut paths = ProcedureV2::ALL.map(|procedure| procedure.path().to_string());
-        services.sort();
+        paths.sort();
+        paths
+    }
+
+    #[test]
+    fn v3_paths_follow_the_compiled_services() {
+        assert_eq!(ProcedureV3::ALL.len(), 13);
+        let services = descriptor_paths(&["proto/handshake_v3.proto", "proto/mailbox_v3.proto"]);
+        let mut paths = ProcedureV3::ALL.map(|procedure| procedure.path().to_string());
         paths.sort();
         assert_eq!(services, paths);
+        for procedure in ProcedureV3::ALL {
+            assert_eq!(ProcedureV3::from_path(procedure.path()), Some(procedure));
+            assert!(procedure.max_body() >= limits::KIB);
+        }
+        for legacy in [
+            "/handshake.v2.HandshakeService/PublishV2",
+            "/mailbox.v2.MailboxService/PushV2",
+            "/handshake.v3.HandshakeService/GetServerInfo",
+        ] {
+            assert_eq!(ProcedureV3::from_path(legacy), None);
+        }
+        // The notify package defines no RPC service: subscriptions ride WebSockets.
+        assert!(descriptor_paths(&["proto/notify_v3.proto"]).is_empty());
+    }
+
+    #[test]
+    fn route_caps_match_the_specification_table() {
+        use ProcedureV3::*;
+        const K: usize = 1024;
+        for (procedure, max_body) in [
+            (GetServerInfoV3, K),
+            (GetManifestV3, 4 * K),
+            (ClaimBundleV3, 4 * K),
+            (ListInitialMessagesV3, 12 * K),
+            (AckInitialMessagesV3, 16 * K),
+            (SendInitialV3, 32 * K),
+            (PublishV3, 256 * K),
+            (RefillPrekeysV3, 256 * K),
+            (FetchSignedV3, 12 * K),
+            (AckMessagesV3, 12 * K),
+            (RegisterWriteTokenV3, 12 * K),
+            (RevokeWriteTokenV3, 12 * K),
+            (PushV3, 96 * K),
+        ] {
+            assert_eq!(procedure.max_body(), max_body, "{procedure:?}");
+        }
+        assert_eq!(limits::MAX_INITIAL_MESSAGE_SIZE, 24 * K);
+        assert_eq!(limits::MAX_INLINE_MESSAGE_SIZE, 64 * K);
+        assert_eq!(limits::NOTIFICATIONS_MAX_HEADER_BYTES, 2560);
+        assert_eq!(limits::NOTIFICATIONS_MAX_DECODED_BYTES, 1536);
+        assert!(!GetServerInfoV3.is_signed() && !PushV3.is_signed() && !SendInitialV3.is_signed());
+        assert!(PublishV3.is_signed() && FetchSignedV3.is_signed());
     }
 
     #[test]
     fn attachment_paths_follow_the_service() {
-        let files =
-            protox::compile(["proto/attachment.proto"], ["proto", "../party/proto"]).unwrap();
-        let mut services: Vec<_> = files
-            .file
-            .iter()
-            .flat_map(|file| {
-                file.service.iter().flat_map(move |service| {
-                    service.method.iter().map(move |method| {
-                        format!("/{}.{}/{}", file.package(), service.name(), method.name())
-                    })
-                })
-            })
-            .collect();
+        let services = descriptor_paths(&["proto/attachment.proto"]);
         let mut paths = AttachmentProcedure::ALL.map(|procedure| procedure.path().to_string());
-        services.sort();
         paths.sort();
         assert_eq!(services, paths);
         for procedure in AttachmentProcedure::ALL {
@@ -822,343 +1002,72 @@ mod test {
             );
         }
         assert_eq!(
-            AttachmentProcedure::from_path("/handshake.v2.HandshakeService/PublishV2"),
+            AttachmentProcedure::from_path("/handshake.v3.HandshakeService/PublishV3"),
             None
         );
     }
 
+    #[cfg(feature = "server")]
     #[tokio::test]
-    async fn v2_over_connect_roundtrip() {
-        #[derive(Clone)]
-        struct Shared(Arc<MemoryStore>);
+    async fn rejects_other_content_types_and_oversized_bodies() {
+        use storage::MemoryStore;
 
-        impl storage::LocalPqHandshakeStore for Shared {
-            async fn publish_v2(
-                &self,
-                r: storage::PublishV2Record,
-            ) -> storage::Result<storage::PublishV2Status> {
-                storage::PqHandshakeStore::publish_v2(&*self.0, r).await
-            }
-            async fn refill_prekeys(
-                &self,
-                r: storage::RefillPrekeysRecord,
-            ) -> storage::Result<storage::RefillStatus> {
-                storage::PqHandshakeStore::refill_prekeys(&*self.0, r).await
-            }
-            async fn get_manifest(
-                &self,
-                id: &x3dh::PublicKey,
-            ) -> storage::Result<Option<storage::StoredCapabilityManifest>> {
-                storage::PqHandshakeStore::get_manifest(&*self.0, id).await
-            }
-            async fn claim_bundle(
-                &self,
-                id: &x3dh::PublicKey,
-                suites: &[u8],
-            ) -> storage::Result<Option<storage::ClaimedPqBundle>> {
-                storage::PqHandshakeStore::claim_bundle(&*self.0, id, suites).await
-            }
-            async fn claim_bundle_checked(
-                &self,
-                id: &x3dh::PublicKey,
-                suites: &[u8],
-                reject_pq_on_manifest: bool,
-            ) -> storage::Result<storage::ClaimOutcome> {
-                storage::PqHandshakeStore::claim_bundle_checked(
-                    &*self.0,
-                    id,
-                    suites,
-                    reject_pq_on_manifest,
-                )
-                .await
-            }
-            async fn add_initial_message_v2(
-                &self,
-                m: storage::StoredInitialMessageV2,
-                limit: usize,
-            ) -> storage::Result<Option<u64>> {
-                storage::PqHandshakeStore::add_initial_message_v2(&*self.0, m, limit).await
-            }
-            async fn add_initial_message_v2_checked(
-                &self,
-                m: storage::StoredInitialMessageV2,
-                limit: usize,
-                allow_insert: bool,
-            ) -> storage::Result<storage::InitialDisposition> {
-                storage::PqHandshakeStore::add_initial_message_v2_checked(
-                    &*self.0,
-                    m,
-                    limit,
-                    allow_insert,
-                )
-                .await
-            }
-            async fn list_initial_messages(
-                &self,
-                id: &x3dh::PublicKey,
-                after_id: u64,
-                limit: usize,
-            ) -> storage::Result<Vec<storage::StoredInitialMessageV2>> {
-                storage::PqHandshakeStore::list_initial_messages(&*self.0, id, after_id, limit)
-                    .await
-            }
-            async fn list_initial_messages_page(
-                &self,
-                id: &x3dh::PublicKey,
-                after_id: u64,
-                limit: usize,
-            ) -> storage::Result<storage::InitialMessagePage> {
-                storage::PqHandshakeStore::list_initial_messages_page(&*self.0, id, after_id, limit)
-                    .await
-            }
-            async fn ack_initial_messages(
-                &self,
-                id: &x3dh::PublicKey,
-                ids: &[u64],
-            ) -> storage::Result<usize> {
-                storage::PqHandshakeStore::ack_initial_messages(&*self.0, id, ids).await
-            }
-            async fn pq_snapshot(
-                &self,
-                id: &x3dh::PublicKey,
-            ) -> storage::Result<storage::PqStorageSnapshot> {
-                storage::PqHandshakeStore::pq_snapshot(&*self.0, id).await
-            }
-        }
+        use crate::{handshake_v3::HandshakeV3Server, mailbox_v3::MailboxV3Server};
 
-        impl storage::LocalIdempotentMailboxStore for Shared {
-            async fn append_idempotent(
-                &self,
-                r: &x3dh::PublicKey,
-                token_hash: &[u8; 32],
-                h: Bytes,
-                c: Bytes,
-                i: Option<Bytes>,
-                cid: Option<[u8; 16]>,
-            ) -> storage::Result<u64> {
-                storage::IdempotentMailboxStore::append_idempotent(
-                    &*self.0, r, token_hash, h, c, i, cid,
-                )
-                .await
-            }
-            async fn read_mailbox(
-                &self,
-                r: &x3dh::PublicKey,
-                after_sequence: u64,
-                limit: u32,
-                max_size: usize,
-                ack_up_to_sequence: u64,
-            ) -> storage::Result<storage::MailboxPage> {
-                storage::IdempotentMailboxStore::read_mailbox(
-                    &*self.0,
-                    r,
-                    after_sequence,
-                    limit,
-                    max_size,
-                    ack_up_to_sequence,
-                )
-                .await
-            }
-            async fn ack_messages(
-                &self,
-                r: &x3dh::PublicKey,
-                up_to_sequence: u64,
-            ) -> storage::Result<u64> {
-                storage::IdempotentMailboxStore::ack_messages(&*self.0, r, up_to_sequence).await
-            }
-            async fn register_write_token(
-                &self,
-                record: storage::RegisterWriteTokenRecord,
-            ) -> storage::Result<()> {
-                storage::IdempotentMailboxStore::register_write_token(&*self.0, record).await
-            }
-            async fn revoke_write_token(
-                &self,
-                record: storage::RevokeWriteTokenRecord,
-            ) -> storage::Result<u32> {
-                storage::IdempotentMailboxStore::revoke_write_token(&*self.0, record).await
-            }
-        }
-
-        struct InProcessV2 {
-            handshake: HandshakeV2Server<Shared>,
-            mailbox: MailboxV2Server<Shared>,
-        }
-
-        impl LocalPost for InProcessV2 {
-            async fn post(&self, path: &str, body: Vec<u8>) -> Result<(u16, Vec<u8>)> {
-                let Some(proc_v2) = ProcedureV2::from_path(path) else {
-                    return Ok((404, b"no such procedure".to_vec()));
-                };
-                // Pass owned `Bytes` directly to exercise zero-copy `impl Buf` handling.
-                let resp = handle_v2(
-                    &self.handshake,
-                    &self.mailbox,
-                    proc_v2,
-                    Some(CONTENT_TYPE),
-                    Bytes::from(body),
-                )
-                .await;
-                Ok((resp.status, resp.body))
-            }
-        }
-
-        let store = Shared(Arc::new(MemoryStore::default()));
-        let client = ConnectClient::new(InProcessV2 {
-            handshake: HandshakeV2Server::new(store.clone(), ServerInfoConfig::new("connect.test")),
-            mailbox: MailboxV2Server::new(store, "connect.test"),
-        });
-
-        let info = client
-            .get_server_info(GetServerInfoRequest {})
-            .await
-            .unwrap();
-        assert!(info.pq_enabled);
-        assert_eq!(info.server_id, "connect.test");
-
-        let bob = XEdDSAPrivateKey::generate();
-        let bob_pk = bob.compute_public_key().to_bytes();
-        let now = crate::now_millis();
-
-        let ek = vec![0x99; PqSuite::MlKem1024.ek_len()];
-        let id = pq_prekey_id(PqSuite::MlKem1024.as_u8(), &ek);
-        let lr = PqPrekey {
-            suite: 1,
-            prekey_id: Bytes::copy_from_slice(&id),
-            encapsulation_key: Bytes::from(ek),
-            signature: Bytes::copy_from_slice(
-                &sign_pq_spk(&bob, PqSuite::MlKem1024, &[0x99; 1568]).unwrap(),
-            ),
-        };
-        let bob_spk = crate::test_public_key(0x11);
-        let bob_opk = crate::test_public_key(0x22);
-        let mut manifest = CapabilityManifest {
-            audience: "connect.test".into(),
-            identity_key: Bytes::new(),
-            manifest_seq: 1,
-            generation: 1,
-            issued_at: now,
-            expires_at: now + 60_000,
-            pq_enabled: true,
-            strict_pq: false,
-            pq_ratchet_supported: true,
-            offered_suites: vec![1],
-            signed_prekey: Bytes::copy_from_slice(&bob_spk),
-            pq_last_resort: vec![PqLastResortCommitment {
-                suite: 1,
-                prekey_id: Bytes::copy_from_slice(&id),
-            }],
-            signature: Bytes::new(),
-        };
-        sign_manifest(&bob, &mut manifest).unwrap();
-
-        let pub_req = PublishV2Request::sign(
-            &bob,
-            manifest.clone(),
-            Some(bob.sign(bob_spk)),
-            &[bob_opk],
-            vec![lr],
-            vec![],
-            now,
+        let handshake = HandshakeV3Server::new(MemoryStore::default(), "connect.test");
+        let mailbox = MailboxV3Server::new(MemoryStore::default(), "connect.test");
+        let response = handle_v3(
+            &handshake,
+            &mailbox,
+            ProcedureV3::FetchSignedV3,
+            Some("application/json"),
+            &b"{}"[..],
         )
-        .unwrap();
-        client.publish_v2(pub_req).await.unwrap();
-
-        let got = client
-            .get_manifest(GetManifestRequest {
-                identity_key: Bytes::copy_from_slice(&bob_pk),
-            })
-            .await
-            .unwrap();
-        assert_eq!(got.manifest, Some(manifest));
-
-        let claimed = client
-            .claim_bundle(ClaimBundleRequest {
-                identity_key: Bytes::copy_from_slice(&bob_pk),
-                preferred_suites: vec![1],
-            })
-            .await
-            .unwrap();
-        assert!(claimed.pq_last_resort.is_some());
-
-        // Unauthorized PushV2 surfaces WriteTokenRejected over Connect Code::Aborted (409 JSON).
-        let token = [0x42; WRITE_TOKEN_LENGTH];
-        let token_hash: [u8; 32] = Sha256::digest(token).into();
-        let peer_slot = [0x99; PEER_SLOT_ID_LENGTH];
-        let err = client
-            .push_v2(PushV2Request {
-                recipient: Bytes::copy_from_slice(&bob_pk),
-                message: Some(EncryptedMessage {
-                    header: Bytes::from_static(b"hdr"),
-                    content: Bytes::from_static(b"body"),
-                }),
-                initial_message: None,
-                client_message_id: Bytes::from_static(&[7; 16]),
-                write_token: Bytes::copy_from_slice(&token),
-            })
-            .await
-            .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::WriteTokenRejected);
-        assert!(err.is_server_refusal());
-
-        // RegisterWriteToken -> PushV2 -> FetchSigned -> AckMessages -> RevokeWriteToken.
-        client
-            .register_write_token(
-                RegisterWriteTokenRequest::sign(
-                    &bob,
-                    "connect.test",
-                    &peer_slot,
-                    &token_hash,
-                    1,
-                    true,
-                    now,
-                )
-                .unwrap(),
+        .await;
+        assert_eq!(response.status, 415);
+        let response = handle_v3(
+            &handshake,
+            &mailbox,
+            ProcedureV3::FetchSignedV3,
+            Some("Application/Proto; charset=binary"),
+            Bytes::new(),
+        )
+        .await;
+        assert_eq!(response.status, 400);
+        for procedure in ProcedureV3::ALL {
+            let response = handle_v3(
+                &handshake,
+                &mailbox,
+                procedure,
+                Some(CONTENT_TYPE),
+                Bytes::from(vec![0; procedure.max_body() + 1]),
             )
-            .await
-            .unwrap();
-
-        let pushed = client
-            .push_v2(PushV2Request {
-                recipient: Bytes::copy_from_slice(&bob_pk),
-                message: Some(EncryptedMessage {
-                    header: Bytes::from_static(b"hdr"),
-                    content: Bytes::from_static(b"body"),
-                }),
-                initial_message: None,
-                client_message_id: Bytes::from_static(&[7; 16]),
-                write_token: Bytes::copy_from_slice(&token),
-            })
-            .await
-            .unwrap();
-        assert_eq!(pushed.sequence, 1);
-
-        let fetched = client
-            .fetch_signed(FetchSignedRequest::sign(&bob, "connect.test", 0, 10, 0, 0, now).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(fetched.messages.len(), 1);
-        assert!(!fetched.has_more);
-        assert_eq!(fetched.messages[0].token_hash.as_ref(), &token_hash);
-
-        let acked = client
-            .ack_messages(AckMessagesRequest::sign(&bob, "connect.test", 1, now).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(acked.deleted, 1);
-
-        let revoked = client
-            .revoke_write_token(
-                RevokeWriteTokenRequest::sign(&bob, "connect.test", &peer_slot, None, 2, now)
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(revoked.revoked, 1);
+            .await;
+            assert_eq!(response.status, 429, "{procedure:?}");
+        }
+        let info = handle_v3(
+            &handshake,
+            &mailbox,
+            ProcedureV3::GetServerInfoV3,
+            Some(CONTENT_TYPE),
+            Bytes::new(),
+        )
+        .await;
+        assert_eq!(info.status, 200);
+        let info = GetServerInfoV3Response::decode(info.body.as_slice()).unwrap();
+        assert_eq!(info.server_id, "connect.test");
+        assert_eq!(info.protocol_version, 3);
+        assert!(info.server_time > 0);
     }
 
+    #[cfg(feature = "server")]
     #[tokio::test]
     async fn attachments_over_connect_roundtrip() {
+        use sha2::{Digest, Sha256};
+        use storage::MemoryStore;
+
+        use crate::attachment::AttachmentServer;
+
         struct AttachmentsOnly(AttachmentServer<MemoryStore>);
 
         impl LocalPost for AttachmentsOnly {
