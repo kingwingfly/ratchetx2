@@ -157,6 +157,23 @@ impl<V: VaultStore> Engine<V> {
                 }
             }
         }
+        // R9-16: Include isolated contacts' fresh undispatched attachment outbox rows too, since
+        // `delete_inner` reserves real `PendingAttachmentDelete` rows for them as well.
+        for iso in &inner.isolated_contacts {
+            for o in &iso.outbox {
+                if !o.awaits_upload
+                    && !o.non_attachment
+                    && !o.dispatched
+                    && !o.protects_completed_blob()
+                    && let Ok(rid) = <[u8; 16]>::try_from(o.attachment_id.as_slice())
+                {
+                    let key = (iso.peer.clone(), iso.conversation_gen, o.history_index, rid);
+                    if !covered_delete_keys.contains(&key) {
+                        reserved_uploads.insert(key);
+                    }
+                }
+            }
+        }
         let reserved_total = active_delete_rows
             .saturating_add(reserved_uploads.len())
             .saturating_add(extra_count)
@@ -186,11 +203,23 @@ impl<V: VaultStore> Engine<V> {
         let Some(staged) = self.uploads.take_staged_allocation(attempt_id) else {
             return Ok((false, None));
         };
-        let collides = self.uploads.is_delete_in_flight(staged.id())
-            || inner
-                .has_relay_upload_id_collision(staged.id())
-                .await
-                .unwrap_or(true);
+        let collides = if self.uploads.is_delete_in_flight(staged.id()) {
+            true
+        } else {
+            // R9-10: Propagate transient vault errors from `has_relay_upload_id_collision`
+            // (preserving the staged allocation for retry) rather than collapsing `Err` to `true`
+            // and silently dropping the staged relay cleanup credentials.
+            match inner.has_relay_upload_id_collision(staged.id()).await {
+                Ok(v) => v,
+                Err(e) => {
+                    if self.is_live(vgen) {
+                        self.uploads
+                            .put_staged_allocation(*attempt_id, peer, staged);
+                    }
+                    return Err(e);
+                }
+            }
+        };
         if !collides {
             let server_now = inner.client.clock().now();
             let staged_exp = staged.expires().unwrap_or_default();
@@ -1832,14 +1861,26 @@ impl<V: VaultStore> Engine<V> {
                 let raw = match read_chunk(&file, index, pending.size).await {
                     Ok(bytes) => bytes,
                     Err(e) => {
+                        if active_guard.is_aborted() || self.uploads.is_cancelling(&attempt_id) {
+                            return Ok(());
+                        }
                         self.uploads.remove_upload_file_if_same(&attempt_id, &file);
                         self.uploads.clear_paused_for_sign_in(&attempt_id);
-                        if self.is_live(vgen) && !active_guard.is_aborted() {
+                        if self.is_live(vgen)
+                            && !active_guard.is_aborted()
+                            && !self.uploads.is_cancelling(&attempt_id)
+                        {
                             self.show_upload_view(peer, &pending, UploadState::Paused(e.clone()));
                         }
                         return Err(e);
                     }
                 };
+                if !self.is_live(vgen) {
+                    return Err("locked".into());
+                }
+                if active_guard.is_aborted() || self.uploads.is_cancelling(&attempt_id) {
+                    return Ok(());
+                }
                 let Some(expected_len) = expected_chunk_len(pending.size, index, total_chunks)
                 else {
                     return Err(format!("the upload of {} is corrupt", pending.name));
@@ -1848,7 +1889,10 @@ impl<V: VaultStore> Engine<V> {
                     self.uploads.remove_upload_file_if_same(&attempt_id, &file);
                     self.uploads.clear_paused_for_sign_in(&attempt_id);
                     let msg = format!("that is not {}, or it changed", pending.name);
-                    if self.is_live(vgen) && !active_guard.is_aborted() {
+                    if self.is_live(vgen)
+                        && !active_guard.is_aborted()
+                        && !self.uploads.is_cancelling(&attempt_id)
+                    {
                         self.show_upload_view(peer, &pending, UploadState::Paused(msg.clone()));
                     }
                     return Err(msg);
@@ -1858,7 +1902,7 @@ impl<V: VaultStore> Engine<V> {
             if !self.is_live(vgen) {
                 return Err("locked".into());
             }
-            if active_guard.is_aborted() {
+            if active_guard.is_aborted() || self.uploads.is_cancelling(&attempt_id) {
                 return Ok(());
             }
 
@@ -1881,7 +1925,7 @@ impl<V: VaultStore> Engine<V> {
                     if !self.is_live(vgen) {
                         return Err("locked".into());
                     }
-                    if active_guard.is_aborted() {
+                    if active_guard.is_aborted() || self.uploads.is_cancelling(&attempt_id) {
                         return Ok(());
                     }
                     let Some(inner) = guard.as_ref() else {
@@ -1905,8 +1949,14 @@ impl<V: VaultStore> Engine<V> {
                     inner.vault.save_upload(&peer, &pending).await
                 };
                 if let Err(e) = save_res {
+                    if active_guard.is_aborted() || self.uploads.is_cancelling(&attempt_id) {
+                        return Ok(());
+                    }
                     let msg = describe(&e);
-                    if self.is_live(vgen) && !active_guard.is_aborted() {
+                    if self.is_live(vgen)
+                        && !active_guard.is_aborted()
+                        && !self.uploads.is_cancelling(&attempt_id)
+                    {
                         self.show_upload_view(peer, &pending, UploadState::Paused(msg.clone()));
                     }
                     return Err(msg);
@@ -1951,7 +2001,11 @@ impl<V: VaultStore> Engine<V> {
                 if !self.is_live(vgen) {
                     return Err("locked".into());
                 }
-                if active_guard.is_aborted() {
+                // R9-4: Honor a latched user cancellation immediately before EVERY `PutChunk`
+                // attempt (both the first PUT after async file read / `PrepareEncrypt` and retries
+                // after backoff sleep) so the worker cannot finish the final chunk while Cancel is
+                // waiting on `peer_flush_lock` (R1).
+                if active_guard.is_aborted() || self.uploads.is_cancelling(&attempt_id) {
                     return Ok(());
                 }
                 let auth_epoch = self.startup.origin_auth_epoch();
@@ -1986,11 +2040,17 @@ impl<V: VaultStore> Engine<V> {
                         return Ok(());
                     }
                     Err(e) if e.kind() == ErrorKind::SignInRequired && signs_in_here => {
+                        if active_guard.is_aborted() || self.uploads.is_cancelling(&attempt_id) {
+                            return Ok(());
+                        }
                         if !retried_after_auth && self.startup.origin_auth_epoch() != auth_epoch {
                             retried_after_auth = true;
                             continue;
                         }
-                        if self.is_live(vgen) && !active_guard.is_aborted() {
+                        if self.is_live(vgen)
+                            && !active_guard.is_aborted()
+                            && !self.uploads.is_cancelling(&attempt_id)
+                        {
                             self.uploads.mark_paused_for_sign_in(attempt_id, peer);
                             self.uploads.set_waiting_uploads_wait_sign_in(true);
                             self.uploads.mark_start_waiting_needed();
@@ -2006,8 +2066,14 @@ impl<V: VaultStore> Engine<V> {
                         return Err(WAITS_SIGN_IN.into());
                     }
                     Err(e) if e.kind() == ErrorKind::SignInRequired => {
+                        if active_guard.is_aborted() || self.uploads.is_cancelling(&attempt_id) {
+                            return Ok(());
+                        }
                         let msg = NOT_SIGNED_IN_HERE.to_string();
-                        if self.is_live(vgen) && !active_guard.is_aborted() {
+                        if self.is_live(vgen)
+                            && !active_guard.is_aborted()
+                            && !self.uploads.is_cancelling(&attempt_id)
+                        {
                             self.show_upload_view(peer, &pending, UploadState::Paused(msg.clone()));
                         }
                         return Err(msg);
@@ -2039,9 +2105,15 @@ impl<V: VaultStore> Engine<V> {
                         return Err(msg);
                     }
                     Err(e) => {
+                        if active_guard.is_aborted() || self.uploads.is_cancelling(&attempt_id) {
+                            return Ok(());
+                        }
                         if waited >= STALLED {
                             let msg = describe(&e);
-                            if self.is_live(vgen) && !active_guard.is_aborted() {
+                            if self.is_live(vgen)
+                                && !active_guard.is_aborted()
+                                && !self.uploads.is_cancelling(&attempt_id)
+                            {
                                 self.show_upload_view(
                                     peer,
                                     &pending,
@@ -2050,7 +2122,10 @@ impl<V: VaultStore> Engine<V> {
                             }
                             return Err(msg);
                         }
-                        if self.is_live(vgen) && !active_guard.is_aborted() {
+                        if self.is_live(vgen)
+                            && !active_guard.is_aborted()
+                            && !self.uploads.is_cancelling(&attempt_id)
+                        {
                             self.show_upload_view(peer, &pending, UploadState::Retrying);
                         }
                         sleep(wait).await;
@@ -2317,6 +2392,14 @@ impl<V: VaultStore> Engine<V> {
         attempt_id: [u8; 16],
         event: AttemptEvent,
     ) -> Result<(bool, bool), String> {
+        // R9-5: While explicit `UserCancel` is latched (waiting on R1), never allow a racing
+        // automatic termination (`RelayPermanentError`, `RelayNotFound`, `OutboxPermanentRefusal`)
+        // to consume the checkpoint first (e.g. staging a conditional delete that preserves a
+        // completed blob); keep the checkpoint and pending termination intact so `UserCancel`
+        // commits its unconditional delete (or restore retries automatic termination if cancel fails).
+        if event != AttemptEvent::UserCancel && self.uploads.is_cancelling(&attempt_id) {
+            return Err("cancellation in progress".into());
+        }
         let Some(cp) = inner
             .vault
             .tracked_upload_checkpoints(Some(&peer))
@@ -2420,10 +2503,12 @@ impl<V: VaultStore> Engine<V> {
         let saved_deleted = inner
             .contact(&peer)
             .map(|c| c.state.deleted_attachments.clone());
+        let saved_history_len = inner.contact(&peer).map(|c| c.state.history_len);
         let saved_pending_deletes = inner.state.pending_attachment_deletes.clone();
 
         let mut history_updates: Vec<(PublicKey, u64, HistoryEntry)> = Vec::new();
         let mut outbox_updates: Vec<(PublicKey, u64, Option<OutgoingRecord>)> = Vec::new();
+        let mut removed_outgoing: Option<crate::vault::Outgoing> = None;
         let mut removed_outbox = false;
         let mut removed_previously_announced = false;
         let mut removed_prior_place = 0u64;
@@ -2433,21 +2518,29 @@ impl<V: VaultStore> Engine<V> {
                 .in_flight_push
                 .get(&peer)
                 .is_some_and(|f| f.history_index == cp.history_index && f.relayed);
-            // Retire any undispatched outbox row (including a `previously_announced` resend when
-            // `mark_gone` confirms the relay blob is dead or unconditionally cancelled) so trailing
-            // FIFO messages never wedge behind a dead head.
+            // Retire any undispatched outbox row owned by this attempt (including a
+            // `previously_announced` resend when `mark_gone` confirms the relay blob is dead or
+            // unconditionally cancelled) so trailing FIFO messages never wedge behind a dead head.
             if (fail_outbox || mark_gone)
                 && !relayed_in_flight
                 && let Some(contact) = inner.contact(&peer)
                 && let Some(pos) = contact.state.outbox.iter().position(|o| {
                     o.history_index == cp.history_index
                         && !o.dispatched
-                        && (cp.is_waiting() || o.attachment_id == relay_id_bytes)
+                        && !o.non_attachment
+                        && (o.upload_attempt_id.as_slice() == attempt_id.as_slice()
+                            || (cp.is_waiting()
+                                && o.awaits_upload
+                                && o.upload_attempt_id.is_empty())
+                            || (!cp.is_waiting()
+                                && relay_id_bytes.len() == 16
+                                && o.attachment_id == relay_id_bytes))
                 })
             {
                 let removed = contact.state.outbox.remove(pos);
                 removed_previously_announced = removed.previously_announced;
                 removed_prior_place = removed.prior_place;
+                removed_outgoing = Some(removed);
                 let has_remaining = contact
                     .state
                     .outbox
@@ -2483,6 +2576,75 @@ impl<V: VaultStore> Engine<V> {
                     }
                     entry.gone = true;
                     history_updates.push((peer, cp.history_index, entry));
+                }
+            } else if let Some(ref rem) = removed_outgoing {
+                // R9-11: When `HistoryEntry` is corrupt/missing and we are deleting the
+                // `OutgoingRecord` and `PendingUpload`, reconstruct a digest-verified tombstone
+                // (falling back to authenticated `PendingUpload` metadata for the placeholder if
+                // `OutgoingRecord` is sealed/corrupt/unverified) BEFORE committing deletions so
+                // cancellation/termination never erases the last recoverable history content.
+                let mut tombstone = match inner
+                    .build_failed_tombstone_entry(
+                        &peer,
+                        cp.history_index,
+                        rem.sealed,
+                        rem.awaits_upload,
+                        rem.non_attachment,
+                        &rem.attachment_id,
+                        &rem.content_digest,
+                        rem.previously_announced,
+                        rem.prior_place,
+                    )
+                    .await
+                {
+                    Ok(t) => t,
+                    Err(e) => {
+                        if let Some(saved) = saved_outbox
+                            && let Some(c) = inner.contact(&peer)
+                        {
+                            c.state.outbox = saved;
+                        }
+                        if let Some(saved) = saved_deleted
+                            && let Some(c) = inner.contact(&peer)
+                        {
+                            c.state.deleted_attachments = saved;
+                        }
+                        if let Some(saved) = saved_history_len
+                            && let Some(c) = inner.contact(&peer)
+                        {
+                            c.state.history_len = saved;
+                        }
+                        inner.state.pending_attachment_deletes = saved_pending_deletes;
+                        return Err(describe(&e));
+                    }
+                };
+                if let Some(ref p) = loaded
+                    && let Some(Kind::Attachment(ptr)) =
+                        tombstone.content.as_mut().and_then(|c| c.kind.as_mut())
+                {
+                    if ptr.name.is_empty() {
+                        ptr.name = p.name.clone();
+                    }
+                    if ptr.mime.is_empty() {
+                        ptr.mime = p.mime.clone();
+                    }
+                    if ptr.size == 0 {
+                        ptr.size = p.size;
+                    }
+                    if ptr.expires == 0 {
+                        ptr.expires = p.expires;
+                    }
+                    if ptr.id.is_empty() && p.is_uploading() && p.relay_id.len() == 16 {
+                        ptr.id = p.relay_id.clone();
+                    }
+                }
+                tombstone.gone = true;
+                if tombstone.content.is_some() || rem.previously_announced {
+                    if let Some(c) = inner.contact(&peer) {
+                        c.state.history_len =
+                            c.state.history_len.max(cp.history_index.saturating_add(1));
+                    }
+                    history_updates.push((peer, cp.history_index, tombstone));
                 }
             }
             let server_now = inner.client.clock().now();
@@ -2539,6 +2701,11 @@ impl<V: VaultStore> Engine<V> {
                         {
                             c.state.deleted_attachments = saved;
                         }
+                        if let Some(saved) = saved_history_len
+                            && let Some(c) = inner.contact(&peer)
+                        {
+                            c.state.history_len = saved;
+                        }
                         inner.state.pending_attachment_deletes = saved_pending_deletes;
                         return Err(
                             "too many pending attachment deletions; reconnect to sync and retry."
@@ -2574,6 +2741,11 @@ impl<V: VaultStore> Engine<V> {
                     {
                         c.state.deleted_attachments = saved;
                     }
+                    if let Some(saved) = saved_history_len
+                        && let Some(c) = inner.contact(&peer)
+                    {
+                        c.state.history_len = saved;
+                    }
                     inner.state.pending_attachment_deletes = saved_pending_deletes;
                     return Err(msg);
                 }
@@ -2604,6 +2776,11 @@ impl<V: VaultStore> Engine<V> {
                 && let Some(c) = inner.contact(&peer)
             {
                 c.state.deleted_attachments = saved;
+            }
+            if let Some(saved) = saved_history_len
+                && let Some(c) = inner.contact(&peer)
+            {
+                c.state.history_len = saved;
             }
             inner.state.pending_attachment_deletes = saved_pending_deletes;
             return Err(describe(&e));
@@ -2673,7 +2850,100 @@ impl<V: VaultStore> Engine<V> {
             return Err("locked".into());
         }
 
-        let (needs_delete_drain, should_flush) = {
+        // R9-2: Latch cancellation on any generation-matched, undispatched, tracked upload attempt
+        // under R5 BEFORE waiting on `peer_flush_lock` (R1) — mirroring `cancel_upload_attempt` —
+        // so an in-flight `StartUpload` promotion + existing flusher holding R1 cannot promote,
+        // dispatch, and settle the attachment pointer before `cancel_held` acquires R1.
+        let pre_latched_attempt: Option<[u8; 16]> = {
+            let guard = self.lock_inner().await;
+            if !self.is_live(vgen) {
+                return Err("locked".into());
+            }
+            let Some(inner) = guard.as_ref() else {
+                return Err("locked".into());
+            };
+            match inner.contacts.iter().find(|c| c.peer == peer) {
+                Some(contact) => {
+                    let conv_gen = contact.state.conversation_gen;
+                    if expected_gen != 0 && conv_gen != expected_gen {
+                        return Err("chat changed".into());
+                    }
+                    let relayed_in_flight = inner
+                        .in_flight_push
+                        .get(&peer)
+                        .is_some_and(|f| f.history_index == index && f.relayed);
+                    if relayed_in_flight {
+                        None
+                    } else {
+                        let tracked = contact
+                            .state
+                            .outbox
+                            .iter()
+                            .find(|o| {
+                                o.history_index == index
+                                    && !o.dispatched
+                                    && !o.protects_completed_blob()
+                            })
+                            .and_then(|target_outgoing| {
+                                <[u8; 16]>::try_from(target_outgoing.upload_attempt_id.as_slice())
+                                    .ok()
+                                    .or_else(|| {
+                                        if !target_outgoing.non_attachment {
+                                            inner
+                                                .vault
+                                                .tracked_upload_checkpoints(Some(&peer))
+                                                .into_iter()
+                                                .find(|cp| {
+                                                    cp.conversation_gen == conv_gen
+                                                        && cp.history_index == index
+                                                        && (target_outgoing
+                                                            .attachment_id
+                                                            .is_empty()
+                                                            || cp.relay_id
+                                                                == target_outgoing.attachment_id)
+                                                })
+                                                .and_then(|cp| {
+                                                    <[u8; 16]>::try_from(cp.attempt_id.as_slice())
+                                                        .ok()
+                                                })
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .filter(|aid| {
+                                        inner
+                                            .vault
+                                            .tracked_upload_checkpoints(Some(&peer))
+                                            .iter()
+                                            .any(|cp| {
+                                                cp.attempt_id.as_slice() == aid.as_slice()
+                                                    && cp.conversation_gen == conv_gen
+                                            })
+                                    })
+                            });
+                        if let Some(aid) = tracked {
+                            self.uploads.latch_cancel(aid);
+                        }
+                        tracked
+                    }
+                }
+                None => {
+                    if expected_gen != 0 {
+                        return Err("chat changed".into());
+                    }
+                    None
+                }
+            }
+        };
+        let cancel_guard = scopeguard::guard(pre_latched_attempt, |latched| {
+            if let Some(aid) = latched
+                && self.is_live(vgen)
+            {
+                self.uploads.clear_cancelling(&aid);
+            }
+        });
+
+        let res: Result<(bool, bool), String> = async {
             let peer_lock = self.queue.peer_flush_lock(&peer);
             let _peer_guard = peer_lock.lock().await;
             let mut guard = self.lock_inner().await;
@@ -2693,7 +2963,7 @@ impl<V: VaultStore> Engine<V> {
                 self.ui.held.update(|held| {
                     held.remove(&(peer, index));
                 });
-                return Ok(());
+                return Ok((false, false));
             };
             if expected_gen != 0 && conv_gen != expected_gen {
                 return Err("chat changed".into());
@@ -2722,7 +2992,7 @@ impl<V: VaultStore> Engine<V> {
                 self.ui.held.update(|held| {
                     held.remove(&(peer, index));
                 });
-                return Ok(());
+                return Ok((false, false));
             };
 
             let target_outgoing = inner.contact(&peer).unwrap().state.outbox[pos].clone();
@@ -2770,7 +3040,7 @@ impl<V: VaultStore> Engine<V> {
                     attempt_id,
                     AttemptEvent::UserCancel,
                 )
-                .await?
+                .await
             } else if target_outgoing.dispatched {
                 // Already dispatched once before retry hit `SignInRequired`: settle via
                 // `Step::Unknown` semantics with `allow_resend_after_delete = false` (`R7-3`) so
@@ -2800,7 +3070,7 @@ impl<V: VaultStore> Engine<V> {
                 self.ui.held.update(|held| {
                     held.remove(&(peer, index));
                 });
-                (false, true)
+                Ok((false, true))
             } else {
                 let saved_outbox = inner.contact(&peer).unwrap().state.outbox.clone();
                 let saved_deleted = inner
@@ -2809,6 +3079,7 @@ impl<V: VaultStore> Engine<V> {
                     .state
                     .deleted_attachments
                     .clone();
+                let saved_history_len = inner.contact(&peer).unwrap().state.history_len;
                 let saved_pending_deletes = inner.state.pending_attachment_deletes.clone();
 
                 let loaded_entry = match inner.vault.entry(&peer, index).await {
@@ -2816,15 +3087,36 @@ impl<V: VaultStore> Engine<V> {
                     Err(crate::vault::Error::Corrupt(_)) => None,
                     Err(e) => return Err(describe(&e)),
                 };
+                // R9-3: Verify direction, content digest, and attachment identity before reading
+                // `already_sent`, mutating `HistoryEntry`, or extracting relay-delete credentials
+                // from `loaded_entry` so cancelling a colliding held text can never mark an
+                // unrelated incoming/sibling attachment gone or delete it from the relay.
+                let entry_matches = match loaded_entry.as_ref() {
+                    Some(entry) => inner
+                        .entry_matches_outbox_item(
+                            &peer,
+                            index,
+                            entry,
+                            &target_outgoing.attachment_id,
+                            target_outgoing.awaits_upload,
+                            target_outgoing.non_attachment,
+                            &target_outgoing.content_digest,
+                            false,
+                        )
+                        .await
+                        .map_err(|e| describe(&e))?,
+                    None => false,
+                };
                 let already_sent = target_outgoing.previously_announced
-                    || loaded_entry.as_ref().is_some_and(|e| {
-                        e.outgoing
-                            && !e.gone
-                            && matches!(
-                                e.delivery(),
-                                Delivery::Sent | Delivery::Read | Delivery::Downloaded
-                            )
-                    });
+                    || (entry_matches
+                        && loaded_entry.as_ref().is_some_and(|e| {
+                            e.outgoing
+                                && !e.gone
+                                && matches!(
+                                    e.delivery(),
+                                    Delivery::Sent | Delivery::Read | Delivery::Downloaded
+                                )
+                        }));
                 let protect_blob = already_sent || target_outgoing.blob_may_be_announced;
                 // R8-10: When `HistoryEntry` is corrupt/missing and an intact unsealed
                 // `OutgoingRecord` exists, reconstruct digest-verified content (including sent
@@ -2864,34 +3156,43 @@ impl<V: VaultStore> Engine<V> {
                 let mut stage_ptr: Option<(Vec<u8>, Vec<u8>, u64)> = None;
 
                 if let Some(mut entry) = loaded_entry {
-                    if already_sent {
-                        let mut changed = false;
-                        if entry.delivery() == Delivery::Pending {
-                            entry.set_delivery(Delivery::Sent);
-                            changed = true;
-                        }
-                        if entry.place == 0 && target_outgoing.prior_place > 0 {
-                            entry.place = target_outgoing.prior_place;
-                            changed = true;
-                        }
-                        if changed {
+                    if entry_matches {
+                        if already_sent {
+                            let mut changed = false;
+                            if entry.delivery() == Delivery::Pending {
+                                entry.set_delivery(Delivery::Sent);
+                                changed = true;
+                            }
+                            if entry.place == 0 && target_outgoing.prior_place > 0 {
+                                entry.place = target_outgoing.prior_place;
+                                changed = true;
+                            }
+                            if changed {
+                                history_updates.push((peer, index, entry));
+                            }
+                        } else {
+                            if entry.delivery() == Delivery::Pending {
+                                entry.set_delivery(Delivery::Failed);
+                            }
+                            if !target_outgoing.non_attachment
+                                && !protect_blob
+                                && let Some(kind @ Kind::Attachment(ptr)) =
+                                    entry.content.as_ref().and_then(|c| c.kind.as_ref())
+                                && (target_outgoing.attachment_id.len() != 16
+                                    || ptr.id == target_outgoing.attachment_id)
+                                && (target_outgoing.content_digest.len() != 32
+                                    || crate::vault::content_kind_digest_of(kind)
+                                        == target_outgoing.content_digest)
+                            {
+                                entry.gone = true;
+                                stage_ptr = Some((ptr.id.clone(), ptr.key.clone(), ptr.expires));
+                            }
                             history_updates.push((peer, index, entry));
                         }
-                    } else {
-                        if entry.delivery() == Delivery::Pending {
-                            entry.set_delivery(Delivery::Failed);
-                        }
-                        if !protect_blob
-                            && let Some(Kind::Attachment(ptr)) =
-                                entry.content.as_ref().and_then(|c| c.kind.as_ref())
-                        {
-                            entry.gone = true;
-                            stage_ptr = Some((ptr.id.clone(), ptr.key.clone(), ptr.expires));
-                        }
-                        history_updates.push((peer, index, entry));
                     }
                 } else if let Some(mut tombstone) = recovered_tombstone {
-                    if !protect_blob
+                    if !target_outgoing.non_attachment
+                        && !protect_blob
                         && let Some(Kind::Attachment(ptr)) =
                             tombstone.content.as_ref().and_then(|c| c.kind.as_ref())
                         && (target_outgoing.attachment_id.len() != 16
@@ -2937,6 +3238,7 @@ impl<V: VaultStore> Engine<V> {
                             if let Some(c) = inner.contact(&peer) {
                                 c.state.outbox = saved_outbox;
                                 c.state.deleted_attachments = saved_deleted;
+                                c.state.history_len = saved_history_len;
                             }
                             inner.state.pending_attachment_deletes = saved_pending_deletes;
                             return Err(
@@ -2957,6 +3259,7 @@ impl<V: VaultStore> Engine<V> {
                     if let Some(c) = inner.contact(&peer) {
                         c.state.outbox = saved_outbox;
                         c.state.deleted_attachments = saved_deleted;
+                        c.state.history_len = saved_history_len;
                     }
                     inner.state.pending_attachment_deletes = saved_pending_deletes;
                     return Err(describe(&e));
@@ -2990,7 +3293,38 @@ impl<V: VaultStore> Engine<V> {
                         *v = v.wrapping_add(1);
                     });
                 }
-                (enqueued_delete, true)
+                Ok((enqueued_delete, true))
+            }
+        }
+        .await;
+        drop(cancel_guard);
+        let (needs_delete_drain, should_flush) = match res {
+            Ok(v) => v,
+            Err(msg) => {
+                if let Some(aid) = pre_latched_attempt
+                    && self.is_live(vgen)
+                    && !self.uploads.is_cancelling(&aid)
+                    && !self.uploads.is_active(&aid)
+                {
+                    let mut rearm_waiting = false;
+                    if !self.shutting_down.get() && !crate::glue::lock_released() {
+                        self.ui.uploads.update(|uploads| {
+                            if let Some(view) = uploads.iter_mut().find(|u| u.attempt_id == aid) {
+                                if !matches!(view.state, UploadState::Paused(_)) {
+                                    view.state = UploadState::Paused(msg.clone());
+                                }
+                                if view.waiting_sign_in {
+                                    rearm_waiting = true;
+                                }
+                            }
+                        });
+                    }
+                    if rearm_waiting && self.uploads.has_upload_file(&aid) {
+                        self.uploads.mark_start_waiting_needed();
+                        self.uploads.record_start_waiting_transient_failure();
+                    }
+                }
+                return Err(msg);
             }
         };
 
@@ -3238,13 +3572,37 @@ impl<V: VaultStore> Engine<V> {
                             }
                         })
                         .unwrap_or((false, false));
+                    // R9-14: Require matching attempt ID or verified attachment ownership before
+                    // removing an outbox row or mutating `HistoryEntry`/`ui.held` so cleaning up a
+                    // corrupt checkpoint can never delete an unrelated surviving text message.
+                    let entry_matches_cp = entry_opt.as_ref().is_some_and(|entry| {
+                        entry.outgoing
+                            && match entry.content.as_ref().and_then(|c| c.kind.as_ref()) {
+                                Some(Kind::Attachment(ptr)) => {
+                                    if cp.is_waiting() {
+                                        ptr.id.is_empty()
+                                    } else {
+                                        !cp.relay_id.is_empty() && ptr.id == cp.relay_id
+                                    }
+                                }
+                                None => true,
+                                Some(_) => false,
+                            }
+                    });
                     if !relayed_in_flight
                         && let Some(contact) = inner.contact(&peer)
-                        && let Some(pos) = contact
-                            .state
-                            .outbox
-                            .iter()
-                            .position(|o| o.history_index == cp.history_index && !o.dispatched)
+                        && let Some(pos) = contact.state.outbox.iter().position(|o| {
+                            o.history_index == cp.history_index
+                                && !o.dispatched
+                                && !o.non_attachment
+                                && (o.upload_attempt_id.as_slice() == attempt_id.as_slice()
+                                    || (cp.is_waiting()
+                                        && o.awaits_upload
+                                        && o.upload_attempt_id.is_empty())
+                                    || (cp.is_uploading()
+                                        && cp.relay_id.len() == 16
+                                        && o.attachment_id == cp.relay_id))
+                        })
                     {
                         // If this is an intact `previously_announced` resend and we are staging
                         // conditional relay cleanup (`only_if_incomplete: true`), KEEP the resend
@@ -3270,7 +3628,9 @@ impl<V: VaultStore> Engine<V> {
                             }
                         }
                     }
-                    if let Some(mut entry) = entry_opt {
+                    if let Some(mut entry) = entry_opt
+                        && entry_matches_cp
+                    {
                         if cp.is_uploading()
                             && let Some(Kind::Attachment(ptr)) =
                                 entry.content.as_ref().and_then(|c| c.kind.as_ref())
@@ -3393,9 +3753,11 @@ impl<V: VaultStore> Engine<V> {
                                 }
                             }
                         }
-                        self.ui.held.update(|held| {
-                            held.remove(&(peer, cp.history_index));
-                        });
+                        if removed_any_outbox || entry_matches_cp {
+                            self.ui.held.update(|held| {
+                                held.remove(&(peer, cp.history_index));
+                            });
+                        }
                         if !history_updates.is_empty() {
                             if history_updates.iter().any(|(_, _, e)| e.gone) {
                                 self.ui.gone.update(|gone| {
@@ -3565,9 +3927,20 @@ impl<V: VaultStore> Engine<V> {
                         continue;
                     }
                 };
-                let entry_failed_or_gone = loaded_entry
-                    .as_ref()
-                    .is_some_and(|e| e.gone || e.delivery() == Delivery::Failed);
+                let entry_matches_pending = loaded_entry.as_ref().is_some_and(|e| {
+                    e.outgoing
+                        && match e.content.as_ref().and_then(|c| c.kind.as_ref()) {
+                            Some(Kind::Attachment(ptr)) => {
+                                !pending.relay_id.is_empty() && ptr.id == pending.relay_id
+                            }
+                            None => true,
+                            Some(_) => false,
+                        }
+                });
+                let entry_failed_or_gone = entry_matches_pending
+                    && loaded_entry
+                        .as_ref()
+                        .is_some_and(|e| e.gone || e.delivery() == Delivery::Failed);
                 if is_expired || is_deleted || entry_failed_or_gone {
                     let saved_outbox = inner.contact(&peer).map(|c| c.state.outbox.clone());
                     let saved_pending = inner.state.pending_attachment_deletes.clone();
@@ -3577,17 +3950,22 @@ impl<V: VaultStore> Engine<V> {
                         .in_flight_push
                         .get(&peer)
                         .is_some_and(|f| f.history_index == pending.history_index && f.relayed);
-                    let entry_is_gone = loaded_entry.as_ref().is_some_and(|e| e.gone);
+                    let entry_is_gone =
+                        entry_matches_pending && loaded_entry.as_ref().is_some_and(|e| e.gone);
                     let mut removed_any_outbox = false;
                     let mut removed_undispatched_fresh = false;
                     let mut removed_previously_announced = false;
                     let mut removed_prior_place = 0u64;
                     if !relayed_in_flight
                         && let Some(contact) = inner.contact(&peer)
-                        && let Some(pos) =
-                            contact.state.outbox.iter().position(|o| {
-                                o.history_index == pending.history_index && !o.dispatched
-                            })
+                        && let Some(pos) = contact.state.outbox.iter().position(|o| {
+                            o.history_index == pending.history_index
+                                && !o.dispatched
+                                && !o.non_attachment
+                                && (o.upload_attempt_id.as_slice() == attempt_id.as_slice()
+                                    || (pending.relay_id.len() == 16
+                                        && o.attachment_id == pending.relay_id))
+                        })
                     {
                         let removed_row = contact.state.outbox.remove(pos);
                         removed_any_outbox = true;
@@ -3605,6 +3983,7 @@ impl<V: VaultStore> Engine<V> {
                     }
                     let mark_gone = removed_undispatched_fresh || is_expired || is_deleted;
                     if let Some(mut entry) = loaded_entry
+                        && entry_matches_pending
                         && (mark_gone || removed_any_outbox)
                     {
                         let mut changed = false;
@@ -3724,9 +4103,11 @@ impl<V: VaultStore> Engine<V> {
                                 }
                             }
                         }
-                        self.ui.held.update(|held| {
-                            held.remove(&(peer, pending.history_index));
-                        });
+                        if removed_any_outbox || entry_matches_pending {
+                            self.ui.held.update(|held| {
+                                held.remove(&(peer, pending.history_index));
+                            });
+                        }
                         if !history_updates.is_empty() {
                             if history_updates.iter().any(|(_, _, e)| e.gone) {
                                 self.ui.gone.update(|gone| {
@@ -3756,6 +4137,56 @@ impl<V: VaultStore> Engine<V> {
                         RESUME_PICK_FILE
                     };
                     self.show_upload_view(peer, &pending, UploadState::Paused(reason.into()));
+                }
+            }
+
+            // R9-9: Sweep any orphaned `staged_allocations` whose `UploadCheckpoint` was already
+            // retired (e.g. after a transient staging or `save_state()` error in corrupt-outbox
+            // drop or rekey/requeue rollback) so relay credentials are never leaked in RAM or left
+            // uncleaned on the relay.
+            for (aid, staged_peer) in self.uploads.staged_allocation_keys() {
+                if !self.is_live(vgen) {
+                    return;
+                }
+                if self.uploads.is_cancelling(&aid) {
+                    had_transient_err = true;
+                    continue;
+                }
+                if self.uploads.is_active(&aid) {
+                    continue;
+                }
+                let has_checkpoint = inner
+                    .vault
+                    .tracked_upload_checkpoints(None)
+                    .iter()
+                    .any(|cp| cp.attempt_id.as_slice() == aid.as_slice());
+                if has_checkpoint {
+                    continue;
+                }
+                let saved_pending = inner.state.pending_attachment_deletes.clone();
+                match self
+                    .stage_delete_for_staged_allocation(vgen, inner, staged_peer, &aid)
+                    .await
+                {
+                    Ok((true, staged_alloc)) => {
+                        if inner.save_state().await.is_err() {
+                            inner.state.pending_attachment_deletes = saved_pending;
+                            if self.is_live(vgen)
+                                && let Some(staged) = staged_alloc
+                            {
+                                self.uploads.put_staged_allocation(aid, staged_peer, staged);
+                            }
+                            had_transient_err = true;
+                        } else {
+                            needs_delete_drain = true;
+                        }
+                    }
+                    Ok((false, _)) => {}
+                    Err(_) => {
+                        inner.state.pending_attachment_deletes = saved_pending;
+                        had_transient_err = true;
+                        needs_delete_drain = true;
+                    }
                 }
             }
         }

@@ -516,6 +516,14 @@ impl UploadRegistry {
         self.staged_allocations.borrow().len()
     }
 
+    pub(super) fn staged_allocation_keys(&self) -> Vec<([u8; 16], PublicKey)> {
+        self.staged_allocations
+            .borrow()
+            .iter()
+            .map(|(aid, (peer, _))| (*aid, *peer))
+            .collect()
+    }
+
     pub(super) fn staged_allocations_for_peer(
         &self,
         peer: &PublicKey,

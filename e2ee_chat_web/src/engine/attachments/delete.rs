@@ -1119,6 +1119,8 @@ impl<V: VaultStore> Engine<V> {
             .map(|c| c.state.deleted_attachments.clone())
             .unwrap_or_default();
         let mut history_updates: Vec<(PublicKey, u64, HistoryEntry)> = Vec::new();
+        let mut verified_gone_indices: Vec<u64> = Vec::new();
+        let mut removed_outbox_indices: Vec<u64> = Vec::new();
         let mut expires = 0u64;
         if let Some(idx) = index_hint {
             match inner.vault.entry(peer, idx).await {
@@ -1128,6 +1130,7 @@ impl<V: VaultStore> Engine<V> {
                         && ptr.id.as_slice() == relay_id.as_slice()
                     {
                         expires = ptr.expires;
+                        verified_gone_indices.push(idx);
                         if !entry.gone {
                             entry.gone = true;
                             history_updates.push((*peer, idx, entry));
@@ -1171,7 +1174,9 @@ impl<V: VaultStore> Engine<V> {
                     contact.state.outbox.iter().position(|o| {
                         o.history_index == cp.history_index
                             && !o.dispatched
-                            && o.attachment_id.as_slice() == relay_id.as_slice()
+                            && !o.non_attachment
+                            && (o.attachment_id.as_slice() == relay_id.as_slice()
+                                || o.upload_attempt_id.as_slice() == attempt_id.as_slice())
                     })
                 })
             };
@@ -1188,8 +1193,20 @@ impl<V: VaultStore> Engine<V> {
                         Err(e) => return Err(describe(&e)),
                     }
                 };
-                let removed = inner.contact(peer).unwrap().state.outbox.remove(pos);
-                outbox_updates.push((*peer, removed.history_index, None));
+                let (removed, has_remaining_at_idx) = {
+                    let contact = inner.contact(peer).unwrap();
+                    let removed = contact.state.outbox.remove(pos);
+                    let has_remaining = contact
+                        .state
+                        .outbox
+                        .iter()
+                        .any(|o| o.history_index == removed.history_index);
+                    (removed, has_remaining)
+                };
+                if !has_remaining_at_idx {
+                    removed_outbox_indices.push(removed.history_index);
+                    outbox_updates.push((*peer, removed.history_index, None));
+                }
                 let apply_removed = |e: &mut HistoryEntry| {
                     if e.delivery() == Delivery::Pending {
                         if removed.previously_announced {
@@ -1207,9 +1224,19 @@ impl<V: VaultStore> Engine<V> {
                     .find(|(p, i, _)| p == peer && *i == removed.history_index)
                 {
                     apply_removed(e);
-                } else if let Some(mut entry) = loaded_opt {
+                } else if let Some(mut entry) = loaded_opt
+                    && matches!(
+                        entry.content.as_ref().and_then(|c| c.kind.as_ref()),
+                        Some(Kind::Attachment(ptr)) if ptr.id.as_slice() == relay_id.as_slice()
+                    )
+                {
+                    // R9-15: Only mark `entry.gone = true` when the history entry at
+                    // `cp.history_index` actually owns `relay_id`.
                     apply_removed(&mut entry);
                     entry.gone = true;
+                    if !verified_gone_indices.contains(&removed.history_index) {
+                        verified_gone_indices.push(removed.history_index);
+                    }
                     history_updates.push((*peer, removed.history_index, entry));
                 }
             }
@@ -1243,18 +1270,30 @@ impl<V: VaultStore> Engine<V> {
                 .remove_preview_files_for_relay_id(peer, relay_id);
             self.media.remove_attachment_chunks(peer, relay_id);
         }
-        if let Some(idx) = index_hint {
+        // R9-15: Apply per-index `ui.gone` / `ui.held` updates ONLY for verified owners of
+        // `relay_id` (and removed matching outbox rows), never blindly for a mismatched hint.
+        if !verified_gone_indices.is_empty() {
             self.ui.gone.update(|gone| {
-                gone.insert((*peer, idx));
+                for &idx in &verified_gone_indices {
+                    gone.insert((*peer, idx));
+                }
             });
-            self.ui.held.update(|held| {
-                held.remove(&(*peer, idx));
-            });
+            for &idx in &verified_gone_indices {
+                let has_outbox = inner.contacts.iter().any(|c| {
+                    c.peer == *peer && c.state.outbox.iter().any(|o| o.history_index == idx)
+                });
+                if !has_outbox {
+                    self.release_if_unheld(inner, peer, idx);
+                }
+            }
         }
-        for (_, idx, _) in &outbox_updates {
-            self.ui.held.update(|held| {
-                held.remove(&(*peer, *idx));
-            });
+        for &idx in &removed_outbox_indices {
+            self.release_if_unheld(inner, peer, idx);
+        }
+        for (p, idx, rec) in &outbox_updates {
+            if rec.is_none() {
+                self.queue.notify_outbox_index_settled(p, *idx);
+            }
         }
         if !history_updates.is_empty() {
             for (_, idx, entry) in &history_updates {
@@ -1276,7 +1315,7 @@ impl<V: VaultStore> Engine<V> {
         self.ui.files_revision.update(|v| {
             *v = v.wrapping_add(1);
         });
-        if !outbox_updates.is_empty() {
+        if !removed_outbox_indices.is_empty() {
             for (p, idx, rec) in &outbox_updates {
                 if rec.is_none() {
                     self.queue.notify_outbox_index_settled(p, *idx);
@@ -1528,10 +1567,7 @@ impl<V: VaultStore> Engine<V> {
                 continue;
             }
             let collides = self.uploads.is_delete_in_flight(&relay_id)
-                || inner
-                    .has_relay_upload_id_collision(&relay_id)
-                    .await
-                    .unwrap_or(true);
+                || inner.has_relay_upload_id_collision(&relay_id).await?;
             if collides {
                 continue;
             }
