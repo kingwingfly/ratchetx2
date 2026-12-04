@@ -5,11 +5,11 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Double-ratchet message encryption with header encryption, without I/O."
+description = "Pure post-quantum ML-KEM-1024 double-ratchet message encryption with header encryption, without I/O."
 publish = false
 
 [dependencies]
-ratchetx2 = { path = "../ratchetx2", version = "0.5" }
+ratchetx2 = { path = "../ratchetx2", version = "1.0" }
 aes-gcm.workspace = true
 bytes.workspace = true
 getrandom.workspace = true
@@ -34,10 +34,7 @@ serde_json.workspace = true
 default = ["protox"]
 # Compile the .proto files with protox, so protoc is not needed.
 protox = ["dep:protox"]
+# Derive serde on message types and serialize a `Party` (with its keys) between runs.
 serde = ["dep:serde", "bytes/serde", "ratchetx2/serde"]
 # The party's state as protobuf messages too, from proto/party_state.proto.
 prost = ["ratchetx2/prost"]
-# Optional post-quantum KEM ratchet integration.
-ml-kem-1024 = ["ratchetx2/ml-kem-1024"]
-ml-kem-768 = ["ratchetx2/ml-kem-768"]
-pq = ["ml-kem-1024", "ml-kem-768", "ratchetx2/pq"]

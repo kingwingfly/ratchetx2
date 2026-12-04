@@ -8,10 +8,10 @@
 pub mod error;
 pub mod party;
 
-/// The message format, generated from `proto/party.proto` (package `party.v1`), and with the
-/// `prost` feature the party's state, from `proto/party_state.proto`, zeroized on drop.
+/// The wire message format, generated from `proto/party.proto` (package `party.v3`), and with
+/// the `prost` feature the party's state, from `proto/party_state.proto`, zeroized on drop.
 pub mod proto {
-    include!(concat!(env!("OUT_DIR"), "/party.v1.rs"));
+    include!(concat!(env!("OUT_DIR"), "/party.v3.rs"));
 
     #[cfg(feature = "prost")]
     mod state {
@@ -20,20 +20,18 @@ pub mod proto {
         use super::{MessageKey, Party, SkippedChain};
 
         impl fmt::Debug for Party {
-            /// Shows no keys.
+            /// Shows metadata only, never keys.
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.debug_struct("Party")
-                    .field("previous_chain_length", &self.previous_chain_length)
-                    .field("message_number_sender", &self.message_number_sender)
-                    .field("message_number_receiver", &self.message_number_receiver)
+                    .field("has_ratchet", &self.ratchet.is_some())
                     .field("skipped_chains", &self.skipped_chains.len())
-                    .field("has_kem_ratchet", &self.kem_ratchet.is_some())
+                    .field("associated_data_len", &self.associated_data.len())
                     .finish_non_exhaustive()
             }
         }
 
         impl fmt::Debug for SkippedChain {
-            /// Shows no keys.
+            /// Shows metadata only, never header or message keys.
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.debug_struct("SkippedChain")
                     .field("message_keys", &self.message_keys.len())
@@ -43,7 +41,7 @@ pub mod proto {
         }
 
         impl fmt::Debug for MessageKey {
-            /// Shows no key.
+            /// Shows message number only, never key bytes.
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.debug_struct("MessageKey")
                     .field("message_number", &self.message_number)
@@ -53,11 +51,5 @@ pub mod proto {
     }
 }
 
-#[cfg(all(feature = "serde", has_pq))]
-pub use party::LegacyPartyPqV1;
-pub use party::Party;
-#[cfg(feature = "serde")]
-pub use party::{LegacyPartyV0, LegacyPartyV1};
+pub use party::{MAX_HEADER_SIZE, MAX_SKIP, MAX_SKIPPED_CHAINS, Party, SKIP_MAX};
 pub use proto::EncryptedMessage;
-#[cfg(has_pq)]
-pub use ratchetx2::pq::{KemRatchet, KemRatchetConfig, PqSuite};

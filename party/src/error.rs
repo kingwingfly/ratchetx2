@@ -4,7 +4,7 @@
 //! underlying error as its [`source`](std::error::Error::source).
 use std::error::Error as StdError;
 
-use ratchetx2::error::CryptoError;
+use ratchetx2::error::{CryptoError, RatchetError};
 
 /// The error type of this crate.
 #[derive(Debug, thiserror::Error)]
@@ -41,13 +41,26 @@ impl From<CryptoError> for Error {
     }
 }
 
+impl From<RatchetError> for Error {
+    fn from(error: RatchetError) -> Self {
+        let kind = match error {
+            RatchetError::Crypto(_) => ErrorKind::Crypto,
+            RatchetError::CounterOverflow => ErrorKind::CounterOverflow,
+            RatchetError::TooManySkipped => ErrorKind::TooManySkipped,
+            RatchetError::OutOfOrderMessage => ErrorKind::DuplicateMessage,
+            RatchetError::InvalidHeader
+            | RatchetError::NoReceivingChain
+            | RatchetError::UnexpectedTurnTransition
+            | RatchetError::UnknownTargetKey => ErrorKind::InvalidHeader,
+        };
+        Self::new(kind, error)
+    }
+}
+
 /// The kinds of [`Error`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
 #[non_exhaustive]
 pub enum ErrorKind {
-    /// Bob has no sending chain until he has received Alice's first message.
-    #[error("no sending chain yet, wait for the peer's first message")]
-    NoSendingChain,
     /// No known header key opens the message, or its content failed authentication.
     #[error("cannot decrypt the message")]
     Undecryptable,
@@ -57,19 +70,22 @@ pub enum ErrorKind {
     /// The message's skipped key was evicted before it arrived; it was never decrypted.
     #[error("message key was evicted")]
     EvictedMessage,
-    /// The message header does not parse, or its counters are out of range.
+    /// The message header does not parse, exceeds `MAX_HEADER_SIZE`, or violates epoch pinning.
     #[error("invalid message header")]
     InvalidHeader,
-    /// Receiving the message would skip more than [`SKIP_MAX`](crate::party::SKIP_MAX) message keys.
+    /// A `u32` message counter would overflow `u32::MAX`.
+    #[error("message counter overflow")]
+    CounterOverflow,
+    /// Receiving the message would skip more than [`MAX_SKIP`](crate::party::MAX_SKIP) message keys.
     #[error("too many skipped messages")]
     TooManySkipped,
-    /// The peer's public key is invalid.
+    /// The peer's `ML-KEM-1024` encapsulation key is invalid.
     #[error("invalid public key")]
     InvalidPublicKey,
     /// Another cryptographic operation failed.
     #[error("crypto error")]
     Crypto,
-    /// A party's protobuf state is malformed, e.g. a key of the wrong length.
+    /// A party's persisted state (`serde` or `prost`) is malformed.
     #[error("malformed party state")]
     MalformedState,
 }
