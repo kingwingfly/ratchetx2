@@ -466,10 +466,11 @@ impl<H> Client<H> {
             .cert
             .check_freshness_live(timestamp, MAX_CLOCK_SKEW)?;
 
-        let resign = self
-            .state
-            .prekeys
-            .resign_for_rotation(&self.account_id, &signed.op_key)?;
+        let resign = self.state.prekeys.resign_for_rotation(
+            &self.account_id,
+            &self.state.active_cert.op_public_key(),
+            &signed.op_key,
+        )?;
         let generation = resign.spk.generation;
         let spk_id = resign.spk.spk_id;
 
@@ -694,6 +695,14 @@ impl<H> Client<H> {
         if !pending_matches {
             return Err(ErrorKind::Protocol.into());
         }
+        self.state.prekeys.promote_batch_signer(
+            &self.account_id,
+            &self.state.active_cert.op_public_key(),
+            self.state
+                .pending_op_key
+                .as_ref()
+                .ok_or(ErrorKind::Protocol)?,
+        )?;
         let pending_op = self
             .state
             .pending_op_key
@@ -827,6 +836,14 @@ impl<H> Client<H> {
                 self.state
                     .record_confirmed_manifest_digest(relay_digest, Some(relay_spk_id));
             }
+            self.state.prekeys.promote_batch_signer(
+                &self.account_id,
+                &self.state.active_cert.op_public_key(),
+                self.state
+                    .pending_op_key
+                    .as_ref()
+                    .ok_or(ErrorKind::Protocol)?,
+            )?;
             let pending_op = self
                 .state
                 .pending_op_key

@@ -5309,6 +5309,7 @@ dependencies = [
  "sha2 0.11.2",
  "subtle",
  "thiserror 2.0.21",
+ "x3dh",
  "zeroize",
 ]
 

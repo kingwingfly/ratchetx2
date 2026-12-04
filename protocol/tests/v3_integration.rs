@@ -9,7 +9,7 @@ use bytes::Bytes;
 use party::{EncryptedMessage, Party};
 use pq_identity::{
     AccountId, CERT_DIGEST_LENGTH, DEFAULT_CERT_TTL_MS, DelegationCert as IdentityCert,
-    MAX_CLOCK_SKEW_MS, OpSecretKey, RootSecretKey, SUPERSEDED_CERT_RETENTION_MS,
+    OpSecretKey, RootSecretKey, SUPERSEDED_CERT_RETENTION_MS,
 };
 use prost::Message as _;
 use protocol::{
@@ -514,7 +514,7 @@ async fn publish_graceful_rotation_resign_revocation_manifest_lookup_and_cert_ca
 
     // 4. Compromise revoke without advancing cert_seq is rejected.
     let resign1 = prekeys
-        .resign_for_rotation(&bob.account_id, &bob.op1)
+        .resign_for_rotation(&bob.account_id, &bob.op1.public_key(), &bob.op1)
         .unwrap();
     let bad_revoke = rig
         .client
@@ -548,7 +548,7 @@ async fn publish_graceful_rotation_resign_revocation_manifest_lookup_and_cert_ca
     let rotation_time = BASE_TIME + 10_000;
     rig.set_now(rotation_time);
     let mut partial_resign = prekeys
-        .resign_for_rotation(&bob.account_id, &bob.op2)
+        .resign_for_rotation(&bob.account_id, &bob.op1.public_key(), &bob.op2)
         .unwrap();
     partial_resign.opk_batches.pop();
     let missing_batch = rig
@@ -581,7 +581,7 @@ async fn publish_graceful_rotation_resign_revocation_manifest_lookup_and_cert_ca
 
     // Complete graceful rotation hits the verified cert digest cache (zero re-SLH-DSA verify!).
     let full_resign = prekeys
-        .resign_for_rotation(&bob.account_id, &bob.op2)
+        .resign_for_rotation(&bob.account_id, &bob.op1.public_key(), &bob.op2)
         .unwrap();
     let resp2 = rig
         .client
@@ -627,9 +627,9 @@ async fn publish_graceful_rotation_resign_revocation_manifest_lookup_and_cert_ca
     let active_cert = claimed.active_cert().unwrap().unwrap();
     assert_eq!(active_cert, bob.cert2);
     let verified_bundle = claimed
-        .verify_bundle(&active_cert, SERVER_ID, rotation_time)
+        .verify_bundle(&live_cert(&active_cert, rotation_time), SERVER_ID)
         .unwrap();
-    assert!(verified_bundle.opk.is_some());
+    assert!(verified_bundle.raw().opk.is_some());
 
     // ClaimBundleV3 with known_cert_seq = 2 omits the 52 KB cert.
     let claimed_known = rig
@@ -642,7 +642,7 @@ async fn publish_graceful_rotation_resign_revocation_manifest_lookup_and_cert_ca
         .unwrap();
     assert!(claimed_known.cert.is_none());
     claimed_known
-        .verify_bundle(&bob.cert2, SERVER_ID, rotation_time)
+        .verify_bundle(&live_cert(&bob.cert2, rotation_time), SERVER_ID)
         .unwrap();
 
     // GetManifestV3(known_cert_seq = 2, requested_cert_seq = 1) omits active cert and returns
@@ -759,7 +759,7 @@ async fn publish_graceful_rotation_resign_revocation_manifest_lookup_and_cert_ca
     let revoke_time = rotation_time + 5_000;
     rig.set_now(revoke_time);
     let resign3 = prekeys
-        .resign_for_rotation(&bob.account_id, &bob.op3)
+        .resign_for_rotation(&bob.account_id, &bob.op1.public_key(), &bob.op3)
         .unwrap();
     let resp3 = rig
         .client
@@ -888,7 +888,7 @@ async fn superseded_cert_expires_after_35_day_retention() {
     let rot_time = BASE_TIME + 1_000;
     rig.set_now(rot_time);
     let resign = prekeys
-        .resign_for_rotation(&bob.account_id, &bob.op2)
+        .resign_for_rotation(&bob.account_id, &bob.op1.public_key(), &bob.op2)
         .unwrap();
     rig.client
         .publish_v3(
@@ -1018,7 +1018,7 @@ async fn real_x3dh_initial_delivery_byte_budgeted_listing_and_cert_by_reference(
             .await
             .unwrap();
         let bundle = claimed
-            .verify_bundle(&bob.cert1, SERVER_ID, BASE_TIME)
+            .verify_bundle(&live_cert(&bob.cert1, BASE_TIME), SERVER_ID)
             .unwrap();
         let payload = vec![0x40 + i; 512];
         let init = bundle
@@ -1065,7 +1065,7 @@ async fn real_x3dh_initial_delivery_byte_budgeted_listing_and_cert_by_reference(
     let rot_time = BASE_TIME + 5_000;
     rig.set_now(rot_time);
     let a_resign = alice_prekeys
-        .resign_for_rotation(&alice.account_id, &alice.op2)
+        .resign_for_rotation(&alice.account_id, &alice.op1.public_key(), &alice.op2)
         .unwrap();
     rig.client
         .publish_v3(
@@ -1128,12 +1128,12 @@ async fn real_x3dh_initial_delivery_byte_budgeted_listing_and_cert_by_reference(
         .accept_provisional(&bob.root_sk.public_key(), SERVER_ID, &x3dh_init)
         .unwrap();
     let mut bob_party = Party::init_responder(
-        (*prov.agreement.rk_0).into(),
-        (*prov.agreement.ck_a1).into(),
-        (*prov.agreement.hk_a1).into(),
-        (*prov.agreement.nhk_b1).into(),
-        prov.peer_ek_a1.as_slice(),
-        prov.agreement.associated_data,
+        (*prov.agreement().rk_0).into(),
+        (*prov.agreement().ck_a1).into(),
+        (*prov.agreement().hk_a1).into(),
+        (*prov.agreement().nhk_b1).into(),
+        prov.peer_ek_a1().as_slice(),
+        prov.agreement().associated_data,
     )
     .unwrap();
     let inner_bytes = bob_party
@@ -1154,19 +1154,19 @@ async fn real_x3dh_initial_delivery_byte_budgeted_listing_and_cert_by_reference(
         .await
         .unwrap();
     let (cert_a, sup_at) = alice_view.requested().unwrap().unwrap();
-    cert_a
-        .verify_for_initial(
-            &alice.account_id,
-            Some(&alice.root_sk.public_key()),
-            None,
-            msg0.enqueued_at,
-            alice_view.revoked_before_seq,
-            sup_at,
-            MAX_CLOCK_SKEW_MS,
-        )
+    let evidence = x3dh::CertAtEnqueue::verify(
+        &cert_a,
+        &alice.account_id,
+        Some(&alice.root_sk.public_key()),
+        None,
+        msg0.enqueued_at,
+        alice_view.revoked_before_seq,
+        sup_at,
+    )
+    .unwrap();
+    bob_prekeys
+        .confirm(prov.authenticate(inner, &evidence).unwrap())
         .unwrap();
-    prov.verify_sender_auth(&inner, &cert_a).unwrap();
-    bob_prekeys.confirm(&prov).unwrap();
 
     // Ack all 3 initial messages.
     let acked = rig
@@ -1856,4 +1856,18 @@ async fn publish_runs_cheap_and_mldsa_checks_before_slh_dsa_and_push_enforces_ex
         .await
         .unwrap_err();
     assert_eq!(bad_carried.kind(), ErrorKind::Malformed);
+}
+
+fn live_cert(
+    cert: &pq_identity::DelegationCert,
+    now: u64,
+) -> pq_identity::manifest::VerifiedLiveCert {
+    pq_identity::manifest::VerifiedLiveCert::verify(
+        cert,
+        &cert.root_pk(),
+        &cert.account_id(),
+        None,
+        now,
+    )
+    .unwrap()
 }

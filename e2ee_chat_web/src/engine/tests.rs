@@ -160,10 +160,10 @@ fn v3_handshake_pair(
         _ => panic!("expected provisional initial"),
     };
     let verified =
-        session::verify_sender_cert_offline(&prov, alice.active_cert().clone(), None, 0, None)
+        session::verify_sender_cert_offline(*prov, alice.active_cert().clone(), None, 0, None)
             .unwrap();
     let accepted = bob
-        .commit_accept_initial_v3(*prov, verified, Fetch::client(TEST_SERVER))
+        .commit_accept_initial_v3(verified, Fetch::client(TEST_SERVER))
         .unwrap();
 
     (alice, bob, prepared.session, accepted.session, wire)

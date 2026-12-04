@@ -7,7 +7,7 @@ batches. Zero elliptic-curve or RSA primitives are used.
 
 # Two-Stage Non-Circular Handshake
 
-1. **Stage 1 — Outer Bootstrap (`TH_pre`)**: Alice verifies Bob's [`PrekeyBundle`] (`SPK`
+1. **Stage 1 — Outer Bootstrap (`TH_pre`)**: Alice verifies Bob's [`RawPrekeyBundle`] against the verified manifest (`SPK`
    signature + optional `OPK` RFC 9162 Merkle inclusion proof and batch signature), encapsulates
    to `SPK_B` (and optional `OPK_B`), generates her Turn-1 receiving `ML-KEM-1024` keypair
    `(dk_A1, ek_A1)`, computes `TH_pre` strictly from clear outer fields plus Bob's pinned
@@ -23,7 +23,7 @@ batches. Zero elliptic-curve or RSA primitives are used.
    cheap bounds and the per-generation SPK-only replay cache (`SHA-512(ct_spk)`, bounded by
    [`MAX_CONFIRMED_PER_GENERATION`]) and decapsulates **without** consuming the OPK or mutating
    replay state. Only after Bob decrypts `first_message`, verifies Alice's `DelegationCert`, and
-   verifies Stage-2 sender auth ([`ProvisionalAccept::verify_sender_auth`]) does he call
+   verifies Stage-2 sender auth ([`ProvisionalAccept::authenticate`]) does he call
    [`LocalPrekeys::confirm`] to consume the OPK (if used) or record `SHA-512(ct_spk)` (if
    SPK-only).
 

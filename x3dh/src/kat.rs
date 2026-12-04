@@ -16,7 +16,7 @@ use zeroize::Zeroizing;
 use crate::{
     ClaimedOpk, Generation, HANDSHAKE_ID_DOMAIN, HKDF_INFO_CK_A1, HKDF_INFO_HK_A1,
     HKDF_INFO_NHK_B1, HKDF_INFO_RK0, HKDF_INFO_WT_INIT, HKDF_INFO_WT_RESP, INITIATOR_AUTH_CONTEXT,
-    LocalPrekeys, OpkBatchState, PrekeyBundle, PrekeySecret, PublishedSpk, TH_FULL_DOMAIN,
+    LocalPrekeys, OpkBatchState, PrekeySecret, PublishedSpk, RawPrekeyBundle, TH_FULL_DOMAIN,
     TH_PRE_DOMAIN, kem,
 };
 
@@ -189,21 +189,25 @@ fn run_v3_handshake_kat(with_opk: bool) {
         .unwrap();
 
     let mut remaining_opks = BTreeMap::new();
-    for (seed, ek) in opk_seeds.iter().zip(opk_eks.iter()) {
+    for (index, (seed, ek)) in opk_seeds.iter().zip(opk_eks.iter()).enumerate() {
         let id = opk_id(ek.as_slice()).unwrap();
         remaining_opks.insert(
             id,
-            PrekeySecret {
-                id,
-                ek: ek.clone(),
-                seed: Zeroizing::new(*seed),
-            },
+            (
+                index as u32,
+                PrekeySecret {
+                    id,
+                    ek: ek.clone(),
+                    seed: Zeroizing::new(*seed),
+                },
+            ),
         );
     }
 
     let mut bob_prekeys = LocalPrekeys::new();
     bob_prekeys.next_batch_id = batch_id + 1;
     bob_prekeys.generations.push_back(Generation {
+        account_id: bob_aid,
         generation,
         signed_prekey: PrekeySecret {
             id: spk_id_b,
@@ -211,9 +215,15 @@ fn run_v3_handshake_kat(with_opk: bool) {
             seed: Zeroizing::new(spk_seed),
         },
         opk_batches: vec![OpkBatchState {
-            batch_id,
-            leaf_count: tree.leaf_count(),
-            merkle_root: tree.root(),
+            signer: bob_op_pk,
+            signature: batch_sig.clone(),
+            leaf_hashes: tree.leaf_hashes().to_vec(),
+            descriptor: pq_identity::BatchDescriptor {
+                generation,
+                batch_id,
+                leaf_count: tree.leaf_count(),
+                merkle_root: tree.root(),
+            },
             remaining_opks,
         }],
         spk_only_replay: BTreeSet::new(),
@@ -241,9 +251,8 @@ fn run_v3_handshake_kat(with_opk: bool) {
     let dk_a1_seed = sequential_seed(0x90);
     let sig_rnd = [0x53u8; 32];
 
-    let bundle = PrekeyBundle {
+    let bundle = RawPrekeyBundle {
         root_pk: bob_root_pk,
-        op_pk: bob_op_pk,
         generation,
         manifest_digest,
         spk: PublishedSpk {
@@ -255,6 +264,8 @@ fn run_v3_handshake_kat(with_opk: bool) {
         opk: claimed_opk.clone(),
     };
 
+    // The frozen transcript vector predates signed manifests and fixes the digest to 0xAB.
+    let bundle = crate::handshake::kat_vector_bundle(bundle, audience);
     let init = bundle
         .initiate_deterministic_for_kat(
             &alice_cert,
@@ -374,10 +385,12 @@ fn run_v3_handshake_kat(with_opk: bool) {
     let encoded_inner = init.inner_payload.encode().unwrap();
     let decoded_inner = crate::InitialInnerPayload::decode(&encoded_inner).unwrap();
     assert_eq!(decoded_inner, init.inner_payload);
-    provisional
-        .verify_sender_auth(&decoded_inner, &alice_cert)
+    let cert =
+        crate::CertAtEnqueue::verify(&alice_cert, &alice_aid, None, None, issued_at, 0, None)
+            .unwrap();
+    bob_prekeys
+        .confirm(provisional.authenticate(decoded_inner, &cert).unwrap())
         .unwrap();
-    bob_prekeys.confirm(&provisional).unwrap();
 
     // Pin every independently-derived golden vector (both with-OPK and SPK-only).
     let sig_sha = const_hex::encode(Sha512::digest(exp_sig.as_slice()));

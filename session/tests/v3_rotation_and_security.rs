@@ -128,18 +128,21 @@ async fn provisional_receive_consumes_nothing_on_every_failure_mode() {
     fail_manifest.store(false, Ordering::SeqCst);
 
     // 2. Step 1 (`begin_accept_initial_v3`) is read-only and leaves OPK unconsumed.
-    let ProvisionalInitialOutcome::Provisional(provisional) = bob
-        .begin_accept_initial_v3(AUDIENCE, &wire)
-        .expect("step 1 provisional")
-    else {
-        panic!("expected Provisional");
+    let provisional = || {
+        let ProvisionalInitialOutcome::Provisional(provisional) = bob
+            .begin_accept_initial_v3(AUDIENCE, &wire)
+            .expect("step 1 provisional")
+        else {
+            panic!("expected Provisional");
+        };
+        *provisional
     };
     assert_eq!(bob.current_opk_count(), 4);
 
     // 2a. Check 1 failure: pinned wrong root_pk (Carol's root_pk for Alice's AccountId).
     let wrong_pin = PeerCertPin::from_root_pk(carol_root().public_key());
     let err = verify_sender_cert_offline(
-        &provisional,
+        provisional(),
         alice.active_cert().clone(),
         Some(&wrong_pin),
         0,
@@ -162,13 +165,13 @@ async fn provisional_receive_consumes_nothing_on_every_failure_mode() {
         .try_sign(DELEGATION_CERT_CONTEXT, alt_body.to_body_bytes().as_slice())
         .unwrap();
     let alt_cert = DelegationCert::from_body_and_signature(alt_body, alt_sig);
-    let err = verify_sender_cert_offline(&provisional, alt_cert, None, 0, None)
+    let err = verify_sender_cert_offline(provisional(), alt_cert, None, 0, None)
         .expect_err("cert_digest mismatch rejected as CertEquivocation");
     assert_eq!(err.kind(), ErrorKind::CertEquivocation);
     assert_eq!(bob.current_opk_count(), 4);
 
     // 2c. Check 4 failure: revoked cert (`revoked_before_seq = 2` for `cert_seq = 1`).
-    let err = verify_sender_cert_offline(&provisional, alice.active_cert().clone(), None, 2, None)
+    let err = verify_sender_cert_offline(provisional(), alice.active_cert().clone(), None, 2, None)
         .expect_err("revoked cert rejected");
     assert_eq!(err.kind(), ErrorKind::CertRevoked);
     assert_eq!(bob.current_opk_count(), 4);
@@ -176,7 +179,7 @@ async fn provisional_receive_consumes_nothing_on_every_failure_mode() {
     // 2d. Check 4 failure: superseded cert past cutoff (`enqueued_at > superseded_at + MAX_CLOCK_SKEW`).
     let early_superseded = wire.enqueued_at.saturating_sub(MAX_CLOCK_SKEW + 1_000);
     let err = verify_sender_cert_offline(
-        &provisional,
+        provisional(),
         alice.active_cert().clone(),
         None,
         0,
@@ -195,7 +198,7 @@ async fn provisional_receive_consumes_nothing_on_every_failure_mode() {
     else {
         panic!("expected Provisional");
     };
-    let err = verify_sender_cert_offline(&expired_prov, alice.active_cert().clone(), None, 0, None)
+    let err = verify_sender_cert_offline(*expired_prov, alice.active_cert().clone(), None, 0, None)
         .expect_err("expired cert at enqueue rejected");
     assert_eq!(err.kind(), ErrorKind::CertExpired);
     assert_eq!(bob.current_opk_count(), 4);
@@ -932,7 +935,7 @@ async fn fetch_and_verify_sender_cert_runs_cheap_checks_before_slh_dsa_and_propa
             requested_cert: None,
         }]))),
     };
-    let err = fetch_and_verify_sender_cert_v3(&scripted_corrupt, &prov_fresh, None, bob.clock())
+    let err = fetch_and_verify_sender_cert_v3(&scripted_corrupt, *prov_fresh, None, bob.clock())
         .await
         .expect_err("cheap Check 2 must run before SLH-DSA verify");
     assert_eq!(err.kind(), ErrorKind::CertEquivocation);
@@ -956,7 +959,7 @@ async fn fetch_and_verify_sender_cert_runs_cheap_checks_before_slh_dsa_and_propa
             requested_cert: None,
         }]))),
     };
-    let err = fetch_and_verify_sender_cert_v3(&scripted_expired, &expired_prov, None, bob.clock())
+    let err = fetch_and_verify_sender_cert_v3(&scripted_expired, *expired_prov, None, bob.clock())
         .await
         .expect_err("cheap Check 4 must reject expired enqueued_at");
     assert_eq!(err.kind(), ErrorKind::CertExpired);
@@ -983,10 +986,13 @@ async fn fetch_and_verify_sender_cert_runs_cheap_checks_before_slh_dsa_and_propa
     .unwrap();
     let alt_cert =
         DelegationCert::from_body_and_signature(alt_body, alice_cert_1.signature().clone());
-    let ProvisionalInitialOutcome::Provisional(prov) =
-        bob.begin_accept_initial_v3(AUDIENCE, &wire).unwrap()
-    else {
-        panic!("expected Provisional");
+    let prov = || {
+        let ProvisionalInitialOutcome::Provisional(prov) =
+            bob.begin_accept_initial_v3(AUDIENCE, &wire).unwrap()
+        else {
+            panic!("expected Provisional");
+        };
+        *prov
     };
     let scripted_rot = ScriptedManifestHandshake {
         responses: Arc::new(Mutex::new(VecDeque::from([GetManifestV3Response {
@@ -1000,7 +1006,7 @@ async fn fetch_and_verify_sender_cert_runs_cheap_checks_before_slh_dsa_and_propa
             }),
         }]))),
     };
-    let err = fetch_and_verify_sender_cert_v3(&scripted_rot, &prov, None, bob.clock())
+    let err = fetch_and_verify_sender_cert_v3(&scripted_rot, prov(), None, bob.clock())
         .await
         .expect_err("cheap Check 2 must run before SLH-DSA verify on both certs");
     assert_eq!(err.kind(), ErrorKind::CertEquivocation);
@@ -1033,7 +1039,7 @@ async fn fetch_and_verify_sender_cert_runs_cheap_checks_before_slh_dsa_and_propa
     };
     let err = fetch_and_verify_sender_cert_v3(
         &scripted_bad_followup,
-        &prov,
+        prov(),
         Some(&cached_pin_1),
         bob.clock(),
     )
@@ -1066,15 +1072,15 @@ async fn fetch_and_verify_sender_cert_runs_cheap_checks_before_slh_dsa_and_propa
     };
     let verified = fetch_and_verify_sender_cert_v3(
         &scripted_good_followup,
-        &prov,
+        prov(),
         Some(&cached_pin_1),
         bob.clock(),
     )
     .await
     .expect("valid follow_up succeeds and propagates revoked_before_seq");
-    assert_eq!(verified.revoked_before_seq, 1);
-    assert_eq!(verified.updated_pin.revoked_before_seq, 1);
-    assert_eq!(verified.updated_pin.highest_cert_seq, 2);
+    assert_eq!(verified.revoked_before_seq(), 1);
+    assert_eq!(verified.updated_pin().revoked_before_seq, 1);
+    assert_eq!(verified.updated_pin().highest_cert_seq, 2);
 }
 
 #[tokio::test]
@@ -1109,16 +1115,18 @@ async fn begin_accept_initial_rejects_manifest_digest_spk_id_mismatch() {
     )
     .await
     .unwrap();
-    assert_ne!(claim_1.bundle.spk.spk_id, claim_2.bundle.spk.spk_id);
-    assert_ne!(
-        claim_1.bundle.manifest_digest,
-        claim_2.bundle.manifest_digest
+    let cross_bundle = claim_1.bundle;
+    let mut stored = session::proto::ClientState::from(bob.state());
+    let binding = stored
+        .manifest_digest_spks
+        .iter_mut()
+        .find(|b| b.digest == cross_bundle.raw().manifest_digest)
+        .unwrap();
+    binding.spk_id = claim_2.bundle.raw().spk.spk_id.to_vec();
+    let bob = session::Client::restore(
+        env.handshake.clone(),
+        session::ClientState::try_from(&stored).unwrap(),
     );
-
-    // Craft an initiation targeting Bob's retained SPK #1 while substituting Bob's manifest #2
-    // digest into `bundle.manifest_digest` (so `TH_pre` and `Party::decrypt` succeed!).
-    let mut cross_bundle = claim_1.bundle;
-    cross_bundle.manifest_digest = claim_2.bundle.manifest_digest;
 
     // Sign with a fresh Alice client's active key via `x3dh` directly.
     let op_sk = OpSecretKey::try_generate().unwrap();

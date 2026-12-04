@@ -670,7 +670,7 @@ impl<V: VaultStore> Engine<V> {
         // Step 2: Fetch & verify sender `DelegationCert` outside ALL locks (§5.2).
         let verified = match session::fetch_and_verify_sender_cert_v3(
             &Fetch::client(&server),
-            &prov,
+            *prov,
             existing_pin.as_ref(),
             &clock,
         )
@@ -727,11 +727,10 @@ impl<V: VaultStore> Engine<V> {
         let Some(inner) = guard.as_mut() else {
             return AcceptOneOutcome::Aborted;
         };
-        let accepted = match inner.client.commit_accept_initial_v3(
-            *prov,
-            verified,
-            Fetch::client(&inner.server),
-        ) {
+        let accepted = match inner
+            .client
+            .commit_accept_initial_v3(verified, Fetch::client(&inner.server))
+        {
             Ok(a) => a,
             Err(e) if e.kind() == ErrorKind::DuplicateMessage => {
                 return AcceptOneOutcome::Duplicate;
@@ -2508,7 +2507,7 @@ impl<V: VaultStore> Engine<V> {
             let mut greeting = hello.to_bytes();
             stamp(&mut greeting, 1);
 
-            let target_prekey_generation = claimed.bundle.generation;
+            let target_prekey_generation = claimed.bundle.raw().generation;
             let prepared = inner
                 .client
                 .finish_prepare_initiate_v3(claimed, &greeting, Fetch::client(&inner.server))

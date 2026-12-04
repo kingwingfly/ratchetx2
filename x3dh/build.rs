@@ -11,7 +11,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ".",
                 "#[derive(::zeroize::Zeroize, ::zeroize::ZeroizeOnDrop)]",
             )
-            .skip_debug(["."]);
+            .skip_debug(["."])
+            // The outer state message enforces its byte budget, including when embedded.
+            .extern_path(".x3dh.v3.LocalPrekeys", "crate::proto::LocalPrekeys");
         #[cfg(feature = "protox")]
         config.compile_fds(protox::compile(["proto/x3dh.proto"], ["proto"])?)?;
         #[cfg(not(feature = "protox"))]

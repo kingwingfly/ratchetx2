@@ -19,7 +19,9 @@ use pq_identity::{
 use prost::Message as _;
 use sha2::{Digest, Sha512};
 use subtle::ConstantTimeEq;
-use x3dh::{ClaimedOpk, PrekeyBundle, PublishedOpkBatch, PublishedOpkLeaf, PublishedSpk};
+use x3dh::{
+    ClaimedOpk, PublishedOpkBatch, PublishedOpkLeaf, PublishedSpk, RawPrekeyBundle, VerifiedBundle,
+};
 use zeroize::Zeroizing;
 
 use crate::{
@@ -433,14 +435,13 @@ impl ClaimBundleV3Response {
     /// the caller has verified and pinned (from [`active_cert`](Self::active_cert) or its
     /// cache), for `expected_audience` at `now`: the certificate's `cert_seq` and revocation
     /// floor, the manifest's signature, binding and window, and (through
-    /// [`PrekeyBundle::verify`]) the signed prekey and the claimed one-time prekey's RFC 9162
+    /// [`RawPrekeyBundle::verify`]) the signed prekey and the claimed one-time prekey's RFC 9162
     /// proof and batch signature. Returns the bundle to initiate with.
     pub fn verify_bundle(
         &self,
-        cert: &pq_identity::DelegationCert,
+        cert: &pq_identity::manifest::VerifiedLiveCert,
         expected_audience: &str,
-        now: u64,
-    ) -> Result<PrekeyBundle> {
+    ) -> Result<VerifiedBundle> {
         if cert.cert_seq() != self.cert_seq {
             return Err(ErrorKind::StaleCertSeq.into());
         }
@@ -448,18 +449,9 @@ impl ClaimBundleV3Response {
             return Err(ErrorKind::InvalidSignature.into());
         }
         let manifest = self.manifest.as_ref().ok_or(ErrorKind::Malformed)?;
-        let spk = self.spk.as_ref().ok_or(ErrorKind::Malformed)?;
-        let op_pk = cert.op_public_key();
-        let account_id = cert.account_id();
-        manifest.verify(&op_pk, expected_audience, &account_id)?;
-        if manifest.cert_seq != cert.cert_seq() {
-            return Err(ErrorKind::StaleCertSeq.into());
-        }
-        manifest.check_window(now)?;
-        let spk = PublishedSpk::try_from(spk)?;
-        if !bool::from(spk.spk_id.as_slice().ct_eq(&manifest.spk_id)) {
-            return Err(ErrorKind::Malformed.into());
-        }
+        let verified_manifest =
+            SignedManifest::try_from(manifest)?.verify(cert, expected_audience)?;
+        let spk = PublishedSpk::try_from(self.spk.as_ref().ok_or(ErrorKind::Malformed)?)?;
         let opk = match &self.opk {
             Some(opk) => {
                 if opk.generation != manifest.generation
@@ -467,26 +459,24 @@ impl ClaimBundleV3Response {
                 {
                     return Err(ErrorKind::Malformed.into());
                 }
-                let claimed = ClaimedOpk::try_from(opk)?;
-                let root = claimed.verify(&op_pk, &account_id, manifest.generation)?;
-                if !opk.merkle_root.is_empty()
-                    && !bool::from(root.as_slice().ct_eq(&opk.merkle_root))
-                {
-                    return Err(ErrorKind::InvalidSignature.into());
-                }
-                Some(claimed)
+                Some(ClaimedOpk::try_from(opk)?)
             }
             None => None,
         };
-        let bundle = PrekeyBundle {
-            root_pk: cert.root_pk(),
-            op_pk,
+        let bundle = RawPrekeyBundle {
+            root_pk: *cert.root_pk(),
             generation: manifest.generation,
-            manifest_digest: manifest.digest()?,
+            manifest_digest: *verified_manifest.digest(),
             spk,
             opk,
-        };
-        bundle.verify(&cert.root_pk())?;
+        }
+        .verify(&verified_manifest)?;
+        if let Some((claimed, root)) = self.opk.as_ref().zip(bundle.opk_root())
+            && !claimed.merkle_root.is_empty()
+            && claimed.merkle_root.as_ref() != root
+        {
+            return Err(ErrorKind::InvalidSignature.into());
+        }
         Ok(bundle)
     }
 }

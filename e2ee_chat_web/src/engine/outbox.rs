@@ -4290,7 +4290,7 @@ impl<V: VaultStore> Engine<V> {
             let mut hello = greeting.to_bytes();
             stamp(&mut hello, inner.contacts[index].state.clock);
 
-            let target_prekey_generation = claimed.bundle.generation;
+            let target_prekey_generation = claimed.bundle.raw().generation;
             let prepared = {
                 let client = &mut inner.client;
                 let contact = &mut inner.contacts[index];

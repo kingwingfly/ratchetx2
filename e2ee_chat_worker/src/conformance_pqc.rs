@@ -763,12 +763,7 @@ fn dispatch_action(action: PqcAction) -> std::result::Result<serde_json::Value, 
                 .active_cert()
                 .map_err(|e| format!("active_cert: {e}"))?
             {
-                Some(cert) => {
-                    let acct = cert.account_id();
-                    cert.verify_live(&acct, None, None, now_ms, pq_identity::MAX_CLOCK_SKEW_MS)
-                        .map_err(|e| format!("SLH-DSA cert verify_live failed: {e}"))?;
-                    cert
-                }
+                Some(cert) => cert,
                 None => {
                     let raw_cert = b64_decode(
                         pinned_cert_b64
@@ -783,9 +778,18 @@ fn dispatch_action(action: PqcAction) -> std::result::Result<serde_json::Value, 
             };
             let aud = NormalizedAudience::parse(&audience)
                 .map_err(|e| format!("invalid audience: {e}"))?;
-            let bundle = response
-                .verify_bundle(&cert, aud.as_str(), now_ms)
+            let live = pq_identity::manifest::VerifiedLiveCert::verify(
+                &cert,
+                &cert.root_pk(),
+                &cert.account_id(),
+                None,
+                now_ms,
+            )
+            .map_err(|e| format!("cert: {e}"))?;
+            let verified = response
+                .verify_bundle(&live, aud.as_str())
                 .map_err(|e| format!("verify_bundle failed: {e}"))?;
+            let bundle = verified.raw();
             let (has_opk, opk_batch_id, opk_leaf_index, opk_leaf_count, opk_id_hex) =
                 match &bundle.opk {
                     Some(opk) => (

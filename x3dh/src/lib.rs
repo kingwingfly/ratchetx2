@@ -20,9 +20,10 @@ use core::fmt;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use pq_identity::{
-    AccountId, MAX_OPK_BATCH_SIZE, MAX_SAFE_INTEGER, MERKLE_HASH_LENGTH, OPK_BATCH_SIGN_CONTEXT,
-    OpSecretKey, OpkMerkleTree, PREKEY_ID_LENGTH, RootPublicKey, SPK_SIGN_CONTEXT,
-    opk_batch_signing_bytes, opk_id, spk_id, spk_signing_bytes,
+    AccountId, BatchDescriptor, KemFingerprint, MAX_OPK_BATCH_SIZE, MAX_SAFE_INTEGER,
+    MERKLE_HASH_LENGTH, OPK_BATCH_SIGN_CONTEXT, OpPublicKey, OpSecretKey, OpSignature,
+    OpkMerkleTree, PREKEY_ID_LENGTH, RootPublicKey, SPK_SIGN_CONTEXT, opk_batch_signing_bytes,
+    opk_id, spk_id, spk_signing_bytes,
 };
 #[cfg(any(feature = "serde", feature = "prost", feature = "prost-protoc"))]
 use subtle::ConstantTimeEq;
@@ -30,9 +31,10 @@ use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 pub use error::{Error, ErrorKind, Result};
 pub use handshake::{
-    Agreement, ClaimedOpk, InitialInnerPayload, InitialMessage, InitiationOutput, PrekeyBundle,
-    ProvisionalAccept, PublishedGeneration, PublishedOpkBatch, PublishedOpkLeaf, PublishedSpk,
-    ResignedOpkBatch, RotationResignature, compute_associated_data, compute_handshake_id,
+    Agreement, AuthenticatedAccept, CertAtEnqueue, ClaimedOpk, ConfirmedAccept,
+    InitialInnerPayload, InitialMessage, InitiationOutput, ProvisionalAccept, PublishedGeneration,
+    PublishedOpkBatch, PublishedOpkLeaf, PublishedSpk, RawPrekeyBundle, ResignedOpkBatch,
+    RotationResignature, VerifiedBundle, compute_associated_data, compute_handshake_id,
     compute_spk_replay_digest, compute_th_full, compute_th_pre,
 };
 
@@ -128,27 +130,50 @@ pub(crate) struct PrekeySecret {
 
 /// Outstanding RFC 9162 OPK batch belonging to one SPK generation.
 pub(crate) struct OpkBatchState {
-    pub(crate) batch_id: u64,
-    pub(crate) leaf_count: u32,
-    pub(crate) merkle_root: [u8; MERKLE_HASH_LENGTH],
-    pub(crate) remaining_opks: BTreeMap<PrekeyId, PrekeySecret>,
+    descriptor: BatchDescriptor,
+    leaf_hashes: Vec<[u8; MERKLE_HASH_LENGTH]>,
+    signer: OpPublicKey,
+    signature: OpSignature,
+    remaining_opks: BTreeMap<PrekeyId, (u32, PrekeySecret)>,
 }
 
 impl ZeroizeOnDrop for OpkBatchState {}
 
+impl OpkBatchState {
+    fn add_fingerprints(&self, inventory: &mut BTreeSet<KemFingerprint>) -> Result<()> {
+        for (_, opk) in self.remaining_opks.values() {
+            if !inventory.insert(KemFingerprint::from_ek(&opk.ek)) {
+                return Err(ErrorKind::MalformedState.into());
+            }
+        }
+        Ok(())
+    }
+}
+
 /// One prekey generation (one `ML-KEM-1024` SPK, its outstanding OPK batches, and its SPK-only
 /// replay cache).
 pub(crate) struct Generation {
+    account_id: AccountId,
     pub(crate) generation: u64,
     pub(crate) signed_prekey: PrekeySecret,
     pub(crate) opk_batches: Vec<OpkBatchState>,
     pub(crate) spk_only_replay: BTreeSet<[u8; REPLAY_DIGEST_LENGTH]>,
-    /// Tracks in-memory OPK consumption so rolling back a generation after consuming a 1-leaf
+    /// Tracks confirmed OPK consumption so rolling back a generation after consuming a 1-leaf
     /// batch (whose batch row was pruned on exhaustion) is still prevented.
     pub(crate) any_opk_consumed: bool,
 }
 
 impl Generation {
+    fn fingerprints(&self) -> impl Iterator<Item = KemFingerprint> + '_ {
+        std::iter::once(KemFingerprint::from_ek(&self.signed_prekey.ek)).chain(
+            self.opk_batches.iter().flat_map(|b| {
+                b.remaining_opks
+                    .values()
+                    .map(|(_, opk)| KemFingerprint::from_ek(&opk.ek))
+            }),
+        )
+    }
+
     fn remaining_opk_count(&self) -> usize {
         self.opk_batches
             .iter()
@@ -162,13 +187,13 @@ impl Generation {
             || self
                 .opk_batches
                 .iter()
-                .any(|b| b.remaining_opks.len() != b.leaf_count as usize)
+                .any(|b| b.remaining_opks.len() != b.leaf_hashes.len())
     }
 
     fn find_opk(&self, id: &PrekeyId) -> Option<&PrekeySecret> {
         self.opk_batches
             .iter()
-            .find_map(|batch| batch.remaining_opks.get(id))
+            .find_map(|batch| batch.remaining_opks.get(id).map(|(_, secret)| secret))
     }
 
     fn remove_opk(&mut self, id: &PrekeyId) -> bool {
@@ -239,7 +264,7 @@ impl fmt::Debug for EvictedGeneration {
 /// 1. [`accept_provisional`](Self::accept_provisional) validates bounds, checks the SPK-only
 ///    replay cache, and decapsulates **without** consuming the OPK or mutating replay state.
 /// 2. Only after `first_message` decrypts, `cert_A` verifies, and Stage-2 sender auth passes
-///    ([`ProvisionalAccept::verify_sender_auth`]) does the caller invoke
+///    ([`ProvisionalAccept::authenticate`]) does the caller invoke
 ///    [`confirm`](Self::confirm) to consume the OPK (if used) or record `SHA-512(ct_spk)` (if
 ///    SPK-only).
 ///
@@ -340,7 +365,12 @@ impl LocalPrekeys {
         self.generations
             .iter()
             .find(|g| g.generation == generation)
-            .map(|g| g.opk_batches.iter().map(|b| b.batch_id).collect())
+            .map(|g| {
+                g.opk_batches
+                    .iter()
+                    .map(|b| b.descriptor.batch_id)
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -484,6 +514,13 @@ impl LocalPrekeys {
         )
     }
 
+    fn fingerprints(&self) -> BTreeSet<KemFingerprint> {
+        self.generations
+            .iter()
+            .flat_map(Generation::fingerprints)
+            .collect()
+    }
+
     fn next_generation_number(&self) -> Result<u64> {
         let next = self
             .generations
@@ -517,6 +554,13 @@ impl LocalPrekeys {
         {
             return Err(ErrorKind::MalformedState.into());
         }
+        if self
+            .generations
+            .back()
+            .is_some_and(|g| g.account_id != *account_id)
+        {
+            return Err(ErrorKind::UnexpectedIdentity.into());
+        }
         if opk_count > MAX_OPK_BATCH_SIZE {
             return Err(ErrorKind::InvalidBatchSize.into());
         }
@@ -548,6 +592,14 @@ impl LocalPrekeys {
             (None, None, None)
         };
 
+        let mut inventory = self.fingerprints();
+        if !inventory.insert(KemFingerprint::from_ek(&spk_secret.ek)) {
+            return Err(ErrorKind::MalformedState.into());
+        }
+        if let Some(batch) = &opk_batch_state {
+            batch.add_fingerprints(&mut inventory)?;
+        }
+
         // All fallible work succeeded; commit atomically.
         let mut evicted_list = Vec::new();
         while self.generations.len() >= max_generations {
@@ -567,6 +619,7 @@ impl LocalPrekeys {
             self.next_batch_id = next_id;
         }
         self.generations.push_back(Generation {
+            account_id: *account_id,
             generation,
             signed_prekey: spk_secret,
             opk_batches,
@@ -602,11 +655,15 @@ impl LocalPrekeys {
         {
             return Err(ErrorKind::BatchLimitReached.into());
         }
+        if latest.account_id != *account_id {
+            return Err(ErrorKind::UnexpectedIdentity.into());
+        }
         let generation = latest.generation;
         let (batch_id, next_after) = self.allocate_batch_id_preview()?;
         let (state, published) =
             mint_opk_batch(account_id, op_sk, generation, batch_id, opk_count)?;
 
+        state.add_fingerprints(&mut self.fingerprints())?;
         self.next_batch_id = next_after;
         self.generations
             .back_mut()
@@ -627,7 +684,7 @@ impl LocalPrekeys {
             return false;
         };
         let Some(pos) = gen_state.opk_batches.iter().position(|b| {
-            b.batch_id == batch_id && b.remaining_opks.len() == b.leaf_count as usize
+            b.descriptor.batch_id == batch_id && b.remaining_opks.len() == b.leaf_hashes.len()
         }) else {
             return false;
         };
@@ -660,24 +717,22 @@ impl LocalPrekeys {
     pub fn resign_opk_batches(
         &self,
         account_id: &AccountId,
+        trusted_op_pk: &OpPublicKey,
         new_op_sk: &OpSecretKey,
     ) -> Result<Vec<ResignedOpkBatch>> {
         let latest = self.generations.back().ok_or(ErrorKind::PrekeyNotFound)?;
         let mut resigned = Vec::with_capacity(latest.opk_batches.len());
         for batch in &latest.opk_batches {
-            let signing_input = opk_batch_signing_bytes(
-                account_id,
-                latest.generation,
-                batch.batch_id,
-                batch.leaf_count,
-                &batch.merkle_root,
-            );
+            if latest.account_id != *account_id || &batch.signer != trusted_op_pk {
+                return Err(ErrorKind::UnexpectedIdentity.into());
+            }
+            let signing_input = batch.descriptor.signing_bytes(account_id);
             let batch_signature = new_op_sk.try_sign(OPK_BATCH_SIGN_CONTEXT, &signing_input)?;
             resigned.push(ResignedOpkBatch {
                 generation: latest.generation,
-                batch_id: batch.batch_id,
-                leaf_count: batch.leaf_count,
-                merkle_root: batch.merkle_root,
+                batch_id: batch.descriptor.batch_id,
+                leaf_count: batch.descriptor.leaf_count,
+                merkle_root: batch.descriptor.merkle_root,
                 batch_signature,
             });
         }
@@ -689,11 +744,50 @@ impl LocalPrekeys {
     pub fn resign_for_rotation(
         &self,
         account_id: &AccountId,
+        trusted_op_pk: &OpPublicKey,
         new_op_sk: &OpSecretKey,
     ) -> Result<RotationResignature> {
         let spk = self.resign_active_spk(account_id, new_op_sk)?;
-        let opk_batches = self.resign_opk_batches(account_id, new_op_sk)?;
+        let opk_batches = self.resign_opk_batches(account_id, trusted_op_pk, new_op_sk)?;
         Ok(RotationResignature { spk, opk_batches })
+    }
+
+    /// Advance the local batch attestations when the relay promotes a new signing key.
+    /// A fresh-generation install may already have minted batches with the promoted key.
+    pub fn promote_batch_signer(
+        &mut self,
+        account_id: &AccountId,
+        previous: &OpPublicKey,
+        promoted: &OpSecretKey,
+    ) -> Result<()> {
+        let next = promoted.public_key();
+        let Some(generation) = self.generations.back_mut() else {
+            return Ok(());
+        };
+        if generation.account_id != *account_id {
+            return Err(ErrorKind::UnexpectedIdentity.into());
+        }
+        let mut replacements = Vec::new();
+        for (index, batch) in generation.opk_batches.iter().enumerate() {
+            if batch.signer == next {
+                continue;
+            }
+            if &batch.signer != previous {
+                return Err(ErrorKind::UnexpectedIdentity.into());
+            }
+            replacements.push((
+                index,
+                promoted.try_sign(
+                    OPK_BATCH_SIGN_CONTEXT,
+                    &batch.descriptor.signing_bytes(account_id),
+                )?,
+            ));
+        }
+        for (index, sig) in replacements {
+            generation.opk_batches[index].signer = next.clone();
+            generation.opk_batches[index].signature = sig;
+        }
+        Ok(())
     }
 
     /// Prune excess generations older than [`KEPT_GENERATIONS`] once a rotating publish has been
@@ -742,13 +836,18 @@ impl LocalPrekeys {
         }
         self.generations.pop_back();
         if let Some(evicted) = evicted {
+            let mut retained_keys = self.fingerprints();
             for generation in evicted.generations.into_iter().rev() {
                 if self.generations.len() < MAX_STORED_GENERATIONS
+                    && !generation
+                        .fingerprints()
+                        .any(|fp| retained_keys.contains(&fp))
                     && !self.generations.iter().any(|g| {
                         g.generation == generation.generation
                             || g.signed_prekey.id == generation.signed_prekey.id
                     })
                 {
+                    retained_keys.extend(generation.fingerprints());
                     self.generations.push_front(generation);
                 }
             }
@@ -778,7 +877,9 @@ impl LocalPrekeys {
         let generation = self
             .generations
             .iter()
-            .find(|g| g.signed_prekey.id == message.spk_id)
+            .find(|g| {
+                g.signed_prekey.id == message.spk_id && g.account_id == bob_root_pk.account_id()
+            })
             .ok_or(ErrorKind::PrekeyNotFound)?;
 
         let (opk_secret, spk_only_replay_digest) = match (&message.opk_id, &message.ct_opk) {
@@ -838,6 +939,7 @@ impl LocalPrekeys {
 
         Ok(ProvisionalAccept {
             agreement,
+            recipient: bob_account_id,
             sender_account_id: message.sender_account_id,
             generation: generation.generation,
             spk_id: message.spk_id,
@@ -855,58 +957,34 @@ impl LocalPrekeys {
     /// - If SPK-only: records `SHA-512(ct_spk)` in the generation's `spk_only_replay` cache
     ///   (failing with [`ErrorKind::Replayed`] if already present or [`ErrorKind::ReplayCacheFull`]
     ///   if at [`MAX_CONFIRMED_PER_GENERATION`]).
-    pub fn confirm(&mut self, provisional: &ProvisionalAccept) -> Result<()> {
+    pub fn confirm(&mut self, accepted: AuthenticatedAccept) -> Result<ConfirmedAccept> {
+        let provisional = &accepted.provisional;
         let generation = self
             .generations
             .iter_mut()
-            .find(|g| g.signed_prekey.id == provisional.spk_id)
+            .find(|g| {
+                g.signed_prekey.id == provisional.spk_id
+                    && g.generation == provisional.generation
+                    && g.account_id == provisional.recipient
+            })
             .ok_or(ErrorKind::PrekeyNotFound)?;
-
         if let Some(opk_id) = &provisional.opk_id {
             if !generation.remove_opk(opk_id) {
                 return Err(ErrorKind::OneTimePrekeyNotFound.into());
             }
-            return Ok(());
-        }
-
-        let replay_digest = provisional
-            .spk_only_replay_digest
-            .ok_or(ErrorKind::MalformedState)?;
-        if generation.spk_only_replay.contains(&replay_digest) {
-            return Err(ErrorKind::Replayed.into());
-        }
-        if generation.spk_only_replay.len() >= MAX_CONFIRMED_PER_GENERATION {
-            return Err(ErrorKind::ReplayCacheFull.into());
-        }
-        generation.spk_only_replay.insert(replay_digest);
-        Ok(())
-    }
-
-    /// Commit directly from an [`InitialMessage`] after decryption and full Stage-2 verification.
-    pub fn confirm_message(&mut self, message: &InitialMessage) -> Result<()> {
-        message.validate()?;
-        let generation = self
-            .generations
-            .iter_mut()
-            .find(|g| g.signed_prekey.id == message.spk_id)
-            .ok_or(ErrorKind::PrekeyNotFound)?;
-
-        if let Some(opk_id) = &message.opk_id {
-            if !generation.remove_opk(opk_id) {
-                return Err(ErrorKind::OneTimePrekeyNotFound.into());
+        } else {
+            let digest = provisional
+                .spk_only_replay_digest
+                .ok_or(ErrorKind::MalformedState)?;
+            if generation.spk_only_replay.contains(&digest) {
+                return Err(ErrorKind::Replayed.into());
             }
-            return Ok(());
+            if generation.spk_only_replay.len() >= MAX_CONFIRMED_PER_GENERATION {
+                return Err(ErrorKind::ReplayCacheFull.into());
+            }
+            generation.spk_only_replay.insert(digest);
         }
-
-        let replay_digest = message.spk_replay_digest();
-        if generation.spk_only_replay.contains(&replay_digest) {
-            return Err(ErrorKind::Replayed.into());
-        }
-        if generation.spk_only_replay.len() >= MAX_CONFIRMED_PER_GENERATION {
-            return Err(ErrorKind::ReplayCacheFull.into());
-        }
-        generation.spk_only_replay.insert(replay_digest);
-        Ok(())
+        Ok(ConfirmedAccept(accepted))
     }
 }
 
@@ -935,7 +1013,7 @@ fn mint_opk_batch(
             opk_ek: ek.clone(),
         });
         if remaining_opks
-            .insert(id, PrekeySecret { id, ek, seed })
+            .insert(id, (leaf_index, PrekeySecret { id, ek, seed }))
             .is_some()
         {
             return Err(ErrorKind::MalformedState.into());
@@ -952,9 +1030,15 @@ fn mint_opk_batch(
     let batch_signature = op_sk.try_sign(OPK_BATCH_SIGN_CONTEXT, &signing_input)?;
 
     let state = OpkBatchState {
-        batch_id,
-        leaf_count,
-        merkle_root,
+        descriptor: BatchDescriptor {
+            generation,
+            batch_id,
+            leaf_count,
+            merkle_root,
+        },
+        leaf_hashes: leaf_hashes.clone(),
+        signer: op_sk.public_key(),
+        signature: batch_signature.clone(),
         remaining_opks,
     };
     let published = PublishedOpkBatch {
@@ -981,11 +1065,16 @@ pub(crate) struct ValidatedBatchInput {
     pub(crate) batch_id: u64,
     pub(crate) leaf_count: u32,
     pub(crate) merkle_root: [u8; MERKLE_HASH_LENGTH],
-    pub(crate) remaining_opks: Vec<ValidatedSecretInput>,
+    leaf_hashes: Vec<[u8; MERKLE_HASH_LENGTH]>,
+    signer: OpPublicKey,
+    signature: OpSignature,
+    remaining_opks: Vec<(u32, ValidatedSecretInput)>,
 }
 
 #[cfg(any(feature = "serde", feature = "prost", feature = "prost-protoc"))]
 pub(crate) struct ValidatedGenerationInput {
+    account_id: AccountId,
+    any_opk_consumed: bool,
     pub(crate) generation: u64,
     pub(crate) signed_prekey: ValidatedSecretInput,
     pub(crate) opk_batches: Vec<ValidatedBatchInput>,
@@ -1005,7 +1094,7 @@ pub(crate) fn build_validated_local_prekeys(
         return Err(ErrorKind::MalformedState.into());
     }
 
-    let mut seen_spk_ids = BTreeSet::new();
+    let mut fingerprints = BTreeSet::new();
     let mut seen_batch_ids = BTreeSet::new();
     let mut last_generation: u64 = 0;
     let mut max_seen_batch_id: u64 = 0;
@@ -1013,7 +1102,11 @@ pub(crate) fn build_validated_local_prekeys(
 
     for raw_gen in raw_generations {
         handshake::validate_seq(raw_gen.generation)?;
-        if raw_gen.generation <= last_generation {
+        if generations
+            .back()
+            .is_some_and(|g: &Generation| g.account_id != raw_gen.account_id)
+            || raw_gen.generation <= last_generation
+        {
             return Err(ErrorKind::MalformedState.into());
         }
         last_generation = raw_gen.generation;
@@ -1035,7 +1128,7 @@ pub(crate) fn build_validated_local_prekeys(
         ) {
             return Err(ErrorKind::MalformedState.into());
         }
-        if !seen_spk_ids.insert(derived_spk_id) {
+        if !fingerprints.insert(KemFingerprint::from_ek(&derived_spk_ek)) {
             return Err(ErrorKind::MalformedState.into());
         }
 
@@ -1045,7 +1138,6 @@ pub(crate) fn build_validated_local_prekeys(
             return Err(ErrorKind::MalformedState.into());
         }
 
-        let mut seen_gen_opks = BTreeSet::new();
         let mut total_gen_opks = 0usize;
         let mut opk_batches = Vec::with_capacity(raw_gen.opk_batches.len());
 
@@ -1060,6 +1152,8 @@ pub(crate) fn build_validated_local_prekeys(
             let leaf_count = raw_batch.leaf_count as usize;
             if leaf_count == 0
                 || leaf_count > MAX_OPK_BATCH_SIZE
+                || raw_batch.leaf_hashes.len() != leaf_count
+                || (!raw_gen.any_opk_consumed && raw_batch.remaining_opks.len() != leaf_count)
                 || raw_batch.remaining_opks.is_empty()
                 || raw_batch.remaining_opks.len() > leaf_count
             {
@@ -1070,8 +1164,27 @@ pub(crate) fn build_validated_local_prekeys(
                 return Err(ErrorKind::MalformedState.into());
             }
 
+            let descriptor = BatchDescriptor {
+                generation: raw_gen.generation,
+                batch_id: raw_batch.batch_id,
+                leaf_count: raw_batch.leaf_count,
+                merkle_root: raw_batch.merkle_root,
+            };
+            if pq_identity::mth_from_leaf_hashes(&raw_batch.leaf_hashes)? != descriptor.merkle_root
+            {
+                return Err(ErrorKind::MalformedState.into());
+            }
+            raw_batch
+                .signer
+                .verify(
+                    OPK_BATCH_SIGN_CONTEXT,
+                    &descriptor.signing_bytes(&raw_gen.account_id),
+                    raw_batch.signature.as_slice(),
+                )
+                .map_err(|_| ErrorKind::MalformedState)?;
+            let mut occupied = BTreeSet::new();
             let mut remaining_opks = BTreeMap::new();
-            for raw_opk in raw_batch.remaining_opks {
+            for (index, raw_opk) in raw_batch.remaining_opks {
                 let derived_ek = kem::derive_ek(&raw_opk.seed);
                 if !bool::from(derived_ek.as_slice().ct_eq(raw_opk.ek.as_slice())) {
                     return Err(ErrorKind::MalformedState.into());
@@ -1080,28 +1193,37 @@ pub(crate) fn build_validated_local_prekeys(
                 if !bool::from(derived_id.as_slice().ct_eq(raw_opk.id.as_slice())) {
                     return Err(ErrorKind::MalformedState.into());
                 }
-                if derived_id == derived_spk_id || !seen_gen_opks.insert(derived_id) {
+                let hash = pq_identity::opk_leaf_hash(index, &derived_id, derived_ek.as_slice())?;
+                if raw_batch.leaf_hashes.get(index as usize) != Some(&hash)
+                    || !occupied.insert(index)
+                    || !fingerprints.insert(KemFingerprint::from_ek(&derived_ek))
+                {
                     return Err(ErrorKind::MalformedState.into());
                 }
                 remaining_opks.insert(
                     derived_id,
-                    PrekeySecret {
-                        id: derived_id,
-                        ek: raw_opk.ek,
-                        seed: raw_opk.seed,
-                    },
+                    (
+                        index,
+                        PrekeySecret {
+                            id: derived_id,
+                            ek: raw_opk.ek,
+                            seed: raw_opk.seed,
+                        },
+                    ),
                 );
             }
 
             opk_batches.push(OpkBatchState {
-                batch_id: raw_batch.batch_id,
-                leaf_count: raw_batch.leaf_count,
-                merkle_root: raw_batch.merkle_root,
+                descriptor,
+                leaf_hashes: raw_batch.leaf_hashes,
+                signer: raw_batch.signer,
+                signature: raw_batch.signature,
                 remaining_opks,
             });
         }
 
         generations.push_back(Generation {
+            account_id: raw_gen.account_id,
             generation: raw_gen.generation,
             signed_prekey: PrekeySecret {
                 id: derived_spk_id,
@@ -1110,7 +1232,7 @@ pub(crate) fn build_validated_local_prekeys(
             },
             opk_batches,
             spk_only_replay: raw_gen.spk_only_replay,
-            any_opk_consumed: false,
+            any_opk_consumed: raw_gen.any_opk_consumed,
         });
     }
 
@@ -1140,7 +1262,10 @@ impl From<&LocalPrekeys> for proto::LocalPrekeys {
             .iter()
             .map(|g| proto::Generation {
                 generation: g.generation,
+                account_id: g.account_id.as_bytes().to_vec(),
+                any_opk_consumed: Some(g.any_opk_consumed),
                 signed_prekey: Some(proto::PrekeySecret {
+                    leaf_index: None,
                     id: g.signed_prekey.id.to_vec(),
                     encapsulation_key: g.signed_prekey.ek.as_slice().to_vec(),
                     seed: g.signed_prekey.seed.as_slice().to_vec(),
@@ -1149,13 +1274,17 @@ impl From<&LocalPrekeys> for proto::LocalPrekeys {
                     .opk_batches
                     .iter()
                     .map(|b| proto::OpkBatch {
-                        batch_id: b.batch_id,
-                        leaf_count: b.leaf_count,
-                        merkle_root: b.merkle_root.to_vec(),
+                        batch_id: b.descriptor.batch_id,
+                        leaf_count: b.descriptor.leaf_count,
+                        merkle_root: b.descriptor.merkle_root.to_vec(),
+                        leaf_hashes: b.leaf_hashes.iter().map(|h| h.to_vec()).collect(),
+                        batch_sig: b.signature.as_slice().to_vec(),
+                        signer: b.signer.as_bytes().to_vec(),
                         remaining_opks: b
                             .remaining_opks
                             .values()
-                            .map(|o| proto::PrekeySecret {
+                            .map(|(index, o)| proto::PrekeySecret {
+                                leaf_index: Some(*index),
                                 id: o.id.to_vec(),
                                 encapsulation_key: o.ek.as_slice().to_vec(),
                                 seed: o.seed.as_slice().to_vec(),
@@ -1203,7 +1332,9 @@ impl TryFrom<&proto::LocalPrekeys> for LocalPrekeys {
             Ok(ValidatedSecretInput { id, ek, seed })
         }
 
-        if prekeys.generations.len() > MAX_STORED_GENERATIONS {
+        if prekeys.generations.len() > MAX_STORED_GENERATIONS
+            || prost::Message::encoded_len(prekeys) > proto::MAX_STATE_BYTES
+        {
             return Err(ErrorKind::MalformedState.into());
         }
 
@@ -1214,11 +1345,18 @@ impl TryFrom<&proto::LocalPrekeys> for LocalPrekeys {
             {
                 return Err(ErrorKind::MalformedState.into());
             }
-            let spk = parse_secret(g.signed_prekey.as_ref().ok_or(ErrorKind::MalformedState)?)?;
+            let signed = g.signed_prekey.as_ref().ok_or(ErrorKind::MalformedState)?;
+            if signed.leaf_index.is_some() {
+                return Err(ErrorKind::MalformedState.into());
+            }
+            let spk = parse_secret(signed)?;
 
             let mut batches = Vec::with_capacity(g.opk_batches.len());
             for b in &g.opk_batches {
-                if b.remaining_opks.len() > MAX_OPK_BATCH_SIZE {
+                if b.remaining_opks.len() > MAX_OPK_BATCH_SIZE
+                    || b.leaf_hashes.len() != b.leaf_count as usize
+                    || b.leaf_hashes.len() > MAX_OPK_BATCH_SIZE
+                {
                     return Err(ErrorKind::MalformedState.into());
                 }
                 let merkle_root: [u8; MERKLE_HASH_LENGTH] = b
@@ -1228,12 +1366,26 @@ impl TryFrom<&proto::LocalPrekeys> for LocalPrekeys {
                     .map_err(|_| ErrorKind::MalformedState)?;
                 let mut remaining_opks = Vec::with_capacity(b.remaining_opks.len());
                 for o in &b.remaining_opks {
-                    remaining_opks.push(parse_secret(o)?);
+                    remaining_opks.push((
+                        o.leaf_index.ok_or(ErrorKind::MalformedState)?,
+                        parse_secret(o)?,
+                    ));
                 }
                 batches.push(ValidatedBatchInput {
                     batch_id: b.batch_id,
                     leaf_count: b.leaf_count,
                     merkle_root,
+                    leaf_hashes: b
+                        .leaf_hashes
+                        .iter()
+                        .map(|h| {
+                            h.as_slice()
+                                .try_into()
+                                .map_err(|_| ErrorKind::MalformedState)
+                        })
+                        .collect::<core::result::Result<_, _>>()?,
+                    signer: OpPublicKey::from_slice(&b.signer)?,
+                    signature: OpSignature::from_slice(&b.batch_sig)?,
                     remaining_opks,
                 });
             }
@@ -1251,6 +1403,8 @@ impl TryFrom<&proto::LocalPrekeys> for LocalPrekeys {
 
             gens.push(ValidatedGenerationInput {
                 generation: g.generation,
+                account_id: AccountId::from_slice(&g.account_id)?,
+                any_opk_consumed: g.any_opk_consumed.ok_or(ErrorKind::MalformedState)?,
                 signed_prekey: spk,
                 opk_batches: batches,
                 spk_only_replay,

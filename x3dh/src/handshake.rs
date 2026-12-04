@@ -543,13 +543,11 @@ impl fmt::Debug for ClaimedOpk {
     }
 }
 
-/// Bob's verified `ClaimBundleV3` material as Alice consumes it to initiate a session.
+/// Untrusted claim fields received from the relay.
 #[derive(Clone, PartialEq, Eq)]
-pub struct PrekeyBundle {
+pub struct RawPrekeyBundle {
     /// Bob's pinned 64-byte `SLH-DSA-SHA2-256f` root public key.
     pub root_pk: RootPublicKey,
-    /// Bob's verified operational `ML-DSA-87` public key from `cert_B`.
-    pub op_pk: OpPublicKey,
     /// Bob's active `CapabilityManifestV3` generation (`1..=MAX_SAFE_INTEGER`).
     pub generation: u64,
     /// 64-byte `SHA-512` commitment to Bob's verified `CapabilityManifestV3`.
@@ -560,27 +558,65 @@ pub struct PrekeyBundle {
     pub opk: Option<ClaimedOpk>,
 }
 
-impl PrekeyBundle {
-    /// Verify that the bundle belongs to `expected_bob_root_pk`, `spk` matches `generation` and
-    /// verifies under `op_pk`, and any claimed `opk` passes RFC 9162 Merkle + batch signature
-    /// verification under `op_pk` with `generation`.
-    pub fn verify(&self, expected_bob_root_pk: &RootPublicKey) -> Result<()> {
-        if self.root_pk != *expected_bob_root_pk {
+impl RawPrekeyBundle {
+    /// Authenticate every claim against the manifest and its root-certified operational key.
+    pub fn verify(
+        self,
+        manifest: &pq_identity::manifest::VerifiedManifest<'_>,
+    ) -> Result<VerifiedBundle> {
+        let cert = manifest.cert();
+        let body = manifest.body();
+        if &self.root_pk != cert.root_pk() {
             return Err(ErrorKind::UnexpectedIdentity.into());
         }
-        validate_seq(self.generation)?;
-        if self.spk.generation != self.generation {
+        if self.generation != body.generation
+            || self.spk.generation != body.generation
+            || self.spk.spk_id != body.spk_id
+            || &self.manifest_digest != manifest.digest()
+        {
             return Err(ErrorKind::InvalidSignature.into());
         }
-        let bob_account_id = self.root_pk.account_id();
-        self.spk.verify(&self.op_pk, &bob_account_id)?;
-        if let Some(opk) = &self.opk {
-            opk.verify(&self.op_pk, &bob_account_id, self.generation)?;
-        }
-        Ok(())
+        self.spk.verify(cert.op_pk(), cert.account_id())?;
+        let opk_root = self
+            .opk
+            .as_ref()
+            .map(|opk| {
+                if pq_identity::KemFingerprint::from_ek(&self.spk.spk_ek)
+                    == pq_identity::KemFingerprint::from_ek(&opk.opk_ek)
+                {
+                    return Err(ErrorKind::InvalidPublicKey.into());
+                }
+                opk.verify(cert.op_pk(), cert.account_id(), body.generation)
+            })
+            .transpose()?;
+        Ok(VerifiedBundle {
+            raw: self,
+            audience: body.audience.to_owned(),
+            opk_root,
+        })
+    }
+}
+
+/// A bundle authenticated for a particular recipient and relay audience.
+#[derive(Clone, Debug)]
+pub struct VerifiedBundle {
+    raw: RawPrekeyBundle,
+    audience: String,
+    opk_root: Option<[u8; MERKLE_HASH_LENGTH]>,
+}
+
+impl VerifiedBundle {
+    /// Inspect the authenticated fields.
+    pub fn raw(&self) -> &RawPrekeyBundle {
+        &self.raw
     }
 
-    /// Alice's side: verify Bob's bundle, execute Stage 1 (`ML-KEM-1024` encapsulation + Turn-1
+    /// Authenticated root obtained from the claimed leaf and its inclusion proof.
+    pub fn opk_root(&self) -> Option<&[u8; MERKLE_HASH_LENGTH]> {
+        self.opk_root.as_ref()
+    }
+
+    /// Alice's side: execute Stage 1 (`ML-KEM-1024` encapsulation + Turn-1
     /// `ek_a1` keygen + `TH_pre` + `HKDF-SHA512`) and Stage 2 (`TH_full` + hedged `ML-DSA-87`
     /// sender auth signature), returning [`InitiationOutput`].
     ///
@@ -596,7 +632,7 @@ impl PrekeyBundle {
     ) -> Result<InitiationOutput> {
         let mut m_spk = Zeroizing::new([0u8; 32]);
         getrandom::fill(m_spk.as_mut_slice()).map_err(|_| ErrorKind::Rng)?;
-        let m_opk = if self.opk.is_some() {
+        let m_opk = if self.raw.opk.is_some() {
             let mut m = Zeroizing::new([0u8; 32]);
             getrandom::fill(m.as_mut_slice()).map_err(|_| ErrorKind::Rng)?;
             Some(m)
@@ -622,7 +658,7 @@ impl PrekeyBundle {
     /// Deterministic initiation variant for FIPS 203/204/205 KAT testing only; production callers
     /// MUST use [`initiate`](Self::initiate).
     #[allow(clippy::too_many_arguments)]
-    #[cfg(test)]
+    #[cfg(feature = "kat")]
     pub fn initiate_deterministic_for_kat(
         &self,
         alice_cert: &DelegationCert,
@@ -669,10 +705,13 @@ impl PrekeyBundle {
         if alice_cert.op_pk_bytes() != alice_op_sk.public_key().as_bytes() {
             return Err(ErrorKind::UnexpectedIdentity.into());
         }
-        self.verify(expected_bob_root_pk)?;
+        if self.raw.root_pk != *expected_bob_root_pk || self.audience != audience {
+            return Err(ErrorKind::UnexpectedIdentity.into());
+        }
 
-        let (ct_spk, ss_spk) = kem::encapsulate_deterministic(self.spk.spk_ek.as_slice(), m_spk)?;
-        let (opk_id_out, ct_opk, ss_opk) = match (&self.opk, m_opk) {
+        let (ct_spk, ss_spk) =
+            kem::encapsulate_deterministic(self.raw.spk.spk_ek.as_slice(), m_spk)?;
+        let (opk_id_out, ct_opk, ss_opk) = match (&self.raw.opk, m_opk) {
             (Some(opk), Some(m)) => {
                 let (ct, ss) = kem::encapsulate_deterministic(opk.opk_ek.as_slice(), m)?;
                 (Some(opk.opk_id), Some(ct), Some(ss))
@@ -683,7 +722,7 @@ impl PrekeyBundle {
 
         let ek_a1 = kem::derive_ek(dk_a1_seed);
         let alice_account_id = alice_cert.account_id();
-        let bob_account_id = self.root_pk.account_id();
+        let bob_account_id = self.raw.root_pk.account_id();
 
         let handshake_id = compute_handshake_id(&ct_spk, ct_opk.as_deref());
         let opk_tuple = match (&opk_id_out, &ct_opk) {
@@ -694,9 +733,9 @@ impl PrekeyBundle {
             audience,
             &alice_account_id,
             &bob_account_id,
-            &self.root_pk,
-            &self.manifest_digest,
-            &self.spk.spk_id,
+            &self.raw.root_pk,
+            &self.raw.manifest_digest,
+            &self.raw.spk.spk_id,
             &ct_spk,
             opk_tuple,
             &ek_a1,
@@ -720,7 +759,7 @@ impl PrekeyBundle {
                 cert_digest_a,
                 user_payload,
             )?,
-            #[cfg(test)]
+            #[cfg(feature = "kat")]
             SigningMode::Explicit(rnd) => InitialInnerPayload::sign_with_randomizer(
                 alice_op_sk,
                 &th_pre,
@@ -734,8 +773,8 @@ impl PrekeyBundle {
         let message = InitialMessage {
             version: HANDSHAKE_VERSION,
             sender_account_id: alice_account_id,
-            manifest_digest: self.manifest_digest,
-            spk_id: self.spk.spk_id,
+            manifest_digest: self.raw.manifest_digest,
+            spk_id: self.raw.spk.spk_id,
             ct_spk,
             opk_id: opk_id_out,
             ct_opk,
@@ -751,9 +790,9 @@ impl PrekeyBundle {
     }
 }
 
-impl fmt::Debug for PrekeyBundle {
+impl fmt::Debug for RawPrekeyBundle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PrekeyBundle")
+        f.debug_struct("RawPrekeyBundle")
             .field("root_pk", &self.root_pk)
             .field("generation", &self.generation)
             .field("has_opk", &self.opk.is_some())
@@ -763,7 +802,7 @@ impl fmt::Debug for PrekeyBundle {
 
 enum SigningMode {
     Hedged,
-    #[cfg(test)]
+    #[cfg(feature = "kat")]
     Explicit(Option<[u8; 32]>),
 }
 
@@ -871,7 +910,7 @@ impl InitialInnerPayload {
 
     /// Sign `TH_full` with an explicit optional 32-byte FIPS 204 randomizer (for deterministic KATs
     /// only; production callers MUST use [`sign`](Self::sign)).
-    #[cfg(test)]
+    #[cfg(feature = "kat")]
     pub fn sign_with_randomizer(
         alice_op_sk: &OpSecretKey,
         th_pre: &[u8; TRANSCRIPT_HASH_LENGTH],
@@ -953,7 +992,7 @@ impl InitialInnerPayload {
         &self,
         th_pre: &[u8; TRANSCRIPT_HASH_LENGTH],
         sender_cert: &DelegationCert,
-    ) -> Result<()> {
+    ) -> Result<[u8; TRANSCRIPT_HASH_LENGTH]> {
         if self.cert_seq_a != sender_cert.cert_seq() {
             return Err(ErrorKind::UnexpectedIdentity.into());
         }
@@ -976,7 +1015,7 @@ impl InitialInnerPayload {
             &th_full,
             self.sig_a.as_slice(),
         )?;
-        Ok(())
+        Ok(th_full)
     }
 }
 
@@ -989,7 +1028,7 @@ impl fmt::Debug for InitialInnerPayload {
     }
 }
 
-/// Complete output returned to Alice from [`PrekeyBundle::initiate`].
+/// Complete output returned to Alice from [`VerifiedBundle::initiate`].
 ///
 /// All secret fields (`agreement` and `local_dk_a1_seed`) are [`ZeroizeOnDrop`].
 pub struct InitiationOutput {
@@ -1019,26 +1058,66 @@ impl fmt::Debug for InitiationOutput {
 /// [`LocalPrekeys::accept_provisional`](crate::LocalPrekeys::accept_provisional) **before** any
 /// OPK consumption or replay-cache mutation.
 ///
-/// Once Bob decrypts `first_message`, verifies Alice's `DelegationCert`, and verifies Stage-2
-/// sender auth via [`verify_sender_auth`](Self::verify_sender_auth), pass this handle to
-/// [`LocalPrekeys::confirm`](crate::LocalPrekeys::confirm) to commit the OPK consumption or
-/// SPK-only replay entry.
+/// Authenticate the decrypted inner payload before confirming this transcript.
 pub struct ProvisionalAccept {
-    /// Derived Stage-1 bootstrap keys (`RK_0`, `CK_A1`, `HK_A1`, `NHK_B1`, `WT_*`) and `AD`.
-    pub agreement: Agreement,
-    /// Sender's declared [`AccountId`] from the outer initial message.
-    pub sender_account_id: AccountId,
-    /// Bob's matched SPK generation number.
-    pub generation: u64,
-    /// Bob's matched `spk_id`.
-    pub spk_id: PrekeyId,
-    /// Matched `opk_id` if this initial message used an OPK (`None` for SPK-only).
-    pub opk_id: Option<PrekeyId>,
-    /// `Some(SHA-512(ct_spk))` when SPK-only (recorded on commit); `None` when OPK-based.
-    pub spk_only_replay_digest: Option<[u8; REPLAY_DIGEST_LENGTH]>,
-    /// Alice's Turn-1 receiving `ML-KEM-1024` encapsulation key (`ek_a1`), passed into
-    /// `ratchetx2` / `party::Party::init_responder`.
-    pub peer_ek_a1: Box<[u8; ML_KEM_1024_EK_LENGTH]>,
+    pub(crate) agreement: Agreement,
+    pub(crate) sender_account_id: AccountId,
+    pub(crate) recipient: AccountId,
+    pub(crate) generation: u64,
+    pub(crate) spk_id: PrekeyId,
+    pub(crate) opk_id: Option<PrekeyId>,
+    pub(crate) spk_only_replay_digest: Option<[u8; REPLAY_DIGEST_LENGTH]>,
+    pub(crate) peer_ek_a1: Box<[u8; ML_KEM_1024_EK_LENGTH]>,
+}
+
+/// Root-signed sender certificate valid under the supplied enqueue-time policy.
+pub struct CertAtEnqueue<'a>(&'a DelegationCert);
+
+impl<'a> CertAtEnqueue<'a> {
+    /// Verify the identity, revocation, supersession, freshness, pin and root signature.
+    pub fn verify(
+        cert: &'a DelegationCert,
+        sender: &AccountId,
+        root: Option<&RootPublicKey>,
+        pin: Option<&pq_identity::CertPin>,
+        enqueued_at: u64,
+        revoked_before: u64,
+        superseded_at: Option<u64>,
+    ) -> pq_identity::Result<Self> {
+        cert.verify_for_initial(
+            sender,
+            root,
+            pin,
+            enqueued_at,
+            revoked_before,
+            superseded_at,
+            pq_identity::MAX_CLOCK_SKEW_MS,
+        )?;
+        Ok(Self(cert))
+    }
+}
+
+/// Sender-authenticated transcript and the exact prekey transition it authorizes.
+#[derive(Debug)]
+pub struct AuthenticatedAccept {
+    pub(crate) provisional: ProvisionalAccept,
+    inner: InitialInnerPayload,
+    th_full: [u8; TRANSCRIPT_HASH_LENGTH],
+}
+
+/// Result of committing the authenticated prekey transition.
+pub struct ConfirmedAccept(pub(crate) AuthenticatedAccept);
+
+impl ConfirmedAccept {
+    /// The full authenticated transcript commitment.
+    pub fn transcript_hash_full(&self) -> &[u8; TRANSCRIPT_HASH_LENGTH] {
+        &self.0.th_full
+    }
+
+    /// Release the bootstrap agreement and authenticated application payload.
+    pub fn into_parts(self) -> (Agreement, Vec<u8>) {
+        (self.0.provisional.agreement, self.0.inner.user_payload)
+    }
 }
 
 impl ZeroizeOnDrop for ProvisionalAccept {}
@@ -1053,32 +1132,38 @@ const _: () = {
 };
 
 impl ProvisionalAccept {
-    /// Verify Stage-2 sender authentication after decrypting `first_message` and verifying
-    /// `sender_cert` via [`DelegationCert::verify_for_initial`].
-    ///
-    /// Verifies BOTH `sender_cert.account_id() == self.sender_account_id` AND
-    /// [`InitialInnerPayload::verify`] (`cert_seq_a`, `cert_digest_a`, `TH_full`, `ML-DSA-87`
-    /// `sig_a`).
-    pub fn verify_sender_auth(
-        &self,
-        inner: &InitialInnerPayload,
-        sender_cert: &DelegationCert,
-    ) -> Result<()> {
-        if sender_cert.account_id() != self.sender_account_id {
+    /// Borrow the provisional bootstrap keys to decrypt the first message.
+    pub const fn agreement(&self) -> &Agreement {
+        &self.agreement
+    }
+    /// Sender declared in the outer transcript.
+    pub const fn sender_account_id(&self) -> AccountId {
+        self.sender_account_id
+    }
+    /// Turn-1 public key bound into the transcript.
+    pub fn peer_ek_a1(&self) -> &[u8; ML_KEM_1024_EK_LENGTH] {
+        &self.peer_ek_a1
+    }
+    /// Whether this transcript used an OPK.
+    pub const fn uses_opk(&self) -> bool {
+        self.opk_id.is_some()
+    }
+
+    /// Consume this transcript and verify the inner signature with the enqueue-time certificate.
+    pub fn authenticate(
+        self,
+        inner: InitialInnerPayload,
+        cert: &CertAtEnqueue<'_>,
+    ) -> Result<AuthenticatedAccept> {
+        if cert.0.account_id() != self.sender_account_id {
             return Err(ErrorKind::UnexpectedIdentity.into());
         }
-        inner.verify(&self.agreement.transcript_hash_pre, sender_cert)
-    }
-}
-
-impl fmt::Debug for ProvisionalAccept {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ProvisionalAccept")
-            .field("sender_account_id", &self.sender_account_id)
-            .field("generation", &self.generation)
-            .field("uses_opk", &self.opk_id.is_some())
-            .field("agreement", &self.agreement)
-            .finish_non_exhaustive()
+        let th_full = inner.verify(&self.agreement.transcript_hash_pre, cert.0)?;
+        Ok(AuthenticatedAccept {
+            provisional: self,
+            inner,
+            th_full,
+        })
     }
 }
 
@@ -1095,3 +1180,22 @@ pub(crate) fn check_opk_id(opk_ek: &[u8], expected: &PrekeyId) -> Result<()> {
 const _: () = {
     assert!(PREKEY_ID_LENGTH == 64);
 };
+
+impl fmt::Debug for ProvisionalAccept {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProvisionalAccept")
+            .field("sender", &self.sender_account_id)
+            .field("generation", &self.generation)
+            .field("uses_opk", &self.uses_opk())
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn kat_vector_bundle(raw: RawPrekeyBundle, audience: &str) -> VerifiedBundle {
+    VerifiedBundle {
+        raw,
+        audience: audience.to_owned(),
+        opk_root: None,
+    }
+}

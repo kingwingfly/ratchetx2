@@ -22,8 +22,8 @@ use crate::{
     ClaimedOpk, InitialInnerPayload, InitialMessage, LocalPrekeys, MANIFEST_DIGEST_LENGTH,
     MAX_CONFIRMED_PER_GENERATION, MAX_OPK_BATCHES_PER_GENERATION, MAX_STORED_GENERATIONS,
     MAX_USER_PAYLOAD_LEN, ML_KEM_1024_CT_LENGTH, ML_KEM_1024_EK_LENGTH, ML_KEM_1024_SEED_LENGTH,
-    PrekeyBundle, PrekeyId, PublishedOpkBatch, PublishedOpkLeaf, PublishedSpk,
-    REPLAY_DIGEST_LENGTH, ResignedOpkBatch, ValidatedBatchInput, ValidatedGenerationInput,
+    PrekeyId, PublishedOpkBatch, PublishedOpkLeaf, PublishedSpk, REPLAY_DIGEST_LENGTH,
+    RawPrekeyBundle, ResignedOpkBatch, ValidatedBatchInput, ValidatedGenerationInput,
     ValidatedSecretInput, build_validated_local_prekeys, handshake::validate_seq, kem,
 };
 
@@ -74,7 +74,11 @@ fn deserialize_vec_exact<'de, D: Deserializer<'de>>(
         }
     }
 
-    deserializer.deserialize_bytes(ExactBytesVisitor(expected_len))
+    if deserializer.is_human_readable() {
+        deserializer.deserialize_seq(ExactBytesVisitor(expected_len))
+    } else {
+        deserializer.deserialize_bytes(ExactBytesVisitor(expected_len))
+    }
 }
 
 fn deserialize_vec_bounded<'de, D: Deserializer<'de>>(
@@ -117,7 +121,11 @@ fn deserialize_vec_bounded<'de, D: Deserializer<'de>>(
         }
     }
 
-    deserializer.deserialize_bytes(BoundedBytesVisitor(max_len))
+    if deserializer.is_human_readable() {
+        deserializer.deserialize_seq(BoundedBytesVisitor(max_len))
+    } else {
+        deserializer.deserialize_bytes(BoundedBytesVisitor(max_len))
+    }
 }
 
 fn deserialize_array_exact<'de, D: Deserializer<'de>, const N: usize>(
@@ -217,11 +225,41 @@ impl Serialize for Seed64 {
 
 impl<'de> Deserialize<'de> for Seed64 {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let mut raw = deserialize_vec_exact(deserializer, ML_KEM_1024_SEED_LENGTH)?;
-        let mut seed = Zeroizing::new([0u8; ML_KEM_1024_SEED_LENGTH]);
-        seed.copy_from_slice(&raw);
-        zeroize::Zeroize::zeroize(&mut raw);
-        Ok(Self(seed))
+        struct SeedVisitor;
+        impl<'de> Visitor<'de> for SeedVisitor {
+            type Value = Seed64;
+            fn expecting(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
+                fmt.write_str("a 64-byte ML-KEM seed")
+            }
+            fn visit_bytes<E: de::Error>(self, bytes: &[u8]) -> Result<Seed64, E> {
+                let mut seed = Zeroizing::new([0; ML_KEM_1024_SEED_LENGTH]);
+                if bytes.len() != seed.len() {
+                    return Err(E::invalid_length(bytes.len(), &self));
+                }
+                seed.copy_from_slice(bytes);
+                Ok(Seed64(seed))
+            }
+            fn visit_byte_buf<E: de::Error>(self, bytes: Vec<u8>) -> Result<Seed64, E> {
+                self.visit_bytes(&Zeroizing::new(bytes))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Seed64, A::Error> {
+                let mut seed = Zeroizing::new([0; ML_KEM_1024_SEED_LENGTH]);
+                for (index, slot) in seed.iter_mut().enumerate() {
+                    *slot = seq
+                        .next_element()?
+                        .ok_or_else(|| de::Error::invalid_length(index, &self))?;
+                }
+                if seq.next_element::<u8>()?.is_some() {
+                    return Err(de::Error::invalid_length(seed.len() + 1, &self));
+                }
+                Ok(Seed64(seed))
+            }
+        }
+        if deserializer.is_human_readable() {
+            deserializer.deserialize_seq(SeedVisitor)
+        } else {
+            deserializer.deserialize_bytes(SeedVisitor)
+        }
     }
 }
 
@@ -474,9 +512,8 @@ impl<'de> Deserialize<'de> for ClaimedOpk {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PrekeyBundleWire {
+struct RawPrekeyBundleWire {
     root_pk: RootPublicKey,
-    op_pk: OpPublicKey,
     generation: u64,
     #[serde(serialize_with = "serialize_64", deserialize_with = "deserialize_64")]
     manifest_digest: [u8; MANIFEST_DIGEST_LENGTH],
@@ -484,11 +521,10 @@ struct PrekeyBundleWire {
     opk: Option<ClaimedOpk>,
 }
 
-impl Serialize for PrekeyBundle {
+impl Serialize for RawPrekeyBundle {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        PrekeyBundleWire {
+        RawPrekeyBundleWire {
             root_pk: self.root_pk,
-            op_pk: self.op_pk.clone(),
             generation: self.generation,
             manifest_digest: self.manifest_digest,
             spk: self.spk.clone(),
@@ -498,13 +534,12 @@ impl Serialize for PrekeyBundle {
     }
 }
 
-impl<'de> Deserialize<'de> for PrekeyBundle {
+impl<'de> Deserialize<'de> for RawPrekeyBundle {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let w = PrekeyBundleWire::deserialize(deserializer)?;
+        let w = RawPrekeyBundleWire::deserialize(deserializer)?;
         validate_seq(w.generation).map_err(de::Error::custom)?;
         Ok(Self {
             root_pk: w.root_pk,
-            op_pk: w.op_pk,
             generation: w.generation,
             manifest_digest: w.manifest_digest,
             spk: w.spk,
@@ -623,6 +658,7 @@ struct PrekeySecretWire {
     )]
     encapsulation_key: Box<[u8; ML_KEM_1024_EK_LENGTH]>,
     seed: Seed64,
+    leaf_index: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -634,11 +670,17 @@ struct OpkBatchWire {
     merkle_root: [u8; MERKLE_HASH_LENGTH],
     #[serde(deserialize_with = "deserialize_bounded_seq::<_, _, MAX_OPK_BATCH_SIZE>")]
     remaining_opks: Vec<PrekeySecretWire>,
+    #[serde(deserialize_with = "deserialize_bounded_seq::<_, _, MAX_OPK_BATCH_SIZE>")]
+    leaf_hashes: Vec<Fixed64>,
+    batch_sig: OpSignature,
+    signer: OpPublicKey,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GenerationWire {
+    account_id: AccountId,
+    any_opk_consumed: bool,
     generation: u64,
     signed_prekey: PrekeySecretWire,
     #[serde(deserialize_with = "deserialize_bounded_seq::<_, _, MAX_OPK_BATCHES_PER_GENERATION>")]
@@ -662,7 +704,10 @@ impl Serialize for LocalPrekeys {
             .iter()
             .map(|g| GenerationWire {
                 generation: g.generation,
+                account_id: g.account_id,
+                any_opk_consumed: g.any_opk_consumed,
                 signed_prekey: PrekeySecretWire {
+                    leaf_index: None,
                     id: g.signed_prekey.id,
                     encapsulation_key: g.signed_prekey.ek.clone(),
                     seed: Seed64(g.signed_prekey.seed.clone()),
@@ -671,13 +716,17 @@ impl Serialize for LocalPrekeys {
                     .opk_batches
                     .iter()
                     .map(|b| OpkBatchWire {
-                        batch_id: b.batch_id,
-                        leaf_count: b.leaf_count,
-                        merkle_root: b.merkle_root,
+                        batch_id: b.descriptor.batch_id,
+                        leaf_count: b.descriptor.leaf_count,
+                        merkle_root: b.descriptor.merkle_root,
+                        leaf_hashes: b.leaf_hashes.iter().copied().map(Fixed64).collect(),
+                        signer: b.signer.clone(),
+                        batch_sig: b.signature.clone(),
                         remaining_opks: b
                             .remaining_opks
                             .values()
-                            .map(|opk| PrekeySecretWire {
+                            .map(|(index, opk)| PrekeySecretWire {
+                                leaf_index: Some(*index),
                                 id: opk.id,
                                 encapsulation_key: opk.ek.clone(),
                                 seed: Seed64(opk.seed.clone()),
@@ -711,22 +760,38 @@ impl<'de> Deserialize<'de> for LocalPrekeys {
             let batches = g
                 .opk_batches
                 .into_iter()
-                .map(|b| ValidatedBatchInput {
-                    batch_id: b.batch_id,
-                    leaf_count: b.leaf_count,
-                    merkle_root: b.merkle_root,
-                    remaining_opks: b
-                        .remaining_opks
-                        .into_iter()
-                        .map(|o| ValidatedSecretInput {
-                            id: o.id,
-                            ek: o.encapsulation_key,
-                            seed: o.seed.0,
-                        })
-                        .collect(),
+                .map(|b| {
+                    Ok(ValidatedBatchInput {
+                        leaf_hashes: b.leaf_hashes.into_iter().map(|h| h.0).collect(),
+                        signer: b.signer,
+                        signature: b.batch_sig,
+                        batch_id: b.batch_id,
+                        leaf_count: b.leaf_count,
+                        merkle_root: b.merkle_root,
+                        remaining_opks: b
+                            .remaining_opks
+                            .into_iter()
+                            .map(|o| {
+                                Ok((
+                                    o.leaf_index
+                                        .ok_or_else(|| de::Error::custom("missing OPK index"))?,
+                                    ValidatedSecretInput {
+                                        id: o.id,
+                                        ek: o.encapsulation_key,
+                                        seed: o.seed.0,
+                                    },
+                                ))
+                            })
+                            .collect::<Result<_, D::Error>>()?,
+                    })
                 })
-                .collect();
+                .collect::<Result<_, D::Error>>()?;
+            if g.signed_prekey.leaf_index.is_some() {
+                return Err(de::Error::custom("unexpected SPK index"));
+            }
             gens.push(ValidatedGenerationInput {
+                account_id: g.account_id,
+                any_opk_consumed: g.any_opk_consumed,
                 generation: g.generation,
                 signed_prekey: ValidatedSecretInput {
                     id: g.signed_prekey.id,

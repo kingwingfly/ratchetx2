@@ -23,6 +23,10 @@ message Generation {
   // SHA-512(ct_spk) digests (64 bytes each) for confirmed SPK-only initial messages, bounded by
   // MAX_CONFIRMED_PER_GENERATION (4096).
   repeated bytes spk_only_replay_digests = 4;
+  // Sticky across batch exhaustion. Presence distinguishes authenticated inventory from legacy state.
+  optional bool any_opk_consumed = 5;
+  // Account bound into each batch signature.
+  bytes account_id = 6;
 }
 
 // An ML-KEM-1024 prekey persisted by its 64-byte FIPS 203 (d || z) seed.
@@ -33,6 +37,8 @@ message PrekeySecret {
   bytes encapsulation_key = 2;
   // FIPS 203 64-byte (d || z) seed. Secret.
   bytes seed = 3;
+  // Original position of an OPK. Absent for the SPK.
+  optional uint32 leaf_index = 4;
 }
 
 // An outstanding RFC 9162 Merkle OPK batch (1..=64 original leaves) in one generation.
@@ -45,4 +51,10 @@ message OpkBatch {
   bytes merkle_root = 3;
   // Unused ML-KEM-1024 OPK secrets still remaining in this batch.
   repeated PrekeySecret remaining_opks = 4;
+  // Original leaf commitments, including spent positions.
+  repeated bytes leaf_hashes = 5;
+  // Operational signature over the immutable descriptor.
+  bytes batch_sig = 6;
+  // Verification key for the persisted attestation.
+  bytes signer = 7;
 }

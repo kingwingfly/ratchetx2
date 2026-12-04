@@ -25,12 +25,14 @@ prost-build = { workspace = true, optional = true }
 protox = { workspace = true, optional = true }
 
 [dev-dependencies]
+x3dh = { path = ".", features = ["kat", "serde", "prost"] }
 pq_identity = { path = "../pq_identity", features = ["kat"] }
 const-hex.workspace = true
 postcard.workspace = true
 serde_json.workspace = true
 
 [features]
+kat = ["pq_identity/kat"]
 # Serialize public handshake structures and local prekeys (with private seeds).
 serde = ["dep:serde", "pq_identity/serde"]
 # Portable protobuf persistence format for local prekeys (proto/x3dh.proto, package x3dh.v3),

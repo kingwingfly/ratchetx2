@@ -13,9 +13,8 @@ use x3dh::HANDSHAKE_VERSION;
 use x3dh::InitialMessage;
 use x3dh::{
     ClaimedOpk, ErrorKind, INITIAL_INNER_HEADER_LENGTH, InitialInnerPayload, KEPT_GENERATIONS,
-    LocalPrekeys, MAX_AUDIENCE_LENGTH, MAX_CONFIRMED_PER_GENERATION,
-    MAX_OPK_BATCHES_PER_GENERATION, MAX_STORED_GENERATIONS, MAX_USER_PAYLOAD_LEN, PrekeyBundle,
-    PublishedOpkBatch,
+    LocalPrekeys, MAX_AUDIENCE_LENGTH, MAX_OPK_BATCHES_PER_GENERATION, MAX_STORED_GENERATIONS,
+    MAX_USER_PAYLOAD_LEN, PublishedOpkBatch, RawPrekeyBundle,
 };
 
 struct PeerIdentity {
@@ -65,6 +64,56 @@ impl PeerIdentity {
         self.op_sk = new_op_sk;
         self.cert = new_cert;
     }
+}
+
+fn verify_claim(
+    bob: &PeerIdentity,
+    audience: &str,
+    mut raw: RawPrekeyBundle,
+) -> x3dh::Result<x3dh::VerifiedBundle> {
+    use pq_identity::manifest::{MANIFEST_CONTEXT, ManifestBody, SignedManifest, VerifiedLiveCert};
+    let cert = &bob.cert;
+    let live = VerifiedLiveCert::verify(
+        cert,
+        &cert.root_pk(),
+        &cert.account_id(),
+        None,
+        cert.issued_at(),
+    )?;
+    let body = ManifestBody {
+        version: 3,
+        audience,
+        account_id: cert.account_id(),
+        cert_seq: cert.cert_seq(),
+        manifest_seq: 1,
+        generation: raw.generation,
+        issued_at: cert.issued_at(),
+        expires_at: cert.expires_at(),
+        spk_id: raw.spk.spk_id,
+    };
+    let sig = bob
+        .op_sk
+        .try_sign(MANIFEST_CONTEXT, &body.signing_input()?)?;
+    let manifest = SignedManifest {
+        body,
+        signature: sig.as_slice(),
+    }
+    .verify(&live, audience)?;
+    raw.manifest_digest = *manifest.digest();
+    raw.verify(&manifest)
+}
+
+fn at_enqueue(cert: &DelegationCert) -> x3dh::CertAtEnqueue<'_> {
+    x3dh::CertAtEnqueue::verify(
+        cert,
+        &cert.account_id(),
+        None,
+        None,
+        cert.issued_at(),
+        0,
+        None,
+    )
+    .unwrap()
 }
 
 fn claim_from_published(batch: &PublishedOpkBatch, leaf_index: u32) -> ClaimedOpk {
@@ -117,15 +166,16 @@ fn end_to_end_handshake_with_n1_n5_n64_merkle_batches_and_spk_only() {
             } else if batch_size == 64 {
                 assert_eq!(claimed.proof.siblings.len(), 6);
             }
-            let bundle = PrekeyBundle {
+            let bundle = RawPrekeyBundle {
                 root_pk: bob_root_pk,
-                op_pk: bob.op_sk.public_key(),
+
                 generation: published.spk.generation,
                 manifest_digest,
                 spk: published.spk.clone(),
                 opk: Some(claimed),
             };
-            let init = bundle
+            let init = verify_claim(&bob, audience, bundle.clone())
+                .unwrap()
                 .initiate(
                     &alice.cert,
                     &alice.op_sk,
@@ -139,29 +189,35 @@ fn end_to_end_handshake_with_n1_n5_n64_merkle_batches_and_spk_only() {
             let provisional = bob_prekeys
                 .accept_provisional(&bob_root_pk, audience, &init.message)
                 .expect("Bob accept_provisional");
-            assert_eq!(*init.agreement.rk_0, *provisional.agreement.rk_0);
-            assert_eq!(*init.agreement.ck_a1, *provisional.agreement.ck_a1);
-            assert_eq!(*init.agreement.hk_a1, *provisional.agreement.hk_a1);
-            assert_eq!(*init.agreement.nhk_b1, *provisional.agreement.nhk_b1);
-            assert_eq!(*init.agreement.wt_a_to_b, *provisional.agreement.wt_a_to_b);
-            assert_eq!(*init.agreement.wt_b_to_a, *provisional.agreement.wt_b_to_a);
+            assert_eq!(*init.agreement.rk_0, *provisional.agreement().rk_0);
+            assert_eq!(*init.agreement.ck_a1, *provisional.agreement().ck_a1);
+            assert_eq!(*init.agreement.hk_a1, *provisional.agreement().hk_a1);
+            assert_eq!(*init.agreement.nhk_b1, *provisional.agreement().nhk_b1);
+            assert_eq!(
+                *init.agreement.wt_a_to_b,
+                *provisional.agreement().wt_a_to_b
+            );
+            assert_eq!(
+                *init.agreement.wt_b_to_a,
+                *provisional.agreement().wt_b_to_a
+            );
             assert_eq!(
                 init.agreement.associated_data,
-                provisional.agreement.associated_data
+                provisional.agreement().associated_data
             );
             assert_eq!(
                 init.agreement.handshake_id,
-                provisional.agreement.handshake_id
+                provisional.agreement().handshake_id
             );
 
             let inner_bytes = init.inner_payload.encode().unwrap();
             let decoded = InitialInnerPayload::decode(&inner_bytes).unwrap();
-            provisional
-                .verify_sender_auth(&decoded, &alice.cert)
+            let accepted = provisional
+                .authenticate(decoded.clone(), &at_enqueue(&alice.cert))
                 .expect("Stage-2 sender auth verifies");
 
             // Confirm consumes the OPK and does NOT populate SPK-only replay cache.
-            bob_prekeys.confirm(&provisional).unwrap();
+            bob_prekeys.confirm(accepted).unwrap();
             assert_eq!(bob_prekeys.spk_only_replay_count(1), Some(0));
 
             // Replaying the same OPK initial now fails with OneTimePrekeyNotFound.
@@ -178,6 +234,18 @@ fn end_to_end_handshake_with_n1_n5_n64_merkle_batches_and_spk_only() {
         if batch_size == 1 {
             assert_eq!(bob_prekeys.current_opk_count(), 0);
             assert_eq!(bob_prekeys.current_opk_batch_count(), 0);
+            #[cfg(feature = "serde")]
+            {
+                let mut restored: LocalPrekeys =
+                    postcard::from_bytes(&postcard::to_allocvec(&bob_prekeys).unwrap()).unwrap();
+                assert!(!restored.rollback_generation(&published.spk.spk_id, None));
+            }
+            #[cfg(any(feature = "prost", feature = "prost-protoc"))]
+            {
+                let mut restored =
+                    LocalPrekeys::try_from(&x3dh::proto::LocalPrekeys::from(&bob_prekeys)).unwrap();
+                assert!(!restored.pop_unconfirmed_latest_if_not(&[0; 64]));
+            }
         }
     }
 
@@ -185,26 +253,27 @@ fn end_to_end_handshake_with_n1_n5_n64_merkle_batches_and_spk_only() {
     let mut bob_prekeys = LocalPrekeys::new();
     let published = bob_prekeys.generate(&bob_aid, &bob.op_sk, 0).unwrap();
     assert!(published.opk_batch.is_none());
-    let spk_only_bundle = PrekeyBundle {
+    let spk_only_bundle = RawPrekeyBundle {
         root_pk: bob_root_pk,
-        op_pk: bob.op_sk.public_key(),
+
         generation: published.spk.generation,
         manifest_digest,
         spk: published.spk,
         opk: None,
     };
-    let init = spk_only_bundle
+    let init = verify_claim(&bob, audience, spk_only_bundle.clone())
+        .unwrap()
         .initiate(&alice.cert, &alice.op_sk, &bob_root_pk, audience, b"")
         .unwrap();
     assert!(!init.message.uses_opk());
     let provisional = bob_prekeys
         .accept_provisional(&bob_root_pk, audience, &init.message)
         .unwrap();
-    assert_eq!(*init.agreement.rk_0, *provisional.agreement.rk_0);
-    provisional
-        .verify_sender_auth(&init.inner_payload, &alice.cert)
+    assert_eq!(*init.agreement.rk_0, *provisional.agreement().rk_0);
+    let accepted = provisional
+        .authenticate(init.inner_payload.clone(), &at_enqueue(&alice.cert))
         .unwrap();
-    bob_prekeys.confirm(&provisional).unwrap();
+    bob_prekeys.confirm(accepted).unwrap();
     assert_eq!(bob_prekeys.spk_only_replay_count(1), Some(1));
     assert_eq!(
         bob_prekeys
@@ -227,9 +296,9 @@ fn tampered_merkle_proofs_and_bundle_fields_are_rejected() {
     let batch = published.opk_batch.unwrap();
     let good_claimed = claim_from_published(&batch, 1);
 
-    let make_bundle = |opk: ClaimedOpk| PrekeyBundle {
+    let make_bundle = |opk: ClaimedOpk| RawPrekeyBundle {
         root_pk: bob_root_pk,
-        op_pk: bob.op_sk.public_key(),
+
         generation: published.spk.generation,
         manifest_digest: [0x11; 64],
         spk: published.spk.clone(),
@@ -240,7 +309,9 @@ fn tampered_merkle_proofs_and_bundle_fields_are_rejected() {
     let mut bad = good_claimed.clone();
     bad.proof.siblings[0][0] ^= 0x01;
     assert_eq!(
-        make_bundle(bad).verify(&bob_root_pk).unwrap_err().kind(),
+        verify_claim(&bob, "relay.example", make_bundle(bad))
+            .unwrap_err()
+            .kind(),
         ErrorKind::InvalidSignature
     );
 
@@ -248,7 +319,9 @@ fn tampered_merkle_proofs_and_bundle_fields_are_rejected() {
     let mut bad = good_claimed.clone();
     bad.proof.siblings.pop();
     assert_eq!(
-        make_bundle(bad).verify(&bob_root_pk).unwrap_err().kind(),
+        verify_claim(&bob, "relay.example", make_bundle(bad))
+            .unwrap_err()
+            .kind(),
         ErrorKind::InvalidMerkleProof
     );
 
@@ -257,16 +330,16 @@ fn tampered_merkle_proofs_and_bundle_fields_are_rejected() {
     let pub1 = bob1.generate(&bob_aid, &bob.op_sk, 1).unwrap();
     let mut bad_n1 = claim_from_published(&pub1.opk_batch.unwrap(), 0);
     bad_n1.proof.siblings.push([0u8; 64]);
-    let b1 = PrekeyBundle {
+    let b1 = RawPrekeyBundle {
         root_pk: bob_root_pk,
-        op_pk: bob.op_sk.public_key(),
+
         generation: 1,
         manifest_digest: [0x11; 64],
         spk: pub1.spk,
         opk: Some(bad_n1),
     };
     assert_eq!(
-        b1.verify(&bob_root_pk).unwrap_err().kind(),
+        verify_claim(&bob, "relay.example", b1).unwrap_err().kind(),
         ErrorKind::InvalidMerkleProof
     );
 
@@ -274,7 +347,9 @@ fn tampered_merkle_proofs_and_bundle_fields_are_rejected() {
     let mut bad = good_claimed.clone();
     bad.opk_id[0] ^= 0xFF;
     assert_eq!(
-        make_bundle(bad).verify(&bob_root_pk).unwrap_err().kind(),
+        verify_claim(&bob, "relay.example", make_bundle(bad))
+            .unwrap_err()
+            .kind(),
         ErrorKind::InvalidMerkleProof
     );
 
@@ -282,7 +357,9 @@ fn tampered_merkle_proofs_and_bundle_fields_are_rejected() {
     let mut bad = good_claimed.clone();
     bad.proof.leaf_index = 4;
     assert_eq!(
-        make_bundle(bad).verify(&bob_root_pk).unwrap_err().kind(),
+        verify_claim(&bob, "relay.example", make_bundle(bad))
+            .unwrap_err()
+            .kind(),
         ErrorKind::InvalidMerkleProof
     );
 
@@ -290,7 +367,9 @@ fn tampered_merkle_proofs_and_bundle_fields_are_rejected() {
     let mut bad = good_claimed.clone();
     bad.batch_id += 1;
     assert_eq!(
-        make_bundle(bad).verify(&bob_root_pk).unwrap_err().kind(),
+        verify_claim(&bob, "relay.example", make_bundle(bad))
+            .unwrap_err()
+            .kind(),
         ErrorKind::InvalidSignature
     );
 
@@ -300,15 +379,39 @@ fn tampered_merkle_proofs_and_bundle_fields_are_rejected() {
     bad.opk_ek[1] = 0xFF;
     bad.opk_id = opk_id(bad.opk_ek.as_slice()).unwrap();
     assert_eq!(
-        make_bundle(bad).verify(&bob_root_pk).unwrap_err().kind(),
+        verify_claim(&bob, "relay.example", make_bundle(bad))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidPublicKey
+    );
+
+    // A valid signature made by a different operational key for Bob's account is insufficient.
+    let other_sk = OpSecretKey::from_seed(&[0x93; 32]);
+    let other = LocalPrekeys::new()
+        .generate(&bob_aid, &other_sk, 0)
+        .unwrap();
+    let mut foreign = make_bundle(good_claimed.clone());
+    foreign.spk = other.spk;
+    assert_eq!(
+        verify_claim(&bob, "relay.example", foreign)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidSignature
+    );
+
+    let mut alias = good_claimed.clone();
+    alias.opk_ek = published.spk.spk_ek.clone();
+    assert_eq!(
+        verify_claim(&bob, "relay.example", make_bundle(alias))
+            .unwrap_err()
+            .kind(),
         ErrorKind::InvalidPublicKey
     );
 
     // 8. Wrong pinned Bob root_pk.
-    let wrong_root = PeerIdentity::deterministic(0x99).root_sk.public_key();
+    let wrong = PeerIdentity::deterministic(0x99);
     assert_eq!(
-        make_bundle(good_claimed.clone())
-            .verify(&wrong_root)
+        verify_claim(&wrong, "relay.example", make_bundle(good_claimed.clone()))
             .unwrap_err()
             .kind(),
         ErrorKind::UnexpectedIdentity
@@ -317,7 +420,8 @@ fn tampered_merkle_proofs_and_bundle_fields_are_rejected() {
     // 9. Mismatched Alice cert vs Alice op_sk fails initiate.
     let wrong_alice_op = OpSecretKey::from_seed(&[0xEE; 32]);
     assert_eq!(
-        make_bundle(good_claimed)
+        verify_claim(&bob, "relay.example", make_bundle(good_claimed))
+            .unwrap()
             .initiate(
                 &alice.cert,
                 &wrong_alice_op,
@@ -346,15 +450,16 @@ fn provisional_failure_leaves_opk_unconsumed_and_replay_cache_untouched() {
     let claimed = claim_from_published(&batch, 0);
 
     // 1. OPK-based provisional failure: drop without confirm -> OPK stays untouched.
-    let bundle_opk = PrekeyBundle {
+    let bundle_opk = RawPrekeyBundle {
         root_pk: bob_root_pk,
-        op_pk: bob.op_sk.public_key(),
+
         generation: 1,
         manifest_digest: [0x22; 64],
         spk: published.spk.clone(),
         opk: Some(claimed),
     };
-    let init_opk = bundle_opk
+    let init_opk = verify_claim(&bob, audience, bundle_opk.clone())
+        .unwrap()
         .initiate(&alice.cert, &alice.op_sk, &bob_root_pk, audience, b"hello")
         .unwrap();
 
@@ -366,21 +471,23 @@ fn provisional_failure_leaves_opk_unconsumed_and_replay_cache_untouched() {
     tampered_inner.user_payload[0] ^= 0x01;
     assert_eq!(
         provisional
-            .verify_sender_auth(&tampered_inner, &alice.cert)
+            .authenticate(tampered_inner.clone(), &at_enqueue(&alice.cert))
             .unwrap_err()
             .kind(),
         ErrorKind::InvalidSignature
     );
+    let provisional = bob_prekeys
+        .accept_provisional(&bob_root_pk, audience, &init_opk.message)
+        .unwrap();
     // Wrong sender cert (Mallory) fails Stage-2 auth.
     assert_eq!(
         provisional
-            .verify_sender_auth(&init_opk.inner_payload, &mallory.cert)
+            .authenticate(init_opk.inner_payload.clone(), &at_enqueue(&mallory.cert))
             .unwrap_err()
             .kind(),
         ErrorKind::UnexpectedIdentity
     );
     // Drop provisional without confirming: OPK count is STILL 2!
-    drop(provisional);
     assert_eq!(bob_prekeys.current_opk_count(), 2);
     assert_eq!(bob_prekeys.spk_only_replay_count(1), Some(0));
 
@@ -392,39 +499,54 @@ fn provisional_failure_leaves_opk_unconsumed_and_replay_cache_untouched() {
         .accept_provisional(&bob_root_pk, audience, &stripped)
         .unwrap();
     assert_ne!(
-        stripped_prov.agreement.transcript_hash_pre,
+        stripped_prov.agreement().transcript_hash_pre,
         init_opk.agreement.transcript_hash_pre
     );
     assert_eq!(
         stripped_prov
-            .verify_sender_auth(&init_opk.inner_payload, &alice.cert)
+            .authenticate(init_opk.inner_payload.clone(), &at_enqueue(&alice.cert))
             .unwrap_err()
             .kind(),
         ErrorKind::InvalidSignature
     );
-    drop(stripped_prov);
     assert_eq!(bob_prekeys.spk_only_replay_count(1), Some(0));
+
+    let other = verify_claim(&bob, audience, bundle_opk)
+        .unwrap()
+        .initiate(&alice.cert, &alice.op_sk, &bob_root_pk, audience, b"hello")
+        .unwrap();
+    let p = bob_prekeys
+        .accept_provisional(&bob_root_pk, audience, &other.message)
+        .unwrap();
+    assert_eq!(
+        p.authenticate(init_opk.inner_payload.clone(), &at_enqueue(&alice.cert))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidSignature
+    );
+    assert_eq!(bob_prekeys.current_opk_count(), 2);
 
     // Legitimate message now succeeds and commits cleanly.
     let provisional = bob_prekeys
         .accept_provisional(&bob_root_pk, audience, &init_opk.message)
         .unwrap();
-    provisional
-        .verify_sender_auth(&init_opk.inner_payload, &alice.cert)
+    let accepted = provisional
+        .authenticate(init_opk.inner_payload.clone(), &at_enqueue(&alice.cert))
         .unwrap();
-    bob_prekeys.confirm(&provisional).unwrap();
+    bob_prekeys.confirm(accepted).unwrap();
     assert_eq!(bob_prekeys.current_opk_count(), 1);
 
     // 2. SPK-only provisional failure: drop without confirm -> replay cache stays empty!
-    let bundle_spk = PrekeyBundle {
+    let bundle_spk = RawPrekeyBundle {
         root_pk: bob_root_pk,
-        op_pk: bob.op_sk.public_key(),
+
         generation: 1,
         manifest_digest: [0x22; 64],
         spk: published.spk,
         opk: None,
     };
-    let init_spk = bundle_spk
+    let init_spk = verify_claim(&bob, audience, bundle_spk.clone())
+        .unwrap()
         .initiate(&alice.cert, &alice.op_sk, &bob_root_pk, audience, b"spk")
         .unwrap();
     // Wrong audience changes TH_pre and fails Stage-2 verification.
@@ -433,25 +555,25 @@ fn provisional_failure_leaves_opk_unconsumed_and_replay_cache_untouched() {
         .unwrap();
     assert_eq!(
         bad_aud_prov
-            .verify_sender_auth(&init_spk.inner_payload, &alice.cert)
+            .authenticate(init_spk.inner_payload.clone(), &at_enqueue(&alice.cert))
             .unwrap_err()
             .kind(),
         ErrorKind::InvalidSignature
     );
-    drop(bad_aud_prov);
     assert_eq!(bob_prekeys.spk_only_replay_count(1), Some(0));
 
     // Legitimate SPK-only accept + confirm succeeds and populates replay cache.
     let good_spk_prov = bob_prekeys
         .accept_provisional(&bob_root_pk, audience, &init_spk.message)
         .unwrap();
-    good_spk_prov
-        .verify_sender_auth(&init_spk.inner_payload, &alice.cert)
+    let accepted = good_spk_prov
+        .authenticate(init_spk.inner_payload.clone(), &at_enqueue(&alice.cert))
         .unwrap();
-    bob_prekeys.confirm(&good_spk_prov).unwrap();
+    bob_prekeys.confirm(accepted).unwrap();
     assert_eq!(bob_prekeys.spk_only_replay_count(1), Some(1));
 }
 
+#[cfg(any(feature = "prost", feature = "prost-protoc"))]
 #[test]
 fn spk_only_replay_cache_enforces_max_confirmed_per_generation() {
     let alice = PeerIdentity::deterministic(0x41);
@@ -462,44 +584,43 @@ fn spk_only_replay_cache_enforces_max_confirmed_per_generation() {
 
     let mut bob_prekeys = LocalPrekeys::new();
     let published = bob_prekeys.generate(&bob_aid, &bob.op_sk, 0).unwrap();
-    let bundle = PrekeyBundle {
+    let bundle = RawPrekeyBundle {
         root_pk: bob_root_pk,
-        op_pk: bob.op_sk.public_key(),
+
         generation: 1,
         manifest_digest: [0x33; 64],
         spk: published.spk,
         opk: None,
     };
 
-    // Create one real initial message, then vary `ct_spk` deterministically to confirm 4096
-    // unique SPK-only messages rapidly without running 4096 ML-DSA signs.
-    let template = bundle
-        .initiate(&alice.cert, &alice.op_sk, &bob_root_pk, audience, b"x")
+    let init = verify_claim(&bob, audience, bundle)
         .unwrap()
-        .message;
-
-    for i in 0..MAX_CONFIRMED_PER_GENERATION {
-        let mut msg = template.clone();
-        msg.ct_spk[..4].copy_from_slice(&(i as u32).to_be_bytes());
-        bob_prekeys.confirm_message(&msg).unwrap();
-    }
+        .initiate(&alice.cert, &alice.op_sk, &bob_root_pk, audience, b"x")
+        .unwrap();
+    let prov = bob_prekeys
+        .accept_provisional(&bob_root_pk, audience, &init.message)
+        .unwrap();
+    let accepted = prov
+        .authenticate(init.inner_payload, &at_enqueue(&alice.cert))
+        .unwrap();
+    // Restore a full replay cache to exercise the race between authentication and confirmation.
+    let mut wire = x3dh::proto::LocalPrekeys::from(&bob_prekeys);
+    wire.generations[0].spk_only_replay_digests = (0..x3dh::MAX_CONFIRMED_PER_GENERATION)
+        .map(|i| {
+            let mut d = vec![0; 64];
+            d[..4].copy_from_slice(&(i as u32).to_be_bytes());
+            d
+        })
+        .collect();
+    let mut full = LocalPrekeys::try_from(&wire).unwrap();
     assert_eq!(
-        bob_prekeys.spk_only_replay_count(1),
-        Some(MAX_CONFIRMED_PER_GENERATION)
-    );
-
-    // 4097th unique SPK-only initial MUST fail with ReplayCacheFull on both accept & confirm.
-    let mut overflow = template;
-    overflow.ct_spk[..4].copy_from_slice(&(MAX_CONFIRMED_PER_GENERATION as u32).to_be_bytes());
-    assert_eq!(
-        bob_prekeys
-            .accept_provisional(&bob_root_pk, audience, &overflow)
+        full.accept_provisional(&bob_root_pk, audience, &init.message)
             .unwrap_err()
             .kind(),
         ErrorKind::ReplayCacheFull
     );
     assert_eq!(
-        bob_prekeys.confirm_message(&overflow).unwrap_err().kind(),
+        full.confirm(accepted).err().unwrap().kind(),
         ErrorKind::ReplayCacheFull
     );
 }
@@ -525,32 +646,40 @@ fn delegation_cert_rotation_resigns_spk_and_outstanding_batches_without_evicting
 
     // Consume leaf 0 of batch 1 BEFORE rotation, and prepare an in-flight initial using leaf 1
     // that arrives AFTER rotation.
-    let bundle_pre_0 = PrekeyBundle {
+    let bundle_pre_0 = RawPrekeyBundle {
         root_pk: bob_root_pk,
-        op_pk: old_op_pk.clone(),
+
         generation: 1,
         manifest_digest: [0x44; 64],
         spk: published.spk.clone(),
         opk: Some(claim_from_published(&batch1, 0)),
     };
-    let init_0 = bundle_pre_0
+    let init_0 = verify_claim(&bob, audience, bundle_pre_0.clone())
+        .unwrap()
         .initiate(&alice.cert, &alice.op_sk, &bob_root_pk, audience, b"pre-0")
         .unwrap();
     let prov_0 = bob_prekeys
         .accept_provisional(&bob_root_pk, audience, &init_0.message)
         .unwrap();
-    bob_prekeys.confirm(&prov_0).unwrap();
+    bob_prekeys
+        .confirm(
+            prov_0
+                .authenticate(init_0.inner_payload, &at_enqueue(&alice.cert))
+                .unwrap(),
+        )
+        .unwrap();
     assert_eq!(bob_prekeys.current_opk_count(), 11);
 
-    let bundle_inflight = PrekeyBundle {
+    let bundle_inflight = RawPrekeyBundle {
         root_pk: bob_root_pk,
-        op_pk: old_op_pk.clone(),
+
         generation: 1,
         manifest_digest: [0x44; 64],
         spk: published.spk.clone(),
         opk: Some(claim_from_published(&batch1, 1)),
     };
-    let init_inflight = bundle_inflight
+    let init_inflight = verify_claim(&bob, audience, bundle_inflight.clone())
+        .unwrap()
         .initiate(
             &alice.cert,
             &alice.op_sk,
@@ -566,7 +695,7 @@ fn delegation_cert_rotation_resigns_spk_and_outstanding_batches_without_evicting
     assert_ne!(new_op_pk, old_op_pk);
 
     let resigned = bob_prekeys
-        .resign_for_rotation(&bob_aid, &bob.op_sk)
+        .resign_for_rotation(&bob_aid, &old_op_pk, &bob.op_sk)
         .expect("resign_for_rotation");
 
     // Generation counter MUST stay 1, and SPK/OPK keys MUST remain intact.
@@ -608,24 +737,28 @@ fn delegation_cert_rotation_resigns_spk_and_outstanding_batches_without_evicting
     let prov_inflight = bob_prekeys
         .accept_provisional(&bob_root_pk, audience, &init_inflight.message)
         .expect("in-flight initial still decapsulates after rotation");
-    prov_inflight
-        .verify_sender_auth(&init_inflight.inner_payload, &alice.cert)
+    let accepted = prov_inflight
+        .authenticate(
+            init_inflight.inner_payload.clone(),
+            &at_enqueue(&alice.cert),
+        )
         .unwrap();
-    bob_prekeys.confirm(&prov_inflight).unwrap();
+    bob_prekeys.confirm(accepted).unwrap();
 
     // 2. New claim from partially-consumed batch 1 (leaf 4) using original Merkle proof + NEW
     //    re-signed batch signature + NEW op_pk succeeds end-to-end!
     let mut claimed_post = claim_from_published(&batch1, 4);
     claimed_post.batch_signature = resigned.opk_batches[0].batch_signature.clone();
-    let bundle_post = PrekeyBundle {
+    let bundle_post = RawPrekeyBundle {
         root_pk: bob_root_pk,
-        op_pk: new_op_pk,
+
         generation: 1,
         manifest_digest: [0x55; 64],
         spk: resigned.spk,
         opk: Some(claimed_post),
     };
-    let init_post = bundle_post
+    let init_post = verify_claim(&bob, audience, bundle_post.clone())
+        .unwrap()
         .initiate(
             &alice.cert,
             &alice.op_sk,
@@ -637,11 +770,11 @@ fn delegation_cert_rotation_resigns_spk_and_outstanding_batches_without_evicting
     let prov_post = bob_prekeys
         .accept_provisional(&bob_root_pk, audience, &init_post.message)
         .unwrap();
-    assert_eq!(*init_post.agreement.rk_0, *prov_post.agreement.rk_0);
-    prov_post
-        .verify_sender_auth(&init_post.inner_payload, &alice.cert)
+    assert_eq!(*init_post.agreement.rk_0, *prov_post.agreement().rk_0);
+    let accepted = prov_post
+        .authenticate(init_post.inner_payload.clone(), &at_enqueue(&alice.cert))
         .unwrap();
-    bob_prekeys.confirm(&prov_post).unwrap();
+    bob_prekeys.confirm(accepted).unwrap();
     assert_eq!(bob_prekeys.current_opk_count(), 9);
 }
 
@@ -827,15 +960,16 @@ fn serde_roundtrips_and_malformed_rejection() {
     let mut prekeys = LocalPrekeys::new();
     let g1 = prekeys.generate(&bob_aid, &bob.op_sk, 3).unwrap();
     let b1 = g1.opk_batch.unwrap();
-    let bundle = PrekeyBundle {
+    let bundle = RawPrekeyBundle {
         root_pk: bob_root_pk,
-        op_pk: bob.op_sk.public_key(),
+
         generation: 1,
         manifest_digest: [0x77; 64],
         spk: g1.spk,
         opk: Some(claim_from_published(&b1, 0)),
     };
-    let init = bundle
+    let init = verify_claim(&bob, "relay.example", bundle.clone())
+        .unwrap()
         .initiate(
             &alice.cert,
             &alice.op_sk,
@@ -847,12 +981,36 @@ fn serde_roundtrips_and_malformed_rejection() {
     let prov = prekeys
         .accept_provisional(&bob_root_pk, "relay.example", &init.message)
         .unwrap();
-    prekeys.confirm(&prov).unwrap();
+    prekeys
+        .confirm(
+            prov.authenticate(init.inner_payload.clone(), &at_enqueue(&alice.cert))
+                .unwrap(),
+        )
+        .unwrap();
     // Also record one SPK-only replay digest.
-    let mut spk_msg = init.message.clone();
-    spk_msg.opk_id = None;
-    spk_msg.ct_opk = None;
-    prekeys.confirm_message(&spk_msg).unwrap();
+    let spk_bundle = RawPrekeyBundle {
+        opk: None,
+        ..bundle.clone()
+    };
+    let spk_init = verify_claim(&bob, "relay.example", spk_bundle)
+        .unwrap()
+        .initiate(
+            &alice.cert,
+            &alice.op_sk,
+            &bob_root_pk,
+            "relay.example",
+            b"spk",
+        )
+        .unwrap();
+    let p = prekeys
+        .accept_provisional(&bob_root_pk, "relay.example", &spk_init.message)
+        .unwrap();
+    prekeys
+        .confirm(
+            p.authenticate(spk_init.inner_payload, &at_enqueue(&alice.cert))
+                .unwrap(),
+        )
+        .unwrap();
 
     // Postcard binary roundtrips.
     let restored: LocalPrekeys =
@@ -863,7 +1021,7 @@ fn serde_roundtrips_and_malformed_rejection() {
     assert_eq!(restored.next_batch_id(), prekeys.next_batch_id());
 
     assert_eq!(
-        postcard::from_bytes::<PrekeyBundle>(&postcard::to_allocvec(&bundle).unwrap()).unwrap(),
+        postcard::from_bytes::<RawPrekeyBundle>(&postcard::to_allocvec(&bundle).unwrap()).unwrap(),
         bundle
     );
     assert_eq!(
@@ -885,6 +1043,24 @@ fn serde_roundtrips_and_malformed_rejection() {
     assert_eq!(restored_json.current_opk_count(), 2);
     assert_eq!(restored_json.spk_only_replay_count(1), Some(1));
 
+    let json_state = serde_json::to_value(&prekeys).unwrap();
+    for bad_seed in [
+        serde_json::json!([1, 2]),
+        serde_json::json!([1, 2, "x"]),
+        serde_json::json!(vec![0; 65]),
+        serde_json::json!("secret"),
+    ] {
+        let mut bad = json_state.clone();
+        bad["generations"][0]["signed_prekey"]["seed"] = bad_seed;
+        assert!(serde_json::from_value::<LocalPrekeys>(bad).is_err());
+    }
+    let mut extra = json_state.clone();
+    extra["generations"][0]["opk_batches"][0]["remaining_opks"][0]["unknown"] = true.into();
+    assert!(serde_json::from_value::<LocalPrekeys>(extra).is_err());
+    let mut forged = serde_json::to_value(&bundle).unwrap();
+    forged["op_pk"] = serde_json::to_value(bob.op_sk.public_key()).unwrap();
+    assert!(serde_json::from_value::<RawPrekeyBundle>(forged).is_err());
+
     // Reject half-present OPK fields in InitialMessage on deserialize.
     let mut bad_msg = init.message.clone();
     bad_msg.ct_opk = None;
@@ -904,7 +1080,7 @@ fn serde_roundtrips_and_malformed_rejection() {
     assert!(postcard::from_bytes::<InitialInnerPayload>(&bad_inner_bytes).is_err());
 
     // Debug output MUST redact private material.
-    let dbg = format!("{prekeys:?} {:?} {:?}", init.agreement, prov);
+    let dbg = format!("{prekeys:?} {:?}", init.agreement);
     assert!(!dbg.contains("seed"));
     assert!(dbg.contains("LocalPrekeys"));
     let _ = OpkMerkleProof {
@@ -927,15 +1103,16 @@ fn prost_roundtrip_validation_and_secret_redaction() {
     let mut prekeys = LocalPrekeys::new();
     let g1 = prekeys.generate(&bob_aid, &bob.op_sk, 4).unwrap();
     let b1 = g1.opk_batch.unwrap();
-    let bundle = PrekeyBundle {
+    let bundle = RawPrekeyBundle {
         root_pk: bob_root_pk,
-        op_pk: bob.op_sk.public_key(),
+
         generation: 1,
         manifest_digest: [0x88; 64],
         spk: g1.spk,
         opk: Some(claim_from_published(&b1, 2)),
     };
-    let init = bundle
+    let init = verify_claim(&bob, "relay.example", bundle.clone())
+        .unwrap()
         .initiate(
             &alice.cert,
             &alice.op_sk,
@@ -947,11 +1124,35 @@ fn prost_roundtrip_validation_and_secret_redaction() {
     let prov = prekeys
         .accept_provisional(&bob_root_pk, "relay.example", &init.message)
         .unwrap();
-    prekeys.confirm(&prov).unwrap();
-    let mut spk_msg = init.message.clone();
-    spk_msg.opk_id = None;
-    spk_msg.ct_opk = None;
-    prekeys.confirm_message(&spk_msg).unwrap();
+    prekeys
+        .confirm(
+            prov.authenticate(init.inner_payload.clone(), &at_enqueue(&alice.cert))
+                .unwrap(),
+        )
+        .unwrap();
+    let spk_bundle = RawPrekeyBundle {
+        opk: None,
+        ..bundle.clone()
+    };
+    let spk_init = verify_claim(&bob, "relay.example", spk_bundle)
+        .unwrap()
+        .initiate(
+            &alice.cert,
+            &alice.op_sk,
+            &bob_root_pk,
+            "relay.example",
+            b"spk",
+        )
+        .unwrap();
+    let p = prekeys
+        .accept_provisional(&bob_root_pk, "relay.example", &spk_init.message)
+        .unwrap();
+    prekeys
+        .confirm(
+            p.authenticate(spk_init.inner_payload, &at_enqueue(&alice.cert))
+                .unwrap(),
+        )
+        .unwrap();
 
     // Encode -> decode -> convert back to LocalPrekeys.
     let proto_msg = x3dh::proto::LocalPrekeys::from(&prekeys);
@@ -963,11 +1164,12 @@ fn prost_roundtrip_validation_and_secret_redaction() {
     assert_eq!(restored.spk_only_replay_count(1), Some(1));
 
     // Confirm remaining OPK (leaf 0) still decapsulates identically after prost restore!
-    let bundle_leaf0 = PrekeyBundle {
+    let bundle_leaf0 = RawPrekeyBundle {
         opk: Some(claim_from_published(&b1, 0)),
         ..bundle
     };
-    let init_0 = bundle_leaf0
+    let init_0 = verify_claim(&bob, "relay.example", bundle_leaf0.clone())
+        .unwrap()
         .initiate(
             &alice.cert,
             &alice.op_sk,
@@ -979,7 +1181,76 @@ fn prost_roundtrip_validation_and_secret_redaction() {
     let prov_0 = restored
         .accept_provisional(&bob_root_pk, "relay.example", &init_0.message)
         .unwrap();
-    assert_eq!(*init_0.agreement.rk_0, *prov_0.agreement.rk_0);
+    assert_eq!(*init_0.agreement.rk_0, *prov_0.agreement().rk_0);
+
+    let old_key = bob.op_sk.public_key();
+    assert!(
+        restored
+            .resign_for_rotation(&bob_aid, &old_key, &alice.op_sk)
+            .is_ok()
+    );
+    assert!(
+        restored
+            .resign_for_rotation(&bob_aid, &alice.op_sk.public_key(), &alice.op_sk)
+            .is_err()
+    );
+    for tamper in 0..4 {
+        let mut bad = decoded_proto.clone();
+        let batch = &mut bad.generations[0].opk_batches[0];
+        match tamper {
+            0 => batch.merkle_root[0] ^= 1,
+            1 => {
+                batch.leaf_hashes[2][0] ^= 1;
+                let hashes = batch
+                    .leaf_hashes
+                    .iter()
+                    .map(|h| h.as_slice().try_into().unwrap())
+                    .collect::<Vec<_>>();
+                batch.merkle_root = pq_identity::mth_from_leaf_hashes(&hashes).unwrap().to_vec();
+            }
+            2 => batch.remaining_opks[0].leaf_index = Some(2),
+            _ => batch.batch_sig[0] ^= 1,
+        }
+        assert!(LocalPrekeys::try_from(&bad).is_err());
+    }
+    let mut alias = decoded_proto.clone();
+    let mut second = alias.generations[0].clone();
+    second.generation = 2;
+    second.opk_batches.clear();
+    let mut spk = alias.generations[0].opk_batches[0].remaining_opks[0].clone();
+    spk.id = pq_identity::spk_id(&spk.encapsulation_key)
+        .unwrap()
+        .to_vec();
+    spk.leaf_index = None;
+    second.signed_prekey = Some(spk);
+    alias.generations.push(second);
+    assert!(LocalPrekeys::try_from(&alias).is_err());
+    let mut oversized = vec![0x3a];
+    prost::encode_length_delimiter(x3dh::proto::MAX_STATE_BYTES, &mut oversized).unwrap();
+    oversized.resize(oversized.len() + x3dh::proto::MAX_STATE_BYTES, 0);
+    assert!(x3dh::proto::LocalPrekeys::decode(oversized.as_slice()).is_err());
+
+    #[derive(prost::Message)]
+    struct Envelope {
+        #[prost(message, optional, tag = "1")]
+        state: Option<x3dh::proto::LocalPrekeys>,
+        #[prost(bytes, tag = "2")]
+        sibling: Vec<u8>,
+    }
+    let mut embedded = vec![0x0a];
+    prost::encode_length_delimiter(oversized.len(), &mut embedded).unwrap();
+    embedded.extend_from_slice(&oversized);
+    assert!(Envelope::decode(embedded.as_slice()).is_err());
+    let envelope = Envelope {
+        state: Some(decoded_proto.clone()),
+        sibling: vec![0; x3dh::proto::MAX_STATE_BYTES],
+    };
+    assert_eq!(
+        Envelope::decode(envelope.encode_to_vec().as_slice())
+            .unwrap()
+            .state,
+        envelope.state
+    );
 
     // Corrupted seed (no longer derives ek) MUST fail TryFrom.
     let mut bad_seed = decoded_proto.clone();

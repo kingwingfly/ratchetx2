@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 
 use bytes::Bytes;
 use party::Party;
-use pq_identity::{AccountId, CertPinOutcome, DelegationCert, RootPublicKey};
+use pq_identity::{AccountId, DelegationCert, RootPublicKey};
 use prost::Message as _;
 use protocol::{
     MAX_CLOCK_SKEW, MAX_SAFE_INTEGER, NormalizedAudience, PROTOCOL_VERSION,
@@ -29,7 +29,8 @@ use protocol::{
 use ratchetx2::KemSeed;
 use subtle::ConstantTimeEq;
 use x3dh::{
-    HANDSHAKE_ID_LENGTH, InitialInnerPayload, MAX_USER_PAYLOAD_LEN, PrekeyBundle, ProvisionalAccept,
+    HANDSHAKE_ID_LENGTH, InitialInnerPayload, MAX_USER_PAYLOAD_LEN, ProvisionalAccept,
+    VerifiedBundle,
 };
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
@@ -85,7 +86,7 @@ pub struct VerifiedPeerManifest {
 pub struct ClaimedPeerBundle {
     /// Verified `x3dh` v3 prekey bundle (`root_pk`, `op_pk`, `generation`, `manifest_digest`,
     /// `SPK_B`, optional RFC 9162-verified `OPK_B`).
-    pub bundle: PrekeyBundle,
+    pub bundle: VerifiedBundle,
     /// Updated per-peer [`PeerCertPin`] (with cached verified `DelegationCert` and manifest pin).
     pub updated_pin: PeerCertPin,
     /// Canonical normalized relay audience verified against the peer's manifest.
@@ -153,11 +154,11 @@ impl ZeroizeOnDrop for ProvisionalInboundInitial {}
 impl fmt::Debug for ProvisionalInboundInitial {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ProvisionalInboundInitial")
-            .field("sender_account_id", &self.provisional.sender_account_id)
+            .field("sender_account_id", &self.provisional.sender_account_id())
             .field("cert_seq_a", &self.inner.cert_seq_a)
             .field("enqueued_at", &self.enqueued_at)
             .field("inbox_id", &self.inbox_id)
-            .field("uses_opk", &self.provisional.opk_id.is_some())
+            .field("uses_opk", &self.provisional.uses_opk())
             .finish_non_exhaustive()
     }
 }
@@ -166,7 +167,7 @@ impl ProvisionalInboundInitial {
     /// Sender's declared 32-byte [`AccountId`] (authenticated only after Step 2 succeeds).
     #[must_use]
     pub const fn sender_account_id(&self) -> AccountId {
-        self.provisional.sender_account_id
+        self.provisional.sender_account_id()
     }
 
     /// Sender's declared `DelegationCert` sequence number from `InitialInnerPayload`.
@@ -203,7 +204,7 @@ impl ProvisionalInboundInitial {
     /// Deterministic 32-byte `handshake_id`.
     #[must_use]
     pub const fn handshake_id(&self) -> &[u8; HANDSHAKE_ID_LENGTH] {
-        &self.provisional.agreement.handshake_id
+        &self.provisional.agreement().handshake_id
     }
 
     /// Canonical relay audience bound into `TH_pre`.
@@ -216,19 +217,29 @@ impl ProvisionalInboundInitial {
 /// Verified sender [`DelegationCert`] and updated [`PeerCertPin`] produced by Step 2
 /// ([`fetch_and_verify_sender_cert_v3`] or [`verify_sender_cert_offline`]) after all 6 §5.2
 /// checks have passed.
-#[derive(Debug, Clone)]
-pub struct VerifiedSenderCert {
-    /// Verified sender [`DelegationCert`] matching `cert_seq_a` and `cert_digest_a`.
-    pub cert: DelegationCert,
-    /// Monotonically updated [`PeerCertPin`] to persist on commit (never downgraded on superseded
-    /// in-flight initials).
-    pub updated_pin: PeerCertPin,
-    /// Compromise-revocation floor observed for the sender.
-    pub revoked_before_seq: u64,
-    /// `Some(ts)` when `cert` is a gracefully superseded cert accepted pre-`superseded_at + skew`.
-    pub superseded_at: Option<u64>,
-    /// Whether the relay omitted the 50 KB `DelegationCert` because Bob's pin cache matched.
-    pub cert_skipped_from_cache: bool,
+#[derive(Debug)]
+pub struct VerifiedInboundInitial {
+    accepted: x3dh::AuthenticatedAccept,
+    cert: DelegationCert,
+    updated_pin: PeerCertPin,
+    revoked_before_seq: u64,
+    superseded_at: Option<u64>,
+    cert_skipped_from_cache: bool,
+    enqueued_at: u64,
+    initial_digest: [u8; 64],
+    party: Party,
+    incoming_session_seq: u64,
+}
+
+impl VerifiedInboundInitial {
+    /// Monotone pin computed after sender authentication.
+    pub fn updated_pin(&self) -> &PeerCertPin {
+        &self.updated_pin
+    }
+    /// Effective revocation floor observed while verifying this initial.
+    pub fn revoked_before_seq(&self) -> u64 {
+        self.revoked_before_seq
+    }
 }
 
 /// Committed result of accepting an `InitialMessageV3` via [`Client::commit_accept_initial_v3`] /
@@ -387,7 +398,11 @@ fn resolve_and_verify_peer_active_cert(
     existing_pin: Option<&PeerCertPin>,
     local_now: u64,
     server_now: u64,
-) -> Result<(DelegationCert, PeerCertPin)> {
+) -> Result<(
+    DelegationCert,
+    PeerCertPin,
+    pq_identity::manifest::VerifiedLiveCert,
+)> {
     let peer_account_id = peer_root_pk.account_id();
     if response_cert_seq == 0 || response_cert_seq > MAX_SAFE_INTEGER {
         return Err(ErrorKind::InvalidResponse.into());
@@ -407,19 +422,19 @@ fn resolve_and_verify_peer_active_cert(
         return Err(ErrorKind::CertRevoked.into());
     }
 
-    let (cert, from_verified_cache) = match wire_cert {
+    let cert = match wire_cert {
         Some(cert) => {
             if cert.cert_seq() != response_cert_seq {
                 return Err(ErrorKind::InvalidResponse.into());
             }
-            (cert, false)
+            cert
         }
         None => {
             let cached = existing_pin
                 .and_then(|p| p.cached_cert.as_ref())
                 .filter(|c| c.cert_seq() == response_cert_seq)
                 .ok_or(ErrorKind::InvalidResponse)?;
-            (cached.clone(), true)
+            cached.clone()
         }
     };
 
@@ -431,16 +446,19 @@ fn resolve_and_verify_peer_active_cert(
     }
     // 3. Live freshness against bounded local & server clock pair.
     check_cert_live_bounded(&cert, local_now, server_now)?;
-    // 4. Expensive SLH-DSA-SHA2-256f signature verify (skipped only when reused from verified pin cache).
-    if !from_verified_cache {
-        cert.verify_signature()?;
-    }
+    let live = pq_identity::manifest::VerifiedLiveCert::verify(
+        &cert,
+        peer_root_pk,
+        &peer_account_id,
+        None,
+        server_now,
+    )?;
 
     let mut updated_pin = existing_pin
         .cloned()
         .unwrap_or_else(|| PeerCertPin::from_root_pk(*peer_root_pk));
     updated_pin.apply_live_cert(&cert, effective_revoked)?;
-    Ok((cert, updated_pin))
+    Ok((cert, updated_pin, live))
 }
 
 /// Lock-free non-consuming read and verification of a peer's `CapabilityManifestV3` and active
@@ -469,7 +487,7 @@ pub async fn get_peer_manifest_v3_with(
         .await?;
     let cert_skipped_from_cache = response.cert.is_none();
     let (local_now, server_now) = clock.trusted_clock_pair()?;
-    let (cert, mut updated_pin) = resolve_and_verify_peer_active_cert(
+    let (cert, mut updated_pin, _) = resolve_and_verify_peer_active_cert(
         peer_root_pk,
         response.cert_seq,
         response.revoked_before_seq,
@@ -538,7 +556,7 @@ pub async fn claim_peer_bundle_v3(
     let cert_skipped_from_cache = response.cert.is_none();
     let (local_now, server_now) = clock.trusted_clock_pair()?;
 
-    let (cert_b, mut updated_pin) = resolve_and_verify_peer_active_cert(
+    let (cert_b, mut updated_pin, live) = resolve_and_verify_peer_active_cert(
         peer_root_pk,
         response.cert_seq,
         response.revoked_before_seq,
@@ -560,7 +578,7 @@ pub async fn claim_peer_bundle_v3(
     check_manifest_live_bounded(manifest, local_now, server_now)?;
 
     let bundle = response
-        .verify_bundle(&cert_b, norm_audience.as_str(), server_now)
+        .verify_bundle(&live, norm_audience.as_str())
         .map_err(|e| match e.kind() {
             protocol::ErrorKind::StaleTimestamp => Error::new(ErrorKind::PeerManifestExpired, e),
             protocol::ErrorKind::InvalidSignature | protocol::ErrorKind::StaleCertSeq => {
@@ -588,15 +606,14 @@ pub async fn claim_peer_bundle_v3(
 /// superseded `cert_a`).
 #[allow(clippy::too_many_arguments)]
 fn verify_sender_cert_core(
-    provisional: &ProvisionalInboundInitial,
+    provisional: ProvisionalInboundInitial,
     cert_a: DelegationCert,
-    already_slh_verified: bool,
     existing_pin: Option<PeerCertPin>,
     unverified_newer_active_cert: Option<DelegationCert>,
     revoked_before_seq: u64,
     superseded_at: Option<u64>,
     cert_skipped_from_cache: bool,
-) -> Result<VerifiedSenderCert> {
+) -> Result<VerifiedInboundInitial> {
     let expected_account_id = provisional.sender_account_id();
     let expected_root_pk = existing_pin.as_ref().map(|p| p.root_pk);
     let effective_revoked = existing_pin
@@ -625,44 +642,26 @@ fn verify_sender_cert_core(
         return Err(ErrorKind::CertEquivocation.into());
     }
 
-    // Check 4 (cheap before SLH-DSA): !revoked, superseded cutoff, and enqueue-time freshness.
-    cert_a.check_revocation_and_superseded(
+    let pq_pin = existing_pin.as_ref().and_then(PeerCertPin::as_pq_cert_pin);
+    let evidence = x3dh::CertAtEnqueue::verify(
+        &cert_a,
+        &expected_account_id,
+        expected_root_pk.as_ref(),
+        pq_pin.as_ref(),
+        provisional.enqueued_at,
         effective_revoked,
         superseded_at,
-        provisional.enqueued_at,
-        MAX_CLOCK_SKEW,
     )?;
-    cert_a.check_freshness_at_enqueue(provisional.enqueued_at, MAX_CLOCK_SKEW)?;
-
-    // Check 5 (cheap before SLH-DSA): anti-rollback / full-field anti-equivocation against pin.
-    let pq_pin = existing_pin.as_ref().and_then(PeerCertPin::as_pq_cert_pin);
-    let pin_outcome = match &pq_pin {
-        Some(existing) => existing.check_for_initial(
-            &cert_a,
-            provisional.enqueued_at,
-            effective_revoked,
-            superseded_at,
-            MAX_CLOCK_SKEW,
-        )?,
-        None => CertPinOutcome::Advance(pq_identity::CertPin::from_cert(&cert_a)),
-    };
-
-    // Check 3: SLH-DSA-SHA2-256f signature valid (skipped only when reused from verified pin cache).
-    if !already_slh_verified {
-        cert_a.verify_signature()?;
-    }
-
-    // Check 6: ML-DSA-87::Verify(cert_A.op_pk, ctx = b"pqake.v3/initiator-auth", TH_full, sig_A).
-    provisional
+    let accepted = provisional
         .provisional
-        .verify_sender_auth(&provisional.inner, &cert_a)
+        .authenticate(provisional.inner, &evidence)
         .map_err(|e| Error::new(ErrorKind::InvalidInitialMessage, e))?;
 
     // Compute updated PeerCertPin strictly AFTER all 6 checks passed (never downgrading pin!).
     let mut updated_pin =
         existing_pin.unwrap_or_else(|| PeerCertPin::from_root_pk(cert_a.root_pk()));
     updated_pin.revoked_before_seq = updated_pin.revoked_before_seq.max(effective_revoked);
-    if matches!(pin_outcome, CertPinOutcome::Advance(_)) {
+    if cert_a.cert_seq() > updated_pin.highest_cert_seq {
         updated_pin.highest_cert_seq = cert_a.cert_seq();
         updated_pin.cert_body_digest = Some(cert_a.cert_body_digest());
         updated_pin.cached_cert = Some(cert_a.clone());
@@ -674,7 +673,12 @@ fn verify_sender_cert_core(
         updated_pin.apply_live_cert(&newer, effective_revoked)?;
     }
 
-    Ok(VerifiedSenderCert {
+    Ok(VerifiedInboundInitial {
+        accepted,
+        enqueued_at: provisional.enqueued_at,
+        party: provisional.party,
+        initial_digest: provisional.initial_digest,
+        incoming_session_seq: provisional.incoming_session_seq,
         cert: cert_a,
         updated_pin,
         revoked_before_seq: effective_revoked,
@@ -686,12 +690,12 @@ fn verify_sender_cert_core(
 /// Offline / direct Step 2 verifier running all 6 §5.2 checks against a caller-supplied
 /// `sender_cert`, optional `existing_pin`, `revoked_before_seq`, and `superseded_at`.
 pub fn verify_sender_cert_offline(
-    provisional: &ProvisionalInboundInitial,
+    provisional: ProvisionalInboundInitial,
     sender_cert: DelegationCert,
     existing_pin: Option<&PeerCertPin>,
     revoked_before_seq: u64,
     superseded_at: Option<u64>,
-) -> Result<VerifiedSenderCert> {
+) -> Result<VerifiedInboundInitial> {
     if let Some(pin) = existing_pin
         && pin.account_id() != provisional.sender_account_id()
     {
@@ -700,7 +704,6 @@ pub fn verify_sender_cert_offline(
     verify_sender_cert_core(
         provisional,
         sender_cert,
-        false,
         existing_pin.cloned(),
         None,
         revoked_before_seq,
@@ -715,10 +718,10 @@ pub fn verify_sender_cert_offline(
 /// then execute all 6 §5.2 checks without mutating [`ClientState`](crate::ClientState).
 pub async fn fetch_and_verify_sender_cert_v3(
     handshake: &impl LocalHandshakeV3,
-    provisional: &ProvisionalInboundInitial,
+    provisional: ProvisionalInboundInitial,
     existing_pin: Option<&PeerCertPin>,
     clock: &ServerClock,
-) -> Result<VerifiedSenderCert> {
+) -> Result<VerifiedInboundInitial> {
     let sender_account_id = provisional.sender_account_id();
     let cert_seq_a = provisional.cert_seq_a();
     if let Some(pin) = existing_pin {
@@ -779,7 +782,6 @@ pub async fn fetch_and_verify_sender_cert_v3(
     // superseded_at, cert_skipped_from_cache)`.
     let (
         cert_a,
-        already_slh_verified,
         unverified_newer_active_cert,
         effective_revoked,
         superseded_at,
@@ -789,14 +791,7 @@ pub async fn fetch_and_verify_sender_cert_v3(
             if let Some((_, Some(_))) = resp.requested()? {
                 return Err(ErrorKind::InvalidResponse.into());
             }
-            (
-                active_cert,
-                false,
-                None,
-                resp.revoked_before_seq,
-                None,
-                false,
-            )
+            (active_cert, None, resp.revoked_before_seq, None, false)
         } else if resp.cert.is_none() && cache_matches_seq {
             if let Some((_, Some(_))) = resp.requested()? {
                 return Err(ErrorKind::InvalidResponse.into());
@@ -805,12 +800,12 @@ pub async fn fetch_and_verify_sender_cert_v3(
                 .and_then(|p| p.cached_cert.clone())
                 .filter(|c| c.cert_seq() == cert_seq_a)
                 .ok_or(ErrorKind::InvalidResponse)?;
-            (cached, true, None, resp.revoked_before_seq, None, true)
+            (cached, None, resp.revoked_before_seq, None, true)
         } else if let Some((req_cert, sup_at)) = resp.requested()? {
             if sup_at.is_some() {
                 return Err(ErrorKind::InvalidResponse.into());
             }
-            (req_cert, false, None, resp.revoked_before_seq, None, false)
+            (req_cert, None, resp.revoked_before_seq, None, false)
         } else {
             return Err(ErrorKind::InvalidResponse.into());
         }
@@ -856,7 +851,6 @@ pub async fn fetch_and_verify_sender_cert_v3(
         };
         (
             req_cert,
-            false,
             active_cert_opt,
             effective_revoked,
             Some(sup_ts),
@@ -867,7 +861,6 @@ pub async fn fetch_and_verify_sender_cert_v3(
     verify_sender_cert_core(
         provisional,
         cert_a,
-        already_slh_verified,
         existing_pin.cloned(),
         unverified_newer_active_cert,
         effective_revoked,
@@ -950,7 +943,7 @@ impl<H> Client<H> {
         let init = claimed.bundle.initiate(
             &self.state.active_cert,
             &self.state.active_op_key,
-            &claimed.bundle.root_pk,
+            &claimed.bundle.raw().root_pk,
             &claimed.audience,
             user_payload,
         )?;
@@ -980,7 +973,7 @@ impl<H> Client<H> {
         let send_write_token = WriteToken(*init.agreement.wt_a_to_b);
         let inbound_token_hash = hash_write_token(&init.agreement.wt_b_to_a);
         let handshake_id = init.agreement.handshake_id;
-        let peer_root_pk = claimed.bundle.root_pk;
+        let peer_root_pk = claimed.bundle.raw().root_pk;
         let peer_account_id = peer_root_pk.account_id();
 
         let mut session = Session::new(
@@ -1028,7 +1021,7 @@ impl<H> Client<H> {
         user_payload: &[u8],
     ) -> Result<SendInitialV3Request> {
         if session.state.me_root_pk != self.root_pk
-            || session.state.peer_root_pk != claimed.bundle.root_pk
+            || session.state.peer_root_pk != claimed.bundle.raw().root_pk
         {
             return Err(ErrorKind::UnexpectedPeer.into());
         }
@@ -1077,12 +1070,12 @@ impl<H> Client<H> {
         )?;
 
         let mut party = Party::init_responder(
-            (*provisional.agreement.rk_0).into(),
-            (*provisional.agreement.ck_a1).into(),
-            (*provisional.agreement.hk_a1).into(),
-            (*provisional.agreement.nhk_b1).into(),
-            provisional.peer_ek_a1.as_slice(),
-            provisional.agreement.associated_data,
+            (*provisional.agreement().rk_0).into(),
+            (*provisional.agreement().ck_a1).into(),
+            (*provisional.agreement().hk_a1).into(),
+            (*provisional.agreement().nhk_b1).into(),
+            provisional.peer_ek_a1().as_slice(),
+            provisional.agreement().associated_data,
         )
         .map_err(|e| Error::new(ErrorKind::InvalidInitialMessage, e))?;
 
@@ -1139,37 +1132,23 @@ impl<H> Client<H> {
     ///   hash and `WT_B_to_A` outgoing write token.
     pub fn commit_accept_initial_v3<M>(
         &mut self,
-        provisional: ProvisionalInboundInitial,
-        verified: VerifiedSenderCert,
+        verified: VerifiedInboundInitial,
         mailbox: M,
     ) -> Result<AcceptedInitial<M>> {
-        let sender_account_id = provisional.sender_account_id();
-        if verified.cert.account_id() != sender_account_id
-            || verified.cert.cert_seq() != provisional.cert_seq_a()
-            || !bool::from(
-                verified
-                    .cert
-                    .cert_digest()
-                    .as_slice()
-                    .ct_eq(provisional.cert_digest_a().as_slice()),
-            )
-        {
-            return Err(ErrorKind::InvalidInitialMessage.into());
-        }
-
+        let sender_account_id = verified.cert.account_id();
         // Defense-in-depth re-check against live pin state (in case a concurrent task updated it
         // while Step 2 ran outside engine locks).
         if let Some(live_pin) = self.state.peer_pins.get(&sender_account_id) {
             if live_pin.root_pk != verified.cert.root_pk() {
                 return Err(ErrorKind::UnexpectedPeer.into());
             }
-            if provisional.cert_seq_a() < live_pin.revoked_before_seq {
+            if verified.cert.cert_seq() < live_pin.revoked_before_seq {
                 return Err(ErrorKind::CertRevoked.into());
             }
             if let Some(pq_pin) = live_pin.as_pq_cert_pin() {
                 pq_pin.check_for_initial(
                     &verified.cert,
-                    provisional.enqueued_at,
+                    verified.enqueued_at,
                     live_pin.revoked_before_seq.max(verified.revoked_before_seq),
                     verified.superseded_at,
                     MAX_CLOCK_SKEW,
@@ -1177,7 +1156,7 @@ impl<H> Client<H> {
             }
         }
 
-        if self.state.is_initial_processed(&provisional.initial_digest) {
+        if self.state.is_initial_processed(&verified.initial_digest) {
             return Err(ErrorKind::DuplicateMessage.into());
         }
 
@@ -1191,45 +1170,46 @@ impl<H> Client<H> {
         merged_pin.merge_from(&verified.updated_pin)?;
 
         // Commit OPK consumption / SPK-only replay entry strictly AFTER all checks pass!
-        self.state.prekeys.confirm(&provisional.provisional)?;
+        let (agreement, first_message) =
+            self.state.prekeys.confirm(verified.accepted)?.into_parts();
         self.state
-            .record_processed_initial_digest(provisional.initial_digest);
+            .record_processed_initial_digest(verified.initial_digest);
         self.state.upsert_peer_pin(merged_pin)?;
 
         // Directional write tokens (Bob is responder):
         // - Bob sends with WT_B_to_A (`wt_b_to_a`)
         // - Alice sends with WT_A_to_B (`wt_a_to_b`), so Bob registers `hash(wt_a_to_b)`
-        let send_write_token = WriteToken(*provisional.provisional.agreement.wt_b_to_a);
-        let inbound_token_hash = hash_write_token(&provisional.provisional.agreement.wt_a_to_b);
-        let handshake_id = provisional.provisional.agreement.handshake_id;
+        let send_write_token = WriteToken(*agreement.wt_b_to_a);
+        let inbound_token_hash = hash_write_token(&agreement.wt_a_to_b);
+        let handshake_id = agreement.handshake_id;
         let sender_root_pk = verified.cert.root_pk();
 
         let mut session = Session::new(
             mailbox,
             Active {
-                party: provisional.party,
+                party: verified.party,
                 id: handshake_id,
                 known_by_peer: true,
                 initiated_by_me: false,
                 initial_message: Vec::new(),
                 send_write_token,
                 inbound_token_hash,
-                peer_session_seq: provisional.incoming_session_seq,
+                peer_session_seq: verified.incoming_session_seq,
             },
             self.root_pk,
             sender_root_pk,
         );
-        session.state.peer_session_seq = provisional.incoming_session_seq;
+        session.state.peer_session_seq = verified.incoming_session_seq;
 
         Ok(AcceptedInitial {
             session,
-            first_message: provisional.inner.user_payload,
+            first_message,
             sender_root_pk,
             sender_account_id,
             cert_seq: verified.cert.cert_seq(),
             handshake_id,
             inbound_token_hash,
-            initial_digest: provisional.initial_digest,
+            initial_digest: verified.initial_digest,
             cert_skipped_from_cache: verified.cert_skipped_from_cache,
         })
     }
@@ -1720,12 +1700,12 @@ impl<H: LocalHandshakeV3> Client<H> {
             .cloned();
         let verified = fetch_and_verify_sender_cert_v3(
             &self.handshake,
-            &provisional,
+            provisional,
             existing_pin.as_ref(),
             &self.clock,
         )
         .await?;
-        let accepted = self.commit_accept_initial_v3(provisional, verified, mailbox)?;
+        let accepted = self.commit_accept_initial_v3(verified, mailbox)?;
         Ok(AcceptInitialOutcome::Accepted(Box::new(accepted)))
     }
 

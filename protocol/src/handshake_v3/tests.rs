@@ -49,7 +49,9 @@ fn fixture() -> &'static Fixture {
         let mut prekeys = LocalPrekeys::new();
         let published = prekeys.generate(&account_id, &op_sk, 4).unwrap();
         let refill_batch = prekeys.add_opk_batch(&account_id, &op_sk, 3).unwrap();
-        let resigned = prekeys.resign_for_rotation(&account_id, &op_sk).unwrap();
+        let resigned = prekeys
+            .resign_for_rotation(&account_id, &op_sk.public_key(), &op_sk)
+            .unwrap();
         Fixture {
             root_sk,
             op_sk,
