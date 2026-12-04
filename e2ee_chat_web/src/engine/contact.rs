@@ -868,6 +868,8 @@ impl Contact {
                     attachment: true,
                     content_digest: outgoing.content_digest.clone(),
                     entry_place: 0,
+                    cancelled_by_sender: false,
+                    delivery_unconfirmed: false,
                 });
             }
             false

@@ -1647,6 +1647,17 @@ pub struct Awaiting {
     /// newer retry clock (`R7-7`), allowing late receipts for the retry clock to match.
     #[prost(uint64, tag = "6")]
     pub entry_place: u64,
+    /// Set when the sender explicitly cancelled a held dispatched row via `cancel_held` (`R8-1`):
+    /// the row remains eligible for late peer receipts (`Read`/`Downloaded`) if the original push
+    /// reached the peer, but MUST NOT be automatically resent on a later peer chat deletion.
+    #[prost(bool, tag = "7")]
+    pub cancelled_by_sender: bool,
+    /// Set when this `Awaiting` row was created from an unconfirmed `Step::Unknown` / corrupt
+    /// dispatched drop (`Delivery::Pending`, never confirmed `Sent`) (`R8-6`): a later peer
+    /// deletion still protects the completed relay blob (`blob_may_be_announced = true`), but MUST
+    /// NOT promote unconfirmed delivery to `previously_announced = true` / `Delivery::Sent`.
+    #[prost(bool, tag = "8")]
+    pub delivery_unconfirmed: bool,
 }
 
 /// An attachment being uploaded, keyed by its immutable client `attempt_id` so promoting from

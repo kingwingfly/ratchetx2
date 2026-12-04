@@ -462,13 +462,13 @@ impl UploadRegistry {
         self.start_waiting_running.set(false);
     }
 
-    /// Atomically latch user cancellation for `attempt_id` and signal any running upload worker
-    /// to abort before `cancel_upload_attempt` releases `Engine::inner` to wait on `peer_flush_lock`.
+    /// Atomically latch user cancellation for `attempt_id` before `cancel_upload_attempt` releases
+    /// `Engine::inner` to wait on `peer_flush_lock` (`R7-2`). Deliberately does NOT flip
+    /// `active_guard.abort` pre-commit (`R8-4`) so a transiently failed cancel never permanently
+    /// poisons an active worker or freezes a `Running` upload card.
     pub(super) fn latch_cancel(&self, attempt_id: [u8; 16]) {
         let mut map = self.cancelling_attempts.borrow_mut();
         *map.entry(attempt_id).or_insert(0) += 1;
-        drop(map);
-        self.abort_attempt(&attempt_id);
     }
 
     pub(super) fn is_cancelling(&self, attempt_id: &[u8; 16]) -> bool {

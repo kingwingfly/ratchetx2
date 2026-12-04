@@ -103,23 +103,35 @@ impl<V: VaultStore> Engine<V> {
         already_staged: bool,
     ) -> Result<super::super::runtime::AllocationSlotGuard, UploadPrepError> {
         let server_now = inner.client.clock().now();
-        let mut reserved_ids: std::collections::HashSet<[u8; 16]> =
+        // R8-11: Count EVERY active (non-expired) row in `pending_attachment_deletes` rather than
+        // collapsing by relay ID, since `enqueue_pending_delete` retains distinct rows per
+        // `(id, peer, conversation_gen, history_index)` / credentials and enforces `queue.len() < limit`.
+        let mut active_delete_rows = 0usize;
+        let mut covered_delete_keys: std::collections::HashSet<(Vec<u8>, u64, u64, [u8; 16])> =
             std::collections::HashSet::new();
-        let mut extra_count = 0usize;
         for d in &inner.state.pending_attachment_deletes {
             if d.expires > 0 && d.expires <= server_now {
                 continue;
             }
-            if let Ok(rid) = <[u8; 16]>::try_from(d.id.as_slice()) {
-                reserved_ids.insert(rid);
-            } else {
-                extra_count = extra_count.saturating_add(1);
+            active_delete_rows = active_delete_rows.saturating_add(1);
+            if let (Some(idx), Ok(rid)) = (d.history_index, <[u8; 16]>::try_from(d.id.as_slice()))
+                && !d.peer.is_empty()
+            {
+                covered_delete_keys.insert((d.peer.clone(), d.conversation_gen, idx, rid));
             }
         }
+        // Deduplicate live uploading checkpoints against their own undispatched outbox row by
+        // `(peer, conversation_gen, history_index, relay_id)` without collapsing distinct rows.
+        let mut reserved_uploads: std::collections::HashSet<(Vec<u8>, u64, u64, [u8; 16])> =
+            std::collections::HashSet::new();
+        let mut extra_count = 0usize;
         for cp in inner.vault.tracked_upload_checkpoints(None) {
             if cp.is_uploading() {
                 if let Ok(rid) = <[u8; 16]>::try_from(cp.relay_id.as_slice()) {
-                    reserved_ids.insert(rid);
+                    let key = (cp.peer.clone(), cp.conversation_gen, cp.history_index, rid);
+                    if !covered_delete_keys.contains(&key) {
+                        reserved_uploads.insert(key);
+                    }
                 } else {
                     extra_count = extra_count.saturating_add(1);
                 }
@@ -133,12 +145,20 @@ impl<V: VaultStore> Engine<V> {
                     && !o.protects_completed_blob()
                     && let Ok(rid) = <[u8; 16]>::try_from(o.attachment_id.as_slice())
                 {
-                    reserved_ids.insert(rid);
+                    let key = (
+                        c.peer.to_vec(),
+                        c.state.conversation_gen,
+                        o.history_index,
+                        rid,
+                    );
+                    if !covered_delete_keys.contains(&key) {
+                        reserved_uploads.insert(key);
+                    }
                 }
             }
         }
-        let reserved_total = reserved_ids
-            .len()
+        let reserved_total = active_delete_rows
+            .saturating_add(reserved_uploads.len())
             .saturating_add(extra_count)
             .saturating_add(self.uploads.in_flight_allocations())
             .saturating_add(self.uploads.staged_allocations_len());
@@ -152,13 +172,66 @@ impl<V: VaultStore> Engine<V> {
         Ok(self.uploads.reserve_allocation_slot())
     }
 
+    /// Take any in-memory staged relay allocation for `attempt_id` (`R7-9`, `R8-13`) and enqueue
+    /// its peerless `PendingAttachmentDelete` into `inner.state.pending_attachment_deletes` unless
+    /// it collides or is already expired. Returns `Ok((enqueued, taken_for_rollback))`; on queue
+    /// saturation, re-inserts the staged allocation (only if `self.is_live(vgen)`) and returns Err.
+    pub(in crate::engine) async fn stage_delete_for_staged_allocation(
+        &self,
+        vgen: u64,
+        inner: &mut Inner<impl VaultStore>,
+        peer: PublicKey,
+        attempt_id: &[u8; 16],
+    ) -> Result<(bool, Option<Upload>), String> {
+        let Some(staged) = self.uploads.take_staged_allocation(attempt_id) else {
+            return Ok((false, None));
+        };
+        let collides = self.uploads.is_delete_in_flight(staged.id())
+            || inner
+                .has_relay_upload_id_collision(staged.id())
+                .await
+                .unwrap_or(true);
+        if !collides {
+            let server_now = inner.client.clock().now();
+            let staged_exp = staged.expires().unwrap_or_default();
+            if !(staged_exp > 0 && staged_exp <= server_now) {
+                if !enqueue_pending_delete(
+                    &mut inner.state.pending_attachment_deletes,
+                    PendingAttachmentDelete {
+                        id: staged.id().to_vec(),
+                        key: staged.key().to_vec(),
+                        peer: Vec::new(),
+                        conversation_gen: 0,
+                        history_index: None,
+                        upload_token: staged.token().to_vec(),
+                        only_if_incomplete: false,
+                        expires: staged_exp,
+                    },
+                    server_now,
+                    HARD_MAX_PENDING_ATTACHMENT_DELETES,
+                ) {
+                    if self.is_live(vgen) {
+                        self.uploads
+                            .put_staged_allocation(*attempt_id, peer, staged);
+                    }
+                    return Err(
+                        "too many pending attachment deletions; reconnect to sync and retry."
+                            .into(),
+                    );
+                }
+                return Ok((true, Some(staged)));
+            }
+        }
+        Ok((false, Some(staged)))
+    }
+
     /// Whether this tab still holds the local `File` handle for `attempt_id`, so Resume does not
     /// need the user to pick the file again.
     pub fn has_file_for_attempt(&self, attempt_id: &[u8; 16]) -> bool {
         self.uploads.has_upload_file(attempt_id)
     }
 
-    pub(super) fn show_upload_view(
+    pub(in crate::engine) fn show_upload_view(
         &self,
         peer: PublicKey,
         pending: &PendingUpload,
@@ -542,6 +615,7 @@ impl<V: VaultStore> Engine<V> {
                     // NEVER cancel a colliding or unverified relay ID!
                     return Err(e);
                 }
+                Err(CommitNewUploadErr::Cancelling) => return Ok(()),
                 Err(CommitNewUploadErr::ContactGone) => {
                     self.cancel_allocated_upload_or_stage_peerless(vgen, &server, upload)
                         .await;
@@ -914,6 +988,9 @@ impl<V: VaultStore> Engine<V> {
             if !self.is_live(vgen) {
                 return Err("locked".into());
             }
+            if self.uploads.is_cancelling(&attempt_id) {
+                return Ok(());
+            }
             let inner = guard.as_ref().ok_or("locked")?;
             let cp = inner
                 .vault
@@ -1123,15 +1200,14 @@ impl<V: VaultStore> Engine<V> {
             {
                 Ok(slot) => {
                     if !self.is_live(vgen) {
-                        if let Some(u) = staged_upload {
-                            self.uploads.put_staged_allocation(attempt_id, peer, u);
-                        }
                         return Err("locked".into());
                     }
                     slot
                 }
                 Err(UploadPrepError::DeleteQueueFull) => {
-                    if let Some(u) = staged_upload {
+                    if self.is_live(vgen)
+                        && let Some(u) = staged_upload
+                    {
                         self.uploads.put_staged_allocation(attempt_id, peer, u);
                     }
                     let msg = "too many pending attachment deletions; reconnect to sync and retry."
@@ -1148,7 +1224,9 @@ impl<V: VaultStore> Engine<V> {
                     return Err(msg);
                 }
                 Err(UploadPrepError::Storage(msg)) => {
-                    if let Some(u) = staged_upload {
+                    if self.is_live(vgen)
+                        && let Some(u) = staged_upload
+                    {
                         self.uploads.put_staged_allocation(attempt_id, peer, u);
                     }
                     let should_rearm = self.uploads.has_upload_file(&attempt_id);
@@ -1178,7 +1256,9 @@ impl<V: VaultStore> Engine<V> {
             Some(guard) => guard,
             None => {
                 if self.uploads.is_active(&attempt_id) {
-                    if let Some(u) = staged_upload {
+                    if self.is_live(vgen)
+                        && let Some(u) = staged_upload
+                    {
                         self.uploads.put_staged_allocation(attempt_id, peer, u);
                     }
                     return Ok(());
@@ -1187,7 +1267,9 @@ impl<V: VaultStore> Engine<V> {
                     .uploads
                     .try_begin_active(attempt_id, peer, conv_gen, None)
                 else {
-                    if let Some(u) = staged_upload {
+                    if self.is_live(vgen)
+                        && let Some(u) = staged_upload
+                    {
                         self.uploads.put_staged_allocation(attempt_id, peer, u);
                     }
                     return Ok(());
@@ -1196,13 +1278,17 @@ impl<V: VaultStore> Engine<V> {
             }
         };
         if active_guard.is_aborted() || self.uploads.is_cancelling(&attempt_id) {
-            if let Some(u) = staged_upload {
+            if self.is_live(vgen)
+                && let Some(u) = staged_upload
+            {
                 self.uploads.put_staged_allocation(attempt_id, peer, u);
             }
             return Ok(());
         }
         if file.size() != pending.size || file.name() != pending.name {
-            if let Some(u) = staged_upload {
+            if self.is_live(vgen)
+                && let Some(u) = staged_upload
+            {
                 self.uploads.put_staged_allocation(attempt_id, peer, u);
             }
             self.uploads.remove_upload_file_if_same(&attempt_id, &file);
@@ -1373,8 +1459,14 @@ impl<V: VaultStore> Engine<V> {
                     )),
                     Err(e) => Err(CommitNewUploadErr::Unresolved(e)),
                     Ok(false) => {
-                        if active_guard.is_aborted() || self.uploads.is_cancelling(&attempt_id) {
+                        if active_guard.is_aborted() {
                             Err(CommitNewUploadErr::ContactGone)
+                        } else if self.uploads.is_cancelling(&attempt_id) {
+                            // Cancel is latched waiting on `peer_flush_lock` (`R8-4`): hand the
+                            // fresh allocation to `staged_allocations` synchronously (zero `.await`
+                            // before dropping `active_guard`) so cancel deletes it atomically or
+                            // failed cancel leaves it resumable without freezing a Running card.
+                            Err(CommitNewUploadErr::Cancelling)
                         } else if expires_elapsed(
                             upload.expires().unwrap_or_default(),
                             inner.client.clock().now(),
@@ -1607,10 +1699,11 @@ impl<V: VaultStore> Engine<V> {
             }
             Err(CommitNewUploadErr::Unresolved(e)) => {
                 // Retain the allocated `Upload` across transient collision rechecks so retry reuses
-                // the same relay allocation without calling `StartUpload` again (`R7-9`). Only
-                // retain when the attempt is still live or currently cancelling (so cancellation
-                // stages its delete); if a prior cancel/delete already finished, don't leak it.
-                if !active_guard.is_aborted() || self.uploads.is_cancelling(&attempt_id) {
+                // the same relay allocation without calling `StartUpload` again (`R7-9`). Never
+                // re-insert after teardown (`R8-13`), and only retain while live or cancelling.
+                if self.is_live(vgen)
+                    && (!active_guard.is_aborted() || self.uploads.is_cancelling(&attempt_id))
+                {
                     self.uploads.put_staged_allocation(attempt_id, peer, upload);
                 }
                 drop(alloc_slot);
@@ -1627,6 +1720,13 @@ impl<V: VaultStore> Engine<V> {
                     }
                 }
                 return Err(e);
+            }
+            Err(CommitNewUploadErr::Cancelling) => {
+                if self.is_live(vgen) {
+                    self.uploads.put_staged_allocation(attempt_id, peer, upload);
+                }
+                drop(alloc_slot);
+                return Ok(());
             }
             Err(CommitNewUploadErr::ContactGone) => {
                 self.cancel_allocated_upload_or_stage_peerless(vgen, &server, upload)
@@ -2131,13 +2231,42 @@ impl<V: VaultStore> Engine<V> {
             self.remove_upload_view(&attempt_id);
             return Ok(());
         };
-        let _cancel_guard = scopeguard::guard((), |()| {
+        let cancel_guard = scopeguard::guard((), |()| {
             if self.is_live(vgen) {
                 self.uploads.clear_cancelling(&attempt_id);
             }
         });
-        self.apply_attempt_termination(vgen, peer, attempt_id, AttemptEvent::UserCancel)
-            .await
+        let res = self
+            .apply_attempt_termination(vgen, peer, attempt_id, AttemptEvent::UserCancel)
+            .await;
+        drop(cancel_guard);
+        // R8-4: If cancellation failed transiently after an active worker exited early on the
+        // cancel latch, reconcile any surviving non-Paused upload card into `Paused(msg)` so the
+        // card is never frozen in `Running` without a worker or Resume button.
+        if let Err(ref msg) = res
+            && self.is_live(vgen)
+            && !self.uploads.is_cancelling(&attempt_id)
+            && !self.uploads.is_active(&attempt_id)
+        {
+            let mut rearm_waiting = false;
+            if !self.shutting_down.get() && !crate::glue::lock_released() {
+                self.ui.uploads.update(|uploads| {
+                    if let Some(view) = uploads.iter_mut().find(|u| u.attempt_id == attempt_id) {
+                        if !matches!(view.state, UploadState::Paused(_)) {
+                            view.state = UploadState::Paused(msg.clone());
+                        }
+                        if view.waiting_sign_in {
+                            rearm_waiting = true;
+                        }
+                    }
+                });
+            }
+            if rearm_waiting && self.uploads.has_upload_file(&attempt_id) {
+                self.uploads.mark_start_waiting_needed();
+                self.uploads.record_start_waiting_transient_failure();
+            }
+        }
+        res
     }
 
     /// Apply a terminal event (`UserCancel`, `RelayNotFound`, `RelayPermanentError`) to
@@ -2194,13 +2323,32 @@ impl<V: VaultStore> Engine<V> {
             .into_iter()
             .find(|c| c.attempt_id.as_slice() == attempt_id.as_slice())
         else {
+            // R8-13: Even if the checkpoint was already retired (e.g. concurrent `delete_inner`),
+            // drain any staged allocation held for `attempt_id` so cancel-vs-delete never leaks
+            // deleted peer keys or relay credentials in `staged_allocations`.
+            let saved_pending_deletes = inner.state.pending_attachment_deletes.clone();
+            let (staged_enqueued, staged_alloc) = self
+                .stage_delete_for_staged_allocation(vgen, inner, peer, &attempt_id)
+                .await?;
+            if staged_enqueued && let Err(e) = inner.save_state().await {
+                inner.state.pending_attachment_deletes = saved_pending_deletes;
+                if self.is_live(vgen)
+                    && let Some(staged) = staged_alloc
+                {
+                    self.uploads.put_staged_allocation(attempt_id, peer, staged);
+                }
+                return Err(describe(&e));
+            }
+            if !self.is_live(vgen) {
+                return Err("locked".into());
+            }
             self.uploads.abort_attempt(&attempt_id);
             self.uploads.clear_pending_termination(&attempt_id);
             self.uploads.remove_upload_file(&attempt_id);
             self.uploads.clear_paused_for_sign_in(&attempt_id);
             self.reconcile_waiting_sign_in_latch(inner);
             self.remove_upload_view(&attempt_id);
-            return Ok((false, false));
+            return Ok((staged_enqueued, false));
         };
         let outbox_link = outbox_link_for(inner, &peer, cp.history_index);
         let loaded = match inner.vault.upload(&peer, &attempt_id).await {
@@ -2403,59 +2551,32 @@ impl<V: VaultStore> Engine<V> {
         }
 
         // If this `WaitingSignIn` attempt held a staged allocation from an earlier transient
-        // collision check (`R7-9`), check collision now and stage its peerless delete in the same
-        // atomic commit if non-colliding so cancelling never orphans that relay allocation.
+        // collision check (`R7-9`, `R8-13`), check collision now and stage its peerless delete in
+        // the same atomic commit if non-colliding so cancelling never orphans that relay allocation.
         let mut staged_alloc_for_delete: Option<Upload> = None;
-        if cp.is_waiting()
-            && tr.effects.contains(&AttemptEffect::DeletePendingUpload)
-            && let Some(staged) = self.uploads.take_staged_allocation(&attempt_id)
-        {
-            let collides = self.uploads.is_delete_in_flight(staged.id())
-                || inner
-                    .has_relay_upload_id_collision(staged.id())
-                    .await
-                    .unwrap_or(true);
-            if !collides {
-                let server_now = inner.client.clock().now();
-                let staged_exp = staged.expires().unwrap_or_default();
-                if !(staged_exp > 0 && staged_exp <= server_now) {
-                    if !enqueue_pending_delete(
-                        &mut inner.state.pending_attachment_deletes,
-                        PendingAttachmentDelete {
-                            id: staged.id().to_vec(),
-                            key: staged.key().to_vec(),
-                            peer: Vec::new(),
-                            conversation_gen: 0,
-                            history_index: None,
-                            upload_token: staged.token().to_vec(),
-                            only_if_incomplete: false,
-                            expires: staged_exp,
-                        },
-                        server_now,
-                        HARD_MAX_PENDING_ATTACHMENT_DELETES,
-                    ) {
-                        self.uploads.put_staged_allocation(attempt_id, peer, staged);
-                        if let Some(saved) = saved_outbox
-                            && let Some(c) = inner.contact(&peer)
-                        {
-                            c.state.outbox = saved;
-                        }
-                        if let Some(saved) = saved_deleted
-                            && let Some(c) = inner.contact(&peer)
-                        {
-                            c.state.deleted_attachments = saved;
-                        }
-                        inner.state.pending_attachment_deletes = saved_pending_deletes;
-                        return Err(
-                            "too many pending attachment deletions; reconnect to sync and retry."
-                                .into(),
-                        );
-                    }
-                    enqueued_delete = true;
+        if cp.is_waiting() && tr.effects.contains(&AttemptEffect::DeletePendingUpload) {
+            match self
+                .stage_delete_for_staged_allocation(vgen, inner, peer, &attempt_id)
+                .await
+            {
+                Ok((did_enqueue, taken)) => {
+                    enqueued_delete |= did_enqueue;
+                    staged_alloc_for_delete = taken;
                 }
-                staged_alloc_for_delete = Some(staged);
-            } else {
-                staged_alloc_for_delete = Some(staged);
+                Err(msg) => {
+                    if let Some(saved) = saved_outbox
+                        && let Some(c) = inner.contact(&peer)
+                    {
+                        c.state.outbox = saved;
+                    }
+                    if let Some(saved) = saved_deleted
+                        && let Some(c) = inner.contact(&peer)
+                    {
+                        c.state.deleted_attachments = saved;
+                    }
+                    inner.state.pending_attachment_deletes = saved_pending_deletes;
+                    return Err(msg);
+                }
             }
         }
 
@@ -2469,7 +2590,9 @@ impl<V: VaultStore> Engine<V> {
             .commit_upload_tx(upload_mut, &history_updates, &outbox_updates)
             .await
         {
-            if let Some(staged) = staged_alloc_for_delete {
+            if self.is_live(vgen)
+                && let Some(staged) = staged_alloc_for_delete
+            {
                 self.uploads.put_staged_allocation(attempt_id, peer, staged);
             }
             if let Some(saved) = saved_outbox
@@ -2493,7 +2616,6 @@ impl<V: VaultStore> Engine<V> {
         // task (resume/promote/PutChunk) observes `is_aborted() == true` and cannot resurrect
         // the card or re-insert file handles, while a failed commit never freezes a Running card.
         self.uploads.abort_attempt(&attempt_id);
-        self.uploads.clear_cancelling(&attempt_id);
         self.uploads.clear_pending_termination(&attempt_id);
         self.uploads.remove_upload_file(&attempt_id);
         self.uploads.clear_paused_for_sign_in(&attempt_id);
@@ -2694,28 +2816,6 @@ impl<V: VaultStore> Engine<V> {
                     Err(crate::vault::Error::Corrupt(_)) => None,
                     Err(e) => return Err(describe(&e)),
                 };
-                let fallback_ptr = if loaded_entry.is_none()
-                    && !target_outgoing.sealed
-                    && !target_outgoing.non_attachment
-                    && !target_outgoing.protects_completed_blob()
-                    && target_outgoing.attachment_id.len() == 16
-                {
-                    match inner.vault.outgoing(&peer, index).await {
-                        Ok(rec) => match Kind::from_bytes(&rec.content) {
-                            Some(Kind::Attachment(ptr))
-                                if ptr.id == target_outgoing.attachment_id =>
-                            {
-                                Some(ptr)
-                            }
-                            _ => None,
-                        },
-                        Err(crate::vault::Error::Corrupt(_)) => None,
-                        Err(e) => return Err(describe(&e)),
-                    }
-                } else {
-                    None
-                };
-
                 let already_sent = target_outgoing.previously_announced
                     || loaded_entry.as_ref().is_some_and(|e| {
                         e.outgoing
@@ -2726,6 +2826,29 @@ impl<V: VaultStore> Engine<V> {
                             )
                     });
                 let protect_blob = already_sent || target_outgoing.blob_may_be_announced;
+                // R8-10: When `HistoryEntry` is corrupt/missing and an intact unsealed
+                // `OutgoingRecord` exists, reconstruct digest-verified content (including sent
+                // text resends, preserving `Delivery::Sent` + `prior_place`) BEFORE deleting
+                // `OutgoingRecord(peer, index)` so cancellation never erases the last copy.
+                let recovered_tombstone = if loaded_entry.is_none() && !target_outgoing.sealed {
+                    let tombstone = inner
+                        .build_failed_tombstone_entry(
+                            &peer,
+                            index,
+                            target_outgoing.sealed,
+                            target_outgoing.awaits_upload,
+                            target_outgoing.non_attachment,
+                            &target_outgoing.attachment_id,
+                            &target_outgoing.content_digest,
+                            already_sent,
+                            target_outgoing.prior_place,
+                        )
+                        .await
+                        .map_err(|e| describe(&e))?;
+                    Some(tombstone)
+                } else {
+                    None
+                };
 
                 inner.contact(&peer).unwrap().state.outbox.remove(pos);
                 let has_remaining_outbox = inner
@@ -2767,8 +2890,22 @@ impl<V: VaultStore> Engine<V> {
                         }
                         history_updates.push((peer, index, entry));
                     }
-                } else if !protect_blob && let Some(ptr) = fallback_ptr {
-                    stage_ptr = Some((ptr.id.clone(), ptr.key.clone(), ptr.expires));
+                } else if let Some(mut tombstone) = recovered_tombstone {
+                    if !protect_blob
+                        && let Some(Kind::Attachment(ptr)) =
+                            tombstone.content.as_ref().and_then(|c| c.kind.as_ref())
+                        && (target_outgoing.attachment_id.len() != 16
+                            || ptr.id == target_outgoing.attachment_id)
+                    {
+                        tombstone.gone = true;
+                        stage_ptr = Some((ptr.id.clone(), ptr.key.clone(), ptr.expires));
+                    }
+                    if tombstone.content.is_some() || already_sent {
+                        if let Some(c) = inner.contact(&peer) {
+                            c.state.history_len = c.state.history_len.max(index.saturating_add(1));
+                        }
+                        history_updates.push((peer, index, tombstone));
+                    }
                 }
 
                 if let Some((ptr_id, ptr_key, ptr_expires)) = stage_ptr
@@ -2915,6 +3052,10 @@ impl<V: VaultStore> Engine<V> {
                 self.uploads.clear_pending_termination(&attempt_id);
                 continue;
             }
+            if self.uploads.is_cancelling(&attempt_id) {
+                had_transient_err = true;
+                continue;
+            }
             if self
                 .apply_attempt_termination(vgen, peer, attempt_id, event)
                 .await
@@ -2945,6 +3086,13 @@ impl<V: VaultStore> Engine<V> {
                 let Ok(attempt_id) = <[u8; 16]>::try_from(cp.attempt_id.as_slice()) else {
                     continue;
                 };
+                // R8-3: Never advance, retire, or call `forget_upload` on an attempt whose user
+                // cancellation is latched waiting on `peer_flush_lock`; retry restore later if
+                // cancellation ends up failing transiently.
+                if self.uploads.is_cancelling(&attempt_id) {
+                    had_transient_err = true;
+                    continue;
+                }
                 // Leave isolated contacts untouched so a PQ-capable build can restore them intact.
                 if inner
                     .isolated_contacts
@@ -2972,6 +3120,21 @@ impl<V: VaultStore> Engine<V> {
                 // Orphan or stale conversation generation: retire and stage peerless cleanup.
                 if live_contact_gen != Some(cp.conversation_gen) {
                     let saved_pending = inner.state.pending_attachment_deletes.clone();
+                    let (staged_enqueued, staged_alloc) = match self
+                        .stage_delete_for_staged_allocation(vgen, inner, peer, &attempt_id)
+                        .await
+                    {
+                        Ok(res) => res,
+                        Err(_) => {
+                            inner.state.pending_attachment_deletes = saved_pending;
+                            had_transient_err = true;
+                            needs_delete_drain = true;
+                            continue;
+                        }
+                    };
+                    if staged_enqueued {
+                        needs_delete_drain = true;
+                    }
                     if let Some(pending) = loaded.as_ref()
                         && pending.is_uploading()
                         && pending.relay_id.len() == 16
@@ -2994,6 +3157,11 @@ impl<V: VaultStore> Engine<V> {
                             HARD_MAX_PENDING_ATTACHMENT_DELETES,
                         ) {
                             inner.state.pending_attachment_deletes = saved_pending;
+                            if self.is_live(vgen)
+                                && let Some(staged) = staged_alloc
+                            {
+                                self.uploads.put_staged_allocation(attempt_id, peer, staged);
+                            }
                             had_transient_err = true;
                             needs_delete_drain = true;
                             continue;
@@ -3006,6 +3174,11 @@ impl<V: VaultStore> Engine<V> {
                         .is_err()
                     {
                         inner.state.pending_attachment_deletes = saved_pending;
+                        if self.is_live(vgen)
+                            && let Some(staged) = staged_alloc
+                        {
+                            self.uploads.put_staged_allocation(attempt_id, peer, staged);
+                        }
                         had_transient_err = true;
                     } else if self.is_live(vgen) {
                         self.uploads.abort_attempt(&attempt_id);
@@ -3161,6 +3334,26 @@ impl<V: VaultStore> Engine<V> {
                             }
                         }
                     }
+                    let (staged_enqueued, staged_alloc) = match self
+                        .stage_delete_for_staged_allocation(vgen, inner, peer, &attempt_id)
+                        .await
+                    {
+                        Ok(res) => res,
+                        Err(_) => {
+                            if let Some(ob) = saved_outbox
+                                && let Some(c) = inner.contact(&peer)
+                            {
+                                c.state.outbox = ob;
+                            }
+                            inner.state.pending_attachment_deletes = saved_pending;
+                            had_transient_err = true;
+                            needs_delete_drain = true;
+                            continue;
+                        }
+                    };
+                    if staged_enqueued {
+                        needs_delete_drain = true;
+                    }
                     if inner
                         .commit_upload_tx(
                             UploadMutation::Delete { peer, attempt_id },
@@ -3176,6 +3369,11 @@ impl<V: VaultStore> Engine<V> {
                             c.state.outbox = ob;
                         }
                         inner.state.pending_attachment_deletes = saved_pending;
+                        if self.is_live(vgen)
+                            && let Some(staged) = staged_alloc
+                        {
+                            self.uploads.put_staged_allocation(attempt_id, peer, staged);
+                        }
                         had_transient_err = true;
                     } else if self.is_live(vgen) {
                         self.uploads.abort_attempt(&attempt_id);
@@ -3267,6 +3465,10 @@ impl<V: VaultStore> Engine<V> {
                         }
                     }
                 }
+                if self.uploads.is_cancelling(&attempt_id) {
+                    had_transient_err = true;
+                    continue;
+                }
                 if pending.is_uploading() && pending.uploaded >= total_chunks {
                     if inner.vault.forget_upload(&peer, &attempt_id).await.is_err() {
                         had_transient_err = true;
@@ -3287,7 +3489,40 @@ impl<V: VaultStore> Engine<V> {
                             })
                     });
                     if !has_waiting_outbox {
-                        if inner.vault.forget_upload(&peer, &attempt_id).await.is_err() {
+                        let saved_pending = inner.state.pending_attachment_deletes.clone();
+                        let (staged_enqueued, staged_alloc) = match self
+                            .stage_delete_for_staged_allocation(vgen, inner, peer, &attempt_id)
+                            .await
+                        {
+                            Ok(res) => res,
+                            Err(_) => {
+                                inner.state.pending_attachment_deletes = saved_pending;
+                                had_transient_err = true;
+                                needs_delete_drain = true;
+                                continue;
+                            }
+                        };
+                        if staged_enqueued {
+                            needs_delete_drain = true;
+                        }
+                        let drop_res = if staged_enqueued {
+                            inner
+                                .commit_upload_tx(
+                                    UploadMutation::Delete { peer, attempt_id },
+                                    &[],
+                                    &[],
+                                )
+                                .await
+                        } else {
+                            inner.vault.forget_upload(&peer, &attempt_id).await
+                        };
+                        if drop_res.is_err() {
+                            inner.state.pending_attachment_deletes = saved_pending;
+                            if self.is_live(vgen)
+                                && let Some(staged) = staged_alloc
+                            {
+                                self.uploads.put_staged_allocation(attempt_id, peer, staged);
+                            }
                             had_transient_err = true;
                         } else if self.is_live(vgen) {
                             self.uploads.abort_attempt(&attempt_id);
@@ -3430,6 +3665,26 @@ impl<V: VaultStore> Engine<V> {
                         }
                         needs_delete_drain = true;
                     }
+                    let (staged_enqueued, staged_alloc) = match self
+                        .stage_delete_for_staged_allocation(vgen, inner, peer, &attempt_id)
+                        .await
+                    {
+                        Ok(res) => res,
+                        Err(_) => {
+                            if let Some(ob) = saved_outbox
+                                && let Some(c) = inner.contact(&peer)
+                            {
+                                c.state.outbox = ob;
+                            }
+                            inner.state.pending_attachment_deletes = saved_pending;
+                            had_transient_err = true;
+                            needs_delete_drain = true;
+                            continue;
+                        }
+                    };
+                    if staged_enqueued {
+                        needs_delete_drain = true;
+                    }
                     if inner
                         .commit_upload_tx(
                             UploadMutation::Delete { peer, attempt_id },
@@ -3445,6 +3700,11 @@ impl<V: VaultStore> Engine<V> {
                             c.state.outbox = ob;
                         }
                         inner.state.pending_attachment_deletes = saved_pending;
+                        if self.is_live(vgen)
+                            && let Some(staged) = staged_alloc
+                        {
+                            self.uploads.put_staged_allocation(attempt_id, peer, staged);
+                        }
                         had_transient_err = true;
                     } else if self.is_live(vgen) {
                         self.uploads.abort_attempt(&attempt_id);
@@ -3513,6 +3773,7 @@ enum CommitNewUploadErr {
     Locked,
     Collided(String),
     Unresolved(String),
+    Cancelling,
     ContactGone,
     Storage(String),
 }

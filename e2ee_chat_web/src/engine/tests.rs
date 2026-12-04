@@ -3889,7 +3889,7 @@ fn contact_told_bounds_dedups_and_settles_sealed_pending_outbox_entries() {
             read: false,
             attachment: false,
             content_digest: vec![],
-            entry_place: 0,
+            ..Default::default()
         },
         Awaiting {
             place: 20,
@@ -3897,7 +3897,7 @@ fn contact_told_bounds_dedups_and_settles_sealed_pending_outbox_entries() {
             read: false,
             attachment: true,
             content_digest: vec![],
-            entry_place: 0,
+            ..Default::default()
         },
     ];
     // Sealed pending outbox entries: 3 & 4 were dispatched (push succeeded on relay, ack lost
@@ -12202,7 +12202,7 @@ fn r3_p1_3_corrupt_receipt_history_entry_does_not_block_healthy_peer_mailbox_pag
                 read: false,
                 attachment: false,
                 content_digest: vec![0; 32],
-                entry_place: 0,
+                ..Default::default()
             });
         inner.vault.corrupt_read_at.set(Some(0));
 
@@ -31673,7 +31673,7 @@ fn r43_to_r54_and_r72_r73_non_attachment_regressions() {
                     read: false,
                     content_digest: text_digest.clone(),
                     attachment: false,
-                    entry_place: 0,
+                    ..Default::default()
                 });
                 c.state.outbox.push(crate::vault::Outgoing {
                     history_index: 5,
@@ -31784,7 +31784,7 @@ fn r43_to_r54_and_r72_r73_non_attachment_regressions() {
                     read: false,
                     attachment: false,
                     content_digest: text_digest.clone(),
-                    entry_place: 0,
+                    ..Default::default()
                 });
                 c.state.outbox.push(crate::vault::Outgoing {
                     history_index: 0,
@@ -34311,7 +34311,7 @@ fn attachment_sm_pr38_r3_audit_regressions() {
                     read: false,
                     attachment: true,
                     content_digest: digest,
-                    entry_place: 0,
+                    ..Default::default()
                 });
                 let outcome = inner
                     .requeue_excluding_gone(&peer_del, true, &std::collections::BTreeMap::new())
@@ -34473,7 +34473,7 @@ fn attachment_sm_pr38_r3_audit_regressions() {
                 read: false,
                 attachment: true,
                 content_digest: digest,
-                entry_place: 0,
+                ..Default::default()
             });
             let outcome = inner
                 .requeue_excluding_gone(&peer_ug, true, &std::collections::BTreeMap::new())
@@ -35878,7 +35878,7 @@ fn attachment_sm_pr38_r4_audit_regressions() {
                     read: false,
                     attachment: true,
                     content_digest: digest,
-                    entry_place: 0,
+                    ..Default::default()
                 });
                 inner
                     .state
@@ -36526,7 +36526,7 @@ fn attachment_sm_pr38_r5_audit_regressions() {
                     read: false,
                     attachment: false,
                     content_digest: crate::vault::content_kind_digest_of(&kind_a),
-                    entry_place: 0,
+                    ..Default::default()
                 });
                 c.state.outbox.push(crate::vault::Outgoing {
                     history_index: 1,
@@ -37591,7 +37591,7 @@ fn attachment_sm_pr38_r6_audit_regressions() {
                     read: false,
                     attachment: true,
                     content_digest: digest.clone(),
-                    entry_place: 0,
+                    ..Default::default()
                 });
                 let cg = c.state.conversation_gen;
                 inner.save(&[(peer, 0, entry)]).await.unwrap();
@@ -37666,7 +37666,7 @@ fn attachment_sm_pr38_r6_audit_regressions() {
                     read: false,
                     attachment: true,
                     content_digest: digest.clone(),
-                    entry_place: 0,
+                    ..Default::default()
                 });
                 inner.save(&[(peer2, 0, entry)]).await.unwrap();
                 let outcome = inner
@@ -37731,7 +37731,7 @@ fn attachment_sm_pr38_r6_audit_regressions() {
                     read: false,
                     attachment: true,
                     content_digest: digest,
-                    entry_place: 0,
+                    ..Default::default()
                 });
                 let cg = c.state.conversation_gen;
                 inner.save(&[(peer3, 0, entry)]).await.unwrap();
@@ -38571,7 +38571,7 @@ fn attachment_sm_pr38_r7_audit_regressions() {
                 read: false,
                 attachment: false,
                 content_digest: digest.clone(),
-                entry_place: 0,
+                ..Default::default()
             });
             inner.save(&[(peer, 0, entry)]).await.unwrap();
             let outcome = inner
@@ -39045,6 +39045,1498 @@ fn attachment_sm_pr38_r7_audit_regressions() {
         assert!(
             eng.ui.files_revision.get_untracked() > rev0,
             "R7-12: commit_outbox_item marking entry.gone = true must bump ui.files_revision"
+        );
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn attachment_sm_pr38_r8_audit_regressions() {
+    use crate::content::{AttachmentPointer, Content, Kind};
+    use crate::state::{Delivery, UploadState};
+    use crate::vault::{
+        GREETING_DELIVERY_CONFIRMED, GREETING_DELIVERY_UNSENT, HistoryEntry, OutgoingRecord,
+        PendingAttachmentDelete, PendingUpload, UPLOAD_PHASE_UPLOADING,
+    };
+    use futures::channel::oneshot;
+    use futures::executor::LocalPool;
+    use futures::task::LocalSpawnExt;
+    use protocol::handshake_v2::{
+        GetServerInfoResponse, ListInitialMessagesResponse, PublishV2Response,
+        RefillPrekeysResponse, SendInitialV2Request, SendInitialV2Response,
+    };
+    use protocol::mailbox_v2::{FetchSignedResponse, PushV2Response, RegisterWriteTokenResponse};
+    use sha2::{Digest, Sha256};
+    use std::cell::{Cell, RefCell};
+    use std::collections::BTreeMap;
+    use std::rc::Rc;
+
+    let mut pool = LocalPool::new();
+    let spawner = pool.spawner();
+    let future_exp = crate::util::now().saturating_add(86_400_000);
+
+    // 1. P1 (R8-1): `cancel_held` marks `Awaiting.cancelled_by_sender = true` so a LATER peer
+    //    chat deletion does NOT resurrect and re-send the explicitly cancelled message, while a
+    //    late `Read` receipt still settles it if the original push arrived.
+    pool.run_until(async {
+        let (eng, peer, _bob) = established_engine_on_localhost().await;
+        let kind = Kind::Text("cancelled-before-peer-delete".into());
+        let conv_gen = {
+            let mut guard = eng.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            let cg = inner.contact(&peer).unwrap().state.conversation_gen;
+            inner.contact(&peer).unwrap().state.history_len = 1;
+            let mut entry = HistoryEntry {
+                outgoing: true,
+                at: 1_000,
+                content: Some(Content {
+                    clock: 0,
+                    kind: Some(kind.clone()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            entry.set_delivery(Delivery::Pending);
+            inner
+                .contact(&peer)
+                .unwrap()
+                .state
+                .outbox
+                .push(crate::vault::Outgoing {
+                    history_index: 0,
+                    content_digest: crate::vault::content_kind_digest_of(&kind),
+                    non_attachment: true,
+                    ..Default::default()
+                });
+            inner
+                .save_with(
+                    &[(peer, 0, entry)],
+                    &[(peer, 0, Some(OutgoingRecord::unsealed(kind.to_bytes())))],
+                )
+                .await
+                .unwrap();
+            let _ = inner.seal_head_on_active_session(&peer).await.unwrap();
+            inner.contact(&peer).unwrap().state.outbox[0].dispatched = true;
+            inner.save_state().await.unwrap();
+            cg
+        };
+        eng.cancel_held(peer, 0, conv_gen).await.unwrap();
+        {
+            let mut guard = eng.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            let aw = inner
+                .contact(&peer)
+                .unwrap()
+                .state
+                .awaiting
+                .iter()
+                .find(|a| a.history_index == 0)
+                .expect("R8-1: receipt-only awaiting row must exist for late receipts");
+            assert!(
+                aw.cancelled_by_sender,
+                "R8-1: cancel_held must persist cancelled_by_sender = true"
+            );
+            let _outcome = inner
+                .requeue_excluding_gone(&peer, true, &BTreeMap::new())
+                .await
+                .unwrap();
+            assert!(
+                inner.contact(&peer).unwrap().state.outbox.is_empty(),
+                "R8-1: peer deletion AFTER cancel_held must NOT resurrect cancelled message onto outbox"
+            );
+        }
+    });
+
+    // 2. P1 (R8-2): All `protects_completed_blob()` (`blob_may_be_announced && !previously_announced`)
+    //    sites in `outbox.rs`:
+    //    (a) `rebuild_outbox_with_delete` stages `only_if_incomplete = true` (not `false`) and
+    //        preserves preview/chunks (`dropped_attachment_ids` excludes protected blob).
+    //    (b) `flush` blocks dispatch while a conditional delete is pending for `blob_may_be_announced`.
+    //    (c) `recover_corrupt_outbox` stages `only_if_incomplete = true` with `upload_token` before
+    //        deleting an active `PendingUpload` for a `blob_may_be_announced` row.
+    pool.run_until(async {
+        // (a) rebuild_outbox_with_delete
+        let (eng, peer, _bob) = established_engine_on_localhost().await;
+        let aid = [0x81u8; 16];
+        let rid = [0x82u8; 16];
+        let key = [0x83u8; 32];
+        let tok = [0x84u8; 16];
+        {
+            let mut guard = eng.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            let cg = inner.contact(&peer).unwrap().state.conversation_gen;
+            inner.contact(&peer).unwrap().state.history_len = 1;
+            inner
+                .contact(&peer)
+                .unwrap()
+                .state
+                .outbox
+                .push(crate::vault::Outgoing {
+                    history_index: 0,
+                    sealed: true,
+                    dispatched: false,
+                    previously_announced: false,
+                    blob_may_be_announced: true,
+                    attachment_id: rid.to_vec(),
+                    attachment_expires: Some(future_exp),
+                    upload_attempt_id: aid.to_vec(),
+                    content_digest: vec![0xEE; 32],
+                    ..Default::default()
+                });
+            let pending = PendingUpload {
+                attempt_id: aid.to_vec(),
+                relay_id: rid.to_vec(),
+                token: tok.to_vec(),
+                key: key.to_vec(),
+                name: "r8-2a.bin".into(),
+                mime: "application/octet-stream".into(),
+                size: 16,
+                uploaded: 0,
+                encrypted: 0,
+                prefix_hash: vec![],
+                history_index: 0,
+                expires: future_exp,
+                phase: UPLOAD_PHASE_UPLOADING,
+                sealed_chunk_hash: vec![],
+                conversation_gen: cg,
+            };
+            inner
+                .commit_upload_tx(
+                    super::UploadMutation::Upsert {
+                        peer,
+                        upload: &pending,
+                    },
+                    &[],
+                    &[],
+                )
+                .await
+                .unwrap();
+            inner.vault.corrupt_read_at.set(Some(0));
+            let outcome = inner.requeue_sealed(&peer).await.unwrap();
+            assert!(
+                !outcome.dropped_attachment_ids.contains(&rid),
+                "R8-2a: protected blob must NOT enter dropped_attachment_ids"
+            );
+            let del = inner
+                .state
+                .pending_attachment_deletes
+                .iter()
+                .find(|d| d.id.as_slice() == rid.as_slice())
+                .expect("R8-2a: conditional delete must be staged for dropped PendingUpload");
+            assert!(
+                del.only_if_incomplete,
+                "R8-2a: requeue cleanup for blob_may_be_announced MUST set only_if_incomplete = true"
+            );
+        }
+
+        // (b) flush pauses dispatch while conditional delete is pending for `blob_may_be_announced`
+        let (eng_b, peer_b, _bob_b) = established_engine_on_localhost().await;
+        let rid_b = [0x85u8; 16];
+        let key_b = [0x86u8; 32];
+        let kind_b = Kind::Attachment(AttachmentPointer {
+            id: rid_b.to_vec(),
+            key: key_b.to_vec(),
+            size: 16,
+            name: "r8-2b.bin".into(),
+            mime: "application/octet-stream".into(),
+            expires: future_exp,
+        });
+        {
+            let mut guard = eng_b.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            let cg = inner.contact(&peer_b).unwrap().state.conversation_gen;
+            inner.contact(&peer_b).unwrap().state.history_len = 1;
+            let mut e = HistoryEntry {
+                outgoing: true,
+                at: 1_000,
+                content: Some(Content {
+                    clock: 0,
+                    kind: Some(kind_b.clone()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            e.set_delivery(Delivery::Pending);
+            inner
+                .contact(&peer_b)
+                .unwrap()
+                .state
+                .outbox
+                .push(crate::vault::Outgoing {
+                    history_index: 0,
+                    previously_announced: false,
+                    blob_may_be_announced: true,
+                    attachment_id: rid_b.to_vec(),
+                    attachment_expires: Some(future_exp),
+                    content_digest: crate::vault::content_kind_digest_of(&kind_b),
+                    ..Default::default()
+                });
+            inner
+                .state
+                .pending_attachment_deletes
+                .push(PendingAttachmentDelete {
+                    id: rid_b.to_vec(),
+                    key: key_b.to_vec(),
+                    peer: peer_b.to_vec(),
+                    conversation_gen: cg,
+                    history_index: Some(0),
+                    upload_token: Vec::new(),
+                    only_if_incomplete: true,
+                    expires: future_exp,
+                });
+            inner
+                .save_with(
+                    &[(peer_b, 0, e)],
+                    &[(peer_b, 0, Some(OutgoingRecord::unsealed(kind_b.to_bytes())))],
+                )
+                .await
+                .unwrap();
+        }
+        {
+            let _mock = crate::transport::mock_fetch(|_s, path, _b| {
+                if path.ends_with("/DeleteAttachment") {
+                    return Ok((503, b"busy".to_vec()));
+                }
+                panic!(
+                    "R8-2b: flush must NOT PushV2 a blob_may_be_announced row while conditional delete is pending: {path}"
+                );
+            });
+            eng_b.flush(&peer_b).await.unwrap();
+        }
+
+        // (c) recover_corrupt_outbox stages `only_if_incomplete = true` with `upload_token`
+        let (eng_c, peer_c, _bob_c) = established_engine_on_localhost().await;
+        let aid_c = [0x87u8; 16];
+        let rid_c = [0x88u8; 16];
+        let key_c = [0x89u8; 32];
+        let tok_c = [0x8Au8; 16];
+        {
+            let mut guard = eng_c.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            let cg = inner.contact(&peer_c).unwrap().state.conversation_gen;
+            inner.contact(&peer_c).unwrap().state.history_len = 1;
+            inner
+                .contact(&peer_c)
+                .unwrap()
+                .state
+                .outbox
+                .push(crate::vault::Outgoing {
+                    history_index: 0,
+                    sealed: true,
+                    dispatched: false,
+                    previously_announced: false,
+                    blob_may_be_announced: true,
+                    attachment_id: rid_c.to_vec(),
+                    attachment_expires: Some(future_exp),
+                    upload_attempt_id: aid_c.to_vec(),
+                    content_digest: vec![0xDD; 32],
+                    ..Default::default()
+                });
+            let pending = PendingUpload {
+                attempt_id: aid_c.to_vec(),
+                relay_id: rid_c.to_vec(),
+                token: tok_c.to_vec(),
+                key: key_c.to_vec(),
+                name: "r8-2c.bin".into(),
+                mime: "application/octet-stream".into(),
+                size: 16,
+                uploaded: 0,
+                encrypted: 0,
+                prefix_hash: vec![],
+                history_index: 0,
+                expires: future_exp,
+                phase: UPLOAD_PHASE_UPLOADING,
+                sealed_chunk_hash: vec![],
+                conversation_gen: cg,
+            };
+            inner
+                .commit_upload_tx(
+                    super::UploadMutation::Upsert {
+                        peer: peer_c,
+                        upload: &pending,
+                    },
+                    &[],
+                    &[],
+                )
+                .await
+                .unwrap();
+            let rec = inner.recover_corrupt_outbox(&peer_c, 0).await.unwrap();
+            assert!(matches!(
+                rec,
+                super::outbox::CorruptOutboxRecovery::Dropped {
+                    dropped_attempt_id: Some(id),
+                    ..
+                } if id == aid_c
+            ));
+            assert!(inner.vault.upload(&peer_c, &aid_c).await.unwrap().is_none());
+            let del = inner
+                .state
+                .pending_attachment_deletes
+                .iter()
+                .find(|d| d.id.as_slice() == rid_c.as_slice())
+                .expect("R8-2c: recover_corrupt_outbox must stage conditional delete before deleting PendingUpload");
+            assert!(del.only_if_incomplete);
+            assert_eq!(del.upload_token.as_slice(), tok_c.as_slice());
+        }
+    });
+
+    // 3. P1 (R8-3): `restore_uploads_from_vault` skips cancellation-latched attempts even when
+    //    the final cached chunk matches `sealed_chunk_hash`, preserving `PendingUpload` for cancel.
+    pool.run_until(async {
+        let (eng, peer, _bob) = established_engine_on_localhost().await;
+        let aid = [0x8Bu8; 16];
+        let rid = [0x8Cu8; 16];
+        let key = [0x8Du8; 32];
+        let tok = [0x8Eu8; 16];
+        let plain = vec![0x42u8; 16];
+        let plain_hash = Sha256::digest(&plain).to_vec();
+        let ct = session::attachment::encrypt_chunk(&key, &rid, 0, true, &plain);
+        {
+            let mut guard = eng.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            let cg = inner.contact(&peer).unwrap().state.conversation_gen;
+            let pending = PendingUpload {
+                attempt_id: aid.to_vec(),
+                relay_id: rid.to_vec(),
+                token: tok.to_vec(),
+                key: key.to_vec(),
+                name: "r8-3.bin".into(),
+                mime: "application/octet-stream".into(),
+                size: 16,
+                uploaded: 0,
+                encrypted: 1,
+                prefix_hash: vec![],
+                history_index: 0,
+                expires: future_exp,
+                phase: UPLOAD_PHASE_UPLOADING,
+                sealed_chunk_hash: plain_hash,
+                conversation_gen: cg,
+            };
+            inner
+                .commit_upload_tx(
+                    super::UploadMutation::Upsert {
+                        peer,
+                        upload: &pending,
+                    },
+                    &[],
+                    &[],
+                )
+                .await
+                .unwrap();
+            inner.vault.put_chunk(&peer, &rid, 0, &ct).await.unwrap();
+        }
+        eng.uploads.latch_cancel(aid);
+        eng.restore_uploads_from_vault().await;
+        {
+            let guard = eng.inner.lock().await;
+            let inner = guard.as_ref().unwrap();
+            assert!(
+                inner.vault.upload(&peer, &aid).await.unwrap().is_some(),
+                "R8-3: restore must NOT forget a cancellation-latched upload checkpoint"
+            );
+            assert!(eng.uploads.restore_needed());
+        }
+        eng.uploads.clear_cancelling(&aid);
+    });
+
+    // 4. P1 (R8-4): `latch_cancel` does NOT poison `active_guard.abort` pre-commit; a failed
+    //    `cancel_upload_attempt` after worker exit reconciles `UploadState::Running` -> `Paused`
+    //    and decrements `cancelling_attempts` strictly once.
+    pool.run_until(async {
+        let (eng, peer, _bob) = established_engine_on_localhost().await;
+        let aid = [0x8Fu8; 16];
+        let rid = [0x90u8; 16];
+        let key = [0x91u8; 32];
+        let tok = [0x92u8; 16];
+        let conv_gen = {
+            let mut guard = eng.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            let cg = inner.contact(&peer).unwrap().state.conversation_gen;
+            let pending = PendingUpload {
+                attempt_id: aid.to_vec(),
+                relay_id: rid.to_vec(),
+                token: tok.to_vec(),
+                key: key.to_vec(),
+                name: "r8-4.bin".into(),
+                mime: "application/octet-stream".into(),
+                size: 16,
+                uploaded: 0,
+                encrypted: 0,
+                prefix_hash: vec![],
+                history_index: 0,
+                expires: future_exp,
+                phase: UPLOAD_PHASE_UPLOADING,
+                sealed_chunk_hash: vec![],
+                conversation_gen: cg,
+            };
+            inner
+                .commit_upload_tx(
+                    super::UploadMutation::Upsert {
+                        peer,
+                        upload: &pending,
+                    },
+                    &[],
+                    &[],
+                )
+                .await
+                .unwrap();
+            eng.show_upload_view(peer, &pending, UploadState::Running);
+            inner.vault.fail_save.set(true);
+            cg
+        };
+        let active_guard = eng
+            .uploads
+            .try_begin_active(aid, peer, conv_gen, Some(rid))
+            .unwrap();
+        eng.uploads.latch_cancel(aid);
+        assert!(
+            !active_guard.is_aborted(),
+            "R8-4: latch_cancel must NOT flip active_guard.abort pre-commit"
+        );
+        // Simulate worker observing `is_cancelling` and exiting early, then release extra latch.
+        drop(active_guard);
+        eng.uploads.clear_cancelling(&aid);
+        let err = eng.cancel_upload_attempt(aid).await.unwrap_err();
+        assert!(!err.is_empty());
+        assert!(!eng.uploads.is_cancelling(&aid));
+        let views = eng.ui.uploads.get_untracked();
+        let view = views.iter().find(|v| v.attempt_id == aid).unwrap();
+        assert!(
+            matches!(view.state, UploadState::Paused(_)),
+            "R8-4: failed cancel_upload_attempt must transition stranded Running card to Paused, got {:?}",
+            view.state
+        );
+    });
+
+    // 5. P2 (R8-5): Flusher holding `peer_flush_lock` on preceding text yields without
+    //    first-dispatching an attachment pointer once `cancel_upload_attempt` latches cancel.
+    {
+        let (eng, peer, aid) = pool.run_until(async {
+            let (eng, peer, _bob) = established_engine_on_localhost().await;
+            let aid = [0x93u8; 16];
+            let rid = [0x94u8; 16];
+            let key = [0x95u8; 32];
+            let tok = [0x96u8; 16];
+            let k0 = Kind::Text("preceding-text".into());
+            let k1 = Kind::Attachment(AttachmentPointer {
+                id: rid.to_vec(),
+                key: key.to_vec(),
+                size: 16,
+                name: "r8-5.bin".into(),
+                mime: "application/octet-stream".into(),
+                expires: future_exp,
+            });
+            let cg = {
+                let mut guard = eng.inner.lock().await;
+                let inner = guard.as_mut().unwrap();
+                let cg = inner.contact(&peer).unwrap().state.conversation_gen;
+                inner.contact(&peer).unwrap().state.history_len = 2;
+                let mut e0 = HistoryEntry {
+                    outgoing: true,
+                    at: 1_000,
+                    content: Some(Content {
+                        clock: 0,
+                        kind: Some(k0.clone()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                };
+                e0.set_delivery(Delivery::Pending);
+                let mut e1 = HistoryEntry {
+                    outgoing: true,
+                    at: 1_001,
+                    content: Some(Content {
+                        clock: 0,
+                        kind: Some(k1.clone()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                };
+                e1.set_delivery(Delivery::Pending);
+                inner
+                    .contact(&peer)
+                    .unwrap()
+                    .state
+                    .outbox
+                    .push(crate::vault::Outgoing {
+                        history_index: 0,
+                        content_digest: crate::vault::content_kind_digest_of(&k0),
+                        non_attachment: true,
+                        ..Default::default()
+                    });
+                inner
+                    .contact(&peer)
+                    .unwrap()
+                    .state
+                    .outbox
+                    .push(crate::vault::Outgoing {
+                        history_index: 1,
+                        content_digest: crate::vault::content_kind_digest_of(&k1),
+                        attachment_id: rid.to_vec(),
+                        attachment_expires: Some(future_exp),
+                        upload_attempt_id: aid.to_vec(),
+                        ..Default::default()
+                    });
+                let pending = PendingUpload {
+                    attempt_id: aid.to_vec(),
+                    relay_id: rid.to_vec(),
+                    token: tok.to_vec(),
+                    key: key.to_vec(),
+                    name: "r8-5.bin".into(),
+                    mime: "application/octet-stream".into(),
+                    size: 16,
+                    uploaded: 0,
+                    encrypted: 0,
+                    prefix_hash: vec![],
+                    history_index: 1,
+                    expires: future_exp,
+                    phase: UPLOAD_PHASE_UPLOADING,
+                    sealed_chunk_hash: vec![],
+                    conversation_gen: cg,
+                };
+                inner
+                    .commit_upload_tx(
+                        super::UploadMutation::Upsert {
+                            peer,
+                            upload: &pending,
+                        },
+                        &[(peer, 0, e0), (peer, 1, e1)],
+                        &[
+                            (peer, 0, Some(OutgoingRecord::unsealed(k0.to_bytes()))),
+                            (peer, 1, Some(OutgoingRecord::unsealed(k1.to_bytes()))),
+                        ],
+                    )
+                    .await
+                    .unwrap();
+                cg
+            };
+            eng.uploads.insert_upload_file(
+                aid,
+                peer,
+                super::attachments::ChunkSource::from_bytes(
+                    "r8-5.bin",
+                    "application/octet-stream",
+                    vec![0x11; 16],
+                ),
+            );
+            let _keep_active = eng.uploads.try_begin_active(aid, peer, cg, Some(rid));
+            // Keep active guard inside the outer scope? Drop and re-create in outer block.
+            drop(_keep_active);
+            (eng, peer, aid)
+        });
+        let cg = pool.run_until(async {
+            eng.inner.lock().await.as_ref().unwrap().contacts[0]
+                .state
+                .conversation_gen
+        });
+        let _active = eng
+            .uploads
+            .try_begin_active(aid, peer, cg, Some([0x94u8; 16]))
+            .unwrap();
+        let (t0_tx, t0_rx) = oneshot::channel::<()>();
+        let t0_rx = Rc::new(RefCell::new(Some(t0_rx)));
+        let push_count = Rc::new(Cell::new(0usize));
+        {
+            let pc = push_count.clone();
+            let rx_ref = t0_rx.clone();
+            let _mock = crate::transport::mock_fetch_async(move |_s, path, _b| {
+                let pc = pc.clone();
+                let rx_ref = rx_ref.clone();
+                async move {
+                    if path.ends_with("/PushV2") {
+                        let n = pc.get() + 1;
+                        pc.set(n);
+                        if n == 1 {
+                            let rx = rx_ref.borrow_mut().take();
+                            if let Some(rx) = rx {
+                                let _ = rx.await;
+                            }
+                        }
+                        Ok((200, PushV2Response { sequence: n as u64 }.encode_to_vec()))
+                    } else if path.ends_with("/DeleteAttachment") {
+                        Ok((
+                            200,
+                            protocol::attachment::DeleteAttachmentResponse { deleted: true }
+                                .encode_to_vec(),
+                        ))
+                    } else {
+                        panic!("unexpected path: {path}");
+                    }
+                }
+            });
+            let eng_f = eng.clone();
+            spawner
+                .spawn_local(async move {
+                    let _ = eng_f.flush(&peer).await;
+                })
+                .unwrap();
+            pool.run_until_stalled();
+            assert_eq!(push_count.get(), 1);
+            let cancel_res = Rc::new(RefCell::new(None));
+            {
+                let eng_c = eng.clone();
+                let cr = cancel_res.clone();
+                spawner
+                    .spawn_local(async move {
+                        *cr.borrow_mut() = Some(eng_c.cancel_upload_attempt(aid).await);
+                    })
+                    .unwrap();
+            }
+            pool.run_until_stalled();
+            assert!(eng.uploads.is_cancelling(&aid));
+            let _ = t0_tx.send(());
+            pool.run_until_stalled();
+            assert_eq!(
+                push_count.get(),
+                1,
+                "R8-5: flusher must NOT first-dispatch attachment pointer after Cancel is latched"
+            );
+            assert_eq!(cancel_res.borrow().as_ref(), Some(&Ok(())));
+        }
+    }
+
+    // 6. P2 (R8-6): Unconfirmed `Step::Unknown` on `Delivery::Pending` carries
+    //    `delivery_unconfirmed = true` so a later peer deletion sets `previously_announced = false`
+    //    and `blob_may_be_announced = true` — a subsequent refusal marks `Delivery::Failed` (not
+    //    fabricating `Delivery::Sent`) while still protecting the completed relay blob.
+    pool.run_until(async {
+        let (eng, peer, _bob) = established_engine_on_localhost().await;
+        let rid = [0x97u8; 16];
+        let key = [0x98u8; 32];
+        let kind = Kind::Attachment(AttachmentPointer {
+            id: rid.to_vec(),
+            key: key.to_vec(),
+            size: 16,
+            name: "r8-6.bin".into(),
+            mime: "application/octet-stream".into(),
+            expires: future_exp,
+        });
+        let digest = crate::vault::content_kind_digest_of(&kind);
+        {
+            let mut guard = eng.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            inner.contact(&peer).unwrap().state.history_len = 1;
+            let mut e = HistoryEntry {
+                outgoing: true,
+                at: 1_000,
+                content: Some(Content {
+                    clock: 0,
+                    kind: Some(kind.clone()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            e.set_delivery(Delivery::Pending);
+            inner
+                .contact(&peer)
+                .unwrap()
+                .state
+                .outbox
+                .push(crate::vault::Outgoing {
+                    history_index: 0,
+                    content_digest: digest,
+                    attachment_id: rid.to_vec(),
+                    attachment_expires: Some(future_exp),
+                    ..Default::default()
+                });
+            inner
+                .save_with(
+                    &[(peer, 0, e)],
+                    &[(peer, 0, Some(OutgoingRecord::unsealed(kind.to_bytes())))],
+                )
+                .await
+                .unwrap();
+            let _ = inner.seal_head_on_active_session(&peer).await.unwrap();
+            inner.contact(&peer).unwrap().state.outbox[0].dispatched = true;
+            inner.save_state().await.unwrap();
+        }
+        // Ambiguous refusal -> `Step::Unknown` while `Pending` -> `Awaiting.delivery_unconfirmed = true`
+        {
+            let _mock = crate::transport::mock_fetch(|_s, path, _b| {
+                if path.ends_with("/PushV2") {
+                    let err =
+                        protocol::connect::error(protocol::ErrorKind::LimitExceeded, "too big");
+                    return Ok((err.status, err.body));
+                }
+                panic!("unexpected path: {path}");
+            });
+            eng.flush(&peer).await.unwrap();
+        }
+        {
+            let mut guard = eng.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            let aw = &inner.contact(&peer).unwrap().state.awaiting[0];
+            assert!(aw.delivery_unconfirmed);
+            let outcome = inner
+                .requeue_excluding_gone(&peer, true, &BTreeMap::new())
+                .await
+                .unwrap();
+            inner
+                .save_with(&super::records(&peer, &outcome.history), &outcome.outbox)
+                .await
+                .unwrap();
+            let o = &inner.contact(&peer).unwrap().state.outbox[0];
+            assert!(
+                !o.previously_announced,
+                "R8-6: peer deletion must NOT set previously_announced for unconfirmed delivery"
+            );
+            assert!(
+                o.blob_may_be_announced,
+                "R8-6: peer deletion must still keep blob_may_be_announced = true"
+            );
+            // Replacement push refused -> `Delivery::Failed` (NOT `Sent`), 0 unconditional deletes!
+            let o_clone = o.clone();
+            let mut drain = false;
+            eng.commit_outbox_item(
+                eng.vault_gen(),
+                inner,
+                &peer,
+                &o_clone,
+                Step::Refused,
+                0,
+                false,
+                true,
+                &mut drain,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                inner.vault.entries.borrow()[&(peer, 0)].delivery(),
+                Delivery::Failed,
+                "R8-6: refused unconfirmed resend must mark Failed, never fabricate Sent"
+            );
+            assert!(inner.state.pending_attachment_deletes.is_empty());
+        }
+    });
+
+    // 7. P2 (R8-7 + R8-8): Decodable-but-incomplete sealed record (`to_sealed() == None`) on a
+    //    dispatched `resend_after_delete` row restages and sends; dropping an undispatched
+    //    incomplete sealed row notifies `wait_outbox_index_settled`.
+    pool.run_until(async {
+        let (eng, peer, _bob) = established_engine_on_localhost().await;
+        let kind = Kind::Text("r8-7-incomplete-sealed".into());
+        let digest = crate::vault::content_kind_digest_of(&kind);
+        {
+            let mut guard = eng.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            inner.contact(&peer).unwrap().state.history_len = 1;
+            let mut e = HistoryEntry {
+                outgoing: true,
+                at: 1_000,
+                content: Some(Content {
+                    clock: 0,
+                    kind: Some(kind.clone()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            e.set_delivery(Delivery::Pending);
+            inner
+                .contact(&peer)
+                .unwrap()
+                .state
+                .outbox
+                .push(crate::vault::Outgoing {
+                    history_index: 0,
+                    sealed: true,
+                    dispatched: true,
+                    resend_after_delete: true,
+                    non_attachment: true,
+                    clock: 3,
+                    content_digest: digest,
+                    ..Default::default()
+                });
+            // Decodable `OutgoingRecord` with empty `message`/`write_token` -> `to_sealed() == None`!
+            inner
+                .save_with(
+                    &[(peer, 0, e)],
+                    &[(peer, 0, Some(OutgoingRecord::default()))],
+                )
+                .await
+                .unwrap();
+        }
+        let push_calls = Rc::new(Cell::new(0usize));
+        {
+            let pc = push_calls.clone();
+            let _mock = crate::transport::mock_fetch(move |_s, path, _b| {
+                if path.ends_with("/PushV2") {
+                    pc.set(pc.get() + 1);
+                    return Ok((200, PushV2Response { sequence: 1 }.encode_to_vec()));
+                }
+                panic!("unexpected path: {path}");
+            });
+            eng.flush(&peer).await.unwrap();
+        }
+        assert_eq!(
+            push_calls.get(),
+            1,
+            "R8-7: incomplete sealed dispatched resend_after_delete row must restage and send"
+        );
+
+        // R8-8: Dropping undispatched incomplete sealed row notifies `wait_outbox_index_settled`.
+        let (eng2, peer2, _bob2) = established_engine_on_localhost().await;
+        {
+            let mut guard = eng2.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            inner.contact(&peer2).unwrap().state.history_len = 1;
+            inner
+                .contact(&peer2)
+                .unwrap()
+                .state
+                .outbox
+                .push(crate::vault::Outgoing {
+                    history_index: 0,
+                    sealed: true,
+                    dispatched: false,
+                    non_attachment: true,
+                    content_digest: vec![0xBB; 32],
+                    ..Default::default()
+                });
+            inner
+                .save_with(&[], &[(peer2, 0, Some(OutgoingRecord::default()))])
+                .await
+                .unwrap();
+        }
+        let mut rx = eng2.queue.wait_outbox_index_settled(peer2, 0);
+        eng2.flush(&peer2).await.unwrap();
+        assert!(
+            rx.try_recv().unwrap().is_some(),
+            "R8-8: to_sealed().is_none() drop must notify outbox index waiters"
+        );
+    });
+
+    // 8. P2 (R8-9): `flush_through_index` wakes immediately when target settles (a) during
+    //    `take_initial_messages` preflight AND (b) while its own `PushV2` is still waiting.
+    {
+        // (a) Settled while stalled in `ListInitialsV2` (`take_initial_messages`)
+        let (eng, peer) = pool.run_until(async {
+            let (eng, peer, _bob) = established_engine_on_localhost().await;
+            let mut guard = eng.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            inner.contact(&peer).unwrap().session.retire();
+            inner
+                .contact(&peer)
+                .unwrap()
+                .state
+                .outbox
+                .push(crate::vault::Outgoing {
+                    history_index: 0,
+                    non_attachment: true,
+                    ..Default::default()
+                });
+            drop(guard);
+            (eng, peer)
+        });
+        let (init_tx, init_rx) = oneshot::channel::<()>();
+        let init_rx = Rc::new(RefCell::new(Some(init_rx)));
+        let list_started = Rc::new(Cell::new(false));
+        {
+            let ls = list_started.clone();
+            let ir = init_rx.clone();
+            let _mock = crate::transport::mock_fetch_async(move |_s, path, _b| {
+                let ls = ls.clone();
+                let ir = ir.clone();
+                async move {
+                    if path.ends_with("/ListInitialMessages") {
+                        ls.set(true);
+                        let rx = ir.borrow_mut().take();
+                        if let Some(rx) = rx {
+                            let _ = rx.await;
+                        }
+                        Ok((200, ListInitialMessagesResponse::default().encode_to_vec()))
+                    } else {
+                        panic!("unexpected path: {path}");
+                    }
+                }
+            });
+            let res_a: Rc<RefCell<Option<Result<bool, String>>>> = Rc::new(RefCell::new(None));
+            {
+                let eng_a = eng.clone();
+                let out = res_a.clone();
+                spawner
+                    .spawn_local(async move {
+                        *out.borrow_mut() = Some(eng_a.flush_through_index(&peer, 0, true).await);
+                    })
+                    .unwrap();
+            }
+            pool.run_until_stalled();
+            assert!(list_started.get());
+            assert!(res_a.borrow().is_none());
+            // Another flusher settles idx=0 while `flush_through_index` is blocked in `ListInitialsV2`!
+            pool.run_until(async {
+                let mut guard = eng.inner.lock().await;
+                guard
+                    .as_mut()
+                    .unwrap()
+                    .contact(&peer)
+                    .unwrap()
+                    .state
+                    .outbox
+                    .clear();
+                eng.queue.notify_outbox_index_settled(&peer, 0);
+            });
+            pool.run_until_stalled();
+            assert_eq!(
+                res_a.borrow().as_ref(),
+                Some(&Ok(false)),
+                "R8-9a: flush_through_index must wake immediately when target settles during inbox preflight"
+            );
+            let _ = init_tx.send(());
+        }
+
+        // (b) Settled while `flush_through_index`'s own `PushV2` response is still in flight
+        let (eng_b, peer_b) = pool.run_until(async {
+            let (eng, peer, _bob) = established_engine_on_localhost().await;
+            let k0 = Kind::Text("r8-9b-pointer".into());
+            let mut guard = eng.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            inner.contact(&peer).unwrap().state.history_len = 1;
+            let mut e0 = HistoryEntry {
+                outgoing: true,
+                at: 1_000,
+                content: Some(Content {
+                    clock: 0,
+                    kind: Some(k0.clone()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            e0.set_delivery(Delivery::Pending);
+            inner
+                .contact(&peer)
+                .unwrap()
+                .state
+                .outbox
+                .push(crate::vault::Outgoing {
+                    history_index: 0,
+                    content_digest: crate::vault::content_kind_digest_of(&k0),
+                    non_attachment: true,
+                    ..Default::default()
+                });
+            inner
+                .save_with(
+                    &[(peer, 0, e0)],
+                    &[(peer, 0, Some(OutgoingRecord::unsealed(k0.to_bytes())))],
+                )
+                .await
+                .unwrap();
+            drop(guard);
+            (eng, peer)
+        });
+        let (push_tx, push_rx) = oneshot::channel::<()>();
+        let push_rx = Rc::new(RefCell::new(Some(push_rx)));
+        let push_started = Rc::new(Cell::new(false));
+        {
+            let ps = push_started.clone();
+            let pr = push_rx.clone();
+            let _mock = crate::transport::mock_fetch_async(move |_s, path, _b| {
+                let ps = ps.clone();
+                let pr = pr.clone();
+                async move {
+                    if path.ends_with("/PushV2") {
+                        ps.set(true);
+                        let rx = pr.borrow_mut().take();
+                        if let Some(rx) = rx {
+                            let _ = rx.await;
+                        }
+                        Ok((200, PushV2Response { sequence: 1 }.encode_to_vec()))
+                    } else {
+                        panic!("unexpected path: {path}");
+                    }
+                }
+            });
+            let res_b: Rc<RefCell<Option<Result<bool, String>>>> = Rc::new(RefCell::new(None));
+            {
+                let eng_ref = eng_b.clone();
+                let out = res_b.clone();
+                spawner
+                    .spawn_local(async move {
+                        *out.borrow_mut() =
+                            Some(eng_ref.flush_through_index(&peer_b, 0, true).await);
+                    })
+                    .unwrap();
+            }
+            pool.run_until_stalled();
+            assert!(push_started.get());
+            assert!(res_b.borrow().is_none());
+            // Concurrent peer `Read` receipt settles idx=0 while `PushV2` response is still stalled!
+            pool.run_until(async {
+                let mut guard = eng_b.inner.lock().await;
+                guard
+                    .as_mut()
+                    .unwrap()
+                    .contact(&peer_b)
+                    .unwrap()
+                    .state
+                    .outbox
+                    .clear();
+                eng_b.queue.notify_outbox_index_settled(&peer_b, 0);
+            });
+            pool.run_until_stalled();
+            assert_eq!(
+                res_b.borrow().as_ref(),
+                Some(&Ok(true)),
+                "R8-9b: flush_through_index must wake immediately when receipt settles in-flight target PushV2"
+            );
+            pool.run_until(async {
+                let guard = eng_b.inner.lock().await;
+                assert!(
+                    !guard.as_ref().unwrap().in_flight_push.contains_key(&peer_b),
+                    "R8-9b: waking on concurrent settlement must clean up in_flight_push"
+                );
+            });
+            let _ = push_tx.send(());
+        }
+    }
+
+    // 9. P2 (R8-10): `cancel_held` on a restaged sent text with a corrupt `HistoryEntry`
+    //    reconstructs `Kind::Text`, `Delivery::Sent`, and `place == prior_place` before deleting
+    //    the intact unsealed `OutgoingRecord`.
+    pool.run_until(async {
+        let (eng, peer, _bob) = established_engine_on_localhost().await;
+        let kind = Kind::Text("r8-10-saved-sent-text".into());
+        let bytes = kind.to_bytes();
+        let digest = crate::vault::content_kind_digest(&bytes);
+        let conv_gen = {
+            let mut guard = eng.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            let cg = inner.contact(&peer).unwrap().state.conversation_gen;
+            inner.contact(&peer).unwrap().state.history_len = 1;
+            inner
+                .contact(&peer)
+                .unwrap()
+                .state
+                .outbox
+                .push(crate::vault::Outgoing {
+                    history_index: 0,
+                    sealed: false,
+                    dispatched: false,
+                    previously_announced: true,
+                    prior_place: 23,
+                    non_attachment: true,
+                    content_digest: digest,
+                    ..Default::default()
+                });
+            inner
+                .save_with(&[], &[(peer, 0, Some(OutgoingRecord::unsealed(bytes)))])
+                .await
+                .unwrap();
+            inner.vault.corrupt_read_at.set(Some(0));
+            cg
+        };
+        eng.cancel_held(peer, 0, conv_gen).await.unwrap();
+        let guard = eng.inner.lock().await;
+        let inner = guard.as_ref().unwrap();
+        inner.vault.corrupt_read_at.set(None);
+        let recovered = inner.vault.entry(&peer, 0).await.unwrap().unwrap();
+        assert_eq!(
+            recovered.content.as_ref().and_then(|c| c.kind.as_ref()),
+            Some(&kind),
+            "R8-10: cancel_held must recover sent text before deleting OutgoingRecord"
+        );
+        assert_eq!(recovered.delivery(), Delivery::Sent);
+        assert_eq!(recovered.place, 23);
+    });
+
+    // 10. P2 (R8-11): `prepare_upload_allocation` counts every active delete row (not just
+    //     distinct relay IDs): 1,024 active rows covering 1,023 IDs blocks `StartUpload`.
+    pool.run_until(async {
+        let (eng, peer, _bob) = established_engine_on_localhost().await;
+        {
+            let mut guard = eng.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            let cg = inner.contact(&peer).unwrap().state.conversation_gen;
+            let dup_id = [0xAAu8; 16];
+            for idx in 0..2u64 {
+                inner
+                    .state
+                    .pending_attachment_deletes
+                    .push(PendingAttachmentDelete {
+                        id: dup_id.to_vec(),
+                        key: vec![0xBB; 32],
+                        peer: peer.to_vec(),
+                        conversation_gen: cg,
+                        history_index: Some(idx),
+                        upload_token: Vec::new(),
+                        only_if_incomplete: false,
+                        expires: future_exp,
+                    });
+            }
+            for i in 2..super::attachments::machine::MAX_PENDING_ATTACHMENT_DELETES {
+                let mut id = [0u8; 16];
+                id[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                inner
+                    .state
+                    .pending_attachment_deletes
+                    .push(PendingAttachmentDelete {
+                        id: id.to_vec(),
+                        key: vec![0xCC; 32],
+                        peer: Vec::new(),
+                        conversation_gen: 0,
+                        history_index: None,
+                        upload_token: Vec::new(),
+                        only_if_incomplete: false,
+                        expires: future_exp,
+                    });
+            }
+            assert_eq!(
+                inner.state.pending_attachment_deletes.len(),
+                super::attachments::machine::MAX_PENDING_ATTACHMENT_DELETES
+            );
+        }
+        let _no_start = crate::transport::mock_fetch(|_s, path, _b| {
+            if path.ends_with("/DeleteAttachment") {
+                return Ok((503, b"busy".to_vec()));
+            }
+            panic!("R8-11: 1024 active rows covering 1023 IDs must block StartUpload: {path}");
+        });
+        let err = eng
+            .send_attachment(
+                peer,
+                super::attachments::ChunkSource::from_bytes(
+                    "r8-11.bin",
+                    "application/octet-stream",
+                    vec![0x10; 16],
+                ),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("too many pending attachment deletions"));
+    });
+
+    // 11. P2 (R8-12): Native `sync()` runs greeting retries concurrently with mailbox receive and
+    //     unrelated peer outbox flushes so one stalled `SendInitialV2` does not block Peer 2.
+    {
+        let (eng, peer1, _peer2) = pool.run_until(async {
+            let (eng, peer1, _bob1) = established_engine_on_localhost().await;
+            let mut bob2 = Client::new(Fetch::client(LOCAL_SERVER));
+            let bundle2 = publish_bundle_for_test(&mut bob2, "localhost", 1)
+                .into_iter()
+                .next()
+                .unwrap();
+            let peer2 = bob2.identity_key();
+            let k2 = Kind::Text("peer2-msg-while-peer1-greeting-stalled".into());
+            {
+                let b2 = bundle2.clone();
+                let _claim_mock = crate::transport::mock_fetch(move |_s, path, _b| {
+                    if path.ends_with("/ClaimBundle") {
+                        return Ok((200, b2.encode_to_vec()));
+                    }
+                    panic!("unexpected setup path: {path}");
+                });
+                let mut guard = eng.inner.lock().await;
+                let inner = guard.as_mut().unwrap();
+                let prepared2 = inner
+                    .client
+                    .prepare_initiate_v2(
+                        "localhost",
+                        &peer2,
+                        &Default::default(),
+                        &Kind::Text("init2".into()).to_bytes(),
+                        Fetch::client(LOCAL_SERVER),
+                    )
+                    .await
+                    .unwrap();
+                let mut c2 = super::contact::Contact {
+                    peer: peer2,
+                    session: prepared2.session,
+                    deferred_carried: 0,
+                    state: ContactState {
+                        peer: peer2.to_vec(),
+                        name: "Bob2".into(),
+                        greeting_delivery: GREETING_DELIVERY_CONFIRMED,
+                        history_len: 1,
+                        ..ContactState::default()
+                    },
+                };
+                c2.state.outbox.push(crate::vault::Outgoing {
+                    history_index: 0,
+                    content_digest: crate::vault::content_kind_digest_of(&k2),
+                    non_attachment: true,
+                    ..Default::default()
+                });
+                let mut e2 = HistoryEntry {
+                    outgoing: true,
+                    at: 1_000,
+                    content: Some(Content {
+                        clock: 0,
+                        kind: Some(k2.clone()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                };
+                e2.set_delivery(Delivery::Pending);
+                inner.contacts.push(c2);
+                inner.contact(&peer1).unwrap().state.greeting_delivery = GREETING_DELIVERY_UNSENT;
+                inner.state.published_at = crate::util::now();
+                inner
+                    .save_with(
+                        &[(peer2, 0, e2)],
+                        &[(peer2, 0, Some(OutgoingRecord::unsealed(k2.to_bytes())))],
+                    )
+                    .await
+                    .unwrap();
+            }
+            (eng, peer1, peer2)
+        });
+
+        let (p1_tx, p1_rx) = oneshot::channel::<()>();
+        let p1_rx = Rc::new(RefCell::new(Some(p1_rx)));
+        let p1_started = Rc::new(Cell::new(false));
+        let received_mailbox = Rc::new(Cell::new(false));
+        let peer2_pushed = Rc::new(Cell::new(false));
+        {
+            let p1s = p1_started.clone();
+            let p1r = p1_rx.clone();
+            let rm = received_mailbox.clone();
+            let p2p = peer2_pushed.clone();
+            let _mock = crate::transport::mock_fetch_async(move |_s, path, body| {
+                let p1s = p1s.clone();
+                let p1r = p1r.clone();
+                let rm = rm.clone();
+                let p2p = p2p.clone();
+                async move {
+                    if path.ends_with("/GetServerInfo") {
+                        Ok((
+                            200,
+                            GetServerInfoResponse {
+                                server_id: "localhost".into(),
+                                pq_enabled: false,
+                                supported_suites: vec![],
+                                pq_ratchet_supported: false,
+                            }
+                            .encode_to_vec(),
+                        ))
+                    } else if path.ends_with("/PublishV2") {
+                        Ok((200, PublishV2Response::default().encode_to_vec()))
+                    } else if path.ends_with("/RefillPrekeys") {
+                        Ok((200, RefillPrekeysResponse::default().encode_to_vec()))
+                    } else if path.ends_with("/RegisterWriteToken") {
+                        Ok((200, RegisterWriteTokenResponse::default().encode_to_vec()))
+                    } else if path.ends_with("/ListInitialMessages") {
+                        Ok((200, ListInitialMessagesResponse::default().encode_to_vec()))
+                    } else if path.ends_with("/SendInitialV2") {
+                        let req = SendInitialV2Request::decode(body.as_slice()).unwrap();
+                        assert_eq!(req.recipient.as_ref(), peer1.as_slice());
+                        p1s.set(true);
+                        let rx = p1r.borrow_mut().take();
+                        if let Some(rx) = rx {
+                            let _ = rx.await;
+                        }
+                        Ok((200, SendInitialV2Response { id: 1 }.encode_to_vec()))
+                    } else if path.ends_with("/FetchSigned") {
+                        rm.set(true);
+                        Ok((200, FetchSignedResponse::default().encode_to_vec()))
+                    } else if path.ends_with("/PushV2") {
+                        p2p.set(true);
+                        Ok((200, PushV2Response { sequence: 1 }.encode_to_vec()))
+                    } else {
+                        panic!("unexpected sync path: {path}");
+                    }
+                }
+            });
+            let sync_done = Rc::new(Cell::new(false));
+            {
+                let eng_s = eng.clone();
+                let sd = sync_done.clone();
+                spawner
+                    .spawn_local(async move {
+                        let _ = eng_s.sync().await;
+                        sd.set(true);
+                    })
+                    .unwrap();
+            }
+            pool.run_until_stalled();
+            assert!(p1_started.get(), "peer1 SendInitialV2 must be stalled");
+            assert!(
+                received_mailbox.get(),
+                "R8-12: ReceiveV2 must run while peer1 SendInitialV2 is stalled"
+            );
+            assert!(
+                peer2_pushed.get(),
+                "R8-12: unrelated peer2 PushV2 must complete while peer1 SendInitialV2 is stalled"
+            );
+            let _ = p1_tx.send(());
+            pool.run_until_stalled();
+            assert!(sync_done.get());
+        }
+    }
+
+    // 12. P2 (R8-13) + 13. P2 (R8-14):
+    //     - `apply_attempt_termination` (`cp == None` branch) drains `staged_allocations` into
+    //       `pending_attachment_deletes` so cancel-vs-chat-delete never leaks deleted peer keys.
+    //     - `handle_rekey_session_error` (`fail_waiting` failing an unsealed attachment with
+    //       `gone == false`) drains `staged_allocations` AND bumps `ui.files_revision`.
+    //     - `note_gone_by_id_for_gen` bumps `ui.files_revision` even when `HistoryEntry` is corrupt.
+    pool.run_until(async {
+        let (eng, peer, _bob) = established_engine_on_localhost().await;
+        let orphan_aid = [0xD1u8; 16];
+        let orphan_rid = [0xD2u8; 16];
+        let staged_orphan = session::attachment::Upload::resume(
+            orphan_rid,
+            [0xD3; 16],
+            [0xD4; 32].into(),
+            1,
+        );
+        eng.uploads
+            .put_staged_allocation(orphan_aid, peer, staged_orphan);
+        {
+            let _mock = crate::transport::mock_fetch(|_s, path, _b| {
+                if path.ends_with("/DeleteAttachment") {
+                    return Ok((503, b"busy".to_vec()));
+                }
+                panic!("unexpected path: {path}");
+            });
+            eng.apply_attempt_termination(
+                eng.vault_gen(),
+                peer,
+                orphan_aid,
+                super::attachments::machine::AttemptEvent::UserCancel,
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(
+            eng.uploads.staged_allocations_len(),
+            0,
+            "R8-13: cp == None cancel branch must drain staged_allocations"
+        );
+        {
+            let guard = eng.inner.lock().await;
+            assert!(
+                guard
+                    .as_ref()
+                    .unwrap()
+                    .state
+                    .pending_attachment_deletes
+                    .iter()
+                    .any(|d| d.id.as_slice() == orphan_rid.as_slice()),
+                "R8-13: cp == None cancel branch must stage peerless delete for staged allocation"
+            );
+        }
+
+        // `handle_rekey_session_error` drains `staged_allocations` & bumps `ui.files_revision`
+        let (eng2, peer2, _bob2) = established_engine_on_localhost().await;
+        let wait_aid = [0xD5u8; 16];
+        let wait_rid = [0xD6u8; 16];
+        let rev0 = eng2.ui.files_revision.get_untracked();
+        {
+            let mut guard = eng2.inner.lock().await;
+            let inner = guard.as_mut().unwrap();
+            let cg = inner.contact(&peer2).unwrap().state.conversation_gen;
+            let kind = Kind::Attachment(AttachmentPointer {
+                id: Vec::new(),
+                key: Vec::new(),
+                size: 16,
+                name: "r8-14-waiting.bin".into(),
+                mime: "application/octet-stream".into(),
+                expires: 0,
+            });
+            let mut e = HistoryEntry {
+                outgoing: true,
+                at: 1_000,
+                content: Some(Content {
+                    clock: 0,
+                    kind: Some(kind.clone()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            e.set_delivery(Delivery::Pending);
+            inner.contact(&peer2).unwrap().state.history_len = 1;
+            inner
+                .contact(&peer2)
+                .unwrap()
+                .state
+                .outbox
+                .push(crate::vault::Outgoing {
+                    history_index: 0,
+                    awaits_upload: true,
+                    upload_attempt_id: wait_aid.to_vec(),
+                    content_digest: crate::vault::content_kind_digest_of(&kind),
+                    ..Default::default()
+                });
+            let pending = PendingUpload {
+                attempt_id: wait_aid.to_vec(),
+                relay_id: Vec::new(),
+                token: Vec::new(),
+                key: Vec::new(),
+                name: "r8-14-waiting.bin".into(),
+                mime: "application/octet-stream".into(),
+                size: 16,
+                uploaded: 0,
+                encrypted: 0,
+                prefix_hash: vec![],
+                history_index: 0,
+                expires: 0,
+                phase: crate::vault::UPLOAD_PHASE_WAITING,
+                sealed_chunk_hash: vec![],
+                conversation_gen: cg,
+            };
+            inner
+                .commit_upload_tx(
+                    super::UploadMutation::Upsert {
+                        peer: peer2,
+                        upload: &pending,
+                    },
+                    &[(peer2, 0, e)],
+                    &[(peer2, 0, Some(OutgoingRecord::unsealed(kind.to_bytes())))],
+                )
+                .await
+                .unwrap();
+            let staged_wait = session::attachment::Upload::resume(
+                wait_rid,
+                [0xD7; 16],
+                [0xD8; 32].into(),
+                1,
+            );
+            eng2.uploads
+                .put_staged_allocation(wait_aid, peer2, staged_wait);
+            let clk = inner.client.clock().clone();
+            let rekey_err = session::Error::from(protocol::Error::new(
+                protocol::ErrorKind::NotFound,
+                "gone",
+            ));
+            let _ = eng2
+                .handle_rekey_session_error(
+                    eng2.vault_gen(),
+                    inner,
+                    &peer2,
+                    &clk,
+                    rekey_err,
+                    false,
+                )
+                .await
+                .unwrap();
+            assert_eq!(eng2.uploads.staged_allocations_len(), 0);
+            assert!(
+                inner
+                    .state
+                    .pending_attachment_deletes
+                    .iter()
+                    .any(|d| d.id.as_slice() == wait_rid.as_slice()),
+                "R8-13: handle_rekey_session_error must stage peerless delete for staged allocation"
+            );
+        }
+        assert!(
+            eng2.ui.files_revision.get_untracked() > rev0,
+            "R8-14: handle_rekey_session_error failing waiting attachment must bump ui.files_revision"
+        );
+
+        // `note_gone_by_id_for_gen` bumps `ui.files_revision` even when HistoryEntry is corrupt.
+        let rev1 = eng2.ui.files_revision.get_untracked();
+        let cg2 = {
+            let guard = eng2.inner.lock().await;
+            let inner = guard.as_ref().unwrap();
+            inner.vault.corrupt_read_at.set(Some(0));
+            inner.contacts[0].state.conversation_gen
+        };
+        eng2.note_gone_by_id_for_gen(&peer2, Some(0), &[0xE1u8; 16], Some(cg2))
+            .await
+            .unwrap();
+        assert!(
+            eng2.ui.files_revision.get_untracked() > rev1,
+            "R8-14: note_gone_by_id_for_gen must bump ui.files_revision even when HistoryEntry is corrupt"
         );
     });
 }

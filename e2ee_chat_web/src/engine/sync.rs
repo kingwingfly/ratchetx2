@@ -1051,52 +1051,94 @@ impl<V: VaultStore> Engine<V> {
             return false;
         }
         #[cfg(target_arch = "wasm32")]
-        self.kick_pending_greetings(vgen).await;
-        #[cfg(not(target_arch = "wasm32"))]
-        match self.retry_pending_greetings().await {
-            Ok(retried) => active |= retried,
-            Err(e) => {
-                failure.get_or_insert(e);
-            }
-        }
-        if !self.is_live(vgen) {
-            return false;
-        }
-        match self.receive_mailbox().await {
-            Ok(affected) => {
-                if !affected.is_empty() {
-                    active = true;
-                    for peer in affected {
-                        self.clear_approval_backoff(&peer);
-                    }
-                }
-            }
-            Err(e) => {
-                failure.get_or_insert(e);
-            }
-        }
-        if !self.is_live(vgen) {
-            return false;
-        }
-        for peer in self.peers().await {
+        {
+            self.kick_pending_greetings(vgen).await;
             if !self.is_live(vgen) {
                 return false;
             }
-            #[cfg(target_arch = "wasm32")]
-            {
+            match self.receive_mailbox().await {
+                Ok(affected) => {
+                    if !affected.is_empty() {
+                        active = true;
+                        for peer in affected {
+                            self.clear_approval_backoff(&peer);
+                        }
+                    }
+                }
+                Err(e) => {
+                    failure.get_or_insert(e);
+                }
+            }
+            if !self.is_live(vgen) {
+                return false;
+            }
+            for peer in self.peers().await {
+                if !self.is_live(vgen) {
+                    return false;
+                }
                 if !self.queue.waits_for_sign_in(&peer) && !self.queue.is_approval_backed_off(&peer)
                 {
                     self.schedule_peer_flush(vgen, peer);
                 }
             }
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                match self.flush_background(&peer).await {
-                    Ok(pushed) => active |= pushed,
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            // R8-12: Drive greeting retries concurrently with mailbox receive and unrelated peer
+            // flushes so one stalled `SendInitialV2` never blocks traffic for established chats.
+            use futures_util::stream::StreamExt as _;
+            const NATIVE_FLUSH_CONCURRENCY: usize = 4;
+            let greetings_fut = self.retry_pending_greetings();
+            let traffic_fut = async {
+                let mut traffic_active = false;
+                let mut traffic_err: Option<String> = None;
+                match self.receive_mailbox().await {
+                    Ok(affected) => {
+                        if !affected.is_empty() {
+                            traffic_active = true;
+                            for peer in affected {
+                                self.clear_approval_backoff(&peer);
+                            }
+                        }
+                    }
                     Err(e) => {
-                        failure.get_or_insert(e);
+                        traffic_err.get_or_insert(e);
                     }
                 }
+                if !self.is_live(vgen) {
+                    return (traffic_active, traffic_err);
+                }
+                let peers = self.peers().await;
+                let mut flush_results = futures_util::stream::iter(
+                    peers
+                        .into_iter()
+                        .map(|peer| async move { self.flush_background(&peer).await }),
+                )
+                .buffer_unordered(NATIVE_FLUSH_CONCURRENCY);
+                while let Some(res) = flush_results.next().await {
+                    if !self.is_live(vgen) {
+                        break;
+                    }
+                    match res {
+                        Ok(pushed) => traffic_active |= pushed,
+                        Err(e) => {
+                            traffic_err.get_or_insert(e);
+                        }
+                    }
+                }
+                (traffic_active, traffic_err)
+            };
+            let (greetings_res, (traffic_active, traffic_err)) =
+                futures_util::future::join(greetings_fut, traffic_fut).await;
+            match greetings_res {
+                Ok(retried) => active |= retried,
+                Err(e) => {
+                    failure.get_or_insert(e);
+                }
+            }
+            active |= traffic_active;
+            if let Some(e) = traffic_err {
+                failure.get_or_insert(e);
             }
         }
         if self.is_live(vgen) {

@@ -1269,10 +1269,13 @@ impl<V: VaultStore> Engine<V> {
                 .map(|(_, idx, e)| (*idx, e.clone()))
                 .collect();
             self.show_changes(inner, peer, &ui_changes);
-            self.ui.files_revision.update(|v| {
-                *v = v.wrapping_add(1);
-            });
         }
+        // R8-14: Always bump `files_revision` after committing a durable deletion tombstone so open
+        // `Dialog::Files` refreshes even when the target index was corrupt/mismatched and only
+        // sibling rows depend on `contact.is_attachment_deleted(relay_id)`.
+        self.ui.files_revision.update(|v| {
+            *v = v.wrapping_add(1);
+        });
         if !outbox_updates.is_empty() {
             for (p, idx, rec) in &outbox_updates {
                 if rec.is_none() {
