@@ -1,15 +1,19 @@
-Typed storage for the v2 post-quantum handshake, unified idempotent mailbox, and attachment servers.
+Typed Pure-PQC v3 storage for the handshake, unified idempotent mailbox, WebSocket notification
+auth, and attachment (`attachment.v1`) servers.
 
-The traits [`PqHandshakeStore`], [`IdempotentMailboxStore`], and [`AttachmentStore`] (along with
-their `?Send` `Local*` counterparts) describe what the servers need as atomic operations on typed
-records ([`StoredCapabilityManifest`], [`StoredPqPrekey`], [`StoredInitialMessageV2`],
-[`StoredMessage`], [`MailboxPage`], [`StoredAttachment`] and its chunks), so each backend can keep
-them in real tables and columns. This crate does not depend on the wire protocol or any ML-KEM
-cryptography crates.
+The traits [`HandshakeStoreV3`], [`MailboxStoreV3`], [`NotifyStoreV3`], and [`AttachmentStore`]
+(along with their `?Send` `Local*` counterparts) describe what the servers need as atomic
+operations on typed records ([`IdentityCertRecord`], [`SupersededCertRecord`],
+[`StoredCapabilityManifestV3`], [`StoredSpkV3`], [`OpkBatchInputV3`], [`ClaimedBundleV3`],
+[`StoredInitialMessageV3`], [`StoredMessageV3`], [`MailboxPageV3`], [`NotifyAuthRecord`],
+[`StoredAttachment`] and its chunks), so each backend can store them in real tables and columns
+aligned with `IdentityV3` (`SCHEMA_V6`).
+
+This crate contains zero elliptic-curve or RSA cryptography dependencies.
 
 # Features
 
-- **memory** (default): [`MemoryStore`], an in-memory backend for tests and development servers.
+- **memory** (default): `MemoryStore`, an in-memory backend for tests and development servers.
 - **serde**: derive `serde::Serialize` and `serde::Deserialize` on storage records for RPC and
-  Durable Object serialization.
+  Durable Object serialization (forwards `pq_identity/serde`).
 - **testing**: conformance suites in the `testing` module that every backend should pass.

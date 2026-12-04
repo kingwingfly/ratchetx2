@@ -1,4 +1,5 @@
 #![doc = include_str!("../README.md")]
+#![forbid(unsafe_code)]
 #![deny(
     missing_docs,
     rustdoc::broken_intra_doc_links,
@@ -8,24 +9,64 @@
 use std::error::Error as StdError;
 
 pub use bytes::Bytes;
+pub use pq_identity::{
+    ACCOUNT_ID_LENGTH, AccountId, CERT_BODY_DIGEST_LENGTH, CERT_DIGEST_LENGTH, CertPin,
+    CertPinOutcome, DEFAULT_CERT_TTL_MS, DelegationCert, DelegationCertBody, MAX_CERT_TTL_MS,
+    MAX_CLOCK_SKEW_MS, MAX_OPK_BATCH_SIZE, MAX_OPK_MERKLE_DEPTH, MAX_SAFE_INTEGER,
+    MERKLE_HASH_LENGTH, ML_KEM_1024_EK_LENGTH, MS_PER_DAY, OP_PUBLIC_KEY_LENGTH,
+    OP_SIGNATURE_LENGTH, OpPublicKey, OpSignature, OpkMerkleProof, OpkMerkleTree, PREKEY_ID_LENGTH,
+    ROOT_PUBLIC_KEY_LENGTH, ROOT_SIGNATURE_LENGTH, RootPublicKey, RootSignature,
+    SUPERSEDED_CERT_RETENTION_MS,
+};
+use sha2::{Digest, Sha512};
 
+pub mod handshake;
+pub mod mailbox;
 #[cfg(feature = "memory")]
 pub mod memory;
-pub mod pq;
+pub mod notify;
+#[cfg(feature = "serde")]
+pub(crate) mod serde_helpers;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 
+pub use handshake::*;
+pub use mailbox::*;
 #[cfg(feature = "memory")]
 pub use memory::MemoryStore;
-pub use pq::*;
+pub use notify::*;
 
-/// JavaScript's largest exact integer (`2^53 - 1`), which SQLite-backed stores (e.g. Cloudflare
-/// Durable Objects) enforce on timestamps, sequences, and IDs to avoid precision loss or clamping.
-pub const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+/// Alias for [`pq_identity::OpPublicKey`] (`ML-DSA-87` 2,592-byte operational verifying key).
+pub type MlDsa87PublicKey = OpPublicKey;
+/// Alias for [`pq_identity::OpSignature`] (`ML-DSA-87` 4,627-byte operational signature).
+pub type MlDsa87Signature = OpSignature;
+
+/// Wire protocol version for Pure-PQC v3 storage records.
+pub const V3_PROTOCOL_VERSION: u32 = 3;
+
+/// Maximum encoded size of an `InitialMessageV3` (standalone inbox or carried in mailbox): 24 KiB.
+pub const MAX_INITIAL_MESSAGE_SIZE: usize = 24 * 1024;
+/// Maximum encoded response byte budget for `list_initial_messages_v3`: 1 MiB.
+pub const MAX_LIST_INITIAL_BYTES: usize = 1024 * 1024;
+/// Inbox TTL for pending `InitialMessageV3` rows: 30 days.
+pub const INBOX_TTL_MS: u64 = 30 * MS_PER_DAY;
+/// Retention TTL for `(sender_account_id, handshake_id)` ACK tombstones: 35 days (exceeding
+/// [`INBOX_TTL_MS`]).
+pub const ACKED_INITIAL_TOMBSTONE_TTL_MS: u64 = 35 * MS_PER_DAY;
+/// Maximum `(sender_account_id, handshake_id)` ACK tombstones retained per account.
+pub const MAX_ACKED_INITIAL_TOMBSTONES: usize = 4096;
+
+/// Sliding window duration for the per-recipient OPK claim budget: 1 hour.
+pub const OPK_CLAIM_BUDGET_WINDOW_MS: u64 = 60 * 60 * 1_000;
+/// Maximum OPK-consuming `claim_bundle_v3` calls per recipient within [`OPK_CLAIM_BUDGET_WINDOW_MS`].
+pub const MAX_OPK_CLAIMS_PER_HOUR: u64 = 32;
+
+/// Maximum inline `header + content` size for a v3 mailbox envelope: 64 KiB.
+pub const MAX_INLINE_MESSAGE_SIZE: usize = 64 * 1024;
 /// Maximum messages queued per peer slot in a recipient's mailbox.
 pub const MAX_QUEUE_MESSAGES: usize = 2000;
-/// Maximum total bytes (headers, contents, and carried initial messages) per peer slot in a
-/// recipient's mailbox: 64 MiB.
+/// Maximum total bytes (`header + content + carried_initial`) per peer slot in a recipient's
+/// mailbox: 64 MiB.
 pub const MAX_QUEUE_BYTES: u64 = 64 << 20;
 /// Maximum total queued bytes across all peers for a single recipient: 256 MiB.
 pub const MAX_RECIPIENT_BYTES: u64 = 256 << 20;
@@ -33,48 +74,61 @@ pub const MAX_RECIPIENT_BYTES: u64 = 256 << 20;
 pub const MAX_AUTHORIZED_PEERS: usize = 4096;
 /// Maximum concurrent write-token grants per peer slot (preserving the pinned active token).
 pub const MAX_GRANTS_PER_PEER: usize = 4;
+/// Default retention for mailbox idempotency deduplication tombstones: 24 hours.
+pub const MAILBOX_DEDUP_TTL_MS: u64 = 24 * 60 * 60 * 1_000;
+/// Default retention for empty revoked `peer_grants` tombstones (`2 * MAX_CLOCK_SKEW_MS + 1 min`
+/// = 11 minutes) so a pre-revocation registration signed by a fast clock can never outlive its floor.
+pub const REVOCATION_TOMBSTONE_TTL_MS: u64 = 2 * MAX_CLOCK_SKEW_MS + 60_000;
 
-/// An X25519 or XEdDSA public key.
-pub type PublicKey = [u8; 32];
-/// An XEdDSA signature.
-pub type Signature = [u8; 64];
-/// Opaque 32-byte client-derived per-peer slot identifier (keeps relay blind to `peer_pk`).
+/// Length in bytes of a raw v3 mailbox write-capability token.
+pub const WRITE_TOKEN_LENGTH: usize = 32;
+/// Length in bytes of a v3 `SHA-512` [`WriteTokenHash`].
+pub const WRITE_TOKEN_HASH_LENGTH: usize = 64;
+/// Domain separator for [`hash_write_token`]:
+/// `SHA-512(b"mailbox.v3/write-token\0" || token)`.
+pub const WRITE_TOKEN_HASH_DOMAIN: &[u8] = b"mailbox.v3/write-token\0";
+
+/// Length in bytes of a private `/notifications` `HMAC-SHA512` key.
+pub const NOTIFY_KEY_LENGTH: usize = 32;
+/// Length in bytes of a WebSocket `/notifications` subscription nonce.
+pub const WS_NONCE_LENGTH: usize = 16;
+/// Maximum unexpired WebSocket replay-nonce entries retained per account (overflow rejected
+/// without evicting live entries).
+pub const WS_REPLAY_CAPACITY: usize = 256;
+
+/// Length in bytes of a deterministic v3 [`HandshakeId`].
+pub const HANDSHAKE_ID_LENGTH: usize = 32;
+/// Length in bytes of a v3 `SHA-512` [`ManifestDigest`].
+pub const MANIFEST_DIGEST_LENGTH: usize = 64;
+
+/// Opaque 32-byte client-derived per-peer slot identifier (keeps relay blind to peer identities).
 pub type PeerSlotId = [u8; 32];
-/// SHA-256 of a 32-byte deniable write-capability token.
-pub type WriteTokenHash = [u8; 32];
+/// Raw 32-byte deniable write-capability token.
+pub type WriteToken = [u8; WRITE_TOKEN_LENGTH];
+/// 64-byte `SHA-512(b"mailbox.v3/write-token\0" || token)` write-capability token hash.
+pub type WriteTokenHash = [u8; WRITE_TOKEN_HASH_LENGTH];
+/// Deterministic 64-byte `SHA-512` prekey identifier (`spk_id` or `opk_id`).
+pub type PrekeyId = [u8; PREKEY_ID_LENGTH];
+/// 64-byte `SHA-512` RFC 9162 Merkle leaf/node/root hash.
+pub type MerkleHash = [u8; MERKLE_HASH_LENGTH];
+/// 64-byte `SHA-512(cert_body_bytes)` full-field anti-equivocation digest.
+pub type CertBodyDigest = [u8; CERT_BODY_DIGEST_LENGTH];
+/// 64-byte `SHA-512` capability manifest digest.
+pub type ManifestDigest = [u8; MANIFEST_DIGEST_LENGTH];
+/// Deterministic 32-byte v3 handshake identifier.
+pub type HandshakeId = [u8; HANDSHAKE_ID_LENGTH];
 
-// Check the storage wire widths against the crypto crate without requiring a random source
-// in a standalone storage backend.
-#[cfg(all(test, not(all(target_family = "wasm", target_os = "unknown"))))]
-const _: (PublicKey, Signature) = (
-    [0; xeddsa::PUBLIC_KEY_LENGTH],
-    [0; xeddsa::SIGNATURE_LENGTH],
-);
-
-/// Serde adapter for `Option<[u8; 64]>` backed by `serde_big_array::BigArray`.
-#[cfg(feature = "serde")]
-pub(crate) mod opt_signature {
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-    use serde_big_array::BigArray;
-
-    use crate::Signature;
-
-    #[derive(Serialize, Deserialize)]
-    #[serde(transparent)]
-    struct Sig(#[serde(with = "BigArray")] Signature);
-
-    pub fn serialize<S: Serializer>(
-        value: &Option<Signature>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        value.map(Sig).serialize(serializer)
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Option<Signature>, D::Error> {
-        Option::<Sig>::deserialize(deserializer).map(|opt| opt.map(|Sig(sig)| sig))
-    }
+/// Compute the v3 mailbox write-token hash:
+/// `SHA-512(b"mailbox.v3/write-token\0" || token)` (`64` bytes, zero SHA-256).
+#[must_use]
+pub fn hash_write_token(token: &[u8; WRITE_TOKEN_LENGTH]) -> WriteTokenHash {
+    let digest = Sha512::new()
+        .chain_update(WRITE_TOKEN_HASH_DOMAIN)
+        .chain_update(token)
+        .finalize();
+    let mut out = [0u8; WRITE_TOKEN_HASH_LENGTH];
+    out.copy_from_slice(digest.as_slice());
+    out
 }
 
 /// The random ID of an attachment, which whoever may download it knows.
@@ -132,34 +186,7 @@ pub fn uploaded_bit(index: u32) -> u64 {
     }
 }
 
-/// A message in a recipient's unified sealed-sender-lite mailbox queue.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct StoredMessage {
-    /// Position in the recipient's unified queue, starting at 1.
-    pub sequence: u64,
-    /// SHA-256 of the write token that authorized this message (for O(1) client peer dispatch).
-    pub token_hash: WriteTokenHash,
-    /// The encrypted header.
-    pub header: Bytes,
-    /// The encrypted content (always stored inline under the 64 KiB envelope cap).
-    pub content: Bytes,
-    /// The initial message, encoded, of the session the message is on, which its sender sends
-    /// with it while the recipient has not answered that session.
-    pub initial_message: Option<Bytes>,
-}
-
-/// A bounded page of messages read from a recipient's unified mailbox.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct MailboxPage {
-    /// Messages in ascending unified sequence order.
-    pub messages: Vec<StoredMessage>,
-    /// Whether additional messages remain after the last returned message.
-    pub has_more: bool,
-}
-
-/// Storage for the attachment server. Every method is atomic.
+/// Storage for the attachment server (`attachment.v1`). Every method is atomic.
 #[trait_variant::make(AttachmentStore: Send)]
 pub trait LocalAttachmentStore {
     /// Add `attachment`, with no chunks yet, none uploaded, unless its ID is taken. Returns
@@ -229,23 +256,33 @@ pub enum ErrorKind {
     #[error("mailbox queue full")]
     MailboxFull,
     /// An argument violates storage bounds (e.g. an integer exceeding [`MAX_SAFE_INTEGER`],
-    /// an ACK sequence beyond the high-water mark, a cross-peer `token_hash` collision, or a
-    /// mismatched idempotent initial payload).
+    /// an ACK sequence beyond the high-water mark, a cross-peer `token_hash` collision, a
+    /// mismatched idempotent initial payload, or an initial message exceeding
+    /// [`MAX_INITIAL_MESSAGE_SIZE`]).
     #[error("invalid storage argument")]
     InvalidArgument,
-    /// The referenced record (e.g. an identity or attachment) does not exist.
+    /// The referenced record (e.g. an account or attachment) does not exist.
     #[error("not found")]
     NotFound,
     /// The supplied write token hash is unknown or has been revoked.
     #[error("write token rejected")]
     WriteTokenRejected,
     /// A write-token registration's `grant_version` does not exceed the peer's revoked version
-    /// floor.
-    #[error("stale grant version")]
+    /// floor, or an initial message targets a retired SPK.
+    #[error("stale version")]
     StaleVersion,
     /// A signed storage operation's timestamp fell outside the freshness window at commit time.
     #[error("stale timestamp")]
     StaleTimestamp,
+    /// The account's delegation certificate has expired (or is not yet valid).
+    #[error("delegation certificate expired")]
+    CertExpired,
+    /// A signed request referenced a stale `cert_seq` that no longer matches the active cert.
+    #[error("stale certificate sequence")]
+    StaleCertSeq,
+    /// A delegation certificate attempted rollback or equivocation at the same `cert_seq`.
+    #[error("delegation certificate equivocation")]
+    CertEquivocation,
     /// Any other error; see its [`source`](std::error::Error::source).
     #[error("storage error")]
     Other,
@@ -253,6 +290,117 @@ pub enum ErrorKind {
 
 /// Result type with [`Error`].
 pub type Result<T> = core::result::Result<T, Error>;
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn hash_write_token_uses_domain_separated_sha512() {
+        let token = [0x42u8; WRITE_TOKEN_LENGTH];
+        let hash = hash_write_token(&token);
+        let expected = Sha512::new()
+            .chain_update(b"mailbox.v3/write-token\0")
+            .chain_update(token)
+            .finalize();
+        assert_eq!(hash.as_slice(), expected.as_slice());
+        assert_ne!(hash, hash_write_token(&[0x43u8; WRITE_TOKEN_LENGTH]));
+    }
+
+    #[test]
+    fn notify_key_is_redacted_in_debug_output() {
+        let secret = [0xA5u8; NOTIFY_KEY_LENGTH];
+        let auth = NotifyAuthRecord {
+            notify_key: secret,
+            notify_key_gen: 7,
+        };
+        let auth_dbg = format!("{auth:?}");
+        assert!(auth_dbg.contains("[REDACTED]"));
+        assert!(!auth_dbg.contains("165"));
+        assert!(!auth_dbg.contains("a5"));
+        assert!(!auth_dbg.contains("A5"));
+
+        let root_pk = RootPublicKey::from_bytes([0x11u8; ROOT_PUBLIC_KEY_LENGTH]);
+        let op_pk_bytes = vec![0x22u8; OP_PUBLIC_KEY_LENGTH];
+        let sig_bytes = vec![0x33u8; ROOT_SIGNATURE_LENGTH];
+        let cert = DelegationCert::from_raw_parts(
+            3,
+            root_pk.as_bytes(),
+            &op_pk_bytes,
+            1,
+            1_000,
+            1_000 + DEFAULT_CERT_TTL_MS,
+            &sig_bytes,
+        )
+        .unwrap();
+        let record = IdentityCertRecord::from_cert(cert.clone(), 0, secret, 1, 0);
+        let rec_dbg = format!("{record:?}");
+        assert!(rec_dbg.contains("[REDACTED]"));
+        assert!(!rec_dbg.contains("165, 165"));
+
+        let spk_ek = Bytes::from(vec![0x44u8; ML_KEM_1024_EK_LENGTH]);
+        let spk_id = pq_identity::spk_id(&spk_ek).unwrap();
+        let op_sig = OpSignature::from_slice(&vec![0x55u8; OP_SIGNATURE_LENGTH]).unwrap();
+        let manifest = StoredCapabilityManifestV3 {
+            version: V3_PROTOCOL_VERSION,
+            audience: "relay.example".into(),
+            account_id: root_pk.account_id(),
+            cert_seq: 1,
+            manifest_seq: 1,
+            generation: 1,
+            issued_at: 1_000,
+            expires_at: 2_000,
+            spk_id,
+            signature: op_sig.clone(),
+            manifest_blob: Bytes::from_static(b"manifest"),
+        };
+        let publish = PublishV3Record {
+            cert,
+            manifest,
+            spk_update: SpkPublishV3::KeepAndResign {
+                spk_sig: op_sig,
+                batch_resignatures: vec![],
+            },
+            compromise_revoke: false,
+            notify_key: secret,
+            timestamp: 1_000,
+        };
+        let pub_dbg = format!("{publish:?}");
+        assert!(pub_dbg.contains("[REDACTED]"));
+        assert!(!pub_dbg.contains("165, 165"));
+    }
+
+    #[test]
+    fn opk_budget_step_caps_hourly_claims_and_resets() {
+        let start = 10_000;
+        let mut state = None;
+        for expected in 1..=MAX_OPK_CLAIMS_PER_HOUR {
+            let (allowed, ws, claims) = opk_budget_step(state, start + expected);
+            assert!(allowed);
+            assert_eq!(ws, start + 1);
+            assert_eq!(claims, expected);
+            state = Some((ws, claims));
+        }
+        // Within same 1-hour window after 32 claims -> denied, state unchanged.
+        let (allowed, ws, claims) = opk_budget_step(state, start + OPK_CLAIM_BUDGET_WINDOW_MS);
+        assert!(!allowed);
+        assert_eq!(ws, start + 1);
+        assert_eq!(claims, MAX_OPK_CLAIMS_PER_HOUR);
+
+        // Window rolled over -> allowed again starting at 1.
+        let rolled = start + 1 + OPK_CLAIM_BUDGET_WINDOW_MS;
+        let (allowed, ws, claims) = opk_budget_step(state, rolled);
+        assert!(allowed);
+        assert_eq!(ws, rolled);
+        assert_eq!(claims, 1);
+
+        // Clock regression resets safely.
+        let (allowed, ws, claims) = opk_budget_step(state, start - 5);
+        assert!(allowed);
+        assert_eq!(ws, start - 5);
+        assert_eq!(claims, 1);
+    }
+}
 
 #[cfg(all(test, feature = "serde"))]
 mod serde_tests {
@@ -272,7 +420,7 @@ mod serde_tests {
     }
 
     #[test]
-    fn all_storage_records_roundtrip_postcard_and_json() {
+    fn all_v3_and_attachment_records_roundtrip_postcard_and_json() {
         let attachment = StoredAttachment {
             id: [0x11; 16],
             chunks: 3,
@@ -282,136 +430,264 @@ mod serde_tests {
         };
         roundtrip(&attachment);
 
-        let msg = StoredMessage {
-            sequence: 7,
-            token_hash: [0x44; 32],
-            header: Bytes::from_static(b"hdr"),
-            content: Bytes::from_static(b"body"),
-            initial_message: Some(Bytes::from_static(b"init")),
-        };
-        roundtrip(&msg);
-        roundtrip(&MailboxPage {
-            messages: vec![msg],
-            has_more: true,
-        });
+        let root_pk = RootPublicKey::from_bytes([0x10; ROOT_PUBLIC_KEY_LENGTH]);
+        let account_id = root_pk.account_id();
+        let op_pk_bytes = vec![0x20u8; OP_PUBLIC_KEY_LENGTH];
+        let root_sig_bytes = vec![0x30u8; ROOT_SIGNATURE_LENGTH];
+        let cert = DelegationCert::from_raw_parts(
+            V3_PROTOCOL_VERSION,
+            root_pk.as_bytes(),
+            &op_pk_bytes,
+            1,
+            1_000_000,
+            1_000_000 + DEFAULT_CERT_TTL_MS,
+            &root_sig_bytes,
+        )
+        .unwrap();
+        let op_sig = OpSignature::from_slice(&vec![0x40u8; OP_SIGNATURE_LENGTH]).unwrap();
 
-        let commitment = PqLastResortCommitment {
-            suite: 1,
-            prekey_id: [0x55; 32],
-        };
-        roundtrip(&commitment);
+        let id_cert = IdentityCertRecord::from_cert(cert.clone(), 0, [0x99; 32], 3, 5);
+        roundtrip(&id_cert);
 
-        let manifest = StoredCapabilityManifest {
+        let sup_cert = SupersededCertRecord {
+            cert_seq: 1,
+            cert: cert.clone(),
+            superseded_at: 2_000_000,
+            expires_at: cert.expires_at(),
+        };
+        roundtrip(&sup_cert);
+
+        let spk_ek = Bytes::from(vec![0x50u8; ML_KEM_1024_EK_LENGTH]);
+        let spk_id = pq_identity::spk_id(&spk_ek).unwrap();
+        let spk = StoredSpkV3 {
+            generation: 2,
+            spk_id,
+            spk_ek,
+            spk_sig: op_sig.clone(),
+        };
+        roundtrip(&spk);
+
+        let manifest = StoredCapabilityManifestV3 {
+            version: V3_PROTOCOL_VERSION,
             audience: "relay.example".to_string(),
-            identity_key: [0x01; 32],
+            account_id,
+            cert_seq: 1,
             manifest_seq: 2,
-            generation: 1,
-            issued_at: 1_000,
-            expires_at: 2_000,
-            pq_enabled: true,
-            strict_pq: false,
-            pq_ratchet_supported: true,
-            offered_suites: vec![1, 2],
-            signed_prekey: [0x02; 32],
-            pq_last_resort: vec![commitment],
-            signature: [0xAB; 64],
+            generation: 2,
+            issued_at: 1_000_000,
+            expires_at: 2_000_000,
+            spk_id,
+            signature: op_sig.clone(),
+            manifest_blob: Bytes::from_static(b"canonical-manifest"),
         };
         roundtrip(&manifest);
 
-        let prekey = StoredPqPrekey {
-            suite: 1,
-            id: [0x66; 32],
-            encapsulation_key: Bytes::from(vec![0x77; 16]),
-            signature: [0xCD; 64],
+        let opk_ek_0 = Bytes::from(vec![0x61u8; ML_KEM_1024_EK_LENGTH]);
+        let opk_ek_1 = Bytes::from(vec![0x62u8; ML_KEM_1024_EK_LENGTH]);
+        let opk_id_0 = pq_identity::opk_id(&opk_ek_0).unwrap();
+        let opk_id_1 = pq_identity::opk_id(&opk_ek_1).unwrap();
+        let tree = OpkMerkleTree::from_opk_eks(&[&opk_ek_0[..], &opk_ek_1[..]]).unwrap();
+        let proof = tree.proof(0).unwrap();
+
+        let batch = OpkBatchInputV3 {
+            batch_id: 1,
+            generation: 2,
+            merkle_root: tree.root(),
+            batch_sig: op_sig.clone(),
+            leaves: vec![
+                OpkLeafInputV3 {
+                    opk_id: opk_id_0,
+                    opk_ek: opk_ek_0.clone(),
+                },
+                OpkLeafInputV3 {
+                    opk_id: opk_id_1,
+                    opk_ek: opk_ek_1,
+                },
+            ],
         };
-        roundtrip(&prekey);
+        roundtrip(&batch);
 
-        for sig in [Some([0xEF; 64]), None] {
-            roundtrip(&PublishV2Record {
-                manifest: manifest.clone(),
-                signed_prekey_signature: sig,
-                one_time_prekeys: vec![[0x03; 32]],
-                pq_last_resort: vec![prekey.clone()],
-                pq_one_time_prekeys: vec![prekey.clone()],
-                timestamp: 1_234,
-            });
-            let claimed = ClaimedPqBundle {
-                identity_key: [0x01; 32],
-                manifest: Some(manifest.clone()),
-                signed_prekey: [0x02; 32],
-                signed_prekey_signature: sig,
-                one_time_prekey: Some([0x04; 32]),
-                pq_last_resort: Some(prekey.clone()),
-                pq_one_time_prekey: None,
-            };
-            roundtrip(&claimed);
-            roundtrip(&ClaimOutcome::Claimed(Box::new(claimed)));
-        }
-        roundtrip(&PublishV2Status::Stored);
-        roundtrip(&PublishV2Status::StaleSequence);
-        roundtrip(&PublishV2Status::DuplicatePrekey);
-        roundtrip(&ClaimOutcome::NotFound);
-        roundtrip(&ClaimOutcome::PqDisabledForPqManifest);
+        let resign = OpkBatchResignV3 {
+            batch_id: 1,
+            merkle_root: tree.root(),
+            batch_sig: op_sig.clone(),
+        };
+        roundtrip(&resign);
 
-        roundtrip(&RefillPrekeysRecord {
-            identity_key: [0x01; 32],
-            generation: 1,
-            one_time_prekeys: vec![[0x05; 32]],
-            pq_one_time_prekeys: vec![prekey],
-            max_one_time_prekeys: 100,
-            max_pq_one_time_prekeys: 100,
-            timestamp: 1_500,
+        roundtrip(&PublishV3Record {
+            cert: cert.clone(),
+            manifest: manifest.clone(),
+            spk_update: SpkPublishV3::Install {
+                spk: spk.clone(),
+                initial_opk_batch: Some(batch.clone()),
+            },
+            compromise_revoke: false,
+            notify_key: [0xAB; 32],
+            timestamp: 1_000_100,
         });
-        roundtrip(&RefillStatus::Stored {
-            classical_count: 2,
-            pq_counts: vec![(1, 3), (2, 1)],
+        roundtrip(&PublishV3Record {
+            cert: cert.clone(),
+            manifest: manifest.clone(),
+            spk_update: SpkPublishV3::KeepAndResign {
+                spk_sig: op_sig.clone(),
+                batch_resignatures: vec![resign],
+            },
+            compromise_revoke: true,
+            notify_key: [0xCD; 32],
+            timestamp: 1_000_200,
         });
-        roundtrip(&RefillStatus::StaleTimestamp);
+        roundtrip(&PublishV3Status::Stored { notify_key_gen: 2 });
+        roundtrip(&PublishV3Status::CertEquivocation);
+        roundtrip(&PublishV3Status::MissingBatchResign);
 
-        roundtrip(&StoredInitialMessageV2 {
+        roundtrip(&RefillPrekeysV3Record {
+            account_id,
+            batch,
+            max_live_opks: 128,
+            timestamp: 1_000_300,
+        });
+        roundtrip(&RefillV3Status::Stored {
+            remaining_opks: 2,
+            live_batches: 1,
+        });
+        roundtrip(&RefillV3Status::StaleBatchId);
+
+        let claimed_opk = ClaimedOpkV3 {
+            batch_id: 1,
+            opk_id: opk_id_0,
+            opk_ek: opk_ek_0,
+            merkle_proof: proof,
+            merkle_root: tree.root(),
+            batch_sig: op_sig,
+        };
+        roundtrip(&claimed_opk);
+
+        roundtrip(&ClaimedBundleV3 {
+            account_id,
+            cert: Some(cert.clone()),
+            cert_seq: 1,
+            revoked_before_seq: 0,
+            manifest: manifest.clone(),
+            spk,
+            opk: Some(claimed_opk),
+        });
+
+        roundtrip(&ManifestV3View {
+            manifest: manifest.clone(),
+            cert_seq: 2,
+            revoked_before_seq: 0,
+            cert: None,
+            requested_cert: Some(RequestedCertV3 {
+                cert,
+                superseded_at: Some(1_500_000),
+            }),
+        });
+
+        let ct_spk = Bytes::from(vec![0x71u8; ML_KEM_1024_CT_LENGTH]);
+        let ct_opk = Bytes::from(vec![0x72u8; ML_KEM_1024_CT_LENGTH]);
+        let hid = compute_handshake_id(&ct_spk, Some(&ct_opk)).unwrap();
+        let initial = StoredInitialMessageV3 {
             id: 9,
-            version: 2,
-            sender: [0x10; 32],
-            recipient: [0x20; 32],
-            ephemeral_key: [0x30; 32],
-            signed_prekey: [0x40; 32],
-            one_time_prekey: Some([0x50; 32]),
-            header: Bytes::from_static(b"ih"),
-            content: Bytes::from_static(b"ic"),
-            pq_suite: Some(2),
-            pq_last_resort: true,
-            pq_prekey_id: Some([0x60; 32]),
-            pq_ciphertext: Some(Bytes::from_static(b"ct")),
-            manifest_digest: Some([0x70; 32]),
+            enqueued_at: 1_234_567,
+            version: V3_PROTOCOL_VERSION,
+            sender_account_id: AccountId::from_bytes([0x01; 32]),
+            recipient_account_id: account_id,
+            handshake_id: hid,
+            manifest_digest: [0x73; 64],
+            spk_id,
+            ct_spk,
+            opk_id: Some(opk_id_0),
+            ct_opk: Some(ct_opk),
+            ek_a1: Bytes::from(vec![0x74u8; ML_KEM_1024_EK_LENGTH]),
+            first_header: Bytes::from_static(b"hdr"),
+            first_content: Bytes::from_static(b"body"),
+            byte_len: 5_000,
+        };
+        roundtrip(&initial);
+        roundtrip(&InitialDispositionV3::Added {
+            id: 9,
+            enqueued_at: 1_234_567,
         });
-
-        roundtrip(&PqStorageSnapshot {
+        roundtrip(&InitialDispositionV3::InboxFull);
+        roundtrip(&InitialMessagePageV3 {
+            messages: vec![initial],
+            has_more: true,
+        });
+        roundtrip(&HandshakeSnapshotV3 {
             manifest: Some(manifest),
-            classical_one_time_count: 5,
-            pq_last_resort_suites: vec![1, 2],
-            pq_one_time_counts: vec![(1, 4)],
-            pending_initial_messages: 2,
+            cert_seq: 1,
+            revoked_before_seq: 0,
+            superseded_cert_count: 1,
+            max_batch_id: 2,
+            live_batch_count: 1,
+            remaining_opk_count: 16,
+            pending_initial_messages: 3,
         });
 
-        roundtrip(&RegisterWriteTokenRecord {
-            recipient: [0x01; 32],
+        let token_hash = hash_write_token(&[0x88; 32]);
+        let msg = StoredMessageV3 {
+            sequence: 7,
+            token_hash,
+            header: Bytes::from_static(b"hdr"),
+            content: Bytes::from_static(b"body"),
+            carried_initial: Some(Bytes::from_static(b"carried")),
+        };
+        roundtrip(&msg);
+        roundtrip(&MailboxPageV3 {
+            messages: vec![msg],
+            has_more: true,
+        });
+        roundtrip(&RegisterWriteTokenV3Record {
+            recipient: account_id,
             peer_slot_id: [0x02; 32],
-            token_hash: [0x03; 32],
+            token_hash,
             grant_version: 42,
             pin_active: true,
             timestamp: 1_700_000_000_000,
         });
-        roundtrip(&RevokeWriteTokenRecord {
-            recipient: [0x01; 32],
+        roundtrip(&RevokeWriteTokenV3Record {
+            recipient: account_id,
             peer_slot_id: [0x02; 32],
-            token_hash: Some([0x03; 32]),
+            token_hash: Some(token_hash),
             min_grant_version: 42,
         });
-        roundtrip(&RevokeWriteTokenRecord {
-            recipient: [0x01; 32],
+        roundtrip(&RevokeWriteTokenV3Record {
+            recipient: account_id,
             peer_slot_id: [0x02; 32],
             token_hash: None,
             min_grant_version: 43,
         });
+
+        roundtrip(&NotifyAuthRecord {
+            notify_key: [0x77; 32],
+            notify_key_gen: 4,
+        });
+        roundtrip(&WsNonceOutcome::Accepted);
+        roundtrip(&WsNonceOutcome::CapacityExceeded);
+    }
+
+    #[test]
+    fn serde_rejects_oversized_opk_batch_and_wrong_64_byte_length() {
+        let leaf = OpkLeafInputV3 {
+            opk_id: [0x11; 64],
+            opk_ek: Bytes::from(vec![0x22; 4]),
+        };
+        let op_sig = OpSignature::from_slice(&vec![0x33u8; OP_SIGNATURE_LENGTH]).unwrap();
+        let oversized = OpkBatchInputV3 {
+            batch_id: 1,
+            generation: 1,
+            merkle_root: [0x44; 64],
+            batch_sig: op_sig,
+            leaves: vec![leaf; MAX_OPK_BATCH_SIZE + 1],
+        };
+        let bin = postcard::to_allocvec(&oversized).expect("serialize oversized");
+        assert!(postcard::from_bytes::<OpkBatchInputV3>(&bin).is_err());
+
+        let json = serde_json::to_string(&oversized).expect("json oversized");
+        assert!(serde_json::from_str::<OpkBatchInputV3>(&json).is_err());
+
+        // Short 64-byte token hash in JSON must fail.
+        let bad_msg_json = r#"{"sequence":1,"token_hash":[1,2,3],"header":[],"content":[],"carried_initial":null}"#;
+        assert!(serde_json::from_str::<StoredMessageV3>(bad_msg_json).is_err());
     }
 }
