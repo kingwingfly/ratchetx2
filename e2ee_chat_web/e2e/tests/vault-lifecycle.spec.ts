@@ -13,6 +13,7 @@ import {
 
 const EXPECTED_WORKER_MANIFEST_KEYS = [
   'vault_kdf',
+  'slh_signer',
   'pdf',
   'audio',
   'search',
@@ -50,11 +51,11 @@ async function inspectVaultIdb(page: Page): Promise<{ version: number; keys: str
   });
 }
 
-function assertOpaqueV3IdbKeys(
+function assertOpaqueV4IdbKeys(
   idb: { version: number; keys: string[] },
   opts: { requireOpaqueRecords?: boolean } = {},
 ): void {
-  expect(idb.version).toBe(3);
+  expect(idb.version).toBe(4);
   expect(idb.keys).toContain('vault');
   expect(idb.keys).toContain('state');
   const opaqueKeys: string[] = [];
@@ -78,10 +79,10 @@ test.describe('vault lifecycle', () => {
     await createVault(page, 'Alice', TEST_PASSPHRASE, { signIn: false });
 
     const anchor = await page.evaluate((key) => localStorage.getItem(key), ROLLBACK_ANCHOR_KEY);
-    expect(anchor).toMatch(/^v3:\d+:[0-9a-f]{32}$/);
+    expect(anchor).toMatch(/^v4:\d+:[0-9a-f]{32}$/);
 
-    // Verify IndexedDB (`e2ee-chat` v3) keys are only `"vault"`, `"state"`, or 64-hex HMAC keys.
-    assertOpaqueV3IdbKeys(await inspectVaultIdb(page));
+    // Verify IndexedDB (`e2ee-chat` v4) keys are only `"vault"`, `"state"`, or 64-hex HMAC keys.
+    assertOpaqueV4IdbKeys(await inspectVaultIdb(page));
 
     await lockVault(page);
 
@@ -95,7 +96,7 @@ test.describe('vault lifecycle', () => {
     await expect(page.locator('.sidebar-foot .whoami strong')).toHaveText('Alice');
   });
 
-  test('real browser IndexedDB (v3) contains only "vault", "state", and 64-hex opaque keys after message and file exchange', async ({
+  test('real browser IndexedDB (v4) contains only "vault", "state", and 64-hex opaque keys after message and file exchange', async ({
     browser,
   }) => {
     const aliceCtx = await browser.newContext();
@@ -105,7 +106,7 @@ test.describe('vault lifecycle', () => {
     try {
       await establishChat(alicePage, bobPage, 'Alice IDB', 'Bob IDB');
 
-      const messageText = 'Opaque IndexedDB v3 audit message';
+      const messageText = 'Opaque IndexedDB v4 audit message';
       await sendTextMessage(alicePage, messageText);
       await expect(bobPage.locator('.messages .bubble', { hasText: messageText })).toBeVisible();
 
@@ -114,8 +115,8 @@ test.describe('vault lifecycle', () => {
       await expect(bobPage.locator('.messages .file-card', { hasText: 'sample.rs' })).toBeVisible();
       await expect(bobPage.locator('.messages .inline-media button.thumb').first()).toBeVisible();
 
-      assertOpaqueV3IdbKeys(await inspectVaultIdb(alicePage), { requireOpaqueRecords: true });
-      assertOpaqueV3IdbKeys(await inspectVaultIdb(bobPage), { requireOpaqueRecords: true });
+      assertOpaqueV4IdbKeys(await inspectVaultIdb(alicePage), { requireOpaqueRecords: true });
+      assertOpaqueV4IdbKeys(await inspectVaultIdb(bobPage), { requireOpaqueRecords: true });
     } finally {
       await aliceCtx.close();
       await bobCtx.close();
@@ -129,7 +130,8 @@ test.describe('vault lifecycle', () => {
     const dialog = page.locator('dialog.modal');
     await expect(dialog.getByRole('heading', { name: 'Create your vault' })).toBeVisible();
 
-    // 1. Verify `<meta name="e2ee-worker-manifest">` contains all 10 expected hashed worker keys.
+    // 1. Verify `<meta name="e2ee-worker-manifest">` contains all 11 expected hashed worker keys
+    //    (including `vault_kdf` and `slh_signer`).
     const manifest = await page.evaluate(() => {
       const meta = document.querySelector('meta[name="e2ee-worker-manifest"]');
       return meta ? (JSON.parse(meta.getAttribute('content') || '{}') as Record<string, string>) : null;
@@ -137,7 +139,7 @@ test.describe('vault lifecycle', () => {
     expect(manifest).not.toBeNull();
     expect(Object.keys(manifest!).sort()).toEqual([...EXPECTED_WORKER_MANIFEST_KEYS].sort());
     for (const key of EXPECTED_WORKER_MANIFEST_KEYS) {
-      const prefix = key === 'vault_kdf' ? 'vault_kdf' : `preview_${key}`;
+      const prefix = key === 'vault_kdf' || key === 'slh_signer' ? key : `preview_${key}`;
       expect(manifest![key], `manifest.${key}`).toMatch(
         new RegExp(`^/assets/${prefix}-[0-9a-f]+_loader\\.js$`),
       );
@@ -166,7 +168,9 @@ test.describe('vault lifecycle', () => {
 
     await expect(dialog.locator('.error.working')).toBeVisible();
     await expect(dialog.locator('.error.working .kdf-spinner')).toBeVisible();
-    await expect(dialog.locator('.error.working')).toContainText('Deriving encryption key…');
+    await expect(dialog.locator('.error.working')).toContainText(
+      'Generating post-quantum identity & deriving vault key…',
+    );
     await expect(dialog.locator('#password')).toBeDisabled();
     const cancelBtn = dialog.getByRole('button', { name: 'Cancel', exact: true });
     await expect(cancelBtn).toBeVisible();
@@ -238,7 +242,7 @@ test.describe('vault lifecycle', () => {
     await expect(page.locator('.sidebar-foot .whoami strong')).toHaveText('Alice KDF');
   });
 
-  test('v3 rollback anchor rejection (stale revision & vault_id swap) and 2-step ConfirmGuard reset', async ({
+  test('v4 rollback anchor rejection (stale revision & vault_id swap) and 2-step ConfirmGuard reset', async ({
     page,
   }) => {
     await createVault(page, 'Bob', TEST_PASSPHRASE, { signIn: false });
@@ -252,7 +256,7 @@ test.describe('vault lifecycle', () => {
     const parts = originalAnchor!.split(':');
     expect(parts).toHaveLength(3);
     const [prefix, revStr, vaultIdHex] = parts;
-    expect(prefix).toBe('v3');
+    expect(prefix).toBe('v4');
     const rev = Number(revStr);
     expect(Number.isInteger(rev) && rev >= 1).toBe(true);
     expect(vaultIdHex).toMatch(/^[0-9a-f]{32}$/);
@@ -343,11 +347,11 @@ test.describe('vault lifecycle', () => {
     await expect(page.locator('.sidebar-foot .whoami strong')).toHaveText('Bob Fresh');
   });
 
-  test('incompatible v2 vault header triggers pre-KDF IncompatibleVault screen and 2-step reset', async ({
+  test('incompatible v3 vault header triggers pre-KDF IncompatibleVault screen and 2-step reset', async ({
     page,
   }) => {
     // Load a static same-origin asset first so zero app IndexedDB handles are open while seeding
-    // an incompatible v2 IndexedDB database with an absurd Argon2 memory header (u32::MAX) + v3 anchor.
+    // an incompatible v3 IndexedDB database with an absurd Argon2 memory header (u32::MAX) + v4 anchor.
     await page.goto('/media-worker.js');
     await page.evaluate(async (anchorKey) => {
       await new Promise<void>((resolve, reject) => {
@@ -357,7 +361,7 @@ test.describe('vault lifecycle', () => {
         del.onsuccess = () => resolve();
       });
       await new Promise<void>((resolve, reject) => {
-        const open = indexedDB.open('e2ee-chat', 2);
+        const open = indexedDB.open('e2ee-chat', 3);
         open.onerror = () => reject(open.error);
         open.onupgradeneeded = () => {
           const db = open.result;
@@ -369,13 +373,13 @@ test.describe('vault lifecycle', () => {
           const db = open.result;
           const tx = db.transaction('records', 'readwrite');
           // Protobuf VaultHeader: salt(tag 1, 16B), memory=u32::MAX(tag 2),
-          // iterations=3(tag 3), parallelism=1(tag 4), version=2(tag 5), revision=1(tag 6).
+          // iterations=3(tag 3), parallelism=1(tag 4), version=3(tag 5), revision=1(tag 6).
           const header = new Uint8Array([
             0x0a, 16, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
             0x10, 0xff, 0xff, 0xff, 0xff, 0x0f,
             0x18, 0x03,
             0x20, 0x01,
-            0x28, 0x02,
+            0x28, 0x03,
             0x30, 0x01,
           ]);
           tx.objectStore('records').put(header, 'vault');
@@ -389,16 +393,17 @@ test.describe('vault lifecycle', () => {
           };
         };
       });
-      localStorage.setItem(anchorKey, `v3:5:${'ab'.repeat(32)}`);
+      localStorage.setItem(anchorKey, `v4:5:${'ab'.repeat(16)}`);
     }, ROLLBACK_ANCHOR_KEY);
 
     await page.goto('/');
     const dialog = page.locator('dialog.modal');
     await expect(dialog.getByRole('heading', { name: 'Incompatible vault format' })).toBeVisible();
-    await expect(dialog).toContainText('format version 2');
+    await expect(dialog).toContainText('format version 3');
+    await expect(dialog).toContainText('(v4)');
     await expect(dialog.locator('#password')).toHaveCount(0);
 
-    // 1st click arms ConfirmGuard without deleting the vault or v3 anchor yet.
+    // 1st click arms ConfirmGuard without deleting the vault or v4 anchor yet.
     const resetBtn = dialog.getByRole('button', { name: 'Reset vault and start over', exact: true });
     await resetBtn.click();
     const confirmBtn = dialog.getByRole('button', {
@@ -412,7 +417,7 @@ test.describe('vault lifecycle', () => {
     );
     expect(anchorStillThere).not.toBeNull();
 
-    // 2nd click destroys IDB + v3 rollback anchor and returns cleanly to CreateVault.
+    // 2nd click destroys IDB + v4 rollback anchor and returns cleanly to CreateVault.
     await confirmBtn.click();
     await expect(dialog.getByRole('heading', { name: 'Create your vault' })).toBeVisible();
     const anchorAfter = await page.evaluate(

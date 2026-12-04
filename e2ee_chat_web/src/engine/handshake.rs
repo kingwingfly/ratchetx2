@@ -1710,6 +1710,8 @@ impl<V: VaultStore> Engine<V> {
                     self.startup.on_publish_succeeded();
                     self.refresh_me(inner);
                     self.close_ws_for_notify_key_reload();
+                    self.ui
+                        .log(format!("published {ONE_TIME_PREKEYS} one-time prekeys"));
                     return Ok(PublishLockedOutcome::Published);
                 }
                 Err(e) => {

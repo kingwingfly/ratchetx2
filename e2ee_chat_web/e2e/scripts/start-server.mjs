@@ -55,8 +55,6 @@ const child = spawn(
     'PASSWORD:test-server-password',
     '--var',
     'AUTH_KEY:test-cookie-signing-key-for-workerd',
-    '--var',
-    'PQ_ENABLED:true',
     '--assets',
     webDistDir,
     '--ip',

@@ -6,7 +6,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const FIXTURES_DIR = path.resolve(__dirname, '../fixtures');
 export const TEST_SERVER_PASSWORD = 'test-server-password';
 export const TEST_PASSPHRASE = 'correct horse battery staple';
-export const ROLLBACK_ANCHOR_KEY = 'e2ee-chat.vault.anchor.v3';
+export const ROLLBACK_ANCHOR_KEY = 'e2ee-chat.vault.anchor.v4';
 
 export function fixturePath(name: string): string {
   return path.join(FIXTURES_DIR, name);
@@ -34,7 +34,7 @@ export async function createVault(
   if (doSignIn) {
     await ensureSignedIn(page);
   } else {
-    // First-boot PublishV2 hits 403 SignInRequired on the test server and auto-opens SignInDialog.
+    // First-boot PublishV3 hits 403 SignInRequired on the test server and auto-opens SignInDialog.
     // Dismiss it deterministically so the modal never intercepts subsequent sidebar clicks.
     const signInHeading = dialog.getByRole('heading', { name: 'Sign in to this server' });
     await expect(signInHeading).toBeVisible();
@@ -45,7 +45,7 @@ export async function createVault(
 
 /**
  * Ensure the browser has signed in to the test server (`wrangler.test.toml` `PASSWORD`).
- * Waits for the auto-opened `SignInDialog` triggered by post-create `PublishV2`.
+ * Waits for the auto-opened `SignInDialog` triggered by post-create `PublishV3`.
  */
 export async function ensureSignedIn(
   page: Page,
@@ -68,9 +68,12 @@ export async function ensureSignedIn(
   await dialog.getByRole('button', { name: 'Sign in', exact: true }).click();
   await expect(signInHeading).toBeHidden();
 
-  // Wait for the post-sign-in `PublishV2` to commit on the Worker DO (not merely `button.sync`'s
-  // `synced` label, which can already be set by the pre-sign-in 403 sync round).
-  await expect(page.locator('.activity')).toContainText(/published .*prekeys/i);
+  // Wait for the post-sign-in `PublishV3` (or scheduled cert renewal publish) to commit on the
+  // Worker DO (not merely `button.sync`'s `synced` label, which can already be set by the
+  // pre-sign-in 403 sync round).
+  await expect(page.locator('.activity')).toContainText(
+    /published .*prekeys|rotated operational signing key/i,
+  );
 }
 
 /** Lock the vault via the sidebar Lock button and wait for the Unlock screen. */
@@ -88,20 +91,40 @@ export async function unlockVault(page: Page, passphrase = TEST_PASSPHRASE): Pro
   await expect(page.getByRole('button', { name: 'Lock the vault' })).toBeVisible();
 }
 
-/** Open "Your identity" and return both the raw identity key and the invitation link. */
-export async function readIdentityInfo(page: Page): Promise<{ key: string; inviteLink: string }> {
+/**
+ * Open "Your identity" and return the 86-char base64url root public key, 64-hex account ID,
+ * and invitation link (`#chat=<86-char-root_pk>&name=...`).
+ */
+export async function readIdentityInfo(
+  page: Page,
+): Promise<{ key: string; accountId: string; inviteLink: string }> {
   await page.getByRole('button', { name: 'Your identity' }).click();
   const dialog = page.locator('dialog.modal');
   await expect(dialog.getByRole('heading', { name: 'Your identity' })).toBeVisible();
   const keyBoxes = dialog.locator('.copyable .key');
-  await expect(keyBoxes).toHaveCount(2);
+  await expect(keyBoxes).toHaveCount(3);
   const key = (await keyBoxes.nth(0).textContent())?.trim() ?? '';
-  const inviteLink = (await keyBoxes.nth(1).textContent())?.trim() ?? '';
-  expect(key.length).toBeGreaterThan(20);
-  expect(inviteLink).toContain('#chat=');
+  const accountId = (await keyBoxes.nth(1).textContent())?.trim() ?? '';
+  const inviteLink = (await keyBoxes.nth(2).textContent())?.trim() ?? '';
+  expect(key, '64-byte root_pk must be 86-char unpadded base64url').toMatch(/^[A-Za-z0-9_-]{86}$/);
+  expect(accountId, '32-byte AccountId must be 64-char lowercase hex').toMatch(/^[0-9a-f]{64}$/);
+  expect(inviteLink).toContain(`#chat=${key}`);
   await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
   await expect(dialog).not.toHaveAttribute('open', '');
-  return { key, inviteLink };
+  return { key, accountId, inviteLink };
+}
+
+/** Open the Settings dialog and return its modal locator. */
+export async function openSettings(page: Page) {
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  const dialog = page.locator('dialog.modal');
+  await expect(dialog.getByRole('heading', { name: 'Settings', exact: true })).toBeVisible();
+  return dialog;
+}
+
+/** Trigger an immediate sync round via the topbar Sync button. */
+export async function triggerSync(page: Page): Promise<void> {
+  await page.locator('button.sync').click();
 }
 
 /**
