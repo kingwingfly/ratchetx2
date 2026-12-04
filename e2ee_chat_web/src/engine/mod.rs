@@ -2627,6 +2627,7 @@ impl<V: VaultStore> Engine<V> {
 
                 self.queue.clear_approval_backoff(&peer);
                 self.queue.prune_peer_flush_lock(&peer);
+                self.queue.notify_all_outbox_indices_for_peer(&peer);
                 self.uploads.clear_peer(&peer);
                 self.reconcile_waiting_sign_in_latch(inner);
                 self.media.remove_peer(&peer);

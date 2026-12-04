@@ -1642,6 +1642,11 @@ pub struct Awaiting {
     /// reconstructing an outbox resend on peer chat deletion.
     #[prost(bytes = "vec", tag = "5")]
     pub content_digest: Vec<u8>,
+    /// Original chronological `HistoryEntry.place` when an abandoned resend's `HistoryEntry`
+    /// kept its pre-resend display position (`prior_place`) while `Awaiting.place` tracks the
+    /// newer retry clock (`R7-7`), allowing late receipts for the retry clock to match.
+    #[prost(uint64, tag = "6")]
+    pub entry_place: u64,
 }
 
 /// An attachment being uploaded, keyed by its immutable client `attempt_id` so promoting from
@@ -1798,6 +1803,21 @@ pub struct Outgoing {
     /// the message returns to its original position instead of sticking at the end of the chat.
     #[prost(uint64, tag = "15")]
     pub prior_place: u64,
+    /// Persisted marker set whenever an outbox row is restaged after an earlier wire dispatch whose
+    /// delivery status was unknown (`Step::Unknown`) or confirmed (`Step::Pushed`), guaranteeing that
+    /// chat deletion or resend abandonment NEVER stages an unconditional delete for a completed
+    /// relay blob whose pointer may already have reached the peer (`R7-1`).
+    #[prost(bool, tag = "16")]
+    pub blob_may_be_announced: bool,
+}
+
+impl Outgoing {
+    /// Whether an earlier wire dispatch for this message may have delivered its attachment pointer
+    /// to the peer, so a completed relay blob MUST NOT be unconditionally deleted on chat delete
+    /// or resend abandonment.
+    pub fn protects_completed_blob(&self) -> bool {
+        self.previously_announced || self.blob_may_be_announced
+    }
 }
 
 /// What a message not pushed yet is: its content, encrypted just before it goes.

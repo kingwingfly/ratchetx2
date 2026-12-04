@@ -208,6 +208,7 @@ pub(super) enum FarewellMode {
 pub(super) struct ReceiptStep {
     pub(super) history_index: u64,
     pub(super) clock: u64,
+    pub(super) entry_place: u64,
     pub(super) step: Step,
     pub(super) attachment_id: Vec<u8>,
     pub(super) non_attachment: bool,
@@ -783,6 +784,7 @@ impl Contact {
                 steps.push(ReceiptStep {
                     history_index: awaiting.history_index,
                     clock: awaiting.place,
+                    entry_place: awaiting.entry_place,
                     step: Step::Read,
                     attachment_id: Vec::new(),
                     non_attachment: !awaiting.attachment,
@@ -795,6 +797,7 @@ impl Contact {
                 steps.push(ReceiptStep {
                     history_index: awaiting.history_index,
                     clock: awaiting.place,
+                    entry_place: awaiting.entry_place,
                     step: Step::Downloaded,
                     attachment_id: Vec::new(),
                     non_attachment: !awaiting.attachment,
@@ -835,6 +838,7 @@ impl Contact {
                 steps.push(ReceiptStep {
                     history_index: outgoing.history_index,
                     clock: outgoing.clock,
+                    entry_place: 0,
                     step: Step::Read,
                     attachment_id: effective_att_id.clone(),
                     non_attachment: outgoing.non_attachment,
@@ -846,6 +850,7 @@ impl Contact {
                 steps.push(ReceiptStep {
                     history_index: outgoing.history_index,
                     clock: outgoing.clock,
+                    entry_place: 0,
                     step: Step::Downloaded,
                     attachment_id: effective_att_id,
                     non_attachment: outgoing.non_attachment,
@@ -862,6 +867,7 @@ impl Contact {
                     read: true,
                     attachment: true,
                     content_digest: outgoing.content_digest.clone(),
+                    entry_place: 0,
                 });
             }
             false

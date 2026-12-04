@@ -1051,7 +1051,7 @@ impl<V: VaultStore> Engine<V> {
             return false;
         }
         #[cfg(target_arch = "wasm32")]
-        self.kick_pending_greetings(vgen);
+        self.kick_pending_greetings(vgen).await;
         #[cfg(not(target_arch = "wasm32"))]
         match self.retry_pending_greetings().await {
             Ok(retried) => active |= retried,
@@ -1153,21 +1153,38 @@ impl<V: VaultStore> Engine<V> {
         });
     }
 
-    /// Schedule a single-flight detached greeting retry worker on `wasm32` so a stalled
-    /// `SendInitialV2` never blocks periodic mailbox polling for unrelated chats.
+    /// Schedule independent per-peer single-flight greeting retry workers on `wasm32` so a stalled
+    /// `SendInitialV2` for one peer never blocks periodic mailbox polling or greeting retries for
+    /// unrelated peers (`R6-8`, `R7-11`).
     #[cfg(target_arch = "wasm32")]
-    fn kick_pending_greetings(&self, vgen: u64) {
-        if !self.is_live(vgen) || !self.queue.try_begin_greetings_drain() {
+    async fn kick_pending_greetings(&self, vgen: u64) {
+        if !self.is_live(vgen) {
+            return;
+        }
+        let candidates = self.greeting_retry_candidates(vgen).await;
+        if !self.is_live(vgen) {
+            return;
+        }
+        for peer in candidates {
+            if !self.queue.waits_for_sign_in(&peer) {
+                self.schedule_peer_greeting_retry(vgen, peer);
+            }
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn schedule_peer_greeting_retry(&self, vgen: u64, peer: PublicKey) {
+        if !self.is_live(vgen) || !self.queue.try_begin_bg_greeting(peer) {
             return;
         }
         let Some(engine) = self.handle.upgrade() else {
-            self.queue.end_greetings_drain();
+            self.queue.end_bg_greeting(&peer);
             return;
         };
         spawn_local(async move {
             let _guard = scopeguard::guard((), |()| {
                 if engine.is_live(vgen) {
-                    engine.queue.end_greetings_drain();
+                    engine.queue.end_bg_greeting(&peer);
                 }
             });
             let mut retried_after_error = false;
@@ -1175,7 +1192,7 @@ impl<V: VaultStore> Engine<V> {
                 if !engine.is_live(vgen) {
                     return;
                 }
-                match engine.retry_pending_greetings().await {
+                match engine.retry_pending_greeting_for_peer(vgen, peer).await {
                     Ok(true) => {
                         retried_after_error = false;
                         if engine.is_live(vgen) {
@@ -1189,7 +1206,7 @@ impl<V: VaultStore> Engine<V> {
                         if !engine.is_live(vgen) {
                             return;
                         }
-                        if !retried_after_error && engine.queue.take_greetings_dirty() {
+                        if !retried_after_error && engine.queue.take_bg_greeting_dirty(&peer) {
                             retried_after_error = true;
                             continue;
                         }
@@ -1197,7 +1214,7 @@ impl<V: VaultStore> Engine<V> {
                         return;
                     }
                 }
-                if !engine.is_live(vgen) || !engine.queue.take_greetings_dirty() {
+                if !engine.is_live(vgen) || !engine.queue.take_bg_greeting_dirty(&peer) {
                     return;
                 }
             }
@@ -1604,68 +1621,100 @@ impl<V: VaultStore> Engine<V> {
         self.is_live(vgen)
     }
 
+    async fn greeting_retry_candidates(&self, vgen: u64) -> Vec<PublicKey> {
+        let now_ms = now();
+        let guard = self.lock_inner().await;
+        if !self.is_live(vgen) {
+            return Vec::new();
+        }
+        let Some(inner) = guard.as_ref() else {
+            return Vec::new();
+        };
+        inner
+            .contacts
+            .iter()
+            .filter(|c| {
+                !c.state.provisional
+                    && !c.state.request
+                    && !c.state.quarantined
+                    && !c.session.is_known_by_peer()
+                    && !c.session.has_pending_active_grant()
+                    && ((c.state.greeting_delivery != GREETING_DELIVERY_CONFIRMED
+                        && ((!c.session.needs_new_session()
+                            && (c.state.greeting_delivery == GREETING_DELIVERY_UNSENT
+                                || uncertain_greeting_reclaim_eligible(&c.state, now_ms))
+                            && c.session.pending_initial_request().is_some())
+                            || (c.session.needs_new_session()
+                                && c.state.classical_approval_needed == CLASSICAL_APPROVAL_NONE
+                                && c.state.security_alert == SECURITY_ALERT_NONE)))
+                        || (c.state.greeting_delivery == GREETING_DELIVERY_CONFIRMED
+                            && c.state.outbox.is_empty()
+                            && !c.session.needs_new_session()
+                            && confirmed_greeting_probe_eligible(&c.state, now_ms)
+                            && c.session.pending_initial_request().is_some()))
+            })
+            .map(|c| c.peer)
+            .collect()
+    }
+
     /// Lock-free retry of unconfirmed initial greetings (`SendInitialV2`) for outbound chats whose
     /// initial request failed before reaching the server (even when their outbox is empty), plus
     /// backoff-throttled post-2-rotation SPK-eviction probes for empty-outbox `CONFIRMED` greetings
-    /// that have not yet been verified delivered or answered.
+    /// that have not yet been verified delivered or answered. Runs eligible peers with bounded
+    /// concurrency under their own `peer_flush_lock` so one stalled greeting never blocks others.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) async fn retry_pending_greetings(&self) -> Result<bool, String> {
+        use futures_util::stream::StreamExt as _;
+        const GREETING_RETRY_CONCURRENCY: usize = 4;
         let vgen = self.vault_gen();
         if !self.is_live(vgen) {
             return Ok(false);
         }
-        let now_ms = now();
-        let candidates: Vec<PublicKey> = {
-            let guard = self.lock_inner().await;
-            if !self.is_live(vgen) {
-                return Ok(false);
-            }
-            let Some(inner) = guard.as_ref() else {
-                return Ok(false);
-            };
-            inner
-                .contacts
-                .iter()
-                .filter(|c| {
-                    !c.state.provisional
-                        && !c.state.request
-                        && !c.state.quarantined
-                        && !c.session.is_known_by_peer()
-                        && !c.session.has_pending_active_grant()
-                        && ((c.state.greeting_delivery != GREETING_DELIVERY_CONFIRMED
-                            && ((!c.session.needs_new_session()
-                                && (c.state.greeting_delivery == GREETING_DELIVERY_UNSENT
-                                    || uncertain_greeting_reclaim_eligible(&c.state, now_ms))
-                                && c.session.pending_initial_request().is_some())
-                                || (c.session.needs_new_session()
-                                    && c.state.classical_approval_needed
-                                        == CLASSICAL_APPROVAL_NONE
-                                    && c.state.security_alert == SECURITY_ALERT_NONE)))
-                            || (c.state.greeting_delivery == GREETING_DELIVERY_CONFIRMED
-                                && c.state.outbox.is_empty()
-                                && !c.session.needs_new_session()
-                                && confirmed_greeting_probe_eligible(&c.state, now_ms)
-                                && c.session.pending_initial_request().is_some()))
-                })
-                .map(|c| c.peer)
-                .collect()
-        };
+        let candidates = self.greeting_retry_candidates(vgen).await;
+        if !self.is_live(vgen) || candidates.is_empty() {
+            return Ok(false);
+        }
+        let mut results = futures_util::stream::iter(
+            candidates
+                .into_iter()
+                .map(|peer| async move { self.retry_pending_greeting_for_peer(vgen, peer).await }),
+        )
+        .buffer_unordered(GREETING_RETRY_CONCURRENCY);
         let mut retried_any = false;
         let mut first_err: Option<String> = None;
-        for peer in candidates {
+        while let Some(res) = results.next().await {
             if !self.is_live(vgen) {
                 return Ok(false);
             }
-            if self.queue.waits_for_sign_in(&peer) {
-                continue;
+            match res {
+                Ok(retried) => retried_any |= retried,
+                Err(e) => {
+                    first_err.get_or_insert(e);
+                }
             }
-            let peer_lock = self.queue.peer_flush_lock(&peer);
-            let peer_guard = peer_lock.lock().await;
-            if !self.is_live(vgen) {
-                return Ok(false);
-            }
-            if self.queue.waits_for_sign_in(&peer) {
-                continue;
-            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(retried_any),
+        }
+    }
+
+    async fn retry_pending_greeting_for_peer(
+        &self,
+        vgen: u64,
+        peer: PublicKey,
+    ) -> Result<bool, String> {
+        if !self.is_live(vgen) || self.queue.waits_for_sign_in(&peer) {
+            return Ok(false);
+        }
+        let peer_lock = self.queue.peer_flush_lock(&peer);
+        let peer_guard = peer_lock.lock().await;
+        if !self.is_live(vgen) || self.queue.waits_for_sign_in(&peer) {
+            return Ok(false);
+        }
+        let mut retried_any = false;
+        let mut first_err: Option<String> = None;
+        {
             enum GreetingRetryAction {
                 Skip,
                 ReclaimRetired,
@@ -1691,7 +1740,7 @@ impl<V: VaultStore> Engine<V> {
                     return Ok(false);
                 };
                 let Some(contact) = inner.contacts.iter().find(|c| c.peer == peer) else {
-                    continue;
+                    return Ok(false);
                 };
                 if contact.state.provisional
                     || contact.state.request
@@ -1774,7 +1823,7 @@ impl<V: VaultStore> Engine<V> {
                         GreetingRetryAction::Skip
                     } else {
                         if promoted_from_unsent {
-                            if let Err(e) = inner
+                            inner
                                 .with_contact_tx(&peer, async |inner| {
                                     if let Some(c) = inner.contact(&peer) {
                                         c.state.greeting_delivery = GREETING_DELIVERY_UNCERTAIN;
@@ -1784,11 +1833,7 @@ impl<V: VaultStore> Engine<V> {
                                     }
                                     inner.save(&[]).await.map_err(|e| describe(&e))
                                 })
-                                .await
-                            {
-                                first_err.get_or_insert(e);
-                                continue;
-                            }
+                                .await?;
                             if !self.is_live(vgen) {
                                 return Ok(false);
                             }
@@ -1822,7 +1867,7 @@ impl<V: VaultStore> Engine<V> {
                 audience,
                 clock,
             ) = match action {
-                GreetingRetryAction::Skip => continue,
+                GreetingRetryAction::Skip => return Ok(false),
                 GreetingRetryAction::ReclaimRetired => {
                     match self.ensure_session_for_outbox(vgen, &peer, true).await {
                         Ok(RekeyOutcome::Aborted) => return Ok(false),
@@ -1847,7 +1892,10 @@ impl<V: VaultStore> Engine<V> {
                     if self.is_live(vgen) {
                         self.kick_pending_deletes(true).await;
                     }
-                    continue;
+                    return match first_err {
+                        Some(e) => Err(e),
+                        None => Ok(retried_any),
+                    };
                 }
                 GreetingRetryAction::Send {
                     server,
@@ -1947,7 +1995,7 @@ impl<V: VaultStore> Engine<V> {
                 };
                 if !still_eligible {
                     self.queue.record_confirmed_probe_backoff(&peer);
-                    continue;
+                    return Ok(false);
                 }
             }
             let outgoing_is_pq = req.message.as_ref().is_some_and(|m| m.version >= 2);
@@ -2737,6 +2785,11 @@ impl<V: VaultStore> Engine<V> {
                 if !self.is_live(vgen) {
                     return Ok(Vec::new());
                 }
+                for (p, idx, rec) in &all_outbox_updates {
+                    if rec.is_none() {
+                        self.queue.notify_outbox_index_settled(p, *idx);
+                    }
+                }
 
                 // Durable commit succeeded: log evicted counts, update open chat UI & contact views.
                 for (peer, evicted_count) in peer_evicted_counts {
@@ -3429,6 +3482,11 @@ impl<V: VaultStore> Engine<V> {
         }
         if self.shutting_down.get() || crate::glue::lock_released() {
             return Ok((BTreeSet::new(), BTreeMap::new(), BTreeSet::new()));
+        }
+        for (p, idx, rec) in &all_outbox_updates {
+            if rec.is_none() {
+                self.queue.notify_outbox_index_settled(p, *idx);
+            }
         }
 
         for (peer, count) in skipped_counts {

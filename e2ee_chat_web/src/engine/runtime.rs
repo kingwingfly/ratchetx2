@@ -43,6 +43,12 @@ struct ActiveAttempt {
     abort: Rc<Cell<bool>>,
 }
 
+/// Borrowed relay credentials from a staged in-memory allocation (`(relay_id, key, token, expires)`).
+pub(super) type StagedAllocationInfo = ([u8; 16], Vec<u8>, Vec<u8>, u64);
+
+/// Waiters notified when `(peer, history_index)` leaves `outbox`.
+type OutboxIndexWaiters = HashMap<(PublicKey, u64), Vec<oneshot::Sender<()>>>;
+
 /// RAII guard holding single-flight ownership of `attempt_id` in [`UploadRegistry::active`].
 pub(super) struct ActiveAttemptGuard {
     registry: Rc<UploadRegistry>,
@@ -65,6 +71,18 @@ impl ActiveAttemptGuard {
 impl Drop for ActiveAttemptGuard {
     fn drop(&mut self) {
         self.registry.active.borrow_mut().remove(&self.attempt_id);
+    }
+}
+
+/// RAII guard reserving one durable cleanup slot in `pending_attachment_deletes` while an upload
+/// allocation (`StartUpload` -> `commit_upload_tx` / peerless cancel) is in flight (`R7-10`).
+pub(super) struct AllocationSlotGuard {
+    counter: Rc<Cell<usize>>,
+}
+
+impl Drop for AllocationSlotGuard {
+    fn drop(&mut self) {
+        self.counter.set(self.counter.get().saturating_sub(1));
     }
 }
 
@@ -118,6 +136,16 @@ pub(super) struct UploadRegistry {
     start_waiting_needed: Cell<bool>,
     /// Single-flight guard preventing overlapping `start_waiting_uploads` passes.
     start_waiting_running: Cell<bool>,
+    /// Attempts whose user cancellation was observed while live under `Engine::inner` (`R7-2`),
+    /// ref-counted so concurrent cancellation calls keep the latch armed while waiting on
+    /// `peer_flush_lock`, preventing an in-flight chunk worker from calling `forget_upload`.
+    cancelling_attempts: RefCell<HashMap<[u8; 16], usize>>,
+    /// Relay allocations whose post-`StartUpload` collision check failed transiently (`R7-9`),
+    /// retained in memory so retry re-checks collision on the same allocation without re-allocating.
+    staged_allocations: RefCell<HashMap<[u8; 16], (PublicKey, session::attachment::Upload)>>,
+    /// Number of in-flight `StartUpload` / pre-commit allocations currently holding a reserved
+    /// cleanup slot via [`AllocationSlotGuard`] (`R7-10`).
+    in_flight_allocations: Rc<Cell<usize>>,
 }
 
 impl UploadRegistry {
@@ -434,6 +462,91 @@ impl UploadRegistry {
         self.start_waiting_running.set(false);
     }
 
+    /// Atomically latch user cancellation for `attempt_id` and signal any running upload worker
+    /// to abort before `cancel_upload_attempt` releases `Engine::inner` to wait on `peer_flush_lock`.
+    pub(super) fn latch_cancel(&self, attempt_id: [u8; 16]) {
+        let mut map = self.cancelling_attempts.borrow_mut();
+        *map.entry(attempt_id).or_insert(0) += 1;
+        drop(map);
+        self.abort_attempt(&attempt_id);
+    }
+
+    pub(super) fn is_cancelling(&self, attempt_id: &[u8; 16]) -> bool {
+        self.cancelling_attempts
+            .borrow()
+            .get(attempt_id)
+            .copied()
+            .unwrap_or(0)
+            > 0
+    }
+
+    pub(super) fn clear_cancelling(&self, attempt_id: &[u8; 16]) {
+        let mut map = self.cancelling_attempts.borrow_mut();
+        if let Some(count) = map.get_mut(attempt_id) {
+            if *count <= 1 {
+                map.remove(attempt_id);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+
+    pub(super) fn put_staged_allocation(
+        &self,
+        attempt_id: [u8; 16],
+        peer: PublicKey,
+        upload: session::attachment::Upload,
+    ) {
+        self.staged_allocations
+            .borrow_mut()
+            .insert(attempt_id, (peer, upload));
+    }
+
+    pub(super) fn take_staged_allocation(
+        &self,
+        attempt_id: &[u8; 16],
+    ) -> Option<session::attachment::Upload> {
+        self.staged_allocations
+            .borrow_mut()
+            .remove(attempt_id)
+            .map(|(_, upload)| upload)
+    }
+
+    pub(super) fn staged_allocations_len(&self) -> usize {
+        self.staged_allocations.borrow().len()
+    }
+
+    pub(super) fn staged_allocations_for_peer(
+        &self,
+        peer: &PublicKey,
+    ) -> Vec<StagedAllocationInfo> {
+        self.staged_allocations
+            .borrow()
+            .values()
+            .filter(|(p, _)| p == peer)
+            .map(|(_, u)| {
+                (
+                    *u.id(),
+                    u.key().to_vec(),
+                    u.token().to_vec(),
+                    u.expires().unwrap_or_default(),
+                )
+            })
+            .collect()
+    }
+
+    pub(super) fn in_flight_allocations(&self) -> usize {
+        self.in_flight_allocations.get()
+    }
+
+    pub(super) fn reserve_allocation_slot(&self) -> AllocationSlotGuard {
+        self.in_flight_allocations
+            .set(self.in_flight_allocations.get().saturating_add(1));
+        AllocationSlotGuard {
+            counter: Rc::clone(&self.in_flight_allocations),
+        }
+    }
+
     /// Abort active uploads and clear all in-memory upload/preview handles for a deleted `peer`.
     pub(super) fn clear_peer(&self, peer: &PublicKey) {
         self.abort_peer(peer);
@@ -447,6 +560,9 @@ impl UploadRegistry {
         self.pending_terminations
             .borrow_mut()
             .retain(|_, (p, _, _)| p != peer);
+        self.staged_allocations
+            .borrow_mut()
+            .retain(|_, (p, _)| p != peer);
     }
 
     pub(super) fn clear_on_teardown(&self) {
@@ -466,6 +582,8 @@ impl UploadRegistry {
         self.start_waiting_backoff_until_ms.set(0);
         self.paused_for_sign_in.borrow_mut().clear();
         self.pending_terminations.borrow_mut().clear();
+        self.cancelling_attempts.borrow_mut().clear();
+        self.staged_allocations.borrow_mut().clear();
         self.restore_needed.set(false);
         self.waiting_uploads_wait_sign_in.set(false);
         self.start_waiting_needed.set(false);
@@ -854,9 +972,13 @@ pub(super) struct SendQueue {
     /// Single-flight guard + dirty flag for detached farewell draining (`say_farewells`) on wasm32.
     farewells_draining: Cell<bool>,
     farewells_dirty: Cell<bool>,
-    /// Single-flight guard + dirty flag for detached greeting retries (`retry_pending_greetings`) on wasm32.
-    greetings_draining: Cell<bool>,
-    greetings_dirty: Cell<bool>,
+    /// Per-peer single-flight guards + dirty flags for detached greeting retries on wasm32 (`R7-11`).
+    active_bg_greetings: RefCell<HashSet<PublicKey>>,
+    dirty_bg_greetings: RefCell<HashSet<PublicKey>>,
+    /// One-shot waiters notified immediately when `(peer, history_index)` leaves `outbox` (`R7-4`),
+    /// allowing upload workers waiting on a pointer push to start chunk uploads without waiting for
+    /// trailing messages held by an unrestricted flusher.
+    outbox_index_waiters: RefCell<OutboxIndexWaiters>,
 }
 
 impl SendQueue {
@@ -1054,25 +1176,72 @@ impl SendQueue {
     }
 
     #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
-    pub(super) fn try_begin_greetings_drain(&self) -> bool {
-        if self.greetings_draining.replace(true) {
-            self.greetings_dirty.set(true);
+    pub(super) fn try_begin_bg_greeting(&self, peer: PublicKey) -> bool {
+        if self.active_bg_greetings.borrow().contains(&peer) {
+            self.dirty_bg_greetings.borrow_mut().insert(peer);
             false
         } else {
-            self.greetings_dirty.set(false);
+            self.active_bg_greetings.borrow_mut().insert(peer);
+            self.dirty_bg_greetings.borrow_mut().remove(&peer);
             true
         }
     }
 
     #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
-    pub(super) fn take_greetings_dirty(&self) -> bool {
-        self.greetings_dirty.replace(false)
+    pub(super) fn take_bg_greeting_dirty(&self, peer: &PublicKey) -> bool {
+        self.dirty_bg_greetings.borrow_mut().remove(peer)
     }
 
     #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
-    pub(super) fn end_greetings_drain(&self) {
-        self.greetings_draining.set(false);
-        self.greetings_dirty.set(false);
+    pub(super) fn end_bg_greeting(&self, peer: &PublicKey) {
+        self.active_bg_greetings.borrow_mut().remove(peer);
+        self.dirty_bg_greetings.borrow_mut().remove(peer);
+    }
+
+    /// Register a one-shot waiter woken immediately when `(peer, index)` leaves `outbox` (`R7-4`).
+    pub(super) fn wait_outbox_index_settled(
+        &self,
+        peer: PublicKey,
+        index: u64,
+    ) -> oneshot::Receiver<()> {
+        let (tx, rx) = oneshot::channel();
+        let mut map = self.outbox_index_waiters.borrow_mut();
+        let waiters = map.entry((peer, index)).or_default();
+        waiters.retain(|sender| !sender.is_canceled());
+        waiters.push(tx);
+        rx
+    }
+
+    /// Wake all uploaders waiting for `(peer, index)` to leave `outbox` (`R7-4`).
+    pub(super) fn notify_outbox_index_settled(&self, peer: &PublicKey, index: u64) {
+        if let Some(waiters) = self
+            .outbox_index_waiters
+            .borrow_mut()
+            .remove(&(*peer, index))
+        {
+            for tx in waiters {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    /// Wake all outbox-index waiters for a deleted or reset `peer`.
+    pub(super) fn notify_all_outbox_indices_for_peer(&self, peer: &PublicKey) {
+        let keys: Vec<(PublicKey, u64)> = self
+            .outbox_index_waiters
+            .borrow()
+            .keys()
+            .copied()
+            .filter(|(p, _)| p == peer)
+            .collect();
+        let mut map = self.outbox_index_waiters.borrow_mut();
+        for key in keys {
+            if let Some(waiters) = map.remove(&key) {
+                for tx in waiters {
+                    let _ = tx.send(());
+                }
+            }
+        }
     }
 
     pub(super) fn clear_on_teardown(&self) {
@@ -1086,8 +1255,9 @@ impl SendQueue {
         self.dirty_bg_flushes.borrow_mut().clear();
         self.farewells_draining.set(false);
         self.farewells_dirty.set(false);
-        self.greetings_draining.set(false);
-        self.greetings_dirty.set(false);
+        self.active_bg_greetings.borrow_mut().clear();
+        self.dirty_bg_greetings.borrow_mut().clear();
+        self.outbox_index_waiters.borrow_mut().clear();
     }
 
     #[cfg(test)]

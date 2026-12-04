@@ -348,10 +348,13 @@ impl<V: VaultStore> Engine<V> {
                                     .remove_preview_files_for_relay_id(&peer, &relay_id);
                                 self.media.remove_attachment_chunks(&peer, &relay_id);
                             }
-                            for (_, removed_idx, _) in &outbox_updates {
+                            for (_, removed_idx, rec) in &outbox_updates {
                                 self.ui.held.update(|held| {
                                     held.remove(&(peer, *removed_idx));
                                 });
+                                if rec.is_none() {
+                                    self.queue.notify_outbox_index_settled(&peer, *removed_idx);
+                                }
                             }
                             if !history_updates.is_empty() {
                                 for (_, idx, entry) in &history_updates {
@@ -985,6 +988,11 @@ impl<V: VaultStore> Engine<V> {
                 held.remove(&(*peer, *idx));
             });
         }
+        for (peer, idx, rec) in &outbox_updates {
+            if rec.is_none() {
+                self.queue.notify_outbox_index_settled(peer, *idx);
+            }
+        }
         if sibling_checkpoint_matched {
             self.uploads.abort_relay_id(&relay_id);
             self.uploads.set_restore_needed(true);
@@ -1266,6 +1274,11 @@ impl<V: VaultStore> Engine<V> {
             });
         }
         if !outbox_updates.is_empty() {
+            for (p, idx, rec) in &outbox_updates {
+                if rec.is_none() {
+                    self.queue.notify_outbox_index_settled(p, *idx);
+                }
+            }
             self.queue.clear_peer_sign_in_wait(peer);
             self.wake();
         }
@@ -1278,7 +1291,7 @@ impl<V: VaultStore> Engine<V> {
     /// peer identity remains persisted after `Vault::forget(peer)`.
     pub(in crate::engine) async fn stage_peerless_deletes_for_chat_delete(
         &self,
-        inner: &Inner<V>,
+        inner: &mut Inner<V>,
         peer: &PublicKey,
         live_conv_gen: Option<u64>,
         outbox: &[crate::vault::Outgoing],
@@ -1298,7 +1311,7 @@ impl<V: VaultStore> Engine<V> {
             let any_dispatched_or_relayed = outbox.iter().any(|o| {
                 o.attachment_id == cp.relay_id
                     && (o.dispatched
-                        || o.previously_announced
+                        || o.protects_completed_blob()
                         || inner
                             .in_flight_push
                             .get(peer)
@@ -1323,7 +1336,7 @@ impl<V: VaultStore> Engine<V> {
                 && outbox.iter().any(|o| {
                     o.history_index == cp.history_index
                         && !o.dispatched
-                        && !o.previously_announced
+                        && !o.protects_completed_blob()
                         && o.attachment_id == cp.relay_id
                 }) {
                 OutboxLink::Undispatched
@@ -1406,11 +1419,12 @@ impl<V: VaultStore> Engine<V> {
 
         // 3. Also stage peerless unconditional deletes for already-completed uploads whose
         //    `PendingUpload` / `UploadCheckpoint` was already retired while `Outgoing` stayed
-        //    never-dispatched (`!o.dispatched && !o.previously_announced && !o.awaits_upload &&
-        //    !o.non_attachment`, and NOT a requeued resend of an already-sent attachment).
+        //    never-dispatched (`!o.dispatched && !o.protects_completed_blob() && !o.awaits_upload
+        //    && !o.non_attachment`, and NOT a requeued resend of a sent/possibly-announced
+        //    attachment).
         for o in outbox {
             if o.dispatched
-                || o.previously_announced
+                || o.protects_completed_blob()
                 || o.awaits_upload
                 || o.non_attachment
                 || o.attachment_id.len() != 16
@@ -1420,7 +1434,7 @@ impl<V: VaultStore> Engine<V> {
             let any_dispatched_or_relayed = outbox.iter().any(|other| {
                 other.attachment_id == o.attachment_id
                     && (other.dispatched
-                        || other.previously_announced
+                        || other.protects_completed_blob()
                         || inner
                             .in_flight_push
                             .get(peer)
@@ -1497,6 +1511,42 @@ impl<V: VaultStore> Engine<V> {
                     HARD_MAX_PENDING_ATTACHMENT_DELETES,
                 )
             {
+                return Err(
+                    "too many pending attachment deletions; reconnect to sync and retry.".into(),
+                );
+            }
+        }
+
+        // 4. Also stage peerless deletes for any in-memory `staged_allocations` held for this peer
+        //    from a transient post-`StartUpload` collision check (`R7-9`), unless colliding/expired.
+        for (relay_id, key, upload_token, expires) in self.uploads.staged_allocations_for_peer(peer)
+        {
+            if expires > 0 && expires <= server_now {
+                continue;
+            }
+            let collides = self.uploads.is_delete_in_flight(&relay_id)
+                || inner
+                    .has_relay_upload_id_collision(&relay_id)
+                    .await
+                    .unwrap_or(true);
+            if collides {
+                continue;
+            }
+            if !enqueue_pending_delete(
+                staged_deletes,
+                PendingAttachmentDelete {
+                    id: relay_id.to_vec(),
+                    key,
+                    peer: Vec::new(),
+                    conversation_gen: 0,
+                    history_index: None,
+                    upload_token,
+                    only_if_incomplete: false,
+                    expires,
+                },
+                server_now,
+                HARD_MAX_PENDING_ATTACHMENT_DELETES,
+            ) {
                 return Err(
                     "too many pending attachment deletions; reconnect to sync and retry.".into(),
                 );
