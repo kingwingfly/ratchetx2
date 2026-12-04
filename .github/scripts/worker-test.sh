@@ -21,6 +21,14 @@ cd "$REPO_ROOT/e2ee_chat_worker"
 
 # 1. Production build check (never includes `--features conformance`).
 run worker-build --release
+if diagnostic=$(cargo check --offline --locked --release --target wasm32-unknown-unknown --features conformance 2>&1); then
+    echo 'Release build unexpectedly accepted the conformance feature' >&2
+    exit 1
+fi
+if ! grep -Fxq 'error: e2ee_chat_worker feature `conformance` must never be enabled in release builds' <<<"$diagnostic"; then
+    printf '%s\n' "$diagnostic" >&2
+    exit 1
+fi
 
 # 2. Tier 2 real `workerd` integration & storage conformance suite.
 run worker-build --dev --features conformance

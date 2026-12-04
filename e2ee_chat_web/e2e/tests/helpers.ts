@@ -12,6 +12,52 @@ export function fixturePath(name: string): string {
   return path.join(FIXTURES_DIR, name);
 }
 
+/** Read varint and length-delimited fields from unary Connect test traffic. */
+export function protoFields(input: Buffer) {
+  let offset = 0;
+  const integers = new Map<number, number>();
+  const blobs = new Map<number, Buffer[]>();
+  function varint(): number {
+    let value = 0;
+    for (let shift = 0; shift < 56 && offset < input.length; shift += 7) {
+      const byte = input[offset++];
+      value += (byte & 0x7f) * 2 ** shift;
+      if (byte < 0x80 && Number.isSafeInteger(value)) return value;
+    }
+    throw new Error('Invalid or oversized protobuf integer');
+  }
+  while (offset < input.length) {
+    const tag = varint();
+    const field = Math.floor(tag / 8);
+    if (field === 0) throw new Error('Invalid protobuf field zero');
+    switch (tag % 8) {
+      case 0:
+        integers.set(field, varint());
+        break;
+      case 2: {
+        const length = varint();
+        if (length > input.length - offset) throw new Error('Truncated protobuf bytes');
+        const values = blobs.get(field) ?? [];
+        values.push(input.subarray(offset, offset + length));
+        blobs.set(field, values);
+        offset += length;
+        break;
+      }
+      default:
+        throw new Error(`Unexpected wire type for field ${field}`);
+    }
+  }
+  return {
+    uint: (field: number) => integers.get(field) ?? 0,
+    bytes(field: number): Buffer {
+      const values = blobs.get(field);
+      if (values?.length !== 1) throw new Error(`Expected one bytes field ${field}`);
+      return values[0];
+    },
+    allBytes: (field: number) => blobs.get(field) ?? [],
+  };
+}
+
 /**
  * Create a fresh vault on the current page and wait until it is unlocked.
  * If `signIn` is true (default), also completes server sign-in so prekeys publish cleanly.
@@ -65,15 +111,16 @@ export async function ensureSignedIn(
   const signInHeading = dialog.getByRole('heading', { name: 'Sign in to this server' });
   await expect(signInHeading).toBeVisible();
   await dialog.locator('#server-password').fill(password);
-  await dialog.getByRole('button', { name: 'Sign in', exact: true }).click();
+  const [publish] = await Promise.all([
+    page.waitForResponse((r) => r.url().endsWith('/PublishV3') && r.ok()),
+    dialog.getByRole('button', { name: 'Sign in', exact: true }).click(),
+  ]);
   await expect(signInHeading).toBeHidden();
-
-  // Wait for the post-sign-in `PublishV3` (or scheduled cert renewal publish) to commit on the
-  // Worker DO (not merely `button.sync`'s `synced` label, which can already be set by the
-  // pre-sign-in 403 sync round).
-  await expect(page.locator('.activity')).toContainText(
-    /published .*prekeys|rotated operational signing key/i,
-  );
+  // A replay of the durable Genesis mutation also completes sign-in. Match its receipt
+  // so the next browser can claim the bundle as soon as publication has committed.
+  const id = protoFields(publish.request().postDataBuffer()!).bytes(12);
+  expect(id).toHaveLength(16);
+  expect(protoFields(await publish.body()).bytes(8)).toEqual(id);
 }
 
 /** Lock the vault via the sidebar Lock button and wait for the Unlock screen. */
@@ -108,7 +155,10 @@ export async function readIdentityInfo(
   const inviteLink = (await keyBoxes.nth(2).textContent())?.trim() ?? '';
   expect(key, '64-byte root_pk must be 86-char unpadded base64url').toMatch(/^[A-Za-z0-9_-]{86}$/);
   expect(accountId, '32-byte AccountId must be 64-char lowercase hex').toMatch(/^[0-9a-f]{64}$/);
-  expect(inviteLink).toContain(`#chat=${key}`);
+  const decoded = Buffer.from(key, 'base64url');
+  expect(decoded).toHaveLength(64);
+  expect(decoded.toString('base64url')).toBe(key);
+  expect(new URL(inviteLink).hash.split('&')[0]).toBe(`#chat=${key}`);
   await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
   await expect(dialog).not.toHaveAttribute('open', '');
   return { key, accountId, inviteLink };
@@ -127,6 +177,26 @@ export async function triggerSync(page: Page): Promise<void> {
   await page.locator('button.sync').click();
 }
 
+/** Submit an initial and return the body and the relay's delivery stamp. */
+export async function startChatRequest(page: Page, peerKey: string, peerName: string) {
+  await page.locator('.sidebar').getByRole('button', { name: 'New chat' }).click();
+  const dialog = page.locator('dialog.modal');
+  await expect(dialog.getByRole('heading', { name: 'New chat' })).toBeVisible();
+  await dialog.locator('#peer-key').fill(peerKey);
+  await dialog.locator('#peer-name').fill(peerName);
+  const [response] = await Promise.all([
+    page.waitForResponse('**/handshake.v3.HandshakeService/SendInitialV3'),
+    dialog.getByRole('button', { name: 'Start', exact: true }).click(),
+  ]);
+  expect(response.ok()).toBe(true);
+  const body = protoFields(response.request().postDataBuffer()!).bytes(2);
+  expect(protoFields(body).uint(3)).toBe(3);
+  const stamp = protoFields(await response.body());
+  expect(stamp.uint(1)).toBeGreaterThan(0);
+  expect(stamp.uint(2)).toBeGreaterThan(0);
+  return { body, id: stamp.uint(1), enqueuedAt: stamp.uint(2) };
+}
+
 /**
  * Establish a verified, accepted E2E-encrypted chat between `alicePage` and `bobPage`.
  * Alice initiates using Bob's invitation link; Bob accepts the incoming request.
@@ -142,13 +212,7 @@ export async function establishChat(
 
   const bobIdentity = await readIdentityInfo(bobPage);
 
-  // Alice starts a chat with Bob via New Chat dialog using Bob's identity key.
-  await alicePage.locator('.sidebar').getByRole('button', { name: 'New chat' }).click();
-  const aliceDialog = alicePage.locator('dialog.modal');
-  await expect(aliceDialog.getByRole('heading', { name: 'New chat' })).toBeVisible();
-  await aliceDialog.locator('#peer-key').fill(bobIdentity.key);
-  await aliceDialog.locator('#peer-name').fill(bobName);
-  await aliceDialog.getByRole('button', { name: 'Start', exact: true }).click();
+  await startChatRequest(alicePage, bobIdentity.key, bobName);
 
   await expect(alicePage.locator('.pane')).toBeVisible();
   await expect(alicePage.locator('.pane-title strong')).toHaveText(bobName);

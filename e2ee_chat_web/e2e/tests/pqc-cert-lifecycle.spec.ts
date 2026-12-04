@@ -6,6 +6,7 @@ import {
   establishChat,
   lockVault,
   openSettings,
+  protoFields,
   readIdentityInfo,
   sendTextMessage,
   triggerSync,
@@ -22,65 +23,16 @@ async function fetchRelayManifestMeta(
   page: Page,
   accountIdHex: string,
 ): Promise<{ certSeq: number; revokedBeforeSeq: number }> {
-  return page.evaluate(async (hexId) => {
-    const accountId = new Uint8Array(hexId.length / 2);
-    for (let i = 0; i < accountId.length; i++) {
-      accountId[i] = parseInt(hexId.slice(i * 2, i * 2 + 2), 16);
-    }
-    // GetManifestV3Request { bytes account_id = 1; } -> tag 0x0a, len 32, bytes[32]
-    const reqBody = new Uint8Array(2 + accountId.length);
-    reqBody[0] = 0x0a;
-    reqBody[1] = accountId.length;
-    reqBody.set(accountId, 2);
-
-    const res = await fetch('/handshake.v3.HandshakeService/GetManifestV3', {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/proto',
-        'connect-protocol-version': '1',
-      },
-      body: reqBody,
-    });
-    if (!res.ok) {
-      throw new Error(`GetManifestV3 failed with status ${res.status}: ${await res.text()}`);
-    }
-    const buf = new Uint8Array(await res.arrayBuffer());
-    let pos = 0;
-    const readVarint = (): bigint => {
-      let result = 0n;
-      let shift = 0n;
-      while (pos < buf.length) {
-        const b = buf[pos++];
-        result |= BigInt(b & 0x7f) << shift;
-        if ((b & 0x80) === 0) return result;
-        shift += 7n;
-      }
-      throw new Error('truncated varint in GetManifestV3Response');
-    };
-
-    let certSeq = 0;
-    let revokedBeforeSeq = 0;
-    while (pos < buf.length) {
-      const tag = Number(readVarint());
-      const field = tag >>> 3;
-      const wire = tag & 0x7;
-      if (wire === 0) {
-        const val = Number(readVarint());
-        if (field === 2) certSeq = val;
-        if (field === 3) revokedBeforeSeq = val;
-      } else if (wire === 2) {
-        const len = Number(readVarint());
-        pos += len;
-      } else if (wire === 1) {
-        pos += 8;
-      } else if (wire === 5) {
-        pos += 4;
-      } else {
-        throw new Error(`unexpected wire type ${wire}`);
-      }
-    }
-    return { certSeq, revokedBeforeSeq };
-  }, accountIdHex);
+  const accountId = Buffer.from(accountIdHex, 'hex');
+  const path = '/handshake.v3.HandshakeService/GetManifestV3';
+  const origin = new URL(page.url()).origin;
+  const response = await page.request.post(new URL(path, origin).href, {
+    headers: { origin, 'content-type': 'application/proto', 'connect-protocol-version': '1' },
+    data: Buffer.concat([Buffer.from([0x0a, accountId.length]), accountId]),
+  });
+  expect(response.ok()).toBe(true);
+  const fields = protoFields(await response.body());
+  return { certSeq: fields.uint(2), revokedBeforeSeq: fields.uint(3) };
 }
 
 test.describe('Pure-PQC v3 identity, invites, and operational cert lifecycle', () => {
@@ -373,7 +325,22 @@ test.describe('Pure-PQC v3 identity, invites, and operational cert lifecycle', (
 
       // 2nd click executes compromise revocation via `slh_signer` and publishes Cert #2 with
       // `compromise_revoke = true`.
-      await confirmRevokeBtn.click();
+      const [ownerRead, publish] = await Promise.all([
+        alicePage.waitForResponse('**/handshake.v3.HandshakeService/GetOwnStateV3'),
+        alicePage.waitForResponse('**/handshake.v3.HandshakeService/PublishV3'),
+        confirmRevokeBtn.click(),
+      ]);
+      expect(ownerRead.ok()).toBe(true);
+      expect(protoFields(ownerRead.request().postDataBuffer()!).uint(3)).toBe(1);
+      expect(publish.ok()).toBe(true);
+      const mutation = protoFields(publish.request().postDataBuffer()!);
+      expect(mutation.uint(3)).toBe(2);
+      expect(mutation.uint(9)).toBe(1);
+      expect(mutation.bytes(12)).toHaveLength(16);
+      const base = protoFields(mutation.bytes(13));
+      expect(base.uint(1)).toBe(1);
+      expect(base.uint(2)).toBeGreaterThan(0);
+      expect(protoFields(await publish.body()).bytes(8)).toEqual(mutation.bytes(12));
       await expect(settingsDialog).toContainText('Active certificate #2 (ML-DSA-87)');
       await expect(settingsDialog).toContainText('Cert #2');
       await expect.poll(() => slhSignerLoads).toBeGreaterThanOrEqual(1);
@@ -388,7 +355,11 @@ test.describe('Pure-PQC v3 identity, invites, and operational cert lifecycle', (
       // GetManifestV3 (revoked_before_seq == 2), and REJECTS the revoked initial!
       await unlockVault(davePage, TEST_PASSPHRASE);
       await triggerSync(davePage);
-      await expect(davePage.locator('.activity')).toContainText(/rejected initial message/i);
+      const aliceShort = `${aliceIdentity.accountId.slice(0, 4)} ${aliceIdentity.accountId.slice(4, 8)}`;
+      const rejection = davePage.locator('.activity li').filter({
+        hasText: `rejected initial message from ${aliceShort}:`,
+      });
+      await expect(rejection.first()).toContainText('delegation certificate revoked');
       await expect(davePage.locator('.chat-item')).toHaveCount(0);
 
       // Fresh chat started by Alice under Cert #2 with Eve succeeds cleanly!
@@ -432,26 +403,29 @@ test.describe('Pure-PQC v3 identity, invites, and operational cert lifecycle', (
     bobPage.on('pageerror', (err) => pageErrors.push(`bob: ${err.message}`));
 
     try {
-      // Part A: Mocked-clock day-50 automatic renewal (`Cert #1 -> Cert #2`).
-      // Start browser clock 55 days in the past so Cert #1 is minted with `issued_at = now - 55d`
-      // and `expires_at = now + 35d`.
-      const pastStart = Date.now() - 55 * DAY_MS;
-      await alicePage.clock.install({ time: pastStart });
-
-      // Keep the pre-sign-in 403 `PublishV3` response's `Date` aligned with `pastStart` while the
-      // browser clock is mocked 55 days in the past.
-      const pastDateHeader = new Date(pastStart).toUTCString();
-      const alignPastDate = async (route: import('@playwright/test').Route) => {
-        const resp = await route.fetch();
-        const headers = { ...resp.headers(), date: pastDateHeader };
-        await route.fulfill({ response: resp, headers });
+      // A socket hint could open a second receive loop while the expiry test holds new polls.
+      await alicePage.routeWebSocket('**/notifications*', (ws) => ws.close());
+      // Mint cert 1 in the past. Once the KDF starts, the certificate is signed. Move to
+      // just before renewal so the real relay accepts the Genesis request and its timestamp.
+      const renewalAt = Date.now() - 30_000;
+      const beforeRenewal = renewalAt - 60_000;
+      await alicePage.clock.setFixedTime(renewalAt - 50 * DAY_MS);
+      await alicePage.route('**/assets/vault_kdf-*_loader.js', async (route) => {
+        await alicePage.clock.setFixedTime(beforeRenewal);
+        await route.continue();
+      }, { times: 1 });
+      const rpcPath = /\/(?:handshake|mailbox)\.v3\.[^/]+\/[^/]+$/;
+      const alignRelayDate = async (route: import('@playwright/test').Route) => {
+        const response = await route.fetch();
+        const headers = { ...response.headers(), date: new Date(beforeRenewal).toUTCString() };
+        await route.fulfill({ response, headers });
       };
-      await alicePage.route('**/handshake.v3.HandshakeService/PublishV3', alignPastDate);
-
-      await createVault(alicePage, 'AliceClock', TEST_PASSPHRASE, { signIn: false });
+      await alicePage.route(rpcPath, alignRelayDate);
+      await createVault(alicePage, 'AliceClock');
       const aliceIdentity = await readIdentityInfo(alicePage);
+      expect(await fetchRelayManifestMeta(alicePage, aliceIdentity.accountId))
+        .toEqual({ certSeq: 1, revokedBeforeSeq: 0 });
 
-      // Confirm Cert #1 is active at Day 0 (`pastStart`) and capture its displayed expiry date.
       let settingsDialog = await openSettings(alicePage);
       await expect(settingsDialog).toContainText('Active certificate #1 (ML-DSA-87)');
       const cert1ExpiryText =
@@ -465,11 +439,9 @@ test.describe('Pure-PQC v3 identity, invites, and operational cert lifecycle', (
       await settingsDialog.getByRole('button', { name: 'Close', exact: true }).click();
       await expect(settingsDialog).not.toHaveAttribute('open', '');
 
-      await alicePage.unroute('**/handshake.v3.HandshakeService/PublishV3', alignPastDate);
-
-      // Lock vault, then advance mocked clock by +55 days back to real wall time (matching the
-      // live `wrangler dev` Worker clock with zero drift, making Cert #1 55 days old >= 50 days).
       await lockVault(alicePage);
+      await alicePage.unroute(rpcPath, alignRelayDate);
+      // Reopen after day 50 with the relay's actual clock and the committed cert-1 base.
       await alicePage.clock.setSystemTime(Date.now());
 
       let day50SlhLoads = 0;
@@ -521,46 +493,71 @@ test.describe('Pure-PQC v3 identity, invites, and operational cert lifecycle', (
       await bobPage.getByRole('button', { name: /accept or delete/i }).click();
       const bobDialog = bobPage.locator('dialog.modal');
       await bobDialog.getByRole('button', { name: 'Accept', exact: true }).click();
+      await triggerSync(alicePage);
       await expect(alicePage.locator('.banner.awaiting-acceptance')).toBeHidden();
 
-      // Inject a single real Connect `ErrorKind::CertExpired` response on `FetchSignedV3`
-      // (`handshake.v3.ErrorDetail { reason = ERROR_REASON_CERT_EXPIRED (1) }` -> base64 `"CAE"`).
-      let injectedCertExpired = false;
-      const injectCertExpiredOnce = async (route: import('@playwright/test').Route) => {
-        if (!injectedCertExpired) {
-          injectedCertExpired = true;
-          await route.fulfill({
-            status: 401,
-            headers: {
-              'content-type': 'application/json',
-              date: new Date().toUTCString(),
-            },
-            body: JSON.stringify({
-              code: 'unauthenticated',
-              message: 'operational delegation certificate expired',
-              details: [{ type: 'handshake.v3.ErrorDetail', value: 'CAE' }],
-            }),
-          });
+      const fetchPath = '**/mailbox.v3.MailboxService/FetchSignedV3';
+      const listPath = '**/handshake.v3.HandshakeService/ListInitialMessagesV3';
+      let armed = false;
+      let failed = false;
+      let resumePolling!: () => void;
+      const pollingGate = new Promise<void>((resolve) => { resumePolling = resolve; });
+      // Every HTTP sync visits ListInitialMessagesV3 before FetchSignedV3. Hold fresh
+      // rounds after the injected failure so only the in-progress receive can retry.
+      await alicePage.route(listPath, async (route) => {
+        if (failed) await pollingGate;
+        await route.continue();
+      });
+      await alicePage.route(fetchPath, async (route) => {
+        if (!armed || failed) {
+          await route.continue();
           return;
         }
-        await route.continue();
-      };
-      await alicePage.route('**/mailbox.v3.MailboxService/FetchSignedV3', injectCertExpiredOnce);
+        failed = true;
+        await route.fulfill({
+          status: 401,
+          contentType: 'application/json',
+          headers: { date: new Date().toUTCString() },
+          body: JSON.stringify({
+            code: 'unauthenticated',
+            message: 'operational delegation certificate expired',
+            details: [{ type: 'handshake.v3.ErrorDetail', value: 'CAE' }],
+          }),
+        });
+      });
 
-      // Trigger sync: Alice receives `CertExpired`, drops `mailbox_lock`, rotates Cert #2 -> #3
-      // via off-thread `slh_signer` against the live Worker DO, and retries `FetchSignedV3`!
       const slhBeforeExpired = day50SlhLoads;
-      await triggerSync(alicePage);
-      await expect.poll(() => injectedCertExpired).toBe(true);
-      await expect
-        .poll(() => fetchRelayManifestMeta(alicePage, aliceIdentity.accountId))
-        .toEqual({ certSeq: 3, revokedBeforeSeq: 0 });
+      try {
+        armed = true;
+        const [rejected, retried] = await Promise.all([
+          alicePage.waitForResponse((r) => r.url().endsWith('/FetchSignedV3') && r.status() === 401),
+          alicePage.waitForResponse((r) =>
+            r.url().endsWith('/FetchSignedV3') && r.ok()
+            && protoFields(r.request().postDataBuffer()!).uint(3) === 3),
+          triggerSync(alicePage),
+        ]);
+        expect((await rejected.json()).details).toEqual([{ type: 'handshake.v3.ErrorDetail', value: 'CAE' }]);
+        expect(await retried.finished()).toBeNull();
+        expect(retried.status()).toBe(200);
+        const before = protoFields(rejected.request().postDataBuffer()!);
+        const after = protoFields(retried.request().postDataBuffer()!);
+        expect(before.uint(3)).toBe(2);
+        expect(after.uint(3)).toBe(3);
+        expect(before.bytes(2).toString('hex')).toBe(aliceIdentity.accountId);
+        // Audience, recipient, cursor, count, byte budget, and piggyback ACK define the fetch.
+        expect(after.bytes(1)).toEqual(before.bytes(1));
+        expect(after.bytes(2)).toEqual(before.bytes(2));
+        for (const field of [5, 6, 7, 8]) expect(after.uint(field)).toBe(before.uint(field));
+        expect(after.bytes(9)).toHaveLength(4627);
+        expect(after.bytes(9).equals(before.bytes(9))).toBe(false);
+      } finally {
+        resumePolling();
+        await alicePage.unroute(listPath);
+        await alicePage.unroute(fetchPath);
+      }
+      relayMeta = await fetchRelayManifestMeta(alicePage, aliceIdentity.accountId);
+      expect(relayMeta).toEqual({ certSeq: 3, revokedBeforeSeq: 0 });
       expect(day50SlhLoads).toBeGreaterThan(slhBeforeExpired);
-
-      await alicePage.unroute(
-        '**/mailbox.v3.MailboxService/FetchSignedV3',
-        injectCertExpiredOnce,
-      );
 
       settingsDialog = await openSettings(alicePage);
       await expect(settingsDialog).toContainText('Active certificate #3 (ML-DSA-87)');
@@ -568,7 +565,11 @@ test.describe('Pure-PQC v3 identity, invites, and operational cert lifecycle', (
 
       // Bidirectional messaging with Bob works seamlessly after reactive `CertExpired` recovery!
       const afterRecoveryBob = 'Bob message received after Alice recovered CertExpired!';
-      await sendTextMessage(bobPage, afterRecoveryBob);
+      await Promise.all([
+        bobPage.waitForResponse((r) => r.url().endsWith('/PushV3') && r.ok()),
+        sendTextMessage(bobPage, afterRecoveryBob),
+      ]);
+      await triggerSync(alicePage);
       await expect(
         alicePage.locator('.messages .bubble', { hasText: afterRecoveryBob }),
       ).toBeVisible();

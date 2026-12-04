@@ -10,6 +10,9 @@
 //! - ALL `SLH-DSA-SHA2-256f`, `ML-DSA-87`, and `HMAC-SHA512` cryptographic verification runs
 //!   inside `IdentityV3` DO (Workers Paid plan 30 s DO CPU budget).
 
+#[cfg(all(feature = "conformance", not(debug_assertions)))]
+compile_error!("e2ee_chat_worker feature `conformance` must never be enabled in release builds");
+
 mod auth;
 #[cfg(feature = "conformance")]
 mod conformance_pqc;

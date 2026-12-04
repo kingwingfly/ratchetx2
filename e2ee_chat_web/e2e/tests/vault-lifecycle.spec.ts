@@ -76,7 +76,23 @@ test.describe('vault lifecycle', () => {
   test('first-boot create, opaque IDB keys, lock, wrong passphrase rejection, and unlock', async ({
     page,
   }) => {
+    // Observe operation names at the main-thread boundary without retaining any key bytes.
+    await page.addInitScript(() => {
+      const ops: string[] = [];
+      Object.defineProperty(window, 'signerOperations', { value: ops });
+      Worker.prototype.postMessage = new Proxy(Worker.prototype.postMessage, {
+        apply(post, worker, args) {
+          const frame = args[0];
+          if (Array.isArray(frame) && typeof frame[1] === 'string' && frame[1].startsWith('slh_')) {
+            ops.push(frame[1]);
+          }
+          return Reflect.apply(post, worker, args);
+        },
+      });
+    });
+    const signerOperations = () => page.evaluate(() => Reflect.get(window, 'signerOperations') as string[]);
     await createVault(page, 'Alice', TEST_PASSPHRASE, { signIn: false });
+    expect(await signerOperations()).toEqual(['slh_keygen', 'slh_validate_root', 'slh_sign_cert']);
 
     const anchor = await page.evaluate((key) => localStorage.getItem(key), ROLLBACK_ANCHOR_KEY);
     expect(anchor).toMatch(/^v4:\d+:[0-9a-f]{32}$/);
@@ -92,7 +108,9 @@ test.describe('vault lifecycle', () => {
     await expect(dialog.locator('.error')).toBeVisible();
     await expect(dialog.getByRole('heading', { name: 'Unlock your vault' })).toBeVisible();
 
+    expect(await signerOperations()).toEqual([]);
     await unlockVault(page, TEST_PASSPHRASE);
+    expect(await signerOperations()).toEqual(['slh_validate_root']);
     await expect(page.locator('.sidebar-foot .whoami strong')).toHaveText('Alice');
   });
 

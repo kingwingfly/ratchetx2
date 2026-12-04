@@ -3,9 +3,13 @@ import {
   createVault,
   establishChat,
   fixturePath,
+  lockVault,
+  protoFields,
   readIdentityInfo,
   sendFiles,
   sendTextMessage,
+  startChatRequest,
+  unlockVault,
 } from './helpers.ts';
 
 test.describe('chat handshake, encrypted exchange, and compiled preview workers', () => {
@@ -240,6 +244,73 @@ test.describe('chat handshake, encrypted exchange, and compiled preview workers'
     } finally {
       await aliceCtx.close();
       await bobCtx.close();
+    }
+  });
+
+  test('reopening IndexedDB between two initial verifications retains the first greeting exactly once', async ({
+    browser,
+  }) => {
+    const contexts = await Promise.all([browser.newContext(), browser.newContext(), browser.newContext()]);
+    const [recipient, first, second] = await Promise.all(contexts.map((ctx) => ctx.newPage()));
+    let releaseManifest!: () => void;
+    const manifestGate = new Promise<void>((resolve) => { releaseManifest = resolve; });
+    try {
+      await recipient.routeWebSocket('**/notifications*', (ws) => ws.close());
+      await createVault(recipient, 'Inbox recipient');
+      const { key } = await readIdentityInfo(recipient);
+      await lockVault(recipient);
+      await createVault(first, 'First greeting');
+      await createVault(second, 'Second greeting');
+      const secondIdentity = await readIdentityInfo(second);
+      const sent = [
+        await startChatRequest(first, key, 'Inbox recipient'),
+        await startChatRequest(second, key, 'Inbox recipient'),
+      ];
+
+      let blocked = false;
+      await recipient.route('**/handshake.v3.HandshakeService/GetManifestV3', async (route) => {
+        const request = protoFields(route.request().postDataBuffer()!);
+        if (request.bytes(1).toString('hex') === secondIdentity.accountId) {
+          blocked = true;
+          await manifestGate;
+          // Lock reloads the document that issued the first blocked request.
+          await route.continue().catch(() => {});
+        } else {
+          await route.continue();
+        }
+      });
+      const [list] = await Promise.all([
+        recipient.waitForResponse(async (r) => r.url().endsWith('/ListInitialMessagesV3')
+          && r.ok() && protoFields(await r.body()).allBytes(1).length === 2),
+        unlockVault(recipient),
+      ]);
+      const listed = protoFields(await list.body()).allBytes(1);
+      for (const [index, wire] of listed.entries()) {
+        const delivery = protoFields(wire);
+        expect(delivery.uint(1)).toBe(sent[index].id);
+        expect(delivery.uint(2)).toBe(sent[index].enqueuedAt);
+        expect(delivery.bytes(3).equals(sent[index].body)).toBe(true);
+      }
+      await expect.poll(() => blocked).toBe(true);
+      await recipient.getByRole('button', { name: 'Your identity' }).click();
+      const dialog = recipient.locator('dialog.modal');
+      await dialog.locator('#my-name').fill('Saved between initials');
+      await dialog.getByRole('button', { name: 'Save', exact: true }).click();
+      await expect(dialog).not.toHaveAttribute('open', '');
+
+      await lockVault(recipient);
+      await unlockVault(recipient);
+      await expect(recipient.locator('.sidebar-foot .whoami strong')).toHaveText('Saved between initials');
+      await expect(recipient.locator('.chat-item')).toHaveCount(1);
+      await recipient.locator('.chat-item').click();
+      const greeting = recipient.locator('.messages .note', { hasText: 'started this chat, as “First greeting”' });
+      await expect(greeting).toHaveCount(1);
+      releaseManifest();
+      await expect(recipient.locator('.chat-item')).toHaveCount(2);
+      await expect(greeting).toHaveCount(1);
+    } finally {
+      releaseManifest();
+      await Promise.all(contexts.map((ctx) => ctx.close()));
     }
   });
 

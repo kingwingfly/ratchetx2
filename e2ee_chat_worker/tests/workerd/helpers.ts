@@ -744,8 +744,8 @@ export function decodeListInitialMessagesV3Response(bytes: Uint8Array): {
       let id = 0n;
       let enqueuedAt = 0n;
       let version = 0;
-      let senderAccountId = new Uint8Array(0);
-      let spkId = new Uint8Array(0);
+      let senderAccountId: Uint8Array = new Uint8Array(0);
+      let spkId: Uint8Array = new Uint8Array(0);
       for (const mf of decodePbFields(field.bytes)) {
         if (mf.fieldNumber === 1 && mf.varint !== undefined) id = mf.varint;
         if (mf.fieldNumber === 2 && mf.varint !== undefined) enqueuedAt = mf.varint;
@@ -796,7 +796,7 @@ export function decodeFetchSignedV3Response(bytes: Uint8Array): {
   for (const field of decodePbFields(bytes)) {
     if (field.fieldNumber === 1 && field.bytes) {
       let sequence = 0n;
-      let tokenHash = new Uint8Array(0);
+      let tokenHash: Uint8Array = new Uint8Array(0);
       let header: Uint8Array | undefined;
       let content: Uint8Array | undefined;
       let enqueuedAt = 0n;
@@ -815,8 +815,8 @@ export function decodeFetchSignedV3Response(bytes: Uint8Array): {
           let id = 0n;
           let enqueuedAt = 0n;
           let version = 0;
-          let senderAccountId = new Uint8Array(0);
-          let spkId = new Uint8Array(0);
+          let senderAccountId: Uint8Array = new Uint8Array(0);
+          let spkId: Uint8Array = new Uint8Array(0);
           for (const imf of decodePbFields(ef.bytes)) {
             if (imf.fieldNumber === 1 && imf.varint !== undefined) id = imf.varint;
             if (imf.fieldNumber === 2 && imf.varint !== undefined) enqueuedAt = imf.varint;
@@ -901,8 +901,8 @@ export function decodeStartUploadResponse(bytes: Uint8Array): {
   uploadToken: Uint8Array;
   expires: bigint;
 } {
-  let id = new Uint8Array(0);
-  let uploadToken = new Uint8Array(0);
+  let id: Uint8Array = new Uint8Array(0);
+  let uploadToken: Uint8Array = new Uint8Array(0);
   let expires = 0n;
   for (const field of decodePbFields(bytes)) {
     if (field.fieldNumber === 1 && field.bytes) id = field.bytes;
@@ -934,7 +934,7 @@ export function decodeGetChunkResponse(bytes: Uint8Array): {
   data: Uint8Array;
   uploaded: boolean;
 } {
-  let data = new Uint8Array(0);
+  let data: Uint8Array = new Uint8Array(0);
   let uploaded = false;
   for (const field of decodePbFields(bytes)) {
     if (field.fieldNumber === 1 && field.bytes) data = field.bytes;

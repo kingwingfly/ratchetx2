@@ -1,6 +1,18 @@
 /// <reference types="@cloudflare/vitest-plugin/types" />
 
+// worker-build emits this entrypoint as JavaScript with a WASM source-phase import.
+declare module "*/build/worker/shim.mjs" {
+  import { WorkerEntrypoint } from "cloudflare:workers";
+  export default class ChatWorker extends WorkerEntrypoint<Cloudflare.Env> {
+    fetch(request: Request): Promise<Response>;
+  }
+}
+
 declare namespace Cloudflare {
+  interface GlobalProps {
+    mainModule: typeof import("../../build/worker/shim.mjs");
+  }
+
   interface Env {
     BUCKET: R2Bucket;
     IDENTITIES: DurableObjectNamespace;
