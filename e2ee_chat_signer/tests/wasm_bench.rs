@@ -138,11 +138,66 @@ fn wire_keygen_sign_cert_and_buffer_zeroing_hygiene() {
     let bad_type_reply = wire::process_request(bad_type_req.into());
     assert_eq!(bad_type_reply.frame.get(1).as_bool(), Some(false));
     assert!(is_all_zero(&ab_view), "ArrayBuffer was not zeroed");
-    let dv_slice = Uint8Array::new_with_byte_offset_and_length(&dv_backing, 16, 32);
-    assert!(is_all_zero(&dv_slice), "DataView slice was not zeroed");
-    // Bytes outside the DataView range remain untouched.
-    assert_eq!(dv_all.get_index(0), 0xDD);
-    assert_eq!(dv_all.get_index(63), 0xDD);
+    assert!(
+        is_all_zero(&dv_all),
+        "entire DataView backing must be wiped"
+    );
+
+    let backing = Uint8Array::new_with_length(256);
+    let slice = backing.subarray(8, 8 + ROOT_SECRET_KEY_LENGTH as u32);
+    backing.fill(0xAB, 0, 256);
+    let req = Array::of4(&7.into(), &OP_SLH_SIGN_CERT.into(), &slice, &body_u8);
+    let rejected = wire::process_request(req.into());
+    assert_eq!(rejected.frame.get(0).as_f64(), Some(7.0));
+    assert_eq!(rejected.frame.get(1).as_bool(), Some(false));
+    assert!(
+        rejected
+            .frame
+            .get(2)
+            .as_string()
+            .unwrap()
+            .contains("dedicated")
+    );
+    assert!(is_all_zero(&backing));
+
+    for bad_id in [
+        slice.into(),
+        "7".into(),
+        (-1).into(),
+        2.5.into(),
+        f64::NAN.into(),
+        4_294_967_296_f64.into(),
+    ] {
+        backing.fill(0xAB, 0, 256);
+        let req = Array::of4(&bad_id, &OP_SLH_KEYGEN.into(), &backing.buffer(), &dv);
+        let reply = wire::process_request(req.into());
+        assert_eq!(
+            reply.frame.get(0).as_f64(),
+            Some(f64::from(wire::INVALID_REQUEST_ID))
+        );
+        assert_eq!(reply.frame.get(1).as_bool(), Some(false));
+        assert!(is_all_zero(&backing));
+    }
+
+    if js_sys::Reflect::get(&js_sys::global(), &"SharedArrayBuffer".into())
+        .unwrap()
+        .is_function()
+    {
+        let shared = js_sys::SharedArrayBuffer::new(ROOT_SECRET_KEY_LENGTH as u32);
+        let shared_view = Uint8Array::new(&shared);
+        shared_view.fill(0x55, 0, shared_view.length());
+        let req = Array::of4(&9.into(), &OP_SLH_SIGN_CERT.into(), &shared_view, &body_u8);
+        let reply = wire::process_request(req.into());
+        assert!(
+            reply
+                .frame
+                .get(2)
+                .as_string()
+                .unwrap()
+                .contains("dedicated")
+        );
+        assert!(is_all_zero(&shared_view));
+    }
 }
 
 #[wasm_bindgen_test]

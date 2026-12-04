@@ -20,10 +20,9 @@
 )]
 
 use pq_identity::{
-    DELEGATION_CERT_CONTEXT, DelegationCertBody, RootSecretKey, RootSignature,
+    DELEGATION_CERT_CONTEXT, DelegationCertBody, RootSecretKey, RootSignature, SecretBytes,
     validate_cert_body_bytes,
 };
-use zeroize::Zeroizing;
 
 pub use pq_identity::{
     CERT_BODY_LENGTH, ROOT_PUBLIC_KEY_LENGTH, ROOT_SECRET_KEY_LENGTH, ROOT_SIGNATURE_LENGTH,
@@ -41,7 +40,7 @@ pub const OP_SLH_SIGN_CERT: &str = "slh_sign_cert";
 /// Generate a fresh `SLH-DSA-SHA2-256f` root keypair, returning `(root_sk[128], root_pk[64])`.
 pub fn slh_keygen() -> Result<
     (
-        Zeroizing<[u8; ROOT_SECRET_KEY_LENGTH]>,
+        SecretBytes<ROOT_SECRET_KEY_LENGTH>,
         [u8; ROOT_PUBLIC_KEY_LENGTH],
     ),
     String,
@@ -49,7 +48,7 @@ pub fn slh_keygen() -> Result<
     let sk = RootSecretKey::try_generate().map_err(|e| e.to_string())?;
     let pk = sk.public_key().to_bytes();
     let sk_bytes = sk.to_bytes();
-    Ok((sk_bytes, pk))
+    Ok((SecretBytes::new(sk_bytes), pk))
 }
 
 /// Strictly validate an `slh_sign_cert` request BEFORE running `SLH-DSA-SHA2-256f` signing:
@@ -106,6 +105,9 @@ pub mod wire {
         pub sensitive_views: Vec<Uint8Array>,
     }
 
+    /// Request ID for malformed frames whose first slot is not a scalar u32.
+    pub const INVALID_REQUEST_ID: u32 = 0;
+
     fn parse_u32(value: &JsValue, field: &str) -> Result<u32, String> {
         let number = value
             .as_f64()
@@ -126,10 +128,15 @@ pub mod wire {
         field: &str,
     ) -> Result<Zeroizing<Vec<u8>>, String> {
         let len = view.length() as usize;
-        if len != expected_len {
-            view.fill(0, 0, view.length());
+        let buffer = view.buffer();
+        if !buffer.is_instance_of::<js_sys::ArrayBuffer>()
+            || view.byte_offset() != 0
+            || view.byte_length() != buffer.byte_length()
+            || len != expected_len
+        {
+            wipe_js_buffer(buffer.into());
             return Err(format!(
-                "invalid {field} length {len} (expected {expected_len})"
+                "invalid {field}: expected a dedicated {expected_len}-byte buffer"
             ));
         }
         let mut out = Zeroizing::new(vec![0u8; len]);
@@ -150,37 +157,22 @@ pub mod wire {
     /// Best-effort wipe of any JS buffer or `ArrayBufferView` (`Uint8Array`, `ArrayBuffer`,
     /// `SharedArrayBuffer`, `DataView`, `Int8Array`, etc.) before rejecting malformed frames.
     pub fn wipe_js_buffer(value: JsValue) {
-        match value.dyn_into::<Uint8Array>() {
-            Ok(view) => {
-                view.fill(0, 0, view.length());
-            }
-            Err(value) => {
-                if let Ok(ab) = value.clone().dyn_into::<js_sys::ArrayBuffer>() {
-                    let view = Uint8Array::new(&ab);
-                    view.fill(0, 0, view.length());
-                } else if is_shared_array_buffer(&value) {
-                    let view = Uint8Array::new(&value);
-                    view.fill(0, 0, view.length());
-                } else if js_sys::ArrayBuffer::is_view(&value)
-                    && let (Ok(buf), Ok(off), Ok(len)) = (
-                        js_sys::Reflect::get(&value, &JsValue::from_str("buffer")),
-                        js_sys::Reflect::get(&value, &JsValue::from_str("byteOffset")),
-                        js_sys::Reflect::get(&value, &JsValue::from_str("byteLength")),
-                    )
-                    && buf.is_object()
-                    && let (Some(off), Some(len)) = (off.as_f64(), len.as_f64())
-                    && off.is_finite()
-                    && len.is_finite()
-                    && off >= 0.0
-                    && len >= 0.0
-                    && off <= f64::from(u32::MAX)
-                    && len <= f64::from(u32::MAX)
-                {
-                    let view =
-                        Uint8Array::new_with_byte_offset_and_length(&buf, off as u32, len as u32);
-                    view.fill(0, 0, view.length());
-                }
-            }
+        let backing = if js_sys::ArrayBuffer::is_view(&value) {
+            let Ok(buf) = js_sys::Reflect::get(&value, &JsValue::from_str("buffer")) else {
+                return;
+            };
+            buf
+        } else {
+            value
+        };
+        if let Some(buf) = backing.dyn_ref::<js_sys::ArrayBuffer>()
+            && buf.byte_length() == 0
+        {
+            return;
+        }
+        if backing.is_instance_of::<js_sys::ArrayBuffer>() || is_shared_array_buffer(&backing) {
+            let all = Uint8Array::new(&backing);
+            all.fill(0, 0, all.length());
         }
     }
 
@@ -190,9 +182,13 @@ pub mod wire {
         }
     }
 
-    fn error_reply(id: &JsValue, message: &str) -> WireReply {
+    fn error_reply(id: u32, message: &str) -> WireReply {
         WireReply {
-            frame: Array::of3(id, &JsValue::FALSE, &JsValue::from_str(message)),
+            frame: Array::of3(
+                &JsValue::from(id),
+                &JsValue::FALSE,
+                &JsValue::from_str(message),
+            ),
             transfer: None,
             sensitive_views: Vec::new(),
         }
@@ -209,61 +205,55 @@ pub mod wire {
             Ok(array) => array,
             Err(non_array) => {
                 wipe_js_buffer(non_array);
-                return error_reply(&JsValue::UNDEFINED, "malformed signer request frame");
+                return error_reply(INVALID_REQUEST_ID, "malformed signer request frame");
             }
         };
-        let raw_id = if array.length() > 0 {
-            array.get(0)
-        } else {
-            JsValue::UNDEFINED
+        let id = match parse_u32(&array.get(0), "request id") {
+            Ok(id) => id,
+            Err(err) => {
+                wipe_remaining_slots(&array, 0);
+                return error_reply(INVALID_REQUEST_ID, &err);
+            }
         };
-        if array.length() < 2 {
-            wipe_remaining_slots(&array, 0);
-            return error_reply(&raw_id, "malformed signer request frame");
-        }
-
         let Some(op) = array.get(1).as_string() else {
             wipe_remaining_slots(&array, 1);
-            return error_reply(&raw_id, "missing op-code in signer request");
+            return error_reply(id, "missing op-code in signer request");
         };
 
         match op.as_str() {
             OP_SLH_KEYGEN => {
                 if array.length() != 2 {
                     wipe_remaining_slots(&array, 2);
-                    return error_reply(&raw_id, "malformed slh_keygen request frame");
+                    return error_reply(id, "malformed slh_keygen request frame");
                 }
-                let id = match parse_u32(&raw_id, "request id") {
-                    Ok(id) => JsValue::from(id),
-                    Err(err) => return error_reply(&raw_id, &err),
-                };
                 match slh_keygen() {
                     Ok((sk, pk)) => {
                         let sk_out = Uint8Array::new_with_length(ROOT_SECRET_KEY_LENGTH as u32);
-                        sk_out.copy_from(sk.as_slice());
+                        sk_out.copy_from(sk.as_bytes());
                         drop(sk);
 
                         let pk_out = Uint8Array::new_with_length(ROOT_PUBLIC_KEY_LENGTH as u32);
                         pk_out.copy_from(pk.as_slice());
 
                         let transfer = Array::of2(&sk_out.buffer(), &pk_out.buffer());
-                        let frame = Array::of4(&id, &JsValue::TRUE, &sk_out, &pk_out);
+                        let frame =
+                            Array::of4(&JsValue::from(id), &JsValue::TRUE, &sk_out, &pk_out);
                         WireReply {
                             frame,
                             transfer: Some(transfer),
                             sensitive_views: vec![sk_out, pk_out],
                         }
                     }
-                    Err(err) => error_reply(&id, &err),
+                    Err(err) => error_reply(id, &err),
                 }
             }
             OP_SLH_SIGN_CERT => {
                 if array.length() != 4 {
                     wipe_remaining_slots(&array, 2);
-                    return error_reply(&raw_id, "malformed slh_sign_cert request frame");
+                    return error_reply(id, "malformed slh_sign_cert request frame");
                 }
 
-                // Extract and zero BOTH transferred JS buffers up front even if `id` or fields fail.
+                // Process both buffers even when the first one fails validation.
                 let sk_res = array
                     .get(2)
                     .dyn_into::<Uint8Array>()
@@ -283,17 +273,13 @@ pub mod wire {
                         copy_exact_and_zero(&view, CERT_BODY_LENGTH, "cert_body_bytes")
                     });
 
-                let id = match parse_u32(&raw_id, "request id") {
-                    Ok(id) => JsValue::from(id),
-                    Err(err) => return error_reply(&raw_id, &err),
-                };
                 let root_sk = match sk_res {
                     Ok(v) => v,
-                    Err(err) => return error_reply(&id, &err),
+                    Err(err) => return error_reply(id, &err),
                 };
                 let cert_body = match body_res {
                     Ok(v) => v,
-                    Err(err) => return error_reply(&id, &err),
+                    Err(err) => return error_reply(id, &err),
                 };
 
                 let signed = slh_sign_cert(&root_sk, &cert_body);
@@ -307,19 +293,19 @@ pub mod wire {
                         drop(sig);
 
                         let transfer = Array::of1(&sig_out.buffer());
-                        let frame = Array::of3(&id, &JsValue::TRUE, &sig_out);
+                        let frame = Array::of3(&JsValue::from(id), &JsValue::TRUE, &sig_out);
                         WireReply {
                             frame,
                             transfer: Some(transfer),
                             sensitive_views: vec![sig_out],
                         }
                     }
-                    Err(err) => error_reply(&id, &err),
+                    Err(err) => error_reply(id, &err),
                 }
             }
             _ => {
                 wipe_remaining_slots(&array, 2);
-                error_reply(&raw_id, "unsupported signer op-code")
+                error_reply(id, "unsupported signer op-code")
             }
         }
     }
@@ -345,7 +331,7 @@ mod tests {
         let body_bytes = body.to_body_bytes();
 
         let sig =
-            slh_sign_cert(root_sk_bytes.as_slice(), body_bytes.as_slice()).expect("slh_sign_cert");
+            slh_sign_cert(root_sk_bytes.as_bytes(), body_bytes.as_slice()).expect("slh_sign_cert");
         let cert = DelegationCert::from_body_and_signature(body, sig);
         cert.verify_live(
             &root_pk.account_id(),

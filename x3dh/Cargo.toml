@@ -25,6 +25,7 @@ prost-build = { workspace = true, optional = true }
 protox = { workspace = true, optional = true }
 
 [dev-dependencies]
+pq_identity = { path = "../pq_identity", features = ["kat"] }
 const-hex.workspace = true
 postcard.workspace = true
 serde_json.workspace = true

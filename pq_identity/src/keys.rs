@@ -473,7 +473,7 @@ impl RootSecretKey {
         }
         let mut opt_rand = Zeroizing::new([0u8; SLH_RANDOMIZER_LENGTH]);
         getrandom::fill(opt_rand.as_mut_slice()).map_err(|_| Error::Rng)?;
-        self.sign_with_opt_rand(ctx, msg, Some(&opt_rand))
+        self.sign_inner(ctx, msg, Some(&opt_rand))
     }
 
     /// Sign `msg` with FIPS 205 `SLH-DSA-SHA2-256f` using an explicit optional 32-byte randomizer
@@ -481,7 +481,17 @@ impl RootSecretKey {
     ///
     /// Intended for deterministic FIPS 205 KAT testing; production signing MUST use
     /// [`try_sign`](Self::try_sign) (hedged).
+    #[cfg(feature = "kat")]
     pub fn sign_with_opt_rand(
+        &self,
+        ctx: &[u8],
+        msg: &[u8],
+        opt_rand: Option<&[u8; SLH_RANDOMIZER_LENGTH]>,
+    ) -> Result<RootSignature> {
+        self.sign_inner(ctx, msg, opt_rand)
+    }
+
+    fn sign_inner(
         &self,
         ctx: &[u8],
         msg: &[u8],
@@ -798,6 +808,7 @@ impl OpSecretKey {
     ///
     /// Intended for deterministic FIPS 204 KAT testing; production signing MUST use
     /// [`try_sign`](Self::try_sign) (hedged).
+    #[cfg(feature = "kat")]
     pub fn sign_with_randomizer(
         &self,
         ctx: &[u8],

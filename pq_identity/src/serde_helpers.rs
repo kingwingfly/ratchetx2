@@ -142,6 +142,7 @@ impl<'de> Deserialize<'de> for OpSignature {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CertWire {
     version: u32,
     root_pk: RootPublicKey,
@@ -200,6 +201,7 @@ impl<'de> Deserialize<'de> for DelegationCert {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CertPinWire {
     root_pk: RootPublicKey,
     highest_cert_seq: u64,
@@ -261,7 +263,66 @@ fn serialize_merkle_hash<S: Serializer>(
 fn deserialize_merkle_hash<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<[u8; MERKLE_HASH_LENGTH], D::Error> {
+    if deserializer.is_human_readable() {
+        // JSON's ordinary sequence type error unescapes a string to format the diagnostic.
+        // Inspect the raw token first, including strings injected as array elements.
+        return numeric_node(deserializer);
+    }
     deserialize_array_exact::<D, MERKLE_HASH_LENGTH>(deserializer)
+}
+
+// serde_json lends the raw token for slices and supplies an owned token for readers.
+// Other human-readable deserializers pass through the newtype to the sequence visitor.
+fn numeric_node<'de, D: Deserializer<'de>>(d: D) -> Result<[u8; MERKLE_HASH_LENGTH], D::Error> {
+    struct Node;
+    impl<'de> Visitor<'de> for Node {
+        type Value = [u8; MERKLE_HASH_LENGTH];
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a numeric array of exactly 64 bytes")
+        }
+
+        fn visit_newtype_struct<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+            d.deserialize_seq(self)
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut out = [0; MERKLE_HASH_LENGTH];
+            for (i, byte) in out.iter_mut().enumerate() {
+                *byte = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(i, &self))?;
+            }
+            if seq.next_element::<u8>()?.is_some() {
+                return Err(de::Error::invalid_length(MERKLE_HASH_LENGTH + 1, &self));
+            }
+            Ok(out)
+        }
+
+        fn visit_map<A: de::MapAccess<'de>>(self, mut raw: A) -> Result<Self::Value, A::Error> {
+            raw.next_key::<de::IgnoredAny>()?
+                .ok_or_else(|| de::Error::custom("missing raw node"))?;
+            raw.next_value_seed(self)
+        }
+
+        fn visit_str<E: de::Error>(self, token: &str) -> Result<Self::Value, E> {
+            if !token.starts_with('[') || token.contains('"') {
+                return Err(E::custom("Merkle sibling must be a numeric array"));
+            }
+            serde::Deserializer::deserialize_seq(
+                &mut serde_json::Deserializer::from_str(token),
+                self,
+            )
+            .map_err(E::custom)
+        }
+    }
+    impl<'de> de::DeserializeSeed<'de> for Node {
+        type Value = [u8; MERKLE_HASH_LENGTH];
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+            d.deserialize_str(self)
+        }
+    }
+    d.deserialize_newtype_struct("$serde_json::private::RawValue", Node)
 }
 
 fn deserialize_bounded_siblings<'de, D: Deserializer<'de>>(
@@ -296,6 +357,7 @@ fn deserialize_bounded_siblings<'de, D: Deserializer<'de>>(
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct MerkleProofWire {
     leaf_index: u32,
     leaf_count: u32,

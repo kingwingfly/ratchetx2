@@ -862,7 +862,8 @@ fn dispatch_action(action: PqcAction) -> std::result::Result<serde_json::Value, 
             {
                 Some((req_cert, superseded_at)) => {
                     req_cert
-                        .verify_signature()
+                        .validate_cheap(Some(&cert.account_id()), Some(&cert.root_pk()))
+                        .and_then(|()| req_cert.verify_signature())
                         .map_err(|e| format!("requested cert SLH-DSA verify failed: {e}"))?;
                     (Some(req_cert.cert_seq()), superseded_at)
                 }

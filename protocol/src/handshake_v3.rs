@@ -14,7 +14,7 @@ use bytes::Bytes;
 use party::EncryptedMessage;
 use pq_identity::{
     AccountId, CERT_DIGEST_LENGTH, MAX_OPK_BATCH_SIZE, MERKLE_HASH_LENGTH, ML_KEM_1024_EK_LENGTH,
-    OP_SIGNATURE_LENGTH, OpPublicKey, OpSecretKey, OpSignature, OpkMerkleProof, PREKEY_ID_LENGTH,
+    OpPublicKey, OpSecretKey, OpSignature, OpkMerkleProof, PREKEY_ID_LENGTH,
 };
 use prost::Message as _;
 use sha2::{Digest, Sha512};
@@ -23,7 +23,7 @@ use x3dh::{ClaimedOpk, PrekeyBundle, PublishedOpkBatch, PublishedOpkLeaf, Publis
 use zeroize::Zeroizing;
 
 use crate::{
-    MAX_CLOCK_SKEW, NormalizedAudience, PROTOCOL_VERSION, SigningBuf,
+    NormalizedAudience, PROTOCOL_VERSION, SigningBuf,
     auth::{AuthContext, impl_signed_request, sign_request},
     check_positive_safe_integer, check_safe_integer,
     error::{Error, ErrorKind, Result},
@@ -31,7 +31,6 @@ use crate::{
     limits::{
         MAX_ACK_INITIAL_IDS, MAX_BATCH_RESIGNATURES, MAX_HEADER_SIZE, MAX_INITIAL_MESSAGE_SIZE,
     },
-    verify_audience,
 };
 
 #[allow(missing_docs)]
@@ -45,10 +44,8 @@ pub(crate) use server::validate_sent_initial;
 #[cfg(feature = "server")]
 pub use server::{HandshakeV3Limits, HandshakeV3Server};
 
-/// FIPS 204 context of [`CapabilityManifestV3`] signatures.
-pub const MANIFEST_CONTEXT: &[u8] = b"ratchetx2.manifest.v3";
-/// Domain separator of [`CapabilityManifestV3::digest`].
-pub const MANIFEST_DIGEST_DOMAIN: &[u8] = b"ratchetx2.manifest-digest.v3\0";
+pub use pq_identity::manifest::{MANIFEST_CONTEXT, MANIFEST_DIGEST_DOMAIN};
+use pq_identity::manifest::{ManifestBody, SignedManifest};
 /// FIPS 204 context of [`ListInitialMessagesV3Request`] signatures.
 pub const LIST_INITIAL_MESSAGES_CONTEXT: &[u8] = b"handshake.v3/list-initial-messages";
 /// FIPS 204 context of [`AckInitialMessagesV3Request`] signatures.
@@ -143,11 +140,12 @@ impl From<&pq_identity::DelegationCert> for DelegationCert {
 impl TryFrom<&DelegationCert> for pq_identity::DelegationCert {
     type Error = Error;
 
-    /// Checks exact field lengths only: verify it with
+    /// Checks exact field lengths and intrinsic version, sequence and time bounds.
+    /// Verify its identity and signature with
     /// [`verify_delegation_cert_live`](crate::auth::verify_delegation_cert_live) or
     /// [`pq_identity::DelegationCert::verify_for_initial`].
     fn try_from(cert: &DelegationCert) -> Result<Self> {
-        Self::from_raw_parts(
+        let parsed = Self::from_raw_parts(
             cert.version,
             &cert.root_pk,
             &cert.op_pk,
@@ -156,12 +154,43 @@ impl TryFrom<&DelegationCert> for pq_identity::DelegationCert {
             cert.expires_at,
             &cert.signature,
         )
-        .map_err(|e| Error::new(ErrorKind::Malformed, e))
+        .map_err(|e| Error::new(ErrorKind::Malformed, e))?;
+        parsed.validate_cheap(None, None)?;
+        Ok(parsed)
     }
 }
 
 // ---------------------------------------------------------------------------------------------
 // Capability manifests.
+
+impl<'a> TryFrom<&'a CapabilityManifestV3> for ManifestBody<'a> {
+    type Error = Error;
+
+    fn try_from(manifest: &'a CapabilityManifestV3) -> Result<Self> {
+        Ok(Self {
+            version: manifest.version,
+            audience: &manifest.audience,
+            account_id: crate::account_id(&manifest.account_id)?,
+            cert_seq: manifest.cert_seq,
+            manifest_seq: manifest.manifest_seq,
+            generation: manifest.generation,
+            issued_at: manifest.issued_at,
+            expires_at: manifest.expires_at,
+            spk_id: fixed(&manifest.spk_id)?,
+        })
+    }
+}
+
+impl<'a> TryFrom<&'a CapabilityManifestV3> for SignedManifest<'a> {
+    type Error = Error;
+
+    fn try_from(manifest: &'a CapabilityManifestV3) -> Result<Self> {
+        Ok(Self {
+            body: manifest.try_into()?,
+            signature: &manifest.signature,
+        })
+    }
+}
 
 impl CapabilityManifestV3 {
     /// The canonical signing input (signed under [`MANIFEST_CONTEXT`]):
@@ -170,55 +199,23 @@ impl CapabilityManifestV3 {
     /// `u64be(manifest_seq) || u64be(generation) || u64be(issued_at) || u64be(expires_at) ||`
     /// `spk_id[64]`.
     pub fn signing_input(&self) -> Result<Zeroizing<Vec<u8>>> {
-        let account_id = crate::account_id(&self.account_id)?;
-        let spk_id: [u8; PREKEY_ID_LENGTH] = fixed(&self.spk_id)?;
-        let mut out = SigningBuf::with_capacity(4 + 4 + self.audience.len() + 32 + 40 + 64);
-        out.push_u32_be(self.version);
-        out.push_audience_be(&self.audience)?;
-        out.push_bytes(account_id.as_bytes());
-        out.push_u64_be(self.cert_seq);
-        out.push_u64_be(self.manifest_seq);
-        out.push_u64_be(self.generation);
-        out.push_u64_be(self.issued_at);
-        out.push_u64_be(self.expires_at);
-        out.push_bytes(&spk_id);
-        Ok(out.into_vec())
+        Ok(ManifestBody::try_from(self)?.signing_input()?)
     }
 
     /// The 64-byte manifest digest bound into `TH_pre` and initial messages:
     /// `SHA-512("ratchetx2.manifest-digest.v3\0" || signing_input)`.
     pub fn digest(&self) -> Result<[u8; MANIFEST_DIGEST_LENGTH]> {
-        let input = self.signing_input()?;
-        let digest = Sha512::new()
-            .chain_update(MANIFEST_DIGEST_DOMAIN)
-            .chain_update(input.as_slice())
-            .finalize();
-        Ok(digest.into())
+        Ok(ManifestBody::try_from(self)?.digest()?)
     }
 
     /// Signs the manifest's fields with the operational key `signer` (hedged `ML-DSA-87`),
     /// replacing [`signature`](Self::signature).
     pub fn sign(&mut self, signer: &OpSecretKey) -> Result<()> {
-        self.check_fields()?;
-        let input = self.signing_input()?;
+        let body = ManifestBody::try_from(&*self)?;
+        body.validate()?;
+        let input = body.signing_input()?;
         let signature = signer.try_sign(MANIFEST_CONTEXT, &input)?;
         self.signature = Bytes::copy_from_slice(signature.as_slice());
-        Ok(())
-    }
-
-    fn check_fields(&self) -> Result<()> {
-        if self.version != PROTOCOL_VERSION {
-            return Err(ErrorKind::Malformed.into());
-        }
-        check_positive_safe_integer(self.cert_seq)?;
-        check_positive_safe_integer(self.manifest_seq)?;
-        check_positive_safe_integer(self.generation)?;
-        check_positive_safe_integer(self.issued_at)?;
-        check_positive_safe_integer(self.expires_at)?;
-        if self.expires_at <= self.issued_at {
-            return Err(ErrorKind::Malformed.into());
-        }
-        let _: [u8; PREKEY_ID_LENGTH] = fixed(&self.spk_id)?;
         Ok(())
     }
 
@@ -231,28 +228,19 @@ impl CapabilityManifestV3 {
         expected_audience: &str,
         expected_account_id: &AccountId,
     ) -> Result<()> {
-        verify_audience(&self.audience, expected_audience)?;
-        self.check_fields()?;
-        if crate::account_id(&self.account_id)? != *expected_account_id {
-            return Err(ErrorKind::Malformed.into());
-        }
-        if self.signature.len() != OP_SIGNATURE_LENGTH {
-            return Err(ErrorKind::Malformed.into());
-        }
-        let input = self.signing_input()?;
-        op_pk
-            .verify(MANIFEST_CONTEXT, &input, &self.signature)
-            .map_err(|e| Error::new(ErrorKind::InvalidSignature, e))
+        let expected = NormalizedAudience::parse(expected_audience)?;
+        Ok(SignedManifest::try_from(self)?.verify_signature(
+            op_pk,
+            expected.as_str(),
+            expected_account_id,
+        )?)
     }
 
     /// Checks the validity window at `now` (milliseconds since the Unix epoch):
     /// `issued_at <= now + MAX_CLOCK_SKEW` and `expires_at > now`, failing with
     /// [`ErrorKind::StaleTimestamp`] otherwise.
     pub fn check_window(&self, now: u64) -> Result<()> {
-        if self.issued_at > now.saturating_add(MAX_CLOCK_SKEW) || self.expires_at <= now {
-            return Err(ErrorKind::StaleTimestamp.into());
-        }
-        Ok(())
+        Ok(ManifestBody::try_from(self)?.check_window(now)?)
     }
 }
 
@@ -869,6 +857,8 @@ impl fmt::Debug for PublishV3Request {
 
 #[cfg(feature = "server")]
 mod server {
+    use crate::verify_audience;
+    use pq_identity::OP_SIGNATURE_LENGTH;
     use std::collections::HashSet;
     use std::sync::Arc;
 

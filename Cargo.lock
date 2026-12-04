@@ -3582,6 +3582,7 @@ dependencies = [
  "hkdf",
  "ml-dsa",
  "postcard",
+ "pq_identity",
  "serde",
  "serde_json",
  "sha2 0.11.2",

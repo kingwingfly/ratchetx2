@@ -23,6 +23,7 @@ web-sys = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
+pq_identity = { path = "../pq_identity", features = ["kat"] }
 const-hex.workspace = true
 sha2.workspace = true
 

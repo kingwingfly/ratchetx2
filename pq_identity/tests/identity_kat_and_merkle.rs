@@ -398,6 +398,10 @@ fn delegation_cert_canonical_layout_and_cheap_checks_precede_slh_verify() {
         )
         .expect("raw parts");
         assert_eq!(
+            cert.verify_signature(),
+            Err(Error::UnsupportedCertVersion(bad_ver))
+        );
+        assert_eq!(
             cert.verify_live(
                 &account_id,
                 Some(&root_pk),
@@ -422,6 +426,7 @@ fn delegation_cert_canonical_layout_and_cheap_checks_precede_slh_verify() {
             &zero_sig,
         )
         .expect("raw parts");
+        assert_eq!(cert.verify_signature(), Err(Error::InvalidCertSeq));
         assert_eq!(
             cert.verify_live(&account_id, None, None, issued_at, MAX_CLOCK_SKEW_MS)
                 .unwrap_err(),
@@ -448,6 +453,7 @@ fn delegation_cert_canonical_layout_and_cheap_checks_precede_slh_verify() {
             &zero_sig,
         )
         .expect("raw parts");
+        assert_eq!(cert.verify_signature(), Err(Error::InvalidCertValidity));
         assert_eq!(
             cert.verify_live(&account_id, None, None, issued_at, MAX_CLOCK_SKEW_MS)
                 .unwrap_err(),
@@ -466,6 +472,7 @@ fn delegation_cert_canonical_layout_and_cheap_checks_precede_slh_verify() {
         &zero_sig,
     )
     .expect("raw parts");
+    assert_eq!(too_long_cert.verify_signature(), Err(Error::CertTtlTooLong));
     assert_eq!(
         too_long_cert
             .verify_live(&account_id, None, None, issued_at, MAX_CLOCK_SKEW_MS)
@@ -1266,5 +1273,64 @@ fn serde_roundtrips_and_deserialization_validation() {
     assert!(
         serde_json::from_str::<RootSignature>(&serde_json::to_string(&vec![0u8; 10]).unwrap())
             .is_err()
+    );
+}
+
+#[test]
+fn shared_inventory_primitives_match_wire_commitments() {
+    use pq_identity::{BatchDescriptor, KemFingerprint};
+    let ek = [17; pq_identity::ML_KEM_1024_EK_LENGTH];
+    assert_eq!(
+        KemFingerprint::from_ek(&ek).as_bytes().as_slice(),
+        Sha512::digest(ek).as_slice()
+    );
+    assert_ne!(
+        KemFingerprint::from_ek(&ek).as_bytes(),
+        &pq_identity::spk_id(&ek).unwrap()
+    );
+    assert_ne!(
+        KemFingerprint::from_ek(&ek).as_bytes(),
+        &pq_identity::opk_id(&ek).unwrap()
+    );
+    let batch = BatchDescriptor {
+        generation: 1,
+        batch_id: 2,
+        leaf_count: 3,
+        merkle_root: [4; 64],
+    };
+    let account = AccountId::from_bytes([5; 32]);
+    assert_eq!(
+        batch.signing_bytes(&account),
+        pq_identity::opk_batch_signing_bytes(&account, 1, 2, 3, &[4; 64])
+    );
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn secret_lengths_and_json_merkle_tokens_are_checked() {
+    use pq_identity::SecretBytes;
+    let secret = SecretBytes::from([173; 32]);
+    assert!(!format!("{secret:?}").contains("173"));
+    let encoded = postcard::to_allocvec(&secret).unwrap();
+    assert_eq!(
+        postcard::from_bytes::<SecretBytes<32>>(&encoded)
+            .unwrap()
+            .as_bytes(),
+        secret.as_bytes()
+    );
+    assert!(postcard::from_bytes::<SecretBytes<31>>(&encoded).is_err());
+    assert!(serde_json::from_str::<SecretBytes<32>>("[1,2]").is_err());
+    let escaped = r"\u0041".repeat(16_384);
+    let proof = format!(r#"{{"leaf_index":0,"leaf_count":2,"siblings":["{escaped}"]}}"#);
+    let err = serde_json::from_str::<OpkMerkleProof>(&proof)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("numeric array"));
+    assert!(err.len() < 128);
+    assert!(
+        serde_json::from_str::<OpkMerkleProof>(
+            r#"{"leaf_index":0,"leaf_count":1,"siblings":[],"extra":1}"#
+        )
+        .is_err()
     );
 }

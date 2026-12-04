@@ -221,6 +221,62 @@ fn manifest_signing_verifies_and_rejects_every_tampered_field() {
 }
 
 #[test]
+fn wire_certificate_rejects_intrinsic_errors_before_use_as_an_operational_identity() {
+    let mut wire = DelegationCert::from(&fixture().cert);
+    wire.version = 2;
+    assert_eq!(
+        IdentityCert::try_from(&wire).unwrap_err().kind(),
+        ErrorKind::Malformed
+    );
+    wire.version = 3;
+    wire.cert_seq = 0;
+    assert_eq!(
+        IdentityCert::try_from(&wire).unwrap_err().kind(),
+        ErrorKind::Malformed
+    );
+    wire.cert_seq = 1;
+    wire.expires_at = wire.issued_at + pq_identity::MAX_CERT_TTL_MS + 1;
+    assert_eq!(
+        IdentityCert::try_from(&wire).unwrap_err().kind(),
+        ErrorKind::Malformed
+    );
+}
+
+#[test]
+fn verified_manifest_carries_the_live_identity_and_exact_transcript_fields() {
+    use pq_identity::manifest::{SignedManifest, VerifiedLiveCert};
+    let f = fixture();
+    let root = f.cert.root_pk();
+    let cert = VerifiedLiveCert::verify(&f.cert, &root, &f.account_id, None, NOW).unwrap();
+    let mut wire = signed_manifest(f, 1);
+    let signed = SignedManifest::try_from(&wire).unwrap();
+    let verified = signed.verify(&cert, "relay.example").unwrap();
+    assert_eq!(verified.cert().root_pk(), &root);
+    assert_eq!(verified.cert().op_pk(), &f.op_pk);
+    assert_eq!(verified.cert().account_id(), &f.account_id);
+    assert_eq!(verified.body().generation, f.published.spk.generation);
+    assert_eq!(verified.body().spk_id, f.published.spk.spk_id);
+    assert_eq!(verified.digest(), &wire.digest().unwrap());
+    assert!(signed.verify(&cert, "other.example").is_err());
+    wire.cert_seq += 1;
+    wire.sign(&f.op_sk).unwrap();
+    assert!(
+        SignedManifest::try_from(&wire)
+            .unwrap()
+            .verify(&cert, "relay.example")
+            .is_err()
+    );
+    wire.cert_seq -= 1;
+    wire.sign(&OpSecretKey::from_seed(&[0x99; 32])).unwrap();
+    assert!(
+        SignedManifest::try_from(&wire)
+            .unwrap()
+            .verify(&cert, "relay.example")
+            .is_err()
+    );
+}
+
+#[test]
 fn list_ack_and_refill_requests_bind_every_field() {
     let f = fixture();
     let active = ActiveCert::new(&f.cert, &f.op_pk);

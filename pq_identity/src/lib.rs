@@ -28,7 +28,11 @@
 
 mod cert;
 mod keys;
+pub mod manifest;
 mod merkle;
+mod secret;
+
+pub use secret::SecretBytes;
 
 #[cfg(feature = "serde")]
 mod serde_helpers;
@@ -48,8 +52,8 @@ pub use keys::{
     derive_peer_slot_key,
 };
 pub use merkle::{
-    MAX_OPK_BATCH_SIZE, MAX_OPK_MERKLE_DEPTH, MERKLE_HASH_LENGTH, MERKLE_LEAF_PREFIX,
-    MERKLE_NODE_PREFIX, ML_KEM_1024_EK_LENGTH, OPK_BATCH_SIGN_CONTEXT,
+    BatchDescriptor, KemFingerprint, MAX_OPK_BATCH_SIZE, MAX_OPK_MERKLE_DEPTH, MERKLE_HASH_LENGTH,
+    MERKLE_LEAF_PREFIX, MERKLE_NODE_PREFIX, ML_KEM_1024_EK_LENGTH, OPK_BATCH_SIGN_CONTEXT,
     OPK_BATCH_SIGNING_BYTES_LENGTH, OPK_ID_DOMAIN, OpkMerkleProof, OpkMerkleTree, PREKEY_ID_LENGTH,
     SPK_ID_DOMAIN, SPK_SIGN_CONTEXT, SPK_SIGNING_BYTES_LENGTH, expected_proof_len,
     merkle_node_hash, mth_from_leaf_hashes, opk_batch_signing_bytes, opk_id, opk_leaf_hash,
@@ -149,6 +153,18 @@ pub enum Error {
         /// The conflicting sequence number.
         cert_seq: u64,
     },
+    /// Manifest fields, counters or validity interval were malformed.
+    #[error("invalid capability manifest")]
+    InvalidManifest,
+    /// The signed manifest names a different relay audience.
+    #[error("capability manifest audience mismatch")]
+    ManifestAudienceMismatch,
+    /// The manifest names a different delegation certificate sequence.
+    #[error("capability manifest certificate sequence mismatch")]
+    ManifestCertMismatch,
+    /// The manifest is outside its live validity window.
+    #[error("capability manifest outside validity window")]
+    ManifestExpired,
     /// An ML-KEM-1024 encapsulation key did not have exact length [`ML_KEM_1024_EK_LENGTH`].
     #[error("invalid ML-KEM-1024 encapsulation key length")]
     InvalidKemPublicKey,

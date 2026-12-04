@@ -53,6 +53,48 @@ const _: () = {
     assert!((1usize << MAX_OPK_MERKLE_DEPTH) == MAX_OPK_BATCH_SIZE);
 };
 
+/// The immutable fields signed together for one OPK batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BatchDescriptor {
+    /// Signed prekey generation containing this batch.
+    pub generation: u64,
+    /// Batch identifier within the generation.
+    pub batch_id: u64,
+    /// Original number of leaves.
+    pub leaf_count: u32,
+    /// RFC 9162 root of the original ordered leaves.
+    pub merkle_root: [u8; MERKLE_HASH_LENGTH],
+}
+
+impl BatchDescriptor {
+    /// Canonical operational signing input for this account and batch.
+    pub fn signing_bytes(&self, account: &AccountId) -> [u8; OPK_BATCH_SIGNING_BYTES_LENGTH] {
+        opk_batch_signing_bytes(
+            account,
+            self.generation,
+            self.batch_id,
+            self.leaf_count,
+            &self.merkle_root,
+        )
+    }
+}
+
+/// Role-independent SHA-512 inventory fingerprint of an encoded ML-KEM-1024 public key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct KemFingerprint([u8; 64]);
+
+impl KemFingerprint {
+    /// Hash canonical encapsulation-key bytes without an SPK or OPK domain prefix.
+    pub fn from_ek(ek: &[u8; ML_KEM_1024_EK_LENGTH]) -> Self {
+        Self(Sha512::digest(ek).into())
+    }
+
+    /// Borrow the 64-byte fingerprint.
+    pub fn as_bytes(&self) -> &[u8; 64] {
+        &self.0
+    }
+}
+
 /// Compute `spk_id = SHA-512(b"pqake.v3/spk-id\0" || spk_ek[1568])` (`64` bytes).
 pub fn spk_id(spk_ek: &[u8]) -> Result<[u8; PREKEY_ID_LENGTH]> {
     if spk_ek.len() != ML_KEM_1024_EK_LENGTH {

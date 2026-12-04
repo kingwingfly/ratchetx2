@@ -8,7 +8,7 @@ use subtle::ConstantTimeEq;
 
 use crate::{
     AccountId, Error, OP_PUBLIC_KEY_LENGTH, OpPublicKey, ROOT_PUBLIC_KEY_LENGTH, Result,
-    RootPublicKey, RootSecretKey, RootSignature, SLH_RANDOMIZER_LENGTH,
+    RootPublicKey, RootSecretKey, RootSignature,
 };
 
 /// Wire version for Pure-PQC v3 delegation certificates.
@@ -390,13 +390,14 @@ impl DelegationCert {
     ///
     /// Intended for deterministic KAT tests; production certificates MUST use
     /// [`sign`](Self::sign) (hedged).
+    #[cfg(feature = "kat")]
     pub fn sign_with_opt_rand(
         root_sk: &RootSecretKey,
         op_pk: &OpPublicKey,
         cert_seq: u64,
         issued_at: u64,
         expires_at: u64,
-        opt_rand: Option<&[u8; SLH_RANDOMIZER_LENGTH]>,
+        opt_rand: Option<&[u8; crate::SLH_RANDOMIZER_LENGTH]>,
     ) -> Result<Self> {
         let root_pk = root_sk.public_key();
         let body = DelegationCertBody::new(root_pk, op_pk, cert_seq, issued_at, expires_at)?;
@@ -656,9 +657,10 @@ impl DelegationCert {
     /// Verify the `SLH-DSA-SHA2-256f` cryptographic signature over `cert_body_bytes` with
     /// `ctx = b"ratchetx2.delegation.v3"`.
     ///
-    /// Callers MUST run [`validate_cheap`](Self::validate_cheap) and freshness/pin checks first,
-    /// or use [`verify_live`](Self::verify_live) / [`verify_for_initial`](Self::verify_for_initial).
+    /// Validates the intrinsic version, sequence and validity bounds before signature work.
+    /// For account binding, freshness and pin checks, use [`verify_live`](Self::verify_live) / [`verify_for_initial`](Self::verify_for_initial).
     pub fn verify_signature(&self) -> Result<()> {
+        self.validate_cheap(None, None)?;
         let body_bytes = self.cert_body_bytes();
         self.root_pk.verify(
             DELEGATION_CERT_CONTEXT,

@@ -622,6 +622,7 @@ impl PrekeyBundle {
     /// Deterministic initiation variant for FIPS 203/204/205 KAT testing only; production callers
     /// MUST use [`initiate`](Self::initiate).
     #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
     pub fn initiate_deterministic_for_kat(
         &self,
         alice_cert: &DelegationCert,
@@ -643,7 +644,7 @@ impl PrekeyBundle {
             m_spk,
             m_opk,
             dk_a1_seed,
-            SigningMode::Explicit(sig_randomizer),
+            SigningMode::Explicit(sig_randomizer.copied()),
         )
     }
 
@@ -658,7 +659,7 @@ impl PrekeyBundle {
         m_spk: &[u8; 32],
         m_opk: Option<&[u8; 32]>,
         dk_a1_seed: &[u8; ML_KEM_1024_SEED_LENGTH],
-        signing_mode: SigningMode<'_>,
+        signing_mode: SigningMode,
     ) -> Result<InitiationOutput> {
         validate_audience(audience)?;
         if user_payload.len() > MAX_USER_PAYLOAD_LEN {
@@ -719,13 +720,14 @@ impl PrekeyBundle {
                 cert_digest_a,
                 user_payload,
             )?,
+            #[cfg(test)]
             SigningMode::Explicit(rnd) => InitialInnerPayload::sign_with_randomizer(
                 alice_op_sk,
                 &th_pre,
                 cert_seq_a,
                 cert_digest_a,
                 user_payload,
-                rnd,
+                rnd.as_ref(),
             )?,
         };
 
@@ -759,9 +761,10 @@ impl fmt::Debug for PrekeyBundle {
     }
 }
 
-enum SigningMode<'a> {
+enum SigningMode {
     Hedged,
-    Explicit(Option<&'a [u8; 32]>),
+    #[cfg(test)]
+    Explicit(Option<[u8; 32]>),
 }
 
 /// Clear outer fields of Alice's `InitialMessageV3` (carried alongside the `party`-encrypted
@@ -868,6 +871,7 @@ impl InitialInnerPayload {
 
     /// Sign `TH_full` with an explicit optional 32-byte FIPS 204 randomizer (for deterministic KATs
     /// only; production callers MUST use [`sign`](Self::sign)).
+    #[cfg(test)]
     pub fn sign_with_randomizer(
         alice_op_sk: &OpSecretKey,
         th_pre: &[u8; TRANSCRIPT_HASH_LENGTH],

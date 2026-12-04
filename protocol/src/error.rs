@@ -117,7 +117,12 @@ impl From<pq_identity::Error> for Error {
     fn from(error: pq_identity::Error) -> Self {
         use pq_identity::Error as E;
         let kind = match &error {
-            E::Signature | E::InvalidMerkleProof | E::OpkIdMismatch => ErrorKind::InvalidSignature,
+            E::ManifestExpired => ErrorKind::StaleTimestamp,
+            E::ManifestCertMismatch => ErrorKind::StaleCertSeq,
+            E::ManifestAudienceMismatch
+            | E::Signature
+            | E::InvalidMerkleProof
+            | E::OpkIdMismatch => ErrorKind::InvalidSignature,
             E::CertExpired | E::CertNotYetValid => ErrorKind::CertExpired,
             E::CertRollback { .. } | E::CertEquivocation { .. } => ErrorKind::CertEquivocation,
             E::Rng | E::SigningFailed => ErrorKind::Server,

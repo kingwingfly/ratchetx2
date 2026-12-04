@@ -13,6 +13,7 @@ getrandom = { workspace = true, features = ["sys_rng"] }
 hkdf.workspace = true
 ml-dsa = { workspace = true, features = ["alloc"] }
 serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true, features = ["raw_value"] }
 sha2.workspace = true
 slh-dsa.workspace = true
 subtle.workspace = true
@@ -20,10 +21,13 @@ thiserror.workspace = true
 zeroize.workspace = true
 
 [features]
+# Explicit signing randomness for known-answer tests.
+kat = []
 # Serialize public identity types, certificates, pins, and Merkle proofs.
-serde = ["dep:serde"]
+serde = ["dep:serde", "dep:serde_json"]
 
 [dev-dependencies]
+pq_identity = { path = ".", features = ["kat"] }
 const-hex.workspace = true
 postcard.workspace = true
 serde_json.workspace = true

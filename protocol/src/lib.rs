@@ -43,7 +43,7 @@ pub const MAX_CLOCK_SKEW: u64 = pq_identity::MAX_CLOCK_SKEW_MS;
 pub const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 
 /// Maximum length in bytes of a canonical relay audience string (`host[:port]`).
-pub const MAX_AUDIENCE_LENGTH: usize = 1024;
+pub const MAX_AUDIENCE_LENGTH: usize = pq_identity::manifest::MAX_AUDIENCE_LENGTH;
 
 const _: () = assert!(MAX_SAFE_INTEGER == pq_identity::MAX_SAFE_INTEGER);
 
