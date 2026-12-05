@@ -245,11 +245,18 @@ mod tests {
 
     #[test]
     fn encodes_typical_invitation_link_with_valid_structure() {
-        let link = "https://chat.example.com/#chat=OjpcOjo6Ojo6Ojo6Ojo6Ojo6Ojo6Ojo6Ojo6Ojo6Ojo&name=Alice&pq=1";
-        let qr = QrCode::encode_text(link).expect("fits in QR");
-        assert_eq!(qr.version(), 6);
-        assert_eq!(qr.size(), 41);
-        assert_eq!(qr.total_size(QUIET_ZONE), 49);
+        let root_pk = pq_identity::RootPublicKey::from_bytes([0x3Au8; 64]);
+        let link = format!(
+            "https://chat.example.com/#chat={}&name=Alice",
+            crate::util::root_pk_to_url(&root_pk)
+        );
+        let qr = QrCode::encode_text(&link).expect("fits in QR");
+        assert!(
+            (7..=11).contains(&qr.version()),
+            "got version {}",
+            qr.version()
+        );
+        assert_eq!(qr.total_size(QUIET_ZONE), qr.size() + 2 * QUIET_ZONE);
 
         // Finder pattern centers (top-left, top-right, bottom-left) are dark.
         assert!(qr.get(3, 3));
@@ -444,32 +451,41 @@ mod tests {
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
     fn pure_rust_decodes_invitation_links_and_export_pngs() {
-        use session::PqConfig;
+        use pq_identity::RootPublicKey;
 
         use crate::{
             engine::{build_invitation_link, parse_invitation_hash},
-            state::{Dialog, Me, ServerPqStatus},
-            util::key_to_url,
+            state::{Dialog, Me},
+            util::root_pk_to_url,
         };
 
-        // 1. Full end-to-end invitation links (default server, custom server, Unicode name, PQ on/off).
-        let key = [0x5Au8; 32];
+        // 1. Full end-to-end Pure-PQC v3 invitation links (default server, custom server, Unicode name).
+        let root_pk = RootPublicKey::from_bytes([0x5Au8; 64]);
+        let account_id = root_pk.account_id();
         let me_default = Me {
             name: "Alice & 爱丽丝".to_string(),
-            key,
+            root_pk,
+            account_id,
             server: "https://chat.example.com".to_string(),
-            pq_config: PqConfig::default(),
-            server_pq: ServerPqStatus::Unknown,
+            cert_seq: 1,
+            cert_issued_at: 1_700_000_000_000,
+            cert_expires_at: 1_707_776_000_000,
+            cert_rotating: false,
         };
         let me_custom = Me {
             name: "Bob".to_string(),
-            key,
+            root_pk,
+            account_id,
             server: "https://relay.example.org".to_string(),
-            pq_config: PqConfig::default(),
-            server_pq: ServerPqStatus::Disabled,
+            cert_seq: 1,
+            cert_issued_at: 1_700_000_000_000,
+            cert_expires_at: 1_707_776_000_000,
+            cert_rotating: false,
         };
         let invite_default = build_invitation_link("https://chat.example.com", &me_default);
         let invite_custom = build_invitation_link("https://chat.example.com", &me_custom);
+        assert!(!invite_default.contains("&pq="));
+        assert!(!invite_custom.contains("&pq="));
 
         let qr_default = QrCode::encode_text(&invite_default).expect("encode default invite");
         let (meta_default, raw_default) = decode_png_qr(
@@ -485,11 +501,9 @@ mod tests {
         assert_eq!(
             parse_invitation_hash(hash_default),
             Some(Dialog::NewChat {
-                key: key_to_url(&key),
+                key: root_pk_to_url(&root_pk),
                 name: "Alice & 爱丽丝".to_string(),
                 server: None,
-                pq_pinned: me_default.pq_config.pq_enabled
-                    && !me_default.pq_config.offered_suites().is_empty(),
             })
         );
 
@@ -507,10 +521,9 @@ mod tests {
         assert_eq!(
             parse_invitation_hash(hash_custom),
             Some(Dialog::NewChat {
-                key: key_to_url(&key),
+                key: root_pk_to_url(&root_pk),
                 name: "Bob".to_string(),
                 server: Some("https://relay.example.org".to_string()),
-                pq_pinned: false,
             })
         );
 
@@ -552,8 +565,12 @@ mod tests {
     fn pure_rust_decodes_to_png_across_scale_factors() {
         let payloads = [
             (
-                "https://chat.example.com/#chat=OjpcOjo6Ojo6Ojo6Ojo6Ojo6Ojo6Ojo6Ojo6Ojo6Ojo&name=Alice&pq=1"
-                    .to_string(),
+                format!(
+                    "https://chat.example.com/#chat={}&name=Alice",
+                    crate::util::root_pk_to_url(&pq_identity::RootPublicKey::from_bytes(
+                        [0x3Au8; 64]
+                    ))
+                ),
                 Ecc::Medium,
             ),
             (max_byte_payload(10, Ecc::Quartile), Ecc::Quartile),
@@ -634,12 +651,12 @@ mod tests {
     fn zbarimg_decodes_generated_pngs_interop() {
         use std::process::Command;
 
-        use session::PqConfig;
+        use pq_identity::RootPublicKey;
 
         use crate::{
             engine::{build_invitation_link, parse_invitation_hash},
-            state::{Dialog, Me, ServerPqStatus},
-            util::key_to_url,
+            state::{Dialog, Me},
+            util::root_pk_to_url,
         };
 
         let dir = std::env::temp_dir().join(format!("ratchetx2-qr-test-{}", std::process::id()));
@@ -649,20 +666,27 @@ mod tests {
         let mut expected: Vec<(String, u8, Ecc)> = Vec::new();
         let mut paths = Vec::new();
 
-        let key = [0x5Au8; 32];
+        let root_pk = RootPublicKey::from_bytes([0x5Au8; 64]);
+        let account_id = root_pk.account_id();
         let me_default = Me {
             name: "Alice & 爱丽丝".to_string(),
-            key,
+            root_pk,
+            account_id,
             server: "https://chat.example.com".to_string(),
-            pq_config: PqConfig::default(),
-            server_pq: ServerPqStatus::Unknown,
+            cert_seq: 1,
+            cert_issued_at: 1_000,
+            cert_expires_at: 2_000,
+            cert_rotating: false,
         };
         let me_custom = Me {
             name: "Bob".to_string(),
-            key,
+            root_pk,
+            account_id,
             server: "https://relay.example.org".to_string(),
-            pq_config: PqConfig::default(),
-            server_pq: ServerPqStatus::Disabled,
+            cert_seq: 1,
+            cert_issued_at: 1_000,
+            cert_expires_at: 2_000,
+            cert_rotating: false,
         };
         let invite_default = build_invitation_link("https://chat.example.com", &me_default);
         let invite_custom = build_invitation_link("https://chat.example.com", &me_custom);
@@ -710,21 +734,18 @@ mod tests {
         assert_eq!(
             parse_invitation_hash(hash_default),
             Some(Dialog::NewChat {
-                key: key_to_url(&key),
+                key: root_pk_to_url(&root_pk),
                 name: "Alice & 爱丽丝".to_string(),
                 server: None,
-                pq_pinned: me_default.pq_config.pq_enabled
-                    && !me_default.pq_config.offered_suites().is_empty(),
             })
         );
         let (_, hash_custom) = decoded[1].split_once('#').expect("fragment");
         assert_eq!(
             parse_invitation_hash(hash_custom),
             Some(Dialog::NewChat {
-                key: key_to_url(&key),
+                key: root_pk_to_url(&root_pk),
                 name: "Bob".to_string(),
                 server: Some("https://relay.example.org".to_string()),
-                pq_pinned: false,
             })
         );
     }

@@ -1,0 +1,170 @@
+syntax = "proto3";
+
+// Pure post-quantum sealed-sender-lite mailbox service (v3): one unified monotonic queue per
+// recipient account, deniable 32-byte write tokens (hashed with domain-separated SHA-512 at the
+// protocol boundary) registered and revoked by the recipient, recipient-signed FetchSignedV3 with
+// an optional piggybacked monotonic prefix ACK, and explicit AckMessagesV3.
+//
+// Every recipient request is signed with hedged ML-DSA-87 under its own FIPS 204 context string
+// over `len_u32be(audience) || audience || account_id[32] || u64be(cert_seq) || u64be(timestamp)
+// || <operation fields>`.
+package mailbox.v3;
+
+import "initial.proto";
+import "party.proto";
+
+// Append a message to a recipient's unified queue, authorized by a deniable write token.
+message PushV3Request {
+  // Recipient's account routing handle (32 bytes).
+  bytes recipient_account_id = 1;
+  // Encrypted ratchet message (header <= 8 KiB; header + content <= 64 KiB).
+  party.v3.EncryptedMessage message = 2;
+  // Optional carried initial message (id = 0, enqueued_at = 0; encoded <= 24 KiB).
+  handshake.v3.InitialBodyV3 initial_message = 3;
+  // Optional 16-byte idempotency ID scoped to (token_hash, client_message_id).
+  bytes client_message_id = 4;
+  // Mandatory 32-byte write token.
+  bytes write_token = 5;
+}
+
+// Reply to PushV3Request.
+message PushV3Response {
+  // The message's position in the recipient's unified queue, starting at 1.
+  uint64 sequence = 1;
+}
+
+// A fetched message in the recipient's unified queue.
+message EnvelopeV3 {
+  // Position in the unified queue.
+  uint64 sequence = 1;
+  // SHA-512("mailbox.v3/write-token\0" || write_token) of the authorizing token (64 bytes).
+  bytes token_hash = 2;
+  // Encrypted ratchet message.
+  party.v3.EncryptedMessage message = 3;
+  // Optional carried initial message, with its relay-assigned enqueued_at.
+  handshake.v3.InitialBodyV3 initial_message = 4;
+  // Trusted relay insertion time.
+  uint64 enqueued_at = 5;
+}
+
+// Recipient-signed fetch with an optional piggybacked prefix ACK
+// (ctx "mailbox.v3/fetch-signed").
+message FetchSignedV3Request {
+  // Canonical relay audience.
+  string audience = 1;
+  // Recipient's account routing handle (32 bytes).
+  bytes account_id = 2;
+  // Active certificate sequence number of the signing key.
+  uint64 cert_seq = 3;
+  // Request time in milliseconds since the Unix epoch (within clock skew).
+  uint64 timestamp = 4;
+  // Fetch messages strictly after this sequence (0 for the start).
+  uint64 after_sequence = 5;
+  // At most this many messages (0 for the relay's maximum).
+  uint32 limit = 6;
+  // Response byte budget (0 for the maximum, 1 MiB).
+  uint32 max_bytes = 7;
+  // Delete every message with sequence <= this first (0 for none).
+  uint64 ack_up_to_sequence = 8;
+  // ML-DSA-87 signature (4,627 bytes).
+  bytes signature = 9;
+}
+
+// Reply to FetchSignedV3Request.
+message FetchSignedV3Response {
+  // Fetched envelopes in ascending sequence order.
+  repeated EnvelopeV3 messages = 1;
+  // Whether more messages remain after the last one returned.
+  bool has_more = 2;
+}
+
+// Recipient-signed explicit prefix acknowledgement (ctx "mailbox.v3/ack-messages").
+message AckMessagesV3Request {
+  // Canonical relay audience.
+  string audience = 1;
+  // Recipient's account routing handle (32 bytes).
+  bytes account_id = 2;
+  // Active certificate sequence number of the signing key.
+  uint64 cert_seq = 3;
+  // Request time in milliseconds since the Unix epoch (within clock skew).
+  uint64 timestamp = 4;
+  // Delete every message with sequence <= up_to_sequence (1..=last sequence).
+  uint64 up_to_sequence = 5;
+  // ML-DSA-87 signature (4,627 bytes).
+  bytes signature = 6;
+}
+
+// Reply to AckMessagesV3Request.
+message AckMessagesV3Response {
+  // Number of messages deleted.
+  uint64 deleted = 1;
+}
+
+// Recipient-signed registration of a write-token hash for an opaque peer slot
+// (ctx "mailbox.v3/register-write-token").
+message RegisterWriteTokenV3Request {
+  // Canonical relay audience.
+  string audience = 1;
+  // Recipient's account routing handle (32 bytes).
+  bytes account_id = 2;
+  // Active certificate sequence number of the signing key.
+  uint64 cert_seq = 3;
+  // Request time in milliseconds since the Unix epoch (within clock skew).
+  uint64 timestamp = 4;
+  // Opaque 32-byte peer slot, derived from the stable peer_slot_key.
+  bytes peer_slot_id = 5;
+  // SHA-512 write-token hash to authorize (64 bytes).
+  bytes token_hash = 6;
+  // Strictly positive monotonic grant version (1..=2^53 - 1).
+  uint64 grant_version = 7;
+  // Pin this token as the peer's active grant.
+  bool pin_active = 8;
+  // ML-DSA-87 signature (4,627 bytes).
+  bytes signature = 9;
+}
+
+// Reply to RegisterWriteTokenV3Request.
+message RegisterWriteTokenV3Response {}
+
+// Recipient-signed revocation of one or all write tokens of a peer slot
+// (ctx "mailbox.v3/revoke-write-token").
+message RevokeWriteTokenV3Request {
+  // Canonical relay audience.
+  string audience = 1;
+  // Recipient's account routing handle (32 bytes).
+  bytes account_id = 2;
+  // Active certificate sequence number of the signing key.
+  uint64 cert_seq = 3;
+  // Request time in milliseconds since the Unix epoch (within clock skew).
+  uint64 timestamp = 4;
+  // Opaque 32-byte peer slot.
+  bytes peer_slot_id = 5;
+  // Specific 64-byte token hash to revoke, or empty to revoke every grant of the slot.
+  bytes token_hash = 6;
+  // Version floor (1..=2^53 - 1): registrations <= it are rejected afterwards.
+  uint64 min_grant_version = 7;
+  // ML-DSA-87 signature (4,627 bytes).
+  bytes signature = 8;
+  // Optional inclusive version floor for token_hash alone, independent of the slot floor.
+  optional uint64 target_through_version = 9;
+}
+
+// Reply to RevokeWriteTokenV3Request.
+message RevokeWriteTokenV3Response {
+  // Number of write-token grants revoked.
+  uint32 revoked = 1;
+}
+
+// The v3 mailbox service.
+service MailboxService {
+  // Read the recipient's queue with ML-DSA-87 authentication and an optional prefix ACK.
+  rpc FetchSignedV3(FetchSignedV3Request) returns (FetchSignedV3Response);
+  // Delete messages up to a sequence number.
+  rpc AckMessagesV3(AckMessagesV3Request) returns (AckMessagesV3Response);
+  // Register a write-token hash for an opaque peer slot.
+  rpc RegisterWriteTokenV3(RegisterWriteTokenV3Request) returns (RegisterWriteTokenV3Response);
+  // Revoke one or all write tokens of an opaque peer slot.
+  rpc RevokeWriteTokenV3(RevokeWriteTokenV3Request) returns (RevokeWriteTokenV3Response);
+  // Append a message to a recipient's queue with a deniable write token.
+  rpc PushV3(PushV3Request) returns (PushV3Response);
+}

@@ -12,18 +12,17 @@ use crate::state::{Delivery, MessageView, Step, Ui};
 use crate::transport::Fetch;
 use crate::util::{describe, now, short};
 use crate::vault::{
-    Awaiting, CLASSICAL_APPROVAL_NONE, CLASSICAL_APPROVAL_SERVER_PQ_DISABLED,
-    CLASSICAL_APPROVAL_SIGNED_OFF, ContactState, GREETING_DELIVERY_CONFIRMED,
-    GREETING_DELIVERY_UNCERTAIN, GREETING_DELIVERY_UNSENT, HistoryEntry, Outgoing, OutgoingRecord,
-    PendingAttachmentDelete, SECURITY_ALERT_DOWNGRADE, SECURITY_ALERT_MANIFEST_EXPIRED,
-    SECURITY_ALERT_NONE, SECURITY_ALERT_PQ_REQUIRED, SealedEvents, UPLOAD_PHASE_UPLOADING,
-    UPLOAD_PHASE_WAITING, UploadMutation,
+    Awaiting, ContactState, GREETING_DELIVERY_CONFIRMED, GREETING_DELIVERY_UNCERTAIN,
+    GREETING_DELIVERY_UNSENT, HistoryEntry, Outgoing, OutgoingRecord, PendingAttachmentDelete,
+    SECURITY_ALERT_NONE, SealedEvents, UPLOAD_PHASE_UPLOADING, UPLOAD_PHASE_WAITING,
+    UploadMutation,
 };
 use bytes::Bytes;
 use leptos::prelude::*;
-use session::protocol::handshake_v2::{LocalHandshakeV2, SendInitialV2Request};
-use session::protocol::mailbox_v2::{LocalMailboxV2, PushV2Request};
-use session::{ErrorKind, PublicKey};
+use pq_identity::AccountId;
+use session::ErrorKind;
+use session::protocol::handshake_v3::{LocalHandshakeV3, SendInitialV3Request};
+use session::protocol::mailbox_v3::{LocalMailboxV3, PushV3Request};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// Whether `history_ptr` and `verified_ptr` refer to the exact same attachment message and differ
@@ -56,15 +55,15 @@ pub(super) fn attachment_pointer_only_key_damaged(
     true
 }
 
-/// Wire payload and metadata prepared under `self.inner` before releasing the mutex for `PushV2`.
+/// Wire payload and metadata prepared under `self.inner` before releasing the mutex for `PushV3`.
 struct PreparedPush {
     conversation_gen: u64,
     outgoing: Outgoing,
     session_id: Vec<u8>,
-    push_req: PushV2Request,
+    push_req: PushV3Request,
     server: String,
     audience: String,
-    retry_initial: Option<SendInitialV2Request>,
+    retry_initial: Option<SendInitialV3Request>,
     promoted_from_unsent: bool,
     known_at_dispatch: bool,
     /// `true` iff this is the very first wire attempt for `outgoing` (`!outgoing.dispatched`
@@ -72,7 +71,7 @@ struct PreparedPush {
     /// attempt could have committed on the relay.
     first_dispatch: bool,
     /// When pushing the bounded target of `flush_through_index`, fires immediately if a concurrent
-    /// peer receipt or deletion durably settles `outgoing.history_index` while `PushV2` waits (`R8-9`).
+    /// peer receipt or deletion durably settles `outgoing.history_index` while `PushV3` waits (`R8-9`).
     target_settled_rx: Option<futures_channel::oneshot::Receiver<()>>,
 }
 
@@ -126,20 +125,20 @@ impl<V: VaultStore> Engine<V> {
     /// Serialized per peer via `peer_flush_locks` while releasing `Engine::inner` across every
     /// network RPC (`ClaimBundle`, `RegisterWriteToken`, `SendInitialV2`, `PushV2`, `push_events`)
     /// so UI operations and independent peers' flushes never stall behind slow RTTs.
-    pub(super) async fn flush(&self, peer: &PublicKey) -> Result<bool, String> {
+    pub(super) async fn flush(&self, peer: &AccountId) -> Result<bool, String> {
         self.flush_with_mode(peer, false).await
     }
 
     /// Background variant of [`Self::flush`] used by periodic `sync()` and WebSocket notification
     /// handlers so `SignInRequired` respects `declined_sign_in` and never hijacks an unrelated
     /// active `start_chat` (`R24-P2-4`).
-    pub(super) async fn flush_background(&self, peer: &PublicKey) -> Result<bool, String> {
+    pub(super) async fn flush_background(&self, peer: &AccountId) -> Result<bool, String> {
         self.flush_with_mode(peer, true).await
     }
 
     pub(super) async fn flush_with_mode(
         &self,
-        peer: &PublicKey,
+        peer: &AccountId,
         background: bool,
     ) -> Result<bool, String> {
         Box::pin(self.flush_with_mode_inner(peer, background)).await
@@ -155,7 +154,7 @@ impl<V: VaultStore> Engine<V> {
     /// `peer_flush_lock` (`R7-4`).
     pub(in crate::engine) async fn flush_through_index(
         &self,
-        peer: &PublicKey,
+        peer: &AccountId,
         target_index: u64,
         background: bool,
     ) -> Result<bool, String> {
@@ -184,7 +183,6 @@ impl<V: VaultStore> Engine<V> {
             };
             if contact.state.request
                 || contact.state.provisional
-                || contact.is_new_quarantined()
                 || !contact
                     .state
                     .outbox
@@ -230,7 +228,6 @@ impl<V: VaultStore> Engine<V> {
                             c.peer == *peer
                                 && !c.state.request
                                 && !c.state.provisional
-                                && !c.is_new_quarantined()
                                 && c.state
                                     .outbox
                                     .iter()
@@ -272,7 +269,7 @@ impl<V: VaultStore> Engine<V> {
     /// stalled `PushV2` never blocks periodic sync, WebSocket notification delivery for other
     /// chats, or opening a downloaded attachment.
     #[cfg(target_arch = "wasm32")]
-    pub(in crate::engine) fn schedule_peer_flush(&self, vgen: u64, peer: PublicKey) {
+    pub(in crate::engine) fn schedule_peer_flush(&self, vgen: u64, peer: AccountId) {
         if !self.is_live(vgen) || !self.queue.try_begin_bg_flush(peer) {
             return;
         }
@@ -322,7 +319,7 @@ impl<V: VaultStore> Engine<V> {
 
     async fn flush_with_mode_inner(
         &self,
-        peer: &PublicKey,
+        peer: &AccountId,
         background: bool,
     ) -> Result<bool, String> {
         let vgen = self.vault_gen();
@@ -372,7 +369,7 @@ impl<V: VaultStore> Engine<V> {
     async fn flush_with_mode_locked(
         &self,
         vgen: u64,
-        peer: &PublicKey,
+        peer: &AccountId,
         background: bool,
         stop_after_index: Option<u64>,
         peer_guard: futures_util::lock::MutexGuard<'_, ()>,
@@ -428,12 +425,12 @@ impl<V: VaultStore> Engine<V> {
                         return Ok(false);
                     }
                 }
-                // Never send or send receipts on an unaccepted request, provisional start, or
-                // brand-new quarantined classical contact (`R11-P1-3`).
-                if inner.contacts.iter().any(|c| {
-                    c.peer == *peer
-                        && (c.state.request || c.state.provisional || c.is_new_quarantined())
-                }) {
+                // Never send or send receipts on an unaccepted request or provisional start.
+                if inner
+                    .contacts
+                    .iter()
+                    .any(|c| c.peer == *peer && (c.state.request || c.state.provisional))
+                {
                     return Ok(false);
                 }
                 // If a previous `PushV2` already succeeded on the relay (`relayed == true`) but
@@ -462,7 +459,7 @@ impl<V: VaultStore> Engine<V> {
                                 })?;
                                 let confirm_session = !c.session.needs_new_session()
                                     && if let Some(sid) = relayed.session_id.as_ref() {
-                                        c.session.active_id() == Some(sid)
+                                        c.session.active_handshake_id() == Some(sid)
                                     } else {
                                         !c.state.needs_requeue_sealed
                                     };
@@ -618,7 +615,7 @@ impl<V: VaultStore> Engine<V> {
                                     // still running digest-verified `was_dispatched` history and
                                     // `Awaiting` preservation so late receipts can settle it.
                                     let outbox_deletes: Vec<(
-                                        PublicKey,
+                                        AccountId,
                                         u64,
                                         Option<crate::vault::OutgoingRecord>,
                                     )> = if has_remaining_at_idx {
@@ -830,9 +827,7 @@ impl<V: VaultStore> Engine<V> {
                     }
 
                     let needs_new_session = contact.session.needs_new_session();
-                    let pause_sealing = contact.state.quarantined
-                        || contact.state.classical_approval_needed != CLASSICAL_APPROVAL_NONE
-                        || contact.state.security_alert != SECURITY_ALERT_NONE;
+                    let pause_sealing = contact.state.security_alert != SECURITY_ALERT_NONE;
 
                     // Guard undispatched attachments: settle dead/expired/deleted/corrupt uploads
                     // locally without publishing dead pointers, and pause reload-paused 0-chunk
@@ -1003,7 +998,7 @@ impl<V: VaultStore> Engine<V> {
                                             crate::vault::PendingAttachmentDelete {
                                                 id: ptr_id,
                                                 key: ptr_key,
-                                                peer: peer.to_vec(),
+                                                peer: peer.as_bytes().to_vec(),
                                                 conversation_gen: conv_gen,
                                                 history_index: Some(outgoing.history_index),
                                                 upload_token: Vec::new(),
@@ -1137,46 +1132,12 @@ impl<V: VaultStore> Engine<V> {
                     }
                     if !outgoing.sealed {
                         if needs_new_session {
-                            // Pause sealing if waiting on explicit user action (quarantine /
-                            // classical approval / security alert).
+                            // Pause sealing if waiting on explicit user action (security alert).
                             if pause_sealing {
                                 step = NextPush::Done;
                                 break;
                             }
                             step = NextPush::NeedsNewSession;
-                            break;
-                        }
-                        // R22-P1-1: Never seal a new outbox message onto an active classical
-                        // session (including a peer-confirmed classical session) while local PQ
-                        // policy blocks classical transmission (e.g. `strict_pq`, live downgrade
-                        // alarm, or refused `#chat=...&pq=1` pin).
-                        let strict_pq = inner.client.pq_config().strict_pq;
-                        let local_pq = inner.local_pq_enabled();
-                        let blocked_classical = inner.contacts.iter().any(|c| {
-                            c.peer == *peer
-                                && c.is_classical_session()
-                                && super::classical_policy_blocked(
-                                    strict_pq,
-                                    local_pq,
-                                    c.session.peer_pq_state(),
-                                )
-                        });
-                        if blocked_classical {
-                            if strict_pq
-                                && let Some(c) = inner.contact(peer)
-                                && c.state.security_alert != SECURITY_ALERT_PQ_REQUIRED
-                                && c.state.security_alert != SECURITY_ALERT_DOWNGRADE
-                            {
-                                c.state.security_alert = SECURITY_ALERT_PQ_REQUIRED;
-                                if inner.save_state().await.is_err() {
-                                    inner.unsaved_state = true;
-                                }
-                                if !self.is_live(vgen) {
-                                    return Ok(false);
-                                }
-                                self.refresh_contacts(inner);
-                            }
-                            step = NextPush::Done;
                             break;
                         }
                         match inner.seal_head_on_active_session(peer).await {
@@ -1518,7 +1479,7 @@ impl<V: VaultStore> Engine<V> {
                         && !record.session_id.is_empty()
                         && inner.contact(peer).is_some_and(|c| {
                             c.session
-                                .active_id()
+                                .active_handshake_id()
                                 .is_some_and(|id| id.as_slice() != record.session_id.as_slice())
                         });
                     if stale_session {
@@ -1789,137 +1750,10 @@ impl<V: VaultStore> Engine<V> {
                             c.peer == *peer
                                 && c.state.greeting_delivery == GREETING_DELIVERY_UNSENT
                                 && (record.session_id.is_empty()
-                                    || c.session.active_id().is_some_and(|id| {
+                                    || c.session.active_handshake_id().is_some_and(|id| {
                                         id.as_slice() == record.session_id.as_slice()
                                     }))
                         });
-                    // R13-P1-2 + R14-P1-1 + R14-P1-2 + R22-P1-1: Never transmit a classical
-                    // carried initial OR a message on an active classical session (including a
-                    // peer-confirmed classical session with empty `carried_initial`) when current
-                    // local PQ policy blocks classical sessions.
-                    let carries_classical_initial = !record.carried_initial.is_empty()
-                        && session::protocol::mailbox_v2::decode_carried_initial(
-                            &record.carried_initial,
-                        )
-                        .is_some_and(|w| w.version < 2);
-                    let on_active_classical_session = inner.contacts.iter().any(|c| {
-                        c.peer == *peer
-                            && c.is_classical_session()
-                            && (record.session_id.is_empty()
-                                || c.session.active_id().is_some_and(|id| {
-                                    id.as_slice() == record.session_id.as_slice()
-                                }))
-                    });
-                    if carries_classical_initial || on_active_classical_session {
-                        let strict_pq = inner.client.pq_config().strict_pq;
-                        let local_pq = inner.local_pq_enabled();
-                        let blocked = inner.contacts.iter().any(|c| {
-                            c.peer == *peer
-                                && super::classical_policy_blocked(
-                                    strict_pq,
-                                    local_pq,
-                                    c.session.peer_pq_state(),
-                                )
-                        });
-                        if blocked {
-                            // R15-P1-2: If this sealed record was ALREADY dispatched on a
-                            // superseded classical session before a PQ upgrade, settle it cleanly
-                            // via `Step::Unknown` instead of permanently wedging the upgraded PQ
-                            // session's subsequent messages behind it.
-                            let session_matches = inner.contacts.iter().any(|c| {
-                                c.peer == *peer
-                                    && if record.session_id.is_empty() {
-                                        !c.session.security().is_some_and(|s| s.is_pq)
-                                    } else {
-                                        c.session.active_id().is_some_and(|id| {
-                                            id.as_slice() == record.session_id.as_slice()
-                                        })
-                                    }
-                            });
-                            if outgoing.dispatched && !session_matches {
-                                match self
-                                    .commit_outbox_item(
-                                        vgen,
-                                        inner,
-                                        peer,
-                                        &outgoing,
-                                        Step::Unknown,
-                                        outgoing.clock,
-                                        false,
-                                        true,
-                                        &mut needs_delete_drain,
-                                    )
-                                    .await
-                                {
-                                    Ok(CommitOutcome::Committed) => {
-                                        self.release_if_unheld(inner, peer, outgoing.history_index);
-                                        // R16-P1-1: Settling a superseded dispatched head unblocks
-                                        // deferred `needs_requeue_sealed` so the next queued item
-                                        // seals/pushes cleanly with `session_matches == true`.
-                                        if inner
-                                            .contact(peer)
-                                            .is_some_and(|c| c.state.needs_requeue_sealed)
-                                        {
-                                            match inner.requeue_before_push(peer).await {
-                                                Ok(Some(outcome)) => {
-                                                    if !self.is_live(vgen) {
-                                                        return Ok(false);
-                                                    }
-                                                    outcome.log_missing(&self.ui, peer);
-                                                    self.finalize_requeue_gone(
-                                                        vgen, inner, peer, &outcome,
-                                                    )
-                                                    .await;
-                                                    if !self.is_live(vgen) {
-                                                        return Ok(false);
-                                                    }
-                                                    self.show_changes(
-                                                        inner,
-                                                        peer,
-                                                        &outcome.history,
-                                                    );
-                                                }
-                                                Ok(None) => {
-                                                    if !self.is_live(vgen) {
-                                                        return Ok(false);
-                                                    }
-                                                }
-                                                Err(e) => {
-                                                    result = Err(e);
-                                                    step = NextPush::Done;
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                        changed = true;
-                                        continue;
-                                    }
-                                    Ok(CommitOutcome::Aborted) => return Ok(false),
-                                    Err(e) => {
-                                        result = Err(e);
-                                        step = NextPush::Done;
-                                        break;
-                                    }
-                                }
-                            }
-                            if strict_pq
-                                && let Some(c) = inner.contact(peer)
-                                && c.state.security_alert != SECURITY_ALERT_PQ_REQUIRED
-                                && c.state.security_alert != SECURITY_ALERT_DOWNGRADE
-                            {
-                                c.state.security_alert = SECURITY_ALERT_PQ_REQUIRED;
-                                if inner.save_state().await.is_err() {
-                                    inner.unsaved_state = true;
-                                }
-                                if !self.is_live(vgen) {
-                                    return Ok(false);
-                                }
-                                self.refresh_contacts(inner);
-                            }
-                            step = NextPush::Done;
-                            break;
-                        }
-                    }
                     if first_dispatch || promoted_from_unsent {
                         let target_index = outgoing.history_index;
                         let target_clock = outgoing.clock;
@@ -1989,7 +1823,7 @@ impl<V: VaultStore> Engine<V> {
                         let sid = if !record.session_id.is_empty() {
                             record.session_id.clone()
                         } else {
-                            c.and_then(|c| c.session.active_id().map(|id| id.to_vec()))
+                            c.and_then(|c| c.session.active_handshake_id().map(|id| id.to_vec()))
                                 .unwrap_or_default()
                         };
                         let known = c.is_some_and(|c| c.session.is_known_by_peer());
@@ -2008,14 +1842,14 @@ impl<V: VaultStore> Engine<V> {
                             relayed: false,
                         },
                     );
-                    let push_req = sealed_msg.push_v2_request(peer);
+                    let push_req = sealed_msg.push_v3_request(peer);
                     let retry_initial = (!record.carried_initial.is_empty())
                         .then(|| {
-                            session::protocol::mailbox_v2::decode_carried_initial(
+                            session::protocol::mailbox_v3::decode_carried_initial(
                                 &record.carried_initial,
                             )
-                            .map(|wire_initial| SendInitialV2Request {
-                                recipient: Bytes::copy_from_slice(peer),
+                            .map(|wire_initial| SendInitialV3Request {
+                                recipient_account_id: Bytes::copy_from_slice(peer.as_bytes()),
                                 message: Some(wire_initial),
                             })
                         })
@@ -2049,8 +1883,6 @@ impl<V: VaultStore> Engine<V> {
                     && let Some(contact) = inner.contact(peer)
                     && contact.state.outbox.is_empty()
                     && !contact.state.request
-                    && !contact.state.quarantined
-                    && contact.state.classical_approval_needed == CLASSICAL_APPROVAL_NONE
                     && contact.state.security_alert == SECURITY_ALERT_NONE
                     && contact.session.needs_new_session()
                     && contact.state.events.as_ref().is_some_and(|e| e.accepted)
@@ -2132,7 +1964,7 @@ impl<V: VaultStore> Engine<V> {
                     let push_res_or_settled: Option<session::Result<()>> =
                         if let Some(settled_rx) = target_settled_rx {
                             let client = Fetch::client_without_refused_hook(&server);
-                            let push_fut = client.push_v2(push_req);
+                            let push_fut = client.push_v3(push_req);
                             futures_util::pin_mut!(push_fut);
                             futures_util::pin_mut!(settled_rx);
                             match futures_util::future::select(push_fut, settled_rx).await {
@@ -2144,7 +1976,7 @@ impl<V: VaultStore> Engine<V> {
                         } else {
                             Some(
                                 Fetch::client_without_refused_hook(&server)
-                                    .push_v2(push_req)
+                                    .push_v3(push_req)
                                     .await
                                     .map(|_| ())
                                     .map_err(session::Error::from),
@@ -2256,7 +2088,7 @@ impl<V: VaultStore> Engine<V> {
                                     && if session_id.is_empty() {
                                         !c.state.needs_requeue_sealed
                                     } else {
-                                        c.session.active_id().is_some_and(|id| {
+                                        c.session.active_handshake_id().is_some_and(|id| {
                                             id.as_slice() == session_id.as_slice()
                                         })
                                     }
@@ -2401,7 +2233,7 @@ impl<V: VaultStore> Engine<V> {
                                     }
                                 }
                             }
-                            self.check_protocol_error(ProtocolRpcScope::CoreV2, e);
+                            self.check_protocol_error(ProtocolRpcScope::CoreV3, e);
                             result = Err(describe(e));
                             break;
                         }
@@ -2535,7 +2367,6 @@ impl<V: VaultStore> Engine<V> {
                                             && !self.queue.is_confirmed_probe_backed_off(peer);
                                         let eligible = !c.state.provisional
                                             && !c.state.request
-                                            && !c.state.quarantined
                                             && !c.session.has_pending_active_grant()
                                             && (unconfirmed || is_confirmed_probe);
                                         (eligible, unconfirmed, c.state.greeting_target_generation)
@@ -2544,40 +2375,7 @@ impl<V: VaultStore> Engine<V> {
                             let mut retry_failed = false;
                             let mut retry_retired_spk = false;
                             let mut stale_aborted = false;
-                            // R14-P1-2: Enforce current PQ policy before standalone
-                            // `SendInitialV2` fallback on `WriteTokenRejected` (matching
-                            // `retry_pending_greetings`).
-                            let retry_is_blocked_classical =
-                                retry_initial.as_ref().is_some_and(|req| {
-                                    let req_is_pq =
-                                        req.message.as_ref().is_some_and(|m| m.version >= 2);
-                                    let strict_pq = inner.client.pq_config().strict_pq;
-                                    let local_pq = inner.local_pq_enabled();
-                                    !req_is_pq
-                                        && inner.contacts.iter().any(|c| {
-                                            c.peer == *peer
-                                                && super::classical_policy_blocked(
-                                                    strict_pq,
-                                                    local_pq,
-                                                    c.session.peer_pq_state(),
-                                                )
-                                        })
-                                });
-                            if can_retry_or_probe && retry_is_blocked_classical {
-                                if inner.client.pq_config().strict_pq
-                                    && let Some(c) = inner.contact(peer)
-                                    && c.state.security_alert != SECURITY_ALERT_PQ_REQUIRED
-                                {
-                                    c.state.security_alert = SECURITY_ALERT_PQ_REQUIRED;
-                                    if inner.save_state().await.is_err() {
-                                        inner.unsaved_state = true;
-                                    }
-                                    if !self.is_live(vgen) {
-                                        return Ok(false);
-                                    }
-                                    self.refresh_contacts(inner);
-                                }
-                            } else if can_retry_or_probe && let Some(retry_req) = retry_initial {
+                            if can_retry_or_probe && let Some(retry_req) = retry_initial {
                                 let mut retry_promoted = promoted_from_unsent;
                                 let mut ready_for_retry = true;
                                 if greeting_unconfirmed
@@ -2613,9 +2411,13 @@ impl<V: VaultStore> Engine<V> {
                                     }
                                 }
                                 if ready_for_retry {
-                                    let retry_is_pq =
-                                        retry_req.message.as_ref().is_some_and(|m| m.version >= 2);
                                     let probe_clock = inner.client.clock().clone();
+                                    let peer_root_pk = inner
+                                        .contacts
+                                        .iter()
+                                        .find(|c| c.peer == *peer)
+                                        .map(|c| c.root_pk);
+                                    let existing_pin = inner.client.peer_pin(peer).cloned();
                                     drop(guard);
                                     let should_send_initial = if greeting_unconfirmed {
                                         true
@@ -2623,56 +2425,48 @@ impl<V: VaultStore> Engine<V> {
                                         let greeting_spk = retry_req
                                             .message
                                             .as_ref()
-                                            .map(|m| m.signed_prekey.as_ref())
+                                            .map(|m| m.spk_id.as_ref())
                                             .unwrap_or(&[]);
-                                        let probe = self
-                                            .probe_confirmed_greeting_spk_rotated(
-                                                &server,
-                                                &audience,
-                                                peer,
-                                                greeting_spk,
-                                                target_generation,
-                                                &probe_clock,
-                                            )
-                                            .await;
+                                        let probe = match peer_root_pk {
+                                            Some(root_pk) => {
+                                                self.probe_confirmed_greeting_spk_rotated(
+                                                    &server,
+                                                    &audience,
+                                                    &root_pk,
+                                                    existing_pin.as_ref(),
+                                                    greeting_spk,
+                                                    target_generation,
+                                                    &probe_clock,
+                                                )
+                                                .await
+                                            }
+                                            None => None,
+                                        };
                                         if !self.is_live(vgen) {
                                             return Ok(false);
                                         }
-                                        // R20-P1-7: Always persist any verified peer manifest pin
-                                        // learned during the SPK-rotation probe BEFORE rechecking
-                                        // classical policy or retiring/reclaiming the session so a
-                                        // newer signed PQ-ON manifest is never discarded.
                                         let mut guard_check = self.lock_inner().await;
                                         if !self.is_live(vgen) {
                                             return Ok(false);
                                         }
                                         if let Some(ref probe) = probe
                                             && let Some(inner) = guard_check.as_mut()
-                                            && !self
-                                                .apply_verified_probe_manifest(
-                                                    vgen,
-                                                    inner,
-                                                    peer,
-                                                    conversation_gen,
-                                                    probe,
-                                                )
-                                                .await
+                                            && inner
+                                                .client
+                                                .upsert_peer_pin(probe.updated_pin.clone())
+                                                .is_ok()
                                         {
-                                            return Ok(false);
+                                            let _ = inner.save_state().await;
+                                            if !self.is_live(vgen) {
+                                                return Ok(false);
+                                            }
                                         }
                                         if !probe.is_some_and(|p| p.rotated) {
                                             drop(guard_check);
                                             self.queue.record_confirmed_probe_backoff(peer);
                                             false
                                         } else {
-                                            // Revalidate contact incarnation, session identity,
-                                            // peer knowledge, and grant state right before
-                                            // transmitting `SendInitialV2` so a concurrent delete
-                                            // or session swap during `GetManifest` never emits a
-                                            // stale greeting.
                                             guard_check.as_ref().is_some_and(|inner| {
-                                                let strict_pq = inner.client.pq_config().strict_pq;
-                                                let local_pq = inner.local_pq_enabled();
                                                 inner
                                                     .contacts
                                                     .iter()
@@ -2680,21 +2474,14 @@ impl<V: VaultStore> Engine<V> {
                                                     .is_some_and(|c| {
                                                         !c.state.provisional
                                                             && !c.state.request
-                                                            && !c.state.quarantined
                                                             && c.state.conversation_gen
                                                                 == conversation_gen
                                                             && !c.session.needs_new_session()
                                                             && !c.session.is_known_by_peer()
                                                             && !c.session.has_pending_active_grant()
-                                                            && (retry_is_pq
-                                                                || !super::classical_policy_blocked(
-                                                                    strict_pq,
-                                                                    local_pq,
-                                                                    c.session.peer_pq_state(),
-                                                                ))
                                                             && (session_id.is_empty()
                                                                 || c.session
-                                                                    .active_id()
+                                                                    .active_handshake_id()
                                                                     .is_some_and(|id| {
                                                                         id.as_slice()
                                                                             == session_id.as_slice()
@@ -2713,11 +2500,8 @@ impl<V: VaultStore> Engine<V> {
                                     let retry_auth_epoch = self.startup.origin_auth_epoch();
                                     let retry_res = if should_send_initial {
                                         Some(
-                                            // R21-P2-12: Suppress global `REFUSED` sign-in hook so
-                                            // a late 403 for a superseded/deleted chat never opens
-                                            // `Dialog::SignIn` before validating `still_matches`.
                                             Fetch::client_without_refused_hook(&server)
-                                                .send_initial_v2(retry_req)
+                                                .send_initial_v3(retry_req)
                                                 .await
                                                 .map(|_| ())
                                                 .map_err(session::Error::from),
@@ -2765,9 +2549,9 @@ impl<V: VaultStore> Engine<V> {
                                                 && !c.session.needs_new_session()
                                                 && !c.session.is_known_by_peer()
                                                 && (session_id.is_empty()
-                                                    || c.session.active_id().is_some_and(|id| {
-                                                        id.as_slice() == session_id.as_slice()
-                                                    }))
+                                                    || c.session.active_handshake_id().is_some_and(
+                                                        |id| id.as_slice() == session_id.as_slice(),
+                                                    ))
                                         });
                                     if !still_matches {
                                         stale_aborted = true;
@@ -2887,9 +2671,8 @@ impl<V: VaultStore> Engine<V> {
                                                     self.refresh_contacts(inner);
                                                     result = Err(NOT_SIGNED_IN_HERE.to_string());
                                                 } else {
-                                                    self.check_send_initial_protocol_error(
-                                                        inner,
-                                                        retry_is_pq,
+                                                    self.check_protocol_error(
+                                                        ProtocolRpcScope::CoreV3,
                                                         &retry_err,
                                                     );
                                                     self.refresh_contacts(inner);
@@ -2928,7 +2711,7 @@ impl<V: VaultStore> Engine<V> {
                                 self.refresh_contacts(inner);
                                 let label = inner
                                     .contact(peer)
-                                    .map_or_else(|| short(peer), |c| c.view().label());
+                                    .map_or_else(|| short(peer), |c| c.view_with(false, 0).label());
                                 self.ui.log(format!(
                                     "Waiting for {label} to accept your chat request (retrying in {}s)…",
                                     delay_ms / 1000
@@ -3048,7 +2831,7 @@ impl<V: VaultStore> Engine<V> {
                             }
                         }
                         Err(e) => {
-                            self.check_protocol_error(ProtocolRpcScope::CoreV2, &e);
+                            self.check_protocol_error(ProtocolRpcScope::CoreV3, &e);
                             result = Err(describe(&e));
                             break;
                         }
@@ -3099,7 +2882,7 @@ impl<V: VaultStore> Engine<V> {
     /// Record the peer's non-`awaits_upload` outbox head in `ui.held` when signing in is
     /// required (`R25-P1-1`, `R26-P3-1`), so the UI displays `"waiting for server sign-in"` and
     /// `"Cancel it"` consistently across flush, rekey, greeting retry, and PQ upgrade paths.
-    pub(super) fn hold_outbox_head_for_sign_in(&self, inner: &Inner<V>, peer: &PublicKey) {
+    pub(super) fn hold_outbox_head_for_sign_in(&self, inner: &Inner<V>, peer: &AccountId) {
         if let Some(head_idx) = inner
             .contacts
             .iter()
@@ -3227,7 +3010,7 @@ impl<V: VaultStore> Engine<V> {
     pub(super) fn cleanup_aborted_upload_ram(
         &self,
         inner: &Inner<impl VaultStore>,
-        peer: &PublicKey,
+        peer: &AccountId,
         attempt_id: Option<[u8; 16]>,
         relay_id: Option<[u8; 16]>,
     ) {
@@ -3261,7 +3044,7 @@ impl<V: VaultStore> Engine<V> {
         &self,
         vgen: u64,
         inner: &mut Inner<V>,
-        peer: &PublicKey,
+        peer: &AccountId,
         outgoing: &Outgoing,
         attempt_id: Option<[u8; 16]>,
         pending: Option<&crate::vault::PendingUpload>,
@@ -3472,7 +3255,7 @@ impl<V: VaultStore> Engine<V> {
                         PendingAttachmentDelete {
                             id: rid.to_vec(),
                             key: key.clone(),
-                            peer: peer.to_vec(),
+                            peer: peer.as_bytes().to_vec(),
                             conversation_gen: conv_gen,
                             history_index: Some(idx),
                             upload_token: upload_token.clone(),
@@ -3496,7 +3279,7 @@ impl<V: VaultStore> Engine<V> {
                     }
                     did_stage = true;
                 }
-                let outbox_deletes: Vec<(PublicKey, u64, Option<OutgoingRecord>)> =
+                let outbox_deletes: Vec<(AccountId, u64, Option<OutgoingRecord>)> =
                     if has_remaining_at_idx {
                         Vec::new()
                     } else {
@@ -3552,7 +3335,7 @@ impl<V: VaultStore> Engine<V> {
         &self,
         vgen: u64,
         inner: &mut Inner<V>,
-        peer: &PublicKey,
+        peer: &AccountId,
         outgoing: &Outgoing,
         step: Step,
         clock: u64,
@@ -4137,7 +3920,7 @@ impl<V: VaultStore> Engine<V> {
                     PendingAttachmentDelete {
                         id: rid.to_vec(),
                         key,
-                        peer: peer.to_vec(),
+                        peer: peer.as_bytes().to_vec(),
                         conversation_gen: conv_gen,
                         history_index: Some(index),
                         upload_token,
@@ -4162,7 +3945,7 @@ impl<V: VaultStore> Engine<V> {
             }
         }
 
-        let outbox_updates: Vec<(PublicKey, u64, Option<OutgoingRecord>)> =
+        let outbox_updates: Vec<(AccountId, u64, Option<OutgoingRecord>)> =
             if let Some(mut plan) = resend_after_delete_plan {
                 let mut updates = vec![(
                     *peer,
@@ -4252,7 +4035,7 @@ impl<V: VaultStore> Engine<V> {
         &self,
         vgen: u64,
         inner: &mut Inner<V>,
-        peer: &PublicKey,
+        peer: &AccountId,
         clock: &session::ServerClock,
         error: session::Error,
         background: bool,
@@ -4341,7 +4124,7 @@ impl<V: VaultStore> Engine<V> {
             }
             return Ok(RekeyOutcome::Failed);
         }
-        if should_require_update_for_rpc(ProtocolRpcScope::CoreV2, &error) {
+        if should_require_update_for_rpc(ProtocolRpcScope::CoreV3, &error) {
             return Ok(RekeyOutcome::UpdateRequired(describe(&error)));
         }
         // R22-P2-7 + R25-P1-1: Handle `SignInRequired` ONLY after `ensure_session_for_outbox`
@@ -4357,73 +4140,9 @@ impl<V: VaultStore> Engine<V> {
             }
             return Err(describe(&error));
         }
-        let paused = match kind {
-            ErrorKind::ClassicalApprovalRequired => {
-                let server_disabled = error.is_server_pq_disabled_approval();
-                if server_disabled {
-                    inner.set_server_pq(crate::state::ServerPqStatus::Disabled);
-                    if self.is_live(vgen) {
-                        self.ui.me.set(Some(inner.me()));
-                    }
-                }
-                if let Some(contact) = inner.contact(peer) {
-                    if matches!(
-                        contact.state.security_alert,
-                        SECURITY_ALERT_PQ_REQUIRED | SECURITY_ALERT_MANIFEST_EXPIRED
-                    ) {
-                        contact.state.security_alert = SECURITY_ALERT_NONE;
-                    }
-                    // R19-P1-1 + R20-P1-1 + R20-P1-4: Persist verified signed PQ-OFF manifest pin
-                    // via `commit_signed_pq_off_manifest` (enforcing pre-manifest PQ pins and
-                    // monotonic rollback rejection) so legitimate signed PQ-OFF peers reach
-                    // explicit `"Allow classical"` approval while violations fail closed.
-                    let mut downgraded = false;
-                    if !server_disabled
-                        && !contact.state.quarantined
-                        && !contact.session.peer_pq_state().downgrade_detected
-                        && contact.state.security_alert != SECURITY_ALERT_DOWNGRADE
-                        && let Some((seq, digest)) = error.signed_pq_off_manifest()
-                    {
-                        let ppq = contact.session.peer_pq_state_mut();
-                        if ppq.commit_signed_pq_off_manifest(seq, digest).is_ok() {
-                            ppq.clear_classical_exception();
-                        } else {
-                            contact.record_policy_error(ErrorKind::DowngradeDetected);
-                            downgraded = true;
-                        }
-                    }
-                    if !downgraded {
-                        contact.state.classical_approval_needed = if server_disabled {
-                            CLASSICAL_APPROVAL_SERVER_PQ_DISABLED
-                        } else {
-                            CLASSICAL_APPROVAL_SIGNED_OFF
-                        };
-                    }
-                }
-                true
-            }
-            ErrorKind::DowngradeDetected => {
-                if let Some(contact) = inner.contact(peer) {
-                    // R19-P1-2: Route through `record_policy_error` so pre-downgrade classical
-                    // exceptions and stale prompts are cleared atomically with the downgrade flag.
-                    contact.record_policy_error(ErrorKind::DowngradeDetected);
-                }
-                true
-            }
-            ErrorKind::PeerManifestExpired => {
-                if let Some(contact) = inner.contact(peer) {
-                    contact.state.security_alert = SECURITY_ALERT_MANIFEST_EXPIRED;
-                }
-                true
-            }
-            ErrorKind::PqRequired => {
-                if let Some(contact) = inner.contact(peer) {
-                    contact.state.security_alert = SECURITY_ALERT_PQ_REQUIRED;
-                }
-                true
-            }
-            _ => false,
-        };
+        let paused = inner
+            .contact(peer)
+            .is_some_and(|contact| contact.record_policy_error(kind));
         if paused {
             inner.save_state().await.map_err(|e| describe(&e))?;
             if !self.is_live(vgen) {
@@ -4440,26 +4159,34 @@ impl<V: VaultStore> Engine<V> {
     }
 
     /// Establish a replacement session for `peer` under `peer_flush_locks`, releasing
-    /// `Engine::inner` across `ClaimBundle`, `RegisterWriteToken`, and `SendInitialV2`.
+    /// `Engine::inner` across cert renewal, `ClaimBundleV3`, `RegisterWriteTokenV3`, and
+    /// `SendInitialV3`.
     ///
-    /// If an inbound session arrives from `peer` while `ClaimBundle` is suspended, the stale
+    /// If an inbound session arrives from `peer` while `ClaimBundleV3` is suspended, the stale
     /// claimed bundle is discarded cleanly without corrupting the inbound ratchet!
     pub(super) async fn ensure_session_for_outbox(
         &self,
         vgen: u64,
-        peer: &PublicKey,
+        peer: &AccountId,
         background: bool,
     ) -> Result<RekeyOutcome, String> {
-        const MAX_CONFIG_RETRIES: usize = 2;
-        let mut attempt = 0usize;
+        // §3.3 / §5.2: Force operational signing key renewal when `< 31 days` runway remains
+        // strictly BEFORE claiming a bundle or originating a new `InitialBodyV3`.
+        if let Err(err) = self.ensure_cert_runway_for_initial(vgen).await {
+            if !self.is_live(vgen) {
+                return Ok(RekeyOutcome::Aborted);
+            }
+            return Err(err);
+        }
+
         let mut retried_claim_after_auth = false;
 
         let (server, expected_conversation_gen, new_session_id, outgoing_req) = loop {
             if !self.is_live(vgen) {
                 return Ok(RekeyOutcome::Aborted);
             }
-            // Snapshot immutable inputs under `self.inner`, then drop `guard` before `ClaimBundle`.
-            let (server, audience, pq_config, clock, peer_pq, expected_conversation_gen) = {
+            // Snapshot immutable inputs under `self.inner`, then drop `guard` before `ClaimBundleV3`.
+            let (server, ticket, clock, expected_conversation_gen) = {
                 let guard = self.lock_inner().await;
                 if !self.is_live(vgen) {
                     return Ok(RekeyOutcome::Aborted);
@@ -4467,40 +4194,30 @@ impl<V: VaultStore> Engine<V> {
                 let Some(inner) = guard.as_ref() else {
                     return Ok(RekeyOutcome::Aborted);
                 };
-                if inner.is_isolated_peer(peer) {
-                    return Ok(RekeyOutcome::ContactGone);
-                }
                 let Some(contact) = inner.contacts.iter().find(|c| c.peer == *peer) else {
                     return Ok(RekeyOutcome::ContactGone);
                 };
                 if !contact.session.needs_new_session() {
                     return Ok(RekeyOutcome::Ready);
                 }
-                if contact.state.quarantined
-                    || contact.state.classical_approval_needed != CLASSICAL_APPROVAL_NONE
-                    || contact.state.security_alert != SECURITY_ALERT_NONE
-                {
+                if contact.state.security_alert != SECURITY_ALERT_NONE {
                     return Ok(RekeyOutcome::Paused);
                 }
                 (
                     inner.server.clone(),
-                    inner.audience.clone(),
-                    inner.client.pq_config().clone(),
+                    inner
+                        .client
+                        .claim_ticket(&inner.audience, &contact.root_pk)
+                        .map_err(|e| e.to_string())?,
                     inner.client.clock().clone(),
-                    contact.session.peer_pq_state().clone(),
                     contact.state.conversation_gen,
                 )
             };
 
-            // R22-P2-7: Suppress the global `REFUSED` sign-in hook so a late 403 for a chat
-            // deleted or replaced while `ClaimBundle` was suspended cannot open `Dialog::SignIn`.
             let claim_auth_epoch = self.startup.origin_auth_epoch();
-            let claim_res = session::claim_peer_bundle_v2(
+            let claim_res = session::claim_peer_bundle_v3(
                 &Fetch::client_without_refused_hook(&server),
-                &audience,
-                peer,
-                &peer_pq,
-                &pq_config,
+                ticket,
                 &clock,
             )
             .await;
@@ -4515,20 +4232,10 @@ impl<V: VaultStore> Engine<V> {
             let Some(inner) = guard.as_mut() else {
                 return Ok(RekeyOutcome::Aborted);
             };
-            // R26-P2-1 + R27-P2-1 + R27-P2-3 + R29-P3-2: Clear all origin sign-in waits and
-            // non-`awaits_upload` `ui.held` rows on authenticated `ClaimBundle` completion BEFORE
-            // any early contact/session/config-drift exit.
-            let local_pq_at_claim = pq_config.pq_enabled && !pq_config.offered_suites().is_empty();
             if same_server(&inner.server, &origin())
-                && (claim_res.is_ok()
-                    || claim_res
-                        .as_ref()
-                        .is_err_and(|e| is_post_auth_claim_error(e, &pq_config, local_pq_at_claim)))
+                && (claim_res.is_ok() || claim_res.as_ref().is_err_and(is_post_auth_claim_error))
             {
                 self.on_origin_auth_proven_locked(vgen, inner);
-            }
-            if inner.is_isolated_peer(peer) {
-                return Ok(RekeyOutcome::ContactGone);
             }
             let Some(index) = inner.contacts.iter().position(|c| c.peer == *peer) else {
                 return Ok(RekeyOutcome::ContactGone);
@@ -4538,30 +4245,12 @@ impl<V: VaultStore> Engine<V> {
                 return Ok(RekeyOutcome::ContactGone);
             }
             if !inner.contacts[index].session.needs_new_session() {
-                // An inbound session arrived while `ClaimBundle` was suspended: discard the stale
-                // bundle (or claim error) cleanly without corrupting the inbound ratchet!
                 drop(claim_res);
                 return Ok(RekeyOutcome::Ready);
             }
-            if inner.contacts[index].state.quarantined
-                || inner.contacts[index].state.classical_approval_needed != CLASSICAL_APPROVAL_NONE
-                || inner.contacts[index].state.security_alert != SECURITY_ALERT_NONE
-            {
+            if inner.contacts[index].state.security_alert != SECURITY_ALERT_NONE {
                 drop(claim_res);
                 return Ok(RekeyOutcome::Paused);
-            }
-            if *inner.client.pq_config() != pq_config
-                || *inner.contacts[index].session.peer_pq_state() != peer_pq
-            {
-                drop(claim_res);
-                if attempt < MAX_CONFIG_RETRIES {
-                    attempt += 1;
-                    continue;
-                }
-                return Err(
-                    "Post-quantum settings changed while establishing a new session; retrying later."
-                        .to_string(),
-                );
             }
 
             let claimed = match claim_res {
@@ -4592,20 +4281,19 @@ impl<V: VaultStore> Engine<V> {
             inner.state.next_session_seq = session_seq
                 .saturating_add(1)
                 .min(session::protocol::MAX_SAFE_INTEGER);
-            let greeting = Kind::Hello(
-                inner
-                    .client
-                    .make_hello(inner.state.name.clone(), session_seq),
-            );
+            let greeting = Kind::Hello(super::handshake::make_v3_hello(
+                inner.state.name.clone(),
+                session_seq,
+            ));
             inner.contacts[index].state.clock = inner.contacts[index].state.clock.saturating_add(1);
             let mut hello = greeting.to_bytes();
             stamp(&mut hello, inner.contacts[index].state.clock);
 
-            let target_prekey_generation = claimed.manifest().generation;
+            let target_prekey_generation = claimed.bundle().raw().generation;
             let prepared = {
-                let client = &inner.client;
+                let client = &mut inner.client;
                 let contact = &mut inner.contacts[index];
-                client.finish_prepare_start_again_v2(claimed, &mut contact.session, &hello)
+                client.finish_prepare_start_again_v3(claimed, &mut contact.session, &hello)
             };
             let outgoing_req = match prepared {
                 Ok(req) => req,
@@ -4621,14 +4309,13 @@ impl<V: VaultStore> Engine<V> {
             let (new_session_id, token_hash) = inner
                 .contact(peer)
                 .map(|contact| {
-                    contact.state.classical_approval_needed = CLASSICAL_APPROVAL_NONE;
                     contact.state.security_alert = SECURITY_ALERT_NONE;
                     contact.state.greeting_delivery = GREETING_DELIVERY_UNCERTAIN;
                     contact.state.greeting_target_generation = target_prekey_generation;
                     contact.state.greeting_sent_at = now();
                     contact.state.greeting_delivery_verified = false;
                     (
-                        contact.session.active_id().copied(),
+                        contact.session.active_handshake_id().copied(),
                         contact.session.active_inbound_token_hash(),
                     )
                 })
@@ -4683,19 +4370,11 @@ impl<V: VaultStore> Engine<V> {
         };
 
         // Phase 3 outside `self.inner`: register our new inbound write token BEFORE sending the
-        // re-initiation `SendInitialV2`.
+        // re-initiation `SendInitialV3`.
         let _ = self.flush_pending_grants_for_peer(peer).await;
         if !self.is_live(vgen) {
             return Ok(RekeyOutcome::Aborted);
         }
-        let outgoing_is_pq = outgoing_req
-            .message
-            .as_ref()
-            .is_some_and(|m| m.version >= 2);
-        // Re-verify contact existence, active session, confirmed active write-token grant, AND
-        // current PQ policy immediately before transmitting `SendInitialV2` so a concurrent
-        // delete, inbound session replacement, failed `RegisterWriteToken`, or mid-flight
-        // `strict_pq`/PQ toggle never emits a phantom, unreplyable, or policy-blocked initial.
         {
             let mut guard = self.lock_inner().await;
             if !self.is_live(vgen) {
@@ -4704,41 +4383,23 @@ impl<V: VaultStore> Engine<V> {
             let Some(inner) = guard.as_mut() else {
                 return Ok(RekeyOutcome::Aborted);
             };
-            if inner.is_isolated_peer(peer) {
-                return Ok(RekeyOutcome::ContactGone);
-            }
-            let strict_pq = inner.client.pq_config().strict_pq;
-            let local_pq = inner.local_pq_enabled();
             let Some(contact) = inner.contacts.iter().find(|c| c.peer == *peer) else {
                 return Ok(RekeyOutcome::ContactGone);
             };
             if contact.state.conversation_gen != expected_conversation_gen {
                 return Ok(RekeyOutcome::ContactGone);
             }
-            if contact.session.active_id() != new_session_id.as_ref() {
+            if contact.session.active_handshake_id() != new_session_id.as_ref() {
                 return Ok(RekeyOutcome::Ready);
             }
-            let blocked_by_pq = !outgoing_is_pq
-                && super::classical_policy_blocked(
-                    strict_pq,
-                    local_pq,
-                    contact.session.peer_pq_state(),
-                );
-            if contact.session.has_pending_active_grant() || blocked_by_pq {
+            if contact.session.has_pending_active_grant() {
                 let mut changed = false;
-                if let Some(contact) = inner.contact(peer) {
-                    if contact.state.greeting_delivery == GREETING_DELIVERY_UNCERTAIN {
-                        contact.state.greeting_delivery = GREETING_DELIVERY_UNSENT;
-                        contact.state.greeting_sent_at = 0;
-                        changed = true;
-                    }
-                    if blocked_by_pq
-                        && strict_pq
-                        && contact.state.security_alert != SECURITY_ALERT_PQ_REQUIRED
-                    {
-                        contact.state.security_alert = SECURITY_ALERT_PQ_REQUIRED;
-                        changed = true;
-                    }
+                if let Some(contact) = inner.contact(peer)
+                    && contact.state.greeting_delivery == GREETING_DELIVERY_UNCERTAIN
+                {
+                    contact.state.greeting_delivery = GREETING_DELIVERY_UNSENT;
+                    contact.state.greeting_sent_at = 0;
+                    changed = true;
                 }
                 if changed {
                     if inner.save_state().await.is_err() {
@@ -4754,12 +4415,9 @@ impl<V: VaultStore> Engine<V> {
         }
 
         let signs_in_here = same_server(&server, &origin());
-        // R21-P2-12: Suppress global `REFUSED` sign-in hook so a late 403 for a superseded or
-        // deleted chat cannot open `Dialog::SignIn` or back off a recreated chat before validating
-        // `matches_session`.
         let send_auth_epoch = self.startup.origin_auth_epoch();
         let send_res: session::Result<()> = Fetch::client_without_refused_hook(&server)
-            .send_initial_v2(outgoing_req)
+            .send_initial_v3(outgoing_req)
             .await
             .map(|_| ())
             .map_err(session::Error::from);
@@ -4768,8 +4426,7 @@ impl<V: VaultStore> Engine<V> {
         }
 
         // Phase 4: Re-acquire `self.inner`, validate `is_live(vgen)`, contact existence, exact
-        // `conversation_gen`, and matching `active_id` before updating `greeting_delivery` or
-        // refusal/backoff state.
+        // `conversation_gen`, and matching `active_handshake_id` before updating `greeting_delivery`.
         let mut guard = self.lock_inner().await;
         if !self.is_live(vgen) {
             return Ok(RekeyOutcome::Aborted);
@@ -4777,7 +4434,6 @@ impl<V: VaultStore> Engine<V> {
         let Some(inner) = guard.as_mut() else {
             return Ok(RekeyOutcome::Aborted);
         };
-        // R29-P3-2: Proven origin auth clears latched waits even if `peer` was deleted/recreated.
         if signs_in_here
             && (send_res.is_ok()
                 || send_res
@@ -4792,7 +4448,7 @@ impl<V: VaultStore> Engine<V> {
         if contact_cur.state.conversation_gen != expected_conversation_gen {
             return Ok(RekeyOutcome::ContactGone);
         }
-        let matches_session = contact_cur.session.active_id() == new_session_id.as_ref();
+        let matches_session = contact_cur.session.active_handshake_id() == new_session_id.as_ref();
         match send_res {
             Ok(()) => {
                 if matches_session
@@ -4808,8 +4464,6 @@ impl<V: VaultStore> Engine<V> {
             }
             Err(e) if matches_session => {
                 if e.is_server_refusal() {
-                    // Only revert `UNCERTAIN -> UNSENT`; never downgrade a greeting already
-                    // confirmed concurrently on this session.
                     let reverted = inner.contact(peer).is_some_and(|contact| {
                         if contact.state.greeting_delivery == GREETING_DELIVERY_UNCERTAIN {
                             contact.state.greeting_delivery = GREETING_DELIVERY_UNSENT;
@@ -4837,7 +4491,8 @@ impl<V: VaultStore> Engine<V> {
                     self.refresh_contacts(inner);
                     return Ok(RekeyOutcome::Paused);
                 }
-                if self.check_send_initial_protocol_error(inner, outgoing_is_pq, &e) {
+                self.check_protocol_error(ProtocolRpcScope::CoreV3, &e);
+                if should_require_update_for_rpc(ProtocolRpcScope::CoreV3, &e) {
                     return Ok(RekeyOutcome::UpdateRequired(describe(&e)));
                 }
                 if e.is_server_refusal() {
@@ -4860,7 +4515,7 @@ impl<V: VaultStore> Engine<V> {
     async fn push_events(
         &self,
         vgen: u64,
-        peer: &PublicKey,
+        peer: &AccountId,
         background: bool,
     ) -> Result<bool, String> {
         if !self.is_live(vgen) {
@@ -4875,14 +4530,11 @@ impl<V: VaultStore> Engine<V> {
             let Some(inner) = guard.as_mut() else {
                 return Ok(false);
             };
-            let strict_pq = inner.client.pq_config().strict_pq;
-            let local_pq = inner.local_pq_enabled();
             let Some(contact) = inner.contact(peer) else {
                 return Ok(false);
             };
             if contact.state.request
                 || contact.state.provisional
-                || contact.state.quarantined
                 || !contact.state.outbox.is_empty()
                 || contact.session.needs_new_session()
             {
@@ -4904,33 +4556,8 @@ impl<V: VaultStore> Engine<V> {
             {
                 return Ok(false);
             }
-            let active = contact.session.active_id().map(|id| id.to_vec());
+            let active = contact.session.active_handshake_id().map(|id| id.to_vec());
             let expected_conversation_gen = contact.state.conversation_gen;
-            // R22-P1-1: Never seal or push events on an active classical session while local PQ
-            // policy blocks classical transmission (e.g. `strict_pq`, live downgrade alarm, or a
-            // refused `#chat=...&pq=1` pin).
-            if contact.is_classical_session()
-                && super::classical_policy_blocked(
-                    strict_pq,
-                    local_pq,
-                    contact.session.peer_pq_state(),
-                )
-            {
-                if strict_pq
-                    && contact.state.security_alert != SECURITY_ALERT_PQ_REQUIRED
-                    && contact.state.security_alert != SECURITY_ALERT_DOWNGRADE
-                {
-                    contact.state.security_alert = SECURITY_ALERT_PQ_REQUIRED;
-                    if inner.save_state().await.is_err() {
-                        inner.unsaved_state = true;
-                    }
-                    if !self.is_live(vgen) {
-                        return Ok(false);
-                    }
-                    self.refresh_contacts(inner);
-                }
-                return Ok(false);
-            }
             // One encrypted on a session that is no longer the active one, which the peer may
             // never have had: what it tells, still in the events, is encrypted again on the active
             // one.
@@ -4985,41 +4612,6 @@ impl<V: VaultStore> Engine<V> {
                 let _ = inner.save_state().await;
                 return Ok(false);
             };
-            // R14-P1-2: Never promote `UNSENT -> UNCERTAIN` or transmit `PushV2` carrying a
-            // classical v1 initial message once current local PQ policy blocks classical sessions.
-            if message
-                .initial_message
-                .as_ref()
-                .and_then(|raw| session::protocol::mailbox_v2::decode_carried_initial(raw))
-                .is_some_and(|w| w.version < 2)
-            {
-                let strict_pq = inner.client.pq_config().strict_pq;
-                let local_pq = inner.local_pq_enabled();
-                let blocked = inner.contacts.iter().any(|c| {
-                    c.peer == *peer
-                        && super::classical_policy_blocked(
-                            strict_pq,
-                            local_pq,
-                            c.session.peer_pq_state(),
-                        )
-                });
-                if blocked {
-                    if strict_pq
-                        && let Some(c) = inner.contact(peer)
-                        && c.state.security_alert != SECURITY_ALERT_PQ_REQUIRED
-                    {
-                        c.state.security_alert = SECURITY_ALERT_PQ_REQUIRED;
-                        if inner.save_state().await.is_err() {
-                            inner.unsaved_state = true;
-                        }
-                        if !self.is_live(vgen) {
-                            return Ok(false);
-                        }
-                        self.refresh_contacts(inner);
-                    }
-                    return Ok(false);
-                }
-            }
             let promoted_from_unsent = inner
                 .contacts
                 .iter()
@@ -5044,7 +4636,7 @@ impl<V: VaultStore> Engine<V> {
                 .contact(peer)
                 .is_some_and(|c| c.session.is_known_by_peer());
             let signs_in_here = same_server(&inner.server, &origin());
-            let push_req = message.push_v2_request(peer);
+            let push_req = message.push_v3_request(peer);
             (
                 inner.server.clone(),
                 expected_conversation_gen,
@@ -5071,7 +4663,7 @@ impl<V: VaultStore> Engine<V> {
         // chat's sign-in wait state.
         let auth_epoch = self.startup.origin_auth_epoch();
         let push_res: session::Result<_> = Fetch::client_without_refused_hook(&server)
-            .push_v2(push_req)
+            .push_v3(push_req)
             .await
             .map_err(session::Error::from);
         if !self.is_live(vgen) {
@@ -5111,7 +4703,7 @@ impl<V: VaultStore> Engine<V> {
                         .is_some_and(|s| s.session == sealed.session)
                     && (sealed.session.is_empty()
                         || c.session
-                            .active_id()
+                            .active_handshake_id()
                             .is_some_and(|id| id.as_slice() == sealed.session.as_slice()))
             });
         if let Err(ref e) = push_res
@@ -5211,7 +4803,7 @@ impl<V: VaultStore> Engine<V> {
                 if !matches_sealed {
                     return Ok(false);
                 }
-                self.check_protocol_error(ProtocolRpcScope::CoreV2, &e);
+                self.check_protocol_error(ProtocolRpcScope::CoreV3, &e);
                 return Err(describe(&e));
             }
         }
@@ -5263,7 +4855,7 @@ impl<V: VaultStore> Inner<V> {
     /// or else forgotten; returns how it shows.
     pub(super) async fn add(
         &mut self,
-        peer: &PublicKey,
+        peer: &AccountId,
         content: Kind,
         awaits_upload: bool,
     ) -> Result<MessageView, String> {
@@ -5282,9 +4874,33 @@ impl<V: VaultStore> Inner<V> {
         if contact.state.provisional {
             return Err("chat is still starting; please wait.".into());
         }
-        if contact.state.quarantined {
-            return Err("approve classical encryption or upgrade to post-quantum first".into());
+        // Pre-seal v3 size guard: check combined inline <= 64 KiB + carried initial <= 24 KiB
+        // BEFORE persisting anything to history or outbox (§7).
+        let preview_bytes = content.to_bytes();
+        let estimated_stamped_len = preview_bytes.len().saturating_add(11);
+        let max_inline_plaintext = contact.session.max_inline_plaintext_len().unwrap_or(
+            session::protocol::limits::MAX_INLINE_MESSAGE_SIZE
+                .saturating_sub(session::protocol::limits::MAX_HEADER_SIZE)
+                .saturating_sub(112),
+        );
+        if estimated_stamped_len > max_inline_plaintext {
+            return Err(
+                "Message is too large to send inline (maximum 64 KiB encrypted envelope).".into(),
+            );
         }
+        if contact
+            .session
+            .pending_initial_request()
+            .is_some_and(|req| {
+                use prost::Message as _;
+                req.message.as_ref().is_some_and(|m| {
+                    m.encoded_len() > session::protocol::limits::MAX_INITIAL_MESSAGE_SIZE
+                })
+            })
+        {
+            return Err("Carried initial message exceeds 24 KiB limit.".into());
+        }
+        drop(preview_bytes);
         // If saving fails, the message is forgotten: it never left.
         self.with_contact_tx(peer, async |inner| {
             let server_now = inner.client.clock().now();
@@ -5347,7 +4963,7 @@ impl<V: VaultStore> Inner<V> {
     /// the sealed [`OutgoingRecord`] to IndexedDB (pure local crypto + storage, zero network RPCs).
     pub(super) async fn seal_head_on_active_session(
         &mut self,
-        peer: &PublicKey,
+        peer: &AccountId,
     ) -> Result<LocalSealOutcome, String> {
         let contact = self.contact(peer).ok_or("no such chat")?;
         let Some(next) = contact
@@ -5447,7 +5063,7 @@ impl<V: VaultStore> Inner<V> {
             }
         });
         let mut healed_history = scopeguard::guard(
-            Vec::<(PublicKey, u64, HistoryEntry)>::new(),
+            Vec::<(AccountId, u64, HistoryEntry)>::new(),
             |mut entries| {
                 for (_, _, e) in &mut entries {
                     e.zeroize_secrets();
@@ -5504,15 +5120,24 @@ impl<V: VaultStore> Inner<V> {
             };
             let clock = contact.state.clock.saturating_add(1);
             stamp(&mut content, clock);
+            if let Some(max_plain) = contact.session.max_inline_plaintext_len()
+                && content.len() > max_plain
+            {
+                return Err(
+                    "Message is too large to send inline (maximum 64 KiB encrypted envelope)."
+                        .into(),
+                );
+            }
             let session_id = contact
                 .session
-                .active_id()
+                .active_handshake_id()
                 .map(|id| id.to_vec())
                 .unwrap_or_default();
             let sealed = contact
                 .session
                 .encrypt(&content)
                 .map_err(|e| describe(&e))?;
+            sealed.validate_push_v3_limits().map_err(|e| describe(&e))?;
             contact.state.clock = clock;
             let outgoing = &mut contact.state.outbox[next];
             (outgoing.sealed, outgoing.clock, outgoing.dispatched) = (true, clock, false);
@@ -5550,7 +5175,7 @@ impl<V: VaultStore> Inner<V> {
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn heal_missing_attachment_key_from_outgoing(
         &self,
-        peer: &PublicKey,
+        peer: &AccountId,
         index: u64,
         sealed: bool,
         awaits_upload: bool,
@@ -5625,7 +5250,7 @@ impl<V: VaultStore> Inner<V> {
     #[allow(clippy::too_many_arguments)]
     async fn try_heal_damaged_pending_attachment_key(
         &self,
-        peer: &PublicKey,
+        peer: &AccountId,
         index: u64,
         sealed: bool,
         awaits_upload: bool,
@@ -5686,7 +5311,7 @@ impl<V: VaultStore> Inner<V> {
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn build_failed_tombstone_entry(
         &self,
-        peer: &PublicKey,
+        peer: &AccountId,
         index: u64,
         sealed: bool,
         awaits_upload: bool,
@@ -5793,7 +5418,7 @@ impl<V: VaultStore> Inner<V> {
     /// message whose ciphertext record was damaged).
     pub(super) async fn recover_corrupt_outbox(
         &mut self,
-        peer: &PublicKey,
+        peer: &AccountId,
         index: u64,
     ) -> Result<CorruptOutboxRecovery, String> {
         #[derive(Default)]
@@ -6239,7 +5864,7 @@ impl<V: VaultStore> Inner<V> {
                                 PendingAttachmentDelete {
                                     id: rid.to_vec(),
                                     key,
-                                    peer: peer.to_vec(),
+                                    peer: peer.as_bytes().to_vec(),
                                     conversation_gen: conv_gen,
                                     history_index: Some(index),
                                     upload_token,
@@ -6257,7 +5882,7 @@ impl<V: VaultStore> Inner<V> {
                             );
                         }
                     }
-                    let outbox_deletes: Vec<(PublicKey, u64, Option<OutgoingRecord>)> =
+                    let outbox_deletes: Vec<(AccountId, u64, Option<OutgoingRecord>)> =
                         if has_remaining_outbox_at_index {
                             Vec::new()
                         } else {
@@ -6295,7 +5920,7 @@ impl<V: VaultStore> Inner<V> {
     /// for any started attachment uploads in the same vault transaction.
     pub(super) async fn fail_waiting(
         &mut self,
-        peer: &PublicKey,
+        peer: &AccountId,
         reason: String,
     ) -> Result<FailWaitingOutcome, String> {
         let server_now = self.client.clock().now();
@@ -6495,7 +6120,7 @@ impl<V: VaultStore> Inner<V> {
                         deletes_to_stage.push(PendingAttachmentDelete {
                             id: rid.to_vec(),
                             key,
-                            peer: peer.to_vec(),
+                            peer: peer.as_bytes().to_vec(),
                             conversation_gen: conv_gen,
                             history_index: Some(idx),
                             upload_token,
@@ -6583,7 +6208,7 @@ impl<V: VaultStore> Inner<V> {
     /// history row B.
     pub(super) async fn step(
         &self,
-        peer: &PublicKey,
+        peer: &AccountId,
         entries: &mut BTreeMap<u64, HistoryEntry>,
         steps: impl IntoIterator<Item = super::contact::ReceiptStep>,
     ) -> crate::vault::Result<Vec<u64>> {
@@ -6636,7 +6261,7 @@ impl<V: VaultStore> Inner<V> {
 
     async fn entry_matches_receipt(
         &self,
-        peer: &PublicKey,
+        peer: &AccountId,
         index: u64,
         entry: &HistoryEntry,
         receipt: &super::contact::ReceiptStep,
@@ -6708,7 +6333,7 @@ impl<V: VaultStore> Inner<V> {
     /// outbox clock onto an unrelated history row that another receipt placed in `changed`.
     pub(super) async fn entry_matches_settled_outbox(
         &self,
-        peer: &PublicKey,
+        peer: &AccountId,
         entry: &HistoryEntry,
         settled: &super::contact::SettledOutbox,
     ) -> crate::vault::Result<bool> {
@@ -6733,9 +6358,10 @@ impl<V: VaultStore> Inner<V> {
     /// Rebuild ciphertext from the retired session, and messages the peer had not read when
     /// they deleted the chat. Delivery changes from this mailbox page take precedence over disk.
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(super) async fn requeue(
         &mut self,
-        peer: &PublicKey,
+        peer: &AccountId,
         deleted: bool,
         entries: &BTreeMap<u64, HistoryEntry>,
     ) -> Result<RequeueOutcome, String> {
@@ -6746,7 +6372,7 @@ impl<V: VaultStore> Inner<V> {
     /// or unconditionally pending-deleted attachments.
     pub(super) async fn requeue_excluding_gone(
         &mut self,
-        peer: &PublicKey,
+        peer: &AccountId,
         deleted: bool,
         entries: &BTreeMap<u64, HistoryEntry>,
     ) -> Result<RequeueOutcome, String> {
@@ -6790,7 +6416,7 @@ impl<V: VaultStore> Inner<V> {
     /// and deliver them on the replacement session instead of dropping them as `Step::Unknown`.
     pub(super) async fn retire_unreceived_session_on_stale_version(
         &mut self,
-        peer: &PublicKey,
+        peer: &AccountId,
         expected_session_id: Option<&[u8]>,
     ) -> Result<bool, String> {
         let Some(contact) = self.contact(peer) else {
@@ -6799,7 +6425,7 @@ impl<V: VaultStore> Inner<V> {
         if contact.session.needs_new_session() || contact.session.is_known_by_peer() {
             return Ok(false);
         }
-        let active_id = contact.session.active_id().copied();
+        let active_id = contact.session.active_handshake_id().copied();
         if let Some(expected) = expected_session_id
             && !expected.is_empty()
             && active_id.as_ref().map(|id| id.as_slice()) != Some(expected)
@@ -6852,7 +6478,7 @@ impl<V: VaultStore> Inner<V> {
     /// Complete a deferred requeue before flush can read or transmit any sealed record.
     pub(super) async fn requeue_before_push(
         &mut self,
-        peer: &PublicKey,
+        peer: &AccountId,
     ) -> Result<Option<RequeueOutcome>, String> {
         let Some(contact) = self.contact(peer) else {
             return Ok(None);
@@ -6886,7 +6512,7 @@ impl<V: VaultStore> Inner<V> {
     /// Re-encrypt every sealed outbox item after an active session replacement.
     pub(super) async fn requeue_sealed(
         &mut self,
-        peer: &PublicKey,
+        peer: &AccountId,
     ) -> Result<RequeueOutcome, String> {
         self.rebuild_outbox(peer, BTreeSet::new(), true, &BTreeMap::new())
             .await
@@ -6894,7 +6520,7 @@ impl<V: VaultStore> Inner<V> {
 
     pub(super) async fn rebuild_outbox(
         &mut self,
-        peer: &PublicKey,
+        peer: &AccountId,
         again: BTreeSet<u64>,
         all_sealed: bool,
         entries: &BTreeMap<u64, HistoryEntry>,
@@ -6905,7 +6531,7 @@ impl<V: VaultStore> Inner<V> {
 
     async fn rebuild_outbox_with_delete(
         &mut self,
-        peer: &PublicKey,
+        peer: &AccountId,
         again: BTreeSet<u64>,
         all_sealed: bool,
         entries: &BTreeMap<u64, HistoryEntry>,
@@ -7869,7 +7495,7 @@ impl<V: VaultStore> Inner<V> {
                     PendingAttachmentDelete {
                         id: rid.to_vec(),
                         key: ptr.key.clone(),
-                        peer: peer.to_vec(),
+                        peer: peer.as_bytes().to_vec(),
                         conversation_gen,
                         history_index: Some(*drop_idx),
                         upload_token: Vec::new(),
@@ -7897,7 +7523,7 @@ impl<V: VaultStore> Inner<V> {
                     PendingAttachmentDelete {
                         id: rid.to_vec(),
                         key: std::mem::take(&mut *key),
-                        peer: peer.to_vec(),
+                        peer: peer.as_bytes().to_vec(),
                         conversation_gen,
                         history_index: None,
                         upload_token: std::mem::take(&mut *token),
@@ -7930,7 +7556,7 @@ impl<V: VaultStore> Inner<V> {
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn entry_matches_outbox_item(
         &self,
-        peer: &PublicKey,
+        peer: &AccountId,
         index: u64,
         entry: &HistoryEntry,
         raw_att_id: &[u8],
@@ -8077,7 +7703,7 @@ struct DroppedAttachmentCleanup {
 
 #[derive(Default)]
 pub(super) struct RequeueOutcome {
-    pub(super) outbox: Vec<(PublicKey, u64, Option<OutgoingRecord>)>,
+    pub(super) outbox: Vec<(AccountId, u64, Option<OutgoingRecord>)>,
     pub(super) history: Vec<(u64, HistoryEntry)>,
     dropped_missing: BTreeSet<u64>,
     dropped_non_gone_attachments: Vec<DroppedAttachmentCleanup>,
@@ -8101,7 +7727,7 @@ impl RequeueOutcome {
     #[allow(clippy::too_many_arguments)]
     fn stage_item(
         &mut self,
-        peer: &PublicKey,
+        peer: &AccountId,
         index: u64,
         needs_fresh_idx: bool,
         alloc_fresh_idx: &mut dyn FnMut() -> Result<u64, String>,
@@ -8526,7 +8152,7 @@ impl RequeueOutcome {
         }
     }
 
-    pub(super) fn log_missing(&self, ui: &Ui, peer: &PublicKey) {
+    pub(super) fn log_missing(&self, ui: &Ui, peer: &AccountId) {
         for index in self.dropped_missing.difference(&self.gone_indices) {
             ui.log(format!(
                 "Dropped pending message #{index} for {}: original history content missing or failed integrity check",
@@ -8545,7 +8171,7 @@ impl<V: VaultStore> Engine<V> {
         &self,
         vgen: u64,
         inner: &mut Inner<impl VaultStore>,
-        peer: &PublicKey,
+        peer: &AccountId,
         outcome: &RequeueOutcome,
     ) {
         if !self.is_live(vgen)
@@ -8666,30 +8292,21 @@ impl<V: VaultStore> Engine<V> {
     }
 }
 
-/// Whether a `claim_peer_bundle_v2` error proves the relay's sign-in gate passed (`R27-P2-2`):
-/// excludes pre-RPC local `strict_pq && !local_pq_enabled` rejections, then classifies post-claim
-/// manifest/policy errors and non-`SignInRequired` server refusals as authenticated.
-pub(super) fn is_post_auth_claim_error(
-    e: &session::Error,
-    pq_config: &session::PqConfig,
-    local_pq_enabled: bool,
-) -> bool {
-    if pq_config.strict_pq && !local_pq_enabled {
-        return false;
-    }
+/// Whether a `claim_peer_bundle_v3` error proves the relay's sign-in gate passed.
+pub(super) fn is_post_auth_claim_error(e: &session::Error) -> bool {
     matches!(
         e.kind(),
-        ErrorKind::ClassicalApprovalRequired
+        ErrorKind::CertRevoked
+            | ErrorKind::CertEquivocation
             | ErrorKind::DowngradeDetected
-            | ErrorKind::PqRequired
             | ErrorKind::PeerManifestExpired
-            | ErrorKind::UnsupportedSuite
+            | ErrorKind::CertExpired
             | ErrorKind::ClockSkew
     ) || (e.is_server_refusal() && e.kind() != ErrorKind::SignInRequired)
 }
 
 /// Whether the chat with `peer` has no session to send on.
-pub(super) fn needs_new_session<V>(inner: &Inner<V>, peer: &PublicKey) -> bool {
+pub(super) fn needs_new_session<V>(inner: &Inner<V>, peer: &AccountId) -> bool {
     inner
         .contacts
         .iter()

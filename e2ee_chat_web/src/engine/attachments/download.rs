@@ -11,8 +11,9 @@ use crate::state::{Attachment, Body, Delivery, FileView, Link, Opening, UploadSt
 use crate::transport::{Connect, Fetch};
 use crate::util::{describe, size_u64, sleep};
 use leptos::prelude::*;
+use pq_identity::AccountId;
+use session::ErrorKind;
 use session::attachment;
-use session::{ErrorKind, PublicKey};
 use std::sync::Arc;
 use zeroize::Zeroizing;
 
@@ -37,7 +38,7 @@ impl FetchError {
 
 /// What fetching an attachment's chunks takes, see [`Engine::chunk`].
 pub(in crate::engine) struct Fetching {
-    pub(in crate::engine) peer: PublicKey,
+    pub(in crate::engine) peer: AccountId,
     pub(in crate::engine) conversation_gen: u64,
     pub(in crate::engine) index: u64,
     pub(in crate::engine) id: [u8; 16],
@@ -66,7 +67,7 @@ pub(in crate::engine) enum Waiter<'a> {
 
 impl<V: VaultStore> Engine<V> {
     /// The bytes of the inline file of history entry `index` of the chat with `peer`.
-    pub async fn file(&self, peer: PublicKey, index: u64) -> Result<Arc<Vec<u8>>, String> {
+    pub async fn file(&self, peer: AccountId, index: u64) -> Result<Arc<Vec<u8>>, String> {
         let guard = self.lock_inner().await;
         let inner = guard.as_ref().ok_or("locked")?;
         inner
@@ -81,7 +82,7 @@ impl<V: VaultStore> Engine<V> {
     pub async fn open_attachment(
         &self,
         token: u64,
-        peer: PublicKey,
+        peer: AccountId,
         index: u64,
         pointer: AttachmentPointer,
         clock: u64,
@@ -189,7 +190,7 @@ impl<V: VaultStore> Engine<V> {
     /// Fetch the attachment `pointer` for inline chat display while `shows` remains true.
     pub async fn media(
         &self,
-        peer: PublicKey,
+        peer: AccountId,
         index: u64,
         pointer: AttachmentPointer,
         clock: u64,
@@ -227,7 +228,7 @@ impl<V: VaultStore> Engine<V> {
 
     async fn told_downloaded(
         &self,
-        peer: PublicKey,
+        peer: AccountId,
         index: u64,
         clock: u64,
         fetched: Result<Option<(Attachment, bool, Option<u64>)>, String>,
@@ -254,7 +255,7 @@ impl<V: VaultStore> Engine<V> {
     /// when a new receipt was queued in `contact.state.events` and needs delivery.
     pub(in crate::engine) async fn queue_downloaded_for_gen(
         &self,
-        peer: PublicKey,
+        peer: AccountId,
         index: u64,
         clock: u64,
         expected_gen: Option<u64>,
@@ -362,7 +363,7 @@ impl<V: VaultStore> Engine<V> {
     async fn queue_fallback_download_receipt(
         &self,
         inner: &mut crate::engine::Inner<V>,
-        peer: PublicKey,
+        peer: AccountId,
         index: u64,
         clock: u64,
         conv_gen: u64,
@@ -404,7 +405,7 @@ impl<V: VaultStore> Engine<V> {
 
     pub(in crate::engine) async fn downloaded_for_gen(
         &self,
-        peer: PublicKey,
+        peer: AccountId,
         index: u64,
         clock: u64,
         expected_gen: Option<u64>,
@@ -472,7 +473,7 @@ impl<V: VaultStore> Engine<V> {
     /// sender preview cache first for our own outgoing attachments.
     pub(in crate::engine) async fn fetch_attachment(
         &self,
-        peer: PublicKey,
+        peer: AccountId,
         index: u64,
         id: &[u8; 16],
         mut pointer: AttachmentPointer,
@@ -601,7 +602,7 @@ impl<V: VaultStore> Engine<V> {
 
     pub(in crate::engine) async fn fetching_with_clock(
         &self,
-        peer: PublicKey,
+        peer: AccountId,
         index: u64,
         pointer: &AttachmentPointer,
         clock: u64,
@@ -846,7 +847,7 @@ impl<V: VaultStore> Engine<V> {
     /// `expected_gen` and `id` is not deleted/pending unconditional deletion.
     pub(in crate::engine) async fn keep_chunk_for_gen(
         &self,
-        peer: &PublicKey,
+        peer: &AccountId,
         id: &[u8],
         index: u32,
         chunk: &[u8],
@@ -878,7 +879,7 @@ impl<V: VaultStore> Engine<V> {
 
     async fn kept_chunk(
         &self,
-        peer: &PublicKey,
+        peer: &AccountId,
         expected_gen: u64,
         id: &[u8],
         index: u32,
@@ -900,7 +901,7 @@ impl<V: VaultStore> Engine<V> {
     }
 
     /// The files of the chat with `peer`, newest first, for the chat's file browser.
-    pub async fn files(&self, peer: PublicKey) -> Result<Vec<FileView>, String> {
+    pub async fn files(&self, peer: AccountId) -> Result<Vec<FileView>, String> {
         let vgen = self.vault_gen();
         let mut files = vec![];
         let now = {

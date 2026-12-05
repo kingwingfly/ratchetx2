@@ -1,9 +1,9 @@
 const PROTOS: [&str; 5] = [
     "proto/attachment.proto",
     "proto/content.proto",
-    "proto/handshake_v2.proto",
-    "proto/mailbox_v2.proto",
-    "proto/notify.proto",
+    "proto/handshake_v3.proto",
+    "proto/mailbox_v3.proto",
+    "proto/notify_v3.proto",
 ];
 const INCLUDES: [&str; 2] = ["proto", "../party/proto"];
 const SERDE: &str =
@@ -18,14 +18,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     config
         // A message's content stays in `Vec`s, as its clients take its files.
         .bytes([".attachment", ".handshake", ".mailbox", ".notify"])
-        .extern_path(".party.v1", "::party::proto")
+        .extern_path(".party.v3", "::party::proto")
         // Messages holding secret keys or tokens redact them in hand-written `Debug` impls.
         .skip_debug([
             ".content.v1.AttachmentPointer",
             ".attachment.v1.StartUploadResponse",
             ".attachment.v1.PutChunkRequest",
             ".attachment.v1.DeleteAttachmentRequest",
-            ".mailbox.v2.PushV2Request",
+            ".handshake.v3.PublishV3Request",
+            ".mailbox.v3.PushV3Request",
         ])
         .message_attribute(
             ".content.v1.AttachmentPointer",

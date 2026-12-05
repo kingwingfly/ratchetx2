@@ -10,7 +10,7 @@
 use crate::vault::{
     PendingAttachmentDelete, PendingUpload, UPLOAD_PHASE_UPLOADING, UPLOAD_PHASE_WAITING,
 };
-use session::PublicKey;
+use pq_identity::AccountId;
 use session::attachment;
 
 /// Relationship between an active upload attempt and its `Outgoing` outbox row.
@@ -540,11 +540,11 @@ pub(in crate::engine) fn enqueue_pending_delete(
 /// relay credentials, deduplicating identical peerless rows while preserving unconditional intent.
 pub(super) fn detach_peer_pending_deletes(
     queue: &mut Vec<PendingAttachmentDelete>,
-    peer: &PublicKey,
+    peer: &AccountId,
 ) {
     let mut detached = Vec::new();
     for row in std::mem::take(queue) {
-        if row.peer.as_slice() == peer.as_slice() {
+        if row.peer.as_slice() == peer.as_bytes() {
             let mut peerless = row;
             peerless.peer.clear();
             peerless.conversation_gen = 0;
@@ -566,7 +566,7 @@ pub(super) fn detach_peer_pending_deletes(
 /// when `apply_relay_delete_outcome` settles a `Deleted` relay ID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct SettledPeerTarget {
-    pub(super) peer: PublicKey,
+    pub(super) peer: AccountId,
     pub(super) conversation_gen: u64,
     pub(super) history_index: Option<u64>,
     pub(super) expires: u64,
@@ -587,7 +587,7 @@ pub(super) fn apply_relay_delete_outcome(
             // Blob is confirmed gone on relay: settle ALL rows for `executed_row.id`.
             queue.retain(|d| {
                 if d.id == executed_row.id {
-                    if let Ok(peer) = PublicKey::try_from(d.peer.as_slice()) {
+                    if let Ok(peer) = AccountId::from_slice(d.peer.as_slice()) {
                         targets.push(SettledPeerTarget {
                             peer,
                             conversation_gen: d.conversation_gen,
@@ -872,8 +872,8 @@ mod model_check_tests {
         let genuine_key = vec![0x11u8; 32];
         let genuine_tok = vec![0x22u8; 16];
         let forged_key = vec![0xFFu8; 32];
-        let peer_a: PublicKey = [0x01u8; 32];
-        let peer_b: PublicKey = [0x02u8; 32];
+        let peer_a = AccountId::from_bytes([0x01u8; 32]);
+        let peer_b = AccountId::from_bytes([0x02u8; 32]);
 
         let eval_relay =
             |blob: RelayBlob, row: &PendingAttachmentDelete| -> (RelayBlob, RelayDeleteOutcome) {
@@ -902,7 +902,7 @@ mod model_check_tests {
             PendingAttachmentDelete {
                 id: relay_id.clone(),
                 key: genuine_key.clone(),
-                peer: peer_a.to_vec(),
+                peer: peer_a.as_bytes().to_vec(),
                 conversation_gen: 1,
                 history_index: Some(0),
                 upload_token: genuine_tok.clone(),
@@ -924,7 +924,7 @@ mod model_check_tests {
             PendingAttachmentDelete {
                 id: relay_id.clone(),
                 key: forged_key.clone(),
-                peer: peer_b.to_vec(),
+                peer: peer_b.as_bytes().to_vec(),
                 conversation_gen: 2,
                 history_index: Some(5),
                 upload_token: Vec::new(),
@@ -963,7 +963,7 @@ mod model_check_tests {
                         assert!(
                             start_q
                                 .iter()
-                                .all(|r| r.peer.as_slice() != peer_a.as_slice()),
+                                .all(|r| r.peer.as_slice() != peer_a.as_bytes()),
                             "detach_peer_pending_deletes leaked peer_a identity"
                         );
                     }

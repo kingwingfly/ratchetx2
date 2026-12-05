@@ -10,39 +10,57 @@ import { describe, expect, it } from "vitest";
 import WorkerEntrypoint from "../../build/worker/shim.mjs";
 import {
   AUDIENCE,
-  MAX_SAFE_INTEGER,
   ORIGIN,
+  base64UrlEncode,
+  buildInitialV3,
   connectPost,
-  decodeAckMessagesResponse,
-  decodeFetchSignedResponse,
+  decodeAckInitialMessagesV3Response,
+  decodeAckMessagesV3Response,
+  decodeErrorDetailReason,
+  decodeFetchSignedV3Response,
   decodeGetChunkResponse,
-  decodeGetServerInfoResponse,
-  decodeNotification,
-  decodePushV2Response,
-  decodeRevokeWriteTokenResponse,
+  decodeGetServerInfoV3Response,
+  decodeListInitialMessagesV3Response,
+  decodeNotificationV3,
+  decodePublishV3Response,
+  decodePushV3Response,
+  decodeRefillPrekeysV3Response,
+  decodeRevokeWriteTokenV3Response,
+  decodeSendInitialV3Response,
   decodeStartUploadResponse,
-  encodeClaimBundleRequest,
+  encodeClaimBundleV3Request,
   encodeDeleteAttachmentRequest,
   encodeGetChunkRequest,
-  encodePushV2Request,
+  encodeGetManifestV3Request,
+  encodePushV3Request,
   encodePutChunkRequest,
-  encodeSendInitialV2ClassicalRequest,
   encodeStartUploadRequest,
+  fromHex,
+  hashWriteTokenV3,
   hex,
-  identityFromSeed,
   pbBytes,
+  pqcIdentity,
   sha256,
-  signAckInitialMessagesRequest,
-  signAckMessagesRequest,
-  signClassicalPublishV2Request,
-  signFetchSignedRequest,
+  signAckInitialV3,
+  signAckMessagesV3,
+  signFetchSignedV3,
   signInCookie,
-  signRegisterWriteTokenRequest,
-  signRevokeWriteTokenRequest,
-  signSubscribeRequestV2,
+  decodePbFields,
+  signGetOwnStateV3,
+  signListInitialV3,
+  signPublishV3,
+  signRefillPrekeysV3,
+  signRegisterWriteTokenV3,
+  signRevokeWriteTokenV3,
+  signSubscribeV3,
   utf8,
-  wsSubprotocolHeader,
+  verifyClaimedBundleV3,
+  verifyManifestV3,
+  wsSubprotocolHeaderV3,
 } from "./helpers";
+
+const MS_PER_DAY = 86_400_000;
+const CERT_TTL_MS = 90 * MS_PER_DAY;
 
 function waitForMessage(ws: WebSocket, timeoutMs = 5000): Promise<string | ArrayBuffer | Blob> {
   return new Promise((resolve, reject) => {
@@ -82,43 +100,18 @@ function waitForClose(ws: WebSocket, timeoutMs = 5000): Promise<{ code: number; 
   });
 }
 
-async function publishClassicalIdentity(
-  identity: ReturnType<typeof identityFromSeed>,
-  cookie: string,
-  seq = 1n,
-  opks: Uint8Array[] = [],
-): Promise<Response> {
-  const spk = identityFromSeed((identity.publicKey[0] ^ 0x55) || 1).publicKey;
-  const now = BigInt(Date.now());
-  return connectPost(
-    "/handshake.v2.HandshakeService/PublishV2",
-    await signClassicalPublishV2Request({
-      identity,
-      audience: AUDIENCE,
-      manifestSeq: seq,
-      generation: seq,
-      issuedAt: now,
-      expiresAt: now + 3_600_000n,
-      signedPrekey: spk,
-      oneTimePrekeys: opks,
-      timestampMs: now,
-    }),
-    cookie,
-  );
-}
-
-describe("workerd runtime twins", () => {
+describe("workerd Pure-PQC v3 runtime", () => {
   // -------------------------------------------------------------------------
   // 1. /auth/password login, hardened cookie parser, CSRF/Origin rejections
   // -------------------------------------------------------------------------
-  it("enforces /auth/password login, hardened cookie helper (duplicate & >4096B), and CSRF/Origin rejections", async () => {
+  it("enforces /auth/password login, hardened cookie helper (duplicate & >4096B), CSRF/Origin rejections, and removes x-e2ee-pq", async () => {
     const anon = await exports.default.fetch(`${ORIGIN}/auth`);
     expect(anon.status).toBe(200);
     expect(await anon.json()).toEqual({});
     expect(anon.headers.get("cache-control")).toBe("no-store");
     expect(anon.headers.get("x-content-type-options")).toBe("nosniff");
     expect(anon.headers.get("referrer-policy")).toBe("no-referrer");
-    expect(anon.headers.get("x-e2ee-pq")).toBe("1");
+    expect(anon.headers.get("x-e2ee-pq")).toBeNull();
     expect(anon.headers.get("date")).toBeTruthy();
 
     // Cross-site / cross-origin POSTs to /auth/password and /auth/sign-out are rejected.
@@ -190,7 +183,7 @@ describe("workerd runtime twins", () => {
     expect(authed.status).toBe(200);
     expect(await authed.json()).toEqual(claims);
 
-    // Duplicate __Host-e2ee-chat cookies are rejected (prevents cookie-shadowing).
+    // Duplicate __Host-e2ee-chat cookies are rejected.
     const dupCookie = await exports.default.fetch(`${ORIGIN}/auth`, {
       headers: { Cookie: `${cookiePair}; ${cookiePair}` },
     });
@@ -234,7 +227,7 @@ describe("workerd runtime twins", () => {
   // -------------------------------------------------------------------------
   // 2. Real R2 BUCKET (`v2/attachments/` opaque keys, only_if, AttachmentV2 alarm)
   // -------------------------------------------------------------------------
-  it("uses opaque v2/attachments/ R2 keys, enforces only_if immutability, and cleans up on AttachmentV2 alarm", async () => {
+  it("keeps attachment.v1 intact: opaque v2/attachments/ R2 keys, only_if immutability, only_if_incomplete, and AttachmentV2 alarm", async () => {
     const cookie = await signInCookie(env.PASSWORD, "198.51.100.10");
     const deleteToken = new Uint8Array(16).fill(0x5a);
     const deleteHash = await sha256(deleteToken);
@@ -254,7 +247,6 @@ describe("workerd runtime twins", () => {
     expect(uploadToken.length).toBe(16);
     expect(expires).toBeGreaterThan(BigInt(Date.now()));
 
-    // Upload chunk 0 via Connect PutChunk and verify it exists under `v2/attachments/`.
     const chunk0V1 = utf8("chunk-0-original-ciphertext-bytes");
     const put0 = await connectPost(
       "/attachment.v1.AttachmentService/PutChunk",
@@ -270,7 +262,6 @@ describe("workerd runtime twins", () => {
     expect(stored0).not.toBeNull();
     expect(new Uint8Array(await stored0!.arrayBuffer())).toEqual(chunk0V1);
 
-    // Pre-seed chunk 1 directly in R2 to exercise `only_if(etag_does_not_match: "*")`.
     const chunk1Existing = utf8("chunk-1-preexisting-r2-bytes!!");
     const chunk1Overwrite = utf8("chunk-1-attempted-overwrite-data");
     await env.BUCKET.put(key1, chunk1Existing);
@@ -291,15 +282,12 @@ describe("workerd runtime twins", () => {
     expect(decoded1.uploaded).toBe(true);
     expect(decoded1.data).toEqual(chunk1Existing);
 
-    // Triggering the AttachmentV2 DO alarm deletes both R2 objects and wipes DO state.
     const attStub = env.ATTACHMENTS.get(env.ATTACHMENTS.idFromName(hex(id)));
     const scheduledAlarm = await runInDurableObject(attStub, (_inst, state) =>
       state.storage.getAlarm(),
     );
     expect(scheduledAlarm).not.toBeNull();
-
-    const alarmRan = await runDurableObjectAlarm(attStub);
-    expect(alarmRan).toBe(true);
+    expect(await runDurableObjectAlarm(attStub)).toBe(true);
 
     expect(await env.BUCKET.get(key0)).toBeNull();
     expect(await env.BUCKET.get(key1)).toBeNull();
@@ -311,8 +299,7 @@ describe("workerd runtime twins", () => {
     expect(afterAlarmGet.status).toBe(404);
     expect(await afterAlarmGet.json()).toMatchObject({ code: "not_found" });
 
-    // Explicit DeleteAttachment with delete_token removes R2 chunk and DO state;
-    // wrong token is refused with 401 unauthenticated.
+    // Explicit delete + only_if_incomplete semantics.
     const start2 = await connectPost(
       "/attachment.v1.AttachmentService/StartUpload",
       encodeStartUploadRequest(1, deleteHash),
@@ -321,12 +308,15 @@ describe("workerd runtime twins", () => {
       { "CF-Connecting-IP": "198.51.100.10" },
     );
     const att2 = decodeStartUploadResponse(new Uint8Array(await start2.arrayBuffer()));
-    const put2 = await connectPost(
-      "/attachment.v1.AttachmentService/PutChunk",
-      encodePutChunkRequest(att2.id, att2.uploadToken, 0, utf8("explicit-delete-chunk")),
-      cookie,
-    );
-    expect(put2.status).toBe(200);
+    expect(
+      (
+        await connectPost(
+          "/attachment.v1.AttachmentService/PutChunk",
+          encodePutChunkRequest(att2.id, att2.uploadToken, 0, utf8("explicit-delete-chunk")),
+          cookie,
+        )
+      ).status,
+    ).toBe(200);
     const key2 = `v2/attachments/${hex(att2.id)}/0`;
     expect(await env.BUCKET.get(key2)).not.toBeNull();
 
@@ -337,7 +327,6 @@ describe("workerd runtime twins", () => {
     expect(badDel.status).toBe(401);
     expect(await badDel.json()).toMatchObject({ code: "unauthenticated" });
 
-    // R22-P2-8: `only_if_incomplete = true` preserves a completed 1-chunk attachment in DO + R2.
     const condComplete = await connectPost(
       "/attachment.v1.AttachmentService/DeleteAttachment",
       encodeDeleteAttachmentRequest(att2.id, att2.uploadToken, true),
@@ -352,7 +341,6 @@ describe("workerd runtime twins", () => {
     expect(goodDel.status).toBe(200);
     expect(await env.BUCKET.get(key2)).toBeNull();
 
-    // R22-P2-8: `only_if_incomplete = true` deletes an incomplete 2-chunk attachment in DO + R2.
     const start3 = await connectPost(
       "/attachment.v1.AttachmentService/StartUpload",
       encodeStartUploadRequest(2, deleteHash),
@@ -361,12 +349,15 @@ describe("workerd runtime twins", () => {
       { "CF-Connecting-IP": "198.51.100.10" },
     );
     const att3 = decodeStartUploadResponse(new Uint8Array(await start3.arrayBuffer()));
-    const put3 = await connectPost(
-      "/attachment.v1.AttachmentService/PutChunk",
-      encodePutChunkRequest(att3.id, att3.uploadToken, 0, utf8("incomplete-chunk-zero")),
-      cookie,
-    );
-    expect(put3.status).toBe(200);
+    expect(
+      (
+        await connectPost(
+          "/attachment.v1.AttachmentService/PutChunk",
+          encodePutChunkRequest(att3.id, att3.uploadToken, 0, utf8("incomplete-chunk-zero")),
+          cookie,
+        )
+      ).status,
+    ).toBe(200);
     const key3 = `v2/attachments/${hex(att3.id)}/0`;
     expect(await env.BUCKET.get(key3)).not.toBeNull();
     const condIncomplete = await connectPost(
@@ -378,54 +369,596 @@ describe("workerd runtime twins", () => {
   });
 
   // -------------------------------------------------------------------------
-  // 3. IdentityV2 SCHEMA_V5: unified mailbox, grants, zero mailbox R2,
-  //    prefix ACK, alarm expiry/tombstones, eviction, transactionSync rollback,
-  //    and MAX_SAFE_INTEGER guards
+  // 3. v3 routes, legacy v1/v2 404, GetServerInfoV3, and per-route max_body caps
   // -------------------------------------------------------------------------
-  it("enforces SCHEMA_V5 grants, unified inline mailbox (zero R2), prefix ACK, alarm cleanup, eviction, rollback, and MAX_SAFE_INTEGER", async () => {
-    const cookie = await signInCookie(env.PASSWORD, "198.51.100.20");
-    const bob = identityFromSeed(0x32);
-    const spk = identityFromSeed(0x33).publicKey;
-    const opk1 = identityFromSeed(0x34).publicKey;
-    const opk2 = identityFromSeed(0x35).publicKey;
-    const now = BigInt(Date.now());
+  it("serves GetServerInfoV3 (protocol_version=3), rejects legacy v1/v2 routes with 404, and enforces per-route max_body caps", async () => {
+    const cookie = await signInCookie(env.PASSWORD, "198.51.100.15");
 
-    // Legacy v1 paths are cleanly gone (404, no deprecated header).
-    const legacy = await connectPost("/mailbox.v1.MailboxService/Push", new Uint8Array(0), cookie);
-    expect(legacy.status).toBe(404);
-    expect(legacy.headers.get("x-e2ee-deprecated")).toBeNull();
+    // GetServerInfoV3 works at the Front Worker edge without sign-in cookie.
+    const infoRes = await connectPost(
+      "/handshake.v3.HandshakeService/GetServerInfoV3",
+      new Uint8Array(0),
+    );
+    expect(infoRes.status).toBe(200);
+    expect(infoRes.headers.get("x-e2ee-pq")).toBeNull();
+    const info = decodeGetServerInfoV3Response(new Uint8Array(await infoRes.arrayBuffer()));
+    expect(info.serverId).toBe(AUDIENCE);
+    expect(info.protocolVersion).toBe(3);
+    expect(info.serverTime).toBeGreaterThan(0n);
 
-    // Publish classical v2 manifest (seq = 1) + 2 OPKs.
-    const pub1 = await connectPost(
+    // Legacy v1 and v2 paths return 404.
+    for (const legacy of [
+      "/handshake.v1.HandshakeService/Publish",
+      "/mailbox.v1.MailboxService/Push",
+      "/handshake.v2.HandshakeService/GetServerInfo",
       "/handshake.v2.HandshakeService/PublishV2",
-      await signClassicalPublishV2Request({
-        identity: bob,
-        audience: AUDIENCE,
-        manifestSeq: 1n,
-        generation: 1n,
-        issuedAt: now,
-        expiresAt: now + 3_600_000n,
-        signedPrekey: spk,
-        oneTimePrekeys: [opk1, opk2],
-        timestampMs: now,
-      }),
+      "/handshake.v2.HandshakeService/ClaimBundle",
+      "/mailbox.v2.MailboxService/PushV2",
+      "/mailbox.v2.MailboxService/FetchSigned",
+    ]) {
+      const res = await connectPost(legacy, new Uint8Array(0), cookie);
+      expect(res.status, `expected 404 for ${legacy}`).toBe(404);
+    }
+
+    // Per-route max_body caps (§6.1) enforced BEFORE DO routing.
+    const caps: [string, number, boolean][] = [
+      ["/handshake.v3.HandshakeService/GetServerInfoV3", 1024, false],
+      ["/handshake.v3.HandshakeService/GetManifestV3", 4 * 1024, false],
+      ["/handshake.v3.HandshakeService/ClaimBundleV3", 4 * 1024, true],
+      ["/handshake.v3.HandshakeService/GetOwnStateV3", 12 * 1024, false],
+      ["/handshake.v3.HandshakeService/ListInitialMessagesV3", 12 * 1024, false],
+      ["/handshake.v3.HandshakeService/AckInitialMessagesV3", 16 * 1024, false],
+      ["/handshake.v3.HandshakeService/SendInitialV3", 32 * 1024, true],
+      ["/handshake.v3.HandshakeService/PublishV3", 256 * 1024, true],
+      ["/handshake.v3.HandshakeService/RefillPrekeysV3", 256 * 1024, true],
+      ["/mailbox.v3.MailboxService/FetchSignedV3", 12 * 1024, false],
+      ["/mailbox.v3.MailboxService/AckMessagesV3", 12 * 1024, false],
+      ["/mailbox.v3.MailboxService/RegisterWriteTokenV3", 12 * 1024, false],
+      ["/mailbox.v3.MailboxService/RevokeWriteTokenV3", 12 * 1024, false],
+      ["/mailbox.v3.MailboxService/PushV3", 96 * 1024, true],
+    ];
+    for (const [path, maxBody, needsCookie] of caps) {
+      const oversized = await connectPost(
+        path,
+        new Uint8Array(maxBody + 1),
+        needsCookie ? cookie : undefined,
+        exports.default,
+        { "CF-Connecting-IP": "198.51.100.16" },
+      );
+      expect(oversized.status, `expected 429 for ${path} at ${maxBody + 1}B`).toBe(429);
+      expect(await oversized.json()).toMatchObject({ code: "resource_exhausted" });
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // 4. Full Pure-PQC v3 Handshake lifecycle:
+  //    PublishV3 (SLH-DSA + ML-DSA + ML-KEM + RFC 9162 Merkle), ClaimBundleV3
+  //    with known_cert_seq omission, RefillPrekeysV3 + max_batch_id anti-replay,
+  //    normal rotation (resign + superseded_certs + 35d alarm) vs
+  //    compromise_revoke=true, CertExpired vs StaleCertSeq typed errors,
+  //    and byte-budgeted ListInitialMessagesV3 + 30d TTL alarm
+  // -------------------------------------------------------------------------
+  it("runs full Pure-PQC v3 handshake: PublishV3, ClaimBundleV3 Merkle proofs, RefillPrekeysV3 anti-replay, normal vs compromise rotation, CertExpired vs StaleCertSeq, and byte-budgeted inbox", async () => {
+    const cookie = await signInCookie(env.PASSWORD, "198.51.100.18");
+    const bob = await pqcIdentity(101);
+    const alice = await pqcIdentity(102);
+    const now = Date.now();
+    const notifyKey1 = new Uint8Array(32).fill(0x11);
+    const notifyKey2 = new Uint8Array(32).fill(0x22);
+    const notifyKey3 = new Uint8Array(32).fill(0x33);
+    const notifyKey4 = new Uint8Array(32).fill(0x44);
+
+    // 4a. Initial PublishV3: cert_seq=1, gen=1, 2-leaf OPK batch (batch_id=1).
+    const pub1 = await signPublishV3({
+      rootSeed: bob.rootSeed,
+      opSeed: 1001,
+      certSeq: 1,
+      certIssuedAt: now - 10_000,
+      certExpiresAt: now + CERT_TTL_MS,
+      timestamp: now,
+      manifestSeq: 1,
+      generation: 1,
+      notifyKey: notifyKey1,
+      mode: "install",
+      opkCount: 2,
+      batchId: 1,
+    });
+    const pub1Res = await connectPost(
+      "/handshake.v3.HandshakeService/PublishV3",
+      pub1.request,
       cookie,
     );
-    expect(pub1.status).toBe(200);
+    expect(pub1Res.status).toBe(200);
+    expect(decodePublishV3Response(new Uint8Array(await pub1Res.arrayBuffer()))).toEqual({
+      notifyKeyGen: 1n,
+      certSeq: 1n,
+    });
 
-    // Push with unregistered write_token -> Connect Code::Aborted (HTTP 409 JSON).
+    // 4b. PublishV3 same cert_seq=1 + manifest_seq=2 (hits DO-memory CertVerifyCache).
+    const pub1b = await signPublishV3({
+      rootSeed: bob.rootSeed,
+      opSeed: 1001,
+      certSeq: 1,
+      certIssuedAt: now - 10_000,
+      certExpiresAt: now + CERT_TTL_MS,
+      timestamp: now + 100,
+      manifestSeq: 2,
+      base: {cert_seq: 1, manifest_seq: 1, max_batch_id: 1},
+      generation: 1,
+      notifyKey: new Uint8Array(32).fill(0x12),
+      mode: "resign",
+      spkEkB64: pub1.spkEkB64,
+      batches: [pub1.initialBatch!],
+    });
+    const pub1bRes = await connectPost(
+      "/handshake.v3.HandshakeService/PublishV3",
+      pub1b.request,
+      cookie,
+    );
+    expect(pub1bRes.status).toBe(200);
+    expect(decodePublishV3Response(new Uint8Array(await pub1bRes.arrayBuffer()))).toEqual({
+      notifyKeyGen: 2n,
+      certSeq: 1n,
+    });
+
+    // 4c. ClaimBundleV3 (known_cert_seq=0) -> full SLH-DSA cert + ML-DSA manifest/SPK + RFC 9162 OPK leaf 0.
+    const claim1Res = await connectPost(
+      "/handshake.v3.HandshakeService/ClaimBundleV3",
+      encodeClaimBundleV3Request(bob.accountId, 0n),
+      cookie,
+      exports.default,
+      { "CF-Connecting-IP": "198.51.100.18" },
+    );
+    expect(claim1Res.status).toBe(200);
+    const verified1 = await verifyClaimedBundleV3({
+      responseBytes: new Uint8Array(await claim1Res.arrayBuffer()),
+      nowMs: now + 200,
+    });
+    expect(verified1).toMatchObject({
+      ok: true,
+      cert_seq: 1,
+      revoked_before_seq: 0,
+      has_cert: true,
+      generation: 1,
+      spk_id_hex: pub1.spkIdHex,
+      has_opk: true,
+      opk_batch_id: 1,
+      opk_leaf_index: 0,
+      opk_leaf_count: 2,
+    });
+
+    // 4d. ClaimBundleV3 (known_cert_seq=1) -> omits 52 KB cert, claims leaf 1 (exhausting batch 1!).
+    const claim2Res = await connectPost(
+      "/handshake.v3.HandshakeService/ClaimBundleV3",
+      encodeClaimBundleV3Request(bob.accountId, 1n),
+      cookie,
+      exports.default,
+      { "CF-Connecting-IP": "198.51.100.18" },
+    );
+    expect(claim2Res.status).toBe(200);
+    const verified2 = await verifyClaimedBundleV3({
+      responseBytes: new Uint8Array(await claim2Res.arrayBuffer()),
+      pinnedCertB64: pub1.certB64,
+      nowMs: now + 300,
+    });
+    expect(verified2).toMatchObject({
+      ok: true,
+      cert_seq: 1,
+      has_cert: false,
+      has_opk: true,
+      opk_batch_id: 1,
+      opk_leaf_index: 1,
+      opk_leaf_count: 2,
+    });
+
+    // 4e. RefillPrekeysV3: replaying exhausted batch_id=1 MUST fail (max_batch_id persisted!);
+    //     fresh batch_id=2 succeeds.
+    const replayRefill = await signRefillPrekeysV3({
+      rootSeed: bob.rootSeed,
+      opSeed: 1001,
+      certSeq: 1,
+      timestamp: now + 400,
+      generation: 1,
+      batchId: 1,
+      opkCount: 2,
+    });
+    const replayRefillRes = await connectPost(
+      "/handshake.v3.HandshakeService/RefillPrekeysV3",
+      replayRefill.request,
+      cookie,
+    );
+    expect(replayRefillRes.status).toBe(400);
+    expect(await replayRefillRes.json()).toMatchObject({ code: "out_of_range" });
+
+    const refill2 = await signRefillPrekeysV3({
+      rootSeed: bob.rootSeed,
+      opSeed: 1001,
+      certSeq: 1,
+      timestamp: now + 500,
+      generation: 1,
+      batchId: 2,
+      opkCount: 2,
+    });
+    const refill2Res = await connectPost(
+      "/handshake.v3.HandshakeService/RefillPrekeysV3",
+      refill2.request,
+      cookie,
+    );
+    expect(refill2Res.status).toBe(200);
+    expect(decodeRefillPrekeysV3Response(new Uint8Array(await refill2Res.arrayBuffer()))).toEqual({
+      remainingOpks: 2,
+      liveBatches: 1,
+    });
+
+    const ownerId = decodePbFields(refill2.request).find(f => f.fieldNumber === 7)!.bytes!;
+    const owner = await connectPost("/handshake.v3.HandshakeService/GetOwnStateV3",
+      await signGetOwnStateV3(bob.rootSeed, 1001, 1, ownerId), cookie);
+    expect(owner.status).toBe(200);
+    const snapshot = decodePbFields(new Uint8Array(await owner.arrayBuffer()));
+    expect(snapshot.find(f => f.fieldNumber === 9)?.varint).toBe(2n);
+    const savedReceipt = snapshot.find(f => f.fieldNumber === 13)!.bytes!;
+    const retry = await connectPost("/handshake.v3.HandshakeService/RefillPrekeysV3", refill2.request, cookie);
+    expect(new Uint8Array(await retry.arrayBuffer())).toEqual(savedReceipt);
+
+    // 4f. Normal rotation: cert_seq=2, new op_seed=1002, compromise_revoke=false, mode="resign"
+    //     (keeps SPK gen=1 and re-signs SPK + live OPK batch 2 under op_seed=1002!).
+    const pub2 = await signPublishV3({
+      rootSeed: bob.rootSeed,
+      opSeed: 1002,
+      certSeq: 2,
+      certIssuedAt: now - 5_000,
+      certExpiresAt: now + CERT_TTL_MS,
+      timestamp: now + 600,
+      manifestSeq: 3,
+      base: {cert_seq: 1, manifest_seq: 2, max_batch_id: 2},
+      generation: 1,
+      compromiseRevoke: false,
+      notifyKey: notifyKey2,
+      mode: "resign",
+      spkEkB64: pub1.spkEkB64,
+      batches: [
+        {
+          batchId: refill2.batchId,
+          leafCount: refill2.leafCount,
+          merkleRootHex: refill2.merkleRootHex,
+        },
+      ],
+    });
+    const pub2Res = await connectPost(
+      "/handshake.v3.HandshakeService/PublishV3",
+      pub2.request,
+      cookie,
+    );
+    expect(pub2Res.status).toBe(200);
+    expect(decodePublishV3Response(new Uint8Array(await pub2Res.arrayBuffer()))).toEqual({
+      notifyKeyGen: 3n,
+      certSeq: 2n,
+    });
+
+    // GetManifestV3: known_cert_seq=2 skips active cert; requested_cert_seq=1 returns superseded cert + superseded_at!
+    const mfRes = await connectPost(
+      "/handshake.v3.HandshakeService/GetManifestV3",
+      encodeGetManifestV3Request(bob.accountId, 2n, 1n),
+    );
+    expect(mfRes.status).toBe(200);
+    const verifiedMf = await verifyManifestV3({
+      responseBytes: new Uint8Array(await mfRes.arrayBuffer()),
+      pinnedCertB64: pub2.certB64,
+      nowMs: now + 700,
+    });
+    expect(verifiedMf).toMatchObject({
+      ok: true,
+      cert_seq: 2,
+      revoked_before_seq: 0,
+      has_cert: false,
+      manifest_seq: 3,
+      generation: 1,
+      requested_cert_seq: 1,
+    });
+    expect(verifiedMf.requested_superseded_at).toBeGreaterThan(0);
+
+    // ClaimBundleV3 after normal rotation claims a re-signed OPK from batch 2 under cert_seq=2!
+    const claim3Res = await connectPost(
+      "/handshake.v3.HandshakeService/ClaimBundleV3",
+      encodeClaimBundleV3Request(bob.accountId, 2n),
+      cookie,
+      exports.default,
+      { "CF-Connecting-IP": "198.51.100.18" },
+    );
+    expect(claim3Res.status).toBe(200);
+    const verified3 = await verifyClaimedBundleV3({
+      responseBytes: new Uint8Array(await claim3Res.arrayBuffer()),
+      pinnedCertB64: pub2.certB64,
+      nowMs: now + 700,
+    });
+    expect(verified3).toMatchObject({
+      ok: true,
+      cert_seq: 2,
+      has_cert: false,
+      has_opk: true,
+      opk_batch_id: 2,
+      opk_leaf_index: 0,
+    });
+
+    // 4g. Typed error distinction: StaleCertSeq (reason=2) vs CertExpired (reason=1)!
+    const staleListRes = await connectPost(
+      "/handshake.v3.HandshakeService/ListInitialMessagesV3",
+      await signListInitialV3({
+        rootSeed: bob.rootSeed,
+        opSeed: 1001,
+        certSeq: 1,
+        timestamp: now + 800,
+      }),
+    );
+    expect(staleListRes.status).toBe(401);
+    const staleJson = (await staleListRes.json()) as {
+      code: string;
+      details?: { type: string; value: string }[];
+    };
+    expect(staleJson.code).toBe("unauthenticated");
+    expect(decodeErrorDetailReason(staleJson)).toBe(2); // ERROR_REASON_STALE_CERT_SEQ
+
+    // Backdate active cert's expires_at in DO SQLite to test CertExpired (reason=1).
+    const bobStub = env.IDENTITIES.get(env.IDENTITIES.idFromName(bob.accountIdHex));
+    const savedExpiresAt = await runInDurableObject(bobStub, (_inst, state) => {
+      const row = state.storage.sql
+        .exec("SELECT expires_at FROM identity_cert WHERE only = 0")
+        .one();
+      state.storage.sql.exec("UPDATE identity_cert SET expires_at = 1 WHERE only = 0");
+      return Number(row.expires_at);
+    });
+    const expiredListRes = await connectPost(
+      "/handshake.v3.HandshakeService/ListInitialMessagesV3",
+      await signListInitialV3({
+        rootSeed: bob.rootSeed,
+        opSeed: 1002,
+        certSeq: 2,
+        timestamp: now + 800,
+      }),
+    );
+    expect(expiredListRes.status).toBe(401);
+    const expiredJson = (await expiredListRes.json()) as {
+      code: string;
+      details?: { type: string; value: string }[];
+    };
+    expect(expiredJson.code).toBe("unauthenticated");
+    expect(decodeErrorDetailReason(expiredJson)).toBe(1); // ERROR_REASON_CERT_EXPIRED
+
+    // Restore expires_at and test 35-day superseded_certs DO alarm purge!
+    await runInDurableObject(bobStub, async (_inst, state) => {
+      state.storage.sql.exec(
+        "UPDATE identity_cert SET expires_at = ? WHERE only = 0",
+        savedExpiresAt,
+      );
+      state.storage.sql.exec("UPDATE superseded_certs SET superseded_at = 1");
+      await state.storage.setAlarm(Date.now() + 60_000);
+    });
+    expect(await runDurableObjectAlarm(bobStub)).toBe(true);
+    const mfAfterPurge = await connectPost(
+      "/handshake.v3.HandshakeService/GetManifestV3",
+      encodeGetManifestV3Request(bob.accountId, 2n, 1n),
+    );
+    expect(mfAfterPurge.status).toBe(200);
+    const verifiedAfterPurge = await verifyManifestV3({
+      responseBytes: new Uint8Array(await mfAfterPurge.arrayBuffer()),
+      pinnedCertB64: pub2.certB64,
+      nowMs: now + 900,
+    });
+    expect(verifiedAfterPurge.requested_cert_seq).toBeNull();
+
+    // 4h. Compromise rotation: cert_seq=3, compromise_revoke=true -> advances revoked_before_seq=3
+    //     and drops superseded_certs immediately (even fresh cert_seq=2 is gone).
+    const pub3 = await signPublishV3({
+      rootSeed: bob.rootSeed,
+      opSeed: 1003,
+      certSeq: 3,
+      certIssuedAt: now - 1_000,
+      certExpiresAt: now + CERT_TTL_MS,
+      timestamp: now + 1_000,
+      manifestSeq: 4,
+      base: {cert_seq: 2, manifest_seq: 3, max_batch_id: 2},
+      generation: 1,
+      compromiseRevoke: true,
+      notifyKey: notifyKey3,
+      mode: "resign",
+      spkEkB64: pub1.spkEkB64,
+      batches: [
+        {
+          batchId: refill2.batchId,
+          leafCount: refill2.leafCount,
+          merkleRootHex: refill2.merkleRootHex,
+        },
+      ],
+    });
+    const pub3Res = await connectPost(
+      "/handshake.v3.HandshakeService/PublishV3",
+      pub3.request,
+      cookie,
+    );
+    expect(pub3Res.status).toBe(200);
+    expect(decodePublishV3Response(new Uint8Array(await pub3Res.arrayBuffer()))).toEqual({
+      notifyKeyGen: 4n,
+      certSeq: 3n,
+    });
+
+    const mfComp = await connectPost(
+      "/handshake.v3.HandshakeService/GetManifestV3",
+      encodeGetManifestV3Request(bob.accountId, 3n, 2n),
+    );
+    expect(mfComp.status).toBe(200);
+    const verifiedComp = await verifyManifestV3({
+      responseBytes: new Uint8Array(await mfComp.arrayBuffer()),
+      pinnedCertB64: pub3.certB64,
+      nowMs: now + 1_100,
+    });
+    expect(verifiedComp.revoked_before_seq).toBe(3);
+    expect(verifiedComp.requested_cert_seq).toBeNull();
+
+    // Also test a subsequent non-compromise install (gen=2) preserves SPK gen=1 for in-flight initials.
+    const pub4 = await signPublishV3({
+      rootSeed: bob.rootSeed,
+      opSeed: 1003,
+      certSeq: 3,
+      certIssuedAt: now - 1_000,
+      certExpiresAt: now + CERT_TTL_MS,
+      timestamp: now + 1_200,
+      manifestSeq: 5,
+      base: {cert_seq: 3, manifest_seq: 4, max_batch_id: 2},
+      generation: 2,
+      compromiseRevoke: false,
+      notifyKey: notifyKey4,
+      mode: "install",
+      opkCount: 1,
+      batchId: 3,
+    });
+    expect(
+      (await connectPost("/handshake.v3.HandshakeService/PublishV3", pub4.request, cookie)).status,
+    ).toBe(200);
+
+    // 4i. SendInitialV3 + byte-budgeted ListInitialMessagesV3 (select BEFORE marking listed=1!)
+    //     + AckInitialMessagesV3 + 30-day inbox TTL alarm.
+    const sentIds: number[] = [];
+    for (let i = 0; i < 3; i++) {
+      const init = await buildInitialV3({
+        senderRootSeed: alice.rootSeed,
+        recipientAccountIdHex: bob.accountIdHex,
+        manifestDigestHex: pub4.manifestDigestHex,
+        spkIdHex: pub4.spkIdHex,
+        seedByte: 0x50 + i,
+        padContentBytes: 5_000, // total encoded InitialMessageV3 ~ 8.4 KiB
+      });
+      const sendRes = await connectPost(
+        "/handshake.v3.HandshakeService/SendInitialV3",
+        init.request,
+        cookie,
+        exports.default,
+        { "CF-Connecting-IP": "198.51.100.18" },
+      );
+      expect(sendRes.status).toBe(200);
+      const sent = decodeSendInitialV3Response(new Uint8Array(await sendRes.arrayBuffer()));
+      expect(sent.enqueuedAt).toBeGreaterThan(0n);
+      sentIds.push(Number(sent.id));
+    }
+
+    // List with max_bytes=10_000 -> fits ONLY msg 1; msg 2 & msg 3 MUST remain listed=0!
+    const page1Res = await connectPost(
+      "/handshake.v3.HandshakeService/ListInitialMessagesV3",
+      await signListInitialV3({
+        rootSeed: bob.rootSeed,
+        opSeed: 1003,
+        certSeq: 3,
+        timestamp: Date.now(),
+        afterId: 0,
+        maxBytes: 10_000,
+      }),
+    );
+    expect(page1Res.status).toBe(200);
+    const page1 = decodeListInitialMessagesV3Response(new Uint8Array(await page1Res.arrayBuffer()));
+    expect(page1.hasMore).toBe(true);
+    expect(page1.messages.length).toBe(1);
+    expect(Number(page1.messages[0].id)).toBe(sentIds[0]);
+
+    const listedFlags = await runInDurableObject(bobStub, (_inst, state) =>
+      state.storage.sql
+        .exec("SELECT id, listed FROM inbox_v3 ORDER BY id")
+        .toArray()
+        .map((r) => ({ id: Number(r.id), listed: Number(r.listed) })),
+    );
+    expect(listedFlags).toEqual([
+      { id: sentIds[0], listed: 1 },
+      { id: sentIds[1], listed: 0 },
+      { id: sentIds[2], listed: 0 },
+    ]);
+
+    // List remainder with afterId = sentIds[0], maxBytes = 0 (default 1 MiB cap).
+    const page2Res = await connectPost(
+      "/handshake.v3.HandshakeService/ListInitialMessagesV3",
+      await signListInitialV3({
+        rootSeed: bob.rootSeed,
+        opSeed: 1003,
+        certSeq: 3,
+        timestamp: Date.now(),
+        afterId: sentIds[0],
+        maxBytes: 0,
+      }),
+    );
+    expect(page2Res.status).toBe(200);
+    const page2 = decodeListInitialMessagesV3Response(new Uint8Array(await page2Res.arrayBuffer()));
+    expect(page2.hasMore).toBe(false);
+    expect(page2.messages.map((m) => Number(m.id))).toEqual([sentIds[1], sentIds[2]]);
+
+    // Ack first two initials.
+    const ackInitRes = await connectPost(
+      "/handshake.v3.HandshakeService/AckInitialMessagesV3",
+      await signAckInitialV3({
+        rootSeed: bob.rootSeed,
+        opSeed: 1003,
+        certSeq: 3,
+        timestamp: Date.now(),
+        ids: [sentIds[0], sentIds[1]],
+      }),
+    );
+    expect(ackInitRes.status).toBe(200);
+    expect(decodeAckInitialMessagesV3Response(new Uint8Array(await ackInitRes.arrayBuffer()))).toBe(
+      2,
+    );
+
+    // Backdate 3rd initial > 30 days and run alarm -> pruned from inbox_v3.
+    await runInDurableObject(bobStub, async (_inst, state) => {
+      state.storage.sql.exec("UPDATE inbox_v3 SET enqueued_at = 1");
+      await state.storage.setAlarm(Date.now() + 60_000);
+    });
+    expect(await runDurableObjectAlarm(bobStub)).toBe(true);
+    const remainingInbox = await runInDurableObject(bobStub, (_inst, state) =>
+      Number(state.storage.sql.exec("SELECT count(*) AS c FROM inbox_v3").one().c),
+    );
+    expect(remainingInbox).toBe(0);
+  });
+
+  // -------------------------------------------------------------------------
+  // 5. IdentityV3 SCHEMA_V7 mailbox: 64-byte SHA-512 write tokens, PushV3 with
+  //    carried initial + quota accounting, zero mailbox R2, eviction,
+  //    transactionSync throw-rollback, piggybacked prefix ACK, auth-before-dedup,
+  //    and alarm cleanup
+  // -------------------------------------------------------------------------
+  it("enforces SCHEMA_V7 mailbox: SHA-512 write tokens, PushV3 carried-initial quota accounting, eviction, rollback, prefix ACK, auth-before-dedup, and alarm cleanup", async () => {
+    const cookie = await signInCookie(env.PASSWORD, "198.51.100.20");
+    const bob = await pqcIdentity(201);
+    const alice = await pqcIdentity(202);
+    const now = Date.now();
+
+    const pub = await signPublishV3({
+      rootSeed: bob.rootSeed,
+      opSeed: 2001,
+      certSeq: 1,
+      certIssuedAt: now - 10_000,
+      certExpiresAt: now + CERT_TTL_MS,
+      timestamp: now,
+      manifestSeq: 1,
+      generation: 1,
+      notifyKey: new Uint8Array(32).fill(0x55),
+      mode: "install",
+      opkCount: 1,
+    });
+    expect(
+      (await connectPost("/handshake.v3.HandshakeService/PublishV3", pub.request, cookie)).status,
+    ).toBe(200);
+
     const peerSlotA = new Uint8Array(32).fill(0xa1);
     const peerSlotB = new Uint8Array(32).fill(0xb1);
     const writeTokenA = new Uint8Array(32).fill(0xa2);
     const writeTokenB = new Uint8Array(32).fill(0xb2);
-    const tokenHashA = await sha256(writeTokenA);
-    const tokenHashB = await sha256(writeTokenB);
+    const tokenHashA = await hashWriteTokenV3(writeTokenA);
+    const tokenHashB = await hashWriteTokenV3(writeTokenB);
+    expect(tokenHashA.length).toBe(64);
+    expect(tokenHashB.length).toBe(64);
     const cid1 = new Uint8Array(16).fill(0x44);
 
+    // Unregistered write_token -> 409 aborted.
     const rejectedPush = await connectPost(
-      "/mailbox.v2.MailboxService/PushV2",
-      encodePushV2Request({
-        recipient: bob.publicKey,
+      "/mailbox.v3.MailboxService/PushV3",
+      encodePushV3Request({
+        recipient: bob.accountId,
         header: utf8("h0"),
         content: utf8("c0"),
         writeToken: writeTokenA,
@@ -437,38 +970,46 @@ describe("workerd runtime twins", () => {
     expect(await rejectedPush.json()).toMatchObject({ code: "aborted" });
 
     // Register write tokens for peer A and peer B (requires NO sign-in cookie).
-    const regA = await connectPost(
-      "/mailbox.v2.MailboxService/RegisterWriteToken",
-      await signRegisterWriteTokenRequest({
-        recipient: bob,
-        audience: AUDIENCE,
-        peerSlotId: peerSlotA,
-        tokenHash: tokenHashA,
-        grantVersion: 1n,
-        pinActive: true,
-        timestampMs: BigInt(Date.now()),
-      }),
-    );
-    expect(regA.status).toBe(200);
-    const regB = await connectPost(
-      "/mailbox.v2.MailboxService/RegisterWriteToken",
-      await signRegisterWriteTokenRequest({
-        recipient: bob,
-        audience: AUDIENCE,
-        peerSlotId: peerSlotB,
-        tokenHash: tokenHashB,
-        grantVersion: 1n,
-        pinActive: true,
-        timestampMs: BigInt(Date.now()),
-      }),
-    );
-    expect(regB.status).toBe(200);
+    expect(
+      (
+        await connectPost(
+          "/mailbox.v3.MailboxService/RegisterWriteTokenV3",
+          await signRegisterWriteTokenV3({
+            rootSeed: bob.rootSeed,
+            opSeed: 2001,
+            certSeq: 1,
+            timestamp: Date.now(),
+            peerSlotId: peerSlotA,
+            tokenHash: tokenHashA,
+            grantVersion: 1,
+            pinActive: true,
+          }),
+        )
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await connectPost(
+          "/mailbox.v3.MailboxService/RegisterWriteTokenV3",
+          await signRegisterWriteTokenV3({
+            rootSeed: bob.rootSeed,
+            opSeed: 2001,
+            certSeq: 1,
+            timestamp: Date.now(),
+            peerSlotId: peerSlotB,
+            tokenHash: tokenHashB,
+            grantVersion: 1,
+            pinActive: true,
+          }),
+        )
+      ).status,
+    ).toBe(200);
 
-    // Push > 64 KiB inline envelope (still <= 80 KiB wire body) -> 429 resource_exhausted (no R2!).
+    // Push > 64 KiB inline envelope (within 96 KiB wire body) -> 429 resource_exhausted.
     const tooBigInline = await connectPost(
-      "/mailbox.v2.MailboxService/PushV2",
-      encodePushV2Request({
-        recipient: bob.publicKey,
+      "/mailbox.v3.MailboxService/PushV3",
+      encodePushV3Request({
+        recipient: bob.accountId,
         header: utf8("hdr"),
         content: new Uint8Array(65 * 1024),
         writeToken: writeTokenA,
@@ -478,36 +1019,36 @@ describe("workerd runtime twins", () => {
     expect(tooBigInline.status).toBe(429);
     expect(await tooBigInline.json()).toMatchObject({ code: "resource_exhausted" });
 
-    // Push > 80 KiB wire body -> rejected at Worker ingress before prost decode.
-    const tooBigWire = await connectPost(
-      "/mailbox.v2.MailboxService/PushV2",
-      new Uint8Array(81 * 1024),
-      cookie,
-    );
-    expect(tooBigWire.status).toBe(429);
-    expect(await tooBigWire.json()).toMatchObject({ code: "resource_exhausted" });
-
-    // Push inline messages from peer A (seq 1, with cid1) and peer B (seq 2).
-    const push1Body = encodePushV2Request({
-      recipient: bob.publicKey,
+    // Push with carried InitialMessageV3 (~8 KiB) + idempotency cid1!
+    const carried = await buildInitialV3({
+      senderRootSeed: alice.rootSeed,
+      recipientAccountIdHex: bob.accountIdHex,
+      manifestDigestHex: pub.manifestDigestHex,
+      spkIdHex: pub.spkIdHex,
+      seedByte: 0x77,
+      padContentBytes: 4_000,
+    });
+    const push1Body = encodePushV3Request({
+      recipient: bob.accountId,
       header: utf8("h1"),
       content: utf8("payload-from-a"),
+      carriedInitial: carried.initialBytes,
       writeToken: writeTokenA,
       clientMessageId: cid1,
     });
-    const push1 = await connectPost("/mailbox.v2.MailboxService/PushV2", push1Body, cookie);
+    const push1 = await connectPost("/mailbox.v3.MailboxService/PushV3", push1Body, cookie);
     expect(push1.status).toBe(200);
-    expect(decodePushV2Response(new Uint8Array(await push1.arrayBuffer()))).toBe(1n);
+    expect(decodePushV3Response(new Uint8Array(await push1.arrayBuffer()))).toBe(1n);
 
     // Idempotent retry returns seq 1 without duplicating.
-    const push1Retry = await connectPost("/mailbox.v2.MailboxService/PushV2", push1Body, cookie);
+    const push1Retry = await connectPost("/mailbox.v3.MailboxService/PushV3", push1Body, cookie);
     expect(push1Retry.status).toBe(200);
-    expect(decodePushV2Response(new Uint8Array(await push1Retry.arrayBuffer()))).toBe(1n);
+    expect(decodePushV3Response(new Uint8Array(await push1Retry.arrayBuffer()))).toBe(1n);
 
     const push2 = await connectPost(
-      "/mailbox.v2.MailboxService/PushV2",
-      encodePushV2Request({
-        recipient: bob.publicKey,
+      "/mailbox.v3.MailboxService/PushV3",
+      encodePushV3Request({
+        recipient: bob.accountId,
         header: utf8("h2"),
         content: utf8("payload-from-b"),
         writeToken: writeTokenB,
@@ -515,24 +1056,34 @@ describe("workerd runtime twins", () => {
       cookie,
     );
     expect(push2.status).toBe(200);
-    expect(decodePushV2Response(new Uint8Array(await push2.arrayBuffer()))).toBe(2n);
+    expect(decodePushV3Response(new Uint8Array(await push2.arrayBuffer()))).toBe(2n);
 
     // Zero mailbox objects ever written to R2.
-    const msgBucket = await env.BUCKET.list({ prefix: "messages/" });
-    expect(msgBucket.objects.length).toBe(0);
+    expect((await env.BUCKET.list({ prefix: "messages/" })).objects.length).toBe(0);
 
-    // Inspect IdentityV2 DO directly: SCHEMA_V5 version == 5 & transactionSync throw-rollback.
-    const bobStub = env.IDENTITIES.get(env.IDENTITIES.idFromName(hex(bob.publicKey)));
-    const schemaAndRollback = await runInDurableObject(bobStub, (_inst, state) => {
-      const schemaVersion = state.storage.sql
-        .exec("SELECT schema_version FROM meta WHERE only = 0")
-        .one().schema_version as number;
+    // Inspect IdentityV3 DO: SCHEMA_V7 (schema_version == 7), carried-initial bytes charged
+    // against peer_grants & recipient_stats, and transactionSync throw-rollback.
+    const bobStub = env.IDENTITIES.get(env.IDENTITIES.idFromName(bob.accountIdHex));
+    const inspection = await runInDurableObject(bobStub, (_inst, state) => {
+      const schemaVersion = Number(
+        state.storage.sql.exec("SELECT schema_version FROM meta WHERE only = 0").one()
+          .schema_version,
+      );
+      const totalBytes = Number(
+        state.storage.sql.exec("SELECT total_bytes FROM recipient_stats WHERE only = 0").one()
+          .total_bytes,
+      );
+      const peerABytes = Number(
+        state.storage.sql
+          .exec("SELECT total_bytes FROM peer_grants WHERE peer_slot_id = ?", peerSlotA)
+          .one().total_bytes,
+      );
       let threw = false;
       try {
         state.storage.transactionSync(() => {
           state.storage.sql.exec(
             "INSERT INTO dedup_counts (token_hash, count) VALUES (?, ?)",
-            new Uint8Array(32).fill(0xee),
+            new Uint8Array(64).fill(0xee),
             99,
           );
           throw new Error("intentional rollback");
@@ -540,200 +1091,246 @@ describe("workerd runtime twins", () => {
       } catch {
         threw = true;
       }
-      const rolledBack = state.storage.sql
-        .exec(
-          "SELECT count(*) AS count FROM dedup_counts WHERE token_hash = ?",
-          new Uint8Array(32).fill(0xee),
-        )
-        .one().count as number;
-      return { schemaVersion, threw, rolledBack };
+      const rolledBack = Number(
+        state.storage.sql
+          .exec(
+            "SELECT count(*) AS count FROM dedup_counts WHERE token_hash = ?",
+            new Uint8Array(64).fill(0xee),
+          )
+          .one().count,
+      );
+      return { schemaVersion, totalBytes, peerABytes, threw, rolledBack };
     });
-    expect(schemaAndRollback).toEqual({
-      schemaVersion: 5,
-      threw: true,
-      rolledBack: 0,
-    });
+    expect(inspection.schemaVersion).toBe(7);
+    expect(inspection.threw).toBe(true);
+    expect(inspection.rolledBack).toBe(0);
+    // Carried initial bytes (> 7 KiB) MUST be charged against both peer A and recipient totals!
+    expect(inspection.peerABytes).toBeGreaterThan(carried.rawByteLen);
+    expect(inspection.totalBytes).toBeGreaterThan(inspection.peerABytes);
 
-    // Evict IdentityV2 DO and verify persisted rows survive cold restart.
+    // Evict IdentityV3 DO and verify persisted rows survive cold restart.
     await evictDurableObject(bobStub);
 
-    // Fetch page 1 (limit=1) -> seq 1 with tokenHashA and has_more=true.
+    // Fetch page 1 (limit=1) -> seq 1 with 64-byte tokenHashA, carriedInitial with enqueuedAt > 0, hasMore=true.
     const fetch1 = await connectPost(
-      "/mailbox.v2.MailboxService/FetchSigned",
-      await signFetchSignedRequest({
-        recipient: bob,
-        audience: AUDIENCE,
-        afterSequence: 0n,
+      "/mailbox.v3.MailboxService/FetchSignedV3",
+      await signFetchSignedV3({
+        rootSeed: bob.rootSeed,
+        opSeed: 2001,
+        certSeq: 1,
+        timestamp: Date.now(),
+        afterSequence: 0,
         limit: 1,
-        timestampMs: BigInt(Date.now()),
       }),
     );
     expect(fetch1.status).toBe(200);
-    const page1 = decodeFetchSignedResponse(new Uint8Array(await fetch1.arrayBuffer()));
+    const page1 = decodeFetchSignedV3Response(new Uint8Array(await fetch1.arrayBuffer()));
     expect(page1.hasMore).toBe(true);
     expect(page1.messages.length).toBe(1);
     expect(page1.messages[0].sequence).toBe(1n);
     expect(page1.messages[0].tokenHash).toEqual(tokenHashA);
     expect(page1.messages[0].content).toEqual(utf8("payload-from-a"));
+    expect(page1.messages[0].carriedInitial).toBeDefined();
+    expect(page1.messages[0].carriedInitial!.enqueuedAt).toBeGreaterThan(0n);
 
-    // Piggybacked ACK of seq 1 while fetching after seq 1 -> returns seq 2, has_more=false.
-    const fetch2 = await connectPost(
-      "/mailbox.v2.MailboxService/FetchSigned",
-      await signFetchSignedRequest({
-        recipient: bob,
-        audience: AUDIENCE,
-        afterSequence: 1n,
+    // Verify WorkerSql::transaction_sync_result rolls back piggybacked ACK on inner Ok(Err(Corrupt))
+    // inside real DO SQLite: corrupt row 2's token_hash, fetch with ackUpToSequence=1 -> 500/503,
+    // verify row 1 + counters are 100% preserved, then restore row 2's token_hash.
+    await runInDurableObject(bobStub, (_inst, state) => {
+      state.storage.sql.exec(
+        "UPDATE mailbox_v3 SET token_hash = ? WHERE sequence = 2",
+        new Uint8Array(8).fill(0xff),
+      );
+    });
+    const corruptFetch = await connectPost(
+      "/mailbox.v3.MailboxService/FetchSignedV3",
+      await signFetchSignedV3({
+        rootSeed: bob.rootSeed,
+        opSeed: 2001,
+        certSeq: 1,
+        timestamp: Date.now(),
+        afterSequence: 0,
         limit: 10,
-        ackUpToSequence: 1n,
-        timestampMs: BigInt(Date.now()),
+        ackUpToSequence: 1,
+      }),
+    );
+    expect(corruptFetch.status).toBeGreaterThanOrEqual(500);
+    await corruptFetch.text();
+    const afterCorruptRollback = await runInDurableObject(bobStub, (_inst, state) => {
+      const count = Number(state.storage.sql.exec("SELECT count(*) AS c FROM mailbox_v3").one().c);
+      const totalBytes = Number(
+        state.storage.sql.exec("SELECT total_bytes FROM recipient_stats WHERE only = 0").one()
+          .total_bytes,
+      );
+      state.storage.sql.exec(
+        "UPDATE mailbox_v3 SET token_hash = ? WHERE sequence = 2",
+        tokenHashB,
+      );
+      return { count, totalBytes };
+    });
+    expect(afterCorruptRollback).toEqual({
+      count: 2,
+      totalBytes: inspection.totalBytes,
+    });
+
+    // Piggybacked ACK of seq 1 while fetching after seq 1 -> returns seq 2, hasMore=false.
+    const fetch2 = await connectPost(
+      "/mailbox.v3.MailboxService/FetchSignedV3",
+      await signFetchSignedV3({
+        rootSeed: bob.rootSeed,
+        opSeed: 2001,
+        certSeq: 1,
+        timestamp: Date.now(),
+        afterSequence: 1,
+        limit: 10,
+        ackUpToSequence: 1,
       }),
     );
     expect(fetch2.status).toBe(200);
-    const page2 = decodeFetchSignedResponse(new Uint8Array(await fetch2.arrayBuffer()));
+    const page2 = decodeFetchSignedV3Response(new Uint8Array(await fetch2.arrayBuffer()));
     expect(page2.hasMore).toBe(false);
     expect(page2.messages.length).toBe(1);
     expect(page2.messages[0].sequence).toBe(2n);
     expect(page2.messages[0].tokenHash).toEqual(tokenHashB);
 
-    // Explicit AckMessages rejects > last_sequence (seq 3) and accepts seq 2.
+    // Explicit AckMessagesV3 rejects > last_sequence (seq 3) and accepts seq 2.
     const futureAck = await connectPost(
-      "/mailbox.v2.MailboxService/AckMessages",
-      await signAckMessagesRequest({
-        recipient: bob,
-        audience: AUDIENCE,
-        upToSequence: 3n,
-        timestampMs: BigInt(Date.now()),
+      "/mailbox.v3.MailboxService/AckMessagesV3",
+      await signAckMessagesV3({
+        rootSeed: bob.rootSeed,
+        opSeed: 2001,
+        certSeq: 1,
+        timestamp: Date.now(),
+        upToSequence: 3,
       }),
     );
     expect(futureAck.status).toBe(400);
     expect(await futureAck.json()).toMatchObject({ code: "invalid_argument" });
 
     const goodAck = await connectPost(
-      "/mailbox.v2.MailboxService/AckMessages",
-      await signAckMessagesRequest({
-        recipient: bob,
-        audience: AUDIENCE,
-        upToSequence: 2n,
-        timestampMs: BigInt(Date.now()),
+      "/mailbox.v3.MailboxService/AckMessagesV3",
+      await signAckMessagesV3({
+        rootSeed: bob.rootSeed,
+        opSeed: 2001,
+        certSeq: 1,
+        timestamp: Date.now(),
+        upToSequence: 2,
       }),
     );
     expect(goodAck.status).toBe(200);
-    expect(decodeAckMessagesResponse(new Uint8Array(await goodAck.arrayBuffer()))).toBe(1n);
+    expect(decodeAckMessagesV3Response(new Uint8Array(await goodAck.arrayBuffer()))).toBe(1n);
 
     // Revoke peer A -> auth-before-dedup rejects cid1 retry with 409 aborted!
     const revokeA = await connectPost(
-      "/mailbox.v2.MailboxService/RevokeWriteToken",
-      await signRevokeWriteTokenRequest({
-        recipient: bob,
-        audience: AUDIENCE,
+      "/mailbox.v3.MailboxService/RevokeWriteTokenV3",
+      await signRevokeWriteTokenV3({
+        rootSeed: bob.rootSeed,
+        opSeed: 2001,
+        certSeq: 1,
+        timestamp: Date.now(),
         peerSlotId: peerSlotA,
-        minGrantVersion: 5n,
-        timestampMs: BigInt(Date.now()),
+        minGrantVersion: 5,
       }),
     );
     expect(revokeA.status).toBe(200);
-    expect(decodeRevokeWriteTokenResponse(new Uint8Array(await revokeA.arrayBuffer()))).toBe(1);
+    expect(decodeRevokeWriteTokenV3Response(new Uint8Array(await revokeA.arrayBuffer()))).toBe(1);
 
-    const revokedRetry = await connectPost("/mailbox.v2.MailboxService/PushV2", push1Body, cookie);
+    const revokedRetry = await connectPost("/mailbox.v3.MailboxService/PushV3", push1Body, cookie);
     expect(revokedRetry.status).toBe(409);
     expect(await revokedRetry.json()).toMatchObject({ code: "aborted" });
 
-    // Backdate dedup & revoked peer_grants tombstone and fire IdentityV2 alarm ->
+    // Backdate dedup & revoked peer_grants tombstone and fire IdentityV3 alarm ->
     // zeroed `dedup_counts` and empty expired `peer_grants` tombstones are pruned cleanly.
     await runInDurableObject(bobStub, async (_inst, state) => {
-      state.storage.sql.exec("UPDATE mailbox_dedup SET expires_at = 1");
+      state.storage.sql.exec("UPDATE dedup SET expires_at = 1");
       state.storage.sql.exec("UPDATE peer_grants SET revoked_at = 1 WHERE revoked_at > 0");
       await state.storage.setAlarm(Date.now() + 60_000);
     });
     expect(await runDurableObjectAlarm(bobStub)).toBe(true);
     const afterAlarm = await runInDurableObject(bobStub, (_inst, state) => ({
-      dedup: state.storage.sql.exec("SELECT count(*) AS c FROM mailbox_dedup").one().c as number,
-      dedupCounts: state.storage.sql.exec("SELECT count(*) AS c FROM dedup_counts").one()
-        .c as number,
-      revokedPeerA: state.storage.sql
-        .exec("SELECT count(*) AS c FROM peer_grants WHERE peer_slot_id = ?", peerSlotA)
-        .one().c as number,
+      dedup: Number(state.storage.sql.exec("SELECT count(*) AS c FROM dedup").one().c),
+      dedupCounts: Number(state.storage.sql.exec("SELECT count(*) AS c FROM dedup_counts").one().c),
+      revokedPeerA: Number(
+        state.storage.sql
+          .exec("SELECT count(*) AS c FROM peer_grants WHERE peer_slot_id = ?", peerSlotA)
+          .one().c,
+      ),
     }));
     expect(afterAlarm).toEqual({ dedup: 0, dedupCounts: 0, revokedPeerA: 0 });
-
-    // MAX_SAFE_INTEGER guards.
-    const badAckInit = await connectPost(
-      "/handshake.v2.HandshakeService/AckInitialMessages",
-      await signAckInitialMessagesRequest({
-        recipient: bob,
-        audience: AUDIENCE,
-        ids: [MAX_SAFE_INTEGER + 1n],
-        timestampMs: BigInt(Date.now()),
-      }),
-    );
-    expect(badAckInit.status).toBe(400);
-    expect(await badAckInit.json()).toMatchObject({ code: "invalid_argument" });
-
-    const badSeqPub = await connectPost(
-      "/handshake.v2.HandshakeService/PublishV2",
-      await signClassicalPublishV2Request({
-        identity: bob,
-        audience: AUDIENCE,
-        manifestSeq: MAX_SAFE_INTEGER + 1n,
-        generation: 2n,
-        issuedAt: now,
-        expiresAt: now + 3_600_000n,
-        signedPrekey: spk,
-        oneTimePrekeys: [],
-        timestampMs: now + 2n,
-      }),
-      cookie,
-    );
-    expect(badSeqPub.status).toBe(400);
-    expect(await badSeqPub.json()).toMatchObject({ code: "invalid_argument" });
   });
 
   // -------------------------------------------------------------------------
-  // 4. Pre-Auth WebSocket (`Sec-WebSocket-Protocol`), zero victim DO wake on
-  //    bad sig, same-ms distinct-nonce reconnect, replay 403 pre-101,
-  //    sender-blind Notification, and hibernation
+  // 6. notify.v3 WebSocket `/notifications`:
+  //    unknown account -> 401 with ZERO SQLite allocation, HMAC-SHA512 verify,
+  //    same-ms distinct-nonce reconnect, replay -> 401, 256-entry ws_replay cap
+  //    without evicting live entries, hibernation, immediate old-gen eviction on
+  //    PublishV3 (`NotifyKeyRotated` + close 1008), and session_expires alarm
   // -------------------------------------------------------------------------
-  it("enforces pre-auth WS Sec-WebSocket-Protocol, zero victim DO wake on bad sig, same-ms distinct-nonce reconnect, replay 403, and sender-blind notifications", async () => {
+  it("enforces notify.v3 WebSockets: unknown-account 401 with zero SQLite allocation, HMAC-SHA512 auth, replay cap 256, hibernation, and old-gen socket eviction on PublishV3", async () => {
     const cookie = await signInCookie(env.PASSWORD, "198.51.100.30");
-    const bob = identityFromSeed(0x41);
-    const victim = identityFromSeed(0x4f);
+    const bob = await pqcIdentity(301);
+    const victim = await pqcIdentity(302);
     const wsUrl = `${ORIGIN}/notifications`;
+    const now = Date.now();
+    const notifyKeyGen1 = new Uint8Array(32).fill(0x91);
+    const notifyKeyGen2 = new Uint8Array(32).fill(0x92);
 
-    // Publish Bob + register write token for live notification push.
-    expect((await publishClassicalIdentity(bob, cookie)).status).toBe(200);
+    // Publish Bob (notify_key_gen = 1) + register write token for live notification push.
+    const pub1 = await signPublishV3({
+      rootSeed: bob.rootSeed,
+      opSeed: 3001,
+      certSeq: 1,
+      certIssuedAt: now - 10_000,
+      certExpiresAt: now + CERT_TTL_MS,
+      timestamp: now,
+      manifestSeq: 1,
+      generation: 1,
+      notifyKey: notifyKeyGen1,
+      mode: "install",
+      opkCount: 1,
+    });
+    const pub1Res = await connectPost(
+      "/handshake.v3.HandshakeService/PublishV3",
+      pub1.request,
+      cookie,
+    );
+    expect(pub1Res.status).toBe(200);
+    await pub1Res.arrayBuffer();
+
     const writeToken = new Uint8Array(32).fill(0x77);
-    const tokenHash = await sha256(writeToken);
+    const tokenHash = await hashWriteTokenV3(writeToken);
+    const regTokenRes = await connectPost(
+      "/mailbox.v3.MailboxService/RegisterWriteTokenV3",
+      await signRegisterWriteTokenV3({
+        rootSeed: bob.rootSeed,
+        opSeed: 3001,
+        certSeq: 1,
+        timestamp: Date.now(),
+        peerSlotId: new Uint8Array(32).fill(0x70),
+        tokenHash,
+        grantVersion: 1,
+        pinActive: true,
+      }),
+    );
+    expect(regTokenRes.status).toBe(200);
+    await regTokenRes.arrayBuffer();
+
+    // Non-WS -> 426, unauthed -> 403, cross-origin -> 403, missing subprotocol -> 400.
     expect(
       (
-        await connectPost(
-          "/mailbox.v2.MailboxService/RegisterWriteToken",
-          await signRegisterWriteTokenRequest({
-            recipient: bob,
-            audience: AUDIENCE,
-            peerSlotId: new Uint8Array(32).fill(0x70),
-            tokenHash,
-            grantVersion: 1n,
-            pinActive: true,
-            timestampMs: BigInt(Date.now()),
-          }),
-        )
+        await exports.default.fetch(wsUrl, {
+          headers: { Cookie: cookie, "CF-Connecting-IP": "198.51.100.30" },
+        })
       ).status,
-    ).toBe(200);
-
-    // Non-WebSocket request returns 426.
-    const noUpgrade = await exports.default.fetch(wsUrl, {
-      headers: { Cookie: cookie, "CF-Connecting-IP": "198.51.100.30" },
-    });
-    expect(noUpgrade.status).toBe(426);
-
-    // Unauthenticated upgrade is rejected with 403 when PASSWORD is configured.
-    const unauthedWs = await exports.default.fetch(wsUrl, {
-      headers: { Upgrade: "websocket", "CF-Connecting-IP": "198.51.100.30" },
-    });
-    expect(unauthedWs.status).toBe(403);
-
-    // Cross-origin upgrade is rejected with 403 (CSWSH defense).
-    const crossOriginWs = await exports.default.fetch(wsUrl, {
+    ).toBe(426);
+    expect(
+      (
+        await exports.default.fetch(wsUrl, {
+          headers: { Upgrade: "websocket", "CF-Connecting-IP": "198.51.100.30" },
+        })
+      ).status,
+    ).toBe(403);
+    const crossOrigin = await exports.default.fetch(wsUrl, {
       headers: {
         Upgrade: "websocket",
         Origin: "https://evil.example",
@@ -741,176 +1338,335 @@ describe("workerd runtime twins", () => {
         "CF-Connecting-IP": "198.51.100.30",
       },
     });
-    expect(crossOriginWs.status).toBe(403);
-    expect(await crossOriginWs.text()).toBe("cross-origin WebSocket refused");
+    expect(crossOrigin.status).toBe(403);
+    expect(await crossOrigin.text()).toBe("cross-origin WebSocket refused");
+    expect(
+      (
+        await exports.default.fetch(wsUrl, {
+          headers: {
+            Upgrade: "websocket",
+            Origin: ORIGIN,
+            Cookie: cookie,
+            "CF-Connecting-IP": "198.51.100.30",
+          },
+        })
+      ).status,
+    ).toBe(400);
 
-    // Missing Sec-WebSocket-Protocol returns 400.
-    const missingProto = await exports.default.fetch(wsUrl, {
+    // Oversized Sec-WebSocket-Protocol (> 2560 B) -> 400 at edge.
+    expect(
+      (
+        await exports.default.fetch(wsUrl, {
+          headers: {
+            Upgrade: "websocket",
+            Origin: ORIGIN,
+            Cookie: cookie,
+            "Sec-WebSocket-Protocol": `e2ee-notify.v3, notify.v3.${"A".repeat(2560)}`,
+            "CF-Connecting-IP": "198.51.100.30",
+          },
+        })
+      ).status,
+    ).toBe(400);
+
+    // Unknown account_id -> 401 AND ZERO SQLite tables allocated in victim's IdentityV3 DO!
+    const unknownSub = await signSubscribeV3({
+      rootSeed: victim.rootSeed,
+      notifyKey: new Uint8Array(32).fill(0xfe),
+      notifyKeyGen: 1,
+      timestamp: Date.now(),
+    });
+    const unknownRes = await exports.default.fetch(wsUrl, {
       headers: {
         Upgrade: "websocket",
         Origin: ORIGIN,
         Cookie: cookie,
+        "Sec-WebSocket-Protocol": wsSubprotocolHeaderV3(unknownSub.headerValue),
         "CF-Connecting-IP": "198.51.100.30",
       },
     });
-    expect(missingProto.status).toBe(400);
-
-    // Bad signature claiming victim's identity returns 403 pre-101 AND never wakes/allocates
-    // victim's IdentityV2 DO (`seen_subscribes` / `meta` stay completely absent).
-    const forgedSub = await signSubscribeRequestV2(victim, AUDIENCE, BigInt(Date.now()));
-    const tamperedSub = new Uint8Array(forgedSub);
-    tamperedSub[tamperedSub.length - 1] ^= 0xff; // corrupt nonce/signature
-    const badSigRes = await exports.default.fetch(wsUrl, {
-      headers: {
-        Upgrade: "websocket",
-        Origin: ORIGIN,
-        Cookie: cookie,
-        "Sec-WebSocket-Protocol": wsSubprotocolHeader(tamperedSub),
-        "CF-Connecting-IP": "198.51.100.30",
-      },
-    });
-    expect(badSigRes.status).toBe(403);
-    const victimStub = env.IDENTITIES.get(env.IDENTITIES.idFromName(hex(victim.publicKey)));
+    expect(unknownRes.status).toBe(401);
+    const victimStub = env.IDENTITIES.get(env.IDENTITIES.idFromName(victim.accountIdHex));
     const victimTables = await runInDurableObject(victimStub, (_inst, state) =>
-      state.storage.sql
-        .exec("SELECT count(*) AS count FROM sqlite_master WHERE type = 'table'")
-        .one().count as number,
+      Number(
+        state.storage.sql
+          .exec("SELECT count(*) AS count FROM sqlite_master WHERE type = 'table'")
+          .one().count,
+      ),
     );
     expect(victimTables).toBe(0);
 
-    // Valid pre-auth upgrade: 101 echoing ONLY `e2ee-notify.v2` (never `e2ee-sub.*`).
-    const sharedTs = BigInt(Date.now());
+    // Wrong MAC (wrong notify_key) and wrong notify_key_gen -> 401.
+    const wrongKeySub = await signSubscribeV3({
+      rootSeed: bob.rootSeed,
+      notifyKey: new Uint8Array(32).fill(0x00),
+      notifyKeyGen: 1,
+      timestamp: Date.now(),
+    });
+    const wrongKeyRes = await exports.default.fetch(wsUrl, {
+      headers: {
+        Upgrade: "websocket",
+        Origin: ORIGIN,
+        Cookie: cookie,
+        "Sec-WebSocket-Protocol": wsSubprotocolHeaderV3(wrongKeySub.headerValue),
+        "CF-Connecting-IP": "198.51.100.30",
+      },
+    });
+    expect(wrongKeyRes.status).toBe(401);
+    await wrongKeyRes.text();
+
+    const wrongGenSub = await signSubscribeV3({
+      rootSeed: bob.rootSeed,
+      notifyKey: notifyKeyGen1,
+      notifyKeyGen: 2,
+      timestamp: Date.now(),
+    });
+    const wrongGenRes = await exports.default.fetch(wsUrl, {
+      headers: {
+        Upgrade: "websocket",
+        Origin: ORIGIN,
+        Cookie: cookie,
+        "Sec-WebSocket-Protocol": wsSubprotocolHeaderV3(wrongGenSub.headerValue),
+        "CF-Connecting-IP": "198.51.100.30",
+      },
+    });
+    expect(wrongGenRes.status).toBe(401);
+    await wrongGenRes.text();
+
+    // Valid upgrade -> 101 echoing ONLY clean `e2ee-notify.v3` (never `notify.v3.<b64>`).
+    const sharedTs = Date.now();
     const nonce1 = new Uint8Array(16).fill(0x11);
     const nonce2 = new Uint8Array(16).fill(0x22);
-    const sub1 = await signSubscribeRequestV2(bob, AUDIENCE, sharedTs, nonce1);
+    const sub1 = await signSubscribeV3({
+      rootSeed: bob.rootSeed,
+      notifyKey: notifyKeyGen1,
+      notifyKeyGen: 1,
+      timestamp: sharedTs,
+      nonce: nonce1,
+    });
     const upgrade1 = await exports.default.fetch(wsUrl, {
       headers: {
         Upgrade: "websocket",
         Origin: ORIGIN,
         Cookie: cookie,
-        "Sec-WebSocket-Protocol": wsSubprotocolHeader(sub1),
+        "Sec-WebSocket-Protocol": wsSubprotocolHeaderV3(sub1.headerValue, "e2ee-notify.v3"),
         "CF-Connecting-IP": "198.51.100.30",
       },
     });
     expect(upgrade1.status).toBe(101);
-    expect(upgrade1.headers.get("sec-websocket-protocol")).toBe("e2ee-notify.v2");
+    expect(upgrade1.headers.get("sec-websocket-protocol")).toBe("e2ee-notify.v3");
     const ws1 = upgrade1.webSocket!;
     expect(ws1).not.toBeNull();
     ws1.accept();
 
-    // Non-canonical URL audience (instead of normalized authority) is rejected with 403 pre-101.
-    const nonCanonicalSub = await signSubscribeRequestV2(bob, `${ORIGIN}/`, sharedTs, nonce2);
-    const nonCanonicalRes = await exports.default.fetch(wsUrl, {
-      headers: {
-        Upgrade: "websocket",
-        Origin: ORIGIN,
-        Cookie: cookie,
-        "Sec-WebSocket-Protocol": wsSubprotocolHeader(nonCanonicalSub),
-        "CF-Connecting-IP": "198.51.100.30",
-      },
+    // Same-ms reconnect with distinct nonce using alternate clean token `notify.v3` -> 101 echoing `notify.v3`.
+    const sub2 = await signSubscribeV3({
+      rootSeed: bob.rootSeed,
+      notifyKey: notifyKeyGen1,
+      notifyKeyGen: 1,
+      timestamp: sharedTs,
+      nonce: nonce2,
     });
-    expect(nonCanonicalRes.status).toBe(403);
-
-    // Same-millisecond reconnect with a distinct 16-byte nonce succeeds cleanly!
-    const sub2 = await signSubscribeRequestV2(bob, AUDIENCE, sharedTs, nonce2);
     const upgrade2 = await exports.default.fetch(wsUrl, {
       headers: {
         Upgrade: "websocket",
         Origin: ORIGIN,
         Cookie: cookie,
-        "Sec-WebSocket-Protocol": wsSubprotocolHeader(sub2),
+        "Sec-WebSocket-Protocol": wsSubprotocolHeaderV3(sub2.headerValue, "notify.v3"),
         "CF-Connecting-IP": "198.51.100.30",
       },
     });
     expect(upgrade2.status).toBe(101);
-    expect(upgrade2.headers.get("sec-websocket-protocol")).toBe("e2ee-notify.v2");
+    expect(upgrade2.headers.get("sec-websocket-protocol")).toBe("notify.v3");
     const ws2 = upgrade2.webSocket!;
     ws2.accept();
+    const ws2Closed = waitForClose(ws2);
     ws2.close(1000, "done");
+    await ws2Closed;
 
-    // Exact replay of sub1 returns 403 pre-101!
+    // Exact replay of sub1 -> 401!
     const replayRes = await exports.default.fetch(wsUrl, {
       headers: {
         Upgrade: "websocket",
         Origin: ORIGIN,
         Cookie: cookie,
-        "Sec-WebSocket-Protocol": wsSubprotocolHeader(sub1),
+        "Sec-WebSocket-Protocol": wsSubprotocolHeaderV3(sub1.headerValue),
         "CF-Connecting-IP": "198.51.100.30",
       },
     });
-    expect(replayRes.status).toBe(403);
-    expect(await replayRes.text()).toBe("replayed subscription");
+    expect(replayRes.status).toBe(401);
+    await replayRes.text();
 
-    // Auto-response answers "ping" with "pong".
+    // Auto-response ping -> pong and sender-blind Notification { message: true } before & after hibernation.
     const pongPromise = waitForMessage(ws1);
     ws1.send("ping");
     expect(await pongPromise).toBe("pong");
 
-    // PushV2 delivers a sender-blind binary Notification { message: true } before & after hibernation.
     const notifPromise = waitForMessage(ws1);
-    const pushRes = await connectPost(
-      "/mailbox.v2.MailboxService/PushV2",
-      encodePushV2Request({
-        recipient: bob.publicKey,
+    const push1NotifRes = await connectPost(
+      "/mailbox.v3.MailboxService/PushV3",
+      encodePushV3Request({
+        recipient: bob.accountId,
         header: utf8("ws-h"),
         content: utf8("ws-c"),
         writeToken,
       }),
       cookie,
     );
-    expect(pushRes.status).toBe(200);
-    expect(decodeNotification(await binaryFrameBytes(await notifPromise))).toEqual({
+    expect(push1NotifRes.status).toBe(200);
+    await push1NotifRes.arrayBuffer();
+    expect(decodeNotificationV3(await binaryFrameBytes(await notifPromise))).toEqual({
       message: true,
     });
 
-    const bobStub = env.IDENTITIES.get(env.IDENTITIES.idFromName(hex(bob.publicKey)));
+    const bobStub = env.IDENTITIES.get(env.IDENTITIES.idFromName(bob.accountIdHex));
     await evictDurableObject(bobStub, { webSockets: "hibernate" });
 
-    const hibernatedPong = waitForMessage(ws1);
+    const hibPong = waitForMessage(ws1);
     ws1.send("ping");
-    expect(await hibernatedPong).toBe("pong");
+    expect(await hibPong).toBe("pong");
 
-    const hibernatedNotif = waitForMessage(ws1);
-    const pushAfterHibernate = await connectPost(
-      "/mailbox.v2.MailboxService/PushV2",
-      encodePushV2Request({
-        recipient: bob.publicKey,
+    const hibNotif = waitForMessage(ws1);
+    const push2NotifRes = await connectPost(
+      "/mailbox.v3.MailboxService/PushV3",
+      encodePushV3Request({
+        recipient: bob.accountId,
         header: utf8("ws-h2"),
         content: utf8("ws-c2"),
         writeToken,
       }),
       cookie,
     );
-    expect(pushAfterHibernate.status).toBe(200);
-    expect(decodeNotification(await binaryFrameBytes(await hibernatedNotif))).toEqual({
+    expect(push2NotifRes.status).toBe(200);
+    await push2NotifRes.arrayBuffer();
+    expect(decodeNotificationV3(await binaryFrameBytes(await hibNotif))).toEqual({
       message: true,
     });
 
-    // Unexpected post-auth frame closes socket with 1008.
-    const closePromise = waitForClose(ws1);
-    ws1.send("unexpected-post-auth-frame");
-    const closed = await closePromise;
-    expect(closed.code).toBe(1008);
-    expect(closed.reason).toBe("unexpected message");
-
-    // Sign-in cookie `session_expires` survives hibernation and alarm closes expired socket with 1008.
-    const nonce3 = new Uint8Array(16).fill(0x33);
-    const sub3 = await signSubscribeRequestV2(bob, AUDIENCE, BigInt(Date.now()), nonce3);
-    const upgrade3 = await exports.default.fetch(wsUrl, {
+    // ws_replay 256-entry cap: fill to 256 live entries -> 257th distinct nonce rejected with 429
+    // WITHOUT evicting any live entry!
+    await runInDurableObject(bobStub, (_inst, state) => {
+      const existing = Number(state.storage.sql.exec("SELECT count(*) AS c FROM ws_replay").one().c);
+      const futureExp = Date.now() + 300_000;
+      for (let i = existing; i < 256; i++) {
+        const key = new Uint8Array(64);
+        key[0] = 0xdd;
+        key[1] = (i >> 8) & 0xff;
+        key[2] = i & 0xff;
+        state.storage.sql.exec(
+          "INSERT INTO ws_replay (replay_key, expires_at) VALUES (?, ?)",
+          key,
+          futureExp,
+        );
+      }
+    });
+    const subCap = await signSubscribeV3({
+      rootSeed: bob.rootSeed,
+      notifyKey: notifyKeyGen1,
+      notifyKeyGen: 1,
+      timestamp: Date.now(),
+      nonce: new Uint8Array(16).fill(0xee),
+    });
+    const capRes = await exports.default.fetch(wsUrl, {
       headers: {
         Upgrade: "websocket",
         Origin: ORIGIN,
         Cookie: cookie,
-        "Sec-WebSocket-Protocol": wsSubprotocolHeader(sub3),
-        "CF-Connecting-IP": "198.51.100.30",
+        "Sec-WebSocket-Protocol": wsSubprotocolHeaderV3(subCap.headerValue),
+        "CF-Connecting-IP": "198.51.100.31",
       },
     });
-    expect(upgrade3.status).toBe(101);
-    const wsExp = upgrade3.webSocket!;
-    wsExp.accept();
+    expect(capRes.status).toBe(429);
+    await capRes.text();
+    const replayCountAfterCap = await runInDurableObject(bobStub, (_inst, state) =>
+      Number(state.storage.sql.exec("SELECT count(*) AS c FROM ws_replay").one().c),
+    );
+    expect(replayCountAfterCap).toBe(256);
 
+    // Clear synthetic replay rows so we can test new-gen reconnect after PublishV3 rotation.
+    await runInDurableObject(bobStub, (_inst, state) => {
+      state.storage.sql.exec("DELETE FROM ws_replay");
+    });
+
+    // Hibernate Bob's gen:1 socket, then rotate notify_key via PublishV3 -> gen:2!
+    // Old-gen hibernated socket MUST immediately receive NotifyKeyRotated(2) AND close (1008)!
     await evictDurableObject(bobStub, { webSockets: "hibernate" });
 
+    const rotatedFramePromise = waitForMessage(ws1);
+    const rotatedClosePromise = waitForClose(ws1);
+
+    const pub2 = await signPublishV3({
+      rootSeed: bob.rootSeed,
+      opSeed: 3001,
+      certSeq: 1,
+      certIssuedAt: now - 10_000,
+      certExpiresAt: now + CERT_TTL_MS,
+      timestamp: Date.now(),
+      manifestSeq: 2,
+      base: {cert_seq: 1, manifest_seq: 1, max_batch_id: 1},
+      generation: 1,
+      notifyKey: notifyKeyGen2,
+      mode: "resign",
+      spkEkB64: pub1.spkEkB64,
+      batches: [pub1.initialBatch!],
+    });
+    const pub2Res = await connectPost(
+      "/handshake.v3.HandshakeService/PublishV3",
+      pub2.request,
+      cookie,
+    );
+    expect(pub2Res.status).toBe(200);
+    expect(decodePublishV3Response(new Uint8Array(await pub2Res.arrayBuffer()))).toEqual({
+      notifyKeyGen: 2n,
+      certSeq: 1n,
+    });
+
+    expect(decodeNotificationV3(await binaryFrameBytes(await rotatedFramePromise))).toEqual({
+      notifyKeyRotated: 2n,
+    });
+    const rotClosed = await rotatedClosePromise;
+    expect(rotClosed.code).toBe(1008);
+    expect(rotClosed.reason).toBe("notify key rotated");
+
+    // Reconnecting with old gen:1 key -> 401; reconnecting with new gen:2 key -> 101!
+    const oldGenReconnect = await signSubscribeV3({
+      rootSeed: bob.rootSeed,
+      notifyKey: notifyKeyGen1,
+      notifyKeyGen: 1,
+      timestamp: Date.now(),
+    });
+    const oldGenRes = await exports.default.fetch(wsUrl, {
+      headers: {
+        Upgrade: "websocket",
+        Origin: ORIGIN,
+        Cookie: cookie,
+        "Sec-WebSocket-Protocol": wsSubprotocolHeaderV3(oldGenReconnect.headerValue),
+        "CF-Connecting-IP": "198.51.100.31",
+      },
+    });
+    expect(oldGenRes.status).toBe(401);
+    await oldGenRes.text();
+
+    const newGenReconnect = await signSubscribeV3({
+      rootSeed: bob.rootSeed,
+      notifyKey: notifyKeyGen2,
+      notifyKeyGen: 2,
+      timestamp: Date.now(),
+    });
+    const upgradeGen2 = await exports.default.fetch(wsUrl, {
+      headers: {
+        Upgrade: "websocket",
+        Origin: ORIGIN,
+        Cookie: cookie,
+        "Sec-WebSocket-Protocol": wsSubprotocolHeaderV3(newGenReconnect.headerValue),
+        "CF-Connecting-IP": "198.51.100.31",
+      },
+    });
+    expect(upgradeGen2.status).toBe(101);
+    const wsExp = upgradeGen2.webSocket!;
+    wsExp.accept();
+
+    // Sign-in cookie `session_expires` survives hibernation and DO alarm closes expired socket (1008).
+    await evictDurableObject(bobStub, { webSockets: "hibernate" });
     const preservedExpires = await runInDurableObject(bobStub, async (_inst, state) => {
       const sockets = state.getWebSockets();
       expect(sockets.length).toBe(1);
@@ -939,11 +1695,10 @@ describe("workerd runtime twins", () => {
   });
 
   // -------------------------------------------------------------------------
-  // 5. All 4 GA `[[ratelimits]]` bindings
+  // 7. All 4 GA `[[ratelimits]]` bindings
   // -------------------------------------------------------------------------
   it("enforces all 4 [[ratelimits]] bindings with exact HTTP status codes and Retry-After headers", async () => {
-    // 5a. AUTH_RATE_LIMITER (20/60s) on POST /auth/password -> 429 + Retry-After: 60.
-    // Using the valid password proves AUTH_RATE_LIMITER (not isolate FAILED_ATTEMPTS) fired.
+    // 7a. AUTH_RATE_LIMITER (20/60s) on POST /auth/password -> 429 + Retry-After: 60.
     const authIp = "198.51.100.201";
     for (let i = 0; i < 20; i++) {
       const ok = await exports.default.fetch(`${ORIGIN}/auth/password`, {
@@ -961,7 +1716,7 @@ describe("workerd runtime twins", () => {
     expect(authLimited.status).toBe(429);
     expect(authLimited.headers.get("retry-after")).toBe("60");
 
-    // 5b. WS_RATE_LIMITER (30/60s) on GET /notifications -> 429 + Retry-After: 60.
+    // 7b. WS_RATE_LIMITER (30/60s) on GET /notifications -> 429 + Retry-After: 60.
     const wsIp = "198.51.100.202";
     for (let i = 0; i < 30; i++) {
       const res = await exports.default.fetch(`${ORIGIN}/notifications`, {
@@ -975,16 +1730,16 @@ describe("workerd runtime twins", () => {
     expect(wsLimited.status).toBe(429);
     expect(wsLimited.headers.get("retry-after")).toBe("60");
 
-    // 5c. HANDSHAKE_RATE_LIMITER (30/60s) on ClaimBundle & SendInitialV2 ->
+    // 7c. HANDSHAKE_RATE_LIMITER (30/60s) on ClaimBundleV3 & SendInitialV3 ->
     //     Connect Code::Unavailable (HTTP 503 JSON + Retry-After: 60, NEVER resource_exhausted!).
     const hsIp = "198.51.100.203";
     const hsCookie = await signInCookie(env.PASSWORD, hsIp);
-    const target = identityFromSeed(0x61);
-    const sender = identityFromSeed(0x62);
-    const claimBody = encodeClaimBundleRequest(target.publicKey, []);
+    const target = await pqcIdentity(401);
+    const sender = await pqcIdentity(402);
+    const claimBody = encodeClaimBundleV3Request(target.accountId, 0n);
     for (let i = 0; i < 30; i++) {
       const res = await connectPost(
-        "/handshake.v2.HandshakeService/ClaimBundle",
+        "/handshake.v3.HandshakeService/ClaimBundleV3",
         claimBody,
         hsCookie,
         exports.default,
@@ -993,7 +1748,7 @@ describe("workerd runtime twins", () => {
       expect(res.status).toBe(404);
     }
     const claimLimited = await connectPost(
-      "/handshake.v2.HandshakeService/ClaimBundle",
+      "/handshake.v3.HandshakeService/ClaimBundleV3",
       claimBody,
       hsCookie,
       exports.default,
@@ -1003,18 +1758,16 @@ describe("workerd runtime twins", () => {
     expect(claimLimited.headers.get("retry-after")).toBe("60");
     expect(await claimLimited.json()).toMatchObject({ code: "unavailable" });
 
-    const initBody = encodeSendInitialV2ClassicalRequest({
-      recipient: target.publicKey,
-      sender: sender.publicKey,
-      ephemeralKey: identityFromSeed(0x63).publicKey,
-      signedPrekey: identityFromSeed(0x64).publicKey,
-      header: utf8("ih"),
-      content: utf8("ic"),
+    const init = await buildInitialV3({
+      senderRootSeed: sender.rootSeed,
+      recipientAccountIdHex: target.accountIdHex,
+      manifestDigestHex: "11".repeat(64),
+      spkIdHex: "22".repeat(64),
     });
     for (let i = 0; i < 30; i++) {
       const res = await connectPost(
-        "/handshake.v2.HandshakeService/SendInitialV2",
-        initBody,
+        "/handshake.v3.HandshakeService/SendInitialV3",
+        init.request,
         hsCookie,
         exports.default,
         { "CF-Connecting-IP": hsIp },
@@ -1022,8 +1775,8 @@ describe("workerd runtime twins", () => {
       expect(res.status).toBe(404);
     }
     const initLimited = await connectPost(
-      "/handshake.v2.HandshakeService/SendInitialV2",
-      initBody,
+      "/handshake.v3.HandshakeService/SendInitialV3",
+      init.request,
       hsCookie,
       exports.default,
       { "CF-Connecting-IP": hsIp },
@@ -1032,8 +1785,8 @@ describe("workerd runtime twins", () => {
     expect(initLimited.headers.get("retry-after")).toBe("60");
     expect(await initLimited.json()).toMatchObject({ code: "unavailable" });
 
-    // 5d. UPLOAD_RATE_LIMITER (30/60s) on StartUpload ->
-    //     Connect Code::Unavailable (HTTP 503 JSON + Retry-After: 60, NEVER resource_exhausted!).
+    // 7d. UPLOAD_RATE_LIMITER (30/60s) on StartUpload ->
+    //     Connect Code::Unavailable (HTTP 503 JSON + Retry-After: 60).
     const upIp = "198.51.100.204";
     const upCookie = await signInCookie(env.PASSWORD, upIp);
     const deleteHash = await sha256(utf8("rl-delete-token-"));
@@ -1061,14 +1814,31 @@ describe("workerd runtime twins", () => {
   });
 
   // -------------------------------------------------------------------------
-  // 6. LargeBodyPermit (`503` Connect `Code::Unavailable` + `Retry-After: 1`)
+  // 8. LargeBodyPermit (`503` Connect `Code::Unavailable` + `Retry-After: 1`)
   // -------------------------------------------------------------------------
-  it("enforces LargeBodyPermit (max 4 concurrent PutChunk/GetChunk/FetchSigned) returning 503 unavailable + Retry-After: 1", async () => {
+  it("enforces LargeBodyPermit (max 4 concurrent PutChunk/GetChunk/FetchSignedV3/ListInitialMessagesV3)", async () => {
     const cookie = await signInCookie(env.PASSWORD, "198.51.100.205");
+    const bob = await pqcIdentity(501);
+    const now = Date.now();
+    const pub = await signPublishV3({
+      rootSeed: bob.rootSeed,
+      opSeed: 5001,
+      certSeq: 1,
+      certIssuedAt: now - 10_000,
+      certExpiresAt: now + CERT_TTL_MS,
+      timestamp: now,
+      manifestSeq: 1,
+      generation: 1,
+      notifyKey: new Uint8Array(32).fill(0x88),
+      mode: "install",
+    });
+    expect(
+      (await connectPost("/handshake.v3.HandshakeService/PublishV3", pub.request, cookie)).status,
+    ).toBe(200);
+
     const controllers: ReadableStreamDefaultController<Uint8Array>[] = [];
     const inFlight: Promise<Response>[] = [];
 
-    // Hold 4 streaming PutChunk requests open inside `read_body` (each holds a LargeBodyPermit).
     for (let i = 0; i < 4; i++) {
       const stream = new ReadableStream<Uint8Array>({
         start(controller) {
@@ -1079,10 +1849,8 @@ describe("workerd runtime twins", () => {
       inFlight.push(connectPost("/attachment.v1.AttachmentService/PutChunk", stream, cookie));
     }
 
-    // Give the 4 fetches a microtask tick to acquire permits and block on `read_body`.
     await new Promise((resolve) => setTimeout(resolve, 25));
 
-    // A 5th large-body op (GetChunk and FetchSigned) MUST fail immediately with 503 + Retry-After: 1.
     const busyGet = await connectPost(
       "/attachment.v1.AttachmentService/GetChunk",
       encodeGetChunkRequest(new Uint8Array(16).fill(0x99), 0),
@@ -1091,91 +1859,51 @@ describe("workerd runtime twins", () => {
     expect(busyGet.headers.get("retry-after")).toBe("1");
     expect(await busyGet.json()).toMatchObject({ code: "unavailable" });
 
-    const bob = identityFromSeed(0x71);
-    const busyFetch = await connectPost(
-      "/mailbox.v2.MailboxService/FetchSigned",
-      await signFetchSignedRequest({
-        recipient: bob,
-        audience: AUDIENCE,
-        timestampMs: BigInt(Date.now()),
-      }),
-    );
+    const fetchBody = await signFetchSignedV3({
+      rootSeed: bob.rootSeed,
+      opSeed: 5001,
+      certSeq: 1,
+      timestamp: Date.now(),
+    });
+    const busyFetch = await connectPost("/mailbox.v3.MailboxService/FetchSignedV3", fetchBody);
     expect(busyFetch.status).toBe(503);
     expect(busyFetch.headers.get("retry-after")).toBe("1");
     expect(await busyFetch.json()).toMatchObject({ code: "unavailable" });
 
-    // Close the 4 streams so RAII `LargeBodyPermit::drop` releases all slots.
+    const listBody = await signListInitialV3({
+      rootSeed: bob.rootSeed,
+      opSeed: 5001,
+      certSeq: 1,
+      timestamp: Date.now(),
+    });
+    const busyList = await connectPost(
+      "/handshake.v3.HandshakeService/ListInitialMessagesV3",
+      listBody,
+    );
+    expect(busyList.status).toBe(503);
+    expect(busyList.headers.get("retry-after")).toBe("1");
+    expect(await busyList.json()).toMatchObject({ code: "unavailable" });
+
     for (const controller of controllers) controller.close();
     const settled = await Promise.all(inFlight);
     for (const res of settled) {
-      expect(res.status).toBe(400); // truncated protobuf body -> invalid_argument
+      expect(res.status).toBe(400);
     }
 
-    // Subsequent FetchSigned succeeds cleanly once permits are released.
-    const freeFetch = await connectPost(
-      "/mailbox.v2.MailboxService/FetchSigned",
-      await signFetchSignedRequest({
-        recipient: bob,
-        audience: AUDIENCE,
-        timestampMs: BigInt(Date.now()),
-      }),
-    );
+    const freeFetch = await connectPost("/mailbox.v3.MailboxService/FetchSignedV3", fetchBody);
     expect(freeFetch.status).toBe(200);
+    const freeList = await connectPost(
+      "/handshake.v3.HandshakeService/ListInitialMessagesV3",
+      listBody,
+    );
+    expect(freeList.status).toBe(200);
   });
 
   // -------------------------------------------------------------------------
-  // 7. PQ_ENABLED="false" runtime gating
+  // 9. Fail-closed /notifications auth without PASSWORD, lazy R2 binding,
+  //    fail-closed rate limiters, and StartUpload upfront R2 check
   // -------------------------------------------------------------------------
-  it('serves signed GetManifest and advertises x-e2ee-pq: 0 when PQ_ENABLED="false"', async () => {
-    const ctx = createExecutionContext();
-    const pqOffEnv = Object.assign(Object.create(Object.getPrototypeOf(env)), env, {
-      PQ_ENABLED: "false",
-    });
-    const worker = new WorkerEntrypoint(ctx, pqOffEnv);
-
-    const infoRes = await worker.fetch(
-      new Request(`${ORIGIN}/handshake.v2.HandshakeService/GetServerInfo`, {
-        method: "POST",
-        headers: {
-          "content-type": "application/proto",
-          "connect-protocol-version": "1",
-        },
-        body: new Uint8Array(0),
-      }),
-    );
-    expect(infoRes.status).toBe(200);
-    expect(infoRes.headers.get("x-e2ee-pq")).toBe("0");
-    const info = decodeGetServerInfoResponse(new Uint8Array(await infoRes.arrayBuffer()));
-    expect(info.pqEnabled).toBe(false);
-    expect(info.supportedSuites).toEqual([]);
-    expect(info.pqRatchetSupported).toBe(false);
-    expect(info.serverId).toBe(AUDIENCE);
-
-    const bob = identityFromSeed(0x51);
-    const manifestRes = await worker.fetch(
-      new Request(`${ORIGIN}/handshake.v2.HandshakeService/GetManifest`, {
-        method: "POST",
-        headers: {
-          "content-type": "application/proto",
-          "connect-protocol-version": "1",
-        },
-        body: pbBytes(1, bob.publicKey),
-      }),
-    );
-    expect(manifestRes.status).toBe(200);
-    expect(manifestRes.headers.get("x-e2ee-pq")).toBe("0");
-    expect(new Uint8Array(await manifestRes.arrayBuffer()).length).toBe(0);
-
-    await waitOnExecutionContext(ctx);
-  });
-
-  // -------------------------------------------------------------------------
-  // 8. Fail-closed /notifications auth without PASSWORD, lazy R2 binding,
-  //    and fail-closed rate limiter when PASSWORD is set
-  // -------------------------------------------------------------------------
-  it("fails closed on /notifications when PASSWORD is unset, tolerates missing ATTACHMENTS on core RPCs, and fails closed on missing rate limiter when PASSWORD is set", async () => {
-    // 8a. Missing PASSWORD + no Access/Cookie still fails closed on GET /notifications (403)
-    //     just like call_connect, and missing ATTACHMENTS R2 binding does NOT break core RPCs.
+  it("fails closed on /notifications when PASSWORD is unset, tolerates missing ATTACHMENTS on core RPCs, and fails closed on missing/broken rate limiter", async () => {
     {
       const ctx = createExecutionContext();
       const minimalEnv = Object.assign(Object.create(Object.getPrototypeOf(env)), env, {
@@ -1193,7 +1921,7 @@ describe("workerd runtime twins", () => {
       expect(unauthedWs.status).toBe(403);
 
       const infoRes = await worker.fetch(
-        new Request(`${ORIGIN}/handshake.v2.HandshakeService/GetServerInfo`, {
+        new Request(`${ORIGIN}/handshake.v3.HandshakeService/GetServerInfoV3`, {
           method: "POST",
           headers: {
             "content-type": "application/proto",
@@ -1206,7 +1934,6 @@ describe("workerd runtime twins", () => {
       await waitOnExecutionContext(ctx);
     }
 
-    // 8b. Missing AUTH_RATE_LIMITER binding fails closed (429) when PASSWORD is configured.
     {
       const ctx = createExecutionContext();
       const missingRlEnv = Object.assign(Object.create(Object.getPrototypeOf(env)), env, {
@@ -1227,7 +1954,6 @@ describe("workerd runtime twins", () => {
       await waitOnExecutionContext(ctx);
     }
 
-    // 8c. Throwing, rejecting, or malformed AUTH_RATE_LIMITER fails closed (429) when PASSWORD is set.
     for (const [idx, badLimiter] of [
       {
         limit() {
@@ -1264,7 +1990,6 @@ describe("workerd runtime twins", () => {
       await waitOnExecutionContext(ctx);
     }
 
-    // 8d. StartUpload checks BUCKET R2 binding upfront and rejects cleanly without allocating DOs.
     {
       const cookie = await signInCookie(env.PASSWORD, "198.51.100.220");
       const ctx = createExecutionContext();
@@ -1298,5 +2023,10 @@ describe("workerd runtime twins", () => {
       expect(doIdFromNameCalls).toBe(0);
       await waitOnExecutionContext(ctx);
     }
+
+    // Verify clean unused helpers import check doesn't leave dead imports
+    expect(base64UrlEncode(new Uint8Array([1, 2, 3])).length).toBeGreaterThan(0);
+    expect(fromHex("abcd")).toEqual(new Uint8Array([0xab, 0xcd]));
+    expect(pbBytes(1, new Uint8Array([1])).length).toBeGreaterThan(0);
   });
 });

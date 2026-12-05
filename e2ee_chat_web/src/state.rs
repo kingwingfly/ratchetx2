@@ -5,7 +5,7 @@ use std::time::Duration;
 use std::{collections::HashSet, fmt, sync::Arc};
 
 use leptos::prelude::*;
-use session::{PqConfig, PqSuite, PublicKey, SessionSecurity};
+use pq_identity::{AccountId, RootPublicKey};
 
 use crate::{
     content::AttachmentPointer,
@@ -49,79 +49,23 @@ pub enum Link {
     Offline(String),
 }
 
-/// Server post-quantum capability status discovered via `GetServerInfo` with expected-audience check.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ServerPqStatus {
-    /// Not queried yet.
-    Unknown,
-    /// Server verified expected audience and advertises post-quantum routes enabled.
-    Enabled {
-        suites: Vec<PqSuite>,
-        pq_ratchet: bool,
-    },
-    /// Server explicitly reported `pq_enabled = false`.
-    Disabled,
-    /// Server's `server_id` did not match the client's locally configured expected audience.
-    AudienceMismatch,
-}
-
 /// This client.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Me {
     pub name: String,
-    pub key: PublicKey,
+    /// Permanent 64-byte `SLH-DSA-SHA2-256f` root public key (used for invites, QR, safety numbers).
+    pub root_pk: RootPublicKey,
+    /// Compact 32-byte routing handle derived from `root_pk`.
+    pub account_id: AccountId,
     pub server: String,
-    pub pq_config: PqConfig,
-    pub server_pq: ServerPqStatus,
-}
-
-/// Hashable view of an active session's cryptographic security level.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub struct SecurityView {
-    pub is_pq: bool,
-    /// Wire suite ID (`1` = ML-KEM-1024, `2` = ML-KEM-768) when `is_pq` is `true`.
-    pub suite: Option<u8>,
-    pub pq_ratchet: bool,
-}
-
-impl SecurityView {
-    pub fn from_session(security: SessionSecurity) -> Self {
-        Self {
-            is_pq: security.is_pq,
-            suite: security.suite.map(PqSuite::as_u8),
-            pq_ratchet: security.pq_ratchet,
-        }
-    }
-
-    pub fn suite_name(self) -> &'static str {
-        match self.suite.and_then(PqSuite::from_u8) {
-            Some(PqSuite::MlKem1024) => "ML-KEM-1024",
-            Some(PqSuite::MlKem768) => "ML-KEM-768",
-            None => "Classical",
-        }
-    }
-
-    /// Short badge label for the chat header (e.g. `PQ · ML-KEM-1024 + Ratchet` or `Classical only`).
-    pub fn badge_label(self) -> String {
-        if !self.is_pq {
-            "Classical only".to_string()
-        } else if self.pq_ratchet {
-            format!("PQ · {} + Ratchet", self.suite_name())
-        } else {
-            format!("PQ · {}", self.suite_name())
-        }
-    }
-
-    /// Detailed description for tooltips and `ContactInfo`.
-    pub fn detail_label(self) -> String {
-        if !self.is_pq {
-            "Classical X3DH + Double Ratchet (not quantum-resistant)".to_string()
-        } else if self.pq_ratchet {
-            format!("Quantum-resistant · {} + PQ Ratchet", self.suite_name())
-        } else {
-            format!("Quantum-resistant · {}", self.suite_name())
-        }
-    }
+    /// Active operational signing key delegation certificate sequence number.
+    pub cert_seq: u64,
+    /// Active delegation certificate issuance timestamp (Unix ms).
+    pub cert_issued_at: u64,
+    /// Active delegation certificate expiry timestamp (Unix ms).
+    pub cert_expires_at: u64,
+    /// `true` while an off-thread `slh_signer` rotation or revocation is in progress.
+    pub cert_rotating: bool,
 }
 
 /// Per-contact security alert displayed as an actionable banner / badge.
@@ -129,24 +73,10 @@ impl SecurityView {
 pub enum SecurityAlert {
     #[default]
     None,
-    DowngradeDetected,
+    CertRevoked,
+    CertEquivocation,
     ManifestExpired,
-    PqRequired,
-}
-
-/// Actionable classical-fallback approval prompt for a contact.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub enum ClassicalPrompt {
-    #[default]
-    None,
-    /// Outbound initiation or session renewal requires explicit classical approval because the
-    /// peer published a signed manifest disabling PQ.
-    Outbound,
-    /// Outbound initiation or session renewal requires explicit classical approval because the
-    /// server/relay currently has PQ disabled (`R15-P2-3`).
-    ServerPqDisabled,
-    /// Inbound classical initial message is held in quarantine pending explicit approval.
-    InboundQuarantined { peer_was_pq_pinned: bool },
+    DowngradeDetected,
 }
 
 /// What kind of message a chat's sidebar preview represents. Non-text kinds render with a styled
@@ -179,7 +109,10 @@ pub struct LastMessage {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ContactView {
-    pub peer: PublicKey,
+    /// 32-byte routing/storage account identifier derived from `root_pk`.
+    pub peer: AccountId,
+    /// Permanent 64-byte `SLH-DSA-SHA2-256f` root public key for this peer.
+    pub root_pk: RootPublicKey,
     pub conversation_gen: u64,
     pub name: String,
     /// The peer started the chat, and it is not accepted yet.
@@ -200,21 +133,14 @@ pub struct ContactView {
     pub last_activity: u64,
     /// Structured preview of the most recent message in this chat, if any.
     pub last_message: Option<LastMessage>,
-    /// Active session cryptographic security level.
-    pub security: SecurityView,
     pub has_active_session: bool,
-    pub has_classical_earlier: bool,
-    pub pq_pinned: bool,
-    pub peer_pq_capable: bool,
-    pub allow_classical_exception: bool,
-    pub downgrade_detected: bool,
-    pub classical_hard_blocked: bool,
+    /// Highest verified operational delegation certificate sequence observed for this peer.
+    pub cert_seq: u64,
     pub alert: SecurityAlert,
-    pub classical_prompt: ClassicalPrompt,
 }
 
 impl ContactView {
-    /// The name, or the key's first bytes for a peer without one yet.
+    /// The name, or the account ID's first bytes for a peer without one yet.
     pub fn label(&self) -> String {
         if self.name.is_empty() {
             short(&self.peer)
@@ -223,39 +149,15 @@ impl ContactView {
         }
     }
 
-    /// Whether a downgrade alarm is active for this contact.
-    pub fn has_downgrade(&self) -> bool {
-        self.downgrade_detected || self.alert == SecurityAlert::DowngradeDetected
-    }
-
-    /// Whether an inbound classical initial message is held in quarantine.
-    pub fn is_quarantined(&self) -> bool {
+    /// Whether a critical security alert (equivocation, revocation, or downgrade) is active.
+    pub fn has_critical_alert(&self) -> bool {
         matches!(
-            self.classical_prompt,
-            ClassicalPrompt::InboundQuarantined { .. }
+            self.alert,
+            SecurityAlert::CertRevoked
+                | SecurityAlert::CertEquivocation
+                | SecurityAlert::DowngradeDetected
         )
     }
-}
-
-/// Summary of a corrupt contact record isolated on unlock, awaiting explicit user confirmation
-/// before permanent deletion (preserving any pinning state until confirmed).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct IsolatedContactView {
-    /// Raw peer key bytes as stored in the vault (32 bytes for a valid key, or raw bytes if the
-    /// stored key itself was malformed).
-    pub raw_peer: Vec<u8>,
-    /// Valid 32-byte identity key when parseable.
-    pub peer: Option<PublicKey>,
-    /// Saved display name, if any.
-    pub name: String,
-    /// Display label including the saved name and/or short key.
-    pub label: String,
-    /// Why the stored record was isolated.
-    pub reason: String,
-    /// Whether the isolated session had post-quantum encryption pinned.
-    pub pq_pinned: bool,
-    /// Number of corrupt records grouped under `raw_peer`.
-    pub records: usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -314,9 +216,9 @@ pub(crate) fn message_order_key(
 }
 
 /// Put `messages`, of the chat between `me` and `peer`, in its order, the same on both sides: by
-/// place, then by sender, the one with the lower identity key first. One with no place yet, as
+/// place, then by sender, the one with the lower account ID first. One with no place yet, as
 /// it waits to be pushed, goes last, in the order it was sent.
-pub fn order(messages: &mut [MessageView], me: &PublicKey, peer: &PublicKey) {
+pub fn order(messages: &mut [MessageView], me: &AccountId, peer: &AccountId) {
     let mine_first = me < peer;
     messages.sort_by_key(|message| {
         message_order_key(message.place, message.outgoing, mine_first, message.index)
@@ -324,7 +226,7 @@ pub fn order(messages: &mut [MessageView], me: &PublicKey, peer: &PublicKey) {
 }
 
 /// Put rendered [`MessageRow`]s in the exact same display order as [`order`].
-pub fn order_rows(messages: &mut [MessageRow], me: &PublicKey, peer: &PublicKey) {
+pub fn order_rows(messages: &mut [MessageRow], me: &AccountId, peer: &AccountId) {
     let mine_first = me < peer;
     messages.sort_by_key(|message| {
         message_order_key(message.place, message.outgoing, mine_first, message.index)
@@ -389,9 +291,15 @@ impl Delivery {
 /// A peer shared inside a chat message so the recipient can start or open a chat with them.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SharedContact {
-    pub key: PublicKey,
+    /// Permanent 64-byte `SLH-DSA-SHA2-256f` root public key of the shared contact.
+    pub root_pk: RootPublicKey,
     pub name: String,
-    pub pq_pinned: bool,
+}
+
+impl SharedContact {
+    pub fn account_id(&self) -> AccountId {
+        self.root_pk.account_id()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -418,7 +326,7 @@ pub enum Body {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct UploadView {
     pub attempt_id: [u8; 16],
-    pub peer: PublicKey,
+    pub peer: AccountId,
     pub conversation_gen: u64,
     /// History entry index owned by this upload.
     pub history_index: u64,
@@ -445,7 +353,7 @@ pub enum UploadState {
 /// An attachment in the chat with `peer`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RemoteFile {
-    pub peer: PublicKey,
+    pub peer: AccountId,
     /// Its entry in the history.
     pub index: u64,
     pub pointer: AttachmentPointer,
@@ -461,7 +369,7 @@ pub struct RemoteFile {
 pub struct Opening {
     /// Monotonic preview-request token binding progress and completion strictly to this request.
     pub token: u64,
-    pub peer: PublicKey,
+    pub peer: AccountId,
     pub id: [u8; 16],
     pub name: String,
     pub size: u64,
@@ -474,7 +382,7 @@ pub struct Opening {
 /// A file of a chat's history, which [`Engine::file`](crate::engine::Engine::file) reads.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LocalFile {
-    pub peer: PublicKey,
+    pub peer: AccountId,
     /// Its entry in the history.
     pub index: u64,
     pub name: String,
@@ -517,25 +425,24 @@ impl PartialEq for Attachment {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Dialog {
     /// Start a chat, with the key and name filled in, e.g. from an invitation link, which names
-    /// the inviter's server if it is not the page's own and whether PQ was pinned (`&pq=1`).
+    /// the inviter's server if it is not the page's own.
     NewChat {
         key: String,
         name: String,
         server: Option<String>,
-        pq_pinned: bool,
     },
     /// This client's identity key, invitation link, and name.
     Identity,
     /// A scannable QR code for this client's invitation link.
     InviteQr { from_identity: bool },
-    /// Post-quantum encryption preferences and server sign-in status.
+    /// Operational signing key rotation, encryption info, and server sign-in status.
     Settings,
     /// A contact's name, key, security level, and safety number; for a request, accept or delete it.
-    Contact(PublicKey),
+    Contact(AccountId),
     /// Share this peer's public identity card into another accepted chat.
-    ShareContact(PublicKey),
+    ShareContact(AccountId),
     /// The files of the chat with a peer.
-    Files(PublicKey),
+    Files(AccountId),
     /// Sign in to the server, which keeps files only for those who do.
     SignIn,
     /// Recent activity log (reachable on narrow mobile viewports where `Welcome` is hidden).
@@ -548,8 +455,6 @@ pub struct PendingNewChat {
     pub key: String,
     pub name: String,
     pub server: Option<String>,
-    pub pq_pinned: bool,
-    pub allow_classical: bool,
     /// `true` when the user already clicked Start in `NewChat` and hit `SignInRequired`
     /// (so signing in automatically resumes starting the chat); `false` when sign-in preempted
     /// an opened invitation before submission (so signing in reopens `NewChat` prefilled).
@@ -557,19 +462,12 @@ pub struct PendingNewChat {
 }
 
 impl PendingNewChat {
-    pub fn from_dialog(dialog: &Dialog, allow_classical: bool, auto_start: bool) -> Option<Self> {
+    pub fn from_dialog(dialog: &Dialog, auto_start: bool) -> Option<Self> {
         match dialog {
-            Dialog::NewChat {
-                key,
-                name,
-                server,
-                pq_pinned,
-            } => Some(Self {
+            Dialog::NewChat { key, name, server } => Some(Self {
                 key: key.clone(),
                 name: name.clone(),
                 server: server.clone(),
-                pq_pinned: *pq_pinned,
-                allow_classical,
                 auto_start,
             }),
             _ => None,
@@ -581,7 +479,6 @@ impl PendingNewChat {
             key: self.key,
             name: self.name,
             server: self.server,
-            pq_pinned: self.pq_pinned,
         }
     }
 }
@@ -610,7 +507,7 @@ pub struct SignInFlow {
     /// Live inputs of a currently mounted `NewChat` dialog, kept up to date as the user types.
     active_new_chat: Option<PendingNewChat>,
     /// Draft of an in-flight `NewChat` submission, so concurrent transport `403` hooks preserve
-    /// `auto_start: true` and `allow_classical`.
+    /// `auto_start: true`.
     submitting_new_chat: Option<(u64, PendingNewChat)>,
     /// Preserved invitation / `NewChat` draft waiting behind `Dialog::SignIn`.
     pending_new_chat: Option<(u64, PendingNewChat)>,
@@ -634,7 +531,7 @@ impl SignInFlow {
     ) -> Dialog {
         if can_sign_in_here
             && signed_in == Some(false)
-            && let Some(pending) = PendingNewChat::from_dialog(&dialog, false, false)
+            && let Some(pending) = PendingNewChat::from_dialog(&dialog, false)
         {
             let id = self.next_id();
             self.pending_new_chat = Some((id, pending));
@@ -644,36 +541,21 @@ impl SignInFlow {
     }
 
     /// Record a mounted `NewChat` dialog's initial values.
-    pub fn on_new_chat_mounted(
-        &mut self,
-        key: String,
-        name: String,
-        server: Option<String>,
-        pq_pinned: bool,
-    ) {
+    pub fn on_new_chat_mounted(&mut self, key: String, name: String, server: Option<String>) {
         self.active_new_chat = Some(PendingNewChat {
             key,
             name,
             server,
-            pq_pinned,
-            allow_classical: false,
             auto_start: false,
         });
     }
 
     /// Keep the live `NewChat` draft in sync as the user edits inputs.
-    pub fn on_new_chat_edited(
-        &mut self,
-        key: String,
-        name: String,
-        server: Option<String>,
-        pq_pinned: bool,
-    ) {
+    pub fn on_new_chat_edited(&mut self, key: String, name: String, server: Option<String>) {
         if let Some(active) = &mut self.active_new_chat {
             active.key = key;
             active.name = name;
             active.server = server;
-            active.pq_pinned = pq_pinned;
         }
     }
 
@@ -763,7 +645,7 @@ impl SignInFlow {
                 } else if let Some(draft) = self
                     .active_new_chat
                     .clone()
-                    .or_else(|| PendingNewChat::from_dialog(dialog, false, false))
+                    .or_else(|| PendingNewChat::from_dialog(dialog, false))
                 {
                     let id = self.next_id();
                     self.pending_new_chat = Some((id, draft));
@@ -969,26 +851,24 @@ pub struct Ui {
     pub uploads: RwSignal<Vec<UploadView>>,
     /// The messages held until this browser signs in to the server, by chat and history entry,
     /// which can be cancelled.
-    pub held: RwSignal<HashSet<(PublicKey, u64)>>,
+    pub held: RwSignal<HashSet<(AccountId, u64)>>,
     /// Attachments known to be gone from the server during this session, by chat and history entry,
     /// so open file browsers reflect 404s, cancellations, and deletions immediately.
-    pub gone: RwSignal<HashSet<(PublicKey, u64)>>,
+    pub gone: RwSignal<HashSet<(AccountId, u64)>>,
     /// Monotonic counter bumped whenever an attachment entry is added, promoted from a waiting
     /// placeholder, or retired, so an open `Dialog::Files` reloads fresh pointers and delete targets.
     pub files_revision: RwSignal<u64>,
     pub me: RwSignal<Option<Me>>,
     pub contacts: RwSignal<Vec<ContactView>>,
-    /// Corrupt contact records isolated on unlock, awaiting confirmed deletion.
-    pub isolated_contacts: RwSignal<Vec<IsolatedContactView>>,
     /// The chat on screen, if any.
-    pub open: RwSignal<Option<PublicKey>>,
+    pub open: RwSignal<Option<AccountId>>,
     /// The messages of the chat on screen.
     pub messages: RwSignal<Vec<MessageRow>>,
     /// Whether the currently open chat has earlier history pages before the oldest displayed entry.
     pub has_older_messages: RwSignal<bool>,
     /// Monotonic deletion notification `(seq, peer)` so browser history invalidates deleted-chat
     /// tokens even when the user navigated away before the vault deletion committed.
-    pub deleted_peer: RwSignal<Option<(u64, PublicKey)>>,
+    pub deleted_peer: RwSignal<Option<(u64, AccountId)>>,
     /// What happened, and when, for the activity list.
     pub log: RwSignal<Vec<(u64, String)>>,
     /// A message for the notice, and its number, so that a newer one is not hidden early.
@@ -1028,7 +908,6 @@ impl Ui {
             files_revision: RwSignal::new(0),
             me: RwSignal::new(None),
             contacts: RwSignal::new(vec![]),
-            isolated_contacts: RwSignal::new(vec![]),
             open: RwSignal::new(None),
             messages: RwSignal::new(vec![]),
             has_older_messages: RwSignal::new(false),
@@ -1084,7 +963,7 @@ impl Ui {
     }
 
     /// The contact `peer`, as shown.
-    pub fn contact(&self, peer: &PublicKey) -> Option<ContactView> {
+    pub fn contact(&self, peer: &AccountId) -> Option<ContactView> {
         self.contacts
             .with(|contacts| contacts.iter().find(|c| c.peer == *peer).cloned())
     }
@@ -1125,7 +1004,10 @@ mod tests {
 
     #[test]
     fn both_sides_show_one_order() {
-        let (alice, bob) = ([1; 32], [2; 32]);
+        let (alice, bob) = (
+            AccountId::from_bytes([1; 32]),
+            AccountId::from_bytes([2; 32]),
+        );
         let view = |index, place, outgoing, delivery| MessageView {
             index,
             place,
@@ -1161,42 +1043,11 @@ mod tests {
     }
 
     #[test]
-    fn pq_config_defaults_match_compiled_features() {
-        let cfg = PqConfig::default();
-        let compiled = PqConfig::compiled_suites();
-        #[cfg(feature = "ml-kem-1024")]
-        {
-            assert!(cfg.pq_enabled);
-            assert!(cfg.pq_ratchet_enabled);
-            assert!(!cfg.strict_pq);
-            assert_eq!(cfg.preferred_suite, PqSuite::MlKem1024);
-            assert!(compiled.contains(&PqSuite::MlKem1024));
-        }
-        #[cfg(all(feature = "ml-kem-768", not(feature = "ml-kem-1024")))]
-        {
-            assert!(cfg.pq_enabled);
-            assert!(cfg.pq_ratchet_enabled);
-            assert!(!cfg.strict_pq);
-            assert_eq!(cfg.preferred_suite, PqSuite::MlKem768);
-            assert_eq!(compiled, vec![PqSuite::MlKem768]);
-        }
-        #[cfg(not(any(feature = "ml-kem-1024", feature = "ml-kem-768")))]
-        {
-            assert!(!cfg.pq_enabled);
-            assert!(!cfg.pq_ratchet_enabled);
-            assert!(!cfg.strict_pq);
-            assert!(compiled.is_empty());
-            assert!(cfg.offered_suites().is_empty());
-        }
-    }
-
-    #[test]
     fn sign_in_flow_case_a_proactive_unlock_preserves_invitation_across_sign_in_and_cancel() {
         let invite = Dialog::NewChat {
             key: "peer-key-123".to_string(),
             name: "Alice".to_string(),
             server: Some("https://relay.example".to_string()),
-            pq_pinned: true,
         };
 
         // Proactive `/auth` detection on unlock: opens SignIn without losing the invitation.
@@ -1245,12 +1096,11 @@ mod tests {
             key: "peer-key-123".to_string(),
             name: "Alice".to_string(),
             server: None,
-            pq_pinned: true,
         };
         let mut flow = SignInFlow::default();
-        flow.on_new_chat_mounted("peer-key-123".into(), "Alice".into(), None, true);
+        flow.on_new_chat_mounted("peer-key-123".into(), "Alice".into(), None);
         // User edits the peer's display name before background `publish()` returns 403.
-        flow.on_new_chat_edited("peer-key-123".into(), "Alice Work".into(), None, true);
+        flow.on_new_chat_edited("peer-key-123".into(), "Alice Work".into(), None);
 
         // Background refusal switches cleanly to SignIn while capturing the edited draft.
         assert_eq!(
@@ -1259,14 +1109,13 @@ mod tests {
         );
         flow.on_new_chat_unmounted();
 
-        // After signing in, NewChat reopens with the edited name and `pq_pinned: true` intact.
+        // After signing in, NewChat reopens with the edited name intact.
         assert_eq!(
             flow.on_sign_in_succeeded(),
             SignInSuccessAction::ReopenNewChat(Dialog::NewChat {
                 key: "peer-key-123".into(),
                 name: "Alice Work".into(),
                 server: None,
-                pq_pinned: true,
             })
         );
 
@@ -1286,7 +1135,11 @@ mod tests {
             None
         );
         assert_eq!(
-            flow.on_ask_sign_in(Some(&Dialog::ShareContact([1; 32])), true, true),
+            flow.on_ask_sign_in(
+                Some(&Dialog::ShareContact(AccountId::from_bytes([1; 32]))),
+                true,
+                true
+            ),
             None
         );
         assert_eq!(
@@ -1297,7 +1150,11 @@ mod tests {
         // open `Dialog::SignIn` (even if `declined_sign_in == true`), while cross-origin vaults
         // still return `None`.
         assert_eq!(
-            flow.on_ask_sign_in(Some(&Dialog::Contact([2; 32])), true, false),
+            flow.on_ask_sign_in(
+                Some(&Dialog::Contact(AccountId::from_bytes([2; 32]))),
+                true,
+                false
+            ),
             Some(Dialog::SignIn)
         );
         assert_eq!(
@@ -1309,7 +1166,11 @@ mod tests {
             Some(Dialog::SignIn)
         );
         assert_eq!(
-            flow.on_ask_sign_in(Some(&Dialog::Contact([2; 32])), false, false),
+            flow.on_ask_sign_in(
+                Some(&Dialog::Contact(AccountId::from_bytes([2; 32]))),
+                false,
+                false
+            ),
             None
         );
         // Cross-origin vaults never show SignInDialog.
@@ -1322,8 +1183,6 @@ mod tests {
             key: "peer-key-456".to_string(),
             name: "Bob".to_string(),
             server: Some("https://chat.example".to_string()),
-            pq_pinned: true,
-            allow_classical: false,
             auto_start: false,
         };
         let open_dialog = draft.clone().into_dialog();
@@ -1337,10 +1196,7 @@ mod tests {
         // If `transport` fires `refused_for_sign_in` concurrently while `start_chat` is in flight,
         // `auto_start: true` is preserved (not downgraded to `false`).
         let mut flow_race = SignInFlow::default();
-        let race_id = flow_race.begin_new_chat_submit(PendingNewChat {
-            allow_classical: true,
-            ..draft.clone()
-        });
+        let race_id = flow_race.begin_new_chat_submit(draft.clone());
         assert_eq!(
             flow_race.on_ask_sign_in(Some(&open_dialog), true, true),
             Some(Dialog::SignIn)
@@ -1351,7 +1207,6 @@ mod tests {
             SignInSuccessAction::AutoStartChat {
                 id: race_id,
                 pending: PendingNewChat {
-                    allow_classical: true,
                     auto_start: true,
                     ..draft.clone()
                 },
@@ -1385,7 +1240,7 @@ mod tests {
         );
         assert_eq!(flow.pending_new_chat_hint(), Some((true, true)));
 
-        // If start_chat needs classical approval (or another error), NewChat reopens prefilled.
+        // If start_chat fails with another error, NewChat reopens prefilled.
         assert_eq!(
             flow.on_auto_start_finished(submit_id, false, false),
             (false, Some(open_dialog.clone()))
@@ -1399,7 +1254,6 @@ mod tests {
             flow.on_start_chat_sign_in_required(submit_id_2, draft.clone()),
             Dialog::SignIn
         );
-        // Stale completion/error for `submit_id` must be a complete no-op on `submit_id_2`.
         assert_eq!(
             flow.on_auto_start_finished(submit_id, true, false),
             (false, None)
@@ -1422,8 +1276,7 @@ mod tests {
         );
         assert_eq!(flow.pending_new_chat_hint(), None);
 
-        // Cancelling SignInDialog in Case B restores NewChat with invitation intact and reports
-        // the cancelled auto-start submission ID.
+        // Cancelling SignInDialog in Case B restores NewChat with invitation intact.
         let submit_id_3 = flow.begin_new_chat_submit(draft.clone());
         assert_eq!(
             flow.on_start_chat_sign_in_required(submit_id_3, draft.clone()),
@@ -1435,8 +1288,7 @@ mod tests {
         );
         assert_eq!(flow.pending_new_chat_hint(), None);
 
-        // If chat was already persisted and only sending greeting hit SignInRequired (including when
-        // the transport refusal hook ran before `send_prepared_initiate_v2` returned), pending
+        // If chat was already persisted and only sending greeting hit SignInRequired, pending
         // NewChat is cleared so signing in or dismissing does not re-open NewChat.
         flow.reset_declined();
         let submit_id_4 = flow.begin_new_chat_submit(draft);
@@ -1452,15 +1304,12 @@ mod tests {
         assert_eq!(flow.on_sign_in_succeeded(), SignInSuccessAction::Close);
 
         // Backing out of `Dialog::SignIn` via browser Back records the decline without restoring
-        // any cancelled draft, suppressing subsequent background 403 prompts while still honoring
-        // explicit user actions.
+        // any cancelled draft.
         let mut back_flow = SignInFlow::default();
         let back_id = back_flow.begin_new_chat_submit(PendingNewChat {
             key: "peer-key-789".into(),
             name: "Carol".into(),
             server: None,
-            pq_pinned: false,
-            allow_classical: false,
             auto_start: true,
         });
         assert_eq!(
@@ -1470,8 +1319,6 @@ mod tests {
                     key: "peer-key-789".into(),
                     name: "Carol".into(),
                     server: None,
-                    pq_pinned: false,
-                    allow_classical: false,
                     auto_start: true,
                 },
             ),
@@ -1486,15 +1333,11 @@ mod tests {
             Some(Dialog::SignIn)
         );
 
-        // Browser Back dismissing SignIn must ALSO discard non-auto-start pending drafts so an
-        // unrelated later sign-in does not reopen a discarded form (while Escape / `on_dismiss_sign_in`
-        // still restores it explicitly).
         let mut non_auto_flow = SignInFlow::default();
         let idle_dialog = Dialog::NewChat {
             key: "peer-key-idle".into(),
             name: "Idle".into(),
             server: None,
-            pq_pinned: false,
         };
         assert_eq!(
             non_auto_flow.on_ask_sign_in(Some(&idle_dialog), true, true),
@@ -1508,16 +1351,12 @@ mod tests {
             SignInSuccessAction::Close
         );
 
-        // F1: Cancelling an open NewChat via Escape/Cancel (`cancel_active_submissions`) must also
-        // clear `active_new_chat` so a subsequent background 403 does not capture the stale draft.
         let mut cancel_flow = SignInFlow::default();
-        cancel_flow.on_new_chat_mounted("peer-key-esc".into(), "Escaped".into(), None, true);
+        cancel_flow.on_new_chat_mounted("peer-key-esc".into(), "Escaped".into(), None);
         let esc_id = cancel_flow.begin_new_chat_submit(PendingNewChat {
             key: "peer-key-esc".into(),
             name: "Escaped".into(),
             server: None,
-            pq_pinned: true,
-            allow_classical: false,
             auto_start: true,
         });
         assert_eq!(cancel_flow.cancel_active_submissions(), vec![esc_id]);

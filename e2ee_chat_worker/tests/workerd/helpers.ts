@@ -39,42 +39,40 @@ export function hex(bytes: Uint8Array): string {
   return out;
 }
 
-export function base64UrlEncode(bytes: Uint8Array): string {
-  let binary = "";
-  for (const b of bytes) binary += String.fromCharCode(b);
-  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+export function fromHex(input: string): Uint8Array {
+  if (input.length % 2 !== 0) throw new Error(`invalid hex length: ${input.length}`);
+  const out = new Uint8Array(input.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = Number.parseInt(input.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
 }
 
+export function base64Encode(bytes: Uint8Array): string {
+  let binary = "";
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+export function base64Decode(encoded: string): Uint8Array {
+  const binary = atob(encoded);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    out[i] = binary.charCodeAt(i);
+  }
+  return out;
+}
+
+export function base64UrlEncode(bytes: Uint8Array): string {
+  return base64Encode(bytes).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+/** Used strictly by `attachment.v1` `delete_hash` (`SHA-256(delete_token)`). */
 export async function sha256(data: Uint8Array): Promise<Uint8Array> {
   return new Uint8Array(await crypto.subtle.digest("SHA-256", data));
-}
-
-async function sha512(data: Uint8Array): Promise<Uint8Array> {
-  return new Uint8Array(await crypto.subtle.digest("SHA-512", data));
-}
-
-function u32be(value: number): Uint8Array {
-  const out = new Uint8Array(4);
-  new DataView(out.buffer).setUint32(0, value >>> 0, false);
-  return out;
-}
-
-function u32le(value: number): Uint8Array {
-  const out = new Uint8Array(4);
-  new DataView(out.buffer).setUint32(0, value >>> 0, true);
-  return out;
-}
-
-function u64be(value: bigint): Uint8Array {
-  const out = new Uint8Array(8);
-  new DataView(out.buffer).setBigUint64(0, value, false);
-  return out;
-}
-
-function u64le(value: bigint): Uint8Array {
-  const out = new Uint8Array(8);
-  new DataView(out.buffer).setBigUint64(0, value, true);
-  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -166,271 +164,643 @@ export function decodePbFields(buf: Uint8Array): PbField[] {
   return fields;
 }
 
-function decodePackedVarints(bytes: Uint8Array): bigint[] {
-  const out: bigint[] = [];
-  let pos = 0;
-  while (pos < bytes.length) {
-    const v = readVarint(bytes, pos);
-    out.push(v.value);
-    pos = v.next;
-  }
-  return out;
-}
-
 // ---------------------------------------------------------------------------
-// Pure-BigInt Curve25519 / Ed25519 / XEdDSA signer (matches `xeddsa/src/lib.rs`)
+// Offline Pure-PQC v3 signer & verifier backed by `POST /conformance/pqc`
+// (real Rust `pq_identity` SLH-DSA-SHA2-256f + ML-DSA-87 + `x3dh` ML-KEM-1024
+//  + RFC 9162 Merkle batches + `protocol` HMAC-SHA512; zero ECC anywhere)
 // ---------------------------------------------------------------------------
 
-const P = (1n << 255n) - 19n;
-const L = (1n << 252n) + 27742317777372353535851937790883648493n;
-
-function mod(a: bigint, m: bigint): bigint {
-  const r = a % m;
-  return r >= 0n ? r : r + m;
-}
-
-function modPow(base: bigint, exp: bigint, m: bigint): bigint {
-  let result = 1n;
-  let b = mod(base, m);
-  let e = exp;
-  while (e > 0n) {
-    if (e & 1n) result = (result * b) % m;
-    b = (b * b) % m;
-    e >>= 1n;
+async function pqcCall<T>(payload: Record<string, unknown>): Promise<T> {
+  const res = await exports.default.fetch(`${ORIGIN}/conformance/pqc`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${env.CONFORMANCE_TOKEN}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify(payload),
+  });
+  const text = await res.text();
+  if (res.status !== 200) {
+    throw new Error(`conformance/pqc (${String(payload.action)}) failed ${res.status}: ${text}`);
   }
-  return result;
+  return JSON.parse(text) as T;
 }
 
-function modInv(a: bigint, m: bigint): bigint {
-  return modPow(a, m - 2n, m);
+export interface PqcIdentity {
+  rootSeed: number;
+  accountId: Uint8Array;
+  accountIdHex: string;
+  rootPk: Uint8Array;
 }
 
-const D = mod(-121665n * modInv(121666n, P), P);
-const BX = 15112221349535400772501151409588531511454012693041857206046113283949847762202n;
-const BY = mod(4n * modInv(5n, P), P);
+const identityCache = new Map<number, PqcIdentity>();
 
-type ExtPoint = readonly [bigint, bigint, bigint, bigint];
-const ID_POINT: ExtPoint = [0n, 1n, 1n, 0n];
-const BASE_POINT: ExtPoint = [BX, BY, 1n, mod(BX * BY, P)];
-
-function pointAdd(p1: ExtPoint, p2: ExtPoint): ExtPoint {
-  const [X1, Y1, Z1, T1] = p1;
-  const [X2, Y2, Z2, T2] = p2;
-  const A = mod((Y1 - X1) * (Y2 - X2), P);
-  const B = mod((Y1 + X1) * (Y2 + X2), P);
-  const C = mod(T1 * 2n * D * T2, P);
-  const D_ = mod(Z1 * 2n * Z2, P);
-  const E = mod(B - A, P);
-  const F = mod(D_ - C, P);
-  const G = mod(D_ + C, P);
-  const H = mod(B + A, P);
-  return [mod(E * F, P), mod(G * H, P), mod(F * G, P), mod(E * H, P)];
+export async function pqcIdentity(rootSeed: number): Promise<PqcIdentity> {
+  const cached = identityCache.get(rootSeed);
+  if (cached) return cached;
+  const res = await pqcCall<{ account_id_hex: string; root_pk_b64: string }>({
+    action: "identity",
+    root_seed: rootSeed,
+  });
+  const id: PqcIdentity = {
+    rootSeed,
+    accountId: fromHex(res.account_id_hex),
+    accountIdHex: res.account_id_hex,
+    rootPk: base64Decode(res.root_pk_b64),
+  };
+  identityCache.set(rootSeed, id);
+  return id;
 }
 
-function scalarMulBase(scalar: bigint): ExtPoint {
-  let acc: ExtPoint = ID_POINT;
-  let base: ExtPoint = BASE_POINT;
-  let k = mod(scalar, L);
-  while (k > 0n) {
-    if (k & 1n) acc = pointAdd(acc, base);
-    base = pointAdd(base, base);
-    k >>= 1n;
-  }
-  return acc;
+export async function hashWriteTokenV3(token: Uint8Array): Promise<Uint8Array> {
+  const res = await pqcCall<{ token_hash_hex: string }>({
+    action: "hash_write_token",
+    token_hex: hex(token),
+  });
+  return fromHex(res.token_hash_hex);
 }
 
-function bytesToBigIntLe(bytes: Uint8Array): bigint {
-  let out = 0n;
-  for (let i = bytes.length - 1; i >= 0; i--) {
-    out = (out << 8n) | BigInt(bytes[i]);
-  }
-  return out;
-}
-
-function encodeLe32(value: bigint): Uint8Array {
-  const out = new Uint8Array(32);
-  let v = value;
-  for (let i = 0; i < 32; i++) {
-    out[i] = Number(v & 0xffn);
-    v >>= 8n;
-  }
-  return out;
-}
-
-function toAffine(point: ExtPoint): { x: bigint; y: bigint } {
-  const [X, Y, Z] = point;
-  const zInv = modInv(Z, P);
-  return { x: mod(X * zInv, P), y: mod(Y * zInv, P) };
-}
-
-function compressEdwards(point: ExtPoint): Uint8Array {
-  const { x, y } = toAffine(point);
-  const out = encodeLe32(y);
-  if ((x & 1n) === 1n) out[31] |= 0x80;
-  return out;
-}
-
-const HASH1_PREFIX = new Uint8Array(32).fill(0xff);
-HASH1_PREFIX[0] = 0xfe;
-
-export interface TestIdentity {
-  /** Normalized sign-0 Ed25519 private scalar bytes (little-endian). */
-  scalar: bigint;
-  scalarBytes: Uint8Array;
-  /** Compressed sign-0 Ed25519 verifying key bytes (32 bytes). */
-  edwardsPubBytes: Uint8Array;
-  /** Canonical Curve25519 Montgomery public key bytes (32 bytes). */
-  publicKey: Uint8Array;
-}
-
-export function identityFromSeed(seedByte: number): TestIdentity {
-  const raw = new Uint8Array(32).fill(seedByte);
-  let k = mod(bytesToBigIntLe(raw), L);
-  if (k === 0n) k = 1n;
-  const { x, y } = toAffine(scalarMulBase(k));
-  const a = (x & 1n) === 1n ? L - k : k;
-  const edwardsPubBytes = encodeLe32(y);
-  const u = mod((1n + y) * modInv(mod(1n - y, P), P), P);
-  return {
-    scalar: a,
-    scalarBytes: encodeLe32(a),
-    edwardsPubBytes,
-    publicKey: encodeLe32(u),
+export interface SignedPublishV3 {
+  request: Uint8Array;
+  certB64: string;
+  accountIdHex: string;
+  spkIdHex: string;
+  spkEkB64: string;
+  manifestDigestHex: string;
+  initialBatch?: {
+    batchId: number;
+    leafCount: number;
+    merkleRootHex: string;
   };
 }
 
-export async function xeddsaSign(
-  identity: TestIdentity,
-  message: Uint8Array,
-  random64?: Uint8Array,
-): Promise<Uint8Array> {
-  const z = random64 ?? crypto.getRandomValues(new Uint8Array(64));
-  const rDigest = await sha512(concatBytes(HASH1_PREFIX, identity.scalarBytes, message, z));
-  const r = mod(bytesToBigIntLe(rDigest), L);
-  if (r === 0n) throw new Error("negligible zero nonce");
-  const capR = compressEdwards(scalarMulBase(r));
-  const hDigest = await sha512(concatBytes(capR, identity.edwardsPubBytes, message));
-  const h = mod(bytesToBigIntLe(hDigest), L);
-  const s = mod(r + h * identity.scalar, L);
-  return concatBytes(capR, encodeLe32(s));
+export async function signPublishV3(params: {
+  base?: { cert_seq: number; manifest_seq: number; max_batch_id: number | null };
+  rootSeed: number;
+  opSeed: number;
+  certSeq: number;
+  certIssuedAt: number;
+  certExpiresAt: number;
+  audience?: string;
+  timestamp: number;
+  manifestSeq: number;
+  manifestIssuedAt?: number;
+  manifestExpiresAt?: number;
+  generation: number;
+  compromiseRevoke?: boolean;
+  notifyKey: Uint8Array;
+  mode?: "install" | "resign";
+  opkCount?: number;
+  batchId?: number;
+  spkEkB64?: string;
+  batches?: { batchId: number; leafCount: number; merkleRootHex: string }[];
+}): Promise<SignedPublishV3> {
+  const res = await pqcCall<{
+    request_b64: string;
+    cert_b64: string;
+    account_id_hex: string;
+    spk_id_hex: string;
+    spk_ek_b64: string;
+    manifest_digest_hex: string;
+    initial_batch: { batch_id: number; leaf_count: number; merkle_root_hex: string } | null;
+  }>({
+    action: "sign_publish_v3",
+    expected_base: params.base ?? {cert_seq: 0, manifest_seq: 0, max_batch_id: null},
+    root_seed: params.rootSeed,
+    op_seed: params.opSeed,
+    cert_seq: params.certSeq,
+    cert_issued_at: params.certIssuedAt,
+    cert_expires_at: params.certExpiresAt,
+    audience: params.audience ?? AUDIENCE,
+    timestamp: params.timestamp,
+    manifest_seq: params.manifestSeq,
+    manifest_issued_at: params.manifestIssuedAt ?? params.timestamp,
+    manifest_expires_at: params.manifestExpiresAt ?? params.timestamp + 3_600_000,
+    generation: params.generation,
+    compromise_revoke: params.compromiseRevoke ?? false,
+    notify_key_hex: hex(params.notifyKey),
+    mode: params.mode ?? "install",
+    opk_count: params.opkCount ?? 0,
+    batch_id: params.batchId ?? 1,
+    spk_ek_b64: params.spkEkB64,
+    batches: (params.batches ?? []).map((b) => ({
+      batch_id: b.batchId,
+      leaf_count: b.leafCount,
+      merkle_root_hex: b.merkleRootHex,
+    })),
+  });
+  return {
+    request: base64Decode(res.request_b64),
+    certB64: res.cert_b64,
+    accountIdHex: res.account_id_hex,
+    spkIdHex: res.spk_id_hex,
+    spkEkB64: res.spk_ek_b64,
+    manifestDigestHex: res.manifest_digest_hex,
+    initialBatch: res.initial_batch
+      ? {
+          batchId: res.initial_batch.batch_id,
+          leafCount: res.initial_batch.leaf_count,
+          merkleRootHex: res.initial_batch.merkle_root_hex,
+        }
+      : undefined,
+  };
+}
+
+export async function signRefillPrekeysV3(params: {
+  rootSeed: number;
+  opSeed: number;
+  certSeq: number;
+  audience?: string;
+  timestamp: number;
+  generation: number;
+  batchId: number;
+  opkCount: number;
+}): Promise<{
+  request: Uint8Array;
+  batchId: number;
+  leafCount: number;
+  merkleRootHex: string;
+}> {
+  const res = await pqcCall<{
+    request_b64: string;
+    batch_id: number;
+    leaf_count: number;
+    merkle_root_hex: string;
+  }>({
+    action: "sign_refill_prekeys_v3",
+    expected_base: { cert_seq: params.certSeq, manifest_seq: 2, max_batch_id: 1 },
+    root_seed: params.rootSeed,
+    op_seed: params.opSeed,
+    cert_seq: params.certSeq,
+    audience: params.audience ?? AUDIENCE,
+    timestamp: params.timestamp,
+    generation: params.generation,
+    batch_id: params.batchId,
+    opk_count: params.opkCount,
+  });
+  return {
+    request: base64Decode(res.request_b64),
+    batchId: res.batch_id,
+    leafCount: res.leaf_count,
+    merkleRootHex: res.merkle_root_hex,
+  };
+}
+
+export async function signGetOwnStateV3(rootSeed: number, opSeed: number, certSeq: number, operationId: Uint8Array): Promise<Uint8Array> {
+  const res = await pqcCall<{ request_b64: string }>({
+    action: "sign_get_own_state_v3", root_seed: rootSeed, op_seed: opSeed, cert_seq: certSeq,
+    audience: AUDIENCE, timestamp: Date.now(), operation_id: hex(operationId),
+  });
+  return base64Decode(res.request_b64);
+}
+
+export async function signListInitialV3(params: {
+  rootSeed: number;
+  opSeed: number;
+  certSeq: number;
+  audience?: string;
+  timestamp: number;
+  afterId?: number;
+  maxBytes?: number;
+}): Promise<Uint8Array> {
+  const res = await pqcCall<{ request_b64: string }>({
+    action: "sign_list_initial_v3",
+    root_seed: params.rootSeed,
+    op_seed: params.opSeed,
+    cert_seq: params.certSeq,
+    audience: params.audience ?? AUDIENCE,
+    timestamp: params.timestamp,
+    after_id: params.afterId ?? 0,
+    max_bytes: params.maxBytes ?? 0,
+  });
+  return base64Decode(res.request_b64);
+}
+
+export async function signAckInitialV3(params: {
+  rootSeed: number;
+  opSeed: number;
+  certSeq: number;
+  audience?: string;
+  timestamp: number;
+  ids: number[];
+}): Promise<Uint8Array> {
+  const res = await pqcCall<{ request_b64: string }>({
+    action: "sign_ack_initial_v3",
+    root_seed: params.rootSeed,
+    op_seed: params.opSeed,
+    cert_seq: params.certSeq,
+    audience: params.audience ?? AUDIENCE,
+    timestamp: params.timestamp,
+    ids: params.ids,
+  });
+  return base64Decode(res.request_b64);
+}
+
+export async function signFetchSignedV3(params: {
+  rootSeed: number;
+  opSeed: number;
+  certSeq: number;
+  audience?: string;
+  timestamp: number;
+  afterSequence?: number;
+  limit?: number;
+  maxBytes?: number;
+  ackUpToSequence?: number;
+}): Promise<Uint8Array> {
+  const res = await pqcCall<{ request_b64: string }>({
+    action: "sign_fetch_signed_v3",
+    root_seed: params.rootSeed,
+    op_seed: params.opSeed,
+    cert_seq: params.certSeq,
+    audience: params.audience ?? AUDIENCE,
+    timestamp: params.timestamp,
+    after_sequence: params.afterSequence ?? 0,
+    limit: params.limit ?? 10,
+    max_bytes: params.maxBytes ?? 0,
+    ack_up_to_sequence: params.ackUpToSequence ?? 0,
+  });
+  return base64Decode(res.request_b64);
+}
+
+export async function signAckMessagesV3(params: {
+  rootSeed: number;
+  opSeed: number;
+  certSeq: number;
+  audience?: string;
+  timestamp: number;
+  upToSequence: number;
+}): Promise<Uint8Array> {
+  const res = await pqcCall<{ request_b64: string }>({
+    action: "sign_ack_messages_v3",
+    root_seed: params.rootSeed,
+    op_seed: params.opSeed,
+    cert_seq: params.certSeq,
+    audience: params.audience ?? AUDIENCE,
+    timestamp: params.timestamp,
+    up_to_sequence: params.upToSequence,
+  });
+  return base64Decode(res.request_b64);
+}
+
+export async function signRegisterWriteTokenV3(params: {
+  rootSeed: number;
+  opSeed: number;
+  certSeq: number;
+  audience?: string;
+  timestamp: number;
+  peerSlotId: Uint8Array;
+  tokenHash: Uint8Array;
+  grantVersion: number;
+  pinActive?: boolean;
+}): Promise<Uint8Array> {
+  const res = await pqcCall<{ request_b64: string }>({
+    action: "sign_register_write_token_v3",
+    root_seed: params.rootSeed,
+    op_seed: params.opSeed,
+    cert_seq: params.certSeq,
+    audience: params.audience ?? AUDIENCE,
+    timestamp: params.timestamp,
+    peer_slot_id_hex: hex(params.peerSlotId),
+    token_hash_hex: hex(params.tokenHash),
+    grant_version: params.grantVersion,
+    pin_active: params.pinActive ?? true,
+  });
+  return base64Decode(res.request_b64);
+}
+
+export async function signRevokeWriteTokenV3(params: {
+  rootSeed: number;
+  opSeed: number;
+  certSeq: number;
+  audience?: string;
+  timestamp: number;
+  peerSlotId: Uint8Array;
+  tokenHash?: Uint8Array;
+  minGrantVersion: number;
+}): Promise<Uint8Array> {
+  const res = await pqcCall<{ request_b64: string }>({
+    action: "sign_revoke_write_token_v3",
+    root_seed: params.rootSeed,
+    op_seed: params.opSeed,
+    cert_seq: params.certSeq,
+    audience: params.audience ?? AUDIENCE,
+    timestamp: params.timestamp,
+    peer_slot_id_hex: hex(params.peerSlotId),
+    token_hash_hex: params.tokenHash ? hex(params.tokenHash) : undefined,
+    min_grant_version: params.minGrantVersion,
+  });
+  return base64Decode(res.request_b64);
+}
+
+export async function buildInitialV3(params: {
+  senderRootSeed: number;
+  recipientAccountIdHex: string;
+  manifestDigestHex: string;
+  spkIdHex: string;
+  opkIdHex?: string;
+  seedByte?: number;
+  padContentBytes?: number;
+}): Promise<{
+  initialBytes: Uint8Array;
+  request: Uint8Array;
+  handshakeIdHex: string;
+  rawByteLen: number;
+}> {
+  const res = await pqcCall<{
+    initial_b64: string;
+    request_b64: string;
+    handshake_id_hex: string;
+    raw_byte_len: number;
+  }>({
+    action: "build_initial_v3",
+    sender_root_seed: params.senderRootSeed,
+    recipient_account_id_hex: params.recipientAccountIdHex,
+    manifest_digest_hex: params.manifestDigestHex,
+    spk_id_hex: params.spkIdHex,
+    opk_id_hex: params.opkIdHex,
+    seed_byte: params.seedByte ?? 0x33,
+    pad_content_bytes: params.padContentBytes ?? 0,
+  });
+  return {
+    initialBytes: base64Decode(res.initial_b64),
+    request: base64Decode(res.request_b64),
+    handshakeIdHex: res.handshake_id_hex,
+    rawByteLen: res.raw_byte_len,
+  };
+}
+
+export async function signSubscribeV3(params: {
+  rootSeed?: number;
+  accountIdHex?: string;
+  notifyKey: Uint8Array;
+  notifyKeyGen: number;
+  audience?: string;
+  timestamp: number;
+  nonce?: Uint8Array;
+}): Promise<{
+  headerValue: string;
+  subBytes: Uint8Array;
+  nonceHex: string;
+  macHex: string;
+}> {
+  const res = await pqcCall<{
+    header_value: string;
+    sub_b64: string;
+    nonce_hex: string;
+    mac_hex: string;
+  }>({
+    action: "sign_subscribe_v3",
+    root_seed: params.rootSeed,
+    account_id_hex: params.accountIdHex,
+    notify_key_hex: hex(params.notifyKey),
+    notify_key_gen: params.notifyKeyGen,
+    audience: params.audience ?? AUDIENCE,
+    timestamp: params.timestamp,
+    nonce_hex: params.nonce ? hex(params.nonce) : undefined,
+  });
+  return {
+    headerValue: res.header_value,
+    subBytes: base64Decode(res.sub_b64),
+    nonceHex: res.nonce_hex,
+    macHex: res.mac_hex,
+  };
+}
+
+export function wsSubprotocolHeaderV3(
+  headerValue: string,
+  protocolName: "e2ee-notify.v3" | "notify.v3" = "e2ee-notify.v3",
+): string {
+  return `${protocolName}, ${headerValue}`;
+}
+
+export async function verifyClaimedBundleV3(params: {
+  responseBytes: Uint8Array;
+  pinnedCertB64?: string;
+  audience?: string;
+  nowMs: number;
+}): Promise<{
+  ok: boolean;
+  cert_seq: number;
+  revoked_before_seq: number;
+  has_cert: boolean;
+  generation: number;
+  spk_id_hex: string;
+  manifest_digest_hex: string;
+  has_opk: boolean;
+  opk_batch_id: number | null;
+  opk_leaf_index: number | null;
+  opk_leaf_count: number | null;
+  opk_id_hex: string | null;
+}> {
+  return pqcCall({
+    action: "verify_claimed_bundle_v3",
+    response_b64: base64Encode(params.responseBytes),
+    pinned_cert_b64: params.pinnedCertB64,
+    audience: params.audience ?? AUDIENCE,
+    now_ms: params.nowMs,
+  });
+}
+
+export async function verifyManifestV3(params: {
+  responseBytes: Uint8Array;
+  pinnedCertB64?: string;
+  audience?: string;
+  nowMs: number;
+}): Promise<{
+  ok: boolean;
+  cert_seq: number;
+  revoked_before_seq: number;
+  has_cert: boolean;
+  manifest_seq: number;
+  generation: number;
+  spk_id_hex: string;
+  manifest_digest_hex: string;
+  requested_cert_seq: number | null;
+  requested_superseded_at: number | null;
+}> {
+  return pqcCall({
+    action: "verify_manifest_v3",
+    response_b64: base64Encode(params.responseBytes),
+    pinned_cert_b64: params.pinnedCertB64,
+    audience: params.audience ?? AUDIENCE,
+    now_ms: params.nowMs,
+  });
 }
 
 // ---------------------------------------------------------------------------
-// Protocol message encoders / signers / decoders (clean v2 / 1A / 2A / 3A)
+// Unsigned v3 protobuf request encoders & response decoders
 // ---------------------------------------------------------------------------
 
-export async function signSubscribeRequestV2(
-  identity: TestIdentity,
-  audience: string,
-  timestampMs: bigint,
-  nonce?: Uint8Array,
-): Promise<Uint8Array> {
-  const subNonce = nonce ?? crypto.getRandomValues(new Uint8Array(16));
-  const audBytes = utf8(audience);
-  const transcript = concatBytes(
-    utf8("notify.v2/subscribe"),
-    u32le(audBytes.length),
-    audBytes,
-    identity.publicKey,
-    u64le(timestampMs),
-    subNonce,
-  );
-  const signature = await xeddsaSign(identity, transcript);
+export function encodeGetManifestV3Request(
+  accountId: Uint8Array,
+  knownCertSeq = 0n,
+  requestedCertSeq = 0n,
+): Uint8Array {
   return concatBytes(
-    pbBytes(1, identity.publicKey),
-    pbVarint(2, timestampMs),
-    pbBytes(3, signature),
-    pbString(4, audience),
-    pbBytes(5, subNonce),
+    pbBytes(1, accountId),
+    pbVarint(2, knownCertSeq),
+    pbVarint(3, requestedCertSeq),
   );
 }
 
-export function wsSubprotocolHeader(subscribeRequestBytes: Uint8Array): string {
-  return `e2ee-notify.v2, e2ee-sub.${base64UrlEncode(subscribeRequestBytes)}`;
+export function encodeClaimBundleV3Request(
+  accountId: Uint8Array,
+  knownCertSeq = 0n,
+): Uint8Array {
+  return concatBytes(pbBytes(1, accountId), pbVarint(2, knownCertSeq));
 }
 
-export function encodePushV2Request(params: {
+export function encodePushV3Request(params: {
   recipient: Uint8Array;
   header: Uint8Array;
   content: Uint8Array;
   writeToken: Uint8Array;
+  carriedInitial?: Uint8Array;
   clientMessageId?: Uint8Array;
 }): Uint8Array {
   const encryptedMessage = concatBytes(pbBytes(1, params.header), pbBytes(2, params.content));
   return concatBytes(
     pbBytes(1, params.recipient),
     pbBytesAlways(2, encryptedMessage),
+    params.carriedInitial ? pbBytes(3, params.carriedInitial) : new Uint8Array(0),
     params.clientMessageId ? pbBytes(4, params.clientMessageId) : new Uint8Array(0),
     pbBytes(5, params.writeToken),
   );
 }
 
-export function decodePushV2Response(bytes: Uint8Array): bigint {
+export function decodeGetServerInfoV3Response(bytes: Uint8Array): {
+  serverId: string;
+  protocolVersion: number;
+  serverTime: bigint;
+} {
+  let serverId = "";
+  let protocolVersion = 0;
+  let serverTime = 0n;
   for (const field of decodePbFields(bytes)) {
-    if (field.fieldNumber === 1 && field.varint !== undefined) {
-      return field.varint;
+    if (field.fieldNumber === 1 && field.bytes) serverId = decodeUtf8(field.bytes);
+    if (field.fieldNumber === 2 && field.varint !== undefined) {
+      protocolVersion = Number(field.varint);
     }
+    if (field.fieldNumber === 3 && field.varint !== undefined) serverTime = field.varint;
+  }
+  return { serverId, protocolVersion, serverTime };
+}
+
+export function decodePublishV3Response(bytes: Uint8Array): {
+  notifyKeyGen: bigint;
+  certSeq: bigint;
+} {
+  let notifyKeyGen = 0n;
+  let certSeq = 0n;
+  for (const field of decodePbFields(bytes)) {
+    if (field.fieldNumber === 1 && field.varint !== undefined) notifyKeyGen = field.varint;
+    if (field.fieldNumber === 2 && field.varint !== undefined) certSeq = field.varint;
+  }
+  return { notifyKeyGen, certSeq };
+}
+
+export function decodeRefillPrekeysV3Response(bytes: Uint8Array): {
+  remainingOpks: number;
+  liveBatches: number;
+} {
+  let remainingOpks = 0;
+  let liveBatches = 0;
+  for (const field of decodePbFields(bytes)) {
+    if (field.fieldNumber === 11 && field.varint !== undefined) remainingOpks = Number(field.varint);
+    if (field.fieldNumber === 12 && field.varint !== undefined) liveBatches = Number(field.varint);
+  }
+  return { remainingOpks, liveBatches };
+}
+
+export function decodeSendInitialV3Response(bytes: Uint8Array): {
+  id: bigint;
+  enqueuedAt: bigint;
+} {
+  let id = 0n;
+  let enqueuedAt = 0n;
+  for (const field of decodePbFields(bytes)) {
+    if (field.fieldNumber === 1 && field.varint !== undefined) id = field.varint;
+    if (field.fieldNumber === 2 && field.varint !== undefined) enqueuedAt = field.varint;
+  }
+  return { id, enqueuedAt };
+}
+
+export interface DecodedInitialMessageV3 {
+  id: bigint;
+  enqueuedAt: bigint;
+  version: number;
+  senderAccountId: Uint8Array;
+  spkId: Uint8Array;
+}
+
+export function decodeListInitialMessagesV3Response(bytes: Uint8Array): {
+  messages: DecodedInitialMessageV3[];
+  hasMore: boolean;
+} {
+  const messages: DecodedInitialMessageV3[] = [];
+  let hasMore = false;
+  for (const field of decodePbFields(bytes)) {
+    if (field.fieldNumber === 1 && field.bytes) {
+      let id = 0n;
+      let enqueuedAt = 0n;
+      let version = 0;
+      let senderAccountId: Uint8Array = new Uint8Array(0);
+      let spkId: Uint8Array = new Uint8Array(0);
+      for (const mf of decodePbFields(field.bytes)) {
+        if (mf.fieldNumber === 1 && mf.varint !== undefined) id = mf.varint;
+        if (mf.fieldNumber === 2 && mf.varint !== undefined) enqueuedAt = mf.varint;
+        if (mf.fieldNumber === 3 && mf.bytes) {
+          for (const bf of decodePbFields(mf.bytes)) {
+            if (bf.fieldNumber === 3 && bf.varint !== undefined) version = Number(bf.varint);
+            if (bf.fieldNumber === 4 && bf.bytes) senderAccountId = bf.bytes;
+            if (bf.fieldNumber === 6 && bf.bytes) spkId = bf.bytes;
+          }
+        }
+      }
+      messages.push({ id, enqueuedAt, version, senderAccountId, spkId });
+    } else if (field.fieldNumber === 2 && field.varint !== undefined) {
+      hasMore = field.varint !== 0n;
+    }
+  }
+  return { messages, hasMore };
+}
+
+export function decodeAckInitialMessagesV3Response(bytes: Uint8Array): number {
+  for (const field of decodePbFields(bytes)) {
+    if (field.fieldNumber === 1 && field.varint !== undefined) return Number(field.varint);
+  }
+  return 0;
+}
+
+export function decodePushV3Response(bytes: Uint8Array): bigint {
+  for (const field of decodePbFields(bytes)) {
+    if (field.fieldNumber === 1 && field.varint !== undefined) return field.varint;
   }
   return 0n;
 }
 
-export async function signFetchSignedRequest(params: {
-  recipient: TestIdentity;
-  audience: string;
-  afterSequence?: bigint;
-  limit?: number;
-  maxSize?: number;
-  ackUpToSequence?: bigint;
-  timestampMs: bigint;
-}): Promise<Uint8Array> {
-  const afterSequence = params.afterSequence ?? 0n;
-  const limit = params.limit ?? 10;
-  const maxSize = params.maxSize ?? 0;
-  const ackUpToSequence = params.ackUpToSequence ?? 0n;
-  const audBytes = utf8(params.audience);
-  const transcript = concatBytes(
-    utf8("ratchetx2.fetch.v2\0"),
-    u32be(audBytes.length),
-    audBytes,
-    params.recipient.publicKey,
-    u64be(afterSequence),
-    u32be(limit),
-    u32be(maxSize),
-    u64be(ackUpToSequence),
-    u64be(params.timestampMs),
-  );
-  const signature = await xeddsaSign(params.recipient, transcript);
-  return concatBytes(
-    pbString(1, params.audience),
-    pbBytes(2, params.recipient.publicKey),
-    pbVarint(3, afterSequence),
-    pbVarint(4, limit),
-    pbVarint(5, maxSize),
-    pbVarint(6, ackUpToSequence),
-    pbVarint(7, params.timestampMs),
-    pbBytes(8, signature),
-  );
-}
-
-export interface DecodedEnvelopeV2 {
+export interface DecodedEnvelopeV3 {
   sequence: bigint;
   tokenHash: Uint8Array;
   header?: Uint8Array;
   content?: Uint8Array;
+  carriedInitial?: DecodedInitialMessageV3;
 }
 
-export function decodeFetchSignedResponse(bytes: Uint8Array): {
-  messages: DecodedEnvelopeV2[];
+export function decodeFetchSignedV3Response(bytes: Uint8Array): {
+  messages: DecodedEnvelopeV3[];
   hasMore: boolean;
 } {
-  const messages: DecodedEnvelopeV2[] = [];
+  const messages: DecodedEnvelopeV3[] = [];
   let hasMore = false;
   for (const field of decodePbFields(bytes)) {
     if (field.fieldNumber === 1 && field.bytes) {
       let sequence = 0n;
-      let tokenHash = new Uint8Array(0);
+      let tokenHash: Uint8Array = new Uint8Array(0);
       let header: Uint8Array | undefined;
       let content: Uint8Array | undefined;
+      let enqueuedAt = 0n;
+      let carriedInitial: DecodedInitialMessageV3 | undefined;
       for (const ef of decodePbFields(field.bytes)) {
         if (ef.fieldNumber === 1 && ef.varint !== undefined) sequence = ef.varint;
         if (ef.fieldNumber === 2 && ef.bytes) tokenHash = ef.bytes;
@@ -440,8 +810,25 @@ export function decodeFetchSignedResponse(bytes: Uint8Array): {
             if (mf.fieldNumber === 2 && mf.bytes) content = mf.bytes;
           }
         }
+        if (ef.fieldNumber === 5 && ef.varint !== undefined) enqueuedAt = ef.varint;
+        if (ef.fieldNumber === 4 && ef.bytes) {
+          let id = 0n;
+          let enqueuedAt = 0n;
+          let version = 0;
+          let senderAccountId: Uint8Array = new Uint8Array(0);
+          let spkId: Uint8Array = new Uint8Array(0);
+          for (const imf of decodePbFields(ef.bytes)) {
+            if (imf.fieldNumber === 1 && imf.varint !== undefined) id = imf.varint;
+            if (imf.fieldNumber === 2 && imf.varint !== undefined) enqueuedAt = imf.varint;
+            if (imf.fieldNumber === 3 && imf.varint !== undefined) version = Number(imf.varint);
+            if (imf.fieldNumber === 4 && imf.bytes) senderAccountId = imf.bytes;
+            if (imf.fieldNumber === 6 && imf.bytes) spkId = imf.bytes;
+          }
+          carriedInitial = { id, enqueuedAt, version, senderAccountId, spkId };
+        }
       }
-      messages.push({ sequence, tokenHash, header, content });
+      if (carriedInitial) carriedInitial.enqueuedAt = enqueuedAt;
+      messages.push({ sequence, tokenHash, header, content, carriedInitial });
     } else if (field.fieldNumber === 2 && field.varint !== undefined) {
       hasMore = field.varint !== 0n;
     }
@@ -449,141 +836,61 @@ export function decodeFetchSignedResponse(bytes: Uint8Array): {
   return { messages, hasMore };
 }
 
-export async function signAckMessagesRequest(params: {
-  recipient: TestIdentity;
-  audience: string;
-  upToSequence: bigint;
-  timestampMs: bigint;
-}): Promise<Uint8Array> {
-  const audBytes = utf8(params.audience);
-  const transcript = concatBytes(
-    utf8("ratchetx2.ack.v2\0"),
-    u32be(audBytes.length),
-    audBytes,
-    params.recipient.publicKey,
-    u64be(params.upToSequence),
-    u64be(params.timestampMs),
-  );
-  const signature = await xeddsaSign(params.recipient, transcript);
-  return concatBytes(
-    pbString(1, params.audience),
-    pbBytes(2, params.recipient.publicKey),
-    pbVarint(3, params.upToSequence),
-    pbVarint(4, params.timestampMs),
-    pbBytes(5, signature),
-  );
-}
-
-export function decodeAckMessagesResponse(bytes: Uint8Array): bigint {
+export function decodeAckMessagesV3Response(bytes: Uint8Array): bigint {
   for (const field of decodePbFields(bytes)) {
     if (field.fieldNumber === 1 && field.varint !== undefined) return field.varint;
   }
   return 0n;
 }
 
-export async function signRegisterWriteTokenRequest(params: {
-  recipient: TestIdentity;
-  audience: string;
-  peerSlotId: Uint8Array;
-  tokenHash: Uint8Array;
-  grantVersion: bigint;
-  pinActive: boolean;
-  timestampMs: bigint;
-}): Promise<Uint8Array> {
-  const audBytes = utf8(params.audience);
-  const transcript = concatBytes(
-    utf8("ratchetx2.register-write-token.v2\0"),
-    u32be(audBytes.length),
-    audBytes,
-    params.recipient.publicKey,
-    params.peerSlotId,
-    params.tokenHash,
-    u64be(params.grantVersion),
-    new Uint8Array([params.pinActive ? 1 : 0]),
-    u64be(params.timestampMs),
-  );
-  const signature = await xeddsaSign(params.recipient, transcript);
-  return concatBytes(
-    pbString(1, params.audience),
-    pbBytes(2, params.recipient.publicKey),
-    pbBytes(3, params.peerSlotId),
-    pbBytes(4, params.tokenHash),
-    pbVarint(5, params.grantVersion),
-    pbVarint(6, params.pinActive),
-    pbVarint(7, params.timestampMs),
-    pbBytes(8, signature),
-  );
-}
-
-export async function signRevokeWriteTokenRequest(params: {
-  recipient: TestIdentity;
-  audience: string;
-  peerSlotId: Uint8Array;
-  tokenHash?: Uint8Array;
-  minGrantVersion: bigint;
-  timestampMs: bigint;
-}): Promise<Uint8Array> {
-  const audBytes = utf8(params.audience);
-  const tokenPart = params.tokenHash
-    ? concatBytes(new Uint8Array([1]), params.tokenHash)
-    : new Uint8Array([0]);
-  const transcript = concatBytes(
-    utf8("ratchetx2.revoke-write-token.v2\0"),
-    u32be(audBytes.length),
-    audBytes,
-    params.recipient.publicKey,
-    params.peerSlotId,
-    tokenPart,
-    u64be(params.minGrantVersion),
-    u64be(params.timestampMs),
-  );
-  const signature = await xeddsaSign(params.recipient, transcript);
-  return concatBytes(
-    pbString(1, params.audience),
-    pbBytes(2, params.recipient.publicKey),
-    pbBytes(3, params.peerSlotId),
-    params.tokenHash ? pbBytes(4, params.tokenHash) : new Uint8Array(0),
-    pbVarint(5, params.minGrantVersion),
-    pbVarint(6, params.timestampMs),
-    pbBytes(7, signature),
-  );
-}
-
-export function decodeRevokeWriteTokenResponse(bytes: Uint8Array): number {
+export function decodeRevokeWriteTokenV3Response(bytes: Uint8Array): number {
   for (const field of decodePbFields(bytes)) {
     if (field.fieldNumber === 1 && field.varint !== undefined) return Number(field.varint);
   }
   return 0;
 }
 
-export function encodeClaimBundleRequest(
-  identityKey: Uint8Array,
-  preferredSuites: number[] = [],
-): Uint8Array {
-  return concatBytes(
-    pbBytes(1, identityKey),
-    ...preferredSuites.map((s) => pbVarint(2, s)),
-  );
+export function decodeNotificationV3(bytes: Uint8Array): {
+  message?: boolean;
+  initialMessage?: boolean;
+  notifyKeyRotated?: bigint;
+} {
+  for (const field of decodePbFields(bytes)) {
+    if (field.fieldNumber === 1 && field.varint !== undefined) {
+      return { message: field.varint !== 0n };
+    }
+    if (field.fieldNumber === 2 && field.varint !== undefined) {
+      return { initialMessage: field.varint !== 0n };
+    }
+    if (field.fieldNumber === 3 && field.varint !== undefined) {
+      return { notifyKeyRotated: field.varint };
+    }
+  }
+  return {};
 }
 
-export function encodeSendInitialV2ClassicalRequest(params: {
-  recipient: Uint8Array;
-  sender: Uint8Array;
-  ephemeralKey: Uint8Array;
-  signedPrekey: Uint8Array;
-  header: Uint8Array;
-  content: Uint8Array;
-}): Uint8Array {
-  const firstMessage = concatBytes(pbBytes(1, params.header), pbBytes(2, params.content));
-  const initialMsg = concatBytes(
-    pbVarint(2, 1),
-    pbBytes(3, params.sender),
-    pbBytes(4, params.ephemeralKey),
-    pbBytes(5, params.signedPrekey),
-    pbBytesAlways(7, firstMessage),
-  );
-  return concatBytes(pbBytes(1, params.recipient), pbBytesAlways(2, initialMsg));
+/**
+ * Decodes `handshake.v3.ErrorDetail` from Connect JSON error `details[0].value` (standard unpadded
+ * base64 protobuf): `1 = CERT_EXPIRED`, `2 = STALE_CERT_SEQ`, `3 = CERT_EQUIVOCATION`.
+ */
+export function decodeErrorDetailReason(json: {
+  details?: { type: string; value: string }[];
+}): number | null {
+  const detail = json.details?.find((d) => d.type === "handshake.v3.ErrorDetail");
+  if (!detail) return null;
+  const padded = detail.value + "=".repeat((4 - (detail.value.length % 4)) % 4);
+  const raw = base64Decode(padded);
+  for (const field of decodePbFields(raw)) {
+    if (field.fieldNumber === 1 && field.varint !== undefined) {
+      return Number(field.varint);
+    }
+  }
+  return 0;
 }
+
+// ---------------------------------------------------------------------------
+// `attachment.v1` protobuf codecs (unchanged)
+// ---------------------------------------------------------------------------
 
 export function encodeStartUploadRequest(chunks: number, deleteHash: Uint8Array): Uint8Array {
   return concatBytes(pbVarint(2, chunks), pbBytes(6, deleteHash));
@@ -594,8 +901,8 @@ export function decodeStartUploadResponse(bytes: Uint8Array): {
   uploadToken: Uint8Array;
   expires: bigint;
 } {
-  let id = new Uint8Array(0);
-  let uploadToken = new Uint8Array(0);
+  let id: Uint8Array = new Uint8Array(0);
+  let uploadToken: Uint8Array = new Uint8Array(0);
   let expires = 0n;
   for (const field of decodePbFields(bytes)) {
     if (field.fieldNumber === 1 && field.bytes) id = field.bytes;
@@ -627,7 +934,7 @@ export function decodeGetChunkResponse(bytes: Uint8Array): {
   data: Uint8Array;
   uploaded: boolean;
 } {
-  let data = new Uint8Array(0);
+  let data: Uint8Array = new Uint8Array(0);
   let uploaded = false;
   for (const field of decodePbFields(bytes)) {
     if (field.fieldNumber === 1 && field.bytes) data = field.bytes;
@@ -644,142 +951,6 @@ export function encodeDeleteAttachmentRequest(
   return onlyIfIncomplete
     ? concatBytes(pbBytes(1, id), pbBytes(2, token), pbVarint(3, 1n))
     : concatBytes(pbBytes(1, id), pbBytes(2, token));
-}
-
-export async function signAckInitialMessagesRequest(params: {
-  recipient: TestIdentity;
-  audience: string;
-  ids: bigint[];
-  timestampMs: bigint;
-}): Promise<Uint8Array> {
-  const audBytes = utf8(params.audience);
-  const transcript = concatBytes(
-    utf8("ratchetx2.ack-initial.v2\0"),
-    u32be(audBytes.length),
-    audBytes,
-    params.recipient.publicKey,
-    u32be(params.ids.length),
-    ...params.ids.map(u64be),
-    u64be(params.timestampMs),
-  );
-  const signature = await xeddsaSign(params.recipient, transcript);
-  return concatBytes(
-    pbString(1, params.audience),
-    pbBytes(2, params.recipient.publicKey),
-    ...params.ids.map((id) => pbVarint(3, id)),
-    pbVarint(4, params.timestampMs),
-    pbBytes(5, signature),
-  );
-}
-
-export async function signClassicalPublishV2Request(params: {
-  identity: TestIdentity;
-  audience: string;
-  manifestSeq: bigint;
-  generation: bigint;
-  issuedAt: bigint;
-  expiresAt: bigint;
-  signedPrekey: Uint8Array;
-  oneTimePrekeys: Uint8Array[];
-  timestampMs: bigint;
-}): Promise<Uint8Array> {
-  const audBytes = utf8(params.audience);
-  const manifestInput = concatBytes(
-    utf8("ratchetx2.manifest.v2\0"),
-    u32be(audBytes.length),
-    audBytes,
-    params.identity.publicKey,
-    u64be(params.manifestSeq),
-    u64be(params.generation),
-    u64be(params.issuedAt),
-    u64be(params.expiresAt),
-    new Uint8Array([0, 0, 0]),
-    u32be(0),
-    params.signedPrekey,
-    u32be(0),
-  );
-  const manifestSig = await xeddsaSign(params.identity, manifestInput);
-  const manifestDigest = await sha256(manifestInput);
-  const spkSig = await xeddsaSign(params.identity, params.signedPrekey);
-
-  const publishInput = concatBytes(
-    utf8("ratchetx2.publish.v2\0"),
-    manifestDigest,
-    new Uint8Array([1]),
-    spkSig,
-    u32be(params.oneTimePrekeys.length),
-    ...params.oneTimePrekeys,
-    u32be(0),
-    u32be(0),
-    u64be(params.timestampMs),
-  );
-  const publishSig = await xeddsaSign(params.identity, publishInput);
-
-  const manifestProto = concatBytes(
-    pbString(1, params.audience),
-    pbBytes(2, params.identity.publicKey),
-    pbVarint(3, params.manifestSeq),
-    pbVarint(4, params.generation),
-    pbVarint(5, params.issuedAt),
-    pbVarint(6, params.expiresAt),
-    pbBytes(11, params.signedPrekey),
-    pbBytes(13, manifestSig),
-  );
-
-  return concatBytes(
-    pbBytes(1, manifestProto),
-    pbBytes(2, spkSig),
-    ...params.oneTimePrekeys.map((k) => pbBytes(3, k)),
-    pbVarint(6, params.timestampMs),
-    pbBytes(7, publishSig),
-  );
-}
-
-export function decodeGetServerInfoResponse(bytes: Uint8Array): {
-  pqEnabled: boolean;
-  supportedSuites: number[];
-  pqRatchetSupported: boolean;
-  serverId: string;
-} {
-  let pqEnabled = false;
-  const supportedSuites: number[] = [];
-  let pqRatchetSupported = false;
-  let serverId = "";
-  for (const field of decodePbFields(bytes)) {
-    if (field.fieldNumber === 1 && field.varint !== undefined) pqEnabled = field.varint !== 0n;
-    if (field.fieldNumber === 2) {
-      if (field.wireType === 0 && field.varint !== undefined) {
-        supportedSuites.push(Number(field.varint));
-      } else if (field.wireType === 2 && field.bytes) {
-        for (const v of decodePackedVarints(field.bytes)) supportedSuites.push(Number(v));
-      }
-    }
-    if (field.fieldNumber === 3 && field.varint !== undefined) {
-      pqRatchetSupported = field.varint !== 0n;
-    }
-    if (field.fieldNumber === 4 && field.bytes) serverId = decodeUtf8(field.bytes);
-  }
-  return {
-    pqEnabled,
-    supportedSuites,
-    pqRatchetSupported,
-    serverId,
-  };
-}
-
-export function decodeNotification(bytes: Uint8Array): {
-  message?: boolean;
-  initialMessage?: boolean;
-} {
-  for (const field of decodePbFields(bytes)) {
-    if (field.fieldNumber === 1 && field.varint !== undefined) {
-      return { message: field.varint !== 0n };
-    }
-    if (field.fieldNumber === 2 && field.varint !== undefined) {
-      return { initialMessage: field.varint !== 0n };
-    }
-  }
-  return {};
 }
 
 // ---------------------------------------------------------------------------

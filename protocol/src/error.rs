@@ -76,7 +76,22 @@ impl Error {
                     | ErrorKind::StaleTimestamp
                     | ErrorKind::StaleVersion
                     | ErrorKind::WriteTokenRejected
+                    | ErrorKind::CertExpired
+                    | ErrorKind::StaleCertSeq
+                    | ErrorKind::CertEquivocation
             )
+    }
+
+    /// Whether the account's delegation certificate must be renewed (published with a fresh
+    /// `cert_seq`) before signed calls can succeed again.
+    pub fn needs_cert_renewal(&self) -> bool {
+        self.kind == ErrorKind::CertExpired
+    }
+
+    /// Whether the call was signed under a `cert_seq` the relay no longer considers active, so
+    /// the client should reconcile (e.g. with `GetManifestV3`) and re-sign with its active key.
+    pub fn needs_resign(&self) -> bool {
+        self.kind == ErrorKind::StaleCertSeq
     }
 
     /// The kind of this error.
@@ -98,14 +113,20 @@ impl From<ErrorKind> for Error {
     }
 }
 
-impl From<xeddsa::Error> for Error {
-    fn from(error: xeddsa::Error) -> Self {
-        let kind = match error {
-            xeddsa::Error::InvalidPublicKey | xeddsa::Error::InvalidPrivateKey => {
-                ErrorKind::Malformed
-            }
-            xeddsa::Error::Signature => ErrorKind::InvalidSignature,
-            xeddsa::Error::Rng => ErrorKind::Server,
+impl From<pq_identity::Error> for Error {
+    fn from(error: pq_identity::Error) -> Self {
+        use pq_identity::Error as E;
+        let kind = match &error {
+            E::ManifestExpired => ErrorKind::StaleTimestamp,
+            E::ManifestCertMismatch => ErrorKind::StaleCertSeq,
+            E::ManifestAudienceMismatch
+            | E::Signature
+            | E::InvalidMerkleProof
+            | E::OpkIdMismatch => ErrorKind::InvalidSignature,
+            E::CertExpired | E::CertNotYetValid => ErrorKind::CertExpired,
+            E::CertRollback { .. } | E::CertEquivocation { .. } => ErrorKind::CertEquivocation,
+            E::Rng | E::SigningFailed => ErrorKind::Server,
+            _ => ErrorKind::Malformed,
         };
         Self::new(kind, error)
     }
@@ -114,7 +135,10 @@ impl From<xeddsa::Error> for Error {
 impl From<x3dh::Error> for Error {
     fn from(error: x3dh::Error) -> Self {
         let kind = match error.kind() {
-            x3dh::ErrorKind::InvalidSignature => ErrorKind::InvalidSignature,
+            x3dh::ErrorKind::InvalidSignature | x3dh::ErrorKind::InvalidMerkleProof => {
+                ErrorKind::InvalidSignature
+            }
+            x3dh::ErrorKind::Rng => ErrorKind::Server,
             _ => ErrorKind::Malformed,
         };
         Self::new(kind, error)
@@ -132,6 +156,11 @@ impl From<storage::Error> for Error {
             storage::ErrorKind::WriteTokenRejected => ErrorKind::WriteTokenRejected,
             storage::ErrorKind::StaleVersion => ErrorKind::StaleVersion,
             storage::ErrorKind::StaleTimestamp => ErrorKind::StaleTimestamp,
+            storage::ErrorKind::CertExpired => ErrorKind::CertExpired,
+            storage::ErrorKind::PeerCertExpired => ErrorKind::PeerCertExpired,
+            storage::ErrorKind::PeerManifestExpired => ErrorKind::PeerManifestExpired,
+            storage::ErrorKind::StaleCertSeq => ErrorKind::StaleCertSeq,
+            storage::ErrorKind::CertEquivocation => ErrorKind::CertEquivocation,
             _ => ErrorKind::Storage,
         };
         Self::new(kind, error)
@@ -151,20 +180,38 @@ pub enum ErrorKind {
     /// A request or response is malformed, e.g. a key of the wrong length.
     #[error("malformed message")]
     Malformed,
-    /// A request's or a prekey's signature, or an upload token, does not verify.
+    /// A request's, manifest's or prekey's signature, or a subscription's MAC, does not verify.
     #[error("invalid signature")]
     InvalidSignature,
-    /// A signed request's timestamp is not greater than the previous request's or is too far from
-    /// the server's clock.
+    /// The account's active delegation certificate has expired (or is not yet valid): the client
+    /// must renew it (publish a new certificate) before signing again.
+    #[error("delegation certificate expired")]
+    CertExpired,
+    /// The claimed peer's delegation certificate is outside its validity interval.
+    #[error("peer certificate expired")]
+    PeerCertExpired,
+    /// The claimed peer's manifest is outside its validity interval.
+    #[error("peer manifest expired")]
+    PeerManifestExpired,
+    /// The request was signed under a `cert_seq` that is not the account's active one: the client
+    /// should reconcile with `GetManifestV3` and re-sign with its active operational key.
+    #[error("stale certificate sequence")]
+    StaleCertSeq,
+    /// A published delegation certificate rolls back or equivocates the pinned `cert_seq`.
+    #[error("delegation certificate equivocation")]
+    CertEquivocation,
+    /// A signed request's timestamp is too far from the server's clock, or a manifest or
+    /// sequence is not newer than the stored one.
     #[error("stale timestamp")]
     StaleTimestamp,
-    /// A write-token registration's grant version does not exceed the peer's revoked version floor.
-    #[error("stale grant version")]
+    /// A write-token grant version does not exceed the revoked floor, or a prekey batch or
+    /// generation is not newer than the stored one.
+    #[error("stale version")]
     StaleVersion,
     /// The mailbox write token is unknown or has been revoked by the recipient.
     #[error("write token rejected")]
     WriteTokenRejected,
-    /// Nobody published keys for this identity, or there is no such attachment or chunk.
+    /// Nobody published keys for this account, or there is no such attachment or chunk.
     #[error("not found")]
     NotFound,
     /// Too many one-time prekeys, initial messages or chunks, or a message or chunk too large.
@@ -190,3 +237,36 @@ pub enum ErrorKind {
 
 /// Result type with [`Error`].
 pub type Result<T> = core::result::Result<T, Error>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identity_errors_map_to_typed_kinds() {
+        for (error, kind) in [
+            (pq_identity::Error::CertExpired, ErrorKind::CertExpired),
+            (pq_identity::Error::CertNotYetValid, ErrorKind::CertExpired),
+            (
+                pq_identity::Error::CertEquivocation { cert_seq: 2 },
+                ErrorKind::CertEquivocation,
+            ),
+            (
+                pq_identity::Error::CertRollback { seen: 1, pinned: 2 },
+                ErrorKind::CertEquivocation,
+            ),
+            (pq_identity::Error::Signature, ErrorKind::InvalidSignature),
+            (pq_identity::Error::InvalidSignature, ErrorKind::Malformed),
+            (pq_identity::Error::AccountIdMismatch, ErrorKind::Malformed),
+        ] {
+            let error = Error::from(error);
+            assert_eq!(error.kind(), kind);
+            assert!(error.is_server_refusal());
+        }
+        assert!(Error::from(ErrorKind::CertExpired).needs_cert_renewal());
+        assert!(!Error::from(ErrorKind::CertExpired).needs_resign());
+        assert!(Error::from(ErrorKind::StaleCertSeq).needs_resign());
+        assert!(!Error::from(ErrorKind::StaleCertSeq).needs_cert_renewal());
+        assert!(!Error::from(ErrorKind::Connect).is_server_refusal());
+    }
+}

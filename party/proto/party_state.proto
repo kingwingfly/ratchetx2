@@ -1,60 +1,54 @@
 syntax = "proto3";
 
-// The state of a double-ratchet party, to keep a session between runs. It holds the session's
-// secret keys, so keep it secret; the Rust types zeroize it on drop.
-package party.v1;
+// The state of a pure post-quantum ML-KEM-1024 double-ratchet party, to keep a session between
+// runs. It holds the session's secret keys, so keep it secret; the Rust types zeroize it on drop.
+package party.v3;
 
 import "ratchetx2.proto";
 
 // The state of a party.
 message Party {
-  // The double ratchet.
-  ratchetx2.v1.Ratchet ratchet = 1;
-  // The keys of messages skipped over while receiving, by the peer's chain, oldest first.
+  // The pure ML-KEM-1024 every-turn causal double ratchet.
+  ratchetx2.v3.Ratchet ratchet = 1;
+  // The keys of messages skipped over while receiving, by peer epoch, oldest first.
   repeated SkippedChain skipped_chains = 2;
-  // Number of messages in the previous sending chain.
-  uint64 previous_chain_length = 3;
-  // Number of the next message to send in the current sending chain.
-  uint64 message_number_sender = 4;
-  // Number of the next message expected in the current receiving chain.
-  uint64 message_number_receiver = 5;
-  // The session's associated data.
-  bytes associated_data = 6;
+  // The session's associated data (128 bytes in Pure-PQC v3 handshakes).
+  bytes associated_data = 3;
   // Disjoint inclusive ranges of message numbers whose skipped keys were evicted on the
-  // current receiving chain.
-  repeated EvictedRange current_chain_evicted = 7;
-  // Watermark below which missing keys on the current receiving chain are treated as evicted.
-  uint64 current_chain_evicted_below = 8;
-  // Optional post-quantum KEM ratchet state; absent in classical sessions.
-  ratchetx2.v1.KemRatchet kem_ratchet = 9;
+  // current receiving epoch.
+  repeated EvictedRange current_chain_evicted = 4;
+  // Watermark below which missing keys on the current receiving epoch are treated as evicted.
+  uint32 current_chain_evicted_below = 5;
 }
 
-// The keys of the messages skipped in one of the peer's chains.
+// The keys of the messages skipped in one of the peer's receiving epochs.
 message SkippedChain {
-  // The chain's header key (32 bytes).
-  bytes header_key = 1;
-  // The message keys, by message number.
-  repeated MessageKey message_keys = 2;
-  // Number of the peer's chains received after this one.
-  uint64 age = 3;
-  // Disjoint inclusive ranges of evicted message numbers in this skipped chain.
-  repeated EvictedRange evicted = 4;
-  // Watermark below which missing keys in this skipped chain are treated as evicted.
-  uint64 evicted_below = 5;
+  // 16-byte deterministic epoch identifier of the peer's turn.
+  bytes epoch_id = 1;
+  // 32-byte header key of this epoch.
+  bytes header_key = 2;
+  // The skipped message keys, by `u32` message number.
+  repeated MessageKey message_keys = 3;
+  // Number of peer epochs received after this one (`0..MAX_SKIPPED_CHAINS`).
+  uint32 age = 4;
+  // Disjoint inclusive ranges of evicted message numbers in this skipped epoch.
+  repeated EvictedRange evicted = 5;
+  // Watermark below which missing keys in this skipped epoch are treated as evicted.
+  uint32 evicted_below = 6;
 }
 
 // The key of a message skipped over.
 message MessageKey {
-  // The message's number in its chain.
-  uint64 message_number = 1;
-  // The message key (32 bytes).
+  // The message's zero-based number in its epoch (`< u32::MAX`).
+  uint32 message_number = 1;
+  // The 32-byte message key.
   bytes key = 2;
 }
 
-// Inclusive range [start, end] of message numbers whose skipped keys were evicted.
+// Inclusive range `[start, end]` of message numbers whose skipped keys were evicted.
 message EvictedRange {
   // First evicted message number in the range (inclusive).
-  uint64 start = 1;
+  uint32 start = 1;
   // Last evicted message number in the range (inclusive).
-  uint64 end = 2;
+  uint32 end = 2;
 }

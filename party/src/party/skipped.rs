@@ -1,24 +1,26 @@
-//! Message keys skipped over while receiving, kept to decrypt the messages if they arrive late.
+//! Message keys skipped over while receiving, indexed by `(epoch_id, message_number)` and kept
+//! to decrypt delayed messages if they arrive late.
 
 use std::collections::{BTreeMap, VecDeque};
 
-use ratchetx2::key::{HeaderKey, MessageKey};
+use ratchetx2::{EpochId, HeaderKey, MessageKey, SkippedChainKeys};
 use subtle::ConstantTimeEq;
-use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
-use super::{MAX_SKIPPED_CHAINS, SKIP_MAX};
-#[cfg(any(feature = "serde", feature = "prost", test))]
+use super::{MAX_SKIP, MAX_SKIPPED_CHAINS};
+#[cfg(any(feature = "serde", feature = "prost"))]
 use crate::error::{ErrorKind, Result};
 
 /// Maximum skipped chain count as `u32`, matching [`SkippedChain::age`].
 const MAX_SKIPPED_CHAINS_U32: u32 = MAX_SKIPPED_CHAINS as u32;
 const _: () = assert!(MAX_SKIPPED_CHAINS <= u32::MAX as usize);
 
-/// Maximum number of disjoint evicted message-number intervals tracked per chain.
+/// Maximum number of disjoint evicted message-number intervals tracked per epoch.
 pub(super) const MAX_EVICTED_RANGES: usize = 128;
 
-/// Bounded tracker of message numbers whose skipped keys were evicted on a chain, so late arrivals
-/// are reported as [`ErrorKind::EvictedMessage`] instead of [`ErrorKind::DuplicateMessage`].
+/// Bounded tracker of `u32` message numbers whose skipped keys were evicted on an epoch, so late
+/// arrivals are reported as [`ErrorKind::EvictedMessage`] instead of
+/// [`ErrorKind::DuplicateMessage`].
 #[derive(Default, Clone, PartialEq, Eq)]
 #[cfg_attr(test, derive(Debug))]
 #[cfg_attr(
@@ -28,10 +30,16 @@ pub(super) const MAX_EVICTED_RANGES: usize = 128;
 )]
 pub(super) struct EvictedSet {
     /// Sorted, disjoint, coalesced inclusive intervals `(start, end)` of evicted message numbers.
-    ranges: Vec<(u64, u64)>,
+    ranges: Vec<(u32, u32)>,
     /// Watermark below which any missing message number is conservatively treated as evicted
-    /// (used only if more than [`MAX_EVICTED_RANGES`] disjoint eviction bursts occur on one chain).
-    collapsed_below: u64,
+    /// (used only if more than [`MAX_EVICTED_RANGES`] disjoint eviction bursts occur on one epoch).
+    collapsed_below: u32,
+}
+
+impl Zeroize for EvictedSet {
+    fn zeroize(&mut self) {
+        self.clear();
+    }
 }
 
 impl EvictedSet {
@@ -42,7 +50,7 @@ impl EvictedSet {
     }
 
     /// Record that `message_number` had its skipped key evicted.
-    pub(super) fn insert(&mut self, message_number: u64) {
+    pub(super) fn insert(&mut self, message_number: u32) {
         if message_number < self.collapsed_below {
             return;
         }
@@ -78,7 +86,7 @@ impl EvictedSet {
     }
 
     /// Whether `message_number` was evicted (or falls under the collapsed watermark).
-    pub(super) fn contains(&self, message_number: u64) -> bool {
+    pub(super) fn contains(&self, message_number: u32) -> bool {
         if message_number < self.collapsed_below {
             return true;
         }
@@ -97,7 +105,7 @@ impl EvictedSet {
 
     fn normalize(&mut self) {
         self.ranges.sort_unstable();
-        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(self.ranges.len());
+        let mut merged: Vec<(u32, u32)> = Vec::with_capacity(self.ranges.len());
         for (start, end) in self.ranges.drain(..) {
             if end < self.collapsed_below {
                 continue;
@@ -120,12 +128,13 @@ impl EvictedSet {
             self.collapsed_below = self.collapsed_below.max(end.saturating_add(1));
         }
     }
+
     pub(super) fn is_empty(&self) -> bool {
         self.collapsed_below == 0 && self.ranges.is_empty()
     }
 
-    #[cfg(any(feature = "serde", feature = "prost", test))]
-    pub(super) fn validate(&self, exclusive_upper_bound: Option<u64>) -> Result<()> {
+    #[cfg(any(feature = "serde", feature = "prost"))]
+    pub(super) fn validate(&self, exclusive_upper_bound: Option<u32>) -> Result<()> {
         if self.ranges.len() > MAX_EVICTED_RANGES {
             return Err(ErrorKind::MalformedState.into());
         }
@@ -134,9 +143,9 @@ impl EvictedSet {
         {
             return Err(ErrorKind::MalformedState.into());
         }
-        let mut prev_end: Option<u64> = None;
+        let mut prev_end: Option<u32> = None;
         for &(start, end) in &self.ranges {
-            if start > end || start < self.collapsed_below {
+            if start > end || end == u32::MAX || start < self.collapsed_below {
                 return Err(ErrorKind::MalformedState.into());
             }
             if let Some(prev) = prev_end
@@ -235,11 +244,11 @@ where
 
 #[cfg(feature = "serde")]
 #[derive(serde::Deserialize)]
-#[serde(rename = "EvictedSet")]
+#[serde(rename = "EvictedSet", deny_unknown_fields)]
 struct EvictedSetUnchecked {
     #[serde(deserialize_with = "deserialize_bounded_vec::<_, _, MAX_EVICTED_RANGES>")]
-    ranges: Vec<(u64, u64)>,
-    collapsed_below: u64,
+    ranges: Vec<(u32, u32)>,
+    collapsed_below: u32,
 }
 
 #[cfg(feature = "serde")]
@@ -259,21 +268,13 @@ impl TryFrom<EvictedSetUnchecked> for EvictedSet {
 #[cfg(feature = "serde")]
 fn deserialize_unique_message_keys<'de, D>(
     deserializer: D,
-) -> core::result::Result<BTreeMap<u64, MessageKey>, D::Error>
+) -> core::result::Result<BTreeMap<u32, MessageKey>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    struct KeyMapGuard(BTreeMap<u64, MessageKey>);
-    impl Drop for KeyMapGuard {
-        fn drop(&mut self) {
-            for key in self.0.values_mut() {
-                key.zeroize();
-            }
-        }
-    }
     struct UniqueKeysVisitor;
     impl<'de> serde::de::Visitor<'de> for UniqueKeysVisitor {
-        type Value = BTreeMap<u64, MessageKey>;
+        type Value = BTreeMap<u32, MessageKey>;
 
         fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
             f.write_str("a map of unique message numbers to message keys")
@@ -283,45 +284,59 @@ where
         where
             A: serde::de::MapAccess<'de>,
         {
-            let mut guard = KeyMapGuard(BTreeMap::new());
-            while let Some((number, value)) = map.next_entry::<u64, MessageKey>()? {
-                let mut value = Zeroizing::new(value);
-                if guard.0.len() >= SKIP_MAX as usize {
-                    value.zeroize();
+            let mut keys = BTreeMap::new();
+            while let Some((number, value)) = map.next_entry::<u32, MessageKey>()? {
+                if number == u32::MAX {
+                    return Err(serde::de::Error::custom("invalid skipped message number"));
+                }
+                if keys.len() >= MAX_SKIP as usize {
                     return Err(serde::de::Error::custom("too many skipped message keys"));
                 }
-                if guard.0.contains_key(&number) {
-                    value.zeroize();
+                if keys.contains_key(&number) {
                     return Err(serde::de::Error::custom("duplicate skipped message number"));
                 }
-                guard.0.insert(number, *value);
+                keys.insert(number, value);
             }
-            Ok(core::mem::take(&mut guard.0))
+            Ok(keys)
         }
     }
     deserializer.deserialize_map(UniqueKeysVisitor)
 }
 
-/// The message keys skipped in one of the peer's chains.
-#[cfg_attr(test, derive(Debug, Clone, PartialEq))]
+/// The message keys skipped in one of the peer's receiving epochs.
+#[cfg_attr(test, derive(PartialEq, Eq))]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
 pub(super) struct SkippedChain {
+    epoch_id: EpochId,
     header_key: HeaderKey,
     /// By message number, so the oldest comes first.
     #[cfg_attr(
         feature = "serde",
         serde(deserialize_with = "deserialize_unique_message_keys")
     )]
-    keys: BTreeMap<u64, MessageKey>,
-    /// Number of the peer's chains received after this one.
+    keys: BTreeMap<u32, MessageKey>,
+    /// Number of peer epochs received after this one.
     age: u32,
-    /// Message numbers evicted from this chain before they arrived.
-    #[cfg_attr(feature = "serde", serde(default))]
+    /// Message numbers evicted from this epoch before they arrived.
     evicted: EvictedSet,
+}
+
+#[cfg(test)]
+impl core::fmt::Debug for SkippedChain {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SkippedChain")
+            .field("epoch_id", &self.epoch_id)
+            .field("keys", &self.keys.len())
+            .field("age", &self.age)
+            .field("evicted", &self.evicted)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Zeroize for SkippedChain {
     fn zeroize(&mut self) {
+        self.epoch_id.zeroize();
         self.header_key.zeroize();
         for key in self.keys.values_mut() {
             key.zeroize();
@@ -341,39 +356,38 @@ impl Drop for SkippedChain {
 impl ZeroizeOnDrop for SkippedChain {}
 
 impl SkippedChain {
-    /// No keys yet, in the peer's current chain, whose header key is `header_key`.
-    pub(super) fn new(header_key: Zeroizing<HeaderKey>) -> Self {
+    /// Build a skipped chain entry from a [`SkippedChainKeys`] batch produced by `ratchetx2`.
+    pub(super) fn from_batch(batch: SkippedChainKeys) -> Self {
+        let (epoch_id, header_key, keys) = batch.into_parts();
         Self {
-            header_key: *header_key,
-            keys: BTreeMap::new(),
+            epoch_id,
+            header_key,
+            keys: keys.into_iter().collect(),
             age: 0,
             evicted: EvictedSet::default(),
         }
     }
 
-    pub(super) fn insert(&mut self, message_number: u64, message_key: Zeroizing<MessageKey>) {
-        if let Some(existing) = self.keys.get_mut(&message_number) {
-            existing.zeroize();
-        }
-        self.keys.insert(message_number, *message_key);
+    pub(super) fn epoch_id(&self) -> EpochId {
+        self.epoch_id
+    }
+
+    pub(super) fn header_key(&self) -> &HeaderKey {
+        &self.header_key
     }
 }
 
-/// The skipped message keys of the peer's last [`MAX_SKIPPED_CHAINS`] chains, at most
-/// [`SKIP_MAX`] of them: the keys of lost messages neither stay forever nor take the room of later
-/// ones.
-///
-/// It keeps no count of its keys besides the chains, so a state restored with prost or serde,
-/// however corrupt, cannot disagree with itself.
+/// The skipped message keys of the peer's last [`MAX_SKIPPED_CHAINS`] epochs, at most
+/// [`MAX_SKIP`] total keys, indexed by `(epoch_id, message_number)`.
 #[derive(Default)]
-#[cfg_attr(test, derive(Debug, Clone, PartialEq))]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 #[cfg_attr(
     feature = "serde",
     derive(serde::Serialize, serde::Deserialize),
     serde(try_from = "SkippedKeysUnchecked")
 )]
 pub(super) struct SkippedKeys {
-    /// The chains with keys left, oldest first.
+    /// The epochs with skipped keys left, oldest first.
     chains: VecDeque<SkippedChain>,
 }
 
@@ -395,62 +409,64 @@ impl Drop for SkippedKeys {
 impl ZeroizeOnDrop for SkippedKeys {}
 
 impl SkippedKeys {
-    /// Number of keys kept, over at most a few chains.
-    pub(super) fn len(&self) -> u64 {
+    /// Number of skipped message keys kept across all retained epochs.
+    pub(super) fn len(&self) -> u32 {
         self.chains
             .iter()
-            .map(|chain| chain.keys.len() as u64)
+            .map(|chain| chain.keys.len() as u32)
             .sum()
     }
 
-    /// The header keys of the chains with keys left.
-    pub(super) fn header_keys(&self) -> impl Iterator<Item = &HeaderKey> + '_ {
-        self.chains.iter().map(|chain| &chain.header_key)
+    /// Iterate over retained skipped epoch chains, oldest first.
+    pub(super) fn chains(&self) -> impl Iterator<Item = &SkippedChain> + '_ {
+        self.chains.iter()
     }
 
-    /// The key of message `message_number` in the chain of `header_key`, if it was skipped.
-    pub(super) fn get(
-        &self,
-        header_key: &HeaderKey,
-        message_number: u64,
-    ) -> Option<Zeroizing<MessageKey>> {
+    /// Number of retained skipped epoch chains.
+    #[cfg(test)]
+    pub(super) fn chain_count(&self) -> usize {
+        self.chains.len()
+    }
+
+    /// Look up the skipped message key for `(epoch_id, message_number)`.
+    pub(super) fn get(&self, epoch_id: &EpochId, message_number: u32) -> Option<&MessageKey> {
         let chain = self
             .chains
             .iter()
-            .find(|chain| bool::from(chain.header_key.ct_eq(header_key)))?;
-        chain.keys.get(&message_number).copied().map(Zeroizing::new)
+            .find(|chain| bool::from(chain.epoch_id.ct_eq(epoch_id)))?;
+        chain.keys.get(&message_number)
     }
 
-    /// Whether `message_number` in the skipped chain of `header_key` was previously evicted.
-    pub(super) fn is_evicted(&self, header_key: &HeaderKey, message_number: u64) -> bool {
+    /// Whether `(epoch_id, message_number)` was previously evicted.
+    pub(super) fn is_evicted(&self, epoch_id: &EpochId, message_number: u32) -> bool {
         self.chains
             .iter()
-            .find(|chain| bool::from(chain.header_key.ct_eq(header_key)))
+            .find(|chain| bool::from(chain.epoch_id.ct_eq(epoch_id)))
             .is_some_and(|chain| chain.evicted.contains(message_number))
     }
 
-    /// Merge evicted message numbers from the current receiving chain onto its [`SkippedChain`]
-    /// before moving to the next chain.
-    pub(super) fn attach_evicted(&mut self, header_key: &HeaderKey, evicted: &EvictedSet) {
+    /// Merge evicted message numbers from the current receiving epoch onto its [`SkippedChain`]
+    /// before moving to the next epoch.
+    pub(super) fn attach_evicted(&mut self, epoch_id: &EpochId, evicted: &EvictedSet) {
         if evicted.is_empty() {
             return;
         }
         if let Some(chain) = self
             .chains
             .iter_mut()
-            .find(|chain| bool::from(chain.header_key.ct_eq(header_key)))
+            .find(|chain| bool::from(chain.epoch_id.ct_eq(epoch_id)))
         {
             chain.evicted.merge_from(evicted);
         }
     }
 
-    /// Forget and zeroize the key of message `message_number` in the chain of `header_key`, once
-    /// used. A chain with no keys left goes too, so its header key is no longer tried.
-    pub(super) fn remove(&mut self, header_key: &HeaderKey, message_number: u64) {
+    /// Forget and zeroize the skipped key for `(epoch_id, message_number)` once consumed.
+    /// Drops and zeroizes the epoch entry once no skipped keys remain in it.
+    pub(super) fn remove(&mut self, epoch_id: &EpochId, message_number: u32) {
         let Some(index) = self
             .chains
             .iter()
-            .position(|chain| bool::from(chain.header_key.ct_eq(header_key)))
+            .position(|chain| bool::from(chain.epoch_id.ct_eq(epoch_id)))
         else {
             return;
         };
@@ -459,12 +475,13 @@ impl SkippedKeys {
         }
         self.chains[index].keys.remove(&message_number);
         if self.chains[index].keys.is_empty() {
-            // Removing drops the SkippedChain, whose Drop impl zeroizes header_key.
+            // Removing drops the SkippedChain, whose Drop impl zeroizes header_key & epoch_id.
             self.chains.remove(index);
         }
     }
 
-    /// The peer has moved on to its next chain: forget and zeroize the chains that are now too old.
+    /// The peer moved to its next epoch: age retained chains and drop/zeroize chains beyond
+    /// [`MAX_SKIPPED_CHAINS`].
     pub(super) fn next_chain(&mut self) {
         for chain in &mut self.chains {
             chain.age = chain.age.saturating_add(1);
@@ -472,31 +489,25 @@ impl SkippedKeys {
         while let Some(oldest) = self.chains.front()
             && oldest.age >= MAX_SKIPPED_CHAINS_U32
         {
-            // Dropping the popped SkippedChain zeroizes its header_key and all message keys.
             self.chains.pop_front();
         }
     }
 
-    /// Keep keys skipped in the peer's chains, then drop and zeroize the oldest keys beyond
-    /// [`SKIP_MAX`], invoking `on_evict(header_key, message_number)` for each evicted key.
+    /// Keep keys skipped in the peer's epochs, then drop and zeroize the oldest keys beyond
+    /// [`MAX_SKIP`], invoking `on_evict(epoch_id, message_number)` for each evicted key.
     pub(super) fn extend_with_evictions<T: IntoIterator<Item = SkippedChain>>(
         &mut self,
         chains: T,
-        mut on_evict: impl FnMut(&HeaderKey, u64),
+        mut on_evict: impl FnMut(EpochId, u32),
     ) {
         for mut chain in chains {
             match self
                 .chains
                 .iter_mut()
-                .find(|kept| bool::from(kept.header_key.ct_eq(&chain.header_key)))
+                .find(|kept| bool::from(kept.epoch_id.ct_eq(&chain.epoch_id)))
             {
                 Some(kept) => {
-                    for (&num, &key) in &chain.keys {
-                        if let Some(existing) = kept.keys.get_mut(&num) {
-                            existing.zeroize();
-                        }
-                        kept.keys.insert(num, key);
-                    }
+                    kept.keys.append(&mut chain.keys);
                     kept.evicted.merge_from(&chain.evicted);
                     chain.zeroize();
                 }
@@ -507,7 +518,7 @@ impl SkippedKeys {
             }
         }
         let mut len = self.len();
-        while len > SKIP_MAX
+        while len > MAX_SKIP
             && let Some(oldest) = self.chains.front_mut()
         {
             if let Some(mut entry) = oldest.keys.first_entry() {
@@ -515,8 +526,8 @@ impl SkippedKeys {
                 entry.get_mut().zeroize();
                 entry.remove();
                 oldest.evicted.insert(message_number);
-                let hk = Zeroizing::new(oldest.header_key);
-                on_evict(&hk, message_number);
+                let epoch = oldest.epoch_id;
+                on_evict(epoch, message_number);
                 len -= 1;
             }
             if oldest.keys.is_empty() {
@@ -524,6 +535,7 @@ impl SkippedKeys {
             }
         }
     }
+
     #[cfg(any(feature = "serde", feature = "prost"))]
     pub(super) fn is_empty(&self) -> bool {
         self.chains.is_empty()
@@ -532,45 +544,57 @@ impl SkippedKeys {
     #[cfg(any(feature = "serde", feature = "prost"))]
     pub(super) fn validate(
         &self,
-        current_receiver: Option<(&HeaderKey, u64)>,
+        current_receiver: Option<(EpochId, &HeaderKey, u32)>,
         next_receiver: Option<&HeaderKey>,
     ) -> Result<()> {
         if self.chains.len() > MAX_SKIPPED_CHAINS {
             return Err(ErrorKind::MalformedState.into());
         }
-        let mut seen: Vec<&HeaderKey> = Vec::with_capacity(self.chains.len());
+        let mut seen_epochs: Vec<&EpochId> = Vec::with_capacity(self.chains.len());
+        let mut seen_hks: Vec<&HeaderKey> = Vec::with_capacity(self.chains.len());
         let mut previous_age = MAX_SKIPPED_CHAINS_U32;
-        let mut remaining = SKIP_MAX;
+        let mut remaining = MAX_SKIP;
         for chain in &self.chains {
-            let count = chain.keys.len() as u64;
+            let count = u32::try_from(chain.keys.len()).map_err(|_| ErrorKind::MalformedState)?;
             if count == 0
                 || count > remaining
                 || chain.age >= MAX_SKIPPED_CHAINS_U32
                 || chain.age >= previous_age
                 || next_receiver.is_some_and(|key| bool::from(key.ct_eq(&chain.header_key)))
-                || seen
+                || seen_epochs
+                    .iter()
+                    .any(|ep| bool::from(ep.ct_eq(&chain.epoch_id)))
+                || seen_hks
                     .iter()
                     .any(|key| bool::from(key.ct_eq(&chain.header_key)))
             {
                 return Err(ErrorKind::MalformedState.into());
             }
-            seen.push(&chain.header_key);
+            seen_epochs.push(&chain.epoch_id);
+            seen_hks.push(&chain.header_key);
             previous_age = chain.age;
             remaining -= count;
 
-            let bound = current_receiver
-                .filter(|(key, _)| bool::from(key.ct_eq(&chain.header_key)))
-                .map(|(_, next)| next);
-            if bound.is_some() {
-                if chain.age != 0 {
-                    return Err(ErrorKind::MalformedState.into());
+            let bound = if let Some((cur_epoch, cur_hk, cur_next)) = current_receiver {
+                if bool::from(chain.epoch_id.ct_eq(&cur_epoch)) {
+                    if chain.age != 0 || !bool::from(chain.header_key.ct_eq(cur_hk)) {
+                        return Err(ErrorKind::MalformedState.into());
+                    }
+                    Some(cur_next)
+                } else {
+                    if chain.age == 0 || bool::from(chain.header_key.ct_eq(cur_hk)) {
+                        return Err(ErrorKind::MalformedState.into());
+                    }
+                    None
                 }
-            } else if current_receiver.is_some() && chain.age == 0 {
-                return Err(ErrorKind::MalformedState.into());
-            }
-            let mut prev_number: Option<u64> = None;
+            } else {
+                None
+            };
+
+            let mut prev_number: Option<u32> = None;
             for &number in chain.keys.keys() {
-                if prev_number.is_some_and(|prev| number <= prev)
+                if number == u32::MAX
+                    || prev_number.is_some_and(|prev| number <= prev)
                     || bound.is_some_and(|next| number >= next)
                 {
                     return Err(ErrorKind::MalformedState.into());
@@ -583,85 +607,67 @@ impl SkippedKeys {
     }
 }
 
-// Before eviction tracking, each skipped chain had exactly three positional fields.
-#[cfg(feature = "serde")]
-#[derive(serde::Deserialize)]
-struct LegacySkippedChain(
-    HeaderKey,
-    #[serde(deserialize_with = "deserialize_unique_message_keys")] BTreeMap<u64, MessageKey>,
-    u32,
-);
-
-#[cfg(feature = "serde")]
-impl Drop for LegacySkippedChain {
-    fn drop(&mut self) {
-        self.0.zeroize();
-        for key in self.1.values_mut() {
-            key.zeroize();
-        }
+impl Extend<SkippedChain> for SkippedKeys {
+    fn extend<T: IntoIterator<Item = SkippedChain>>(&mut self, chains: T) {
+        self.extend_with_evictions(chains, |_, _| {});
     }
 }
 
 #[cfg(feature = "serde")]
 #[derive(serde::Deserialize)]
-pub(super) struct LegacySkippedKeys {
-    #[serde(deserialize_with = "deserialize_bounded_vecdeque::<_, _, MAX_SKIPPED_CHAINS>")]
-    chains: VecDeque<LegacySkippedChain>,
-}
-
-#[cfg(feature = "serde")]
-impl From<LegacySkippedKeys> for SkippedKeys {
-    fn from(mut old: LegacySkippedKeys) -> Self {
-        Self {
-            chains: old
-                .chains
-                .iter_mut()
-                .map(|chain| SkippedChain {
-                    header_key: chain.0,
-                    keys: core::mem::take(&mut chain.1),
-                    age: chain.2,
-                    evicted: EvictedSet::default(),
-                })
-                .collect(),
-        }
-    }
-}
-
-#[cfg(feature = "serde")]
-#[derive(serde::Deserialize)]
-#[serde(rename = "SkippedKeys")]
+#[serde(rename = "SkippedKeys", deny_unknown_fields)]
 struct SkippedKeysUnchecked {
     #[serde(deserialize_with = "deserialize_bounded_vecdeque::<_, _, MAX_SKIPPED_CHAINS>")]
     chains: VecDeque<SkippedChain>,
 }
 
 #[cfg(feature = "serde")]
+impl Zeroize for SkippedKeysUnchecked {
+    fn zeroize(&mut self) {
+        for chain in &mut self.chains {
+            chain.zeroize();
+        }
+        self.chains.clear();
+    }
+}
+
+#[cfg(feature = "serde")]
+impl Drop for SkippedKeysUnchecked {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+#[cfg(feature = "serde")]
 impl TryFrom<SkippedKeysUnchecked> for SkippedKeys {
     type Error = crate::error::Error;
 
-    fn try_from(raw: SkippedKeysUnchecked) -> Result<Self> {
-        let skipped = Self { chains: raw.chains };
+    fn try_from(mut raw: SkippedKeysUnchecked) -> Result<Self> {
+        let skipped = Self {
+            chains: core::mem::take(&mut raw.chains),
+        };
         skipped.validate(None, None)?;
         Ok(skipped)
     }
 }
 
-/// The keys as the party's protobuf state.
+/// Protobuf state conversion for skipped and evicted keys (`party.v3`).
 #[cfg(feature = "prost")]
 mod state {
     use std::collections::{BTreeMap, VecDeque};
 
-    use ratchetx2::key::KEY_LENGTH;
+    use ratchetx2::{EPOCH_ID_LENGTH, KEY_LENGTH};
+    use zeroize::Zeroize;
 
     use super::{EvictedSet, MAX_EVICTED_RANGES, SkippedChain, SkippedKeys};
     use crate::{
         error::{ErrorKind, Result},
-        party::{MAX_SKIPPED_CHAINS, SKIP_MAX},
+        party::{MAX_SKIP, MAX_SKIPPED_CHAINS},
         proto,
     };
 
     impl EvictedSet {
-        pub(in crate::party) fn to_proto(&self) -> (Vec<proto::EvictedRange>, u64) {
+        pub(in crate::party) fn to_proto(&self) -> (Vec<proto::EvictedRange>, u32) {
             let ranges = self
                 .ranges
                 .iter()
@@ -672,7 +678,7 @@ mod state {
 
         pub(in crate::party) fn from_proto(
             ranges: &[proto::EvictedRange],
-            collapsed_below: u64,
+            collapsed_below: u32,
         ) -> Result<Self> {
             if ranges.len() > MAX_EVICTED_RANGES {
                 return Err(ErrorKind::MalformedState.into());
@@ -694,16 +700,17 @@ mod state {
                 .map(|chain| {
                     let (evicted, evicted_below) = chain.evicted.to_proto();
                     proto::SkippedChain {
-                        header_key: chain.header_key.to_vec(),
+                        epoch_id: chain.epoch_id.to_vec(),
+                        header_key: chain.header_key.as_bytes().to_vec(),
                         message_keys: chain
                             .keys
                             .iter()
-                            .map(|(message_number, message_key)| proto::MessageKey {
-                                message_number: *message_number,
-                                key: message_key.to_vec(),
+                            .map(|(&message_number, message_key)| proto::MessageKey {
+                                message_number,
+                                key: message_key.as_bytes().to_vec(),
                             })
                             .collect(),
-                        age: u64::from(chain.age),
+                        age: chain.age,
                         evicted,
                         evicted_below,
                     }
@@ -711,22 +718,23 @@ mod state {
                 .collect()
         }
 
-        /// The keys of `chains`, from [`to_proto`](Self::to_proto), enforcing
-        /// [`MAX_SKIPPED_CHAINS`] and [`SKIP_MAX`] before allocating key maps.
+        /// Decode from protobuf, enforcing [`MAX_SKIPPED_CHAINS`] and [`MAX_SKIP`] before
+        /// allocating key maps.
         pub(in crate::party) fn from_proto(chains: &[proto::SkippedChain]) -> Result<Self> {
             if chains.len() > MAX_SKIPPED_CHAINS {
                 return Err(ErrorKind::MalformedState.into());
             }
-            // Enforce total key budget before allocating any BTreeMaps.
-            let mut total_keys: u64 = 0;
+            let mut total_keys: u32 = 0;
             for chain in chains {
                 if chain.message_keys.is_empty() {
                     return Err(ErrorKind::MalformedState.into());
                 }
+                let chain_len = u32::try_from(chain.message_keys.len())
+                    .map_err(|_| ErrorKind::MalformedState)?;
                 total_keys = total_keys
-                    .checked_add(chain.message_keys.len() as u64)
+                    .checked_add(chain_len)
                     .ok_or(ErrorKind::MalformedState)?;
-                if total_keys > SKIP_MAX {
+                if total_keys > MAX_SKIP {
                     return Err(ErrorKind::MalformedState.into());
                 }
             }
@@ -736,18 +744,22 @@ mod state {
             };
             for chain in chains {
                 let mut decoded_chain = SkippedChain {
-                    header_key: key(&chain.header_key)?,
+                    epoch_id: fixed::<EPOCH_ID_LENGTH>(&chain.epoch_id)?,
+                    header_key: fixed::<KEY_LENGTH>(&chain.header_key)?.into(),
                     keys: BTreeMap::new(),
-                    age: u32::try_from(chain.age).map_err(|_| ErrorKind::MalformedState)?,
+                    age: chain.age,
                     evicted: EvictedSet::from_proto(&chain.evicted, chain.evicted_below)?,
                 };
                 for message_key in &chain.message_keys {
-                    let next_key = zeroize::Zeroizing::new(key(&message_key.key)?);
+                    if message_key.message_number == u32::MAX {
+                        return Err(ErrorKind::MalformedState.into());
+                    }
+                    let next_key = fixed::<KEY_LENGTH>(&message_key.key)?.into();
                     if let Some(mut duplicate) = decoded_chain
                         .keys
-                        .insert(message_key.message_number, *next_key)
+                        .insert(message_key.message_number, next_key)
                     {
-                        zeroize::Zeroize::zeroize(&mut duplicate);
+                        duplicate.zeroize();
                         return Err(ErrorKind::MalformedState.into());
                     }
                 }
@@ -758,146 +770,9 @@ mod state {
         }
     }
 
-    /// A key field, which must be [`KEY_LENGTH`] bytes.
-    fn key(bytes: &[u8]) -> Result<[u8; KEY_LENGTH]> {
+    fn fixed<const N: usize>(bytes: &[u8]) -> Result<[u8; N]> {
         bytes
             .try_into()
             .map_err(|_| ErrorKind::MalformedState.into())
-    }
-}
-
-impl Extend<SkippedChain> for SkippedKeys {
-    /// Keep keys skipped in the peer's current chain, then drop the oldest keys beyond
-    /// [`SKIP_MAX`].
-    fn extend<T: IntoIterator<Item = SkippedChain>>(&mut self, chains: T) {
-        self.extend_with_evictions(chains, |_, _| {});
-    }
-}
-
-#[cfg(test)]
-mod test {
-    use std::ops::Range;
-
-    use super::*;
-
-    /// Keys for `message_numbers` in the chain of header key `[header_key; 32]`.
-    fn chain(header_key: u8, message_numbers: Range<u64>) -> SkippedChain {
-        let mut chain = SkippedChain::new(Zeroizing::new([header_key; 32]));
-        for message_number in message_numbers {
-            chain.insert(message_number, Zeroizing::new([message_number as u8; 32]));
-        }
-        chain
-    }
-
-    #[test]
-    fn len_follows_every_change() {
-        let mut skipped = SkippedKeys::default();
-        skipped.extend([chain(1, 0..3)]);
-        skipped.extend([chain(1, 5..7), chain(2, 0..0)]);
-        assert_eq!(skipped.len(), 5);
-        // A key kept already is not counted twice.
-        skipped.extend([chain(1, 2..3)]);
-        assert_eq!(skipped.len(), 5);
-        assert_eq!(skipped.get(&[1; 32], 5).as_deref(), Some(&[5; 32]));
-        assert_eq!(skipped.get(&[1; 32], 3), None);
-        assert_eq!(skipped.get(&[2; 32], 0), None);
-        // An empty chain is not kept.
-        assert_eq!(
-            skipped.header_keys().copied().collect::<Vec<_>>(),
-            [[1; 32]]
-        );
-
-        skipped.remove(&[1; 32], 5);
-        skipped.remove(&[1; 32], 5);
-        skipped.remove(&[2; 32], 0);
-        assert_eq!(skipped.len(), 4);
-        assert_eq!(skipped.get(&[1; 32], 5), None);
-
-        for message_number in [0, 1, 2, 6] {
-            skipped.remove(&[1; 32], message_number);
-        }
-        assert_eq!(skipped.len(), 0);
-        // Its last key used, the chain goes.
-        assert_eq!(skipped.header_keys().count(), 0);
-    }
-
-    #[test]
-    fn evicted_set_coalesces_and_bounds() {
-        let mut set = EvictedSet::default();
-        for i in 0..500 {
-            set.insert(i);
-        }
-        assert_eq!(set.ranges, vec![(0, 499)]);
-        assert!(set.contains(0));
-        assert!(set.contains(499));
-        assert!(!set.contains(500));
-
-        // Exceeding MAX_EVICTED_RANGES collapses oldest ranges into collapsed_below safely.
-        let mut disjoint = EvictedSet::default();
-        for i in 0..(MAX_EVICTED_RANGES as u64 + 10) {
-            disjoint.insert(i * 2);
-        }
-        assert_eq!(disjoint.ranges.len(), MAX_EVICTED_RANGES);
-        assert!(disjoint.collapsed_below > 0);
-        assert!(disjoint.contains(0));
-        assert!(disjoint.contains((MAX_EVICTED_RANGES as u64 + 9) * 2));
-        disjoint.validate(None).unwrap();
-    }
-
-    #[cfg(any(feature = "serde", feature = "prost"))]
-    #[test]
-    fn validate_rejects_duplicate_ages_and_non_current_age_zero() {
-        // Duplicate ages must be rejected so `next_chain` + `extend` cannot exceed MAX_SKIPPED_CHAINS.
-        let mut dup_a = chain(1, 0..1);
-        dup_a.age = 1;
-        let mut dup_b = chain(2, 0..1);
-        dup_b.age = 1;
-        let dup_skipped = SkippedKeys {
-            chains: VecDeque::from([dup_a, dup_b]),
-        };
-        assert_eq!(
-            dup_skipped.validate(None, None).unwrap_err().kind(),
-            ErrorKind::MalformedState
-        );
-
-        // Non-current chain with age == 0 must be rejected when current_receiver is present.
-        let current = [9u8; 32];
-        let next = [8u8; 32];
-        let mut non_current = chain(3, 0..1);
-        non_current.age = 0;
-        let non_current_skipped = SkippedKeys {
-            chains: VecDeque::from([non_current]),
-        };
-        assert_eq!(
-            non_current_skipped
-                .validate(Some((&current, 2)), Some(&next))
-                .unwrap_err()
-                .kind(),
-            ErrorKind::MalformedState
-        );
-
-        // Skipped chain colliding with next_header_key_receiver must be rejected.
-        let mut collides_next = chain(8, 0..1);
-        collides_next.age = 1;
-        let colliding = SkippedKeys {
-            chains: VecDeque::from([collides_next]),
-        };
-        assert_eq!(
-            colliding
-                .validate(Some((&current, 2)), Some(&next))
-                .unwrap_err()
-                .kind(),
-            ErrorKind::MalformedState
-        );
-
-        // Strictly decreasing ages with current receiver at age == 0 succeed.
-        let mut older = chain(4, 0..1);
-        older.age = 1;
-        let mut cur_chain = chain(9, 0..1);
-        cur_chain.age = 0;
-        let valid = SkippedKeys {
-            chains: VecDeque::from([older, cur_chain]),
-        };
-        valid.validate(Some((&current, 2)), Some(&next)).unwrap();
     }
 }

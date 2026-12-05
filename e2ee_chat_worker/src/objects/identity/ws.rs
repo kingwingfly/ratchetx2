@@ -1,36 +1,46 @@
-//! Pre-authenticated notification WebSockets, 16-byte nonce replay protection, and hibernation.
+//! Pure-PQC v3 (`notify.v3`) WebSocket notifications: DO-internal `HMAC-SHA512` authentication
+//! against private `(notify_key, notify_key_gen)`, `ws_replay` nonce protection (256-entry cap
+//! without evicting live entries), hibernation tagged with `notify_key_gen`, and immediate
+//! old-generation socket eviction on `PublishV3`.
 
+use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
+use pq_identity::AccountId;
 use prost::Message as _;
-use protocol::{MAX_CLOCK_SKEW, notify::Notification};
+use protocol::{
+    ErrorKind as ProtocolErrorKind, MAX_CLOCK_SKEW,
+    limits::NOTIFICATIONS_MAX_DECODED_BYTES,
+    notify_v3::{Notification, SUBSCRIBE_NONCE_LENGTH, SubscribeRequest},
+};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use storage::MAX_SAFE_INTEGER;
+use storage::{
+    Error as StorageError, ErrorKind as StorageErrorKind, MAX_SAFE_INTEGER, NotifyAuthRecord,
+    Result as StorageResult, WS_REPLAY_CAPACITY, WsNonceOutcome, WsReplayKey,
+};
 use wasm_bindgen::{JsCast, JsValue, prelude::wasm_bindgen};
 use worker::{
     Date, Headers, Request, Response, Result, WebSocket, WebSocketIncomingMessage, WebSocketPair,
     js_sys,
 };
 
-use super::{
-    AlarmUpdate, IdentityStore, IdentityV2, rows::CountRow, schema::SCHEMA_SEEN_SUBSCRIBES,
-};
+use super::{AlarmUpdate, IdentityStore, IdentityV3, rows::*, sql_err};
 use crate::objects::sql::{SqlExec, params};
 
-/// Selected WebSocket subprotocol echoed on `101 Switching Protocols`.
-pub const WS_SUBPROTOCOL_V2: &str = "e2ee-notify.v2";
-/// Internal header set to `"1"` when deployment password auth is satisfied (either `PASSWORD`
-/// is not configured, or the request carried a valid sign-in cookie).
+/// Preferred negotiated WebSocket subprotocol echoed on `101 Switching Protocols`.
+pub const WS_SUBPROTOCOL_V3: &str = "e2ee-notify.v3";
+/// Alternate clean negotiated WebSocket subprotocol accepted and echoed on `101`.
+pub const WS_SUBPROTOCOL_V3_ALT: &str = "notify.v3";
+/// Internal header set to `"1"` when deployment password auth is satisfied.
 pub const HEADER_DEPLOYMENT_AUTH: &str = "x-e2ee-deployment-auth";
-/// Internal header carrying the Worker-verified hex-encoded identity key (32 bytes).
-pub const HEADER_VERIFIED_IDENTITY: &str = "x-e2ee-verified-identity";
-/// Internal header carrying the Worker-verified canonical relay audience.
-pub const HEADER_VERIFIED_AUDIENCE: &str = "x-e2ee-verified-audience";
-/// Internal header carrying the Worker-verified subscription timestamp (ms since Unix epoch).
-pub const HEADER_VERIFIED_TS: &str = "x-e2ee-verified-ts";
-/// Internal header carrying the Worker-verified hex-encoded 16-byte subscription nonce.
-pub const HEADER_VERIFIED_NONCE: &str = "x-e2ee-verified-nonce";
+/// Internal header carrying the hex-encoded 32-byte `AccountId` routed to this DO.
+pub const HEADER_EXPECTED_ACCOUNT: &str = "x-e2ee-expected-account";
+/// Internal header carrying the normalized relay audience verified at edge.
+pub const HEADER_EXPECTED_AUDIENCE: &str = "x-e2ee-expected-audience";
+/// Internal header carrying the clean negotiated subprotocol (`e2ee-notify.v3` or `notify.v3`).
+pub const HEADER_WS_SUBPROTOCOL: &str = "x-e2ee-ws-subprotocol";
+/// Internal header carrying unpadded base64url-encoded `notify.v3.SubscribeRequest` bytes.
+pub const HEADER_WS_SUBSCRIBE_B64: &str = "x-e2ee-ws-subscribe";
 /// Internal header carrying the sign-in cookie's expiry timestamp (ms since Unix epoch) so
-/// hibernated WebSockets are closed once the session expires.
+/// hibernated WebSockets close once the session expires.
 pub const HEADER_SESSION_EXPIRES: &str = "x-e2ee-session-expires";
 
 /// What a client sends to keep its WebSocket open, and the answer, given without waking the
@@ -39,10 +49,8 @@ pub(super) const PING: &str = "ping";
 pub(super) const PONG: &str = "pong";
 /// How long, in milliseconds, a socket may go without a ping: its client pings every minute.
 const STALE: f64 = 3.0 * 60_000.0;
-/// Maximum concurrent authenticated WebSocket connections per IdentityV2 DO.
+/// Maximum concurrent authenticated WebSocket connections per `IdentityV3` DO.
 const MAX_WEBSOCKETS: usize = 16;
-/// Maximum unexpired subscription replay entries stored by one identity.
-const MAX_SEEN_SUBSCRIBES: usize = 256;
 
 #[wasm_bindgen]
 extern "C" {
@@ -54,13 +62,6 @@ extern "C" {
         this: &AutoResponseState,
         ws: &worker::web_sys::WebSocket,
     ) -> std::result::Result<Option<js_sys::Date>, JsValue>;
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum SubscribeRecordOutcome {
-    Fresh,
-    Replayed,
-    CapacityExceeded,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -79,39 +80,21 @@ fn reject(socket: &WebSocket, close: WsClose) {
     let _ = socket.close(Some(close.code), Some(close.reason));
 }
 
-/// Computes the replay-protection key over `identity || audience || timestamp || nonce` rather
-/// than raw signature bytes, preventing signature malleability replays while allowing distinct
-/// same-millisecond reconnects carrying fresh 128-bit nonces.
-pub(super) fn subscribe_replay_key(
-    identity: &[u8; 32],
-    audience: &str,
-    timestamp: u64,
-    nonce: &[u8; 16],
-) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(b"notify.v2/replay\0");
-    hasher.update(identity);
-    hasher.update((audience.len() as u32).to_be_bytes());
-    hasher.update(audience.as_bytes());
-    hasher.update(timestamp.to_be_bytes());
-    hasher.update(nonce);
-    crate::hex(&hasher.finalize())
-}
-
-/// Last millisecond at which a subscription signed at `timestamp` can still verify.
-fn subscribe_replay_expiry(timestamp: u64) -> u64 {
-    timestamp
-        .saturating_add(MAX_CLOCK_SKEW)
-        .min(MAX_SAFE_INTEGER)
+/// Last millisecond at which a subscription with `timestamp` and `skew_ms` stays live in
+/// `ws_replay`.
+pub(super) fn ws_replay_expiry(timestamp: u64, skew_ms: u64) -> u64 {
+    timestamp.saturating_add(skew_ms).min(MAX_SAFE_INTEGER)
 }
 
 /// Per-WebSocket attachment stored via hibernation API (all accepted sockets are already
-/// authenticated before `101 Switching Protocols`).
+/// authenticated via `HMAC-SHA512` before `101 Switching Protocols` and tagged with their
+/// `notify_key_gen`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct WsAttachment {
     opened_at: f64,
     #[serde(default)]
     session_expires: Option<u64>,
+    notify_key_gen: u64,
 }
 
 impl WsAttachment {
@@ -127,78 +110,148 @@ impl WsAttachment {
         }
     }
 
+    fn is_old_notify_gen(&self, current_gen: u64) -> bool {
+        self.notify_key_gen < current_gen
+    }
+
     fn next_deadline(&self) -> Option<u64> {
         self.session_expires.map(|exp| exp.saturating_add(1))
     }
 }
 
-fn check_subscribe_capacity<S: SqlExec>(
+fn check_ws_replay_state<S: SqlExec>(
     sql: &S,
-    replay_key: &str,
-) -> Result<SubscribeRecordOutcome> {
+    replay_key: &WsReplayKey,
+) -> worker::Result<WsNonceOutcome> {
     let existing: CountRow = sql.query_one(
-        "SELECT count(*) AS count FROM seen_subscribes WHERE sig_hash = ?",
-        params![replay_key]?,
+        "SELECT count(*) AS count FROM ws_replay WHERE replay_key = ?",
+        params![replay_key.as_slice()]?,
     )?;
     if existing.count > 0 {
-        return Ok(SubscribeRecordOutcome::Replayed);
+        return Ok(WsNonceOutcome::Replayed);
     }
-    let total: CountRow = sql.query_one("SELECT count(*) AS count FROM seen_subscribes", vec![])?;
-    if total.count >= MAX_SEEN_SUBSCRIBES as u64 {
-        return Ok(SubscribeRecordOutcome::CapacityExceeded);
+    let total: CountRow = sql.query_one("SELECT count(*) AS count FROM ws_replay", vec![])?;
+    if total.count >= WS_REPLAY_CAPACITY as u64 {
+        return Ok(WsNonceOutcome::CapacityExceeded);
     }
-    Ok(SubscribeRecordOutcome::Fresh)
+    Ok(WsNonceOutcome::Accepted)
 }
 
 impl<S: SqlExec> IdentityStore<'_, S> {
-    /// Removes expired replay keys (`expires_at < now_ms`).
-    pub(super) fn prune_seen_subscribes(&self, now_ms: u64) -> Result<()> {
+    /// Looks up the account's private `(notify_key, notify_key_gen)` without allocating SQLite
+    /// tables for unknown accounts.
+    pub(super) fn get_notify_auth(&self) -> StorageResult<Option<NotifyAuthRecord>> {
+        if !self.has_tables().map_err(sql_err)? {
+            return Ok(None);
+        }
+        let Some(row) = self
+            .sql
+            .query_opt::<NotifyAuthRow>(
+                "SELECT notify_key, notify_key_gen FROM identity_cert WHERE only = 0",
+                vec![],
+            )
+            .map_err(sql_err)?
+        else {
+            return Ok(None);
+        };
+        NotifyAuthRecord::try_from(row)
+            .map(Some)
+            .map_err(|e| StorageError::new(StorageErrorKind::Corrupt, e.to_string()))
+    }
+
+    /// Removes strictly expired replay keys (`expires_at < now_ms`).
+    pub(super) fn prune_ws_replay(&self, now_ms: u64) -> worker::Result<()> {
         self.sql.exec(
-            "DELETE FROM seen_subscribes WHERE expires_at < ?",
+            "DELETE FROM ws_replay WHERE expires_at < ?",
             params![now_ms]?,
         )
     }
 
-    /// Initializes `seen_subscribes`, prunes expired entries, and checks replay & capacity before
-    /// the DO arms the expiry alarm.
-    pub(super) fn precheck_subscribe_replay(
+    /// Prunes expired `ws_replay` entries and checks replay & capacity BEFORE arming the DO alarm.
+    pub(super) fn precheck_ws_replay(
         &self,
-        replay_key: &str,
+        replay_key: &WsReplayKey,
+        timestamp: u64,
+        skew_ms: u64,
         now_ms: u64,
-    ) -> Result<SubscribeRecordOutcome> {
-        let precheck = self.sql.transaction_sync(|sql| {
-            sql.exec_batch(SCHEMA_SEEN_SUBSCRIBES)?;
-            sql.exec(
-                "DELETE FROM seen_subscribes WHERE expires_at < ?",
-                params![now_ms]?,
-            )?;
-            check_subscribe_capacity(sql, replay_key)
-        })?;
-        self.cache.seen_subscribes_ready.set(true);
-        Ok(precheck)
+    ) -> StorageResult<WsNonceOutcome> {
+        if timestamp == 0
+            || timestamp > MAX_SAFE_INTEGER
+            || skew_ms > MAX_SAFE_INTEGER
+            || now_ms == 0
+            || now_ms > MAX_SAFE_INTEGER
+        {
+            return Err(StorageErrorKind::InvalidArgument.into());
+        }
+        if !self.has_tables().map_err(sql_err)? {
+            return Ok(WsNonceOutcome::UnknownAccount);
+        }
+        self.sql
+            .transaction_sync_result(|sql| -> worker::Result<StorageResult<WsNonceOutcome>> {
+                if !Self::has_identity_cert_sql(sql)? {
+                    return Ok(Ok(WsNonceOutcome::UnknownAccount));
+                }
+                if now_ms.abs_diff(timestamp) > skew_ms {
+                    return Ok(Err(StorageErrorKind::StaleTimestamp.into()));
+                }
+                sql.exec(
+                    "DELETE FROM ws_replay WHERE expires_at < ?",
+                    params![now_ms]?,
+                )?;
+                Ok(Ok(check_ws_replay_state(sql, replay_key)?))
+            })
+            .map_err(sql_err)?
     }
 
-    /// Re-verifies replay & capacity and records `(replay_key, expires_at)` atomically.
-    pub(super) fn commit_subscribe_replay(
+    /// Atomically validates timestamp skew, prunes expired entries (`expires_at < now_ms`), checks
+    /// replay & 256-entry capacity (without evicting live entries), and records `(replay_key,
+    /// min(timestamp + skew_ms, MAX_SAFE_INTEGER))`.
+    pub(super) fn check_and_record_ws_nonce(
         &self,
-        replay_key: &str,
-        expires_at: u64,
-    ) -> Result<SubscribeRecordOutcome> {
-        self.sql.transaction_sync(|sql| {
-            let outcome = check_subscribe_capacity(sql, replay_key)?;
-            if !matches!(outcome, SubscribeRecordOutcome::Fresh) {
-                return Ok(outcome);
-            }
-            sql.exec(
-                "INSERT INTO seen_subscribes (sig_hash, expires_at) VALUES (?, ?)",
-                params![replay_key, expires_at]?,
-            )?;
-            Ok(SubscribeRecordOutcome::Fresh)
-        })
+        replay_key: &WsReplayKey,
+        timestamp: u64,
+        skew_ms: u64,
+        now_ms: u64,
+    ) -> StorageResult<WsNonceOutcome> {
+        if timestamp == 0
+            || timestamp > MAX_SAFE_INTEGER
+            || skew_ms > MAX_SAFE_INTEGER
+            || now_ms == 0
+            || now_ms > MAX_SAFE_INTEGER
+        {
+            return Err(StorageErrorKind::InvalidArgument.into());
+        }
+        if !self.has_tables().map_err(sql_err)? {
+            return Ok(WsNonceOutcome::UnknownAccount);
+        }
+        self.sql
+            .transaction_sync_result(|sql| -> worker::Result<StorageResult<WsNonceOutcome>> {
+                if !Self::has_identity_cert_sql(sql)? {
+                    return Ok(Ok(WsNonceOutcome::UnknownAccount));
+                }
+                if now_ms.abs_diff(timestamp) > skew_ms {
+                    return Ok(Err(StorageErrorKind::StaleTimestamp.into()));
+                }
+                sql.exec(
+                    "DELETE FROM ws_replay WHERE expires_at < ?",
+                    params![now_ms]?,
+                )?;
+                let state = check_ws_replay_state(sql, replay_key)?;
+                if state != WsNonceOutcome::Accepted {
+                    return Ok(Ok(state));
+                }
+                let expires_at = ws_replay_expiry(timestamp, skew_ms);
+                sql.exec(
+                    "INSERT INTO ws_replay (replay_key, expires_at) VALUES (?, ?)",
+                    params![replay_key.as_slice(), expires_at]?,
+                )?;
+                Ok(Ok(WsNonceOutcome::Accepted))
+            })
+            .map_err(sql_err)?
     }
 }
 
-impl IdentityV2 {
+impl IdentityV3 {
     /// Iterates live, unexpired sockets while closing any socket that is missing state or past its
     /// sign-in cookie expiry.
     fn sockets(&self, now_ms: u64) -> impl Iterator<Item = (WebSocket, WsAttachment)> {
@@ -216,6 +269,24 @@ impl IdentityV2 {
                 }
                 Some((socket, att))
             })
+    }
+
+    /// Immediately evicts and closes all hibernated WebSockets authenticated under an older
+    /// `notify_key_gen < new_notify_key_gen` when `PublishV3` rotates the private `notify_key`.
+    pub(super) fn evict_old_notify_gen(&self, new_notify_key_gen: u64) {
+        let rotated = Notification::notify_key_rotated(new_notify_key_gen).encode_to_vec();
+        for socket in self.state.get_websockets() {
+            match read_ws_attachment(&socket) {
+                Some(att) if !att.is_old_notify_gen(new_notify_key_gen) => {}
+                Some(_) => {
+                    let _ = socket.send_with_bytes(&rotated);
+                    reject(&socket, WsClose::new(1008, "notify key rotated"));
+                }
+                None => {
+                    reject(&socket, WsClose::new(1008, "missing state"));
+                }
+            }
+        }
     }
 
     /// Prunes cookie-expired sockets and stale sockets that stopped sending pings.
@@ -251,73 +322,50 @@ impl IdentityV2 {
             reject(&socket, close);
             return Ok(());
         }
-        // Auto-response answers `"ping"` without waking the DO; close any other frame so an
-        // authenticated client cannot repeatedly wake the Durable Object with junk frames.
         if !matches!(&message, WebSocketIncomingMessage::String(text) if text == PING) {
             reject(&socket, WsClose::new(1008, "unexpected message"));
         }
         Ok(())
     }
 
-    /// Keep the replay key through the last millisecond at which verification can succeed.
-    async fn record_subscribe_replay(
-        &self,
-        replay_key: &str,
-        timestamp: u64,
-        now_ms: u64,
-    ) -> Result<SubscribeRecordOutcome> {
-        let expires_at = subscribe_replay_expiry(timestamp);
-        let precheck =
-            self.with_store(|store| store.precheck_subscribe_replay(replay_key, now_ms))?;
-        if !matches!(precheck, SubscribeRecordOutcome::Fresh) {
-            return Ok(precheck);
-        }
-        // Arm the expiry alarm BEFORE inserting the row so a transient alarm error cannot leave
-        // an unexpiring `seen_subscribes` record behind.
-        self.update_alarm(AlarmUpdate::PullEarlier(expires_at.saturating_add(1)))
-            .await?;
-        self.with_store(|store| store.commit_subscribe_replay(replay_key, expires_at))
-    }
-
-    /// Accepts a pre-authenticated WebSocket upgrade after defense-in-depth header checks and
-    /// replay-key registration BEFORE `101 Switching Protocols`.
-    ///
-    /// Echoes **only** `Sec-WebSocket-Protocol: e2ee-notify.v2` (never the credential subprotocol).
+    /// Authenticates a v3 `/notifications` WebSocket upgrade **inside `IdentityV3` DO**:
+    /// - Rejects unknown `account_id` with `401` WITHOUT allocating SQLite schema.
+    /// - Verifies `HMAC-SHA512` MAC under stored private `notify_key` and `notify_key_gen`.
+    /// - Records `ws_replay` nonce (persisting through `timestamp + skew`, 256 cap without evicting
+    ///   live entries) and arms the expiry alarm BEFORE `101 Switching Protocols`.
+    /// - Tags the hibernated WebSocket with `notify_key_gen` (`gen:<n>` + `WsAttachment`) and
+    ///   echoes ONLY the clean selected subprotocol name (`e2ee-notify.v3` or `notify.v3`).
     pub(super) async fn accept_websocket(&self, request: &Request) -> Result<Response> {
         let now_ms = Date::now().as_millis();
         if request.headers().get(HEADER_DEPLOYMENT_AUTH)?.as_deref() != Some("1") {
             return Response::error("sign in to this server to use it", 403);
         }
-        let Some(id_hex) = request.headers().get(HEADER_VERIFIED_IDENTITY)? else {
-            return Response::error("unauthorized", 403);
+        let Some(expected_account_hex) = request.headers().get(HEADER_EXPECTED_ACCOUNT)? else {
+            return Response::error("unauthorized", 401);
         };
-        let Some(identity_key) = crate::decode_hex_fixed::<32>(&id_hex) else {
-            return Response::error("malformed identity", 400);
+        let Some(expected_account_bytes) = crate::decode_hex_fixed::<32>(&expected_account_hex)
+        else {
+            return Response::error("malformed account id", 400);
         };
-        let Some(verified_audience) = request.headers().get(HEADER_VERIFIED_AUDIENCE)? else {
-            return Response::error("unauthorized", 403);
+        let expected_account = AccountId::from_bytes(expected_account_bytes);
+
+        let Some(forwarded_audience) = request.headers().get(HEADER_EXPECTED_AUDIENCE)? else {
+            return Response::error("unauthorized", 401);
         };
-        let Ok(expected_audience) = crate::server_id(&self.env, request) else {
+        let Ok(expected_authority) = crate::server_id(&self.env, request) else {
             return Response::error("malformed subscription audience", 400);
         };
-        if verified_audience != expected_audience {
-            return Response::error("invalid subscription audience", 403);
+        if forwarded_audience != expected_authority.as_str() {
+            return Response::error("invalid subscription audience", 401);
         }
-        let Some(ts_raw) = request.headers().get(HEADER_VERIFIED_TS)? else {
-            return Response::error("unauthorized", 403);
+        let expected_aud = expected_authority;
+
+        let selected_protocol = match request.headers().get(HEADER_WS_SUBPROTOCOL)?.as_deref() {
+            Some(WS_SUBPROTOCOL_V3) => WS_SUBPROTOCOL_V3,
+            Some(WS_SUBPROTOCOL_V3_ALT) => WS_SUBPROTOCOL_V3_ALT,
+            _ => return Response::error("malformed subscription subprotocol", 400),
         };
-        let Ok(verified_ts) = ts_raw.parse::<u64>() else {
-            return Response::error("malformed subscription timestamp", 400);
-        };
-        if verified_ts > MAX_SAFE_INTEGER || verified_ts.abs_diff(now_ms) > MAX_CLOCK_SKEW {
-            return Response::error("stale subscription timestamp", 403);
-        }
-        let Some(nonce_hex) = request.headers().get(HEADER_VERIFIED_NONCE)? else {
-            return Response::error("unauthorized", 403);
-        };
-        let Some(verified_nonce) = crate::decode_hex_fixed::<16>(&nonce_hex) else {
-            return Response::error("malformed subscription nonce", 400);
-        };
+
         let session_expires = match request.headers().get(HEADER_SESSION_EXPIRES)? {
             Some(raw) => {
                 let Ok(expires) = raw.parse::<u64>() else {
@@ -331,37 +379,143 @@ impl IdentityV2 {
             None => None,
         };
 
-        // Check and record replay key BEFORE returning `101 Switching Protocols`.
-        let replay_key = subscribe_replay_key(
-            &identity_key,
-            &verified_audience,
-            verified_ts,
-            &verified_nonce,
-        );
-        match self
-            .record_subscribe_replay(&replay_key, verified_ts, now_ms)
-            .await?
+        let Some(sub_b64) = request
+            .headers()
+            .get(HEADER_WS_SUBSCRIBE_B64)?
+            .map(protocol::Zeroizing::new)
+        else {
+            return Response::error("missing subscription", 400);
+        };
+        let Ok(raw_sub) = BASE64_URL_SAFE_NO_PAD
+            .decode(sub_b64.as_bytes())
+            .map(protocol::Zeroizing::new)
+        else {
+            return Response::error("malformed subscription", 400);
+        };
+        drop(sub_b64);
+        if raw_sub.len() > NOTIFICATIONS_MAX_DECODED_BYTES {
+            return Response::error("malformed subscription", 400);
+        }
+        let Ok(subscription) = SubscribeRequest::decode(raw_sub.as_slice()) else {
+            return Response::error("malformed subscription", 400);
+        };
+        drop(raw_sub);
+
+        let Ok(sub_account) = subscription.account() else {
+            return Response::error("malformed subscription", 400);
+        };
+        if sub_account != expected_account {
+            return Response::error("unauthorized", 401);
+        }
+
+        // Lookup stored private `(notify_key, notify_key_gen)` WITHOUT allocating SQLite schema.
+        let auth = match self.with_store(|store| Ok(store.get_notify_auth()))? {
+            Ok(Some(auth)) => auth,
+            Ok(None) => return Response::error("unauthorized", 401),
+            Err(_) => return Response::error("internal storage error", 500),
+        };
+
+        // Constant-time HMAC-SHA512 verification inside the DO.
+        if let Err(err) =
+            subscription.verify(&auth.notify_key, auth.notify_key_gen, &expected_aud, now_ms)
         {
-            SubscribeRecordOutcome::Fresh => {}
-            SubscribeRecordOutcome::Replayed => {
-                return Response::error("replayed subscription", 403);
+            drop(auth);
+            let status = match err.kind() {
+                ProtocolErrorKind::Malformed => 400,
+                _ => 401,
+            };
+            return Response::error("unauthorized", status);
+        }
+        let notify_key_gen = auth.notify_key_gen;
+        drop(auth);
+
+        let nonce: [u8; SUBSCRIBE_NONCE_LENGTH] = match subscription.nonce.as_ref().try_into() {
+            Ok(nonce) => nonce,
+            Err(_) => return Response::error("malformed subscription", 400),
+        };
+        let Ok(replay_key) = storage::ws_replay_key(
+            &expected_account,
+            &subscription.audience,
+            notify_key_gen,
+            subscription.timestamp,
+            &nonce,
+        ) else {
+            return Response::error("malformed subscription", 400);
+        };
+
+        // Precheck replay & 256-entry capacity BEFORE arming the expiry alarm.
+        match self.with_store(|store| {
+            Ok(store.precheck_ws_replay(
+                &replay_key,
+                subscription.timestamp,
+                MAX_CLOCK_SKEW,
+                now_ms,
+            ))
+        })? {
+            Ok(WsNonceOutcome::Accepted) => {}
+            Ok(WsNonceOutcome::UnknownAccount) => return Response::error("unauthorized", 401),
+            Ok(WsNonceOutcome::Replayed) => {
+                return Response::error("replayed subscription", 401);
             }
-            SubscribeRecordOutcome::CapacityExceeded => {
+            Ok(WsNonceOutcome::CapacityExceeded) => {
                 return Response::error("too many recent subscriptions", 429);
+            }
+            Err(err) => {
+                let status = match err.kind() {
+                    StorageErrorKind::StaleTimestamp => 401,
+                    StorageErrorKind::InvalidArgument => 400,
+                    _ => 500,
+                };
+                return Response::error("unauthorized", status);
             }
         }
 
+        // Arm the expiry alarm BEFORE inserting the `ws_replay` row so a transient alarm error
+        // never leaves an unexpiring replay record behind.
+        let expires_at = ws_replay_expiry(subscription.timestamp, MAX_CLOCK_SKEW);
+        let mut alarm_target = expires_at.saturating_add(1);
         if let Some(exp) = session_expires {
-            self.update_alarm(AlarmUpdate::PullEarlier(exp.saturating_add(1)))
-                .await?;
+            alarm_target = alarm_target.min(exp.saturating_add(1));
+        }
+        self.update_alarm(AlarmUpdate::PullEarlier(alarm_target))
+            .await?;
+
+        // Re-check and commit `ws_replay` atomically.
+        match self.with_store(|store| {
+            Ok(store.check_and_record_ws_nonce(
+                &replay_key,
+                subscription.timestamp,
+                MAX_CLOCK_SKEW,
+                now_ms,
+            ))
+        })? {
+            Ok(WsNonceOutcome::Accepted) => {}
+            Ok(WsNonceOutcome::UnknownAccount) => return Response::error("unauthorized", 401),
+            Ok(WsNonceOutcome::Replayed) => {
+                return Response::error("replayed subscription", 401);
+            }
+            Ok(WsNonceOutcome::CapacityExceeded) => {
+                return Response::error("too many recent subscriptions", 429);
+            }
+            Err(err) => {
+                let status = match err.kind() {
+                    StorageErrorKind::StaleTimestamp => 401,
+                    StorageErrorKind::InvalidArgument => 400,
+                    _ => 500,
+                };
+                return Response::error("unauthorized", status);
+            }
         }
 
         let attachment = WsAttachment {
             opened_at: now_ms as f64,
             session_expires,
+            notify_key_gen,
         };
         let pair = WebSocketPair::new()?;
-        self.state.accept_web_socket(&pair.server);
+        let gen_tag = format!("gen:{notify_key_gen}");
+        self.state
+            .accept_websocket_with_tags(&pair.server, &[gen_tag.as_str()]);
         if let Err(e) = pair.server.serialize_attachment(&attachment) {
             reject(&pair.server, WsClose::new(1011, "state error"));
             return Err(e);
@@ -369,7 +523,7 @@ impl IdentityV2 {
         self.prune_and_cap_authenticated(now_ms, MAX_WEBSOCKETS, Some(&pair.server));
 
         let headers = Headers::new();
-        headers.set("sec-websocket-protocol", WS_SUBPROTOCOL_V2)?;
+        headers.set("sec-websocket-protocol", selected_protocol)?;
         Ok(Response::from_websocket(pair.client)?.with_headers(headers))
     }
 
@@ -445,10 +599,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ws_attachment_tracks_session_expiry_and_deadlines() {
+    fn ws_attachment_tracks_session_expiry_and_notify_key_gen() {
         let authed = WsAttachment {
             opened_at: 10_000.0,
             session_expires: Some(50_000),
+            notify_key_gen: 3,
         };
         assert_eq!(authed.close_if_expired(49_999), None);
         assert_eq!(
@@ -456,8 +611,9 @@ mod tests {
             Some(WsClose::new(1008, "session expired"))
         );
         assert_eq!(authed.next_deadline(), Some(50_001));
+        assert!(!authed.is_old_notify_gen(3));
+        assert!(authed.is_old_notify_gen(4));
 
-        // Passwordless deployment (`session_expires: None`) never expires by session cookie.
         let no_cookie = WsAttachment {
             session_expires: None,
             ..authed
@@ -466,127 +622,182 @@ mod tests {
         assert_eq!(no_cookie.next_deadline(), None);
     }
 
-    #[test]
-    fn subscribe_replay_key_binds_identity_audience_timestamp_and_nonce() {
-        let id_a = [1u8; 32];
-        let id_b = [2u8; 32];
-        let nonce_a = [0xAA; 16];
-        let nonce_b = [0xBB; 16];
-        let k1 = subscribe_replay_key(&id_a, "relay.example", 1_000, &nonce_a);
-        let k2 = subscribe_replay_key(&id_a, "relay.example", 1_000, &nonce_a);
-        assert_eq!(k1, k2);
-        assert_eq!(k1.len(), 64);
-        assert_ne!(
-            k1,
-            subscribe_replay_key(&id_b, "relay.example", 1_000, &nonce_a)
-        );
-        assert_ne!(
-            k1,
-            subscribe_replay_key(&id_a, "other.example", 1_000, &nonce_a)
-        );
-        assert_ne!(
-            k1,
-            subscribe_replay_key(&id_a, "relay.example", 1_001, &nonce_a)
-        );
-        // Same-millisecond reconnect with a distinct 16B nonce produces a distinct replay key!
-        assert_ne!(
-            k1,
-            subscribe_replay_key(&id_a, "relay.example", 1_000, &nonce_b)
-        );
-    }
-
     #[cfg(not(target_arch = "wasm32"))]
     mod native_sqlite_tests {
+        use pq_identity::{
+            DEFAULT_CERT_TTL_MS, DelegationCert, ML_KEM_1024_EK_LENGTH, OP_PUBLIC_KEY_LENGTH,
+            OP_SIGNATURE_LENGTH, OpSignature, ROOT_PUBLIC_KEY_LENGTH, ROOT_SIGNATURE_LENGTH,
+            RootPublicKey, spk_id,
+        };
+        use storage::{
+            Bytes, PublishV3Record, PublishV3Status, SpkPublishV3, StoredCapabilityManifestV3,
+            StoredSpkV3, V3_PROTOCOL_VERSION, ws_replay_key,
+        };
+
         use super::*;
         use crate::objects::identity::TestIdentity;
 
-        fn record(
-            env: &TestIdentity,
-            key: &str,
-            timestamp: u64,
-            now_ms: u64,
-        ) -> SubscribeRecordOutcome {
+        fn publish_account(env: &TestIdentity, now: u64, notify_key: [u8; 32]) -> AccountId {
+            let root = RootPublicKey::from_bytes([0x33; ROOT_PUBLIC_KEY_LENGTH]);
+            let bob = root.account_id();
+            let cert = DelegationCert::from_raw_parts(
+                V3_PROTOCOL_VERSION,
+                root.as_bytes(),
+                &vec![0x11; OP_PUBLIC_KEY_LENGTH],
+                1,
+                now,
+                now + DEFAULT_CERT_TTL_MS,
+                &vec![0x44; ROOT_SIGNATURE_LENGTH],
+            )
+            .unwrap();
+            let ek = Bytes::from(vec![0x55; ML_KEM_1024_EK_LENGTH]);
+            let id = spk_id(&ek).unwrap();
+            let sig = OpSignature::from_slice(&vec![0x66; OP_SIGNATURE_LENGTH]).unwrap();
+            let spk = StoredSpkV3 {
+                generation: 1,
+                spk_id: id,
+                spk_ek: ek,
+                spk_sig: sig.clone(),
+            };
+            let manifest = StoredCapabilityManifestV3 {
+                version: V3_PROTOCOL_VERSION,
+                audience: "relay.example".into(),
+                account_id: bob,
+                cert_seq: 1,
+                manifest_seq: 1,
+                generation: 1,
+                issued_at: now,
+                expires_at: now + DEFAULT_CERT_TTL_MS,
+                spk_id: id,
+                signature: sig,
+                manifest_blob: Bytes::from_static(b"manifest"),
+            };
+            assert!(matches!(env.store()
+                    .publish_v3(
+                        PublishV3Record {
+                            mutation:storage::testing::test_mutation(0,0,0),
+                            cert: cert.clone(),
+                            manifest,
+                            spk_update: SpkPublishV3::Install {
+                                spk,
+                                initial_opk_batch: None,
+                            },
+                            compromise_revoke: false,
+                            notify_key: notify_key.into(),
+                            timestamp: now,
+                        },
+                        now,
+                    )
+                    .unwrap(), PublishV3Status::Stored(receipt) if receipt.notify_key_gen == 1 && receipt.cert_digest.as_ref() == cert.cert_digest()));
+            bob
+        }
+
+        #[test]
+        fn unknown_account_rejects_ws_auth_without_allocating_schema() {
+            let env = TestIdentity::new(50_000);
             let store = env.store();
-            let pre = store.precheck_subscribe_replay(key, now_ms).unwrap();
-            if pre != SubscribeRecordOutcome::Fresh {
-                return pre;
+            let bob = RootPublicKey::from_bytes([0x99; 64]).account_id();
+            let rk = ws_replay_key(&bob, "relay.example", 1, 10_000, &[0x11; 16]).unwrap();
+
+            assert_eq!(store.get_notify_auth().unwrap(), None);
+            assert_eq!(
+                store
+                    .check_and_record_ws_nonce(&rk, 10_000, MAX_CLOCK_SKEW, 10_000)
+                    .unwrap(),
+                WsNonceOutcome::UnknownAccount
+            );
+            assert!(!store.has_tables().unwrap());
+        }
+
+        #[test]
+        fn ws_replay_persists_future_ts_through_ts_plus_skew_and_caps_at_256_without_eviction() {
+            let env = TestIdentity::new(50_000);
+            let now = 1_000_000;
+            let bob = publish_account(&env, now, [0xAB; 32]);
+            let store = env.store();
+
+            assert_eq!(
+                store.get_notify_auth().unwrap(),
+                Some(NotifyAuthRecord {
+                    notify_key: [0xAB; 32],
+                    notify_key_gen: 1,
+                })
+            );
+
+            // Future-dated timestamp within skew persists through `future_ts + skew`.
+            let future_ts = now + MAX_CLOCK_SKEW;
+            let future_key =
+                ws_replay_key(&bob, "relay.example", 1, future_ts, &[0xF1; 16]).unwrap();
+            assert_eq!(
+                store
+                    .check_and_record_ws_nonce(&future_key, future_ts, MAX_CLOCK_SKEW, now)
+                    .unwrap(),
+                WsNonceOutcome::Accepted
+            );
+            assert_eq!(
+                store
+                    .check_and_record_ws_nonce(
+                        &future_key,
+                        future_ts,
+                        MAX_CLOCK_SKEW,
+                        future_ts + MAX_CLOCK_SKEW
+                    )
+                    .unwrap(),
+                WsNonceOutcome::Replayed
+            );
+
+            // Fill all 256 slots at `cap_now` after future_key expires.
+            let cap_now = future_ts + MAX_CLOCK_SKEW + 1;
+            let mut keys = Vec::with_capacity(WS_REPLAY_CAPACITY + 1);
+            for i in 0..=WS_REPLAY_CAPACITY {
+                let mut nonce = [0u8; 16];
+                nonce[0..2].copy_from_slice(&(i as u16).to_be_bytes());
+                keys.push(ws_replay_key(&bob, "relay.example", 1, cap_now, &nonce).unwrap());
             }
-            store
-                .commit_subscribe_replay(key, subscribe_replay_expiry(timestamp))
-                .unwrap()
-        }
-
-        #[test]
-        fn seen_subscribes_rejects_replays_and_prunes_at_expiry_boundary() {
-            let env = TestIdentity::new(50_000);
-            let ts = 10_000;
-            let expires_at = subscribe_replay_expiry(ts);
-
-            assert!(!env.store().has_seen_subscribes().unwrap());
-            assert_eq!(record(&env, "sig-1", ts, ts), SubscribeRecordOutcome::Fresh);
-            assert!(env.cache.seen_subscribes_ready.get());
-            assert!(env.store().has_seen_subscribes().unwrap());
-
-            // Exact replay before and at `expires_at` is rejected.
-            assert_eq!(
-                record(&env, "sig-1", ts, ts + 100),
-                SubscribeRecordOutcome::Replayed
-            );
-            assert_eq!(
-                record(&env, "sig-1", ts, expires_at),
-                SubscribeRecordOutcome::Replayed
-            );
-
-            // 1 ms past `expires_at`, precheck prunes the expired row so key becomes Fresh again.
-            assert_eq!(
-                record(&env, "sig-1", expires_at + 1, expires_at + 1),
-                SubscribeRecordOutcome::Fresh
-            );
-
-            // Standalone alarm prune deletes only strictly expired entries (`expires_at < now_ms`).
-            let next_exp = subscribe_replay_expiry(expires_at + 1);
-            env.store().prune_seen_subscribes(next_exp).unwrap();
-            let still_there: CountRow = env
-                .sql
-                .query_one("SELECT count(*) AS count FROM seen_subscribes", vec![])
-                .unwrap();
-            assert_eq!(still_there.count, 1);
-
-            env.store().prune_seen_subscribes(next_exp + 1).unwrap();
-            let gone: CountRow = env
-                .sql
-                .query_one("SELECT count(*) AS count FROM seen_subscribes", vec![])
-                .unwrap();
-            assert_eq!(gone.count, 0);
-        }
-
-        #[test]
-        fn seen_subscribes_enforces_table_cap_and_reclaims_space_on_expiry() {
-            let env = TestIdentity::new(50_000);
-            let base_ts = 100_000;
-
-            for i in 0..MAX_SEEN_SUBSCRIBES {
-                let key = format!("key-{i:04}");
-                let ts = base_ts + i as u64;
+            for key in &keys[..WS_REPLAY_CAPACITY] {
                 assert_eq!(
-                    record(&env, &key, ts, base_ts),
-                    SubscribeRecordOutcome::Fresh
+                    store
+                        .check_and_record_ws_nonce(key, cap_now, MAX_CLOCK_SKEW, cap_now)
+                        .unwrap(),
+                    WsNonceOutcome::Accepted
                 );
             }
-
+            // 257th entry rejected without evicting live entry #0.
             assert_eq!(
-                record(&env, "key-0000", base_ts, base_ts),
-                SubscribeRecordOutcome::Replayed
+                store
+                    .check_and_record_ws_nonce(
+                        &keys[WS_REPLAY_CAPACITY],
+                        cap_now,
+                        MAX_CLOCK_SKEW,
+                        cap_now
+                    )
+                    .unwrap(),
+                WsNonceOutcome::CapacityExceeded
             );
             assert_eq!(
-                record(&env, "key-overflow", base_ts, base_ts),
-                SubscribeRecordOutcome::CapacityExceeded
+                store
+                    .check_and_record_ws_nonce(
+                        &keys[0],
+                        cap_now,
+                        MAX_CLOCK_SKEW,
+                        cap_now + MAX_CLOCK_SKEW
+                    )
+                    .unwrap(),
+                WsNonceOutcome::Replayed
             );
 
-            let after_first_expiry = subscribe_replay_expiry(base_ts) + 1;
+            // Expiry frees all slots cleanly.
+            let after_expiry = cap_now + MAX_CLOCK_SKEW + 1;
             assert_eq!(
-                record(&env, "key-overflow", after_first_expiry, after_first_expiry),
-                SubscribeRecordOutcome::Fresh
+                store
+                    .check_and_record_ws_nonce(
+                        &keys[WS_REPLAY_CAPACITY],
+                        after_expiry,
+                        MAX_CLOCK_SKEW,
+                        after_expiry
+                    )
+                    .unwrap(),
+                WsNonceOutcome::Accepted
             );
         }
     }

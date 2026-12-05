@@ -1,13 +1,8 @@
-//! The party who participates in the E2EE chat.
+//! The party who participates in a Pure-PQC v3 E2EE chat session.
 
-mod kem;
 mod skipped;
 #[cfg(feature = "serde")]
 mod wire;
-#[cfg(all(feature = "serde", has_pq))]
-pub use wire::LegacyPartyPqV1;
-#[cfg(feature = "serde")]
-pub use wire::{LegacyPartyV0, LegacyPartyV1};
 
 use std::fmt;
 
@@ -19,207 +14,170 @@ use bytes::Bytes;
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac, digest::OutputSizeUser};
 use prost::Message as _;
-#[cfg(all(test, has_pq))]
-use ratchetx2::pq::KEM_KEY_ID_LENGTH;
-#[cfg(all(feature = "serde", has_pq))]
-use ratchetx2::pq::KemRatchet;
-#[cfg(has_pq)]
-use ratchetx2::pq::{KemRatchetConfig, PqSuite};
 use ratchetx2::{
-    Ratchet,
-    error::CryptoError,
-    key::{HeaderKey, KEY_LENGTH, MessageKey},
+    ChainKey, EK_ID_LENGTH, EPOCH_ID_LENGTH, EkId, EpochId, HeaderKey, KEM_CT_LENGTH,
+    KEM_EK_LENGTH, KEY_LENGTH, KemSeed, MessageKey, Ratchet, RatchetError, RatchetHeader, RootKey,
+    SkipLimit, error::CryptoError,
 };
-use sha2::Sha256;
+use sha2::Sha512;
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use self::kem::KemState;
 use self::skipped::{EvictedSet, SkippedChain, SkippedKeys};
 use crate::{
     error::{Error, ErrorKind, Result},
     proto::{EncryptedMessage, Header},
 };
 
-/// Maximum number of message keys that receiving one message may skip, and that are kept for
-/// messages arriving late; beyond it, the oldest are dropped.
-pub const SKIP_MAX: u64 = 1024;
-/// Number of the peer's chains, its current one and those before, whose skipped message keys are
-/// kept; a message delayed longer cannot be decrypted.
+pub use ratchetx2::MAX_SKIP;
+/// Alias for [`MAX_SKIP`].
+pub const SKIP_MAX: u32 = MAX_SKIP;
+/// Number of the peer's epochs (its current one and those before) whose skipped message keys are
+/// retained; a message delayed longer cannot be decrypted.
 pub const MAX_SKIPPED_CHAINS: usize = 5;
+/// Maximum allowed wire size of an encrypted `party.v3.Header` (8 KiB).
+pub const MAX_HEADER_SIZE: usize = 8 * 1024;
+/// Maximum allowed byte length of `Party.associated_data` (4 KiB).
+pub const MAX_ASSOCIATED_DATA_LEN: usize = 4096;
 
-#[cfg(has_pq)]
-const _: () = assert!(ratchetx2::pq::MAX_ENCAPSULATED_HISTORY > MAX_SKIPPED_CHAINS);
+/// Session context authenticated with each header and content ciphertext.
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct AssociatedData(Vec<u8>);
 
-/// The party who participates in the E2EE chat: encrypts and decrypts messages, without I/O.
-/// See the example in the [crate docs](crate).
+impl TryFrom<&[u8]> for AssociatedData {
+    type Error = Error;
+    fn try_from(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() > MAX_ASSOCIATED_DATA_LEN {
+            return Err(ErrorKind::AssociatedDataTooLong.into());
+        }
+        Ok(Self(bytes.to_vec()))
+    }
+}
+
+impl AsRef<[u8]> for AssociatedData {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl core::ops::Deref for AssociatedData {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        self.as_ref()
+    }
+}
+
+/// The party who participates in a Pure-PQC v3 E2EE chat: encrypts and decrypts messages over a
+/// pure `ML-KEM-1024` every-turn causal [`Ratchet`], without I/O.
 ///
-/// To keep a session between runs, it converts to and from `proto::Party` with the `prost`
-/// feature (portable versioned persistence), and serializes with `serde`, all with its keys:
-/// keep the output secret.
-///
-/// Serde version 2 starts with version and capability bytes. Capability 0 identifies a
-/// classical party, 1 identifies ML-KEM-1024, and 2 identifies ML-KEM-768. The final
-/// field is the KEM state option in every build.
-#[cfg_attr(
-    all(feature = "serde", not(has_pq)),
-    doc = "For unversioned positional records, select [`LegacyPartyV0`] or [`LegacyPartyV1`] using the enclosing storage format."
-)]
-#[cfg_attr(
-    all(feature = "serde", has_pq),
-    doc = "For unversioned positional records, select [`LegacyPartyV0`], [`LegacyPartyV1`], or [`LegacyPartyPqV1`] using the enclosing storage format."
-)]
+/// Zeroized on drop; [`Debug`](fmt::Debug) never prints secret keys. With the `prost` feature it
+/// converts to and from `proto::Party` (package `party.v3`), and with `serde` it serializes in
+/// the version-3 wire format with full invariant validation on deserialization.
 pub struct Party {
     ratchet: Ratchet,
-    /// Keys of the messages skipped over while receiving, for when they arrive late.
+    /// Keys of messages skipped while receiving, indexed by `(epoch_id, message_number)`.
     skipped_message_keys: SkippedKeys,
-    /// Number of messages in the previous sending chain.
-    previous_chain_length: u64,
-    /// Number of the next message to send in the current sending chain.
-    message_number_sender: u64,
-    /// Number of the next message expected in the current receiving chain.
-    message_number_receiver: u64,
-    associated_data: Vec<u8>,
-    /// Message numbers whose skipped keys were evicted on the current receiving chain.
+    /// Session associated data bound to every header and content AEAD (128 B in Pure-PQC v3).
+    associated_data: AssociatedData,
+    /// Message numbers whose skipped keys were evicted on the current receiving epoch.
     current_chain_evicted: EvictedSet,
-    /// Optional post-quantum KEM ratchet state (`None` in classical sessions; zero-sized when no
-    /// ML-KEM suite is compiled in).
-    kem_ratchet: KemState,
 }
 
-/// Crate-private tentative staging transaction for `(Ratchet, KemState)` mutations.
-///
-/// Clones only `(Ratchet, KemState)` (never [`SkippedKeys`]) so failed encrypt/decrypt paths
-/// leave the [`Party`] untouched and zeroize staged secret material on drop.
-struct RatchetTx<'a> {
-    party: &'a mut Party,
-    ratchet: Ratchet,
-    kem: KemState,
-}
-
-impl<'a> RatchetTx<'a> {
-    fn begin(party: &'a mut Party) -> Self {
-        let ratchet = party.ratchet.clone();
-        let kem = party.kem_ratchet.clone();
-        Self {
-            party,
-            ratchet,
-            kem,
-        }
-    }
-
-    /// Commit staged `(Ratchet, KemState)` into `self.party`; the replaced pre-step state is
-    /// swapped into `self` and zeroized on drop.
-    fn commit(mut self) {
-        core::mem::swap(&mut self.party.ratchet, &mut self.ratchet);
-        core::mem::swap(&mut self.party.kem_ratchet, &mut self.kem);
-    }
-}
-
-impl Drop for RatchetTx<'_> {
-    fn drop(&mut self) {
+impl Zeroize for Party {
+    fn zeroize(&mut self) {
         self.ratchet.zeroize();
-        self.kem.zeroize();
+        self.skipped_message_keys.zeroize();
+        self.associated_data.zeroize();
+        self.current_chain_evicted.zeroize();
     }
 }
 
-/// Outcome of checking skipped chains during [`Party::decrypt`].
+impl Drop for Party {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for Party {}
+
+impl fmt::Debug for Party {
+    /// Shows metadata only, never keys or seeds.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Party")
+            .field("pending_kem_step", &self.ratchet.pending_kem_step())
+            .field(
+                "sending_message_number",
+                &self.ratchet.sending_message_number(),
+            )
+            .field(
+                "receiving_message_number",
+                &self.ratchet.receiving_message_number(),
+            )
+            .field(
+                "previous_chain_length",
+                &self.ratchet.previous_chain_length(),
+            )
+            .field("skipped_keys", &self.skipped_message_keys.len())
+            .field("associated_data_len", &self.associated_data.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Outcome of checking skipped epochs during [`Party::decrypt`].
 enum SkippedOutcome {
     /// Decrypted a delayed message from a skipped key.
     Decrypted(Vec<u8>),
-    /// Header opened under the current receiving chain's header key (reused without decrypting
+    /// Header opened under the active receiving epoch's header key (reused without decrypting
     /// the header a second time).
-    CurrentChain(Header),
-    /// Header did not match any skipped chain.
+    CurrentChain(RatchetHeader),
+    /// Header did not match any retained skipped epoch.
     NotMatched,
 }
 
-impl fmt::Debug for Party {
-    /// Shows no keys.
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut s = f.debug_struct("Party");
-        s.field("previous_chain_length", &self.previous_chain_length)
-            .field("message_number_sender", &self.message_number_sender)
-            .field("message_number_receiver", &self.message_number_receiver)
-            .field("skipped", &self.skipped_message_keys.len())
-            .field("pq_active", &self.is_pq_ratchet_active());
-        s.finish_non_exhaustive()
-    }
-}
-
 impl Party {
-    /// Creates a party that binds `associated_data` to each encrypted message.
-    ///
-    /// The ratchet must be at a message boundary, with [`Ratchet::dh_step_updates_sender`]
-    /// equal to `false`. Use a fresh [`Ratchet::alice`] or [`Ratchet::bob`], or finish both
-    /// DH steps of a receiving turn before passing the ratchet here.
-    pub fn new(ratchet: Ratchet, associated_data: impl AsRef<[u8]>) -> Self {
-        Self {
+    /// Create a [`Party`] wrapping an initialized pure `ML-KEM-1024` [`Ratchet`] and binding
+    /// `associated_data` to every encrypted header and message payload.
+    pub fn new(ratchet: Ratchet, associated_data: impl AsRef<[u8]>) -> Result<Self> {
+        Ok(Self {
             ratchet,
             skipped_message_keys: SkippedKeys::default(),
-            previous_chain_length: 0,
-            message_number_sender: 0,
-            message_number_receiver: 0,
-            associated_data: associated_data.as_ref().to_vec(),
+            associated_data: AssociatedData::try_from(associated_data.as_ref())?,
             current_chain_evicted: EvictedSet::default(),
-            kem_ratchet: KemState::disabled(),
-        }
+        })
     }
 
-    /// Create a party with post-quantum KEM ratcheting enabled using default cadence.
-    /// The ratchet must meet the message-boundary precondition of [`Self::new`].
-    #[cfg(has_pq)]
-    pub fn new_pq(ratchet: Ratchet, associated_data: impl AsRef<[u8]>, suite: PqSuite) -> Self {
-        Self::new_pq_with_config(ratchet, associated_data, suite, KemRatchetConfig::default())
-    }
-
-    /// Create a party with post-quantum KEM ratcheting enabled and custom rekey cadence.
-    /// The ratchet must meet the message-boundary precondition of [`Self::new`].
-    #[cfg(has_pq)]
-    pub fn new_pq_with_config(
-        ratchet: Ratchet,
+    /// Initialize the initiator (Alice) directly from Pure-PQC v3 handshake outputs
+    /// `(rk_0, ck_a1, hk_a1, nhk_b1)`, Alice's Turn-1 receiving `ML-KEM-1024` seed `local_dk_a1`,
+    /// and the session `associated_data` (128 B `account_id_A || account_id_B || TH_pre`).
+    pub fn init_initiator(
+        rk_0: RootKey,
+        ck_a1: ChainKey,
+        hk_a1: HeaderKey,
+        nhk_b1: HeaderKey,
+        local_dk_a1: KemSeed,
         associated_data: impl AsRef<[u8]>,
-        suite: PqSuite,
-        config: KemRatchetConfig,
-    ) -> Self {
-        let mut party = Self::new(ratchet, associated_data);
-        party.kem_ratchet = KemState::enabled(suite, config);
-        party
+    ) -> Result<Self> {
+        let ratchet = Ratchet::init_initiator(rk_0, ck_a1, hk_a1, nhk_b1, local_dk_a1);
+        Self::new(ratchet, associated_data)
     }
 
-    /// Enable post-quantum KEM ratcheting on this party using default cadence.
+    /// Initialize the responder (Bob) directly from Pure-PQC v3 handshake outputs
+    /// `(rk_0, ck_a1, hk_a1, nhk_b1)`, Alice's Turn-1 receiving `ML-KEM-1024` encapsulation key
+    /// `peer_ek_a1`, and the session `associated_data`.
     ///
-    /// If the same `suite` is already enabled, this is a no-op so pending KEM offer seeds and
-    /// active ciphertexts are preserved. Returns [`ErrorKind::Crypto`] if a different PQ suite
-    /// is already enabled.
-    #[cfg(has_pq)]
-    pub fn enable_pq_ratchet(&mut self, suite: PqSuite) -> Result<()> {
-        self.enable_pq_ratchet_with_config(suite, KemRatchetConfig::default())
-    }
-
-    /// Enable post-quantum KEM ratcheting on this party with custom rekey cadence.
-    ///
-    /// If the same `suite` is already enabled, this is a no-op so pending KEM offer seeds and
-    /// active ciphertexts are preserved. Returns [`ErrorKind::Crypto`] if a different PQ suite
-    /// is already enabled.
-    #[cfg(has_pq)]
-    pub fn enable_pq_ratchet_with_config(
-        &mut self,
-        suite: PqSuite,
-        config: KemRatchetConfig,
-    ) -> Result<()> {
-        self.kem_ratchet.enable(suite, config)
-    }
-
-    /// The configured post-quantum KEM suite, if PQ ratcheting is enabled.
-    #[cfg(has_pq)]
-    pub fn pq_suite(&self) -> Option<PqSuite> {
-        self.kem_ratchet.suite()
-    }
-
-    /// Wire identifier (`1` = ML-KEM-1024, `2` = ML-KEM-768) of the active PQ KEM suite, if any.
-    pub fn pq_suite_id(&self) -> Option<u8> {
-        self.kem_ratchet.suite_id()
+    /// Fails with [`ErrorKind::InvalidPublicKey`] if `peer_ek_a1` is not a valid 1,568-byte
+    /// FIPS 203 `ML-KEM-1024` encapsulation key.
+    pub fn init_responder(
+        rk_0: RootKey,
+        ck_a1: ChainKey,
+        hk_a1: HeaderKey,
+        nhk_b1: HeaderKey,
+        peer_ek_a1: impl AsRef<[u8]>,
+        associated_data: impl AsRef<[u8]>,
+    ) -> Result<Self> {
+        let ratchet = Ratchet::init_responder(rk_0, ck_a1, hk_a1, nhk_b1, peer_ek_a1)
+            .map_err(|e| Error::new(ErrorKind::InvalidPublicKey, e))?;
+        Self::new(ratchet, associated_data)
     }
 
     /// Associated data bound to every header and message in this session.
@@ -227,66 +185,53 @@ impl Party {
         &self.associated_data
     }
 
-    /// Whether post-quantum KEM ratcheting is active on this party.
-    pub fn is_pq_ratchet_active(&self) -> bool {
-        self.kem_ratchet.is_active()
+    /// Read-only view of the underlying pure `ML-KEM-1024` causal [`Ratchet`].
+    pub fn ratchet(&self) -> &Ratchet {
+        &self.ratchet
     }
 
-    /// Encrypt a message. The party's state only advances if RNG and AEAD encryption succeed.
+    /// Encrypt a message transactionally.
     ///
-    /// Bob has no sending chain until he has decrypted Alice's first message;
-    /// until then this returns an error.
+    /// The party's ratchet state only advances after both header and content AEAD succeed; any
+    /// RNG, counter-overflow, or AEAD failure leaves `self` completely untouched.
     pub fn encrypt(&mut self, content: &[u8]) -> Result<EncryptedMessage> {
-        let next_message_number = self
-            .message_number_sender
-            .checked_add(1)
-            .ok_or(ErrorKind::Crypto)?;
-
-        let mut tx = RatchetTx::begin(self);
-        let header_key = tx
-            .ratchet
-            .header_key_sender()
-            .ok_or(ErrorKind::NoSendingChain)?;
-        let kem_fields = tx.kem.prepare_send()?;
-
-        let header = Header {
-            public_key: Bytes::copy_from_slice(&tx.ratchet.public_key()),
-            previous_chain_length: tx.party.previous_chain_length,
-            message_number: tx.party.message_number_sender,
-            pq_suite: kem_fields.pq_suite,
-            pq_public_key: kem_fields.pq_public_key,
-            pq_ciphertext: kem_fields.pq_ciphertext,
-            pq_key_id: kem_fields.pq_key_id,
-        };
-        let header_bytes = Zeroizing::new(header.encode_to_vec());
-        let header = encrypt(
-            &header_key,
+        let pending = self.ratchet.prepare_send()?;
+        let proto_header = header_to_proto(pending.header());
+        let header_bytes = Zeroizing::new(proto_header.encode_to_vec());
+        let enc_header = encrypt(
+            pending.header_key().as_bytes(),
             HEADER_INFO,
-            &tx.party.associated_data,
+            &self.associated_data,
             &header_bytes,
         )?;
-        let message_key = tx
-            .ratchet
-            .step_message_ratchet_sender()
-            .ok_or(ErrorKind::NoSendingChain)?;
-        let content = encrypt(
-            &message_key,
+        if enc_header.len() > MAX_HEADER_SIZE {
+            return Err(ErrorKind::Crypto.into());
+        }
+        let enc_content = encrypt(
+            pending.message_key().as_bytes(),
             CONTENT_INFO,
-            &content_associated_data(&tx.party.associated_data, &header),
+            &content_associated_data(&self.associated_data, &enc_header),
             content,
         )?;
 
-        // Commit state only after both fallible encryptions succeed.
-        tx.commit();
-        self.message_number_sender = next_message_number;
+        // Commit staged ratchet state strictly after both AEAD operations succeed.
+        pending.commit();
         Ok(EncryptedMessage {
-            header: Bytes::from(header),
-            content: Bytes::from(content),
+            header: Bytes::from(enc_header),
+            content: Bytes::from(enc_content),
         })
     }
 
-    /// Decrypt a message. The state only changes if the content decrypts.
+    /// Decrypt a message transactionally.
+    ///
+    /// **ML-KEM Implicit Rejection Safety**: header open, `ML-KEM-1024` decapsulation, provisional
+    /// root-key derivation, and content AEAD verification all execute before committing any state
+    /// change or dropping old keys. On any failure (including corrupted `kem_ct` or tampered
+    /// content), `self` is left bit-for-bit unchanged and all provisional secrets are zeroized.
     pub fn decrypt(&mut self, message: &EncryptedMessage) -> Result<Vec<u8>> {
+        if message.header.len() > MAX_HEADER_SIZE {
+            return Err(ErrorKind::InvalidHeader.into());
+        }
         match self.receive_skipped(message)? {
             SkippedOutcome::Decrypted(content) => return Ok(content),
             SkippedOutcome::CurrentChain(header) => {
@@ -295,232 +240,252 @@ impl Party {
             SkippedOutcome::NotMatched => {}
         }
         if let Some(header_key) = self.ratchet.header_key_receiver()
-            && let Some(header) = self.open_header(&header_key, message)
+            && let Some(header) = self.open_header(header_key, message)
         {
             return self.receive_current_chain(&header?, message);
         }
-        let next_header_key = self.ratchet.next_header_key_receiver();
-        if let Some(header) = self.open_header(&next_header_key, message) {
+        if let Some(next_header_key) = self.ratchet.next_header_key_receiver()
+            && let Some(header) = self.open_header(next_header_key, message)
+        {
             return self.receive_next_chain(&header?, message);
         }
         Err(ErrorKind::Undecryptable.into())
     }
 
-    /// A message whose key was skipped earlier, because it arrived out of order.
+    /// Attempt decryption using retained skipped epochs indexed by `(epoch_id, message_number)`.
     fn receive_skipped(&mut self, message: &EncryptedMessage) -> Result<SkippedOutcome> {
-        let Some((header_key, header)) =
-            self.skipped_message_keys
-                .header_keys()
-                .find_map(|header_key| {
-                    let header = self.open_header(header_key, message)?;
-                    Some((Zeroizing::new(*header_key), header))
-                })
-        else {
+        let Some((chain_epoch, header)) = self.skipped_message_keys.chains().find_map(|chain| {
+            let header = self.open_header(chain.header_key(), message)?;
+            Some((chain.epoch_id(), header))
+        }) else {
             return Ok(SkippedOutcome::NotMatched);
         };
         let header = header?;
+        if !bool::from(header.epoch_id.ct_eq(&chain_epoch)) {
+            return Err(ErrorKind::InvalidHeader.into());
+        }
+
         let Some(message_key) = self
             .skipped_message_keys
-            .get(&header_key, header.message_number)
+            .get(&chain_epoch, header.message_number)
         else {
             if self
                 .skipped_message_keys
-                .is_evicted(&header_key, header.message_number)
+                .is_evicted(&chain_epoch, header.message_number)
             {
                 return Err(ErrorKind::EvictedMessage.into());
             }
-            // If this header key is the current receiving chain's key, hand the already-opened
-            // header straight to `receive_current_chain` (avoiding a second header trial-decrypt).
-            if self
-                .ratchet
-                .header_key_receiver()
-                .is_some_and(|cur| bool::from(cur.ct_eq(&*header_key)))
-            {
+            if self.ratchet.receiving_epoch_id() == Some(chain_epoch) {
                 return Ok(SkippedOutcome::CurrentChain(header));
             }
-            // Otherwise, this header belongs to a closed older chain still present in
-            // `skipped_message_keys` whose key was neither kept nor evicted: it was already
-            // received, so report `DuplicateMessage` rather than stalling as `Undecryptable`.
+            header.validate_for_skipped(&chain_epoch)?;
             return Err(ErrorKind::DuplicateMessage.into());
         };
-        let mut tx = RatchetTx::begin(self);
-        tx.kem.receive_skipped(&header)?;
-        let content = open_content(&tx.party.associated_data, &message_key, message)?;
-        tx.commit();
+
+        header.validate_for_skipped(&chain_epoch)?;
+        let content = open_content(&self.associated_data, message_key, message)?;
+        // Remove and zeroize the skipped key strictly after content AEAD succeeds.
         self.skipped_message_keys
-            .remove(&header_key, header.message_number);
+            .remove(&chain_epoch, header.message_number);
         Ok(SkippedOutcome::Decrypted(content))
     }
 
-    /// A message in the current receiving chain.
+    /// Receive a message on the active receiving epoch without re-decapsulating.
     fn receive_current_chain(
         &mut self,
-        header: &Header,
+        header: &RatchetHeader,
         message: &EncryptedMessage,
     ) -> Result<Vec<u8>> {
-        // Earlier messages were either received already, skipped (handled by `receive_skipped`),
-        // or had their skipped keys evicted before arrival.
-        if header.message_number < self.message_number_receiver {
-            if self.current_chain_evicted.contains(header.message_number) {
-                return Err(ErrorKind::EvictedMessage.into());
-            }
-            return Err(ErrorKind::DuplicateMessage.into());
-        }
-        check_skip_count(header.message_number - self.message_number_receiver)?;
-        let next_message_number_receiver = header
-            .message_number
-            .checked_add(1)
-            .ok_or(ErrorKind::InvalidHeader)?;
-
-        let mut tx = RatchetTx::begin(self);
-        tx.kem.receive_current_chain(header)?;
-        let skipped = skip_message_keys(
-            &mut tx.ratchet,
-            tx.party.message_number_receiver,
-            header.message_number,
-        )?;
-        let message_key = tx
-            .ratchet
-            .step_message_ratchet_receiver()
-            .ok_or(ErrorKind::InvalidHeader)?;
-        let content = open_content(&tx.party.associated_data, &message_key, message)?;
-
-        let current_recv_hk = tx.ratchet.header_key_receiver();
-        tx.commit();
-        self.skipped_message_keys
-            .extend_with_evictions(skipped, |evicted_hk, msg_num| {
-                if current_recv_hk
-                    .as_ref()
-                    .is_some_and(|cur| bool::from(cur.ct_eq(evicted_hk)))
-                {
-                    self.current_chain_evicted.insert(msg_num);
+        let pending = match self.ratchet.prepare_receive_current(header, SkipLimit::MAX) {
+            Ok(pending) => pending,
+            Err(RatchetError::OutOfOrderMessage) => {
+                if self.current_chain_evicted.contains(header.message_number) {
+                    return Err(ErrorKind::EvictedMessage.into());
                 }
-            });
-        self.message_number_receiver = next_message_number_receiver;
+                return Err(ErrorKind::DuplicateMessage.into());
+            }
+            Err(err) => return Err(err.into()),
+        };
+
+        let content = open_content(&self.associated_data, pending.message_key(), message)?;
+
+        // Commit strictly after content AEAD succeeds.
+        let commit = pending.commit();
+        let (_prev, skipped_current) = commit.into_skipped();
+        if let Some(batch) = skipped_current {
+            let active_epoch = self.ratchet.receiving_epoch_id();
+            self.skipped_message_keys.extend_with_evictions(
+                [SkippedChain::from_batch(batch)],
+                |evicted_epoch, msg_num| {
+                    if active_epoch == Some(evicted_epoch) {
+                        self.current_chain_evicted.insert(msg_num);
+                    }
+                },
+            );
+        }
         Ok(content)
     }
 
-    /// A message of the peer's next chain, the first received from it, which steps the DH-root
-    /// ratchet (and the optional PQ KEM ratchet).
+    /// Receive the first arriving message of a new peer turn (header already opened under
+    /// `NHK_r` before decapsulation).
     fn receive_next_chain(
         &mut self,
-        header: &Header,
+        header: &RatchetHeader,
         message: &EncryptedMessage,
     ) -> Result<Vec<u8>> {
-        // The peer's previous chain cannot be shorter than what was received from it.
-        if header.previous_chain_length < self.message_number_receiver {
-            return Err(ErrorKind::InvalidHeader.into());
-        }
-        check_skip_count(
-            (header.previous_chain_length - self.message_number_receiver)
-                .saturating_add(header.message_number),
-        )?;
-        let next_message_number_receiver = header
-            .message_number
-            .checked_add(1)
-            .ok_or(ErrorKind::InvalidHeader)?;
+        let prev_recv_epoch = self.ratchet.receiving_epoch_id();
+        let pending = self.ratchet.prepare_receive_next(header, SkipLimit::MAX)?;
 
-        let mut tx = RatchetTx::begin(self);
-        let prev_recv_hk = tx.ratchet.header_key_receiver();
-        let skipped_previous = skip_message_keys(
-            &mut tx.ratchet,
-            tx.party.message_number_receiver,
-            header.previous_chain_length,
-        )?;
+        // Authenticate content BEFORE committing RK_next, skipped keys, or dropping old seeds!
+        let content = open_content(&self.associated_data, pending.message_key(), message)?;
 
-        let kem_secrets = tx.kem.receive_chain_step(header)?;
-        tx.ratchet
-            .step_dh_root_with(&header.public_key, kem_secrets.recv())
-            .map_err(|e| Error::new(ErrorKind::InvalidPublicKey, e))?;
-        tx.ratchet
-            .step_dh_root_with(&header.public_key, kem_secrets.send())
-            .map_err(|e| Error::new(ErrorKind::InvalidPublicKey, e))?;
+        let commit = pending.commit();
+        let (skipped_previous, skipped_current) = commit.into_skipped();
+        let new_recv_epoch = self.ratchet.receiving_epoch_id();
 
-        let skipped_next = skip_message_keys(&mut tx.ratchet, 0, header.message_number)?;
-        let message_key = tx
-            .ratchet
-            .step_message_ratchet_receiver()
-            .ok_or(ErrorKind::InvalidHeader)?;
-        let content = open_content(&tx.party.associated_data, &message_key, message)?;
-
-        // Commit BOTH ratchets only after content AEAD succeeds.
-        let new_recv_hk = tx.ratchet.header_key_receiver();
-        tx.commit();
-        self.skipped_message_keys.extend(skipped_previous);
-        if let Some(prev_hk) = prev_recv_hk.as_ref() {
+        if let Some(prev_batch) = skipped_previous {
             self.skipped_message_keys
-                .attach_evicted(prev_hk, &self.current_chain_evicted);
+                .extend([SkippedChain::from_batch(prev_batch)]);
+        }
+        if let Some(prev_epoch) = prev_recv_epoch {
+            self.skipped_message_keys
+                .attach_evicted(&prev_epoch, &self.current_chain_evicted);
         }
         self.skipped_message_keys.next_chain();
         self.current_chain_evicted.clear();
-        self.skipped_message_keys
-            .extend_with_evictions(skipped_next, |evicted_hk, msg_num| {
-                if new_recv_hk
-                    .as_ref()
-                    .is_some_and(|cur| bool::from(cur.ct_eq(evicted_hk)))
-                {
-                    self.current_chain_evicted.insert(msg_num);
-                }
-            });
-        self.previous_chain_length = self.message_number_sender;
-        self.message_number_sender = 0;
-        self.message_number_receiver = next_message_number_receiver;
+        if let Some(cur_batch) = skipped_current {
+            self.skipped_message_keys.extend_with_evictions(
+                [SkippedChain::from_batch(cur_batch)],
+                |evicted_epoch, msg_num| {
+                    if new_recv_epoch == Some(evicted_epoch) {
+                        self.current_chain_evicted.insert(msg_num);
+                    }
+                },
+            );
+        }
         Ok(content)
     }
 
-    /// Decrypt the header with `header_key`; None if it is not the key of this header.
+    /// Decrypt and decode the header with `header_key`; `None` if `header_key` does not
+    /// authenticate `message.header`.
     fn open_header(
         &self,
         header_key: &HeaderKey,
         message: &EncryptedMessage,
-    ) -> Option<Result<Header>> {
-        let header = Zeroizing::new(
+    ) -> Option<Result<RatchetHeader>> {
+        if message.header.len() > MAX_HEADER_SIZE {
+            return None;
+        }
+        let header_bytes = Zeroizing::new(
             decrypt(
-                header_key,
+                header_key.as_bytes(),
                 HEADER_INFO,
                 &self.associated_data,
                 &message.header,
             )
             .ok()?,
         );
-        Some(Header::decode(header.as_slice()).map_err(|e| Error::new(ErrorKind::InvalidHeader, e)))
+        let decoded = match Header::decode(header_bytes.as_slice()) {
+            Ok(h) => h,
+            Err(e) => return Some(Err(Error::new(ErrorKind::InvalidHeader, e))),
+        };
+        Some(header_from_proto(&decoded))
     }
 
-    /// Validate all party invariants on deserialization.
+    /// Validate all party invariants on deserialization (`serde` and `prost`).
     #[cfg(any(feature = "serde", feature = "prost"))]
     fn validate(&self) -> Result<()> {
-        let receiver_header_key = self.ratchet.header_key_receiver();
-        let next_receiver_header_key = self.ratchet.next_header_key_receiver();
-        if self.ratchet.dh_step_updates_sender()
-            || (self.ratchet.header_key_sender().is_none()
-                && (self.message_number_sender != 0 || self.previous_chain_length != 0))
-            || (receiver_header_key.is_none()
-                && (self.message_number_receiver != 0
-                    || !self.skipped_message_keys.is_empty()
-                    || !self.current_chain_evicted.is_empty()))
+        if self.associated_data.len() > MAX_ASSOCIATED_DATA_LEN {
+            return Err(ErrorKind::MalformedState.into());
+        }
+        let current_recv = match (
+            self.ratchet.receiving_epoch_id(),
+            self.ratchet.header_key_receiver(),
+            self.ratchet.receiving_message_number(),
+        ) {
+            (Some(epoch), Some(hk), Some(msg_num)) => Some((epoch, hk, msg_num)),
+            (None, None, None) => None,
+            _ => return Err(ErrorKind::MalformedState.into()),
+        };
+
+        if current_recv.is_none()
+            && (!self.skipped_message_keys.is_empty() || !self.current_chain_evicted.is_empty())
         {
             return Err(ErrorKind::MalformedState.into());
         }
-        self.current_chain_evicted
-            .validate(Some(self.message_number_receiver))?;
+
+        let current_bound = current_recv.as_ref().map(|(_, _, n)| *n);
+        self.current_chain_evicted.validate(current_bound)?;
+        let next_recv_hk = self.ratchet.next_header_key_receiver();
         self.skipped_message_keys.validate(
-            receiver_header_key
-                .as_deref()
-                .map(|key| (key, self.message_number_receiver)),
-            Some(&*next_receiver_header_key),
+            current_recv
+                .as_ref()
+                .map(|(epoch, hk, msg_num)| (*epoch, &**hk, *msg_num)),
+            next_recv_hk,
         )
     }
 }
 
-/// Decrypt the content with `message_key`; it only authenticates with the encrypted header it was
-/// sent with.
+fn header_to_proto(header: &RatchetHeader) -> Header {
+    Header {
+        target_ek_id: header
+            .target_ek_id
+            .map_or_else(Bytes::new, |id| Bytes::copy_from_slice(&id)),
+        kem_ct: header
+            .kem_ct
+            .as_deref()
+            .map_or_else(Bytes::new, Bytes::copy_from_slice),
+        kem_ek: Bytes::copy_from_slice(&header.kem_ek),
+        epoch_id: Bytes::copy_from_slice(&header.epoch_id),
+        previous_chain_length: header.previous_chain_length,
+        message_number: header.message_number,
+    }
+}
+
+fn header_from_proto(proto: &Header) -> Result<RatchetHeader> {
+    if proto.kem_ct.len() > KEM_CT_LENGTH || proto.kem_ek.len() > KEM_EK_LENGTH {
+        return Err(ErrorKind::InvalidHeader.into());
+    }
+    let target_ek_id = if proto.target_ek_id.is_empty() {
+        None
+    } else {
+        let id: EkId = proto
+            .target_ek_id
+            .as_ref()
+            .try_into()
+            .map_err(|_| ErrorKind::InvalidHeader)?;
+        Some(id)
+    };
+    let kem_ct = if proto.kem_ct.is_empty() {
+        None
+    } else {
+        Some(proto.kem_ct.to_vec())
+    };
+    let epoch_id: EpochId = proto
+        .epoch_id
+        .as_ref()
+        .try_into()
+        .map_err(|_| ErrorKind::InvalidHeader)?;
+    const _: () = assert!(EK_ID_LENGTH == 16 && EPOCH_ID_LENGTH == 16);
+    Ok(RatchetHeader {
+        target_ek_id,
+        kem_ct,
+        kem_ek: proto.kem_ek.to_vec(),
+        epoch_id,
+        previous_chain_length: proto.previous_chain_length,
+        message_number: proto.message_number,
+    })
+}
+
+/// Decrypt the content with `message_key`; it only authenticates with the exact encrypted header
+/// bytes it was sent with.
 fn open_content(
     associated_data: &[u8],
     message_key: &MessageKey,
     message: &EncryptedMessage,
 ) -> Result<Vec<u8>> {
     decrypt(
-        message_key,
+        message_key.as_bytes(),
         CONTENT_INFO,
         &content_associated_data(associated_data, &message.header),
         &message.content,
@@ -533,17 +498,13 @@ impl From<&Party> for crate::proto::Party {
     fn from(party: &Party) -> Self {
         let (current_chain_evicted, current_chain_evicted_below) =
             party.current_chain_evicted.to_proto();
-        Self {
+        Self::new(crate::proto::PartyFields {
             ratchet: Some((&party.ratchet).into()),
             skipped_chains: party.skipped_message_keys.to_proto(),
-            previous_chain_length: party.previous_chain_length,
-            message_number_sender: party.message_number_sender,
-            message_number_receiver: party.message_number_receiver,
-            associated_data: party.associated_data.clone(),
+            associated_data: party.associated_data.to_vec(),
             current_chain_evicted,
             current_chain_evicted_below,
-            kem_ratchet: party.kem_ratchet.to_proto(),
-        }
+        })
     }
 }
 
@@ -552,33 +513,29 @@ impl TryFrom<&crate::proto::Party> for Party {
     type Error = Error;
 
     fn try_from(party: &crate::proto::Party) -> Result<Self> {
+        if party.associated_data.len() > MAX_ASSOCIATED_DATA_LEN
+            || party.encoded_len() > ratchetx2::proto::MAX_STATE_BYTES
+        {
+            return Err(ErrorKind::MalformedState.into());
+        }
         let ratchet = party.ratchet.as_ref().ok_or(ErrorKind::MalformedState)?;
-        let kem_ratchet = KemState::from_proto(party.kem_ratchet.as_ref())?;
         let restored = Self {
             ratchet: Ratchet::try_from(ratchet)
                 .map_err(|e| Error::new(ErrorKind::MalformedState, e))?,
             skipped_message_keys: SkippedKeys::from_proto(&party.skipped_chains)?,
-            previous_chain_length: party.previous_chain_length,
-            message_number_sender: party.message_number_sender,
-            message_number_receiver: party.message_number_receiver,
-            associated_data: party.associated_data.clone(),
+            associated_data: AssociatedData::try_from(party.associated_data.as_slice())?,
             current_chain_evicted: EvictedSet::from_proto(
                 &party.current_chain_evicted,
                 party.current_chain_evicted_below,
             )?,
-            kem_ratchet,
         };
         restored.validate()?;
         Ok(restored)
     }
 }
 
-/// The content's associated data: the session's associated data, then the encrypted header,
-/// each prefixed with its length so that no other pair encodes the same.
-///
-/// The Double Ratchet spec authenticates the content with `AD || encrypted header`. Otherwise
-/// someone with a header key could alter a header, e.g. its previous chain length so that the
-/// receiver drops the keys of delayed messages, and the content would still decrypt.
+/// The content's associated data: length-prefixed `associated_data` followed by length-prefixed
+/// encrypted `header`, binding both to the content AEAD.
 fn content_associated_data(associated_data: &[u8], header: &[u8]) -> Vec<u8> {
     let mut aad = Vec::with_capacity(2 * size_of::<u64>() + associated_data.len() + header.len());
     for part in [associated_data, header] {
@@ -588,55 +545,28 @@ fn content_associated_data(associated_data: &[u8], header: &[u8]) -> Vec<u8> {
     aad
 }
 
-/// Fails if receiving a message would skip more than [`SKIP_MAX`] message keys.
-fn check_skip_count(count: u64) -> Result<()> {
-    if count > SKIP_MAX {
-        return Err(ErrorKind::TooManySkipped.into());
-    }
-    Ok(())
-}
+/// HKDF-SHA512 info domain for header encryption.
+const HEADER_INFO: &[u8] = b"party.v3/header\0";
+/// HKDF-SHA512 info domain for content encryption.
+const CONTENT_INFO: &[u8] = b"party.v3/content\0";
 
-/// Step `ratchet`'s receiving chain from index `from` up to `until`, collecting the message keys;
-/// None if there are none to skip.
-fn skip_message_keys(ratchet: &mut Ratchet, from: u64, until: u64) -> Result<Option<SkippedChain>> {
-    if from >= until {
-        return Ok(None);
-    }
-    let header_key = ratchet
-        .header_key_receiver()
-        .ok_or(ErrorKind::InvalidHeader)?;
-    let mut skipped = SkippedChain::new(header_key);
-    for message_number in from..until {
-        let message_key = ratchet
-            .step_message_ratchet_receiver()
-            .ok_or(ErrorKind::InvalidHeader)?;
-        skipped.insert(message_number, message_key);
-    }
-    Ok(Some(skipped))
-}
-
-/// HKDF info of header encryption.
-const HEADER_INFO: &[u8] = b"Header";
-/// HKDF info of content encryption.
-const CONTENT_INFO: &[u8] = b"Content";
-
-/// AES-256-GCM key length.
+/// AES-256-GCM key length (32 bytes).
 const ENCRYPTION_KEY_LEN: usize = <Aes256Gcm as KeySizeUser>::KeySize::USIZE;
-/// AES-GCM nonce length.
+/// AES-256-GCM nonce length (12 bytes).
 const GCM_NONCE_LEN: usize = <Aes256Gcm as AeadCore>::NonceSize::USIZE;
-/// SHA-256 output length: the HKDF salt's and the HMAC-SHA256 key's length.
-const HASH_LEN: usize = <Sha256 as OutputSizeUser>::OutputSize::USIZE;
-/// Length of the random nonce of each encryption.
-const NONCE_LEN: usize = HASH_LEN;
-/// HMAC-SHA256 tag length.
-const TAG_LEN: usize = <Hmac<Sha256> as OutputSizeUser>::OutputSize::USIZE;
+/// AES-256-GCM tag length (16 bytes).
+const GCM_TAG_LEN: usize = <Aes256Gcm as AeadCore>::TagSize::USIZE;
+/// SHA-512 / HMAC-SHA512 output length (64 bytes).
+const HASH_LEN: usize = <Sha512 as OutputSizeUser>::OutputSize::USIZE;
+/// Length of the random per-encryption nonce (32 bytes = 256 bits).
+const NONCE_LEN: usize = 32;
+/// HMAC-SHA512 tag length (64 bytes).
+const TAG_LEN: usize = <Hmac<Sha512> as OutputSizeUser>::OutputSize::USIZE;
 
-// The Double Ratchet spec asks header encryption, whose key is reused, for random nonces of at
-// least 128 bits.
-const _: () = assert!(NONCE_LEN * 8 >= 128);
+const _: () = assert!(NONCE_LEN * 8 >= 256);
+const _: () = assert!(HASH_LEN == 64 && TAG_LEN == 64 && GCM_TAG_LEN == 16);
 
-/// Per-encryption AEAD key, nonce, and HMAC key derived from a message or header key; zeroized on
-/// drop.
+/// Per-encryption AES-256-GCM key, nonce, and HMAC-SHA512 key; zeroized on drop.
 #[derive(Zeroize, ZeroizeOnDrop)]
 struct DerivedKeys {
     encryption_key: [u8; ENCRYPTION_KEY_LEN],
@@ -644,14 +574,14 @@ struct DerivedKeys {
     authentication_key: [u8; HASH_LEN],
 }
 
-/// HKDF-SHA256 of `key`, with `info` and the encryption's `nonce` as info: the AES-256-GCM key
-/// and nonce, then the HMAC-SHA256 key.
-fn derive_keys(key: &[u8], info: &[u8], nonce: &[u8; NONCE_LEN]) -> DerivedKeys {
-    let mut keys = Zeroizing::new([0; ENCRYPTION_KEY_LEN + GCM_NONCE_LEN + HASH_LEN]);
-    let (mut prk, hkdf) = Hkdf::<Sha256>::extract(Some(&[0; HASH_LEN]), key);
+/// `HKDF-SHA512` of `key` with `info || nonce`: derives the AES-256-GCM key (32 B), AES-GCM
+/// nonce (12 B), and HMAC-SHA512 authentication key (64 B).
+fn derive_keys(key: &[u8; KEY_LENGTH], info: &[u8], nonce: &[u8; NONCE_LEN]) -> DerivedKeys {
+    let mut keys = Zeroizing::new([0u8; ENCRYPTION_KEY_LEN + GCM_NONCE_LEN + HASH_LEN]);
+    let (mut prk, hkdf) = Hkdf::<Sha512>::extract(Some(&[0u8; HASH_LEN]), key);
     prk.zeroize();
     hkdf.expand_multi_info(&[info, nonce], keys.as_mut_slice())
-        .expect("the keys are a valid HKDF-SHA256 output length");
+        .expect("108 bytes is a valid HKDF-SHA512 output length");
     let (encryption_key, rest) = keys.split_at(ENCRYPTION_KEY_LEN);
     let (gcm_nonce, authentication_key) = rest.split_at(GCM_NONCE_LEN);
     DerivedKeys {
@@ -661,33 +591,30 @@ fn derive_keys(key: &[u8], info: &[u8], nonce: &[u8; NONCE_LEN]) -> DerivedKeys 
     }
 }
 
-/// Encrypt to `nonce || AES-256-GCM ciphertext || HMAC-SHA256(aad || nonce || ciphertext)`.
-///
-/// A header key encrypts every header of its chain, so AES-GCM must never see one key and nonce
-/// twice. Each call draws a random 256-bit nonce and derives the AES-GCM key and nonce from `key`
-/// and it: two calls only share them if they draw the same nonce, and there is no counter to
-/// keep, persist or roll back.
+/// Encrypt to `nonce[32] || AES-256-GCM(ciphertext + 16 B tag) || HMAC-SHA512(aad || nonce || ciphertext)[64]`.
 fn encrypt(
     key: &[u8; KEY_LENGTH],
     info: &[u8],
     aad: &[u8],
     content: &[u8],
 ) -> core::result::Result<Vec<u8>, CryptoError> {
-    let mut nonce = [0; NONCE_LEN];
+    let mut nonce = [0u8; NONCE_LEN];
     getrandom::fill(&mut nonce).map_err(|_| CryptoError)?;
     let keys = derive_keys(key, info, &nonce);
 
-    let mut out = nonce.to_vec();
+    let mut out = Vec::with_capacity(NONCE_LEN + content.len() + GCM_TAG_LEN + TAG_LEN);
+    out.extend_from_slice(&nonce);
     out.extend(
         Aes256Gcm::new(&keys.encryption_key.into())
             .encrypt(&keys.gcm_nonce.into(), Payload { msg: content, aad })
             .map_err(|_| CryptoError)?,
     );
 
-    let mut hmac = Hmac::<Sha256>::new_from_slice(&keys.authentication_key).unwrap();
-    hmac.update(aad);
-    hmac.update(&out);
-    out.extend(hmac.finalize().into_bytes());
+    let mut mac = Hmac::<Sha512>::new_from_slice(&keys.authentication_key)
+        .expect("HMAC accepts keys of any length");
+    mac.update(aad);
+    mac.update(&out);
+    out.extend(mac.finalize().into_bytes());
     Ok(out)
 }
 
@@ -697,17 +624,18 @@ fn decrypt(
     aad: &[u8],
     encrypted: &[u8],
 ) -> core::result::Result<Vec<u8>, CryptoError> {
-    if encrypted.len() < NONCE_LEN + TAG_LEN {
+    if encrypted.len() < NONCE_LEN + GCM_TAG_LEN + TAG_LEN {
         return Err(CryptoError);
     }
     let (nonce_and_ciphertext, tag) = encrypted.split_at(encrypted.len() - TAG_LEN);
     let (nonce, ciphertext) = nonce_and_ciphertext.split_at(NONCE_LEN);
     let keys = derive_keys(key, info, nonce.try_into().unwrap());
 
-    let mut hmac = Hmac::<Sha256>::new_from_slice(&keys.authentication_key).unwrap();
-    hmac.update(aad);
-    hmac.update(nonce_and_ciphertext);
-    hmac.verify_slice(tag).map_err(|_| CryptoError)?;
+    let mut mac = Hmac::<Sha512>::new_from_slice(&keys.authentication_key)
+        .expect("HMAC accepts keys of any length");
+    mac.update(aad);
+    mac.update(nonce_and_ciphertext);
+    mac.verify_slice(tag).map_err(|_| CryptoError)?;
 
     Aes256Gcm::new(&keys.encryption_key.into())
         .decrypt(
@@ -721,223 +649,497 @@ fn decrypt(
 }
 
 #[cfg(test)]
-mod test {
-    use ratchetx2::{DhPrivateKey, SharedKeys};
+mod tests {
+    use ratchetx2::{ek_id, epoch_id};
 
     use super::*;
 
+    fn test_ad() -> [u8; 128] {
+        // Simulates §5.2 session AD: account_id_A[32] || account_id_B[32] || TH_pre[64].
+        let mut ad = [0u8; 128];
+        ad[..32].fill(0xAA);
+        ad[32..64].fill(0xBB);
+        ad[64..128].fill(0xCC);
+        ad
+    }
+
     fn session() -> (Party, Party) {
-        let keys = SharedKeys {
-            secret_key: [1; 32],
-            header_key_alice: [2; 32],
-            header_key_bob: [3; 32],
-        };
-        let bob = Ratchet::bob(&keys, DhPrivateKey::generate());
-        let alice = Ratchet::alice(&keys, &bob.public_key()).unwrap();
-        (Party::new(alice, "AD"), Party::new(bob, "AD"))
-    }
-
-    /// What a rejected message must leave as it was. (`Ratchet`'s `PartialEq` compares with the
-    /// peer's ratchet, so this takes what the party would use next instead.)
-    fn state(party: &Party) -> impl PartialEq + fmt::Debug + use<> {
-        let mut ratchet = party.ratchet.clone();
-        (
-            ratchet.public_key(),
-            ratchet.header_key_receiver(),
-            ratchet.next_header_key_receiver(),
-            ratchet.step_message_ratchet_receiver(),
-            party.skipped_message_keys.clone(),
-            party.previous_chain_length,
-            party.message_number_sender,
-            party.message_number_receiver,
-            party.current_chain_evicted.clone(),
-            party.kem_ratchet.test_snapshot(),
+        let rk_0 = [0x11u8; 32];
+        let ck_a1 = [0x22u8; 32];
+        let hk_a1 = [0x33u8; 32];
+        let nhk_b1 = [0x44u8; 32];
+        let dk_a1 = KemSeed::generate();
+        let ek_a1 = dk_a1.encapsulation_key();
+        let ad = test_ad();
+        let alice = Party::init_initiator(
+            rk_0.into(),
+            ck_a1.into(),
+            hk_a1.into(),
+            nhk_b1.into(),
+            dk_a1,
+            ad,
         )
+        .unwrap();
+        let bob = Party::init_responder(
+            rk_0.into(),
+            ck_a1.into(),
+            hk_a1.into(),
+            nhk_b1.into(),
+            &ek_a1,
+            ad,
+        )
+        .unwrap();
+        (alice, bob)
     }
 
-    /// `message` with its header decrypted, `alter`ed and encrypted again, by someone who has
-    /// the header key but not the message key.
+    /// Snapshot of every field of a [`Party`] to verify rejected operations leave state
+    /// bit-for-bit identical.
+    fn snapshot(party: &Party) -> Zeroizing<Vec<u8>> {
+        Zeroizing::new(postcard::to_allocvec(party).unwrap())
+    }
+
+    /// Re-encrypt `message`'s header under `header_key` after mutating it with `alter`.
     fn reencrypt_header(
-        receiver: &Party,
+        party: &Party,
         header_key: &HeaderKey,
         message: &EncryptedMessage,
-        alter: impl FnOnce(&mut Header),
+        alter: impl FnOnce(&mut RatchetHeader),
     ) -> EncryptedMessage {
-        let mut header = receiver.open_header(header_key, message).unwrap().unwrap();
+        let mut header = party.open_header(header_key, message).unwrap().unwrap();
         alter(&mut header);
-        let header = encrypt(
-            header_key,
+        let proto_header = header_to_proto(&header);
+        let enc_header = encrypt(
+            header_key.as_bytes(),
             HEADER_INFO,
-            &receiver.associated_data,
-            &header.encode_to_vec(),
+            &party.associated_data,
+            &proto_header.encode_to_vec(),
         )
         .unwrap();
         EncryptedMessage {
-            header: header.into(),
+            header: Bytes::from(enc_header),
             content: message.content.clone(),
         }
     }
 
-    #[test]
-    fn bob_sends_only_after_receiving() {
-        let (mut alice, mut bob) = session();
-        assert!(!alice.is_pq_ratchet_active());
-        assert!(!bob.is_pq_ratchet_active());
-        assert_eq!(
-            bob.encrypt(b"too early").unwrap_err().kind(),
-            ErrorKind::NoSendingChain
-        );
-        let message = alice.encrypt(b"hi").unwrap();
-        assert_eq!(bob.decrypt(&message).unwrap(), b"hi");
-        let message = bob.encrypt(b"hello").unwrap();
-        assert_eq!(alice.decrypt(&message).unwrap(), b"hello");
+    fn round_trip(alice: &mut Party, bob: &mut Party) {
+        let b = bob.encrypt(b"b").unwrap();
+        assert_eq!(alice.decrypt(&b).unwrap(), b"b");
+        let a = alice.encrypt(b"a").unwrap();
+        assert_eq!(bob.decrypt(&a).unwrap(), b"a");
     }
 
     #[test]
-    fn encrypt_counter_overflow_does_not_burn_state() {
-        let (mut alice, _bob) = session();
-        alice.message_number_sender = u64::MAX;
-        let before = state(&alice);
+    fn all_constructors_enforce_the_associated_data_bound() {
+        let ad = vec![7; MAX_ASSOCIATED_DATA_LEN + 1];
         assert_eq!(
-            alice.encrypt(b"overflow").unwrap_err().kind(),
-            ErrorKind::Crypto
+            AssociatedData::try_from(&ad[..MAX_ASSOCIATED_DATA_LEN])
+                .unwrap()
+                .len(),
+            MAX_ASSOCIATED_DATA_LEN
         );
-        assert_eq!(state(&alice), before);
+        let keys = [0; 32];
+        let seed = KemSeed::generate();
+        let ek = seed.encapsulation_key();
+        let initiator =
+            Ratchet::init_initiator(keys.into(), keys.into(), keys.into(), keys.into(), seed);
+        assert_eq!(
+            Party::new(initiator, &ad).unwrap_err().kind(),
+            ErrorKind::AssociatedDataTooLong
+        );
+        assert_eq!(
+            Party::init_initiator(
+                keys.into(),
+                keys.into(),
+                keys.into(),
+                keys.into(),
+                KemSeed::generate(),
+                &ad
+            )
+            .unwrap_err()
+            .kind(),
+            ErrorKind::AssociatedDataTooLong
+        );
+        assert_eq!(
+            Party::init_responder(keys.into(), keys.into(), keys.into(), keys.into(), ek, &ad)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::AssociatedDataTooLong
+        );
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn nested_party_and_ratchet_wire_fields_are_closed() {
+        let (mut alice, mut bob) = session();
+        alice.encrypt(b"skip").unwrap();
+        bob.decrypt(&alice.encrypt(b"receive").unwrap()).unwrap();
+        let bob_json = serde_json::to_value(&bob).unwrap();
+        let alice_json = serde_json::to_value(&alice).unwrap();
+        for (json, path) in [
+            (&bob_json, "/ratchet"),
+            (&bob_json, "/ratchet/phase"),
+            (&bob_json, "/ratchet/peer_ek"),
+            (&bob_json, "/ratchet/receiving_chain"),
+            (&alice_json, "/ratchet/sending_chain"),
+            (&alice_json, "/ratchet/retained_dk_seeds/0"),
+            (&bob_json, "/skipped_message_keys"),
+            (&bob_json, "/skipped_message_keys/chains/0"),
+            (&bob_json, "/skipped_message_keys/chains/0/evicted"),
+            (&bob_json, "/current_chain_evicted"),
+        ] {
+            let mut bad = json.clone();
+            bad.pointer_mut(path).unwrap()["unexpected"] = 1.into();
+            assert!(
+                serde_json::from_value::<Party>(bad)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("unknown field"),
+                "{path}"
+            );
+        }
+        let mut header = serde_json::to_value(Header::default()).unwrap();
+        header["unexpected"] = 1.into();
+        assert!(serde_json::from_value::<Header>(header).is_err());
+    }
+
+    #[cfg(feature = "prost")]
+    #[test]
+    fn standalone_prost_state_entrypoints_check_encoded_size_before_merge() {
+        use prost::Message;
+        use ratchetx2::proto::MAX_STATE_BYTES;
+        fn check<M: Message + Default>(bytes: &[u8], accepted: bool) {
+            assert_eq!(M::decode(bytes).is_ok(), accepted);
+            let mut framed = Vec::new();
+            prost::encode_length_delimiter(bytes.len(), &mut framed).unwrap();
+            framed.extend_from_slice(bytes);
+            assert_eq!(
+                M::decode_length_delimited(framed.as_slice()).is_ok(),
+                accepted
+            );
+        }
+        for n in [MAX_STATE_BYTES, MAX_STATE_BYTES + 1] {
+            // Valid unknown field, so only the encoded-byte budget limits it.
+            let mut bytes = vec![0x7a];
+            prost::encode_length_delimiter(n - 4, &mut bytes).unwrap();
+            bytes.resize(n, 42);
+            check::<crate::proto::Party>(&bytes, n == MAX_STATE_BYTES);
+            check::<ratchetx2::proto::Ratchet>(&bytes, n == MAX_STATE_BYTES);
+        }
     }
 
     #[test]
-    fn out_of_order_and_duplicate_delivery() {
+    fn zeroize_on_drop_and_debug_never_leaks_secrets() {
+        fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<Party>();
+        #[cfg(feature = "prost")]
+        {
+            assert_zeroize_on_drop::<crate::proto::Party>();
+            assert_zeroize_on_drop::<crate::proto::SkippedChain>();
+            assert_zeroize_on_drop::<crate::proto::MessageKey>();
+        }
+
+        let rk_0 = [0xA1u8; 32];
+        let ck_a1 = [0xB2u8; 32];
+        let hk_a1 = [0xC3u8; 32];
+        let nhk_b1 = [0xD4u8; 32];
+        let dk_a1 = KemSeed::from_bytes([0xE5u8; 64]);
+        let ek_a1 = dk_a1.encapsulation_key();
+        let ad = test_ad();
+
+        let mut alice = Party::init_initiator(
+            rk_0.into(),
+            ck_a1.into(),
+            hk_a1.into(),
+            nhk_b1.into(),
+            dk_a1,
+            ad,
+        )
+        .unwrap();
+        let mut bob = Party::init_responder(
+            rk_0.into(),
+            ck_a1.into(),
+            hk_a1.into(),
+            nhk_b1.into(),
+            &ek_a1,
+            ad,
+        )
+        .unwrap();
+        let _m0 = alice.encrypt(b"skip-me").unwrap();
+        let m1 = alice.encrypt(b"deliver-me").unwrap();
+        assert_eq!(bob.decrypt(&m1).unwrap(), b"deliver-me");
+
+        let outputs = vec![
+            format!("{alice:?}"),
+            format!("{bob:?}"),
+            #[cfg(feature = "prost")]
+            format!("{:?}", crate::proto::Party::from(&alice)),
+            #[cfg(feature = "prost")]
+            format!("{:?}", crate::proto::Party::from(&bob)),
+        ];
+        for text in outputs {
+            for needle in ["161, 161", "178, 178", "195, 195", "212, 212", "229, 229"] {
+                assert!(!text.contains(needle), "secret leaked in Debug: {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn multi_turn_and_header_size_under_8kib() {
         let (mut alice, mut bob) = session();
+        assert_eq!(alice.associated_data().len(), 128);
+        assert_eq!(alice.associated_data(), bob.associated_data());
+        assert!(alice.ratchet().is_paired_with(bob.ratchet()));
+
+        // Invalid peer_ek rejected cleanly by init_responder.
+        let rk = [1u8; 32];
+        assert_eq!(
+            Party::init_responder(
+                rk.into(),
+                rk.into(),
+                rk.into(),
+                rk.into(),
+                [0xFFu8; KEM_EK_LENGTH],
+                test_ad()
+            )
+            .unwrap_err()
+            .kind(),
+            ErrorKind::InvalidPublicKey
+        );
+
+        // Turn 1: Alice sends 3 messages (header carries ek_A1 only, ~1.7 KB << 8 KiB).
+        for i in 0..3 {
+            let text = format!("alice-turn1-{i}");
+            let msg = alice.encrypt(text.as_bytes()).unwrap();
+            assert!(
+                msg.header.len() < 2048,
+                "Turn 1 header unexpectedly large: {} bytes",
+                msg.header.len()
+            );
+            assert_eq!(bob.decrypt(&msg).unwrap(), text.as_bytes());
+        }
+        assert!(alice.ratchet().is_paired_with(bob.ratchet()));
+
+        // 10 alternating turns (Turn 2..=11): every encrypted header carries ct[1568] + ek[1568]
+        // (~3.3 KB), comfortably inside MAX_HEADER_SIZE = 8 KiB!
+        for turn in 0..10 {
+            let (sender, receiver) = if turn % 2 == 0 {
+                (&mut bob, &mut alice)
+            } else {
+                (&mut alice, &mut bob)
+            };
+            for j in 0..3 {
+                let text = format!("turn-{turn}-msg-{j}");
+                let msg = sender.encrypt(text.as_bytes()).unwrap();
+                assert!(
+                    msg.header.len() < 4096 && msg.header.len() <= MAX_HEADER_SIZE,
+                    "Turn >= 2 header size out of budget: {} bytes",
+                    msg.header.len()
+                );
+                assert_eq!(receiver.decrypt(&msg).unwrap(), text.as_bytes());
+            }
+            assert!(sender.ratchet().is_paired_with(receiver.ratchet()));
+        }
+
+        // Oversized wire header (> MAX_HEADER_SIZE) is rejected immediately as InvalidHeader.
+        let oversized = EncryptedMessage {
+            header: Bytes::from(vec![0u8; MAX_HEADER_SIZE + 1]),
+            content: Bytes::from(vec![0u8; 128]),
+        };
+        assert_eq!(
+            alice.decrypt(&oversized).unwrap_err().kind(),
+            ErrorKind::InvalidHeader
+        );
+
+        // Session AD mismatch fails decryption cleanly without mutating state.
+        let rk_0 = [0x11u8; 32];
+        let dk = KemSeed::generate();
+        let ek = dk.encapsulation_key();
+        let mut p1 = Party::init_initiator(
+            rk_0.into(),
+            [2; 32].into(),
+            [3; 32].into(),
+            [4; 32].into(),
+            dk,
+            b"AD-1",
+        )
+        .unwrap();
+        let mut p2 = Party::init_responder(
+            rk_0.into(),
+            [2; 32].into(),
+            [3; 32].into(),
+            [4; 32].into(),
+            &ek,
+            b"AD-2",
+        )
+        .unwrap();
+        let msg = p1.encrypt(b"secret").unwrap();
+        let snap = snapshot(&p2);
+        assert_eq!(
+            p2.decrypt(&msg).unwrap_err().kind(),
+            ErrorKind::Undecryptable
+        );
+        assert_eq!(snapshot(&p2), snap);
+    }
+
+    #[test]
+    fn simultaneous_crossing_bursts_converge() {
+        let (mut alice, mut bob) = session();
+
+        // Turn 1: Alice sends a0, a1, a2; Bob receives a0 only and immediately replies Turn 2!
+        let a0 = alice.encrypt(b"a0").unwrap();
+        let a1 = alice.encrypt(b"a1").unwrap();
+        let a2 = alice.encrypt(b"a2").unwrap();
+        assert_eq!(bob.decrypt(&a0).unwrap(), b"a0");
+
+        let b0 = bob.encrypt(b"b0").unwrap();
+        let b1 = bob.encrypt(b"b1").unwrap();
+        let b2 = bob.encrypt(b"b2").unwrap();
+
+        // Before receiving Turn 2, Alice sends crossing Turn 1 burst a3, a4, a5!
+        let a3 = alice.encrypt(b"a3").unwrap();
+        let a4 = alice.encrypt(b"a4").unwrap();
+        let a5 = alice.encrypt(b"a5").unwrap();
+
+        // Bob decrypts Alice's crossing Turn 1 burst out of order!
+        for (msg, expected) in [
+            (&a3, &b"a3"[..]),
+            (&a5, &b"a5"[..]),
+            (&a1, &b"a1"[..]),
+            (&a4, &b"a4"[..]),
+            (&a2, &b"a2"[..]),
+        ] {
+            assert_eq!(bob.decrypt(msg).unwrap(), expected);
+        }
+
+        // Alice decrypts Bob's Turn 2 burst out of order!
+        assert_eq!(alice.decrypt(&b2).unwrap(), b"b2");
+        assert_eq!(alice.decrypt(&b0).unwrap(), b"b0");
+        assert_eq!(alice.decrypt(&b1).unwrap(), b"b1");
+        assert!(alice.ratchet().is_paired_with(bob.ratchet()));
+
+        // Multi-turn sustained crossing bursts with delayed reverse-order delivery!
+        let a6 = alice.encrypt(b"a6").unwrap();
+        let a7 = alice.encrypt(b"a7").unwrap();
+        let a8 = alice.encrypt(b"a8").unwrap();
+        assert_eq!(bob.decrypt(&a6).unwrap(), b"a6");
+
+        let b3 = bob.encrypt(b"b3").unwrap();
+        let b4 = bob.encrypt(b"b4").unwrap();
+        let b5 = bob.encrypt(b"b5").unwrap();
+
+        let a9 = alice.encrypt(b"a9").unwrap(); // crossing Turn 3
+        let a10 = alice.encrypt(b"a10").unwrap(); // crossing Turn 3
+
+        assert_eq!(alice.decrypt(&b3).unwrap(), b"b3");
+        let a11 = alice.encrypt(b"a11").unwrap(); // Turn 5
+        let a12 = alice.encrypt(b"a12").unwrap();
+
+        // Bob receives Turn 5 (a12, a11) BEFORE receiving Turn 3's a7..a10!
+        assert_eq!(bob.decrypt(&a12).unwrap(), b"a12");
+        assert_eq!(bob.decrypt(&a11).unwrap(), b"a11");
+        for (msg, expected) in [
+            (&a10, &b"a10"[..]),
+            (&a8, &b"a8"[..]),
+            (&a9, &b"a9"[..]),
+            (&a7, &b"a7"[..]),
+        ] {
+            assert_eq!(bob.decrypt(msg).unwrap(), expected);
+        }
+        assert_eq!(alice.decrypt(&b5).unwrap(), b"b5");
+        assert_eq!(alice.decrypt(&b4).unwrap(), b"b4");
+
+        assert_eq!(alice.skipped_message_keys.len(), 0);
+        assert_eq!(bob.skipped_message_keys.len(), 0);
+        assert!(alice.ratchet().is_paired_with(bob.ratchet()));
+    }
+
+    #[test]
+    fn out_of_order_duplicate_and_evicted_distinction() {
+        let (mut alice, mut bob) = session();
+
+        // Within-turn out-of-order and duplicate rejection.
         let sent: Vec<_> = ["m0", "m1", "m2"]
             .into_iter()
-            .map(|content| alice.encrypt(content.as_bytes()).unwrap())
+            .map(|c| alice.encrypt(c.as_bytes()).unwrap())
             .collect();
         assert_eq!(bob.decrypt(&sent[2]).unwrap(), b"m2");
         assert_eq!(bob.decrypt(&sent[0]).unwrap(), b"m0");
         assert_eq!(bob.decrypt(&sent[1]).unwrap(), b"m1");
-        // Both skipped keys are used up, and with them their chain's header key.
-        assert_eq!(bob.skipped_message_keys.header_keys().count(), 0);
+        assert_eq!(bob.skipped_message_keys.chain_count(), 0);
         assert_eq!(
             bob.decrypt(&sent[0]).unwrap_err().kind(),
             ErrorKind::DuplicateMessage
         );
-        // The duplicate changed nothing.
-        let message = alice.encrypt(b"m3").unwrap();
-        assert_eq!(bob.decrypt(&message).unwrap(), b"m3");
-    }
+        let m3 = alice.encrypt(b"m3").unwrap();
+        assert_eq!(bob.decrypt(&m3).unwrap(), b"m3");
 
-    #[test]
-    fn evicted_skipped_key_is_distinguished_from_duplicate() {
+        // Eviction vs duplicate distinction on fresh session.
         let (mut alice, mut bob) = session();
-        let evicted_msg = alice.encrypt(b"evicted-0").unwrap();
-        let mut remaining_skipped = Vec::new();
-        for i in 1..SKIP_MAX {
-            remaining_skipped.push(alice.encrypt(format!("lost-{i}").as_bytes()).unwrap());
+        let evicted_0 = alice.encrypt(b"evicted-0").unwrap();
+        let mut remaining = Vec::new();
+        for i in 1..MAX_SKIP {
+            remaining.push(alice.encrypt(format!("lost-{i}").as_bytes()).unwrap());
         }
-        let m_pivot = alice.encrypt(b"pivot").unwrap();
-        assert_eq!(bob.decrypt(&m_pivot).unwrap(), b"pivot");
-        assert_eq!(bob.skipped_message_keys.len(), SKIP_MAX);
+        let pivot = alice.encrypt(b"pivot").unwrap();
+        assert_eq!(bob.decrypt(&pivot).unwrap(), b"pivot");
+        assert_eq!(bob.skipped_message_keys.len(), MAX_SKIP);
 
         // One more skipped message forces eviction of message 0.
         let delayed = alice.encrypt(b"delayed").unwrap();
-        let m_after = alice.encrypt(b"after").unwrap();
-        assert_eq!(bob.decrypt(&m_after).unwrap(), b"after");
+        let after = alice.encrypt(b"after").unwrap();
+        assert_eq!(bob.decrypt(&after).unwrap(), b"after");
 
-        // Message 0 was evicted (never received): MUST report EvictedMessage, NOT DuplicateMessage.
         assert_eq!(
-            bob.decrypt(&evicted_msg).unwrap_err().kind(),
+            bob.decrypt(&evicted_0).unwrap_err().kind(),
             ErrorKind::EvictedMessage
         );
-        // m_pivot WAS received: MUST still report DuplicateMessage.
         assert_eq!(
-            bob.decrypt(&m_pivot).unwrap_err().kind(),
+            bob.decrypt(&pivot).unwrap_err().kind(),
             ErrorKind::DuplicateMessage
         );
-        // Delayed message decrypts, then replays as DuplicateMessage.
         assert_eq!(bob.decrypt(&delayed).unwrap(), b"delayed");
         assert_eq!(
             bob.decrypt(&delayed).unwrap_err().kind(),
             ErrorKind::DuplicateMessage
         );
 
-        // Even after every remaining skipped key on this chain is consumed (so SkippedKeys is
-        // empty), message 0 STILL reports EvictedMessage!
-        for msg in &remaining_skipped {
+        // Even after every remaining skipped key is consumed, evicted_0 STILL reports EvictedMessage!
+        for msg in &remaining {
             bob.decrypt(msg).unwrap();
         }
         assert_eq!(bob.skipped_message_keys.len(), 0);
         assert_eq!(
-            bob.decrypt(&evicted_msg).unwrap_err().kind(),
+            bob.decrypt(&evicted_0).unwrap_err().kind(),
             ErrorKind::EvictedMessage
         );
         assert_eq!(
-            bob.decrypt(&m_pivot).unwrap_err().kind(),
+            bob.decrypt(&pivot).unwrap_err().kind(),
             ErrorKind::DuplicateMessage
         );
     }
 
     #[test]
-    fn delayed_messages_across_dh_steps() {
-        let (mut alice, mut bob) = session();
-        let a0 = alice.encrypt(b"a0").unwrap();
-        let a1 = alice.encrypt(b"a1").unwrap();
-        assert_eq!(bob.decrypt(&a1).unwrap(), b"a1");
-        let b0 = bob.encrypt(b"b0").unwrap();
-        let b1 = bob.encrypt(b"b1").unwrap();
-        assert_eq!(alice.decrypt(&b1).unwrap(), b"b1");
-        let a2 = alice.encrypt(b"a2").unwrap();
-        assert_eq!(bob.decrypt(&a2).unwrap(), b"a2");
-        let b2 = bob.encrypt(b"b2").unwrap();
-        assert_eq!(alice.decrypt(&b2).unwrap(), b"b2");
-        // Each arrives after its receiver has moved on to the sender's next chain.
-        assert_eq!(bob.decrypt(&a0).unwrap(), b"a0");
-        assert_eq!(alice.decrypt(&b0).unwrap(), b"b0");
-    }
-
-    #[test]
-    fn lost_messages_do_not_block_later_ones() {
-        let (mut alice, mut bob) = session();
-        // The keys of SKIP_MAX lost messages fill Bob's room for skipped keys.
-        for _ in 0..SKIP_MAX {
-            alice.encrypt(b"lost").unwrap();
-        }
-        let message = alice.encrypt(b"m").unwrap();
-        assert_eq!(bob.decrypt(&message).unwrap(), b"m");
-        assert_eq!(bob.skipped_message_keys.len(), SKIP_MAX);
-
-        // After another gap, the oldest keys make room instead of the message being rejected.
-        let delayed = alice.encrypt(b"delayed").unwrap();
-        alice.encrypt(b"lost").unwrap();
-        let message = alice.encrypt(b"after a gap").unwrap();
-        assert_eq!(bob.decrypt(&message).unwrap(), b"after a gap");
-        assert_eq!(bob.skipped_message_keys.len(), SKIP_MAX);
-        assert_eq!(bob.decrypt(&delayed).unwrap(), b"delayed");
-    }
-
-    /// Bob sends a message to Alice, and Alice one to Bob: each moves on to the other's next
-    /// chain.
-    fn round_trip(alice: &mut Party, bob: &mut Party) {
-        let message = bob.encrypt(b"b").unwrap();
-        assert_eq!(alice.decrypt(&message).unwrap(), b"b");
-        let message = alice.encrypt(b"a").unwrap();
-        assert_eq!(bob.decrypt(&message).unwrap(), b"a");
-    }
-
-    #[test]
-    fn skipped_keys_go_after_max_skipped_chains() {
+    fn skipped_keys_across_turns_and_expiry_after_max_skipped_chains() {
         let (mut alice, mut bob) = session();
         let delayed: Vec<_> = ["d0", "d1"]
             .into_iter()
-            .map(|content| alice.encrypt(content.as_bytes()).unwrap())
+            .map(|c| alice.encrypt(c.as_bytes()).unwrap())
             .collect();
-        let message = alice.encrypt(b"m").unwrap();
-        assert_eq!(bob.decrypt(&message).unwrap(), b"m");
+        let m = alice.encrypt(b"m").unwrap();
+        assert_eq!(bob.decrypt(&m).unwrap(), b"m");
 
         for _ in 1..MAX_SKIPPED_CHAINS {
             round_trip(&mut alice, &mut bob);
         }
-        // Alice's first chain is the oldest of her last MAX_SKIPPED_CHAINS.
+        // Alice's Turn 1 is still within MAX_SKIPPED_CHAINS: d0 decrypts, and replaying d0
+        // while d1 remains skipped reports DuplicateMessage!
         assert_eq!(bob.decrypt(&delayed[0]).unwrap(), b"d0");
+        assert_eq!(
+            bob.decrypt(&delayed[0]).unwrap_err().kind(),
+            ErrorKind::DuplicateMessage
+        );
+
+        // One more turn ages Turn 1 out of MAX_SKIPPED_CHAINS -> d1 is now Undecryptable.
         round_trip(&mut alice, &mut bob);
         assert_eq!(
             bob.decrypt(&delayed[1]).unwrap_err().kind(),
@@ -947,318 +1149,180 @@ mod test {
     }
 
     #[test]
-    fn out_of_range_counter_is_rejected() {
-        let (alice, mut bob) = session();
-        // A message made from Alice's state, whose header claims u64::MAX earlier messages.
-        let mut sender = alice.ratchet.clone();
-        let header = Header {
-            public_key: Bytes::copy_from_slice(&sender.public_key()),
-            previous_chain_length: 0,
-            message_number: u64::MAX,
-            pq_suite: None,
-            pq_public_key: None,
-            pq_ciphertext: None,
-            pq_key_id: None,
-        };
-        let header = encrypt(
-            &sender.header_key_sender().unwrap(),
-            HEADER_INFO,
-            b"AD",
-            &header.encode_to_vec(),
-        )
-        .unwrap();
-        let content = encrypt(
-            &sender.step_message_ratchet_sender().unwrap(),
-            CONTENT_INFO,
-            &content_associated_data(b"AD", &header),
-            b"x",
-        )
-        .unwrap();
-        let message = EncryptedMessage {
-            header: header.into(),
-            content: content.into(),
-        };
-        assert_eq!(
-            bob.decrypt(&message).unwrap_err().kind(),
-            ErrorKind::TooManySkipped
-        );
-        // Bob's state is unchanged: Alice's real first message still decrypts.
-        let mut alice = alice;
-        let message = alice.encrypt(b"hi").unwrap();
-        assert_eq!(bob.decrypt(&message).unwrap(), b"hi");
+    fn lost_first_header_of_turn_recovers_cleanly() {
+        let (mut alice, mut bob) = session();
+        let a0 = alice.encrypt(b"a0").unwrap();
+        assert_eq!(bob.decrypt(&a0).unwrap(), b"a0");
+
+        // Bob sends Turn 2: b0 is LOST FOREVER, b1 is delayed, b2 arrives first, b3 follows.
+        let _b0_lost = bob.encrypt(b"b0-lost").unwrap();
+        let b1_delayed = bob.encrypt(b"b1-delayed").unwrap();
+        let b2 = bob.encrypt(b"b2").unwrap();
+        let b3 = bob.encrypt(b"b3").unwrap();
+
+        assert_eq!(alice.decrypt(&b2).unwrap(), b"b2");
+        assert_eq!(alice.skipped_message_keys.len(), 2);
+        assert_eq!(alice.decrypt(&b1_delayed).unwrap(), b"b1-delayed");
+        assert_eq!(alice.decrypt(&b3).unwrap(), b"b3");
+        assert_eq!(alice.skipped_message_keys.len(), 1); // only permanently lost b0
+        assert!(alice.ratchet().is_paired_with(bob.ratchet()));
+
+        // Alice replies Turn 3 and Bob decrypts cleanly.
+        let a1 = alice.encrypt(b"a1-after-loss").unwrap();
+        assert_eq!(bob.decrypt(&a1).unwrap(), b"a1-after-loss");
+        assert!(alice.ratchet().is_paired_with(bob.ratchet()));
     }
 
     #[test]
-    fn altered_previous_chain_length_is_rejected() {
+    fn corrupted_kem_ct_and_tampered_message_leave_state_bit_for_bit_unchanged() {
         let (mut alice, mut bob) = session();
-        let m0 = alice.encrypt(b"m0").unwrap();
-        let delayed = alice.encrypt(b"m1").unwrap();
-        assert_eq!(bob.decrypt(&m0).unwrap(), b"m0");
-        let reply = bob.encrypt(b"reply").unwrap();
-        assert_eq!(alice.decrypt(&reply).unwrap(), b"reply");
-        // The first message of Alice's next chain: her previous chain had 2 messages.
-        let next = alice.encrypt(b"next").unwrap();
+        let a0 = alice.encrypt(b"a0").unwrap();
+        let a1_delayed = alice.encrypt(b"a1-delayed").unwrap();
+        assert_eq!(bob.decrypt(&a0).unwrap(), b"a0");
 
-        // The header says 1 instead, the number Bob has received, so Bob would not keep the
-        // delayed message's key. It still opens with the header key and selects the same
-        // message key.
-        let header_key = bob.ratchet.next_header_key_receiver();
-        let forged = reencrypt_header(&bob, &header_key, &next, |header| {
-            assert_eq!(header.previous_chain_length, 2);
-            header.previous_chain_length = 1;
+        let b0 = bob.encrypt(b"b0").unwrap();
+        let b1 = bob.encrypt(b"b1").unwrap();
+
+        // Attack A: Corrupt 1 bit of `kem_ct` inside Turn 2 header (and recompute valid `epoch_id`),
+        // re-encrypt header under Alice's `NHK_r`. ML-KEM implicit rejection yields a junk shared
+        // secret; content AEAD MUST fail and leave Alice's state bit-for-bit untouched!
+        let alice_nhk = alice.ratchet.next_header_key_receiver().unwrap();
+        let corrupted_ct = reencrypt_header(&alice, alice_nhk, &b0, |h| {
+            h.kem_ct.as_mut().unwrap()[0] ^= 0x80;
+            let ct_arr: &[u8; KEM_CT_LENGTH] = h.kem_ct.as_deref().unwrap().try_into().unwrap();
+            let ek_arr: &[u8; KEM_EK_LENGTH] = h.kem_ek.as_slice().try_into().unwrap();
+            h.epoch_id = epoch_id(h.target_ek_id.as_ref().unwrap(), ct_arr, &ek_id(ek_arr));
         });
-        let before = state(&bob);
+        let alice_before = snapshot(&alice);
         assert_eq!(
-            bob.decrypt(&forged).unwrap_err().kind(),
+            alice.decrypt(&corrupted_ct).unwrap_err().kind(),
             ErrorKind::Undecryptable
         );
-        assert_eq!(state(&bob), before);
-        assert_eq!(bob.decrypt(&next).unwrap(), b"next");
-        assert_eq!(bob.decrypt(&delayed).unwrap(), b"m1");
-    }
+        assert_eq!(snapshot(&alice), alice_before);
 
-    #[test]
-    fn replaced_header_fails_content_authentication() {
-        let (mut alice, mut bob) = session();
-        let sent: Vec<_> = ["m0", "m1", "m2", "m3"]
-            .into_iter()
-            .map(|content| alice.encrypt(content.as_bytes()).unwrap())
-            .collect();
-        // Bob keeps the keys of m0 and m1.
-        assert_eq!(bob.decrypt(&sent[2]).unwrap(), b"m2");
-
-        // Headers that open with the header key and select the same message key: m0's
-        // encrypted again, for a skipped key, and m3's with another previous chain length, in
-        // the current chain.
-        let header_key = bob.ratchet.header_key_receiver().unwrap();
-        let forged = [
-            reencrypt_header(&bob, &header_key, &sent[0], |_| {}),
-            reencrypt_header(&bob, &header_key, &sent[3], |header| {
-                header.previous_chain_length += 1;
-            }),
-        ];
-        for forged in &forged {
-            let before = state(&bob);
-            assert_eq!(
-                bob.decrypt(forged).unwrap_err().kind(),
-                ErrorKind::Undecryptable
-            );
-            // Including the skipped message keys: m0's is not used up.
-            assert_eq!(state(&bob), before);
-        }
-        assert_eq!(bob.decrypt(&sent[0]).unwrap(), b"m0");
-        assert_eq!(bob.decrypt(&sent[3]).unwrap(), b"m3");
-        assert_eq!(bob.decrypt(&sent[1]).unwrap(), b"m1");
-    }
-
-    #[test]
-    fn classical_session_emits_zero_pq_fields_and_rejects_unexpected_pq_header() {
-        let (mut alice, mut bob) = session();
-        let msg = alice.encrypt(b"classic").unwrap();
-        // Decrypt header to verify all PQ fields are None.
-        let hk = bob.ratchet.next_header_key_receiver();
-        let header = bob.open_header(&hk, &msg).unwrap().unwrap();
-        assert_eq!(header.pq_suite, None);
-        assert_eq!(header.pq_public_key, None);
-        assert_eq!(header.pq_ciphertext, None);
-        assert_eq!(header.pq_key_id, None);
-
-        // Injecting PQ fields into a classical header fails closed.
-        let forged = reencrypt_header(&bob, &hk, &msg, |h| {
-            h.pq_suite = Some(1);
-        });
+        // Attack B: Tamper with body ciphertext on Turn 2 transition.
+        let mut tampered_body = b0.clone();
+        let mut body_bytes = tampered_body.content.to_vec();
+        body_bytes[0] ^= 0xFF;
+        tampered_body.content = Bytes::from(body_bytes);
         assert_eq!(
-            bob.decrypt(&forged).unwrap_err().kind(),
+            alice.decrypt(&tampered_body).unwrap_err().kind(),
+            ErrorKind::Undecryptable
+        );
+        assert_eq!(snapshot(&alice), alice_before);
+
+        // Authentic b0 decrypts and commits cleanly!
+        assert_eq!(alice.decrypt(&b0).unwrap(), b"b0");
+
+        // Attack C: Mid-turn `kem_ct` tampering on b1 (same Turn 2 epoch) -> InvalidHeader!
+        let alice_cur_hk = alice.ratchet.header_key_receiver().unwrap();
+        let forged_mid_turn = reencrypt_header(&alice, alice_cur_hk, &b1, |h| {
+            h.kem_ct.as_mut().unwrap()[7] ^= 0x01;
+        });
+        let alice_mid_snap = snapshot(&alice);
+        assert_eq!(
+            alice.decrypt(&forged_mid_turn).unwrap_err().kind(),
             ErrorKind::InvalidHeader
         );
-        // Original classical message still decrypts cleanly.
-        assert_eq!(bob.decrypt(&msg).unwrap(), b"classic");
+        assert_eq!(snapshot(&alice), alice_mid_snap);
+        assert_eq!(alice.decrypt(&b1).unwrap(), b"b1");
+
+        // Attack D: Altered `previous_chain_length` on Turn 3 transition (even re-encrypted under
+        // Bob's `NHK_r`) fails content AEAD (bound to encrypted header bytes) and leaves Bob's
+        // state untouched so delayed Turn 1 message `a1_delayed` is NOT lost!
+        let a2 = alice.encrypt(b"a2-turn3").unwrap();
+        let bob_nhk = bob.ratchet.next_header_key_receiver().unwrap();
+        let forged_prev_len = reencrypt_header(&bob, bob_nhk, &a2, |h| {
+            assert_eq!(h.previous_chain_length, 2);
+            h.previous_chain_length = 1;
+        });
+        let bob_before = snapshot(&bob);
+        assert_eq!(
+            bob.decrypt(&forged_prev_len).unwrap_err().kind(),
+            ErrorKind::Undecryptable
+        );
+        assert_eq!(snapshot(&bob), bob_before);
+        assert_eq!(bob.decrypt(&a2).unwrap(), b"a2-turn3");
+
+        // Attack E: Re-encrypt skipped message `a1_delayed`'s header with a fresh nonce -> fails
+        // content AEAD WITHOUT consuming its skipped key!
+        let turn1_hk = bob
+            .skipped_message_keys
+            .chains()
+            .next()
+            .unwrap()
+            .header_key();
+        let reencrypted_skipped = reencrypt_header(&bob, turn1_hk, &a1_delayed, |_| {});
+        let bob_skip_snap = snapshot(&bob);
+        assert_eq!(
+            bob.decrypt(&reencrypted_skipped).unwrap_err().kind(),
+            ErrorKind::Undecryptable
+        );
+        assert_eq!(snapshot(&bob), bob_skip_snap);
+        assert_eq!(bob.decrypt(&a1_delayed).unwrap(), b"a1-delayed");
+        assert!(alice.ratchet().is_paired_with(bob.ratchet()));
     }
 
-    /// `party` saved and restored, once through each format enabled.
+    #[test]
+    fn counter_overflow_and_too_many_skipped_rejected_cleanly() {
+        let (mut alice, mut bob) = session();
+        let a0 = alice.encrypt(b"a0").unwrap();
+        let hk = bob.ratchet.header_key_receiver().unwrap();
+
+        // Header claiming u32::MAX -> CounterOverflow, state untouched.
+        let overflow_msg = reencrypt_header(&bob, hk, &a0, |h| {
+            h.message_number = u32::MAX;
+        });
+        let bob_snap = snapshot(&bob);
+        assert_eq!(
+            bob.decrypt(&overflow_msg).unwrap_err().kind(),
+            ErrorKind::CounterOverflow
+        );
+        assert_eq!(snapshot(&bob), bob_snap);
+
+        // Header claiming MAX_SKIP + 1 -> TooManySkipped, state untouched.
+        let hk = bob.ratchet.header_key_receiver().unwrap();
+        let too_far_msg = reencrypt_header(&bob, hk, &a0, |h| {
+            h.message_number = MAX_SKIP + 1;
+        });
+        assert_eq!(
+            bob.decrypt(&too_far_msg).unwrap_err().kind(),
+            ErrorKind::TooManySkipped
+        );
+        assert_eq!(snapshot(&bob), bob_snap);
+
+        // Authentic a0 still decrypts cleanly.
+        assert_eq!(bob.decrypt(&a0).unwrap(), b"a0");
+    }
+
     #[cfg(any(feature = "prost", feature = "serde"))]
     fn restored(party: &Party) -> Vec<Party> {
-        Vec::from([
-            #[cfg(feature = "prost")]
-            Party::try_from(&crate::proto::Party::from(party)).unwrap(),
-            #[cfg(feature = "serde")]
-            serde_json::from_str(&serde_json::to_string(party).unwrap()).unwrap(),
-        ])
+        let mut out = Vec::new();
+        #[cfg(feature = "prost")]
+        {
+            let proto = crate::proto::Party::from(party);
+            let encoded = proto.encode_to_vec();
+            let decoded = crate::proto::Party::decode(encoded.as_slice()).unwrap();
+            out.push(Party::try_from(&decoded).unwrap());
+        }
+        #[cfg(feature = "serde")]
+        {
+            let json = serde_json::to_string(party).unwrap();
+            out.push(serde_json::from_str(&json).unwrap());
+            let pc = postcard::to_allocvec(party).unwrap();
+            out.push(postcard::from_bytes(&pc).unwrap());
+        }
+        out
     }
 
     #[test]
     #[cfg(any(feature = "prost", feature = "serde"))]
-    fn restored_parties_carry_on() {
+    fn persistence_roundtrips_with_skipped_and_evicted_carry_on() {
         let (mut alice, mut bob) = session();
-        let delayed = alice.encrypt(b"delayed").unwrap();
-        let message = alice.encrypt(b"m").unwrap();
-        assert_eq!(bob.decrypt(&message).unwrap(), b"m");
-        let reply = bob.encrypt(b"reply").unwrap();
 
-        let before = state(&bob);
-        for (mut alice, mut bob) in restored(&alice).into_iter().zip(restored(&bob)) {
-            assert_eq!(state(&bob), before);
-            // The skipped key, the receiving chain, then the sending chains and DH steps.
-            assert_eq!(bob.decrypt(&delayed).unwrap(), b"delayed");
-            assert_eq!(alice.decrypt(&reply).unwrap(), b"reply");
-            round_trip(&mut alice, &mut bob);
-        }
-    }
-
-    #[test]
-    #[cfg(any(feature = "prost", feature = "serde"))]
-    fn rejects_malformed_deserialized_party_states() {
-        let (_alice, bob) = session();
-
-        #[cfg(feature = "prost")]
-        {
-            // Bob has no sending chain yet, so non-zero message_number_sender is invalid.
-            let mut bad = crate::proto::Party::from(&bob);
-            bad.message_number_sender = 1;
-            assert_eq!(
-                Party::try_from(&bad).unwrap_err().kind(),
-                ErrorKind::MalformedState
-            );
-
-            // Exceeding MAX_SKIPPED_CHAINS is rejected.
-            let mut bad_chains = crate::proto::Party::from(&bob);
-            for i in 0..=(MAX_SKIPPED_CHAINS as u8) {
-                bad_chains.skipped_chains.push(crate::proto::SkippedChain {
-                    header_key: vec![i; 32],
-                    message_keys: vec![crate::proto::MessageKey {
-                        message_number: 0,
-                        key: vec![i; 32],
-                    }],
-                    age: 0,
-                    evicted: vec![],
-                    evicted_below: 0,
-                });
-            }
-            assert_eq!(
-                Party::try_from(&bad_chains).unwrap_err().kind(),
-                ErrorKind::MalformedState
-            );
-
-            // Exceeding SKIP_MAX is rejected before allocation.
-            let mut bad_keys = crate::proto::Party::from(&bob);
-            bad_keys.skipped_chains.push(crate::proto::SkippedChain {
-                header_key: vec![9; 32],
-                message_keys: (0..=SKIP_MAX)
-                    .map(|n| crate::proto::MessageKey {
-                        message_number: n,
-                        key: vec![1; 32],
-                    })
-                    .collect(),
-                age: 0,
-                evicted: vec![],
-                evicted_below: 0,
-            });
-            assert_eq!(
-                Party::try_from(&bad_keys).unwrap_err().kind(),
-                ErrorKind::MalformedState
-            );
-        }
-
-        #[cfg(feature = "serde")]
-        {
-            let mut val: serde_json::Value =
-                serde_json::from_str(&serde_json::to_string(&bob).unwrap()).unwrap();
-            val["message_number_receiver"] = serde_json::json!(5);
-            assert!(serde_json::from_value::<Party>(val).is_err());
-
-            #[cfg(not(has_pq))]
-            {
-                // Non-PQ build MUST fail closed if serde JSON contains a non-null `kem_ratchet`.
-                let mut with_pq: serde_json::Value =
-                    serde_json::from_str(&serde_json::to_string(&bob).unwrap()).unwrap();
-                with_pq["kem_ratchet"] = serde_json::json!({"suite": "MlKem1024"});
-                assert!(serde_json::from_value::<Party>(with_pq).is_err());
-
-                // Explicit null `kem_ratchet` (a classical party serialized by a PQ build) loads OK.
-                let mut with_null: serde_json::Value =
-                    serde_json::from_str(&serde_json::to_string(&bob).unwrap()).unwrap();
-                with_null["kem_ratchet"] = serde_json::Value::Null;
-                assert!(serde_json::from_value::<Party>(with_null).is_ok());
-            }
-        }
-
-        #[cfg(all(feature = "prost", not(has_pq)))]
-        {
-            // Non-PQ build MUST fail closed if protobuf state contains `kem_ratchet`.
-            let mut with_pq = crate::proto::Party::from(&bob);
-            let mut kem = ratchetx2::proto::KemRatchet::default();
-            kem.suite = 1;
-            with_pq.kem_ratchet = Some(kem);
-            assert_eq!(
-                Party::try_from(&with_pq).unwrap_err().kind(),
-                ErrorKind::MalformedState
-            );
-        }
-    }
-
-    #[cfg(any(feature = "serde", feature = "prost"))]
-    #[test]
-    fn party_rejects_a_ratchet_between_dh_steps() {
-        let (alice, mut bob) = session();
-        bob.ratchet
-            .step_dh_root(&alice.ratchet.public_key())
-            .unwrap();
-        assert!(bob.ratchet.dh_step_updates_sender());
-        #[cfg(feature = "serde")]
-        {
-            assert!(serde_json::from_str::<Party>(&serde_json::to_string(&bob).unwrap()).is_err());
-            assert!(postcard::from_bytes::<Party>(&postcard::to_allocvec(&bob).unwrap()).is_err());
-        }
-        #[cfg(feature = "prost")]
-        {
-            let bytes = crate::proto::Party::from(&bob).encode_to_vec();
-            let raw = crate::proto::Party::decode(bytes.as_slice()).unwrap();
-            assert_eq!(
-                Party::try_from(&raw).unwrap_err().kind(),
-                ErrorKind::MalformedState
-            );
-        }
-    }
-
-    #[test]
-    fn ratchet_tx_drop_leaves_party_unchanged() {
-        let (mut alice, mut bob) = session();
-        let before = state(&alice);
-        {
-            let mut tx = RatchetTx::begin(&mut alice);
-            let _ = tx.ratchet.step_message_ratchet_sender().unwrap();
-            let _ = tx.kem.prepare_send().unwrap();
-            // Drop without calling `tx.commit()`.
-        }
-        assert_eq!(state(&alice), before);
-        let msg = alice.encrypt(b"still-in-sync").unwrap();
-        assert_eq!(bob.decrypt(&msg).unwrap(), b"still-in-sync");
-    }
-
-    #[test]
-    fn associated_data_accessor_matches_input() {
-        let (alice, bob) = session();
-        assert_eq!(alice.associated_data(), b"AD");
-        assert_eq!(bob.associated_data(), b"AD");
-
-        let keys = SharedKeys {
-            secret_key: [4; 32],
-            header_key_alice: [5; 32],
-            header_key_bob: [6; 32],
-        };
-        let custom_ad = [0xABu8; 96];
-        let custom_bob = Party::new(Ratchet::bob(&keys, DhPrivateKey::generate()), custom_ad);
-        assert_eq!(custom_bob.associated_data(), &custom_ad);
-        assert_eq!(custom_bob.pq_suite_id(), None);
-    }
-
-    #[cfg(feature = "serde")]
-    #[test]
-    fn postcard_preserves_skipped_and_evicted_keys() {
-        // Populate skipped keys AND current-chain evictions so every nested struct is exercised.
-        let (mut alice, mut bob) = session();
-        let evicted_msg = alice.encrypt(b"evicted-0").unwrap();
-        for i in 1..SKIP_MAX {
+        // Populate skipped keys AND current-chain evictions on Bob.
+        let evicted_0 = alice.encrypt(b"evicted-0").unwrap();
+        for i in 1..MAX_SKIP {
             alice.encrypt(format!("lost-{i}").as_bytes()).unwrap();
         }
         let pivot = alice.encrypt(b"pivot").unwrap();
@@ -1267,411 +1331,164 @@ mod test {
         let after = alice.encrypt(b"after").unwrap();
         assert_eq!(bob.decrypt(&after).unwrap(), b"after");
 
-        // Standalone positional roundtrip.
-        let before = state(&bob);
-        let v1 = postcard::to_allocvec(&(
-            &bob.ratchet,
-            &bob.skipped_message_keys,
-            bob.previous_chain_length,
-            bob.message_number_sender,
-            bob.message_number_receiver,
-            &bob.associated_data,
-            &bob.current_chain_evicted,
-        ))
-        .unwrap();
-        let follow_up = alice.encrypt(b"follow-up").unwrap();
-        for mut restored in [
-            postcard::from_bytes(&postcard::to_allocvec(&bob).unwrap()).unwrap(),
-            postcard::from_bytes::<LegacyPartyV1>(&v1)
-                .unwrap()
-                .into_party(),
-        ] {
-            assert_eq!(state(&restored), before);
-            assert_eq!(restored.decrypt(&delayed).unwrap(), b"delayed");
+        let reply = bob.encrypt(b"reply-turn2").unwrap();
+        let alice_snap = snapshot(&alice);
+        let bob_snap = snapshot(&bob);
+
+        for (mut a, mut b) in restored(&alice).into_iter().zip(restored(&bob)) {
+            assert_eq!(snapshot(&a), alice_snap);
+            assert_eq!(snapshot(&b), bob_snap);
             assert_eq!(
-                restored.decrypt(&evicted_msg).unwrap_err().kind(),
+                b.decrypt(&evicted_0).unwrap_err().kind(),
                 ErrorKind::EvictedMessage
             );
-            assert_eq!(restored.decrypt(&follow_up).unwrap(), b"follow-up");
+            assert_eq!(b.decrypt(&delayed).unwrap(), b"delayed");
+            assert_eq!(a.decrypt(&reply).unwrap(), b"reply-turn2");
+            round_trip(&mut a, &mut b);
+            assert!(a.ratchet().is_paired_with(b.ratchet()));
         }
 
-        // Nested positional roundtrip `(Party, u8)` mimicking `SessionState::Active { party, id, .. }`
-        // across tags 0 (Option::None), 1 (Option::Some), 2 and 0xFF (invalid Option discriminants).
-        for trailing_tag in [0u8, 1u8, 2u8, 0xFFu8] {
-            let (restored_party, restored_tag): (Party, u8) =
-                postcard::from_bytes(&postcard::to_allocvec(&(&bob, trailing_tag)).unwrap())
-                    .unwrap();
-            assert_eq!(restored_tag, trailing_tag);
-            assert_eq!(state(&restored_party), before);
-        }
-    }
-
-    #[cfg(has_pq)]
-    mod pq_tests {
-        use super::*;
-
-        fn enabled_suites() -> Vec<PqSuite> {
-            vec![
-                #[cfg(feature = "ml-kem-1024")]
-                PqSuite::MlKem1024,
-                #[cfg(feature = "ml-kem-768")]
-                PqSuite::MlKem768,
-            ]
-        }
-
-        fn pq_session(suite: PqSuite, config: KemRatchetConfig) -> (Party, Party) {
-            let keys = SharedKeys {
-                secret_key: [11; 32],
-                header_key_alice: [12; 32],
-                header_key_bob: [13; 32],
-            };
-            let bob = Ratchet::bob(&keys, DhPrivateKey::generate());
-            let alice = Ratchet::alice(&keys, &bob.public_key()).unwrap();
-            (
-                Party::new_pq_with_config(alice, "AD-PQ", suite, config),
-                Party::new_pq_with_config(bob, "AD-PQ", suite, config),
-            )
-        }
-
-        #[test]
-        fn pq_back_and_forth_default_and_every_turn_under_8kib() {
-            for suite in enabled_suites() {
-                for config in [KemRatchetConfig::default(), KemRatchetConfig::every_turn()] {
-                    let (mut alice, mut bob) = pq_session(suite, config);
-                    assert_eq!(alice.pq_suite(), Some(suite));
-                    assert!(alice.is_pq_ratchet_active());
-
-                    for round in 0..12 {
-                        let a_msg = alice.encrypt(format!("alice-{round}").as_bytes()).unwrap();
-                        // Encrypted header MUST stay well under 8 KiB (even under 4 KiB).
-                        assert!(
-                            a_msg.header.len() < 4096,
-                            "header too large: {} bytes",
-                            a_msg.header.len()
-                        );
-                        assert_eq!(
-                            bob.decrypt(&a_msg).unwrap(),
-                            format!("alice-{round}").as_bytes()
-                        );
-
-                        let b_msg = bob.encrypt(format!("bob-{round}").as_bytes()).unwrap();
-                        assert!(
-                            b_msg.header.len() < 4096,
-                            "header too large: {} bytes",
-                            b_msg.header.len()
-                        );
-                        assert_eq!(
-                            alice.decrypt(&b_msg).unwrap(),
-                            format!("bob-{round}").as_bytes()
-                        );
-                    }
-                }
-            }
-        }
-
-        #[test]
-        fn pq_crossed_simultaneous_offers_resolve_cleanly() {
-            for suite in enabled_suites() {
-                let (mut alice, mut bob) = pq_session(suite, KemRatchetConfig::default());
-                // Establish session first.
-                let a0 = alice.encrypt(b"a0").unwrap();
-                assert_eq!(bob.decrypt(&a0).unwrap(), b"a0");
-                let b0 = bob.encrypt(b"b0").unwrap();
-                assert_eq!(alice.decrypt(&b0).unwrap(), b"b0");
-
-                // Force simultaneous offers on BOTH sides before either receives the other!
-                alice.kem_ratchet.as_mut().unwrap().force_rekey().unwrap();
-                bob.kem_ratchet.as_mut().unwrap().force_rekey().unwrap();
-
-                // Both send concurrently: Alice on a new chain, Bob on his current chain.
-                let a1 = alice.encrypt(b"a1-offer").unwrap();
-                let b1 = bob.encrypt(b"b1-offer").unwrap();
-
-                // Deliver both crossed messages!
-                assert_eq!(alice.decrypt(&b1).unwrap(), b"b1-offer");
-                assert_eq!(bob.decrypt(&a1).unwrap(), b"a1-offer");
-
-                // Continue exchanging messages: both crossed offers complete cleanly.
-                let b2 = bob.encrypt(b"b2").unwrap();
-                assert_eq!(alice.decrypt(&b2).unwrap(), b"b2");
-                let a2 = alice.encrypt(b"a2").unwrap();
-                assert_eq!(bob.decrypt(&a2).unwrap(), b"a2");
-                let b3 = bob.encrypt(b"b3").unwrap();
-                assert_eq!(alice.decrypt(&b3).unwrap(), b"b3");
-
-                assert_eq!(alice.kem_ratchet.as_ref().unwrap().pending_offer_count(), 0);
-                assert_eq!(bob.kem_ratchet.as_ref().unwrap().pending_offer_count(), 0);
-            }
-        }
-
-        #[test]
-        fn pq_out_of_order_skipped_and_lost_messages_across_epochs() {
-            for suite in enabled_suites() {
-                let (mut alice, mut bob) = pq_session(suite, KemRatchetConfig::every_turn());
-
-                // Alice sends 3 messages on Chain 0 (all carry ek_A0). Drop a0, delay a1, deliver a2!
-                let _a0_lost = alice.encrypt(b"a0-lost").unwrap();
-                let a1_delayed = alice.encrypt(b"a1-delayed").unwrap();
-                let a2 = alice.encrypt(b"a2").unwrap();
-                assert_eq!(bob.decrypt(&a2).unwrap(), b"a2");
-
-                // Bob sends 3 messages on Chain 0 (all carry ct_A0 + ek_B0). Drop b0, delay b1, deliver b2!
-                let _b0_lost = bob.encrypt(b"b0-lost").unwrap();
-                let b1_delayed = bob.encrypt(b"b1-delayed").unwrap();
-                let b2 = bob.encrypt(b"b2").unwrap();
-                assert_eq!(alice.decrypt(&b2).unwrap(), b"b2");
-
-                // Advance 2 more KEM epochs.
-                for i in 0..2 {
-                    let a = alice.encrypt(format!("epoch-a-{i}").as_bytes()).unwrap();
-                    assert_eq!(bob.decrypt(&a).unwrap(), format!("epoch-a-{i}").as_bytes());
-                    let b = bob.encrypt(format!("epoch-b-{i}").as_bytes()).unwrap();
-                    assert_eq!(
-                        alice.decrypt(&b).unwrap(),
-                        format!("epoch-b-{i}").as_bytes()
-                    );
-                }
-
-                // Delayed messages from earlier KEM epochs STILL decrypt cleanly!
-                assert_eq!(bob.decrypt(&a1_delayed).unwrap(), b"a1-delayed");
-                assert_eq!(alice.decrypt(&b1_delayed).unwrap(), b"b1-delayed");
-                // Replaying an earlier-epoch consumed message while that chain still has another
-                // skipped key (`a0_lost`) MUST report DuplicateMessage (not Undecryptable).
-                assert_eq!(
-                    bob.decrypt(&a1_delayed).unwrap_err().kind(),
-                    ErrorKind::DuplicateMessage
-                );
-                // Replaying a current-epoch message is rejected as DuplicateMessage.
-                let a_cur = alice.encrypt(b"current-epoch").unwrap();
-                assert_eq!(bob.decrypt(&a_cur).unwrap(), b"current-epoch");
-                assert_eq!(
-                    bob.decrypt(&a_cur).unwrap_err().kind(),
-                    ErrorKind::DuplicateMessage
-                );
-            }
-        }
-
-        #[test]
-        fn pq_delayed_evicted_offer_never_breaks_session_and_mid_chain_ct_mismatch_rejected() {
-            for suite in enabled_suites() {
-                // Case 1 (pending fresher offer present) and Case 2 (post-encapsulation `None`
-                // pending slot): peer creates E1 on a delayed message, calls `force_rekey` x4
-                // (evicting E1 from MAX_PENDING_OFFERS = 4), then delayed message carrying E1
-                // arrives out of order. Neither case may overwrite/adopt evicted E1, and replies
-                // MUST continue round-tripping cleanly.
-                for reply_before_delayed in [false, true] {
-                    let (mut alice, mut bob) = pq_session(suite, KemRatchetConfig::default());
-                    let a0 = alice.encrypt(b"a0").unwrap();
-                    assert_eq!(bob.decrypt(&a0).unwrap(), b"a0");
-                    let b0 = bob.encrypt(b"b0").unwrap();
-                    assert_eq!(alice.decrypt(&b0).unwrap(), b"b0");
-
-                    // Alice starts a new chain with E1 on a delayed message, then calls
-                    // `force_rekey` x4 so E1 is evicted from Alice's `pending_offers` ring!
-                    let a_lead = alice.encrypt(b"a-lead").unwrap();
-                    assert_eq!(bob.decrypt(&a_lead).unwrap(), b"a-lead");
-
-                    let evicted_id = alice.kem_ratchet.as_mut().unwrap().force_rekey().unwrap();
-                    let a_delayed_e1 = alice.encrypt(b"a-delayed-e1").unwrap();
-                    let mut latest_id = evicted_id;
-                    for _ in 0..ratchetx2::pq::MAX_PENDING_OFFERS {
-                        latest_id = alice.kem_ratchet.as_mut().unwrap().force_rekey().unwrap();
-                    }
-                    assert_ne!(evicted_id, latest_id);
-                    let a_latest = alice.encrypt(b"a-latest-e5").unwrap();
-                    // Bob receives `a_latest` (queuing `latest_id` via `receive_current_chain`).
-                    assert_eq!(bob.decrypt(&a_latest).unwrap(), b"a-latest-e5");
-
-                    if reply_before_delayed {
-                        // Advance through a turn so Bob consumes `latest_id` and `peer_pending_ek`
-                        // becomes `None` BEFORE `a_delayed_e1` arrives out of order!
-                        let b1 = bob.encrypt(b"b1").unwrap();
-                        assert_eq!(alice.decrypt(&b1).unwrap(), b"b1");
-                        let a_turn2 = alice.encrypt(b"a-turn2").unwrap();
-                        assert_eq!(bob.decrypt(&a_turn2).unwrap(), b"a-turn2");
-                        let b2 = bob.encrypt(b"b2").unwrap();
-                        assert_eq!(alice.decrypt(&b2).unwrap(), b"b2");
-                    }
-
-                    // Now delayed `a_delayed_e1` (carrying evicted E1) arrives out of order!
-                    assert_eq!(bob.decrypt(&a_delayed_e1).unwrap(), b"a-delayed-e1");
-
-                    // Round-trip replies MUST still succeed (never encapsulating evicted E1)!
-                    for turn in 0..2 {
-                        let a_msg = alice.encrypt(format!("after-a-{turn}").as_bytes()).unwrap();
-                        assert_eq!(
-                            bob.decrypt(&a_msg).unwrap(),
-                            format!("after-a-{turn}").as_bytes()
-                        );
-                        let b_msg = bob.encrypt(format!("after-b-{turn}").as_bytes()).unwrap();
-                        assert_eq!(
-                            alice.decrypt(&b_msg).unwrap(),
-                            format!("after-b-{turn}").as_bytes()
-                        );
-                    }
-                }
-
-                // Mid-chain ct/ek_id mismatch on current chain is rejected.
-                let (mut alice, mut bob) = pq_session(suite, KemRatchetConfig::every_turn());
-                let a0 = alice.encrypt(b"a0").unwrap();
-                assert_eq!(bob.decrypt(&a0).unwrap(), b"a0");
-                let b0 = bob.encrypt(b"b0").unwrap();
-                assert_eq!(alice.decrypt(&b0).unwrap(), b"b0");
-                let b_follow = bob.encrypt(b"b-follow").unwrap();
-                let alice_cur_hk = alice.ratchet.header_key_receiver().unwrap();
-                let forged = reencrypt_header(&alice, &alice_cur_hk, &b_follow, |h| {
-                    h.pq_key_id = Some(Bytes::from_static(&[0xEE; KEM_KEY_ID_LENGTH]));
-                });
-                assert_eq!(
-                    alice.decrypt(&forged).unwrap_err().kind(),
-                    ErrorKind::InvalidHeader
-                );
-                assert_eq!(alice.decrypt(&b_follow).unwrap(), b"b-follow");
-            }
-        }
-
-        #[test]
-        fn enable_pq_ratchet_is_idempotent_and_rejects_suite_change() {
-            for suite in enabled_suites() {
-                let (mut alice, mut bob) = pq_session(suite, KemRatchetConfig::default());
-                // Alice sends A0 carrying an active offer ek_A0; Bob responds with ct_A0.
-                let a0 = alice.encrypt(b"a0").unwrap();
-                assert_eq!(bob.decrypt(&a0).unwrap(), b"a0");
-                let b0 = bob.encrypt(b"b0").unwrap();
-                assert_eq!(alice.kem_ratchet.as_ref().unwrap().pending_offer_count(), 1);
-
-                // Re-enabling the same suite MUST be a no-op (preserving pending offer seeds).
-                alice.enable_pq_ratchet(suite).unwrap();
-                alice
-                    .enable_pq_ratchet_with_config(suite, KemRatchetConfig::every_turn())
-                    .unwrap();
-                assert_eq!(alice.kem_ratchet.as_ref().unwrap().pending_offer_count(), 1);
-
-                // Switching to a different PQ suite MUST fail without dropping pending offers.
-                #[cfg(all(feature = "ml-kem-1024", feature = "ml-kem-768"))]
-                {
-                    let other = match suite {
-                        PqSuite::MlKem1024 => PqSuite::MlKem768,
-                        PqSuite::MlKem768 => PqSuite::MlKem1024,
-                        _ => unreachable!(),
-                    };
-                    assert_eq!(
-                        alice.enable_pq_ratchet(other).unwrap_err().kind(),
-                        ErrorKind::Crypto
-                    );
-                    assert_eq!(alice.pq_suite(), Some(suite));
-                    assert_eq!(alice.kem_ratchet.as_ref().unwrap().pending_offer_count(), 1);
-                }
-
-                // Bob's in-flight ct_A0 MUST still decapsulate and decrypt cleanly!
-                assert_eq!(alice.decrypt(&b0).unwrap(), b"b0");
-                assert_eq!(alice.kem_ratchet.as_ref().unwrap().pending_offer_count(), 0);
-            }
-        }
-
-        #[test]
-        fn pq_tampered_message_leaves_both_ratchets_unchanged() {
-            for suite in enabled_suites() {
-                let (mut alice, mut bob) = pq_session(suite, KemRatchetConfig::every_turn());
-                let a0 = alice.encrypt(b"a0").unwrap();
-                assert_eq!(bob.decrypt(&a0).unwrap(), b"a0");
-                let b0 = bob.encrypt(b"b0").unwrap();
-
-                // Tamper with body ciphertext: Alice MUST NOT consume her pending KEM offer!
-                let mut tampered_body = b0.clone();
-                let mut content = tampered_body.content.to_vec();
-                content[0] ^= 0xFF;
-                tampered_body.content = content.into();
-
-                let before = state(&alice);
-                assert_eq!(alice.kem_ratchet.as_ref().unwrap().pending_offer_count(), 1);
-                assert_eq!(
-                    alice.decrypt(&tampered_body).unwrap_err().kind(),
-                    ErrorKind::Undecryptable
-                );
-                assert_eq!(state(&alice), before);
-                assert_eq!(alice.kem_ratchet.as_ref().unwrap().pending_offer_count(), 1);
-
-                // Authentic b0 still decrypts and consumes the offer on commit.
-                assert_eq!(alice.decrypt(&b0).unwrap(), b"b0");
-                assert_eq!(alice.kem_ratchet.as_ref().unwrap().pending_offer_count(), 0);
-            }
-        }
-
-        #[test]
-        fn pq_ratchet_tx_drop_leaves_party_and_kem_unchanged() {
-            for suite in enabled_suites() {
-                let (mut alice, mut bob) = pq_session(suite, KemRatchetConfig::every_turn());
-                let before = state(&alice);
-                {
-                    let mut tx = RatchetTx::begin(&mut alice);
-                    let _ = tx.ratchet.step_message_ratchet_sender().unwrap();
-                    let header = tx.kem.prepare_send().unwrap();
-                    assert!(header.pq_public_key.is_some());
-                    // Drop without calling `tx.commit()`.
-                }
-                assert_eq!(state(&alice), before);
-                assert_eq!(alice.kem_ratchet.as_ref().unwrap().pending_offer_count(), 0);
-                let msg = alice.encrypt(b"pq-still-in-sync").unwrap();
-                assert_eq!(bob.decrypt(&msg).unwrap(), b"pq-still-in-sync");
-            }
-        }
-
-        #[test]
-        #[cfg(any(feature = "prost", feature = "serde"))]
-        fn pq_state_serialization_roundtrip_carries_on() {
-            for suite in enabled_suites() {
-                let (mut alice, mut bob) = pq_session(suite, KemRatchetConfig::every_turn());
-                let a0_delayed = alice.encrypt(b"a0-delayed").unwrap();
-                let a1 = alice.encrypt(b"a1").unwrap();
-                assert_eq!(bob.decrypt(&a1).unwrap(), b"a1");
-                let b0 = bob.encrypt(b"b0").unwrap();
-
-                // Save and restore BOTH Alice (with pending offer!) and Bob (with active send ct +
-                // skipped key + pending offer!) across all enabled formats.
-                for (mut alice, mut bob) in restored(&alice).into_iter().zip(restored(&bob)) {
-                    assert_eq!(alice.pq_suite(), Some(suite));
-                    assert_eq!(bob.pq_suite(), Some(suite));
-                    assert_eq!(bob.decrypt(&a0_delayed).unwrap(), b"a0-delayed");
-                    assert_eq!(alice.decrypt(&b0).unwrap(), b"b0");
-
-                    for round in 0..4 {
-                        let a = alice.encrypt(format!("post-a-{round}").as_bytes()).unwrap();
-                        assert_eq!(
-                            bob.decrypt(&a).unwrap(),
-                            format!("post-a-{round}").as_bytes()
-                        );
-                        let b = bob.encrypt(format!("post-b-{round}").as_bytes()).unwrap();
-                        assert_eq!(
-                            alice.decrypt(&b).unwrap(),
-                            format!("post-b-{round}").as_bytes()
-                        );
-                    }
-                }
-            }
+        // Verify nested postcard tuple `(Party, u8)` roundtrips cleanly across tag values.
+        #[cfg(feature = "serde")]
+        for tag in [0u8, 1u8, 2u8, 0xFFu8] {
+            let bytes = postcard::to_allocvec(&(&bob, tag)).unwrap();
+            let (restored_bob, restored_tag): (Party, u8) = postcard::from_bytes(&bytes).unwrap();
+            assert_eq!(restored_tag, tag);
+            assert_eq!(snapshot(&restored_bob), bob_snap);
         }
     }
 
-    #[cfg(feature = "serde")]
     #[test]
-    fn serde_rejects_duplicate_skipped_message_numbers() {
+    #[cfg(any(feature = "prost", feature = "serde"))]
+    fn rejects_malformed_persisted_party_states() {
         let (mut alice, mut bob) = session();
         let _m0 = alice.encrypt(b"m0").unwrap();
         let m1 = alice.encrypt(b"m1").unwrap();
         assert_eq!(bob.decrypt(&m1).unwrap(), b"m1");
-        let json = serde_json::to_string(&bob).unwrap();
-        // Inject a duplicate skipped message number `"0"` in `skipped_message_keys.chains[0].keys`.
-        let needle = r#""keys":{"0":"#;
-        let idx = json.find(needle).expect("expected skipped key 0 in JSON");
-        let key_end = json[idx + needle.len()..]
-            .find(']')
-            .map(|rel| idx + needle.len() + rel + 1)
-            .expect("expected end of key array");
-        let entry = &json[idx + r#""keys":{"#.len()..key_end];
-        let dup_json = format!("{},{entry}{}", &json[..key_end], &json[key_end..]);
-        assert!(
-            serde_json::from_str::<Party>(&dup_json).is_err(),
-            "serde must reject duplicate skipped message numbers"
-        );
+
+        #[cfg(feature = "prost")]
+        {
+            // 1. Oversized associated_data (> MAX_ASSOCIATED_DATA_LEN).
+            let mut bad = crate::proto::Party::from(&bob);
+            bad.associated_data = vec![0u8; MAX_ASSOCIATED_DATA_LEN + 1];
+            assert_eq!(
+                Party::try_from(&bad).unwrap_err().kind(),
+                ErrorKind::MalformedState
+            );
+
+            // 2. Non-empty skipped_chains when receiving_chain is None (Alice init).
+            let mut bad = crate::proto::Party::from(&alice);
+            bad.skipped_chains.push(crate::proto::SkippedChain {
+                epoch_id: vec![1; 16],
+                header_key: vec![2; 32],
+                message_keys: vec![crate::proto::MessageKey {
+                    message_number: 0,
+                    key: vec![3; 32],
+                }],
+                age: 0,
+                evicted: vec![],
+                evicted_below: 0,
+            });
+            assert_eq!(
+                Party::try_from(&bad).unwrap_err().kind(),
+                ErrorKind::MalformedState
+            );
+
+            // 3. Exceeding MAX_SKIPPED_CHAINS (6 chains).
+            let mut bad = crate::proto::Party::from(&bob);
+            bad.skipped_chains.clear();
+            for i in 0..=(MAX_SKIPPED_CHAINS as u8) {
+                bad.skipped_chains.push(crate::proto::SkippedChain {
+                    epoch_id: vec![i.wrapping_add(10); 16],
+                    header_key: vec![i.wrapping_add(20); 32],
+                    message_keys: vec![crate::proto::MessageKey {
+                        message_number: 0,
+                        key: vec![i; 32],
+                    }],
+                    age: u32::from(i),
+                    evicted: vec![],
+                    evicted_below: 0,
+                });
+            }
+            assert_eq!(
+                Party::try_from(&bad).unwrap_err().kind(),
+                ErrorKind::MalformedState
+            );
+
+            // 4. Exceeding MAX_SKIP (1025 keys).
+            let mut bad = crate::proto::Party::from(&bob);
+            bad.skipped_chains[0].message_keys = (0..=MAX_SKIP)
+                .map(|n| crate::proto::MessageKey {
+                    message_number: n,
+                    key: vec![1; 32],
+                })
+                .collect();
+            assert_eq!(
+                Party::try_from(&bad).unwrap_err().kind(),
+                ErrorKind::MalformedState
+            );
+
+            // 5. Skipped message_number == u32::MAX.
+            let mut bad = crate::proto::Party::from(&bob);
+            bad.skipped_chains[0].message_keys[0].message_number = u32::MAX;
+            assert_eq!(
+                Party::try_from(&bad).unwrap_err().kind(),
+                ErrorKind::MalformedState
+            );
+
+            // 6. Active-epoch skipped chain with mismatched header_key or age != 0.
+            let mut bad = crate::proto::Party::from(&bob);
+            bad.skipped_chains[0].header_key[0] ^= 0xFF;
+            assert_eq!(
+                Party::try_from(&bad).unwrap_err().kind(),
+                ErrorKind::MalformedState
+            );
+            let mut bad = crate::proto::Party::from(&bob);
+            bad.skipped_chains[0].age = 1;
+            assert_eq!(
+                Party::try_from(&bad).unwrap_err().kind(),
+                ErrorKind::MalformedState
+            );
+
+            // 7. Evicted range >= current receiving_message_number.
+            let mut bad = crate::proto::Party::from(&bob);
+            bad.current_chain_evicted
+                .push(crate::proto::EvictedRange { start: 2, end: 2 });
+            assert_eq!(
+                Party::try_from(&bad).unwrap_err().kind(),
+                ErrorKind::MalformedState
+            );
+        }
+
+        #[cfg(feature = "serde")]
+        {
+            let bob_json = serde_json::to_string(&bob).unwrap();
+
+            // 1. Wrong wire version (v2 rejected cleanly — zero legacy shims!).
+            let mut v: serde_json::Value = serde_json::from_str(&bob_json).unwrap();
+            v["version"] = serde_json::json!(2);
+            assert!(serde_json::from_value::<Party>(v).is_err());
+
+            // 2. Unknown extension field rejected (deny_unknown_fields).
+            let mut v: serde_json::Value = serde_json::from_str(&bob_json).unwrap();
+            v["legacy_kem_ratchet"] = serde_json::Value::Null;
+            assert!(serde_json::from_value::<Party>(v).is_err());
+
+            // 3. Oversized associated_data (> MAX_ASSOCIATED_DATA_LEN) rejected before allocation.
+            let mut v: serde_json::Value = serde_json::from_str(&bob_json).unwrap();
+            v["associated_data"] = serde_json::json!(vec![0u8; MAX_ASSOCIATED_DATA_LEN + 1]);
+            assert!(serde_json::from_value::<Party>(v).is_err());
+
+            // 4. Duplicate skipped message number in JSON map rejected.
+            let needle = r#""keys":{"0":"#;
+            let idx = bob_json.find(needle).expect("expected skipped key 0");
+            let key_end = bob_json[idx + needle.len()..]
+                .find(']')
+                .map(|rel| idx + needle.len() + rel + 1)
+                .expect("expected end of key array");
+            let entry = &bob_json[idx + r#""keys":{"#.len()..key_end];
+            let dup_json = format!("{},{entry}{}", &bob_json[..key_end], &bob_json[key_end..]);
+            assert!(serde_json::from_str::<Party>(&dup_json).is_err());
+        }
     }
 }

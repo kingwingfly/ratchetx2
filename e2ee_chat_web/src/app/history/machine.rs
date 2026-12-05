@@ -5,7 +5,7 @@
 
 use std::collections::{HashSet, VecDeque};
 
-use session::PublicKey;
+use pq_identity::AccountId;
 
 /// Prefix for opaque session-scoped chat tokens stored in `window.history.state`.
 const STATE_PREFIX: &str = "ratchetx2-chat:";
@@ -66,7 +66,7 @@ pub(super) enum HistoryOp {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum UiAction {
     None,
-    Open(PublicKey),
+    Open(AccountId),
     Close,
 }
 
@@ -84,7 +84,7 @@ pub(super) enum ReservationOwner {
 pub(super) enum ChatEntry {
     /// An open chat with `peer`.
     Chat {
-        peer: PublicKey,
+        peer: AccountId,
         /// Token ID belonging to this session, or `None` when landed directly on a fragment marker
         /// or after a failed `replaceState` onto a pre-reload entry.
         token_id: Option<u64>,
@@ -123,7 +123,7 @@ impl ChatEntry {
         }
     }
 
-    fn is_chat(self, target: PublicKey) -> bool {
+    fn is_chat(self, target: AccountId) -> bool {
         matches!(self, Self::Chat { peer, .. } if peer == target)
     }
 
@@ -219,14 +219,14 @@ impl Transition {
 pub(super) enum BackGoal {
     /// Return to the chat list and close the UI if the traversal aborts (in-app Back/Close),
     /// optionally opening `deferred_open` once the traversal settles.
-    CloseToList { deferred_open: Option<PublicKey> },
+    CloseToList { deferred_open: Option<AccountId> },
     /// Return to the chat list without closing UI or advancing `nav_epoch` on settlement (external
     /// deletion, failed open from list, or cancelled reservation), optionally opening
     /// `deferred_open` once the traversal settles.
-    UnwindToList { deferred_open: Option<PublicKey> },
+    UnwindToList { deferred_open: Option<AccountId> },
     /// Step back off manual `#fragment` entries onto the underlying chat entry, then open `peer`
     /// via `replaceState`.
-    UnwindFragmentsForOpen { peer: PublicKey },
+    UnwindFragmentsForOpen { peer: AccountId },
 }
 
 impl BackGoal {
@@ -238,7 +238,7 @@ impl BackGoal {
         matches!(self, Self::CloseToList { .. })
     }
 
-    fn deferred_open(self) -> Option<PublicKey> {
+    fn deferred_open(self) -> Option<AccountId> {
         match self {
             Self::CloseToList { deferred_open } | Self::UnwindToList { deferred_open } => {
                 deferred_open
@@ -247,7 +247,7 @@ impl BackGoal {
         }
     }
 
-    fn set_deferred_open(&mut self, peer: PublicKey) {
+    fn set_deferred_open(&mut self, peer: AccountId) {
         match self {
             Self::CloseToList { deferred_open } | Self::UnwindToList { deferred_open } => {
                 *deferred_open = Some(peer);
@@ -377,7 +377,7 @@ enum RawState {
 ///
 /// Peer keys are never placed into URLs or `history.state`; `history.state` holds only opaque
 /// per-page-load tokens (`"ratchetx2-list:<session>"`, `"ratchetx2-chat:<session>:<id>"`, and
-/// `"ratchetx2-frag:<session>:<chat_id>:<depth>"`) mapped back to a [`PublicKey`] strictly in WASM
+/// `"ratchetx2-frag:<session>:<chat_id>:<depth>"`) mapped back to a [`AccountId`] strictly in WASM
 /// memory.
 #[derive(Debug)]
 pub(super) struct ChatHistory {
@@ -395,7 +395,7 @@ pub(super) struct ChatHistory {
     entries: VecDeque<(u64, u64, usize)>,
     /// Maps each stack `slot` (used by both chat tokens and `ratchetx2-frag:<session>:<slot>:<d>`)
     /// to the current surviving peer on that slot.
-    slots: VecDeque<(u64, PublicKey)>,
+    slots: VecDeque<(u64, AccountId)>,
 }
 
 impl ChatHistory {
@@ -521,7 +521,7 @@ impl ChatHistory {
         self.next_reservation
     }
 
-    fn bind_slot(&mut self, slot: u64, peer: PublicKey) {
+    fn bind_slot(&mut self, slot: u64, peer: AccountId) {
         self.slots.retain(|(slot_id, _)| *slot_id != slot);
         if self.slots.len() >= MAX_ENTRIES {
             self.slots.pop_front();
@@ -545,12 +545,12 @@ impl ChatHistory {
         self.entries.push_back((token_id, slot, depth));
     }
 
-    fn bind_entry(&mut self, token_id: u64, slot: u64, peer: PublicKey, depth: usize) {
+    fn bind_entry(&mut self, token_id: u64, slot: u64, peer: AccountId, depth: usize) {
         self.bind_token_slot(token_id, slot, depth);
         self.bind_slot(slot, peer);
     }
 
-    fn allocate_chat(&mut self, peer: PublicKey, existing_slot: Option<u64>) -> String {
+    fn allocate_chat(&mut self, peer: AccountId, existing_slot: Option<u64>) -> String {
         let id = self.next_token_id();
         let slot = existing_slot.unwrap_or(id);
         let depth = self.cursor.fragment_depth();
@@ -629,20 +629,20 @@ impl ChatHistory {
             .find_map(|(entry_id, slot, depth)| (*entry_id == token_id).then_some((*slot, *depth)))
     }
 
-    fn lookup_slot_peer(&self, slot: u64) -> Option<PublicKey> {
+    fn lookup_slot_peer(&self, slot: u64) -> Option<AccountId> {
         self.slots
             .iter()
             .rev()
             .find_map(|(slot_id, peer)| (*slot_id == slot).then_some(*peer))
     }
 
-    fn lookup_token_entry(&self, token_id: u64) -> Option<(u64, PublicKey, usize)> {
+    fn lookup_token_entry(&self, token_id: u64) -> Option<(u64, AccountId, usize)> {
         let (slot, depth) = self.lookup_token_meta(token_id)?;
         let peer = self.lookup_slot_peer(slot)?;
         Some((slot, peer, depth))
     }
 
-    fn forget_peer(&mut self, peer: &PublicKey) {
+    fn forget_peer(&mut self, peer: &AccountId) {
         self.slots.retain(|(_, slot_peer)| slot_peer != peer);
         let live_slots: HashSet<u64> = self.slots.iter().map(|(slot_id, _)| *slot_id).collect();
         self.entries
@@ -651,7 +651,7 @@ impl ChatHistory {
 
     /// Invalidate all cached Forward chat tokens and fragment markers for `peer` once deletion
     /// commits (even if the user already navigated away before the vault write finished).
-    pub(super) fn on_peer_deleted(&mut self, peer: PublicKey) {
+    pub(super) fn on_peer_deleted(&mut self, peer: AccountId) {
         self.forget_peer(&peer);
     }
 
@@ -861,7 +861,7 @@ impl ChatHistory {
     pub(super) fn commit_reservation(
         &mut self,
         reservation: Option<Reservation>,
-        peer: PublicKey,
+        peer: AccountId,
         current_hash: &str,
     ) -> Transition {
         match reservation {
@@ -1092,7 +1092,7 @@ impl ChatHistory {
     }
 
     /// Handle a user-initiated request to open `peer`.
-    pub(super) fn user_open(&mut self, peer: PublicKey, current_hash: &str) -> Transition {
+    pub(super) fn user_open(&mut self, peer: AccountId, current_hash: &str) -> Transition {
         self.bump_nav_epoch();
         self.unpushed_startup = UnpushedStartup::None;
         if let PendingNavigation::Back(pending) = &mut self.pending_nav {
@@ -1123,7 +1123,7 @@ impl ChatHistory {
         self.open_peer(peer, current_hash)
     }
 
-    fn open_peer(&mut self, peer: PublicKey, current_hash: &str) -> Transition {
+    fn open_peer(&mut self, peer: AccountId, current_hash: &str) -> Transition {
         let fallback_active = self.cursor.entry();
         if let Some(active) = fallback_active {
             if active.is_chat(peer) {
@@ -1199,8 +1199,8 @@ impl ChatHistory {
     /// Reconcile after `Engine::open(Some(failed_peer))` returned [`OpenOutcome::Ignored`].
     pub(super) fn on_open_failed(
         &mut self,
-        failed_peer: PublicKey,
-        actual_open: Option<PublicKey>,
+        failed_peer: AccountId,
+        actual_open: Option<AccountId>,
     ) -> Transition {
         if self.pending_nav.is_back() {
             return Transition::noop();
@@ -1258,7 +1258,7 @@ impl ChatHistory {
 
     /// Reconcile when `ui.open` transitioned from `Some(closed_peer)` to `None` outside browser
     /// history navigation (e.g., deleting the currently open chat).
-    pub(super) fn on_ui_closed(&mut self, closed_peer: PublicKey) -> Option<HistoryOp> {
+    pub(super) fn on_ui_closed(&mut self, closed_peer: AccountId) -> Option<HistoryOp> {
         if self.pending_nav.is_back() {
             return None;
         }
@@ -1289,7 +1289,7 @@ impl ChatHistory {
         raw_state: Option<&str>,
         current_hash: &str,
         startup_dialog_open: bool,
-        contact_exists: impl Fn(&PublicKey) -> bool,
+        contact_exists: impl Fn(&AccountId) -> bool,
     ) -> Transition {
         let pending_back = self.pending_nav.take_back();
         let prev_cursor = self.cursor;
@@ -1814,7 +1814,7 @@ impl ChatHistory {
         attempt: u64,
         current_raw_state: Option<&str>,
         current_hash: &str,
-        contact_exists: impl Fn(&PublicKey) -> bool,
+        contact_exists: impl Fn(&AccountId) -> bool,
     ) -> Transition {
         let PendingNavigation::Back(pending) = self.pending_nav else {
             return Transition::noop();

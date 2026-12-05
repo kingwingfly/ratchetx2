@@ -25,12 +25,24 @@ pub const DEFAULT_MAX_TRUSTED_DRIFT_MS: u64 = 24 * 60 * 60 * 1000;
 /// [`Self::trusted_clock_pair`], which fails closed with [`ErrorKind::ClockSkew`] whenever the
 /// local clock is invalid (`0` or above [`protocol::MAX_SAFE_INTEGER`]) or the observed drift
 /// exceeds `max_trusted_drift_ms` (defaulting to [`DEFAULT_MAX_TRUSTED_DRIFT_MS`]).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ServerClock {
     /// The server's clock less this device's, in milliseconds.
     offset: Arc<AtomicI64>,
     /// Maximum absolute drift (ms) trusted by [`Self::trusted_clock_pair`].
     max_trusted_drift_ms: u64,
+    /// Optional custom local-clock provider (defaults to system time).
+    local_clock: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
+}
+
+impl std::fmt::Debug for ServerClock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerClock")
+            .field("offset_ms", &self.offset.load(Ordering::Relaxed))
+            .field("max_trusted_drift_ms", &self.max_trusted_drift_ms)
+            .field("custom_local_clock", &self.local_clock.is_some())
+            .finish()
+    }
 }
 
 impl Default for ServerClock {
@@ -46,6 +58,24 @@ impl ServerClock {
         Self {
             offset: Arc::new(AtomicI64::new(0)),
             max_trusted_drift_ms,
+            local_clock: None,
+        }
+    }
+
+    /// Create a clock backed by a caller-supplied local clock function (e.g. for deterministic
+    /// mocked-clock tests) with [`DEFAULT_MAX_TRUSTED_DRIFT_MS`].
+    pub fn with_local_clock(local_now: impl Fn() -> u64 + Send + Sync + 'static) -> Self {
+        Self {
+            offset: Arc::new(AtomicI64::new(0)),
+            max_trusted_drift_ms: DEFAULT_MAX_TRUSTED_DRIFT_MS,
+            local_clock: Some(Arc::new(local_now)),
+        }
+    }
+
+    fn local_now(&self) -> u64 {
+        match &self.local_clock {
+            Some(f) => f(),
+            None => crate::now(),
         }
     }
 
@@ -55,7 +85,8 @@ impl ServerClock {
     /// [`protocol::MAX_CLOCK_SKEW`]. Security-sensitive manifest checks use
     /// [`Self::trusted_clock_pair`].
     pub fn now(&self) -> u64 {
-        crate::now().saturating_add_signed(self.offset.load(Ordering::Relaxed))
+        self.local_now()
+            .saturating_add_signed(self.offset.load(Ordering::Relaxed))
     }
 
     /// The observed offset (`server_time - local_time`) in milliseconds.
@@ -73,7 +104,7 @@ impl ServerClock {
     /// [`protocol::MAX_SAFE_INTEGER`]), if `|server_now - local_now|` exceeds this clock's
     /// maximum trusted drift threshold, or if `server_now` is out of range.
     pub fn trusted_clock_pair(&self) -> Result<(u64, u64)> {
-        self.trusted_clock_pair_at(crate::now())
+        self.trusted_clock_pair_at(self.local_now())
     }
 
     pub(crate) fn trusted_clock_pair_at(&self, local: u64) -> Result<(u64, u64)> {
@@ -103,7 +134,7 @@ impl ServerClock {
         }
         let offset = i64::try_from(server_time)
             .unwrap_or(i64::MAX)
-            .saturating_sub(i64::try_from(crate::now()).unwrap_or(i64::MAX));
+            .saturating_sub(i64::try_from(self.local_now()).unwrap_or(i64::MAX));
         self.offset.store(offset, Ordering::Relaxed);
     }
 

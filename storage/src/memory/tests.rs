@@ -1,0 +1,1093 @@
+//! Unit tests for [`MemoryStore`], running all conformance suites plus internal invariants.
+
+use bytes::Bytes;
+use pq_identity::{
+    DEFAULT_CERT_TTL_MS, ML_KEM_1024_EK_LENGTH, OpSecretKey, OpkMerkleTree, RootSecretKey,
+    opk_batch_signing_bytes, opk_id, spk_id, spk_signing_bytes, verify_opk_batch_claim,
+};
+
+use crate::{
+    AttachmentStore, ErrorKind, HandshakeStoreV3, InitialDispositionV3, MAX_LIST_INITIAL_BYTES,
+    MailboxPageV3, MailboxStoreV3, NotifyStoreV3, OpkBatchInputV3, OpkBatchResignV3,
+    OpkLeafInputV3, PublishV3Record, PublishV3Status, RefillPrekeysV3Record, RefillV3Status,
+    RegisterWriteTokenV3Record, RevokeWriteTokenV3Record, SpkPublishV3, StoredCapabilityManifestV3,
+    StoredSpkV3, V3_PROTOCOL_VERSION, WsNonceOutcome, hash_write_token, testing::BASE_NOW_MS,
+    ws_replay_key,
+};
+
+use super::{DEDUP_SWEEP_BUDGET, DEFAULT_DEDUP_TTL_MS, MemoryStore};
+
+fn test_root_pk(seed: u8) -> pq_identity::RootPublicKey {
+    let mut raw = [seed; pq_identity::ROOT_PUBLIC_KEY_LENGTH];
+    raw[0] = seed;
+    raw[63] = seed.wrapping_mul(5).wrapping_add(1);
+    pq_identity::RootPublicKey::from_bytes(raw)
+}
+
+async fn register_account(store: &MemoryStore, root_pk: pq_identity::RootPublicKey, now_ms: u64) {
+    let account_id = root_pk.account_id();
+    let op_pk = vec![0x22u8; pq_identity::OP_PUBLIC_KEY_LENGTH];
+    let sig = vec![0x33u8; pq_identity::ROOT_SIGNATURE_LENGTH];
+    let cert = pq_identity::DelegationCert::from_raw_parts(
+        V3_PROTOCOL_VERSION,
+        root_pk.as_bytes(),
+        &op_pk,
+        1,
+        now_ms,
+        now_ms + DEFAULT_CERT_TTL_MS,
+        &sig,
+    )
+    .unwrap();
+    let spk_ek = Bytes::from(vec![0x44u8; ML_KEM_1024_EK_LENGTH]);
+    let id = spk_id(&spk_ek).unwrap();
+    let op_sig =
+        pq_identity::OpSignature::from_slice(&vec![0x55u8; pq_identity::OP_SIGNATURE_LENGTH])
+            .unwrap();
+    let spk = StoredSpkV3 {
+        generation: 1,
+        spk_id: id,
+        spk_ek,
+        spk_sig: op_sig.clone(),
+    };
+    let manifest = StoredCapabilityManifestV3 {
+        version: V3_PROTOCOL_VERSION,
+        audience: "chat.example".into(),
+        account_id,
+        cert_seq: 1,
+        manifest_seq: 1,
+        generation: 1,
+        issued_at: now_ms,
+        expires_at: now_ms + DEFAULT_CERT_TTL_MS,
+        spk_id: id,
+        signature: op_sig,
+        manifest_blob: Bytes::from_static(b"m1"),
+    };
+    assert!(matches!(store
+            .publish_v3(
+                PublishV3Record {
+                    mutation:crate::testing::test_mutation(0,0,0),
+                    cert: cert.clone(),
+                    manifest,
+                    spk_update: SpkPublishV3::Install {
+                        spk,
+                        initial_opk_batch: None,
+                    },
+                    compromise_revoke: false,
+                    notify_key: [0xA5; 32].into(),
+                    timestamp: now_ms,
+                },
+                now_ms,
+            )
+            .await
+            .unwrap(), PublishV3Status::Stored(receipt) if receipt.notify_key_gen == 1 && receipt.cert_digest.as_ref() == cert.cert_digest()));
+}
+
+async fn register_grant(
+    store: &MemoryStore,
+    recipient: pq_identity::AccountId,
+    peer_slot_id: [u8; 32],
+    token_hash: [u8; 64],
+    grant_version: u64,
+    pin_active: bool,
+    now_ms: u64,
+) {
+    store
+        .register_write_token_v3(
+            RegisterWriteTokenV3Record {
+                recipient,
+                peer_slot_id,
+                token_hash,
+                grant_version,
+                pin_active,
+                timestamp: now_ms,
+            },
+            now_ms,
+        )
+        .await
+        .unwrap();
+}
+
+#[test]
+fn conformance() {
+    futures::executor::block_on(async {
+        crate::testing::attachment_store(&MemoryStore::default()).await;
+        crate::testing::handshake_store_v3(&MemoryStore::default()).await;
+        crate::testing::mailbox_store_v3(&MemoryStore::default()).await;
+        crate::testing::notify_store_v3(&MemoryStore::default()).await;
+    });
+}
+
+#[test]
+fn unknown_account_operations_allocate_zero_state() {
+    futures::executor::block_on(async {
+        let store = MemoryStore::default();
+        let ghost = pq_identity::AccountId::from_bytes([0x99; 32]);
+        let tok = hash_write_token(&[0x11; 32]);
+        let now = BASE_NOW_MS;
+
+        assert_eq!(store.get_identity_cert(&ghost).await.unwrap(), None);
+        assert_eq!(
+            store
+                .get_manifest_v3(&ghost, None, None, now)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            store.claim_bundle_v3(&ghost, None, now).await.unwrap(),
+            None
+        );
+        assert!(
+            store
+                .list_initial_messages_v3(&ghost, 0, MAX_LIST_INITIAL_BYTES, now)
+                .await
+                .unwrap()
+                .messages
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .ack_initial_messages_v3(&ghost, &[1], now)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            store.fetch_signed_v3(&ghost, 0, 10, 1024, 0).await.unwrap(),
+            MailboxPageV3::default()
+        );
+        assert_eq!(
+            store.ack_messages_v3(&ghost, 1).await.unwrap_err().kind(),
+            ErrorKind::InvalidArgument
+        );
+        assert_eq!(
+            store
+                .push_v3(&ghost, &tok, Bytes::new(), Bytes::new(), None, None, now)
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::WriteTokenRejected
+        );
+        assert_eq!(
+            store
+                .register_write_token_v3(
+                    RegisterWriteTokenV3Record {
+                        recipient: ghost,
+                        peer_slot_id: [0x01; 32],
+                        token_hash: tok,
+                        grant_version: 1,
+                        pin_active: true,
+                        timestamp: now,
+                    },
+                    now,
+                )
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            store
+                .revoke_write_token_v3(
+                    RevokeWriteTokenV3Record {
+                        target_through_version: None,
+                        recipient: ghost,
+                        peer_slot_id: [0x01; 32],
+                        token_hash: None,
+                        min_grant_version: 1,
+                    },
+                    now,
+                )
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::NotFound
+        );
+        assert_eq!(store.get_notify_auth(&ghost).await.unwrap(), None);
+        let rk = ws_replay_key(&ghost, "chat.example", 1, now, &[0x01; 16]).unwrap();
+        assert_eq!(
+            store
+                .check_and_record_ws_nonce(&ghost, &rk, now, 300_000, now)
+                .await
+                .unwrap(),
+            WsNonceOutcome::UnknownAccount
+        );
+
+        let inner = store.inner.lock();
+        assert!(inner.accounts.is_empty());
+        assert!(inner.inboxes.is_empty());
+        assert!(inner.mailboxes.is_empty());
+        assert!(inner.ws_replays.is_empty());
+    });
+}
+
+#[test]
+fn memory_store_debug_redacts_notify_key() {
+    futures::executor::block_on(async {
+        let store = MemoryStore::default();
+        let root_pk = test_root_pk(0x44);
+        register_account(&store, root_pk, BASE_NOW_MS).await;
+        let dbg = format!("{store:?}");
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains("165, 165"));
+    });
+}
+
+#[test]
+fn mailbox_quotas_charge_full_carried_initial_bytes_and_reclaim_on_ack() {
+    futures::executor::block_on(async {
+        // Small custom quotas: max 2 msgs/peer, 200 B/peer, 300 B/recipient, 2 peers.
+        let store = MemoryStore::with_mailbox_quotas(2, 200, 300, 2);
+        let bob_root = test_root_pk(0x55);
+        let bob = bob_root.account_id();
+        let now = BASE_NOW_MS;
+        register_account(&store, bob_root, now).await;
+
+        let tok_a = hash_write_token(&[0xA1; 32]);
+        let tok_b = hash_write_token(&[0xB1; 32]);
+        let tok_c = hash_write_token(&[0xC1; 32]);
+        register_grant(&store, bob, [1; 32], tok_a, 1, true, now).await;
+        register_grant(&store, bob, [2; 32], tok_b, 1, true, now).await;
+
+        // 3rd peer exceeds max_authorized_peers = 2.
+        assert_eq!(
+            store
+                .register_write_token_v3(
+                    RegisterWriteTokenV3Record {
+                        recipient: bob,
+                        peer_slot_id: [3; 32],
+                        token_hash: tok_c,
+                        grant_version: 1,
+                        pin_active: true,
+                        timestamp: now,
+                    },
+                    now,
+                )
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::LimitExceeded
+        );
+
+        // Peer A pushes 40 (hdr) + 60 (content) + 80 (carried_initial) = 180 B <= 200 B.
+        let seq1 = store
+            .push_v3(
+                &bob,
+                &tok_a,
+                Bytes::from(vec![1u8; 40]),
+                Bytes::from(vec![2u8; 60]),
+                Some(Bytes::from(vec![3u8; 80])),
+                None,
+                now,
+            )
+            .await
+            .unwrap();
+        assert_eq!(seq1, 1);
+
+        // Another 25 B carried_initial pushes Peer A to 205 B > 200 B (per-peer cap) -> MailboxFull.
+        assert_eq!(
+            store
+                .push_v3(
+                    &bob,
+                    &tok_a,
+                    Bytes::new(),
+                    Bytes::new(),
+                    Some(Bytes::from(vec![4u8; 25])),
+                    None,
+                    now,
+                )
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::MailboxFull
+        );
+
+        // Peer A pushes 20 B (total 200 B, 2 messages).
+        let seq2 = store
+            .push_v3(
+                &bob,
+                &tok_a,
+                Bytes::from(vec![1u8; 10]),
+                Bytes::from(vec![2u8; 10]),
+                None,
+                None,
+                now,
+            )
+            .await
+            .unwrap();
+        assert_eq!(seq2, 2);
+
+        // 3rd zero-byte message for Peer A hits max_queue_messages = 2 -> MailboxFull.
+        assert_eq!(
+            store
+                .push_v3(&bob, &tok_a, Bytes::new(), Bytes::new(), None, None, now)
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::MailboxFull
+        );
+
+        // Peer B pushing 101 B exceeds recipient-wide 300 B cap (200 + 101 = 301) -> MailboxFull.
+        assert_eq!(
+            store
+                .push_v3(
+                    &bob,
+                    &tok_b,
+                    Bytes::from(vec![5u8; 50]),
+                    Bytes::new(),
+                    Some(Bytes::from(vec![6u8; 51])),
+                    None,
+                    now,
+                )
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::MailboxFull
+        );
+
+        // ACK seq 1 (frees 180 B from Peer A and recipient!) -> Peer B's 101 B push now succeeds!
+        assert_eq!(store.ack_messages_v3(&bob, 1).await.unwrap(), 1);
+        let seq3 = store
+            .push_v3(
+                &bob,
+                &tok_b,
+                Bytes::from(vec![5u8; 50]),
+                Bytes::new(),
+                Some(Bytes::from(vec![6u8; 51])),
+                None,
+                now,
+            )
+            .await
+            .unwrap();
+        assert_eq!(seq3, 3);
+    });
+}
+
+#[test]
+fn dedup_disabled_sweep_expiry_and_acked_first_eviction() {
+    futures::executor::block_on(async {
+        let bob_root = test_root_pk(0x66);
+        let bob = bob_root.account_id();
+        let tok_a = hash_write_token(&[0xAA; 32]);
+        let tok_b = hash_write_token(&[0xBB; 32]);
+        let now = BASE_NOW_MS;
+
+        // Disabled dedup allocates zero tombstones.
+        for (ttl, cap) in [(0, 4), (DEFAULT_DEDUP_TTL_MS, 0)] {
+            let store = MemoryStore::with_dedup_limits(ttl, cap);
+            register_account(&store, bob_root, now).await;
+            register_grant(&store, bob, [1; 32], tok_a, 1, true, now).await;
+            assert_eq!(
+                store
+                    .push_v3(
+                        &bob,
+                        &tok_a,
+                        Bytes::new(),
+                        Bytes::new(),
+                        None,
+                        Some([1; 16]),
+                        now
+                    )
+                    .await
+                    .unwrap(),
+                1
+            );
+            assert_eq!(
+                store
+                    .push_v3(
+                        &bob,
+                        &tok_a,
+                        Bytes::new(),
+                        Bytes::new(),
+                        None,
+                        Some([1; 16]),
+                        now
+                    )
+                    .await
+                    .unwrap(),
+                2
+            );
+            assert!(store.inner.lock().mailbox_dedup.is_empty());
+        }
+
+        // Acked-first eviction and deterministic TTL expiry.
+        let ttl = 60_000;
+        let store = MemoryStore::with_dedup_limits(ttl, 2);
+        register_account(&store, bob_root, now).await;
+        register_grant(&store, bob, [1; 32], tok_a, 1, true, now).await;
+        register_grant(&store, bob, [2; 32], tok_b, 1, true, now).await;
+
+        assert_eq!(
+            store
+                .push_v3(
+                    &bob,
+                    &tok_a,
+                    Bytes::new(),
+                    Bytes::new(),
+                    None,
+                    Some([1; 16]),
+                    now
+                )
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            store
+                .push_v3(
+                    &bob,
+                    &tok_a,
+                    Bytes::new(),
+                    Bytes::new(),
+                    None,
+                    Some([2; 16]),
+                    now
+                )
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(store.ack_messages_v3(&bob, 1).await.unwrap(), 1);
+        // Appending cid 3 evicts already-ACKed seq 1 tombstone BEFORE queued seq 2.
+        assert_eq!(
+            store
+                .push_v3(
+                    &bob,
+                    &tok_a,
+                    Bytes::new(),
+                    Bytes::new(),
+                    None,
+                    Some([3; 16]),
+                    now
+                )
+                .await
+                .unwrap(),
+            3
+        );
+        assert_eq!(
+            store
+                .push_v3(
+                    &bob,
+                    &tok_a,
+                    Bytes::new(),
+                    Bytes::new(),
+                    None,
+                    Some([2; 16]),
+                    now
+                )
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            store
+                .push_v3(
+                    &bob,
+                    &tok_a,
+                    Bytes::new(),
+                    Bytes::new(),
+                    None,
+                    Some([1; 16]),
+                    now
+                )
+                .await
+                .unwrap(),
+            4
+        );
+        // After TTL, cid 3 expires and allocates a fresh sequence.
+        assert_eq!(
+            store
+                .push_v3(
+                    &bob,
+                    &tok_a,
+                    Bytes::new(),
+                    Bytes::new(),
+                    None,
+                    Some([3; 16]),
+                    now + ttl,
+                )
+                .await
+                .unwrap(),
+            5
+        );
+
+        // Bounded global dedup buckets & bounded sweeps.
+        let bounded = MemoryStore::with_dedup_limits_and_buckets(ttl, 4, 2);
+        register_account(&bounded, bob_root, now).await;
+        for i in 0u8..5 {
+            let tok = hash_write_token(&[i; 32]);
+            register_grant(&bounded, bob, [i; 32], tok, 1, true, now).await;
+            bounded
+                .push_v3(
+                    &bob,
+                    &tok,
+                    Bytes::new(),
+                    Bytes::new(),
+                    None,
+                    Some([1; 16]),
+                    now,
+                )
+                .await
+                .unwrap();
+        }
+        assert!(bounded.inner.lock().mailbox_dedup.len() <= 2);
+
+        // Bounded sweeps eventually prune all idle expired buckets.
+        let sweep_store = MemoryStore::with_dedup_limits(ttl, 4);
+        register_account(&sweep_store, bob_root, now).await;
+        let active_tok = hash_write_token(&[0xFF; 32]);
+        register_grant(&sweep_store, bob, [0xFF; 32], active_tok, 1, true, now).await;
+        for i in 0..(2 * DEDUP_SWEEP_BUDGET + 1) {
+            let tok = hash_write_token(&[i as u8; 32]);
+            register_grant(&sweep_store, bob, [i as u8; 32], tok, 1, true, now).await;
+            sweep_store
+                .push_v3(
+                    &bob,
+                    &tok,
+                    Bytes::new(),
+                    Bytes::new(),
+                    None,
+                    Some([1; 16]),
+                    now,
+                )
+                .await
+                .unwrap();
+        }
+        let active_seq = sweep_store
+            .push_v3(
+                &bob,
+                &active_tok,
+                Bytes::new(),
+                Bytes::new(),
+                None,
+                Some([9; 16]),
+                now + 10_000,
+            )
+            .await
+            .unwrap();
+        for _ in 0..4 {
+            assert_eq!(
+                sweep_store
+                    .push_v3(
+                        &bob,
+                        &active_tok,
+                        Bytes::new(),
+                        Bytes::new(),
+                        None,
+                        Some([9; 16]),
+                        now + ttl,
+                    )
+                    .await
+                    .unwrap(),
+                active_seq
+            );
+        }
+        assert_eq!(sweep_store.inner.lock().mailbox_dedup.len(), 1);
+    });
+}
+
+#[test]
+fn real_crypto_end_to_end_publish_resign_and_merkle_claim_verification() {
+    futures::executor::block_on(async {
+        let store = MemoryStore::default();
+        let now = BASE_NOW_MS;
+
+        // Real SLH-DSA-SHA2-256f root key + two real ML-DSA-87 operational keys!
+        let root_sk = RootSecretKey::from_seeds(&[0x11; 32], &[0x22; 32], &[0x33; 32]);
+        let account_id = root_sk.account_id();
+        let op_sk_1 = OpSecretKey::from_seed(&[0x44; 32]);
+        let op_pk_1 = op_sk_1.public_key();
+        let op_sk_2 = OpSecretKey::from_seed(&[0x55; 32]);
+        let op_pk_2 = op_sk_2.public_key();
+
+        let cert_1 = pq_identity::DelegationCert::sign_with_opt_rand(
+            &root_sk,
+            &op_pk_1,
+            1,
+            now,
+            now + DEFAULT_CERT_TTL_MS,
+            None,
+        )
+        .unwrap();
+
+        let spk_ek = Bytes::from(vec![0x7Au8; ML_KEM_1024_EK_LENGTH]);
+        let spk_id_val = spk_id(&spk_ek).unwrap();
+        let spk_msg = spk_signing_bytes(&account_id, 1, &spk_id_val, &spk_ek).unwrap();
+        let spk_sig_1 = op_sk_1
+            .sign_with_randomizer(pq_identity::SPK_SIGN_CONTEXT, &spk_msg, None)
+            .unwrap();
+
+        // Build a 7-leaf unbalanced RFC 9162 OPK batch signed by op_sk_1.
+        let mut eks = Vec::new();
+        let mut leaves = Vec::new();
+        for idx in 0u8..7 {
+            let mut ek = vec![0x80u8; ML_KEM_1024_EK_LENGTH];
+            ek[0] = idx;
+            let ek = Bytes::from(ek);
+            let id = opk_id(&ek).unwrap();
+            eks.push(ek.clone());
+            leaves.push(OpkLeafInputV3 {
+                opk_id: id,
+                opk_ek: ek,
+            });
+        }
+        let tree = OpkMerkleTree::from_opk_eks(&eks).unwrap();
+        let batch_msg = opk_batch_signing_bytes(&account_id, 1, 1, 7, &tree.root());
+        let batch_sig_1 = op_sk_1
+            .sign_with_randomizer(pq_identity::OPK_BATCH_SIGN_CONTEXT, &batch_msg, None)
+            .unwrap();
+
+        let manifest_1 = StoredCapabilityManifestV3 {
+            version: V3_PROTOCOL_VERSION,
+            audience: "relay.example".into(),
+            account_id,
+            cert_seq: 1,
+            manifest_seq: 1,
+            generation: 1,
+            issued_at: now,
+            expires_at: now + DEFAULT_CERT_TTL_MS,
+            spk_id: spk_id_val,
+            signature: op_sk_1
+                .sign_with_randomizer(b"handshake.v3/manifest", b"m1", None)
+                .unwrap(),
+            manifest_blob: Bytes::from_static(b"m1"),
+        };
+
+        assert!(matches!(store
+                .publish_v3(
+                    PublishV3Record {
+                        mutation:crate::testing::test_mutation(0,0,0),
+                        cert: cert_1.clone(),
+                        manifest: manifest_1,
+                        spk_update: SpkPublishV3::Install {
+                            spk: StoredSpkV3 {
+                                generation: 1,
+                                spk_id: spk_id_val,
+                                spk_ek: spk_ek.clone(),
+                                spk_sig: spk_sig_1,
+                            },
+                            initial_opk_batch: Some(OpkBatchInputV3 {
+                                batch_id: 1,
+                                generation: 1,
+                                merkle_root: tree.root(),
+                                batch_sig: batch_sig_1,
+                                leaves,
+                            }),
+                        },
+                        compromise_revoke: false,
+                        notify_key: [0x11; 32].into(),
+                        timestamp: now,
+                    },
+                    now,
+                )
+                .await
+                .unwrap(), PublishV3Status::Stored(receipt) if receipt.notify_key_gen == 1 && receipt.cert_digest.as_ref() == cert_1.cert_digest()));
+
+        // Claim 2 leaves under cert_1 and cryptographically verify via `pq_identity::verify_opk_batch_claim`!
+        for _ in 0..2 {
+            let bundle = store
+                .claim_bundle_v3(&account_id, None, now)
+                .await
+                .unwrap()
+                .unwrap();
+            let claimed_cert = bundle.cert.as_ref().unwrap();
+            claimed_cert
+                .verify_live(&account_id, Some(&root_sk.public_key()), None, now, 300_000)
+                .unwrap();
+            let op_pk = claimed_cert.op_public_key();
+            let opk = bundle.opk.unwrap();
+            verify_opk_batch_claim(
+                &op_pk,
+                &account_id,
+                bundle.manifest.generation,
+                opk.batch_id,
+                &opk.opk_ek,
+                Some(&opk.opk_id),
+                &opk.merkle_proof,
+                opk.batch_sig.as_slice(),
+            )
+            .expect("cryptographic ML-DSA-87 + RFC 9162 proof verification under cert 1");
+        }
+
+        // Rotate cert_1 -> cert_2 while keeping SPK generation = 1 and atomically re-signing
+        // active SPK + remaining 5 leaves of batch 1 under op_sk_2!
+        let rot_now = now + 10_000;
+        let cert_2 = pq_identity::DelegationCert::sign_with_opt_rand(
+            &root_sk,
+            &op_pk_2,
+            2,
+            rot_now,
+            rot_now + DEFAULT_CERT_TTL_MS,
+            None,
+        )
+        .unwrap();
+        let spk_sig_2 = op_sk_2
+            .sign_with_randomizer(pq_identity::SPK_SIGN_CONTEXT, &spk_msg, None)
+            .unwrap();
+        let batch_sig_2 = op_sk_2
+            .sign_with_randomizer(pq_identity::OPK_BATCH_SIGN_CONTEXT, &batch_msg, None)
+            .unwrap();
+        let manifest_2 = StoredCapabilityManifestV3 {
+            version: V3_PROTOCOL_VERSION,
+            audience: "relay.example".into(),
+            account_id,
+            cert_seq: 2,
+            manifest_seq: 2,
+            generation: 1,
+            issued_at: rot_now,
+            expires_at: rot_now + DEFAULT_CERT_TTL_MS,
+            spk_id: spk_id_val,
+            signature: op_sk_2
+                .sign_with_randomizer(b"handshake.v3/manifest", b"m2", None)
+                .unwrap(),
+            manifest_blob: Bytes::from_static(b"m2"),
+        };
+
+        assert!(matches!(store
+                .publish_v3(
+                    PublishV3Record {
+                        mutation:crate::testing::test_mutation(1,1,1),
+                        cert: cert_2.clone(),
+                        manifest: manifest_2,
+                        spk_update: SpkPublishV3::KeepAndResign {
+                            spk_sig: spk_sig_2,
+                            batch_resignatures: vec![OpkBatchResignV3 {
+                                generation: 1,
+                                leaf_count: tree.leaf_count(),
+                                batch_id: 1,
+                                merkle_root: tree.root(),
+                                batch_sig: batch_sig_2,
+                            }],
+                        },
+                        compromise_revoke: false,
+                        notify_key: [0x22; 32].into(),
+                        timestamp: rot_now,
+                    },
+                    rot_now,
+                )
+                .await
+                .unwrap(), PublishV3Status::Stored(receipt) if receipt.notify_key_gen == 2 && receipt.cert_digest.as_ref() == cert_2.cert_digest()));
+
+        // Claim the remaining 5 leaves under cert_2 and verify EVERY leaf cryptographically under op_pk_2!
+        for _ in 0..5 {
+            let bundle = store
+                .claim_bundle_v3(&account_id, None, rot_now)
+                .await
+                .unwrap()
+                .unwrap();
+            let claimed_cert = bundle.cert.as_ref().unwrap();
+            claimed_cert
+                .verify_live(
+                    &account_id,
+                    Some(&root_sk.public_key()),
+                    None,
+                    rot_now,
+                    300_000,
+                )
+                .unwrap();
+            let op_pk = claimed_cert.op_public_key();
+            op_pk
+                .verify(
+                    pq_identity::SPK_SIGN_CONTEXT,
+                    &spk_msg,
+                    bundle.spk.spk_sig.as_slice(),
+                )
+                .expect("re-signed SPK verifies under op_pk_2");
+            let opk = bundle.opk.unwrap();
+            verify_opk_batch_claim(
+                &op_pk,
+                &account_id,
+                bundle.manifest.generation,
+                opk.batch_id,
+                &opk.opk_ek,
+                Some(&opk.opk_id),
+                &opk.merkle_proof,
+                opk.batch_sig.as_slice(),
+            )
+            .expect("re-signed OPK batch + RFC 9162 proof verifies under op_pk_2");
+        }
+        assert_eq!(
+            store
+                .handshake_snapshot_v3(&account_id, rot_now)
+                .await
+                .unwrap()
+                .live_batch_count,
+            0
+        );
+    });
+}
+
+#[test]
+fn list_initial_messages_respects_1_mib_hard_ceiling() {
+    futures::executor::block_on(async {
+        let store = MemoryStore::default();
+        let bob_root = test_root_pk(0x77);
+        let bob = bob_root.account_id();
+        let alice = test_root_pk(0x78).account_id();
+        let now = BASE_NOW_MS;
+        register_account(&store, bob_root, now).await;
+
+        let spk_ek = Bytes::from(vec![0x44u8; ML_KEM_1024_EK_LENGTH]);
+        let spk_id_val = spk_id(&spk_ek).unwrap();
+
+        // Insert 70 initial messages of exactly 16 KiB each (= 1,120 KiB > 1 MiB).
+        for i in 0u8..70 {
+            let mut ct_spk = vec![i; crate::ML_KEM_1024_CT_LENGTH];
+            ct_spk[0] = i;
+            let ct_spk = Bytes::from(ct_spk);
+            let hid = crate::compute_handshake_id(&ct_spk, None).unwrap();
+            let mut msg = crate::StoredInitialMessageV3 {
+                id: 0,
+                enqueued_at: 0,
+                version: V3_PROTOCOL_VERSION,
+                sender_account_id: alice,
+                recipient_account_id: bob,
+                handshake_id: hid,
+                manifest_digest: [0x11; 64],
+                spk_id: spk_id_val,
+                ct_spk,
+                opk_id: None,
+                ct_opk: None,
+                ek_a1: Bytes::from(vec![0x22; ML_KEM_1024_EK_LENGTH]),
+                first_header: Bytes::from(vec![0x33; 64]),
+                first_content: Bytes::from(vec![0x44; 1024]),
+                byte_len: 0,
+            };
+            // Pad the actual stamped and framed entry to just below 16 KiB.
+            let padding = 16 * 1024 - 2 - msg.listed_len(u64::from(i) + 1, now) as usize;
+            msg.first_content = Bytes::from(vec![0x44; 1024 + padding]);
+            assert_eq!(msg.listed_len(u64::from(i) + 1, now), 16 * 1024 - 2);
+            assert!(matches!(
+                store.store_initial_v3(msg, 100, now).await.unwrap(),
+                InitialDispositionV3::Added { .. }
+            ));
+        }
+
+        // Requesting 10 MiB MUST still cap at MAX_LIST_INITIAL_BYTES (1 MiB = 64 * 16 KiB)!
+        let page1 = store
+            .list_initial_messages_v3(&bob, 0, 10 * MAX_LIST_INITIAL_BYTES, now)
+            .await
+            .unwrap();
+        assert_eq!(page1.messages.len(), 64);
+        assert!(page1.has_more);
+        let total_bytes: usize = page1.messages.iter().map(|m| m.byte_len as usize).sum();
+        assert_eq!(total_bytes + 2 * 64, MAX_LIST_INITIAL_BYTES);
+
+        // Verify ONLY the first 64 rows were marked `listed = true`; rows 65..=70 stay `listed = false`!
+        {
+            let inner = store.inner.lock();
+            let inbox = &inner.inboxes[&bob];
+            assert!(inbox.initial_messages[..64].iter().all(|e| e.listed));
+            assert!(inbox.initial_messages[64..].iter().all(|e| !e.listed));
+        }
+
+        let last_id = page1.messages.last().unwrap().id;
+        let page2 = store
+            .list_initial_messages_v3(&bob, last_id, MAX_LIST_INITIAL_BYTES, now)
+            .await
+            .unwrap();
+        assert_eq!(page2.messages.len(), 6);
+        assert!(!page2.has_more);
+    });
+}
+
+#[test]
+fn revocation_tombstone_expiry_repinning_and_delayed_eviction() {
+    futures::executor::block_on(async {
+        let store = MemoryStore::default();
+        let bob_root = test_root_pk(0x88);
+        let bob = bob_root.account_id();
+        let now = BASE_NOW_MS;
+        register_account(&store, bob_root, now).await;
+
+        // 1. Delayed lower-version `pin_active: true` grant against a full 4-token slot with a
+        //    newer pinned token is immediately evicted -> returns `StaleVersion`.
+        let full_slot = [0x52; 32];
+        register_grant(
+            &store,
+            bob,
+            full_slot,
+            hash_write_token(&[0xD0; 32]),
+            10,
+            true,
+            now,
+        )
+        .await;
+        register_grant(
+            &store,
+            bob,
+            full_slot,
+            hash_write_token(&[0xD6; 32]),
+            6,
+            false,
+            now,
+        )
+        .await;
+        register_grant(
+            &store,
+            bob,
+            full_slot,
+            hash_write_token(&[0xD7; 32]),
+            7,
+            false,
+            now,
+        )
+        .await;
+        register_grant(
+            &store,
+            bob,
+            full_slot,
+            hash_write_token(&[0xD8; 32]),
+            8,
+            false,
+            now,
+        )
+        .await;
+        assert_eq!(
+            store
+                .register_write_token_v3(
+                    RegisterWriteTokenV3Record {
+                        recipient: bob,
+                        peer_slot_id: full_slot,
+                        token_hash: hash_write_token(&[0xD5; 32]),
+                        grant_version: 5,
+                        pin_active: true,
+                        timestamp: now,
+                    },
+                    now,
+                )
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::StaleVersion
+        );
+
+        // 2. Re-pinning an existing active token at a higher version advances its stored
+        //    `grant_version` so a delayed lower-version revoke cannot delete it.
+        let slot_r7 = [0x77; 32];
+        let tok_r7 = hash_write_token(&[0x78; 32]);
+        register_grant(&store, bob, slot_r7, tok_r7, 1, true, now).await;
+        register_grant(&store, bob, slot_r7, tok_r7, 3, true, now).await;
+        assert_eq!(
+            store
+                .revoke_write_token_v3(
+                    RevokeWriteTokenV3Record {
+                        target_through_version: None,
+                        recipient: bob,
+                        peer_slot_id: slot_r7,
+                        token_hash: None,
+                        min_grant_version: 2,
+                    },
+                    now,
+                )
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(
+            store
+                .push_v3(&bob, &tok_r7, Bytes::new(), Bytes::new(), None, None, now)
+                .await
+                .is_ok()
+        );
+
+        // 3. Empty revoked peer_grant tombstone blocks grant_version <= floor while unexpired
+        //    (<= 11 min), and is pruned once `now_ms > revoked_at + REVOCATION_TOMBSTONE_TTL_MS`.
+        let slot_rev = [0x91; 32];
+        let tok_rev = hash_write_token(&[0x92; 32]);
+        register_grant(&store, bob, slot_rev, tok_rev, 5, true, now).await;
+        assert_eq!(
+            store
+                .revoke_write_token_v3(
+                    RevokeWriteTokenV3Record {
+                        target_through_version: None,
+                        recipient: bob,
+                        peer_slot_id: slot_rev,
+                        token_hash: None,
+                        min_grant_version: 5,
+                    },
+                    now,
+                )
+                .await
+                .unwrap(),
+            1
+        );
+        // At exactly `now + REVOCATION_TOMBSTONE_TTL_MS`, tombstone is still enforced (`StaleVersion`).
+        let at_edge = now + crate::REVOCATION_TOMBSTONE_TTL_MS;
+        assert_eq!(
+            store
+                .register_write_token_v3(
+                    RegisterWriteTokenV3Record {
+                        recipient: bob,
+                        peer_slot_id: slot_rev,
+                        token_hash: hash_write_token(&[0x93; 32]),
+                        grant_version: 5,
+                        pin_active: true,
+                        timestamp: at_edge,
+                    },
+                    at_edge,
+                )
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::StaleVersion
+        );
+        // The durable floor still applies after empty grant metadata can be pruned.
+        let past_edge = at_edge + 1;
+        let mut retry = RegisterWriteTokenV3Record {
+            recipient: bob,
+            peer_slot_id: slot_rev,
+            token_hash: hash_write_token(&[0x93; 32]),
+            grant_version: 1,
+            pin_active: true,
+            timestamp: past_edge,
+        };
+        assert_eq!(
+            store
+                .register_write_token_v3(retry.clone(), past_edge)
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::StaleVersion
+        );
+        retry.grant_version = 6;
+        store
+            .register_write_token_v3(retry, past_edge)
+            .await
+            .unwrap();
+    });
+}
+
+#[test]
+fn attachment_store_impl_available() {
+    futures::executor::block_on(async {
+        let store = MemoryStore::default();
+        assert_eq!(store.attachment(&[0; 16]).await.unwrap(), None);
+        assert_eq!(
+            store
+                .refill_prekeys_v3(
+                    RefillPrekeysV3Record {
+                        mutation: crate::testing::test_mutation(0, 0, 0),
+                        cert_seq: 1,
+                        account_id: pq_identity::AccountId::from_bytes([0; 32]),
+                        batch: OpkBatchInputV3 {
+                            batch_id: 1,
+                            generation: 1,
+                            merkle_root: [0; 64],
+                            batch_sig: pq_identity::OpSignature::from_slice(
+                                &vec![0u8; pq_identity::OP_SIGNATURE_LENGTH],
+                            )
+                            .unwrap(),
+                            leaves: vec![],
+                        },
+                        max_live_opks: 10,
+                        timestamp: BASE_NOW_MS,
+                    },
+                    BASE_NOW_MS,
+                )
+                .await
+                .unwrap(),
+            RefillV3Status::NotFound
+        );
+    });
+}

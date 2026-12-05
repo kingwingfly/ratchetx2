@@ -1,0 +1,34 @@
+syntax = "proto3";
+package handshake.v3;
+import "party.proto";
+
+// Alice's outer v3 initial message. The sender's delegation certificate is fetched by reference
+// with GetManifestV3; sig_A travels only inside the encrypted first message.
+message InitialBodyV3 {
+  reserved 1, 2;
+  // Handshake version (3).
+  uint32 version = 3;
+  // Sender's account routing handle (32 bytes).
+  bytes sender_account_id = 4;
+  // SHA-512 digest of the recipient's verified capability manifest (64 bytes).
+  bytes manifest_digest = 5;
+  // Identifier of the recipient's signed prekey used (64 bytes).
+  bytes spk_id = 6;
+  // ML-KEM-1024 ciphertext to the signed prekey (1,568 bytes).
+  bytes ct_spk = 7;
+  // Identifier of the recipient's one-time prekey used (64 bytes), or empty.
+  bytes opk_id = 8;
+  // ML-KEM-1024 ciphertext to the one-time prekey (1,568 bytes), or empty.
+  bytes ct_opk = 9;
+  // Sender's Turn-1 receiving ML-KEM-1024 encapsulation key (1,568 bytes).
+  bytes ek_a1 = 10;
+  // Turn-1 message #0 carrying the encrypted InitialInnerPayload.
+  party.v3.EncryptedMessage first_message = 11;
+}
+
+// Relay-stamped inbox delivery. Only the body participates in deduplication and the 24 KiB limit.
+message ListedInitialV3 {
+  uint64 id = 1;
+  uint64 enqueued_at = 2;
+  InitialBodyV3 body = 3;
+}

@@ -33,7 +33,11 @@ if [ "${E2E_SKIP_WASM_TESTS:-0}" != "1" ]; then
     run env CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner \
         cargo test --locked --target wasm32-unknown-unknown -p e2ee_chat_preview --features worker --test rpc_wire
 
-    # 2. `e2ee_chat_web` in-module browser wasm32 tests (`vault.rs`, `workers.rs`, `kdf_worker.rs`).
+    # 2. `e2ee_chat_signer` wasm32 SLH-DSA-SHA2-256f / ML-DSA-87 KAT, stack-safety, and buffer-zeroing tests.
+    run env CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner \
+        cargo test --locked --target wasm32-unknown-unknown -p e2ee_chat_signer --test wasm_bench
+
+    # 3. `e2ee_chat_web` in-module browser wasm32 tests (`vault.rs`, `workers.rs`, `kdf_worker.rs`, `signer.rs`).
     run env CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner \
         cargo test --locked --target wasm32-unknown-unknown -p e2ee_chat_web --bin e2ee_chat_web
 fi
@@ -60,7 +64,7 @@ else
         trunk build
 fi
 
-# 3b. Verify 11-WASM & 10-worker-manifest bundle integrity on `e2ee_chat_web/dist`.
+# 3b. Verify 12-WASM & 11-worker-manifest bundle integrity on `e2ee_chat_web/dist`.
 verify_web_bundle() {
     dist_dir="$1"
     assets_dir="$dist_dir/assets"
@@ -71,14 +75,14 @@ verify_web_bundle() {
     [ -f "$dist_dir/_headers" ] || { printf 'e2e.sh: missing root %s/_headers\n' "$dist_dir" >&2; exit 1; }
     [ -d "$assets_dir" ] || { printf 'e2e.sh: missing %s\n' "$assets_dir" >&2; exit 1; }
 
-    # Assert exactly 11 hashed `*_bg.wasm` binaries exist in `dist/assets/`.
+    # Assert exactly 12 hashed `*_bg.wasm` binaries exist in `dist/assets/`.
     wasm_total=0
     for wasm_file in "$assets_dir"/*_bg.wasm; do
         [ -f "$wasm_file" ] || continue
         wasm_total=$((wasm_total + 1))
     done
-    if [ "$wasm_total" -ne 11 ]; then
-        printf 'e2e.sh: expected exactly 11 *_bg.wasm files in %s, found %d\n' "$assets_dir" "$wasm_total" >&2
+    if [ "$wasm_total" -ne 12 ]; then
+        printf 'e2e.sh: expected exactly 12 *_bg.wasm files in %s, found %d\n' "$assets_dir" "$wasm_total" >&2
         ls -la "$assets_dir"/*_bg.wasm >&2 || true
         exit 1
     fi
@@ -86,6 +90,7 @@ verify_web_bundle() {
     for expected_bin in \
         e2ee_chat_web \
         vault_kdf \
+        slh_signer \
         preview_pdf \
         preview_audio \
         preview_search \
@@ -168,7 +173,7 @@ verify_web_bundle() {
     }
     ' "$index_html"
 
-    # Assert `<meta name="e2ee-worker-manifest">` contains all 10 expected worker keys
+    # Assert `<meta name="e2ee-worker-manifest">` contains all 11 expected worker keys
     # pointing to existing hashed `/assets/*_loader.js` files on disk.
     node - "$dist_dir" <<'EOF'
 const fs = require('node:fs');
@@ -184,6 +189,7 @@ if (!match) {
 const manifest = JSON.parse(match[1]);
 const expectedKeys = [
   'vault_kdf',
+  'slh_signer',
   'pdf',
   'audio',
   'search',
@@ -203,7 +209,7 @@ if (JSON.stringify(actualKeys) !== JSON.stringify(expectedKeys)) {
 }
 for (const key of expectedKeys) {
   const url = manifest[key];
-  const expectedPrefix = key === 'vault_kdf' ? 'vault_kdf' : `preview_${key}`;
+  const expectedPrefix = key === 'vault_kdf' || key === 'slh_signer' ? key : `preview_${key}`;
   const pattern = new RegExp(`^/assets/${expectedPrefix}-[0-9a-f]{8,}_loader\\.js$`);
   if (typeof url !== 'string' || !pattern.test(url)) {
     console.error(`e2e.sh: invalid worker manifest URL for "${key}": ${String(url)}`);
@@ -217,7 +223,7 @@ for (const key of expectedKeys) {
 }
 EOF
 
-    printf 'Verified web bundle integrity: 11 hashed *_bg.wasm files, 10 worker manifest entries, 0 inline <script> tags, root media-worker.js & _headers present.\n'
+    printf 'Verified web bundle integrity: 12 hashed *_bg.wasm files, 11 worker manifest entries, 0 inline <script> tags, root media-worker.js & _headers present.\n'
 }
 
 run verify_web_bundle "$REPO_ROOT/e2ee_chat_web/dist"

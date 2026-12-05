@@ -1,0 +1,43 @@
+syntax = "proto3";
+
+// Notifications (v3): a client learns at once that something arrived for it, instead of polling.
+// They are only hints, carrying nothing secret and zero sender metadata: what arrived is still
+// fetched with the handshake and mailbox services. The Worker sends each Notification as a
+// binary WebSocket frame to the sockets a SubscribeRequest opened.
+//
+// Subscriptions are authenticated 0-RTT with HMAC-SHA512 under the account's private 32-byte
+// notify_key (registered with PublishV3, rotated on every publish):
+// `HMAC-SHA512(notify_key, "notify.v3/subscribe\0" || len_u32be(audience) || audience ||
+// "/notifications\0" || account_id[32] || u64be(notify_key_gen) || u64be(timestamp) ||
+// nonce[16])`.
+package notify.v3;
+
+// Subscribe to the notifications of an account.
+message SubscribeRequest {
+  // The subscriber's account routing handle (32 bytes).
+  bytes account_id = 1;
+  // Generation of the notify key the MAC was computed with.
+  uint64 notify_key_gen = 2;
+  // Milliseconds since the Unix epoch; accepted only within clock skew of the relay's clock.
+  uint64 timestamp = 3;
+  // Canonical relay audience bound into the MAC.
+  string audience = 4;
+  // Fresh 16-byte CSPRNG nonce bound into the MAC and the replay key.
+  bytes nonce = 5;
+  // HMAC-SHA512 tag (64 bytes).
+  bytes mac = 6;
+}
+
+// Something happened for the subscriber (zero sender or conversation metadata).
+message Notification {
+  // What happened.
+  oneof event {
+    // A message arrived in the subscriber's unified mailbox; always true.
+    bool message = 1;
+    // An initial message arrived in the subscriber's inbox; always true.
+    bool initial_message = 2;
+    // The notify key was rotated to this generation by a publish: the socket closes, and the
+    // client resubscribes with the notify key of that generation.
+    uint64 notify_key_rotated = 3;
+  }
+}

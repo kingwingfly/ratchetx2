@@ -1,93 +1,88 @@
 syntax = "proto3";
 
-// The state of a double ratchet, to keep a session between runs. It holds the session's secret
-// keys, so keep it secret.
-package ratchetx2.v1;
+// The state of a pure ML-KEM-1024 every-turn causal double ratchet, to keep a session between
+// runs. It holds the session's secret keys and ML-KEM decapsulation seeds, so keep it secret.
+package ratchetx2.v3;
 
-// A double ratchet.
+// A pure ML-KEM-1024 every-turn causal double ratchet.
 message Ratchet {
-  // The DH-root ratchet.
-  DhRootRatchet dh_root = 1;
-  // The sending message ratchet.
-  MessageRatchet sender = 2;
-  // The receiving message ratchet.
-  MessageRatchet receiver = 3;
-  // Whether the next DH step sets up the sending chain; otherwise, the receiving one.
-  bool dh_step_updates_sender = 4;
-}
-
-// The DH-root ratchet: the root key and the current DH key pair.
-message DhRootRatchet {
-  // The root key (32 bytes).
+  // Current 32-byte root key.
   bytes root_key = 1;
-  // The current X25519 private key (32 bytes).
-  bytes private_key = 2;
-  // Whether the next step generates a new key pair.
-  bool update_private_key = 3;
+  // Active sending turn state, absent only on the responder before its first send.
+  SendingChain sending_chain = 2;
+  // Active receiving turn state, absent only on the initiator before receiving Turn 2.
+  ReceivingChain receiving_chain = 3;
+  // Whether the next outbound send advances the root key using `peer_ek` and
+  // `next_header_key_send`.
+  bool pending_kem_step = 4;
+  // 32-byte header key used to encrypt our next turn's headers (present iff
+  // `pending_kem_step` is true).
+  bytes next_header_key_send = 5;
+  // 32-byte header key used to open the peer's next turn's headers (present iff
+  // `pending_kem_step` is false).
+  bytes next_header_key_recv = 6;
+  // Peer's currently queued ML-KEM-1024 encapsulation key (present iff `pending_kem_step` is true).
+  PeerEncapsulationKey peer_ek = 7;
+  // Bounded list (at most 4) of retained local ML-KEM-1024 decapsulation seeds, oldest first.
+  repeated RetainedDkSeed retained_dk_seeds = 8;
+  // Up to 32 concatenated 16-byte peer EK IDs, oldest first. Absent in older v3 snapshots.
+  optional bytes recent_peer_ek_ids = 9;
 }
 
-// A message ratchet: one direction's chain.
-message MessageRatchet {
-  // The current chain, unless a DH step has yet to set it up.
-  Chain chain = 1;
-  // The header key of the next chain (32 bytes).
-  bytes next_header_key = 2;
-}
-
-// A chain of message keys.
-message Chain {
-  // The chain key (32 bytes).
+// State of the active sending turn.
+message SendingChain {
+  // Current 32-byte symmetric sending chain key.
   bytes chain_key = 1;
-  // The header key of the chain's messages (32 bytes).
+  // 32-byte header key encrypting every header of this sending turn.
   bytes header_key = 2;
+  // Index of the next message to send in this turn.
+  uint32 message_number = 3;
+  // Number of messages sent in the previous sending turn.
+  uint32 previous_chain_length = 4;
+  // 16-byte deterministic epoch identifier for this sending turn.
+  bytes epoch_id = 5;
+  // 16-byte ID of the peer's encapsulation key targeted by `kem_ct` (empty on Turn 1).
+  bytes target_ek_id = 6;
+  // 1,568-byte ML-KEM-1024 ciphertext repeated on every header of this turn (empty on Turn 1).
+  bytes kem_ct = 7;
+  // 16-byte ID of our local receiving encapsulation key advertised on this turn.
+  bytes kem_ek_id = 8;
 }
 
-// State of the optional post-quantum KEM ratchet. Holds 64-byte ML-KEM seeds: keep secret.
-message KemRatchet {
-  // PQ KEM suite identifier (1 = ML-KEM-1024, 2 = ML-KEM-768).
-  uint32 suite = 1;
-  // Rekey cadence in messages sent or received (0 = disabled).
-  uint64 rekey_messages = 2;
-  // Rekey cadence in DH turns without a KEM mix (0 = disabled; 1 = every turn).
-  uint64 rekey_turns = 3;
-  // Pending local KEM offers awaiting peer encapsulation, oldest first.
-  repeated KemPendingOffer pending_offers = 4;
-  // ID of the currently advertised local offer (16 bytes), empty if none.
-  bytes active_offer_id = 5;
-  // Active ciphertext retransmitted on the current sending chain, if any.
-  KemActiveSendCt active_send_ct = 6;
-  // Peer encapsulation key queued for our next sending chain, if any.
-  KemPeerPendingEk peer_pending_ek = 7;
-  // Recently encapsulated peer key IDs (each 16 bytes), oldest first.
-  repeated bytes encapsulated_ek_ids = 8;
-  // Messages sent or received since the last KEM ratchet mix.
-  uint64 messages_since_rekey = 9;
-  // DH turns without a KEM mix since the last KEM ratchet mix.
-  uint64 turns_since_rekey = 10;
-  // Whether an initial offer should be sent on the next outbound message.
-  bool initial_offer_needed = 11;
+// State of the active receiving turn and its pinned epoch metadata.
+message ReceivingChain {
+  // Current 32-byte symmetric receiving chain key.
+  bytes chain_key = 1;
+  // 32-byte header key decrypting headers of this receiving turn.
+  bytes header_key = 2;
+  // Index of the next message expected in this turn.
+  uint32 message_number = 3;
+  // Pinned `previous_chain_length` observed on this receiving turn.
+  uint32 previous_chain_length = 4;
+  // 16-byte deterministic epoch identifier for this receiving turn.
+  bytes epoch_id = 5;
+  // 16-byte ID of our local encapsulation key targeted by this turn (empty on Turn 1).
+  bytes target_ek_id = 6;
+  // 16-byte ID of the peer's encapsulation key advertised on this turn.
+  bytes sender_ek_id = 7;
+  // 64-byte SHA-512 digest of the peer's 1,568-byte `kem_ek` pinned for this turn.
+  bytes sender_ek_digest = 8;
+  // 64-byte SHA-512 digest of the 1,568-byte `kem_ct` pinned for this turn (empty on Turn 1).
+  bytes ct_digest = 9;
 }
 
-// A pending local KEM offer (seed only, never the expanded decapsulation key).
-message KemPendingOffer {
-  // 16-byte key identifier.
+// A retained local ML-KEM-1024 decapsulation seed (never the expanded decapsulation key).
+message RetainedDkSeed {
+  // 16-byte encapsulation key identifier (`ek_id`).
   bytes id = 1;
-  // 64-byte ML-KEM (d, z) seed.
+  // 64-byte FIPS 203 `(d, z)` seed.
   bytes seed = 2;
 }
 
-// The active KEM ciphertext retransmitted on every message of the current sending chain.
-message KemActiveSendCt {
-  // 16-byte identifier of the peer's encapsulation key.
-  bytes ek_id = 1;
-  // ML-KEM ciphertext bytes.
-  bytes ciphertext = 2;
-}
-
-// A peer's offered KEM encapsulation key queued for our next sending chain.
-message KemPeerPendingEk {
-  // 16-byte identifier of the peer's encapsulation key.
-  bytes ek_id = 1;
-  // ML-KEM encapsulation key bytes.
-  bytes encapsulation_key = 2;
+// The peer's ML-KEM-1024 encapsulation key queued for our next causal KEM step.
+message PeerEncapsulationKey {
+  // 16-byte encapsulation key identifier (`ek_id`).
+  bytes id = 1;
+  // 1,568-byte FIPS 203 ML-KEM-1024 encapsulation key.
+  bytes ek = 2;
 }

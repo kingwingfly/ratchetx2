@@ -2,27 +2,24 @@ use e2ee_chat_preview::{
     rpc::{DIAGRAM_SOURCE_MAX, HIGHLIGHT_MAX},
     validate_highlight_html,
 };
-use session::PqSuite;
+use pq_identity::{AccountId, RootPublicKey};
 
 use crate::{
     icon::Icon,
-    state::{
-        ClassicalPrompt, LastMessage, LastMessageKind, SecurityAlert, SecurityView, ServerPqStatus,
-    },
-    util::{key_to_text, key_to_url, sanitize_filename, sanitize_shared_name},
+    state::{LastMessage, LastMessageKind, SecurityAlert},
+    util::{root_pk_to_text, root_pk_to_url, sanitize_filename, sanitize_shared_name},
 };
 
 use super::{
-    chat::{contact_can_upgrade_to_pq, security_badge_parts, upload_percent},
+    chat::{security_badge_parts, upload_percent},
     common::{
         avatar_letters, extension, initials, invited_server_from_hash, make_contact,
         validate_invited_server,
     },
-    dialogs::effective_invite_context,
+    dialogs::effective_invite_server,
     files::file_status_suffix,
     media::duration,
     pdf::{MAX_PDF_PAGES, cap_pdf_pages, pdf_aspect_ratio},
-    settings::{server_pq_pill, strict_pq_toggle_disabled},
     sidebar::{ChatItemMeta, ChatItemSubtitle, KindBadge, chat_item_meta, last_message_badge},
     viewer::{
         EnhancePlan, MAX_ENHANCE_BLOCKS, plan_enhance_block, preview_fragment_candidates,
@@ -31,110 +28,53 @@ use super::{
 };
 
 #[test]
-fn retired_pq_pinned_session_shows_neutral_ended_badge_and_not_classical() {
-    let mut contact = make_contact(7, "Alice");
-    contact.pq_pinned = true;
-    contact.has_active_session = false;
-    contact.security = SecurityView::default();
+fn security_badges_reflect_pure_pqc_and_alerts() {
+    let active = make_contact(7, "Alice");
+    let (class, compact, title) = security_badge_parts(&active, false);
+    assert_eq!(class, "sec-badge pq");
+    assert_eq!(compact, "Pure PQC · Cat-5");
+    assert!(title.contains("SLH-DSA-SHA2-256f"));
+    assert!(title.contains("ML-DSA-87"));
+    assert!(title.contains("ML-KEM-1024"));
+    assert!(!title.contains("CNSA"));
 
-    let (class, compact, title) = security_badge_parts(&contact, false);
-    assert_eq!(class, "sec-badge neutral");
-    assert_eq!(compact, "PQ · Session ended");
-    assert_eq!(
-        title,
-        "Session ended; post-quantum encryption is pinned for the next session"
-    );
+    let (class, detailed, _) = security_badge_parts(&active, true);
+    assert_eq!(class, "sec-badge pq");
+    assert!(detailed.contains("NIST Cat-5 Pure-PQC"));
 
-    let (class, detailed, _) = security_badge_parts(&contact, true);
-    assert_eq!(class, "sec-badge neutral");
-    assert_eq!(
-        detailed,
-        "Session ended — next message starts a new post-quantum session"
-    );
-    assert!(
-        !contact_can_upgrade_to_pq(&contact),
-        "retired pq_pinned session must not offer Upgrade to PQ as if it were classical"
-    );
-}
-
-#[test]
-fn retired_unpinned_session_shows_neutral_ended_badge() {
-    let contact = make_contact(7, "Alice");
-
-    let (class, compact, title) = security_badge_parts(&contact, false);
+    let mut retired = make_contact(7, "Alice");
+    retired.has_active_session = false;
+    let (class, compact, _) = security_badge_parts(&retired, false);
     assert_eq!(class, "sec-badge neutral");
     assert_eq!(compact, "Session ended");
-    assert_eq!(
-        title,
-        "No active session — next message starts a new session"
-    );
 
-    let (class, detailed, _) = security_badge_parts(&contact, true);
-    assert_eq!(class, "sec-badge neutral");
-    assert_eq!(
-        detailed,
-        "No active session — next message starts a new session"
-    );
-    assert!(!contact_can_upgrade_to_pq(&contact));
-}
+    let mut revoked = make_contact(7, "Alice");
+    revoked.alert = SecurityAlert::CertRevoked;
+    let (class, label, _) = security_badge_parts(&revoked, false);
+    assert_eq!(class, "sec-badge danger");
+    assert_eq!(label, "Certificate revoked");
 
-#[test]
-fn downgrade_takes_precedence_even_without_active_session() {
-    let mut contact = make_contact(7, "Alice");
-    contact.pq_pinned = true;
-    contact.downgrade_detected = true;
+    let mut equiv = make_contact(7, "Alice");
+    equiv.alert = SecurityAlert::CertEquivocation;
+    let (class, label, _) = security_badge_parts(&equiv, false);
+    assert_eq!(class, "sec-badge danger");
+    assert_eq!(label, "Cert equivocation");
 
-    let (class, label, _) = security_badge_parts(&contact, false);
+    let mut expired = make_contact(7, "Alice");
+    expired.alert = SecurityAlert::ManifestExpired;
+    let (class, label, _) = security_badge_parts(&expired, false);
+    assert_eq!(class, "sec-badge warn");
+    assert_eq!(label, "Manifest expired");
+
+    let mut downgrade = make_contact(7, "Alice");
+    downgrade.alert = SecurityAlert::DowngradeDetected;
+    let (class, label, _) = security_badge_parts(&downgrade, false);
     assert_eq!(class, "sec-badge danger");
     assert_eq!(label, "Downgrade detected");
-    assert!(contact_can_upgrade_to_pq(&contact));
 }
 
 #[test]
-fn active_sessions_show_pq_or_classical_badges_and_upgrade_rules() {
-    let mut classical = make_contact(7, "Alice");
-    classical.has_active_session = true;
-    let (class, label, _) = security_badge_parts(&classical, false);
-    assert_eq!(class, "sec-badge classical");
-    assert_eq!(label, "Classical only");
-    assert!(contact_can_upgrade_to_pq(&classical));
-
-    let mut pq = make_contact(7, "Alice");
-    pq.has_active_session = true;
-    pq.pq_pinned = true;
-    pq.security = SecurityView {
-        is_pq: true,
-        suite: Some(PqSuite::MlKem1024.as_u8()),
-        pq_ratchet: true,
-    };
-    let (class, compact, _) = security_badge_parts(&pq, false);
-    assert_eq!(class, "sec-badge pq");
-    assert_eq!(compact, "PQ · ML-KEM-1024 + Ratchet");
-    let (class, detailed, _) = security_badge_parts(&pq, true);
-    assert_eq!(class, "sec-badge pq");
-    assert_eq!(detailed, "Quantum-resistant · ML-KEM-1024 + PQ Ratchet");
-    assert!(!contact_can_upgrade_to_pq(&pq));
-
-    let mut quarantined = make_contact(7, "Alice");
-    quarantined.has_active_session = true;
-    quarantined.classical_prompt = ClassicalPrompt::InboundQuarantined {
-        peer_was_pq_pinned: false,
-    };
-    assert!(contact_can_upgrade_to_pq(&quarantined));
-    let (class, compact, title) = security_badge_parts(&quarantined, false);
-    assert_eq!(class, "sec-badge classical");
-    assert_eq!(compact, "Quarantined");
-    assert_eq!(title, "Classical chat quarantined — review before replying");
-    let (class, detailed, _) = security_badge_parts(&quarantined, true);
-    assert_eq!(class, "sec-badge classical");
-    assert_eq!(
-        detailed,
-        "Classical chat quarantined — review before replying"
-    );
-}
-
-#[test]
-fn chat_item_meta_distinguishes_quarantined_chats_requests_and_alerts() {
+fn chat_item_meta_distinguishes_requests_and_security_alerts() {
     let status = |request_accent, warn, downgrade, text: &str| ChatItemMeta {
         request_accent,
         warn,
@@ -142,47 +82,32 @@ fn chat_item_meta_distinguishes_quarantined_chats_requests_and_alerts() {
         subtitle: ChatItemSubtitle::Status(text.to_string()),
     };
 
-    let mut accepted_q = make_contact(7, "Alice");
-    accepted_q.classical_prompt = ClassicalPrompt::InboundQuarantined {
-        peer_was_pq_pinned: false,
-    };
+    let mut revoked = make_contact(7, "Alice");
+    revoked.alert = SecurityAlert::CertRevoked;
     assert_eq!(
-        chat_item_meta(&accepted_q),
-        status(false, true, false, "classical chat (quarantined)")
+        chat_item_meta(&revoked),
+        status(false, false, true, "signing certificate revoked")
     );
 
-    let mut request_q = accepted_q.clone();
-    request_q.request = true;
+    let mut equiv = make_contact(7, "Alice");
+    equiv.alert = SecurityAlert::CertEquivocation;
     assert_eq!(
-        chat_item_meta(&request_q),
-        status(false, true, false, "classical request (quarantined)")
+        chat_item_meta(&equiv),
+        status(false, false, true, "certificate equivocation detected")
     );
 
-    let mut downgrade_q = accepted_q;
-    downgrade_q.downgrade_detected = true;
+    let mut downgrade = make_contact(7, "Alice");
+    downgrade.alert = SecurityAlert::DowngradeDetected;
     assert_eq!(
-        chat_item_meta(&downgrade_q),
-        status(false, false, true, "downgrade detected (quarantined)")
-    );
-
-    let mut outbound = make_contact(7, "Alice");
-    outbound.classical_prompt = ClassicalPrompt::Outbound;
-    assert_eq!(
-        chat_item_meta(&outbound),
-        status(false, true, false, "classical approval needed")
+        chat_item_meta(&downgrade),
+        status(false, false, true, "protocol downgrade detected")
     );
 
     let mut expired = make_contact(7, "Alice");
     expired.alert = SecurityAlert::ManifestExpired;
     assert_eq!(
         chat_item_meta(&expired),
-        status(false, true, false, "peer PQ manifest expired")
-    );
-    let mut strict = make_contact(7, "Alice");
-    strict.alert = SecurityAlert::PqRequired;
-    assert_eq!(
-        chat_item_meta(&strict),
-        status(false, true, false, "PQ required (paused)")
+        status(false, true, false, "peer manifest expired")
     );
 }
 
@@ -264,18 +189,18 @@ fn chat_item_meta_shows_typed_last_message_and_prevents_text_spoofing() {
     expired.alert = SecurityAlert::ManifestExpired;
     assert_eq!(
         chat_item_meta(&expired).subtitle,
-        ChatItemSubtitle::Status("peer PQ manifest expired".to_string())
+        ChatItemSubtitle::Status("peer manifest expired".to_string())
     );
 
     let mut downgrade = chat.clone();
-    downgrade.downgrade_detected = true;
+    downgrade.alert = SecurityAlert::DowngradeDetected;
     assert_eq!(
         chat_item_meta(&downgrade),
         ChatItemMeta {
             request_accent: false,
             warn: false,
             downgrade: true,
-            subtitle: ChatItemSubtitle::Status("downgrade detected".to_string()),
+            subtitle: ChatItemSubtitle::Status("protocol downgrade detected".to_string()),
         }
     );
 
@@ -292,8 +217,6 @@ fn chat_item_meta_shows_typed_last_message_and_prevents_text_spoofing() {
         }
     );
 
-    // Outbound chat awaiting peer acceptance shows "waiting for acceptance" even with a queued
-    // last_message, while incoming requests and security warnings still take precedence.
     let mut awaiting = chat.clone();
     awaiting.awaiting_acceptance = true;
     assert_eq!(
@@ -310,17 +233,6 @@ fn chat_item_meta_shows_typed_last_message_and_prevents_text_spoofing() {
     assert_eq!(
         chat_item_meta(&awaiting_and_request).subtitle,
         ChatItemSubtitle::Status("wants to chat".to_string())
-    );
-    let mut awaiting_and_outbound_prompt = awaiting;
-    awaiting_and_outbound_prompt.classical_prompt = ClassicalPrompt::Outbound;
-    assert_eq!(
-        chat_item_meta(&awaiting_and_outbound_prompt),
-        ChatItemMeta {
-            request_accent: false,
-            warn: true,
-            downgrade: false,
-            subtitle: ChatItemSubtitle::Status("classical approval needed".to_string()),
-        }
     );
 }
 
@@ -376,45 +288,39 @@ fn preview_fragment_candidates_decodes_percent_encoded_ids() {
 
 #[test]
 fn sanitize_filename_strips_bidi_controls_separators_reserved_names_and_caps_length() {
-    // BiDi RLO extension spoofing (`invoice_\u{202E}fdp.exe` renders visually as `invoice_exe.pdf`).
     assert_eq!(
         sanitize_filename("invoice_\u{202E}fdp.exe"),
         "invoice_fdp.exe"
     );
-    // Isolates, ZWJ, BOM, and ASCII control chars stripped; spaces collapsed.
     assert_eq!(
         sanitize_filename("\u{FEFF}a\u{2066}\u{200D}b\x00\n\r\tc\x07.txt"),
         "abc.txt"
     );
     assert_eq!(sanitize_filename("a   b\u{00A0}\u{00A0}c.txt"), "a b c.txt");
-    // Path separators and filesystem-unsafe characters replaced with `_` (leading dots trimmed).
     assert_eq!(
         sanitize_filename("../../etc/passwd:evil*?\"<>|\\x"),
         "_.._etc_passwd_evil_______x"
     );
-    // Leading/trailing dots and spaces stripped; empty/dots-only falls back to `"file"`.
     assert_eq!(sanitize_filename("  ...report.pdf...  "), "report.pdf");
     assert_eq!(sanitize_filename("...   ..."), "file");
     assert_eq!(sanitize_filename("\u{202E}\x00"), "file");
-    // Windows reserved device names guarded (case-insensitive, with or without extension).
     assert_eq!(sanitize_filename("CON"), "_CON");
     assert_eq!(sanitize_filename("nul.txt"), "_nul.txt");
     assert_eq!(sanitize_filename("com1.pdf"), "_com1.pdf");
     assert_eq!(sanitize_filename("LPT9"), "_LPT9");
     assert_eq!(sanitize_filename("console.txt"), "console.txt");
-    // Length cap preserves reasonable extension.
     let long = format!("{}.tar.gz", "a".repeat(250));
     let capped = sanitize_filename(&long);
     assert!(capped.chars().count() <= 200);
     assert!(capped.ends_with(".gz"));
-    // Shared-name sanitizer also strips BiDi overrides and control chars.
     assert_eq!(sanitize_shared_name("Alice\u{202E}\x07  Bob"), "Alice Bob");
 }
 
 #[test]
 fn invited_server_validates_relay_urls_and_rejects_unsafe_schemes() {
-    let key = key_to_url(&[0xAB; 32]);
-    // Valid HTTPS origins (canonicalized, default port & trailing slash stripped).
+    let root_pk = RootPublicKey::from_bytes([0xAB; 64]);
+    let key = root_pk_to_url(&root_pk);
+    assert_eq!(key.len(), 86);
     assert_eq!(
         validate_invited_server(Some("https://relay.example.com:443/")),
         Some("https://relay.example.com".to_string())
@@ -423,7 +329,6 @@ fn invited_server_validates_relay_urls_and_rejects_unsafe_schemes() {
         validate_invited_server(Some("https://relay.example.com:8443")),
         Some("https://relay.example.com:8443".to_string())
     );
-    // Localhost and loopback HTTP allowed for local dev.
     assert_eq!(
         validate_invited_server(Some("http://localhost:8787")),
         Some("http://localhost:8787".to_string())
@@ -436,7 +341,6 @@ fn invited_server_validates_relay_urls_and_rejects_unsafe_schemes() {
         validate_invited_server(Some("http://[::1]:8787")),
         Some("http://[::1]:8787".to_string())
     );
-    // Plaintext non-localhost HTTP, WS, JS, credentials, paths, queries, fragments, bare hosts rejected.
     for bad in [
         "",
         "   ",
@@ -458,8 +362,7 @@ fn invited_server_validates_relay_urls_and_rejects_unsafe_schemes() {
             "expected {bad:?} to be rejected"
         );
     }
-    // End-to-end fragment parsing + validation.
-    let valid_hash = format!("#chat={key}&server=https%3A%2F%2Fother.example%3A443%2F&pq=1");
+    let valid_hash = format!("#chat={key}&server=https%3A%2F%2Fother.example%3A443%2F");
     assert_eq!(
         invited_server_from_hash(&valid_hash),
         Some("https://other.example".to_string())
@@ -473,10 +376,8 @@ fn pdf_aspect_ratio_clamps_extremes_and_pages_cap_truncates_safely() {
     assert_eq!(pdf_aspect_ratio(595.5, 842.0), "595.5 / 842");
     assert_eq!(pdf_aspect_ratio(10.0, 100.0), "10 / 100");
     assert_eq!(pdf_aspect_ratio(100.0, 10.0), "100 / 10");
-    // Extreme aspect ratios clamped to 0.1..=10.0.
     assert_eq!(pdf_aspect_ratio(1.0, 1e7), "1 / 10");
     assert_eq!(pdf_aspect_ratio(1e7, 1.0), "10 / 1");
-    // Non-positive, NaN, infinite, and overflowing/underflowing ratios fall back to US Letter.
     for (w, h) in [
         (0.0, 842.0),
         (595.0, 0.0),
@@ -492,7 +393,6 @@ fn pdf_aspect_ratio_clamps_extremes_and_pages_cap_truncates_safely() {
             "expected fallback for ({w}, {h})"
         );
     }
-    // Page count cap.
     let small = vec![(612.0, 792.0); 5];
     let (kept, total) = cap_pdf_pages(small);
     assert_eq!(kept.len(), 5);
@@ -505,100 +405,52 @@ fn pdf_aspect_ratio_clamps_extremes_and_pages_cap_truncates_safely() {
 }
 
 #[test]
-fn new_chat_key_edit_clears_invited_server_and_pq_pin() {
-    let alice = [0x11; 32];
-    let bob = [0x22; 32];
-    let alice_url = key_to_url(&alice);
-    let alice_std = key_to_text(&alice);
-    let bob_std = key_to_text(&bob);
+fn new_chat_key_edit_clears_invited_server() {
+    let alice = RootPublicKey::from_bytes([0x11; 64]);
+    let bob = RootPublicKey::from_bytes([0x22; 64]);
+    let alice_url = root_pk_to_url(&alice);
+    let alice_std = root_pk_to_text(&alice);
+    let bob_std = root_pk_to_text(&bob);
 
-    // Exact match preserves both invited server and PQ pin.
     assert_eq!(
-        effective_invite_context(&alice_url, &alice_url, Some("https://other.example"), true),
-        (Some("https://other.example".to_string()), true)
+        effective_invite_server(&alice_url, &alice_url, Some("https://other.example")),
+        Some("https://other.example".to_string())
     );
-    // Re-encoding the same key (URL-safe -> standard base64 + whitespace) still matches.
     assert_eq!(
-        effective_invite_context(
+        effective_invite_server(
             &alice_url,
             &format!("  {alice_std}  "),
             Some("https://other.example"),
-            true
         ),
-        (Some("https://other.example".to_string()), true)
-    );
-    // Replacing the key with another peer's key clears both server and pq_pinned.
-    assert_eq!(
-        effective_invite_context(&alice_url, &bob_std, Some("https://other.example"), true),
-        (None, false)
-    );
-    // Clearing or typing an invalid key clears both server and pq_pinned.
-    assert_eq!(
-        effective_invite_context(&alice_url, "", Some("https://other.example"), true),
-        (None, false)
+        Some("https://other.example".to_string())
     );
     assert_eq!(
-        effective_invite_context(&alice_url, "not-a-key", Some("https://other.example"), true),
-        (None, false)
-    );
-    // Manual "New chat" with empty invited key never inherits invite metadata.
-    assert_eq!(
-        effective_invite_context("", &alice_std, Some("https://other.example"), true),
-        (None, false)
-    );
-}
-
-#[test]
-fn settings_server_pq_pill_and_strict_pq_toggle_rules() {
-    let (cls, label, tip) = server_pq_pill(&ServerPqStatus::Enabled {
-        suites: vec![PqSuite::MlKem1024, PqSuite::MlKem768],
-        pq_ratchet: true,
-    });
-    assert_eq!((cls, label), ("sec-badge pq", "Server: PQ ready"));
-    assert!(tip.contains("ML-KEM-1024, ML-KEM-768"));
-    assert!(tip.contains("continuous re-keying"));
-
-    let (cls, label, tip) = server_pq_pill(&ServerPqStatus::Enabled {
-        suites: vec![],
-        pq_ratchet: false,
-    });
-    assert_eq!((cls, label), ("sec-badge pq", "Server: PQ ready"));
-    assert!(tip.contains("enabled"));
-    assert!(!tip.contains("continuous re-keying"));
-
-    assert_eq!(
-        server_pq_pill(&ServerPqStatus::Disabled).0,
-        "sec-badge classical"
+        effective_invite_server(&alice_url, &bob_std, Some("https://other.example")),
+        None
     );
     assert_eq!(
-        server_pq_pill(&ServerPqStatus::AudienceMismatch).0,
-        "sec-badge danger"
+        effective_invite_server(&alice_url, "", Some("https://other.example")),
+        None
     );
     assert_eq!(
-        server_pq_pill(&ServerPqStatus::Unknown).0,
-        "sec-badge neutral"
+        effective_invite_server(&alice_url, "not-a-key", Some("https://other.example")),
+        None
     );
-
-    // Strict PQ toggle rules:
-    assert!(!strict_pq_toggle_disabled(false, true, false, false));
-    assert!(strict_pq_toggle_disabled(true, true, false, false));
-    assert!(strict_pq_toggle_disabled(false, false, false, false));
-    assert!(strict_pq_toggle_disabled(false, false, false, true));
-    // When server has PQ disabled, user cannot turn strict PQ on, but CAN still turn it off.
-    assert!(strict_pq_toggle_disabled(false, true, true, false));
-    assert!(!strict_pq_toggle_disabled(false, true, true, true));
+    assert_eq!(
+        effective_invite_server("", &alice_std, Some("https://other.example")),
+        None
+    );
 }
 
 #[test]
 fn common_avatar_letters_initials_and_extension_edge_cases() {
-    let peer = [0xA1; 32];
+    let peer = AccountId::from_bytes([0xA1; 32]);
     assert_eq!(initials(""), "");
     assert_eq!(initials("   "), "");
     assert_eq!(initials("Alice"), "A");
     assert_eq!(initials("Alice Bob Carol"), "AB");
     assert_eq!(initials("Élodie 张"), "É张");
 
-    // Unnamed or whitespace-only peer uses first hex byte (not `initials(&short(&peer))` = "ac").
     assert_eq!(avatar_letters("", &peer), "a1");
     assert_eq!(avatar_letters("   ", &peer), "a1");
     assert_eq!(avatar_letters("Alice Smith", &peer), "AS");
@@ -627,9 +479,7 @@ fn media_duration_handles_edge_cases() {
 
 #[test]
 fn viewer_enhance_budget_and_highlight_validation_work() {
-    // Unknown language is ignored cleanly (`None`).
     assert_eq!(plan_enhance_block("unknown-lang-xyz", 10, 0), None);
-    // Mermaid within and over DIAGRAM_SOURCE_MAX.
     assert_eq!(
         plan_enhance_block("mermaid", DIAGRAM_SOURCE_MAX, 0),
         Some(EnhancePlan::Diagram)
@@ -638,7 +488,6 @@ fn viewer_enhance_budget_and_highlight_validation_work() {
         plan_enhance_block("MERMAID", DIAGRAM_SOURCE_MAX + 1, 0),
         Some(EnhancePlan::Skip("diagram source is too large"))
     );
-    // Code block within and over HIGHLIGHT_MAX.
     assert!(matches!(
         plan_enhance_block("rust", HIGHLIGHT_MAX, 0),
         Some(EnhancePlan::Highlight(_))
@@ -647,7 +496,6 @@ fn viewer_enhance_budget_and_highlight_validation_work() {
         plan_enhance_block("rust", HIGHLIGHT_MAX + 1, 0),
         Some(EnhancePlan::Skip("code block is too large to highlight"))
     );
-    // Document-wide block count cap.
     assert_eq!(
         plan_enhance_block("rust", 16, MAX_ENHANCE_BLOCKS),
         Some(EnhancePlan::Skip("too many enhanced blocks in document"))
@@ -657,13 +505,11 @@ fn viewer_enhance_budget_and_highlight_validation_work() {
         Some(EnhancePlan::Skip("too many enhanced blocks in document"))
     );
 
-    // Highlighted HTML validation rejects XSS/unexpected tags while allowing arborium spans.
     assert!(validate_highlight_html("<span class=\"hl-keyword\">fn</span> main() &amp;").is_ok());
     assert!(validate_highlight_html("<img src=x onerror=alert(1)>").is_err());
     assert!(validate_highlight_html("<span class=\"hl-keyword\" onclick=\"x\">a</span>").is_err());
     assert!(validate_highlight_html("<span class=\"hl-keyword\">unclosed").is_err());
 
-    // Archive path display strips BiDi/controls while preserving directory slashes.
     assert_eq!(
         sanitize_archive_path("dir/\u{202E}file\x00.txt"),
         "dir/file.txt"
@@ -674,7 +520,6 @@ fn viewer_enhance_budget_and_highlight_validation_work() {
 fn upload_percent_clamps_and_avoids_overflow() {
     assert_eq!(upload_percent(0, 0), 0);
     assert_eq!(upload_percent(50, 100), 50);
-    // XHR framing overhead can report done > size; percentage must stay within 0..=100.
     assert_eq!(upload_percent(120, 100), 100);
     assert_eq!(upload_percent(u64::MAX, u64::MAX), 100);
     assert_eq!(upload_percent((u64::MAX - 1) / 2, u64::MAX - 1), 50);

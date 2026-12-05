@@ -11,6 +11,7 @@ mod notify;
 mod preview;
 mod qr;
 mod search;
+mod signer;
 mod state;
 mod transport;
 mod util;

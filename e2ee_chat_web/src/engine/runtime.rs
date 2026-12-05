@@ -20,7 +20,7 @@ use crate::vault::HistoryEntry;
 use futures_channel::oneshot;
 use futures_util::lock::{Mutex, MutexGuard};
 use leptos::prelude::*;
-use session::PublicKey;
+use pq_identity::AccountId;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque, hash_map};
 use std::rc::{Rc, Weak};
@@ -30,13 +30,13 @@ use std::rc::{Rc, Weak};
 // ---------------------------------------------------------------------------
 
 /// Key identifying a decoupled sender preview file handle `(peer, conv_gen, relay_id, key_hash)`.
-pub(super) type PreviewFileKey = (PublicKey, u64, [u8; 16], [u8; 32]);
+pub(super) type PreviewFileKey = (AccountId, u64, [u8; 16], [u8; 32]);
 
 /// Live control handle for one active upload/promotion/verification task, keyed by immutable
 /// client `attempt_id`. Never authoritative over vault state; used solely for single-flight
 /// execution and cooperative cancellation of in-flight network/file I/O.
 struct ActiveAttempt {
-    peer: PublicKey,
+    peer: AccountId,
     #[allow(dead_code)]
     conversation_gen: u64,
     relay_id: Option<[u8; 16]>,
@@ -47,7 +47,7 @@ struct ActiveAttempt {
 pub(super) type StagedAllocationInfo = ([u8; 16], Vec<u8>, Vec<u8>, u64);
 
 /// Waiters notified when `(peer, history_index)` leaves `outbox`.
-type OutboxIndexWaiters = HashMap<(PublicKey, u64), Vec<oneshot::Sender<()>>>;
+type OutboxIndexWaiters = HashMap<(AccountId, u64), Vec<oneshot::Sender<()>>>;
 
 /// RAII guard holding single-flight ownership of `attempt_id` in [`UploadRegistry::active`].
 pub(super) struct ActiveAttemptGuard {
@@ -98,7 +98,7 @@ pub(super) struct UploadRegistry {
     active: RefCell<HashMap<[u8; 16], ActiveAttempt>>,
     /// Local plaintext `ChunkSource` handles for active or sign-in-paused uploads, keyed by
     /// immutable `attempt_id` together with owning `peer`.
-    upload_files: RefCell<HashMap<[u8; 16], (PublicKey, ChunkSource)>>,
+    upload_files: RefCell<HashMap<[u8; 16], (AccountId, ChunkSource)>>,
     /// Decoupled sender preview cache for reading/streaming our own outgoing attachments without
     /// re-downloading chunks from the relay. Evicting a broken preview handle NEVER touches
     /// `upload_files` or `paused_for_sign_in`.
@@ -124,10 +124,10 @@ pub(super) struct UploadRegistry {
     /// Authoritative relay terminal events (`RelayNotFound` / `RelayPermanentError`) whose vault
     /// commit failed transiently; retried before ordinary restore and blocks first dispatch.
     pending_terminations:
-        RefCell<HashMap<[u8; 16], (PublicKey, u64, super::attachments::machine::AttemptEvent)>>,
+        RefCell<HashMap<[u8; 16], (AccountId, u64, super::attachments::machine::AttemptEvent)>>,
     /// Active `Uploading` attempts paused specifically on `SignInRequired` that still hold a local
     /// file in `upload_files` and should auto-resume after sign-in (`attempt_id -> peer`).
-    paused_for_sign_in: RefCell<HashMap<[u8; 16], PublicKey>>,
+    paused_for_sign_in: RefCell<HashMap<[u8; 16], AccountId>>,
     /// Whether `restore_uploads_from_vault` needs to run (or retry after a transient IDB error).
     restore_needed: Cell<bool>,
     /// Whether `WaitingSignIn` / `paused_for_sign_in` uploads are latched waiting for sign-in.
@@ -142,7 +142,7 @@ pub(super) struct UploadRegistry {
     cancelling_attempts: RefCell<HashMap<[u8; 16], usize>>,
     /// Relay allocations whose post-`StartUpload` collision check failed transiently (`R7-9`),
     /// retained in memory so retry re-checks collision on the same allocation without re-allocating.
-    staged_allocations: RefCell<HashMap<[u8; 16], (PublicKey, session::attachment::Upload)>>,
+    staged_allocations: RefCell<HashMap<[u8; 16], (AccountId, session::attachment::Upload)>>,
     /// Number of in-flight `StartUpload` / pre-commit allocations currently holding a reserved
     /// cleanup slot via [`AllocationSlotGuard`] (`R7-10`).
     in_flight_allocations: Rc<Cell<usize>>,
@@ -152,7 +152,7 @@ impl UploadRegistry {
     pub(super) fn try_begin_active(
         self: &Rc<Self>,
         attempt_id: [u8; 16],
-        peer: PublicKey,
+        peer: AccountId,
         conversation_gen: u64,
         relay_id: Option<[u8; 16]>,
     ) -> Option<ActiveAttemptGuard> {
@@ -194,7 +194,7 @@ impl UploadRegistry {
         }
     }
 
-    pub(super) fn abort_peer(&self, peer: &PublicKey) {
+    pub(super) fn abort_peer(&self, peer: &AccountId) {
         for entry in self.active.borrow().values() {
             if entry.peer == *peer {
                 entry.abort.set(true);
@@ -213,7 +213,7 @@ impl UploadRegistry {
     pub(super) fn insert_upload_file(
         &self,
         attempt_id: [u8; 16],
-        peer: PublicKey,
+        peer: AccountId,
         file: ChunkSource,
     ) {
         self.upload_files
@@ -278,7 +278,7 @@ impl UploadRegistry {
         }
     }
 
-    pub(super) fn remove_preview_files_for_relay_id(&self, peer: &PublicKey, relay_id: &[u8; 16]) {
+    pub(super) fn remove_preview_files_for_relay_id(&self, peer: &AccountId, relay_id: &[u8; 16]) {
         self.preview_files
             .borrow_mut()
             .retain(|(p, _, id, _), _| !(p == peer && id == relay_id));
@@ -368,7 +368,7 @@ impl UploadRegistry {
     pub(super) fn record_pending_termination(
         &self,
         attempt_id: [u8; 16],
-        peer: PublicKey,
+        peer: AccountId,
         conversation_gen: u64,
         event: super::attachments::machine::AttemptEvent,
     ) {
@@ -389,7 +389,7 @@ impl UploadRegistry {
         &self,
     ) -> Vec<(
         [u8; 16],
-        PublicKey,
+        AccountId,
         u64,
         super::attachments::machine::AttemptEvent,
     )> {
@@ -400,7 +400,7 @@ impl UploadRegistry {
             .collect()
     }
 
-    pub(super) fn mark_paused_for_sign_in(&self, attempt_id: [u8; 16], peer: PublicKey) {
+    pub(super) fn mark_paused_for_sign_in(&self, attempt_id: [u8; 16], peer: AccountId) {
         self.paused_for_sign_in
             .borrow_mut()
             .insert(attempt_id, peer);
@@ -418,7 +418,7 @@ impl UploadRegistry {
         !self.paused_for_sign_in.borrow().is_empty()
     }
 
-    pub(super) fn paused_for_sign_in_entries(&self) -> Vec<([u8; 16], PublicKey)> {
+    pub(super) fn paused_for_sign_in_entries(&self) -> Vec<([u8; 16], AccountId)> {
         self.paused_for_sign_in
             .borrow()
             .iter()
@@ -494,7 +494,7 @@ impl UploadRegistry {
     pub(super) fn put_staged_allocation(
         &self,
         attempt_id: [u8; 16],
-        peer: PublicKey,
+        peer: AccountId,
         upload: session::attachment::Upload,
     ) {
         self.staged_allocations
@@ -516,7 +516,7 @@ impl UploadRegistry {
         self.staged_allocations.borrow().len()
     }
 
-    pub(super) fn staged_allocation_keys(&self) -> Vec<([u8; 16], PublicKey)> {
+    pub(super) fn staged_allocation_keys(&self) -> Vec<([u8; 16], AccountId)> {
         self.staged_allocations
             .borrow()
             .iter()
@@ -526,7 +526,7 @@ impl UploadRegistry {
 
     pub(super) fn staged_allocations_for_peer(
         &self,
-        peer: &PublicKey,
+        peer: &AccountId,
     ) -> Vec<StagedAllocationInfo> {
         self.staged_allocations
             .borrow()
@@ -556,7 +556,7 @@ impl UploadRegistry {
     }
 
     /// Abort active uploads and clear all in-memory upload/preview handles for a deleted `peer`.
-    pub(super) fn clear_peer(&self, peer: &PublicKey) {
+    pub(super) fn clear_peer(&self, peer: &AccountId) {
         self.abort_peer(peer);
         self.upload_files.borrow_mut().retain(|_, (p, _)| p != peer);
         self.preview_files
@@ -599,8 +599,9 @@ impl UploadRegistry {
     }
 
     #[cfg(all(test, not(target_arch = "wasm32")))]
-    pub(super) fn file_peers(&self) -> Vec<PublicKey> {
-        let mut peers: Vec<PublicKey> = self
+    #[allow(dead_code)]
+    pub(super) fn file_peers(&self) -> Vec<AccountId> {
+        let mut peers: Vec<AccountId> = self
             .upload_files
             .borrow()
             .values()
@@ -617,10 +618,10 @@ impl UploadRegistry {
 
 /// Validated complete attachment key `(peer, conversation_gen, id, key_hash, size)`
 /// (`R35-P2-6`, `R36-P2-9`).
-type ValidatedAttachmentSize = (PublicKey, u64, [u8; 16], [u8; 32], u64);
+type ValidatedAttachmentSize = (AccountId, u64, [u8; 16], [u8; 32], u64);
 
 /// Key identifying a deferred peer attachment download receipt `(peer, index, clock, conv_gen)`.
-type PendingDownloadReceiptKey = (PublicKey, u64, u64, u64);
+type PendingDownloadReceiptKey = (AccountId, u64, u64, u64);
 
 /// Stored retry metadata for a deferred peer attachment download receipt (`R37-P3-3`, `R38-P3-3`).
 #[derive(Clone)]
@@ -630,7 +631,7 @@ struct PendingDownloadReceiptValue {
 }
 
 /// Snapshot entry for retrying a deferred download receipt in `Engine::sync()`.
-pub(super) type PendingDownloadReceipt = (PublicKey, u64, u64, u64, Option<Rc<Fetching>>, bool);
+pub(super) type PendingDownloadReceipt = (AccountId, u64, u64, u64, Option<Rc<Fetching>>, bool);
 
 /// Active service-worker media streams, bounded LRU plaintext chunk cache (zeroized on eviction or
 /// drop), and single-flight chunk download waiters.
@@ -744,7 +745,7 @@ impl MediaStreams {
 
     pub(super) fn is_complete_size_validated(
         &self,
-        peer: &PublicKey,
+        peer: &AccountId,
         conv_gen: u64,
         id: &[u8; 16],
         key_hash: &[u8; 32],
@@ -757,7 +758,7 @@ impl MediaStreams {
 
     pub(super) fn mark_complete_size_validated(
         &self,
-        peer: PublicKey,
+        peer: AccountId,
         conv_gen: u64,
         id: [u8; 16],
         key_hash: [u8; 32],
@@ -770,7 +771,7 @@ impl MediaStreams {
 
     pub(super) fn record_pending_download_receipt(
         &self,
-        peer: PublicKey,
+        peer: AccountId,
         index: u64,
         clock: u64,
         conv_gen: u64,
@@ -792,7 +793,7 @@ impl MediaStreams {
 
     pub(super) fn record_pending_download_receipt_unverified(
         &self,
-        peer: PublicKey,
+        peer: AccountId,
         index: u64,
         clock: u64,
         conv_gen: u64,
@@ -812,7 +813,7 @@ impl MediaStreams {
 
     pub(super) fn has_pending_download_receipt_with_fallback(
         &self,
-        peer: &PublicKey,
+        peer: &AccountId,
         index: u64,
         clock: u64,
         conv_gen: u64,
@@ -842,7 +843,7 @@ impl MediaStreams {
 
     pub(super) fn clear_pending_download_receipt(
         &self,
-        peer: &PublicKey,
+        peer: &AccountId,
         index: u64,
         clock: u64,
         conv_gen: u64,
@@ -852,7 +853,7 @@ impl MediaStreams {
             .remove(&(*peer, index, clock, conv_gen));
     }
 
-    pub(super) fn remove_attachment_chunks(&self, peer: &PublicKey, id: &[u8; 16]) {
+    pub(super) fn remove_attachment_chunks(&self, peer: &AccountId, id: &[u8; 16]) {
         self.decrypted
             .borrow_mut()
             .retain(|((p, _, _, i, _, _, _), _)| !(p == peer && i == id));
@@ -861,7 +862,7 @@ impl MediaStreams {
             .retain(|(p, _, i, _, _)| !(p == peer && i == id));
     }
 
-    pub(super) fn remove_peer(&self, peer: &PublicKey) {
+    pub(super) fn remove_peer(&self, peer: &AccountId) {
         self.decrypted
             .borrow_mut()
             .retain(|((p, _, _, _, _, _, _), _)| p != peer);
@@ -885,11 +886,13 @@ impl MediaStreams {
     }
 
     #[cfg(all(test, not(target_arch = "wasm32")))]
+    #[allow(dead_code)]
     pub(super) fn clear_decrypted_cache(&self) {
         self.decrypted.borrow_mut().clear();
     }
 
     #[cfg(all(test, not(target_arch = "wasm32")))]
+    #[allow(dead_code)]
     pub(super) fn stream_fetching(&self, token: &str) -> Option<Rc<Fetching>> {
         self.streams
             .borrow()
@@ -898,7 +901,8 @@ impl MediaStreams {
     }
 
     #[cfg(all(test, not(target_arch = "wasm32")))]
-    pub(super) fn decrypted_peers(&self) -> Vec<PublicKey> {
+    #[allow(dead_code)]
+    pub(super) fn decrypted_peers(&self) -> Vec<AccountId> {
         self.decrypted
             .borrow()
             .iter()
@@ -907,7 +911,8 @@ impl MediaStreams {
     }
 
     #[cfg(all(test, not(target_arch = "wasm32")))]
-    pub(super) fn stream_peers(&self) -> Vec<PublicKey> {
+    #[allow(dead_code)]
+    pub(super) fn stream_peers(&self) -> Vec<AccountId> {
         self.streams
             .borrow()
             .values()
@@ -927,7 +932,7 @@ impl MediaStreams {
 /// preserving PR 29.3's delete+recreate serialization invariant.
 pub(super) struct PeerFlushLock<'a> {
     queue: &'a SendQueue,
-    peer: PublicKey,
+    peer: AccountId,
     lock: Option<Rc<Mutex<()>>>,
 }
 
@@ -961,28 +966,28 @@ pub(super) struct SendQueue {
     /// Sync now, e.g. after sending, as a reply may follow.
     wake: Cell<bool>,
     /// Chats whose next message waits for this browser to sign in to the server.
-    waits_sign_in: RefCell<HashSet<PublicKey>>,
+    waits_sign_in: RefCell<HashSet<AccountId>>,
     /// Per-peer exponential backoff after `WriteTokenRejected` while awaiting peer approval:
     /// maps `peer -> (next_try_monotonic_ms, current_delay_ms)`.
-    approval_backoff: RefCell<HashMap<PublicKey, (u64, u64)>>,
+    approval_backoff: RefCell<HashMap<AccountId, (u64, u64)>>,
     /// Per-peer exponential backoff for empty-outbox `CONFIRMED`-greeting manifest SPK-rotation
     /// probes so polling stays bounded without delaying outbound `flush()` when the user writes.
-    confirmed_probe_backoff: RefCell<HashMap<PublicKey, (u64, u64)>>,
+    confirmed_probe_backoff: RefCell<HashMap<AccountId, (u64, u64)>>,
     /// Per-peer serialization mutexes for outbox flushes (`ClaimBundle`, `RegisterWriteToken`,
     /// `SendInitialV2`, `PushV2`, `push_events`), stored as `Weak` handles so an in-flight flush's
     /// mutex remains uniquely shared across concurrent delete+recreate cycles and is pruned cleanly
     /// once the last holder drops.
-    peer_flush_locks: RefCell<HashMap<PublicKey, Weak<Mutex<()>>>>,
+    peer_flush_locks: RefCell<HashMap<AccountId, Weak<Mutex<()>>>>,
     /// Peers that currently have a single-flight detached background flush task running.
-    active_bg_flushes: RefCell<HashSet<PublicKey>>,
+    active_bg_flushes: RefCell<HashSet<AccountId>>,
     /// Peers whose active detached background flush should execute one more pass before exiting.
-    dirty_bg_flushes: RefCell<HashSet<PublicKey>>,
+    dirty_bg_flushes: RefCell<HashSet<AccountId>>,
     /// Single-flight guard + dirty flag for detached farewell draining (`say_farewells`) on wasm32.
     farewells_draining: Cell<bool>,
     farewells_dirty: Cell<bool>,
     /// Per-peer single-flight guards + dirty flags for detached greeting retries on wasm32 (`R7-11`).
-    active_bg_greetings: RefCell<HashSet<PublicKey>>,
-    dirty_bg_greetings: RefCell<HashSet<PublicKey>>,
+    active_bg_greetings: RefCell<HashSet<AccountId>>,
+    dirty_bg_greetings: RefCell<HashSet<AccountId>>,
     /// One-shot waiters notified immediately when `(peer, history_index)` leaves `outbox` (`R7-4`),
     /// allowing upload workers waiting on a pointer push to start chunk uploads without waiting for
     /// trailing messages held by an unrestricted flusher.
@@ -1005,7 +1010,7 @@ impl SendQueue {
         self.draining.set(false);
     }
 
-    pub(super) fn purge_peer_sending(&self, peer: &PublicKey) {
+    pub(super) fn purge_peer_sending(&self, peer: &AccountId) {
         self.sending
             .borrow_mut()
             .retain(|item| item.peer() != *peer);
@@ -1019,15 +1024,15 @@ impl SendQueue {
         self.wake.replace(false)
     }
 
-    pub(super) fn waits_for_sign_in(&self, peer: &PublicKey) -> bool {
+    pub(super) fn waits_for_sign_in(&self, peer: &AccountId) -> bool {
         self.waits_sign_in.borrow().contains(peer)
     }
 
-    pub(super) fn mark_waits_sign_in(&self, peer: PublicKey) {
+    pub(super) fn mark_waits_sign_in(&self, peer: AccountId) {
         self.waits_sign_in.borrow_mut().insert(peer);
     }
 
-    pub(super) fn clear_peer_sign_in_wait(&self, peer: &PublicKey) {
+    pub(super) fn clear_peer_sign_in_wait(&self, peer: &AccountId) {
         self.waits_sign_in.borrow_mut().remove(peer);
     }
 
@@ -1045,7 +1050,7 @@ impl SendQueue {
     /// Return an RAII handle to the per-peer serialization mutex for `peer`'s outbox flush,
     /// upgrading any live `Weak` entry so concurrent delete+recreate cycles strictly serialize
     /// behind an in-flight flush. Always acquired BEFORE `Engine::lock_inner()`.
-    pub(super) fn peer_flush_lock(&self, peer: &PublicKey) -> PeerFlushLock<'_> {
+    pub(super) fn peer_flush_lock(&self, peer: &AccountId) -> PeerFlushLock<'_> {
         let mut map = self.peer_flush_locks.borrow_mut();
         let lock = if let Some(existing) = map.get(peer).and_then(Weak::upgrade) {
             existing
@@ -1063,25 +1068,27 @@ impl SendQueue {
 
     /// Remove `peer`'s entry from `peer_flush_locks` only once no active or queued flush holds an
     /// `Rc` to that mutex (`strong_count() == 0`).
-    pub(super) fn prune_peer_flush_lock(&self, peer: &PublicKey) {
+    pub(super) fn prune_peer_flush_lock(&self, peer: &AccountId) {
         let mut map = self.peer_flush_locks.borrow_mut();
         if map.get(peer).is_some_and(|weak| weak.strong_count() == 0) {
             map.remove(peer);
         }
     }
 
-    pub(super) fn clear_approval_backoff(&self, peer: &PublicKey) {
+    pub(super) fn clear_approval_backoff(&self, peer: &AccountId) {
         self.approval_backoff.borrow_mut().remove(peer);
         self.confirmed_probe_backoff.borrow_mut().remove(peer);
     }
 
     #[cfg(all(test, not(target_arch = "wasm32")))]
-    pub(super) fn clear_approval_backoff_only(&self, peer: &PublicKey) {
+    #[allow(dead_code)]
+    pub(super) fn clear_approval_backoff_only(&self, peer: &AccountId) {
         self.approval_backoff.borrow_mut().remove(peer);
     }
 
     #[cfg(all(test, not(target_arch = "wasm32")))]
-    pub(super) fn clear_confirmed_probe_backoff(&self, peer: &PublicKey) {
+    #[allow(dead_code)]
+    pub(super) fn clear_confirmed_probe_backoff(&self, peer: &AccountId) {
         self.confirmed_probe_backoff.borrow_mut().remove(peer);
     }
 
@@ -1090,11 +1097,11 @@ impl SendQueue {
         self.confirmed_probe_backoff.borrow_mut().clear();
     }
 
-    pub(super) fn has_approval_backoff(&self, peer: &PublicKey) -> bool {
+    pub(super) fn has_approval_backoff(&self, peer: &AccountId) -> bool {
         self.approval_backoff.borrow().contains_key(peer)
     }
 
-    pub(super) fn is_approval_backed_off(&self, peer: &PublicKey) -> bool {
+    pub(super) fn is_approval_backed_off(&self, peer: &AccountId) -> bool {
         self.approval_backoff
             .borrow()
             .get(peer)
@@ -1102,7 +1109,7 @@ impl SendQueue {
     }
 
     /// Record or advance per-peer approval backoff (`15s -> 30s -> 60s -> 5m`).
-    pub(super) fn record_approval_backoff(&self, peer: &PublicKey) -> u64 {
+    pub(super) fn record_approval_backoff(&self, peer: &AccountId) -> u64 {
         let mut map = self.approval_backoff.borrow_mut();
         let delay = match map.get(peer).map(|&(_, prev)| prev) {
             None => 15_000,
@@ -1114,7 +1121,7 @@ impl SendQueue {
         delay
     }
 
-    pub(super) fn is_confirmed_probe_backed_off(&self, peer: &PublicKey) -> bool {
+    pub(super) fn is_confirmed_probe_backed_off(&self, peer: &AccountId) -> bool {
         self.confirmed_probe_backoff
             .borrow()
             .get(peer)
@@ -1123,7 +1130,7 @@ impl SendQueue {
 
     /// Record or advance per-peer backoff for empty-outbox `CONFIRMED` greeting SPK-rotation
     /// probes (`15s -> 30s -> 60s -> 5m`) independently of `approval_backoff`.
-    pub(super) fn record_confirmed_probe_backoff(&self, peer: &PublicKey) -> u64 {
+    pub(super) fn record_confirmed_probe_backoff(&self, peer: &AccountId) -> u64 {
         let mut map = self.confirmed_probe_backoff.borrow_mut();
         let delay = match map.get(peer).map(|&(_, prev)| prev) {
             None => 15_000,
@@ -1138,8 +1145,8 @@ impl SendQueue {
     /// Try to claim single-flight ownership of a detached background flush for `peer`.
     /// Returns `true` if the caller should spawn a background flush task, or `false` if one is
     /// already running (marking `peer` dirty so the running task runs one more pass on exit).
-    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
-    pub(super) fn try_begin_bg_flush(&self, peer: PublicKey) -> bool {
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub(super) fn try_begin_bg_flush(&self, peer: AccountId) -> bool {
         if self.active_bg_flushes.borrow().contains(&peer) {
             self.dirty_bg_flushes.borrow_mut().insert(peer);
             false
@@ -1150,18 +1157,18 @@ impl SendQueue {
         }
     }
 
-    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
-    pub(super) fn take_bg_flush_dirty(&self, peer: &PublicKey) -> bool {
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub(super) fn take_bg_flush_dirty(&self, peer: &AccountId) -> bool {
         self.dirty_bg_flushes.borrow_mut().remove(peer)
     }
 
-    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
-    pub(super) fn end_bg_flush(&self, peer: &PublicKey) {
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub(super) fn end_bg_flush(&self, peer: &AccountId) {
         self.active_bg_flushes.borrow_mut().remove(peer);
         self.dirty_bg_flushes.borrow_mut().remove(peer);
     }
 
-    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub(super) fn try_begin_farewells_drain(&self) -> bool {
         if self.farewells_draining.replace(true) {
             self.farewells_dirty.set(true);
@@ -1172,19 +1179,19 @@ impl SendQueue {
         }
     }
 
-    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub(super) fn take_farewells_dirty(&self) -> bool {
         self.farewells_dirty.replace(false)
     }
 
-    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub(super) fn end_farewells_drain(&self) {
         self.farewells_draining.set(false);
         self.farewells_dirty.set(false);
     }
 
-    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
-    pub(super) fn try_begin_bg_greeting(&self, peer: PublicKey) -> bool {
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub(super) fn try_begin_bg_greeting(&self, peer: AccountId) -> bool {
         if self.active_bg_greetings.borrow().contains(&peer) {
             self.dirty_bg_greetings.borrow_mut().insert(peer);
             false
@@ -1195,13 +1202,13 @@ impl SendQueue {
         }
     }
 
-    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
-    pub(super) fn take_bg_greeting_dirty(&self, peer: &PublicKey) -> bool {
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub(super) fn take_bg_greeting_dirty(&self, peer: &AccountId) -> bool {
         self.dirty_bg_greetings.borrow_mut().remove(peer)
     }
 
-    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
-    pub(super) fn end_bg_greeting(&self, peer: &PublicKey) {
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub(super) fn end_bg_greeting(&self, peer: &AccountId) {
         self.active_bg_greetings.borrow_mut().remove(peer);
         self.dirty_bg_greetings.borrow_mut().remove(peer);
     }
@@ -1209,7 +1216,7 @@ impl SendQueue {
     /// Register a one-shot waiter woken immediately when `(peer, index)` leaves `outbox` (`R7-4`).
     pub(super) fn wait_outbox_index_settled(
         &self,
-        peer: PublicKey,
+        peer: AccountId,
         index: u64,
     ) -> oneshot::Receiver<()> {
         let (tx, rx) = oneshot::channel();
@@ -1221,7 +1228,7 @@ impl SendQueue {
     }
 
     /// Wake all uploaders waiting for `(peer, index)` to leave `outbox` (`R7-4`).
-    pub(super) fn notify_outbox_index_settled(&self, peer: &PublicKey, index: u64) {
+    pub(super) fn notify_outbox_index_settled(&self, peer: &AccountId, index: u64) {
         if let Some(waiters) = self
             .outbox_index_waiters
             .borrow_mut()
@@ -1234,8 +1241,8 @@ impl SendQueue {
     }
 
     /// Wake all outbox-index waiters for a deleted or reset `peer`.
-    pub(super) fn notify_all_outbox_indices_for_peer(&self, peer: &PublicKey) {
-        let keys: Vec<(PublicKey, u64)> = self
+    pub(super) fn notify_all_outbox_indices_for_peer(&self, peer: &AccountId) {
+        let keys: Vec<(AccountId, u64)> = self
             .outbox_index_waiters
             .borrow()
             .keys()
@@ -1269,17 +1276,19 @@ impl SendQueue {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(super) fn push_sending(&self, item: Sending) {
         self.sending.borrow_mut().push_back(item);
     }
 
     #[cfg(test)]
-    pub(super) fn sending_peers(&self) -> Vec<PublicKey> {
+    #[allow(dead_code)]
+    pub(super) fn sending_peers(&self) -> Vec<AccountId> {
         self.sending.borrow().iter().map(Sending::peer).collect()
     }
 
     #[cfg(all(test, not(target_arch = "wasm32")))]
-    pub(super) fn peer_flush_lock_strong_count(&self, peer: &PublicKey) -> Option<usize> {
+    pub(super) fn peer_flush_lock_strong_count(&self, peer: &AccountId) -> Option<usize> {
         self.peer_flush_locks
             .borrow()
             .get(peer)
@@ -1287,7 +1296,7 @@ impl SendQueue {
     }
 
     #[cfg(all(test, not(target_arch = "wasm32")))]
-    pub(super) fn has_peer_flush_lock(&self, peer: &PublicKey) -> bool {
+    pub(super) fn has_peer_flush_lock(&self, peer: &AccountId) -> bool {
         self.peer_flush_locks.borrow().contains_key(peer)
     }
 
@@ -1343,22 +1352,15 @@ pub(super) struct StartupFlow {
     /// Whether pushing queued deletion farewells was refused for sign-in: waits for sign-in rather
     /// than hitting `403 SignInRequired` on every background `sync()` round (`R25-P3-2`).
     farewells_wait_sign_in: Cell<bool>,
-    /// Whether publishing prekeys was definitively refused for the current settings with no
-    /// rollback snapshot: background publishing pauses until the user adjusts settings or retries.
-    publish_waits_settings: Cell<bool>,
     /// Whether a clock-skew warning has already been surfaced during the current drift episode.
     clock_skew_warned: Cell<bool>,
-    /// Verified signed `PQ-OFF` manifest `(seq, digest)` observed during a New Chat attempt for
-    /// `peer` (`R20-P2-2`), retained monotonically across the `"Allow classical"` consent dialog
-    /// so the follow-up `ClaimBundle` rejects rolled-back or equivocating manifests.
-    pending_new_chat_off_pins: RefCell<HashMap<PublicKey, (u64, [u8; 32])>>,
     /// Monotonic epoch bumped whenever same-origin sign-in succeeds or an authenticated same-origin
     /// RPC proves the session cookie (`R35-P2-9`), preventing stale pre-sign-in `403` responses
     /// from re-latching sign-in waits or re-opening `Dialog::SignIn`.
     origin_auth_epoch: Cell<u64>,
     /// One-shot waiters notified immediately when `origin_auth_epoch` advances (`R35-P3-2`),
     /// allowing paused-upload batches to launch remaining uploads on the first authenticated
-    /// `PushV2` during pre-upload outbox flush.
+    /// `PushV3` during pre-upload outbox flush.
     auth_probe_waiters: RefCell<Vec<oneshot::Sender<()>>>,
 }
 
@@ -1378,10 +1380,6 @@ impl StartupFlow {
 
     pub(super) fn set_can_sign_in_here(&self, value: bool) {
         self.can_sign_in_here.set(value);
-    }
-
-    pub(super) fn publish_waits_settings(&self) -> bool {
-        self.publish_waits_settings.get()
     }
 
     pub(super) fn publish_waits_sign_in(&self) -> bool {
@@ -1404,17 +1402,12 @@ impl StartupFlow {
         self.sign_in_flow.borrow_mut().reset_declined();
     }
 
-    pub(super) fn set_publish_waits_settings(&self, waits: bool) {
-        self.publish_waits_settings.set(waits);
-    }
-
     pub(super) fn is_publish_paused(&self) -> bool {
-        self.publish_waits_sign_in.get() || self.publish_waits_settings.get()
+        self.publish_waits_sign_in.get()
     }
 
     pub(super) fn on_publish_succeeded(&self) {
         self.publish_waits_sign_in.set(false);
-        self.publish_waits_settings.set(false);
     }
 
     /// Mark that a clock-skew warning is being shown, returning `true` only on the first call of
@@ -1441,6 +1434,7 @@ impl StartupFlow {
     }
 
     #[cfg(all(test, not(target_arch = "wasm32")))]
+    #[allow(dead_code)]
     pub(super) fn wait_origin_auth_proven(&self) -> oneshot::Receiver<()> {
         let (tx, rx) = oneshot::channel();
         // R36-P3-5: Prune dropped receivers before appending so repeated local failures before an
@@ -1452,6 +1446,7 @@ impl StartupFlow {
     }
 
     #[cfg(all(test, not(target_arch = "wasm32")))]
+    #[allow(dead_code)]
     pub(super) fn auth_probe_waiter_count(&self) -> usize {
         self.auth_probe_waiters.borrow().len()
     }
@@ -1546,28 +1541,16 @@ impl StartupFlow {
         restored
     }
 
-    pub(super) fn new_chat_mounted(
-        &self,
-        key: String,
-        name: String,
-        server: Option<String>,
-        pq_pinned: bool,
-    ) {
+    pub(super) fn new_chat_mounted(&self, key: String, name: String, server: Option<String>) {
         self.sign_in_flow
             .borrow_mut()
-            .on_new_chat_mounted(key, name, server, pq_pinned);
+            .on_new_chat_mounted(key, name, server);
     }
 
-    pub(super) fn new_chat_edited(
-        &self,
-        key: String,
-        name: String,
-        server: Option<String>,
-        pq_pinned: bool,
-    ) {
+    pub(super) fn new_chat_edited(&self, key: String, name: String, server: Option<String>) {
         self.sign_in_flow
             .borrow_mut()
-            .on_new_chat_edited(key, name, server, pq_pinned);
+            .on_new_chat_edited(key, name, server);
     }
 
     pub(super) fn new_chat_unmounted(&self) {
@@ -1722,44 +1705,12 @@ impl StartupFlow {
         }
     }
 
-    /// Record a verified signed `PQ-OFF` manifest `(seq, digest)` observed during New Chat
-    /// (`R20-P2-2`). Rejects rollbacks (`seq < prev`) or equivocation (`seq == prev && digest !=
-    /// prev`) with `Err(())` without mutating stored state.
-    pub(super) fn record_new_chat_signed_pq_off(
-        &self,
-        peer: PublicKey,
-        seq: u64,
-        digest: [u8; 32],
-    ) -> Result<(), ()> {
-        if seq == 0 {
-            return Err(());
-        }
-        let mut pins = self.pending_new_chat_off_pins.borrow_mut();
-        if let Some(&(prev_seq, prev_digest)) = pins.get(&peer)
-            && (seq < prev_seq || (seq == prev_seq && digest != prev_digest))
-        {
-            return Err(());
-        }
-        pins.insert(peer, (seq, digest));
-        Ok(())
-    }
-
-    pub(super) fn new_chat_signed_pq_off(&self, peer: &PublicKey) -> Option<(u64, [u8; 32])> {
-        self.pending_new_chat_off_pins.borrow().get(peer).copied()
-    }
-
-    pub(super) fn clear_new_chat_signed_pq_off(&self, peer: &PublicKey) {
-        self.pending_new_chat_off_pins.borrow_mut().remove(peer);
-    }
-
     pub(super) fn clear_on_teardown(&self) {
         self.unlocking.set(false);
         self.publish_waits_sign_in.set(false);
         self.farewells_wait_sign_in.set(false);
-        self.publish_waits_settings.set(false);
         self.clock_skew_warned.set(false);
         *self.new_chat_feedback.borrow_mut() = None;
-        self.pending_new_chat_off_pins.borrow_mut().clear();
         self.auth_probe_waiters.borrow_mut().clear();
         self.cancel_active_submissions();
         // R25-P2-2: Drop any stale `in_flight_start_chat` from a locked/torn-down vault generation
@@ -1807,7 +1758,7 @@ impl RowSignals {
 /// Index map of rendered message rows for the active chat.
 #[derive(Default)]
 struct DisplayedRows {
-    peer: Option<PublicKey>,
+    peer: Option<AccountId>,
     rows: HashMap<u64, RowSignals>,
 }
 
@@ -1815,7 +1766,7 @@ struct DisplayedRows {
 /// are idempotent by history index and older history pages remain reachable.
 #[derive(Debug, Clone)]
 pub(super) struct DisplayedHistory {
-    pub(super) peer: PublicKey,
+    pub(super) peer: AccountId,
     /// Whether the latest history window load (`load_history` / `show_history`) succeeded.
     pub(super) history_loaded: bool,
     /// Oldest history index boundary loaded so far (`0` means the start of history is reached).
@@ -1828,7 +1779,7 @@ pub(super) struct DisplayedHistory {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct OpenTracker {
     generation: u64,
-    target: Option<PublicKey>,
+    target: Option<AccountId>,
     /// If the previous target generation was invalidated by deleting that peer (rather than by a
     /// newer navigation), record that generation so its queued `Engine::open` returns
     /// [`super::OpenOutcome::Ignored`] and reconciles browser history instead of leaving the list
@@ -1837,7 +1788,7 @@ pub(super) struct OpenTracker {
 }
 
 impl OpenTracker {
-    pub(super) fn begin_open(&mut self, peer: PublicKey) -> u64 {
+    pub(super) fn begin_open(&mut self, peer: AccountId) -> u64 {
         self.generation = self.generation.wrapping_add(1);
         self.target = Some(peer);
         self.deleted_generation = None;
@@ -1858,11 +1809,11 @@ impl OpenTracker {
         self.deleted_generation == Some(generation)
     }
 
-    pub(super) fn is_settled_on(&self, displayed: Option<PublicKey>, peer: PublicKey) -> bool {
+    pub(super) fn is_settled_on(&self, displayed: Option<AccountId>, peer: AccountId) -> bool {
         displayed == Some(peer) && self.target == Some(peer)
     }
 
-    pub(super) fn invalidate_peer(&mut self, peer: PublicKey) {
+    pub(super) fn invalidate_peer(&mut self, peer: AccountId) {
         if self.target == Some(peer) {
             let invalidated = self.generation;
             self.generation = self.generation.wrapping_add(1);
@@ -1893,7 +1844,7 @@ impl OpenChatState {
         self.open_tracker.get()
     }
 
-    pub(super) fn begin_open(&self, peer: PublicKey) -> u64 {
+    pub(super) fn begin_open(&self, peer: AccountId) -> u64 {
         let mut tracker = self.open_tracker.get();
         let generation = tracker.begin_open(peer);
         self.open_tracker.set(tracker);
@@ -1906,19 +1857,19 @@ impl OpenChatState {
         self.open_tracker.set(tracker);
     }
 
-    pub(super) fn is_settled_on(&self, displayed_open: Option<PublicKey>, peer: PublicKey) -> bool {
+    pub(super) fn is_settled_on(&self, displayed_open: Option<AccountId>, peer: AccountId) -> bool {
         self.open_tracker.get().is_settled_on(displayed_open, peer)
             && self.is_history_loaded_for(peer)
     }
 
-    pub(super) fn is_history_loaded_for(&self, peer: PublicKey) -> bool {
+    pub(super) fn is_history_loaded_for(&self, peer: AccountId) -> bool {
         self.displayed_history
             .borrow()
             .as_ref()
             .is_some_and(|d| d.peer == peer && d.history_loaded)
     }
 
-    pub(super) fn loaded_start_for(&self, peer: PublicKey) -> Option<u64> {
+    pub(super) fn loaded_start_for(&self, peer: AccountId) -> Option<u64> {
         self.displayed_history
             .borrow()
             .as_ref()
@@ -1932,7 +1883,7 @@ impl OpenChatState {
 
     pub(super) fn extend_earlier_history(
         &self,
-        peer: PublicKey,
+        peer: AccountId,
         loaded_start: u64,
         entries: Vec<DisplayedEntry>,
     ) {
@@ -1947,7 +1898,7 @@ impl OpenChatState {
         }
     }
 
-    pub(super) fn record_displayed_entries(&self, peer: &PublicKey, entries: &[DisplayedEntry]) {
+    pub(super) fn record_displayed_entries(&self, peer: &AccountId, entries: &[DisplayedEntry]) {
         if entries.is_empty() {
             return;
         }
@@ -1964,7 +1915,7 @@ impl OpenChatState {
         displayed.pending_entries.extend_from_slice(entries);
     }
 
-    pub(super) fn take_pending_entries(&self, peer: &PublicKey) -> Option<Vec<DisplayedEntry>> {
+    pub(super) fn take_pending_entries(&self, peer: &AccountId) -> Option<Vec<DisplayedEntry>> {
         let mut slot = self.displayed_history.borrow_mut();
         let displayed = slot.as_mut().filter(|d| d.peer == *peer)?;
         Some(std::mem::take(&mut displayed.pending_entries))
@@ -1989,7 +1940,7 @@ impl OpenChatState {
     pub(super) fn set_displayed_messages(
         &self,
         ui: &Ui,
-        peer: PublicKey,
+        peer: AccountId,
         views: Vec<MessageView>,
         open_peer: bool,
     ) {
@@ -2062,7 +2013,7 @@ impl OpenChatState {
     /// `peer`, returning the newly created rows to merge into `ui.messages`.
     pub(super) fn register_earlier_rows(
         &self,
-        peer: PublicKey,
+        peer: AccountId,
         views: Vec<MessageView>,
     ) -> Vec<MessageRow> {
         let mut displayed = self.displayed_rows.borrow_mut();
@@ -2091,7 +2042,7 @@ impl OpenChatState {
     /// returning newly inserted rows to merge into `ui.messages`.
     pub(super) fn upsert_new_rows(
         &self,
-        peer: PublicKey,
+        peer: AccountId,
         views: Vec<MessageView>,
     ) -> Vec<MessageRow> {
         let mut displayed = self.displayed_rows.borrow_mut();
@@ -2127,7 +2078,7 @@ impl OpenChatState {
     }
 
     /// Whether `index` is currently rendered in the active chat for `peer`.
-    pub(super) fn has_displayed_row(&self, peer: &PublicKey, index: u64) -> bool {
+    pub(super) fn has_displayed_row(&self, peer: &AccountId, index: u64) -> bool {
         let displayed = self.displayed_rows.borrow();
         displayed.peer == Some(*peer) && displayed.rows.contains_key(&index)
     }
@@ -2136,7 +2087,7 @@ impl OpenChatState {
     /// `entries` in `peer`'s active chat, returning `(place_updates, replaced_rows, old_signals)`.
     pub(super) fn apply_row_changes(
         &self,
-        peer: &PublicKey,
+        peer: &AccountId,
         contact: Option<&Contact>,
         entries: &[(u64, HistoryEntry)],
         server_now: u64,
@@ -2234,7 +2185,7 @@ impl OpenChatState {
 
     /// Invalidate open-chat state for a deleted `peer` (preserving queued opens targeting another
     /// peer) and emit a monotonic `Ui::deleted_peer` notification.
-    pub(super) fn on_peer_deleted(&self, peer: PublicKey, ui: &Ui) {
+    pub(super) fn on_peer_deleted(&self, peer: AccountId, ui: &Ui) {
         let mut tracker = self.open_tracker.get();
         tracker.invalidate_peer(peer);
         self.open_tracker.set(tracker);
@@ -2272,8 +2223,8 @@ mod tests {
     #[test]
     fn upload_registry_tracks_attempts_files_previews_abort_and_teardown() {
         let reg = Rc::new(UploadRegistry::default());
-        let peer_a = [0x11u8; 32];
-        let peer_b = [0x22u8; 32];
+        let peer_a = AccountId::from_bytes([0x11u8; 32]);
+        let peer_b = AccountId::from_bytes([0x22u8; 32]);
         let attempt_a = [0xAAu8; 16];
         let attempt_b = [0xBBu8; 16];
         let relay_a = [0xA1u8; 16];
@@ -2337,7 +2288,7 @@ mod tests {
     #[test]
     fn media_streams_lru_eviction_single_flight_waiters_and_teardown() {
         let media = MediaStreams::default();
-        let peer = [0x33u8; 32];
+        let peer = AccountId::from_bytes([0x33u8; 32]);
         let id = [0x44u8; 16];
         let hash = [0x55u8; 32];
 
@@ -2399,8 +2350,8 @@ mod tests {
     #[test]
     fn send_queue_weak_flush_lock_raii_pruning_backoff_and_teardown() {
         let queue = SendQueue::default();
-        let peer_a = [0xAAu8; 32];
-        let peer_b = [0xBBu8; 32];
+        let peer_a = AccountId::from_bytes([0xAAu8; 32]);
+        let peer_b = AccountId::from_bytes([0xBBu8; 32]);
 
         // RAII Weak flush lock upgrades across overlapping holders and prunes only once all drop.
         {
@@ -2472,7 +2423,6 @@ mod tests {
         assert!(!startup.is_publish_paused());
         startup.set_publish_waits_sign_in(true);
         assert!(startup.is_publish_paused());
-        startup.set_publish_waits_settings(true);
         startup.on_publish_succeeded();
         assert!(!startup.is_publish_paused());
 
@@ -2486,14 +2436,12 @@ mod tests {
             key: "peer".into(),
             name: "Peer".into(),
             server: None,
-            pq_pinned: false,
-            allow_classical: false,
             auto_start: true,
         };
         let id = startup.begin_new_chat_submit(draft);
         startup.begin_sign_in_auto_start(id);
         startup.set_in_flight_start_chat(id, false);
-        startup.set_publish_waits_settings(true);
+        startup.set_publish_waits_sign_in(true);
         startup.clear_on_teardown();
 
         assert!(
@@ -2514,8 +2462,8 @@ mod tests {
     fn open_chat_state_tracks_navigation_delete_signals_and_teardown() {
         let ui = Ui::new();
         let open_chat = OpenChatState::default();
-        let peer_a = [0x11u8; 32];
-        let peer_b = [0x22u8; 32];
+        let peer_a = AccountId::from_bytes([0x11u8; 32]);
+        let peer_b = AccountId::from_bytes([0x22u8; 32]);
 
         let gen_a = open_chat.begin_open(peer_a);
         assert!(open_chat.tracker().is_current(gen_a));

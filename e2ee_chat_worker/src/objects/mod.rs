@@ -1,13 +1,14 @@
-//! The Durable Objects that keep the server's state: an [`IdentityV2`] per identity key, and an
-//! [`AttachmentV2`] per attachment, each with its own SQLite database. Each call the Worker makes
-//! to one, encoded with postcard, is served whole before the next, so that it is atomic, as the
-//! storage traits require; and as each identity's data is its own object's, the server grows
+//! The Durable Objects that keep the server's state: an [`IdentityV3`] per 32-byte `account_id`,
+//! and an [`AttachmentV2`] per attachment, each with its own SQLite database. Each call the Worker
+//! makes to one, encoded with postcard, is served whole before the next, so that it is atomic, as
+//! the storage traits require; and as each identity's data is its own object's, the server grows
 //! with its users rather than through one database.
 
 mod attachment;
 mod identity;
 pub(super) mod sql;
 
+use protocol::connect::{self, ProcedureV3};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use worker::{
     Env, Error, Method, ObjectNamespace, Request, RequestInit, Response, Result, ScheduledTime,
@@ -17,9 +18,9 @@ use worker::{
 
 pub use attachment::{AttachmentV2, DEFAULT_FILE_RETENTION_DAYS};
 pub use identity::{
-    HEADER_DEPLOYMENT_AUTH, HEADER_SESSION_EXPIRES, HEADER_VERIFIED_AUDIENCE,
-    HEADER_VERIFIED_IDENTITY, HEADER_VERIFIED_NONCE, HEADER_VERIFIED_TS, IdentityV2,
-    WS_SUBPROTOCOL_V2,
+    HEADER_DEPLOYMENT_AUTH, HEADER_EXPECTED_ACCOUNT, HEADER_EXPECTED_AUDIENCE,
+    HEADER_SESSION_EXPIRES, HEADER_WS_SUBPROTOCOL, HEADER_WS_SUBSCRIBE_B64, IdentityV3,
+    WS_SUBPROTOCOL_V3, WS_SUBPROTOCOL_V3_ALT,
 };
 use sql::{SqlExec, params};
 
@@ -35,12 +36,12 @@ const LATEST: u64 = 6_911_049_600_000;
 /// else would set it again.
 const RETRY_ALARM: u64 = 60 * 60 * 1000;
 
-/// The object of `identity_key`.
-pub fn identity(env: &Env, identity_key: &[u8]) -> Result<Stub> {
-    stub(&env.durable_object(IDENTITIES)?, identity_key)
+/// The [`IdentityV3`] Durable Object for a 32-byte `account_id`.
+pub fn identity(env: &Env, account_id: &[u8; 32]) -> Result<Stub> {
+    stub(&env.durable_object(IDENTITIES)?, account_id)
 }
 
-/// The object of the attachment `id`.
+/// The [`AttachmentV2`] Durable Object for attachment `id`.
 pub fn attachment(env: &Env, id: &[u8]) -> Result<Stub> {
     stub(&env.durable_object(ATTACHMENTS)?, id)
 }
@@ -57,118 +58,196 @@ pub trait RpcCall: Sized {
     fn encode(self) -> Result<Vec<u8>>;
 }
 
-/// Marker for RPCs routed to an [`IdentityV2`] Durable Object.
+/// Marker for RPCs routed to an [`IdentityV3`] Durable Object (conformance storage bridges).
+#[cfg(any(test, feature = "conformance"))]
 pub trait IdentityRpc: RpcCall {}
 
 /// Marker for RPCs routed to an [`AttachmentV2`] Durable Object.
 pub trait AttachmentRpc: RpcCall {}
 
-/// Outcome of an [`IdentityCall::AddInitialMessageV2`].
+/// Serializable subset of [`ProcedureV3`] methods routed to an [`IdentityV3`] Durable Object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum AddInitialOutcome {
-    /// Stored or matched idempotently at `id` (`inserted == true` only for a brand-new row).
-    Added { id: u64, inserted: bool },
-    /// Inbox reached its configured unexpired message cap.
-    LimitExceeded,
-    /// Recipient has no published capability manifest (no DO tables allocated).
-    NotFound,
-    /// The initial message's `signed_prekey` is no longer in the recipient's retained generations.
-    StalePrekey,
-    /// Existing unexpired row for `(sender, ephemeral_key)` had a different payload.
-    PayloadMismatch,
-    /// Monotonic inbox ID exceeded `MAX_SAFE_INTEGER`.
-    SequenceOverflow,
-    /// Not found as a live row or tombstone and `allow_insert` was `false` (PQ disabled on relay).
-    InsertDisallowed,
+pub enum ConnectV3Method {
+    GetManifestV3,
+    ClaimBundleV3,
+    GetOwnStateV3,
+    ListInitialMessagesV3,
+    AckInitialMessagesV3,
+    SendInitialV3,
+    PublishV3,
+    RefillPrekeysV3,
+    FetchSignedV3,
+    AckMessagesV3,
+    RegisterWriteTokenV3,
+    RevokeWriteTokenV3,
+    PushV3,
 }
 
-/// Outcome of an [`IdentityCall::RefillPrekeys`].
+impl TryFrom<ProcedureV3> for ConnectV3Method {
+    type Error = ();
+
+    fn try_from(procedure: ProcedureV3) -> std::result::Result<Self, ()> {
+        match procedure {
+            ProcedureV3::GetServerInfoV3 => Err(()),
+            ProcedureV3::GetManifestV3 => Ok(Self::GetManifestV3),
+            ProcedureV3::ClaimBundleV3 => Ok(Self::ClaimBundleV3),
+            ProcedureV3::GetOwnStateV3 => Ok(Self::GetOwnStateV3),
+            ProcedureV3::ListInitialMessagesV3 => Ok(Self::ListInitialMessagesV3),
+            ProcedureV3::AckInitialMessagesV3 => Ok(Self::AckInitialMessagesV3),
+            ProcedureV3::SendInitialV3 => Ok(Self::SendInitialV3),
+            ProcedureV3::PublishV3 => Ok(Self::PublishV3),
+            ProcedureV3::RefillPrekeysV3 => Ok(Self::RefillPrekeysV3),
+            ProcedureV3::FetchSignedV3 => Ok(Self::FetchSignedV3),
+            ProcedureV3::AckMessagesV3 => Ok(Self::AckMessagesV3),
+            ProcedureV3::RegisterWriteTokenV3 => Ok(Self::RegisterWriteTokenV3),
+            ProcedureV3::RevokeWriteTokenV3 => Ok(Self::RevokeWriteTokenV3),
+            ProcedureV3::PushV3 => Ok(Self::PushV3),
+        }
+    }
+}
+
+impl From<ConnectV3Method> for ProcedureV3 {
+    fn from(method: ConnectV3Method) -> Self {
+        match method {
+            ConnectV3Method::GetManifestV3 => Self::GetManifestV3,
+            ConnectV3Method::ClaimBundleV3 => Self::ClaimBundleV3,
+            ConnectV3Method::GetOwnStateV3 => Self::GetOwnStateV3,
+            ConnectV3Method::ListInitialMessagesV3 => Self::ListInitialMessagesV3,
+            ConnectV3Method::AckInitialMessagesV3 => Self::AckInitialMessagesV3,
+            ConnectV3Method::SendInitialV3 => Self::SendInitialV3,
+            ConnectV3Method::PublishV3 => Self::PublishV3,
+            ConnectV3Method::RefillPrekeysV3 => Self::RefillPrekeysV3,
+            ConnectV3Method::FetchSignedV3 => Self::FetchSignedV3,
+            ConnectV3Method::AckMessagesV3 => Self::AckMessagesV3,
+            ConnectV3Method::RegisterWriteTokenV3 => Self::RegisterWriteTokenV3,
+            ConnectV3Method::RevokeWriteTokenV3 => Self::RevokeWriteTokenV3,
+            ConnectV3Method::PushV3 => Self::PushV3,
+        }
+    }
+}
+
+/// Serialized Connect HTTP reply returned by [`IdentityV3`] for a verified v3 RPC.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum RefillOutcome {
-    Stored {
-        classical_count: u64,
-        pq_counts: Vec<(u8, u64)>,
-    },
-    NotFound,
-    StaleGeneration,
-    StaleTimestamp,
-    DuplicatePrekey,
-    LimitExceeded,
-    /// PQ prekeys were supplied for a non-PQ manifest or an unoffered suite.
-    SuiteNotOffered,
+pub struct ConnectReply {
+    pub status: u16,
+    pub is_json: bool,
+    #[serde(with = "serde_bytes")]
+    pub body: Vec<u8>,
 }
 
-/// Outcome of an [`IdentityCall::AppendIdempotent`].
+impl From<connect::Response> for ConnectReply {
+    fn from(response: connect::Response) -> Self {
+        Self {
+            status: response.status,
+            is_json: response.content_type == connect::ERROR_CONTENT_TYPE,
+            body: response.body,
+        }
+    }
+}
+
+impl From<ConnectReply> for connect::Response {
+    fn from(reply: ConnectReply) -> Self {
+        Self {
+            status: reply.status,
+            content_type: if reply.is_json {
+                connect::ERROR_CONTENT_TYPE
+            } else {
+                connect::CONTENT_TYPE
+            },
+            body: reply.body,
+        }
+    }
+}
+
+/// Serializable storage-error kind used by conformance storage RPCs.
+#[cfg(any(test, feature = "conformance"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum AppendOutcome {
-    /// A new message row was committed at this unified sequence number.
-    Appended(u64),
-    /// Deduplicated against a previously committed `(token_hash, client_message_id)`.
-    Deduplicated(u64),
-    /// The write token hash is unknown or revoked (checked before deduplication).
-    WriteTokenRejected,
-    /// Rejected before commit because per-peer or per-recipient backlog quotas are temporarily full.
+pub enum StorageErrorCode {
+    Unavailable,
+    Corrupt,
+    LimitExceeded,
     MailboxFull,
-    /// Rejected before commit because a permanent mailbox bound (e.g. sequence ceiling) was hit.
-    LimitExceeded,
-}
-
-/// Outcome of an [`IdentityCall::ReadMailbox`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ReadMailboxOutcome {
-    /// A bounded page of messages in ascending unified sequence order.
-    Page(storage::MailboxPage),
-    /// The piggybacked `ack_up_to_sequence` exceeded `recipient_stats.last_sequence`.
-    InvalidAckSequence,
-}
-
-/// Outcome of an [`IdentityCall::AckMessages`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum AckMessagesOutcome {
-    /// Deleted this many rows (`<= up_to_sequence`).
-    Acked(u64),
-    /// `up_to_sequence` was `0`, exceeded `MAX_SAFE_INTEGER`, or exceeded `last_sequence`.
-    InvalidSequence,
-}
-
-/// Outcome of an [`IdentityCall::RegisterWriteToken`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum RegisterWriteTokenOutcome {
-    Registered,
+    InvalidArgument,
     NotFound,
+    WriteTokenRejected,
     StaleVersion,
     StaleTimestamp,
-    InvalidArgument,
-    LimitExceeded,
+    CertExpired,
+    PeerCertExpired,
+    PeerManifestExpired,
+    StaleCertSeq,
+    CertEquivocation,
+    Other,
 }
 
-/// Outcome of an [`IdentityCall::RevokeWriteToken`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum RevokeWriteTokenOutcome {
-    Revoked(u32),
-    NotFound,
-    InvalidArgument,
+#[cfg(any(test, feature = "conformance"))]
+impl From<storage::ErrorKind> for StorageErrorCode {
+    fn from(kind: storage::ErrorKind) -> Self {
+        match kind {
+            storage::ErrorKind::Unavailable => Self::Unavailable,
+            storage::ErrorKind::Corrupt => Self::Corrupt,
+            storage::ErrorKind::LimitExceeded => Self::LimitExceeded,
+            storage::ErrorKind::MailboxFull => Self::MailboxFull,
+            storage::ErrorKind::InvalidArgument => Self::InvalidArgument,
+            storage::ErrorKind::NotFound => Self::NotFound,
+            storage::ErrorKind::WriteTokenRejected => Self::WriteTokenRejected,
+            storage::ErrorKind::StaleVersion => Self::StaleVersion,
+            storage::ErrorKind::StaleTimestamp => Self::StaleTimestamp,
+            storage::ErrorKind::CertExpired => Self::CertExpired,
+            storage::ErrorKind::PeerCertExpired => Self::PeerCertExpired,
+            storage::ErrorKind::PeerManifestExpired => Self::PeerManifestExpired,
+            storage::ErrorKind::StaleCertSeq => Self::StaleCertSeq,
+            storage::ErrorKind::CertEquivocation => Self::CertEquivocation,
+            _ => Self::Other,
+        }
+    }
 }
+
+#[cfg(any(test, feature = "conformance"))]
+impl From<StorageErrorCode> for storage::ErrorKind {
+    fn from(code: StorageErrorCode) -> Self {
+        match code {
+            StorageErrorCode::Unavailable => Self::Unavailable,
+            StorageErrorCode::Corrupt => Self::Corrupt,
+            StorageErrorCode::LimitExceeded => Self::LimitExceeded,
+            StorageErrorCode::MailboxFull => Self::MailboxFull,
+            StorageErrorCode::InvalidArgument => Self::InvalidArgument,
+            StorageErrorCode::NotFound => Self::NotFound,
+            StorageErrorCode::WriteTokenRejected => Self::WriteTokenRejected,
+            StorageErrorCode::StaleVersion => Self::StaleVersion,
+            StorageErrorCode::StaleTimestamp => Self::StaleTimestamp,
+            StorageErrorCode::CertExpired => Self::CertExpired,
+            StorageErrorCode::PeerCertExpired => Self::PeerCertExpired,
+            StorageErrorCode::PeerManifestExpired => Self::PeerManifestExpired,
+            StorageErrorCode::StaleCertSeq => Self::StaleCertSeq,
+            StorageErrorCode::CertEquivocation => Self::CertEquivocation,
+            StorageErrorCode::Other => Self::Other,
+        }
+    }
+}
+
+#[cfg(any(test, feature = "conformance"))]
+pub type StorageReply<T> = std::result::Result<T, StorageErrorCode>;
 
 /// Typed request payloads for [`IdentityCall`] and [`AttachmentCall`].
-///
-/// Using newtype enum variants in [`IdentityCall`] and [`AttachmentCall`] keeps postcard wire
-/// encoding compact while statically associating each RPC with its exact reply type via
-/// [`RpcCall`].
 pub mod rpc {
     use serde::{Deserialize, Serialize};
+    use storage::StoredAttachment;
+    #[cfg(any(test, feature = "conformance"))]
     use storage::{
-        Bytes, ClaimOutcome, InitialMessagePage, PqStorageSnapshot, PublicKey, PublishV2Record,
-        PublishV2Status, RefillPrekeysRecord, RegisterWriteTokenRecord, RevokeWriteTokenRecord,
-        StoredAttachment, StoredCapabilityManifest, StoredInitialMessageV2, WriteTokenHash,
+        AccountId, Bytes, ClaimedBundleV3, HandshakeSnapshotV3 as StorageHandshakeSnapshotV3,
+        IdentityCertRecord, InitialDispositionV3, InitialMessagePageV3, MailboxPageV3,
+        ManifestV3View, NotifyAuthRecord, PublishV3Record, PublishV3Status, RefillPrekeysV3Record,
+        RefillV3Status, RegisterWriteTokenV3Record, RevokeWriteTokenV3Record,
+        StoredInitialMessageV3, WriteTokenHash, WsNonceOutcome, WsReplayKey,
     };
     use worker::{Error, Result};
 
     use super::{
-        AckMessagesOutcome, AddInitialOutcome, AppendOutcome, AttachmentCall, AttachmentRpc,
-        IdentityCall, IdentityRpc, ReadMailboxOutcome, RefillOutcome, RegisterWriteTokenOutcome,
-        RevokeWriteTokenOutcome, RpcCall,
+        AttachmentCall, AttachmentRpc, ConnectReply, ConnectV3Method, IdentityCall, RpcCall,
     };
+    #[cfg(any(test, feature = "conformance"))]
+    use super::{IdentityRpc, StorageReply};
 
     fn encode_wire(value: &impl Serialize) -> Result<Vec<u8>> {
         postcard::to_allocvec(value).map_err(|e| Error::RustError(e.to_string()))
@@ -184,6 +263,7 @@ pub mod rpc {
                 }
             }
 
+            #[cfg(any(test, feature = "conformance"))]
             impl IdentityRpc for $req {}
         };
     }
@@ -202,91 +282,215 @@ pub mod rpc {
         };
     }
 
+    /// Production Connect v3 call executed (including all SLH-DSA / ML-DSA verification) inside
+    /// the target account's [`IdentityV3`] Durable Object.
     #[derive(Debug, Serialize, Deserialize)]
-    pub struct PublishV2 {
-        pub record: PublishV2Record,
+    pub struct ConnectV3 {
+        pub method: ConnectV3Method,
+        pub server_id: protocol::NormalizedAudience,
+        pub account_id: [u8; 32],
+        #[serde(with = "serde_bytes")]
+        pub body: Vec<u8>,
     }
-    impl_identity_rpc!(PublishV2 => PublishV2, Reply = PublishV2Status);
 
-    #[derive(Debug, Serialize, Deserialize)]
-    pub struct RefillPrekeys {
-        pub record: RefillPrekeysRecord,
+    impl Drop for ConnectV3 {
+        fn drop(&mut self) {
+            zeroize::Zeroize::zeroize(&mut self.body);
+        }
     }
-    impl_identity_rpc!(RefillPrekeys => RefillPrekeys, Reply = RefillOutcome);
 
-    #[derive(Debug, Serialize, Deserialize)]
-    pub struct GetManifest;
-    impl_identity_rpc!(GetManifest => GetManifest, Reply = Option<StoredCapabilityManifest>);
+    impl_identity_rpc!(ConnectV3 => ConnectV3, Reply = ConnectReply);
 
+    #[cfg(any(test, feature = "conformance"))]
     #[derive(Debug, Serialize, Deserialize)]
-    pub struct ClaimBundleChecked {
-        pub preferred_suites: Vec<u8>,
-        pub reject_pq_on_manifest: bool,
+    pub struct PublishV3 {
+        pub record: Box<PublishV3Record>,
+        pub now_ms: u64,
     }
-    impl_identity_rpc!(ClaimBundleChecked => ClaimBundleChecked, Reply = ClaimOutcome);
+    #[cfg(any(test, feature = "conformance"))]
+    impl_identity_rpc!(PublishV3 => PublishV3, Reply = StorageReply<PublishV3Status>);
 
+    #[cfg(any(test, feature = "conformance"))]
     #[derive(Debug, Serialize, Deserialize)]
-    pub struct AddInitialMessageV2 {
-        pub message: StoredInitialMessageV2,
+    pub struct RefillPrekeysV3 {
+        pub record: RefillPrekeysV3Record,
+        pub now_ms: u64,
+    }
+    #[cfg(any(test, feature = "conformance"))]
+    impl_identity_rpc!(RefillPrekeysV3 => RefillPrekeysV3, Reply = StorageReply<RefillV3Status>);
+
+    #[cfg(any(test, feature = "conformance"))]
+    #[derive(Debug, Serialize, Deserialize)]
+    pub struct GetOwnStateV3 {
+        pub cert_seq: u64,
+        pub operation_id: Option<[u8; 16]>,
+    }
+    #[cfg(any(test, feature = "conformance"))]
+    impl_identity_rpc!(GetOwnStateV3 => GetOwnStateV3, Reply = StorageReply<storage::owner::OwnerSnapshot>);
+
+    #[cfg(any(test, feature = "conformance"))]
+    #[derive(Debug, Serialize, Deserialize)]
+    pub struct GetIdentityCert;
+    #[cfg(any(test, feature = "conformance"))]
+    impl_identity_rpc!(GetIdentityCert => GetIdentityCert, Reply = StorageReply<Option<IdentityCertRecord>>);
+
+    #[cfg(any(test, feature = "conformance"))]
+    #[derive(Debug, Serialize, Deserialize)]
+    pub struct GetManifestV3 {
+        pub known_cert_seq: Option<u64>,
+        pub requested_cert_seq: Option<u64>,
+        pub now_ms: u64,
+    }
+    #[cfg(any(test, feature = "conformance"))]
+    impl_identity_rpc!(GetManifestV3 => GetManifestV3, Reply = StorageReply<Option<ManifestV3View>>);
+
+    #[cfg(any(test, feature = "conformance"))]
+    #[derive(Debug, Serialize, Deserialize)]
+    pub struct ClaimBundleV3 {
+        pub account_id: AccountId,
+        pub known_cert_seq: Option<u64>,
+        pub now_ms: u64,
+    }
+    #[cfg(any(test, feature = "conformance"))]
+    impl_identity_rpc!(ClaimBundleV3 => ClaimBundleV3, Reply = StorageReply<Option<ClaimedBundleV3>>);
+
+    #[cfg(any(test, feature = "conformance"))]
+    #[derive(Debug, Serialize, Deserialize)]
+    pub struct StoreInitialV3 {
+        pub message: Box<StoredInitialMessageV3>,
         pub limit: u64,
-        pub allow_insert: bool,
+        pub now_ms: u64,
     }
-    impl_identity_rpc!(AddInitialMessageV2 => AddInitialMessageV2, Reply = AddInitialOutcome);
+    #[cfg(any(test, feature = "conformance"))]
+    impl_identity_rpc!(StoreInitialV3 => StoreInitialV3, Reply = StorageReply<InitialDispositionV3>);
 
+    #[cfg(any(test, feature = "conformance"))]
     #[derive(Debug, Serialize, Deserialize)]
-    pub struct ListInitialMessages {
-        pub recipient: PublicKey,
+    pub struct ListInitialMessagesV3 {
+        pub recipient: AccountId,
         pub after_id: u64,
-        pub limit: u64,
+        pub max_bytes: u64,
+        pub now_ms: u64,
     }
-    impl_identity_rpc!(ListInitialMessages => ListInitialMessages, Reply = InitialMessagePage);
+    #[cfg(any(test, feature = "conformance"))]
+    impl_identity_rpc!(ListInitialMessagesV3 => ListInitialMessagesV3, Reply = StorageReply<InitialMessagePageV3>);
 
+    #[cfg(any(test, feature = "conformance"))]
     #[derive(Debug, Serialize, Deserialize)]
-    pub struct AckInitialMessages {
+    pub struct AckInitialMessagesV3 {
         pub ids: Vec<u64>,
+        pub now_ms: u64,
     }
-    impl_identity_rpc!(AckInitialMessages => AckInitialMessages, Reply = u64);
+    #[cfg(any(test, feature = "conformance"))]
+    impl_identity_rpc!(AckInitialMessagesV3 => AckInitialMessagesV3, Reply = StorageReply<u64>);
 
+    #[cfg(any(test, feature = "conformance"))]
     #[derive(Debug, Serialize, Deserialize)]
-    pub struct PqSnapshot;
-    impl_identity_rpc!(PqSnapshot => PqSnapshot, Reply = PqStorageSnapshot);
+    pub struct HandshakeSnapshotV3 {
+        pub now_ms: u64,
+    }
+    #[cfg(any(test, feature = "conformance"))]
+    impl_identity_rpc!(HandshakeSnapshotV3 => HandshakeSnapshotV3, Reply = StorageReply<StorageHandshakeSnapshotV3>);
 
+    #[cfg(any(test, feature = "conformance"))]
     #[derive(Debug, Serialize, Deserialize)]
-    pub struct AppendIdempotent {
-        pub token_hash: WriteTokenHash,
+    pub struct PushV3 {
+        #[serde(with = "serde_bytes")]
+        pub token_hash: Vec<u8>,
         pub header: Bytes,
         pub content: Bytes,
-        pub initial_message: Option<Bytes>,
+        pub carried_initial: Option<Bytes>,
         pub client_message_id: Option<[u8; 16]>,
+        pub now_ms: u64,
     }
-    impl_identity_rpc!(AppendIdempotent => AppendIdempotent, Reply = AppendOutcome);
+    #[cfg(any(test, feature = "conformance"))]
+    impl PushV3 {
+        pub fn new(
+            token_hash: WriteTokenHash,
+            header: Bytes,
+            content: Bytes,
+            carried_initial: Option<Bytes>,
+            client_message_id: Option<[u8; 16]>,
+            now_ms: u64,
+        ) -> Self {
+            Self {
+                token_hash: token_hash.to_vec(),
+                header,
+                content,
+                carried_initial,
+                client_message_id,
+                now_ms,
+            }
+        }
+    }
+    #[cfg(any(test, feature = "conformance"))]
+    impl_identity_rpc!(PushV3 => PushV3, Reply = StorageReply<u64>);
 
+    #[cfg(any(test, feature = "conformance"))]
     #[derive(Debug, Serialize, Deserialize)]
-    pub struct ReadMailbox {
+    pub struct FetchSignedV3 {
         pub after_sequence: u64,
         pub limit: u32,
         pub max_size: u64,
         pub ack_up_to_sequence: u64,
     }
-    impl_identity_rpc!(ReadMailbox => ReadMailbox, Reply = ReadMailboxOutcome);
+    #[cfg(any(test, feature = "conformance"))]
+    impl_identity_rpc!(FetchSignedV3 => FetchSignedV3, Reply = StorageReply<MailboxPageV3>);
 
+    #[cfg(any(test, feature = "conformance"))]
     #[derive(Debug, Serialize, Deserialize)]
-    pub struct AckMessages {
+    pub struct AckMessagesV3 {
         pub up_to_sequence: u64,
     }
-    impl_identity_rpc!(AckMessages => AckMessages, Reply = AckMessagesOutcome);
+    #[cfg(any(test, feature = "conformance"))]
+    impl_identity_rpc!(AckMessagesV3 => AckMessagesV3, Reply = StorageReply<u64>);
 
+    #[cfg(any(test, feature = "conformance"))]
     #[derive(Debug, Serialize, Deserialize)]
-    pub struct RegisterWriteToken {
-        pub record: RegisterWriteTokenRecord,
+    pub struct RegisterWriteTokenV3 {
+        pub record: RegisterWriteTokenV3Record,
+        pub now_ms: u64,
     }
-    impl_identity_rpc!(RegisterWriteToken => RegisterWriteToken, Reply = RegisterWriteTokenOutcome);
+    #[cfg(any(test, feature = "conformance"))]
+    impl_identity_rpc!(RegisterWriteTokenV3 => RegisterWriteTokenV3, Reply = StorageReply<()>);
 
+    #[cfg(any(test, feature = "conformance"))]
     #[derive(Debug, Serialize, Deserialize)]
-    pub struct RevokeWriteToken {
-        pub record: RevokeWriteTokenRecord,
+    pub struct RevokeWriteTokenV3 {
+        pub record: RevokeWriteTokenV3Record,
+        pub now_ms: u64,
     }
-    impl_identity_rpc!(RevokeWriteToken => RevokeWriteToken, Reply = RevokeWriteTokenOutcome);
+    #[cfg(any(test, feature = "conformance"))]
+    impl_identity_rpc!(RevokeWriteTokenV3 => RevokeWriteTokenV3, Reply = StorageReply<u32>);
+
+    #[cfg(any(test, feature = "conformance"))]
+    #[derive(Debug, Serialize, Deserialize)]
+    pub struct GetNotifyAuth;
+    #[cfg(any(test, feature = "conformance"))]
+    impl_identity_rpc!(GetNotifyAuth => GetNotifyAuth, Reply = StorageReply<Option<NotifyAuthRecord>>);
+
+    #[cfg(any(test, feature = "conformance"))]
+    #[derive(Debug, Serialize, Deserialize)]
+    pub struct CheckAndRecordWsNonce {
+        #[serde(with = "serde_bytes")]
+        pub replay_key: Vec<u8>,
+        pub timestamp: u64,
+        pub skew_ms: u64,
+        pub now_ms: u64,
+    }
+    #[cfg(any(test, feature = "conformance"))]
+    impl CheckAndRecordWsNonce {
+        pub fn new(replay_key: WsReplayKey, timestamp: u64, skew_ms: u64, now_ms: u64) -> Self {
+            Self {
+                replay_key: replay_key.to_vec(),
+                timestamp,
+                skew_ms,
+                now_ms,
+            }
+        }
+    }
+    #[cfg(any(test, feature = "conformance"))]
+    impl_identity_rpc!(CheckAndRecordWsNonce => CheckAndRecordWsNonce, Reply = StorageReply<WsNonceOutcome>);
 
     #[derive(Debug, Serialize, Deserialize)]
     pub struct AddAttachment {
@@ -313,38 +517,49 @@ pub mod rpc {
     impl_attachment_rpc!(DeleteAttachmentIfIncomplete => DeleteIfIncomplete, Reply = bool);
 }
 
-/// What the Worker asks of an [`IdentityV2`], about its identity's manifest, prekeys, inbox,
-/// write-token grants, and unified sealed-sender-lite mailbox queue.
+/// What the Worker asks of an [`IdentityV3`] Durable Object.
 ///
-/// Compacted cleanly from tag `0` on the fresh `IdentityV2` Durable Object class.
+/// In production builds (without `conformance`), only `ConnectV3` (tag `0`) exists, guaranteeing
+/// that every state-mutating or authenticated operation passes full DO-internal cryptographic
+/// verification (`SLH-DSA-SHA2-256f` / `ML-DSA-87` / `SHA-512` write-token auth).
 #[derive(Debug, Serialize, Deserialize)]
 pub enum IdentityCall {
-    /// Tag `0`: atomically publish a signed v2 CapabilityManifest and classical + PQ prekeys.
-    PublishV2(rpc::PublishV2),
-    /// Tag `1`: append classical OPKs and/or signed PQOPKs to the current generation.
-    RefillPrekeys(rpc::RefillPrekeys),
-    /// Tag `2`: non-consuming read of the stored CapabilityManifest.
-    GetManifest(rpc::GetManifest),
-    /// Tag `3`: atomically validate policy and claim a bundle.
-    ClaimBundleChecked(rpc::ClaimBundleChecked),
-    /// Tag `4`: idempotently insert a v1 or v2 initial message into the inbox.
-    AddInitialMessageV2(rpc::AddInitialMessageV2),
-    /// Tag `5`: non-destructively list up to `limit` pending initial messages with `id > after_id`.
-    ListInitialMessages(rpc::ListInitialMessages),
-    /// Tag `6`: delete specified initial message IDs, returning count deleted.
-    AckInitialMessages(rpc::AckInitialMessages),
-    /// Tag `7`: diagnostic snapshot of v2 PQ storage state.
-    PqSnapshot(rpc::PqSnapshot),
-    /// Tag `8`: auth-before-dedup idempotent append to the recipient's unified mailbox.
-    AppendIdempotent(rpc::AppendIdempotent),
-    /// Tag `9`: read unified mailbox page after `after_sequence` with optional prefix ACK.
-    ReadMailbox(rpc::ReadMailbox),
-    /// Tag `10`: explicitly delete all messages with `sequence <= up_to_sequence`.
-    AckMessages(rpc::AckMessages),
-    /// Tag `11`: register a recipient-versioned write-token hash for a peer slot.
-    RegisterWriteToken(rpc::RegisterWriteToken),
-    /// Tag `12`: revoke one or all write tokens for a peer slot and raise the version floor.
-    RevokeWriteToken(rpc::RevokeWriteToken),
+    /// Tag `0`: execute a v3 Connect RPC (including all PQC verification) inside the DO.
+    ConnectV3(rpc::ConnectV3),
+    #[cfg(any(test, feature = "conformance"))]
+    PublishV3(rpc::PublishV3),
+    #[cfg(any(test, feature = "conformance"))]
+    RefillPrekeysV3(rpc::RefillPrekeysV3),
+    #[cfg(any(test, feature = "conformance"))]
+    GetOwnStateV3(rpc::GetOwnStateV3),
+    #[cfg(any(test, feature = "conformance"))]
+    GetIdentityCert(rpc::GetIdentityCert),
+    #[cfg(any(test, feature = "conformance"))]
+    GetManifestV3(rpc::GetManifestV3),
+    #[cfg(any(test, feature = "conformance"))]
+    ClaimBundleV3(rpc::ClaimBundleV3),
+    #[cfg(any(test, feature = "conformance"))]
+    StoreInitialV3(rpc::StoreInitialV3),
+    #[cfg(any(test, feature = "conformance"))]
+    ListInitialMessagesV3(rpc::ListInitialMessagesV3),
+    #[cfg(any(test, feature = "conformance"))]
+    AckInitialMessagesV3(rpc::AckInitialMessagesV3),
+    #[cfg(any(test, feature = "conformance"))]
+    HandshakeSnapshotV3(rpc::HandshakeSnapshotV3),
+    #[cfg(any(test, feature = "conformance"))]
+    PushV3(rpc::PushV3),
+    #[cfg(any(test, feature = "conformance"))]
+    FetchSignedV3(rpc::FetchSignedV3),
+    #[cfg(any(test, feature = "conformance"))]
+    AckMessagesV3(rpc::AckMessagesV3),
+    #[cfg(any(test, feature = "conformance"))]
+    RegisterWriteTokenV3(rpc::RegisterWriteTokenV3),
+    #[cfg(any(test, feature = "conformance"))]
+    RevokeWriteTokenV3(rpc::RevokeWriteTokenV3),
+    #[cfg(any(test, feature = "conformance"))]
+    GetNotifyAuth(rpc::GetNotifyAuth),
+    #[cfg(any(test, feature = "conformance"))]
+    CheckAndRecordWsNonce(rpc::CheckAndRecordWsNonce),
 }
 
 /// What the Worker asks of an [`AttachmentV2`].
@@ -364,13 +579,14 @@ pub enum AttachmentCall {
 
 /// Make typed `call` of the object `stub`, and decode its statically paired reply type.
 pub async fn call<R: RpcCall>(stub: &Stub, call: R) -> Result<R::Reply> {
-    let body = call.encode()?;
+    let body = protocol::Zeroizing::new(call.encode()?);
     let request = Request::new_with_init(
         "https://object/call",
         RequestInit::new()
             .with_method(Method::Post)
             .with_body(Some(Uint8Array::from(body.as_slice()).into())),
     )?;
+    drop(body);
     let mut response = stub.fetch_with_request(request).await?;
     let answer = response.bytes().await?;
     let status = response.status_code();
@@ -387,7 +603,7 @@ pub async fn call<R: RpcCall>(stub: &Stub, call: R) -> Result<R::Reply> {
 
 /// The call that `request`, to an object, carries.
 async fn decode<T: DeserializeOwned>(request: &mut Request) -> Result<T> {
-    let body = request.bytes().await?;
+    let body = protocol::Zeroizing::new(request.bytes().await?);
     postcard::from_bytes(&body).map_err(|e| {
         console_error!("failed to decode durable object RPC request: {e}");
         Error::RustError("invalid internal request".into())
@@ -436,187 +652,35 @@ struct TablesRow {
 
 #[cfg(test)]
 mod tests {
-    use storage::{
-        Bytes, PublishV2Record, RefillPrekeysRecord, RegisterWriteTokenRecord,
-        RevokeWriteTokenRecord, StoredAttachment, StoredCapabilityManifest, StoredInitialMessageV2,
-    };
+    use storage::StoredAttachment;
 
     use super::*;
 
-    fn tag_byte(value: &impl Serialize) -> u8 {
-        let bytes = postcard::to_allocvec(value).expect("postcard encode");
-        assert!(!bytes.is_empty());
-        bytes[0]
-    }
-
-    fn dummy_manifest() -> StoredCapabilityManifest {
-        StoredCapabilityManifest {
-            audience: "relay.example".into(),
-            identity_key: [1; 32],
-            manifest_seq: 1,
-            generation: 1,
-            issued_at: 1,
-            expires_at: 2,
-            pq_enabled: false,
-            strict_pq: false,
-            pq_ratchet_supported: false,
-            offered_suites: vec![],
-            signed_prekey: [2; 32],
-            pq_last_resort: vec![],
-            signature: [3; 64],
-        }
-    }
-
-    fn dummy_initial() -> StoredInitialMessageV2 {
-        StoredInitialMessageV2 {
-            id: 0,
-            version: 1,
-            sender: [1; 32],
-            recipient: [9; 32],
-            ephemeral_key: [2; 32],
-            signed_prekey: [3; 32],
-            one_time_prekey: None,
-            header: Bytes::new(),
-            content: Bytes::new(),
-            pq_suite: None,
-            pq_last_resort: false,
-            pq_prekey_id: None,
-            pq_ciphertext: None,
-            manifest_digest: None,
-        }
-    }
-
     #[test]
-    fn identity_call_and_attachment_call_postcard_tags_are_compacted_from_zero() {
-        let rpc_tags: &[(Vec<u8>, u8)] = &[
-            (
-                rpc::PublishV2 {
-                    record: PublishV2Record {
-                        manifest: dummy_manifest(),
-                        signed_prekey_signature: None,
-                        one_time_prekeys: vec![],
-                        pq_last_resort: vec![],
-                        pq_one_time_prekeys: vec![],
-                        timestamp: 1,
-                    },
-                }
-                .encode()
-                .unwrap(),
-                0,
-            ),
-            (
-                rpc::RefillPrekeys {
-                    record: RefillPrekeysRecord {
-                        identity_key: [1; 32],
-                        generation: 1,
-                        one_time_prekeys: vec![],
-                        pq_one_time_prekeys: vec![],
-                        max_one_time_prekeys: 100,
-                        max_pq_one_time_prekeys: 100,
-                        timestamp: 1,
-                    },
-                }
-                .encode()
-                .unwrap(),
-                1,
-            ),
-            (rpc::GetManifest.encode().unwrap(), 2),
-            (
-                rpc::ClaimBundleChecked {
-                    preferred_suites: vec![1],
-                    reject_pq_on_manifest: true,
-                }
-                .encode()
-                .unwrap(),
-                3,
-            ),
-            (
-                rpc::AddInitialMessageV2 {
-                    message: dummy_initial(),
-                    limit: 10,
-                    allow_insert: true,
-                }
-                .encode()
-                .unwrap(),
-                4,
-            ),
-            (
-                rpc::ListInitialMessages {
-                    recipient: [9; 32],
-                    after_id: 0,
-                    limit: 10,
-                }
-                .encode()
-                .unwrap(),
-                5,
-            ),
-            (
-                rpc::AckInitialMessages { ids: vec![1] }.encode().unwrap(),
-                6,
-            ),
-            (rpc::PqSnapshot.encode().unwrap(), 7),
-            (
-                rpc::AppendIdempotent {
-                    token_hash: [4; 32],
-                    header: Bytes::new(),
-                    content: Bytes::new(),
-                    initial_message: None,
-                    client_message_id: None,
-                }
-                .encode()
-                .unwrap(),
-                8,
-            ),
-            (
-                rpc::ReadMailbox {
-                    after_sequence: 0,
-                    limit: 10,
-                    max_size: 1024,
-                    ack_up_to_sequence: 0,
-                }
-                .encode()
-                .unwrap(),
-                9,
-            ),
-            (rpc::AckMessages { up_to_sequence: 1 }.encode().unwrap(), 10),
-            (
-                rpc::RegisterWriteToken {
-                    record: RegisterWriteTokenRecord {
-                        recipient: [1; 32],
-                        peer_slot_id: [2; 32],
-                        token_hash: [3; 32],
-                        grant_version: 1,
-                        pin_active: true,
-                        timestamp: 0,
-                    },
-                }
-                .encode()
-                .unwrap(),
-                11,
-            ),
-            (
-                rpc::RevokeWriteToken {
-                    record: RevokeWriteTokenRecord {
-                        recipient: [1; 32],
-                        peer_slot_id: [2; 32],
-                        token_hash: None,
-                        min_grant_version: 1,
-                    },
-                }
-                .encode()
-                .unwrap(),
-                12,
-            ),
-        ];
-
-        for (encoded, expected_tag) in rpc_tags {
-            assert_eq!(encoded[0], *expected_tag);
-            let decoded: IdentityCall = postcard::from_bytes(encoded).expect("decode IdentityCall");
-            assert_eq!(tag_byte(&decoded), *expected_tag);
+    fn identity_call_connect_v3_and_attachment_tags_roundtrip() {
+        let encoded = rpc::ConnectV3 {
+            method: ConnectV3Method::PublishV3,
+            server_id: protocol::NormalizedAudience::parse("relay.example").unwrap(),
+            account_id: [0x11; 32],
+            body: vec![1, 2, 3],
         }
-        assert_eq!(rpc::GetManifest.encode().unwrap(), vec![2]);
-        assert_eq!(rpc::PqSnapshot.encode().unwrap(), vec![7]);
+        .encode()
+        .unwrap();
+        assert_eq!(encoded[0], 0);
+        let decoded: IdentityCall = postcard::from_bytes(&encoded).expect("decode IdentityCall");
+        assert!(matches!(decoded, IdentityCall::ConnectV3(_)));
 
+        // Every DO-routed ProcedureV3 round-trips through ConnectV3Method; GetServerInfoV3 is edge-only.
+        assert!(ConnectV3Method::try_from(ProcedureV3::GetServerInfoV3).is_err());
+        for procedure in ProcedureV3::ALL {
+            if procedure == ProcedureV3::GetServerInfoV3 {
+                continue;
+            }
+            let method = ConnectV3Method::try_from(procedure).expect("DO-routed procedure");
+            assert_eq!(ProcedureV3::from(method), procedure);
+        }
+
+        // AttachmentCall postcard tags stay compacted from zero.
         assert_eq!(
             rpc::AddAttachment {
                 attachment: StoredAttachment {

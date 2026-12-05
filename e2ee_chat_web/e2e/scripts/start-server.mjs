@@ -36,7 +36,10 @@ if (!fs.existsSync(wranglerBin)) {
 }
 
 const port = process.env.E2E_PORT || '8788';
-const persistDir = fs.mkdtempSync(path.join(os.tmpdir(), 'e2ee-chat-e2e-'));
+// SCHEMA_V7 is installed by the real IdentityV3 DO on first use. Each run gets fresh storage.
+const tempRoot = process.env.TMPDIR || path.join(os.homedir(), '.cache', 'ratchetx2', 'e2e');
+fs.mkdirSync(tempRoot, { recursive: true });
+const persistDir = fs.mkdtempSync(path.join(tempRoot, 'e2ee-chat-schema-v7-'));
 // Isolate the E2E server from any local developer `e2ee_chat_worker/.dev.vars` file so
 // `[vars]` from `wrangler.test.toml` are always deterministic.
 const emptyEnvFile = path.join(persistDir, 'empty.env');
@@ -55,8 +58,6 @@ const child = spawn(
     'PASSWORD:test-server-password',
     '--var',
     'AUTH_KEY:test-cookie-signing-key-for-workerd',
-    '--var',
-    'PQ_ENABLED:true',
     '--assets',
     webDistDir,
     '--ip',

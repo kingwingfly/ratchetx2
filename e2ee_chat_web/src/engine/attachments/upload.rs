@@ -29,8 +29,9 @@ use crate::vault::{
 use leptos::prelude::*;
 #[cfg(target_arch = "wasm32")]
 use leptos::task::spawn_local;
+use pq_identity::AccountId;
+use session::ErrorKind;
 use session::attachment::{self, CHUNK_SIZE, Upload};
-use session::{ErrorKind, PublicKey};
 use sha2::{Digest, Sha256};
 use std::rc::Rc;
 
@@ -43,7 +44,7 @@ fn new_attempt_id() -> Result<[u8; 16], String> {
 }
 
 fn upload_view_of(
-    peer: PublicKey,
+    peer: AccountId,
     pending: &PendingUpload,
     state: UploadState,
 ) -> Option<UploadView> {
@@ -63,7 +64,7 @@ fn upload_view_of(
 
 fn outbox_link_for(
     inner: &Inner<impl VaultStore>,
-    peer: &PublicKey,
+    peer: &AccountId,
     history_index: u64,
 ) -> OutboxLink {
     let relayed_in_flight = inner
@@ -146,28 +147,11 @@ impl<V: VaultStore> Engine<V> {
                     && let Ok(rid) = <[u8; 16]>::try_from(o.attachment_id.as_slice())
                 {
                     let key = (
-                        c.peer.to_vec(),
+                        c.peer.as_bytes().to_vec(),
                         c.state.conversation_gen,
                         o.history_index,
                         rid,
                     );
-                    if !covered_delete_keys.contains(&key) {
-                        reserved_uploads.insert(key);
-                    }
-                }
-            }
-        }
-        // R9-16: Include isolated contacts' fresh undispatched attachment outbox rows too, since
-        // `delete_inner` reserves real `PendingAttachmentDelete` rows for them as well.
-        for iso in &inner.isolated_contacts {
-            for o in &iso.outbox {
-                if !o.awaits_upload
-                    && !o.non_attachment
-                    && !o.dispatched
-                    && !o.protects_completed_blob()
-                    && let Ok(rid) = <[u8; 16]>::try_from(o.attachment_id.as_slice())
-                {
-                    let key = (iso.peer.clone(), iso.conversation_gen, o.history_index, rid);
                     if !covered_delete_keys.contains(&key) {
                         reserved_uploads.insert(key);
                     }
@@ -197,7 +181,7 @@ impl<V: VaultStore> Engine<V> {
         &self,
         vgen: u64,
         inner: &mut Inner<impl VaultStore>,
-        peer: PublicKey,
+        peer: AccountId,
         attempt_id: &[u8; 16],
     ) -> Result<(bool, Option<Upload>), String> {
         let Some(staged) = self.uploads.take_staged_allocation(attempt_id) else {
@@ -262,7 +246,7 @@ impl<V: VaultStore> Engine<V> {
 
     pub(in crate::engine) fn show_upload_view(
         &self,
-        peer: PublicKey,
+        peer: AccountId,
         pending: &PendingUpload,
         state: UploadState,
     ) {
@@ -292,7 +276,7 @@ impl<V: VaultStore> Engine<V> {
     /// Send `file` to `peer` through the encrypted chunked attachment pipeline.
     pub(in crate::engine) async fn send_attachment(
         self: &Rc<Self>,
-        peer: PublicKey,
+        peer: AccountId,
         file: ChunkSource,
     ) -> Result<(), String> {
         let vgen = self.vault_gen();
@@ -315,9 +299,6 @@ impl<V: VaultStore> Engine<V> {
             }
             if contact.state.provisional {
                 return Err("chat is still starting; please wait.".into());
-            }
-            if contact.state.quarantined {
-                return Err("approve classical encryption or upgrade to post-quantum first".into());
             }
             (inner.server.clone(), contact.state.conversation_gen)
         };
@@ -474,7 +455,6 @@ impl<V: VaultStore> Engine<V> {
                                     && c.state.conversation_gen == conv_gen
                                     && !c.state.request
                                     && !c.state.provisional
-                                    && !c.state.quarantined
                             });
                             if !valid_contact {
                                 Err(CommitNewUploadErr::ContactGone)
@@ -694,7 +674,7 @@ impl<V: VaultStore> Engine<V> {
     pub(in crate::engine) async fn park_waiting_upload(
         &self,
         vgen: u64,
-        peer: PublicKey,
+        peer: AccountId,
         conv_gen: u64,
         file: ChunkSource,
         hold_for_sign_in: bool,
@@ -710,7 +690,6 @@ impl<V: VaultStore> Engine<V> {
                 && c.state.conversation_gen == conv_gen
                 && !c.state.request
                 && !c.state.provisional
-                && !c.state.quarantined
         });
         if !valid_contact {
             return Err("no such chat".into());
@@ -1027,7 +1006,7 @@ impl<V: VaultStore> Engine<V> {
                 .into_iter()
                 .find(|c| c.attempt_id.as_slice() == attempt_id.as_slice())
                 .ok_or("upload is no longer active")?;
-            let peer = PublicKey::try_from(cp.peer.as_slice()).map_err(|_| "corrupt peer key")?;
+            let peer = AccountId::from_slice(cp.peer.as_slice()).map_err(|_| "corrupt peer key")?;
             let pending = match inner.vault.upload(&peer, &attempt_id).await {
                 Ok(Some(pending)) => pending,
                 Ok(None) => return Err("upload is no longer active".into()),
@@ -1157,7 +1136,7 @@ impl<V: VaultStore> Engine<V> {
     pub(in crate::engine) async fn promote_and_run_waiting(
         self: &Rc<Self>,
         vgen: u64,
-        peer: PublicKey,
+        peer: AccountId,
         attempt_id: [u8; 16],
         background: bool,
     ) -> Result<(), String> {
@@ -1168,7 +1147,7 @@ impl<V: VaultStore> Engine<V> {
     async fn promote_and_run_waiting_with_guard(
         self: &Rc<Self>,
         vgen: u64,
-        peer: PublicKey,
+        peer: AccountId,
         attempt_id: [u8; 16],
         background: bool,
         existing_guard: Option<ActiveAttemptGuard>,
@@ -1206,7 +1185,6 @@ impl<V: VaultStore> Engine<V> {
                     && c.state.conversation_gen == pending.conversation_gen
                     && !c.state.request
                     && !c.state.provisional
-                    && !c.state.quarantined
             });
             if !valid_contact {
                 return Err("no such chat".into());
@@ -1818,7 +1796,7 @@ impl<V: VaultStore> Engine<V> {
     async fn run_upload_chunks_with_guard(
         &self,
         vgen: u64,
-        peer: PublicKey,
+        peer: AccountId,
         conv_gen: u64,
         mut pending: PendingUpload,
         upload: Upload,
@@ -2257,7 +2235,7 @@ impl<V: VaultStore> Engine<V> {
                         .ok()
                         .is_some_and(|aid| self.uploads.has_upload_file(&aid))
                     && inner.contacts.iter().any(|c| {
-                        c.peer.as_slice() == cp.peer.as_slice()
+                        c.peer.as_bytes().as_slice() == cp.peer.as_slice()
                             && c.state.conversation_gen == cp.conversation_gen
                     })
             });
@@ -2287,7 +2265,7 @@ impl<V: VaultStore> Engine<V> {
                 .find(|c| c.attempt_id.as_slice() == attempt_id.as_slice());
             match cp {
                 Some(cp) => {
-                    let peer = PublicKey::try_from(cp.peer.as_slice()).ok();
+                    let peer = AccountId::from_slice(cp.peer.as_slice()).ok();
                     if peer.is_some() {
                         // Atomically latch cancellation + signal abort BEFORE releasing
                         // `Engine::inner` to wait on `peer_flush_lock`, so an active chunk worker
@@ -2349,7 +2327,7 @@ impl<V: VaultStore> Engine<V> {
     pub(in crate::engine) async fn apply_attempt_termination(
         &self,
         vgen: u64,
-        peer: PublicKey,
+        peer: AccountId,
         attempt_id: [u8; 16],
         event: AttemptEvent,
     ) -> Result<(), String> {
@@ -2388,7 +2366,7 @@ impl<V: VaultStore> Engine<V> {
         &self,
         vgen: u64,
         inner: &mut Inner<V>,
-        peer: PublicKey,
+        peer: AccountId,
         attempt_id: [u8; 16],
         event: AttemptEvent,
     ) -> Result<(bool, bool), String> {
@@ -2506,8 +2484,8 @@ impl<V: VaultStore> Engine<V> {
         let saved_history_len = inner.contact(&peer).map(|c| c.state.history_len);
         let saved_pending_deletes = inner.state.pending_attachment_deletes.clone();
 
-        let mut history_updates: Vec<(PublicKey, u64, HistoryEntry)> = Vec::new();
-        let mut outbox_updates: Vec<(PublicKey, u64, Option<OutgoingRecord>)> = Vec::new();
+        let mut history_updates: Vec<(AccountId, u64, HistoryEntry)> = Vec::new();
+        let mut outbox_updates: Vec<(AccountId, u64, Option<OutgoingRecord>)> = Vec::new();
         let mut removed_outgoing: Option<crate::vault::Outgoing> = None;
         let mut removed_outbox = false;
         let mut removed_previously_announced = false;
@@ -2673,7 +2651,7 @@ impl<V: VaultStore> Engine<V> {
                         peer: if peerless || !live_same_gen {
                             Vec::new()
                         } else {
-                            peer.to_vec()
+                            peer.as_bytes().to_vec()
                         },
                         conversation_gen: if peerless || !live_same_gen {
                             0
@@ -2841,7 +2819,7 @@ impl<V: VaultStore> Engine<V> {
     /// promoted pointer between inspection and cancellation.
     pub async fn cancel_held(
         &self,
-        peer: PublicKey,
+        peer: AccountId,
         index: u64,
         expected_gen: u64,
     ) -> Result<(), String> {
@@ -3225,7 +3203,7 @@ impl<V: VaultStore> Engine<V> {
                             PendingAttachmentDelete {
                                 id: ptr_id,
                                 key: ptr_key,
-                                peer: peer.to_vec(),
+                                peer: peer.as_bytes().to_vec(),
                                 conversation_gen: conv_gen,
                                 history_index: Some(index),
                                 upload_token: Vec::new(),
@@ -3249,7 +3227,7 @@ impl<V: VaultStore> Engine<V> {
                         enqueued_delete = true;
                     }
                 }
-                let outbox_updates: Vec<(PublicKey, u64, Option<OutgoingRecord>)> =
+                let outbox_updates: Vec<(AccountId, u64, Option<OutgoingRecord>)> =
                     if has_remaining_outbox {
                         Vec::new()
                     } else {
@@ -3414,7 +3392,7 @@ impl<V: VaultStore> Engine<V> {
                 if !self.is_live(vgen) {
                     return;
                 }
-                let Ok(peer) = PublicKey::try_from(cp.peer.as_slice()) else {
+                let Ok(peer) = AccountId::from_slice(cp.peer.as_slice()) else {
                     continue;
                 };
                 let Ok(attempt_id) = <[u8; 16]>::try_from(cp.attempt_id.as_slice()) else {
@@ -3425,15 +3403,6 @@ impl<V: VaultStore> Engine<V> {
                 // cancellation ends up failing transiently.
                 if self.uploads.is_cancelling(&attempt_id) {
                     had_transient_err = true;
-                    continue;
-                }
-                // Leave isolated contacts untouched so a PQ-capable build can restore them intact.
-                if inner
-                    .isolated_contacts
-                    .iter()
-                    .any(|iso| iso.peer.as_slice() == peer.as_slice())
-                    && !inner.contacts.iter().any(|c| c.peer == peer)
-                {
                     continue;
                 }
 
@@ -3642,7 +3611,7 @@ impl<V: VaultStore> Engine<V> {
                                 PendingAttachmentDelete {
                                     id: ptr.id.clone(),
                                     key: ptr.key.clone(),
-                                    peer: peer.to_vec(),
+                                    peer: peer.as_bytes().to_vec(),
                                     conversation_gen: cp.conversation_gen,
                                     history_index: Some(cp.history_index),
                                     upload_token: Vec::new(),
@@ -4022,7 +3991,7 @@ impl<V: VaultStore> Engine<V> {
                             PendingAttachmentDelete {
                                 id: pending.relay_id.clone(),
                                 key: pending.key.clone(),
-                                peer: peer.to_vec(),
+                                peer: peer.as_bytes().to_vec(),
                                 conversation_gen: pending.conversation_gen,
                                 history_index: Some(pending.history_index),
                                 upload_token: pending.token.clone(),
@@ -4219,12 +4188,12 @@ mod wasm_tests {
     struct FailingUploadVault;
 
     impl VaultStore for FailingUploadVault {
-        async fn entry(&self, _: &PublicKey, _: u64) -> crate::vault::Result<Option<HistoryEntry>> {
+        async fn entry(&self, _: &AccountId, _: u64) -> crate::vault::Result<Option<HistoryEntry>> {
             Ok(None)
         }
         async fn content(
             &self,
-            _: &PublicKey,
+            _: &AccountId,
             _: u64,
             _: &HistoryEntry,
         ) -> crate::vault::Result<Option<Kind>> {
@@ -4234,28 +4203,28 @@ mod wasm_tests {
             &self,
             _: &AppState,
             _: &DeferredRecord,
-            _: impl IntoIterator<Item = &'a (PublicKey, u64, HistoryEntry)>,
-            _: impl IntoIterator<Item = &'a (PublicKey, u64, Option<OutgoingRecord>)>,
+            _: impl IntoIterator<Item = &'a (AccountId, u64, HistoryEntry)>,
+            _: impl IntoIterator<Item = &'a (AccountId, u64, Option<OutgoingRecord>)>,
         ) -> crate::vault::Result<()> {
             Ok(())
         }
         async fn history(
             &self,
-            _: &PublicKey,
+            _: &AccountId,
             _: u64,
             _: u64,
         ) -> crate::vault::Result<Vec<(u64, HistoryEntry)>> {
             Ok(Vec::new())
         }
-        async fn file(&self, _: &PublicKey, _: u64) -> crate::vault::Result<Vec<u8>> {
+        async fn file(&self, _: &AccountId, _: u64) -> crate::vault::Result<Vec<u8>> {
             Err(crate::vault::Error::Storage("unused".into()))
         }
-        async fn outgoing(&self, _: &PublicKey, _: u64) -> crate::vault::Result<OutgoingRecord> {
+        async fn outgoing(&self, _: &AccountId, _: u64) -> crate::vault::Result<OutgoingRecord> {
             Err(crate::vault::Error::Storage("unused".into()))
         }
         async fn put_chunk(
             &self,
-            _: &PublicKey,
+            _: &AccountId,
             _: &[u8],
             _: u32,
             _: &[u8],
@@ -4264,19 +4233,19 @@ mod wasm_tests {
         }
         async fn chunk(
             &self,
-            _: &PublicKey,
+            _: &AccountId,
             _: &[u8],
             _: u32,
         ) -> crate::vault::Result<Option<Vec<u8>>> {
             Ok(None)
         }
-        async fn chunks_kept(&self, _: &PublicKey, _: &[u8]) -> crate::vault::Result<u32> {
+        async fn chunks_kept(&self, _: &AccountId, _: &[u8]) -> crate::vault::Result<u32> {
             Ok(0)
         }
         fn has_kept_chunks_for_id(&self, _: &[u8; 16]) -> bool {
             false
         }
-        async fn save_upload(&self, _: &PublicKey, _: &PendingUpload) -> crate::vault::Result<()> {
+        async fn save_upload(&self, _: &AccountId, _: &PendingUpload) -> crate::vault::Result<()> {
             Ok(())
         }
         async fn commit_upload_tx<'a>(
@@ -4284,17 +4253,17 @@ mod wasm_tests {
             _: &AppState,
             _: &DeferredRecord,
             _: UploadMutation<'_>,
-            _: impl IntoIterator<Item = &'a (PublicKey, u64, HistoryEntry)>,
-            _: impl IntoIterator<Item = &'a (PublicKey, u64, Option<OutgoingRecord>)>,
+            _: impl IntoIterator<Item = &'a (AccountId, u64, HistoryEntry)>,
+            _: impl IntoIterator<Item = &'a (AccountId, u64, Option<OutgoingRecord>)>,
         ) -> crate::vault::Result<()> {
             Ok(())
         }
-        async fn forget_upload(&self, _: &PublicKey, _: &[u8]) -> crate::vault::Result<()> {
+        async fn forget_upload(&self, _: &AccountId, _: &[u8]) -> crate::vault::Result<()> {
             Ok(())
         }
         async fn upload(
             &self,
-            _: &PublicKey,
+            _: &AccountId,
             _: &[u8],
         ) -> crate::vault::Result<Option<PendingUpload>> {
             Err(crate::vault::Error::Storage(
@@ -4303,13 +4272,13 @@ mod wasm_tests {
         }
         async fn uploads(
             &self,
-            _: Option<&PublicKey>,
-        ) -> crate::vault::Result<Vec<(PublicKey, PendingUpload)>> {
+            _: Option<&AccountId>,
+        ) -> crate::vault::Result<Vec<(AccountId, PendingUpload)>> {
             Ok(Vec::new())
         }
         fn tracked_upload_checkpoints(
             &self,
-            _: Option<&PublicKey>,
+            _: Option<&AccountId>,
         ) -> Vec<crate::vault::UploadCheckpoint> {
             Vec::new()
         }
@@ -4317,9 +4286,9 @@ mod wasm_tests {
             &self,
             _: &AppState,
             _: &DeferredRecord,
-            _: &PublicKey,
-            _: impl IntoIterator<Item = &'a (PublicKey, u64, HistoryEntry)>,
-            _: impl IntoIterator<Item = &'a (PublicKey, u64, Option<OutgoingRecord>)>,
+            _: &AccountId,
+            _: impl IntoIterator<Item = &'a (AccountId, u64, HistoryEntry)>,
+            _: impl IntoIterator<Item = &'a (AccountId, u64, Option<OutgoingRecord>)>,
         ) -> crate::vault::Result<()> {
             Ok(())
         }
@@ -4329,19 +4298,24 @@ mod wasm_tests {
     async fn wasm_start_waiting_uploads_preserves_polling_backoff_on_vault_failure() {
         leptos::mount::mount_to_body(|| ());
         let server = "http://localhost".to_string();
-        let client = session::Client::new(Fetch::client(&server));
+        let root_sk = pq_identity::RootSecretKey::from_seeds(&[0x11; 32], &[0x22; 32], &[0x33; 32]);
+        let client = session::Client::from_root_key(
+            Fetch::client(&server),
+            &root_sk,
+            session::ServerClock::default(),
+        )
+        .expect("construct session client");
         let inner = Inner::new(
-            FailingUploadVault,
+            std::rc::Rc::new(FailingUploadVault),
             server,
             "localhost".into(),
             AppState::default(),
             client,
             Vec::new(),
-            Vec::new(),
             DeferredRecord::default(),
         );
-        let eng = Engine::with_inner(Ui::new(), inner);
-        let peer = [0x42u8; 32];
+        let eng = Engine::with_inner(Ui::new(), inner, &root_sk);
+        let peer = AccountId::from_bytes([0x42u8; 32]);
         let attempt_id = [0x43u8; 16];
         let parts = js_sys::Array::new();
         parts.push(&js_sys::Uint8Array::from(&[1u8, 2, 3, 4][..]).into());

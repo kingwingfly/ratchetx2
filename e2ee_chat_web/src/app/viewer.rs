@@ -7,7 +7,7 @@ use e2ee_chat_preview::{
     validate_highlight_html,
 };
 use leptos::{ev, html, prelude::*, task::spawn_local};
-use session::PublicKey;
+use pq_identity::AccountId;
 use unicode_general_category::{GeneralCategory, get_general_category};
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 use wasm_bindgen_futures::JsFuture;
@@ -86,7 +86,7 @@ pub(super) fn Viewer() -> impl IntoView {
     });
     // The streamed attachments being downloaded whole, keyed by `(peer, id)` -> generation token
     // so closing the viewer or switching streams cancels in-flight downloads cleanly.
-    let downloading = RwSignal::new(HashMap::<(PublicKey, Vec<u8>), u64>::new());
+    let downloading = RwSignal::new(HashMap::<(AccountId, Vec<u8>), u64>::new());
     let next_download_id = StoredValue::new(0u64);
     let fetching_whole = move || {
         ui.streaming.with(|streamed| {
@@ -365,7 +365,7 @@ fn StreamedView(streamed: Streamed) -> impl IntoView {
 /// or the contact is deleted.
 fn download_whole(
     remote: RemoteFile,
-    downloading: RwSignal<HashMap<(PublicKey, Vec<u8>), u64>>,
+    downloading: RwSignal<HashMap<(AccountId, Vec<u8>), u64>>,
     next_download_id: StoredValue<u64>,
     download_anchor: NodeRef<html::A>,
 ) {

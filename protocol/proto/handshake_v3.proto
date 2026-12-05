@@ -1,0 +1,393 @@
+syntax = "proto3";
+
+// Pure post-quantum handshake service (v3): SLH-DSA-SHA2-256f delegation certificates binding a
+// rotating ML-DSA-87 operational key, ML-DSA-87 signed capability manifests and ML-KEM-1024
+// signed prekeys, RFC 9162 SHA-512 Merkle one-time prekey batches, atomic bundle claims, and
+// byte-budgeted two-phase non-destructive initial-message delivery.
+//
+// Every authenticated request is signed with hedged ML-DSA-87 under its own FIPS 204 context
+// string over `len_u32be(audience) || audience || account_id[32] || u64be(cert_seq) ||
+// u64be(timestamp) || <operation fields>`.
+package handshake.v3;
+
+import public "initial.proto";
+import "owner.proto";
+
+// Why an authenticated call was refused, carried as a Connect error detail so clients can tell
+// "renew the certificate" from "re-sign with the current certificate" apart.
+enum ErrorReason {
+  // No specific reason.
+  ERROR_REASON_UNSPECIFIED = 0;
+  // The account's active delegation certificate has expired (or is not yet valid): renew it.
+  ERROR_REASON_CERT_EXPIRED = 1;
+  // The request was signed under a cert_seq that is not the account's active one: reconcile
+  // with GetManifestV3 and re-sign with the active operational key.
+  ERROR_REASON_STALE_CERT_SEQ = 2;
+  // A published delegation certificate rolls back or equivocates the pinned cert_seq.
+  ERROR_REASON_CERT_EQUIVOCATION = 3;
+  // Claimed peer certificate or manifest is no longer live.
+  ERROR_REASON_PEER_CERT_EXPIRED = 4;
+  ERROR_REASON_PEER_MANIFEST_EXPIRED = 5;
+}
+
+// Connect error detail (`handshake.v3.ErrorDetail`) attached to typed v3 refusals.
+message ErrorDetail {
+  // The typed refusal reason.
+  ErrorReason reason = 1;
+}
+
+// A v3 delegation certificate: the account's root SLH-DSA-SHA2-256f key certifying a rotating
+// ML-DSA-87 operational key (ctx "ratchetx2.delegation.v3").
+message DelegationCert {
+  // Certificate format version (3).
+  uint32 version = 1;
+  // Root SLH-DSA-SHA2-256f public key (64 bytes).
+  bytes root_pk = 2;
+  // Operational ML-DSA-87 public key (2,592 bytes).
+  bytes op_pk = 3;
+  // Strictly monotonic certificate sequence number (1..=2^53 - 1).
+  uint64 cert_seq = 4;
+  // Issuance time in milliseconds since the Unix epoch (server clock).
+  uint64 issued_at = 5;
+  // Expiration time in milliseconds since the Unix epoch (issued_at + <= 95 days).
+  uint64 expires_at = 6;
+  // Hedged SLH-DSA-SHA2-256f signature over the canonical 2,684-byte body (49,856 bytes).
+  bytes signature = 7;
+}
+
+// An ML-DSA-87 signed statement of an account's active signed prekey generation, bound to the
+// relay audience (ctx "ratchetx2.manifest.v3"). Never carries the private notify key.
+message CapabilityManifestV3 {
+  // Manifest format version (3).
+  uint32 version = 1;
+  // Canonical relay audience bound into the signature.
+  string audience = 2;
+  // Owner's account routing handle (32 bytes).
+  bytes account_id = 3;
+  // Sequence number of the delegation certificate whose operational key signed this manifest.
+  uint64 cert_seq = 4;
+  // Strictly increasing manifest sequence number (1..=2^53 - 1).
+  uint64 manifest_seq = 5;
+  // Active signed prekey generation (1..=2^53 - 1), independent of cert_seq.
+  uint64 generation = 6;
+  // Issuance time in milliseconds since the Unix epoch.
+  uint64 issued_at = 7;
+  // Expiration time in milliseconds since the Unix epoch (> issued_at).
+  uint64 expires_at = 8;
+  // Identifier of the active ML-KEM-1024 signed prekey (64 bytes).
+  bytes spk_id = 9;
+  // ML-DSA-87 signature by the certified operational key (4,627 bytes).
+  bytes signature = 10;
+}
+
+// An ML-KEM-1024 signed prekey (ctx "pqake.v3/spk").
+message SignedPrekeyV3 {
+  // Signed prekey generation (1..=2^53 - 1).
+  uint64 generation = 1;
+  // SHA-512("pqake.v3/spk-id\0" || spk_ek) (64 bytes).
+  bytes spk_id = 2;
+  // ML-KEM-1024 encapsulation key (1,568 bytes).
+  bytes spk_ek = 3;
+  // ML-DSA-87 signature over account_id || u64be(generation) || spk_id || spk_ek (4,627 bytes).
+  bytes signature = 4;
+}
+
+// One leaf of a one-time prekey batch.
+message OpkLeafV3 {
+  // SHA-512("pqake.v3/opk-id\0" || opk_ek) (64 bytes).
+  bytes opk_id = 1;
+  // ML-KEM-1024 encapsulation key (1,568 bytes).
+  bytes opk_ek = 2;
+}
+
+// A batch of 1..=64 ML-KEM-1024 one-time prekeys signed once over its RFC 9162 SHA-512 Merkle
+// root (ctx "pqake.v3/opk-batch").
+message OpkBatchV3 {
+  // Strictly increasing batch identifier (1..=2^53 - 1).
+  uint64 batch_id = 1;
+  // Signed prekey generation the batch belongs to.
+  uint64 generation = 2;
+  // RFC 9162 SHA-512 Merkle root over the leaves (64 bytes).
+  bytes merkle_root = 3;
+  // ML-DSA-87 signature over account_id || u64be(generation) || u64be(batch_id) ||
+  // u32be(leaf_count) || merkle_root (4,627 bytes).
+  bytes batch_sig = 4;
+  // Leaves in index order (1..=64).
+  repeated OpkLeafV3 leaves = 5;
+}
+
+// An outstanding one-time prekey batch root re-signed under a rotated operational key.
+message OpkBatchResignatureV3 {
+  // Identifier of the outstanding batch.
+  uint64 batch_id = 1;
+  // Original number of leaves in the batch (1..=64).
+  uint32 leaf_count = 2;
+  // Unchanged RFC 9162 Merkle root of the batch (64 bytes).
+  bytes merkle_root = 3;
+  // Fresh ML-DSA-87 batch signature under the new operational key (4,627 bytes).
+  bytes batch_sig = 4;
+}
+
+// A claimed one-time prekey with its RFC 9162 inclusion proof.
+message ClaimedOpkV3 {
+  // Identifier of the batch holding the prekey.
+  uint64 batch_id = 1;
+  // Signed prekey generation of the batch (equals the manifest's generation).
+  uint64 generation = 2;
+  // Zero-based leaf index (< leaf_count).
+  uint32 leaf_index = 3;
+  // Number of leaves in the batch (1..=64).
+  uint32 leaf_count = 4;
+  // SHA-512("pqake.v3/opk-id\0" || opk_ek) (64 bytes).
+  bytes opk_id = 5;
+  // ML-KEM-1024 encapsulation key (1,568 bytes).
+  bytes opk_ek = 6;
+  // RFC 9162 Merkle root of the batch (64 bytes).
+  bytes merkle_root = 7;
+  // Leaf-to-root sibling hashes (64 bytes each, at most 6).
+  repeated bytes merkle_proof = 8;
+  // ML-DSA-87 batch signature (4,627 bytes).
+  bytes batch_sig = 9;
+}
+
+// Query the relay's audience, protocol version and clock.
+message GetServerInfoV3Request {}
+
+// Reply to GetServerInfoV3Request.
+message GetServerInfoV3Response {
+  // Canonical relay audience bound into signed requests and manifests.
+  string server_id = 1;
+  // Wire protocol version (3).
+  uint32 protocol_version = 2;
+  // Relay clock in milliseconds since the Unix epoch, for signing timestamps and certificates.
+  uint64 server_time = 3;
+}
+
+// Non-consuming read of an account's manifest and delegation certificates.
+message GetManifestV3Request {
+  // Account routing handle (32 bytes).
+  bytes account_id = 1;
+  // cert_seq of the active certificate the caller already holds (0 if none): the active
+  // certificate is omitted when it matches.
+  uint64 known_cert_seq = 2;
+  // Specific cert_seq to fetch (0 if none): the active or an unexpired superseded certificate.
+  uint64 requested_cert_seq = 3;
+}
+
+// An explicitly requested delegation certificate.
+message RequestedCertV3 {
+  // The requested certificate.
+  DelegationCert cert = 1;
+  // When the certificate was superseded, in milliseconds since the Unix epoch; 0 if active.
+  uint64 superseded_at = 2;
+}
+
+// Reply to GetManifestV3Request.
+message GetManifestV3Response {
+  // Active signed capability manifest.
+  CapabilityManifestV3 manifest = 1;
+  // Active certificate sequence number.
+  uint64 cert_seq = 2;
+  // Compromise-revocation floor: certificates with cert_seq below it are revoked.
+  uint64 revoked_before_seq = 3;
+  // Active certificate, omitted when known_cert_seq equals cert_seq.
+  DelegationCert cert = 4;
+  // Certificate for requested_cert_seq, if it exists.
+  RequestedCertV3 requested_cert = 5;
+}
+
+// Atomically claim an account's prekey bundle, popping at most one one-time prekey.
+message ClaimBundleV3Request {
+  // Account routing handle (32 bytes).
+  bytes account_id = 1;
+  // cert_seq of the active certificate the caller already holds (0 if none).
+  uint64 known_cert_seq = 2;
+}
+
+// Reply to ClaimBundleV3Request.
+message ClaimBundleV3Response {
+  // Active signed capability manifest.
+  CapabilityManifestV3 manifest = 1;
+  // Active certificate sequence number.
+  uint64 cert_seq = 2;
+  // Compromise-revocation floor.
+  uint64 revoked_before_seq = 3;
+  // Active certificate, omitted when known_cert_seq equals cert_seq.
+  DelegationCert cert = 4;
+  // Active signed prekey.
+  SignedPrekeyV3 spk = 5;
+  // Claimed one-time prekey, if one remained within the hourly claim budget.
+  ClaimedOpkV3 opk = 6;
+}
+
+// Recipient-signed byte-budgeted listing of pending initial messages
+// (ctx "handshake.v3/list-initial-messages").
+message ListInitialMessagesV3Request {
+  // Canonical relay audience.
+  string audience = 1;
+  // Recipient's account routing handle (32 bytes).
+  bytes account_id = 2;
+  // Active certificate sequence number of the signing key.
+  uint64 cert_seq = 3;
+  // Request time in milliseconds since the Unix epoch (within clock skew).
+  uint64 timestamp = 4;
+  // Return initial messages strictly after this inbox ID (0 for the start).
+  uint64 after_id = 5;
+  // Response byte budget (0 for the maximum, 1 MiB).
+  uint32 max_bytes = 6;
+  // ML-DSA-87 signature (4,627 bytes).
+  bytes signature = 7;
+}
+
+// Reply to ListInitialMessagesV3Request.
+message ListInitialMessagesV3Response {
+  // Pending initial messages, oldest first.
+  repeated ListedInitialV3 messages = 1;
+  // Whether more initial messages remain after the last one returned.
+  bool has_more = 2;
+  // Minimum budget to return the first entry, when the page is too small.
+  uint32 required_bytes = 3;
+}
+
+// Recipient-signed deletion of acknowledged initial messages
+// (ctx "handshake.v3/ack-initial-messages").
+message AckInitialMessagesV3Request {
+  // Canonical relay audience.
+  string audience = 1;
+  // Recipient's account routing handle (32 bytes).
+  bytes account_id = 2;
+  // Active certificate sequence number of the signing key.
+  uint64 cert_seq = 3;
+  // Request time in milliseconds since the Unix epoch (within clock skew).
+  uint64 timestamp = 4;
+  // Inbox IDs to delete (at most 100).
+  repeated uint64 ids = 5;
+  // ML-DSA-87 signature (4,627 bytes).
+  bytes signature = 6;
+}
+
+// Reply to AckInitialMessagesV3Request.
+message AckInitialMessagesV3Response {
+  // Number of initial messages deleted.
+  uint32 deleted = 1;
+}
+
+// Leave an initial message in a recipient's inbox.
+message SendInitialV3Request {
+  // Recipient's account routing handle (32 bytes).
+  bytes recipient_account_id = 1;
+  // The initial message, with id = 0 and enqueued_at = 0 (encoded <= 24 KiB).
+  InitialBodyV3 message = 2;
+}
+
+// Reply to SendInitialV3Request.
+message SendInitialV3Response {
+  // Stable relay-assigned inbox ID.
+  uint64 id = 1;
+  // Relay-assigned enqueue time in milliseconds since the Unix epoch.
+  uint64 enqueued_at = 2;
+}
+
+// Install a new signed prekey generation with an optional initial one-time prekey batch.
+message SpkInstallV3 {
+  // The new signed prekey (generation and spk_id match the manifest).
+  SignedPrekeyV3 spk = 1;
+  // Optional initial one-time prekey batch of the same generation.
+  OpkBatchV3 initial_opk_batch = 2;
+}
+
+// Keep the active signed prekey and re-sign it and every outstanding batch root.
+message SpkResignV3 {
+  // The unchanged active ML-KEM-1024 encapsulation key (1,568 bytes), to verify spk_sig.
+  bytes spk_ek = 1;
+  // Re-signed ML-DSA-87 signature over the active signed prekey (4,627 bytes).
+  bytes spk_sig = 2;
+  // Re-signatures of every outstanding one-time prekey batch root.
+  repeated OpkBatchResignatureV3 batch_resignatures = 3;
+}
+
+// Publish or rotate an account's delegation certificate, manifest, prekeys and private notify
+// key, signed under the submitted certificate's operational key (ctx "handshake.v3/publish").
+message PublishV3Request {
+  // Canonical relay audience.
+  string audience = 1;
+  // Account routing handle (32 bytes), derived from cert.root_pk.
+  bytes account_id = 2;
+  // Sequence number of the submitted certificate.
+  uint64 cert_seq = 3;
+  // Request time in milliseconds since the Unix epoch (within clock skew).
+  uint64 timestamp = 4;
+  // The (possibly rotated) delegation certificate.
+  DelegationCert cert = 5;
+  // The capability manifest signed by cert.op_pk.
+  CapabilityManifestV3 manifest = 6;
+  // How the signed prekey changes.
+  oneof spk_update {
+    // Install a new signed prekey generation.
+    SpkInstallV3 install = 7;
+    // Keep and re-sign the active signed prekey and its batches.
+    SpkResignV3 resign = 8;
+  }
+  // Revoke every earlier certificate (rejecting even in-flight initial messages) instead of
+  // gracefully superseding the previous one.
+  bool compromise_revoke = 9;
+  // Fresh private 32-byte HMAC-SHA512 key for WebSocket /notifications authentication.
+  bytes notify_key = 10;
+  // ML-DSA-87 signature by cert.op_pk (4,627 bytes).
+  bytes signature = 11;
+  bytes operation_id = 12;
+  owner.v3.OwnerBase expected_base = 13;
+}
+
+
+// Append a signed one-time prekey batch to the active generation
+// (ctx "handshake.v3/refill-prekeys").
+message RefillPrekeysV3Request {
+  // Canonical relay audience.
+  string audience = 1;
+  // Account routing handle (32 bytes).
+  bytes account_id = 2;
+  // Active certificate sequence number of the signing key.
+  uint64 cert_seq = 3;
+  // Request time in milliseconds since the Unix epoch (within clock skew).
+  uint64 timestamp = 4;
+  // The new batch (batch_id above every earlier batch).
+  bytes operation_id = 7;
+  owner.v3.OwnerBase expected_base = 8;
+  OpkBatchV3 batch = 5;
+  // ML-DSA-87 signature (4,627 bytes).
+  bytes signature = 6;
+}
+
+
+// Authenticated strictly by the active operational key, under handshake.v3/get-own-state.
+message GetOwnStateV3Request {
+  string audience = 1;
+  bytes account_id = 2;
+  uint64 cert_seq = 3;
+  uint64 timestamp = 4;
+  bytes operation_id = 5;
+  bytes signature = 6;
+}
+
+// The v3 pure post-quantum handshake service.
+service HandshakeService {
+  // Discover the relay audience, protocol version and clock.
+  rpc GetServerInfoV3(GetServerInfoV3Request) returns (GetServerInfoV3Response);
+  // Non-consuming read of an account's manifest and certificates.
+  rpc GetManifestV3(GetManifestV3Request) returns (GetManifestV3Response);
+  // Read one authoritative owner snapshot and an optional committed receipt.
+  rpc GetOwnStateV3(GetOwnStateV3Request) returns (owner.v3.OwnerSnapshot);
+  // Atomically claim an account's prekey bundle.
+  rpc ClaimBundleV3(ClaimBundleV3Request) returns (ClaimBundleV3Response);
+  // Non-destructively list pending initial messages within a byte budget.
+  rpc ListInitialMessagesV3(ListInitialMessagesV3Request) returns (ListInitialMessagesV3Response);
+  // Delete acknowledged initial messages by ID.
+  rpc AckInitialMessagesV3(AckInitialMessagesV3Request) returns (AckInitialMessagesV3Response);
+  // Leave an initial message in a recipient's inbox.
+  rpc SendInitialV3(SendInitialV3Request) returns (SendInitialV3Response);
+  // Publish or rotate the certificate, manifest, prekeys and notify key.
+  rpc PublishV3(PublishV3Request) returns (owner.v3.MutationReceipt);
+  // Append a one-time prekey batch.
+  rpc RefillPrekeysV3(RefillPrekeysV3Request) returns (owner.v3.MutationReceipt);
+}

@@ -1,0 +1,31 @@
+[package]
+name = "e2ee_chat_signer"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+description = "Ephemeral O3-optimized SLH-DSA-SHA2-256f root signer Web Worker for the E2EE chat web client."
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+getrandom = { workspace = true, features = ["wasm_js"] }
+pq_identity = { path = "../pq_identity" }
+zeroize.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+console_error_panic_hook.workspace = true
+js-sys.workspace = true
+wasm-bindgen.workspace = true
+web-sys = { workspace = true, features = [
+    "DedicatedWorkerGlobalScope",
+    "MessageEvent",
+] }
+
+[dev-dependencies]
+pq_identity = { path = "../pq_identity", features = ["kat"] }
+const-hex.workspace = true
+sha2.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test = "0.3"

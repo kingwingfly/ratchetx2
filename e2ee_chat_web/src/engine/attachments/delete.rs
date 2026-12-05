@@ -17,8 +17,9 @@ use crate::transport::Fetch;
 use crate::util::describe;
 use crate::vault::{HistoryEntry, OutgoingRecord, PendingAttachmentDelete, UploadMutation};
 use leptos::prelude::*;
+use pq_identity::AccountId;
+use session::ErrorKind;
 use session::attachment::{self, Upload};
-use session::{ErrorKind, PublicKey};
 use zeroize::Zeroizing;
 
 /// Outcome of committing a non-transient relay delete response to local vault state.
@@ -110,9 +111,10 @@ pub(super) async fn execute_relay_delete(
 impl<V: VaultStore> Engine<V> {
     /// Test convenience wrapper around [`Self::delete_attachment_for_gen`] without generation check.
     #[cfg(all(test, not(target_arch = "wasm32")))]
+    #[allow(dead_code)]
     pub async fn delete_attachment(
         &self,
-        peer: PublicKey,
+        peer: AccountId,
         index: u64,
         pointer: &AttachmentPointer,
     ) -> Result<(), String> {
@@ -124,7 +126,7 @@ impl<V: VaultStore> Engine<V> {
     /// so a delayed Delete click never binds to a recreated conversation with the same peer.
     pub async fn delete_attachment_for_gen(
         &self,
-        peer: PublicKey,
+        peer: AccountId,
         index: u64,
         expected_gen: u64,
         pointer: &AttachmentPointer,
@@ -193,8 +195,8 @@ impl<V: VaultStore> Engine<V> {
                 let mut upload_token = Vec::new();
                 let mut upload_mutation = UploadMutation::None;
                 let mut cancelled_attempt_id: Option<[u8; 16]> = None;
-                let mut history_updates: Vec<(PublicKey, u64, HistoryEntry)> = Vec::new();
-                let mut outbox_updates: Vec<(PublicKey, u64, Option<OutgoingRecord>)> = Vec::new();
+                let mut history_updates: Vec<(AccountId, u64, HistoryEntry)> = Vec::new();
+                let mut outbox_updates: Vec<(AccountId, u64, Option<OutgoingRecord>)> = Vec::new();
                 let saved_outbox = inner.contact(&peer).map(|c| c.state.outbox.clone());
                 let saved_deleted = inner
                     .contact(&peer)
@@ -289,7 +291,7 @@ impl<V: VaultStore> Engine<V> {
                     let row = PendingAttachmentDelete {
                         id: relay_id.to_vec(),
                         key: key.to_vec(),
-                        peer: peer.to_vec(),
+                        peer: peer.as_bytes().to_vec(),
                         conversation_gen: conv_gen,
                         history_index: Some(index),
                         upload_token,
@@ -687,16 +689,14 @@ impl<V: VaultStore> Engine<V> {
         targets: &[SettledPeerTarget],
         saved_pending: Vec<PendingAttachmentDelete>,
     ) -> DeleteSettleOutcome {
-        let mut saved_contacts_deleted: Vec<(PublicKey, Vec<crate::vault::DeletedAttachment>)> =
+        let mut saved_contacts_deleted: Vec<(AccountId, Vec<crate::vault::DeletedAttachment>)> =
             Vec::new();
-        let mut saved_contacts_outbox: Vec<(PublicKey, Vec<crate::vault::Outgoing>)> = Vec::new();
-        let mut saved_isolated_deleted: Vec<(usize, Vec<crate::vault::DeletedAttachment>)> =
-            Vec::new();
-        let mut history_updates: Vec<(PublicKey, u64, HistoryEntry)> = Vec::new();
-        let mut outbox_updates: Vec<(PublicKey, u64, Option<OutgoingRecord>)> = Vec::new();
-        let mut removed_outbox_meta: Vec<(PublicKey, u64, bool, u64)> = Vec::new();
-        let mut ui_gone_pairs: Vec<(PublicKey, u64)> = Vec::new();
-        let mut affected_live_peers: Vec<PublicKey> = Vec::new();
+        let mut saved_contacts_outbox: Vec<(AccountId, Vec<crate::vault::Outgoing>)> = Vec::new();
+        let mut history_updates: Vec<(AccountId, u64, HistoryEntry)> = Vec::new();
+        let mut outbox_updates: Vec<(AccountId, u64, Option<OutgoingRecord>)> = Vec::new();
+        let mut removed_outbox_meta: Vec<(AccountId, u64, bool, u64)> = Vec::new();
+        let mut ui_gone_pairs: Vec<(AccountId, u64)> = Vec::new();
+        let mut affected_live_peers: Vec<AccountId> = Vec::new();
         let server_now = inner.client.clock().now();
         let mut combined_expires = row_expires;
 
@@ -771,13 +771,13 @@ impl<V: VaultStore> Engine<V> {
                 return DeleteSettleOutcome::StorageFailed;
             }
         };
-        let matching_cp_peers: Vec<(PublicKey, u64)> = inner
+        let matching_cp_peers: Vec<(AccountId, u64)> = inner
             .vault
             .tracked_upload_checkpoints(None)
             .into_iter()
             .filter_map(|cp| {
                 (cp.relay_id.as_slice() == relay_id.as_slice())
-                    .then(|| PublicKey::try_from(cp.peer.as_slice()).ok())
+                    .then(|| AccountId::from_slice(cp.peer.as_slice()).ok())
                     .flatten()
                     .map(|p| (p, cp.conversation_gen))
             })
@@ -826,41 +826,11 @@ impl<V: VaultStore> Engine<V> {
                 contact.record_deleted_attachment(&relay_id, sibling_exp, server_now);
             }
         }
-        for (iso_idx, iso) in inner.isolated_contacts.iter_mut().enumerate() {
-            let has_outbox_ref = iso
-                .outbox
-                .iter()
-                .any(|o| o.attachment_id.as_slice() == relay_id.as_slice());
-            let has_cp = matching_cp_peers
-                .iter()
-                .any(|(p, g)| p.as_slice() == iso.peer.as_slice() && *g == iso.conversation_gen);
-            let has_history_ref = PublicKey::try_from(iso.peer.as_slice())
-                .is_ok_and(|p| history_ref_entries.iter().any(|(hp, _)| *hp == p));
-            if has_outbox_ref || has_cp || has_history_ref {
-                saved_isolated_deleted.push((iso_idx, iso.deleted_attachments.clone()));
-                let mut iso_exp = if has_history_ref && !has_outbox_ref {
-                    0
-                } else {
-                    combined_expires
-                };
-                for o in &iso.outbox {
-                    if o.attachment_id.as_slice() == relay_id.as_slice() {
-                        iso_exp = crate::engine::contact::combine_expiry(
-                            iso_exp,
-                            o.attachment_expires.unwrap_or(0),
-                        );
-                    }
-                }
-                crate::engine::contact::record_deleted_attachment_in_state(
-                    iso, &relay_id, iso_exp, server_now,
-                );
-            }
-        }
 
         // Collect all live `(peer, history_index)` targets — both explicit delete targets AND
         // history-indexed sibling rows (so peerless confirmed deletions also persist `gone = true`
         // on live sibling chats and survive future tombstone eviction).
-        let mut history_targets: Vec<(PublicKey, u64)> = Vec::new();
+        let mut history_targets: Vec<(AccountId, u64)> = Vec::new();
         for target in targets {
             let Some(idx) = target.history_index else {
                 continue;
@@ -939,11 +909,6 @@ impl<V: VaultStore> Engine<V> {
                             c.state.outbox = ob;
                         }
                     }
-                    for (iso_idx, del) in saved_isolated_deleted {
-                        if let Some(iso) = inner.isolated_contacts.get_mut(iso_idx) {
-                            iso.deleted_attachments = del;
-                        }
-                    }
                     return DeleteSettleOutcome::StorageFailed;
                 }
             }
@@ -963,11 +928,6 @@ impl<V: VaultStore> Engine<V> {
             for (p, ob) in saved_contacts_outbox {
                 if let Some(c) = inner.contact(&p) {
                     c.state.outbox = ob;
-                }
-            }
-            for (iso_idx, del) in saved_isolated_deleted {
-                if let Some(iso) = inner.isolated_contacts.get_mut(iso_idx) {
-                    iso.deleted_attachments = del;
                 }
             }
             return DeleteSettleOutcome::StorageFailed;
@@ -1097,7 +1057,7 @@ impl<V: VaultStore> Engine<V> {
     /// streaming, strictly scoped to `expected_gen`.
     pub(in crate::engine) async fn note_gone_by_id_for_gen(
         &self,
-        peer: &PublicKey,
+        peer: &AccountId,
         index_hint: Option<u64>,
         relay_id: &[u8; 16],
         expected_gen: Option<u64>,
@@ -1118,7 +1078,7 @@ impl<V: VaultStore> Engine<V> {
             .contact(peer)
             .map(|c| c.state.deleted_attachments.clone())
             .unwrap_or_default();
-        let mut history_updates: Vec<(PublicKey, u64, HistoryEntry)> = Vec::new();
+        let mut history_updates: Vec<(AccountId, u64, HistoryEntry)> = Vec::new();
         let mut verified_gone_indices: Vec<u64> = Vec::new();
         let mut removed_outbox_indices: Vec<u64> = Vec::new();
         let mut expires = 0u64;
@@ -1153,7 +1113,7 @@ impl<V: VaultStore> Engine<V> {
             });
         let mut upload_mutation = UploadMutation::None;
         let mut cancelled_attempt: Option<[u8; 16]> = None;
-        let mut outbox_updates: Vec<(PublicKey, u64, Option<OutgoingRecord>)> = Vec::new();
+        let mut outbox_updates: Vec<(AccountId, u64, Option<OutgoingRecord>)> = Vec::new();
         let saved_outbox = inner.contact(peer).map(|c| c.state.outbox.clone());
         if let Some(cp) = matching_cp
             && let Ok(attempt_id) = <[u8; 16]>::try_from(cp.attempt_id.as_slice())
@@ -1334,7 +1294,7 @@ impl<V: VaultStore> Engine<V> {
     pub(in crate::engine) async fn stage_peerless_deletes_for_chat_delete(
         &self,
         inner: &mut Inner<V>,
-        peer: &PublicKey,
+        peer: &AccountId,
         live_conv_gen: Option<u64>,
         outbox: &[crate::vault::Outgoing],
         deleted_attachments: &[crate::vault::DeletedAttachment],

@@ -24,7 +24,12 @@ run() {
 }
 
 run cargo fetch --locked
+
+run .github/scripts/check_zero_ecc.sh --package "$crate"
+
+run cargo clippy --locked --no-default-features --all-targets -p "$crate" -- -D warnings
 run cargo clippy --locked --all-features --all-targets -p "$crate" -- -D warnings
+run cargo test --locked --no-default-features -p "$crate"
 run cargo test --locked --all-features -p "$crate"
 run env RUSTDOCFLAGS='-D warnings' cargo doc --locked --no-deps --all-features -p "$crate"
 run cargo publish --locked -p "$crate" --dry-run

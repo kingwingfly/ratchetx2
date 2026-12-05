@@ -1,47 +1,60 @@
 syntax = "proto3";
 
-// Bob's private prekeys, to keep them between runs. They hold private keys, so keep them secret.
-package x3dh.v1;
+// Bob's pure post-quantum v3 local prekeys, persisted between runs.
+// Contains secret ML-KEM-1024 FIPS 203 seeds; keep strictly confidential.
+package x3dh.v3;
 
-// Bob's prekeys of the last generations.
+// Bob's retained prekey generations, oldest first (at most 3 during in-flight rotation).
 message LocalPrekeys {
-  // The generations, oldest first.
+  // Retained prekey generations ordered by strictly increasing generation number.
   repeated Generation generations = 1;
+  // Next monotonic OPK batch identifier to allocate (1..=MAX_SAFE_INTEGER, or 0 if unset).
+  uint64 next_batch_id = 2;
 }
 
-// The prekeys of one generation.
+// One signed-prekey generation, its outstanding RFC 9162 OPK batches, and its SPK-only replay cache.
 message Generation {
-  // The signed prekey (32 bytes, X25519).
-  bytes signed_prekey = 1;
-  // The signed prekey's private key (32 bytes).
-  bytes signed_secret = 2;
-  // The one-time prekeys not used yet.
-  repeated OneTimePrekey one_time_prekeys = 3;
-  // The ephemeral keys of the initial messages confirmed (32 bytes each), so that none is
-  // accepted twice.
-  repeated bytes confirmed_ephemeral_keys = 4;
-  // Last-resort post-quantum signed prekeys for this generation (at most one per suite).
-  repeated PqPrekey pq_last_resort = 5;
-  // Post-quantum one-time prekeys not used yet for this generation.
-  repeated PqPrekey pq_one_time_prekeys = 6;
+  // Strictly positive monotonic SPK generation counter (1..=MAX_SAFE_INTEGER).
+  uint64 generation = 1;
+  // Signed prekey (ML-KEM-1024) private material for this generation.
+  PrekeySecret signed_prekey = 2;
+  // Outstanding OPK batches belonging to this generation (each originally 1..=64 leaves).
+  repeated OpkBatch opk_batches = 3;
+  // SHA-512(ct_spk) digests (64 bytes each) for confirmed SPK-only initial messages, bounded by
+  // MAX_CONFIRMED_PER_GENERATION (4096).
+  repeated bytes spk_only_replay_digests = 4;
+  // Sticky across batch exhaustion. Presence distinguishes authenticated inventory from legacy state.
+  optional bool any_opk_consumed = 5;
+  // Account bound into each batch signature.
+  bytes account_id = 6;
 }
 
-// A one-time prekey.
-message OneTimePrekey {
-  // The public key (32 bytes, X25519).
-  bytes public_key = 1;
-  // Its private key (32 bytes).
-  bytes secret = 2;
-}
-
-// A post-quantum prekey (last-resort PQSPK or PQOPK), persisted by its 64-byte FIPS 203 seed.
-message PqPrekey {
-  // PqSuite identifier (1 = ML-KEM-1024, 2 = ML-KEM-768).
-  uint32 suite = 1;
-  // Deterministic 32-byte identifier: SHA-256("pqxdh.v1/id\0" || suite || ek).
-  bytes id = 2;
-  // ML-KEM encapsulation key bytes (1568 bytes for ML-KEM-1024, 1184 bytes for ML-KEM-768).
-  bytes encapsulation_key = 3;
+// An ML-KEM-1024 prekey persisted by its 64-byte FIPS 203 (d || z) seed.
+message PrekeySecret {
+  // Deterministic 64-byte identifier: SHA-512(domain || encapsulation_key).
+  bytes id = 1;
+  // ML-KEM-1024 encapsulation key (1,568 bytes).
+  bytes encapsulation_key = 2;
   // FIPS 203 64-byte (d || z) seed. Secret.
-  bytes seed = 4;
+  bytes seed = 3;
+  // Original position of an OPK. Absent for the SPK.
+  optional uint32 leaf_index = 4;
+}
+
+// An outstanding RFC 9162 Merkle OPK batch (1..=64 original leaves) in one generation.
+message OpkBatch {
+  // Strictly positive monotonic batch identifier (1..=MAX_SAFE_INTEGER).
+  uint64 batch_id = 1;
+  // Original number of leaves in the RFC 9162 Merkle tree (1..=64).
+  uint32 leaf_count = 2;
+  // 64-byte RFC 9162 SHA-512 Merkle root of the original batch.
+  bytes merkle_root = 3;
+  // Unused ML-KEM-1024 OPK secrets still remaining in this batch.
+  repeated PrekeySecret remaining_opks = 4;
+  // Original leaf commitments, including spent positions.
+  repeated bytes leaf_hashes = 5;
+  // Operational signature over the immutable descriptor.
+  bytes batch_sig = 6;
+  // Verification key for the persisted attestation.
+  bytes signer = 7;
 }

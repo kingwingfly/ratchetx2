@@ -1,19 +1,23 @@
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed=build.rs");
-    // With `prost`, generate the messages of the local prekeys; protox compiles them, so protoc
-    // is not needed.
-    #[cfg(feature = "prost")]
+    #[cfg(any(feature = "prost", feature = "prost-protoc"))]
     {
         println!("cargo:rerun-if-changed=proto");
-        prost_build::Config::new()
-            // They hold private keys: zeroized on drop, and their `Debug` is written by hand,
-            // without them.
+        let mut config = prost_build::Config::new();
+        // Local prekey protobuf messages hold secret ML-KEM-1024 seeds: zeroize on drop and write
+        // secret-redacting `Debug` implementations by hand.
+        config
             .type_attribute(
                 ".",
                 "#[derive(::zeroize::Zeroize, ::zeroize::ZeroizeOnDrop)]",
             )
             .skip_debug(["."])
-            .compile_fds(protox::compile(["proto/x3dh.proto"], ["proto"])?)?;
+            // The outer state message enforces its byte budget, including when embedded.
+            .extern_path(".x3dh.v3.LocalPrekeys", "crate::proto::LocalPrekeys");
+        #[cfg(feature = "protox")]
+        config.compile_fds(protox::compile(["proto/x3dh.proto"], ["proto"])?)?;
+        #[cfg(not(feature = "protox"))]
+        config.compile_protos(&["proto/x3dh.proto"], &["proto"])?;
     }
     Ok(())
 }

@@ -1,7 +1,8 @@
-//! Error types.
+//! Error types for pure post-quantum v3 key agreement (`x3dh`).
 //!
 //! Like [`std::io::Error`]: an [`Error`] has an [`ErrorKind`] to match on, and may carry the
 //! underlying error as its [`source`](std::error::Error::source).
+
 use std::error::Error as StdError;
 
 /// The error type of this crate.
@@ -9,11 +10,12 @@ use std::error::Error as StdError;
 #[error("{kind}")]
 pub struct Error {
     kind: ErrorKind,
+    #[source]
     source: Option<Box<dyn StdError + Send + Sync>>,
 }
 
 impl Error {
-    /// New an error of `kind`, caused by `source`.
+    /// Construct an error of `kind`, caused by `source`.
     pub fn new(kind: ErrorKind, source: impl Into<Box<dyn StdError + Send + Sync>>) -> Self {
         Self {
             kind,
@@ -22,6 +24,7 @@ impl Error {
     }
 
     /// The kind of this error.
+    #[must_use]
     pub fn kind(&self) -> ErrorKind {
         self.kind
     }
@@ -33,13 +36,28 @@ impl From<ErrorKind> for Error {
     }
 }
 
-impl From<xeddsa::Error> for Error {
-    fn from(error: xeddsa::Error) -> Self {
+impl From<pq_identity::Error> for Error {
+    fn from(error: pq_identity::Error) -> Self {
         let kind = match error {
-            xeddsa::Error::InvalidPublicKey => ErrorKind::InvalidPublicKey,
-            xeddsa::Error::InvalidPrivateKey => ErrorKind::MalformedState,
-            xeddsa::Error::Signature => ErrorKind::InvalidSignature,
-            xeddsa::Error::Rng => ErrorKind::Rng,
+            pq_identity::Error::InvalidRootPublicKey
+            | pq_identity::Error::InvalidOpPublicKey
+            | pq_identity::Error::InvalidKemPublicKey
+            | pq_identity::Error::InvalidAccountId => ErrorKind::InvalidPublicKey,
+            pq_identity::Error::Signature
+            | pq_identity::Error::InvalidSignature
+            | pq_identity::Error::ContextTooLong
+            | pq_identity::Error::SigningFailed => ErrorKind::InvalidSignature,
+            pq_identity::Error::InvalidMerkleBatchSize(_) => ErrorKind::InvalidBatchSize,
+            pq_identity::Error::InvalidMerkleLeafIndex { .. }
+            | pq_identity::Error::InvalidMerkleProofLength { .. }
+            | pq_identity::Error::OpkIdMismatch
+            | pq_identity::Error::InvalidMerkleProof => ErrorKind::InvalidMerkleProof,
+            pq_identity::Error::AccountIdMismatch | pq_identity::Error::RootKeyMismatch => {
+                ErrorKind::UnexpectedIdentity
+            }
+            pq_identity::Error::UnsupportedCertVersion(_) => ErrorKind::UnsupportedVersion,
+            pq_identity::Error::Rng => ErrorKind::Rng,
+            _ => ErrorKind::MalformedState,
         };
         Self::new(kind, error)
     }
@@ -49,44 +67,55 @@ impl From<xeddsa::Error> for Error {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
 #[non_exhaustive]
 pub enum ErrorKind {
-    /// A peer's identity key, prekey or ephemeral key is invalid.
+    /// A peer's root key, operational key, or `ML-KEM-1024` encapsulation key is invalid.
     #[error("invalid public key")]
     InvalidPublicKey,
-    /// The signature on Bob's signed prekey or post-quantum prekey does not verify.
-    #[error("invalid prekey signature")]
+    /// An `ML-DSA-87` signature on a prekey, OPK batch, or Stage-2 initiator auth failed.
+    #[error("invalid signature")]
     InvalidSignature,
-    /// The initial message is not from the identity key Bob expects.
-    #[error("the initial message is not from the expected identity key")]
+    /// An RFC 9162 OPK Merkle inclusion proof failed structural or root verification.
+    #[error("invalid OPK Merkle inclusion proof")]
+    InvalidMerkleProof,
+    /// A peer identity, account ID, or delegation certificate did not match expectations.
+    #[error("unexpected peer identity")]
     UnexpectedIdentity,
-    /// The initial message uses a signed prekey Bob does not have.
-    #[error("prekey not found")]
+    /// The initial message references a signed prekey Bob does not hold.
+    #[error("signed prekey not found")]
     PrekeyNotFound,
-    /// The initial message uses a one-time prekey Bob does not have, e.g. one used already.
+    /// The initial message references a one-time prekey Bob does not hold (e.g. already consumed).
     #[error("one-time prekey not found")]
     OneTimePrekeyNotFound,
-    /// The initial message was confirmed already, and is sent again.
+    /// An SPK-only initial message's `SHA-512(ct_spk)` was already confirmed in this generation.
     #[error("initial message replayed")]
     Replayed,
-    /// The serialized state of the local prekeys is malformed, e.g. a key of the wrong length
-    /// or inconsistent key material.
+    /// The generation's SPK-only replay cache has reached [`crate::MAX_CONFIRMED_PER_GENERATION`].
+    #[error("SPK-only replay cache is full for this generation")]
+    ReplayCacheFull,
+    /// Adding another OPK batch would exceed per-generation batch or OPK headroom caps.
+    #[error("OPK batch capacity reached for this generation")]
+    BatchLimitReached,
+    /// Requested or received OPK batch size is outside `1..=64` (or `0..=64` for generation mint).
+    #[error("invalid OPK batch size")]
+    InvalidBatchSize,
+    /// The relay audience string is empty or exceeds [`crate::MAX_AUDIENCE_LENGTH`].
+    #[error("invalid handshake audience")]
+    InvalidAudience,
+    /// An `ML-KEM-1024` ciphertext has an invalid length or inconsistent OPK pairing.
+    #[error("invalid ML-KEM-1024 ciphertext")]
+    InvalidCiphertext,
+    /// `InitialInnerPayload` is malformed, truncated, has trailing bytes, or exceeds `8 KiB`.
+    #[error("invalid initial inner payload")]
+    InvalidPayload,
+    /// The handshake message carries an unsupported protocol version (expected `3`).
+    #[error("unsupported handshake version")]
+    UnsupportedVersion,
+    /// Serialized prekey state or counter bounds (`1..=MAX_SAFE_INTEGER`) are malformed.
     #[error("malformed prekey state")]
     MalformedState,
-    /// The requested post-quantum suite is unknown or not enabled in this build.
-    #[error("unsupported post-quantum suite")]
-    UnsupportedSuite,
-    /// The initial message carries an unsupported PQXDH protocol version.
-    #[error("unsupported PQXDH version")]
-    UnsupportedVersion,
-    /// The initial message references a post-quantum prekey Bob does not have in that generation.
-    #[error("post-quantum prekey not found")]
-    PqPrekeyNotFound,
-    /// The post-quantum ciphertext has an invalid length or encoding for its suite.
-    #[error("invalid post-quantum ciphertext")]
-    InvalidCiphertext,
     /// The system random number generator failed.
     #[error("random number generator failed")]
     Rng,
 }
 
-/// Result type with [`Error`].
+/// Result type with [`Error`](struct@Error).
 pub type Result<T> = core::result::Result<T, Error>;

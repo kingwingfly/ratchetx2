@@ -3,8 +3,8 @@ name = "e2ee_chat_worker"
 version = "0.3.0"
 edition.workspace = true
 publish = false
-description = "The E2EE chat server as a Cloudflare Worker, over Durable Objects and R2."
-keywords = ["E2EE", "double-ratchet", "xeddsa", "XEdDSA", "signal"]
+description = "The Pure-PQC v3 E2EE chat server as a Cloudflare Worker, over Durable Objects and R2."
+keywords = ["E2EE", "double-ratchet", "post-quantum", "ML-KEM", "ML-DSA", "SLH-DSA"]
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
@@ -18,7 +18,9 @@ const-hex.workspace = true
 futures-util = { workspace = true, features = ["alloc"] }
 getrandom = { workspace = true, features = ["wasm_js"] }
 hmac.workspace = true
+party = { path = "../party", default-features = false, optional = true }
 postcard.workspace = true
+pq_identity = { path = "../pq_identity", features = ["serde"] }
 prost.workspace = true
 protocol = { path = "../protocol", features = ["server", "connect"] }
 serde.workspace = true
@@ -30,13 +32,15 @@ subtle.workspace = true
 # The `#[durable_object]` macro expands to wasm-bindgen code.
 wasm-bindgen.workspace = true
 worker = "0.9"
-xeddsa = { path = "../xeddsa" }
+x3dh = { path = "../x3dh", optional = true }
+zeroize.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 rusqlite = { version = "0.37", features = ["bundled"] }
-storage = { path = "../storage", features = ["memory", "serde"] }
+storage = { path = "../storage", features = ["memory", "serde", "testing"] }
+x3dh = { path = "../x3dh" }
 
 [features]
 # `POST /conformance` runs the storage conformance suites against the bindings, which must be
 # empty, e.g. a fresh `wrangler dev`. Never deploy it.
-conformance = ["storage/testing"]
+conformance = ["storage/testing", "dep:party", "dep:x3dh"]

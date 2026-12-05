@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use leptos::{ev, html, leptos_dom::helpers::TimeoutHandle, prelude::*, task::spawn_local};
-use session::PublicKey;
+use pq_identity::{AccountId, RootPublicKey};
 use web_sys::{FileList, HtmlInputElement};
 use zeroize::Zeroizing;
 
@@ -10,68 +10,13 @@ use crate::{
     engine::{Sending, build_invitation_link, invitation, origin},
     glue::copy,
     icon::{Icon, icon},
-    state::{ClassicalPrompt, ContactView, Dialog, Me, ServerPqStatus, SharedContact, Ui},
-    util::{hex, key_to_text, sanitize_filename, sanitize_shared_name, sleep, validate_relay_url},
+    state::{ContactView, Dialog, Me, SharedContact},
+    util::{
+        hex, root_pk_to_text, sanitize_filename, sanitize_shared_name, sleep, validate_relay_url,
+    },
 };
 
 use super::{engine, ui};
-
-pub(super) fn strict_pq_enabled(ui: Ui) -> bool {
-    ui.me
-        .with(|me| me.as_ref().is_some_and(|me| me.pq_config.strict_pq))
-}
-
-pub(super) fn can_allow_classical(
-    prompt: ClassicalPrompt,
-    strict_pq: bool,
-    classical_hard_blocked: bool,
-) -> bool {
-    !strict_pq && !classical_hard_blocked && prompt != ClassicalPrompt::None
-}
-
-pub(super) fn pq_available(ui: Ui) -> bool {
-    ui.me.with(|me| {
-        me.as_ref()
-            .is_some_and(|me| me.pq_config.pq_enabled && !me.pq_config.offered_suites().is_empty())
-    })
-}
-
-pub(super) fn server_pq_disabled(ui: Ui) -> bool {
-    ui.me.with(|me| {
-        me.as_ref()
-            .is_some_and(|me| me.server_pq == ServerPqStatus::Disabled)
-    })
-}
-
-pub(super) fn pq_retry_ready(ui: Ui) -> bool {
-    pq_available(ui) && !server_pq_disabled(ui)
-}
-
-pub(super) fn upgrade_disabled_tip(ui: Ui) -> Option<&'static str> {
-    server_pq_disabled(ui).then_some("This server does not have post-quantum encryption enabled.")
-}
-
-#[component]
-pub(super) fn AllowClassical(
-    peer: PublicKey,
-    conversation_gen: u64,
-    busy: RwSignal<bool>,
-) -> impl IntoView {
-    view! {
-        <button
-            type="button"
-            class="btn small"
-            disabled=move || busy.get()
-            on:click=move |_| {
-                act_while(busy, async move {
-                    engine().approve_classical_for_gen(peer, conversation_gen).await
-                })
-            }
-        >
-            "Allow classical"
-        </button>
-    }
-}
 
 /// An avatar's letters: the initials of a name.
 pub(super) fn initials(label: &str) -> String {
@@ -84,10 +29,10 @@ pub(super) fn initials(label: &str) -> String {
 
 /// An avatar's letters for a contact or user: initials of `name`, or the first byte of `peer`
 /// in hex when unnamed.
-pub(super) fn avatar_letters(name: &str, peer: &PublicKey) -> String {
+pub(super) fn avatar_letters(name: &str, peer: &AccountId) -> String {
     let letters = initials(name);
     if letters.is_empty() {
-        hex(&peer[..1])
+        hex(&peer.as_bytes()[..1])
     } else {
         letters
     }
@@ -133,28 +78,16 @@ pub(super) fn new_chat() {
         key: String::new(),
         name: String::new(),
         server: None,
-        pq_pinned: false,
     }));
 }
 
 /// Open `NewChat` pre-filled from a shared contact card so the recipient can review and start.
-/// Uses standard base64 (`key_to_text`) so the pre-filled key matches `Identity` and `ContactInfo`
-/// verbatim if verified visually.
 pub(super) fn open_new_chat_for_shared(card: &SharedContact) {
     ui().dialog.set(Some(Dialog::NewChat {
-        key: key_to_text(&card.key),
+        key: root_pk_to_text(&card.root_pk),
         name: sanitize_shared_name(&card.name),
         server: None,
-        pq_pinned: card.pq_pinned,
     }));
-}
-
-/// Whether sharing `subject` should pin post-quantum encryption for the recipient.
-pub(super) fn shared_contact_pq_pinned(subject: &ContactView, server_pq_disabled: bool) -> bool {
-    !server_pq_disabled
-        && (subject.pq_pinned
-            || subject.peer_pq_capable
-            || (subject.has_active_session && subject.security.is_pq))
 }
 
 /// Default editable display name when sharing `subject`: local nickname, or their greeting name.
@@ -167,14 +100,14 @@ pub(super) fn default_shared_contact_name(subject: &ContactView) -> String {
     sanitize_shared_name(raw)
 }
 
-/// Accepted, unquarantined chats eligible to receive a shared contact (excluding `exclude`).
+/// Accepted chats eligible to receive a shared contact (excluding `exclude`).
 pub(super) fn writable_recipients(
     contacts: &[ContactView],
-    exclude: PublicKey,
+    exclude: AccountId,
 ) -> Vec<ContactView> {
     contacts
         .iter()
-        .filter(|contact| !contact.request && !contact.is_quarantined() && contact.peer != exclude)
+        .filter(|contact| !contact.request && contact.peer != exclude)
         .cloned()
         .collect()
 }
@@ -378,15 +311,20 @@ pub(super) fn InvitationLink(#[prop(default = false)] from_identity: bool) -> im
     }
 }
 
-/// A peer's identity key, with a button to copy it and (for accepted chats) share it to another chat.
+/// A peer's 64-byte root identity key, with a button to copy it and (for accepted chats) share it
+/// to another chat.
 #[component]
-pub(super) fn ContactKey(peer: PublicKey, can_share: Signal<bool>) -> impl IntoView {
+pub(super) fn ContactKey(
+    peer: AccountId,
+    root_pk: RootPublicKey,
+    can_share: Signal<bool>,
+) -> impl IntoView {
     let ui = ui();
-    let text = Signal::stored(key_to_text(&peer));
+    let text = Signal::stored(root_pk_to_text(&root_pk));
     view! {
         <CopyableField
             text
-            what="their key"
+            what="their root identity key"
             extra=Box::new(move || {
                 view! {
                     <Show when=move || can_share.get()>
@@ -409,8 +347,8 @@ pub(super) fn ContactKey(peer: PublicKey, can_share: Signal<bool>) -> impl IntoV
     }
 }
 
-/// A link that opens a chat with `me`, with the name filled in, the server if it is not the
-/// page's own, and `&pq=1` when post-quantum encryption is enabled.
+/// A link that opens a chat with `me`, with the name filled in and the server if it is not the
+/// page's own.
 pub(super) fn invitation_link(me: &Me) -> String {
     build_invitation_link(&origin(), me)
 }
@@ -439,13 +377,13 @@ pub(super) fn invited_server() -> Option<String> {
 }
 
 /// Send `content` to `peer`, after what was sent before it.
-pub(super) fn send(peer: PublicKey, content: content::Kind) {
+pub(super) fn send(peer: AccountId, content: content::Kind) {
     engine().queue(Sending::Content(peer, content));
 }
 
 /// Send `files` to `peer`, in their order, after what was sent before them: the small
 /// ones in their messages, the others as attachments.
-pub(super) fn send_files_to(peer: PublicKey, files: FileList) {
+pub(super) fn send_files_to(peer: AccountId, files: FileList) {
     let engine = engine();
     for file in (0..files.length()).filter_map(|i| files.get(i)) {
         engine.queue(Sending::File(peer, file));
@@ -568,41 +506,6 @@ impl Progress {
     }
 }
 
-/// Accessible custom CSS pill toggle switch row.
-#[component]
-pub(super) fn ToggleSwitch(
-    id: &'static str,
-    title: &'static str,
-    description: &'static str,
-    checked: Signal<bool>,
-    disabled: Signal<bool>,
-    on_toggle: impl Fn(bool) + 'static,
-) -> impl IntoView {
-    view! {
-        <label class="switch-row" class:disabled=move || disabled.get() for=id>
-            <span class="switch-copy">
-                <strong>{title}</strong>
-                <small>{description}</small>
-            </span>
-            <span class="switch">
-                <input
-                    id=id
-                    type="checkbox"
-                    role="switch"
-                    disabled=move || disabled.get()
-                    prop:checked=move || checked.get()
-                    on:change=move |ev: ev::Event| {
-                        on_toggle(event_target_checked(&ev));
-                    }
-                />
-                <span class="switch-track" aria-hidden="true">
-                    <span class="switch-thumb"></span>
-                </span>
-            </span>
-        </label>
-    }
-}
-
 /// How long a button that asks to be pressed again, to be sure, waits for it.
 pub(super) const ASKED_SHOWN: Duration = Duration::from_secs(6);
 
@@ -667,10 +570,12 @@ impl ConfirmGuard {
 
 #[cfg(test)]
 pub(super) fn make_contact(byte: u8, name: &str) -> ContactView {
-    use crate::state::{SecurityAlert, SecurityView};
+    use crate::state::SecurityAlert;
 
+    let root_pk = RootPublicKey::from_bytes([byte; 64]);
     ContactView {
-        peer: [byte; 32],
+        peer: root_pk.account_id(),
+        root_pk,
         conversation_gen: 1,
         name: name.to_string(),
         request: false,
@@ -681,76 +586,34 @@ pub(super) fn make_contact(byte: u8, name: &str) -> ContactView {
         unread: 0,
         last_activity: 0,
         last_message: None,
-        security: SecurityView::default(),
-        has_active_session: false,
-        has_classical_earlier: false,
-        pq_pinned: false,
-        peer_pq_capable: false,
-        allow_classical_exception: false,
-        downgrade_detected: false,
-        classical_hard_blocked: false,
+        has_active_session: true,
+        cert_seq: 1,
         alert: SecurityAlert::None,
-        classical_prompt: ClassicalPrompt::None,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        ClassicalPrompt, can_allow_classical, default_shared_contact_name, make_contact,
-        shared_contact_pq_pinned, writable_recipients,
-    };
+    use super::{default_shared_contact_name, make_contact, writable_recipients};
 
     #[test]
-    fn classical_approval_requires_a_prompt_and_strict_mode_off() {
-        for flag in [false, true] {
-            for prompt in [
-                ClassicalPrompt::InboundQuarantined {
-                    peer_was_pq_pinned: flag,
-                },
-                ClassicalPrompt::Outbound,
-                ClassicalPrompt::ServerPqDisabled,
-            ] {
-                assert!(!can_allow_classical(prompt, true, false));
-                assert!(!can_allow_classical(prompt, false, true));
-                assert!(can_allow_classical(prompt, false, false));
-            }
-        }
-        assert!(!can_allow_classical(ClassicalPrompt::None, false, false));
-        assert!(!can_allow_classical(ClassicalPrompt::None, true, false));
-        assert!(!can_allow_classical(ClassicalPrompt::None, false, true));
-    }
-
-    #[test]
-    fn shared_contact_helpers_enforce_pq_pinning_and_eligibility() {
-        let mut alice = make_contact(1, "Alice");
-        alice.pq_pinned = true;
-        assert!(shared_contact_pq_pinned(&alice, false));
-        assert!(!shared_contact_pq_pinned(&alice, true));
+    fn shared_contact_helpers_enforce_eligibility() {
+        let alice = make_contact(1, "Alice");
 
         let mut bob = make_contact(2, "");
         bob.hello_name = "  Bob\nSmith\x07  ".to_string();
-        bob.has_active_session = true;
-        bob.security.is_pq = true;
-        assert!(shared_contact_pq_pinned(&bob, false));
         assert_eq!(default_shared_contact_name(&bob), "Bob Smith");
 
-        let classical = make_contact(3, "Carol");
-        assert!(!shared_contact_pq_pinned(&classical, false));
+        let carol = make_contact(3, "Carol");
 
         let mut request = make_contact(4, "Dave");
         request.request = true;
 
-        let mut quarantined = make_contact(5, "Eve");
-        quarantined.classical_prompt = ClassicalPrompt::InboundQuarantined {
-            peer_was_pq_pinned: true,
-        };
-
-        let all = vec![alice, bob, classical, request, quarantined];
-        let recipients: Vec<u8> = writable_recipients(&all, [1; 32])
+        let all = vec![alice.clone(), bob.clone(), carol.clone(), request];
+        let recipients: Vec<_> = writable_recipients(&all, alice.peer)
             .into_iter()
-            .map(|c| c.peer[0])
+            .map(|c| c.peer)
             .collect();
-        assert_eq!(recipients, vec![2, 3]);
+        assert_eq!(recipients, vec![bob.peer, carol.peer]);
     }
 }

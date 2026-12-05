@@ -1,9 +1,14 @@
-//! The `IdentityV2` Durable Object of an identity key: its v2 capability manifest, classical and
-//! post-quantum prekeys, idempotent handshake inbox, recipient-versioned write-token grants,
-//! unified sealed-sender-lite inline mailbox queue (zero R2 dependency), and pre-authenticated
-//! hibernating WebSockets.
+//! The `IdentityV3` Durable Object of a 32-byte `account_id`: its `SLH-DSA-SHA2-256f` delegation
+//! certificate (`identity_cert` + 35-day `superseded_certs`), `ML-DSA-87` capability manifest,
+//! RFC 9162 `SHA-512` Merkle OPK batches (`opk_batches` + chunked `opk_leaves` + persistent
+//! `max_batch_id`), byte-budgeted handshake inbox (`inbox_v3`), 64-byte `SHA-512` write-token
+//! grants, unified sealed-sender-lite inline mailbox queue (`mailbox_v3`, zero R2 dependency),
+//! and `HMAC-SHA512` authenticated hibernating WebSockets (`notify.v3`).
 //!
-//! Reads and unauthorized writes of an unknown identity leave all tables unallocated.
+//! ALL `SLH-DSA-SHA2-256f`, `ML-DSA-87`, and `HMAC-SHA512` verification executes inside this DO
+//! (Workers Paid plan 30 s DO CPU budget), using an in-memory [`MemoryCertVerifyCache`] for
+//! idempotent `PublishV3` retries (while always rechecking freshness). Reads and unauthorized
+//! writes of an unknown account leave all SQLite tables unallocated.
 
 mod handshake;
 mod mailbox;
@@ -11,37 +16,72 @@ mod rows;
 mod schema;
 mod ws;
 
-use std::cell::Cell;
+use std::{cell::Cell, sync::Arc};
 
-use protocol::notify::Notification;
-use storage::MAX_SAFE_INTEGER;
+use pq_identity::{AccountId, SUPERSEDED_CERT_RETENTION_MS};
+use protocol::{
+    Clock,
+    auth::MemoryCertVerifyCache,
+    connect::{self, ProcedureV3},
+    handshake_v3::HandshakeV3Server,
+    mailbox_v3::{MailboxV3Limits, MailboxV3Server},
+    notify_v3::Notification,
+};
+use storage::{
+    ACKED_INITIAL_TOMBSTONE_TTL_MS, Bytes, ClaimedBundleV3, Error as StorageError,
+    ErrorKind as StorageErrorKind, HandshakeSnapshotV3, IdentityCertRecord, InitialDispositionV3,
+    InitialMessagePageV3, LocalHandshakeStoreV3, LocalMailboxStoreV3, LocalNotifyStoreV3,
+    MAX_SAFE_INTEGER, MailboxPageV3, ManifestV3View, NotifyAuthRecord, PublishV3Record,
+    PublishV3Status, REVOCATION_TOMBSTONE_TTL_MS, RefillPrekeysV3Record, RefillV3Status,
+    RegisterWriteTokenV3Record, Result as StorageResult, RevokeWriteTokenV3Record,
+    StoredInitialMessageV3, WriteTokenHash, WsNonceOutcome, WsReplayKey,
+};
 use worker::{
     Date, DurableObject, Env, Error, Method, Request, Response, Result, State, WebSocket,
     WebSocketIncomingMessage, WebSocketRequestResponsePair, console_error, durable_object,
 };
 
 use super::{
-    AddInitialOutcome, AppendOutcome, IdentityCall, RETRY_ALARM, RevokeWriteTokenOutcome, alarm_at,
-    answer_rpc, decode, rpc,
+    ConnectReply, IdentityCall, RETRY_ALARM, alarm_at, answer_rpc, decode, rpc,
     sql::{SqlExec, WorkerSql, params},
 };
 use rows::{DeletedPeerBytesRow, OldestRow};
 pub use ws::{
-    HEADER_DEPLOYMENT_AUTH, HEADER_SESSION_EXPIRES, HEADER_VERIFIED_AUDIENCE,
-    HEADER_VERIFIED_IDENTITY, HEADER_VERIFIED_NONCE, HEADER_VERIFIED_TS, WS_SUBPROTOCOL_V2,
+    HEADER_DEPLOYMENT_AUTH, HEADER_EXPECTED_ACCOUNT, HEADER_EXPECTED_AUDIENCE,
+    HEADER_SESSION_EXPIRES, HEADER_WS_SUBPROTOCOL, HEADER_WS_SUBSCRIBE_B64, WS_SUBPROTOCOL_V3,
+    WS_SUBPROTOCOL_V3_ALT,
 };
 
-/// How long messages and initial messages are kept, unless the `RETENTION_DAYS` variable says.
+/// Default unread mailbox retention, configurable through `RETENTION_DAYS`.
 pub const DEFAULT_RETENTION_DAYS: u64 = 30;
+/// Number of verified `DelegationCert` digests cached in DO memory for idempotent `PublishV3`
+/// retries (freshness is always rechecked).
+const DO_CERT_CACHE_CAPACITY: usize = 16;
 
-/// Per-instance schema readiness cache shared between [`IdentityV2`] and [`IdentityStore`].
+/// Maps an internal SQLite / worker error into a `storage::Error`, logging internal details on
+/// wasm32 without leaking raw SQL errors to callers.
+pub(super) fn sql_err(err: Error) -> StorageError {
+    #[cfg(target_arch = "wasm32")]
+    {
+        console_error!("identity SQLite storage failed: {err}");
+        StorageError::new(
+            StorageErrorKind::Unavailable,
+            "storage temporarily unavailable",
+        )
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        StorageError::new(StorageErrorKind::Unavailable, err.to_string())
+    }
+}
+
+/// Per-instance schema readiness cache shared between [`IdentityV3`] and [`IdentityStore`].
 #[derive(Default)]
 pub(crate) struct SchemaCache {
     pub(super) schema_ready: Cell<bool>,
-    pub(super) seen_subscribes_ready: Cell<bool>,
 }
 
-/// SQL-backed core of [`IdentityV2`], parameterized over [`SqlExec`] and timestamps so native
+/// SQL-backed core of [`IdentityV3`], parameterized over [`SqlExec`] and timestamps so native
 /// SQLite tests can drive every query, constraint, counter, budget, and rollback deterministically.
 pub(crate) struct IdentityStore<'a, S: SqlExec> {
     pub(super) sql: &'a S,
@@ -58,106 +98,100 @@ impl<'a, S: SqlExec> IdentityStore<'a, S> {
         }
     }
 
-    /// Expires inline mailbox messages, inbox initial messages, and ACKed-initial tombstones
-    /// atomically while updating O(1) `peer_grants` and `recipient_stats` counters (preserving
-    /// `last_sequence`).
+    /// Expires inline mailbox messages (`mailbox_v3`), inbox initial messages (`inbox_v3`), and
+    /// ACKed-initial tombstones (`acked_initial_v3`) atomically while updating O(1) `peer_grants`
+    /// and `recipient_stats` counters (preserving `last_sequence`).
     fn expire_messages_and_initials(&self, now_ms: u64) -> Result<()> {
         let before = now_ms.saturating_sub(self.retention_ms);
         self.sql.transaction_sync(|sql| {
             let deleted: Vec<DeletedPeerBytesRow> = sql.query(
-                "DELETE FROM messages WHERE created_at < ? RETURNING peer_slot_id, bytes",
+                "DELETE FROM mailbox_v3 WHERE created_at < ? RETURNING peer_slot_id, bytes",
                 params![before]?,
             )?;
             let _ = mailbox::apply_deleted_usage(sql, deleted)?;
             sql.exec(
-                "DELETE FROM initial_messages WHERE created_at < ?",
-                params![before]?,
+                "DELETE FROM inbox_v3 WHERE enqueued_at <= ?",
+                params![now_ms.saturating_sub(storage::INBOX_TTL_MS)]?,
             )?;
             sql.exec(
-                "DELETE FROM acked_initial_messages WHERE expires_at <= ?",
+                "DELETE FROM acked_initial_v3 WHERE expires_at <= ?",
                 params![now_ms]?,
             )
         })
     }
 
-    /// Computes the earliest upcoming expiry across all indexed tables and live WebSockets.
+    /// Computes the earliest upcoming expiry across all indexed `SCHEMA_V7` tables and live
+    /// WebSockets.
     fn compute_earliest_deadline(&self, socket_at: Option<u64>) -> Result<Option<u64>> {
-        let has_core = self.has_tables()?;
+        if !self.has_tables()? {
+            return Ok(socket_at);
+        }
         let retention = self.retention_ms;
 
-        let (message_at, initial_at, acked_initial_at, dedup_at, revoke_tombstone_at) = if has_core
-        {
-            let msg = self
-                .sql
-                .query_opt::<OldestRow>("SELECT min(created_at) AS oldest FROM messages", vec![])?
-                .and_then(|row| row.oldest)
-                .map(|ts| ts.saturating_add(retention).saturating_add(1));
+        let message_at = self
+            .sql
+            .query_opt::<OldestRow>("SELECT min(created_at) AS oldest FROM mailbox_v3", vec![])?
+            .and_then(|row| row.oldest)
+            .map(|ts| ts.saturating_add(retention).saturating_add(1));
 
-            let initial = self
-                .sql
-                .query_opt::<OldestRow>(
-                    "SELECT min(created_at) AS oldest FROM initial_messages",
-                    vec![],
-                )?
-                .and_then(|row| row.oldest)
-                .map(|ts| ts.saturating_add(retention).saturating_add(1));
+        let initial_at = self
+            .sql
+            .query_opt::<OldestRow>("SELECT min(enqueued_at) AS oldest FROM inbox_v3", vec![])?
+            .and_then(|row| row.oldest)
+            .map(|ts| ts.saturating_add(storage::INBOX_TTL_MS));
 
-            let acked_initial = self
-                .sql
-                .query_opt::<OldestRow>(
-                    "SELECT min(expires_at) AS oldest FROM acked_initial_messages",
-                    vec![],
-                )?
-                .and_then(|row| row.oldest);
+        let acked_initial_at = self
+            .sql
+            .query_opt::<OldestRow>(
+                "SELECT min(expires_at) AS oldest FROM acked_initial_v3",
+                vec![],
+            )?
+            .and_then(|row| row.oldest);
 
-            let dedup = self
-                .sql
-                .query_opt::<OldestRow>(
-                    "SELECT min(expires_at) AS oldest FROM mailbox_dedup",
-                    vec![],
-                )?
-                .and_then(|row| row.oldest);
+        let superseded_at = self
+            .sql
+            .query_opt::<OldestRow>(
+                "SELECT min(superseded_at) AS oldest FROM superseded_certs",
+                vec![],
+            )?
+            .and_then(|row| row.oldest)
+            .map(|ts| ts.saturating_add(SUPERSEDED_CERT_RETENTION_MS));
 
-            let tombstone = self
-                .sql
-                .query_opt::<OldestRow>(
-                    "SELECT min(revoked_at) AS oldest FROM peer_grants \
-                     WHERE revoked_at > 0 AND message_count = 0 \
-                       AND NOT EXISTS ( \
-                           SELECT 1 FROM write_tokens w WHERE w.peer_slot_id = peer_grants.peer_slot_id \
-                       )",
-                    vec![],
-                )?
-                .and_then(|row| row.oldest)
-                .map(|ts| {
-                    ts.saturating_add(mailbox::REVOCATION_TOMBSTONE_TTL_MS)
-                        .saturating_add(1)
-                });
+        let dedup_at = self
+            .sql
+            .query_opt::<OldestRow>("SELECT min(expires_at) AS oldest FROM dedup", vec![])?
+            .and_then(|row| row.oldest);
 
-            (msg, initial, acked_initial, dedup, tombstone)
-        } else {
-            (None, None, None, None, None)
-        };
+        let revoke_tombstone_at = self
+            .sql
+            .query_opt::<OldestRow>(
+                "SELECT min(revoked_at) AS oldest FROM peer_grants \
+                 WHERE revoked_at > 0 AND message_count = 0 \
+                   AND NOT EXISTS ( \
+                       SELECT 1 FROM write_tokens w WHERE w.peer_slot_id = peer_grants.peer_slot_id \
+                   )",
+                vec![],
+            )?
+            .and_then(|row| row.oldest)
+            .map(|ts| {
+                ts.saturating_add(REVOCATION_TOMBSTONE_TTL_MS)
+                    .saturating_add(1)
+            });
 
-        let subscribe_at = if self.has_seen_subscribes()? {
-            self.sql
-                .query_opt::<OldestRow>(
-                    "SELECT min(expires_at) AS oldest FROM seen_subscribes",
-                    vec![],
-                )?
-                .and_then(|row| row.oldest)
-                .map(|ts| ts.saturating_add(1))
-        } else {
-            None
-        };
+        let ws_replay_at = self
+            .sql
+            .query_opt::<OldestRow>("SELECT min(expires_at) AS oldest FROM ws_replay", vec![])?
+            .and_then(|row| row.oldest)
+            .map(|ts| ts.saturating_add(1));
 
         Ok([
             message_at,
             initial_at,
             acked_initial_at,
+            superseded_at,
             dedup_at,
             revoke_tombstone_at,
-            subscribe_at,
+            ws_replay_at,
             socket_at,
         ]
         .into_iter()
@@ -166,19 +200,15 @@ impl<'a, S: SqlExec> IdentityStore<'a, S> {
     }
 }
 
-/// Alarm scheduling mode for [`IdentityV2::update_alarm`].
+/// Alarm scheduling mode for [`IdentityV3::update_alarm`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum AlarmUpdate {
     /// Pull the alarm earlier to `at` if no earlier alarm is already scheduled.
-    /// Does not scan SQLite tables.
     PullEarlier(u64),
-    /// Recompute the next earliest deadline across all tables and open sockets (used after
-    /// `alarm()` finishes).
+    /// Recompute the next earliest deadline across all tables and open sockets.
     Recompute,
 }
 
-/// Pure decision helper for [`IdentityV2::update_alarm`]: returns `Some(target_ms)` if `set_alarm`
-/// should be called, or `None` if no alarm change is needed.
 fn resolve_alarm_update(
     update: AlarmUpdate,
     existing: Option<i64>,
@@ -193,13 +223,14 @@ fn resolve_alarm_update(
 }
 
 #[durable_object]
-pub struct IdentityV2 {
+pub struct IdentityV3 {
     state: State,
     env: Env,
     cache: SchemaCache,
+    cert_cache: Arc<MemoryCertVerifyCache>,
 }
 
-impl DurableObject for IdentityV2 {
+impl DurableObject for IdentityV3 {
     fn new(state: State, env: Env) -> Self {
         match WebSocketRequestResponsePair::new(ws::PING, ws::PONG) {
             Ok(pair) => state.set_websocket_auto_response(&pair),
@@ -209,6 +240,7 @@ impl DurableObject for IdentityV2 {
             state,
             env,
             cache: SchemaCache::default(),
+            cert_cache: Arc::new(MemoryCertVerifyCache::new(DO_CERT_CACHE_CAPACITY)),
         }
     }
 
@@ -262,8 +294,258 @@ impl DurableObject for IdentityV2 {
     }
 }
 
-impl IdentityV2 {
-    /// How long what was never delivered is kept, in milliseconds.
+/// Direct local storage adapter used inside [`IdentityV3`] by [`HandshakeV3Server`] and
+/// [`MailboxV3Server`], keeping every cryptographic check and SQLite commit inside the DO with
+/// zero extra network hops.
+struct DoStore<'a> {
+    do_obj: &'a IdentityV3,
+    expected_account_id: AccountId,
+    max_fetch_bytes: usize,
+}
+
+impl<'a> DoStore<'a> {
+    fn check_account(&self, account_id: &AccountId) -> StorageResult<()> {
+        if *account_id != self.expected_account_id {
+            return Err(StorageErrorKind::InvalidArgument.into());
+        }
+        Ok(())
+    }
+}
+
+impl LocalHandshakeStoreV3 for DoStore<'_> {
+    async fn publish_v3(
+        &self,
+        record: PublishV3Record,
+        now_ms: u64,
+    ) -> StorageResult<PublishV3Status> {
+        self.check_account(&record.manifest.account_id)?;
+        self.do_obj.exec_publish_v3(record, now_ms).await
+    }
+
+    async fn refill_prekeys_v3(
+        &self,
+        record: RefillPrekeysV3Record,
+        now_ms: u64,
+    ) -> StorageResult<RefillV3Status> {
+        self.check_account(&record.account_id)?;
+        self.do_obj
+            .with_store(|store| Ok(store.refill_prekeys_v3(record, now_ms)))
+            .map_err(sql_err)?
+    }
+
+    async fn get_own_state_v3(
+        &self,
+        account_id: &AccountId,
+        cert_seq: u64,
+        operation_id: Option<[u8; 16]>,
+    ) -> StorageResult<storage::owner::OwnerSnapshot> {
+        self.check_account(account_id)?;
+        self.do_obj
+            .with_store(|store| Ok(store.get_own_state_v3(cert_seq, operation_id)))
+            .map_err(sql_err)?
+    }
+
+    async fn get_identity_cert(
+        &self,
+        account_id: &AccountId,
+    ) -> StorageResult<Option<IdentityCertRecord>> {
+        self.check_account(account_id)?;
+        self.do_obj
+            .with_store(|store| Ok(store.get_identity_cert()))
+            .map_err(sql_err)?
+    }
+
+    async fn get_manifest_v3(
+        &self,
+        account_id: &AccountId,
+        known_cert_seq: Option<u64>,
+        requested_cert_seq: Option<u64>,
+        now_ms: u64,
+    ) -> StorageResult<Option<ManifestV3View>> {
+        self.check_account(account_id)?;
+        self.do_obj
+            .with_store(|store| {
+                Ok(store.get_manifest_v3(known_cert_seq, requested_cert_seq, now_ms))
+            })
+            .map_err(sql_err)?
+    }
+
+    async fn claim_bundle_v3(
+        &self,
+        account_id: &AccountId,
+        known_cert_seq: Option<u64>,
+        now_ms: u64,
+    ) -> StorageResult<Option<ClaimedBundleV3>> {
+        self.check_account(account_id)?;
+        self.do_obj
+            .with_store(|store| Ok(store.claim_bundle_v3(*account_id, known_cert_seq, now_ms)))
+            .map_err(sql_err)?
+    }
+
+    async fn store_initial_v3(
+        &self,
+        initial_message: StoredInitialMessageV3,
+        limit: usize,
+        now_ms: u64,
+    ) -> StorageResult<InitialDispositionV3> {
+        self.check_account(&initial_message.recipient_account_id)?;
+        self.do_obj
+            .exec_store_initial_v3(initial_message, limit as u64, now_ms)
+            .await
+    }
+
+    async fn list_initial_messages_v3(
+        &self,
+        account_id: &AccountId,
+        after_id: u64,
+        max_bytes: usize,
+        now_ms: u64,
+    ) -> StorageResult<InitialMessagePageV3> {
+        self.check_account(account_id)?;
+        self.do_obj
+            .with_store(|store| {
+                Ok(store.list_initial_messages_v3(*account_id, after_id, max_bytes as u64, now_ms))
+            })
+            .map_err(sql_err)?
+    }
+
+    async fn ack_initial_messages_v3(
+        &self,
+        account_id: &AccountId,
+        ids: &[u64],
+        now_ms: u64,
+    ) -> StorageResult<usize> {
+        self.check_account(account_id)?;
+        let deleted = self
+            .do_obj
+            .exec_ack_initial_messages_v3(ids, now_ms)
+            .await?;
+        Ok(deleted as usize)
+    }
+
+    async fn handshake_snapshot_v3(
+        &self,
+        account_id: &AccountId,
+        now_ms: u64,
+    ) -> StorageResult<HandshakeSnapshotV3> {
+        self.check_account(account_id)?;
+        self.do_obj
+            .with_store(|store| Ok(store.handshake_snapshot_v3(now_ms)))
+            .map_err(sql_err)?
+    }
+}
+
+impl LocalMailboxStoreV3 for DoStore<'_> {
+    async fn push_v3(
+        &self,
+        recipient: &AccountId,
+        token_hash: &WriteTokenHash,
+        header: Bytes,
+        content: Bytes,
+        carried_initial: Option<Bytes>,
+        client_message_id: Option<[u8; 16]>,
+        now_ms: u64,
+    ) -> StorageResult<u64> {
+        self.check_account(recipient)?;
+        self.do_obj
+            .exec_push_v3(
+                token_hash,
+                &header,
+                &content,
+                carried_initial.as_deref(),
+                client_message_id.as_ref(),
+                now_ms,
+            )
+            .await
+    }
+
+    async fn fetch_signed_v3(
+        &self,
+        recipient: &AccountId,
+        after_sequence: u64,
+        limit: u32,
+        max_size: usize,
+        ack_up_to_sequence: u64,
+    ) -> StorageResult<MailboxPageV3> {
+        self.check_account(recipient)?;
+        let capped = max_size.min(self.max_fetch_bytes) as u64;
+        let now_ms = Date::now().as_millis();
+        self.do_obj
+            .with_store(|store| {
+                Ok(
+                    store.fetch_signed_v3(
+                        after_sequence,
+                        limit,
+                        capped,
+                        ack_up_to_sequence,
+                        now_ms,
+                    ),
+                )
+            })
+            .map_err(sql_err)?
+    }
+
+    async fn ack_messages_v3(
+        &self,
+        recipient: &AccountId,
+        up_to_sequence: u64,
+    ) -> StorageResult<u64> {
+        self.check_account(recipient)?;
+        self.do_obj
+            .with_store(|store| Ok(store.ack_messages_v3(up_to_sequence)))
+            .map_err(sql_err)?
+    }
+
+    async fn register_write_token_v3(
+        &self,
+        record: RegisterWriteTokenV3Record,
+        now_ms: u64,
+    ) -> StorageResult<()> {
+        self.check_account(&record.recipient)?;
+        self.do_obj
+            .with_store(|store| Ok(store.register_write_token_v3(&record, now_ms)))
+            .map_err(sql_err)?
+    }
+
+    async fn revoke_write_token_v3(
+        &self,
+        record: RevokeWriteTokenV3Record,
+        now_ms: u64,
+    ) -> StorageResult<u32> {
+        self.check_account(&record.recipient)?;
+        self.do_obj
+            .exec_revoke_write_token_v3(&record, now_ms)
+            .await
+    }
+}
+
+impl LocalNotifyStoreV3 for DoStore<'_> {
+    async fn get_notify_auth(
+        &self,
+        account_id: &AccountId,
+    ) -> StorageResult<Option<NotifyAuthRecord>> {
+        self.check_account(account_id)?;
+        self.do_obj
+            .with_store(|store| Ok(store.get_notify_auth()))
+            .map_err(sql_err)?
+    }
+
+    async fn check_and_record_ws_nonce(
+        &self,
+        account_id: &AccountId,
+        replay_key: &WsReplayKey,
+        timestamp: u64,
+        skew_ms: u64,
+        now_ms: u64,
+    ) -> StorageResult<WsNonceOutcome> {
+        self.check_account(account_id)?;
+        self.do_obj
+            .exec_check_and_record_ws_nonce(replay_key, timestamp, skew_ms, now_ms)
+            .await
+    }
+}
+
+impl IdentityV3 {
     fn retention(&self) -> u64 {
         crate::millis(crate::period(
             &self.env,
@@ -288,10 +570,9 @@ impl IdentityV2 {
         self.prune_sockets(now);
 
         self.with_store(|store| {
-            if store.has_seen_subscribes()? {
-                store.prune_seen_subscribes(now)?;
-            }
             if store.has_tables()? {
+                store.prune_ws_replay(now)?;
+                store.prune_expired_superseded_certs(now)?;
                 store.expire_dedup(now)?;
                 store.expire_messages_and_initials(now)?;
                 store.prune_expired_peer_grants(now)?;
@@ -302,143 +583,341 @@ impl IdentityV2 {
         self.update_alarm(AlarmUpdate::Recompute).await
     }
 
-    /// Serve `call`.
-    ///
-    /// Concurrency invariant: in a Cloudflare Durable Object, storage operations (`sql.exec`,
-    /// `get_alarm`, `set_alarm`) close the input gate, so only storage awaits occur between
-    /// precondition checks and SQL writes (zero external network/R2 awaits).
+    async fn exec_publish_v3(
+        &self,
+        record: PublishV3Record,
+        now_ms: u64,
+    ) -> StorageResult<PublishV3Status> {
+        let sql = self.state.storage().sql();
+        let worker_sql = WorkerSql(&self.state, &sql);
+        let store = IdentityStore::new(&worker_sql, &self.cache, self.retention());
+        let status = store
+            .publish_after_arming(record, now_ms, |deadline| async move {
+                self.update_alarm(AlarmUpdate::PullEarlier(deadline))
+                    .await
+                    .map_err(sql_err)
+            })
+            .await?;
+        if let PublishV3Status::Stored(receipt) = &status {
+            self.evict_old_notify_gen(receipt.notify_key_gen);
+        }
+        Ok(status)
+    }
+
+    async fn exec_store_initial_v3(
+        &self,
+        message: StoredInitialMessageV3,
+        limit: u64,
+        now_ms: u64,
+    ) -> StorageResult<InitialDispositionV3> {
+        if !self
+            .with_store(|store| store.has_identity_cert())
+            .map_err(sql_err)?
+        {
+            return Err(StorageErrorKind::NotFound.into());
+        }
+        self.schedule_initial_expiry(now_ms)
+            .await
+            .map_err(sql_err)?;
+        let (disposition, inserted) = self
+            .with_store(|store| Ok(store.store_initial_v3(message, limit, now_ms)))
+            .map_err(sql_err)??;
+        if inserted {
+            self.notify(&Notification::initial_message());
+        }
+        Ok(disposition)
+    }
+
+    async fn exec_ack_initial_messages_v3(&self, ids: &[u64], now_ms: u64) -> StorageResult<u64> {
+        let deleted = self
+            .with_store(|store| Ok(store.ack_initial_messages_v3(ids, now_ms)))
+            .map_err(sql_err)??;
+        if deleted > 0 {
+            let prune_at = now_ms
+                .saturating_add(ACKED_INITIAL_TOMBSTONE_TTL_MS)
+                .min(MAX_SAFE_INTEGER);
+            if let Err(e) = self.update_alarm(AlarmUpdate::PullEarlier(prune_at)).await {
+                console_error!("cannot schedule acked_initial_v3 prune alarm: {e}");
+            }
+        }
+        Ok(deleted)
+    }
+
+    async fn exec_push_v3(
+        &self,
+        token_hash: &WriteTokenHash,
+        header: &[u8],
+        content: &[u8],
+        carried_initial: Option<&[u8]>,
+        client_message_id: Option<&[u8; 16]>,
+        now_ms: u64,
+    ) -> StorageResult<u64> {
+        if !self
+            .with_store(|store| store.has_write_token(token_hash))
+            .map_err(sql_err)?
+        {
+            return Err(StorageErrorKind::WriteTokenRejected.into());
+        }
+        self.schedule_message_expiry(now_ms, client_message_id.is_some())
+            .await
+            .map_err(sql_err)?;
+        let (sequence, inserted) = self
+            .with_store(|store| {
+                Ok(store.push_v3(
+                    token_hash,
+                    header,
+                    content,
+                    carried_initial,
+                    client_message_id,
+                    now_ms,
+                ))
+            })
+            .map_err(sql_err)??;
+        if inserted {
+            self.notify(&Notification::message());
+        }
+        Ok(sequence)
+    }
+
+    async fn exec_revoke_write_token_v3(
+        &self,
+        record: &RevokeWriteTokenV3Record,
+        now_ms: u64,
+    ) -> StorageResult<u32> {
+        let revoked = self
+            .with_store(|store| Ok(store.revoke_write_token_v3(record, now_ms)))
+            .map_err(sql_err)??;
+        let prune_at = now_ms
+            .saturating_add(REVOCATION_TOMBSTONE_TTL_MS)
+            .saturating_add(1)
+            .min(MAX_SAFE_INTEGER);
+        if let Err(e) = self.update_alarm(AlarmUpdate::PullEarlier(prune_at)).await {
+            console_error!("cannot schedule peer_grants tombstone prune alarm: {e}");
+        }
+        Ok(revoked)
+    }
+
+    #[cfg_attr(not(any(test, feature = "conformance")), allow(dead_code))]
+    async fn exec_check_and_record_ws_nonce(
+        &self,
+        replay_key: &WsReplayKey,
+        timestamp: u64,
+        skew_ms: u64,
+        now_ms: u64,
+    ) -> StorageResult<WsNonceOutcome> {
+        let pre = self
+            .with_store(
+                |store| Ok(store.precheck_ws_replay(replay_key, timestamp, skew_ms, now_ms)),
+            )
+            .map_err(sql_err)??;
+        if pre != WsNonceOutcome::Accepted {
+            return Ok(pre);
+        }
+        let expires_at = ws::ws_replay_expiry(timestamp, skew_ms);
+        self.update_alarm(AlarmUpdate::PullEarlier(expires_at.saturating_add(1)))
+            .await
+            .map_err(sql_err)?;
+        self.with_store(|store| {
+            Ok(store.check_and_record_ws_nonce(replay_key, timestamp, skew_ms, now_ms))
+        })
+        .map_err(sql_err)?
+    }
+
+    /// Serves a Connect v3 RPC directly inside this [`IdentityV3`] DO using [`HandshakeV3Server`]
+    /// and [`MailboxV3Server`], executing all `SLH-DSA-SHA2-256f` / `ML-DSA-87` verification here
+    /// under the DO's 30 s CPU budget.
+    async fn handle_connect_v3(&self, mut req: rpc::ConnectV3) -> Result<ConnectReply> {
+        let procedure = ProcedureV3::from(req.method);
+        let expected_account_id = AccountId::from_bytes(req.account_id);
+        let server_id = req.server_id.clone();
+        let body = protocol::zeroizing_bytes(std::mem::take(&mut req.body));
+        drop(req);
+
+        let limits = MailboxV3Limits::default();
+        let clock = Clock::new(|| Date::now().as_millis());
+        let hs_store = DoStore {
+            do_obj: self,
+            expected_account_id,
+            max_fetch_bytes: limits.max_fetch_bytes,
+        };
+        let mb_store = DoStore {
+            do_obj: self,
+            expected_account_id,
+            max_fetch_bytes: limits.max_fetch_bytes,
+        };
+        let handshake = HandshakeV3Server::builder(hs_store)
+            .server_id(server_id.clone())
+            .clock(clock.clone())
+            .cert_cache(self.cert_cache.clone())
+            .build();
+        let mailbox = MailboxV3Server::builder(mb_store)
+            .server_id(server_id)
+            .clock(clock)
+            .limits(limits)
+            .build();
+
+        let response = connect::handle_v3(
+            &handshake,
+            &mailbox,
+            procedure,
+            Some(connect::CONTENT_TYPE),
+            body,
+        )
+        .await;
+        Ok(ConnectReply::from(response))
+    }
+
     async fn serve(&self, call: IdentityCall) -> Result<Response> {
         match call {
-            IdentityCall::PublishV2(req) => {
-                let now = Date::now().as_millis();
-                answer_rpc::<rpc::PublishV2>(
-                    self.with_store(|store| store.publish_v2(&req.record, now)),
-                )
+            IdentityCall::ConnectV3(req) => {
+                answer_rpc::<rpc::ConnectV3>(Box::pin(self.handle_connect_v3(req)).await)
             }
-            IdentityCall::RefillPrekeys(req) => answer_rpc::<rpc::RefillPrekeys>(
-                self.with_store(|store| store.refill_prekeys(&req.record)),
-            ),
-            IdentityCall::GetManifest(_) => {
-                answer_rpc::<rpc::GetManifest>(self.with_store(|store| store.get_manifest()))
+            #[cfg(any(test, feature = "conformance"))]
+            IdentityCall::PublishV3(req) => answer_rpc::<rpc::PublishV3>(Ok(self
+                .exec_publish_v3(*req.record, req.now_ms)
+                .await
+                .map_err(|e| e.kind().into()))),
+            #[cfg(any(test, feature = "conformance"))]
+            IdentityCall::RefillPrekeysV3(req) => answer_rpc::<rpc::RefillPrekeysV3>(Ok(self
+                .with_store(|store| Ok(store.refill_prekeys_v3(req.record, req.now_ms)))?
+                .map_err(|e| e.kind().into()))),
+            #[cfg(any(test, feature = "conformance"))]
+            IdentityCall::GetOwnStateV3(req) => answer_rpc::<rpc::GetOwnStateV3>(Ok(self
+                .with_store(|store| Ok(store.get_own_state_v3(req.cert_seq, req.operation_id)))?
+                .map_err(|e| e.kind().into()))),
+            #[cfg(any(test, feature = "conformance"))]
+            IdentityCall::GetIdentityCert(_) => answer_rpc::<rpc::GetIdentityCert>(Ok(self
+                .with_store(|store| Ok(store.get_identity_cert()))?
+                .map_err(|e| e.kind().into()))),
+            #[cfg(any(test, feature = "conformance"))]
+            IdentityCall::GetManifestV3(req) => answer_rpc::<rpc::GetManifestV3>(Ok(self
+                .with_store(|store| {
+                    Ok(store.get_manifest_v3(
+                        req.known_cert_seq,
+                        req.requested_cert_seq,
+                        req.now_ms,
+                    ))
+                })?
+                .map_err(|e| e.kind().into()))),
+            #[cfg(any(test, feature = "conformance"))]
+            IdentityCall::ClaimBundleV3(req) => answer_rpc::<rpc::ClaimBundleV3>(Ok(self
+                .with_store(|store| {
+                    Ok(store.claim_bundle_v3(req.account_id, req.known_cert_seq, req.now_ms))
+                })?
+                .map_err(|e| e.kind().into()))),
+            #[cfg(any(test, feature = "conformance"))]
+            IdentityCall::StoreInitialV3(req) => answer_rpc::<rpc::StoreInitialV3>(Ok(self
+                .exec_store_initial_v3(*req.message, req.limit, req.now_ms)
+                .await
+                .map_err(|e| e.kind().into()))),
+            #[cfg(any(test, feature = "conformance"))]
+            IdentityCall::ListInitialMessagesV3(req) => {
+                answer_rpc::<rpc::ListInitialMessagesV3>(Ok(self
+                    .with_store(|store| {
+                        Ok(store.list_initial_messages_v3(
+                            req.recipient,
+                            req.after_id,
+                            req.max_bytes,
+                            req.now_ms,
+                        ))
+                    })?
+                    .map_err(|e| e.kind().into())))
             }
-            IdentityCall::ClaimBundleChecked(req) => {
-                answer_rpc::<rpc::ClaimBundleChecked>(self.with_store(|store| {
-                    store.claim_bundle_checked(
-                        &req.preferred_suites,
-                        req.reject_pq_on_manifest,
-                        Date::now().as_millis(),
-                    )
-                }))
+            #[cfg(any(test, feature = "conformance"))]
+            IdentityCall::AckInitialMessagesV3(req) => {
+                answer_rpc::<rpc::AckInitialMessagesV3>(Ok(self
+                    .exec_ack_initial_messages_v3(&req.ids, req.now_ms)
+                    .await
+                    .map_err(|e| e.kind().into())))
             }
-            IdentityCall::AddInitialMessageV2(req) => {
-                let now = Date::now().as_millis();
-                if req.allow_insert {
-                    if !self.with_store(|store| store.has_manifest())? {
-                        return answer_rpc::<rpc::AddInitialMessageV2>(Ok(
-                            AddInitialOutcome::NotFound,
-                        ));
-                    }
-                    self.schedule_message_expiry(now, false).await?;
-                }
-                let added = self.with_store(|store| {
-                    store.add_initial_message_v2(&req.message, req.limit, req.allow_insert, now)
-                });
-                if matches!(added, Ok(AddInitialOutcome::Added { inserted: true, .. })) {
-                    self.notify(&Notification::initial_message());
-                }
-                answer_rpc::<rpc::AddInitialMessageV2>(added)
+            #[cfg(any(test, feature = "conformance"))]
+            IdentityCall::HandshakeSnapshotV3(req) => {
+                answer_rpc::<rpc::HandshakeSnapshotV3>(Ok(self
+                    .with_store(|store| Ok(store.handshake_snapshot_v3(req.now_ms)))?
+                    .map_err(|e| e.kind().into())))
             }
-            IdentityCall::ListInitialMessages(req) => {
-                answer_rpc::<rpc::ListInitialMessages>(self.with_store(|store| {
-                    store.list_initial_messages_page(
-                        req.recipient,
-                        req.after_id,
-                        req.limit,
-                        Date::now().as_millis(),
-                    )
-                }))
+            #[cfg(any(test, feature = "conformance"))]
+            IdentityCall::PushV3(req) => {
+                let token_hash: std::result::Result<WriteTokenHash, _> = req.token_hash.try_into();
+                let reply = match token_hash {
+                    Ok(hash) => self
+                        .exec_push_v3(
+                            &hash,
+                            &req.header,
+                            &req.content,
+                            req.carried_initial.as_deref(),
+                            req.client_message_id.as_ref(),
+                            req.now_ms,
+                        )
+                        .await
+                        .map_err(|e| e.kind().into()),
+                    Err(_) => Err(StorageErrorKind::InvalidArgument.into()),
+                };
+                answer_rpc::<rpc::PushV3>(Ok(reply))
             }
-            IdentityCall::AckInitialMessages(req) => {
-                let now = Date::now().as_millis();
-                let acked = self.with_store(|store| store.ack_initial_messages(&req.ids, now));
-                if matches!(acked, Ok(n) if n > 0) {
-                    let prune_at = now
-                        .saturating_add(handshake::ACKED_INITIAL_TOMBSTONE_TTL_MS)
-                        .min(MAX_SAFE_INTEGER);
-                    if let Err(e) = self.update_alarm(AlarmUpdate::PullEarlier(prune_at)).await {
-                        console_error!("cannot schedule acked_initial_messages prune alarm: {e}");
-                    }
-                }
-                answer_rpc::<rpc::AckInitialMessages>(acked)
-            }
-            IdentityCall::PqSnapshot(_) => answer_rpc::<rpc::PqSnapshot>(
-                self.with_store(|store| store.pq_snapshot(Date::now().as_millis())),
-            ),
-            IdentityCall::AppendIdempotent(req) => {
-                if !self.with_store(|store| store.has_write_token(&req.token_hash))? {
-                    return answer_rpc::<rpc::AppendIdempotent>(Ok(
-                        AppendOutcome::WriteTokenRejected,
-                    ));
-                }
-                let now = Date::now().as_millis();
-                self.schedule_message_expiry(now, req.client_message_id.is_some())
-                    .await?;
-                let appended = self.with_store(|store| {
-                    store.append_idempotent(
-                        &req.token_hash,
-                        &req.header,
-                        &req.content,
-                        req.initial_message.as_deref(),
-                        req.client_message_id.as_ref(),
-                        now,
-                    )
-                });
-                if matches!(appended, Ok(AppendOutcome::Appended(_))) {
-                    self.notify(&Notification::message());
-                }
-                answer_rpc::<rpc::AppendIdempotent>(appended)
-            }
-            IdentityCall::ReadMailbox(req) => {
-                answer_rpc::<rpc::ReadMailbox>(self.with_store(|store| {
-                    store.read_mailbox(
+            #[cfg(any(test, feature = "conformance"))]
+            IdentityCall::FetchSignedV3(req) => answer_rpc::<rpc::FetchSignedV3>(Ok(self
+                .with_store(|store| {
+                    Ok(store.fetch_signed_v3(
                         req.after_sequence,
                         req.limit,
                         req.max_size,
                         req.ack_up_to_sequence,
                         Date::now().as_millis(),
-                    )
-                }))
+                    ))
+                })?
+                .map_err(|e| e.kind().into()))),
+            #[cfg(any(test, feature = "conformance"))]
+            IdentityCall::AckMessagesV3(req) => answer_rpc::<rpc::AckMessagesV3>(Ok(self
+                .with_store(|store| Ok(store.ack_messages_v3(req.up_to_sequence)))?
+                .map_err(|e| e.kind().into()))),
+            #[cfg(any(test, feature = "conformance"))]
+            IdentityCall::RegisterWriteTokenV3(req) => {
+                answer_rpc::<rpc::RegisterWriteTokenV3>(Ok(self
+                    .with_store(|store| Ok(store.register_write_token_v3(&req.record, req.now_ms)))?
+                    .map_err(|e| e.kind().into())))
             }
-            IdentityCall::AckMessages(req) => answer_rpc::<rpc::AckMessages>(
-                self.with_store(|store| store.ack_messages(req.up_to_sequence)),
-            ),
-            IdentityCall::RegisterWriteToken(req) => {
-                answer_rpc::<rpc::RegisterWriteToken>(self.with_store(|store| {
-                    store.register_write_token(&req.record, Date::now().as_millis())
-                }))
+            #[cfg(any(test, feature = "conformance"))]
+            IdentityCall::RevokeWriteTokenV3(req) => {
+                answer_rpc::<rpc::RevokeWriteTokenV3>(Ok(self
+                    .exec_revoke_write_token_v3(&req.record, req.now_ms)
+                    .await
+                    .map_err(|e| e.kind().into())))
             }
-            IdentityCall::RevokeWriteToken(req) => {
-                let now = Date::now().as_millis();
-                let outcome = self.with_store(|store| store.revoke_write_token(&req.record, now));
-                if matches!(outcome, Ok(RevokeWriteTokenOutcome::Revoked(_))) {
-                    let prune_at = now
-                        .saturating_add(mailbox::REVOCATION_TOMBSTONE_TTL_MS)
-                        .saturating_add(1)
-                        .min(MAX_SAFE_INTEGER);
-                    if let Err(e) = self.update_alarm(AlarmUpdate::PullEarlier(prune_at)).await {
-                        console_error!("cannot schedule peer_grants tombstone prune alarm: {e}");
-                    }
-                }
-                answer_rpc::<rpc::RevokeWriteToken>(outcome)
+            #[cfg(any(test, feature = "conformance"))]
+            IdentityCall::GetNotifyAuth(_) => answer_rpc::<rpc::GetNotifyAuth>(Ok(self
+                .with_store(|store| Ok(store.get_notify_auth()))?
+                .map_err(|e| e.kind().into()))),
+            #[cfg(any(test, feature = "conformance"))]
+            IdentityCall::CheckAndRecordWsNonce(req) => {
+                let replay_key: std::result::Result<WsReplayKey, _> = req.replay_key.try_into();
+                let reply = match replay_key {
+                    Ok(key) => self
+                        .exec_check_and_record_ws_nonce(
+                            &key,
+                            req.timestamp,
+                            req.skew_ms,
+                            req.now_ms,
+                        )
+                        .await
+                        .map_err(|e| e.kind().into()),
+                    Err(_) => Err(StorageErrorKind::InvalidArgument.into()),
+                };
+                answer_rpc::<rpc::CheckAndRecordWsNonce>(Ok(reply))
             }
         }
     }
 
-    /// Arm the alarm before inserting a message or inbox row, using the exact `now` timestamp that
-    /// will be written to `created_at` so the alarm never wakes 1 ms before expiry across an await.
+    /// Arm the alarm before inserting an `inbox_v3` row (`enqueued_at + INBOX_TTL_MS`).
+    async fn schedule_initial_expiry(&self, now: u64) -> Result<()> {
+        let at = now
+            .saturating_add(storage::INBOX_TTL_MS)
+            .min(MAX_SAFE_INTEGER);
+        self.update_alarm(AlarmUpdate::PullEarlier(at)).await
+    }
+
+    /// Arm the alarm before inserting a `mailbox_v3` row (`created_at + retention_ms + 1`).
     async fn schedule_message_expiry(&self, now: u64, with_tombstone: bool) -> Result<()> {
-        // `expire_messages_and_initials` deletes strictly older rows (`created_at < now - retention`),
-        // so add +1 ms matching `compute_earliest_deadline` to avoid firing 1 ms early.
         let mut at = now
             .saturating_add(self.retention())
             .saturating_add(1)
@@ -543,119 +1022,184 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     mod native_sqlite_tests {
+        use pq_identity::{
+            DEFAULT_CERT_TTL_MS, DelegationCert, ML_KEM_1024_EK_LENGTH, OP_PUBLIC_KEY_LENGTH,
+            OP_SIGNATURE_LENGTH, OpSignature, ROOT_PUBLIC_KEY_LENGTH, ROOT_SIGNATURE_LENGTH,
+            RootPublicKey, spk_id,
+        };
         use storage::{
-            PublishV2Record, PublishV2Status, RegisterWriteTokenRecord, RevokeWriteTokenRecord,
-            StoredCapabilityManifest,
+            Bytes, PublishV3Record, PublishV3Status, RegisterWriteTokenV3Record,
+            RevokeWriteTokenV3Record, SpkPublishV3, StoredCapabilityManifestV3, StoredSpkV3,
+            V3_PROTOCOL_VERSION, hash_write_token,
         };
 
         use super::*;
 
         #[test]
-        fn compute_earliest_deadline_tracks_messages_dedup_tombstones_subscribes_and_sockets() {
+        fn compute_earliest_deadline_tracks_messages_superseded_certs_tombstones_ws_and_sockets() {
             let retention = 100_000;
             let env = TestIdentity::new(retention);
             let store = env.store();
 
-            // Unallocated DB with no sockets returns None without creating tables.
             assert_eq!(store.compute_earliest_deadline(None).unwrap(), None);
             assert!(!store.has_tables().unwrap());
 
-            let bob = [0x11; 32];
-            assert_eq!(
-                store
-                    .publish_v2(
-                        &PublishV2Record {
-                            manifest: StoredCapabilityManifest {
-                                audience: "relay.example".into(),
-                                identity_key: bob,
-                                manifest_seq: 1,
-                                generation: 1,
-                                issued_at: 1_000,
-                                expires_at: 100_000,
-                                pq_enabled: false,
-                                strict_pq: false,
-                                pq_ratchet_supported: false,
-                                offered_suites: vec![],
-                                signed_prekey: [0x22; 32],
-                                pq_last_resort: vec![],
-                                signature: [0x33; 64],
+            let now = 1_750_000_000_000;
+            let root = RootPublicKey::from_bytes([0x11; ROOT_PUBLIC_KEY_LENGTH]);
+            let bob = root.account_id();
+            let ek = Bytes::from(vec![0x22; ML_KEM_1024_EK_LENGTH]);
+            let spk = StoredSpkV3 {
+                generation: 1,
+                spk_id: spk_id(&ek).unwrap(),
+                spk_ek: ek,
+                spk_sig: OpSignature::from_slice(&vec![0x33; OP_SIGNATURE_LENGTH]).unwrap(),
+            };
+            let cert1 = DelegationCert::from_raw_parts(
+                V3_PROTOCOL_VERSION,
+                root.as_bytes(),
+                &vec![0x11; OP_PUBLIC_KEY_LENGTH],
+                1,
+                now,
+                now + DEFAULT_CERT_TTL_MS,
+                &vec![0x44; ROOT_SIGNATURE_LENGTH],
+            )
+            .unwrap();
+            let manifest1 = StoredCapabilityManifestV3 {
+                version: V3_PROTOCOL_VERSION,
+                audience: "relay.example".into(),
+                account_id: bob,
+                cert_seq: 1,
+                manifest_seq: 1,
+                generation: 1,
+                issued_at: now,
+                expires_at: now + DEFAULT_CERT_TTL_MS,
+                spk_id: spk.spk_id,
+                signature: spk.spk_sig.clone(),
+                manifest_blob: Bytes::from_static(b"m1"),
+            };
+            assert!(matches!(store
+                    .publish_v3(
+                        PublishV3Record {
+                            mutation:storage::testing::test_mutation(0,0,0),
+                            cert: cert1.clone(),
+                            manifest: manifest1.clone(),
+                            spk_update: SpkPublishV3::Install {
+                                spk: spk.clone(),
+                                initial_opk_batch: None,
                             },
-                            signed_prekey_signature: Some([0x44; 64]),
-                            one_time_prekeys: vec![],
-                            pq_last_resort: vec![],
-                            pq_one_time_prekeys: vec![],
-                            timestamp: 1_000,
+                            compromise_revoke: false,
+                            notify_key: [0xA1; 32].into(),
+                            timestamp: now,
                         },
-                        1_000,
+                        now,
                     )
-                    .unwrap(),
-                PublishV2Status::Stored
+                    .unwrap(), PublishV3Status::Stored(receipt) if receipt.notify_key_gen == 1 && receipt.cert_digest.as_ref() == cert1.cert_digest()));
+
+            // Rotate cert1 -> cert2 so superseded_certs gets a 35-day deadline!
+            let rot = now + 5_000;
+            let cert2 = DelegationCert::from_raw_parts(
+                V3_PROTOCOL_VERSION,
+                root.as_bytes(),
+                &vec![0x12; OP_PUBLIC_KEY_LENGTH],
+                2,
+                rot,
+                rot + DEFAULT_CERT_TTL_MS,
+                &vec![0x45; ROOT_SIGNATURE_LENGTH],
+            )
+            .unwrap();
+            let mut manifest2 = manifest1;
+            manifest2.cert_seq = 2;
+            manifest2.manifest_seq = 2;
+            assert!(matches!(store
+                    .publish_v3(
+                        PublishV3Record {
+                            mutation:storage::testing::test_mutation(1,1,0),
+                            cert: cert2.clone(),
+                            manifest: manifest2,
+                            spk_update: SpkPublishV3::KeepAndResign {
+                                spk_sig: spk.spk_sig,
+                                batch_resignatures: vec![],
+                            },
+                            compromise_revoke: false,
+                            notify_key: [0xA2; 32].into(),
+                            timestamp: rot,
+                        },
+                        rot,
+                    )
+                    .unwrap(), PublishV3Status::Stored(receipt) if receipt.notify_key_gen == 2 && receipt.cert_digest.as_ref() == cert2.cert_digest()));
+            assert_eq!(
+                store.compute_earliest_deadline(None).unwrap(),
+                Some(rot + SUPERSEDED_CERT_RETENTION_MS)
             );
 
+            // Inline message at t = rot + 1_000 -> deadline rot + 1_000 + retention + 1 (beats 35d).
             let slot = [0xA0; 32];
-            let token_hash = [0xA1; 32];
+            let token_hash = hash_write_token(&[0xA1; 32]);
+            store
+                .register_write_token_v3(
+                    &RegisterWriteTokenV3Record {
+                        recipient: bob,
+                        peer_slot_id: slot,
+                        token_hash,
+                        grant_version: 1,
+                        pin_active: true,
+                        timestamp: rot + 1_000,
+                    },
+                    rot + 1_000,
+                )
+                .unwrap();
             assert_eq!(
                 store
-                    .register_write_token(
-                        &RegisterWriteTokenRecord {
-                            recipient: bob,
-                            peer_slot_id: slot,
-                            token_hash,
-                            grant_version: 1,
-                            pin_active: true,
-                            timestamp: 1_000,
-                        },
-                        1_000,
-                    )
+                    .push_v3(&token_hash, b"hdr", b"body", None, None, rot + 1_000)
                     .unwrap(),
-                crate::objects::RegisterWriteTokenOutcome::Registered
-            );
-
-            // Inline message at t = 10_000 -> deadline 110_001.
-            assert_eq!(
-                store
-                    .append_idempotent(&token_hash, b"hdr", b"body", None, None, 10_000)
-                    .unwrap(),
-                AppendOutcome::Appended(1)
+                (1, true)
             );
             assert_eq!(
                 store.compute_earliest_deadline(None).unwrap(),
-                Some(10_000 + retention + 1)
+                Some(rot + 1_000 + retention + 1)
             );
 
             // Socket deadline beats message expiry when sooner.
             assert_eq!(
-                store.compute_earliest_deadline(Some(50_000)).unwrap(),
-                Some(50_000)
+                store.compute_earliest_deadline(Some(rot + 50_000)).unwrap(),
+                Some(rot + 50_000)
             );
 
-            // Expire message -> counters drop to 0 and deadline clears.
+            // Expire message -> falls back to 35-day superseded_certs deadline.
             store
-                .expire_messages_and_initials(10_000 + retention + 1)
+                .expire_messages_and_initials(rot + 1_000 + retention + 1)
+                .unwrap();
+            assert_eq!(
+                store.compute_earliest_deadline(None).unwrap(),
+                Some(rot + SUPERSEDED_CERT_RETENTION_MS)
+            );
+
+            // Prune superseded_certs at 35 days -> deadline clears!
+            store
+                .prune_expired_superseded_certs(rot + SUPERSEDED_CERT_RETENTION_MS)
                 .unwrap();
             assert_eq!(store.compute_earliest_deadline(None).unwrap(), None);
 
-            // Revoking the grant creates an empty tombstone whose deadline is
-            // revoked_at + REVOCATION_TOMBSTONE_TTL_MS + 1.
+            // Revoke grant -> tombstone deadline = revoked_at + REVOCATION_TOMBSTONE_TTL_MS + 1.
+            let rev_at = rot + 20_000;
             store
-                .revoke_write_token(
-                    &RevokeWriteTokenRecord {
+                .revoke_write_token_v3(
+                    &RevokeWriteTokenV3Record {
+                        target_through_version: None,
                         recipient: bob,
                         peer_slot_id: slot,
                         token_hash: None,
                         min_grant_version: 2,
                     },
-                    20_000,
+                    rev_at,
                 )
                 .unwrap();
             assert_eq!(
                 store.compute_earliest_deadline(None).unwrap(),
-                Some(20_000 + mailbox::REVOCATION_TOMBSTONE_TTL_MS + 1)
+                Some(rev_at + REVOCATION_TOMBSTONE_TTL_MS + 1)
             );
-
-            // Pruning past TTL removes tombstone and clears deadline.
             store
-                .prune_expired_peer_grants(20_000 + mailbox::REVOCATION_TOMBSTONE_TTL_MS + 1)
+                .prune_expired_peer_grants(rev_at + REVOCATION_TOMBSTONE_TTL_MS + 1)
                 .unwrap();
             assert_eq!(store.compute_earliest_deadline(None).unwrap(), None);
         }

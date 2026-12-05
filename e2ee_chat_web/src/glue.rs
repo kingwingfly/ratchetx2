@@ -242,7 +242,7 @@ pub fn owns_lock() -> bool {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_arch = "wasm32"))]
 pub(crate) fn set_lock_released_for_test(released: bool) -> bool {
     LOCK_RELEASED.with(|slot| slot.replace(released))
 }
@@ -253,6 +253,7 @@ pub(crate) fn bump_lock_generation_for_test() -> u64 {
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
+#[allow(dead_code)]
 pub(crate) fn active_media_port_count() -> usize {
     ACTIVE_MEDIA_PORTS.with(|map| map.borrow().len())
 }

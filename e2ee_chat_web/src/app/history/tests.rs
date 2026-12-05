@@ -1,6 +1,6 @@
-use session::PublicKey;
+use pq_identity::{AccountId, RootPublicKey};
 
-use crate::util::{hex, key_to_text, key_to_url};
+use crate::util::{hex, root_pk_to_text, root_pk_to_url};
 
 use super::machine::{
     BackGoal, ChatEntry, ChatHistory, CursorState, HistoryOp, MAX_ENTRIES, PendingBack,
@@ -33,7 +33,7 @@ impl HistoryHarness {
         }
     }
 
-    fn open_push(&mut self, peer: PublicKey, hash: &str) -> (Option<String>, String) {
+    fn open_push(&mut self, peer: AccountId, hash: &str) -> (Option<String>, String) {
         match self.history.user_open(peer, hash) {
             Transition {
                 history:
@@ -48,7 +48,7 @@ impl HistoryHarness {
         }
     }
 
-    fn open_replace(&mut self, peer: PublicKey, hash: &str) -> String {
+    fn open_replace(&mut self, peer: AccountId, hash: &str) -> String {
         match self.history.user_open(peer, hash) {
             Transition {
                 history: Some(HistoryOp::Replace(token)),
@@ -59,7 +59,7 @@ impl HistoryHarness {
         }
     }
 
-    fn open_back(&mut self, peer: PublicKey, hash: &str) -> u64 {
+    fn open_back(&mut self, peer: AccountId, hash: &str) -> u64 {
         match self.history.user_open(peer, hash) {
             Transition {
                 history: Some(HistoryOp::Back(attempt)),
@@ -96,7 +96,7 @@ impl HistoryHarness {
         self.history.on_popstate(state, hash, false, |_| true)
     }
 
-    fn pop_peer(&mut self, state: Option<&str>, hash: &str, only: PublicKey) -> Transition {
+    fn pop_peer(&mut self, state: Option<&str>, hash: &str, only: AccountId) -> Transition {
         self.history.on_popstate(state, hash, false, |p| *p == only)
     }
 
@@ -136,7 +136,7 @@ impl HistoryHarness {
         attempt: u64,
         state: Option<&str>,
         hash: &str,
-        peer: PublicKey,
+        peer: AccountId,
     ) -> String {
         match self
             .history
@@ -154,16 +154,17 @@ impl HistoryHarness {
 
 #[test]
 fn chat_history_open_and_back_gesture_returns_to_list_without_leaking_peer_key() {
-    let alice = [0xA1; 32];
+    let alice_root = RootPublicKey::from_bytes([0xA1; 64]);
+    let alice = alice_root.account_id();
     let mut h = HistoryHarness::new("sess01");
 
     let (list_token, chat_token) = h.open_push(alice, "");
     let list_token = list_token.expect("initial list tag");
     assert_eq!(list_token, "ratchetx2-list:sess01");
     assert!(chat_token.starts_with("ratchetx2-chat:sess01:"));
-    assert!(!chat_token.contains(&hex(&alice)));
-    assert!(!chat_token.contains(&key_to_text(&alice)));
-    assert!(!chat_token.contains(&key_to_url(&alice)));
+    assert!(!chat_token.contains(&hex(alice.as_bytes())));
+    assert!(!chat_token.contains(&root_pk_to_text(&alice_root)));
+    assert!(!chat_token.contains(&root_pk_to_url(&alice_root)));
 
     assert_eq!(
         h.pop(Some(&list_token), ""),
@@ -181,8 +182,8 @@ fn chat_history_open_and_back_gesture_returns_to_list_without_leaking_peer_key()
 
 #[test]
 fn chat_history_tracks_manual_fragments_including_empty_hash_so_close_and_switch_reach_list() {
-    let alice = [0xA2; 32];
-    let bob = [0xB2; 32];
+    let alice = AccountId::from_bytes([0xA2; 32]);
+    let bob = AccountId::from_bytes([0xB2; 32]);
     let mut h = HistoryHarness::new("sess-frag");
 
     let (list_token, alice_token) = h.open_push(alice, "");
@@ -276,8 +277,8 @@ fn chat_history_tracks_manual_fragments_including_empty_hash_so_close_and_switch
 
 #[test]
 fn chat_history_switching_chats_replaces_single_entry_so_one_back_returns_to_list() {
-    let alice = [0x11; 32];
-    let bob = [0x22; 32];
+    let alice = AccountId::from_bytes([0x11; 32]);
+    let bob = AccountId::from_bytes([0x22; 32]);
     let mut h = HistoryHarness::new("sess02");
 
     let (list_token, _) = h.open_push(alice, "");
@@ -299,8 +300,8 @@ fn chat_history_switching_chats_replaces_single_entry_so_one_back_returns_to_lis
 
 #[test]
 fn chat_history_in_app_back_prevents_double_back_and_rolls_back_failed_deferred_push_to_list() {
-    let alice = [0x33; 32];
-    let bob = [0x44; 32];
+    let alice = AccountId::from_bytes([0x33; 32]);
+    let bob = AccountId::from_bytes([0x44; 32]);
     let mut h = HistoryHarness::new("sess03");
 
     let (list_token, _) = h.open_push(alice, "");
@@ -337,8 +338,8 @@ fn chat_history_in_app_back_prevents_double_back_and_rolls_back_failed_deferred_
 
 #[test]
 fn chat_history_deleting_open_chat_pops_entry_without_trapping_forward() {
-    let alice = [0x55; 32];
-    let bob = [0x56; 32];
+    let alice = AccountId::from_bytes([0x55; 32]);
+    let bob = AccountId::from_bytes([0x56; 32]);
     let mut h = HistoryHarness::new("sess04");
 
     let (list_token, chat_token) = h.open_push(alice, "");
@@ -363,8 +364,8 @@ fn chat_history_deleting_open_chat_pops_entry_without_trapping_forward() {
 
 #[test]
 fn chat_history_reservation_handles_back_dismissal_ownership_transfer_and_unwind_retry() {
-    let alice = [0x88; 32];
-    let bob = [0x89; 32];
+    let alice = AccountId::from_bytes([0x88; 32]);
+    let bob = AccountId::from_bytes([0x89; 32]);
     let mut h = HistoryHarness::new("sess-res");
 
     let (reservation, list_token, chat_token) = h.reserve_push("");
@@ -498,8 +499,8 @@ fn chat_history_reservation_handles_back_dismissal_ownership_transfer_and_unwind
 
 #[test]
 fn chat_history_reuses_pre_reload_slot_reconciles_locked_back_and_honors_back_after_timeout() {
-    let alice = [0x91; 32];
-    let bob = [0x92; 32];
+    let alice = AccountId::from_bytes([0x91; 32]);
+    let bob = AccountId::from_bytes([0x92; 32]);
 
     let mut reloaded = HistoryHarness::reloaded("new-sess", Some("ratchetx2-chat:old-sess:7"), "");
     let _ = reloaded.open_replace(alice, "");
@@ -544,8 +545,8 @@ fn chat_history_reuses_pre_reload_slot_reconciles_locked_back_and_honors_back_af
 
 #[test]
 fn chat_history_rebinds_failed_replace_and_handles_failed_push_and_open() {
-    let alice = [0x66; 32];
-    let bob = [0x77; 32];
+    let alice = AccountId::from_bytes([0x66; 32]);
+    let bob = AccountId::from_bytes([0x77; 32]);
     let mut h = HistoryHarness::new("current-sess");
 
     let pushed = h.history.user_open(alice, "");
@@ -590,14 +591,14 @@ fn chat_history_rebinds_failed_replace_and_handles_failed_push_and_open() {
 #[test]
 fn chat_history_bounds_cached_forward_entries() {
     let mut h = HistoryHarness::new("bounded");
-    let first_peer = [0x01; 32];
+    let first_peer = AccountId::from_bytes([0x01; 32]);
     let (list_token, first_token) = h.open_push(first_peer, "");
     let list_token = list_token.expect("list tag");
 
     let mut last_token = String::new();
     let mut last_peer = first_peer;
     for i in 1..=(MAX_ENTRIES + 5) {
-        last_peer = [(i as u8).wrapping_add(2); 32];
+        last_peer = AccountId::from_bytes([(i as u8).wrapping_add(2); 32]);
         last_token = h.open_replace(last_peer, "");
     }
     assert_eq!(h.pop(Some(&list_token), "").ui, UiAction::Close);
@@ -613,7 +614,7 @@ fn chat_history_bounds_cached_forward_entries() {
 
 #[test]
 fn chat_history_retains_slot_across_retries_and_unpushed_startup() {
-    let alice = [0xA1; 32];
+    let alice = AccountId::from_bytes([0xA1; 32]);
 
     // Retained pushed slot is reused across retries and unwound on modal cancel or Back.
     let mut ret = HistoryHarness::new("sess-retain");
@@ -664,8 +665,8 @@ fn chat_history_retains_slot_across_retries_and_unpushed_startup() {
 
 #[test]
 fn chat_history_rebinds_fragments_on_replace_and_timeout_recovery() {
-    let alice = [0xA1; 32];
-    let bob = [0xB2; 32];
+    let alice = AccountId::from_bytes([0xA1; 32]);
+    let bob = AccountId::from_bytes([0xB2; 32]);
 
     // Replacing Alice with Bob rebinds Forward fragment markers to Bob; deleting Bob invalidates them.
     let mut h = HistoryHarness::new("sess-slot");
@@ -735,8 +736,8 @@ fn chat_history_rebinds_fragments_on_replace_and_timeout_recovery() {
 
 #[test]
 fn chat_history_handles_pre_reload_fragments_and_startup_modal_back_edges() {
-    let alice = [0xA1; 32];
-    let bob = [0xB2; 32];
+    let alice = AccountId::from_bytes([0xA1; 32]);
+    let bob = AccountId::from_bytes([0xB2; 32]);
 
     // Reloading on a pre-reload fragment token never tags it as a list entry and unwinds cleanly.
     let mut pre = HistoryHarness::reloaded("new-sess", Some("ratchetx2-frag:old-sess:7:2"), "#two");
@@ -802,9 +803,9 @@ fn chat_history_handles_pre_reload_fragments_and_startup_modal_back_edges() {
 
 #[test]
 fn chat_history_typed_cursor_and_pending_navigation_invariants() {
-    let alice = [0xC1; 32];
-    let bob = [0xC2; 32];
-    let carol = [0xC3; 32];
+    let alice = AccountId::from_bytes([0xC1; 32]);
+    let bob = AccountId::from_bytes([0xC2; 32]);
+    let carol = AccountId::from_bytes([0xC3; 32]);
     let mut h = HistoryHarness::new("sess-typed");
 
     // Starts cleanly on List with Idle navigation and no unpushed startup.
@@ -892,7 +893,7 @@ fn chat_history_typed_cursor_and_pending_navigation_invariants() {
 
 #[test]
 fn chat_history_typed_reservation_owner_and_unpushed_startup_transitions() {
-    let alice = [0xD1; 32];
+    let alice = AccountId::from_bytes([0xD1; 32]);
     let mut h = HistoryHarness::new("sess-res-typed");
 
     // Pushed reservation transitions Reserved(Active(id)) -> Reserved(Retained) -> Active(next).

@@ -19,12 +19,13 @@ use crate::content::Kind;
 use crate::glue::LockStatus;
 use crate::kdf_worker::KdfCancelToken;
 use crate::notify::CloseHandle;
+use crate::signer::{RootCell, SignerError};
 use crate::state::{
-    ContactView, Dialog, IsolatedContactView, Link, Me, MessageView, PendingNewChat, Phase,
-    ServerPqStatus, SignIn, SignInSuccessAction, Ui, UnavailableReason, order, order_rows,
+    ContactView, Dialog, Link, Me, MessageView, PendingNewChat, Phase, SignIn, SignInSuccessAction,
+    Ui, UnavailableReason, order, order_rows,
 };
 use crate::transport::{Connect, Fetch};
-use crate::util::{describe, key_to_url, short, size_u64, sleep};
+use crate::util::{describe, root_pk_from_invite, root_pk_to_url, short, size_u64, sleep};
 use crate::vault::{
     AppState, CarriedDeferredTimestamp, ContactState, DeferredEnvelope, DeferredInitial,
     DeferredRecord, HistoryEntry, OutgoingRecord, PendingRevoke, PendingUpload, UploadMutation,
@@ -32,15 +33,13 @@ use crate::vault::{
 };
 use crate::{glue, transport};
 use attachments::ChunkSource;
-use contact::{
-    Contact, DisplayedEntry, FarewellMode, isolated_contact_views, restore_contacts,
-    stored_contacts,
-};
+use contact::{Contact, DisplayedEntry, FarewellMode, restore_contacts, stored_contacts};
 use futures_util::future::{Either, select};
 use futures_util::lock::Mutex;
 use handshake::encrypt_session_farewells;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
+use pq_identity::{AccountId, RootPublicKey};
 #[cfg(test)]
 use runtime::OpenTracker;
 use runtime::{
@@ -49,8 +48,8 @@ use runtime::{
 use session::attachment::CHUNK_SIZE;
 use session::protocol::attachment::DEFAULT_MAX_CHUNKS;
 use session::{
-    Client, ClientState, ErrorKind, PendingGrant, PqConfig, PublicKey, Session, SessionState,
-    expected_audience_from_url, proto,
+    Client, ClientState, ErrorKind, PendingGrant, PrekeyId, Session, SessionState,
+    normalize_audience, proto,
 };
 use sha2::{Digest, Sha256};
 use std::cell::{Cell, RefCell};
@@ -68,25 +67,34 @@ const NOT_SIGNED_IN_HERE: &str =
 /// beyond [`session::DEFAULT_MAX_TRUSTED_DRIFT_MS`].
 pub(super) const CLOCK_SKEW_MESSAGE: &str = "Your device clock appears to be out of sync with the \
      server by more than 24 hours. Correct your system time and try again.";
-/// Classical one-time prekeys in each initial/rotating publish.
+/// ML-KEM-1024 one-time prekeys in each v3 initial/rotating publish or OPK batch refill.
 const ONE_TIME_PREKEYS: usize = 20;
-/// Post-quantum one-time prekeys per suite in each v2 initial/rotating publish.
-const PQ_ONE_TIME_PREKEYS: usize = 20;
-/// Server-enforced cumulative classical OPK cap (`HandshakeV2Limits::default()`).
-const SERVER_MAX_ONE_TIME_PREKEYS: usize = 100;
-/// Server-enforced cumulative PQOPK cap summed across all suites (`HandshakeV2Limits::default()`).
-const SERVER_MAX_PQ_ONE_TIME_PREKEYS: usize = 100;
+/// Maximum OPKs per RFC 9162 Merkle batch (`MAX_OPK_BATCH_SIZE = 64`).
+const SERVER_MAX_ONE_TIME_PREKEYS: usize = pq_identity::MAX_OPK_BATCH_SIZE;
 /// Replenish one-time prekeys (without rotating SPK) once this many are used...
 const REFILL_USED: u32 = 10;
 /// ... and rotate the signed prekey once it is this old, in milliseconds.
 const REPUBLISH_AGE: u64 = 7 * 24 * 60 * 60 * 1000;
+/// Cooldown between manual operational key rotations (5 seconds).
+pub(super) const MANUAL_CERT_ROTATION_COOLDOWN_MS: u64 = 5_000;
+/// Maximum permitted total length of an invitation link or URL fragment.
+pub const MAX_INVITE_URL_LEN: usize = 512;
 /// Structured error returned by [`Engine::create`] and [`Engine::unlock`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VaultOpenError {
-    /// Key derivation was cancelled explicitly by the user or aborted on `pagehide`.
+    /// Key derivation or off-thread signing was cancelled explicitly by the user or aborted on `pagehide`.
     Cancelled,
     /// Creation or unlock failed for a user-visible reason.
     Failed(String),
+}
+
+impl From<SignerError> for VaultOpenError {
+    fn from(error: SignerError) -> Self {
+        match error {
+            SignerError::Cancelled => Self::Cancelled,
+            other => Self::Failed(other.to_string()),
+        }
+    }
 }
 
 /// Structured error returned by [`Engine::start_chat`] so the UI can offer actionable prompts.
@@ -94,18 +102,12 @@ pub enum VaultOpenError {
 pub enum StartChatError {
     /// The server requires sign-in on this page's origin before fetching prekeys / starting a chat.
     SignInRequired,
-    /// The peer's verified manifest explicitly disabled PQ encryption.
-    ClassicalApprovalRequired,
-    /// The server/relay reported PQ encryption disabled (without asserting anything about the
-    /// peer's signed manifest, `R14-P2-8`).
-    ServerPqDisabledApprovalRequired,
-    /// An existing unpinned classical chat request requires explicit classical approval before
-    /// accepting under current local PQ settings (without asserting anything about the peer's
-    /// current manifest, `R13-P2-6`).
-    ExistingClassicalRequestApprovalRequired,
+    /// The peer's operational signing certificate was compromise-revoked.
+    CertRevoked,
+    /// Certificate rollback or equivocation was detected for this peer.
+    CertEquivocation,
     DowngradeDetected,
     PeerManifestExpired,
-    PqRequired,
     /// The user dismissed or backed out of the startup form before the chat was created.
     Cancelled,
     Other(String),
@@ -113,7 +115,7 @@ pub enum StartChatError {
 /// Maximum milliseconds to wait for a proactive `/auth` check when unlocking via an invitation link.
 const AUTH_CHECK_TIMEOUT: i32 = 1_500;
 /// Maximum UTF-8 byte length for an outgoing text message (32 KiB; fits well under the 64 KiB
-/// `PushV2` inline envelope cap alongside ratchet/PQ headers and optional carried initial).
+/// `PushV3` inline envelope cap alongside pure-PQC ratchet headers and optional carried initial).
 pub const MAX_TEXT_BYTES: usize = 32 << 10;
 /// Attachments up to this many bytes that are images, videos or audio show in the chat, fetched
 /// as they are about to show; larger ones show as files, fetched once opened.
@@ -121,59 +123,6 @@ pub const MEDIA_INLINE_MAX: u64 = 8 << 20;
 /// The largest file to send: as many chunks as the server takes, unless it says otherwise.
 pub const MAX_FILE_SIZE: usize = DEFAULT_MAX_CHUNKS as usize * CHUNK_SIZE;
 pub use crate::util::{NAME_MAX, sanitize_shared_name};
-
-/// Canonical hard PQ-pin / downgrade block predicate (`R17-P1-1`, `R17-P1-3`):
-/// `true` when an active downgrade is flagged OR the peer is PQ-pinned without a newer verified
-/// signed PQ-OFF manifest (`pinned_manifest_seq > 0 && !peer_pq_capable`). Preserves user-approved
-/// `ServerPqDisabled` fallback sessions where `!pq_pinned && peer_pq_capable && allow_classical_exception`
-/// (`session/src/pq.rs:1104-1109`).
-pub(super) fn classical_hard_blocked_by_pin_or_downgrade(peer_pq: &session::PeerPqState) -> bool {
-    peer_pq.downgrade_detected
-        || (peer_pq.pq_pinned && (peer_pq.peer_pq_capable || peer_pq.pinned_manifest_seq == 0))
-}
-
-/// Whether current local policy forbids transmitting or accepting a classical X3DH session
-/// (`R14-P1-1`, `R14-P1-2`, `R16-P1-3`, `R17-P1-1`), matching `session/src/pq.rs:1092-1162`:
-/// - `strict_pq` always blocks classical.
-/// - `!local_pq && !strict_pq` allows classical (even when `peer_pq.pq_pinned` recorded TOFU).
-/// - When `local_pq && !strict_pq`, classical is allowed ONLY when `!downgrade_detected`, the
-///   user explicitly approved `allow_classical_exception`, AND either the peer was never
-///   PQ-pinned (including approved `ServerPqDisabled` fallback) or the peer published a newer
-///   verified signed PQ-OFF manifest (`pinned_manifest_seq > 0 && !peer_pq_capable`).
-pub(super) fn classical_policy_blocked(
-    strict_pq: bool,
-    local_pq: bool,
-    peer_pq: &session::PeerPqState,
-) -> bool {
-    strict_pq
-        || (local_pq
-            && (classical_hard_blocked_by_pin_or_downgrade(peer_pq)
-                || !peer_pq.allow_classical_exception))
-}
-
-/// Whether archived classical sessions in `contact.session.others` may be retained and have
-/// relay write tokens registered (`R13-P1-1`, `R14-P1-1`, `R16-P1-3`, `R17-P1-1`). Always `false`
-/// once an active PQ session exists, `strict_pq` is enabled, or an explicit `pin_pq` invitation
-/// is applied.
-pub(super) fn allow_earlier_classical_sessions(
-    strict_pq: bool,
-    local_pq: bool,
-    active_is_pq: bool,
-    peer_pq: &session::PeerPqState,
-    explicit_pin_pq: bool,
-    explicit_allow_classical: bool,
-) -> bool {
-    if strict_pq || explicit_pin_pq || active_is_pq {
-        return false;
-    }
-    if !local_pq {
-        return true;
-    }
-    if classical_hard_blocked_by_pin_or_downgrade(peer_pq) {
-        return false;
-    }
-    explicit_allow_classical || peer_pq.allow_classical_exception
-}
 
 /// `name`, trimmed, unless it is longer than [`NAME_MAX`].
 fn checked_name(name: &str) -> Result<String, String> {
@@ -228,17 +177,28 @@ pub struct Engine<V = Vault> {
     handle: std::rc::Weak<Self>,
     ui: Ui,
     inner: Rc<Mutex<Option<Inner<V>>>>,
-    /// Serializes unified `mailbox.v2` fetch/ack passes without holding `self.inner` across RTTs.
+    root: Rc<RootCell>,
+    /// Serializes unified `mailbox.v3` fetch/ack passes without holding `self.inner` across RTTs.
     mailbox_lock: Mutex<()>,
-    /// Serializes `handshake.v2` inbox `list`/`process`/`ack` pagination without holding
+    /// Serializes `handshake.v3` inbox `list`/`process`/`ack` pagination without holding
     /// `self.inner` across network RTTs (preventing concurrent resurrection of deleted requests).
     inbox_lock: Mutex<()>,
     /// Serializes full prekey/manifest publishes without holding `self.inner` across network RTTs.
     publish_lock: Mutex<()>,
-    /// Serializes `RevokeWriteToken` and `RegisterWriteToken` RPCs across `sync()` and interactive
-    /// flows (e.g. `accept_for_gen`) so a delayed cancellation revoke can never land after a newer
-    /// grant registration for the same peer slot. Strictly below `peer_flush_lock` and strictly
-    /// above `Engine::inner`, and disjoint from `publish_lock`, `inbox_lock`, and `mailbox_lock`.
+    /// Single-flight lock coalescing silent 50-day background cert renewal, `< 31 days` runway
+    /// forced renewal, and manual operational key rotation/revocation. Strictly below
+    /// `peer_flush_lock (R1)` and strictly above `publish_lock (R2)` / `inbox_lock (R3)` /
+    /// `Engine::inner (R5)`. Never acquires `peer_flush_lock`.
+    cert_rotation_lock: Mutex<()>,
+    /// Whether an operational signing key rotation/revocation is currently executing off-thread.
+    cert_rotating: Cell<bool>,
+    /// Monotonic ms timestamp of the last manual operational key rotation click (rate-limiting).
+    last_manual_cert_rotation_ms: Cell<u64>,
+    /// Serializes `RevokeWriteTokenV3` and `RegisterWriteTokenV3` RPCs across `sync()` and
+    /// interactive flows (e.g. `accept_for_gen`) so a delayed cancellation revoke can never land
+    /// after a newer grant registration for the same peer slot. Strictly below `peer_flush_lock`
+    /// and strictly above `Engine::inner`, and disjoint from `publish_lock`, `inbox_lock`, and
+    /// `mailbox_lock`.
     grant_sync_lock: Mutex<()>,
     /// Whether `take_initial_messages_with_replayed` has cleanly drained the relay inbox (`has_more
     /// == false` with zero unacked deferred items and empty `pending_inbox_acks`) since the latest
@@ -316,33 +276,20 @@ pub(crate) fn attachment_key_hash(key: &[u8]) -> [u8; 32] {
 /// Cache key binding a stream chunk to its exact
 /// `(peer, conversation_gen, outgoing, attachment_id, key_hash, size, chunk_index)`
 /// (`R35-P2-6`, `R36-P2-9`, `R37-P3-2`).
-pub(crate) type ChunkOf = (PublicKey, u64, bool, [u8; 16], [u8; 32], u64, u32);
+pub(crate) type ChunkOf = (AccountId, u64, bool, [u8; 16], [u8; 32], u64, u32);
 
 /// Shared decrypted stream chunk buffer, zeroized on drop when the last reference clears.
 pub type DecryptedChunk = Rc<Zeroizing<Vec<u8>>>;
 
-/// Result of saving post-quantum encryption preferences in [`Engine::set_pq_config`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PqSaveOutcome {
-    /// Config matched current vault state and no publish was pending.
-    Unchanged,
-    /// Config was saved locally and updated prekeys/manifest were published to the server.
-    Published,
-    /// Config was saved locally; publishing updated prekeys requires signing in first.
-    SavedLocallyNeedsSignIn,
-    /// Config was saved locally; publishing updated prekeys will retry once connected.
-    SavedLocallyPendingPublish,
-}
-
 /// What was sent, waiting its turn to go: a message, or a file, which is read, or starts
 /// uploading, first.
 pub enum Sending {
-    Content(PublicKey, Kind),
-    File(PublicKey, web_sys::File),
+    Content(AccountId, Kind),
+    File(AccountId, web_sys::File),
 }
 
 impl Sending {
-    pub(super) fn peer(&self) -> PublicKey {
+    pub(super) fn peer(&self) -> AccountId {
         match self {
             Self::Content(peer, _) | Self::File(peer, _) => *peer,
         }
@@ -391,7 +338,7 @@ pub(super) struct InFlightPush {
 
 /// The unlocked client.
 pub(super) struct Inner<V = Vault> {
-    vault: V,
+    vault: Rc<V>,
     /// Monotonic `glue::lock_generation()` captured when this `Inner` was constructed so any
     /// persistence attempt that outlives `pagehide` fails closed even before touching `V`.
     lock_generation: u64,
@@ -399,80 +346,33 @@ pub(super) struct Inner<V = Vault> {
     server: String,
     /// Canonical expected server audience derived from `server` via `expected_audience_from_url`.
     audience: String,
-    /// Server PQ availability discovered via `check_server_info`.
-    server_pq: ServerPqStatus,
-    /// Monotonic epoch bumped whenever a `GetServerInfo` probe starts or a publish/refill/initial
-    /// outcome updates `server_pq`, so stale delayed `GetServerInfo` replies are discarded.
-    server_pq_epoch: u64,
-    /// Last known server-stored classical OPK count (baseline at last publish or refill response,
-    /// before subtracting `state.used_one_time_prekeys`).
-    last_server_classical_opks: Option<u32>,
-    /// Last known server-stored PQOPK counts keyed by `PqSuite` (baseline at last publish or
-    /// `RefillPrekeysResponse`, before subtracting `used_pq_by_suite`).
-    last_server_pq_opks_by_suite: Option<std::collections::BTreeMap<session::PqSuite, u32>>,
-    /// PQ suites confirmed advertised by the relay's current published manifest (updated ONLY on
-    /// full publish and verified `GetManifest` reconciliation, never overwritten by
-    /// `RefillPrekeysResponse` whose `GROUP BY suite` omits 0-row exhausted suites — `R11-P2-2`).
-    confirmed_relay_pq_suites: Option<std::collections::BTreeSet<session::PqSuite>>,
-    /// PQ suites rejected by the relay (`Protocol` / `SuiteNotOffered`) while `needs_publish` is
-    /// deferred so subsequent syncs do not repeat refused PQ refill RPCs (`R11-P3-2`). Cleared
-    /// once a full publish succeeds or `needs_publish` clears.
-    deferred_refill_rejected_pq_suites: std::collections::BTreeSet<session::PqSuite>,
-    /// Per-suite PQOPKs consumed locally since the latest publish or refill baseline.
-    used_pq_by_suite: std::collections::BTreeMap<session::PqSuite, u32>,
-    /// Exact classical OPKs currently believed queued on the relay in FIFO order (front = next to
-    /// be claimed by `ClaimBundle`). `Some` after a full publish; `None` after reload, publish
-    /// reconciliation, or pool desync (`R10-P2-5`).
-    relay_classical_opk_queue: Option<std::collections::VecDeque<PublicKey>>,
-    /// Exact classical OPKs already popped from the relay FIFO queue (proven by a `RefillPrekeys`
-    /// response) whose greetings have not yet been accepted locally (`R10-P2-5`).
-    relay_claimed_classical_opks: HashSet<PublicKey>,
-    /// Classical OPKs accepted locally via `open_initial` since the latest publish/refill baseline.
-    accepted_classical_since_baseline: HashSet<PublicKey>,
-    /// Per-suite exact PQOPK IDs currently believed queued on the relay in FIFO order (`R10-P2-5`).
-    relay_pq_opk_queue_by_suite: Option<
-        std::collections::BTreeMap<
-            session::PqSuite,
-            std::collections::VecDeque<session::PqPrekeyId>,
-        >,
-    >,
-    /// Per-suite exact PQOPK IDs already popped from the relay FIFO queue whose greetings have not
-    /// yet been accepted locally (`R10-P2-5`).
-    relay_claimed_pq_opks_by_suite:
-        std::collections::BTreeMap<session::PqSuite, HashSet<session::PqPrekeyId>>,
-    /// Per-suite PQOPK IDs accepted locally via `open_initial` since the latest publish/refill
-    /// baseline.
-    accepted_pq_since_baseline:
-        std::collections::BTreeMap<session::PqSuite, HashSet<session::PqPrekeyId>>,
-    /// Whether an empty-OPK greeting on `current_signed_prekey` requested a bounded classical refill
-    /// probe (`R12-P2-4`). Cleared once the probe succeeds or hits `LimitExceeded`.
-    classical_fallback_probe_pending: bool,
-    /// Unix ms timestamp before which classical empty-OPK greetings will not trigger another
-    /// refill probe (set for 1h when a probe confirms the relay still had stocked OPKs, matching
-    /// the Worker's hourly OPK claim budget — `R12-P2-4`).
-    classical_fallback_probe_cooldown_until: u64,
-    /// PQ suites for which a last-resort greeting on `current_signed_prekey` requested a bounded
-    /// refill probe (`R12-P2-4`, `R12-P2-5`).
-    pq_fallback_probe_pending: std::collections::BTreeSet<session::PqSuite>,
-    /// Per-suite Unix ms cooldown timestamp after a PQ last-resort probe confirmed stocked relay
-    /// PQOPKs (`R12-P2-4`).
-    pq_fallback_probe_cooldown_until: std::collections::BTreeMap<session::PqSuite, u64>,
-    /// What is saved besides the client and the contacts, which are kept below.
+    /// Last known server-stored ML-KEM-1024 OPK count (baseline at last publish or refill
+    /// response, before subtracting `state.used_one_time_prekeys`).
+    last_server_opks: Option<u32>,
+    /// Exact OPK IDs currently believed queued on the relay in FIFO order (`Some` after a full
+    /// publish; `None` after reload, publish reconciliation, or pool desync).
+    relay_opk_queue: Option<std::collections::VecDeque<PrekeyId>>,
+    /// Exact OPK IDs already popped from the relay FIFO queue whose greetings have not yet been
+    /// accepted locally.
+    relay_claimed_opks: HashSet<PrekeyId>,
+    /// OPK IDs accepted locally since the latest publish/refill baseline.
+    accepted_opks_since_baseline: HashSet<PrekeyId>,
+    /// Whether an SPK-only fallback greeting requested a bounded OPK refill probe.
+    opk_fallback_probe_pending: bool,
+    /// Unix ms timestamp before which SPK-only greetings will not trigger another refill probe.
+    opk_fallback_probe_cooldown_until: u64,
+    /// What is saved besides the client and contacts, which are kept below.
     state: AppState,
     /// Encrypted inbox initials retained in the separate `deferred` vault sidecar record.
     deferred_initials: Vec<DeferredInitial>,
-    /// Earliest timestamps (Unix ms) at which unsupported carried initials referencing an SPK
+    /// Earliest timestamps (Unix ms) at which deferred carried initials referencing an SPK
     /// were retained, bounding signed-prekey preservation across rotations.
     carried_deferred_timestamps: Vec<CarriedDeferredTimestamp>,
-    /// Raw mailbox envelopes buffered for stalled/quarantined/rekeying peers so the unified
+    /// Raw mailbox envelopes buffered for stalled/rekeying peers so the unified
     /// mailbox cursor advances immediately for all active peers.
     deferred_envelopes: Vec<DeferredEnvelope>,
     client: Client<Connect>,
     contacts: Vec<Contact>,
-    /// Unreadable records retained verbatim until explicitly deleted.
-    isolated_contacts: Vec<ContactState>,
-    /// History namespaces reserved by unreadable contacts with no healthy active record.
-    isolated_peers: HashSet<PublicKey>,
     /// A non-rollbackable state change still needs a successful transaction.
     unsaved_state: bool,
     /// Inbox IDs to commit with their deferred ciphertext before they become eligible for ack.
@@ -482,18 +382,18 @@ pub(super) struct Inner<V = Vault> {
     /// History records that a save failed to write after what they record could not be undone:
     /// initial messages, which the server deleted once taken, and the greeting of a chat started.
     /// Each save writes them too, until one succeeds, so that the history has no gap.
-    unsaved: Vec<(PublicKey, u64, HistoryEntry)>,
+    unsaved: Vec<(AccountId, u64, HistoryEntry)>,
     /// Requeued outbox records that a save failed to write after an accepted replacement session
     /// reset `outbox[*].sealed = false` in memory. Each save writes them before any caller
     /// `outgoing` updates until one succeeds so `seal_next` never reads stale empty-content
     /// sealed outbox records from IndexedDB.
-    unsaved_outbox: Vec<(PublicKey, u64, Option<OutgoingRecord>)>,
+    unsaved_outbox: Vec<(AccountId, u64, Option<OutgoingRecord>)>,
     /// The chats whose records left unsaved a save wrote, which then show them.
-    saved_late: Vec<PublicKey>,
-    /// Per-peer outbox head currently in flight in `PushV2`, deferred from `requeue_sealed`
+    saved_late: Vec<AccountId>,
+    /// Per-peer outbox head currently in flight in `PushV3`, deferred from `requeue_sealed`
     /// unsealing until the push result commits or fails.
-    in_flight_push: HashMap<PublicKey, InFlightPush>,
-    /// Vault-session-wide attachment-ID index across all live and isolated contacts' history
+    in_flight_push: HashMap<AccountId, InFlightPush>,
+    /// Vault-session-wide attachment-ID index across all live contacts' history
     /// entries and unsealed legacy outbox records (`R69-P1-2`, `R69-P2-9`, `R70-P3-2`). Populated
     /// lazily once per unlocked session (left `None` on transient IDB errors) and updated
     /// incrementally on every committed `save_with` / `promote_upload_with` / `forget_peer` with a
@@ -506,12 +406,12 @@ pub(super) struct Inner<V = Vault> {
 /// deleted peer's references.
 #[derive(Default)]
 pub(super) struct HistoryAttachmentIdIndex {
-    by_peer: HashMap<PublicKey, HashMap<[u8; 16], HashSet<u64>>>,
+    by_peer: HashMap<AccountId, HashMap<[u8; 16], HashSet<u64>>>,
     counts: HashMap<[u8; 16], usize>,
 }
 
 impl HistoryAttachmentIdIndex {
-    fn insert(&mut self, peer: PublicKey, id: [u8; 16], history_index: u64) {
+    fn insert(&mut self, peer: AccountId, id: [u8; 16], history_index: u64) {
         let peer_map = self.by_peer.entry(peer).or_default();
         let inserted_id = !peer_map.contains_key(&id);
         peer_map.entry(id).or_default().insert(history_index);
@@ -520,7 +420,7 @@ impl HistoryAttachmentIdIndex {
         }
     }
 
-    fn insert_peer_entries(&mut self, peer: PublicKey, entries: HashMap<[u8; 16], HashSet<u64>>) {
+    fn insert_peer_entries(&mut self, peer: AccountId, entries: HashMap<[u8; 16], HashSet<u64>>) {
         if entries.is_empty() {
             return;
         }
@@ -531,7 +431,7 @@ impl HistoryAttachmentIdIndex {
         }
     }
 
-    fn remove_peer(&mut self, peer: &PublicKey) {
+    fn remove_peer(&mut self, peer: &AccountId) {
         if let Some(ids) = self.by_peer.remove(peer) {
             for (id, _) in ids {
                 if let std::collections::hash_map::Entry::Occupied(mut entry) =
@@ -551,7 +451,7 @@ impl HistoryAttachmentIdIndex {
         self.counts.contains_key(id)
     }
 
-    pub(super) fn entries_with_id(&self, id: &[u8; 16]) -> Vec<(PublicKey, Vec<u64>)> {
+    pub(super) fn entries_with_id(&self, id: &[u8; 16]) -> Vec<(AccountId, Vec<u64>)> {
         if !self.counts.contains_key(id) {
             return Vec::new();
         }
@@ -572,8 +472,8 @@ impl HistoryAttachmentIdIndex {
 /// should trip the global `Ui::update_required` banner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ProtocolRpcScope {
-    /// Required core `handshake.v2` / `mailbox.v2` RPCs.
-    CoreV2,
+    /// Required core `handshake.v3` / `mailbox.v3` RPCs.
+    CoreV3,
     /// Optional `attachment.v1` upload/download/delete RPCs.
     #[cfg_attr(not(test), allow(dead_code))]
     Attachment,
@@ -582,12 +482,12 @@ pub(super) enum ProtocolRpcScope {
 /// Whether `error` on an RPC in `scope` should trip the global `Ui::update_required` banner
 /// (and slow foreground polling to `POLL_LIVE`).
 ///
-/// The core v2 handler must report a confirmed Connect `Unimplemented` server refusal.
+/// The core v3 handler must report a confirmed Connect `Unimplemented` server refusal.
 pub(super) fn should_require_update_for_rpc(
     scope: ProtocolRpcScope,
     error: &session::Error,
 ) -> bool {
-    scope == ProtocolRpcScope::CoreV2
+    scope == ProtocolRpcScope::CoreV3
         && error.is_server_refusal()
         && error.is_connect_error()
         && error.kind() == ErrorKind::Unimplemented
@@ -600,17 +500,22 @@ impl Engine<Vault> {
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
 impl<V: VaultStore> Engine<V> {
     /// Construct an already-unlocked engine backed by `inner` for deterministic async tests.
-    pub(super) fn with_inner(ui: Ui, inner: Inner<V>) -> Rc<Self> {
+    pub(super) fn with_inner(
+        ui: Ui,
+        inner: Inner<V>,
+        root: &pq_identity::RootSecretKey,
+    ) -> Rc<Self> {
         let engine = Self::empty(ui);
-        engine.bump_vault_generation();
+        let generation = engine.bump_vault_generation();
+        engine.root.handle(generation).install_test_key(root);
         engine
             .startup
             .set_can_sign_in_here(same_server(&inner.server, &origin()));
-        engine.ui.me.set(Some(inner.me()));
+        engine.refresh_me(&inner);
         engine.refresh_contacts(&inner);
-        engine.ui.isolated_contacts.set(inner.isolated_views());
         engine.ui.phase.set(Phase::Unlocked);
         *engine.inner.try_lock().expect("fresh engine mutex") = Some(inner);
         engine
@@ -623,9 +528,13 @@ impl<V: VaultStore> Engine<V> {
             handle: handle.clone(),
             ui,
             inner: Rc::new(Mutex::new(None)),
+            root: Rc::new(RootCell::default()),
             mailbox_lock: Mutex::new(()),
             inbox_lock: Mutex::new(()),
             publish_lock: Mutex::new(()),
+            cert_rotation_lock: Mutex::new(()),
+            cert_rotating: Cell::new(false),
+            last_manual_cert_rotation_ms: Cell::new(0),
             grant_sync_lock: Mutex::new(()),
             inbox_drained_clean: Cell::new(false),
             vault_generation: Rc::new(Cell::new(0)),
@@ -680,6 +589,7 @@ impl<V: VaultStore> Engine<V> {
     pub(super) fn bump_vault_generation(&self) -> u64 {
         let next = self.vault_generation.get().wrapping_add(1).max(1);
         self.vault_generation.set(next);
+        self.root.reset(next);
         self.inbox_drained_clean.set(false);
         next
     }
@@ -724,8 +634,11 @@ impl<V: VaultStore> Engine<V> {
         self.bump_vault_generation();
         crate::glue::bump_lock_generation();
 
-        // 2. Synchronously cancel and terminate any in-flight KDF worker.
+        // 2. Synchronously cancel and terminate any in-flight KDF or SLH-DSA signer worker.
         crate::kdf_worker::cancel_active();
+        crate::signer::cancel_active();
+        self.cert_rotating.set(false);
+        self.last_manual_cert_rotation_ms.set(0);
 
         // 3. Synchronously close the live notification WebSocket without awaiting `self.inner`.
         if let Some(handle) = self.ws_close.borrow_mut().take() {
@@ -753,7 +666,6 @@ impl<V: VaultStore> Engine<V> {
         self.open_chat.clear_on_teardown(&self.ui);
         let _ = self.ui.me.try_set(None);
         let _ = self.ui.contacts.try_set(vec![]);
-        let _ = self.ui.isolated_contacts.try_set(vec![]);
         let _ = self.ui.open.try_set(None);
         let _ = self.ui.has_older_messages.try_set(false);
         let _ = self.ui.deleted_peer.try_set(None);
@@ -785,7 +697,7 @@ impl<V: VaultStore> Engine<V> {
         }
     }
 
-    pub(super) fn clear_approval_backoff(&self, peer: &PublicKey) {
+    pub(super) fn clear_approval_backoff(&self, peer: &AccountId) {
         self.queue.clear_approval_backoff(peer);
     }
 
@@ -819,38 +731,12 @@ impl<V: VaultStore> Engine<V> {
         self.ui.update_required.set(Some(message));
     }
 
-    /// If `error` is a confirmed `ErrorKind::Unimplemented` server refusal on a core v2
-    /// procedure (`handshake.v2` / `mailbox.v2`), prompt the user to refresh/upgrade the page.
+    /// If `error` is a confirmed `ErrorKind::Unimplemented` server refusal on a core v3
+    /// procedure (`handshake.v3` / `mailbox.v3`), prompt the user to refresh/upgrade the page.
     /// Attachment errors (`ProtocolRpcScope::Attachment`) never trigger the global update banner.
     pub(super) fn check_protocol_error(&self, scope: ProtocolRpcScope, error: &session::Error) {
         if should_require_update_for_rpc(scope, error) {
             self.require_update(describe(error));
-        }
-    }
-
-    /// Protocol error classification for `SendInitialV2`: a PQ v2 greeting (`version >= 2`)
-    /// legitimately receives `Unimplemented` when a relay turns PQ off, so it MUST NOT trigger
-    /// the global `update_required` banner (which terminates live WS notifications for every chat).
-    pub(super) fn check_send_initial_protocol_error(
-        &self,
-        inner: &mut Inner<V>,
-        outgoing_is_pq: bool,
-        error: &session::Error,
-    ) -> bool {
-        if outgoing_is_pq && error.is_server_refusal() && error.kind() == ErrorKind::Unimplemented {
-            if inner.server_pq != ServerPqStatus::Disabled {
-                inner.set_server_pq(ServerPqStatus::Disabled);
-                self.ui.me.set(Some(inner.me()));
-            } else {
-                inner.bump_server_pq_epoch();
-            }
-            return false;
-        }
-        if should_require_update_for_rpc(ProtocolRpcScope::CoreV2, error) && !outgoing_is_pq {
-            self.require_update(describe(error));
-            true
-        } else {
-            false
         }
     }
 
@@ -893,7 +779,7 @@ impl<V: VaultStore> Engine<V> {
     /// the chunked encrypted attachment path (`attachment.v1`) so mailbox envelopes stay bounded.
     async fn send_file(
         self: &Rc<Self>,
-        peer: PublicKey,
+        peer: AccountId,
         file: web_sys::File,
     ) -> Result<(), String> {
         let name = file.name();
@@ -1112,25 +998,13 @@ impl<V: VaultStore> Engine<V> {
 
     /// Record the currently mounted `NewChat` dialog's fields so a background sign-in prompt
     /// preserves any invitation or edits.
-    pub fn new_chat_mounted(
-        &self,
-        key: String,
-        name: String,
-        server: Option<String>,
-        pq_pinned: bool,
-    ) {
-        self.startup.new_chat_mounted(key, name, server, pq_pinned);
+    pub fn new_chat_mounted(&self, key: String, name: String, server: Option<String>) {
+        self.startup.new_chat_mounted(key, name, server);
     }
 
     /// Update the live `NewChat` draft as the user edits key or name.
-    pub fn new_chat_edited(
-        &self,
-        key: String,
-        name: String,
-        server: Option<String>,
-        pq_pinned: bool,
-    ) {
-        self.startup.new_chat_edited(key, name, server, pq_pinned);
+    pub fn new_chat_edited(&self, key: String, name: String, server: Option<String>) {
+        self.startup.new_chat_edited(key, name, server);
     }
 
     /// Clear the live `NewChat` draft tracker when `NewChat` unmounts.
@@ -1327,13 +1201,12 @@ impl Engine<Vault> {
         }
     }
 
-    /// Create a vault with a new identity, under `passphrase`, replacing any other.
+    /// Create a vault with a new Pure-PQC v3 identity, under `passphrase`, replacing any other.
     pub async fn create(
         self: &Rc<Self>,
         name: String,
         passphrase: Zeroizing<String>,
         server: String,
-        pq_enabled: bool,
         cancel: KdfCancelToken,
     ) -> Result<(), VaultOpenError> {
         if self.shutting_down.get() || crate::glue::lock_released() {
@@ -1345,6 +1218,8 @@ impl Engine<Vault> {
             ));
         };
         let vgen = self.begin_open_generation().await?;
+        let root = scopeguard::guard(self.root.handle(vgen), |root| root.clear());
+        let checked = checked_name(&name).map_err(VaultOpenError::Failed)?;
         let raw_server = server.trim();
         let current_origin = origin();
         let (server, address) = if raw_server.is_empty() {
@@ -1362,34 +1237,63 @@ impl Engine<Vault> {
             };
             (stored, canonical)
         };
-        let audience = expected_audience_from_url(&address).map_err(|_| {
+        let audience = normalize_audience(&address).map_err(|_| {
             VaultOpenError::Failed(
                 "Enter a valid https:// (or http://localhost) server address.".to_string(),
             )
         })?;
-        let mut client =
-            Client::new(Fetch::client(&address)).with_clock(transport::clock(&address));
-        let mut pq_config = PqConfig::default();
-        if !pq_enabled {
-            pq_config.pq_enabled = false;
-            pq_config.strict_pq = false;
+
+        // Off-thread SLH-DSA-SHA2-256f root keygen + initial cert_seq=1 signing via `slh_signer`
+        // (strictly serialized against `vault_kdf` so the two heavy workers never overlap).
+        let root_pk = crate::signer::slh_keygen_async(&root, Some(&cancel)).await?;
+        if !self.is_live(vgen) || cancel.is_cancelled() {
+            return Err(VaultOpenError::Cancelled);
         }
-        client
-            .set_pq_config(pq_config)
+        let clock = transport::clock(&address);
+        let prepared_cert = session::prepare_initial_cert(root_pk, clock.now())
             .map_err(|e| VaultOpenError::Failed(describe(&e)))?;
-        let state = AppState {
+        let sig = crate::signer::slh_sign_cert_async(
+            &root,
+            prepared_cert.cert_body_bytes(),
+            Some(&cancel),
+        )
+        .await
+        .map_err(|e| match e {
+            crate::signer::SignerError::Cancelled => VaultOpenError::Cancelled,
+            other => VaultOpenError::Failed(other.to_string()),
+        })?;
+        if !self.is_live(vgen) || cancel.is_cancelled() {
+            return Err(VaultOpenError::Cancelled);
+        }
+        let signed = prepared_cert
+            .finish_with_signature(sig)
+            .map_err(|e| VaultOpenError::Failed(describe(&e)))?;
+        let (active_op_key, active_cert) = signed.into_parts();
+        let mut peer_slot_key = Zeroizing::new([0u8; pq_identity::PEER_SLOT_KEY_LENGTH]);
+        getrandom::fill(peer_slot_key.as_mut_slice())
+            .map_err(|e| VaultOpenError::Failed(format!("random number generator failed: {e}")))?;
+        let client = Client::from_initial_cert(
+            Fetch::client(&address),
+            active_op_key,
+            active_cert,
+            peer_slot_key,
+            clock,
+        )
+        .map_err(|e| VaultOpenError::Failed(describe(&e)))?;
+
+        let mut state = AppState {
             client: Some(client.state().into()),
             server,
-            name: checked_name(&name).map_err(VaultOpenError::Failed)?,
+            name: checked,
             next_conversation_gen: 1,
             ..AppState::default()
         };
-        let vault = Vault::create(passphrase.as_bytes(), &state, &cancel)
-            .await
-            .map_err(|e| match e {
-                crate::vault::Error::Cancelled => VaultOpenError::Cancelled,
-                other => VaultOpenError::Failed(describe(&other)),
-            })?;
+        let vault_res = Vault::create(passphrase.as_bytes(), &mut state, &root, &cancel).await;
+        state.zeroize_secrets();
+        let vault = vault_res.map_err(|e| match e {
+            crate::vault::Error::Cancelled => VaultOpenError::Cancelled,
+            other => VaultOpenError::Failed(describe(&other)),
+        })?;
         drop(passphrase);
         if !self.is_live(vgen) {
             return Err(VaultOpenError::Cancelled);
@@ -1410,12 +1314,11 @@ impl Engine<Vault> {
             .unlocked(
                 vgen,
                 Inner::new(
-                    vault,
+                    Rc::new(vault),
                     address,
                     audience,
                     state,
                     client,
-                    vec![],
                     vec![],
                     DeferredRecord::default(),
                 ),
@@ -1425,10 +1328,11 @@ impl Engine<Vault> {
         {
             return Err(VaultOpenError::Cancelled);
         }
+        scopeguard::ScopeGuard::into_inner(root);
         Ok(())
     }
 
-    /// Unlock the vault with `passphrase`.
+    /// Unlock the vault and validate its encoded identity root in the signer worker.
     pub async fn unlock(
         self: &Rc<Self>,
         passphrase: Zeroizing<String>,
@@ -1443,77 +1347,81 @@ impl Engine<Vault> {
             ));
         };
         let vgen = self.begin_open_generation().await?;
-        let (vault, mut state, mut deferred) = Vault::unlock(passphrase.as_bytes(), &cancel)
-            .await
-            .map_err(|e| match e {
-                crate::vault::Error::Cancelled => VaultOpenError::Cancelled,
-                other => VaultOpenError::Failed(describe(&other)),
-            })?;
+        let root = scopeguard::guard(self.root.handle(vgen), |root| root.clear());
+        let (vault, state, mut deferred, migrated) =
+            Vault::unlock(passphrase.as_bytes(), &root, &cancel)
+                .await
+                .map_err(|e| match e {
+                    crate::vault::Error::Cancelled => VaultOpenError::Cancelled,
+                    other => VaultOpenError::Failed(describe(&other)),
+                })?;
+        let mut state = scopeguard::guard(state, |mut state| state.zeroize_secrets());
         drop(passphrase);
         if !self.is_live(vgen) || cancel.is_cancelled() {
             return Err(VaultOpenError::Cancelled);
         }
         let address = address(&state.server);
-        let audience = expected_audience_from_url(&address).map_err(|_| {
+        let audience = normalize_audience(&address).map_err(|_| {
             VaultOpenError::Failed("the server address saved in the vault is invalid".to_string())
         })?;
         let client = state
             .client
             .take()
             .ok_or_else(|| VaultOpenError::Failed("the vault has no identity".to_string()))?;
-        let client = Client::restore(
-            Fetch::client(&address),
-            ClientState::try_from(&client).map_err(|e| VaultOpenError::Failed(describe(&e)))?,
-        )
-        .with_clock(transport::clock(&address));
-        let (mut contacts, mut isolated_contacts, warnings) = restore_contacts(
+        let client_state =
+            ClientState::try_from(&client).map_err(|e| VaultOpenError::Failed(describe(&e)))?;
+        let client = Client::restore(Fetch::client(&address), client_state)
+            .with_clock(transport::clock(&address));
+        crate::signer::slh_validate_root_async(&root, client.root_pk(), Some(&cancel)).await?;
+        if !self.is_live(vgen) || cancel.is_cancelled() {
+            return Err(VaultOpenError::Cancelled);
+        }
+        if migrated {
+            state.client = Some(client.state().into());
+            vault
+                .save(&state, &deferred, &[], &[])
+                .await
+                .map_err(|e| VaultOpenError::Failed(describe(&e)))?;
+            state.client.take();
+            if !self.is_live(vgen) || cancel.is_cancelled() {
+                return Err(VaultOpenError::Cancelled);
+            }
+        }
+        let (mut contacts, warnings) = restore_contacts(
             std::mem::take(&mut state.contacts),
-            &client.identity_key(),
+            &client.root_pk(),
             &address,
         );
         let now_ms = crate::util::now();
         let pruned = handshake::prune_invalid_inbox_acks(&mut state.pending_inbox_acks);
         let (pruned_deferred, modified_deferred) =
             handshake::sanitize_deferred_initials(&mut deferred.entries, now_ms);
+        let mut normalized_carried = false;
+        for contact in &mut contacts {
+            normalized_carried |=
+                handshake::normalize_carried_queue(&mut contact.state.pending_carried_initials);
+        }
         let pruned_carried_ts = handshake::prune_carried_timestamps_for_contacts(
             &mut deferred.carried_timestamps,
-            contacts.iter(),
-            isolated_contacts.iter(),
+            contacts.iter().map(|c| &c.state),
         );
-        let pruned_envelopes = sync::prune_deferred_envelopes(
-            &mut deferred.envelopes,
-            &mut contacts,
-            &mut isolated_contacts,
-            &client.identity_key(),
-            now_ms,
-        );
-        let mut isolated_eviction_notices: Vec<String> = Vec::new();
-        for contact in &mut contacts {
-            if contact.state.evicted_while_isolated > 0 {
-                let count = contact.state.evicted_while_isolated;
-                contact.state.evicted_while_isolated = 0;
-                let label = contact.view().label();
-                isolated_eviction_notices.push(format!(
-                    "{count} message(s) from {label} exceeded the local offline buffer while this contact was unsupported."
-                ));
-            }
-        }
+        let pruned_envelopes =
+            sync::prune_deferred_envelopes(&mut deferred.envelopes, &mut contacts, now_ms);
         let mut inner = Inner::new(
-            vault,
+            Rc::new(vault),
             address,
             audience,
-            state,
+            scopeguard::ScopeGuard::into_inner(state),
             client,
             contacts,
-            isolated_contacts,
             deferred,
         );
         if pruned > 0
             || pruned_deferred > 0
             || modified_deferred
+            || normalized_carried
             || pruned_carried_ts > 0
             || pruned_envelopes > 0
-            || !isolated_eviction_notices.is_empty()
         {
             inner.unsaved_state = true;
         }
@@ -1543,24 +1451,16 @@ impl Engine<Vault> {
                 "Removed {pruned_deferred} invalid, duplicate, or excess deferred initial message(s) from the vault."
             ));
         }
-        for notice in isolated_eviction_notices {
-            self.ui.log(notice.clone());
-            self.ui.notify(notice);
-        }
         let warning_count = warnings.len();
         for warning in warnings {
             self.ui.log(warning);
         }
-        let isolated = self.ui.isolated_contacts.with_untracked(Vec::len);
-        if isolated > 0 {
+        if warning_count > 0 {
             self.ui.notify(format!(
-                "Vault unlocked. Isolated {isolated} corrupt contact(s). Review in Settings."
-            ));
-        } else if warning_count > 0 {
-            self.ui.notify(format!(
-                "Vault unlocked. Ignored {warning_count} corrupt duplicate contact record(s)."
+                "Vault unlocked. Skipped {warning_count} corrupt contact record(s)."
             ));
         }
+        scopeguard::ScopeGuard::into_inner(root);
         Ok(())
     }
 
@@ -1574,7 +1474,6 @@ impl Engine<Vault> {
         }
         self.ui.me.set(None);
         self.ui.contacts.set(vec![]);
-        self.ui.isolated_contacts.set(vec![]);
         self.ui.uploads.set(vec![]);
         self.ui.held.set(HashSet::new());
         self.ui.dialog.set(None);
@@ -1598,9 +1497,8 @@ impl Engine<Vault> {
         }
         let can_sign_in_here = same_server(&inner.server, &origin());
         self.startup.set_can_sign_in_here(can_sign_in_here);
-        self.ui.me.set(Some(inner.me()));
+        self.refresh_me(&inner);
         self.refresh_contacts(&inner);
-        self.ui.isolated_contacts.set(inner.isolated_views());
         if !self.is_live(vgen) {
             return false;
         }
@@ -1682,11 +1580,11 @@ impl Engine<Vault> {
 impl<V: VaultStore> Engine<V> {
     /// Save `content` for `peer`, then push it, encrypted as its turn comes. What the user sends
     /// goes through [`Engine::queue`], to go in order.
-    async fn send(&self, peer: PublicKey, content: Kind) -> Result<(), String> {
+    async fn send(&self, peer: AccountId, content: Kind) -> Result<(), String> {
         self.send_returning_index(peer, content).await.map(drop)
     }
 
-    async fn send_returning_index(&self, peer: PublicKey, content: Kind) -> Result<u64, String> {
+    async fn send_returning_index(&self, peer: AccountId, content: Kind) -> Result<u64, String> {
         let vgen = self.vault_gen();
         let index = {
             let mut guard = self.lock_inner().await;
@@ -1740,7 +1638,7 @@ impl<V: VaultStore> Engine<V> {
 
     /// Whether `peer` is currently displayed on screen with its history loaded and no conflicting
     /// queued navigation.
-    pub fn is_settled_on(&self, peer: PublicKey) -> bool {
+    pub fn is_settled_on(&self, peer: AccountId) -> bool {
         self.open_chat
             .is_settled_on(self.ui.open.get_untracked(), peer)
     }
@@ -1755,7 +1653,7 @@ impl<V: VaultStore> Engine<V> {
     /// Replace the displayed message list for `peer`, reusing existing per-row reactive signals
     /// when refreshing the same chat (so `<For>` children stay wired to live signals) and
     /// disposing removed/old signals cleanly.
-    fn set_displayed_messages(&self, peer: PublicKey, views: Vec<MessageView>, open_peer: bool) {
+    fn set_displayed_messages(&self, peer: AccountId, views: Vec<MessageView>, open_peer: bool) {
         if self.shutting_down.get() || crate::glue::lock_released() {
             return;
         }
@@ -1770,13 +1668,13 @@ impl<V: VaultStore> Engine<V> {
         self.open_chat.close(&self.ui);
     }
 
-    fn is_history_loaded_for(&self, peer: PublicKey) -> bool {
+    fn is_history_loaded_for(&self, peer: AccountId) -> bool {
         self.open_chat.is_history_loaded_for(peer)
     }
 
     /// Record entries just appended to `ui.messages` for `peer` so later visibility return
     /// (`mark_read`) or quarantine clearance reconciles them idempotently by history index.
-    fn record_displayed_entries(&self, peer: &PublicKey, entries: &[DisplayedEntry]) {
+    fn record_displayed_entries(&self, peer: &AccountId, entries: &[DisplayedEntry]) {
         self.open_chat.record_displayed_entries(peer, entries);
     }
 
@@ -1785,18 +1683,13 @@ impl<V: VaultStore> Engine<V> {
     async fn acknowledge_appended_displayed(
         &self,
         inner: &mut Inner<impl VaultStore>,
-        peer: &PublicKey,
+        peer: &AccountId,
         entries: &[DisplayedEntry],
     ) {
         if self.ui.open.get_untracked() != Some(*peer) || entries.is_empty() {
             return;
         }
-        let can_ack_now = is_page_visible()
-            && inner
-                .contacts
-                .iter()
-                .find(|c| c.peer == *peer)
-                .is_some_and(|c| !c.state.quarantined);
+        let can_ack_now = is_page_visible() && inner.contacts.iter().any(|c| c.peer == *peer);
         if can_ack_now {
             if inner
                 .contact(peer)
@@ -1815,7 +1708,7 @@ impl<V: VaultStore> Engine<V> {
     fn acknowledge_displayed_window(
         &self,
         inner: &mut Inner<impl VaultStore>,
-        peer: &PublicKey,
+        peer: &AccountId,
     ) -> bool {
         if self.ui.open.get_untracked() != Some(*peer) || !is_page_visible() {
             return false;
@@ -1823,9 +1716,6 @@ impl<V: VaultStore> Engine<V> {
         let Some(contact) = inner.contact(peer) else {
             return false;
         };
-        if contact.state.quarantined {
-            return false;
-        }
         let Some(entries) = self.open_chat.take_pending_entries(peer) else {
             return false;
         };
@@ -1833,7 +1723,7 @@ impl<V: VaultStore> Engine<V> {
     }
 
     /// Show the chat with `peer`, or the chat list.
-    pub async fn open(&self, peer: Option<PublicKey>) -> OpenOutcome {
+    pub async fn open(&self, peer: Option<AccountId>) -> OpenOutcome {
         let Some(peer) = peer else {
             self.close_chat();
             return OpenOutcome::Opened;
@@ -1857,8 +1747,8 @@ impl<V: VaultStore> Engine<V> {
         let Some(inner) = guard.as_mut() else {
             return OpenOutcome::Ignored;
         };
-        // Self-peer guard: never open a chat with one's own identity key.
-        if peer == inner.client.identity_key() {
+        // Self-peer guard: never open a chat with one's own account ID.
+        if peer == inner.client.account_id() {
             return OpenOutcome::Ignored;
         }
         let loaded = match self.load_history(inner, &peer).await {
@@ -1948,7 +1838,7 @@ impl<V: VaultStore> Engine<V> {
     async fn load_history_window(
         &self,
         inner: &mut Inner<V>,
-        peer: &PublicKey,
+        peer: &AccountId,
         before: u64,
         limit: u64,
     ) -> LoadedHistory {
@@ -1992,7 +1882,7 @@ impl<V: VaultStore> Engine<V> {
                     });
                     messages.push(contact.message_at(index, entry, server_now));
                 }
-                order(&mut messages, &inner.client.identity_key(), peer);
+                order(&mut messages, &inner.client.account_id(), peer);
                 LoadedHistory::Loaded(LoadedHistoryPage {
                     messages,
                     loaded_start,
@@ -2005,7 +1895,7 @@ impl<V: VaultStore> Engine<V> {
 
     /// Load the last [`HISTORY_SHOWN`] entries of the history of the chat with `peer`, ordered for
     /// display, without touching `ui.messages`.
-    async fn load_history(&self, inner: &mut Inner<V>, peer: &PublicKey) -> LoadedHistory {
+    async fn load_history(&self, inner: &mut Inner<V>, peer: &AccountId) -> LoadedHistory {
         let Some(history_len) = inner
             .contacts
             .iter()
@@ -2022,7 +1912,7 @@ impl<V: VaultStore> Engine<V> {
     /// completes, preserving any earlier pages the user already loaded (`loaded_start`) instead of
     /// collapsing back to the tail [`HISTORY_SHOWN`] window. Returns `true` only when history
     /// loaded successfully and was applied to the still-open chat.
-    async fn show_history(&self, inner: &mut Inner<V>, peer: &PublicKey) -> bool {
+    async fn show_history(&self, inner: &mut Inner<V>, peer: &AccountId) -> bool {
         let Some(history_len) = inner
             .contacts
             .iter()
@@ -2066,7 +1956,7 @@ impl<V: VaultStore> Engine<V> {
     /// Load the preceding page of up to [`HISTORY_SHOWN`] older messages for the currently open
     /// chat so unread messages before the tail page are reachable and acknowledged once displayed.
     /// Returns `Ok(true)` when at least one older row was prepended to `ui.messages`.
-    pub async fn load_earlier(&self, peer: PublicKey) -> Result<bool, String> {
+    pub async fn load_earlier(&self, peer: AccountId) -> Result<bool, String> {
         let vgen = self.vault_gen();
         let mut guard = self.lock_inner().await;
         if !self.is_live(vgen) || self.ui.open.get_untracked() != Some(peer) {
@@ -2097,7 +1987,7 @@ impl<V: VaultStore> Engine<V> {
             return Ok(false);
         }
         let has_older = page.loaded_start > 0;
-        let me = inner.client.identity_key();
+        let me = inner.client.account_id();
         let added_rows = self.open_chat.register_earlier_rows(peer, page.messages);
         let prepended = !added_rows.is_empty();
         if prepended {
@@ -2136,7 +2026,7 @@ impl<V: VaultStore> Engine<V> {
     async fn reconcile_open_chat_read(
         &self,
         inner: &mut Inner<V>,
-        peer: &PublicKey,
+        peer: &AccountId,
         force_reload: bool,
     ) -> bool {
         let vgen = self.vault_gen();
@@ -2181,7 +2071,7 @@ impl<V: VaultStore> Engine<V> {
     /// the chat open: if full history is not yet displayed (e.g. after a history-load failure or
     /// pending `saved_late` / staged `unsaved` entries), reload history first and acknowledge only
     /// what is actually displayed.
-    pub async fn mark_read(&self, peer: PublicKey) {
+    pub async fn mark_read(&self, peer: AccountId) {
         let vgen = self.vault_gen();
         let mut guard = self.lock_inner().await;
         // Re-check after acquiring the mutex: `close_chat` or `pagehide` can clear `ui.open` (or
@@ -2209,7 +2099,8 @@ impl<V: VaultStore> Engine<V> {
     /// Accept the request of `peer` (host tests only; production callers must pin
     /// `conversation_gen` via [`Self::accept_for_gen`]).
     #[cfg(all(test, not(target_arch = "wasm32")))]
-    pub async fn accept(&self, peer: PublicKey, name: String) -> Result<(), String> {
+    #[allow(dead_code)]
+    pub async fn accept(&self, peer: AccountId, name: String) -> Result<(), String> {
         self.accept_inner(peer, name, None).await
     }
 
@@ -2218,7 +2109,7 @@ impl<V: VaultStore> Engine<V> {
     /// the peer immediately, pinned to `expected_conversation_gen`.
     pub async fn accept_for_gen(
         &self,
-        peer: PublicKey,
+        peer: AccountId,
         name: String,
         expected_conversation_gen: u64,
     ) -> Result<(), String> {
@@ -2228,7 +2119,7 @@ impl<V: VaultStore> Engine<V> {
 
     async fn accept_inner(
         &self,
-        peer: PublicKey,
+        peer: AccountId,
         name: String,
         expected_gen: Option<u64>,
     ) -> Result<(), String> {
@@ -2250,8 +2141,6 @@ impl<V: VaultStore> Engine<V> {
             let inner = guard.as_mut().ok_or("locked")?;
             inner
                 .with_contact_tx(&peer, async |inner| {
-                    let strict_pq = inner.client.pq_config().strict_pq;
-                    let local_pq_enabled = inner.local_pq_enabled();
                     let (token_hash, earlier_tokens) = {
                         let contact = inner
                             .contact(&peer)
@@ -2259,52 +2148,12 @@ impl<V: VaultStore> Engine<V> {
                         if expected_gen.is_some_and(|want| contact.state.conversation_gen != want) {
                             return Err("chat changed; please retry.".to_string());
                         }
-                        // R11-P1-2 + R12-P1-1 + R12-P1-3 + R17-P1-3: Do not silently accept an
-                        // unquarantined classical request (active OR archived in `others`) when
-                        // local policy blocks classical sessions (`strict_pq`, hard PQ pin or
-                        // downgrade, or ordinary local PQ without an explicit classical exception).
-                        if contact.state.request && contact.is_classical_session() {
-                            if strict_pq {
-                                return Err(
-                                    "Require post-quantum (strict mode) is enabled; upgrade to PQ before accepting this classical request."
-                                        .to_string(),
-                                );
-                            }
-                            let peer_pq = contact.session.peer_pq_state();
-                            if local_pq_enabled && classical_policy_blocked(false, true, peer_pq) {
-                                if classical_hard_blocked_by_pin_or_downgrade(peer_pq) {
-                                    return Err(
-                                        "Peer is post-quantum pinned; upgrade to post-quantum encryption before accepting this classical request."
-                                            .to_string(),
-                                    );
-                                }
-                                return Err(
-                                    "Post-quantum encryption is enabled; upgrade to PQ or allow classical encryption before accepting this classical request."
-                                        .to_string(),
-                                );
-                            }
-                        }
-                        // R13-P1-1 + R14-P1-1: If accepting a PQ request (or under `strict_pq` /
-                        // local PQ without a classical exception), drop any archived unapproved
-                        // classical sessions from `others` BEFORE collecting write-token hashes.
-                        let active_is_pq = contact.session.security().is_some_and(|s| s.is_pq);
-                        let allow_earlier_classical = allow_earlier_classical_sessions(
-                            strict_pq,
-                            local_pq_enabled,
-                            active_is_pq,
-                            contact.session.peer_pq_state(),
-                            false,
-                            false,
-                        );
-                        if !allow_earlier_classical {
-                            contact.session.prune_classical_earlier();
-                        }
                         contact.accept_request(&name)?;
                         contact.state.events.get_or_insert_default().accepted = true;
                         let active = contact.session.active_inbound_token_hash();
-                        let earlier: Vec<[u8; 32]> = contact
+                        let earlier: Vec<[u8; 64]> = contact
                             .session
-                            .earlier_inbound_token_hashes_for_policy(allow_earlier_classical)
+                            .earlier_inbound_token_hashes()
                             .filter(|h| Some(*h) != active)
                             .collect();
                         (active, earlier)
@@ -2329,28 +2178,9 @@ impl<V: VaultStore> Engine<V> {
         if !self.is_live(vgen) {
             return Err("locked".into());
         }
-        let (replay_upgrades, replay_grants) = {
-            let mut guard = self.lock_inner().await;
-            if !self.is_live(vgen) {
-                return Err("locked".into());
-            }
-            let mut upgrades = std::collections::BTreeMap::new();
-            let mut grants = std::collections::BTreeSet::new();
-            if let Some(inner) = guard.as_mut() {
-                if let Ok((_, up, gp)) = self
-                    .replay_deferred_envelopes(inner, Some(&peer), None, None)
-                    .await
-                {
-                    upgrades = up;
-                    grants = gp;
-                }
-                if !self.is_live(vgen) {
-                    return Err("locked".into());
-                }
-                self.refresh_contacts(inner);
-            }
-            (upgrades, grants)
-        };
+        let replay_grants = self
+            .replay_deferred_envelopes_for_peer(vgen, Some(&peer))
+            .await;
         for gp in replay_grants {
             if !self.is_live(vgen) {
                 return Err("locked".into());
@@ -2358,12 +2188,6 @@ impl<V: VaultStore> Engine<V> {
             let _ = self.flush_pending_grants_for_peer(&gp).await;
         }
         drop(peer_guard);
-        for (up_peer, conv_gen) in replay_upgrades {
-            if !self.is_live(vgen) {
-                return Err("locked".into());
-            }
-            let _ = self.upgrade_to_pq_auto(up_peer, conv_gen).await;
-        }
         if !self.is_live(vgen) {
             return Err("locked".into());
         }
@@ -2388,7 +2212,7 @@ impl<V: VaultStore> Engine<V> {
 
     pub async fn rename_for_gen(
         &self,
-        peer: PublicKey,
+        peer: AccountId,
         name: String,
         expected_conversation_gen: u64,
     ) -> Result<(), String> {
@@ -2400,7 +2224,7 @@ impl<V: VaultStore> Engine<V> {
 
     async fn change_contact_checked(
         &self,
-        peer: PublicKey,
+        peer: AccountId,
         expected_gen: Option<u64>,
         change: impl FnOnce(&mut Contact),
     ) -> Result<(), String> {
@@ -2430,7 +2254,7 @@ impl<V: VaultStore> Engine<V> {
     }
 
     /// Purge in-flight queued sends and viewer attachment opening state for a deleted `peer`.
-    pub(super) fn purge_peer_transient_state(&self, peer: &PublicKey) {
+    pub(super) fn purge_peer_transient_state(&self, peer: &AccountId) {
         self.queue.purge_peer_sending(peer);
         if self
             .ui
@@ -2444,25 +2268,21 @@ impl<V: VaultStore> Engine<V> {
     /// Delete the chat with `peer` (host tests only; production UI callers must pin
     /// `conversation_gen` via [`Self::delete_for_gen`]).
     #[cfg(all(test, not(target_arch = "wasm32")))]
-    pub async fn delete(&self, peer: PublicKey) -> Result<(), String> {
-        Box::pin(self.delete_inner(peer, false, None)).await
+    #[allow(dead_code)]
+    pub async fn delete(&self, peer: AccountId) -> Result<(), String> {
+        Box::pin(self.delete_inner(peer, None)).await
     }
 
     /// Delete the chat with `peer` and its history, pinned to `expected_conversation_gen`.
     pub async fn delete_for_gen(
         &self,
-        peer: PublicKey,
+        peer: AccountId,
         expected_conversation_gen: u64,
     ) -> Result<(), String> {
-        Box::pin(self.delete_inner(peer, false, Some(expected_conversation_gen))).await
+        Box::pin(self.delete_inner(peer, Some(expected_conversation_gen))).await
     }
 
-    async fn delete_inner(
-        &self,
-        peer: PublicKey,
-        require_isolated: bool,
-        expected_gen: Option<u64>,
-    ) -> Result<(), String> {
+    async fn delete_inner(&self, peer: AccountId, expected_gen: Option<u64>) -> Result<(), String> {
         let vgen = self.vault_gen();
         if !crate::glue::owns_lock() || !self.is_live(vgen) {
             return Err("page is closing; tab lock released".into());
@@ -2474,9 +2294,6 @@ impl<V: VaultStore> Engine<V> {
                     return Err("locked".into());
                 }
                 let inner = guard.as_mut().ok_or("locked")?;
-                if require_isolated && !inner.is_isolated_peer(&peer) {
-                    return Err("That contact is no longer isolated.".to_string());
-                }
                 if let Some(want_gen) = expected_gen {
                     let current_gen = inner
                         .contacts
@@ -2508,39 +2325,13 @@ impl<V: VaultStore> Engine<V> {
                             c.state.deleted_attachments.clone(),
                         )
                     })
-                    .or_else(|| {
-                        inner
-                            .isolated_contacts
-                            .iter()
-                            .find(|iso| iso.peer.as_slice() == peer.as_slice())
-                            .map(|iso| {
-                                (
-                                    Some(iso.conversation_gen),
-                                    iso.outbox.clone(),
-                                    iso.deleted_attachments.clone(),
-                                )
-                            })
-                    })
                     .unwrap_or((None, Vec::new(), Vec::new()));
 
-                let strict_pq_del = inner.client.pq_config().strict_pq;
-                let local_pq_del = inner.local_pq_enabled();
                 let mut farewell = vec![];
                 if let Some(contact) = inner.contact(&peer)
                     && !contact.state.request
-                    && !contact.state.quarantined
                 {
-                    let mut mode = contact.farewell_mode();
-                    if mode == FarewellMode::Normal
-                        && contact.is_classical_session()
-                        && classical_policy_blocked(
-                            strict_pq_del,
-                            local_pq_del,
-                            contact.session.peer_pq_state(),
-                        )
-                    {
-                        mode = FarewellMode::WithoutInitial;
-                    }
+                    let mode = contact.farewell_mode();
                     if mode != FarewellMode::Normal {
                         farewell.extend(contact.state.fallback_farewells.clone());
                     }
@@ -2610,10 +2401,11 @@ impl<V: VaultStore> Engine<V> {
                     return Err("locked".into());
                 }
 
-                state.contacts.retain(|contact| contact.peer != peer);
+                state
+                    .contacts
+                    .retain(|contact| contact.peer.as_slice() != peer.as_bytes());
                 state.farewells.extend(farewell);
                 let deferred = inner.deferred_record_without_peer(&peer);
-                let was_isolated = inner.is_isolated_peer(&peer);
                 if let Err(e) = inner.forget_peer(&peer, state, deferred).await {
                     if let Some(snapshot) = snapshot {
                         inner.roll_back(&peer, snapshot)?;
@@ -2647,42 +2439,11 @@ impl<V: VaultStore> Engine<V> {
                 self.wake();
                 self.open_chat.on_peer_deleted(peer, &self.ui);
                 self.refresh_contacts(inner);
-                self.ui.isolated_contacts.set(inner.isolated_views());
-                if was_isolated {
-                    self.ui.log(format!(
-                        "deleted isolated corrupt contact record for {}",
-                        short(&peer)
-                    ));
-                }
                 !inner.state.pending_attachment_deletes.is_empty()
             };
         if has_pending_deletes && self.is_live(vgen) {
             self.kick_pending_deletes(true).await;
         }
-        Ok(())
-    }
-
-    /// Permanently delete an isolated corrupt contact record (and any local history/outbox under
-    /// that peer key) after explicit user confirmation. Refuses to delete an active healthy chat.
-    pub async fn delete_isolated(&self, raw_peer: Vec<u8>) -> Result<(), String> {
-        if let Ok(peer) = PublicKey::try_from(raw_peer.as_slice()) {
-            return Box::pin(self.delete_inner(peer, true, None)).await;
-        }
-        let vgen = self.vault_gen();
-        let mut guard = self.lock_inner().await;
-        if !self.is_live(vgen) {
-            return Err("locked".into());
-        }
-        let inner = guard.as_mut().ok_or("locked")?;
-        if !inner.delete_isolated_raw(&raw_peer).await? {
-            return Err("That isolated contact record was already removed.".to_string());
-        }
-        if !self.is_live(vgen) {
-            return Err("locked".into());
-        }
-        self.ui.isolated_contacts.set(inner.isolated_views());
-        self.ui
-            .log("deleted isolated contact record with a malformed identity key");
         Ok(())
     }
 
@@ -2703,23 +2464,23 @@ impl<V: VaultStore> Engine<V> {
         if !self.is_live(vgen) {
             return Err("locked".into());
         }
-        self.ui.me.set(Some(inner.me()));
+        self.refresh_me(inner);
         Ok(())
     }
 }
 
 /// All vault persistence operations used by [`Engine`] and [`Inner`], using typed
-/// `(PublicKey, u64, ...)` record keys so underlying storage schemes (v2 string keys, v3 opaque
+/// `(AccountId, u64, ...)` record keys so underlying storage schemes (v2 string keys, v3 opaque
 /// HMAC keys, or native `MemoryVault`) require zero engine signature changes.
 pub(crate) trait VaultStore: 'static {
     async fn entry(
         &self,
-        peer: &PublicKey,
+        peer: &AccountId,
         index: u64,
     ) -> crate::vault::Result<Option<HistoryEntry>>;
     async fn content(
         &self,
-        peer: &PublicKey,
+        peer: &AccountId,
         index: u64,
         entry: &HistoryEntry,
     ) -> crate::vault::Result<Option<Kind>>;
@@ -2727,35 +2488,35 @@ pub(crate) trait VaultStore: 'static {
         &self,
         state: &AppState,
         deferred: &DeferredRecord,
-        entries: impl IntoIterator<Item = &'a (PublicKey, u64, HistoryEntry)>,
-        outgoing: impl IntoIterator<Item = &'a (PublicKey, u64, Option<OutgoingRecord>)>,
+        entries: impl IntoIterator<Item = &'a (AccountId, u64, HistoryEntry)>,
+        outgoing: impl IntoIterator<Item = &'a (AccountId, u64, Option<OutgoingRecord>)>,
     ) -> crate::vault::Result<()>;
     async fn history(
         &self,
-        peer: &PublicKey,
+        peer: &AccountId,
         history_len: u64,
         limit: u64,
     ) -> crate::vault::Result<Vec<(u64, HistoryEntry)>>;
-    async fn file(&self, peer: &PublicKey, index: u64) -> crate::vault::Result<Vec<u8>>;
-    async fn outgoing(&self, peer: &PublicKey, index: u64) -> crate::vault::Result<OutgoingRecord>;
+    async fn file(&self, peer: &AccountId, index: u64) -> crate::vault::Result<Vec<u8>>;
+    async fn outgoing(&self, peer: &AccountId, index: u64) -> crate::vault::Result<OutgoingRecord>;
     async fn put_chunk(
         &self,
-        peer: &PublicKey,
+        peer: &AccountId,
         id: &[u8],
         index: u32,
         chunk: &[u8],
     ) -> crate::vault::Result<()>;
     async fn chunk(
         &self,
-        peer: &PublicKey,
+        peer: &AccountId,
         id: &[u8],
         index: u32,
     ) -> crate::vault::Result<Option<Vec<u8>>>;
-    async fn chunks_kept(&self, peer: &PublicKey, id: &[u8]) -> crate::vault::Result<u32>;
+    async fn chunks_kept(&self, peer: &AccountId, id: &[u8]) -> crate::vault::Result<u32>;
     fn has_kept_chunks_for_id(&self, id: &[u8; 16]) -> bool;
     async fn save_upload(
         &self,
-        peer: &PublicKey,
+        peer: &AccountId,
         upload: &PendingUpload,
     ) -> crate::vault::Result<()>;
     async fn commit_upload_tx<'a>(
@@ -2763,24 +2524,24 @@ pub(crate) trait VaultStore: 'static {
         state: &AppState,
         deferred: &DeferredRecord,
         upload: UploadMutation<'_>,
-        entries: impl IntoIterator<Item = &'a (PublicKey, u64, HistoryEntry)>,
-        outgoing: impl IntoIterator<Item = &'a (PublicKey, u64, Option<OutgoingRecord>)>,
+        entries: impl IntoIterator<Item = &'a (AccountId, u64, HistoryEntry)>,
+        outgoing: impl IntoIterator<Item = &'a (AccountId, u64, Option<OutgoingRecord>)>,
     ) -> crate::vault::Result<()>;
-    async fn forget_upload(&self, peer: &PublicKey, id: &[u8]) -> crate::vault::Result<()>;
+    async fn forget_upload(&self, peer: &AccountId, id: &[u8]) -> crate::vault::Result<()>;
     async fn upload(
         &self,
-        peer: &PublicKey,
+        peer: &AccountId,
         id: &[u8],
     ) -> crate::vault::Result<Option<PendingUpload>>;
     async fn uploads(
         &self,
-        peer: Option<&PublicKey>,
-    ) -> crate::vault::Result<Vec<(PublicKey, PendingUpload)>>;
+        peer: Option<&AccountId>,
+    ) -> crate::vault::Result<Vec<(AccountId, PendingUpload)>>;
     fn tracked_upload_checkpoints(
         &self,
-        peer: Option<&PublicKey>,
+        peer: Option<&AccountId>,
     ) -> Vec<crate::vault::UploadCheckpoint>;
-    fn history_upper_bound(&self, peer: &PublicKey) -> Option<u64> {
+    fn history_upper_bound(&self, peer: &AccountId) -> Option<u64> {
         let _ = peer;
         None
     }
@@ -2788,23 +2549,23 @@ pub(crate) trait VaultStore: 'static {
         &self,
         state: &AppState,
         deferred: &DeferredRecord,
-        peer: &PublicKey,
-        entries: impl IntoIterator<Item = &'a (PublicKey, u64, HistoryEntry)>,
-        outgoing: impl IntoIterator<Item = &'a (PublicKey, u64, Option<OutgoingRecord>)>,
+        peer: &AccountId,
+        entries: impl IntoIterator<Item = &'a (AccountId, u64, HistoryEntry)>,
+        outgoing: impl IntoIterator<Item = &'a (AccountId, u64, Option<OutgoingRecord>)>,
     ) -> crate::vault::Result<()>;
 }
 
 impl VaultStore for Vault {
     async fn entry(
         &self,
-        peer: &PublicKey,
+        peer: &AccountId,
         index: u64,
     ) -> crate::vault::Result<Option<HistoryEntry>> {
         Vault::entry(self, peer, index).await
     }
     async fn content(
         &self,
-        peer: &PublicKey,
+        peer: &AccountId,
         index: u64,
         entry: &HistoryEntry,
     ) -> crate::vault::Result<Option<Kind>> {
@@ -2814,28 +2575,28 @@ impl VaultStore for Vault {
         &self,
         state: &AppState,
         deferred: &DeferredRecord,
-        entries: impl IntoIterator<Item = &'a (PublicKey, u64, HistoryEntry)>,
-        outgoing: impl IntoIterator<Item = &'a (PublicKey, u64, Option<OutgoingRecord>)>,
+        entries: impl IntoIterator<Item = &'a (AccountId, u64, HistoryEntry)>,
+        outgoing: impl IntoIterator<Item = &'a (AccountId, u64, Option<OutgoingRecord>)>,
     ) -> crate::vault::Result<()> {
         Vault::save(self, state, deferred, entries, outgoing).await
     }
     async fn history(
         &self,
-        peer: &PublicKey,
+        peer: &AccountId,
         history_len: u64,
         limit: u64,
     ) -> crate::vault::Result<Vec<(u64, HistoryEntry)>> {
         Vault::history(self, peer, history_len, limit).await
     }
-    async fn file(&self, peer: &PublicKey, index: u64) -> crate::vault::Result<Vec<u8>> {
+    async fn file(&self, peer: &AccountId, index: u64) -> crate::vault::Result<Vec<u8>> {
         Vault::file(self, peer, index).await
     }
-    async fn outgoing(&self, peer: &PublicKey, index: u64) -> crate::vault::Result<OutgoingRecord> {
+    async fn outgoing(&self, peer: &AccountId, index: u64) -> crate::vault::Result<OutgoingRecord> {
         Vault::outgoing(self, peer, index).await
     }
     async fn put_chunk(
         &self,
-        peer: &PublicKey,
+        peer: &AccountId,
         id: &[u8],
         index: u32,
         chunk: &[u8],
@@ -2844,13 +2605,13 @@ impl VaultStore for Vault {
     }
     async fn chunk(
         &self,
-        peer: &PublicKey,
+        peer: &AccountId,
         id: &[u8],
         index: u32,
     ) -> crate::vault::Result<Option<Vec<u8>>> {
         Vault::chunk(self, peer, id, index).await
     }
-    async fn chunks_kept(&self, peer: &PublicKey, id: &[u8]) -> crate::vault::Result<u32> {
+    async fn chunks_kept(&self, peer: &AccountId, id: &[u8]) -> crate::vault::Result<u32> {
         Vault::chunks_kept(self, peer, id).await
     }
     fn has_kept_chunks_for_id(&self, id: &[u8; 16]) -> bool {
@@ -2858,7 +2619,7 @@ impl VaultStore for Vault {
     }
     async fn save_upload(
         &self,
-        peer: &PublicKey,
+        peer: &AccountId,
         upload: &PendingUpload,
     ) -> crate::vault::Result<()> {
         Vault::save_upload(self, peer, upload).await
@@ -2868,43 +2629,43 @@ impl VaultStore for Vault {
         state: &AppState,
         deferred: &DeferredRecord,
         upload: UploadMutation<'_>,
-        entries: impl IntoIterator<Item = &'a (PublicKey, u64, HistoryEntry)>,
-        outgoing: impl IntoIterator<Item = &'a (PublicKey, u64, Option<OutgoingRecord>)>,
+        entries: impl IntoIterator<Item = &'a (AccountId, u64, HistoryEntry)>,
+        outgoing: impl IntoIterator<Item = &'a (AccountId, u64, Option<OutgoingRecord>)>,
     ) -> crate::vault::Result<()> {
         Vault::commit_upload_tx(self, state, deferred, upload, entries, outgoing).await
     }
-    async fn forget_upload(&self, peer: &PublicKey, id: &[u8]) -> crate::vault::Result<()> {
+    async fn forget_upload(&self, peer: &AccountId, id: &[u8]) -> crate::vault::Result<()> {
         Vault::forget_upload(self, peer, id).await
     }
     async fn upload(
         &self,
-        peer: &PublicKey,
+        peer: &AccountId,
         id: &[u8],
     ) -> crate::vault::Result<Option<PendingUpload>> {
         Vault::upload(self, peer, id).await
     }
     async fn uploads(
         &self,
-        peer: Option<&PublicKey>,
-    ) -> crate::vault::Result<Vec<(PublicKey, PendingUpload)>> {
+        peer: Option<&AccountId>,
+    ) -> crate::vault::Result<Vec<(AccountId, PendingUpload)>> {
         Vault::uploads(self, peer).await
     }
     fn tracked_upload_checkpoints(
         &self,
-        peer: Option<&PublicKey>,
+        peer: Option<&AccountId>,
     ) -> Vec<crate::vault::UploadCheckpoint> {
         Vault::tracked_upload_checkpoints(self, peer)
     }
-    fn history_upper_bound(&self, peer: &PublicKey) -> Option<u64> {
+    fn history_upper_bound(&self, peer: &AccountId) -> Option<u64> {
         Some(Vault::history_upper_bound(self, peer))
     }
     async fn forget<'a>(
         &self,
         state: &AppState,
         deferred: &DeferredRecord,
-        peer: &PublicKey,
-        entries: impl IntoIterator<Item = &'a (PublicKey, u64, HistoryEntry)>,
-        outgoing: impl IntoIterator<Item = &'a (PublicKey, u64, Option<OutgoingRecord>)>,
+        peer: &AccountId,
+        entries: impl IntoIterator<Item = &'a (AccountId, u64, HistoryEntry)>,
+        outgoing: impl IntoIterator<Item = &'a (AccountId, u64, Option<OutgoingRecord>)>,
     ) -> crate::vault::Result<()> {
         Vault::forget(self, state, deferred, peer, entries, outgoing).await
     }
@@ -2916,8 +2677,8 @@ impl<V: VaultStore> Inner<V> {
     pub(super) async fn commit_upload_tx(
         &mut self,
         upload: UploadMutation<'_>,
-        entries: &[(PublicKey, u64, HistoryEntry)],
-        outgoing: &[(PublicKey, u64, Option<OutgoingRecord>)],
+        entries: &[(AccountId, u64, HistoryEntry)],
+        outgoing: &[(AccountId, u64, Option<OutgoingRecord>)],
     ) -> crate::vault::Result<()> {
         let state = self.app_state();
         let deferred = self.deferred_record();
@@ -2947,19 +2708,14 @@ impl<V: VaultStore> Inner<V> {
     /// and update all in-memory peer/state tracking atomically on success.
     pub(super) async fn forget_peer(
         &mut self,
-        peer: &PublicKey,
-        mut state: AppState,
+        peer: &AccountId,
+        state: AppState,
         deferred: DeferredRecord,
     ) -> crate::vault::Result<()> {
         if !crate::glue::owns_lock() || crate::glue::lock_generation() != self.lock_generation {
             return Err(crate::vault::Error::Storage(
                 "page is closing; tab lock released".into(),
             ));
-        }
-        if let Some(rollback) = &mut state.pending_pq_rollback {
-            rollback
-                .contact_flags
-                .retain(|flag| flag.peer.as_slice() != peer.as_slice());
         }
         let unsaved = self
             .unsaved
@@ -2977,14 +2733,6 @@ impl<V: VaultStore> Inner<V> {
             .iter()
             .find(|c| c.peer == *peer)
             .map(|c| c.state.conversation_gen)
-            .into_iter()
-            .chain(
-                self.isolated_contacts
-                    .iter()
-                    .filter(|c| c.peer.as_slice() == peer.as_slice())
-                    .map(|c| c.conversation_gen),
-            )
-            .max()
             .unwrap_or(0);
         self.state.next_conversation_gen = self
             .state
@@ -2998,12 +2746,6 @@ impl<V: VaultStore> Inner<V> {
         self.state.pending_attachment_deletes = state.pending_attachment_deletes;
         self.in_flight_push.remove(peer);
         self.contacts.retain(|contact| contact.peer != *peer);
-        self.forget_isolated_peer(peer);
-        if let Some(rollback) = &mut self.state.pending_pq_rollback {
-            rollback
-                .contact_flags
-                .retain(|flag| flag.peer.as_slice() != peer.as_slice());
-        }
         self.deferred_initials = deferred.entries;
         self.carried_deferred_timestamps = deferred.carried_timestamps;
         self.deferred_envelopes = deferred.envelopes;
@@ -3023,7 +2765,7 @@ impl<V: VaultStore> Inner<V> {
     }
 
     /// Exclusive upper bound for history scans of `peer`.
-    pub(super) fn history_scan_bound(&self, peer: &PublicKey) -> u64 {
+    pub(super) fn history_scan_bound(&self, peer: &AccountId) -> u64 {
         if let Some(upper) = self.vault.history_upper_bound(peer) {
             return upper;
         }
@@ -3031,62 +2773,23 @@ impl<V: VaultStore> Inner<V> {
             .iter()
             .find(|contact| contact.peer == *peer)
             .map(|contact| contact.state.history_len)
-            .or_else(|| {
-                self.isolated_contacts
-                    .iter()
-                    .find(|contact| contact.peer.as_slice() == peer.as_slice())
-                    .map(|contact| contact.history_len)
-            })
             .unwrap_or(0)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn new(
-        vault: V,
+        vault: Rc<V>,
         server: String,
         audience: String,
         mut state: AppState,
         client: Client<Connect>,
         contacts: Vec<Contact>,
-        mut isolated_contacts: Vec<ContactState>,
         deferred: DeferredRecord,
     ) -> Self {
-        let active_peers: HashSet<_> = contacts.iter().map(|c| c.peer).collect();
-        isolated_contacts.retain(|c| {
-            PublicKey::try_from(c.peer.as_slice())
-                .map_or(true, |peer| !active_peers.contains(&peer))
-        });
-        let isolated_peers: HashSet<_> = isolated_contacts
-            .iter()
-            .filter_map(|c| PublicKey::try_from(c.peer.as_slice()).ok())
-            .collect();
-        let classical_fallback_probe_pending = state.classical_fallback_probe_pending;
-        let classical_fallback_probe_cooldown_until = state.classical_fallback_probe_cooldown_until;
-        let pq_fallback_probe_pending: std::collections::BTreeSet<session::PqSuite> = state
-            .pq_fallback_probe_pending
-            .iter()
-            .filter_map(|&s| u8::try_from(s).ok().and_then(session::PqSuite::from_u8))
-            .collect();
-        let pq_fallback_probe_cooldown_until: std::collections::BTreeMap<session::PqSuite, u64> =
-            state
-                .pq_fallback_probe_cooldowns
-                .iter()
-                .filter_map(|entry| {
-                    u8::try_from(entry.suite)
-                        .ok()
-                        .and_then(session::PqSuite::from_u8)
-                        .map(|suite| (suite, entry.until))
-                })
-                .collect();
-        if classical_fallback_probe_pending {
+        let opk_fallback_probe_pending = state.opk_fallback_probe_pending;
+        let opk_fallback_probe_cooldown_until = state.opk_fallback_probe_cooldown_until;
+        if opk_fallback_probe_pending {
             state.used_one_time_prekeys = state.used_one_time_prekeys.max(REFILL_USED);
-        }
-        if !pq_fallback_probe_pending.is_empty() {
-            state.used_pq_one_time_prekeys = state.used_pq_one_time_prekeys.max(REFILL_USED);
-        }
-        let mut used_pq_by_suite = std::collections::BTreeMap::new();
-        for &suite in &pq_fallback_probe_pending {
-            used_pq_by_suite.insert(suite, REFILL_USED);
         }
         Self {
             vault,
@@ -3099,25 +2802,12 @@ impl<V: VaultStore> Inner<V> {
             deferred_envelopes: deferred.envelopes,
             client,
             contacts,
-            isolated_contacts,
-            isolated_peers,
-            server_pq: ServerPqStatus::Unknown,
-            server_pq_epoch: 0,
-            last_server_classical_opks: None,
-            last_server_pq_opks_by_suite: None,
-            confirmed_relay_pq_suites: None,
-            deferred_refill_rejected_pq_suites: std::collections::BTreeSet::new(),
-            used_pq_by_suite,
-            relay_classical_opk_queue: None,
-            relay_claimed_classical_opks: HashSet::new(),
-            accepted_classical_since_baseline: HashSet::new(),
-            relay_pq_opk_queue_by_suite: None,
-            relay_claimed_pq_opks_by_suite: std::collections::BTreeMap::new(),
-            accepted_pq_since_baseline: std::collections::BTreeMap::new(),
-            classical_fallback_probe_pending,
-            classical_fallback_probe_cooldown_until,
-            pq_fallback_probe_pending,
-            pq_fallback_probe_cooldown_until,
+            last_server_opks: None,
+            relay_opk_queue: None,
+            relay_claimed_opks: HashSet::new(),
+            accepted_opks_since_baseline: HashSet::new(),
+            opk_fallback_probe_pending,
+            opk_fallback_probe_cooldown_until,
             unsaved_state: false,
             deferred_acks_after_save: vec![],
             contacts_dirty_late: false,
@@ -3129,27 +2819,15 @@ impl<V: VaultStore> Inner<V> {
         }
     }
 
-    /// Reconcile any `provisional` contacts left on disk after a reload/crash during `start_chat`
-    /// (both outbound Phase 2–3 `provisional && !request` and existing-request acceptance Phase A
-    /// `provisional && request`, `R10-P1-1`):
-    /// - Pure abandoned outbound starts (`!request`, `history_len <= 1`, `!is_known_by_peer()`,
-    ///   `!quarantined`) are rolled back cleanly (staging a `PendingRevoke`, restoring any
-    ///   `fallback_farewells`, and calling `forget_peer`; if storage fails transiently, they are
-    ///   neutralized into unaccepted requests so they never strand as bricked active chats).
-    /// - Crossed-start contacts and interrupted existing-request acceptances (`provisional &&
-    ///   request`) are preserved as explicit unaccepted requests (`request = true, provisional =
-    ///   false`) with `pending_register_grants` cleared and a `PendingRevoke` staged for any
-    ///   abandoned grant so the peer's message is not lost and approval requires explicit consent.
-    pub(super) async fn cleanup_abandoned_provisional_contacts(&mut self) -> Vec<PublicKey> {
-        let targets: Vec<(PublicKey, bool)> = self
+    /// Reconcile any `provisional` contacts left on disk after a reload/crash during `start_chat`.
+    pub(super) async fn cleanup_abandoned_provisional_contacts(&mut self) -> Vec<AccountId> {
+        let targets: Vec<(AccountId, bool)> = self
             .contacts
             .iter()
             .filter(|c| c.state.provisional)
             .map(|c| {
-                let pure_abandoned = !c.state.request
-                    && c.state.history_len <= 1
-                    && !c.session.is_known_by_peer()
-                    && !c.state.quarantined;
+                let pure_abandoned =
+                    !c.state.request && c.state.history_len <= 1 && !c.session.is_known_by_peer();
                 (c.peer, pure_abandoned)
             })
             .collect();
@@ -3169,7 +2847,7 @@ impl<V: VaultStore> Inner<V> {
                 let mut state = self.app_state();
                 state
                     .contacts
-                    .retain(|c| c.peer.as_slice() != peer.as_slice());
+                    .retain(|c| c.peer.as_slice() != peer.as_bytes());
                 if let Some((slot, min_ver)) = staged_revoke {
                     if let Some(existing) = state
                         .pending_revokes
@@ -3188,7 +2866,7 @@ impl<V: VaultStore> Inner<V> {
                     if !state
                         .farewells
                         .iter()
-                        .any(|existing| existing.push_v2 == farewell.push_v2)
+                        .any(|existing| existing.push_v3 == farewell.push_v3)
                     {
                         state.farewells.push(farewell.clone());
                     }
@@ -3229,7 +2907,7 @@ impl<V: VaultStore> Inner<V> {
                         .state
                         .farewells
                         .iter()
-                        .any(|existing| existing.push_v2 == farewell.push_v2)
+                        .any(|existing| existing.push_v3 == farewell.push_v3)
                     {
                         self.state.farewells.push(farewell.clone());
                     }
@@ -3237,11 +2915,6 @@ impl<V: VaultStore> Inner<V> {
                 self.unsaved_state = true;
                 cleaned.push(peer);
             } else {
-                // Crossed-start inbound message or quarantined request arrived before the crash:
-                // convert to an explicit unaccepted request while revoking any abandoned outbound
-                // grant AND discarding our never-transmitted outbound session if it is still
-                // `active` (`!is_known_by_peer()`) so later acceptance or classical approval never
-                // wedges on the dead outbound session.
                 if let Some(contact) = self.contact(&peer) {
                     if !contact.session.is_known_by_peer() {
                         contact.session.discard_active();
@@ -3277,23 +2950,12 @@ impl<V: VaultStore> Inner<V> {
         cleaned
     }
 
-    pub(super) fn bump_server_pq_epoch(&mut self) -> u64 {
-        self.server_pq_epoch = self.server_pq_epoch.wrapping_add(1).max(1);
-        self.server_pq_epoch
-    }
-
-    pub(super) fn set_server_pq(&mut self, status: ServerPqStatus) {
-        self.server_pq = status;
-        self.bump_server_pq_epoch();
-    }
-
     /// Allocate the next vault-wide monotonic conversation generation for a newly created contact.
     pub(super) fn allocate_conversation_gen(&mut self) -> u64 {
         let max_existing = self
             .contacts
             .iter()
             .map(|c| c.state.conversation_gen)
-            .chain(self.isolated_contacts.iter().map(|c| c.conversation_gen))
             .max()
             .unwrap_or(0);
         let conv_gen = self
@@ -3306,9 +2968,9 @@ impl<V: VaultStore> Inner<V> {
     }
 
     /// Whether relay attachment ID `relay_id` collides with ANY existing upload, pending delete,
-    /// kept chunk, live/isolated outbox, deleted tombstone, unsaved buffer, or persisted history
-    /// record across the entire vault. Rejects collisions upfront before persistence without ever
-    /// cancelling the colliding ID on the relay.
+    /// kept chunk, outbox, deleted tombstone, unsaved buffer, or persisted history record across
+    /// the entire vault. Rejects collisions upfront before persistence without ever cancelling
+    /// the colliding ID on the relay.
     pub(super) async fn has_relay_upload_id_collision(
         &mut self,
         relay_id: &[u8; 16],
@@ -3338,17 +3000,6 @@ impl<V: VaultStore> Inner<V> {
         }) {
             return Ok(true);
         }
-        if self.isolated_contacts.iter().any(|iso| {
-            iso.deleted_attachments
-                .iter()
-                .any(|d| d.id.as_slice() == relay_id.as_slice())
-                || iso
-                    .outbox
-                    .iter()
-                    .any(|o| o.attachment_id.as_slice() == relay_id.as_slice())
-        }) {
-            return Ok(true);
-        }
         if self.vault.has_kept_chunks_for_id(relay_id) || self.has_unsaved_attachment_id(relay_id) {
             return Ok(true);
         }
@@ -3359,7 +3010,7 @@ impl<V: VaultStore> Inner<V> {
         Ok(index.contains(relay_id))
     }
 
-    pub(super) fn stage_write_token_revoke(&mut self, peer: &PublicKey) {
+    pub(super) fn stage_write_token_revoke(&mut self, peer: &AccountId) {
         let peer_slot_id = self.client.peer_slot_id(peer);
         if let Ok(min_grant_version) = self.client.allocate_grant_version() {
             if let Some(existing) = self
@@ -3380,8 +3031,8 @@ impl<V: VaultStore> Inner<V> {
 
     pub(super) fn stage_write_token_grant(
         &mut self,
-        peer: &PublicKey,
-        token_hash: [u8; 32],
+        peer: &AccountId,
+        token_hash: [u8; session::protocol::mailbox_v3::WRITE_TOKEN_HASH_LENGTH],
         pin_active: bool,
     ) -> Result<(), String> {
         let grant_version = self
@@ -3422,23 +3073,9 @@ impl<V: VaultStore> Inner<V> {
     fn app_state(&self) -> AppState {
         let mut state = AppState {
             client: Some(self.client.state().into()),
-            contacts: stored_contacts(&self.contacts, &self.isolated_contacts),
-            classical_fallback_probe_pending: self.classical_fallback_probe_pending,
-            classical_fallback_probe_cooldown_until: self.classical_fallback_probe_cooldown_until,
-            pq_fallback_probe_pending: self
-                .pq_fallback_probe_pending
-                .iter()
-                .map(|s| u32::from(s.as_u8()))
-                .collect(),
-            pq_fallback_probe_cooldowns: self
-                .pq_fallback_probe_cooldown_until
-                .iter()
-                .filter(|&(_, &until)| until > 0)
-                .map(|(&suite, &until)| crate::vault::PqSuiteCooldown {
-                    suite: u32::from(suite.as_u8()),
-                    until,
-                })
-                .collect(),
+            contacts: stored_contacts(&self.contacts),
+            opk_fallback_probe_pending: self.opk_fallback_probe_pending,
+            opk_fallback_probe_cooldown_until: self.opk_fallback_probe_cooldown_until,
             ..self.state.clone()
         };
         for &id in &self.deferred_acks_after_save {
@@ -3455,7 +3092,7 @@ impl<V: VaultStore> Inner<V> {
         }
     }
 
-    pub(super) fn deferred_record_without_peer(&self, peer: &PublicKey) -> DeferredRecord {
+    pub(super) fn deferred_record_without_peer(&self, peer: &AccountId) -> DeferredRecord {
         let entries = self
             .deferred_initials
             .iter()
@@ -3463,22 +3100,23 @@ impl<V: VaultStore> Inner<V> {
                 entry
                     .initial
                     .as_ref()
-                    .is_none_or(|w| w.identity_key.as_ref() != peer.as_slice())
+                    .and_then(|w| w.body.as_ref())
+                    .is_none_or(|w| w.sender_account_id.as_ref() != peer.as_bytes())
             })
             .cloned()
             .collect();
         let mut carried_timestamps = self.carried_deferred_timestamps.clone();
         handshake::prune_carried_timestamps_for_contacts(
             &mut carried_timestamps,
-            self.contacts.iter().filter(|c| c.peer != *peer),
-            self.isolated_contacts
+            self.contacts
                 .iter()
-                .filter(|c| c.peer.as_slice() != peer.as_slice()),
+                .filter(|c| c.peer != *peer)
+                .map(|c| &c.state),
         );
         let envelopes = self
             .deferred_envelopes
             .iter()
-            .filter(|env| env.peer.as_slice() != peer.as_slice())
+            .filter(|env| env.peer.as_slice() != peer.as_bytes())
             .cloned()
             .collect();
         DeferredRecord {
@@ -3492,12 +3130,6 @@ impl<V: VaultStore> Inner<V> {
         self.state.pending_inbox_acks = committed_acks;
         self.deferred_acks_after_save.clear();
         self.contacts_dirty_late |= std::mem::take(&mut self.unsaved_state);
-    }
-
-    fn local_pq_enabled(&self) -> bool {
-        cfg!(any(feature = "ml-kem-1024", feature = "ml-kem-768"))
-            && self.client.pq_config().pq_enabled
-            && !self.client.pq_config().offered_suites().is_empty()
     }
 
     fn needs_save(&self) -> bool {
@@ -3519,7 +3151,7 @@ impl<V: VaultStore> Inner<V> {
     /// Save the state, and `entries` with it, and the records left [unsaved](Self::unsaved).
     async fn save(
         &mut self,
-        entries: &[(PublicKey, u64, HistoryEntry)],
+        entries: &[(AccountId, u64, HistoryEntry)],
     ) -> crate::vault::Result<()> {
         self.save_with(entries, &[]).await
     }
@@ -3528,11 +3160,23 @@ impl<V: VaultStore> Inner<V> {
     /// pushed, or none for one that went.
     async fn save_with(
         &mut self,
-        entries: &[(PublicKey, u64, HistoryEntry)],
-        outgoing: &[(PublicKey, u64, Option<OutgoingRecord>)],
+        entries: &[(AccountId, u64, HistoryEntry)],
+        outgoing: &[(AccountId, u64, Option<OutgoingRecord>)],
     ) -> crate::vault::Result<()> {
         let state = self.app_state();
         let deferred = self.deferred_record();
+        self.save_snapshot(state, &deferred, entries, outgoing)
+            .await
+    }
+
+    /// Commit a prospective snapshot and all its rows in the same revision.
+    async fn save_snapshot(
+        &mut self,
+        state: AppState,
+        deferred: &DeferredRecord,
+        entries: &[(AccountId, u64, HistoryEntry)],
+        outgoing: &[(AccountId, u64, Option<OutgoingRecord>)],
+    ) -> crate::vault::Result<()> {
         if !crate::glue::owns_lock() || crate::glue::lock_generation() != self.lock_generation {
             return Err(crate::vault::Error::Storage(
                 "page is closing; tab lock released".into(),
@@ -3541,7 +3185,7 @@ impl<V: VaultStore> Inner<V> {
         self.vault
             .save(
                 &state,
-                &deferred,
+                deferred,
                 self.unsaved.iter().chain(entries),
                 self.unsaved_outbox.iter().chain(outgoing),
             )
@@ -3559,9 +3203,9 @@ impl<V: VaultStore> Inner<V> {
     /// (`R69-P1-2`, `R69-P2-9`).
     fn record_persisted_attachment_ids(
         &mut self,
-        entries: &[(PublicKey, u64, HistoryEntry)],
-        outgoing: &[(PublicKey, u64, Option<OutgoingRecord>)],
-        skip_peer: Option<&PublicKey>,
+        entries: &[(AccountId, u64, HistoryEntry)],
+        outgoing: &[(AccountId, u64, Option<OutgoingRecord>)],
+        skip_peer: Option<&AccountId>,
     ) {
         let Some(index) = self.history_attachment_ids.as_mut() else {
             return;
@@ -3626,14 +3270,7 @@ impl<V: VaultStore> Inner<V> {
         &mut self,
     ) -> crate::vault::Result<&HistoryAttachmentIdIndex> {
         if self.history_attachment_ids.is_none() {
-            let mut peers: Vec<PublicKey> = self.contacts.iter().map(|c| c.peer).collect();
-            for iso in &self.isolated_contacts {
-                if let Ok(p) = PublicKey::try_from(iso.peer.as_slice())
-                    && !peers.contains(&p)
-                {
-                    peers.push(p);
-                }
-            }
+            let peers: Vec<AccountId> = self.contacts.iter().map(|c| c.peer).collect();
             let mut index = HistoryAttachmentIdIndex::default();
             for peer in peers {
                 let mut ids: HashMap<[u8; 16], HashSet<u64>> = HashMap::new();
@@ -3686,77 +3323,17 @@ impl<V: VaultStore> Inner<V> {
         Ok(self.history_attachment_ids.as_ref().unwrap())
     }
 
-    fn contact(&mut self, peer: &PublicKey) -> Option<&mut Contact> {
+    fn contact(&mut self, peer: &AccountId) -> Option<&mut Contact> {
         self.contacts
             .iter_mut()
             .find(|contact| contact.peer == *peer)
-    }
-
-    pub(super) fn is_isolated_peer(&self, peer: &PublicKey) -> bool {
-        self.isolated_peers.contains(peer)
-    }
-
-    /// Whether `peer` is isolated specifically because its saved session uses a known ML-KEM suite
-    /// not compiled into this build (rather than structural corruption).
-    pub(super) fn is_pq_incompatible_isolated_peer(&self, peer: &PublicKey) -> bool {
-        let me = self.client.identity_key();
-        self.is_isolated_peer(peer)
-            && self
-                .isolated_contacts
-                .iter()
-                .any(|c| c.peer == peer.as_slice() && contact::is_pq_incompatible_isolated(c, &me))
-    }
-
-    /// Whether any deferred inbox initial from `peer` is currently awaiting a capable build.
-    pub(super) fn has_deferred_initial_for(&self, peer: &PublicKey) -> bool {
-        self.deferred_initials.iter().any(|entry| {
-            entry
-                .initial
-                .as_ref()
-                .is_some_and(|w| w.identity_key.as_ref() == peer.as_slice())
-        })
-    }
-
-    fn check_isolation(&self, peer: &PublicKey) -> Result<(), String> {
-        if self.is_isolated_peer(peer) {
-            return Err(format!(
-                "The contact record for {} is isolated due to corruption. Recover or delete it before starting a new session.",
-                crate::util::short(peer)
-            ));
-        }
-        Ok(())
-    }
-
-    /// Release the key only after the vault has deleted the peer's records and history.
-    fn forget_isolated_peer(&mut self, peer: &PublicKey) {
-        self.isolated_contacts.retain(|c| c.peer != peer.as_slice());
-        self.isolated_peers.remove(peer);
-    }
-
-    /// Remove and persist deletion of an isolated record with a non-32-byte malformed peer key.
-    async fn delete_isolated_raw(&mut self, raw_peer: &[u8]) -> Result<bool, String> {
-        let saved = self.isolated_contacts.clone();
-        self.isolated_contacts.retain(|c| c.peer != raw_peer);
-        if self.isolated_contacts.len() == saved.len() {
-            return Ok(false);
-        }
-        if let Err(e) = self.save(&[]).await {
-            self.isolated_contacts = saved;
-            return Err(describe(&e));
-        }
-        Ok(true)
-    }
-
-    /// Summaries of genuinely isolated corrupt contact records for the UI.
-    fn isolated_views(&self) -> Vec<IsolatedContactView> {
-        isolated_contact_views(&self.isolated_contacts, &self.client.identity_key())
     }
 
     /// Snapshot `peer`'s session and contact state, execute `op`, and roll back to the snapshot on
     /// `Err` so failed mutations or storage commits never leave partial state in memory.
     pub(super) async fn with_contact_tx<T>(
         &mut self,
-        peer: &PublicKey,
+        peer: &AccountId,
         op: impl AsyncFnOnce(&mut Self) -> Result<T, String>,
     ) -> Result<T, String> {
         let snapshot = self.contact(peer).map(|c| c.snapshot());
@@ -3775,7 +3352,7 @@ impl<V: VaultStore> Inner<V> {
     /// that what is kept in memory is what the vault has.
     fn roll_back(
         &mut self,
-        peer: &PublicKey,
+        peer: &AccountId,
         (session, state): (proto::SessionState, ContactState),
     ) -> Result<(), String> {
         let session = SessionState::try_from(&session).map_err(|e| describe(&e))?;
@@ -3788,28 +3365,47 @@ impl<V: VaultStore> Inner<V> {
     }
 
     /// The contacts, as shown: requests first, then the latest chats.
-    fn views_with(&self, approval_backed_off: impl Fn(&PublicKey) -> bool) -> Vec<ContactView> {
+    fn views_with(&self, approval_backed_off: impl Fn(&AccountId) -> bool) -> Vec<ContactView> {
         let mut views: Vec<_> = self
             .contacts
             .iter()
-            .map(|contact| contact.view_with(approval_backed_off(&contact.peer)))
+            .map(|contact| {
+                let cert_seq = self
+                    .client
+                    .peer_pin(&contact.peer)
+                    .map_or(0, |p| p.known_cert_seq());
+                contact.view_with(approval_backed_off(&contact.peer), cert_seq)
+            })
             .collect();
         views.sort_by_key(|view| (!view.request, u64::MAX - view.last_activity));
         views
     }
 
-    fn me(&self) -> Me {
+    fn me_with_rotating(&self, cert_rotating: bool) -> Me {
+        let cert = self.client.active_cert();
         Me {
             name: self.state.name.clone(),
-            key: self.client.identity_key(),
+            root_pk: self.client.root_pk(),
+            account_id: self.client.account_id(),
             server: self.server.clone(),
-            pq_config: self.client.pq_config().clone(),
-            server_pq: self.server_pq.clone(),
+            cert_seq: cert.cert_seq(),
+            cert_issued_at: cert.issued_at(),
+            cert_expires_at: cert.expires_at(),
+            cert_rotating,
         }
     }
 }
 
 impl<V: VaultStore> Engine<V> {
+    pub(super) fn refresh_me(&self, inner: &Inner<impl VaultStore>) {
+        if self.shutting_down.get() || crate::glue::lock_released() {
+            return;
+        }
+        self.ui
+            .me
+            .set(Some(inner.me_with_rotating(self.cert_rotating.get())));
+    }
+
     pub(super) fn refresh_contacts(&self, inner: &Inner<impl VaultStore>) {
         self.ui
             .contacts
@@ -3817,7 +3413,7 @@ impl<V: VaultStore> Engine<V> {
     }
 
     /// Mark `(peer, index)` as held waiting for server sign-in in `ui.held`.
-    pub(super) fn hold(&self, peer: &PublicKey, index: u64) {
+    pub(super) fn hold(&self, peer: &AccountId, index: u64) {
         if self.shutting_down.get() || crate::glue::lock_released() {
             return;
         }
@@ -3827,7 +3423,7 @@ impl<V: VaultStore> Engine<V> {
     }
 
     /// Release `(peer, index)` from `ui.held`.
-    pub(super) fn release(&self, peer: &PublicKey, index: u64) {
+    pub(super) fn release(&self, peer: &AccountId, index: u64) {
         if self.shutting_down.get() || crate::glue::lock_released() {
             return;
         }
@@ -3840,7 +3436,7 @@ impl<V: VaultStore> Engine<V> {
     pub(super) fn release_if_unheld(
         &self,
         inner: &Inner<impl VaultStore>,
-        peer: &PublicKey,
+        peer: &AccountId,
         index: u64,
     ) {
         let still_waiting = inner.contacts.iter().any(|c| {
@@ -3859,7 +3455,7 @@ impl<V: VaultStore> Engine<V> {
     pub(super) fn show_new(
         &self,
         inner: &Inner<impl VaultStore>,
-        peer: &PublicKey,
+        peer: &AccountId,
         views: Vec<MessageView>,
     ) {
         if self.shutting_down.get()
@@ -3875,7 +3471,7 @@ impl<V: VaultStore> Engine<V> {
                 crate::state::Body::Remote(_) | crate::state::Body::File(_)
             )
         });
-        let me = inner.client.identity_key();
+        let me = inner.client.account_id();
         let added_rows = self.open_chat.upsert_new_rows(*peer, views);
         if !added_rows.is_empty() {
             self.ui.messages.update(|messages| {
@@ -3897,7 +3493,7 @@ impl<V: VaultStore> Engine<V> {
     fn show_changes(
         &self,
         inner: &Inner<impl VaultStore>,
-        peer: &PublicKey,
+        peer: &AccountId,
         entries: &[(u64, HistoryEntry)],
     ) {
         if self.shutting_down.get()
@@ -3907,7 +3503,7 @@ impl<V: VaultStore> Engine<V> {
         {
             return;
         }
-        let me = inner.client.identity_key();
+        let me = inner.client.account_id();
         let server_now = inner.client.clock().now();
         let contact = inner.contacts.iter().find(|contact| contact.peer == *peer);
         let (place_updates, replaced_rows, disposed_signals) = self
@@ -3939,7 +3535,7 @@ impl<V: VaultStore> Engine<V> {
     pub(super) fn show_changes_or_new(
         &self,
         inner: &Inner<impl VaultStore>,
-        peer: &PublicKey,
+        peer: &AccountId,
         entries: &[(u64, HistoryEntry)],
     ) {
         if self.shutting_down.get()
@@ -3996,9 +3592,9 @@ pub(super) fn normalize_update_reason(raw: &str) -> String {
 
 /// The typed records of `entries` of the chat with `peer`.
 fn records(
-    peer: &PublicKey,
+    peer: &AccountId,
     entries: &[(u64, HistoryEntry)],
-) -> Vec<(PublicKey, u64, HistoryEntry)> {
+) -> Vec<(AccountId, u64, HistoryEntry)> {
     entries
         .iter()
         .map(|(index, entry)| (*peer, *index, entry.clone()))
@@ -4043,50 +3639,56 @@ const INVITE_ENCODE_SET: &percent_encoding::AsciiSet = &percent_encoding::NON_AL
     .remove(b'.')
     .remove(b'~');
 
-/// Whether invitation links for `me` include `&pq=1` (local PQ enabled and server has not disabled
-/// post-quantum encryption).
-pub fn invitation_pins_pq(me: &Me) -> bool {
-    me.pq_config.pq_enabled
-        && !me.pq_config.offered_suites().is_empty()
-        && me.server_pq != ServerPqStatus::Disabled
-}
-
-/// Build an invitation link for `me` relative to `page_origin`, appending `&pq=1` when local PQ
-/// is enabled and the server has not disabled post-quantum encryption.
+/// Build a Pure-PQC v3 invitation link for `me` relative to `page_origin`:
+/// `<origin>/#chat=<86-char-unpadded-base64url(root_pk[64])>[&name=<uri>][&server=<validated_relay_origin>]`
+/// bounded to [`MAX_INVITE_URL_LEN`] bytes total.
 pub fn build_invitation_link(page_origin: &str, me: &Me) -> String {
-    let mut link = format!(
-        "{}/#chat={}",
-        page_origin.trim_end_matches('/'),
-        key_to_url(&me.key)
-    );
+    let base_origin = page_origin.trim_end_matches('/');
+    let mut link = format!("{base_origin}/#chat={}", root_pk_to_url(&me.root_pk));
+    let server_part = if !same_server(&me.server, page_origin) {
+        crate::util::validate_relay_url(&me.server)
+            .ok()
+            .map(|validated| {
+                format!(
+                    "&server={}",
+                    percent_encoding::utf8_percent_encode(&validated, INVITE_ENCODE_SET)
+                )
+            })
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     if !me.name.is_empty() {
-        link.push_str(&format!(
-            "&name={}",
-            percent_encoding::utf8_percent_encode(&me.name, INVITE_ENCODE_SET)
-        ));
+        let encoded_name =
+            percent_encoding::utf8_percent_encode(&me.name, INVITE_ENCODE_SET).to_string();
+        let candidate_len = link.len() + "&name=".len() + encoded_name.len() + server_part.len();
+        if candidate_len <= MAX_INVITE_URL_LEN {
+            link.push_str("&name=");
+            link.push_str(&encoded_name);
+        }
     }
-    if !same_server(&me.server, page_origin) {
-        link.push_str(&format!(
-            "&server={}",
-            percent_encoding::utf8_percent_encode(&me.server, INVITE_ENCODE_SET)
-        ));
-    }
-    if invitation_pins_pq(me) {
-        link.push_str("&pq=1");
+    if link.len() + server_part.len() <= MAX_INVITE_URL_LEN {
+        link.push_str(&server_part);
     }
     link
 }
 
-/// Parse a `#chat=<key>&name=<name>&server=<server>&pq=1` fragment into a `Dialog::NewChat`,
+/// Parse a `#chat=<86-char-b64url(root_pk)>&name=<name>&server=<relay_origin>` fragment into a
+/// `Dialog::NewChat`, enforcing [`MAX_INVITE_URL_LEN`], exact 64-byte `RootAccountId` decoding
+/// (rejecting legacy 32-byte or hex keys), validated relay origin when `&server=` is present, and
 /// sanitizing any suggested `name` with [`sanitize_shared_name`].
 pub fn parse_invitation_hash(hash: &str) -> Option<Dialog> {
-    let mut key = None;
+    if hash.len() > MAX_INVITE_URL_LEN {
+        return None;
+    }
+    let mut root_pk: Option<RootPublicKey> = None;
     let mut name = String::new();
     let mut server = None;
-    let mut pq_pinned = false;
     for pair in hash.trim_start_matches('#').split('&') {
         match pair.split_once('=') {
-            Some(("chat", value)) if !value.is_empty() => key = Some(value.to_string()),
+            Some(("chat", value)) => {
+                root_pk = Some(root_pk_from_invite(value)?);
+            }
             Some(("name", value)) => {
                 if let Ok(decoded) = percent_encoding::percent_decode_str(value).decode_utf8() {
                     name = sanitize_shared_name(&decoded);
@@ -4094,27 +3696,24 @@ pub fn parse_invitation_hash(hash: &str) -> Option<Dialog> {
                     name.clear();
                 }
             }
-            Some(("server", value)) => {
-                server = percent_encoding::percent_decode_str(value)
+            Some(("server", value)) if !value.is_empty() => {
+                let decoded = percent_encoding::percent_decode_str(value)
                     .decode_utf8()
-                    .ok()
-                    .map(std::borrow::Cow::into_owned);
-            }
-            Some(("pq", value)) => {
-                pq_pinned = value == "1" || value.eq_ignore_ascii_case("true");
+                    .ok()?;
+                server = Some(crate::util::validate_relay_url(&decoded).ok()?);
             }
             _ => {}
         }
     }
+    let root_pk = root_pk?;
     Some(Dialog::NewChat {
-        key: key?,
+        key: root_pk_to_url(&root_pk),
         name,
         server,
-        pq_pinned,
     })
 }
 
-/// The invitation link's `#chat=<key>&name=<name>&server=<server>&pq=1` in the page's address, as
+/// The invitation link's `#chat=<root_pk>&name=<name>&server=<server>` in the page's address, as
 /// a dialog to start the chat.
 pub fn invitation() -> Option<Dialog> {
     let hash = window().location().hash().ok()?;

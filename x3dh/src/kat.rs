@@ -1,244 +1,90 @@
-//! Known-answer tests for FIPS 203 and the complete PQXDH transcript.
-//! The sequential-seed ML-KEM outputs were generated independently with OpenSSL 3.6.
-//! The transcript constants were calculated with a Montgomery ladder, SHA-256 and HMAC
-//! in Python, using the same public test inputs.
+//! Known-answer tests for FIPS 203 `ML-KEM-1024` (including official NIST ACVP vectors) and the
+//! complete Pure-PQC v3 2-stage handshake (`TH_pre`, `HKDF-SHA512`, `AD`, `TH_full`, `sig_A`),
+//! both with an OPK and SPK-only.
 
-use super::*;
+use std::collections::{BTreeMap, BTreeSet};
+
+use hkdf::Hkdf;
 use ml_kem::kem::Decapsulate;
-use sha2::Digest;
-use x25519_dalek::PublicKey as X25519PublicKey;
+use pq_identity::{
+    DEFAULT_CERT_TTL_MS, DelegationCert, OPK_BATCH_SIGN_CONTEXT, OpSecretKey, OpkMerkleTree,
+    RootSecretKey, SPK_SIGN_CONTEXT, opk_batch_signing_bytes, opk_id, spk_id, spk_signing_bytes,
+};
+use sha2::{Digest, Sha256, Sha512};
+use zeroize::Zeroizing;
+
+use crate::{
+    ClaimedOpk, Generation, HANDSHAKE_ID_DOMAIN, HKDF_INFO_CK_A1, HKDF_INFO_HK_A1,
+    HKDF_INFO_NHK_B1, HKDF_INFO_RK0, HKDF_INFO_WT_INIT, HKDF_INFO_WT_RESP, INITIATOR_AUTH_CONTEXT,
+    LocalPrekeys, OpkBatchState, PrekeySecret, PublishedSpk, RawPrekeyBundle, TH_FULL_DOMAIN,
+    TH_PRE_DOMAIN, kem,
+};
 
 fn hex<const N: usize>(input: &str) -> [u8; N] {
     assert_eq!(input.len(), 2 * N);
     core::array::from_fn(|i| u8::from_str_radix(&input[2 * i..2 * i + 2], 16).unwrap())
 }
 
-struct Vector {
-    suite: PqSuite,
-    id: u8,
-    info: &'static [u8],
-    ek_prefix: &'static str,
-    ek_suffix: &'static str,
-    ek_sha256: &'static str,
-    ct_prefix: &'static str,
-    ct_suffix: &'static str,
-    ct_sha256: &'static str,
-    ss: &'static str,
-    rejection: &'static str,
-    prekey_id: &'static str,
-    ikm_sha256: &'static str,
-    th: &'static str,
-    sk: &'static str,
-    ad: &'static str,
+fn sequential_seed(offset: u8) -> [u8; 64] {
+    core::array::from_fn(|i| offset.wrapping_add(i as u8))
 }
 
-#[cfg(feature = "ml-kem-1024")]
-const ML_KEM_1024: Vector = Vector {
-    suite: PqSuite::MlKem1024,
-    id: 1,
-    info: b"pqxdh.v1/X25519/ML-KEM-1024/SHA-256",
-    ek_prefix: "4b94c29450111191823b3514c9ac1ea3",
-    ek_suffix: "eb0c8701ed58dc628776b983882e1175",
-    ek_sha256: "c7b8fa0aa471d5ae18922d6ccad5b31e1d84f92ae723abfd13747018740a8530",
-    ct_prefix: "9d30c0211a6f4b42f09bd865aa3f377f",
-    ct_suffix: "152c35fffe529dc2ac15aa7af619b9b7",
-    ct_sha256: "a92b6445ec6e627beec79dac695e8cc172bdb8560d3508cf31e638456849b449",
-    ss: "dde5bda1124813a06cdcc735df4926b412e014ec3271a3a2fb0340e667183279",
-    rejection: "3cf76b5d88b6b780cb21a8724e3cdc32c1a79c23fb59f401f80f13cedb19fd1a",
-    prekey_id: "685337accec06dd90b1ce62f6fbbe0b09b905457424e3f9254d7db4258bf808c",
-    ikm_sha256: "39da085a766ae4756677d10a1c7d4d90a59dd8379732e852d1dd0e43a31c0ce5",
-    th: "dcf3dc318dbb3a0090b75682927a57a60ec51fb0bee622b6cf923ee654f1e0fa",
-    sk: "446fbe8ed9eb27ca415eff62ecc7f538a46e4a83c77f903d4204532469caa862",
-    ad: concat!(
-        "9dd1240fb713719c3f0cfcd4405b4fe6050ae3375bc44e1a9088b6861b9cae4b",
-        "837e6fd29a57e2804823fa25f760d697886cdd953e62bf0b37d7e6585592a153",
-        "dcf3dc318dbb3a0090b75682927a57a60ec51fb0bee622b6cf923ee654f1e0fa",
-    ),
-};
+#[test]
+fn fips203_kat_ml_kem_1024() {
+    // OpenSSL 3.6 independently generated FIPS 203 ML-KEM-1024 vectors for sequential seed 0..64.
+    let seed = sequential_seed(0);
+    let m = [0x42u8; 32];
+    let mut ek = kem::derive_ek(&seed);
+    assert_eq!(ek.len(), 1_568);
+    assert_eq!(ek[..16], hex::<16>("4b94c29450111191823b3514c9ac1ea3"));
+    assert_eq!(
+        ek[ek.len() - 16..],
+        hex::<16>("eb0c8701ed58dc628776b983882e1175")
+    );
+    assert_eq!(
+        Sha256::digest(ek.as_slice()).as_slice(),
+        hex::<32>("c7b8fa0aa471d5ae18922d6ccad5b31e1d84f92ae723abfd13747018740a8530")
+    );
 
-#[cfg(feature = "ml-kem-768")]
-const ML_KEM_768: Vector = Vector {
-    suite: PqSuite::MlKem768,
-    id: 2,
-    info: b"pqxdh.v1/X25519/ML-KEM-768/SHA-256",
-    ek_prefix: "298aa10d423c8dda069d02bc59e6cdf0",
-    ek_suffix: "1ea893c3e2cb32da8bc342fa4dea0578",
-    ek_sha256: "0b7934c83125c788995e2ba6bd761e33046b3e40571be53e023309a29f398cc9",
-    ct_prefix: "28aba0d0d59bdbb12a8d5925c51d51da",
-    ct_suffix: "ad654a3149425f0d63a61bb9d0dad97a",
-    ct_sha256: "9c7b2f8d05c70575ec03ed8f93b7bb298e1506b97e54e5e885748965b1466f1c",
-    ss: "b83e7f23b33f909715c7a50b0d4b1f6684d53e1f4b9056f803b29f058ccb5566",
-    rejection: "3816af13752429d4e8b800fd2c691b3254d09ed953cf287c99453d3d8057b41e",
-    prekey_id: "d9043747863ecc975eb2594fdc332a004d0d28ee898e4d70063a2d3f3bb9030b",
-    ikm_sha256: "eb25efa5d3951ce1357aeb23795d6b520e80ba514c6f392e86e02cec5877b98c",
-    th: "3b8e0922b46aff2d10976ff0d5ef370b11c6bcc0f3d21da93e68f092331dfdf3",
-    sk: "48fe0af76ba2cecd21794525049a06e049a0fe4765d92ddb087db88386fae8ab",
-    ad: concat!(
-        "9dd1240fb713719c3f0cfcd4405b4fe6050ae3375bc44e1a9088b6861b9cae4b",
-        "837e6fd29a57e2804823fa25f760d697886cdd953e62bf0b37d7e6585592a153",
-        "3b8e0922b46aff2d10976ff0d5ef370b11c6bcc0f3d21da93e68f092331dfdf3",
-    ),
-};
+    let (mut ct, ss) = kem::encapsulate_deterministic(ek.as_slice(), &m).unwrap();
+    assert_eq!(ct.len(), 1_568);
+    assert_eq!(ct[..16], hex::<16>("9d30c0211a6f4b42f09bd865aa3f377f"));
+    assert_eq!(
+        ct[ct.len() - 16..],
+        hex::<16>("152c35fffe529dc2ac15aa7af619b9b7")
+    );
+    assert_eq!(
+        Sha256::digest(ct.as_slice()).as_slice(),
+        hex::<32>("a92b6445ec6e627beec79dac695e8cc172bdb8560d3508cf31e638456849b449")
+    );
+    assert_eq!(
+        *ss,
+        hex::<32>("dde5bda1124813a06cdcc735df4926b412e014ec3271a3a2fb0340e667183279")
+    );
+    assert_eq!(
+        *kem::decapsulate(&seed, ct.as_slice()).unwrap(),
+        hex::<32>("dde5bda1124813a06cdcc735df4926b412e014ec3271a3a2fb0340e667183279")
+    );
 
-fn sequential_seed() -> [u8; 64] {
-    core::array::from_fn(|i| i as u8)
-}
-
-fn check_fips203(v: &Vector) {
-    let seed = sequential_seed();
-    let m = [0x42; 32];
-    let mut ek = kem::derive_ek(v.suite, &seed).unwrap();
-    assert_eq!(ek.len(), v.suite.ek_len());
-    assert_eq!(ek[..16], hex::<16>(v.ek_prefix));
-    assert_eq!(ek[ek.len() - 16..], hex::<16>(v.ek_suffix));
-    assert_eq!(Sha256::digest(&ek).as_slice(), hex::<32>(v.ek_sha256));
-
-    let (mut ct, ss) = kem::encapsulate_deterministic(v.suite, &ek, &m).unwrap();
-    assert_eq!(ct.len(), v.suite.ct_len());
-    assert_eq!(ct[..16], hex::<16>(v.ct_prefix));
-    assert_eq!(ct[ct.len() - 16..], hex::<16>(v.ct_suffix));
-    assert_eq!(Sha256::digest(&ct).as_slice(), hex::<32>(v.ct_sha256));
-    assert_eq!(*ss, hex(v.ss));
-    assert_eq!(*kem::decapsulate(v.suite, &seed, &ct).unwrap(), hex(v.ss));
-
+    // Implicit rejection KAT on 1-bit flipped ciphertext.
     ct[0] ^= 1;
     assert_eq!(
-        *kem::decapsulate(v.suite, &seed, &ct).unwrap(),
-        hex(v.rejection)
+        *kem::decapsulate(&seed, ct.as_slice()).unwrap(),
+        hex::<32>("3cf76b5d88b6b780cb21a8724e3cdc32c1a79c23fb59f401f80f13cedb19fd1a")
     );
 
-    ek[..2].fill(0xff); // Coefficient 4095 exceeds the modulus.
+    // Non-canonical FIPS 203 encapsulation key (coefficient 4095 >= q = 3329) MUST be rejected.
+    ek[..2].fill(0xff);
     assert_eq!(
-        kem::encapsulate_deterministic(v.suite, &ek, &m)
+        kem::encapsulate_deterministic(ek.as_slice(), &m)
             .unwrap_err()
             .kind(),
-        ErrorKind::InvalidPublicKey
+        crate::ErrorKind::InvalidPublicKey
     );
-}
-
-fn check_transcript(v: &Vector) {
-    let alice = XEdDSAPrivateKey::from_bytes([1; 32]).unwrap();
-    let bob = XEdDSAPrivateKey::from_bytes([2; 32]).unwrap();
-    let signed = StaticSecret::from([3; 32]);
-    let one_time = StaticSecret::from([4; 32]);
-    let ephemeral = StaticSecret::from([5; 32]);
-    let ika = alice.compute_public_key().to_bytes();
-    let ikb = bob.compute_public_key().to_bytes();
-    let spk = X25519PublicKey::from(&signed);
-    let opk = X25519PublicKey::from(&one_time);
-    let eka = X25519PublicKey::from(&ephemeral);
-    let manifest = [0xab; 32];
-    let seed = sequential_seed();
-    let ek = kem::derive_ek(v.suite, &seed).unwrap();
-    let (ct, ss) = kem::encapsulate_deterministic(v.suite, &ek, &[0x42; 32]).unwrap();
-    assert_eq!(Sha256::digest(&ct).as_slice(), hex::<32>(v.ct_sha256));
-    assert_eq!(*ss, hex(v.ss));
-
-    // Compute Alice's DH outputs directly. accept_pq evaluates them from Bob's side.
-    let dh1 = alice.diffie_hellman(spk.as_bytes()).unwrap();
-    let dh2 = ephemeral.diffie_hellman(&X25519PublicKey::from(ikb));
-    let dh3 = ephemeral.diffie_hellman(&spk);
-    let dh4 = ephemeral.diffie_hellman(&opk);
-    let ikm = [
-        [0xff; 32],
-        *dh1,
-        dh2.to_bytes(),
-        dh3.to_bytes(),
-        dh4.to_bytes(),
-        *ss,
-    ]
-    .concat();
-    assert_eq!(Sha256::digest(&ikm).as_slice(), hex::<32>(v.ikm_sha256));
-
-    let id: [u8; 32] = Sha256::digest([b"pqxdh.v1/id\0".as_slice(), &[v.id], &ek].concat()).into();
-    assert_eq!(id, hex(v.prekey_id));
-    assert_eq!(pq_prekey_id(v.suite.as_u8(), &ek), id);
-    let transcript = [
-        ika.as_slice(),
-        &ikb,
-        spk.as_bytes(),
-        &[1],
-        opk.as_bytes(),
-        eka.as_bytes(),
-        &[v.id, 0],
-        &id,
-        &ct,
-        &2u32.to_be_bytes(),
-        &[32],
-        &manifest,
-    ]
-    .concat();
-    let th: [u8; 32] = Sha256::digest(transcript).into();
-    assert_eq!(th, hex(v.th));
-    let mut sk = [0; 32];
-    Hkdf::<Sha256>::new(Some(&[0; 32]), &ikm)
-        .expand(&[v.info, &th].concat(), &mut sk)
-        .unwrap();
-    assert_eq!(sk, hex(v.sk));
-    let ad = [ika, ikb, th].concat();
-    assert_eq!(ad, hex::<96>(v.ad));
-
-    let message = PqInitialMessage {
-        version: 2,
-        identity_key: ika,
-        ephemeral_key: eka.to_bytes(),
-        signed_prekey: spk.to_bytes(),
-        one_time_prekey: Some(opk.to_bytes()),
-        pq_suite: v.suite,
-        pq_last_resort: false,
-        pq_prekey_id: id,
-        pq_ciphertext: ct,
-    };
-    let mut local = LocalPrekeys::new();
-    local.generations.push_back(Generation {
-        signed_prekey: spk.to_bytes(),
-        signed_secret: signed,
-        one_time: BTreeMap::from([(opk.to_bytes(), one_time)]),
-        confirmed: BTreeSet::new(),
-        pq_last_resort: BTreeMap::new(),
-        pq_one_time: BTreeMap::from([(
-            id,
-            PqPrekeySecret {
-                suite: v.suite,
-                ek,
-                seed: Zeroizing::new(seed),
-            },
-        )]),
-    });
-    let (agreement, selected_spk) = local
-        .accept_pq(&bob, &ika, &message, Some(&manifest))
-        .unwrap();
-    assert_eq!(X25519PublicKey::from(&selected_spk), spk);
-    assert_eq!(agreement.suite, v.suite);
-    assert_eq!(agreement.transcript_hash, th);
-    assert_eq!(*agreement.secret_key, sk);
-    assert_eq!(agreement.associated_data.as_slice(), ad);
 }
 
 // NIST ACVP-Server, commit 65370b861b96efd30dfe0daae607bde26a78a5c8:
-// https://github.com/usnistgov/ACVP-Server/tree/65370b861b96efd30dfe0daae607bde26a78a5c8/gen-val/json-files
-// Fixtures contain the binary inputs from the FIPS203 internalProjection.json files.
-// The expected EK, expanded DK and ciphertext hashes cover the full official outputs.
-fn check_acvp_encap(suite: PqSuite, ek: &[u8], m: &str, ct_hash: &str, k: &str) {
-    let (ct, ss) = kem::encapsulate_deterministic(suite, ek, &hex(m)).unwrap();
-    assert_eq!(Sha256::digest(&ct).as_slice(), hex::<32>(ct_hash));
-    assert_eq!(*ss, hex(k));
-}
-
-#[cfg(feature = "ml-kem-1024")]
-#[test]
-fn fips203_kat_ml_kem_1024() {
-    check_fips203(&ML_KEM_1024);
-}
-
-#[cfg(feature = "ml-kem-1024")]
-#[test]
-fn pqxdh_transcript_ml_kem_1024() {
-    check_transcript(&ML_KEM_1024);
-}
-
 // ACVP keyGen tcId 51, encapsulation tcId 51, decapsulation tcId 96.
-#[cfg(feature = "ml-kem-1024")]
 #[test]
 #[allow(
     deprecated,
@@ -250,9 +96,9 @@ fn nist_acvp_ml_kem_1024() {
         "49ac8b99bb1e6a8ea818261f8be68bdeaa52897e7ec6c40b530bc760ab77dce3",
         "99e3246884181f8e1dd44e0c7629093330221fd67d9b7d6e1510b2dbad8762f7"
     ));
-    let ek = kem::derive_ek(PqSuite::MlKem1024, &seed).unwrap();
+    let ek = kem::derive_ek(&seed);
     assert_eq!(
-        Sha256::digest(ek).as_slice(),
+        Sha256::digest(ek.as_slice()).as_slice(),
         hex::<32>("62fccf5fdf805b110670b39cd5e25b1811172961ea4047bfbd589e323ce7cfbc")
     );
     let dk = Dk::from_seed(seed.into());
@@ -261,13 +107,20 @@ fn nist_acvp_ml_kem_1024() {
         hex::<32>("2f8af73000bd5247a74312ac70386444290bc4b80da6fae05aeb1196dbd8912e")
     );
 
-    check_acvp_encap(
-        PqSuite::MlKem1024,
+    let (ct, ss) = kem::encapsulate_deterministic(
         include_bytes!("../tests/fixtures/acvp-ml-kem-1024-encap.ek"),
-        "59c5154c04ae43aaff32700f081700389d54bec4c37c088b1c53f66212b12c72",
-        "50ee6d865a34afb897c2d77dcf7744d8c91ce9318947beeb8d3e4578f10e95c4",
-        "7264bde5c6cec14849693e2c3c86e48f80958a4f6186fc69333a4148e6e497f3",
+        &hex("59c5154c04ae43aaff32700f081700389d54bec4c37c088b1c53f66212b12c72"),
+    )
+    .unwrap();
+    assert_eq!(
+        Sha256::digest(ct.as_slice()).as_slice(),
+        hex::<32>("50ee6d865a34afb897c2d77dcf7744d8c91ce9318947beeb8d3e4578f10e95c4")
     );
+    assert_eq!(
+        *ss,
+        hex::<32>("7264bde5c6cec14849693e2c3c86e48f80958a4f6186fc69333a4148e6e497f3")
+    );
+
     let dk =
         Dk::from_expanded(include_bytes!("../tests/fixtures/acvp-ml-kem-1024-decap.dk").into())
             .unwrap();
@@ -282,56 +135,348 @@ fn nist_acvp_ml_kem_1024() {
     );
 }
 
-#[cfg(feature = "ml-kem-768")]
-#[test]
-fn fips203_kat_ml_kem_768() {
-    check_fips203(&ML_KEM_768);
+fn run_v3_handshake_kat(with_opk: bool) {
+    let alice_root_sk = RootSecretKey::from_seeds(&[0x11; 32], &[0x12; 32], &[0x13; 32]);
+    let alice_op_sk = OpSecretKey::from_seed(&[0x14; 32]);
+    let alice_op_pk = alice_op_sk.public_key();
+    let alice_aid = alice_root_sk.account_id();
+
+    let bob_root_sk = RootSecretKey::from_seeds(&[0x21; 32], &[0x22; 32], &[0x23; 32]);
+    let bob_root_pk = bob_root_sk.public_key();
+    let bob_op_sk = OpSecretKey::from_seed(&[0x24; 32]);
+    let bob_op_pk = bob_op_sk.public_key();
+    let bob_aid = bob_root_pk.account_id();
+
+    let issued_at: u64 = 1_760_000_000_000;
+    let alice_cert = DelegationCert::sign_with_opt_rand(
+        &alice_root_sk,
+        &alice_op_pk,
+        1,
+        issued_at,
+        issued_at + DEFAULT_CERT_TTL_MS,
+        Some(&[0x15; 32]),
+    )
+    .unwrap();
+
+    // Bob's deterministic generation 1: SPK + 3-leaf OPK batch (claim leaf 2).
+    let generation = 1u64;
+    let spk_seed = sequential_seed(0x00);
+    let spk_ek = kem::derive_ek(&spk_seed);
+    let spk_id_b = spk_id(spk_ek.as_slice()).unwrap();
+    let spk_msg = spk_signing_bytes(&bob_aid, generation, &spk_id_b, spk_ek.as_slice()).unwrap();
+    let spk_sig = bob_op_sk
+        .sign_with_randomizer(SPK_SIGN_CONTEXT, &spk_msg, Some(&[0x31; 32]))
+        .unwrap();
+
+    let opk_seeds = [
+        sequential_seed(0x40),
+        sequential_seed(0x80),
+        sequential_seed(0xC0),
+    ];
+    let opk_eks: Vec<_> = opk_seeds.iter().map(kem::derive_ek).collect();
+    let ek_slices: Vec<&[u8]> = opk_eks.iter().map(|e| e.as_slice()).collect();
+    let tree = OpkMerkleTree::from_opk_eks(&ek_slices).unwrap();
+    let batch_id = 7u64;
+    let batch_msg = opk_batch_signing_bytes(
+        &bob_aid,
+        generation,
+        batch_id,
+        tree.leaf_count(),
+        &tree.root(),
+    );
+    let batch_sig = bob_op_sk
+        .sign_with_randomizer(OPK_BATCH_SIGN_CONTEXT, &batch_msg, Some(&[0x32; 32]))
+        .unwrap();
+
+    let mut remaining_opks = BTreeMap::new();
+    for (index, (seed, ek)) in opk_seeds.iter().zip(opk_eks.iter()).enumerate() {
+        let id = opk_id(ek.as_slice()).unwrap();
+        remaining_opks.insert(
+            id,
+            (
+                index as u32,
+                PrekeySecret {
+                    id,
+                    ek: ek.clone(),
+                    seed: Zeroizing::new(*seed),
+                },
+            ),
+        );
+    }
+
+    let mut bob_prekeys = LocalPrekeys::new();
+    bob_prekeys.next_batch_id = batch_id + 1;
+    bob_prekeys.generations.push_back(Generation {
+        account_id: bob_aid,
+        generation,
+        signed_prekey: PrekeySecret {
+            id: spk_id_b,
+            ek: spk_ek.clone(),
+            seed: Zeroizing::new(spk_seed),
+        },
+        opk_batches: vec![OpkBatchState {
+            signer: bob_op_pk,
+            signature: batch_sig.clone(),
+            leaf_hashes: tree.leaf_hashes().to_vec(),
+            descriptor: pq_identity::BatchDescriptor {
+                generation,
+                batch_id,
+                leaf_count: tree.leaf_count(),
+                merkle_root: tree.root(),
+            },
+            remaining_opks,
+        }],
+        spk_only_replay: BTreeSet::new(),
+        any_opk_consumed: false,
+    });
+
+    let claimed_opk = with_opk.then(|| {
+        let leaf_index = 2u32;
+        let ek = opk_eks[leaf_index as usize].clone();
+        let id = opk_id(ek.as_slice()).unwrap();
+        ClaimedOpk {
+            batch_id,
+            opk_id: id,
+            opk_ek: ek,
+            proof: tree.proof(leaf_index).unwrap(),
+            batch_signature: batch_sig.clone(),
+        }
+    });
+
+    let manifest_digest = [0xABu8; 64];
+    let audience = "relay.example.com";
+    let user_payload = b"hello pure-pqc v3";
+    let m_spk = [0x51u8; 32];
+    let m_opk = [0x52u8; 32];
+    let dk_a1_seed = sequential_seed(0x90);
+    let sig_rnd = [0x53u8; 32];
+
+    let bundle = RawPrekeyBundle {
+        root_pk: bob_root_pk,
+        generation,
+        manifest_digest,
+        spk: PublishedSpk {
+            generation,
+            spk_id: spk_id_b,
+            spk_ek: spk_ek.clone(),
+            signature: spk_sig,
+        },
+        opk: claimed_opk.clone(),
+    };
+
+    // The frozen transcript vector predates signed manifests and fixes the digest to 0xAB.
+    let bundle = crate::handshake::kat_vector_bundle(bundle, audience);
+    let init = bundle
+        .initiate_deterministic_for_kat(
+            &alice_cert,
+            &alice_op_sk,
+            &bob_root_pk,
+            audience,
+            user_payload,
+            &m_spk,
+            with_opk.then_some(&m_opk),
+            &dk_a1_seed,
+            Some(&sig_rnd),
+        )
+        .unwrap();
+
+    // Independently recompute EVERY equation from Spec §5.2 verbatim.
+    let (exp_ct_spk, exp_ss_spk) =
+        kem::encapsulate_deterministic(spk_ek.as_slice(), &m_spk).unwrap();
+    let exp_opk = claimed_opk.as_ref().map(|c| {
+        let (ct, ss) = kem::encapsulate_deterministic(c.opk_ek.as_slice(), &m_opk).unwrap();
+        (c.opk_id, ct, ss)
+    });
+    let exp_ek_a1 = kem::derive_ek(&dk_a1_seed);
+
+    let mut hid_hash = Sha512::new();
+    hid_hash.update(HANDSHAKE_ID_DOMAIN);
+    hid_hash.update(exp_ct_spk.as_slice());
+    if let Some((_, ref ct, _)) = exp_opk {
+        hid_hash.update([1u8]);
+        hid_hash.update(ct.as_slice());
+    } else {
+        hid_hash.update([0u8]);
+    }
+    let exp_hid_full = hid_hash.finalize();
+    let mut exp_hid = [0u8; 32];
+    exp_hid.copy_from_slice(&exp_hid_full[..32]);
+
+    let mut th_pre_hash = Sha512::new();
+    th_pre_hash.update(TH_PRE_DOMAIN);
+    th_pre_hash.update((audience.len() as u32).to_be_bytes());
+    th_pre_hash.update(audience.as_bytes());
+    th_pre_hash.update(alice_aid.as_bytes());
+    th_pre_hash.update(bob_aid.as_bytes());
+    th_pre_hash.update(bob_root_pk.as_bytes());
+    th_pre_hash.update(manifest_digest);
+    th_pre_hash.update(spk_id_b);
+    th_pre_hash.update(exp_ct_spk.as_slice());
+    if let Some((ref id, ref ct, _)) = exp_opk {
+        th_pre_hash.update([1u8]);
+        th_pre_hash.update(id);
+        th_pre_hash.update(ct.as_slice());
+    } else {
+        th_pre_hash.update([0u8]);
+    }
+    th_pre_hash.update(exp_ek_a1.as_slice());
+    let exp_th_pre: [u8; 64] = th_pre_hash.finalize().into();
+
+    let mut ikm = Vec::new();
+    ikm.extend_from_slice(exp_ss_spk.as_slice());
+    if let Some((_, _, ref ss)) = exp_opk {
+        ikm.extend_from_slice(ss.as_slice());
+    }
+    let hk = Hkdf::<Sha512>::new(Some(&exp_th_pre), &ikm);
+    let expand = |info: &[u8]| -> [u8; 32] {
+        let mut out = [0u8; 32];
+        hk.expand(info, &mut out).unwrap();
+        out
+    };
+    let exp_rk0 = expand(HKDF_INFO_RK0);
+    let exp_ck_a1 = expand(HKDF_INFO_CK_A1);
+    let exp_hk_a1 = expand(HKDF_INFO_HK_A1);
+    let exp_nhk_b1 = expand(HKDF_INFO_NHK_B1);
+    let exp_wt_init = expand(HKDF_INFO_WT_INIT);
+    let exp_wt_resp = expand(HKDF_INFO_WT_RESP);
+    let mut exp_ad = [0u8; 128];
+    exp_ad[0..32].copy_from_slice(alice_aid.as_bytes());
+    exp_ad[32..64].copy_from_slice(bob_aid.as_bytes());
+    exp_ad[64..128].copy_from_slice(&exp_th_pre);
+
+    let mut th_full_hash = Sha512::new();
+    th_full_hash.update(TH_FULL_DOMAIN);
+    th_full_hash.update(exp_th_pre);
+    th_full_hash.update(alice_cert.cert_seq().to_be_bytes());
+    th_full_hash.update(alice_cert.cert_digest());
+    th_full_hash.update(Sha512::digest(user_payload));
+    let exp_th_full: [u8; 64] = th_full_hash.finalize().into();
+    let exp_sig = alice_op_sk
+        .sign_with_randomizer(INITIATOR_AUTH_CONTEXT, &exp_th_full, Some(&sig_rnd))
+        .unwrap();
+
+    // Check Alice's outputs against independent recomputation.
+    assert_eq!(init.agreement.handshake_id, exp_hid);
+    assert_eq!(init.agreement.transcript_hash_pre, exp_th_pre);
+    assert_eq!(init.agreement.associated_data, exp_ad);
+    assert_eq!(*init.agreement.rk_0, exp_rk0);
+    assert_eq!(*init.agreement.ck_a1, exp_ck_a1);
+    assert_eq!(*init.agreement.hk_a1, exp_hk_a1);
+    assert_eq!(*init.agreement.nhk_b1, exp_nhk_b1);
+    assert_eq!(*init.agreement.wt_a_to_b, exp_wt_init);
+    assert_eq!(*init.agreement.wt_b_to_a, exp_wt_resp);
+    assert_eq!(init.inner_payload.sig_a, exp_sig);
+
+    // Check Bob's provisional accept + Stage-2 verification agree bit-for-bit.
+    let provisional = bob_prekeys
+        .accept_provisional(&bob_root_pk, audience, &init.message)
+        .unwrap();
+    assert_eq!(provisional.agreement.handshake_id, exp_hid);
+    assert_eq!(provisional.agreement.transcript_hash_pre, exp_th_pre);
+    assert_eq!(provisional.agreement.associated_data, exp_ad);
+    assert_eq!(*provisional.agreement.rk_0, exp_rk0);
+    assert_eq!(*provisional.agreement.ck_a1, exp_ck_a1);
+    assert_eq!(*provisional.agreement.hk_a1, exp_hk_a1);
+    assert_eq!(*provisional.agreement.nhk_b1, exp_nhk_b1);
+    assert_eq!(*provisional.agreement.wt_a_to_b, exp_wt_init);
+    assert_eq!(*provisional.agreement.wt_b_to_a, exp_wt_resp);
+    assert_eq!(provisional.peer_ek_a1, exp_ek_a1);
+
+    let encoded_inner = init.inner_payload.encode().unwrap();
+    let decoded_inner = crate::InitialInnerPayload::decode(&encoded_inner).unwrap();
+    assert_eq!(decoded_inner, init.inner_payload);
+    let cert =
+        crate::CertAtEnqueue::verify(&alice_cert, &alice_aid, None, None, issued_at, 0, None)
+            .unwrap();
+    bob_prekeys
+        .confirm(provisional.authenticate(decoded_inner, &cert).unwrap())
+        .unwrap();
+
+    // Pin every independently-derived golden vector (both with-OPK and SPK-only).
+    let sig_sha = const_hex::encode(Sha512::digest(exp_sig.as_slice()));
+    if with_opk {
+        assert_eq!(
+            const_hex::encode(exp_hid),
+            "8e3d51a16c59098a81910111aa385d1d61d89e91f40999e2bdceb45b72f22040"
+        );
+        assert_eq!(
+            const_hex::encode(exp_th_pre),
+            "740720bc4be104d0b1b7e008035113ccef94dd5338407996dfd498b6b0c772ac51b9880e4f12d81c886c7f20fbe451831f642418e6007ef0e157e1581b7f5f91"
+        );
+        assert_eq!(
+            const_hex::encode(exp_rk0),
+            "a39d46201f40257d9a100462336b921b0e339e6b616c0fad54df0589813b1516"
+        );
+        assert_eq!(
+            const_hex::encode(exp_ck_a1),
+            "e520a4f25c77d4e6cdc5ad88d30a6b577f3efc0b521f604c32046f35b026761d"
+        );
+        assert_eq!(
+            const_hex::encode(exp_hk_a1),
+            "5c1afa7ad91d674d60e93308e6fdd8f051fa1a070c5c5aa9bb07072e0677bab3"
+        );
+        assert_eq!(
+            const_hex::encode(exp_nhk_b1),
+            "86836356556dfd6422128ce333dc9a911ea97493d37a89420a27b531178ca3f4"
+        );
+        assert_eq!(
+            const_hex::encode(exp_wt_init),
+            "f580228b19d028b3643f0dc04f48e3c5a8173c2ebc5e5e7d848c76578c6f7687"
+        );
+        assert_eq!(
+            const_hex::encode(exp_wt_resp),
+            "a0b7e972887868a4de0136bf9e51917a1d1e94a512bfd79c7b59e36001399b88"
+        );
+        assert_eq!(
+            sig_sha,
+            "242d9b176c7bc791eaf0513b12fa0fbfde2e013849cd9ed20d463976dfe57c0b753cdafc50f734ce23ab8530674213f282ccc53f46b44179f711aabaa5eda5f9"
+        );
+    } else {
+        assert_eq!(
+            const_hex::encode(exp_hid),
+            "3c29a3a458e7222c3b890829e6ce8a751c1e6c5f57a776bc3b4d74d8766bd776"
+        );
+        assert_eq!(
+            const_hex::encode(exp_th_pre),
+            "34e55cebef194102eae23a593d3650da411e243c47f201fdecf8e3d3f37f80f17f8bb824cf810452067a3ee5681a2653b8fa511e53ef7b7e4ef02821b10981ab"
+        );
+        assert_eq!(
+            const_hex::encode(exp_rk0),
+            "5abee8c8b5a5dbc745047ebd45d7eb68972b91fa398a9cea55b53991021f48da"
+        );
+        assert_eq!(
+            const_hex::encode(exp_ck_a1),
+            "c6cfe62c6b0fa5abc27475459a09b44a5218ca19f4cc3d9997f3386f36ba6d70"
+        );
+        assert_eq!(
+            const_hex::encode(exp_hk_a1),
+            "65e3b2d80ccbe68a8d0adddb22343213d283da6a28b56aa95374135597a7fbd3"
+        );
+        assert_eq!(
+            const_hex::encode(exp_nhk_b1),
+            "2f156544a85272aab9d0c40bfc15fb8fcd2970721141be094c4e1cadab32cd08"
+        );
+        assert_eq!(
+            const_hex::encode(exp_wt_init),
+            "cfd4767ce4118a6654288fea18f6e548e9eb3beff726c20c8f82257a4653b0b1"
+        );
+        assert_eq!(
+            const_hex::encode(exp_wt_resp),
+            "4cf4bd6c8bbd633044b1cdb7edcd6daef74cfe81b162918e94316afd35107711"
+        );
+        assert_eq!(
+            sig_sha,
+            "a254bd4d4a47f0483e3e222026b7fd0d747c75d2239b7899165bac6ad75507a3445b14486f85b680df61c85c3a5018e958bef692d14e413c2380c590a2e474ca"
+        );
+    }
 }
 
-#[cfg(feature = "ml-kem-768")]
 #[test]
-fn pqxdh_transcript_ml_kem_768() {
-    check_transcript(&ML_KEM_768);
+fn pure_pqc_v3_handshake_kat_with_opk() {
+    run_v3_handshake_kat(true);
 }
 
-// ACVP keyGen tcId 26, encapsulation tcId 26, decapsulation tcId 88.
-#[cfg(feature = "ml-kem-768")]
 #[test]
-#[allow(
-    deprecated,
-    reason = "ACVP supplies and checks expanded decapsulation keys"
-)]
-fn nist_acvp_ml_kem_768() {
-    use ml_kem::{DecapsulationKey768 as Dk, ExpandedKeyEncoding};
-    let seed = hex::<64>(concat!(
-        "e34a701c4c87582f42264ee422d3c684d97611f2523efe0c998af05056d693dc",
-        "a85768f3486bd32a01bf9a8f21ea938e648eae4e5448c34c3eb88820b159eedd"
-    ));
-    let ek = kem::derive_ek(PqSuite::MlKem768, &seed).unwrap();
-    assert_eq!(
-        Sha256::digest(ek).as_slice(),
-        hex::<32>("7799c9d8eef172aa78c073514f2f039c240de8c5cb61bca82ba0bc46041ce279")
-    );
-    let dk = Dk::from_seed(seed.into());
-    assert_eq!(
-        Sha256::digest(dk.to_expanded_bytes()).as_slice(),
-        hex::<32>("104b3444c3de2b81143788d27e17648f45c80f617f906156db2258da96dead40")
-    );
-
-    check_acvp_encap(
-        PqSuite::MlKem768,
-        include_bytes!("../tests/fixtures/acvp-ml-kem-768-encap.ek"),
-        "2ce74ad291133518fe60c7df5d251b9d82add48462ff505c6e547e949e6b6bf7",
-        "ac57163b80ead205b8323e1402b8ca66bece40d8df9994b12d43bbb4f6e19bf4",
-        "2696d28e9c61c2a01ce9b1608dcb9d292785a0cd58efb7fe13b1de95f0db55b3",
-    );
-    let dk = Dk::from_expanded(include_bytes!("../tests/fixtures/acvp-ml-kem-768-decap.dk").into())
-        .unwrap();
-    let k = dk
-        .decapsulate_slice(include_bytes!("../tests/fixtures/acvp-ml-kem-768-decap.ct"))
-        .unwrap();
-    assert_eq!(
-        k.as_slice(),
-        hex::<32>("dc5b8888bc1eba5c1969c21164ea43e22e7ac0cd012a2f26cb8c487e69ef7ce4")
-    );
+fn pure_pqc_v3_handshake_kat_spk_only() {
+    run_v3_handshake_kat(false);
 }

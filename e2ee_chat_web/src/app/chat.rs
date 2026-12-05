@@ -1,22 +1,18 @@
 use leptos::{ev, html, prelude::*};
-use session::PublicKey;
+use pq_identity::AccountId;
 use wasm_bindgen::JsCast;
 
 use crate::{
     icon::{Icon, icon},
     state::{
-        Body, ClassicalPrompt, ContactView, Delivery, Dialog, MessageRow, SecurityAlert,
-        SharedContact, UploadState, UploadView,
+        Body, ContactView, Delivery, Dialog, MessageRow, SecurityAlert, SharedContact, UploadState,
+        UploadView,
     },
     util::{clock, hex, sanitize_filename, sanitize_shared_name, short},
 };
 
 use super::{
-    common::{
-        AllowClassical, act, act_while, avatar_letters, can_allow_classical, extension,
-        open_new_chat_for_shared, pq_available, pq_retry_ready, server_pq_disabled,
-        strict_pq_enabled, upgrade_disabled_tip,
-    },
+    common::{act, act_while, avatar_letters, extension, open_new_chat_for_shared},
     composer::Composer,
     engine, history,
     media::{InlineMedia, Source, file_card, inline_media},
@@ -24,74 +20,59 @@ use super::{
 };
 
 /// Compute `(css_class, label, tooltip)` for a contact's security badge (`detailed` shows the full
-/// label in `ContactInfo`).
+/// NIST Category-5 pure-PQC suite in `ContactInfo`).
 pub(super) fn security_badge_parts(
     contact: &ContactView,
     detailed: bool,
 ) -> (&'static str, String, String) {
-    if contact.has_downgrade() {
-        (
+    match contact.alert {
+        SecurityAlert::CertRevoked => (
+            "sec-badge danger",
+            "Certificate revoked".to_string(),
+            "This peer's operational signing certificate was compromise-revoked".to_string(),
+        ),
+        SecurityAlert::CertEquivocation => (
+            "sec-badge danger",
+            "Cert equivocation".to_string(),
+            "Conflicting or rolled-back signing certificate detected for this peer".to_string(),
+        ),
+        SecurityAlert::DowngradeDetected => (
             "sec-badge danger",
             "Downgrade detected".to_string(),
-            "Post-quantum downgrade detected for this chat".to_string(),
-        )
-    } else if contact.is_quarantined() {
-        let label = if detailed {
-            "Classical chat quarantined — review before replying"
-        } else {
-            "Quarantined"
-        };
-        (
-            "sec-badge classical",
-            label.to_string(),
-            "Classical chat quarantined — review before replying".to_string(),
-        )
-    } else if !contact.has_active_session {
-        if contact.pq_pinned {
-            let label = if detailed {
-                "Session ended — next message starts a new post-quantum session"
+            "Pure post-quantum protocol verification failed for this chat".to_string(),
+        ),
+        SecurityAlert::ManifestExpired => (
+            "sec-badge warn",
+            "Manifest expired".to_string(),
+            "This peer's signed post-quantum capability manifest has expired".to_string(),
+        ),
+        SecurityAlert::None => {
+            if !contact.has_active_session {
+                let label = if detailed {
+                    "Session ended — next message starts a fresh Pure-PQC v3 session"
+                } else {
+                    "Session ended"
+                };
+                (
+                    "sec-badge neutral",
+                    label.to_string(),
+                    "No active session — next message starts a fresh Pure-PQC v3 session"
+                        .to_string(),
+                )
             } else {
-                "PQ · Session ended"
-            };
-            (
-                "sec-badge neutral",
-                label.to_string(),
-                "Session ended; post-quantum encryption is pinned for the next session".to_string(),
-            )
-        } else {
-            let label = if detailed {
-                "No active session — next message starts a new session"
-            } else {
-                "Session ended"
-            };
-            (
-                "sec-badge neutral",
-                label.to_string(),
-                "No active session — next message starts a new session".to_string(),
-            )
+                let label = if detailed {
+                    "NIST Cat-5 Pure-PQC (SLH-DSA-SHA2-256f · ML-DSA-87 · ML-KEM-1024)"
+                } else {
+                    "Pure PQC · Cat-5"
+                };
+                (
+                    "sec-badge pq",
+                    label.to_string(),
+                    "NIST Category-5 pure post-quantum cryptography (SLH-DSA-SHA2-256f, ML-DSA-87, ML-KEM-1024 continuous ratchet)".to_string(),
+                )
+            }
         }
-    } else if contact.security.is_pq {
-        let text = if detailed {
-            contact.security.detail_label()
-        } else {
-            contact.security.badge_label()
-        };
-        ("sec-badge pq", text, contact.security.detail_label())
-    } else {
-        (
-            "sec-badge classical",
-            "Classical only".to_string(),
-            contact.security.detail_label(),
-        )
     }
-}
-
-/// Whether `ContactInfo` should offer `"Upgrade to PQ"` for `contact` when local PQ is available.
-pub(super) fn contact_can_upgrade_to_pq(contact: &ContactView) -> bool {
-    contact.has_downgrade()
-        || contact.is_quarantined()
-        || (!contact.has_active_session && contact.has_classical_earlier)
-        || (contact.has_active_session && !contact.security.is_pq)
 }
 
 /// Render a security status badge for `contact` (`detailed` shows the full label in `ContactInfo`).
@@ -106,7 +87,7 @@ pub(super) fn security_badge(contact: &ContactView, detailed: bool) -> AnyView {
 }
 
 #[component]
-pub(super) fn ChatPane(peer: PublicKey) -> impl IntoView {
+pub(super) fn ChatPane(peer: AccountId) -> impl IntoView {
     let ui = ui();
     let contact = move || ui.contact(&peer);
     let label = move || contact().map(|contact| contact.label()).unwrap_or_default();
@@ -115,17 +96,9 @@ pub(super) fn ChatPane(peer: PublicKey) -> impl IntoView {
     let greeting_uncertain = move || contact().is_some_and(|contact| contact.greeting_uncertain);
     let greeting_unconfirmed = move || greeting_unsent() || greeting_uncertain();
     let awaiting_acceptance = move || contact().is_some_and(|contact| contact.awaiting_acceptance);
-    let quarantined = move || contact().is_some_and(|contact| contact.is_quarantined());
-    let strict_pq = Memo::new(move |_| strict_pq_enabled(ui));
-    let composer_disabled = move || request() || quarantined();
+    let composer_disabled = request;
     let composer_placeholder = move || {
-        if quarantined() {
-            if strict_pq.get() {
-                "Strict PQ mode: upgrade to PQ to write"
-            } else {
-                "Allow classical or upgrade to PQ to write"
-            }
-        } else if request() {
+        if request() {
             "Accept the request to write"
         } else if greeting_unconfirmed() || awaiting_acceptance() {
             "Write a message (delivers once accepted)"
@@ -149,7 +122,7 @@ pub(super) fn ChatPane(peer: PublicKey) -> impl IntoView {
                     {move || {
                         contact()
                             .map(|c| avatar_letters(&c.name, &peer))
-                            .unwrap_or_else(|| hex(&peer[..1]))
+                            .unwrap_or_else(|| hex(&peer.as_bytes()[..1]))
                     }}
                 </span>
                 <div class="pane-title">
@@ -186,314 +159,54 @@ pub(super) fn ChatPane(peer: PublicKey) -> impl IntoView {
             </header>
             {move || {
                 let c = contact()?;
-                // Suppress standalone downgrade banner when the merged quarantine banner is active
-                // so the user never sees two stacked "Upgrade to PQ" primary buttons.
-                if c.has_downgrade() && !c.is_quarantined() {
-                    let conv_gen = c.conversation_gen;
-                    Some(
-                        view! {
-                            <div class="banner danger" role="alert">
-                                <span>
-                                    "Downgrade detected: this peer supports or was pinned for post-quantum encryption, but a classical or tampered handshake was received."
-                                </span>
-                                <div class="banner-actions">
-                                    <Show when=move || pq_available(ui)>
-                                        <button
-                                            type="button"
-                                            class="btn primary small"
-                                            title=move || upgrade_disabled_tip(ui)
-                                            disabled=move || sec_busy.get() || server_pq_disabled(ui)
-                                            on:click=move |_| {
-                                                act_while(sec_busy, async move {
-                                                    engine()
-                                                        .upgrade_to_pq_for_gen(peer, conv_gen)
-                                                        .await
-                                                });
-                                            }
-                                        >
-                                            "Upgrade to PQ"
-                                        </button>
-                                    </Show>
-                                    <button
-                                        type="button"
-                                        class="btn small"
-                                        disabled=move || sec_busy.get()
-                                        on:click=move |_| {
-                                            act_while(sec_busy, async move {
-                                                engine()
-                                                    .dismiss_downgrade_for_gen(peer, conv_gen)
-                                                    .await
-                                            });
-                                        }
-                                    >
-                                        "Dismiss"
-                                    </button>
-                                </div>
-                            </div>
-                        }
-                        .into_any(),
-                    )
-                } else {
-                    None
-                }
-            }}
-            {move || {
-                let c = contact()?;
-                let strict_pq = strict_pq.get();
-                let hard_blocked = pq_available(ui) && c.classical_hard_blocked;
-                let show_allow = can_allow_classical(c.classical_prompt, strict_pq, hard_blocked);
-                match c.classical_prompt {
-                    ClassicalPrompt::InboundQuarantined { peer_was_pq_pinned } => {
-                        let downgrade = peer_was_pq_pinned || c.has_downgrade();
-                        let banner_class = if downgrade {
-                            "banner danger"
-                        } else {
-                            "banner warn"
-                        };
-                        Some(
-                            view! {
-                                <div class=banner_class role="alert">
-                                    <span>
-                                        {if downgrade {
-                                            "Downgrade detected — classical session quarantined: this peer was previously pinned as post-quantum capable. "
-                                        } else {
-                                            "Classical chat request quarantined: this peer initiated without post-quantum encryption. "
-                                        }}
-                                        {if hard_blocked {
-                                            "Its incoming message is held until you upgrade to post-quantum encryption."
-                                        } else if strict_pq {
-                                            "Require post-quantum (strict mode) blocks classical exceptions. Upgrade to PQ or disable strict mode in Settings."
-                                        } else if downgrade {
-                                            "Its incoming message is held until you explicitly allow classical encryption or upgrade to PQ."
-                                        } else {
-                                            "Its message is held until you allow classical encryption."
-                                        }}
-                                    </span>
-                                    <div class="banner-actions">
-                                        {show_allow.then(|| {
-                                            view! {
-                                                <AllowClassical
-                                                    peer
-                                                    conversation_gen=c.conversation_gen
-                                                    busy=sec_busy
-                                                />
-                                            }
-                                        })}
-                                        <Show when=move || pq_available(ui)>
-                                            <button
-                                                type="button"
-                                                class="btn primary small"
-                                                title=move || upgrade_disabled_tip(ui)
-                                                disabled=move || {
-                                                    sec_busy.get() || server_pq_disabled(ui)
-                                                }
-                                                on:click=move |_| {
-                                                    let conv_gen = c.conversation_gen;
-                                                    act_while(sec_busy, async move {
-                                                        engine()
-                                                            .upgrade_to_pq_for_gen(peer, conv_gen)
-                                                            .await
-                                                    });
-                                                }
-                                            >
-                                                "Upgrade to PQ"
-                                            </button>
-                                        </Show>
-                                    </div>
-                                </div>
-                            }
-                            .into_any(),
-                        )
-                    }
-                    ClassicalPrompt::Outbound | ClassicalPrompt::ServerPqDisabled => {
-                        let lead = if c.classical_prompt == ClassicalPrompt::ServerPqDisabled {
-                            "Sending paused: this server currently has post-quantum encryption disabled. "
-                        } else {
-                            "Sending paused: this peer published a signed manifest disabling post-quantum encryption. "
-                        };
-                        Some(
-                            view! {
-                                <div class="banner warn" role="alert">
-                                    <span>
-                                        {lead}
-                                        {if hard_blocked {
-                                            "This peer is post-quantum pinned or a downgrade was detected, which blocks classical fallback. Retry PQ when available."
-                                        } else if strict_pq {
-                                            "Require post-quantum (strict mode) blocks classical fallback. Retry PQ when available or disable strict mode in Settings."
-                                        } else {
-                                            "Allow classical fallback to send?"
-                                        }}
-                                    </span>
-                                {move || {
-                                    let show_retry = pq_retry_ready(ui);
-                                    let conv_gen = c.conversation_gen;
-                                    (show_allow || show_retry).then(|| {
-                                        view! {
-                                            <div class="banner-actions">
-                                                {show_allow.then(|| {
-                                                    view! {
-                                                        <AllowClassical
-                                                            peer
-                                                            conversation_gen=conv_gen
-                                                            busy=sec_busy
-                                                        />
-                                                    }
-                                                })}
-                                                {show_retry.then(|| {
-                                                    view! {
-                                                        <button
-                                                            type="button"
-                                                            class="btn primary small"
-                                                            disabled=move || sec_busy.get()
-                                                            on:click=move |_| {
-                                                                act_while(sec_busy, async move {
-                                                                    engine()
-                                                                        .retry_pq_for_gen(peer, conv_gen)
-                                                                        .await
-                                                                });
-                                                            }
-                                                        >
-                                                            "Retry PQ"
-                                                        </button>
-                                                    }
-                                                })}
-                                            </div>
-                                        }
-                                    })
-                                }}
-                            </div>
-                        }
-                        .into_any(),
-                    )
-                    }
-                    ClassicalPrompt::None => None,
-                }
-            }}
-            {move || {
-                let c = contact()?;
-                let can_dismiss = !c.is_quarantined();
-                let show_retry = !c.is_quarantined() && pq_retry_ready(ui);
-                match c.alert {
-                    SecurityAlert::ManifestExpired => Some(
-                        view! {
-                            <div class="banner warn" role="alert">
-                                <span>
-                                    "Peer's signed post-quantum capability manifest has expired (they may have been offline for a while)."
-                                </span>
-                                {(show_retry || can_dismiss).then(|| {
-                                    view! {
-                                        <div class="banner-actions">
-                                            {show_retry.then(|| {
-                                                let conv_gen = c.conversation_gen;
-                                                view! {
-                                                    <button
-                                                        type="button"
-                                                        class="btn small"
-                                                        disabled=move || sec_busy.get()
-                                                        on:click=move |_| {
-                                                            act_while(sec_busy, async move {
-                                                                engine()
-                                                                    .retry_pq_for_gen(peer, conv_gen)
-                                                                    .await
-                                                            });
-                                                        }
-                                                    >
-                                                        "Retry"
-                                                    </button>
-                                                }
-                                            })}
-                                            {can_dismiss.then(|| {
-                                                let conv_gen = c.conversation_gen;
-                                                view! {
-                                                    <button
-                                                        type="button"
-                                                        class="btn small"
-                                                        disabled=move || sec_busy.get()
-                                                        on:click=move |_| {
-                                                            act_while(sec_busy, async move {
-                                                                engine()
-                                                                    .dismiss_downgrade_for_gen(
-                                                                        peer, conv_gen,
-                                                                    )
-                                                                    .await
-                                                            });
-                                                        }
-                                                    >
-                                                        "Dismiss"
-                                                    </button>
-                                                }
-                                            })}
-                                        </div>
-                                    }
-                                })}
-                            </div>
-                        }
-                        .into_any(),
+                let conv_gen = c.conversation_gen;
+                let (banner_class, message) = match c.alert {
+                    SecurityAlert::None => return None,
+                    SecurityAlert::CertRevoked => (
+                        "banner danger",
+                        "Security alert: this peer's operational signing certificate was revoked. \
+                         Sending is paused until they publish a fresh certificate or you dismiss this alert.",
                     ),
-                    SecurityAlert::PqRequired => Some(
-                        view! {
-                            <div class="banner warn" role="alert">
-                                <span>
-                                    {if strict_pq_enabled(ui) {
-                                        "Require PQ (strict mode) is enabled, and a post-quantum session could not be established with this peer."
-                                    } else {
-                                        "A post-quantum session could not be established with this peer while strict PQ mode was enabled."
-                                    }}
-                                </span>
-                                {(show_retry || can_dismiss).then(|| {
-                                    view! {
-                                        <div class="banner-actions">
-                                            {show_retry.then(|| {
-                                                let conv_gen = c.conversation_gen;
-                                                view! {
-                                                    <button
-                                                        type="button"
-                                                        class="btn small"
-                                                        disabled=move || sec_busy.get()
-                                                        on:click=move |_| {
-                                                            act_while(sec_busy, async move {
-                                                                engine()
-                                                                    .retry_pq_for_gen(peer, conv_gen)
-                                                                    .await
-                                                            });
-                                                        }
-                                                    >
-                                                        "Retry"
-                                                    </button>
-                                                }
-                                            })}
-                                            {can_dismiss.then(|| {
-                                                let conv_gen = c.conversation_gen;
-                                                view! {
-                                                    <button
-                                                        type="button"
-                                                        class="btn small"
-                                                        disabled=move || sec_busy.get()
-                                                        on:click=move |_| {
-                                                            act_while(sec_busy, async move {
-                                                                engine()
-                                                                    .dismiss_downgrade_for_gen(
-                                                                        peer, conv_gen,
-                                                                    )
-                                                                    .await
-                                                            });
-                                                        }
-                                                    >
-                                                        "Dismiss"
-                                                    </button>
-                                                }
-                                            })}
-                                        </div>
-                                    }
-                                })}
-                            </div>
-                        }
-                        .into_any(),
+                    SecurityAlert::CertEquivocation => (
+                        "banner danger",
+                        "Security alert: conflicting or rolled-back signing certificate detected for \
+                         this peer. Verify their root identity key out of band before continuing.",
                     ),
-                    _ => None,
-                }
+                    SecurityAlert::DowngradeDetected => (
+                        "banner danger",
+                        "Protocol downgrade detected: pure post-quantum v3 verification failed for this peer.",
+                    ),
+                    SecurityAlert::ManifestExpired => (
+                        "banner warn",
+                        "This peer's signed post-quantum capability manifest has expired (they may have been offline for a while).",
+                    ),
+                };
+                Some(
+                    view! {
+                        <div class=banner_class role="alert">
+                            <span>{message}</span>
+                            <div class="banner-actions">
+                                <button
+                                    type="button"
+                                    class="btn small"
+                                    disabled=move || sec_busy.get()
+                                    on:click=move |_| {
+                                        act_while(sec_busy, async move {
+                                            engine()
+                                                .dismiss_security_alert_for_gen(peer, conv_gen)
+                                                .await
+                                        });
+                                    }
+                                >
+                                    "Dismiss"
+                                </button>
+                            </div>
+                        </div>
+                    }
+                    .into_any(),
+                )
             }}
-            <Show when=move || request() && !quarantined()>
+            <Show when=request>
                 <div class="banner">
                     <span>
                         {format!(
@@ -509,7 +222,7 @@ pub(super) fn ChatPane(peer: PublicKey) -> impl IntoView {
                     </button>
                 </div>
             </Show>
-            <Show when=move || greeting_unsent() && !request() && !quarantined()>
+            <Show when=move || greeting_unsent() && !request()>
                 <div class="banner awaiting-acceptance" role="status">
                     <span>
                         {move || {
@@ -521,7 +234,7 @@ pub(super) fn ChatPane(peer: PublicKey) -> impl IntoView {
                     </span>
                 </div>
             </Show>
-            <Show when=move || greeting_uncertain() && !request() && !quarantined()>
+            <Show when=move || greeting_uncertain() && !request()>
                 <div class="banner awaiting-acceptance" role="status">
                     <span>
                         {move || {
@@ -533,7 +246,7 @@ pub(super) fn ChatPane(peer: PublicKey) -> impl IntoView {
                     </span>
                 </div>
             </Show>
-            <Show when=move || awaiting_acceptance() && !request() && !quarantined()>
+            <Show when=move || awaiting_acceptance() && !request()>
                 <div class="banner awaiting-acceptance" role="status">
                     <span>
                         {move || {
@@ -604,7 +317,7 @@ fn restore_visible_anchor(list: &web_sys::Element, anchor: &(String, f64)) {
 
 #[component]
 fn Messages(
-    peer: PublicKey,
+    peer: AccountId,
     label: Signal<String>,
     greeting_unsent: Signal<bool>,
     greeting_uncertain: Signal<bool>,
@@ -743,7 +456,7 @@ fn Messages(
 /// Delivery ticks and held-attachment pointer upgrades update via per-row reactive signals in O(1)
 /// without rescanning `ui.messages` or remounting active `<InlineMedia>` players.
 fn message_item(
-    chat_peer: PublicKey,
+    chat_peer: AccountId,
     message: MessageRow,
     label: Signal<String>,
     greeting_unsent: Signal<bool>,
@@ -943,21 +656,21 @@ fn message_item(
 
 /// A peer's identity shared in a chat, with a direct action to open or start a chat with them.
 #[component]
-fn ContactCard(chat_peer: PublicKey, card: SharedContact) -> impl IntoView {
+fn ContactCard(chat_peer: AccountId, card: SharedContact) -> impl IntoView {
     let ui = ui();
-    let key = card.key;
-    let pq_pinned = card.pq_pinned;
+    let peer_id = card.account_id();
+    let root_pk = card.root_pk;
     let clean_name = sanitize_shared_name(&card.name);
-    let letters = avatar_letters(&clean_name, &key);
+    let letters = avatar_letters(&clean_name, &peer_id);
     let title = if clean_name.is_empty() {
-        short(&key)
+        short(&peer_id)
     } else {
         clean_name.clone()
     };
     let subtitle = if clean_name.is_empty() {
         "Shared contact".to_string()
     } else {
-        short(&key)
+        short(&peer_id)
     };
     view! {
         <div class="contact-card">
@@ -967,18 +680,19 @@ fn ContactCard(chat_peer: PublicKey, card: SharedContact) -> impl IntoView {
                     <strong>{title}</strong>
                     <div class="contact-card-meta">
                         <span>{subtitle}</span>
-                        {pq_pinned.then(|| view! { <span class="sec-badge pq">"PQ pinned"</span> })}
                     </div>
                 </div>
             </div>
             <div class="contact-card-foot">
                 {move || {
-                    let is_me = ui.me.with(|me| me.as_ref().is_some_and(|me| me.key == key));
+                    let is_me = ui
+                        .me
+                        .with(|me| me.as_ref().is_some_and(|me| me.root_pk == root_pk));
                     if is_me {
                         view! { <span class="contact-card-note">"Your identity"</span> }.into_any()
-                    } else if key == chat_peer {
+                    } else if peer_id == chat_peer {
                         view! { <span class="contact-card-note">"This chat"</span> }.into_any()
-                    } else if let Some(existing) = ui.contact(&key) {
+                    } else if let Some(existing) = ui.contact(&peer_id) {
                         let action_label = if existing.request {
                             "View request"
                         } else {
@@ -993,7 +707,7 @@ fn ContactCard(chat_peer: PublicKey, card: SharedContact) -> impl IntoView {
                             <button
                                 type="button"
                                 class="btn small"
-                                on:click=move |_| history::navigate(Some(key))
+                                on:click=move |_| history::navigate(Some(peer_id))
                             >
                                 {action_label}
                             </button>
@@ -1028,7 +742,7 @@ pub(super) fn upload_percent(done: u64, size: u64) -> u64 {
 
 /// The uploads to `peer`: how far each got, and the means to go on with it or cancel it.
 #[component]
-fn Uploads(peer: PublicKey) -> impl IntoView {
+fn Uploads(peer: AccountId) -> impl IntoView {
     let ui = ui();
     let uploads = move || {
         let generation = ui.contact(&peer).map(|contact| contact.conversation_gen);

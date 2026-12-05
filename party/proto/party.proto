@@ -1,7 +1,8 @@
 syntax = "proto3";
 
-// The message format of a double-ratchet party with header encryption.
-package party.v1;
+// The wire message format of a pure post-quantum ML-KEM-1024 double-ratchet party with header
+// encryption.
+package party.v3;
 
 // A message as sent from one party to the other.
 message EncryptedMessage {
@@ -13,18 +14,17 @@ message EncryptedMessage {
 
 // The plaintext of `EncryptedMessage.header`.
 message Header {
-  // The sender's current ratchet public key.
-  bytes public_key = 1;
-  // Number of messages in the sender's previous sending chain.
-  uint64 previous_chain_length = 2;
-  // Index of this message in the sender's current sending chain.
-  uint64 message_number = 3;
-  // Optional post-quantum KEM suite identifier (1 = ML-KEM-1024, 2 = ML-KEM-768).
-  optional uint32 pq_suite = 4;
-  // Optional post-quantum KEM encapsulation key offered for a future ratchet step.
-  optional bytes pq_public_key = 5;
-  // Optional post-quantum KEM ciphertext encapsulated to the peer's offered key.
-  optional bytes pq_ciphertext = 6;
-  // Optional 16-byte identifier of the peer's encapsulation key used for `pq_ciphertext`.
-  optional bytes pq_key_id = 7;
+  // 16-byte ID of the peer's receiving ML-KEM-1024 encapsulation key targeted by `kem_ct`
+  // (empty on Turn 1).
+  bytes target_ek_id = 1;
+  // 1,568-byte ML-KEM-1024 ciphertext encapsulated to `target_ek_id` (empty on Turn 1).
+  bytes kem_ct = 2;
+  // 1,568-byte ML-KEM-1024 encapsulation key of the sender's current receiving keypair.
+  bytes kem_ek = 3;
+  // 16-byte deterministic identifier of the sender's current turn epoch.
+  bytes epoch_id = 4;
+  // Number of messages in the sender's previous sending turn (`0` on Turns 1 and 2).
+  uint32 previous_chain_length = 5;
+  // Zero-based index of this message in the sender's current sending turn (`< u32::MAX`).
+  uint32 message_number = 6;
 }
