@@ -1348,31 +1348,28 @@ impl Engine<Vault> {
         };
         let vgen = self.begin_open_generation().await?;
         let root = scopeguard::guard(self.root.handle(vgen), |root| root.clear());
-        let (vault, mut state, mut deferred, migrated) =
+        let (vault, state, mut deferred, migrated) =
             Vault::unlock(passphrase.as_bytes(), &root, &cancel)
                 .await
                 .map_err(|e| match e {
                     crate::vault::Error::Cancelled => VaultOpenError::Cancelled,
                     other => VaultOpenError::Failed(describe(&other)),
                 })?;
+        let mut state = scopeguard::guard(state, |mut state| state.zeroize_secrets());
         drop(passphrase);
         if !self.is_live(vgen) || cancel.is_cancelled() {
-            state.zeroize_secrets();
             return Err(VaultOpenError::Cancelled);
         }
         let address = address(&state.server);
         let audience = normalize_audience(&address).map_err(|_| {
-            state.zeroize_secrets();
             VaultOpenError::Failed("the server address saved in the vault is invalid".to_string())
         })?;
-        let client = state.client.take().ok_or_else(|| {
-            state.zeroize_secrets();
-            VaultOpenError::Failed("the vault has no identity".to_string())
-        })?;
-        let client_state = ClientState::try_from(&client).map_err(|e| {
-            state.zeroize_secrets();
-            VaultOpenError::Failed(describe(&e))
-        })?;
+        let client = state
+            .client
+            .take()
+            .ok_or_else(|| VaultOpenError::Failed("the vault has no identity".to_string()))?;
+        let client_state =
+            ClientState::try_from(&client).map_err(|e| VaultOpenError::Failed(describe(&e)))?;
         let client = Client::restore(Fetch::client(&address), client_state)
             .with_clock(transport::clock(&address));
         crate::signer::slh_validate_root_async(&root, client.root_pk(), Some(&cancel)).await?;
@@ -1386,6 +1383,9 @@ impl Engine<Vault> {
                 .await
                 .map_err(|e| VaultOpenError::Failed(describe(&e)))?;
             state.client.take();
+            if !self.is_live(vgen) || cancel.is_cancelled() {
+                return Err(VaultOpenError::Cancelled);
+            }
         }
         let (mut contacts, warnings) = restore_contacts(
             std::mem::take(&mut state.contacts),
@@ -1411,7 +1411,7 @@ impl Engine<Vault> {
             Rc::new(vault),
             address,
             audience,
-            state,
+            scopeguard::ScopeGuard::into_inner(state),
             client,
             contacts,
             deferred,

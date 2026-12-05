@@ -18,6 +18,12 @@ mod safety;
 mod serde_helpers;
 pub mod v3;
 
+#[cfg(test)]
+extern crate self as session;
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod test_env;
+
 use core::fmt;
 use core::mem;
 use std::collections::{BTreeMap, VecDeque};

@@ -456,7 +456,13 @@ async fn full_inventory_rotation_fits_the_publish_wire_budget() {
         OwnerBase::genesis(),
     )
     .unwrap();
-    rig.client.publish_v3(genesis).await.unwrap();
+    let installed = rig.client.publish_v3(genesis).await.unwrap();
+    assert_eq!((installed.remaining_opks, installed.live_batches), (1, 1));
+    let batch = installed.batch.unwrap();
+    assert_eq!(
+        batch.merkle_root.as_ref(),
+        published.opk_batch.as_ref().unwrap().merkle_root
+    );
 
     let auth = AuthContext::new(&audience(), bob.account_id, 1, BASE_TIME);
     for _ in 1..protocol::limits::MAX_BATCH_RESIGNATURES {
@@ -492,6 +498,38 @@ async fn full_inventory_rotation_fits_the_publish_wire_budget() {
     let reply = rig.client.publish_v3(request).await.unwrap();
     assert_eq!(reply.cert_seq, 2);
     assert_eq!(reply.cert_digest.as_ref(), bob.cert2.cert_digest());
+    assert_eq!(
+        (reply.remaining_opks, reply.live_batches, reply.batch),
+        (16, 16, None)
+    );
+
+    let empty = keys.generate(&bob.account_id, &bob.op2, 0).unwrap();
+    let request = PublishV3Request::sign(
+        &bob.op2,
+        &audience(),
+        BASE_TIME,
+        &bob.cert2,
+        make_manifest(
+            bob.account_id,
+            &bob.op2,
+            2,
+            3,
+            empty.spk.generation,
+            &empty.spk.spk_id,
+            BASE_TIME,
+        ),
+        SpkUpdate::Install((&empty).into()),
+        false,
+        &[3; 32],
+        new_operation_id().unwrap(),
+        OwnerBase::active(2, 2, 16),
+    )
+    .unwrap();
+    let reply = rig.client.publish_v3(request).await.unwrap();
+    assert_eq!(
+        (reply.remaining_opks, reply.live_batches, reply.batch),
+        (0, 0, None)
+    );
 }
 
 #[tokio::test]

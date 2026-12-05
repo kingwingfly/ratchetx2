@@ -33,6 +33,8 @@ pub struct PublishBase<'a> {
     pub max_batch_id: u64,
     /// Unexhausted batch descriptors.
     pub batches: Vec<BatchDescriptor>,
+    /// Number of unclaimed OPKs across those batches.
+    pub remaining_opks: u32,
     /// Descriptors requested by the publisher for batches exhausted since its snapshot.
     pub exhausted: Vec<BatchDescriptor>,
     /// Current compromise floor.
@@ -152,6 +154,8 @@ pub struct PublishPlan {
     pub spk: SpkPlan,
     /// Resulting batch watermark.
     pub max_batch_id: u64,
+    remaining_opks: u32,
+    live_batches: u32,
 }
 
 impl PublishPlan {
@@ -168,7 +172,16 @@ impl PublishPlan {
             self.notify_key_gen,
             self.notify_key.as_slice(),
         )?;
-        Ok(snapshot.receipt_for(stamp, None, 0, 0))
+        let installed_batch = match &self.spk {
+            SpkPlan::Install(_, batch) => batch.as_ref().map(|b| b.descriptor().into()),
+            SpkPlan::Keep(_, _) => None,
+        };
+        Ok(snapshot.receipt_for(
+            stamp,
+            installed_batch,
+            self.remaining_opks,
+            self.live_batches,
+        ))
     }
 }
 
@@ -277,7 +290,7 @@ pub fn publish(
         return Ok(Err(Status::ReusedNotifyKey));
     }
     let mut max_batch_id = base.map_or(0, |b| b.max_batch_id);
-    let spk = match record.spk_update {
+    let (spk, remaining_opks, live_batches) = match record.spk_update {
         SpkPublishV3::Install {
             spk,
             initial_opk_batch,
@@ -306,7 +319,11 @@ pub fn publish(
             } else {
                 None
             };
-            SpkPlan::Install(spk, batch)
+            let remaining = batch
+                .as_ref()
+                .map_or(0, |b| b.remaining_leaves.len() as u32);
+            let live = u32::from(batch.is_some());
+            (SpkPlan::Install(spk, batch), remaining, live)
         }
         SpkPublishV3::KeepAndResign {
             spk_sig,
@@ -344,7 +361,11 @@ pub fn publish(
             if change != CertChange::Keep && signatures.len() != old.batches.len() {
                 return Ok(Err(Status::MissingBatchResign));
             }
-            SpkPlan::Keep(spk_sig, signatures)
+            (
+                SpkPlan::Keep(spk_sig, signatures),
+                old.remaining_opks,
+                old.batches.len() as u32,
+            )
         }
     };
     let revoked_before_seq = if record.compromise_revoke {
@@ -365,6 +386,8 @@ pub fn publish(
         notify_key: record.notify_key,
         manifest: record.manifest,
         spk,
+        remaining_opks,
+        live_batches,
     }))
 }
 

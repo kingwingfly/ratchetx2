@@ -626,6 +626,32 @@ fn spk_only_replay_cache_enforces_max_confirmed_per_generation() {
 }
 
 #[test]
+fn resigning_requires_the_account_that_owns_the_generation() {
+    let owner = pq_identity::AccountId::from_bytes([1; 32]);
+    let other = pq_identity::AccountId::from_bytes([2; 32]);
+    let key = OpSecretKey::from_seed(&[3; 32]);
+    let mut prekeys = LocalPrekeys::new();
+    prekeys.generate(&owner, &key, 0).unwrap();
+    assert_eq!(
+        prekeys.resign_active_spk(&other, &key).unwrap_err().kind(),
+        ErrorKind::UnexpectedIdentity
+    );
+    assert_eq!(
+        prekeys
+            .resign_opk_batches(&other, &key.public_key(), &key)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::UnexpectedIdentity
+    );
+    assert!(
+        prekeys
+            .resign_opk_batches(&owner, &key.public_key(), &key)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
 fn delegation_cert_rotation_resigns_spk_and_outstanding_batches_without_evicting_keys() {
     let alice = PeerIdentity::deterministic(0x50);
     let mut bob = PeerIdentity::deterministic(0x60);
@@ -1088,6 +1114,41 @@ fn serde_roundtrips_and_malformed_rejection() {
         leaf_count: 1,
         siblings: vec![],
     };
+}
+
+#[cfg(any(feature = "prost", feature = "prost-protoc"))]
+#[test]
+fn prost_roundtrip_at_full_prekey_and_replay_capacity() {
+    use prost::Message;
+    let account = pq_identity::AccountId::from_bytes([1; 32]);
+    let key = OpSecretKey::from_seed(&[2; 32]);
+    let mut prekeys = LocalPrekeys::new();
+    for _ in 0..MAX_STORED_GENERATIONS {
+        prekeys
+            .generate_pending(&account, &key, MAX_OPK_BATCH_SIZE)
+            .unwrap();
+        for _ in 1..MAX_OPK_BATCHES_PER_GENERATION {
+            prekeys
+                .add_opk_batch(&account, &key, MAX_OPK_BATCH_SIZE)
+                .unwrap();
+        }
+    }
+    let mut state = x3dh::proto::LocalPrekeys::from(&prekeys);
+    assert_eq!(state.generations.len(), MAX_STORED_GENERATIONS);
+    for g in &mut state.generations {
+        g.spk_only_replay_digests = (0..x3dh::MAX_CONFIRMED_PER_GENERATION)
+            .map(|i| {
+                let mut digest = vec![0; x3dh::REPLAY_DIGEST_LENGTH];
+                digest[..8].copy_from_slice(&g.generation.to_be_bytes());
+                digest[8..16].copy_from_slice(&(i as u64).to_be_bytes());
+                digest
+            })
+            .collect();
+    }
+    let encoded = state.encode_to_vec();
+    let decoded = x3dh::proto::LocalPrekeys::decode(encoded.as_slice()).unwrap();
+    let restored = LocalPrekeys::try_from(&decoded).unwrap();
+    assert_eq!(x3dh::proto::LocalPrekeys::from(&restored), state);
 }
 
 #[cfg(any(feature = "prost", feature = "prost-protoc"))]

@@ -393,13 +393,13 @@ impl<V: VaultStore> Engine<V> {
                     return Ok(());
                 }
                 inner.state.needs_publish = false;
+                inner.state.used_one_time_prekeys = 0;
+                inner.last_server_opks = Some(resp.remaining_opks);
+                inner.accepted_opks_since_baseline.clear();
                 if installed_new_gen {
                     inner.state.published_at = now();
-                    inner.state.used_one_time_prekeys = 0;
-                    inner.last_server_opks = Some(resp.remaining_opks);
                     inner.relay_opk_queue = None;
                     inner.relay_claimed_opks.clear();
-                    inner.accepted_opks_since_baseline.clear();
                     inner.opk_fallback_probe_pending = false;
                     inner.opk_fallback_probe_cooldown_until = 0;
                 }

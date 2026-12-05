@@ -947,7 +947,14 @@ impl<V: VaultStore> Engine<V> {
             ));
             return Ok(AcceptOneOutcome::TransientKeep);
         }
-        if let Some(contact) = inner.contact(&sender)
+        let pin_covers_revocation = error.initial_revocation_floor().is_some_and(|floor| {
+            inner
+                .client
+                .peer_pin(&sender)
+                .is_some_and(|p| p.highest_cert_seq >= floor)
+        });
+        if !pin_covers_revocation
+            && let Some(contact) = inner.contact(&sender)
             && contact.record_policy_error(error.kind())
         {
             inner.save_state().await.map_err(|e| describe(&e))?;

@@ -220,7 +220,7 @@ use crate::rules::ValidatedBatch as StoredOpkBatch;
 
 #[derive(Debug)]
 struct AccountState {
-    receipts: BTreeMap<[u8; 16], crate::owner::MutationReceipt>,
+    receipts: crate::owner::MutationReceipts,
     cert: AccountCertState,
     superseded_certs: BTreeMap<u64, SupersededCertRecord>,
     manifest: StoredCapabilityManifestV3,

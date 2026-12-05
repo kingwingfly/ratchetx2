@@ -273,6 +273,9 @@ pub(super) struct ClaimTimestampRow {
 pub(super) struct ReceiptRow {
     pub(super) receipt: Blob,
 }
+pub(super) fn decode_receipt(blob: &[u8]) -> Result<storage::owner::MutationReceipt> {
+    storage::owner::MutationReceipt::decode(blob).map_err(|e| Error::RustError(e.to_string()))
+}
 #[derive(Deserialize)]
 pub(super) struct LeafIndexRow {
     pub(super) leaf_index: u32,

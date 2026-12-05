@@ -696,7 +696,7 @@ fn verify_sender_cert_core(
     }
 
     let pq_pin = existing_pin.as_ref().and_then(PeerCertPin::as_pq_cert_pin);
-    let evidence = x3dh::CertAtEnqueue::verify(
+    let evidence = match x3dh::CertAtEnqueue::verify(
         &cert_a,
         &expected_account_id,
         expected_root_pk.as_ref(),
@@ -704,7 +704,26 @@ fn verify_sender_cert_core(
         provisional.enqueued_at,
         effective_revoked,
         superseded_at,
-    )?;
+    ) {
+        Ok(evidence) => evidence,
+        Err(e @ (pq_identity::Error::CertExpired | pq_identity::Error::CertNotYetValid)) => {
+            // Expiry can become a persistent contact alert. Authenticate the sender and
+            // its signing key before reporting it, even though the initial is rejected.
+            provisional
+                .inner
+                .verify(
+                    &provisional.provisional.agreement().transcript_hash_pre,
+                    &cert_a,
+                )
+                .map_err(|e| Error::new(ErrorKind::InvalidInitialMessage, e))?;
+            cert_a.verify_signature()?;
+            return Err(e.into());
+        }
+        Err(pq_identity::Error::CertRevoked) => {
+            return Err(Error::revoked_initial(effective_revoked));
+        }
+        Err(e) => return Err(e.into()),
+    };
     let accepted = provisional
         .provisional
         .authenticate(provisional.inner, &evidence)
@@ -782,7 +801,7 @@ pub async fn fetch_and_verify_sender_cert_v3(
             return Err(ErrorKind::UnexpectedPeer.into());
         }
         if cert_seq_a < pin.revoked_before_seq {
-            return Err(ErrorKind::CertRevoked.into());
+            return Err(Error::revoked_initial(pin.revoked_before_seq));
         }
     }
 
@@ -802,15 +821,18 @@ pub async fn fetch_and_verify_sender_cert_v3(
 
     if resp.cert_seq == 0
         || resp.cert_seq > MAX_SAFE_INTEGER
-        || resp.revoked_before_seq > MAX_SAFE_INTEGER
+        || resp.revoked_before_seq > resp.cert_seq
     {
         return Err(ErrorKind::InvalidResponse.into());
     }
+    if existing_pin.is_some_and(|pin| resp.cert_seq < pin.highest_cert_seq) {
+        return Err(ErrorKind::CertEquivocation.into());
+    }
     if cert_seq_a < resp.revoked_before_seq {
-        return Err(ErrorKind::CertRevoked.into());
+        return Err(Error::revoked_initial(resp.revoked_before_seq));
     }
     if resp.cert_seq < cert_seq_a {
-        return Err(ErrorKind::CertEquivocation.into());
+        return Err(ErrorKind::InvalidInitialMessage.into());
     }
 
     // Validate clock health without imposing live-expiry on an older enqueued cert (checked at
@@ -880,16 +902,19 @@ pub async fn fetch_and_verify_sender_cert_v3(
                 .await?;
             if follow_up.cert_seq == 0
                 || follow_up.cert_seq > MAX_SAFE_INTEGER
-                || follow_up.revoked_before_seq > MAX_SAFE_INTEGER
+                || follow_up.revoked_before_seq > follow_up.cert_seq
             {
                 return Err(ErrorKind::InvalidResponse.into());
             }
-            if follow_up.cert_seq < resp.cert_seq {
+            if existing_pin.is_some_and(|p| follow_up.cert_seq < p.highest_cert_seq) {
                 return Err(ErrorKind::CertEquivocation.into());
+            }
+            if follow_up.cert_seq < resp.cert_seq {
+                return Err(ErrorKind::InvalidResponse.into());
             }
             effective_revoked = effective_revoked.max(follow_up.revoked_before_seq);
             if cert_seq_a < effective_revoked {
-                return Err(ErrorKind::CertRevoked.into());
+                return Err(Error::revoked_initial(effective_revoked));
             }
             follow_up.requested()?
         } else {
@@ -1211,7 +1236,7 @@ impl<H> Client<H> {
                 return Err(ErrorKind::UnexpectedPeer.into());
             }
             if verified.cert.cert_seq() < live_pin.revoked_before_seq {
-                return Err(ErrorKind::CertRevoked.into());
+                return Err(Error::revoked_initial(live_pin.revoked_before_seq));
             }
             if let Some(pq_pin) = live_pin.as_pq_cert_pin() {
                 pq_pin.check_for_initial(
@@ -2020,5 +2045,79 @@ impl<M: LocalMailboxV3> Session<M> {
         sealed.validate_push_v3_limits()?;
         let request = self.push_v3_request(sealed);
         Ok(self.mailbox.push_v3(request).await?.sequence)
+    }
+}
+
+#[cfg(test)]
+mod sender_cert_tests {
+    use super::*;
+    use crate::test_env::{AUDIENCE, TestEnv, alice_root, bob_root};
+
+    #[tokio::test]
+    async fn unauthenticated_initial_fields_cannot_report_pin_rollback_or_cert_expiry() {
+        let env = TestEnv::new();
+        let mut alice = env.published_client(alice_root(), 0).await;
+        let mut bob = env.published_client(bob_root(), 1).await;
+        alice
+            .initiate_v3(AUDIENCE, &bob.root_pk(), b"hello", env.mailbox.clone())
+            .await
+            .unwrap();
+        let listed = bob.list_initial_messages_v3(AUDIENCE, 0, 0).await.unwrap();
+        let pin = PeerCertPin::from_verified_cert(alice.active_cert().clone(), 0).unwrap();
+        bob.upsert_peer_pin(pin.clone()).unwrap();
+        let unsigned = || {
+            let ProvisionalInitialOutcome::Provisional(mut p) = bob
+                .begin_accept_initial_v3(AUDIENCE, &listed.messages[0])
+                .unwrap()
+            else {
+                panic!("expected a provisional initial");
+            };
+            p.inner.sig_a =
+                pq_identity::OpSignature::from_slice(&[0; pq_identity::OP_SIGNATURE_LENGTH])
+                    .unwrap();
+            *p
+        };
+        let mut higher = unsigned();
+        higher.inner.cert_seq_a += 1;
+        let err = fetch_and_verify_sender_cert_v3(&env.handshake, higher, Some(&pin), bob.clock())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInitialMessage);
+
+        let mut expired = unsigned();
+        expired.enqueued_at = alice.active_cert().expires_at() + MAX_CLOCK_SKEW + 1;
+        let err = fetch_and_verify_sender_cert_v3(&env.handshake, expired, Some(&pin), bob.clock())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInitialMessage);
+
+        let newer = alice
+            .prepare_cert_rotation(None)
+            .unwrap()
+            .sign_with_root(alice_root())
+            .unwrap();
+        let advanced = PeerCertPin::from_verified_cert(newer.cert().clone(), 0).unwrap();
+        let err = fetch_and_verify_sender_cert_v3(
+            &env.handshake,
+            unsigned(),
+            Some(&advanced),
+            bob.clock(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::CertEquivocation);
+
+        let revoked = PeerCertPin::from_verified_cert(newer.cert().clone(), 2).unwrap();
+        let err = fetch_and_verify_sender_cert_v3(
+            &env.handshake,
+            unsigned(),
+            Some(&revoked),
+            bob.clock(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::CertRevoked);
+        assert_eq!(err.initial_revocation_floor(), Some(2));
+        assert_eq!(bob.current_opk_count(), 1);
     }
 }

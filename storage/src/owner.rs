@@ -2,8 +2,50 @@
 use crate::{ErrorKind, MAX_SAFE_INTEGER, Result, StoredCapabilityManifestV3};
 use bytes::Bytes;
 use sha2::{Digest, Sha512};
+use std::collections::VecDeque;
 
 include!(concat!(env!("OUT_DIR"), "/owner.v3.rs"));
+
+/// Number of recent owner mutations retained for idempotent retries.
+pub const MAX_MUTATION_RECEIPTS: usize = 128;
+
+/// Insertion-ordered retry history plus the publish that activated the current certificate.
+#[derive(Debug, Default)]
+pub struct MutationReceipts {
+    recent: VecDeque<MutationReceipt>,
+    active_cert: Option<MutationReceipt>,
+}
+
+impl MutationReceipts {
+    /// Record a newly committed operation. Replays do not change insertion order.
+    pub fn insert(&mut self, receipt: MutationReceipt) {
+        if self
+            .active_cert
+            .as_ref()
+            .is_none_or(|r| r.cert_seq < receipt.cert_seq)
+        {
+            self.active_cert = Some(receipt.clone());
+        }
+        if self.recent.len() == MAX_MUTATION_RECEIPTS {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(receipt);
+    }
+
+    /// Find the outcome of a pending operation, including an older certificate activation.
+    pub fn get(&self, id: &[u8; 16]) -> Option<&MutationReceipt> {
+        self.recent
+            .iter()
+            .rev()
+            .chain(self.active_cert.as_ref())
+            .find(|r| r.operation_id.as_ref() == id)
+    }
+
+    /// The protected activation and the recent retry window, for restoring durable history.
+    pub fn into_parts(self) -> (Option<MutationReceipt>, VecDeque<MutationReceipt>) {
+        (self.active_cert, self.recent)
+    }
+}
 
 impl OwnerBase {
     /// The predecessor of the first publish.

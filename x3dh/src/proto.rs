@@ -18,8 +18,8 @@ use prost::{
     encoding::{self, DecodeContext, WireType},
 };
 
-/// Maximum encoded size accepted by the prekey-state decoder.
-pub const MAX_STATE_BYTES: usize = 512 * 1024;
+/// Eight MiB accommodates three full generations of signed batches and replay digests.
+pub const MAX_STATE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Persisted prekey inventory with a bounded protobuf decoder.
 #[derive(Default, Clone, PartialEq, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
@@ -71,7 +71,7 @@ impl Message for LocalPrekeys {
     }
     fn merge(&mut self, mut buf: impl Buf) -> Result<(), prost::DecodeError> {
         if buf.remaining().saturating_add(self.encoded_len()) > MAX_STATE_BYTES {
-            return Err(prost::DecodeError::new("prekey state exceeds 512 KiB"));
+            return Err(prost::DecodeError::new("prekey state exceeds 8 MiB"));
         }
         let ctx = DecodeContext::default();
         while buf.has_remaining() {

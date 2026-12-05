@@ -129,7 +129,7 @@ fn publish_view(
         },
         remaining_opks: batch.map_or(0, |b| b.leaves.len() as u32),
         live_batches: batches.len() as u32,
-        batch: None,
+        batch: batches.first().and_then(|b| b.descriptor.clone()),
     };
     OwnerSnapshot {
         cert_body_digest: c.cert_body_digest().to_vec().into(),
@@ -1396,7 +1396,9 @@ mod cert_rotation_recovery_tests {
     ) {
         let root_sk = fixture_alice_root();
         let (mut client, clock_ms) = make_v3_client(&root_sk, now_ms);
-        let prepared = client.prepare_publish_v3(TEST_AUDIENCE, 4).unwrap();
+        let prepared = client
+            .prepare_publish_v3(TEST_AUDIENCE, ONE_TIME_PREKEYS)
+            .unwrap();
         let manifest_resp = GetManifestV3Response {
             manifest: prepared.request.manifest.clone(),
             cert_seq: 1,
@@ -1495,6 +1497,44 @@ mod cert_rotation_recovery_tests {
     }
 
     #[test]
+    fn rotation_uses_the_keep_receipt_inventory_without_requesting_a_refill() {
+        let (engine, _, _, manifest, mut snapshot) = make_published_engine(crate::util::now());
+        let initial = snapshot.receipt.take().unwrap();
+        assert_eq!(
+            (initial.remaining_opks, initial.live_batches),
+            (ONE_TIME_PREKEYS as u32, 1)
+        );
+        let remaining = initial.remaining_opks - 1;
+        let _relay = mock_fetch(move |_, path, body| {
+            let reply = match ProcedureV3::from_path(path).unwrap() {
+                ProcedureV3::GetManifestV3 => manifest.encode_to_vec(),
+                ProcedureV3::GetOwnStateV3 => snapshot.encode_to_vec(),
+                ProcedureV3::PublishV3 => {
+                    let req = PublishV3Request::decode(body.as_slice()).unwrap();
+                    assert!(matches!(req.spk_update, Some(SpkUpdate::Resign(_))));
+                    // One leaf was claimed between the owner snapshot and the publish.
+                    let mut receipt = publish_view(&req).receipt.unwrap();
+                    receipt.remaining_opks = remaining;
+                    receipt.live_batches = 1;
+                    receipt.encode_to_vec()
+                }
+                proc => panic!("unexpected inventory RPC {proc:?}"),
+            };
+            Ok((200, reply))
+        });
+        futures::executor::block_on(async {
+            engine.rotate_operational_key(false, true).await.unwrap();
+            let guard = engine.lock_inner().await;
+            assert_eq!(guard.as_ref().unwrap().last_server_opks, Some(remaining));
+            drop(guard);
+            engine
+                .publish_with_rotation_gate(false, false)
+                .await
+                .unwrap();
+        });
+    }
+
+    #[test]
     fn interrupted_compromise_publish_reopens_and_sync_replays_identical_revocation() {
         let (engine, root, _, manifest, view) = make_published_engine(crate::util::now());
         let attempts = Rc::new(RefCell::new(Vec::new()));
@@ -1565,6 +1605,10 @@ mod cert_rotation_recovery_tests {
 
     impl InboxFixture {
         fn new() -> Self {
+            Self::with_sender_rotation(false)
+        }
+
+        fn with_sender_rotation(rotate_after_first: bool) -> Self {
             use session::protocol::handshake_v3::ClaimedOpkV3;
             let now = crate::util::now();
             let root = fixture_bob_root();
@@ -1607,6 +1651,18 @@ mod cert_rotation_recovery_tests {
             bob.commit_publish_v3(publication, &receipt).unwrap();
             let mut messages = Vec::new();
             for id in 1..=2 {
+                if id == 2 && rotate_after_first {
+                    let candidate = alice
+                        .prepare_cert_rotation(None)
+                        .unwrap()
+                        .sign_with_root(&fixture_alice_root())
+                        .unwrap();
+                    let staged = alice
+                        .stage_pending_cert(TEST_AUDIENCE, candidate, false)
+                        .unwrap();
+                    let receipt = publish_view(&staged.request).receipt.unwrap();
+                    alice.commit_pending_cert(staged, &receipt).unwrap();
+                }
                 let bundle = futures::executor::block_on(session::claim_peer_bundle_v3(
                     &ConnectClient::new(MockPost(claim.clone())),
                     alice.claim_ticket(TEST_AUDIENCE, &bob.root_pk()).unwrap(),
@@ -1639,6 +1695,140 @@ mod cert_rotation_recovery_tests {
                 sender,
             }
         }
+    }
+
+    #[test]
+    fn rejected_initial_only_persists_an_alert_when_the_contact_pin_is_revoked() {
+        use crate::vault::{SECURITY_ALERT_CERT_REVOKED, SECURITY_ALERT_NONE};
+        let InboxFixture {
+            engine,
+            messages,
+            sender,
+            peer,
+            ..
+        } = InboxFixture::with_sender_rotation(true);
+        let delivery = Rc::new(RefCell::new(messages[0].clone()));
+        let response = Rc::new(RefCell::new(GetManifestV3Response {
+            cert_seq: 2,
+            revoked_before_seq: 2,
+            ..Default::default()
+        }));
+        let listed = delivery.clone();
+        let manifest = response.clone();
+        let _mock = mock_fetch(move |_, path, _| {
+            let reply = match ProcedureV3::from_path(path).unwrap() {
+                ProcedureV3::ListInitialMessagesV3 => ListInitialMessagesV3Response {
+                    messages: vec![listed.borrow().clone()],
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+                ProcedureV3::GetManifestV3 => manifest.borrow().encode_to_vec(),
+                ProcedureV3::AckInitialMessagesV3 => {
+                    AckInitialMessagesV3Response { deleted: 1 }.encode_to_vec()
+                }
+                proc => panic!("unexpected inbox RPC {proc:?}"),
+            };
+            Ok((200, reply))
+        });
+        futures::executor::block_on(async {
+            // A first greeting rejected on revocation still reaches the activity log.
+            engine.take_initial_messages().await.unwrap();
+            let vault = engine.lock_inner().await.as_ref().unwrap().vault.clone();
+            assert!(vault.state.borrow().contacts.is_empty());
+            assert!(
+                engine
+                    .ui
+                    .log
+                    .get_untracked()
+                    .iter()
+                    .any(|(_, line)| line.contains("delegation certificate revoked"))
+            );
+            response.replace(sender);
+            engine.take_initial_messages().await.unwrap();
+            delivery.replace(messages[1].clone());
+            // The second initial declares cert 2, while both the pin and the relay report 1.
+            engine.take_initial_messages().await.unwrap();
+            assert_eq!(
+                vault.state.borrow().contacts[0].security_alert,
+                SECURITY_ALERT_NONE
+            );
+            assert!(
+                engine
+                    .ui
+                    .log
+                    .get_untracked()
+                    .iter()
+                    .any(|(_, line)| line.contains("invalid initial message"))
+            );
+
+            // An expired enqueue time and a certificate that cannot authenticate this
+            // initial must also leave the persisted contact alone.
+            let now = crate::util::now();
+            response.replace(make_signed_server_manifest(
+                &fixture_alice_root(),
+                2,
+                2,
+                1,
+                [1; 64],
+                now,
+            ));
+            delivery.borrow_mut().enqueued_at =
+                now + DEFAULT_CERT_TTL_MS + session::protocol::MAX_CLOCK_SKEW + 1;
+            engine.take_initial_messages().await.unwrap();
+            assert_eq!(
+                vault.state.borrow().contacts[0].security_alert,
+                SECURITY_ALERT_NONE
+            );
+            delivery.replace(messages[1].clone());
+            {
+                let mut guard = engine.lock_inner().await;
+                let live = guard.as_mut().unwrap();
+                assert_eq!(live.contacts[0].peer, peer);
+                let now = live.client.clock().now();
+                let cert = DelegationCert::sign(
+                    &fixture_alice_root(),
+                    &OpSecretKey::try_generate().unwrap().public_key(),
+                    3,
+                    now,
+                    now + DEFAULT_CERT_TTL_MS,
+                )
+                .unwrap();
+                live.client
+                    .upsert_peer_pin(PeerCertPin::from_verified_cert(cert, 0).unwrap())
+                    .unwrap();
+                live.save_state().await.unwrap();
+            }
+            // The pin already covers the relay's floor, even before it has learned of the revocation.
+            response.replace(GetManifestV3Response {
+                cert_seq: 3,
+                revoked_before_seq: 3,
+                ..Default::default()
+            });
+            engine.take_initial_messages().await.unwrap();
+            assert_eq!(
+                vault.state.borrow().contacts[0].security_alert,
+                SECURITY_ALERT_NONE
+            );
+            assert!(
+                engine
+                    .ui
+                    .log
+                    .get_untracked()
+                    .iter()
+                    .any(|(_, line)| line.contains("delegation certificate revoked"))
+            );
+            // A higher floor actually revokes the contact's pinned certificate.
+            response.replace(GetManifestV3Response {
+                cert_seq: 4,
+                revoked_before_seq: 4,
+                ..Default::default()
+            });
+            engine.take_initial_messages().await.unwrap();
+            assert_eq!(
+                vault.state.borrow().contacts[0].security_alert,
+                SECURITY_ALERT_CERT_REVOKED
+            );
+        });
     }
 
     #[test]

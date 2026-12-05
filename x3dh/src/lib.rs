@@ -715,6 +715,9 @@ impl LocalPrekeys {
         new_op_sk: &OpSecretKey,
     ) -> Result<PublishedSpk> {
         let latest = self.generations.back().ok_or(ErrorKind::PrekeyNotFound)?;
+        if latest.account_id != *account_id {
+            return Err(ErrorKind::UnexpectedIdentity.into());
+        }
         let spk = &latest.signed_prekey;
         let msg = spk_signing_bytes(account_id, latest.generation, &spk.id, spk.ek.as_slice())?;
         let signature = new_op_sk.try_sign(SPK_SIGN_CONTEXT, &msg)?;
@@ -736,9 +739,12 @@ impl LocalPrekeys {
         new_op_sk: &OpSecretKey,
     ) -> Result<Vec<ResignedOpkBatch>> {
         let latest = self.generations.back().ok_or(ErrorKind::PrekeyNotFound)?;
+        if latest.account_id != *account_id {
+            return Err(ErrorKind::UnexpectedIdentity.into());
+        }
         let mut resigned = Vec::with_capacity(latest.opk_batches.len());
         for batch in &latest.opk_batches {
-            if latest.account_id != *account_id || &batch.signer != trusted_op_pk {
+            if &batch.signer != trusted_op_pk {
                 return Err(ErrorKind::UnexpectedIdentity.into());
             }
             let signing_input = batch.descriptor.signing_bytes(account_id);

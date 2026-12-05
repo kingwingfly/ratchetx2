@@ -38,29 +38,53 @@ fn stored_receipt<S: SqlExec>(
     sql: &S,
     id: &[u8; 16],
 ) -> WorkerResult<Option<storage::owner::MutationReceipt>> {
-    use prost::Message;
     sql.query_opt::<ReceiptRow>(
-        "SELECT receipt FROM mutation_receipts WHERE operation_id=?",
+        "SELECT receipt FROM mutation_receipts WHERE operation_id=?1 UNION ALL \
+         SELECT receipt FROM active_cert_receipt WHERE operation_id=?1 LIMIT 1",
         params![id.as_slice()]?,
     )?
-    .map(|r| {
-        storage::owner::MutationReceipt::decode(r.receipt.as_ref())
-            .map_err(|e| WorkerError::RustError(e.to_string()))
-    })
+    .map(|r| decode_receipt(&r.receipt))
     .transpose()
+}
+
+pub(super) fn insert_recent_receipt<S: SqlExec>(
+    sql: &S,
+    receipt: &storage::owner::MutationReceipt,
+) -> WorkerResult<()> {
+    use prost::Message;
+    sql.exec(
+        "INSERT INTO mutation_receipts(operation_id,cert_seq,receipt) VALUES (?,?,?)",
+        params![
+            receipt.operation_id.as_ref(),
+            receipt.cert_seq,
+            receipt.encode_to_vec().as_slice()
+        ]?,
+    )
+}
+
+pub(super) fn save_cert_receipt<S: SqlExec>(
+    sql: &S,
+    receipt: &storage::owner::MutationReceipt,
+) -> WorkerResult<()> {
+    use prost::Message;
+    sql.exec(
+        "INSERT INTO active_cert_receipt(only,cert_seq,operation_id,receipt) VALUES (0,?,?,?) \
+         ON CONFLICT(only) DO UPDATE SET cert_seq=excluded.cert_seq, operation_id=excluded.operation_id, \
+         receipt=excluded.receipt WHERE excluded.cert_seq > active_cert_receipt.cert_seq",
+        params![receipt.cert_seq, receipt.operation_id.as_ref(), receipt.encode_to_vec().as_slice()]?,
+    )
 }
 
 fn save_receipt<S: SqlExec>(
     sql: &S,
     receipt: &storage::owner::MutationReceipt,
 ) -> WorkerResult<()> {
-    use prost::Message;
+    insert_recent_receipt(sql, receipt)?;
+    save_cert_receipt(sql, receipt)?;
     sql.exec(
-        "INSERT INTO mutation_receipts(operation_id,receipt) VALUES (?,?)",
-        params![
-            receipt.operation_id.as_ref(),
-            receipt.encode_to_vec().as_slice()
-        ]?,
+        "DELETE FROM mutation_receipts WHERE seq <= (SELECT seq FROM mutation_receipts \
+         ORDER BY seq DESC LIMIT 1 OFFSET ?)",
+        params![storage::owner::MAX_MUTATION_RECEIPTS as u64]?,
     )
 }
 
@@ -130,6 +154,7 @@ fn publish_base<'a, S: SqlExec>(
         .into_iter()
         .map(OpkBatchRootRow::descriptor)
         .collect::<WorkerResult<Vec<_>>>()?;
+    let leaves: CountRow = sql.query_one("SELECT count(*) AS count FROM opk_leaves", vec![])?;
     // A rotation can race a final pop. Fetch only the historical descriptors it names.
     let mut exhausted = Vec::new();
     for r in record
@@ -156,6 +181,7 @@ fn publish_base<'a, S: SqlExec>(
         notify: (row.notify_key.as_ref(), row.notify_key_gen),
         max_batch_id: row.max_batch_id,
         revoked_before_seq: row.revoked_before_seq,
+        remaining_opks: leaves.count as u32,
         batches,
         exhausted,
     })
@@ -364,10 +390,10 @@ impl<S: SqlExec> IdentityStore<'_, S> {
         record: PublishV3Record,
         now_ms: u64,
     ) -> StorageResult<PublishV3Status> {
+        let ready = self.has_tables().map_err(sql_err)?;
         let status = self
             .sql
             .transaction_sync_result(|sql| {
-                let ready = self.has_tables()?;
                 let old = if ready {
                     sql.query_opt::<IdentityCertRow>(SELECT_IDENTITY_CERT, vec![])?
                 } else {

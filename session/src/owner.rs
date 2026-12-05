@@ -466,6 +466,58 @@ impl<H> Client<H> {
         }
         let digest = protocol::fixed(&view.manifest_digest)?;
         let spk = protocol::fixed(&view.spk_id)?;
+        let landed = if let Some(r) = &view.receipt {
+            self.apply_mutation_receipt(r)?
+        } else {
+            false
+        };
+        if self.active_cert_seq() != view.cert_seq {
+            return Err(ErrorKind::InvalidResponse.into());
+        }
+        self.state
+            .prekeys
+            .advance_batch_id_floor(view.max_batch_id)?;
+        let floor = view.base();
+        let displaced =
+            if view.receipt.is_none() && self.pending_mutation().is_some_and(|p| p.base != floor) {
+                self.state.pending_mutation.take()
+            } else {
+                None
+            };
+        // Compare the relay inventory with keys that could have landed. A fenced
+        // install can otherwise hide the live SPK behind its staged generation.
+        if let Some(p) = &displaced {
+            if let Some(r) = p.publish()
+                && matches!(
+                    r.spk_update,
+                    Some(protocol::handshake_v3::SpkUpdate::Install(_))
+                )
+                && let Some(m) = &r.manifest
+                && m.generation > view.generation
+                && self
+                    .current_spk_id()
+                    .is_some_and(|id| id.as_slice() == m.spk_id.as_ref())
+                && self.state.prekeys.pop_unconfirmed_latest_if_not(&spk)
+            {
+                self.state.rollback_manifest_digest(m.digest()?, &[]);
+            }
+            if let OwnerMutation::Refill(r) = &p.operation
+                && let Some(batch) = &r.batch
+                && !view
+                    .batches
+                    .iter()
+                    .filter_map(|b| b.descriptor.as_ref())
+                    .any(|d| {
+                        d.generation == batch.generation
+                            && d.batch_id == batch.batch_id
+                            && d.merkle_root == batch.merkle_root
+                    })
+            {
+                self.state
+                    .prekeys
+                    .retract_opk_batch(batch.generation, batch.batch_id);
+            }
+        }
         let covered = self.state.prekeys.current_generation() == Some(view.generation)
             && self.current_spk_id() == Some(spk)
             && view.batches.iter().all(|b| {
@@ -482,18 +534,6 @@ impl<H> Client<H> {
                         })
                 })
             });
-        let landed = if let Some(r) = &view.receipt {
-            self.apply_mutation_receipt(r)?
-        } else {
-            false
-        };
-        if self.active_cert_seq() != view.cert_seq {
-            return Err(ErrorKind::InvalidResponse.into());
-        }
-        self.state
-            .prekeys
-            .advance_batch_id_floor(view.max_batch_id)?;
-        let floor = view.base();
         self.live_batch_ids = Some((
             floor,
             view.batches
@@ -501,13 +541,6 @@ impl<H> Client<H> {
                 .filter_map(|b| b.descriptor.as_ref().map(|d| d.batch_id))
                 .collect(),
         ));
-        // Without a receipt, a moved predecessor fences this operation. Its private leaves can
-        // still be needed by in-flight deliveries, so only replace the journal entry.
-        let displaced = if self.pending_mutation().is_some_and(|p| p.base != floor) {
-            self.state.pending_mutation.take()
-        } else {
-            None
-        };
         self.state.max_batch_id = Some(view.max_batch_id);
         self.state.relay_cert_seq = view.cert_seq;
         self.state.manifest_seq = view.manifest_seq;
@@ -562,7 +595,11 @@ impl<H> Client<H> {
         }
         Ok(crate::ReconcileOutcome::ActiveMatchesServer {
             cert_seq: view.cert_seq,
-            publish_landed: landed || (covered && matches_key && self.pending_mutation().is_none()),
+            publish_landed: landed
+                || (queried_id.is_none()
+                    && covered
+                    && matches_key
+                    && self.pending_mutation().is_none()),
             has_unlanded_pending_cert: self.has_pending_cert(),
         })
     }

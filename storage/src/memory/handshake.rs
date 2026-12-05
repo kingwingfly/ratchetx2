@@ -50,6 +50,7 @@ impl HandshakeStoreV3 for MemoryStore {
             notify: (a.cert.notify_key.as_slice(), a.cert.notify_key_gen),
             max_batch_id: a.cert.max_batch_id,
             revoked_before_seq: a.cert.revoked_before_seq,
+            remaining_opks: total_live_opks(&a.opk_batches) as u32,
             exhausted: record
                 .spk_update
                 .batch_resignatures()
@@ -135,7 +136,7 @@ impl HandshakeStoreV3 for MemoryStore {
             inner.accounts.insert(
                 account_id,
                 AccountState {
-                    receipts: BTreeMap::new(),
+                    receipts: Default::default(),
                     cert,
                     manifest: plan.manifest,
                     spk,
@@ -152,7 +153,7 @@ impl HandshakeStoreV3 for MemoryStore {
             .get_mut(&account_id)
             .expect("published account")
             .receipts
-            .insert(stamp.operation_id, receipt.clone());
+            .insert(receipt.clone());
         Ok(PublishV3Status::Stored(Box::new(receipt)))
     }
 
@@ -204,7 +205,7 @@ impl HandshakeStoreV3 for MemoryStore {
                     a.opk_batches.len() as u32 + 1,
                 );
                 a.opk_batches.insert(batch.batch_id, batch);
-                a.receipts.insert(stamp.operation_id, receipt.clone());
+                a.receipts.insert(receipt.clone());
                 Ok(RefillV3Status::Stored(Box::new(receipt)))
             }
             Err(status) => Ok(status),

@@ -6,26 +6,37 @@
 //! `SchemaCache::schema_ready` (`Cell<bool>`), eliminating per-write DDL and `sqlite_master`
 //! lookups.
 
+use storage::owner::MutationReceipts;
 use storage::{MAILBOX_DEDUP_TTL_MS, MAX_SAFE_INTEGER};
 use worker::{Error, Result};
 
-use super::{IdentityStore, rows::SchemaVersionRow};
+use super::{
+    IdentityStore,
+    rows::{SchemaVersionRow, decode_receipt},
+};
 use crate::objects::{
     has_table,
-    sql::{SqlExec, params},
+    sql::{Blob, SqlExec, params},
 };
 
 pub(super) const CURRENT_SCHEMA_VERSION: u64 = 7;
 
 const _: () = assert!(MAX_SAFE_INTEGER > MAILBOX_DEDUP_TTL_MS);
 
-/// Canonical `SCHEMA_V7` tables and indexes for [`IdentityV3`](super::IdentityV3) (zero legacy
-/// v1–v6 tables, zero mailbox R2 columns or tables).
 const RECEIPTS: &str = "CREATE TABLE IF NOT EXISTS mutation_receipts (
-    operation_id BLOB PRIMARY KEY CHECK(length(operation_id)=16),
+    seq INTEGER PRIMARY KEY,
+    operation_id BLOB NOT NULL UNIQUE CHECK(length(operation_id)=16),
+    cert_seq INTEGER NOT NULL,
+    receipt BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS active_cert_receipt (
+    only INTEGER PRIMARY KEY CHECK(only=0),
+    cert_seq INTEGER NOT NULL,
+    operation_id BLOB NOT NULL CHECK(length(operation_id)=16),
     receipt BLOB NOT NULL
 );";
 
+/// Canonical `SCHEMA_V7` identity tables and indexes.
 const SCHEMA_V7: &str = "
 CREATE TABLE IF NOT EXISTS meta (
     only INTEGER PRIMARY KEY CHECK (only = 0),
@@ -208,6 +219,42 @@ pub(super) fn create_schema<S: SqlExec>(sql: &S) -> Result<()> {
     )
 }
 
+fn migrate_receipts<S: SqlExec>(sql: &S) -> Result<()> {
+    #[derive(serde::Deserialize)]
+    struct LegacyReceipt {
+        seq: u64,
+        receipt: Blob,
+    }
+
+    // Original v7 receipts have only a rowid and an encoded certificate sequence.
+    // Read in commit order and rewrite only the bounded set needed for recovery.
+    let mut history = MutationReceipts::default();
+    let mut after = 0;
+    loop {
+        let rows: Vec<LegacyReceipt> = sql.query(
+            "SELECT rowid AS seq, receipt FROM mutation_receipts WHERE rowid>? ORDER BY rowid LIMIT 128",
+            params![after]?,
+        )?;
+        if rows.is_empty() {
+            break;
+        }
+        for entry in rows {
+            after = entry.seq;
+            history.insert(decode_receipt(&entry.receipt)?);
+        }
+    }
+    sql.exec_batch("DROP TABLE mutation_receipts")?;
+    sql.exec_batch(RECEIPTS)?;
+    let (activation, recent) = history.into_parts();
+    if let Some(receipt) = activation {
+        super::handshake::save_cert_receipt(sql, &receipt)?;
+    }
+    for receipt in recent {
+        super::handshake::insert_recent_receipt(sql, &receipt)?;
+    }
+    Ok(())
+}
+
 impl<S: SqlExec> IdentityStore<'_, S> {
     /// Whether canonical `SCHEMA_V7` tables exist, leaving unknown-account DOs unallocated and
     /// failing closed if `meta.schema_version != 7`. A previously deployed v7 inbox is migrated once.
@@ -252,6 +299,8 @@ impl<S: SqlExec> IdentityStore<'_, S> {
                         }
                         sql.exec_batch(RECEIPTS)
                     })?;
+                } else if !has_table(self.sql, "active_cert_receipt")? {
+                    self.sql.transaction_sync(migrate_receipts)?;
                 }
                 self.cache.schema_ready.set(true);
                 Ok(true)
@@ -324,6 +373,8 @@ mod tests {
 
         for table in [
             "meta",
+            "mutation_receipts",
+            "active_cert_receipt",
             "identity_cert",
             "superseded_certs",
             "manifest",

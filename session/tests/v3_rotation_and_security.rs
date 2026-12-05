@@ -965,8 +965,7 @@ async fn fetch_and_verify_sender_cert_runs_cheap_checks_before_slh_dsa_and_propa
         .expect_err("cheap Check 2 must run before SLH-DSA verify");
     assert_eq!(err.kind(), ErrorKind::InvalidInitialMessage);
 
-    // 1b. Uncached peer + matching cert digest with expired `enqueued_at`:
-    //     MUST fail cheap Check 4 (`CertExpired`) BEFORE SLH-DSA verify!
+    // An authentic initial with a matching certificate digest reports enqueue-time expiry.
     let mut expired_wire = wire.clone();
     expired_wire.enqueued_at = alice_cert_1.expires_at() + MAX_CLOCK_SKEW + 5_000;
     let ProvisionalInitialOutcome::Provisional(expired_prov) = bob
@@ -986,7 +985,7 @@ async fn fetch_and_verify_sender_cert_runs_cheap_checks_before_slh_dsa_and_propa
     };
     let err = fetch_and_verify_sender_cert_v3(&scripted_expired, *expired_prov, None, bob.clock())
         .await
-        .expect_err("cheap Check 4 must reject expired enqueued_at");
+        .expect_err("authenticated initial expired at enqueue");
     assert_eq!(err.kind(), ErrorKind::CertExpired);
 
     // 2. Rotated peer (`resp.cert_seq = 2 > cert_seq_a = 1`) where BOTH active cert AND requested
@@ -1401,6 +1400,100 @@ async fn idle_rollback_and_missing_claimable_seed_require_empty_fresh_generation
     assert!(
         matches!(missing.pending_request().unwrap(),Some(session::OwnerRequest::Publish(r)) if r.manifest.as_ref().unwrap().generation==3)
     );
+}
+
+#[cfg(feature = "prost")]
+#[tokio::test]
+async fn fenced_publish_restores_the_live_spk_before_checking_coverage() {
+    let env = TestEnv::new();
+    let mut owner = env.published_client(alice_root(), 0).await;
+    let mut writer = restore_client(&env, &session::proto::ClientState::from(owner.state()));
+    let live = owner.current_spk_id();
+    owner.prepare_publish_v3(AUDIENCE, 2).unwrap();
+    let pending = session::proto::ClientState::from(owner.state());
+    assert_ne!(owner.current_spk_id(), live);
+    writer.refill_prekeys_v3(AUDIENCE, 1).await.unwrap();
+
+    // A live batch from the other writer requires a replacement. It must be
+    // staged directly above the relay's SPK, which still serves delayed initials.
+    let mut reopened = restore_client(&env, &pending);
+    reopened.reconcile_with_server(AUDIENCE).await.unwrap();
+    let state = session::proto::ClientState::from(reopened.state());
+    let generations = &state.prekeys.as_ref().unwrap().generations;
+    assert_eq!(
+        generations.iter().map(|g| g.generation).collect::<Vec<_>>(),
+        [1, 2]
+    );
+    assert_eq!(
+        generations[0].signed_prekey.as_ref().unwrap().id,
+        live.unwrap()
+    );
+
+    // Once that batch is exhausted the original generation covers the full snapshot.
+    env.handshake
+        .claim_bundle_v3(ClaimBundleV3Request {
+            account_id: owner.account_id().as_bytes().to_vec().into(),
+            known_cert_seq: 1,
+        })
+        .await
+        .unwrap();
+    let mut reopened = restore_client(&env, &pending);
+    assert!(matches!(
+        reopened.reconcile_with_server(AUDIENCE).await.unwrap(),
+        ReconcileOutcome::ActiveMatchesServer {
+            publish_landed: false,
+            ..
+        }
+    ));
+    assert_eq!(reopened.current_spk_id(), live);
+    assert!(reopened.pending_mutation().is_none());
+}
+
+#[cfg(feature = "prost")]
+#[tokio::test]
+async fn fenced_refill_reclaims_the_batch_slot_even_when_the_id_was_reused() {
+    let env = TestEnv::new();
+    let mut owner = env.published_client(alice_root(), 0).await;
+    let mut writer = restore_client(&env, &session::proto::ClientState::from(owner.state()));
+    let prepared = owner.prepare_refill_v3(AUDIENCE, 1).unwrap();
+    let pending = session::proto::ClientState::from(owner.state());
+    let local = prepared.request.batch.as_ref().unwrap();
+    let competing = writer
+        .refill_prekeys_v3(AUDIENCE, 1)
+        .await
+        .unwrap()
+        .batch
+        .unwrap();
+    assert_eq!(
+        (local.generation, local.batch_id),
+        (competing.generation, competing.batch_id)
+    );
+    assert_ne!(local.merkle_root, competing.merkle_root);
+    let mut reopened = restore_client(&env, &pending);
+    reopened.reconcile_with_server(AUDIENCE).await.unwrap();
+    let state = session::proto::ClientState::from(reopened.state());
+    let old = &state.prekeys.as_ref().unwrap().generations[0];
+    assert_eq!(old.generation, 1);
+    assert!(old.opk_batches.is_empty());
+
+    env.handshake
+        .claim_bundle_v3(ClaimBundleV3Request {
+            account_id: owner.account_id().as_bytes().to_vec().into(),
+            known_cert_seq: 1,
+        })
+        .await
+        .unwrap();
+    let mut reopened = restore_client(&env, &pending);
+    reopened.reconcile_with_server(AUDIENCE).await.unwrap();
+    assert_eq!(reopened.current_opk_batch_count(), 0);
+    assert!(reopened.pending_mutation().is_none());
+    let replacement = reopened
+        .refill_prekeys_v3(AUDIENCE, 1)
+        .await
+        .unwrap()
+        .batch
+        .unwrap();
+    assert_eq!((replacement.generation, replacement.batch_id), (1, 2));
 }
 
 #[cfg(feature = "prost")]

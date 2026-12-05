@@ -12,6 +12,7 @@ pub struct Error {
     source: Option<Box<dyn StdError + Send + Sync>>,
     server_refusal: bool,
     connect_error: bool,
+    initial_revocation_floor: Option<u64>,
 }
 
 impl Error {
@@ -26,6 +27,18 @@ impl Error {
     /// The kind of this error.
     pub fn kind(&self) -> ErrorKind {
         self.kind
+    }
+
+    /// The revocation floor that rejected an incoming initial, for comparison with the live pin.
+    pub fn initial_revocation_floor(&self) -> Option<u64> {
+        self.initial_revocation_floor
+    }
+
+    pub(crate) fn revoked_initial(floor: u64) -> Self {
+        Self {
+            initial_revocation_floor: Some(floor),
+            ..ErrorKind::CertRevoked.into()
+        }
     }
 
     /// Whether the relay refused this transmission. An earlier transmission may have committed.
@@ -103,6 +116,7 @@ impl From<ErrorKind> for Error {
             source: None,
             server_refusal: false,
             connect_error: false,
+            initial_revocation_floor: None,
         }
     }
 }

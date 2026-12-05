@@ -347,6 +347,64 @@ impl Trace {
 }
 
 #[test]
+fn publish_receipts_count_only_live_batches_and_unclaimed_leaves() {
+    let t = Trace::new(30);
+    let batch = test_opk_batch(1, 1, 2, 3, 4);
+    let mut r = t.genesis(Some(batch.clone()));
+    let PublishV3Status::Stored(installed) = t.publish(r.clone()) else {
+        panic!("install")
+    };
+    assert_eq!((installed.remaining_opks, installed.live_batches), (2, 1));
+    assert_eq!(
+        installed.batch,
+        Some(
+            BatchDescriptor {
+                generation: 1,
+                batch_id: 1,
+                leaf_count: 2,
+                merkle_root: batch.merkle_root
+            }
+            .into()
+        )
+    );
+    assert!(matches!(
+        t.refill(test_opk_batch(2, 1, 3, 5, 6), 1),
+        RefillV3Status::Stored(_)
+    ));
+    for _ in 0..3 {
+        assert_eq!(t.claim(NOW), Ok(true));
+    }
+    r.manifest.manifest_seq = 2;
+    r.notify_key = [2; 32].into();
+    r.spk_update = SpkPublishV3::KeepAndResign {
+        spk_sig: test_op_sig(7),
+        batch_resignatures: vec![],
+    };
+    let PublishV3Status::Stored(kept) = t.publish(r.clone()) else {
+        panic!("keep")
+    };
+    assert_eq!(
+        (kept.remaining_opks, kept.live_batches, kept.batch),
+        (2, 1, None)
+    );
+
+    let spk = test_spk(2, 8, 9);
+    r.manifest = test_manifest(t.root.account_id(), 1, 3, &spk, NOW, 4);
+    r.notify_key = [3; 32].into();
+    r.spk_update = SpkPublishV3::Install {
+        spk,
+        initial_opk_batch: None,
+    };
+    let PublishV3Status::Stored(empty) = t.publish(r) else {
+        panic!("empty install")
+    };
+    assert_eq!(
+        (empty.remaining_opks, empty.live_batches, empty.batch),
+        (0, 0, None)
+    );
+}
+
+#[test]
 fn publish_refill_interleaving_and_first_certificate_are_atomic() {
     let t = Trace::new(30);
     let batch = test_opk_batch(1, 1, 3, 3, 4);
@@ -599,6 +657,77 @@ fn inbox_deadline_count_list_and_sweep_use_thirty_days() {
     }
 }
 
+fn install_legacy_receipts(sql: &impl SqlExec, receipts: &[storage::owner::MutationReceipt]) {
+    use prost::Message;
+    sql.exec_batch(
+        "DROP TABLE active_cert_receipt;
+        DROP TABLE mutation_receipts;
+        CREATE TABLE mutation_receipts (operation_id BLOB PRIMARY KEY, receipt BLOB NOT NULL);",
+    )
+    .unwrap();
+    for receipt in receipts {
+        sql.exec(
+            "INSERT INTO mutation_receipts VALUES (?,?)",
+            params![receipt.operation_id.as_ref(), receipt.encode_to_vec()].unwrap(),
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn cold_v7_receipt_migration_survives_rolled_back_compromise_publish() {
+    let t = Trace::new(30);
+    let mut r = t.genesis(None);
+    let PublishV3Status::Stored(genesis) = t.publish(r.clone()) else {
+        panic!("genesis")
+    };
+    let genesis_id = r.mutation.operation_id;
+    // Recreate the original v7 receipt table on disk, then fail halfway through
+    // an otherwise valid rotation after it has updated identity_cert.
+    install_legacy_receipts(&t.sqlite.sql, std::slice::from_ref(genesis.as_ref()));
+    t.sqlite
+        .sql
+        .exec_batch(
+            "CREATE TRIGGER fail_rotation BEFORE UPDATE ON manifest
+        BEGIN SELECT RAISE(ABORT,'test rollback'); END;",
+        )
+        .unwrap();
+    r.mutation = storage::testing::test_mutation(1, 1, 0);
+    r.compromise_revoke = true;
+    r.cert = test_cert(t.root, 7, 2, NOW, NOW + DEFAULT_CERT_TTL_MS);
+    r.manifest.cert_seq = 2;
+    r.manifest.manifest_seq = 2;
+    r.spk_update = SpkPublishV3::KeepAndResign {
+        spk_sig: test_op_sig(7),
+        batch_resignatures: vec![],
+    };
+    r.notify_key = [2; 32].into();
+    let cache = crate::objects::identity::SchemaCache::default();
+    let cold = t.sqlite.store_with_cache(&cache);
+    assert!(cold.publish_v3(r.clone(), NOW).is_err());
+    assert!(cache.schema_ready.get());
+    assert_eq!(
+        cold.get_own_state_v3(1, Some(genesis_id))
+            .unwrap()
+            .receipt
+            .as_ref(),
+        Some(genesis.as_ref())
+    );
+    assert!(
+        cold.get_own_state_v3(1, Some(r.mutation.operation_id))
+            .unwrap()
+            .receipt
+            .is_none()
+    );
+    t.sqlite
+        .sql
+        .exec_batch("DROP TRIGGER fail_rotation")
+        .unwrap();
+    assert!(
+        matches!(cold.publish_v3(r, NOW).unwrap(), PublishV3Status::Stored(receipt) if receipt.revoked_before_seq == 2)
+    );
+}
+
 #[test]
 fn failed_cleanup_alarm_leaves_rotation_retryable() {
     let t = Trace::new(30);
@@ -637,6 +766,106 @@ fn failed_cleanup_alarm_leaves_rotation_retryable() {
         NOW,
     )
     .unwrap();
+}
+
+#[test]
+fn receipt_window_preserves_active_cert_activation_and_recent_retries() {
+    use storage::owner::MAX_MUTATION_RECEIPTS;
+    let t = Trace::new(30);
+    let mut r = t.genesis(None);
+    let PublishV3Status::Stored(genesis) = t.publish(r.clone()) else {
+        panic!("genesis")
+    };
+    r.cert = test_cert(t.root, 7, 2, NOW, NOW + DEFAULT_CERT_TTL_MS);
+    r.manifest.cert_seq = 2;
+    r.spk_update = SpkPublishV3::KeepAndResign {
+        spk_sig: test_op_sig(7),
+        batch_resignatures: vec![],
+    };
+    let mut receipts = vec![*genesis];
+    for seq in 2..=(MAX_MUTATION_RECEIPTS + 3) {
+        r.manifest.manifest_seq = seq as u64;
+        r.notify_key = [seq as u8; 32].into();
+        let PublishV3Status::Stored(receipt) = t.publish(r.clone()) else {
+            panic!("publish {seq}")
+        };
+        receipts.push(*receipt);
+    }
+    let refill = RefillPrekeysV3Record {
+        mutation: storage::testing::test_mutation(2, r.manifest.manifest_seq, 0),
+        account_id: t.root.account_id(),
+        cert_seq: 2,
+        batch: test_opk_batch(1, 1, 1, 5, 6),
+        max_live_opks: 64,
+        timestamp: NOW,
+    };
+    let apply_refill = || {
+        t.compare(
+            t.memory
+                .refill_prekeys_v3(refill.clone(), NOW)
+                .now_or_never()
+                .unwrap(),
+            t.sqlite.store().refill_prekeys_v3(refill.clone(), NOW),
+            NOW,
+        )
+        .unwrap()
+    };
+    let RefillV3Status::Stored(last) = apply_refill() else {
+        panic!("refill")
+    };
+    assert_eq!(apply_refill(), RefillV3Status::Stored(last.clone()));
+    receipts.push(*last);
+
+    let cache = crate::objects::identity::SchemaCache::default();
+    let cold = t.sqlite.store_with_cache(&cache);
+    let lookup = |cert_seq, receipt: &storage::owner::MutationReceipt| {
+        let id = Some(receipt.operation_id.as_ref().try_into().unwrap());
+        let memory = t
+            .memory
+            .get_own_state_v3(&t.root.account_id(), cert_seq, id)
+            .now_or_never()
+            .unwrap()
+            .unwrap();
+        assert_eq!(memory, cold.get_own_state_v3(cert_seq, id).unwrap());
+        memory.receipt
+    };
+    let assert_window = || {
+        for (i, receipt) in receipts.iter().enumerate() {
+            let retained = i == 1 || i >= receipts.len() - MAX_MUTATION_RECEIPTS;
+            assert_eq!(lookup(2, receipt).as_ref(), retained.then_some(receipt));
+        }
+        let count: CountRow = t
+            .sqlite
+            .sql
+            .query_one("SELECT count(*) AS count FROM mutation_receipts", vec![])
+            .unwrap();
+        assert_eq!(count.count as usize, MAX_MUTATION_RECEIPTS);
+    };
+    assert_window();
+    install_legacy_receipts(&t.sqlite.sql, &receipts);
+    cache.schema_ready.set(false);
+    assert_window();
+
+    let spk = test_spk(2, 9, 10);
+    r.cert = test_cert(t.root, 8, 3, NOW, NOW + DEFAULT_CERT_TTL_MS);
+    r.manifest = test_manifest(
+        t.root.account_id(),
+        3,
+        r.manifest.manifest_seq + 1,
+        &spk,
+        NOW,
+        9,
+    );
+    r.spk_update = SpkPublishV3::Install {
+        spk,
+        initial_opk_batch: None,
+    };
+    r.notify_key = [9; 32].into();
+    let PublishV3Status::Stored(next) = t.publish(r) else {
+        panic!("rotation")
+    };
+    assert!(lookup(3, &receipts[1]).is_none());
+    assert_eq!(lookup(3, &next).as_ref(), Some(next.as_ref()));
 }
 
 #[test]

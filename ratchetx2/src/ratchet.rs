@@ -1551,7 +1551,10 @@ impl Ratchet {
             }
             TurnPhase::PendingKemStep { peer_ek, .. } => {
                 let rc = self.receiving_chain.as_ref().ok_or(MalformedState)?;
-                if self.sending_chain.is_none() && rc.target_ek_id.is_some() {
+                if self.sending_chain.is_some() != rc.target_ek_id.is_some()
+                    || self.sending_chain.as_ref().and_then(|sc| sc.target_ek_id)
+                        == Some(rc.sender_ek_id)
+                {
                     return Err(MalformedState);
                 }
                 if let Some(tid) = rc.target_ek_id
@@ -3219,6 +3222,27 @@ mod tests {
         bob.prepare_receive_next(a1.header(), SkipLimit::MAX)
             .unwrap()
             .commit();
+
+        // Both chains remain individually valid. Only their relationship to the
+        // pending turn distinguishes these states from a reachable transcript.
+        let mut missing_target = bob.snapshot();
+        let rc = missing_target.receiving_chain.as_mut().unwrap();
+        rc.target_ek_id = None;
+        rc.ct_digest = None;
+        rc.previous_chain_length = 0;
+        rc.epoch_id = initial_epoch_id(&rc.sender_ek_id);
+        assert_eq!(missing_target.validate(), Err(MalformedState));
+
+        let mut reused_target = bob.snapshot();
+        let peer = reused_target.receiving_chain.as_ref().unwrap().sender_ek_id;
+        let sc = reused_target.sending_chain.as_mut().unwrap();
+        sc.target_ek_id = Some(peer);
+        sc.epoch_id = epoch_id(
+            &peer,
+            sc.kem_ct.as_deref().unwrap().try_into().unwrap(),
+            &sc.kem_ek_id,
+        );
+        assert_eq!(reused_target.validate(), Err(MalformedState));
 
         #[cfg(feature = "prost")]
         {
