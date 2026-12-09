@@ -876,6 +876,8 @@ pub struct Ui {
     /// Set when the server rejects this client's protocol (e.g. a confirmed
     /// `ErrorKind::Unimplemented` server refusal), prompting the user to refresh/reload the page.
     pub update_required: RwSignal<Option<String>>,
+    /// Whether the browser fired `beforeinstallprompt` and the app can be installed from Settings.
+    pub install_available: RwSignal<bool>,
     pub dialog: RwSignal<Option<Dialog>>,
     /// The file in the viewer, ...
     pub viewer: RwSignal<Option<Attachment>>,
@@ -915,6 +917,7 @@ impl Ui {
             log: RwSignal::new(vec![]),
             notice: RwSignal::new(None),
             update_required: RwSignal::new(None),
+            install_available: RwSignal::new(false),
             dialog: RwSignal::new(None),
             viewer: RwSignal::new(None),
             opening: RwSignal::new(None),

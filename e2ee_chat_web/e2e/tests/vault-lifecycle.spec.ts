@@ -142,6 +142,7 @@ test.describe('vault lifecycle', () => {
   });
 
   test('vault_kdf worker manifest wiring, cancelable KDF UX during create & unlock, and real derivation', async ({
+    context,
     page,
   }) => {
     await page.goto('/');
@@ -177,7 +178,7 @@ test.describe('vault lifecycle', () => {
       // Clicking Cancel invokes `worker.terminate()`, which already aborts this intercepted fetch.
       await route.continue().catch(() => {});
     };
-    await page.route('**/assets/vault_kdf-*_loader.js', holdCreateRoute);
+    await context.route('**/assets/vault_kdf-*_loader.js', holdCreateRoute);
 
     await dialog.locator('#name').fill('Alice KDF');
     await dialog.locator('#password').fill(TEST_PASSPHRASE);
@@ -199,7 +200,7 @@ test.describe('vault lifecycle', () => {
     await expect(dialog.locator('#password')).toBeEnabled();
     await expect(dialog.locator('.error.working')).toHaveCount(0);
     await expect(dialog.getByRole('heading', { name: 'Create your vault' })).toBeVisible();
-    await page.unroute('**/assets/vault_kdf-*_loader.js', holdCreateRoute);
+    await context.unroute('**/assets/vault_kdf-*_loader.js', holdCreateRoute);
     releaseCreateRoute!();
 
     // Confirm zero vault was written to IndexedDB after cancelled Create.
@@ -235,7 +236,7 @@ test.describe('vault lifecycle', () => {
       await unlockRouteGate;
       await route.continue().catch(() => {});
     };
-    await page.route('**/assets/vault_kdf-*_loader.js', holdUnlockRoute);
+    await context.route('**/assets/vault_kdf-*_loader.js', holdUnlockRoute);
 
     await dialog.locator('#password').fill(TEST_PASSPHRASE);
     await dialog.getByRole('button', { name: 'Unlock', exact: true }).click();
@@ -252,7 +253,7 @@ test.describe('vault lifecycle', () => {
     await expect(dialog.locator('#password')).toBeEnabled();
     await expect(dialog.locator('.error.working')).toHaveCount(0);
     await expect(dialog.getByRole('button', { name: 'Forgot it: start over', exact: true })).toBeVisible();
-    await page.unroute('**/assets/vault_kdf-*_loader.js', holdUnlockRoute);
+    await context.unroute('**/assets/vault_kdf-*_loader.js', holdUnlockRoute);
     releaseUnlockRoute!();
 
     // 5. Complete real Unlock via the ephemeral `vault_kdf` worker.

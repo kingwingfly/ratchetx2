@@ -21,6 +21,7 @@ pub(super) fn Settings() -> impl IntoView {
     let can_sign_in_here = same_server(&server_url, &origin());
 
     let busy = RwSignal::new(false);
+    let installing = RwSignal::new(false);
     let rotating = RwSignal::new(false);
     let rotation_status = RwSignal::new(String::new());
     let rotation_error = RwSignal::new(String::new());
@@ -29,7 +30,23 @@ pub(super) fn Settings() -> impl IntoView {
     let is_rotating = Memo::new(move |_| {
         rotating.get() || ui.me.with(|m| m.as_ref().is_some_and(|m| m.cert_rotating))
     });
-    let actions_disabled = Signal::derive(move || busy.get() || is_rotating.get());
+    let actions_disabled =
+        Signal::derive(move || busy.get() || installing.get() || is_rotating.get());
+
+    let install_app = move |_| {
+        if actions_disabled.get_untracked() || !ui.install_available.get_untracked() {
+            return;
+        }
+        installing.set(true);
+        let engine = engine();
+        spawn_local(async move {
+            let outcome = crate::glue::prompt_install().await;
+            let _ = installing.try_set(false);
+            if outcome == Some(true) {
+                engine.ui().notify("Installed ratchetx2 chat.");
+            }
+        });
+    };
 
     // Whether this browser is signed in to the server (only possible on the server's own origin).
     let signed_in = RwSignal::new(None::<Result<Option<SignIn>, String>>);
@@ -310,6 +327,31 @@ pub(super) fn Settings() -> impl IntoView {
                 </div>
                 <div class="settings-card">{server_row}</div>
             </section>
+            <Show when=move || ui.install_available.get()>
+                <section class="settings-section">
+                    <div class="settings-section-head">
+                        <h3>"App"</h3>
+                    </div>
+                    <div class="settings-card">
+                        <div class="settings-server-row">
+                            <div class="settings-copy">
+                                <strong>"Install ratchetx2 chat"</strong>
+                                <small>
+                                    "Open in its own window from your dock, taskbar, or home screen."
+                                </small>
+                            </div>
+                            <button
+                                type="button"
+                                class="btn small"
+                                disabled=move || actions_disabled.get()
+                                on:click=install_app
+                            >
+                                "Install app"
+                            </button>
+                        </div>
+                    </div>
+                </section>
+            </Show>
             <div class="actions">
                 <button
                     type="button"

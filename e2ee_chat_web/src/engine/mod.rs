@@ -688,6 +688,7 @@ impl<V: VaultStore> Engine<V> {
         if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
             doc.set_title("E2EE Chat");
         }
+        crate::glue::clear_app_badge();
 
         // 9. Take and drop `Inner` synchronously if uncontended; if held across an `.await`,
         //    `InnerGuard::drop` takes/drops `Inner` immediately on lock exit while `is_live(vgen)`
@@ -1574,6 +1575,75 @@ impl Engine<Vault> {
             spawn_local(async move { engine.serve_media(request, vgen).await });
         });
         true
+    }
+
+    /// Handle a PWA `window.launchQueue` target URL delivered by `launch_handler: focus-existing`.
+    ///
+    /// Plain relaunches without a `#chat=...` fragment are no-ops (focusing the existing window
+    /// without disturbing the vault). Same-origin `#chat=...` invitation links open `NewChat` (or
+    /// queue behind `SignIn` if needed) when unlocked, or stage the fragment in the address bar
+    /// while locked so unlock/creation picks it up automatically.
+    pub async fn handle_launch_url(self: &Rc<Self>, target_url: &str) {
+        if crate::glue::lock_released() || self.shutting_down.get() {
+            return;
+        }
+        let Some(hash) = crate::glue::extract_same_origin_invitation_hash(&origin(), target_url)
+        else {
+            return;
+        };
+        let Some(dialog) = parse_invitation_hash(&hash) else {
+            return;
+        };
+        if self.ui.phase.get_untracked() != Phase::Unlocked {
+            set_invitation_hash(&hash);
+            return;
+        }
+        if self.cert_rotating.get() {
+            self.ui
+                .notify("Finish key rotation before opening an invitation link.");
+            return;
+        }
+        let vgen = self.vault_gen();
+        if self
+            .ui
+            .dialog
+            .with_untracked(|current| matches!(current, Some(Dialog::SignIn)))
+        {
+            let _ = self
+                .startup
+                .on_unlock_with_invitation(dialog, true, Some(false));
+            self.ui
+                .notify("Invitation queued; it will open after sign-in.");
+            return;
+        }
+        let can_sign_in_here = self.ui.me.with_untracked(|me| {
+            me.as_ref()
+                .is_some_and(|m| same_server(&m.server, &origin()))
+        });
+        let signed_in = if can_sign_in_here {
+            match select(
+                Box::pin(self.signed_in()),
+                Box::pin(sleep(AUTH_CHECK_TIMEOUT)),
+            )
+            .await
+            {
+                Either::Left((Ok(Some(_)), _)) => Some(true),
+                Either::Left((Ok(None), _)) => Some(false),
+                Either::Left((Err(_), _)) | Either::Right(_) => None,
+            }
+        } else {
+            None
+        };
+        if !self.is_live(vgen)
+            || self.ui.phase.get_untracked() != Phase::Unlocked
+            || self.cert_rotating.get()
+        {
+            return;
+        }
+        let next = self
+            .startup
+            .on_unlock_with_invitation(dialog, can_sign_in_here, signed_in);
+        self.ui.dialog.set(Some(next));
     }
 }
 
@@ -3718,6 +3788,17 @@ pub fn parse_invitation_hash(hash: &str) -> Option<Dialog> {
 pub fn invitation() -> Option<Dialog> {
     let hash = window().location().hash().ok()?;
     parse_invitation_hash(&hash)
+}
+
+/// Stage a `#chat=...` invitation hash in the page's address while locked, preserving any
+/// existing `history.state` token stamped by session-history management.
+fn set_invitation_hash(hash: &str) {
+    let location = window().location();
+    if let (Ok(history), Ok(path)) = (window().history(), location.pathname()) {
+        let state = history.state().unwrap_or(wasm_bindgen::JsValue::NULL);
+        let next_url = format!("{path}{hash}");
+        let _ = history.replace_state_with_url(&state, "", Some(&next_url));
+    }
 }
 
 /// Remove the invitation from the page's address, once it shows, preserving any existing

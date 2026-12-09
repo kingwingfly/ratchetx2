@@ -1,12 +1,25 @@
-// Streams attachments to the page's players as they are fetched. A player's request for
-// `/media/<token>` goes to the page that opened the stream, which fetches and decrypts the chunk
-// the asked range starts in, and only it, so a video or audio plays, and seeks, while it
-// downloads. The keys stay in the page: this only passes the plaintext of a range through, in
-// memory.
+// Streams attachments to the page's players as they are fetched, and caches the core app shell
+// (HTML, CSS, main WASM/JS, `vault_kdf`, `slh_signer`, manifest, and icons — excluding the heavy
+// `preview_*` workers) so an installed PWA can open offline to browse local vault history.
+//
+// A player's request for `/media/<token>` goes to the page that opened the stream, which fetches
+// and decrypts the chunk the asked range starts in, and only it, so a video or audio plays, and
+// seeks, while it downloads. The keys stay in the page: this only passes the plaintext of a range
+// through, in memory, and never stores `/media/` bytes in CacheStorage.
 
 // How long a page may take for a range, as it waits for a chunk still being uploaded, in
 // milliseconds.
 const PATIENCE = 120_000;
+
+// Populated by `scripts/post_build.sh` with a build hash and the exact content-hashed core
+// `/assets/*` URLs (excluding `preview_*` workers).
+const APP_SHELL_VERSION = '__APP_SHELL_VERSION__';
+const APP_SHELL_ASSETS = [];
+const APP_SHELL_CACHE_PREFIX = 'e2ee-shell-';
+const APP_SHELL_CACHE = /^[0-9a-f]{8,}$/.test(APP_SHELL_VERSION)
+  ? `${APP_SHELL_CACHE_PREFIX}${APP_SHELL_VERSION}`
+  : null;
+const APP_SHELL_ASSET_SET = new Set(APP_SHELL_ASSETS);
 
 const SECURITY_HEADERS = {
   'Cache-Control': 'no-store',
@@ -23,13 +36,165 @@ function safeMediaMime(mime) {
     : 'application/octet-stream';
 }
 
-self.addEventListener('install', () => self.skipWaiting());
-self.addEventListener('activate', (event) => event.waitUntil(self.clients.claim()));
+function isCacheableResponse(response) {
+  return Boolean(
+    response && response.status === 200 && response.type === 'basic' && !response.redirected,
+  );
+}
+
+async function precacheAppShell() {
+  if (!APP_SHELL_CACHE || APP_SHELL_ASSETS.length === 0 || typeof self.caches === 'undefined') {
+    return;
+  }
+  let created = false;
+  try {
+    const existingNames = (await self.caches.keys()).filter(
+      (name) => name.startsWith(APP_SHELL_CACHE_PREFIX) && name !== APP_SHELL_CACHE,
+    );
+    const existingCaches = await Promise.all(existingNames.map((name) => self.caches.open(name)));
+    const cache = await self.caches.open(APP_SHELL_CACHE);
+    created = true;
+
+    // Fetch unhashed entrypoints fresh so the cached snapshot matches this build's hashed assets
+    // atomically without ever mixing an older HTML shell with newer bundles.
+    const entrypoints = ['/', '/manifest.webmanifest'];
+    await Promise.all(
+      entrypoints.map(async (path) => {
+        const response = await fetch(new Request(path, { cache: 'no-cache' }));
+        if (!isCacheableResponse(response)) {
+          throw new Error(`cannot precache ${path}: HTTP ${response.status}`);
+        }
+        await cache.put(path, response);
+      }),
+    );
+
+    // Content-hashed `/assets/*` files are immutable: copy exact hash matches from an older shell
+    // cache before fetching from the network.
+    await Promise.all(
+      APP_SHELL_ASSETS.map(async (path) => {
+        if (await cache.match(path)) {
+          return;
+        }
+        let response = null;
+        for (const oldCache of existingCaches) {
+          const hit = await oldCache.match(path);
+          if (hit && isCacheableResponse(hit)) {
+            response = hit;
+            break;
+          }
+        }
+        if (!response) {
+          const fetched = await fetch(path);
+          if (!isCacheableResponse(fetched)) {
+            throw new Error(`cannot precache ${path}: HTTP ${fetched.status}`);
+          }
+          response = fetched;
+        }
+        await cache.put(path, response);
+      }),
+    );
+  } catch (err) {
+    if (created) {
+      await self.caches.delete(APP_SHELL_CACHE).catch(() => {});
+    }
+    // On an update install, abort so the already-active healthy service worker stays in control.
+    // On first install, swallow so `/media/` streaming still activates cleanly.
+    if (self.registration && self.registration.active) {
+      throw err;
+    }
+  }
+}
+
+async function pruneOldShellCaches() {
+  if (!APP_SHELL_CACHE || typeof self.caches === 'undefined') {
+    return;
+  }
+  try {
+    if (!(await self.caches.has(APP_SHELL_CACHE))) {
+      return;
+    }
+    const names = await self.caches.keys();
+    await Promise.all(
+      names
+        .filter((name) => name.startsWith(APP_SHELL_CACHE_PREFIX) && name !== APP_SHELL_CACHE)
+        .map((name) => self.caches.delete(name)),
+    );
+  } catch {
+    // Never block `clients.claim()` if CacheStorage is restricted.
+  }
+}
+
+async function matchShellCache(path) {
+  if (typeof self.caches === 'undefined') {
+    return undefined;
+  }
+  try {
+    if (APP_SHELL_CACHE && (await self.caches.has(APP_SHELL_CACHE))) {
+      const cache = await self.caches.open(APP_SHELL_CACHE);
+      return await cache.match(path);
+    }
+    const names = (await self.caches.keys()).filter((name) =>
+      name.startsWith(APP_SHELL_CACHE_PREFIX),
+    );
+    for (const name of names) {
+      const cache = await self.caches.open(name);
+      const hit = await cache.match(path);
+      if (hit) {
+        return hit;
+      }
+    }
+  } catch {
+    // Ignore CacheStorage errors.
+  }
+  return undefined;
+}
+
+async function networkFirstShell(request, cacheKey) {
+  try {
+    return await fetch(request);
+  } catch (err) {
+    const cached = await matchShellCache(cacheKey);
+    if (cached) {
+      return cached;
+    }
+    throw err;
+  }
+}
+
+self.addEventListener('install', (event) => {
+  event.waitUntil(precacheAppShell().then(() => self.skipWaiting()));
+});
+
+self.addEventListener('activate', (event) => {
+  event.waitUntil(pruneOldShellCaches().then(() => self.clients.claim()));
+});
 
 self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
-  if (url.origin === self.location.origin && url.pathname.startsWith('/media/')) {
+  if (url.origin !== self.location.origin) {
+    return;
+  }
+  // `/media/<token>` is handled first (including non-GET 405 guards) and never touches caches.
+  if (url.pathname.startsWith('/media/')) {
     event.respondWith(serve(event.request, event.clientId, url.pathname.slice('/media/'.length)));
+    return;
+  }
+  if (event.request.method !== 'GET') {
+    return;
+  }
+  if (
+    event.request.mode === 'navigate' &&
+    (url.pathname === '/' || url.pathname === '/index.html')
+  ) {
+    event.respondWith(networkFirstShell(event.request, '/'));
+    return;
+  }
+  if (url.pathname === '/manifest.webmanifest' && event.request.cache !== 'no-store') {
+    event.respondWith(networkFirstShell(event.request, '/manifest.webmanifest'));
+    return;
+  }
+  if (APP_SHELL_ASSET_SET.has(url.pathname)) {
+    event.respondWith(networkFirstShell(event.request, url.pathname));
   }
 });
 

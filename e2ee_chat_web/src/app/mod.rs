@@ -67,10 +67,12 @@ pub fn App() -> impl IntoView {
     let _ = ENGINE.with(|cell| cell.set(Engine::new(ui)));
     spawn_local(async move { engine().start().await });
 
-    // Unread messages and requests show in the tab's title only while unlocked and live.
+    // Unread messages and requests show in the tab's title and OS app badge only while unlocked
+    // and live.
     Effect::new(move || {
         if crate::glue::lock_released() || is_shutting_down() || ui.phase.get() != Phase::Unlocked {
             document().set_title("E2EE Chat");
+            crate::glue::clear_app_badge();
             return;
         }
         let unread: u32 = ui.contacts.with(|contacts| {
@@ -82,6 +84,17 @@ pub fn App() -> impl IntoView {
         document().set_title(&match unread {
             0 => "ratchetx2 chat".to_string(),
             unread => format!("({unread}) ratchetx2 chat"),
+        });
+        crate::glue::set_app_badge(unread);
+    });
+    // Capture browser PWA installability quietly (for Settings) and handle `launchQueue` URLs so
+    // `focus-existing` relaunches and captured `#chat=` invites reuse this open window.
+    crate::glue::install_pwa_listeners(move |available| {
+        let _ = ui.install_available.try_set(available);
+    });
+    crate::glue::set_launch_consumer(move |target_url| {
+        spawn_local(async move {
+            engine().handle_launch_url(&target_url).await;
         });
     });
     // Back on the page, sync now, and count what came to the open chat meanwhile as read: it
