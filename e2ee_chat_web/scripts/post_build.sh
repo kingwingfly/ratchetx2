@@ -1,15 +1,19 @@
 #!/bin/sh
 # Trunk post_build hook for content-hashed assets under strict CSP (zero inline scripts):
-# 1. Locates the hashed main JS/WASM bundle under `$TRUNK_STAGING_DIR/assets/`.
+# 1. Locates the hashed main JS/WASM/CSS bundle under `$TRUNK_STAGING_DIR/assets/`.
 # 2. Rewrites `init.js` with the hashed main JS/WASM URLs BEFORE hashing `init.js` ->
 #    `assets/init-<sha256>.js` and removes unhashed `init.js`.
-# 3. Auto-discovers every `*_loader.js` worker (preview workers, future `vault_kdf`,
-#    `preview_markdown`, etc.), content-hashes its JS/WASM/loader triplet into `assets/`
-#    with rooted URLs, and injects `<meta name="e2ee-worker-manifest" content='...'>`.
-# 4. Rewrites `index.html`'s `modulepreload` and external `init-<hash>.js` `<script>` tag.
+# 3. Auto-discovers every `*_loader.js` worker (preview workers, `vault_kdf`, `slh_signer`),
+#    content-hashes its JS/WASM/loader triplet into `assets/` with rooted URLs, and injects
+#    `<meta name="e2ee-worker-manifest" content='...'>`.
+# 3b. Content-hashes PWA PNG icons from `icons/` into `assets/`, rewrites `manifest.webmanifest`,
+#     and removes unhashed `icons/`.
+# 4. Rewrites `index.html`'s `apple-touch-icon`, `modulepreload`, and external `init-<hash>.js`
+#    `<script>` tag, and stamps the core app-shell cache manifest into `media-worker.js`
+#    (excluding all `preview_*` workers).
 # 5. Asserts zero inline `<script>` tags, every referenced asset exists on disk under
-#    `$TRUNK_STAGING_DIR`, zero unhashed files remain in `assets/`, and `media-worker.js`
-#    stays unhashed at root.
+#    `$TRUNK_STAGING_DIR`, zero unhashed files remain in `assets/`, and `media-worker.js` and
+#    `manifest.webmanifest` stay unhashed at root.
 set -eu
 
 LC_ALL=C
@@ -49,10 +53,15 @@ STAGE="${TRUNK_STAGING_DIR:-}"
 ASSETS="$STAGE/assets"
 INDEX="$STAGE/index.html"
 RAW_INIT="$STAGE/init.js"
+MANIFEST="$STAGE/manifest.webmanifest"
+ICONS_DIR="$STAGE/icons"
+SW="$STAGE/media-worker.js"
 
 [ -f "$INDEX" ] || fail "missing $INDEX"
 [ -f "$RAW_INIT" ] || fail "missing $RAW_INIT"
-[ -f "$STAGE/media-worker.js" ] || fail "missing unhashed root media-worker.js"
+[ -f "$MANIFEST" ] || fail "missing unhashed root manifest.webmanifest"
+[ -d "$ICONS_DIR" ] || fail "missing icons directory"
+[ -f "$SW" ] || fail "missing unhashed root media-worker.js"
 [ -f "$STAGE/_headers" ] || fail "missing root _headers"
 [ -d "$ASSETS" ] || fail "missing $ASSETS directory (expected data-target-path=\"assets\")"
 
@@ -96,6 +105,15 @@ for f in "$ASSETS"/e2ee_chat_web-*_bg.wasm; do
 done
 [ "$MAIN_WASM_COUNT" -eq 1 ] || fail "expected 1 hashed e2ee_chat_web-*_bg.wasm in $ASSETS, found $MAIN_WASM_COUNT"
 
+MAIN_CSS=""
+MAIN_CSS_COUNT=0
+for f in "$ASSETS"/style-*.css; do
+    [ -e "$f" ] || continue
+    MAIN_CSS="$(basename "$f")"
+    MAIN_CSS_COUNT=$((MAIN_CSS_COUNT + 1))
+done
+[ "$MAIN_CSS_COUNT" -eq 1 ] || fail "expected 1 hashed style-*.css in $ASSETS, found $MAIN_CSS_COUNT"
+
 [ ! -e "$STAGE/e2ee_chat_web.js" ] || fail "unexpected unhashed root e2ee_chat_web.js"
 [ ! -e "$STAGE/e2ee_chat_web_bg.wasm" ] || fail "unexpected unhashed root e2ee_chat_web_bg.wasm"
 [ ! -e "$ASSETS/e2ee_chat_web.js" ] || fail "unexpected unhashed assets/e2ee_chat_web.js"
@@ -103,12 +121,16 @@ done
 
 MAIN_JS_URL="${PUBLIC_URL}assets/${MAIN_JS}"
 MAIN_WASM_URL="${PUBLIC_URL}assets/${MAIN_WASM}"
+MAIN_CSS_URL="${PUBLIC_URL}assets/${MAIN_CSS}"
 
 # 2. Rewrite `init.js` with hashed main JS & WASM URLs BEFORE hashing `init.js`.
 TMP_INIT="$STAGE/.init.rewritten.tmp"
 TMP_INDEX="$STAGE/.index.rewritten.tmp"
 TMP_LOADER="$STAGE/.loader.rewritten.tmp"
-trap 'rm -f "$TMP_INIT" "$TMP_INDEX" "$TMP_LOADER"' EXIT
+TMP_MANIFEST="$STAGE/.manifest.rewritten.tmp"
+TMP_SW="$STAGE/.media-worker.rewritten.tmp"
+TMP_SHELL_HASH="$STAGE/.shell-version.tmp"
+trap 'rm -f "$TMP_INIT" "$TMP_INDEX" "$TMP_LOADER" "$TMP_MANIFEST" "$TMP_SW" "$TMP_SHELL_HASH"' EXIT
 
 awk -v js_url="$MAIN_JS_URL" -v wasm_url="$MAIN_WASM_URL" '
 BEGIN { js_hits = 0; wasm_hits = 0 }
@@ -147,6 +169,8 @@ MANIFEST_JSON="{"
 MANIFEST_FIRST=1
 MANIFEST_KEYS=""
 LOADER_COUNT=0
+CORE_WORKER_URLS=""
+CORE_WORKER_COUNT=0
 
 for loader_path in "$ASSETS"/*_loader.js; do
     [ -f "$loader_path" ] || continue
@@ -239,6 +263,15 @@ for loader_path in "$ASSETS"/*_loader.js; do
     MANIFEST_KEYS="$MANIFEST_KEYS $key"
 
     loader_url="${PUBLIC_URL}assets/${loader_final}"
+    case "$bin_name" in
+        vault_kdf|slh_signer)
+            CORE_WORKER_URLS="${CORE_WORKER_URLS}
+${loader_url}
+${worker_js_url}
+${worker_wasm_url}"
+            CORE_WORKER_COUNT=$((CORE_WORKER_COUNT + 1))
+            ;;
+    esac
     if [ "$MANIFEST_FIRST" -eq 1 ]; then
         MANIFEST_FIRST=0
     else
@@ -250,12 +283,83 @@ done
 MANIFEST_JSON="${MANIFEST_JSON}}"
 
 [ "$LOADER_COUNT" -ge 1 ] || fail "no *_loader.js workers found in $ASSETS"
+[ "$CORE_WORKER_COUNT" -eq 2 ] || fail "expected 2 core workers (vault_kdf, slh_signer), found $CORE_WORKER_COUNT"
 
-# 4. Rewrite `index.html`: update `modulepreload` & `init-<hash>.js`, and inject `<meta>`.
-META_TAG="    <meta name=\"e2ee-worker-manifest\" content='${MANIFEST_JSON}' />"
-awk -v preload_url="$MAIN_JS_URL" -v init_url="$INIT_URL" -v meta_tag="$META_TAG" '
-BEGIN { preload_hits = 0; init_hits = 0; meta_inserted = 0 }
+# 3b. Content-hash PWA icons into `$ASSETS`, rewrite `manifest.webmanifest`, and remove `icons/`.
+ICON_192_URL=""
+ICON_512_URL=""
+ICON_MASKABLE_192_URL=""
+ICON_MASKABLE_512_URL=""
+APPLE_TOUCH_ICON_URL=""
+CORE_ICON_URLS=""
+ICON_COUNT=0
+
+for icon_name in icon-192.png icon-512.png icon-maskable-192.png icon-maskable-512.png apple-touch-icon.png; do
+    icon_src="$ICONS_DIR/$icon_name"
+    [ -f "$icon_src" ] || fail "missing PWA icon: $icon_src"
+    icon_stem="${icon_name%.png}"
+    icon_hash="$(hash_file "$icon_src")"
+    [ -n "$icon_hash" ] || fail "failed to compute SHA-256 hash of $icon_src"
+    icon_final="${icon_stem}-${icon_hash}.png"
+    mv "$icon_src" "$ASSETS/$icon_final"
+    icon_url="${PUBLIC_URL}assets/${icon_final}"
+    CORE_ICON_URLS="${CORE_ICON_URLS}
+${icon_url}"
+    case "$icon_name" in
+        icon-192.png) ICON_192_URL="$icon_url" ;;
+        icon-512.png) ICON_512_URL="$icon_url" ;;
+        icon-maskable-192.png) ICON_MASKABLE_192_URL="$icon_url" ;;
+        icon-maskable-512.png) ICON_MASKABLE_512_URL="$icon_url" ;;
+        apple-touch-icon.png) APPLE_TOUCH_ICON_URL="$icon_url" ;;
+    esac
+    ICON_COUNT=$((ICON_COUNT + 1))
+done
+[ "$ICON_COUNT" -eq 5 ] || fail "expected 5 PWA icons, found $ICON_COUNT"
+rmdir "$ICONS_DIR" || fail "unexpected unhashed files left in $ICONS_DIR"
+
+awk \
+    -v icon192="$ICON_192_URL" \
+    -v icon512="$ICON_512_URL" \
+    -v mask192="$ICON_MASKABLE_192_URL" \
+    -v mask512="$ICON_MASKABLE_512_URL" '
+BEGIN { h192 = 0; h512 = 0; hm192 = 0; hm512 = 0 }
 {
+    if (index($0, "\"/icons/icon-192.png\"") > 0) {
+        sub(/"\/icons\/icon-192\.png"/, "\"" icon192 "\"")
+        h192++
+    }
+    if (index($0, "\"/icons/icon-512.png\"") > 0) {
+        sub(/"\/icons\/icon-512\.png"/, "\"" icon512 "\"")
+        h512++
+    }
+    if (index($0, "\"/icons/icon-maskable-192.png\"") > 0) {
+        sub(/"\/icons\/icon-maskable-192\.png"/, "\"" mask192 "\"")
+        hm192++
+    }
+    if (index($0, "\"/icons/icon-maskable-512.png\"") > 0) {
+        sub(/"\/icons\/icon-maskable-512\.png"/, "\"" mask512 "\"")
+        hm512++
+    }
+    print
+}
+END {
+    if (h192 != 1 || h512 != 1 || hm192 != 1 || hm512 != 1) {
+        printf("post_build.sh: manifest.webmanifest icon rewrite mismatch (%d,%d,%d,%d)\n", h192, h512, hm192, hm512) > "/dev/stderr"
+        exit 1
+    }
+}
+' "$MANIFEST" > "$TMP_MANIFEST"
+mv "$TMP_MANIFEST" "$MANIFEST"
+
+# 4. Rewrite `index.html`: update `apple-touch-icon`, `modulepreload` & `init-<hash>.js`, and inject `<meta>`.
+META_TAG="    <meta name=\"e2ee-worker-manifest\" content='${MANIFEST_JSON}' />"
+awk -v preload_url="$MAIN_JS_URL" -v init_url="$INIT_URL" -v apple_icon_url="$APPLE_TOUCH_ICON_URL" -v meta_tag="$META_TAG" '
+BEGIN { preload_hits = 0; init_hits = 0; meta_inserted = 0; apple_icon_hits = 0 }
+{
+    if (index($0, "href=\"/icons/apple-touch-icon.png\"") > 0) {
+        sub(/href="\/icons\/apple-touch-icon\.png"/, "href=\"" apple_icon_url "\"")
+        apple_icon_hits++
+    }
     if (index($0, "href=\"/e2ee_chat_web.js\"") > 0) {
         print meta_tag
         meta_inserted++
@@ -269,13 +373,73 @@ BEGIN { preload_hits = 0; init_hits = 0; meta_inserted = 0 }
     print
 }
 END {
-    if (preload_hits != 1 || init_hits != 1 || meta_inserted != 1) {
-        printf("post_build.sh: index.html rewrite mismatch (preload=%d, init=%d, meta=%d)\n", preload_hits, init_hits, meta_inserted) > "/dev/stderr"
+    if (preload_hits != 1 || init_hits != 1 || meta_inserted != 1 || apple_icon_hits != 1) {
+        printf("post_build.sh: index.html rewrite mismatch (preload=%d, init=%d, meta=%d, apple_icon=%d)\n", preload_hits, init_hits, meta_inserted, apple_icon_hits) > "/dev/stderr"
         exit 1
     }
 }
 ' "$INDEX" > "$TMP_INDEX"
 mv "$TMP_INDEX" "$INDEX"
+
+# 4b. Stamp core app-shell cache manifest & version into `media-worker.js` (excluding `preview_*`).
+APP_SHELL_LIST="$(printf '%s\n%s\n%s\n%s\n%s\n%s\n' \
+    "$MAIN_CSS_URL" \
+    "$INIT_URL" \
+    "$MAIN_JS_URL" \
+    "$MAIN_WASM_URL" \
+    "$CORE_WORKER_URLS" \
+    "$CORE_ICON_URLS" | awk 'NF > 0' | LC_ALL=C sort)"
+
+APP_SHELL_JSON="["
+APP_SHELL_FIRST=1
+APP_SHELL_COUNT=0
+for shell_url in $APP_SHELL_LIST; do
+    case "$shell_url" in
+        *preview_*) fail "preview worker must not be included in core app-shell cache: $shell_url" ;;
+    esac
+    if [ "$APP_SHELL_FIRST" -eq 1 ]; then
+        APP_SHELL_FIRST=0
+    else
+        APP_SHELL_JSON="${APP_SHELL_JSON},"
+    fi
+    APP_SHELL_JSON="${APP_SHELL_JSON}\"${shell_url}\""
+    APP_SHELL_COUNT=$((APP_SHELL_COUNT + 1))
+done
+APP_SHELL_JSON="${APP_SHELL_JSON}]"
+[ "$APP_SHELL_COUNT" -eq 15 ] || fail "expected 15 core app-shell assets, found $APP_SHELL_COUNT"
+
+{
+    cat "$INDEX"
+    printf '\n'
+    cat "$MANIFEST"
+    printf '\n%s\n' "$APP_SHELL_JSON"
+} > "$TMP_SHELL_HASH"
+APP_SHELL_VERSION="$(hash_file "$TMP_SHELL_HASH")"
+[ -n "$APP_SHELL_VERSION" ] || fail "failed to compute APP_SHELL_VERSION"
+
+awk -v shell_ver="$APP_SHELL_VERSION" -v shell_assets="$APP_SHELL_JSON" '
+BEGIN { ver_hits = 0; assets_hits = 0 }
+{
+    if ($0 == "const APP_SHELL_VERSION = '\''__APP_SHELL_VERSION__'\'';") {
+        printf("const APP_SHELL_VERSION = '\''%s'\'';\n", shell_ver)
+        ver_hits++
+        next
+    }
+    if ($0 == "const APP_SHELL_ASSETS = [];") {
+        printf("const APP_SHELL_ASSETS = %s;\n", shell_assets)
+        assets_hits++
+        next
+    }
+    print
+}
+END {
+    if (ver_hits != 1 || assets_hits != 1) {
+        printf("post_build.sh: media-worker.js shell injection mismatch (ver=%d, assets=%d)\n", ver_hits, assets_hits) > "/dev/stderr"
+        exit 1
+    }
+}
+' "$SW" > "$TMP_SW"
+mv "$TMP_SW" "$SW"
 
 # 5. Loud post-build verification assertions against the written staging output.
 
@@ -394,8 +558,50 @@ for asset_path in "$ASSETS"/*; do
     esac
 done
 
-# (c) Verify `media-worker.js` remains unhashed at root and no hashed copy exists.
-[ -f "$STAGE/media-worker.js" ] || fail "media-worker.js missing at staging root"
+# (c) Verify `media-worker.js` and `manifest.webmanifest` remain unhashed at root, all PWA icon
+#     references resolve to hashed PNGs in `/assets/`, and the stamped `APP_SHELL_ASSETS` list
+#     is valid and excludes every `preview_*` worker.
+[ -f "$SW" ] || fail "media-worker.js missing at staging root"
 for bad_sw in "$STAGE"/media-worker-*.js "$ASSETS"/media-worker*.js; do
     [ ! -e "$bad_sw" ] || fail "media-worker.js must remain unhashed at root; found $bad_sw"
 done
+
+[ -f "$MANIFEST" ] || fail "manifest.webmanifest missing at staging root"
+[ ! -e "$ICONS_DIR" ] || fail "unhashed icons directory still exists at $ICONS_DIR"
+for bad_manifest in "$STAGE"/manifest-*.webmanifest "$ASSETS"/manifest*.webmanifest; do
+    [ ! -e "$bad_manifest" ] || fail "manifest.webmanifest must remain unhashed at root; found $bad_manifest"
+done
+
+MANIFEST_ICON_URLS="$(awk -F'"' '/"src"[ \t]*:/ { print $4 }' "$MANIFEST")"
+MANIFEST_ICON_COUNT=0
+for icon_url in $MANIFEST_ICON_URLS; do
+    assert_stage_url "$icon_url" "manifest icon"
+    case "$icon_url" in
+        "${PUBLIC_URL}assets/"*-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]*.png) ;;
+        *) fail "manifest icon URL is not a hashed /assets/*.png path: $icon_url" ;;
+    esac
+    MANIFEST_ICON_COUNT=$((MANIFEST_ICON_COUNT + 1))
+done
+[ "$MANIFEST_ICON_COUNT" -eq 4 ] || fail "expected 4 icon URLs in manifest.webmanifest, found $MANIFEST_ICON_COUNT"
+
+assert_stage_url "$APPLE_TOUCH_ICON_URL" "apple-touch-icon"
+
+if grep -q '__APP_SHELL_VERSION__' "$SW"; then
+    fail "unstamped __APP_SHELL_VERSION__ placeholder left in media-worker.js"
+fi
+SW_SHELL_VER="$(awk -F"'" '/^const APP_SHELL_VERSION = /{ print $2; exit }' "$SW")"
+is_hex_hash "$SW_SHELL_VER" || fail "invalid APP_SHELL_VERSION in media-worker.js: '$SW_SHELL_VER'"
+
+SW_SHELL_LINE="$(awk '/^const APP_SHELL_ASSETS = \[/{ print; exit }' "$SW")"
+[ -n "$SW_SHELL_LINE" ] || fail "missing stamped APP_SHELL_ASSETS array in media-worker.js"
+SW_SHELL_COUNT=0
+for shell_url in $(printf '%s\n' "$SW_SHELL_LINE" | awk -F'"' '{ for (i = 2; i <= NF; i += 2) print $i }'); do
+    assert_stage_url "$shell_url" "media-worker APP_SHELL_ASSETS"
+    case "$shell_url" in
+        *preview_*) fail "preview worker leaked into media-worker APP_SHELL_ASSETS: $shell_url" ;;
+        "${PUBLIC_URL}assets/"*-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]*) ;;
+        *) fail "unhashed URL in media-worker APP_SHELL_ASSETS: $shell_url" ;;
+    esac
+    SW_SHELL_COUNT=$((SW_SHELL_COUNT + 1))
+done
+[ "$SW_SHELL_COUNT" -eq 15 ] || fail "expected 15 URLs in media-worker APP_SHELL_ASSETS, found $SW_SHELL_COUNT"

@@ -113,6 +113,10 @@ const LOCK_RELOAD_GRACE_MS: i32 = 250;
 type MediaHandler = Rc<dyn Fn(MediaRequest)>;
 /// Tracked service-worker media reply port and its shared abort flag.
 type MediaPortEntry = (Rc<Cell<bool>>, MessagePort);
+/// Callback notified when browser PWA installability changes.
+type InstallAvailableCallback = Rc<dyn Fn(bool)>;
+/// Callback notified with a PWA `window.launchQueue` target URL.
+type LaunchConsumerCallback = Rc<dyn Fn(String)>;
 
 thread_local! {
     /// Whether `pagehide` has fired for this page (unconditionally set so neither late lock grants
@@ -146,6 +150,16 @@ thread_local! {
     static ACTIVE_MEDIA_PORTS: RefCell<HashMap<u64, MediaPortEntry>> =
         RefCell::new(HashMap::new());
     static NEXT_MEDIA_PORT_ID: Cell<u64> = const { Cell::new(0) };
+    /// Captured Chrome `BeforeInstallPromptEvent`, held until the user opts in via Settings or the
+    /// app is installed.
+    static DEFERRED_INSTALL_PROMPT: RefCell<Option<JsValue>> = const { RefCell::new(None) };
+    static INSTALL_AVAILABLE_CB: RefCell<Option<InstallAvailableCallback>> =
+        const { RefCell::new(None) };
+    static PWA_LISTENERS_INSTALLED: Cell<bool> = const { Cell::new(false) };
+    /// Consumer callback for PWA `window.launchQueue` target URLs.
+    static LAUNCH_CONSUMER_CB: RefCell<Option<LaunchConsumerCallback>> =
+        const { RefCell::new(None) };
+    static LAUNCH_CONSUMER_INSTALLED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Whether `pagehide` has fired for this page (releasing or forfeiting its exclusive vault lock).
@@ -921,4 +935,316 @@ pub fn serve_media(answer: impl Fn(MediaRequest) + 'static) {
     let _ = container.try_start_messages();
     // Listening once for as long as the page lives.
     listener.forget();
+}
+
+#[cfg(target_arch = "wasm32")]
+fn swallow_promise_rejection(value: JsValue) {
+    thread_local! {
+        static NOOP_REJECT: Closure<dyn FnMut(JsValue)> = Closure::new(|_: JsValue| {});
+    }
+    if let Ok(promise) = value.dyn_into::<Promise>() {
+        NOOP_REJECT.with(|noop| {
+            let _ = promise.catch(noop);
+        });
+    }
+}
+
+/// Update the installed PWA's OS icon badge to `count`, or clear it when `count == 0`.
+pub fn set_app_badge(count: u32) {
+    if count == 0 {
+        clear_app_badge();
+    } else {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let Some(window) = web_sys::window() else {
+                return;
+            };
+            let nav = window.navigator();
+            if let Ok(func) = Reflect::get(&nav, &JsValue::from_str("setAppBadge"))
+                && let Ok(func) = func.dyn_into::<Function>()
+                && let Ok(result) = func.call1(&nav, &JsValue::from_f64(f64::from(count)))
+            {
+                swallow_promise_rejection(result);
+            }
+        }
+    }
+}
+
+/// Clear the installed PWA's OS icon badge if the Badging API is supported.
+pub fn clear_app_badge() {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let Some(window) = web_sys::window() else {
+            return;
+        };
+        let nav = window.navigator();
+        if let Ok(func) = Reflect::get(&nav, &JsValue::from_str("clearAppBadge"))
+            && let Ok(func) = func.dyn_into::<Function>()
+            && let Ok(result) = func.call0(&nav)
+        {
+            swallow_promise_rejection(result);
+        }
+    }
+}
+
+/// Whether this window is already running as an installed standalone PWA.
+pub fn is_standalone_display_mode() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let Some(window) = web_sys::window() else {
+            return false;
+        };
+        if window
+            .match_media("(display-mode: standalone)")
+            .ok()
+            .flatten()
+            .is_some_and(|list| list.matches())
+        {
+            return true;
+        }
+        Reflect::get(&window.navigator(), &JsValue::from_str("standalone"))
+            .ok()
+            .and_then(|v| v.as_bool())
+            == Some(true)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        false
+    }
+}
+
+fn notify_install_available(available: bool) {
+    if let Some(cb) = INSTALL_AVAILABLE_CB.with(|slot| slot.borrow().clone()) {
+        cb(available);
+    }
+}
+
+/// Listen for Chrome's `beforeinstallprompt` and `appinstalled` lifecycle events.
+///
+/// Calling `preventDefault()` on `beforeinstallprompt` suppresses Chrome's automatic mobile
+/// mini-infobar while preserving the desktop omnibox icon and powering the opt-in Settings button.
+pub fn install_pwa_listeners(on_available: impl Fn(bool) + 'static) {
+    let cb: Rc<dyn Fn(bool)> = Rc::new(on_available);
+    INSTALL_AVAILABLE_CB.with(|slot| {
+        *slot.borrow_mut() = Some(cb.clone());
+    });
+    let already_available = !is_standalone_display_mode()
+        && DEFERRED_INSTALL_PROMPT.with(|slot| slot.borrow().is_some());
+    cb(already_available);
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        if PWA_LISTENERS_INSTALLED.with(|installed| installed.replace(true)) {
+            return;
+        }
+        let Some(window) = web_sys::window() else {
+            PWA_LISTENERS_INSTALLED.with(|installed| installed.set(false));
+            return;
+        };
+        let on_prompt =
+            EventListener::new_cancellable(&window, "beforeinstallprompt", move |event| {
+                event.prevent_default();
+                if is_standalone_display_mode() {
+                    DEFERRED_INSTALL_PROMPT.with(|slot| *slot.borrow_mut() = None);
+                    notify_install_available(false);
+                    return;
+                }
+                let event_val: JsValue = event.into();
+                DEFERRED_INSTALL_PROMPT.with(|slot| {
+                    *slot.borrow_mut() = Some(event_val);
+                });
+                notify_install_available(true);
+            });
+        let on_installed = EventListener::new(&window, "appinstalled", move |_| {
+            DEFERRED_INSTALL_PROMPT.with(|slot| {
+                *slot.borrow_mut() = None;
+            });
+            notify_install_available(false);
+        });
+        on_prompt.forget();
+        on_installed.forget();
+    }
+}
+
+/// Trigger Chrome's saved PWA install prompt. Returns `Some(true)` if accepted, `Some(false)` if
+/// dismissed, or `None` if no deferred prompt is available.
+pub async fn prompt_install() -> Option<bool> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let event = DEFERRED_INSTALL_PROMPT.with(|slot| slot.borrow_mut().take())?;
+        notify_install_available(false);
+        let prompt_fn = Reflect::get(&event, &JsValue::from_str("prompt"))
+            .ok()?
+            .dyn_into::<Function>()
+            .ok()?;
+        let prompt_res = prompt_fn.call0(&event).ok()?;
+        if let Ok(prompt_promise) = prompt_res.dyn_into::<Promise>() {
+            let _ = JsFuture::from(prompt_promise).await;
+        }
+        let choice_promise = Reflect::get(&event, &JsValue::from_str("userChoice"))
+            .ok()?
+            .dyn_into::<Promise>()
+            .ok()?;
+        let choice = JsFuture::from(choice_promise).await.ok()?;
+        let outcome = Reflect::get(&choice, &JsValue::from_str("outcome"))
+            .ok()?
+            .as_string()?;
+        match outcome.as_str() {
+            "accepted" => Some(true),
+            "dismissed" => Some(false),
+            _ => None,
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = notify_install_available;
+        None
+    }
+}
+
+/// Extract a non-empty `#...` fragment from a PWA launch `target_url` only when it strictly
+/// matches `page_origin` (scheme, host, and effective port).
+pub fn extract_same_origin_invitation_hash(page_origin: &str, target_url: &str) -> Option<String> {
+    let page = url::Url::parse(page_origin).ok()?;
+    let target = url::Url::parse(target_url).ok()?;
+    if !matches!(page.scheme(), "http" | "https")
+        || !page.origin().is_tuple()
+        || page.origin() != target.origin()
+    {
+        return None;
+    }
+    let fragment = target.fragment()?;
+    if fragment.is_empty() {
+        return None;
+    }
+    Some(format!("#{fragment}"))
+}
+
+/// Register a `window.launchQueue` consumer so `launch_handler: focus-existing` relaunches and
+/// captured `#chat=` invitation links are delivered to the already-open PWA window.
+pub fn set_launch_consumer(on_target_url: impl Fn(String) + 'static) {
+    LAUNCH_CONSUMER_CB.with(|slot| {
+        *slot.borrow_mut() = Some(Rc::new(on_target_url));
+    });
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        if LAUNCH_CONSUMER_INSTALLED.with(|installed| installed.replace(true)) {
+            return;
+        }
+        let Some(window) = web_sys::window() else {
+            LAUNCH_CONSUMER_INSTALLED.with(|installed| installed.set(false));
+            return;
+        };
+        let Ok(queue) = Reflect::get(&window, &JsValue::from_str("launchQueue")) else {
+            LAUNCH_CONSUMER_INSTALLED.with(|installed| installed.set(false));
+            return;
+        };
+        if !queue.is_object() || queue.is_null() {
+            LAUNCH_CONSUMER_INSTALLED.with(|installed| installed.set(false));
+            return;
+        }
+        let Ok(set_consumer) = Reflect::get(&queue, &JsValue::from_str("setConsumer"))
+            .and_then(|v| v.dyn_into::<Function>())
+        else {
+            LAUNCH_CONSUMER_INSTALLED.with(|installed| installed.set(false));
+            return;
+        };
+        let consumer = Closure::<dyn FnMut(JsValue)>::new(move |params: JsValue| {
+            if !params.is_object() || params.is_null() {
+                return;
+            }
+            let Some(target_url) = Reflect::get(&params, &JsValue::from_str("targetURL"))
+                .ok()
+                .and_then(|v| v.as_string())
+                .filter(|s| !s.is_empty())
+            else {
+                return;
+            };
+            if let Some(cb) = LAUNCH_CONSUMER_CB.with(|slot| slot.borrow().clone()) {
+                cb(target_url);
+            }
+        });
+        if set_consumer.call1(&queue, consumer.as_ref()).is_ok() {
+            consumer.forget();
+        } else {
+            LAUNCH_CONSUMER_INSTALLED.with(|installed| installed.set(false));
+        }
+    }
+}
+
+#[cfg(test)]
+mod pwa_tests {
+    use super::extract_same_origin_invitation_hash;
+
+    #[test]
+    fn extract_same_origin_invitation_hash_validates_origin_and_fragment() {
+        assert_eq!(
+            extract_same_origin_invitation_hash(
+                "https://chat.example.com",
+                "https://chat.example.com/#chat=abc&name=Alice",
+            ),
+            Some("#chat=abc&name=Alice".to_string())
+        );
+        // Default port normalization matches origin.
+        assert_eq!(
+            extract_same_origin_invitation_hash(
+                "https://chat.example.com",
+                "https://chat.example.com:443/#chat=abc",
+            ),
+            Some("#chat=abc".to_string())
+        );
+        // Localhost development port matching.
+        assert_eq!(
+            extract_same_origin_invitation_hash(
+                "http://127.0.0.1:8788",
+                "http://127.0.0.1:8788/#chat=abc",
+            ),
+            Some("#chat=abc".to_string())
+        );
+        // Plain relaunch without fragment returns None.
+        assert_eq!(
+            extract_same_origin_invitation_hash(
+                "https://chat.example.com",
+                "https://chat.example.com/",
+            ),
+            None
+        );
+        assert_eq!(
+            extract_same_origin_invitation_hash(
+                "https://chat.example.com",
+                "https://chat.example.com/#",
+            ),
+            None
+        );
+        // Cross-origin, scheme mismatch, port mismatch, and non-HTTP schemes are rejected.
+        assert_eq!(
+            extract_same_origin_invitation_hash(
+                "https://chat.example.com",
+                "https://evil.example.com/#chat=abc",
+            ),
+            None
+        );
+        assert_eq!(
+            extract_same_origin_invitation_hash(
+                "https://chat.example.com",
+                "http://chat.example.com/#chat=abc",
+            ),
+            None
+        );
+        assert_eq!(
+            extract_same_origin_invitation_hash(
+                "http://127.0.0.1:8788",
+                "http://127.0.0.1:9999/#chat=abc",
+            ),
+            None
+        );
+        assert_eq!(
+            extract_same_origin_invitation_hash(
+                "https://chat.example.com",
+                "javascript:alert(1)#chat=abc",
+            ),
+            None
+        );
+    }
 }

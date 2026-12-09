@@ -187,7 +187,7 @@ test.describe('Pure-PQC v3 identity, invites, and operational cert lifecycle', (
         await signerGate;
         await route.continue().catch(() => {});
       };
-      await alicePage.route('**/assets/slh_signer-*_loader.js', holdSigner);
+      await aliceCtx.route('**/assets/slh_signer-*_loader.js', holdSigner);
 
       const settingsDialog = await openSettings(alicePage);
       await expect(settingsDialog).toContainText('Active certificate #1 (ML-DSA-87)');
@@ -209,7 +209,7 @@ test.describe('Pure-PQC v3 identity, invites, and operational cert lifecycle', (
       // Release the paused `slh_signer` request BEFORE unrouting so the active route completes cleanly.
       releaseSigner!();
       await expect(settingsDialog).toContainText('Active certificate #2 (ML-DSA-87)');
-      await alicePage.unroute('**/assets/slh_signer-*_loader.js', holdSigner);
+      await aliceCtx.unroute('**/assets/slh_signer-*_loader.js', holdSigner);
       await expect(settingsDialog).toContainText('Cert #2');
       await expect(settingsDialog.locator('.error.working')).toHaveCount(0);
       await settingsDialog.getByRole('button', { name: 'Close', exact: true }).click();
@@ -298,7 +298,7 @@ test.describe('Pure-PQC v3 identity, invites, and operational cert lifecycle', (
 
       // Track `slh_signer` worker fetches during the 2-step compromise revocation guard.
       let slhSignerLoads = 0;
-      await alicePage.route('**/assets/slh_signer-*_loader.js', async (route) => {
+      await aliceCtx.route('**/assets/slh_signer-*_loader.js', async (route) => {
         slhSignerLoads += 1;
         await route.continue();
       });
@@ -410,10 +410,20 @@ test.describe('Pure-PQC v3 identity, invites, and operational cert lifecycle', (
       const renewalAt = Date.now() - 30_000;
       const beforeRenewal = renewalAt - 60_000;
       await alicePage.clock.setFixedTime(renewalAt - 50 * DAY_MS);
-      await alicePage.route('**/assets/vault_kdf-*_loader.js', async (route) => {
-        await alicePage.clock.setFixedTime(beforeRenewal);
+      let advancedClockOnKdf = false;
+      const advanceClockOnKdf = async (route: import('@playwright/test').Route) => {
+        // Ignore the Service Worker's `install` app-shell precache fetch on page load and advance
+        // the mocked clock only once vault creation is in progress and spawns `vault_kdf`.
+        if (
+          !advancedClockOnKdf &&
+          (await alicePage.locator('dialog.modal .error.working').isVisible().catch(() => false))
+        ) {
+          advancedClockOnKdf = true;
+          await alicePage.clock.setFixedTime(beforeRenewal);
+        }
         await route.continue();
-      }, { times: 1 });
+      };
+      await aliceCtx.route('**/assets/vault_kdf-*_loader.js', advanceClockOnKdf);
       const rpcPath = /\/(?:handshake|mailbox)\.v3\.[^/]+\/[^/]+$/;
       const alignRelayDate = async (route: import('@playwright/test').Route) => {
         const response = await route.fetch();
@@ -445,7 +455,7 @@ test.describe('Pure-PQC v3 identity, invites, and operational cert lifecycle', (
       await alicePage.clock.setSystemTime(Date.now());
 
       let day50SlhLoads = 0;
-      await alicePage.route('**/assets/slh_signer-*_loader.js', async (route) => {
+      await aliceCtx.route('**/assets/slh_signer-*_loader.js', async (route) => {
         day50SlhLoads += 1;
         await route.continue();
       });

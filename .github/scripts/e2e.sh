@@ -71,6 +71,7 @@ verify_web_bundle() {
     index_html="$dist_dir/index.html"
 
     [ -f "$index_html" ] || { printf 'e2e.sh: missing %s\n' "$index_html" >&2; exit 1; }
+    [ -f "$dist_dir/manifest.webmanifest" ] || { printf 'e2e.sh: missing root %s/manifest.webmanifest\n' "$dist_dir" >&2; exit 1; }
     [ -f "$dist_dir/media-worker.js" ] || { printf 'e2e.sh: missing root %s/media-worker.js\n' "$dist_dir" >&2; exit 1; }
     [ -f "$dist_dir/_headers" ] || { printf 'e2e.sh: missing root %s/_headers\n' "$dist_dir" >&2; exit 1; }
     [ -d "$assets_dir" ] || { printf 'e2e.sh: missing %s\n' "$assets_dir" >&2; exit 1; }
@@ -221,9 +222,64 @@ for (const key of expectedKeys) {
     process.exit(1);
   }
 }
+
+// Assert PWA web app manifest is valid JSON with hashed `/assets/*.png` icons on disk.
+const webManifest = JSON.parse(fs.readFileSync(path.join(distDir, 'manifest.webmanifest'), 'utf8'));
+if (webManifest.start_url !== '/' || webManifest.display !== 'standalone') {
+  console.error('e2e.sh: invalid PWA manifest start_url/display');
+  process.exit(1);
+}
+if (!Array.isArray(webManifest.icons) || webManifest.icons.length < 4) {
+  console.error('e2e.sh: expected at least 4 PWA manifest icons');
+  process.exit(1);
+}
+for (const icon of webManifest.icons) {
+  if (typeof icon.src !== 'string' || !/^\/assets\/[a-z0-9_-]+-[0-9a-f]{8,}\.png$/.test(icon.src)) {
+    console.error(`e2e.sh: invalid hashed manifest icon URL: ${String(icon.src)}`);
+    process.exit(1);
+  }
+  const iconDiskPath = path.join(distDir, icon.src.slice(1));
+  if (!fs.existsSync(iconDiskPath)) {
+    console.error(`e2e.sh: manifest icon missing on disk: ${iconDiskPath}`);
+    process.exit(1);
+  }
+}
+const appleIconMatch = html.match(/<link\s+rel="apple-touch-icon"[^>]*href="([^"]+)"/);
+if (!appleIconMatch || !/^\/assets\/apple-touch-icon-[0-9a-f]{8,}\.png$/.test(appleIconMatch[1])) {
+  console.error('e2e.sh: missing or unhashed apple-touch-icon in dist/index.html');
+  process.exit(1);
+}
+if (!fs.existsSync(path.join(distDir, appleIconMatch[1].slice(1)))) {
+  console.error(`e2e.sh: apple-touch-icon missing on disk: ${appleIconMatch[1]}`);
+  process.exit(1);
+}
+
+// Assert `media-worker.js` has stamped core app-shell cache manifest excluding `preview_*`.
+const swSrc = fs.readFileSync(path.join(distDir, 'media-worker.js'), 'utf8');
+const swVerMatch = swSrc.match(/^const APP_SHELL_VERSION = '([0-9a-f]{8,})';$/m);
+const swAssetsMatch = swSrc.match(/^const APP_SHELL_ASSETS = (\[.*\]);$/m);
+if (!swVerMatch || !swAssetsMatch) {
+  console.error('e2e.sh: missing stamped APP_SHELL_VERSION or APP_SHELL_ASSETS in dist/media-worker.js');
+  process.exit(1);
+}
+const shellAssets = JSON.parse(swAssetsMatch[1]);
+if (!Array.isArray(shellAssets) || shellAssets.length !== 15) {
+  console.error(`e2e.sh: expected 15 core APP_SHELL_ASSETS in media-worker.js, found ${shellAssets.length}`);
+  process.exit(1);
+}
+for (const assetUrl of shellAssets) {
+  if (typeof assetUrl !== 'string' || assetUrl.includes('preview_')) {
+    console.error(`e2e.sh: unexpected preview or non-string entry in APP_SHELL_ASSETS: ${String(assetUrl)}`);
+    process.exit(1);
+  }
+  if (!/^\/assets\/.+-[0-9a-f]{8,}/.test(assetUrl) || !fs.existsSync(path.join(distDir, assetUrl.slice(1)))) {
+    console.error(`e2e.sh: missing or unhashed APP_SHELL_ASSETS entry: ${assetUrl}`);
+    process.exit(1);
+  }
+}
 EOF
 
-    printf 'Verified web bundle integrity: 12 hashed *_bg.wasm files, 11 worker manifest entries, 0 inline <script> tags, root media-worker.js & _headers present.\n'
+    printf 'Verified web bundle integrity: 12 hashed *_bg.wasm files, 11 worker manifest entries, 0 inline <script> tags, PWA manifest + 5 hashed icons, 15-entry core app-shell SW cache, root media-worker.js & _headers present.\n'
 }
 
 run verify_web_bundle "$REPO_ROOT/e2ee_chat_web/dist"
