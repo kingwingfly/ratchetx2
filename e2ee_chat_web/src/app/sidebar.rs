@@ -151,12 +151,12 @@ pub(super) fn last_message_badge(msg: &LastMessage) -> Option<KindBadge> {
             class: "chat-kind-badge",
         }),
         LastMessageKind::Voice => Some(KindBadge {
-            icon: Some(Icon::Music),
+            icon: Some(Icon::Mic),
             label: "Voice message",
             class: "chat-kind-badge",
         }),
         LastMessageKind::Call => Some(KindBadge {
-            icon: None,
+            icon: Some(Icon::Phone),
             label: "Call",
             class: "chat-kind-badge neutral",
         }),
@@ -277,6 +277,14 @@ fn ChatItem(peer: AccountId) -> impl IntoView {
             (at > 0).then(|| clock(at))
         })
     });
+    let ringing = move || {
+        ui.incoming_call
+            .with(|inc| inc.as_ref().is_some_and(|c| c.peer == peer))
+    };
+    let in_call = move || {
+        ui.call
+            .with(|call| call.as_ref().is_some_and(|c| c.peer == peer))
+    };
     view! {
         <button
             class="chat-item"
@@ -284,6 +292,8 @@ fn ChatItem(peer: AccountId) -> impl IntoView {
             class:request=move || meta.with(|m| m.as_ref().is_some_and(|m| m.request_accent))
             class:warn=move || meta.with(|m| m.as_ref().is_some_and(|m| m.warn))
             class:downgrade=move || meta.with(|m| m.as_ref().is_some_and(|m| m.downgrade))
+            class:ringing=ringing
+            class:in-call=in_call
             class:active=move || ui.open.get() == Some(peer)
             on:click=move |_| history::navigate(Some(peer))
         >
@@ -295,6 +305,17 @@ fn ChatItem(peer: AccountId) -> impl IntoView {
                     title=move || meta.with(|m| m.as_ref().map(|m| subtitle_tooltip(&m.subtitle)))
                 >
                     {move || {
+                        if ringing() {
+                            return Some(
+                                view! {
+                                    <span class="chat-kind-badge call-ringing-badge">
+                                        {icon(Icon::PhoneIncoming)}
+                                        <span>"Incoming call…"</span>
+                                    </span>
+                                }
+                                .into_any(),
+                            );
+                        }
                         meta.with(|m| {
                             let m = m.as_ref()?;
                             Some(match &m.subtitle {
@@ -325,12 +346,27 @@ fn ChatItem(peer: AccountId) -> impl IntoView {
                     }}
                 </span>
             </span>
-            <Show
-                when=move || unread.get() != 0
-                fallback=move || view! { <span class="chat-when">{when}</span> }
-            >
-                <span class="badge">{unread}</span>
-            </Show>
+            {move || {
+                if ringing() {
+                    view! {
+                        <span class="chat-call-indicator ringing" aria-label="Incoming call">
+                            {icon(Icon::PhoneIncoming)}
+                        </span>
+                    }
+                    .into_any()
+                } else if in_call() {
+                    view! {
+                        <span class="chat-call-indicator active" aria-label="In call">
+                            {icon(Icon::Phone)}
+                        </span>
+                    }
+                    .into_any()
+                } else if unread.get() != 0 {
+                    view! { <span class="badge">{unread}</span> }.into_any()
+                } else {
+                    view! { <span class="chat-when">{when}</span> }.into_any()
+                }
+            }}
         </button>
     }
 }

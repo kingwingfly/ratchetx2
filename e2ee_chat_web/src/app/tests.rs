@@ -5,12 +5,14 @@ use e2ee_chat_preview::{
 use pq_identity::{AccountId, RootPublicKey};
 
 use crate::{
+    call::bridge::{CallCapabilities, MediaDeviceKind, TransformMode},
     icon::Icon,
-    state::{LastMessage, LastMessageKind, SecurityAlert},
+    state::{CallPhase, LastMessage, LastMessageKind, SecurityAlert},
     util::{root_pk_to_text, root_pk_to_url, sanitize_filename, sanitize_shared_name},
 };
 
 use super::{
+    call::{call_disabled_reason, call_phase_label, candidate_pair_label, device_display_label},
     chat::{security_badge_parts, upload_percent},
     common::{
         avatar_letters, extension, initials, invited_server_from_hash, make_contact,
@@ -24,6 +26,10 @@ use super::{
     viewer::{
         EnhancePlan, MAX_ENHANCE_BLOCKS, plan_enhance_block, preview_fragment_candidates,
         sanitize_archive_path,
+    },
+    voice::{
+        effective_voice_duration_secs, format_playback_speed, next_playback_speed, push_live_level,
+        voice_time_label, waveform_bar_rects,
     },
 };
 
@@ -523,4 +529,160 @@ fn upload_percent_clamps_and_avoids_overflow() {
     assert_eq!(upload_percent(120, 100), 100);
     assert_eq!(upload_percent(u64::MAX, u64::MAX), 100);
     assert_eq!(upload_percent((u64::MAX - 1) / 2, u64::MAX - 1), 50);
+}
+
+#[test]
+fn sidebar_badges_use_mic_and_phone_icons_for_voice_and_call() {
+    assert_eq!(
+        last_message_badge(&LastMessage {
+            kind: LastMessageKind::Voice,
+            outgoing: true,
+            text: "0:14".to_string(),
+        }),
+        Some(KindBadge {
+            icon: Some(Icon::Mic),
+            label: "Voice message",
+            class: "chat-kind-badge",
+        })
+    );
+    assert_eq!(
+        last_message_badge(&LastMessage {
+            kind: LastMessageKind::Call,
+            outgoing: false,
+            text: "Video call · 4:12".to_string(),
+        }),
+        Some(KindBadge {
+            icon: Some(Icon::Phone),
+            label: "Call",
+            class: "chat-kind-badge neutral",
+        })
+    );
+}
+
+#[test]
+fn call_disabled_reason_gates_all_ineligible_states() {
+    let supported = CallCapabilities {
+        supported: true,
+        transform_mode: TransformMode::ScriptTransform,
+        screen_share_supported: true,
+        reason: None,
+    };
+    let unsupported = CallCapabilities {
+        supported: false,
+        transform_mode: TransformMode::Unsupported,
+        screen_share_supported: false,
+        reason: Some("Missing RTCRtpScriptTransform".to_string()),
+    };
+
+    let ready = make_contact(9, "Alice");
+    assert_eq!(call_disabled_reason(Some(&ready), false, &supported), None);
+    assert_eq!(
+        call_disabled_reason(Some(&ready), false, &unsupported),
+        Some("Missing RTCRtpScriptTransform".to_string())
+    );
+    assert!(call_disabled_reason(Some(&ready), true, &supported).is_some());
+    assert!(call_disabled_reason(None, false, &supported).is_some());
+
+    let mut req = ready.clone();
+    req.request = true;
+    assert!(call_disabled_reason(Some(&req), false, &supported).is_some());
+
+    let mut unsent = ready.clone();
+    unsent.greeting_unsent = true;
+    assert!(call_disabled_reason(Some(&unsent), false, &supported).is_some());
+
+    let mut uncertain = ready.clone();
+    uncertain.greeting_uncertain = true;
+    assert!(call_disabled_reason(Some(&uncertain), false, &supported).is_some());
+
+    let mut awaiting = ready.clone();
+    awaiting.awaiting_acceptance = true;
+    assert!(call_disabled_reason(Some(&awaiting), false, &supported).is_some());
+
+    let mut alert = ready.clone();
+    alert.alert = SecurityAlert::CertRevoked;
+    assert!(call_disabled_reason(Some(&alert), false, &supported).is_some());
+
+    let mut ended = ready.clone();
+    ended.has_active_session = false;
+    assert!(call_disabled_reason(Some(&ended), false, &supported).is_some());
+
+    // Non-critical ManifestExpired does not disable calls.
+    let mut expired = ready;
+    expired.alert = SecurityAlert::ManifestExpired;
+    assert_eq!(
+        call_disabled_reason(Some(&expired), false, &supported),
+        None
+    );
+}
+
+#[test]
+fn call_ui_labels_format_phases_devices_and_ice_types() {
+    assert_eq!(call_phase_label(CallPhase::Calling, 0), "Calling…");
+    assert_eq!(call_phase_label(CallPhase::Ringing, 0), "Ringing…");
+    assert_eq!(call_phase_label(CallPhase::Connecting, 0), "Connecting…");
+    assert_eq!(call_phase_label(CallPhase::Connected, 75), "1:15");
+    assert_eq!(
+        call_phase_label(CallPhase::Reconnecting, 75),
+        "Reconnecting…"
+    );
+    assert_eq!(call_phase_label(CallPhase::Ended, 75), "Ended");
+
+    assert_eq!(
+        device_display_label(MediaDeviceKind::AudioInput, "  Built-in Mic ", 0),
+        "Built-in Mic"
+    );
+    assert_eq!(
+        device_display_label(MediaDeviceKind::AudioInput, "", 1),
+        "Microphone 2"
+    );
+    assert_eq!(
+        device_display_label(MediaDeviceKind::VideoInput, "   ", 0),
+        "Camera 1"
+    );
+    assert_eq!(
+        device_display_label(MediaDeviceKind::AudioOutput, "", 2),
+        "Speaker 3"
+    );
+
+    assert_eq!(candidate_pair_label(""), "Negotiating…");
+    assert_eq!(candidate_pair_label("relay/relay"), "relay/relay");
+}
+
+#[test]
+fn voice_helpers_handle_speeds_non_finite_durations_and_waveforms() {
+    assert_eq!(next_playback_speed(1.0), 1.5);
+    assert_eq!(next_playback_speed(1.5), 2.0);
+    assert_eq!(next_playback_speed(2.0), 1.0);
+    assert_eq!(format_playback_speed(1.0), "1×");
+    assert_eq!(format_playback_speed(1.5), "1.5×");
+    assert_eq!(format_playback_speed(2.0), "2×");
+
+    // Chromium WebM blobs often report NaN/Infinity for audio.duration; fall back to duration_ms.
+    assert!((effective_voice_duration_secs(f64::NAN, 14_200) - 14.2).abs() < 1e-6);
+    assert!((effective_voice_duration_secs(f64::INFINITY, 8_000) - 8.0).abs() < 1e-6);
+    assert!((effective_voice_duration_secs(12.5, 14_200) - 12.5).abs() < 1e-6);
+    assert_eq!(effective_voice_duration_secs(f64::NAN, 0), 0.0);
+
+    assert_eq!(voice_time_label(0.0, 14.0, false), "0:14");
+    assert_eq!(voice_time_label(4.2, 14.0, true), "0:04 / 0:14");
+    assert_eq!(voice_time_label(4.2, 14.0, false), "0:04 / 0:14");
+
+    let mut live = vec![0u8; 4];
+    push_live_level(&mut live, 80, 4);
+    push_live_level(&mut live, 200, 4);
+    assert_eq!(live, vec![0, 0, 80, 200]);
+
+    let empty_rects = waveform_bar_rects(&[], 200.0, 32.0);
+    assert_eq!(empty_rects.len(), 32);
+    assert!(
+        empty_rects
+            .iter()
+            .all(|b| b.height >= 3.0 && b.height <= 28.0)
+    );
+
+    let rects = waveform_bar_rects(&[0, 128, 255], 200.0, 32.0);
+    assert_eq!(rects.len(), 3);
+    assert!(rects[0].height < rects[1].height && rects[1].height < rects[2].height);
+    assert!(rects[0].x < rects[1].x && rects[1].x < rects[2].x);
 }

@@ -5,18 +5,20 @@ use wasm_bindgen::JsCast;
 use crate::{
     icon::{Icon, icon},
     state::{
-        Body, ContactView, Delivery, Dialog, MessageRow, SecurityAlert, SharedContact, UploadState,
-        UploadView,
+        Body, CallLogOutcome, ContactView, Delivery, Dialog, MessageRow, SecurityAlert,
+        SharedContact, UploadState, UploadView,
     },
     util::{clock, hex, sanitize_filename, sanitize_shared_name, short},
 };
 
 use super::{
+    call::call_disabled_reason,
     common::{act, act_while, avatar_letters, extension, open_new_chat_for_shared},
     composer::Composer,
     engine, history,
     media::{InlineMedia, Source, file_card, inline_media},
     ui,
+    voice::VoiceMessageBubble,
 };
 
 /// Compute `(css_class, label, tooltip)` for a contact's security badge (`detailed` shows the full
@@ -107,6 +109,13 @@ pub(super) fn ChatPane(peer: AccountId) -> impl IntoView {
         }
     };
     let sec_busy = RwSignal::new(false);
+    let call_starting = RwSignal::new(false);
+    let call_caps = StoredValue::new(crate::call::bridge::check_capabilities());
+    let call_disabled = move || {
+        let has_call = ui.call.with(Option::is_some) || ui.incoming_call.with(Option::is_some);
+        let current = contact();
+        call_caps.with_value(|caps| call_disabled_reason(current.as_ref(), has_call, caps))
+    };
     view! {
         <section class="pane">
             <header class="pane-head">
@@ -132,6 +141,40 @@ pub(super) fn ChatPane(peer: AccountId) -> impl IntoView {
                         {move || contact().map(|c| security_badge(&c, false))}
                     </div>
                 </div>
+                <button
+                    type="button"
+                    class="btn icon"
+                    data-testid="call-audio-btn"
+                    title=move || {
+                        call_disabled().unwrap_or_else(|| "Voice call".to_string())
+                    }
+                    aria-label="Voice call"
+                    disabled=move || call_disabled().is_some() || call_starting.get()
+                    on:click=move |_| {
+                        act_while(call_starting, async move {
+                            engine().start_call(peer, false).await
+                        });
+                    }
+                >
+                    {icon(Icon::Phone)}
+                </button>
+                <button
+                    type="button"
+                    class="btn icon"
+                    data-testid="call-video-btn"
+                    title=move || {
+                        call_disabled().unwrap_or_else(|| "Video call".to_string())
+                    }
+                    aria-label="Video call"
+                    disabled=move || call_disabled().is_some() || call_starting.get()
+                    on:click=move |_| {
+                        act_while(call_starting, async move {
+                            engine().start_call(peer, true).await
+                        });
+                    }
+                >
+                    {icon(Icon::Video)}
+                </button>
                 <button
                     class="btn icon"
                     title="Files of this chat"
@@ -494,6 +537,12 @@ fn message_item(
                 let current = remote_body_signal
                     .and_then(|signal| signal.try_get())
                     .unwrap_or_else(|| initial_body.clone());
+                if let Body::Remote(ref remote) = current
+                    && remote.is_voice_note()
+                    && !remote.gone
+                {
+                    return view! { <VoiceMessageBubble remote=remote.clone() /> }.into_any();
+                }
                 match inline_media(&current) {
                     Some((source, sort)) => view! { <InlineMedia source sort /> }.into_any(),
                     None => match Source::of(&current) {
@@ -533,8 +582,38 @@ fn message_item(
             return view! { <div class="note evicted" data-index=index>{note}</div> }.into_any();
         }
         Body::CallLog(log) => {
-            let note = format!("{} · {time}", log.summary());
-            return view! { <div class="note" data-index=index>{note}</div> }.into_any();
+            let glyph = match log.outcome {
+                CallLogOutcome::Missed
+                | CallLogOutcome::Declined
+                | CallLogOutcome::Busy
+                | CallLogOutcome::Failed => Icon::PhoneMissed,
+                CallLogOutcome::Completed => {
+                    if log.video {
+                        Icon::Video
+                    } else {
+                        Icon::Phone
+                    }
+                }
+            };
+            let missed = matches!(
+                log.outcome,
+                CallLogOutcome::Missed | CallLogOutcome::Declined | CallLogOutcome::Failed
+            );
+            let summary = log.summary();
+            return view! {
+                <div
+                    class="note call-log-note"
+                    class:missed=missed
+                    data-index=index
+                    data-testid="call-log-note"
+                >
+                    {icon(glyph)}
+                    <span class="call-log-summary">{summary}</span>
+                    <span class="call-log-sep" aria-hidden="true">"·"</span>
+                    <span class="call-log-time">{time}</span>
+                </div>
+            }
+            .into_any();
         }
         Body::Unknown => {
             let note = move || {
