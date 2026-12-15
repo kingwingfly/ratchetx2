@@ -1,0 +1,769 @@
+//! 1:1 WebRTC + Pure-PQC (`ML-KEM-1024`) call state machine, deterministic glare resolution,
+//! offer staleness checks, ICE candidate batching, `/ice` response parsing, and lifecycle teardown.
+
+use std::{cell::RefCell, collections::VecDeque, rc::Rc};
+
+use leptos::prelude::*;
+use pq_identity::AccountId;
+use session::call::{CallInitiator, CallKeySession, CallRole};
+
+use crate::{
+    call::bridge::{
+        CallBridge, CallStats, MediaDeviceInfo, RemoteMediaState, SpeakingLevels,
+        stop_all_ringtones,
+    },
+    content::{
+        CALL_ID_LENGTH, CallEndReason, CallHangup, CallIceCandidate, CallOffer, CallPayload,
+        CallSignal,
+    },
+    state::{ActiveCallUi, CallLogOutcome, CallPhase, IncomingCallUi, Ui},
+    util::{Timeout, hex, monotonic_now_ms, now},
+};
+
+/// Ringing timeout in milliseconds before unanswered outgoing/incoming calls time out (45s).
+pub const CALL_RING_TIMEOUT_MS: i32 = 45_000;
+/// Age threshold in milliseconds above which an incoming `CallOffer` is treated as stale (45s).
+pub const CALL_OFFER_STALE_MS: u64 = 45_000;
+/// Debounce window in milliseconds for batching local trickle ICE candidates (~150ms).
+pub const CALL_ICE_BATCH_DEBOUNCE_MS: i32 = 150;
+/// Maximum number of ICE candidates packed into a single `CallIce` signaling message.
+pub const CALL_ICE_BATCH_MAX: usize = 16;
+/// Periodic mid-call `ML-KEM-1024` rekey interval for the call initiator (5 minutes).
+pub const CALL_REKEY_INTERVAL_MS: i32 = 5 * 60 * 1_000;
+/// Periodic stats and elapsed-seconds refresh interval while connected (1 second).
+pub const CALL_STATS_INTERVAL_MS: i32 = 1_000;
+/// Grace period in milliseconds while `Reconnecting` before failing a dropped connection (15s).
+pub const CALL_DISCONNECT_GRACE_MS: i32 = 15_000;
+/// Maximum buffered remote trickle ICE candidates before `CallBridge` is ready.
+pub const MAX_BUFFERED_REMOTE_ICE: usize = 128;
+
+/// Deterministic outcome when two peers transmit `CallOffer` to each other simultaneously.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GlareResolution {
+    /// Local peer (`me < peer`) keeps its outgoing offer and ignores the peer's simultaneous offer.
+    LocalWinsInitiator,
+    /// Remote peer (`peer < me`) wins initiator; local peer drops its outgoing attempt and answers.
+    RemoteWinsInitiator,
+}
+
+/// Resolve simultaneous outgoing call glare deterministically using account ID order (`me < peer`
+/// wins initiator, matching [`crate::state::order`]).
+pub fn resolve_call_glare(me: &AccountId, peer: &AccountId) -> GlareResolution {
+    if me < peer {
+        GlareResolution::LocalWinsInitiator
+    } else {
+        GlareResolution::RemoteWinsInitiator
+    }
+}
+
+/// Whether an incoming `CallOffer` timestamped at `sent_at_ms` is too old to ring at `now_ms`.
+pub fn is_offer_stale(sent_at_ms: u64, now_ms: u64) -> bool {
+    now_ms.saturating_sub(sent_at_ms) > CALL_OFFER_STALE_MS
+}
+
+/// Encode a 16-byte `call_id` as lowercase 32-character hex for UI correlation.
+pub fn call_id_hex(call_id: &[u8; CALL_ID_LENGTH]) -> String {
+    hex(call_id)
+}
+
+/// Parsed response from stateless `POST /ice`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IceConfig {
+    /// Canonical JSON array of `RTCIceServer` entries suitable for [`CallBridge::new`].
+    pub ice_servers_json: String,
+    /// Whether at least one TURN relay server was provided by the deployment.
+    pub relay_available: bool,
+    /// Ephemeral credential TTL in seconds.
+    pub ttl: u64,
+}
+
+impl IceConfig {
+    /// Empty local/direct-only ICE configuration (no STUN/TURN servers configured).
+    pub fn empty() -> Self {
+        Self {
+            ice_servers_json: "[]".to_string(),
+            relay_available: false,
+            ttl: 0,
+        }
+    }
+}
+
+/// Parse the JSON contract returned by stateless `POST /ice`:
+/// `{ "iceServers": [...], "relayAvailable": bool, "ttl": number }`.
+pub fn parse_ice_response_json(json: &str) -> Result<IceConfig, String> {
+    let val: serde_json::Value =
+        serde_json::from_str(json).map_err(|e| format!("invalid /ice response JSON: {e}"))?;
+    let obj = val
+        .as_object()
+        .ok_or_else(|| "invalid /ice response: expected JSON object".to_string())?;
+    let servers = match obj.get("iceServers") {
+        Some(v) if v.is_array() => {
+            serde_json::to_string(v).map_err(|e| format!("failed to serialize iceServers: {e}"))?
+        }
+        None => "[]".to_string(),
+        Some(_) => return Err("invalid /ice response: iceServers must be an array".to_string()),
+    };
+    let relay_available = obj
+        .get("relayAvailable")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let ttl = obj
+        .get("ttl")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    Ok(IceConfig {
+        ice_servers_json: servers,
+        relay_available,
+        ttl,
+    })
+}
+
+/// Enforce the user's IP-privacy relay-only setting fail-closed before creating a peer connection.
+pub fn enforce_relay_policy(relay_only: bool, config: &IceConfig) -> Result<(), String> {
+    if relay_only && !config.relay_available {
+        return Err(
+            "Relay-only calls are enabled in Settings, but this server has no TURN relay \
+             available. Call cancelled to protect your IP address."
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Map a wire [`CallEndReason`] + whether media ever connected to a local [`CallLogOutcome`].
+pub fn end_reason_to_outcome(reason: CallEndReason, was_connected: bool) -> CallLogOutcome {
+    match reason {
+        CallEndReason::Busy => CallLogOutcome::Busy,
+        CallEndReason::Declined => CallLogOutcome::Declined,
+        CallEndReason::Timeout => CallLogOutcome::Missed,
+        CallEndReason::Failed | CallEndReason::Unsupported => CallLogOutcome::Failed,
+        CallEndReason::Normal | CallEndReason::Unspecified => {
+            if was_connected {
+                CallLogOutcome::Completed
+            } else {
+                CallLogOutcome::Missed
+            }
+        }
+    }
+}
+
+/// Coalesces local trickle ICE candidates into bounded batches (at most [`CALL_ICE_BATCH_MAX`]
+/// candidates per `CallIce` message) with clean end-of-candidates signaling.
+#[derive(Debug, Default)]
+pub struct IceBatcher {
+    pending: Vec<CallIceCandidate>,
+    end_of_candidates: bool,
+}
+
+impl IceBatcher {
+    /// Push a newly gathered candidate. Returns an immediately ready batch if [`CALL_ICE_BATCH_MAX`]
+    /// was reached, otherwise `None` (caller should arm the 150ms debounce timer).
+    pub fn push_candidate(
+        &mut self,
+        candidate: CallIceCandidate,
+    ) -> Option<(Vec<CallIceCandidate>, bool)> {
+        self.pending.push(candidate);
+        if self.pending.len() >= CALL_ICE_BATCH_MAX {
+            let batch: Vec<_> = self.pending.drain(..CALL_ICE_BATCH_MAX).collect();
+            Some((batch, false))
+        } else {
+            None
+        }
+    }
+
+    /// Mark ICE gathering complete and drain all remaining batches (the final batch carries
+    /// `end_of_candidates = true`).
+    pub fn finish(&mut self) -> Vec<(Vec<CallIceCandidate>, bool)> {
+        self.end_of_candidates = true;
+        let mut out = Vec::new();
+        while self.pending.len() > CALL_ICE_BATCH_MAX {
+            let batch: Vec<_> = self.pending.drain(..CALL_ICE_BATCH_MAX).collect();
+            out.push((batch, false));
+        }
+        let rest = std::mem::take(&mut self.pending);
+        out.push((rest, true));
+        out
+    }
+
+    /// Drain all currently buffered candidates into bounded chunks (called when the 150ms debounce
+    /// timer fires).
+    pub fn drain_ready(&mut self) -> Vec<(Vec<CallIceCandidate>, bool)> {
+        if self.pending.is_empty() && !self.end_of_candidates {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        while self.pending.len() > CALL_ICE_BATCH_MAX {
+            let batch: Vec<_> = self.pending.drain(..CALL_ICE_BATCH_MAX).collect();
+            out.push((batch, false));
+        }
+        let eoc = self.end_of_candidates;
+        if !self.pending.is_empty() || eoc {
+            let rest = std::mem::take(&mut self.pending);
+            self.end_of_candidates = false;
+            out.push((rest, eoc));
+        }
+        out
+    }
+
+    #[cfg(test)]
+    pub fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+}
+
+/// Pending incoming call ringing locally until user Accept, Decline, remote Hangup, or 45s timeout.
+pub(crate) struct IncomingCallState {
+    pub(crate) seq: u64,
+    pub(crate) call_id: [u8; CALL_ID_LENGTH],
+    pub(crate) call_id_hex: String,
+    pub(crate) peer: AccountId,
+    pub(crate) peer_label: String,
+    pub(crate) offer: CallOffer,
+    pub(crate) received_at_ms: u64,
+    pub(crate) pending_ice: Vec<CallIceCandidate>,
+    pub(crate) ring_timeout: Option<Timeout>,
+}
+
+impl IncomingCallState {
+    pub(crate) fn to_ui(&self) -> IncomingCallUi {
+        IncomingCallUi {
+            peer: self.peer,
+            peer_label: self.peer_label.clone(),
+            call_id_hex: self.call_id_hex.clone(),
+            video: self.offer.video,
+            received_at_ms: self.received_at_ms,
+        }
+    }
+}
+
+/// Active outgoing or accepted 1:1 E2EE call state held in memory (strictly non-persistent).
+pub(crate) struct ActiveCallState {
+    pub(crate) seq: u64,
+    pub(crate) call_id: [u8; CALL_ID_LENGTH],
+    pub(crate) call_id_hex: String,
+    pub(crate) peer: AccountId,
+    pub(crate) peer_label: String,
+    pub(crate) role: CallRole,
+    pub(crate) outgoing: bool,
+    pub(crate) video: bool,
+    pub(crate) phase: CallPhase,
+    pub(crate) bridge: Option<Rc<CallBridge>>,
+    pub(crate) initiator: Option<CallInitiator>,
+    pub(crate) key_session: Option<CallKeySession>,
+    pub(crate) control_open: bool,
+    pub(crate) rekey_in_flight: bool,
+    pub(crate) started_at_ms: Option<u64>,
+    pub(crate) connected_monotonic_ms: Option<u64>,
+    pub(crate) elapsed_secs: u64,
+    pub(crate) sas_digits: Option<String>,
+    pub(crate) epoch: u32,
+    pub(crate) audio_muted: bool,
+    pub(crate) video_enabled: bool,
+    pub(crate) screen_sharing: bool,
+    pub(crate) remote_audio_muted: bool,
+    pub(crate) remote_video_enabled: bool,
+    pub(crate) remote_screen_sharing: bool,
+    pub(crate) local_speaking: bool,
+    pub(crate) remote_speaking: bool,
+    pub(crate) has_remote_video: bool,
+    pub(crate) relay_used: bool,
+    pub(crate) candidate_pair_type: String,
+    pub(crate) rtt_ms: Option<u32>,
+    pub(crate) e2ee_encrypted_frames: u64,
+    pub(crate) e2ee_decrypted_frames: u64,
+    pub(crate) e2ee_dropped_frames: u64,
+    pub(crate) minimized: bool,
+    pub(crate) screen_share_supported: bool,
+    pub(crate) devices: Vec<MediaDeviceInfo>,
+    pub(crate) selected_audio_in: Option<String>,
+    pub(crate) selected_video_in: Option<String>,
+    pub(crate) selected_audio_out: Option<String>,
+    pub(crate) local_video_element_id: Option<String>,
+    pub(crate) remote_video_element_id: Option<String>,
+    pub(crate) remote_audio_element_id: Option<String>,
+    pub(crate) error: Option<String>,
+    pub(crate) ice_batcher: IceBatcher,
+    pub(crate) ice_flush_timer: Option<Timeout>,
+    pub(crate) ring_timeout: Option<Timeout>,
+    pub(crate) disconnect_timeout: Option<Timeout>,
+    pub(crate) pending_remote_ice: Vec<CallIceCandidate>,
+    pub(crate) offer_sent: bool,
+}
+
+impl ActiveCallState {
+    pub(crate) fn to_ui(&self) -> ActiveCallUi {
+        ActiveCallUi {
+            peer: self.peer,
+            peer_label: self.peer_label.clone(),
+            call_id_hex: self.call_id_hex.clone(),
+            video: self.video,
+            phase: self.phase,
+            started_at_ms: self.started_at_ms,
+            elapsed_secs: self.elapsed_secs,
+            sas_digits: self.sas_digits.clone(),
+            epoch: self.epoch,
+            audio_muted: self.audio_muted,
+            video_enabled: self.video_enabled,
+            screen_sharing: self.screen_sharing,
+            remote_audio_muted: self.remote_audio_muted,
+            remote_video_enabled: self.remote_video_enabled,
+            remote_screen_sharing: self.remote_screen_sharing,
+            local_speaking: self.local_speaking,
+            remote_speaking: self.remote_speaking,
+            has_remote_video: self.has_remote_video,
+            relay_used: self.relay_used,
+            candidate_pair_type: self.candidate_pair_type.clone(),
+            rtt_ms: self.rtt_ms,
+            e2ee_encrypted_frames: self.e2ee_encrypted_frames,
+            e2ee_decrypted_frames: self.e2ee_decrypted_frames,
+            e2ee_dropped_frames: self.e2ee_dropped_frames,
+            minimized: self.minimized,
+            screen_share_supported: self.screen_share_supported,
+            devices: self.devices.clone(),
+            selected_audio_in: self.selected_audio_in.clone(),
+            selected_video_in: self.selected_video_in.clone(),
+            selected_audio_out: self.selected_audio_out.clone(),
+            error: self.error.clone(),
+        }
+    }
+
+    /// Best-effort synchronous hangup frame over an already-open E2EE control DataChannel before
+    /// disposing the bridge (used on `pagehide`, vault lock, and chat deletion).
+    fn send_sync_hangup_if_open(&mut self) {
+        if !self.control_open {
+            return;
+        }
+        let (Some(bridge), Some(ks)) = (self.bridge.as_ref(), self.key_session.as_mut()) else {
+            return;
+        };
+        let signal = CallSignal {
+            call_id: self.call_id.to_vec(),
+            sent_at_ms: now(),
+            payload: Some(CallPayload::Hangup(CallHangup {
+                reason: CallEndReason::Normal.into(),
+            })),
+        };
+        if let Ok(frame) = ks.encrypt_control(&signal.to_bytes()) {
+            let _ = bridge.send_control_bytes(&frame);
+        }
+    }
+
+    pub(crate) fn current_elapsed_secs(&self) -> u64 {
+        match self.connected_monotonic_ms {
+            Some(since) => monotonic_now_ms().saturating_sub(since) / 1_000,
+            None => self.elapsed_secs,
+        }
+    }
+}
+
+/// Outcome returned when taking down an active call cleanly so callers can release borrows before
+/// sending signals or persisting call logs.
+pub(crate) struct TornDownCall {
+    pub(crate) peer: AccountId,
+    pub(crate) video: bool,
+    pub(crate) outgoing: bool,
+    pub(crate) was_connected: bool,
+    pub(crate) duration_secs: Option<u64>,
+    #[allow(dead_code)] // Read by Engine::start_call (Phase 2b UI entrypoint).
+    pub(crate) offer_sent: bool,
+    pub(crate) bridge: Option<Rc<CallBridge>>,
+}
+
+#[derive(Default)]
+pub(crate) struct CallManagerInner {
+    pub(crate) next_seq: u64,
+    pub(crate) active: Option<ActiveCallState>,
+    pub(crate) incoming: Option<IncomingCallState>,
+    pub(crate) signal_queue: VecDeque<(AccountId, CallSignal)>,
+    pub(crate) draining_signals: bool,
+}
+
+impl CallManagerInner {
+    pub(crate) fn alloc_seq(&mut self) -> u64 {
+        self.next_seq = self.next_seq.wrapping_add(1).max(1);
+        self.next_seq
+    }
+}
+
+/// Interior-mutable runtime manager for 1:1 E2EE calls owned by [`crate::engine::Engine`].
+#[derive(Default)]
+pub struct CallManager {
+    pub(crate) inner: RefCell<CallManagerInner>,
+}
+
+impl CallManager {
+    /// Whether any call is currently outgoing, ringing (incoming), connecting, connected, or
+    /// reconnecting.
+    pub fn has_active_or_ringing(&self) -> bool {
+        let state = self.inner.borrow();
+        state.active.is_some() || state.incoming.is_some()
+    }
+
+    /// Whether `seq` still matches the active call's sequence number.
+    pub(crate) fn is_active_seq(&self, seq: u64) -> bool {
+        self.inner
+            .borrow()
+            .active
+            .as_ref()
+            .is_some_and(|a| a.seq == seq)
+    }
+
+    /// Whether `seq` still matches the incoming call's sequence number.
+    pub(crate) fn is_incoming_seq(&self, seq: u64) -> bool {
+        self.inner
+            .borrow()
+            .incoming
+            .as_ref()
+            .is_some_and(|i| i.seq == seq)
+    }
+
+    /// Enqueue incoming signaling messages into the ordered FIFO queue; returns `true` if the
+    /// caller should start the single-flight drain pump.
+    pub(crate) fn enqueue_signals(&self, signals: Vec<(AccountId, CallSignal)>) -> bool {
+        if signals.is_empty() {
+            return false;
+        }
+        let mut state = self.inner.borrow_mut();
+        state.signal_queue.extend(signals);
+        if state.draining_signals {
+            false
+        } else {
+            state.draining_signals = true;
+            true
+        }
+    }
+
+    pub(crate) fn pop_signal(&self) -> Option<(AccountId, CallSignal)> {
+        self.inner.borrow_mut().signal_queue.pop_front()
+    }
+
+    pub(crate) fn finish_draining_signals(&self) {
+        self.inner.borrow_mut().draining_signals = false;
+    }
+
+    /// Snapshot and publish `ui.call` without holding any `RefCell` borrow across the signal write.
+    pub(crate) fn sync_active_ui(&self, ui: &Ui) {
+        let snap = self
+            .inner
+            .borrow()
+            .active
+            .as_ref()
+            .map(ActiveCallState::to_ui);
+        let _ = ui.call.try_set(snap);
+    }
+
+    /// Snapshot and publish `ui.incoming_call` without holding any `RefCell` borrow across the
+    /// signal write.
+    pub(crate) fn sync_incoming_ui(&self, ui: &Ui) {
+        let snap = self
+            .inner
+            .borrow()
+            .incoming
+            .as_ref()
+            .map(IncomingCallState::to_ui);
+        let _ = ui.incoming_call.try_set(snap);
+    }
+
+    /// Update active call stats snapshot and elapsed seconds without holding borrows across UI writes.
+    pub(crate) fn apply_stats(&self, seq: u64, stats: CallStats, ui: &Ui) {
+        let snap = {
+            let mut state = self.inner.borrow_mut();
+            let Some(active) = state.active.as_mut() else {
+                return;
+            };
+            if active.seq != seq {
+                return;
+            }
+            active.elapsed_secs = active.current_elapsed_secs();
+            let pair = stats.candidate_pair_type.unwrap_or_default();
+            active.relay_used = pair.contains("relay");
+            active.candidate_pair_type = pair;
+            active.rtt_ms = stats
+                .round_trip_time_ms
+                .map(|ms| (ms.round().max(0.0) as u64).min(u64::from(u32::MAX)) as u32);
+            active.e2ee_encrypted_frames = stats.encrypted_frames;
+            active.e2ee_decrypted_frames = stats.decrypted_frames;
+            active.e2ee_dropped_frames = stats.dropped_frames;
+            Some(active.to_ui())
+        };
+        let _ = ui.call.try_set(snap);
+    }
+
+    /// Apply periodic speaking-level updates, updating `Ui` only when speaking flags change.
+    pub(crate) fn apply_speaking_levels(&self, seq: u64, levels: SpeakingLevels, ui: &Ui) {
+        let snap = {
+            let mut state = self.inner.borrow_mut();
+            let Some(active) = state.active.as_mut() else {
+                return;
+            };
+            if active.seq != seq {
+                return;
+            }
+            if active.local_speaking == levels.local_speaking
+                && active.remote_speaking == levels.remote_speaking
+            {
+                return;
+            }
+            active.local_speaking = levels.local_speaking;
+            active.remote_speaking = levels.remote_speaking;
+            Some(active.to_ui())
+        };
+        let _ = ui.call.try_set(snap);
+    }
+
+    /// Apply remote media track availability changes.
+    pub(crate) fn apply_remote_track(&self, seq: u64, media: RemoteMediaState, ui: &Ui) {
+        let snap = {
+            let mut state = self.inner.borrow_mut();
+            let Some(active) = state.active.as_mut() else {
+                return;
+            };
+            if active.seq != seq {
+                return;
+            }
+            if active.has_remote_video == media.has_video {
+                return;
+            }
+            active.has_remote_video = media.has_video;
+            Some(active.to_ui())
+        };
+        let _ = ui.call.try_set(snap);
+    }
+
+    /// Take down the active call (if `expected_seq` is `None` or matches), disposing its bridge
+    /// synchronously after releasing the `RefCell` borrow.
+    pub(crate) fn take_active(&self, expected_seq: Option<u64>, ui: &Ui) -> Option<TornDownCall> {
+        let taken = {
+            let mut state = self.inner.borrow_mut();
+            let matches = state
+                .active
+                .as_ref()
+                .is_some_and(|a| expected_seq.is_none_or(|seq| a.seq == seq));
+            if !matches {
+                return None;
+            }
+            state.active.take().map(|mut active| {
+                active.ring_timeout = None;
+                active.ice_flush_timer = None;
+                active.disconnect_timeout = None;
+                let was_connected = active.started_at_ms.is_some();
+                let duration_secs = was_connected.then(|| active.current_elapsed_secs());
+                TornDownCall {
+                    peer: active.peer,
+                    video: active.video,
+                    outgoing: active.outgoing,
+                    was_connected,
+                    duration_secs,
+                    offer_sent: active.offer_sent,
+                    bridge: active.bridge.take(),
+                }
+            })
+        };
+        if let Some(ref torn) = taken {
+            stop_all_ringtones();
+            if let Some(ref bridge) = torn.bridge {
+                bridge.dispose();
+            }
+            let _ = ui.call.try_set(None);
+        }
+        taken
+    }
+
+    /// Synchronously tear down any active or ringing call with a deleted `peer` (no call log).
+    pub(crate) fn teardown_peer(&self, peer: &AccountId, ui: &Ui) {
+        let (mut active_to_drop, incoming_dropped) = {
+            let mut state = self.inner.borrow_mut();
+            state.signal_queue.retain(|(p, _)| p != peer);
+            let active = if state.active.as_ref().is_some_and(|a| a.peer == *peer) {
+                state.active.take()
+            } else {
+                None
+            };
+            let incoming = if state.incoming.as_ref().is_some_and(|i| i.peer == *peer) {
+                state.incoming.take()
+            } else {
+                None
+            };
+            (active, incoming.is_some())
+        };
+        if let Some(ref mut active) = active_to_drop {
+            active.send_sync_hangup_if_open();
+            if let Some(bridge) = active.bridge.take() {
+                bridge.dispose();
+            }
+            stop_all_ringtones();
+            let _ = ui.call.try_set(None);
+        }
+        if incoming_dropped {
+            stop_all_ringtones();
+            let _ = ui.incoming_call.try_set(None);
+        }
+    }
+
+    /// Synchronously tear down all call resources, keys, timers, ringtones, and UI state on
+    /// `pagehide` or manual vault lock. Sends a best-effort synchronous encrypted `CallHangup` if
+    /// the in-call `RTCDataChannel` is currently open.
+    pub(crate) fn teardown_on_pagehide(&self, ui: &Ui) {
+        let (mut active, incoming) = {
+            let mut state = self.inner.borrow_mut();
+            let _ = state.alloc_seq();
+            state.signal_queue.clear();
+            state.draining_signals = false;
+            (state.active.take(), state.incoming.take())
+        };
+        if let Some(ref mut active) = active {
+            active.send_sync_hangup_if_open();
+            if let Some(bridge) = active.bridge.take() {
+                bridge.dispose();
+            }
+        }
+        drop(active);
+        drop(incoming);
+        stop_all_ringtones();
+        let _ = ui.call.try_set(None);
+        let _ = ui.incoming_call.try_set(None);
+        let _ = ui.relay_only.try_set(false);
+        let _ = ui.active_voice_id.try_set(None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn glare_resolution_is_deterministic_and_antisymmetric() {
+        let alice = AccountId::from_bytes([0x01; 32]);
+        let bob = AccountId::from_bytes([0x02; 32]);
+        assert_eq!(
+            resolve_call_glare(&alice, &bob),
+            GlareResolution::LocalWinsInitiator
+        );
+        assert_eq!(
+            resolve_call_glare(&bob, &alice),
+            GlareResolution::RemoteWinsInitiator
+        );
+    }
+
+    #[test]
+    fn offer_staleness_enforces_45_second_threshold() {
+        let now_ms = 1_700_000_100_000u64;
+        // Fresh offer (0ms, 45_000ms boundary, and slight future clock skew) -> not stale.
+        assert!(!is_offer_stale(now_ms, now_ms));
+        assert!(!is_offer_stale(now_ms - CALL_OFFER_STALE_MS, now_ms));
+        assert!(!is_offer_stale(now_ms + 10_000, now_ms));
+        // 45_001ms old and older -> stale.
+        assert!(is_offer_stale(now_ms - CALL_OFFER_STALE_MS - 1, now_ms));
+        assert!(is_offer_stale(0, now_ms));
+    }
+
+    #[test]
+    fn ice_batcher_splits_at_16_and_flushes_end_of_candidates() {
+        let make = |i: usize| CallIceCandidate {
+            candidate: format!(
+                "candidate:{i} 1 UDP 2122252543 127.0.0.1 {} typ host",
+                50000 + i
+            ),
+            sdp_mid: "0".to_string(),
+            sdp_mline_index: Some(0),
+        };
+        let mut batcher = IceBatcher::default();
+        for i in 0..(CALL_ICE_BATCH_MAX - 1) {
+            assert!(batcher.push_candidate(make(i)).is_none());
+        }
+        assert_eq!(batcher.pending_len(), CALL_ICE_BATCH_MAX - 1);
+
+        // 16th candidate triggers an immediate full batch.
+        let (batch, eoc) = batcher
+            .push_candidate(make(CALL_ICE_BATCH_MAX - 1))
+            .expect("16th candidate triggers immediate batch");
+        assert_eq!(batch.len(), CALL_ICE_BATCH_MAX);
+        assert!(!eoc);
+        assert_eq!(batcher.pending_len(), 0);
+
+        // Push 3 more and drain via debounce timer.
+        for i in 0..3 {
+            assert!(batcher.push_candidate(make(100 + i)).is_none());
+        }
+        let drained = batcher.drain_ready();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].0.len(), 3);
+        assert!(!drained[0].1);
+        assert!(batcher.drain_ready().is_empty());
+
+        // Push 2 more and finish -> emits final batch with end_of_candidates = true.
+        assert!(batcher.push_candidate(make(200)).is_none());
+        assert!(batcher.push_candidate(make(201)).is_none());
+        let final_batches = batcher.finish();
+        assert_eq!(final_batches.len(), 1);
+        assert_eq!(final_batches[0].0.len(), 2);
+        assert!(final_batches[0].1);
+
+        // Empty finish still emits an end_of_candidates marker.
+        let mut empty_batcher = IceBatcher::default();
+        let eoc_only = empty_batcher.finish();
+        assert_eq!(eoc_only.len(), 1);
+        assert!(eoc_only[0].0.is_empty());
+        assert!(eoc_only[0].1);
+    }
+
+    #[test]
+    fn ice_response_parser_and_relay_policy_enforce_privacy() {
+        let local_empty =
+            parse_ice_response_json(r#"{"iceServers":[],"relayAvailable":false,"ttl":3600}"#)
+                .expect("empty /ice parses");
+        assert_eq!(local_empty.ice_servers_json, "[]");
+        assert!(!local_empty.relay_available);
+        assert_eq!(local_empty.ttl, 3600);
+        assert!(enforce_relay_policy(false, &local_empty).is_ok());
+        assert!(enforce_relay_policy(true, &local_empty).is_err());
+
+        let with_turn = parse_ice_response_json(
+            r#"{"iceServers":[{"urls":["turns:turn.example:443"],"username":"u","credential":"p"}],"relayAvailable":true,"ttl":600}"#,
+        )
+        .expect("TURN /ice parses");
+        assert!(with_turn.relay_available);
+        assert_eq!(with_turn.ttl, 600);
+        assert!(
+            with_turn
+                .ice_servers_json
+                .contains("turns:turn.example:443")
+        );
+        assert!(enforce_relay_policy(true, &with_turn).is_ok());
+
+        assert!(parse_ice_response_json("{bad").is_err());
+        assert!(parse_ice_response_json(r#"{"iceServers":"not-an-array"}"#).is_err());
+    }
+
+    #[test]
+    fn end_reason_maps_to_call_log_outcome() {
+        assert_eq!(
+            end_reason_to_outcome(CallEndReason::Normal, true),
+            CallLogOutcome::Completed
+        );
+        assert_eq!(
+            end_reason_to_outcome(CallEndReason::Normal, false),
+            CallLogOutcome::Missed
+        );
+        assert_eq!(
+            end_reason_to_outcome(CallEndReason::Declined, false),
+            CallLogOutcome::Declined
+        );
+        assert_eq!(
+            end_reason_to_outcome(CallEndReason::Busy, false),
+            CallLogOutcome::Busy
+        );
+        assert_eq!(
+            end_reason_to_outcome(CallEndReason::Timeout, false),
+            CallLogOutcome::Missed
+        );
+        assert_eq!(
+            end_reason_to_outcome(CallEndReason::Failed, true),
+            CallLogOutcome::Failed
+        );
+        assert_eq!(
+            end_reason_to_outcome(CallEndReason::Unsupported, false),
+            CallLogOutcome::Failed
+        );
+    }
+}

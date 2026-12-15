@@ -608,6 +608,7 @@ fn shared_contact_sanitizes_names_and_validates_64_byte_root_pk() {
                 pq_pinned: true,
             })),
             events: None,
+            call_signal: None,
         }),
         ..HistoryEntry::default()
     };
@@ -633,6 +634,7 @@ fn shared_contact_sanitizes_names_and_validates_64_byte_root_pk() {
                 pq_pinned: false,
             })),
             events: None,
+            call_signal: None,
         }),
         ..HistoryEntry::default()
     };
@@ -1102,6 +1104,9 @@ fn protocol_error_scoping_and_attachment_helpers_preserved() {
         name: "photo.png".into(),
         mime: "image/png".into(),
         expires: 99_999,
+        voice_note: false,
+        duration_ms: 0,
+        waveform: Vec::new(),
     };
     let digest = crate::vault::content_kind_digest_of(&Kind::Attachment(good_ptr.clone()));
     let mut damaged_ptr = good_ptr.clone();
@@ -2545,5 +2550,531 @@ mod cert_rotation_recovery_tests {
             eng.ui.update_required.get_untracked().is_some(),
             "check_protocol_error must have been called on retry_err (Unimplemented)"
         );
+    }
+
+    #[test]
+    fn attachment_pointer_only_key_damaged_checks_voice_metadata() {
+        let verified = AttachmentPointer {
+            id: vec![0xAA; 16],
+            key: vec![0x11; 32],
+            size: 4096,
+            name: "voice-1.ogg".into(),
+            mime: "audio/ogg".into(),
+            expires: 0,
+            voice_note: true,
+            duration_ms: 14_200,
+            waveform: vec![10, 80, 200, 40],
+        };
+        let digest = crate::vault::content_kind_digest_of(&Kind::Attachment(verified.clone()));
+
+        let mut damaged_key = verified.clone();
+        damaged_key.key = vec![0x99; 32];
+        assert!(attachment_pointer_only_key_damaged(
+            &damaged_key,
+            &verified,
+            &digest
+        ));
+
+        let mut diff_voice_flag = damaged_key.clone();
+        diff_voice_flag.voice_note = false;
+        assert!(!attachment_pointer_only_key_damaged(
+            &diff_voice_flag,
+            &verified,
+            &digest
+        ));
+
+        let mut diff_duration = damaged_key.clone();
+        diff_duration.duration_ms = 14_201;
+        assert!(!attachment_pointer_only_key_damaged(
+            &diff_duration,
+            &verified,
+            &digest
+        ));
+
+        let mut diff_waveform = damaged_key.clone();
+        diff_waveform.waveform = vec![10, 80, 201, 40];
+        assert!(!attachment_pointer_only_key_damaged(
+            &diff_waveform,
+            &verified,
+            &digest
+        ));
+    }
+
+    #[test]
+    fn contact_preview_and_message_row_for_call_log_and_voice_note() {
+        use super::super::contact::{Contact, preview_for_entry};
+        use crate::state::{CallLogOutcome, CallLogView, LastMessageKind};
+        use crate::vault::{CallLogEntry, LastMessageRecord};
+
+        let now_ms = crate::util::now();
+        let (_alice, bob_client, alice_session, _bob_session, _) = v3_handshake_pair(now_ms);
+        let peer = alice_session.peer_account_id();
+
+        let call_entry = HistoryEntry {
+            outgoing: true,
+            at: now_ms,
+            place: 0,
+            call_log: Some(CallLogEntry {
+                video: true,
+                outgoing: true,
+                outcome: CallLogOutcome::Completed.into(),
+                duration_secs: Some(252),
+            }),
+            ..HistoryEntry::default()
+        };
+        assert_eq!(
+            preview_for_entry(&call_entry),
+            LastMessageRecord {
+                kind: LastMessageKind::Call.into(),
+                outgoing: true,
+                text: "Video call · 4:12".to_string(),
+            }
+        );
+
+        let voice_entry = HistoryEntry {
+            outgoing: false,
+            at: now_ms + 1,
+            place: 4,
+            content: Some(Content {
+                clock: 4,
+                events: None,
+                kind: Some(Kind::Attachment(AttachmentPointer {
+                    id: vec![0xAA; 16],
+                    key: vec![0x11; 32],
+                    size: 4096,
+                    name: "voice-1.ogg".into(),
+                    mime: "audio/ogg".into(),
+                    expires: 0,
+                    voice_note: true,
+                    duration_ms: 14_200,
+                    // Deliberately > MAX_VOICE_WAVEFORM_BYTES to verify clamping on render.
+                    waveform: vec![77; 200],
+                })),
+                call_signal: None,
+            }),
+            ..HistoryEntry::default()
+        };
+        assert_eq!(
+            preview_for_entry(&voice_entry),
+            LastMessageRecord {
+                kind: LastMessageKind::Voice.into(),
+                outgoing: false,
+                text: "0:14".to_string(),
+            }
+        );
+
+        let contact = Contact {
+            peer,
+            root_pk: bob_client.root_pk(),
+            state: ContactState {
+                peer: peer.as_bytes().to_vec(),
+                history_len: 2,
+                ..ContactState::default()
+            },
+            session: alice_session,
+            deferred_carried: 0,
+        };
+
+        let call_row = contact.message_at(0, call_entry, now_ms);
+        assert_eq!(
+            call_row.body,
+            Body::CallLog(CallLogView {
+                video: true,
+                outgoing: true,
+                outcome: CallLogOutcome::Completed,
+                duration_secs: Some(252),
+            })
+        );
+
+        let voice_row = contact.message_at(1, voice_entry, now_ms);
+        match voice_row.body {
+            Body::Remote(remote) => {
+                assert!(remote.is_voice_note());
+                assert_eq!(remote.duration_ms(), 14_200);
+                assert_eq!(
+                    remote.waveform().len(),
+                    crate::content::MAX_VOICE_WAVEFORM_BYTES
+                );
+            }
+            other => panic!("expected Body::Remote for voice note, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn call_signal_push_receive_stale_offer_and_relay_only_ice_policy() {
+        use super::super::contact::Contact;
+        use crate::content::{CallOffer, CallPayload, CallSignal};
+        use crate::state::{CallLogOutcome, CallPhase, LastMessageKind};
+        use crate::vault::CallLogEntry;
+        use leptos::prelude::Set;
+        use session::protocol::mailbox_v3::{PushV3Request, PushV3Response};
+
+        let now_ms = crate::util::now();
+        let (alice_client, bob_client, alice_session, bob_session, _) = v3_handshake_pair(now_ms);
+        let alice_sk = fixture_alice_root();
+        let bob_sk = fixture_bob_root();
+        let alice_id = alice_client.account_id();
+        let bob_id = bob_client.account_id();
+        let alice_pk = alice_client.root_pk();
+        let bob_pk = bob_client.root_pk();
+
+        let alice_vault = Rc::new(MemoryVault::default());
+        let bob_vault = Rc::new(MemoryVault::default());
+
+        let alice_contact = Contact {
+            peer: bob_id,
+            root_pk: bob_pk,
+            state: ContactState {
+                peer: bob_id.as_bytes().to_vec(),
+                name: "Bob".into(),
+                conversation_gen: 1,
+                ..ContactState::default()
+            },
+            session: alice_session,
+            deferred_carried: 0,
+        };
+        let bob_inbound_hash = bob_session
+            .active_inbound_token_hash()
+            .expect("bob inbound mailbox token hash");
+        let bob_contact = Contact {
+            peer: alice_id,
+            root_pk: alice_pk,
+            state: ContactState {
+                peer: alice_id.as_bytes().to_vec(),
+                name: "Alice".into(),
+                conversation_gen: 1,
+                ..ContactState::default()
+            },
+            session: bob_session,
+            deferred_carried: 0,
+        };
+
+        let alice_engine = Engine::with_inner(
+            Ui::new(),
+            Inner::new(
+                Rc::clone(&alice_vault),
+                TEST_SERVER.into(),
+                TEST_AUDIENCE.into(),
+                AppState {
+                    name: "Alice".into(),
+                    server: TEST_SERVER.into(),
+                    ..AppState::default()
+                },
+                alice_client,
+                vec![alice_contact],
+                DeferredRecord::default(),
+            ),
+            &alice_sk,
+        );
+        let bob_engine = Engine::with_inner(
+            Ui::new(),
+            Inner::new(
+                Rc::clone(&bob_vault),
+                TEST_SERVER.into(),
+                TEST_AUDIENCE.into(),
+                AppState {
+                    name: "Bob".into(),
+                    server: TEST_SERVER.into(),
+                    ..AppState::default()
+                },
+                bob_client,
+                vec![bob_contact],
+                DeferredRecord::default(),
+            ),
+            &bob_sk,
+        );
+
+        // 1. `set_relay_only` persists to Vault AppState and updates `ui.relay_only`.
+        assert!(!alice_engine.ui.relay_only.get_untracked());
+        futures::executor::block_on(alice_engine.set_relay_only(true)).unwrap();
+        assert!(alice_engine.ui.relay_only.get_untracked());
+        assert!(alice_vault.state.borrow().relay_only);
+
+        // 2. `POST /ice` enforces fail-closed IP privacy when `relay_only == true && !relayAvailable`,
+        //    and gracefully accepts empty `{ iceServers: [], relayAvailable: false }` otherwise.
+        let captured_push: Rc<RefCell<Option<PushV3Request>>> = Rc::new(RefCell::new(None));
+        let captured_push_cb = Rc::clone(&captured_push);
+        let _mock = mock_fetch(move |_server, path, body| {
+            if path == "/ice" {
+                return Ok((
+                    200,
+                    br#"{"iceServers":[],"relayAvailable":false,"ttl":3600}"#.to_vec(),
+                ));
+            }
+            match ProcedureV3::from_path(path).expect("known v3 path") {
+                ProcedureV3::PushV3 => {
+                    let req = PushV3Request::decode(body.as_slice()).unwrap();
+                    captured_push_cb.replace(Some(req));
+                    Ok((200, PushV3Response { sequence: 1 }.encode_to_vec()))
+                }
+                ProcedureV3::FetchSignedV3 => {
+                    let mut pushed = captured_push_cb
+                        .borrow_mut()
+                        .take()
+                        .expect("pushed call signal");
+                    Ok((
+                        200,
+                        FetchSignedV3Response {
+                            messages: vec![EnvelopeV3 {
+                                sequence: 1,
+                                token_hash: Bytes::from(bob_inbound_hash.to_vec()),
+                                message: pushed.message.take(),
+                                ..Default::default()
+                            }],
+                            has_more: false,
+                        }
+                        .encode_to_vec(),
+                    ))
+                }
+                ProcedureV3::AckMessagesV3 => {
+                    Ok((200, AckMessagesV3Response { deleted: 1 }.encode_to_vec()))
+                }
+                other => panic!("unexpected RPC in call signal test: {other:?}"),
+            }
+        });
+
+        let relay_err =
+            futures::executor::block_on(alice_engine.fetch_ice_config(TEST_SERVER, true))
+                .expect_err("relay_only with relayAvailable=false must fail closed");
+        assert!(
+            relay_err.contains("IP address") || relay_err.contains("TURN"),
+            "expected clear IP-privacy notice, got: {relay_err}"
+        );
+        let local_ice =
+            futures::executor::block_on(alice_engine.fetch_ice_config(TEST_SERVER, false))
+                .expect("non-relay_only must accept empty local /ice");
+        assert!(!local_ice.relay_available);
+
+        // 3. `push_call_signal` sends an ephemeral `CallOffer` (intentionally stale by 60s) over
+        //    `PushV3` without creating a HistoryEntry or bumping unread/clock on Alice.
+        let stale_offer = CallSignal {
+            call_id: vec![0x42; crate::content::CALL_ID_LENGTH],
+            sent_at_ms: now_ms.saturating_sub(60_000),
+            payload: Some(CallPayload::Offer(CallOffer {
+                video: true,
+                sdp: "v=0\r\n".into(),
+                kem_encapsulation_key: vec![0xAB; 1568],
+                nonce: vec![0xCD; 32],
+            })),
+        };
+        futures::executor::block_on(alice_engine.push_call_signal(bob_id, stale_offer)).unwrap();
+        assert!(captured_push.borrow().is_some());
+        assert!(alice_vault.entries.borrow().is_empty());
+        futures::executor::block_on(async {
+            let g = alice_engine.lock_inner().await;
+            let c = &g.as_ref().unwrap().contacts[0];
+            assert_eq!(c.state.history_len, 0);
+            assert_eq!(c.state.clock, 0);
+            assert_eq!(c.state.unread, 0);
+        });
+
+        // 4. Delivering that stale offer to Bob via `receive_mailbox` must NOT create a chat message,
+        //    ring, or bump unread/clock during mailbox receipt; once drained, it appends a local
+        //    `Missed` video call-log note at the next timeline place (without bumping unread).
+        let updated_peers = futures::executor::block_on(bob_engine.receive_mailbox()).unwrap();
+        assert_eq!(updated_peers, vec![alice_id]);
+        assert!(bob_vault.entries.borrow().is_empty());
+        assert!(bob_engine.ui.incoming_call.get_untracked().is_none());
+        assert!(bob_engine.ui.call.get_untracked().is_none());
+        futures::executor::block_on(async {
+            let g = bob_engine.lock_inner().await;
+            let c = &g.as_ref().unwrap().contacts[0];
+            assert_eq!(c.state.unread, 0);
+            assert_eq!(c.state.clock, 0);
+            assert_eq!(c.state.history_len, 0);
+        });
+
+        // Flush the queued call-signal batch directly in native tests (on wasm32, `spawn_local`
+        // drives `drain_incoming_call_signals` asynchronously).
+        futures::executor::block_on(bob_engine.drain_incoming_call_signals(bob_engine.vault_gen()));
+        assert!(bob_engine.ui.incoming_call.get_untracked().is_none());
+        let logged = bob_vault
+            .entries
+            .borrow()
+            .get(&(alice_id, 0))
+            .cloned()
+            .expect("stale CallOffer must record a local Missed call-log entry");
+        assert_eq!(logged.place, 1);
+        assert_eq!(
+            logged.call_log,
+            Some(CallLogEntry {
+                video: true,
+                outgoing: false,
+                outcome: CallLogOutcome::Missed.into(),
+                duration_secs: None,
+            })
+        );
+        futures::executor::block_on(async {
+            let g = bob_engine.lock_inner().await;
+            let c = &g.as_ref().unwrap().contacts[0];
+            assert_eq!(c.state.unread, 0);
+            assert_eq!(c.state.clock, 1);
+            assert_eq!(c.state.history_len, 1);
+            let last = c.state.last_message.as_ref().expect("call preview");
+            assert_eq!(last.kind, LastMessageKind::Call as i32);
+            assert_eq!(last.text, "Missed video call");
+        });
+
+        // 5. `present()` stays true while an active/ringing call exists and `teardown_on_pagehide`
+        //    synchronously clears active call state & reactive signals.
+        {
+            let mut st = bob_engine.call.inner.borrow_mut();
+            let seq = st.alloc_seq();
+            st.active = Some(crate::call::manager::ActiveCallState {
+                seq,
+                call_id: [0x11; crate::content::CALL_ID_LENGTH],
+                call_id_hex: "11".repeat(crate::content::CALL_ID_LENGTH),
+                peer: alice_id,
+                peer_label: "Alice".into(),
+                role: session::call::CallRole::Initiator,
+                outgoing: true,
+                video: false,
+                phase: CallPhase::Connected,
+                bridge: None,
+                initiator: None,
+                key_session: None,
+                control_open: false,
+                rekey_in_flight: false,
+                started_at_ms: Some(now_ms),
+                connected_monotonic_ms: None,
+                elapsed_secs: 5,
+                sas_digits: Some("123456".into()),
+                epoch: 0,
+                audio_muted: false,
+                video_enabled: false,
+                screen_sharing: false,
+                remote_audio_muted: false,
+                remote_video_enabled: false,
+                remote_screen_sharing: false,
+                local_speaking: false,
+                remote_speaking: false,
+                has_remote_video: false,
+                relay_used: false,
+                candidate_pair_type: String::new(),
+                rtt_ms: None,
+                e2ee_encrypted_frames: 0,
+                e2ee_decrypted_frames: 0,
+                e2ee_dropped_frames: 0,
+                minimized: false,
+                screen_share_supported: false,
+                devices: Vec::new(),
+                selected_audio_in: None,
+                selected_video_in: None,
+                selected_audio_out: None,
+                local_video_element_id: None,
+                remote_video_element_id: None,
+                remote_audio_element_id: None,
+                error: None,
+                ice_batcher: crate::call::manager::IceBatcher::default(),
+                ice_flush_timer: None,
+                ring_timeout: None,
+                disconnect_timeout: None,
+                pending_remote_ice: Vec::new(),
+                offer_sent: true,
+            });
+        }
+        bob_engine.call.sync_active_ui(&bob_engine.ui);
+        bob_engine.ui.active_voice_id.set(Some("voice-1".into()));
+        assert!(bob_engine.has_active_or_ringing_call());
+        assert!(bob_engine.present());
+        assert!(bob_engine.ui.call.get_untracked().is_some());
+
+        bob_engine.teardown_on_pagehide();
+        assert!(!bob_engine.has_active_or_ringing_call());
+        assert!(bob_engine.ui.call.get_untracked().is_none());
+        assert!(bob_engine.ui.incoming_call.get_untracked().is_none());
+        assert!(bob_engine.ui.active_voice_id.get_untracked().is_none());
+    }
+
+    #[test]
+    fn voice_note_attachment_pipeline_validates_waveform_and_persists_across_signin_hold() {
+        use super::super::attachments::ChunkSource;
+        use super::super::contact::Contact;
+        use crate::engine::{VoiceNoteMeta, origin};
+        use crate::vault::UPLOAD_PHASE_WAITING;
+
+        let now_ms = crate::util::now();
+        let (alice_client, bob_client, alice_session, _bob_session, _) = v3_handshake_pair(now_ms);
+        let alice_sk = fixture_alice_root();
+        let bob_id = alice_session.peer_account_id();
+
+        let vault = Rc::new(MemoryVault::default());
+        let contact = Contact {
+            peer: bob_id,
+            root_pk: bob_client.root_pk(),
+            state: ContactState {
+                peer: bob_id.as_bytes().to_vec(),
+                name: "Bob".into(),
+                conversation_gen: 1,
+                ..ContactState::default()
+            },
+            session: alice_session,
+            deferred_carried: 0,
+        };
+        let local_origin = origin();
+        let engine = Engine::with_inner(
+            Ui::new(),
+            Inner::new(
+                Rc::clone(&vault),
+                local_origin.clone(),
+                TEST_AUDIENCE.into(),
+                AppState {
+                    name: "Alice".into(),
+                    server: local_origin,
+                    ..AppState::default()
+                },
+                alice_client,
+                vec![contact],
+                DeferredRecord::default(),
+            ),
+            &alice_sk,
+        );
+
+        // Oversized waveform (> 128 samples) is rejected before touching Vault or network.
+        let bad_err = futures::executor::block_on(engine.send_attachment_with_voice(
+            bob_id,
+            ChunkSource::from_bytes("voice-bad.ogg", "audio/ogg", vec![1, 2, 3, 4]),
+            Some(VoiceNoteMeta {
+                duration_ms: 5_000,
+                waveform: vec![42; crate::content::MAX_VOICE_WAVEFORM_BYTES + 1],
+            }),
+        ))
+        .expect_err("waveform > 128 bytes must be rejected");
+        assert!(bad_err.contains("128"));
+        assert!(vault.uploads.borrow().is_empty());
+
+        // When `StartUpload` returns 403 permission_denied, the upload parks in `WaitingSignIn`
+        // with `voice_note = true`, `duration_ms`, and `waveform` durably persisted in Vault.
+        let _mock = mock_fetch(|_server, path, _body| {
+            if path.ends_with("StartUpload") {
+                return Ok((
+                    403,
+                    br#"{"code":"permission_denied","message":"sign in required"}"#.to_vec(),
+                ));
+            }
+            panic!("unexpected RPC in voice note test: {path}");
+        });
+
+        let expected_waveform = vec![12, 80, 200, 40, 15];
+        let res = futures::executor::block_on(engine.send_attachment_with_voice(
+            bob_id,
+            ChunkSource::from_bytes("voice-1.ogg", "audio/ogg", b"OggS-voice-payload".to_vec()),
+            Some(VoiceNoteMeta {
+                duration_ms: 14_200,
+                waveform: expected_waveform.clone(),
+            }),
+        ));
+        assert!(
+            res.is_ok(),
+            "WaitingSignIn park should succeed, got: {res:?}"
+        );
+
+        let uploads = vault.uploads.borrow();
+        assert_eq!(uploads.len(), 1);
+        let pending = uploads.values().next().unwrap();
+        assert_eq!(pending.phase, UPLOAD_PHASE_WAITING);
+        assert!(pending.voice_note);
+        assert_eq!(pending.duration_ms, 14_200);
+        assert_eq!(pending.waveform, expected_waveform);
     }
 }

@@ -35,6 +35,14 @@ use session::attachment::{self, CHUNK_SIZE, Upload};
 use sha2::{Digest, Sha256};
 use std::rc::Rc;
 
+/// Optional voice-message metadata carried alongside an outgoing audio upload so it persists
+/// across `PendingUpload` sign-in holds and retries into the final [`AttachmentPointer`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(in crate::engine) struct VoiceNoteMeta {
+    pub(in crate::engine) duration_ms: u32,
+    pub(in crate::engine) waveform: Vec<u8>,
+}
+
 const RESUME_PICK_FILE: &str = "choose the file again to go on";
 
 fn new_attempt_id() -> Result<[u8; 16], String> {
@@ -273,12 +281,22 @@ impl<V: VaultStore> Engine<V> {
         });
     }
 
-    /// Send `file` to `peer` through the encrypted chunked attachment pipeline.
-    pub(in crate::engine) async fn send_attachment(
+    /// Send `file` to `peer` through the encrypted chunked attachment pipeline, attaching optional
+    /// encrypted voice-note metadata (`voice_note`, `duration_ms`, `waveform`).
+    pub(in crate::engine) async fn send_attachment_with_voice(
         self: &Rc<Self>,
         peer: AccountId,
         file: ChunkSource,
+        voice: Option<VoiceNoteMeta>,
     ) -> Result<(), String> {
+        if let Some(ref meta) = voice
+            && meta.waveform.len() > crate::content::MAX_VOICE_WAVEFORM_BYTES
+        {
+            return Err(format!(
+                "Voice waveform exceeds maximum of {} samples.",
+                crate::content::MAX_VOICE_WAVEFORM_BYTES
+            ));
+        }
         let vgen = self.vault_gen();
         if !self.is_live(vgen) {
             return Err("locked".into());
@@ -309,7 +327,7 @@ impl<V: VaultStore> Engine<V> {
         #[cfg(target_arch = "wasm32")]
         {
             let attempt_id = self
-                .park_waiting_upload(vgen, peer, conv_gen, file, false)
+                .park_waiting_upload(vgen, peer, conv_gen, file, false, voice)
                 .await?;
             let Some(active_guard) = self
                 .uploads
@@ -396,7 +414,7 @@ impl<V: VaultStore> Engine<V> {
                             retried_after_auth = true;
                             continue;
                         }
-                        self.park_waiting_upload(vgen, peer, conv_gen, file, true)
+                        self.park_waiting_upload(vgen, peer, conv_gen, file, true, voice)
                             .await?;
                         if self.is_live(vgen) {
                             if self.startup.origin_auth_epoch() != auth_epoch {
@@ -466,6 +484,10 @@ impl<V: VaultStore> Engine<V> {
                                     "the server returned an already-expired upload".into(),
                                 ))
                             } else {
+                                let (voice_note, duration_ms, waveform) = match voice {
+                                    Some(meta) => (true, meta.duration_ms, meta.waveform),
+                                    None => (false, 0, Vec::new()),
+                                };
                                 let pointer = AttachmentPointer {
                                     id: upload.id().to_vec(),
                                     key: upload.key().to_vec(),
@@ -473,6 +495,9 @@ impl<V: VaultStore> Engine<V> {
                                     name: file.name(),
                                     mime: file.mime(),
                                     expires: upload.expires().unwrap_or_default(),
+                                    voice_note,
+                                    duration_ms,
+                                    waveform: waveform.clone(),
                                 };
                                 let kind = Kind::Attachment(pointer);
                                 let content_digest = content_kind_digest_of(&kind);
@@ -485,6 +510,7 @@ impl<V: VaultStore> Engine<V> {
                                         clock: 0,
                                         kind: Some(kind),
                                         events: None,
+                                        call_signal: None,
                                     }),
                                     delivery: Delivery::Pending.into(),
                                     place: 0,
@@ -537,6 +563,9 @@ impl<V: VaultStore> Engine<V> {
                                             phase: UPLOAD_PHASE_UPLOADING,
                                             sealed_chunk_hash: Vec::new(),
                                             conversation_gen: conv_gen,
+                                            voice_note,
+                                            duration_ms,
+                                            waveform,
                                         };
                                         let entries = [(peer, index, entry.clone())];
                                         let outgoing_recs = [(
@@ -678,6 +707,7 @@ impl<V: VaultStore> Engine<V> {
         conv_gen: u64,
         file: ChunkSource,
         hold_for_sign_in: bool,
+        voice: Option<VoiceNoteMeta>,
     ) -> Result<[u8; 16], String> {
         let attempt_id = new_attempt_id()?;
         let mut guard = self.lock_inner().await;
@@ -695,6 +725,10 @@ impl<V: VaultStore> Engine<V> {
             return Err("no such chat".into());
         }
         let size = file.size();
+        let (voice_note, duration_ms, waveform) = match voice {
+            Some(meta) => (true, meta.duration_ms, meta.waveform),
+            None => (false, 0, Vec::new()),
+        };
         let placeholder_ptr = AttachmentPointer {
             id: Vec::new(),
             key: Vec::new(),
@@ -702,6 +736,9 @@ impl<V: VaultStore> Engine<V> {
             name: file.name(),
             mime: file.mime(),
             expires: 0,
+            voice_note,
+            duration_ms,
+            waveform: waveform.clone(),
         };
         let kind = Kind::Attachment(placeholder_ptr);
         let content_digest = content_kind_digest_of(&kind);
@@ -714,6 +751,7 @@ impl<V: VaultStore> Engine<V> {
                 clock: 0,
                 kind: Some(kind),
                 events: None,
+                call_signal: None,
             }),
             delivery: Delivery::Pending.into(),
             place: 0,
@@ -761,6 +799,9 @@ impl<V: VaultStore> Engine<V> {
             phase: UPLOAD_PHASE_WAITING,
             sealed_chunk_hash: Vec::new(),
             conversation_gen: conv_gen,
+            voice_note,
+            duration_ms,
+            waveform,
         };
         let entries = [(peer, index, entry.clone())];
         let outgoing_recs = [(peer, index, Some(OutgoingRecord::unsealed(content_bytes)))];
@@ -1563,6 +1604,9 @@ impl<V: VaultStore> Engine<V> {
                                         name: current_pending.name.clone(),
                                         mime: current_pending.mime.clone(),
                                         expires: upload.expires().unwrap_or_default(),
+                                        voice_note: current_pending.voice_note,
+                                        duration_ms: current_pending.duration_ms,
+                                        waveform: current_pending.waveform.clone(),
                                     };
                                     let kind = Kind::Attachment(pointer);
                                     let content_digest = content_kind_digest_of(&kind);
@@ -1587,6 +1631,7 @@ impl<V: VaultStore> Engine<V> {
                                                 clock: 0,
                                                 kind: Some(kind),
                                                 events: None,
+                                                call_signal: None,
                                             });
 
                                             let promoted = PendingUpload {
@@ -1605,6 +1650,9 @@ impl<V: VaultStore> Engine<V> {
                                                 phase: UPLOAD_PHASE_UPLOADING,
                                                 sealed_chunk_hash: Vec::new(),
                                                 conversation_gen: conv_gen,
+                                                voice_note: current_pending.voice_note,
+                                                duration_ms: current_pending.duration_ms,
+                                                waveform: current_pending.waveform.clone(),
                                             };
 
                                             let contact =

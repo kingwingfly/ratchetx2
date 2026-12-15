@@ -150,6 +150,16 @@ pub(super) fn last_message_badge(msg: &LastMessage) -> Option<KindBadge> {
             label: "Audio",
             class: "chat-kind-badge",
         }),
+        LastMessageKind::Voice => Some(KindBadge {
+            icon: Some(Icon::Music),
+            label: "Voice message",
+            class: "chat-kind-badge",
+        }),
+        LastMessageKind::Call => Some(KindBadge {
+            icon: None,
+            label: "Call",
+            class: "chat-kind-badge neutral",
+        }),
         LastMessageKind::File => Some(KindBadge {
             icon: Some(Icon::Document),
             label: "File",
@@ -191,7 +201,10 @@ fn show_you_prefix(msg: &LastMessage) -> bool {
     msg.outgoing
         && !matches!(
             msg.kind,
-            LastMessageKind::Hello | LastMessageKind::Deleted | LastMessageKind::Evicted
+            LastMessageKind::Hello
+                | LastMessageKind::Deleted
+                | LastMessageKind::Evicted
+                | LastMessageKind::Call
         )
 }
 

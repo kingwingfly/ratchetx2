@@ -532,6 +532,10 @@ fn message_item(
             };
             return view! { <div class="note evicted" data-index=index>{note}</div> }.into_any();
         }
+        Body::CallLog(log) => {
+            let note = format!("{} · {time}", log.summary());
+            return view! { <div class="note" data-index=index>{note}</div> }.into_any();
+        }
         Body::Unknown => {
             let note = move || {
                 if outgoing {

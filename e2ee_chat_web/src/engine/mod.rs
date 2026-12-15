@@ -5,6 +5,7 @@
 //! turns, and every change is saved before it shows.
 
 mod attachments;
+mod call;
 mod contact;
 mod handshake;
 mod outbox;
@@ -15,7 +16,8 @@ mod sync;
 #[cfg(test)]
 mod tests;
 
-use crate::content::Kind;
+use crate::call::manager::CallManager;
+use crate::content::{Kind, MAX_VOICE_WAVEFORM_BYTES};
 use crate::glue::LockStatus;
 use crate::kdf_worker::KdfCancelToken;
 use crate::notify::CloseHandle;
@@ -32,7 +34,7 @@ use crate::vault::{
     Vault, VaultPresence,
 };
 use crate::{glue, transport};
-use attachments::ChunkSource;
+use attachments::{ChunkSource, upload::VoiceNoteMeta};
 use contact::{Contact, DisplayedEntry, FarewellMode, restore_contacts, stored_contacts};
 use futures_util::future::{Either, select};
 use futures_util::lock::Mutex;
@@ -229,6 +231,8 @@ pub struct Engine<V = Vault> {
     startup: StartupFlow,
     /// Open-chat navigation tracker, displayed history window, per-row signals, and delete counter.
     open_chat: OpenChatState,
+    /// Active/ringing 1:1 Pure-PQC WebRTC call runtime state and incoming signaling queue.
+    call: Rc<CallManager>,
 }
 
 /// Loaded history page returned by [`Engine::load_history_window`] together with its read-tracking
@@ -286,12 +290,19 @@ pub type DecryptedChunk = Rc<Zeroizing<Vec<u8>>>;
 pub enum Sending {
     Content(AccountId, Kind),
     File(AccountId, web_sys::File),
+    #[allow(dead_code)] // Consumed by Phase 2b voice-message UI.
+    VoiceNote {
+        peer: AccountId,
+        file: web_sys::File,
+        duration_ms: u32,
+        waveform: Vec<u8>,
+    },
 }
 
 impl Sending {
     pub(super) fn peer(&self) -> AccountId {
         match self {
-            Self::Content(peer, _) | Self::File(peer, _) => *peer,
+            Self::Content(peer, _) | Self::File(peer, _) | Self::VoiceNote { peer, .. } => *peer,
         }
     }
 }
@@ -516,6 +527,7 @@ impl<V: VaultStore> Engine<V> {
             .set_can_sign_in_here(same_server(&inner.server, &origin()));
         engine.refresh_me(&inner);
         engine.refresh_contacts(&inner);
+        engine.ui.relay_only.set(inner.state.relay_only);
         engine.ui.phase.set(Phase::Unlocked);
         *engine.inner.try_lock().expect("fresh engine mutex") = Some(inner);
         engine
@@ -546,6 +558,7 @@ impl<V: VaultStore> Engine<V> {
             queue: SendQueue::default(),
             startup: StartupFlow::default(),
             open_chat: OpenChatState::default(),
+            call: Rc::new(CallManager::default()),
         });
         // Register synchronous `pagehide` teardown BEFORE releasing the exclusive Web Lock.
         let weak = engine.handle.clone();
@@ -634,7 +647,9 @@ impl<V: VaultStore> Engine<V> {
         self.bump_vault_generation();
         crate::glue::bump_lock_generation();
 
-        // 2. Synchronously cancel and terminate any in-flight KDF or SLH-DSA signer worker.
+        // 2. Synchronously tear down active/ringing calls, voice recording, and off-thread crypto workers.
+        self.call.teardown_on_pagehide(&self.ui);
+        crate::voice::cancel_active();
         crate::kdf_worker::cancel_active();
         crate::signer::cancel_active();
         self.cert_rotating.set(false);
@@ -766,6 +781,22 @@ impl<V: VaultStore> Engine<V> {
             let sent = match next {
                 Sending::Content(peer, content) => self.send(peer, content).await,
                 Sending::File(peer, file) => self.send_file(peer, file).await,
+                Sending::VoiceNote {
+                    peer,
+                    file,
+                    duration_ms,
+                    waveform,
+                } => {
+                    self.send_file_with_voice(
+                        peer,
+                        file,
+                        Some(VoiceNoteMeta {
+                            duration_ms,
+                            waveform,
+                        }),
+                    )
+                    .await
+                }
             };
             if !self.is_live(vgen) {
                 break;
@@ -783,6 +814,15 @@ impl<V: VaultStore> Engine<V> {
         peer: AccountId,
         file: web_sys::File,
     ) -> Result<(), String> {
+        self.send_file_with_voice(peer, file, None).await
+    }
+
+    async fn send_file_with_voice(
+        self: &Rc<Self>,
+        peer: AccountId,
+        file: web_sys::File,
+        voice: Option<VoiceNoteMeta>,
+    ) -> Result<(), String> {
         let name = file.name();
         let bytes = file.size() as u64;
         if bytes > MAX_FILE_SIZE as u64 {
@@ -792,7 +832,45 @@ impl<V: VaultStore> Engine<V> {
                 size_u64(MAX_FILE_SIZE as u64)
             ));
         }
-        self.send_attachment(peer, ChunkSource::File(file)).await
+        self.send_attachment_with_voice(peer, ChunkSource::File(file), voice)
+            .await
+    }
+
+    /// Queue a recorded voice message for FIFO delivery to `peer` over the existing encrypted
+    /// chunked attachment pipeline (`AttachmentPointer.{voice_note, duration_ms, waveform}`).
+    #[allow(dead_code)] // Consumed by Phase 2b voice-message UI.
+    pub fn send_voice_note(
+        &self,
+        peer: AccountId,
+        file: web_sys::File,
+        duration_ms: u32,
+        waveform: Vec<u8>,
+    ) -> Result<(), String> {
+        if waveform.len() > MAX_VOICE_WAVEFORM_BYTES {
+            return Err(format!(
+                "Voice waveform exceeds maximum of {MAX_VOICE_WAVEFORM_BYTES} samples."
+            ));
+        }
+        let bytes = file.size() as u64;
+        if bytes > MAX_FILE_SIZE as u64 {
+            return Err(format!(
+                "{} is {}; files go up to {}.",
+                file.name(),
+                size_u64(bytes),
+                size_u64(MAX_FILE_SIZE as u64)
+            ));
+        }
+        let engine = self
+            .handle
+            .upgrade()
+            .ok_or_else(|| "engine unavailable".to_string())?;
+        engine.queue(Sending::VoiceNote {
+            peer,
+            file,
+            duration_ms,
+            waveform,
+        });
+        Ok(())
     }
 
     /// The signals it keeps up to date.
@@ -1500,6 +1578,7 @@ impl Engine<Vault> {
         self.startup.set_can_sign_in_here(can_sign_in_here);
         self.refresh_me(&inner);
         self.refresh_contacts(&inner);
+        self.ui.relay_only.set(inner.state.relay_only);
         if !self.is_live(vgen) {
             return false;
         }
@@ -2489,6 +2568,7 @@ impl<V: VaultStore> Engine<V> {
 
                 self.queue.clear_approval_backoff(&peer);
                 self.queue.prune_peer_flush_lock(&peer);
+                self.call.teardown_peer(&peer, &self.ui);
                 self.queue.notify_all_outbox_indices_for_peer(&peer);
                 self.uploads.clear_peer(&peer);
                 self.reconcile_waiting_sign_in_latch(inner);

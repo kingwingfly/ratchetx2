@@ -8,6 +8,7 @@ use leptos::prelude::*;
 use pq_identity::{AccountId, RootPublicKey};
 
 use crate::{
+    call::bridge::MediaDeviceInfo,
     content::AttachmentPointer,
     preview::Sort,
     util::{now, short},
@@ -96,6 +97,8 @@ pub enum LastMessageKind {
     Deleted = 8,
     Evicted = 9,
     Unknown = 10,
+    Voice = 11,
+    Call = 12,
 }
 
 /// Structured preview of the most recent message in a chat, shown in the chat list.
@@ -317,8 +320,131 @@ pub enum Body {
     Deleted,
     /// A message arrived too late and its skipped ratchet decryption key was evicted.
     Evicted,
+    /// Local call summary recorded in encrypted chat history.
+    CallLog(CallLogView),
     /// A kind of message this client cannot show.
     Unknown,
+}
+
+/// Format an elapsed duration in whole seconds as `M:SS` (or `H:MM:SS` for >= 1 hour).
+pub fn format_duration_secs(secs: u64) -> String {
+    let hours = secs / 3_600;
+    let mins = (secs % 3_600) / 60;
+    let rem = secs % 60;
+    if hours > 0 {
+        format!("{hours}:{mins:02}:{rem:02}")
+    } else {
+        format!("{mins}:{rem:02}")
+    }
+}
+
+/// Format a millisecond duration (such as a voice message length) as `M:SS` / `H:MM:SS`.
+pub fn format_duration_ms(ms: u32) -> String {
+    format_duration_secs(u64::from(ms) / 1_000)
+}
+
+/// Lifecycle phase of an active 1:1 E2EE call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CallPhase {
+    Calling,
+    Ringing,
+    Connecting,
+    Connected,
+    Reconnecting,
+    #[allow(dead_code)] // Consumed by Phase 2b call UI.
+    Ended,
+}
+
+/// Reactive state of the currently active (outgoing or accepted) 1:1 E2EE call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveCallUi {
+    pub peer: AccountId,
+    pub peer_label: String,
+    pub call_id_hex: String,
+    pub video: bool,
+    pub phase: CallPhase,
+    pub started_at_ms: Option<u64>,
+    pub elapsed_secs: u64,
+    pub sas_digits: Option<String>,
+    pub epoch: u32,
+    pub audio_muted: bool,
+    pub video_enabled: bool,
+    pub screen_sharing: bool,
+    pub remote_audio_muted: bool,
+    pub remote_video_enabled: bool,
+    pub remote_screen_sharing: bool,
+    pub local_speaking: bool,
+    pub remote_speaking: bool,
+    pub has_remote_video: bool,
+    pub relay_used: bool,
+    pub candidate_pair_type: String,
+    pub rtt_ms: Option<u32>,
+    pub e2ee_encrypted_frames: u64,
+    pub e2ee_decrypted_frames: u64,
+    pub e2ee_dropped_frames: u64,
+    pub minimized: bool,
+    pub screen_share_supported: bool,
+    pub devices: Vec<MediaDeviceInfo>,
+    pub selected_audio_in: Option<String>,
+    pub selected_video_in: Option<String>,
+    pub selected_audio_out: Option<String>,
+    pub error: Option<String>,
+}
+
+/// Reactive state of an incoming call currently ringing for user acceptance or decline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncomingCallUi {
+    pub peer: AccountId,
+    pub peer_label: String,
+    pub call_id_hex: String,
+    pub video: bool,
+    pub received_at_ms: u64,
+}
+
+/// Outcome of a call recorded as a compact local note in encrypted Vault history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, prost::Enumeration)]
+#[repr(i32)]
+pub enum CallLogOutcome {
+    Completed = 0,
+    Missed = 1,
+    Declined = 2,
+    Busy = 3,
+    Failed = 4,
+}
+
+/// Rendered view of a local call-log history note (`Body::CallLog`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CallLogView {
+    pub video: bool,
+    pub outgoing: bool,
+    pub outcome: CallLogOutcome,
+    pub duration_secs: Option<u64>,
+}
+
+impl CallLogView {
+    /// Human-readable single-line summary (e.g. `"Video call · 4:12"`, `"Missed voice call"`).
+    pub fn summary(&self) -> String {
+        let kind_title = if self.video {
+            "Video call"
+        } else {
+            "Voice call"
+        };
+        let kind_lower = if self.video {
+            "video call"
+        } else {
+            "voice call"
+        };
+        match self.outcome {
+            CallLogOutcome::Completed => match self.duration_secs {
+                Some(secs) => format!("{kind_title} · {}", format_duration_secs(secs)),
+                None => kind_title.to_string(),
+            },
+            CallLogOutcome::Missed => format!("Missed {kind_lower}"),
+            CallLogOutcome::Declined => format!("Declined {kind_lower}"),
+            CallLogOutcome::Busy => format!("Busy {kind_lower}"),
+            CallLogOutcome::Failed => format!("Failed {kind_lower}"),
+        }
+    }
 }
 
 /// An upload of an attachment to `peer`, as shown in their chat.
@@ -362,6 +488,24 @@ pub struct RemoteFile {
     pub clock: u64,
     /// Whether the attachment is already known to be deleted/missing on the server (`R22-P3-3`).
     pub gone: bool,
+}
+
+#[allow(dead_code)] // Consumed by Phase 2b voice-message UI.
+impl RemoteFile {
+    /// Whether this attachment carries encrypted voice-message metadata.
+    pub fn is_voice_note(&self) -> bool {
+        self.pointer.voice_note
+    }
+
+    /// Recorded duration in milliseconds for a voice message (`0` if unspecified).
+    pub fn duration_ms(&self) -> u32 {
+        self.pointer.duration_ms
+    }
+
+    /// Quantized waveform peak bars (`0..=255`, at most 128 bytes) for a voice message.
+    pub fn waveform(&self) -> &[u8] {
+        &self.pointer.waveform
+    }
 }
 
 /// An attachment being opened: fetched, unless kept here, and decrypted, a chunk at a time.
@@ -885,6 +1029,14 @@ pub struct Ui {
     pub opening: RwSignal<Option<Opening>>,
     /// ... or the video or audio attachment playing in it as it is fetched.
     pub streaming: RwSignal<Option<Streamed>>,
+    /// Currently active outgoing or established 1:1 E2EE call, if any.
+    pub call: RwSignal<Option<ActiveCallUi>>,
+    /// Incoming 1:1 E2EE call awaiting user Accept/Decline, if any.
+    pub incoming_call: RwSignal<Option<IncomingCallUi>>,
+    /// Persisted IP-privacy preference forcing `iceTransportPolicy: "relay"` on all calls.
+    pub relay_only: RwSignal<bool>,
+    /// Single-active-player coordination key for inline voice message bubbles.
+    pub active_voice_id: RwSignal<Option<String>>,
 }
 
 /// A video or audio attachment playing as it is fetched, from the URL of its stream, see
@@ -922,6 +1074,10 @@ impl Ui {
             viewer: RwSignal::new(None),
             opening: RwSignal::new(None),
             streaming: RwSignal::new(None),
+            call: RwSignal::new(None),
+            incoming_call: RwSignal::new(None),
+            relay_only: RwSignal::new(false),
+            active_voice_id: RwSignal::new(None),
         }
     }
 
@@ -1372,5 +1528,118 @@ mod tests {
             cancel_flow.on_sign_in_succeeded(),
             SignInSuccessAction::Close
         );
+    }
+
+    #[test]
+    fn call_log_view_and_duration_formatting_and_remote_file_voice_helpers() {
+        assert_eq!(format_duration_secs(0), "0:00");
+        assert_eq!(format_duration_secs(42), "0:42");
+        assert_eq!(format_duration_secs(252), "4:12");
+        assert_eq!(format_duration_secs(3_909), "1:05:09");
+        assert_eq!(format_duration_ms(0), "0:00");
+        assert_eq!(format_duration_ms(14_999), "0:14");
+        assert_eq!(format_duration_ms(65_000), "1:05");
+
+        assert_eq!(
+            CallLogView {
+                video: true,
+                outgoing: true,
+                outcome: CallLogOutcome::Completed,
+                duration_secs: Some(252),
+            }
+            .summary(),
+            "Video call · 4:12"
+        );
+        assert_eq!(
+            CallLogView {
+                video: false,
+                outgoing: false,
+                outcome: CallLogOutcome::Completed,
+                duration_secs: Some(42),
+            }
+            .summary(),
+            "Voice call · 0:42"
+        );
+        assert_eq!(
+            CallLogView {
+                video: true,
+                outgoing: false,
+                outcome: CallLogOutcome::Completed,
+                duration_secs: None,
+            }
+            .summary(),
+            "Video call"
+        );
+        assert_eq!(
+            CallLogView {
+                video: true,
+                outgoing: false,
+                outcome: CallLogOutcome::Missed,
+                duration_secs: None,
+            }
+            .summary(),
+            "Missed video call"
+        );
+        assert_eq!(
+            CallLogView {
+                video: false,
+                outgoing: false,
+                outcome: CallLogOutcome::Missed,
+                duration_secs: None,
+            }
+            .summary(),
+            "Missed voice call"
+        );
+        assert_eq!(
+            CallLogView {
+                video: false,
+                outgoing: false,
+                outcome: CallLogOutcome::Declined,
+                duration_secs: None,
+            }
+            .summary(),
+            "Declined voice call"
+        );
+        assert_eq!(
+            CallLogView {
+                video: false,
+                outgoing: true,
+                outcome: CallLogOutcome::Busy,
+                duration_secs: None,
+            }
+            .summary(),
+            "Busy voice call"
+        );
+        assert_eq!(
+            CallLogView {
+                video: true,
+                outgoing: true,
+                outcome: CallLogOutcome::Failed,
+                duration_secs: None,
+            }
+            .summary(),
+            "Failed video call"
+        );
+
+        let remote = RemoteFile {
+            peer: AccountId::from_bytes([0x55; 32]),
+            index: 7,
+            pointer: AttachmentPointer {
+                id: vec![0xAA; 16],
+                key: vec![0x11; 32],
+                size: 4_096,
+                name: "voice-1.ogg".into(),
+                mime: "audio/ogg".into(),
+                expires: 0,
+                voice_note: true,
+                duration_ms: 14_200,
+                waveform: vec![10, 80, 200, 40],
+            },
+            clock: 9,
+            gone: false,
+        };
+        assert!(remote.is_voice_note());
+        assert_eq!(remote.duration_ms(), 14_200);
+        assert_eq!(remote.waveform(), &[10, 80, 200, 40]);
     }
 }

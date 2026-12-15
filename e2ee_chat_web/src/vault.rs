@@ -52,7 +52,7 @@ use crate::{
     content::{Content, Events, Kind},
     kdf_worker::{KdfCancelToken, KdfError, derive_kek_async},
     preview::{self, Sort},
-    state::{Delivery, LastMessage, LastMessageKind},
+    state::{CallLogOutcome, Delivery, LastMessage, LastMessageKind},
     util::hex,
 };
 
@@ -327,6 +327,9 @@ pub fn wipe_kind(kind: &mut crate::content::Kind) {
         crate::content::Kind::Attachment(pointer) => {
             pointer.key.zeroize();
             pointer.name.zeroize();
+            pointer.waveform.zeroize();
+            pointer.duration_ms = 0;
+            pointer.voice_note = false;
         }
         crate::content::Kind::Contact(contact) => {
             contact.key.zeroize();
@@ -1028,6 +1031,9 @@ pub struct AppState {
     /// Immutable nonce, ciphertext and tag for the separately sealed identity signing root.
     #[prost(bytes = "vec", tag = "27")]
     pub sealed_identity_root: Vec<u8>,
+    /// Persisted IP-privacy preference forcing `iceTransportPolicy: "relay"` on calls.
+    #[prost(bool, tag = "28")]
+    pub relay_only: bool,
 }
 
 // Only the unlock migration reads the previous draft's field 26. AppState cannot serialize it.
@@ -1628,6 +1634,15 @@ pub struct PendingUpload {
     /// Conversation generation of `peer` bound at upload creation.
     #[prost(uint64, tag = "17")]
     pub conversation_gen: u64,
+    /// Whether this upload carries encrypted voice-message metadata.
+    #[prost(bool, tag = "18")]
+    pub voice_note: bool,
+    /// Recorded voice-message duration in milliseconds.
+    #[prost(uint32, tag = "19")]
+    pub duration_ms: u32,
+    /// Quantized voice-message waveform peaks (`0..=255`, max 128 bytes).
+    #[prost(bytes = "vec", tag = "20")]
+    pub waveform: Vec<u8>,
 }
 
 impl PendingUpload {
@@ -1920,6 +1935,19 @@ impl fmt::Debug for Farewell {
     }
 }
 
+/// Compact local call summary stored inside encrypted Vault history (`HistoryEntry.call_log`).
+#[derive(Clone, PartialEq, Eq, Hash, prost::Message)]
+pub struct CallLogEntry {
+    #[prost(bool, tag = "1")]
+    pub video: bool,
+    #[prost(bool, tag = "2")]
+    pub outgoing: bool,
+    #[prost(enumeration = "CallLogOutcome", tag = "3")]
+    pub outcome: i32,
+    #[prost(uint64, optional, tag = "4")]
+    pub duration_secs: Option<u64>,
+}
+
 /// A message sent or received.
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct HistoryEntry {
@@ -1963,6 +1991,9 @@ pub struct HistoryEntry {
     /// misclassifying authoritative unnamed zero-byte attachments.
     #[prost(bool, tag = "12")]
     pub synthetic_attachment_placeholder: bool,
+    /// Compact local call summary when this history entry records a call event.
+    #[prost(message, optional, tag = "13")]
+    pub call_log: Option<CallLogEntry>,
 }
 
 impl HistoryEntry {
@@ -4223,6 +4254,133 @@ mod tests {
         );
         assert_eq!(next_gen, 9);
     }
+
+    #[test]
+    fn vault_v4_phase2a_fields_backward_compatible_and_round_trip() {
+        use crate::content::AttachmentPointer;
+        use crate::state::CallLogOutcome;
+
+        // Legacy AppState without tag 28 (`relay_only`) decodes with `relay_only == false`.
+        let legacy_state = AppState {
+            name: "Alice".into(),
+            server: "https://chat.example".into(),
+            ..AppState::default()
+        };
+        let legacy_bytes = legacy_state.encode_to_vec();
+        let decoded_legacy_state = AppState::decode(legacy_bytes.as_slice()).unwrap();
+        assert!(!decoded_legacy_state.relay_only);
+
+        // New `relay_only: true` round-trips cleanly.
+        let mut state_with_relay = legacy_state;
+        state_with_relay.relay_only = true;
+        let round_tripped_state =
+            AppState::decode(state_with_relay.encode_to_vec().as_slice()).unwrap();
+        assert!(round_tripped_state.relay_only);
+
+        // Legacy HistoryEntry without tag 13 (`call_log`) decodes with `call_log == None`.
+        let legacy_entry = HistoryEntry {
+            outgoing: true,
+            at: 1_700_000_000_000,
+            place: 3,
+            content: Some(Content {
+                clock: 3,
+                events: None,
+                kind: Some(Kind::Text("hello".into())),
+                call_signal: None,
+            }),
+            ..HistoryEntry::default()
+        };
+        let decoded_legacy_entry =
+            HistoryEntry::decode(legacy_entry.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(decoded_legacy_entry.call_log, None);
+        assert_eq!(
+            decoded_legacy_entry
+                .content
+                .as_ref()
+                .and_then(|c| c.kind.as_ref()),
+            Some(&Kind::Text("hello".into()))
+        );
+
+        // New CallLogEntry on HistoryEntry round-trips cleanly (with and without duration).
+        let call_entry = HistoryEntry {
+            outgoing: true,
+            at: 1_700_000_001_000,
+            place: 0,
+            call_log: Some(CallLogEntry {
+                video: true,
+                outgoing: true,
+                outcome: CallLogOutcome::Completed.into(),
+                duration_secs: Some(252),
+            }),
+            ..HistoryEntry::default()
+        };
+        let decoded_call_entry =
+            HistoryEntry::decode(call_entry.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(decoded_call_entry.call_log, call_entry.call_log);
+
+        // Legacy PendingUpload without tags 18/19/20 decodes voice fields to defaults.
+        let legacy_upload = PendingUpload {
+            attempt_id: vec![0xAA; 16],
+            token: vec![0xCC; 16],
+            key: vec![0x11; 32],
+            name: "photo.jpg".into(),
+            mime: "image/jpeg".into(),
+            size: 1024,
+            uploaded: 0,
+            encrypted: 0,
+            prefix_hash: Vec::new(),
+            history_index: 2,
+            expires: 0,
+            phase: UPLOAD_PHASE_UPLOADING,
+            sealed_chunk_hash: Vec::new(),
+            relay_id: vec![0xBB; 16],
+            conversation_gen: 1,
+            voice_note: false,
+            duration_ms: 0,
+            waveform: Vec::new(),
+        };
+        let decoded_legacy_upload =
+            PendingUpload::decode(legacy_upload.encode_to_vec().as_slice()).unwrap();
+        assert!(!decoded_legacy_upload.voice_note);
+        assert_eq!(decoded_legacy_upload.duration_ms, 0);
+        assert!(decoded_legacy_upload.waveform.is_empty());
+
+        // PendingUpload with voice-note metadata round-trips cleanly.
+        let mut voice_upload = legacy_upload;
+        voice_upload.name = "voice-1.ogg".into();
+        voice_upload.mime = "audio/ogg".into();
+        voice_upload.voice_note = true;
+        voice_upload.duration_ms = 14_200;
+        voice_upload.waveform = vec![8, 64, 192, 32];
+        let decoded_voice_upload =
+            PendingUpload::decode(voice_upload.encode_to_vec().as_slice()).unwrap();
+        assert!(decoded_voice_upload.voice_note);
+        assert_eq!(decoded_voice_upload.duration_ms, 14_200);
+        assert_eq!(decoded_voice_upload.waveform, vec![8, 64, 192, 32]);
+
+        // `wipe_kind` zeroizes sensitive attachment & voice metadata fields.
+        let mut kind = Kind::Attachment(AttachmentPointer {
+            id: vec![0xAA; 16],
+            key: vec![0x11; 32],
+            size: 4096,
+            name: "voice-1.ogg".into(),
+            mime: "audio/ogg".into(),
+            expires: 0,
+            voice_note: true,
+            duration_ms: 14_200,
+            waveform: vec![10, 20, 30],
+        });
+        wipe_kind(&mut kind);
+        match kind {
+            Kind::Attachment(ptr) => {
+                assert!(!ptr.voice_note);
+                assert_eq!(ptr.duration_ms, 0);
+                assert!(ptr.waveform.is_empty());
+                assert!(ptr.key.is_empty());
+            }
+            _ => panic!("expected attachment kind"),
+        }
+    }
 }
 
 #[cfg(all(test, target_arch = "wasm32"))]
@@ -4474,6 +4632,9 @@ mod wasm_tests {
             phase: UPLOAD_PHASE_UPLOADING,
             sealed_chunk_hash: vec![],
             conversation_gen: 1,
+            voice_note: false,
+            duration_ms: 0,
+            waveform: Vec::new(),
         };
         vault
             .save_upload(&peer, &upload)

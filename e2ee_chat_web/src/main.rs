@@ -17,6 +17,7 @@ mod state;
 mod transport;
 mod util;
 mod vault;
+mod voice;
 mod workers;
 
 #[cfg(all(test, target_arch = "wasm32"))]

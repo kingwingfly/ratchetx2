@@ -1,0 +1,2846 @@
+//! Engine integration for 1:1 Pure-PQC WebRTC calls: ephemeral `mailbox.v3` signaling,
+//! stateless `POST /ice` fetch with relay-only privacy enforcement, incoming/outgoing call
+//! lifecycle, mid-call `ML-KEM-1024` rekeying, device switching, stats polling, and encrypted
+//! Vault call-log notes.
+
+use std::rc::Rc;
+
+use leptos::prelude::*;
+use leptos::task::spawn_local;
+use pq_identity::AccountId;
+use session::{
+    ErrorKind,
+    call::{CallInitiator, CallResponder, CallRole},
+    protocol::mailbox_v3::LocalMailboxV3,
+};
+use zeroize::Zeroizing;
+
+use super::{Engine, ProtocolRpcScope, VaultStore, origin, same_server};
+use crate::{
+    call::{
+        bridge::{
+            self, CallBridge, CallBridgeCallbacks, ConnectionState, IceConnectionState,
+            MediaDeviceInfo,
+        },
+        manager::{
+            ActiveCallState, CALL_DISCONNECT_GRACE_MS, CALL_ICE_BATCH_DEBOUNCE_MS,
+            CALL_REKEY_INTERVAL_MS, CALL_RING_TIMEOUT_MS, CALL_STATS_INTERVAL_MS, GlareResolution,
+            IceBatcher, IceConfig, IncomingCallState, MAX_BUFFERED_REMOTE_ICE, call_id_hex,
+            end_reason_to_outcome, enforce_relay_policy, is_offer_stale, parse_ice_response_json,
+            resolve_call_glare,
+        },
+    },
+    content::{
+        CALL_ID_LENGTH, CallAnswer, CallEndReason, CallHangup, CallIce, CallIceCandidate,
+        CallMediaState, CallOffer, CallPayload, CallReject, CallRekeyAnswer, CallRekeyOffer,
+        CallRenegotiate, CallRinging, CallSignal,
+    },
+    state::{CallLogOutcome, CallPhase, Delivery},
+    transport::{self, Fetch},
+    util::{Timeout, describe, monotonic_now_ms, now, sleep},
+    vault::{CallLogEntry, HistoryEntry},
+};
+
+impl<V: VaultStore> Engine<V> {
+    /// Whether an outgoing, incoming (ringing), connecting, connected, or reconnecting call is
+    /// currently in progress. Used by `Engine::present()` to keep `/notifications` WS alive and
+    /// by the composer to lock out simultaneous voice-message recording.
+    pub fn has_active_or_ringing_call(&self) -> bool {
+        self.call.has_active_or_ringing()
+    }
+
+    /// Persist the user's IP-privacy relay-only call preference (`iceTransportPolicy: "relay"`)
+    /// into Vault v4 and update `ui.relay_only`.
+    #[allow(dead_code)] // Consumed by Phase 2b call settings UI.
+    pub async fn set_relay_only(&self, relay_only: bool) -> Result<(), String> {
+        let vgen = self.vault_gen();
+        let mut guard = self.lock_inner().await;
+        if !self.is_live(vgen) {
+            return Err("locked".into());
+        }
+        let inner = guard.as_mut().ok_or("locked")?;
+        let prev = inner.state.relay_only;
+        inner.state.relay_only = relay_only;
+        if let Err(e) = inner.save(&[]).await {
+            inner.state.relay_only = prev;
+            return Err(describe(&e));
+        }
+        if !self.is_live(vgen) {
+            return Err("locked".into());
+        }
+        self.ui.relay_only.set(relay_only);
+        Ok(())
+    }
+
+    /// Fetch ephemeral STUN/TURN server configuration from stateless `POST <server>/ice`,
+    /// strictly enforcing `relay_only` fail-closed so IP addresses are never leaked.
+    pub(super) async fn fetch_ice_config(
+        &self,
+        server: &str,
+        relay_only: bool,
+    ) -> Result<IceConfig, String> {
+        let vgen = self.vault_gen();
+        let res = transport::call(server, "POST", "/ice", None).await;
+        if !self.is_live(vgen) {
+            return Err("locked".into());
+        }
+        match res {
+            Ok((200, body)) => {
+                let cfg = parse_ice_response_json(&body)?;
+                enforce_relay_policy(relay_only, &cfg)?;
+                Ok(cfg)
+            }
+            Ok((401, _)) => {
+                if same_server(server, &origin()) {
+                    self.ask_sign_in();
+                }
+                Err("Sign in to the server to place or answer calls.".to_string())
+            }
+            Ok((429, _)) => {
+                Err("Too many call requests. Please wait a moment and try again.".to_string())
+            }
+            Ok((403..=405, _)) => {
+                let empty = IceConfig::empty();
+                enforce_relay_policy(relay_only, &empty)?;
+                Ok(empty)
+            }
+            Ok((status, _)) => {
+                if relay_only {
+                    Err(format!(
+                        "Could not obtain a TURN relay from the server (HTTP {status}). \
+                         Call cancelled to protect your IP address."
+                    ))
+                } else {
+                    self.ui.log(format!(
+                        "POST /ice returned HTTP {status}; continuing without TURN"
+                    ));
+                    Ok(IceConfig::empty())
+                }
+            }
+            Err(err) => {
+                if relay_only {
+                    Err(format!(
+                        "Could not reach /ice to verify TURN relay ({err}). \
+                         Call cancelled to protect your IP address."
+                    ))
+                } else {
+                    self.ui
+                        .log(format!("POST /ice failed ({err}); continuing without TURN"));
+                    Ok(IceConfig::empty())
+                }
+            }
+        }
+    }
+
+    /// Transmit an ephemeral [`CallSignal`] to `peer` over `mailbox.v3` (`PushV3`) sealed under
+    /// `peer`'s Pure-PQC double-ratchet session without creating any `HistoryEntry` or bumping
+    /// unread counts or Lamport clocks.
+    pub async fn push_call_signal(
+        &self,
+        peer: AccountId,
+        signal: CallSignal,
+    ) -> Result<(), String> {
+        signal.validate().map_err(|e| describe(&e))?;
+        let vgen = self.vault_gen();
+        if !self.is_live(vgen) {
+            return Err("locked".into());
+        }
+
+        // Lock DAG: Rank 1 (`peer_flush_lock`) -> Rank 5 (`Engine::inner`), drop `Engine::inner`
+        // BEFORE awaiting `PushV3`.
+        let peer_lock = self.queue.peer_flush_lock(&peer);
+        let _peer_guard = peer_lock.lock().await;
+        if !self.is_live(vgen) {
+            return Err("locked".into());
+        }
+
+        let (server, signs_in_here, push_req) = {
+            let mut guard = self.lock_inner().await;
+            if !self.is_live(vgen) {
+                return Err("locked".into());
+            }
+            let inner = guard.as_mut().ok_or("locked")?;
+            let (server, push_req) = inner
+                .with_contact_tx(&peer, async |inner| {
+                    let server = inner.server.clone();
+                    let contact = inner
+                        .contact(&peer)
+                        .ok_or_else(|| "no such chat".to_string())?;
+                    if contact.state.request {
+                        return Err("Accept the chat request before calling.".to_string());
+                    }
+                    if contact.state.provisional {
+                        return Err("Chat is still starting; please wait.".to_string());
+                    }
+                    if contact.session.needs_new_session() {
+                        return Err("No active encrypted session with this contact.".to_string());
+                    }
+                    if contact.session.has_pending_active_grant() {
+                        return Err(
+                            "Waiting for session write-token registration; try again in a moment."
+                                .to_string(),
+                        );
+                    }
+                    let plaintext = Zeroizing::new(signal.to_content_bytes());
+                    let sealed = contact
+                        .session
+                        .encrypt(&plaintext)
+                        .map_err(|e| describe(&e))?;
+                    let push_req = sealed.push_v3_request(&peer);
+                    inner.save(&[]).await.map_err(|e| describe(&e))?;
+                    Ok((server, push_req))
+                })
+                .await?;
+            let signs_in_here = same_server(&server, &origin());
+            (server, signs_in_here, push_req)
+        };
+
+        let res: session::Result<_> = Fetch::client_without_refused_hook(&server)
+            .push_v3(push_req)
+            .await
+            .map_err(session::Error::from);
+        if !self.is_live(vgen) {
+            return Err("locked".into());
+        }
+        match res {
+            Ok(_) => {
+                if signs_in_here {
+                    self.on_origin_auth_proven_async(vgen).await;
+                }
+                self.clear_approval_backoff(&peer);
+                Ok(())
+            }
+            Err(e) if e.kind() == ErrorKind::SignInRequired => {
+                if signs_in_here {
+                    self.ask_sign_in();
+                }
+                Err("Sign in to the server to place or answer calls.".to_string())
+            }
+            Err(e) => {
+                self.check_protocol_error(ProtocolRpcScope::CoreV3, &e);
+                Err(describe(&e))
+            }
+        }
+    }
+
+    /// Start an outgoing 1:1 Pure-PQC E2EE voice or video call with `peer`.
+    #[allow(dead_code)] // Consumed by Phase 2b call UI.
+    pub async fn start_call(&self, peer: AccountId, video: bool) -> Result<(), String> {
+        let vgen = self.vault_gen();
+        if !self.is_live(vgen) {
+            return Err("locked".into());
+        }
+        let caps = bridge::check_capabilities();
+        if !caps.supported {
+            return Err(caps.reason.unwrap_or_else(|| {
+                "This browser does not support end-to-end encrypted calls.".to_string()
+            }));
+        }
+        if self.has_active_or_ringing_call() {
+            return Err("Another call is already in progress.".to_string());
+        }
+
+        // Enforce mutual exclusion with voice recording and inline voice playback.
+        crate::voice::cancel_active();
+        let _ = self.ui.active_voice_id.try_set(None);
+
+        let (ctx, call_id, peer_label, server, relay_only) = {
+            let guard = self.lock_inner().await;
+            if !self.is_live(vgen) {
+                return Err("locked".into());
+            }
+            let inner = guard.as_ref().ok_or("locked")?;
+            let contact = inner
+                .contacts
+                .iter()
+                .find(|c| c.peer == peer)
+                .ok_or_else(|| "no such chat".to_string())?;
+            let view = contact.view_with(false, 0);
+            if contact.state.request {
+                return Err("Accept this chat request before starting a call.".to_string());
+            }
+            if contact.state.provisional {
+                return Err("Chat is still starting; please wait.".to_string());
+            }
+            if contact.session.needs_new_session() {
+                return Err(
+                    "Send a message first to establish an encrypted session before calling."
+                        .to_string(),
+                );
+            }
+            if view.has_critical_alert() {
+                return Err(
+                    "Calls are disabled while a critical security alert is active for this chat."
+                        .to_string(),
+                );
+            }
+            if contact.session.has_pending_active_grant() {
+                return Err(
+                    "Chat session is still finalizing with the relay; please retry in a moment."
+                        .to_string(),
+                );
+            }
+            let call_id = session::call::generate_call_id().map_err(|e| describe(&e))?;
+            let ctx = contact
+                .session
+                .call_context(call_id, true)
+                .map_err(|e| describe(&e))?;
+            (
+                ctx,
+                call_id,
+                view.label(),
+                inner.server.clone(),
+                inner.state.relay_only,
+            )
+        };
+
+        let seq = {
+            let mut state = self.call.inner.borrow_mut();
+            if state.active.is_some() || state.incoming.is_some() {
+                return Err("Another call is already in progress.".to_string());
+            }
+            let seq = state.alloc_seq();
+            state.active = Some(ActiveCallState {
+                seq,
+                call_id,
+                call_id_hex: call_id_hex(&call_id),
+                peer,
+                peer_label,
+                role: CallRole::Initiator,
+                outgoing: true,
+                video,
+                phase: CallPhase::Calling,
+                bridge: None,
+                initiator: None,
+                key_session: None,
+                control_open: false,
+                rekey_in_flight: false,
+                started_at_ms: None,
+                connected_monotonic_ms: None,
+                elapsed_secs: 0,
+                sas_digits: None,
+                epoch: 0,
+                audio_muted: false,
+                video_enabled: video,
+                screen_sharing: false,
+                remote_audio_muted: false,
+                remote_video_enabled: false,
+                remote_screen_sharing: false,
+                local_speaking: false,
+                remote_speaking: false,
+                has_remote_video: false,
+                relay_used: false,
+                candidate_pair_type: String::new(),
+                rtt_ms: None,
+                e2ee_encrypted_frames: 0,
+                e2ee_decrypted_frames: 0,
+                e2ee_dropped_frames: 0,
+                minimized: false,
+                screen_share_supported: caps.screen_share_supported,
+                devices: Vec::new(),
+                selected_audio_in: None,
+                selected_video_in: None,
+                selected_audio_out: None,
+                local_video_element_id: None,
+                remote_video_element_id: None,
+                remote_audio_element_id: None,
+                error: None,
+                ice_batcher: IceBatcher::default(),
+                ice_flush_timer: None,
+                ring_timeout: None,
+                disconnect_timeout: None,
+                pending_remote_ice: Vec::new(),
+                offer_sent: false,
+            });
+            seq
+        };
+        self.call.sync_active_ui(&self.ui);
+
+        let setup_res: Result<(), String> = async {
+            let ice = self.fetch_ice_config(&server, relay_only).await?;
+            if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
+                return Ok(());
+            }
+
+            let (initiator, ek, caller_nonce) =
+                CallInitiator::start(ctx).map_err(|e| describe(&e))?;
+            let callbacks = self.build_bridge_callbacks(vgen, seq);
+            let bridge = Rc::new(CallBridge::new(
+                &ice.ice_servers_json,
+                relay_only,
+                callbacks,
+            )?);
+
+            let (attached_local, attached_remote_v, attached_remote_a) = {
+                let mut state = self.call.inner.borrow_mut();
+                let Some(active) = state.active.as_mut().filter(|a| a.seq == seq) else {
+                    drop(state);
+                    bridge.dispose();
+                    return Ok(());
+                };
+                active.bridge = Some(Rc::clone(&bridge));
+                active.initiator = Some(initiator);
+                (
+                    active.local_video_element_id.clone(),
+                    active.remote_video_element_id.clone(),
+                    active.remote_audio_element_id.clone(),
+                )
+            };
+            if let Some(ref id) = attached_local {
+                let _ = bridge.attach_local_video(id);
+            }
+            if attached_remote_v.is_some() || attached_remote_a.is_some() {
+                let _ = bridge.attach_remote_media(
+                    attached_remote_v.as_deref(),
+                    attached_remote_a.as_deref(),
+                );
+            }
+
+            bridge.start_local_media(true, video, None, None).await?;
+            if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
+                bridge.dispose();
+                return Ok(());
+            }
+            if let Ok(devices) = bridge::enumerate_devices().await
+                && self.is_live(vgen)
+                && self.call.is_active_seq(seq)
+            {
+                if let Some(active) = self.call.inner.borrow_mut().active.as_mut()
+                    && active.seq == seq
+                {
+                    active.devices = devices;
+                }
+                self.call.sync_active_ui(&self.ui);
+            }
+
+            let sdp = bridge.create_offer(false).await?;
+            if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
+                bridge.dispose();
+                return Ok(());
+            }
+
+            let offer_signal = CallSignal {
+                call_id: call_id.to_vec(),
+                sent_at_ms: now(),
+                payload: Some(CallPayload::Offer(CallOffer {
+                    video,
+                    sdp,
+                    kem_encapsulation_key: ek.to_vec(),
+                    nonce: caller_nonce.to_vec(),
+                })),
+            };
+            self.push_call_signal(peer, offer_signal).await?;
+            if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
+                bridge.dispose();
+                return Ok(());
+            }
+
+            // Mark offer sent, arm 45s outgoing ring timeout, start ringback, and flush any
+            // trickle ICE candidates gathered during `setLocalDescription`.
+            let timeout = self.make_outgoing_ring_timeout(vgen, seq);
+            let initial_ice = {
+                let mut state = self.call.inner.borrow_mut();
+                let Some(active) = state.active.as_mut().filter(|a| a.seq == seq) else {
+                    return Ok(());
+                };
+                active.offer_sent = true;
+                active.ring_timeout = Some(timeout);
+                active.ice_batcher.drain_ready()
+            };
+            bridge::play_outgoing_ringback();
+            self.spawn_ice_batches(vgen, seq, peer, call_id, initial_ice);
+            self.call.sync_active_ui(&self.ui);
+            Ok(())
+        }
+        .await;
+
+        if let Err(err) = setup_res {
+            let torn = self.call.take_active(Some(seq), &self.ui);
+            if let Some(torn) = torn
+                && torn.offer_sent
+            {
+                let _ = self
+                    .record_call_log(
+                        torn.peer,
+                        CallLogEntry {
+                            video: torn.video,
+                            outgoing: true,
+                            outcome: CallLogOutcome::Failed.into(),
+                            duration_secs: None,
+                        },
+                    )
+                    .await;
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Accept the currently ringing incoming call with audio only (`with_video == false`) or
+    /// audio + camera (`with_video == true`).
+    #[allow(dead_code)] // Consumed by Phase 2b call UI.
+    pub async fn accept_call(&self, with_video: bool) -> Result<(), String> {
+        let incoming = {
+            let mut state = self.call.inner.borrow_mut();
+            state.incoming.take()
+        };
+        bridge::stop_all_ringtones();
+        self.call.sync_incoming_ui(&self.ui);
+        let Some(incoming) = incoming else {
+            return Err("No incoming call to accept.".to_string());
+        };
+        self.accept_incoming_state(incoming, with_video).await
+    }
+
+    async fn accept_incoming_state(
+        &self,
+        mut incoming: IncomingCallState,
+        with_video: bool,
+    ) -> Result<(), String> {
+        incoming.ring_timeout = None;
+        let vgen = self.vault_gen();
+        if !self.is_live(vgen) {
+            return Err("locked".into());
+        }
+        let caps = bridge::check_capabilities();
+        if !caps.supported {
+            let _ = self
+                .send_reject_signal(incoming.peer, incoming.call_id, CallEndReason::Unsupported)
+                .await;
+            return Err(caps.reason.unwrap_or_else(|| {
+                "This browser does not support end-to-end encrypted calls.".to_string()
+            }));
+        }
+
+        // Enforce mutual exclusion with voice recording and inline voice playback.
+        crate::voice::cancel_active();
+        let _ = self.ui.active_voice_id.try_set(None);
+
+        let peer = incoming.peer;
+        let call_id = incoming.call_id;
+        let offer_video = incoming.offer.video;
+        // SDP answers cannot add a new `m=video` section to an audio-only offer; the callee can
+        // enable video right after connecting via `toggle_call_video()` (which renegotiates).
+        let with_video = with_video && offer_video;
+
+        let (ctx, peer_label, server, relay_only) = {
+            let guard = self.lock_inner().await;
+            if !self.is_live(vgen) {
+                return Err("locked".into());
+            }
+            let inner = guard.as_ref().ok_or("locked")?;
+            let contact = inner
+                .contacts
+                .iter()
+                .find(|c| c.peer == peer)
+                .ok_or_else(|| "no such chat".to_string())?;
+            let view = contact.view_with(false, 0);
+            if contact.state.request || contact.state.provisional {
+                return Err("Chat is not accepted.".to_string());
+            }
+            if contact.session.needs_new_session() {
+                return Err("No active encrypted session with this contact.".to_string());
+            }
+            if view.has_critical_alert() {
+                return Err(
+                    "Calls are disabled while a critical security alert is active for this chat."
+                        .to_string(),
+                );
+            }
+            let ctx = contact
+                .session
+                .call_context(call_id, false)
+                .map_err(|e| describe(&e))?;
+            (
+                ctx,
+                view.label(),
+                inner.server.clone(),
+                inner.state.relay_only,
+            )
+        };
+
+        let seq = {
+            let mut state = self.call.inner.borrow_mut();
+            if state.active.is_some() {
+                return Err("Another call is already in progress.".to_string());
+            }
+            let seq = state.alloc_seq();
+            state.active = Some(ActiveCallState {
+                seq,
+                call_id,
+                call_id_hex: call_id_hex(&call_id),
+                peer,
+                peer_label,
+                role: CallRole::Responder,
+                outgoing: false,
+                video: with_video || offer_video,
+                phase: CallPhase::Connecting,
+                bridge: None,
+                initiator: None,
+                key_session: None,
+                control_open: false,
+                rekey_in_flight: false,
+                started_at_ms: None,
+                connected_monotonic_ms: None,
+                elapsed_secs: 0,
+                sas_digits: None,
+                epoch: 0,
+                audio_muted: false,
+                video_enabled: with_video,
+                screen_sharing: false,
+                remote_audio_muted: false,
+                remote_video_enabled: offer_video,
+                remote_screen_sharing: false,
+                local_speaking: false,
+                remote_speaking: false,
+                has_remote_video: false,
+                relay_used: false,
+                candidate_pair_type: String::new(),
+                rtt_ms: None,
+                e2ee_encrypted_frames: 0,
+                e2ee_decrypted_frames: 0,
+                e2ee_dropped_frames: 0,
+                minimized: false,
+                screen_share_supported: caps.screen_share_supported,
+                devices: Vec::new(),
+                selected_audio_in: None,
+                selected_video_in: None,
+                selected_audio_out: None,
+                local_video_element_id: None,
+                remote_video_element_id: None,
+                remote_audio_element_id: None,
+                error: None,
+                ice_batcher: IceBatcher::default(),
+                ice_flush_timer: None,
+                ring_timeout: None,
+                disconnect_timeout: None,
+                pending_remote_ice: std::mem::take(&mut incoming.pending_ice),
+                offer_sent: false,
+            });
+            seq
+        };
+        self.call.sync_active_ui(&self.ui);
+
+        let setup_res: Result<(), String> = async {
+            let ice = self.fetch_ice_config(&server, relay_only).await?;
+            if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
+                return Ok(());
+            }
+
+            let (kem_ct, callee_nonce, key_session) = CallResponder::accept(
+                ctx,
+                &incoming.offer.kem_encapsulation_key,
+                &incoming.offer.nonce,
+            )
+            .map_err(|e| describe(&e))?;
+            let epoch0 = key_session.media_keys();
+            let sas_digits = key_session.sas_digits();
+
+            let callbacks = self.build_bridge_callbacks(vgen, seq);
+            let bridge = Rc::new(CallBridge::new(
+                &ice.ice_servers_json,
+                relay_only,
+                callbacks,
+            )?);
+
+            // Install epoch-0 PQC media keys BEFORE creating SDP answer or starting media.
+            bridge
+                .install_keys(
+                    epoch0.epoch,
+                    &epoch0.send_key,
+                    &epoch0.send_iv,
+                    &epoch0.recv_key,
+                    &epoch0.recv_iv,
+                )
+                .await?;
+            if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
+                bridge.dispose();
+                return Ok(());
+            }
+
+            let (attached_local, attached_remote_v, attached_remote_a) = {
+                let mut state = self.call.inner.borrow_mut();
+                let Some(active) = state.active.as_mut().filter(|a| a.seq == seq) else {
+                    drop(state);
+                    bridge.dispose();
+                    return Ok(());
+                };
+                active.bridge = Some(Rc::clone(&bridge));
+                active.key_session = Some(key_session);
+                active.sas_digits = Some(sas_digits);
+                active.epoch = 0;
+                (
+                    active.local_video_element_id.clone(),
+                    active.remote_video_element_id.clone(),
+                    active.remote_audio_element_id.clone(),
+                )
+            };
+            self.call.sync_active_ui(&self.ui);
+            if let Some(ref id) = attached_local {
+                let _ = bridge.attach_local_video(id);
+            }
+            if attached_remote_v.is_some() || attached_remote_a.is_some() {
+                let _ = bridge.attach_remote_media(
+                    attached_remote_v.as_deref(),
+                    attached_remote_a.as_deref(),
+                );
+            }
+
+            bridge
+                .start_local_media(true, with_video, None, None)
+                .await?;
+            if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
+                bridge.dispose();
+                return Ok(());
+            }
+            if let Ok(devices) = bridge::enumerate_devices().await
+                && self.is_live(vgen)
+                && self.call.is_active_seq(seq)
+            {
+                if let Some(active) = self.call.inner.borrow_mut().active.as_mut()
+                    && active.seq == seq
+                {
+                    active.devices = devices;
+                }
+                self.call.sync_active_ui(&self.ui);
+            }
+
+            let answer_sdp = bridge
+                .handle_offer_and_create_answer(&incoming.offer.sdp)
+                .await?;
+            if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
+                bridge.dispose();
+                return Ok(());
+            }
+
+            let answer_signal = CallSignal {
+                call_id: call_id.to_vec(),
+                sent_at_ms: now(),
+                payload: Some(CallPayload::Answer(CallAnswer {
+                    video: with_video,
+                    sdp: answer_sdp,
+                    kem_ciphertext: kem_ct.to_vec(),
+                    nonce: callee_nonce.to_vec(),
+                })),
+            };
+            self.push_call_signal(peer, answer_signal).await?;
+            if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
+                bridge.dispose();
+                return Ok(());
+            }
+
+            let (buffered_remote_ice, gathered_local_ice) = {
+                let mut state = self.call.inner.borrow_mut();
+                let Some(active) = state.active.as_mut().filter(|a| a.seq == seq) else {
+                    return Ok(());
+                };
+                active.offer_sent = true;
+                (
+                    std::mem::take(&mut active.pending_remote_ice),
+                    active.ice_batcher.drain_ready(),
+                )
+            };
+            for cand in buffered_remote_ice {
+                let mid = (!cand.sdp_mid.is_empty()).then_some(cand.sdp_mid.as_str());
+                let _ = bridge
+                    .add_ice_candidate(&cand.candidate, mid, cand.sdp_mline_index)
+                    .await;
+            }
+            self.spawn_ice_batches(vgen, seq, peer, call_id, gathered_local_ice);
+            Ok(())
+        }
+        .await;
+
+        if let Err(err) = setup_res {
+            let torn = self.call.take_active(Some(seq), &self.ui);
+            let _ = self
+                .send_reject_signal(peer, call_id, CallEndReason::Failed)
+                .await;
+            if let Some(torn) = torn {
+                self.record_call_log(
+                    torn.peer,
+                    CallLogEntry {
+                        video: torn.video,
+                        outgoing: false,
+                        outcome: CallLogOutcome::Failed.into(),
+                        duration_secs: None,
+                    },
+                )
+                .await;
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Decline the currently ringing incoming call.
+    #[allow(dead_code)] // Consumed by Phase 2b call UI.
+    pub async fn decline_call(&self) -> Result<(), String> {
+        let incoming = {
+            let mut state = self.call.inner.borrow_mut();
+            state.incoming.take()
+        };
+        bridge::stop_all_ringtones();
+        self.call.sync_incoming_ui(&self.ui);
+        let Some(mut incoming) = incoming else {
+            return Ok(());
+        };
+        incoming.ring_timeout = None;
+        let _ = self
+            .send_reject_signal(incoming.peer, incoming.call_id, CallEndReason::Declined)
+            .await;
+        self.record_call_log(
+            incoming.peer,
+            CallLogEntry {
+                video: incoming.offer.video,
+                outgoing: false,
+                outcome: CallLogOutcome::Declined.into(),
+                duration_secs: None,
+            },
+        )
+        .await;
+        Ok(())
+    }
+
+    /// End the currently active call (or decline if only an incoming call is ringing).
+    #[allow(dead_code)] // Consumed by Phase 2b call UI.
+    pub async fn hangup_call(&self) -> Result<(), String> {
+        let has_active = self.call.inner.borrow().active.is_some();
+        if !has_active {
+            if self.call.inner.borrow().incoming.is_some() {
+                return self.decline_call().await;
+            }
+            return Ok(());
+        }
+
+        // Send hangup BEFORE tearing down the bridge so an open E2EE DataChannel can deliver it
+        // instantaneously (falling back to `mailbox.v3` if DC is not open).
+        let target = {
+            let state = self.call.inner.borrow();
+            state.active.as_ref().map(|a| (a.seq, a.peer, a.call_id))
+        };
+        if let Some((seq, peer, call_id)) = target {
+            let hangup = CallSignal {
+                call_id: call_id.to_vec(),
+                sent_at_ms: now(),
+                payload: Some(CallPayload::Hangup(CallHangup {
+                    reason: CallEndReason::Normal.into(),
+                })),
+            };
+            let _ = self.send_in_call_signal(peer, hangup).await;
+            if let Some(torn) = self.call.take_active(Some(seq), &self.ui) {
+                let outcome = if torn.was_connected {
+                    CallLogOutcome::Completed
+                } else {
+                    CallLogOutcome::Missed
+                };
+                self.record_call_log(
+                    torn.peer,
+                    CallLogEntry {
+                        video: torn.video,
+                        outgoing: torn.outgoing,
+                        outcome: outcome.into(),
+                        duration_secs: torn.duration_secs,
+                    },
+                )
+                .await;
+            }
+        }
+        Ok(())
+    }
+
+    /// Toggle local microphone mute during an active call, returning the new `audio_muted` state.
+    #[allow(dead_code)] // Consumed by Phase 2b call UI.
+    pub fn toggle_call_mute(&self) -> Result<bool, String> {
+        let (bridge, new_muted, peer, call_id, video_enabled, screen_sharing) = {
+            let mut state = self.call.inner.borrow_mut();
+            let active = state
+                .active
+                .as_mut()
+                .ok_or_else(|| "No active call.".to_string())?;
+            let bridge = active
+                .bridge
+                .clone()
+                .ok_or_else(|| "Call media is still initializing.".to_string())?;
+            let next = !active.audio_muted;
+            (
+                bridge,
+                next,
+                active.peer,
+                active.call_id,
+                active.video_enabled,
+                active.screen_sharing,
+            )
+        };
+        bridge.set_audio_muted(new_muted)?;
+        {
+            let mut state = self.call.inner.borrow_mut();
+            if let Some(active) = state.active.as_mut() {
+                active.audio_muted = new_muted;
+            }
+        }
+        self.call.sync_active_ui(&self.ui);
+        self.spawn_media_state_signal(peer, call_id, new_muted, video_enabled, screen_sharing);
+        Ok(new_muted)
+    }
+
+    /// Toggle local camera video during an active call, renegotiating SDP via `CallRenegotiate`
+    /// if adding a video track to an audio-only call. Returns the new `video_enabled` state.
+    #[allow(dead_code)] // Consumed by Phase 2b call UI.
+    pub async fn toggle_call_video(&self) -> Result<bool, String> {
+        let vgen = self.vault_gen();
+        let (seq, bridge, want, peer, call_id, audio_muted, screen_sharing) = {
+            let state = self.call.inner.borrow();
+            let active = state
+                .active
+                .as_ref()
+                .ok_or_else(|| "No active call.".to_string())?;
+            let bridge = active
+                .bridge
+                .clone()
+                .ok_or_else(|| "Call media is still initializing.".to_string())?;
+            (
+                active.seq,
+                bridge,
+                !active.video_enabled,
+                active.peer,
+                active.call_id,
+                active.audio_muted,
+                active.screen_sharing,
+            )
+        };
+
+        let needs_reneg = bridge.set_video_enabled(want).await?;
+        if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
+            return Ok(want);
+        }
+        {
+            let mut state = self.call.inner.borrow_mut();
+            if let Some(active) = state.active.as_mut().filter(|a| a.seq == seq) {
+                active.video_enabled = want;
+                if want {
+                    active.video = true;
+                }
+            }
+        }
+        self.call.sync_active_ui(&self.ui);
+
+        if needs_reneg {
+            let sdp = bridge.create_offer(false).await?;
+            if self.is_live(vgen) && self.call.is_active_seq(seq) {
+                let signal = CallSignal {
+                    call_id: call_id.to_vec(),
+                    sent_at_ms: now(),
+                    payload: Some(CallPayload::Renegotiate(CallRenegotiate {
+                        sdp,
+                        is_answer: false,
+                        video: want,
+                        screen_sharing,
+                    })),
+                };
+                self.send_in_call_signal(peer, signal).await?;
+            }
+        } else {
+            let signal = CallSignal {
+                call_id: call_id.to_vec(),
+                sent_at_ms: now(),
+                payload: Some(CallPayload::MediaState(CallMediaState {
+                    audio_muted,
+                    video_enabled: want,
+                    screen_sharing,
+                })),
+            };
+            let _ = self.send_in_call_signal(peer, signal).await;
+        }
+        Ok(want)
+    }
+
+    /// Start or stop screen sharing during an active call, renegotiating SDP if needed. Returns
+    /// the new `screen_sharing` state.
+    #[allow(dead_code)] // Consumed by Phase 2b call UI.
+    pub async fn toggle_screen_share(&self) -> Result<bool, String> {
+        let vgen = self.vault_gen();
+        let (seq, bridge, currently_sharing, peer, call_id, audio_muted, video_enabled) = {
+            let state = self.call.inner.borrow();
+            let active = state
+                .active
+                .as_ref()
+                .ok_or_else(|| "No active call.".to_string())?;
+            let bridge = active
+                .bridge
+                .clone()
+                .ok_or_else(|| "Call media is still initializing.".to_string())?;
+            (
+                active.seq,
+                bridge,
+                active.screen_sharing,
+                active.peer,
+                active.call_id,
+                active.audio_muted,
+                active.video_enabled,
+            )
+        };
+
+        if currently_sharing {
+            bridge.stop_screen_share().await?;
+            if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
+                return Ok(false);
+            }
+            {
+                let mut state = self.call.inner.borrow_mut();
+                if let Some(active) = state.active.as_mut().filter(|a| a.seq == seq) {
+                    active.screen_sharing = false;
+                }
+            }
+            self.call.sync_active_ui(&self.ui);
+            let signal = CallSignal {
+                call_id: call_id.to_vec(),
+                sent_at_ms: now(),
+                payload: Some(CallPayload::MediaState(CallMediaState {
+                    audio_muted,
+                    video_enabled,
+                    screen_sharing: false,
+                })),
+            };
+            let _ = self.send_in_call_signal(peer, signal).await;
+            return Ok(false);
+        }
+
+        let needs_reneg = bridge.start_screen_share().await?;
+        if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
+            return Ok(true);
+        }
+        {
+            let mut state = self.call.inner.borrow_mut();
+            if let Some(active) = state.active.as_mut().filter(|a| a.seq == seq) {
+                active.screen_sharing = true;
+                active.video = true;
+            }
+        }
+        self.call.sync_active_ui(&self.ui);
+
+        if needs_reneg {
+            let sdp = bridge.create_offer(false).await?;
+            if self.is_live(vgen) && self.call.is_active_seq(seq) {
+                let signal = CallSignal {
+                    call_id: call_id.to_vec(),
+                    sent_at_ms: now(),
+                    payload: Some(CallPayload::Renegotiate(CallRenegotiate {
+                        sdp,
+                        is_answer: false,
+                        video: video_enabled,
+                        screen_sharing: true,
+                    })),
+                };
+                self.send_in_call_signal(peer, signal).await?;
+            }
+        } else {
+            let signal = CallSignal {
+                call_id: call_id.to_vec(),
+                sent_at_ms: now(),
+                payload: Some(CallPayload::MediaState(CallMediaState {
+                    audio_muted,
+                    video_enabled,
+                    screen_sharing: true,
+                })),
+            };
+            let _ = self.send_in_call_signal(peer, signal).await;
+        }
+        Ok(true)
+    }
+
+    /// Minimize or expand the active call view (allowing chat navigation during a call).
+    #[allow(dead_code)] // Consumed by Phase 2b call UI.
+    pub fn set_call_minimized(&self, minimized: bool) {
+        {
+            let mut state = self.call.inner.borrow_mut();
+            if let Some(active) = state.active.as_mut() {
+                active.minimized = minimized;
+            } else {
+                return;
+            }
+        }
+        self.call.sync_active_ui(&self.ui);
+    }
+
+    /// Enumerate available microphones, cameras, and speakers and update `ui.call.devices`.
+    #[allow(dead_code)] // Consumed by Phase 2b call UI.
+    pub async fn refresh_call_devices(&self) -> Result<Vec<MediaDeviceInfo>, String> {
+        let vgen = self.vault_gen();
+        let devices = bridge::enumerate_devices().await?;
+        if !self.is_live(vgen) {
+            return Err("locked".into());
+        }
+        let changed = {
+            let mut state = self.call.inner.borrow_mut();
+            if let Some(active) = state.active.as_mut() {
+                active.devices = devices.clone();
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.call.sync_active_ui(&self.ui);
+        }
+        Ok(devices)
+    }
+
+    /// Switch the active microphone during a call.
+    #[allow(dead_code)] // Consumed by Phase 2b call UI.
+    pub async fn switch_call_audio_input(&self, device_id: String) -> Result<(), String> {
+        let vgen = self.vault_gen();
+        let (seq, bridge) = self.active_seq_and_bridge()?;
+        bridge.switch_audio_device(&device_id).await?;
+        if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
+            return Ok(());
+        }
+        if let Some(active) = self.call.inner.borrow_mut().active.as_mut()
+            && active.seq == seq
+        {
+            active.selected_audio_in = Some(device_id);
+        }
+        self.call.sync_active_ui(&self.ui);
+        Ok(())
+    }
+
+    /// Switch the active camera during a call.
+    #[allow(dead_code)] // Consumed by Phase 2b call UI.
+    pub async fn switch_call_video_input(&self, device_id: String) -> Result<(), String> {
+        let vgen = self.vault_gen();
+        let (seq, bridge) = self.active_seq_and_bridge()?;
+        bridge.switch_video_device(&device_id).await?;
+        if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
+            return Ok(());
+        }
+        if let Some(active) = self.call.inner.borrow_mut().active.as_mut()
+            && active.seq == seq
+        {
+            active.selected_video_in = Some(device_id);
+        }
+        self.call.sync_active_ui(&self.ui);
+        Ok(())
+    }
+
+    /// Route remote call audio output to `device_id` on browsers supporting `setSinkId`.
+    #[allow(dead_code)] // Consumed by Phase 2b call UI.
+    pub async fn switch_call_audio_output(&self, device_id: String) -> Result<(), String> {
+        let vgen = self.vault_gen();
+        let (seq, bridge) = self.active_seq_and_bridge()?;
+        bridge.set_audio_output_device(&device_id).await?;
+        if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
+            return Ok(());
+        }
+        if let Some(active) = self.call.inner.borrow_mut().active.as_mut()
+            && active.seq == seq
+        {
+            active.selected_audio_out = Some(device_id);
+        }
+        self.call.sync_active_ui(&self.ui);
+        Ok(())
+    }
+
+    /// Bind the local video stream (camera or screen share) to `<video id=element_id>`.
+    /// Safe to call even while call setup is still awaiting `/ice`: the element ID is remembered
+    /// and bound automatically as soon as `CallBridge` initializes.
+    #[allow(dead_code)] // Consumed by Phase 2b call UI.
+    pub fn attach_call_local_video(&self, element_id: &str) -> Result<(), String> {
+        let bridge = {
+            let mut state = self.call.inner.borrow_mut();
+            let active = state
+                .active
+                .as_mut()
+                .ok_or_else(|| "No active call.".to_string())?;
+            active.local_video_element_id =
+                (!element_id.is_empty()).then(|| element_id.to_string());
+            active.bridge.clone()
+        };
+        if let Some(bridge) = bridge {
+            bridge.attach_local_video(element_id)?;
+        }
+        Ok(())
+    }
+
+    /// Bind remote call media streams to `<video>` and/or `<audio>` elements by DOM `id`.
+    /// Safe to call while call setup is still awaiting `/ice`.
+    #[allow(dead_code)] // Consumed by Phase 2b call UI.
+    pub fn attach_call_remote_media(
+        &self,
+        video_element_id: Option<&str>,
+        audio_element_id: Option<&str>,
+    ) -> Result<(), String> {
+        let bridge = {
+            let mut state = self.call.inner.borrow_mut();
+            let active = state
+                .active
+                .as_mut()
+                .ok_or_else(|| "No active call.".to_string())?;
+            active.remote_video_element_id = video_element_id
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            active.remote_audio_element_id = audio_element_id
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            active.bridge.clone()
+        };
+        if let Some(bridge) = bridge {
+            bridge.attach_remote_media(video_element_id, audio_element_id)?;
+        }
+        Ok(())
+    }
+
+    /// Trigger an immediate mid-call `ML-KEM-1024` rekey (`epoch -> epoch + 1`), sending
+    /// `CallRekeyOffer` over the encrypted control DataChannel (or `mailbox.v3` fallback).
+    /// Returns the target `next_epoch` once the rekey offer has been transmitted.
+    pub async fn rekey_call_now(&self) -> Result<u32, String> {
+        let vgen = self.vault_gen();
+        if !self.is_live(vgen) {
+            return Err("locked".into());
+        }
+        let (seq, peer, call_id, next_epoch, ek, offer_nonce) = {
+            let mut state = self.call.inner.borrow_mut();
+            let active = state
+                .active
+                .as_mut()
+                .ok_or_else(|| "No active call.".to_string())?;
+            if active.rekey_in_flight {
+                return Err("A mid-call key rotation is already in progress.".to_string());
+            }
+            let ks = active
+                .key_session
+                .as_mut()
+                .ok_or_else(|| "Call encryption keys are not established yet.".to_string())?;
+            let (next_epoch, ek, offer_nonce) = ks.start_rekey().map_err(|e| describe(&e))?;
+            active.rekey_in_flight = true;
+            (
+                active.seq,
+                active.peer,
+                active.call_id,
+                next_epoch,
+                ek,
+                offer_nonce,
+            )
+        };
+
+        let signal = CallSignal {
+            call_id: call_id.to_vec(),
+            sent_at_ms: now(),
+            payload: Some(CallPayload::RekeyOffer(CallRekeyOffer {
+                epoch: next_epoch,
+                kem_encapsulation_key: ek.to_vec(),
+                nonce: offer_nonce.to_vec(),
+            })),
+        };
+        if let Err(err) = self.send_in_call_signal(peer, signal).await {
+            let mut state = self.call.inner.borrow_mut();
+            if let Some(active) = state.active.as_mut().filter(|a| a.seq == seq) {
+                active.rekey_in_flight = false;
+                if let Some(ks) = active.key_session.as_mut() {
+                    ks.cancel_rekey();
+                }
+            }
+            return Err(err);
+        }
+        Ok(next_epoch)
+    }
+
+    /// Enqueue validated incoming `CallSignal`s delivered via `mailbox.v3` (live or deferred
+    /// replay) or the in-call E2EE `RTCDataChannel`, draining them strictly in FIFO order.
+    pub(super) fn dispatch_received_call_signals(&self, signals: Vec<(AccountId, CallSignal)>) {
+        if signals.is_empty() || self.shutting_down.get() || crate::glue::lock_released() {
+            return;
+        }
+        if !self.call.enqueue_signals(signals) {
+            return;
+        }
+        let vgen = self.vault_gen();
+        #[cfg(any(target_arch = "wasm32", not(test)))]
+        {
+            if let Some(engine) = self.handle.upgrade() {
+                spawn_local(async move {
+                    engine.drain_incoming_call_signals(vgen).await;
+                });
+            } else {
+                self.call.finish_draining_signals();
+            }
+        }
+        #[cfg(all(test, not(target_arch = "wasm32")))]
+        {
+            let _ = vgen;
+            self.call.finish_draining_signals();
+        }
+    }
+
+    /// Sequentially process all queued incoming call signaling messages in arrival order.
+    pub(super) async fn drain_incoming_call_signals(&self, vgen: u64) {
+        let _guard = scopeguard::guard((), |()| {
+            self.call.finish_draining_signals();
+        });
+        loop {
+            if !self.is_live(vgen) {
+                break;
+            }
+            let Some((peer, signal)) = self.call.pop_signal() else {
+                break;
+            };
+            self.handle_call_signal(vgen, peer, signal).await;
+        }
+    }
+
+    /// Process a single validated incoming [`CallSignal`] from `peer`.
+    pub(super) async fn handle_call_signal(
+        &self,
+        vgen: u64,
+        peer: AccountId,
+        mut signal: CallSignal,
+    ) {
+        if !self.is_live(vgen) || signal.validate().is_err() {
+            return;
+        }
+        let Ok(call_id) = signal.call_id_bytes() else {
+            return;
+        };
+        let sent_at_ms = signal.sent_at_ms;
+        let Some(payload) = signal.payload.take() else {
+            return;
+        };
+        match payload {
+            CallPayload::Offer(offer) => {
+                self.handle_incoming_offer(vgen, peer, call_id, sent_at_ms, offer)
+                    .await;
+            }
+            CallPayload::Ringing(_) => {
+                let updated = {
+                    let mut state = self.call.inner.borrow_mut();
+                    if let Some(active) = state.active.as_mut()
+                        && active.peer == peer
+                        && active.call_id == call_id
+                        && active.phase == CallPhase::Calling
+                    {
+                        active.phase = CallPhase::Ringing;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if updated {
+                    self.call.sync_active_ui(&self.ui);
+                }
+            }
+            CallPayload::Answer(answer) => {
+                self.handle_incoming_answer(vgen, peer, call_id, answer)
+                    .await;
+            }
+            CallPayload::Ice(ice) => {
+                self.handle_incoming_ice(vgen, peer, call_id, ice).await;
+            }
+            CallPayload::Reject(reject) => {
+                let reason =
+                    CallEndReason::try_from(reject.reason).unwrap_or(CallEndReason::Unspecified);
+                self.handle_remote_end(vgen, peer, call_id, reason, true)
+                    .await;
+            }
+            CallPayload::Hangup(hangup) => {
+                let reason =
+                    CallEndReason::try_from(hangup.reason).unwrap_or(CallEndReason::Normal);
+                self.handle_remote_end(vgen, peer, call_id, reason, false)
+                    .await;
+            }
+            CallPayload::MediaState(media) => {
+                let updated = {
+                    let mut state = self.call.inner.borrow_mut();
+                    if let Some(active) = state.active.as_mut()
+                        && active.peer == peer
+                        && active.call_id == call_id
+                    {
+                        active.remote_audio_muted = media.audio_muted;
+                        active.remote_video_enabled = media.video_enabled;
+                        active.remote_screen_sharing = media.screen_sharing;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if updated {
+                    self.call.sync_active_ui(&self.ui);
+                }
+            }
+            CallPayload::Renegotiate(reneg) => {
+                self.handle_incoming_renegotiate(vgen, peer, call_id, reneg)
+                    .await;
+            }
+            CallPayload::RekeyOffer(rekey) => {
+                self.handle_incoming_rekey_offer(vgen, peer, call_id, rekey)
+                    .await;
+            }
+            CallPayload::RekeyAnswer(rekey) => {
+                self.handle_incoming_rekey_answer(vgen, peer, call_id, rekey)
+                    .await;
+            }
+        }
+    }
+
+    async fn handle_incoming_offer(
+        &self,
+        vgen: u64,
+        peer: AccountId,
+        call_id: [u8; CALL_ID_LENGTH],
+        sent_at_ms: u64,
+        offer: CallOffer,
+    ) {
+        // 1. Stale offer check (> 45s old): log missed call locally, never ring.
+        if is_offer_stale(sent_at_ms, now()) {
+            self.record_call_log(
+                peer,
+                CallLogEntry {
+                    video: offer.video,
+                    outgoing: false,
+                    outcome: CallLogOutcome::Missed.into(),
+                    duration_secs: None,
+                },
+            )
+            .await;
+            return;
+        }
+
+        // 2. Validate accepted, non-provisional contact without critical security alerts.
+        let (me_id, peer_label) = {
+            let guard = self.lock_inner().await;
+            if !self.is_live(vgen) {
+                return;
+            }
+            let Some(inner) = guard.as_ref() else {
+                return;
+            };
+            let Some(contact) = inner.contacts.iter().find(|c| c.peer == peer) else {
+                return;
+            };
+            if contact.state.request
+                || contact.state.provisional
+                || contact.session.needs_new_session()
+            {
+                return;
+            }
+            let view = contact.view_with(false, 0);
+            if view.has_critical_alert() {
+                return;
+            }
+            (inner.client.account_id(), view.label())
+        };
+
+        // 3. Check duplicate, simultaneous glare, or busy state.
+        enum OfferAction {
+            IgnoreDuplicate,
+            GlareLocalWins,
+            GlareRemoteWins { want_video: bool, old_seq: u64 },
+            Busy,
+            Ring,
+        }
+
+        let action = {
+            let state = self.call.inner.borrow();
+            if state
+                .incoming
+                .as_ref()
+                .is_some_and(|i| i.peer == peer && i.call_id == call_id)
+                || state
+                    .active
+                    .as_ref()
+                    .is_some_and(|a| a.peer == peer && a.call_id == call_id)
+            {
+                OfferAction::IgnoreDuplicate
+            } else if let Some(active) = state.active.as_ref() {
+                if active.peer == peer
+                    && active.role == CallRole::Initiator
+                    && matches!(active.phase, CallPhase::Calling | CallPhase::Ringing)
+                {
+                    match resolve_call_glare(&me_id, &peer) {
+                        GlareResolution::LocalWinsInitiator => OfferAction::GlareLocalWins,
+                        GlareResolution::RemoteWinsInitiator => OfferAction::GlareRemoteWins {
+                            want_video: active.video,
+                            old_seq: active.seq,
+                        },
+                    }
+                } else {
+                    OfferAction::Busy
+                }
+            } else if state.incoming.is_some() {
+                OfferAction::Busy
+            } else {
+                OfferAction::Ring
+            }
+        };
+
+        match action {
+            OfferAction::IgnoreDuplicate | OfferAction::GlareLocalWins => return,
+            OfferAction::Busy => {
+                let _ = self
+                    .send_reject_signal(peer, call_id, CallEndReason::Busy)
+                    .await;
+                self.record_call_log(
+                    peer,
+                    CallLogEntry {
+                        video: offer.video,
+                        outgoing: false,
+                        outcome: CallLogOutcome::Missed.into(),
+                        duration_secs: None,
+                    },
+                )
+                .await;
+                return;
+            }
+            OfferAction::GlareRemoteWins {
+                want_video,
+                old_seq,
+            } => {
+                // Silently drop our outgoing attempt and auto-accept the winning peer's offer.
+                let _ = self.call.take_active(Some(old_seq), &self.ui);
+                let incoming = IncomingCallState {
+                    seq: 0,
+                    call_id,
+                    call_id_hex: call_id_hex(&call_id),
+                    peer,
+                    peer_label,
+                    offer,
+                    received_at_ms: now(),
+                    pending_ice: Vec::new(),
+                    ring_timeout: None,
+                };
+                if let Err(err) = self.accept_incoming_state(incoming, want_video).await
+                    && self.is_live(vgen)
+                {
+                    self.ui.notify(err);
+                }
+                return;
+            }
+            OfferAction::Ring => {}
+        }
+
+        // 4. Fail-closed capability check: never silently downgrade to unencrypted call.
+        let caps = bridge::check_capabilities();
+        if !caps.supported {
+            let _ = self
+                .send_reject_signal(peer, call_id, CallEndReason::Unsupported)
+                .await;
+            if let Some(reason) = caps.reason {
+                self.ui.notify(reason);
+            }
+            self.record_call_log(
+                peer,
+                CallLogEntry {
+                    video: offer.video,
+                    outgoing: false,
+                    outcome: CallLogOutcome::Failed.into(),
+                    duration_secs: None,
+                },
+            )
+            .await;
+            return;
+        }
+
+        // 5. Stage incoming call, start ringtone & 45s auto-miss timer, and notify caller `CallRinging`.
+        let offer_video = offer.video;
+        let staged = {
+            let mut state = self.call.inner.borrow_mut();
+            if state.active.is_some() || state.incoming.is_some() {
+                None
+            } else {
+                let seq = state.alloc_seq();
+                let timeout = self.make_incoming_ring_timeout(vgen, seq);
+                state.incoming = Some(IncomingCallState {
+                    seq,
+                    call_id,
+                    call_id_hex: call_id_hex(&call_id),
+                    peer,
+                    peer_label,
+                    offer,
+                    received_at_ms: now(),
+                    pending_ice: Vec::new(),
+                    ring_timeout: Some(timeout),
+                });
+                Some(seq)
+            }
+        };
+        let Some(_seq) = staged else {
+            let _ = self
+                .send_reject_signal(peer, call_id, CallEndReason::Busy)
+                .await;
+            self.record_call_log(
+                peer,
+                CallLogEntry {
+                    video: offer_video,
+                    outgoing: false,
+                    outcome: CallLogOutcome::Missed.into(),
+                    duration_secs: None,
+                },
+            )
+            .await;
+            return;
+        };
+        self.call.sync_incoming_ui(&self.ui);
+        bridge::play_incoming_ringtone();
+
+        let ringing = CallSignal {
+            call_id: call_id.to_vec(),
+            sent_at_ms: now(),
+            payload: Some(CallPayload::Ringing(CallRinging { video: offer_video })),
+        };
+        let _ = self.push_call_signal(peer, ringing).await;
+    }
+
+    async fn handle_incoming_answer(
+        &self,
+        vgen: u64,
+        peer: AccountId,
+        call_id: [u8; CALL_ID_LENGTH],
+        answer: CallAnswer,
+    ) {
+        let extracted = {
+            let mut state = self.call.inner.borrow_mut();
+            let Some(active) = state.active.as_mut() else {
+                return;
+            };
+            if active.peer != peer
+                || active.call_id != call_id
+                || active.role != CallRole::Initiator
+            {
+                return;
+            }
+            let Some(initiator) = active.initiator.take() else {
+                return;
+            };
+            let Some(bridge) = active.bridge.clone() else {
+                return;
+            };
+            active.ring_timeout = None;
+            (active.seq, initiator, bridge)
+        };
+        let (seq, initiator, bridge) = extracted;
+        bridge::stop_all_ringtones();
+
+        let key_session = match initiator.finish(&answer.kem_ciphertext, &answer.nonce) {
+            Ok(ks) => ks,
+            Err(err) => {
+                let msg = format!("Call key verification failed: {}", describe(&err));
+                self.fail_active_call(vgen, seq, CallEndReason::Failed, Some(msg))
+                    .await;
+                return;
+            }
+        };
+        let epoch0 = key_session.media_keys();
+        let sas_digits = key_session.sas_digits();
+
+        {
+            let mut state = self.call.inner.borrow_mut();
+            let Some(active) = state.active.as_mut().filter(|a| a.seq == seq) else {
+                return;
+            };
+            active.key_session = Some(key_session);
+            active.sas_digits = Some(sas_digits);
+            active.epoch = 0;
+            active.remote_video_enabled = answer.video;
+            if answer.video {
+                active.video = true;
+            }
+            active.phase = CallPhase::Connecting;
+        }
+        self.call.sync_active_ui(&self.ui);
+
+        // Install epoch-0 PQC keys BEFORE applying the remote SDP answer.
+        if let Err(err) = bridge
+            .install_keys(
+                epoch0.epoch,
+                &epoch0.send_key,
+                &epoch0.send_iv,
+                &epoch0.recv_key,
+                &epoch0.recv_iv,
+            )
+            .await
+        {
+            self.fail_active_call(vgen, seq, CallEndReason::Failed, Some(err))
+                .await;
+            return;
+        }
+        if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
+            return;
+        }
+        if let Err(err) = bridge.handle_answer(&answer.sdp).await {
+            self.fail_active_call(vgen, seq, CallEndReason::Failed, Some(err))
+                .await;
+            return;
+        }
+        if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
+            return;
+        }
+
+        let buffered_ice = {
+            let mut state = self.call.inner.borrow_mut();
+            state
+                .active
+                .as_mut()
+                .filter(|a| a.seq == seq)
+                .map(|a| std::mem::take(&mut a.pending_remote_ice))
+                .unwrap_or_default()
+        };
+        for cand in buffered_ice {
+            let mid = (!cand.sdp_mid.is_empty()).then_some(cand.sdp_mid.as_str());
+            let _ = bridge
+                .add_ice_candidate(&cand.candidate, mid, cand.sdp_mline_index)
+                .await;
+        }
+    }
+
+    async fn handle_incoming_ice(
+        &self,
+        vgen: u64,
+        peer: AccountId,
+        call_id: [u8; CALL_ID_LENGTH],
+        mut ice: CallIce,
+    ) {
+        let candidates = std::mem::take(&mut ice.candidates);
+        if candidates.is_empty() {
+            return;
+        }
+        let bridge = {
+            let mut state = self.call.inner.borrow_mut();
+            if let Some(incoming) = state.incoming.as_mut()
+                && incoming.peer == peer
+                && incoming.call_id == call_id
+            {
+                let room = MAX_BUFFERED_REMOTE_ICE.saturating_sub(incoming.pending_ice.len());
+                incoming
+                    .pending_ice
+                    .extend(candidates.into_iter().take(room));
+                return;
+            }
+            let Some(active) = state.active.as_mut() else {
+                return;
+            };
+            if active.peer != peer || active.call_id != call_id {
+                return;
+            }
+            if let Some(bridge) = active.bridge.clone() {
+                bridge
+            } else {
+                let room = MAX_BUFFERED_REMOTE_ICE.saturating_sub(active.pending_remote_ice.len());
+                active
+                    .pending_remote_ice
+                    .extend(candidates.into_iter().take(room));
+                return;
+            }
+        };
+        for cand in candidates {
+            if !self.is_live(vgen) {
+                return;
+            }
+            let mid = (!cand.sdp_mid.is_empty()).then_some(cand.sdp_mid.as_str());
+            let _ = bridge
+                .add_ice_candidate(&cand.candidate, mid, cand.sdp_mline_index)
+                .await;
+        }
+    }
+
+    async fn handle_incoming_renegotiate(
+        &self,
+        vgen: u64,
+        peer: AccountId,
+        call_id: [u8; CALL_ID_LENGTH],
+        reneg: CallRenegotiate,
+    ) {
+        let info = {
+            let mut state = self.call.inner.borrow_mut();
+            let Some(active) = state.active.as_mut() else {
+                return;
+            };
+            if active.peer != peer || active.call_id != call_id {
+                return;
+            }
+            active.remote_video_enabled = reneg.video;
+            active.remote_screen_sharing = reneg.screen_sharing;
+            if reneg.video || reneg.screen_sharing {
+                active.video = true;
+            }
+            active
+                .bridge
+                .clone()
+                .map(|b| (active.seq, b, active.video_enabled, active.screen_sharing))
+        };
+        self.call.sync_active_ui(&self.ui);
+        let Some((seq, bridge, local_video, local_screen)) = info else {
+            return;
+        };
+
+        if reneg.is_answer {
+            if let Err(err) = bridge.handle_answer(&reneg.sdp).await {
+                self.ui
+                    .log(format!("call renegotiation answer failed: {err}"));
+            }
+        } else {
+            match bridge.handle_offer_and_create_answer(&reneg.sdp).await {
+                Ok(answer_sdp) if self.is_live(vgen) && self.call.is_active_seq(seq) => {
+                    let reply = CallSignal {
+                        call_id: call_id.to_vec(),
+                        sent_at_ms: now(),
+                        payload: Some(CallPayload::Renegotiate(CallRenegotiate {
+                            sdp: answer_sdp,
+                            is_answer: true,
+                            video: local_video,
+                            screen_sharing: local_screen,
+                        })),
+                    };
+                    let _ = self.send_in_call_signal(peer, reply).await;
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    self.ui
+                        .log(format!("call renegotiation offer failed: {err}"));
+                }
+            }
+        }
+    }
+
+    async fn handle_incoming_rekey_offer(
+        &self,
+        vgen: u64,
+        peer: AccountId,
+        call_id: [u8; CALL_ID_LENGTH],
+        rekey: CallRekeyOffer,
+    ) {
+        let prepared = {
+            let mut state = self.call.inner.borrow_mut();
+            let Some(active) = state.active.as_mut() else {
+                return;
+            };
+            if active.peer != peer || active.call_id != call_id {
+                return;
+            }
+            let Some(bridge) = active.bridge.clone() else {
+                return;
+            };
+            let Some(ks) = active.key_session.as_mut() else {
+                return;
+            };
+            // Deterministic tie-break for simultaneous rekey glare: call Initiator wins.
+            if ks.pending_rekey_epoch() == Some(rekey.epoch) && active.role == CallRole::Initiator {
+                return;
+            }
+            let seq = active.seq;
+            let control_open = active.control_open;
+            let mut fallback_signal: Option<CallSignal> = None;
+            if control_open {
+                let res = ks.respond_rekey_with_control_reply(
+                    rekey.epoch,
+                    &rekey.kem_encapsulation_key,
+                    &rekey.nonce,
+                    |ct, answer_nonce| {
+                        let sig = CallSignal {
+                            call_id: call_id.to_vec(),
+                            sent_at_ms: now(),
+                            payload: Some(CallPayload::RekeyAnswer(CallRekeyAnswer {
+                                epoch: rekey.epoch,
+                                kem_ciphertext: ct.to_vec(),
+                                nonce: answer_nonce.to_vec(),
+                            })),
+                        };
+                        let raw = sig.to_bytes();
+                        fallback_signal = Some(sig);
+                        raw
+                    },
+                );
+                match res {
+                    Ok((dc_frame, next_media)) => {
+                        active.rekey_in_flight = false;
+                        active.epoch = next_media.epoch;
+                        Some((seq, bridge, next_media, Some(dc_frame), fallback_signal))
+                    }
+                    Err(e) => {
+                        self.ui.log(format!(
+                            "ignored invalid mid-call rekey offer: {}",
+                            describe(&e)
+                        ));
+                        None
+                    }
+                }
+            } else {
+                match ks.respond_rekey(rekey.epoch, &rekey.kem_encapsulation_key, &rekey.nonce) {
+                    Ok((ct, answer_nonce, next_media)) => {
+                        active.rekey_in_flight = false;
+                        active.epoch = next_media.epoch;
+                        let sig = CallSignal {
+                            call_id: call_id.to_vec(),
+                            sent_at_ms: now(),
+                            payload: Some(CallPayload::RekeyAnswer(CallRekeyAnswer {
+                                epoch: rekey.epoch,
+                                kem_ciphertext: ct.to_vec(),
+                                nonce: answer_nonce.to_vec(),
+                            })),
+                        };
+                        Some((seq, bridge, next_media, None, Some(sig)))
+                    }
+                    Err(e) => {
+                        self.ui.log(format!(
+                            "ignored invalid mid-call rekey offer: {}",
+                            describe(&e)
+                        ));
+                        None
+                    }
+                }
+            }
+        };
+        let Some((seq, bridge, next_media, dc_frame, fallback_signal)) = prepared else {
+            return;
+        };
+
+        if let Err(err) = bridge
+            .install_keys(
+                next_media.epoch,
+                &next_media.send_key,
+                &next_media.send_iv,
+                &next_media.recv_key,
+                &next_media.recv_iv,
+            )
+            .await
+        {
+            self.fail_active_call(vgen, seq, CallEndReason::Failed, Some(err))
+                .await;
+            return;
+        }
+        if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
+            return;
+        }
+        self.call.sync_active_ui(&self.ui);
+
+        let sent_over_dc = dc_frame
+            .as_ref()
+            .is_some_and(|frame| bridge.send_control_bytes(frame).is_ok());
+        if !sent_over_dc && let Some(sig) = fallback_signal {
+            let _ = self.push_call_signal(peer, sig).await;
+        }
+    }
+
+    async fn handle_incoming_rekey_answer(
+        &self,
+        vgen: u64,
+        peer: AccountId,
+        call_id: [u8; CALL_ID_LENGTH],
+        rekey: CallRekeyAnswer,
+    ) {
+        let prepared = {
+            let mut state = self.call.inner.borrow_mut();
+            let Some(active) = state.active.as_mut() else {
+                return;
+            };
+            if active.peer != peer || active.call_id != call_id {
+                return;
+            }
+            let Some(bridge) = active.bridge.clone() else {
+                return;
+            };
+            let Some(ks) = active.key_session.as_mut() else {
+                return;
+            };
+            match ks.finish_rekey(rekey.epoch, &rekey.kem_ciphertext, &rekey.nonce) {
+                Ok(next_media) => {
+                    active.rekey_in_flight = false;
+                    active.epoch = next_media.epoch;
+                    Some((active.seq, bridge, next_media))
+                }
+                Err(e) => {
+                    self.ui.log(format!(
+                        "ignored invalid mid-call rekey answer: {}",
+                        describe(&e)
+                    ));
+                    None
+                }
+            }
+        };
+        let Some((seq, bridge, next_media)) = prepared else {
+            return;
+        };
+
+        if let Err(err) = bridge
+            .install_keys(
+                next_media.epoch,
+                &next_media.send_key,
+                &next_media.send_iv,
+                &next_media.recv_key,
+                &next_media.recv_iv,
+            )
+            .await
+        {
+            self.fail_active_call(vgen, seq, CallEndReason::Failed, Some(err))
+                .await;
+            return;
+        }
+        if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
+            return;
+        }
+        self.call.sync_active_ui(&self.ui);
+    }
+
+    async fn handle_remote_end(
+        &self,
+        vgen: u64,
+        peer: AccountId,
+        call_id: [u8; CALL_ID_LENGTH],
+        reason: CallEndReason,
+        is_reject: bool,
+    ) {
+        // Check incoming ringing call first.
+        let taken_incoming = {
+            let mut state = self.call.inner.borrow_mut();
+            if state
+                .incoming
+                .as_ref()
+                .is_some_and(|i| i.peer == peer && i.call_id == call_id)
+            {
+                state.incoming.take()
+            } else {
+                None
+            }
+        };
+        if let Some(mut incoming) = taken_incoming {
+            incoming.ring_timeout = None;
+            bridge::stop_all_ringtones();
+            self.call.sync_incoming_ui(&self.ui);
+            let outcome = end_reason_to_outcome(reason, false);
+            self.record_call_log(
+                incoming.peer,
+                CallLogEntry {
+                    video: incoming.offer.video,
+                    outgoing: false,
+                    outcome: outcome.into(),
+                    duration_secs: None,
+                },
+            )
+            .await;
+            return;
+        }
+
+        // Check active call.
+        let matching_seq = {
+            let state = self.call.inner.borrow();
+            state
+                .active
+                .as_ref()
+                .filter(|a| a.peer == peer && a.call_id == call_id)
+                .map(|a| a.seq)
+        };
+        let Some(seq) = matching_seq else {
+            return;
+        };
+        let Some(torn) = self.call.take_active(Some(seq), &self.ui) else {
+            return;
+        };
+        if !self.is_live(vgen) {
+            return;
+        }
+        if is_reject {
+            let notice = match reason {
+                CallEndReason::Busy => Some("Contact is busy on another call."),
+                CallEndReason::Declined => Some("Call declined."),
+                CallEndReason::Timeout => Some("No answer."),
+                CallEndReason::Unsupported => {
+                    Some("Contact's browser does not support encrypted calls.")
+                }
+                CallEndReason::Failed => Some("Call failed on peer's device."),
+                CallEndReason::Normal | CallEndReason::Unspecified => None,
+            };
+            if let Some(msg) = notice {
+                self.ui.notify(msg);
+            }
+        }
+        let outcome = end_reason_to_outcome(reason, torn.was_connected);
+        self.record_call_log(
+            torn.peer,
+            CallLogEntry {
+                video: torn.video,
+                outgoing: torn.outgoing,
+                outcome: outcome.into(),
+                duration_secs: torn.duration_secs,
+            },
+        )
+        .await;
+    }
+
+    async fn fail_active_call(
+        &self,
+        vgen: u64,
+        seq: u64,
+        reason: CallEndReason,
+        notice: Option<String>,
+    ) {
+        let target = {
+            let state = self.call.inner.borrow();
+            state
+                .active
+                .as_ref()
+                .filter(|a| a.seq == seq)
+                .map(|a| (a.peer, a.call_id))
+        };
+        if let Some((peer, call_id)) = target {
+            let hangup = CallSignal {
+                call_id: call_id.to_vec(),
+                sent_at_ms: now(),
+                payload: Some(CallPayload::Hangup(CallHangup {
+                    reason: reason.into(),
+                })),
+            };
+            let _ = self.send_in_call_signal(peer, hangup).await;
+        }
+        let Some(torn) = self.call.take_active(Some(seq), &self.ui) else {
+            return;
+        };
+        if !self.is_live(vgen) {
+            return;
+        }
+        if let Some(msg) = notice {
+            self.ui.notify(msg);
+        }
+        let outcome = end_reason_to_outcome(reason, torn.was_connected);
+        self.record_call_log(
+            torn.peer,
+            CallLogEntry {
+                video: torn.video,
+                outgoing: torn.outgoing,
+                outcome: outcome.into(),
+                duration_secs: torn.duration_secs,
+            },
+        )
+        .await;
+    }
+
+    async fn send_reject_signal(
+        &self,
+        peer: AccountId,
+        call_id: [u8; CALL_ID_LENGTH],
+        reason: CallEndReason,
+    ) -> Result<(), String> {
+        let signal = CallSignal {
+            call_id: call_id.to_vec(),
+            sent_at_ms: now(),
+            payload: Some(CallPayload::Reject(CallReject {
+                reason: reason.into(),
+            })),
+        };
+        self.push_call_signal(peer, signal).await
+    }
+
+    /// Send an in-call signal encrypted over the ordered E2EE `RTCDataChannel` when open, falling
+    /// back transparently to `mailbox.v3` (`push_call_signal`) otherwise.
+    async fn send_in_call_signal(&self, peer: AccountId, signal: CallSignal) -> Result<(), String> {
+        let dc_attempt = {
+            let mut state = self.call.inner.borrow_mut();
+            if let Some(active) = state.active.as_mut()
+                && active.peer == peer
+                && active.call_id.as_slice() == signal.call_id.as_slice()
+                && active.control_open
+                && let (Some(bridge), Some(ks)) =
+                    (active.bridge.clone(), active.key_session.as_mut())
+            {
+                ks.encrypt_control(&signal.to_bytes())
+                    .ok()
+                    .map(|frame| (bridge, frame))
+            } else {
+                None
+            }
+        };
+        if let Some((bridge, frame)) = dc_attempt
+            && bridge.send_control_bytes(&frame).is_ok()
+        {
+            return Ok(());
+        }
+        self.push_call_signal(peer, signal).await
+    }
+
+    fn spawn_media_state_signal(
+        &self,
+        peer: AccountId,
+        call_id: [u8; CALL_ID_LENGTH],
+        audio_muted: bool,
+        video_enabled: bool,
+        screen_sharing: bool,
+    ) {
+        let vgen = self.vault_gen();
+        let Some(engine) = self.handle.upgrade() else {
+            return;
+        };
+        spawn_local(async move {
+            if !engine.is_live(vgen) {
+                return;
+            }
+            let signal = CallSignal {
+                call_id: call_id.to_vec(),
+                sent_at_ms: now(),
+                payload: Some(CallPayload::MediaState(CallMediaState {
+                    audio_muted,
+                    video_enabled,
+                    screen_sharing,
+                })),
+            };
+            let _ = engine.send_in_call_signal(peer, signal).await;
+        });
+    }
+
+    fn spawn_ice_batches(
+        &self,
+        vgen: u64,
+        seq: u64,
+        peer: AccountId,
+        call_id: [u8; CALL_ID_LENGTH],
+        batches: Vec<(Vec<CallIceCandidate>, bool)>,
+    ) {
+        if batches.is_empty() {
+            return;
+        }
+        let Some(engine) = self.handle.upgrade() else {
+            return;
+        };
+        spawn_local(async move {
+            for (candidates, end_of_candidates) in batches {
+                if !engine.is_live(vgen) || !engine.call.is_active_seq(seq) {
+                    return;
+                }
+                let signal = CallSignal {
+                    call_id: call_id.to_vec(),
+                    sent_at_ms: now(),
+                    payload: Some(CallPayload::Ice(CallIce {
+                        candidates,
+                        end_of_candidates,
+                    })),
+                };
+                if let Err(err) = engine.push_call_signal(peer, signal).await {
+                    engine.ui.log(format!("ICE candidate relay failed: {err}"));
+                    return;
+                }
+            }
+        });
+    }
+
+    #[allow(dead_code)] // Used by Phase 2b device-switching methods above.
+    fn active_seq_and_bridge(&self) -> Result<(u64, Rc<CallBridge>), String> {
+        let state = self.call.inner.borrow();
+        let active = state
+            .active
+            .as_ref()
+            .ok_or_else(|| "No active call.".to_string())?;
+        let bridge = active
+            .bridge
+            .clone()
+            .ok_or_else(|| "Call media is still initializing.".to_string())?;
+        Ok((active.seq, bridge))
+    }
+
+    #[allow(dead_code)] // Used by Engine::start_call (Phase 2b UI entrypoint).
+    fn make_outgoing_ring_timeout(&self, vgen: u64, seq: u64) -> Timeout {
+        let weak = self.handle.clone();
+        Timeout::new(CALL_RING_TIMEOUT_MS, move || {
+            let Some(engine) = weak.upgrade() else {
+                return;
+            };
+            if !engine.is_live(vgen) || !engine.call.is_active_seq(seq) {
+                return;
+            }
+            spawn_local(async move {
+                let still_ringing = {
+                    let state = engine.call.inner.borrow();
+                    state.active.as_ref().is_some_and(|a| {
+                        a.seq == seq && matches!(a.phase, CallPhase::Calling | CallPhase::Ringing)
+                    })
+                };
+                if still_ringing {
+                    engine
+                        .fail_active_call(
+                            vgen,
+                            seq,
+                            CallEndReason::Timeout,
+                            Some("No answer.".to_string()),
+                        )
+                        .await;
+                }
+            });
+        })
+    }
+
+    fn make_incoming_ring_timeout(&self, vgen: u64, seq: u64) -> Timeout {
+        let weak = self.handle.clone();
+        Timeout::new(CALL_RING_TIMEOUT_MS, move || {
+            let Some(engine) = weak.upgrade() else {
+                return;
+            };
+            if !engine.is_live(vgen) || !engine.call.is_incoming_seq(seq) {
+                return;
+            }
+            spawn_local(async move {
+                let taken = {
+                    let mut state = engine.call.inner.borrow_mut();
+                    if state.incoming.as_ref().is_some_and(|i| i.seq == seq) {
+                        state.incoming.take()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(mut incoming) = taken {
+                    incoming.ring_timeout = None;
+                    bridge::stop_all_ringtones();
+                    engine.call.sync_incoming_ui(&engine.ui);
+                    let _ = engine
+                        .send_reject_signal(incoming.peer, incoming.call_id, CallEndReason::Timeout)
+                        .await;
+                    engine
+                        .record_call_log(
+                            incoming.peer,
+                            CallLogEntry {
+                                video: incoming.offer.video,
+                                outgoing: false,
+                                outcome: CallLogOutcome::Missed.into(),
+                                duration_secs: None,
+                            },
+                        )
+                        .await;
+                }
+            });
+        })
+    }
+
+    fn make_disconnect_timeout(&self, vgen: u64, seq: u64) -> Timeout {
+        let weak = self.handle.clone();
+        Timeout::new(CALL_DISCONNECT_GRACE_MS, move || {
+            let Some(engine) = weak.upgrade() else {
+                return;
+            };
+            if !engine.is_live(vgen) || !engine.call.is_active_seq(seq) {
+                return;
+            }
+            spawn_local(async move {
+                let still_reconnecting = {
+                    let state = engine.call.inner.borrow();
+                    state
+                        .active
+                        .as_ref()
+                        .is_some_and(|a| a.seq == seq && a.phase == CallPhase::Reconnecting)
+                };
+                if still_reconnecting {
+                    engine
+                        .fail_active_call(
+                            vgen,
+                            seq,
+                            CallEndReason::Failed,
+                            Some("Call connection lost.".to_string()),
+                        )
+                        .await;
+                }
+            });
+        })
+    }
+
+    fn start_connected_loops(&self, vgen: u64, seq: u64, is_initiator: bool) {
+        let Some(engine) = self.handle.upgrade() else {
+            return;
+        };
+        // 1-second elapsed timer + WebRTC/E2EE stats refresh loop.
+        let stats_engine = Rc::clone(&engine);
+        spawn_local(async move {
+            loop {
+                if !stats_engine.is_live(vgen) || !stats_engine.call.is_active_seq(seq) {
+                    return;
+                }
+                let bridge = {
+                    let state = stats_engine.call.inner.borrow();
+                    state
+                        .active
+                        .as_ref()
+                        .filter(|a| a.seq == seq)
+                        .and_then(|a| a.bridge.clone())
+                };
+                if let Some(bridge) = bridge
+                    && let Ok(stats) = bridge.get_stats().await
+                    && stats_engine.is_live(vgen)
+                    && stats_engine.call.is_active_seq(seq)
+                {
+                    stats_engine.call.apply_stats(seq, stats, &stats_engine.ui);
+                }
+                sleep(CALL_STATS_INTERVAL_MS).await;
+            }
+        });
+
+        // 5-minute periodic ML-KEM-1024 mid-call rekey loop (driven by initiator).
+        if is_initiator {
+            let rekey_engine = engine;
+            spawn_local(async move {
+                loop {
+                    sleep(CALL_REKEY_INTERVAL_MS).await;
+                    if !rekey_engine.is_live(vgen) || !rekey_engine.call.is_active_seq(seq) {
+                        return;
+                    }
+                    let should_rekey = {
+                        let state = rekey_engine.call.inner.borrow();
+                        state.active.as_ref().is_some_and(|a| {
+                            a.seq == seq
+                                && a.phase == CallPhase::Connected
+                                && a.key_session.is_some()
+                                && !a.rekey_in_flight
+                        })
+                    };
+                    if should_rekey && let Err(err) = rekey_engine.rekey_call_now().await {
+                        rekey_engine
+                            .ui
+                            .log(format!("periodic call rekey failed: {err}"));
+                    }
+                }
+            });
+        }
+    }
+
+    fn build_bridge_callbacks(&self, vgen: u64, seq: u64) -> CallBridgeCallbacks {
+        let on_ice_candidate = {
+            let weak = self.handle.clone();
+            Rc::new(move |cand: Option<bridge::IceCandidateInfo>| {
+                let Some(engine) = weak.upgrade() else {
+                    return;
+                };
+                if !engine.is_live(vgen) || !engine.call.is_active_seq(seq) {
+                    return;
+                }
+                let (peer, call_id, batches, arm_debounce) = {
+                    let mut state = engine.call.inner.borrow_mut();
+                    let Some(active) = state.active.as_mut().filter(|a| a.seq == seq) else {
+                        return;
+                    };
+                    match cand {
+                        Some(info) => {
+                            let wire = CallIceCandidate {
+                                candidate: info.candidate,
+                                sdp_mid: info.sdp_mid.unwrap_or_default(),
+                                sdp_mline_index: info.sdp_mline_index,
+                            };
+                            let immediate = active.ice_batcher.push_candidate(wire);
+                            if !active.offer_sent {
+                                // Keep buffered until Offer/Answer has been sent so ICE never
+                                // outraces SDP on `mailbox.v3`.
+                                return;
+                            }
+                            if let Some(batch) = immediate {
+                                active.ice_flush_timer = None;
+                                (active.peer, active.call_id, vec![batch], false)
+                            } else {
+                                let need_timer = active.ice_flush_timer.is_none();
+                                (active.peer, active.call_id, Vec::new(), need_timer)
+                            }
+                        }
+                        None => {
+                            active.ice_flush_timer = None;
+                            let batches = active.ice_batcher.finish();
+                            if !active.offer_sent {
+                                return;
+                            }
+                            (active.peer, active.call_id, batches, false)
+                        }
+                    }
+                };
+                if !batches.is_empty() {
+                    engine.spawn_ice_batches(vgen, seq, peer, call_id, batches);
+                } else if arm_debounce {
+                    let weak_t = engine.handle.clone();
+                    let timer = Timeout::new(CALL_ICE_BATCH_DEBOUNCE_MS, move || {
+                        let Some(eng) = weak_t.upgrade() else {
+                            return;
+                        };
+                        if !eng.is_live(vgen) || !eng.call.is_active_seq(seq) {
+                            return;
+                        }
+                        let drained = {
+                            let mut state = eng.call.inner.borrow_mut();
+                            let Some(active) = state.active.as_mut().filter(|a| a.seq == seq)
+                            else {
+                                return;
+                            };
+                            active.ice_flush_timer = None;
+                            if !active.offer_sent {
+                                return;
+                            }
+                            let batches = active.ice_batcher.drain_ready();
+                            (active.peer, active.call_id, batches)
+                        };
+                        eng.spawn_ice_batches(vgen, seq, drained.0, drained.1, drained.2);
+                    });
+                    if let Some(active) = engine.call.inner.borrow_mut().active.as_mut()
+                        && active.seq == seq
+                    {
+                        active.ice_flush_timer = Some(timer);
+                    }
+                }
+            })
+        };
+
+        let on_connection_state = {
+            let weak = self.handle.clone();
+            Rc::new(move |conn: ConnectionState| {
+                let Some(engine) = weak.upgrade() else {
+                    return;
+                };
+                if !engine.is_live(vgen) || !engine.call.is_active_seq(seq) {
+                    return;
+                }
+                match conn {
+                    ConnectionState::Connected => {
+                        let start_loops = {
+                            let mut state = engine.call.inner.borrow_mut();
+                            let Some(active) = state.active.as_mut().filter(|a| a.seq == seq)
+                            else {
+                                return;
+                            };
+                            active.ring_timeout = None;
+                            active.disconnect_timeout = None;
+                            active.phase = CallPhase::Connected;
+                            let first_connect = active.started_at_ms.is_none();
+                            if first_connect {
+                                active.started_at_ms = Some(now());
+                                active.connected_monotonic_ms = Some(monotonic_now_ms());
+                            }
+                            first_connect.then_some(active.role == CallRole::Initiator)
+                        };
+                        bridge::stop_all_ringtones();
+                        engine.call.sync_active_ui(&engine.ui);
+                        if let Some(is_initiator) = start_loops {
+                            engine.start_connected_loops(vgen, seq, is_initiator);
+                        }
+                    }
+                    ConnectionState::Connecting => {
+                        let changed = {
+                            let mut state = engine.call.inner.borrow_mut();
+                            let Some(active) = state.active.as_mut().filter(|a| a.seq == seq)
+                            else {
+                                return;
+                            };
+                            if matches!(active.phase, CallPhase::Calling | CallPhase::Ringing) {
+                                active.phase = CallPhase::Connecting;
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if changed {
+                            engine.call.sync_active_ui(&engine.ui);
+                        }
+                    }
+                    ConnectionState::Disconnected => {
+                        let timer = engine.make_disconnect_timeout(vgen, seq);
+                        let changed = {
+                            let mut state = engine.call.inner.borrow_mut();
+                            let Some(active) = state.active.as_mut().filter(|a| a.seq == seq)
+                            else {
+                                return;
+                            };
+                            if active.phase == CallPhase::Connected {
+                                active.phase = CallPhase::Reconnecting;
+                                active.disconnect_timeout = Some(timer);
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if changed {
+                            engine.call.sync_active_ui(&engine.ui);
+                        }
+                    }
+                    ConnectionState::Failed => {
+                        spawn_local(async move {
+                            engine
+                                .fail_active_call(
+                                    vgen,
+                                    seq,
+                                    CallEndReason::Failed,
+                                    Some("Call connection failed.".to_string()),
+                                )
+                                .await;
+                        });
+                    }
+                    ConnectionState::Closed => {
+                        spawn_local(async move {
+                            if let Some(torn) = engine.call.take_active(Some(seq), &engine.ui)
+                                && engine.is_live(vgen)
+                            {
+                                let outcome = if torn.was_connected {
+                                    CallLogOutcome::Completed
+                                } else {
+                                    CallLogOutcome::Failed
+                                };
+                                engine
+                                    .record_call_log(
+                                        torn.peer,
+                                        CallLogEntry {
+                                            video: torn.video,
+                                            outgoing: torn.outgoing,
+                                            outcome: outcome.into(),
+                                            duration_secs: torn.duration_secs,
+                                        },
+                                    )
+                                    .await;
+                            }
+                        });
+                    }
+                    ConnectionState::New => {}
+                }
+            })
+        };
+
+        let on_ice_connection_state = {
+            let weak = self.handle.clone();
+            Rc::new(move |ice_state: IceConnectionState| {
+                let Some(engine) = weak.upgrade() else {
+                    return;
+                };
+                if !engine.is_live(vgen) || !engine.call.is_active_seq(seq) {
+                    return;
+                }
+                match ice_state {
+                    IceConnectionState::Connected | IceConnectionState::Completed => {
+                        let restored = {
+                            let mut state = engine.call.inner.borrow_mut();
+                            if let Some(active) = state.active.as_mut().filter(|a| a.seq == seq)
+                                && active.phase == CallPhase::Reconnecting
+                            {
+                                active.disconnect_timeout = None;
+                                active.phase = CallPhase::Connected;
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if restored {
+                            engine.call.sync_active_ui(&engine.ui);
+                        }
+                    }
+                    IceConnectionState::Failed => {
+                        spawn_local(async move {
+                            engine
+                                .fail_active_call(
+                                    vgen,
+                                    seq,
+                                    CallEndReason::Failed,
+                                    Some("Could not establish peer media connection.".to_string()),
+                                )
+                                .await;
+                        });
+                    }
+                    _ => {}
+                }
+            })
+        };
+
+        let on_remote_track = {
+            let weak = self.handle.clone();
+            Rc::new(move |media| {
+                if let Some(engine) = weak.upgrade()
+                    && engine.is_live(vgen)
+                {
+                    engine.call.apply_remote_track(seq, media, &engine.ui);
+                }
+            })
+        };
+
+        let on_control_open = {
+            let weak = self.handle.clone();
+            Rc::new(move || {
+                let Some(engine) = weak.upgrade() else {
+                    return;
+                };
+                if !engine.is_live(vgen) || !engine.call.is_active_seq(seq) {
+                    return;
+                }
+                let sync_info = {
+                    let mut state = engine.call.inner.borrow_mut();
+                    let Some(active) = state.active.as_mut().filter(|a| a.seq == seq) else {
+                        return;
+                    };
+                    active.control_open = true;
+                    (
+                        active.peer,
+                        active.call_id,
+                        active.audio_muted,
+                        active.video_enabled,
+                        active.screen_sharing,
+                    )
+                };
+                engine.spawn_media_state_signal(
+                    sync_info.0,
+                    sync_info.1,
+                    sync_info.2,
+                    sync_info.3,
+                    sync_info.4,
+                );
+            })
+        };
+
+        let on_control_close = {
+            let weak = self.handle.clone();
+            Rc::new(move || {
+                if let Some(engine) = weak.upgrade()
+                    && engine.is_live(vgen)
+                    && let Some(active) = engine.call.inner.borrow_mut().active.as_mut()
+                    && active.seq == seq
+                {
+                    active.control_open = false;
+                }
+            })
+        };
+
+        let on_control_message = {
+            let weak = self.handle.clone();
+            Rc::new(move |bytes: Vec<u8>| {
+                let Some(engine) = weak.upgrade() else {
+                    return;
+                };
+                if !engine.is_live(vgen) || !engine.call.is_active_seq(seq) {
+                    return;
+                }
+                let decoded = {
+                    let mut state = engine.call.inner.borrow_mut();
+                    let Some(active) = state.active.as_mut().filter(|a| a.seq == seq) else {
+                        return;
+                    };
+                    let Some(ks) = active.key_session.as_mut() else {
+                        return;
+                    };
+                    let Ok(plain) = ks.decrypt_control(&bytes) else {
+                        return;
+                    };
+                    let Ok(sig) = CallSignal::from_bytes(&plain) else {
+                        return;
+                    };
+                    if sig.call_id_bytes().ok() != Some(active.call_id) {
+                        return;
+                    }
+                    Some((active.peer, sig))
+                };
+                if let Some((peer, sig)) = decoded {
+                    engine.dispatch_received_call_signals(vec![(peer, sig)]);
+                }
+            })
+        };
+
+        let on_screen_share_ended = {
+            let weak = self.handle.clone();
+            Rc::new(move || {
+                let Some(engine) = weak.upgrade() else {
+                    return;
+                };
+                if !engine.is_live(vgen) || !engine.call.is_active_seq(seq) {
+                    return;
+                }
+                let info = {
+                    let mut state = engine.call.inner.borrow_mut();
+                    let Some(active) = state.active.as_mut().filter(|a| a.seq == seq) else {
+                        return;
+                    };
+                    if !active.screen_sharing {
+                        return;
+                    }
+                    active.screen_sharing = false;
+                    (
+                        active.peer,
+                        active.call_id,
+                        active.audio_muted,
+                        active.video_enabled,
+                    )
+                };
+                engine.call.sync_active_ui(&engine.ui);
+                engine.spawn_media_state_signal(info.0, info.1, info.2, info.3, false);
+            })
+        };
+
+        let on_speaking_levels = {
+            let weak = self.handle.clone();
+            Rc::new(move |levels| {
+                if let Some(engine) = weak.upgrade()
+                    && engine.is_live(vgen)
+                {
+                    engine.call.apply_speaking_levels(seq, levels, &engine.ui);
+                }
+            })
+        };
+
+        let on_error = {
+            let weak = self.handle.clone();
+            Rc::new(move |err: String| {
+                let Some(engine) = weak.upgrade() else {
+                    return;
+                };
+                if !engine.is_live(vgen) || !engine.call.is_active_seq(seq) {
+                    return;
+                }
+                spawn_local(async move {
+                    engine
+                        .fail_active_call(vgen, seq, CallEndReason::Failed, Some(err))
+                        .await;
+                });
+            })
+        };
+
+        CallBridgeCallbacks {
+            on_ice_candidate,
+            on_connection_state,
+            on_ice_connection_state,
+            on_remote_track,
+            on_control_open,
+            on_control_close,
+            on_control_message,
+            on_screen_share_ended,
+            on_speaking_levels,
+            on_error,
+        }
+    }
+
+    /// Append a compact local [`CallLogEntry`] to `peer`'s encrypted Vault history and update
+    /// the open chat timeline and sidebar preview.
+    pub(super) async fn record_call_log(&self, peer: AccountId, call_log: CallLogEntry) {
+        let vgen = self.vault_gen();
+        let mut guard = self.lock_inner().await;
+        if !self.is_live(vgen) {
+            return;
+        }
+        let Some(inner) = guard.as_mut() else {
+            return;
+        };
+        let saved = inner
+            .with_contact_tx(&peer, async |inner| {
+                let server_now = inner.client.clock().now();
+                let contact = inner
+                    .contact(&peer)
+                    .ok_or_else(|| "no such chat".to_string())?;
+                if contact.state.request || contact.state.provisional {
+                    return Err("chat not accepted".to_string());
+                }
+                let at = now();
+                let index = contact.next_history_index().map_err(str::to_string)?;
+                contact.mark_index_acked(index);
+                let place = contact.state.clock.saturating_add(1);
+                contact.state.clock = place;
+                contact.state.last_activity = at;
+                let entry = HistoryEntry {
+                    outgoing: call_log.outgoing,
+                    at,
+                    content: None,
+                    delivery: Delivery::Received.into(),
+                    place,
+                    call_log: Some(call_log),
+                    ..HistoryEntry::default()
+                };
+                contact.record_last_message(&entry);
+                let view = contact.message_at(index, entry.clone(), server_now);
+                inner
+                    .save(&[(peer, index, entry)])
+                    .await
+                    .map_err(|e| describe(&e))?;
+                Ok(view)
+            })
+            .await;
+        if let Ok(view) = saved
+            && self.is_live(vgen)
+        {
+            self.show_new(inner, &peer, vec![view]);
+            self.refresh_contacts(inner);
+        }
+    }
+}
