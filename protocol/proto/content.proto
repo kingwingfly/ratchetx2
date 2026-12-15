@@ -32,6 +32,8 @@ message Content {
   }
   // What the sender did with the recipient's messages since it last told.
   Events events = 8;
+  // Ephemeral WebRTC call signaling (not persisted in chat history; clock = 0, kind unset).
+  CallSignal call_signal = 10;
 }
 
 // What the recipient of messages did with them, which it tells their sender, naming each by its
@@ -89,6 +91,12 @@ message AttachmentPointer {
   // if it did not. Until then, either peer may delete it sooner, with its delete token, which
   // they derive from `key`.
   uint64 expires = 6;
+  // Whether this attachment is an encrypted voice message rather than a general audio file.
+  bool voice_note = 7;
+  // Duration of the voice/audio message in milliseconds (0 if unknown or not applicable).
+  uint32 duration_ms = 8;
+  // Quantized 0..=255 peak waveform bars (at most 128 bytes) for rendering before download.
+  bytes waveform = 9;
 }
 
 // That the sender deleted the chat. Its recipient sends again, on a new session, what the sender
@@ -103,4 +111,157 @@ message Contact {
   string name = 2;
   // Whether the sharer knows this peer to be post-quantum capable (like `&pq=1` in an invitation).
   bool pq_pinned = 3;
+}
+
+// Why a call was rejected or terminated.
+enum CallEndReason {
+  // No specific reason.
+  CALL_END_REASON_UNSPECIFIED = 0;
+  // The call ended normally.
+  CALL_END_REASON_NORMAL = 1;
+  // The callee declined the incoming call.
+  CALL_END_REASON_DECLINED = 2;
+  // The callee is already in another call.
+  CALL_END_REASON_BUSY = 3;
+  // Ringing or connection timed out.
+  CALL_END_REASON_TIMEOUT = 4;
+  // Media, ICE, or cryptographic setup failed.
+  CALL_END_REASON_FAILED = 5;
+  // The peer browser does not support mandatory WebRTC E2EE media transforms.
+  CALL_END_REASON_UNSUPPORTED = 6;
+}
+
+// Ephemeral end-to-end encrypted WebRTC call signaling message.
+// Carried in `Content.call_signal` (with `clock = 0` and `kind` unset) during call setup,
+// and encoded directly inside the encrypted in-call `RTCDataChannel` once connected.
+message CallSignal {
+  // Random 16-byte call identifier scoped to a single call attempt.
+  bytes call_id = 1;
+  // Sender timestamp in milliseconds since the Unix epoch, used for ring staleness checks.
+  uint64 sent_at_ms = 2;
+  // Signaling payload.
+  oneof payload {
+    // Initial call offer with SDP and ephemeral ML-KEM-1024 encapsulation key.
+    CallOffer offer = 3;
+    // Call answer with SDP and ML-KEM-1024 ciphertext.
+    CallAnswer answer = 4;
+    // Trickle or batched ICE candidates.
+    CallIce ice = 5;
+    // Callee acknowledges receipt and is ringing locally.
+    CallRinging ringing = 6;
+    // Callee rejects or cannot accept the incoming call.
+    CallReject reject = 7;
+    // Either peer terminates the call.
+    CallHangup hangup = 8;
+    // Mid-call ML-KEM-1024 media key rotation offer.
+    CallRekeyOffer rekey_offer = 9;
+    // Mid-call ML-KEM-1024 media key rotation answer.
+    CallRekeyAnswer rekey_answer = 10;
+    // Mid-call SDP renegotiation (e.g. camera toggle, screen share, or ICE restart).
+    CallRenegotiate renegotiate = 11;
+    // Advisory peer media state update (audio mute, camera, screen sharing).
+    CallMediaState media_state = 12;
+  }
+}
+
+// Initial call offer carrying WebRTC SDP and ephemeral ML-KEM-1024 public key material.
+message CallOffer {
+  // Whether the caller requests video in addition to audio.
+  bool video = 1;
+  // WebRTC SDP offer (at most 32 KiB).
+  string sdp = 2;
+  // Ephemeral ML-KEM-1024 encapsulation key (1,568 bytes).
+  bytes kem_encapsulation_key = 3;
+  // Fresh 32-byte CSPRNG caller nonce bound into call key derivation.
+  bytes nonce = 4;
+}
+
+// Call acceptance carrying WebRTC SDP answer and ML-KEM-1024 ciphertext.
+message CallAnswer {
+  // Whether the callee accepts video in addition to audio.
+  bool video = 1;
+  // WebRTC SDP answer (at most 32 KiB).
+  string sdp = 2;
+  // ML-KEM-1024 ciphertext encapsulated to the offer's key (1,568 bytes).
+  bytes kem_ciphertext = 3;
+  // Fresh 32-byte CSPRNG callee nonce bound into call key derivation.
+  bytes nonce = 4;
+}
+
+// One WebRTC ICE candidate.
+message CallIceCandidate {
+  // ICE candidate string (at most 1,024 bytes).
+  string candidate = 1;
+  // Media stream identification tag (at most 128 bytes).
+  string sdp_mid = 2;
+  // Zero-based media description index in the SDP, if present.
+  optional uint32 sdp_mline_index = 3;
+}
+
+// One or more WebRTC ICE candidates, or an end-of-candidates notice.
+message CallIce {
+  // Batched ICE candidates (at most 64).
+  repeated CallIceCandidate candidates = 1;
+  // Whether ICE gathering has finished.
+  bool end_of_candidates = 2;
+}
+
+// Callee ringing acknowledgement.
+message CallRinging {
+  // Whether the callee's device is ringing with video capability.
+  bool video = 1;
+}
+
+// Callee rejection of an incoming call.
+message CallReject {
+  // Why the call was rejected.
+  CallEndReason reason = 1;
+}
+
+// Termination of a ringing or active call.
+message CallHangup {
+  // Why the call ended.
+  CallEndReason reason = 1;
+}
+
+// Mid-call ML-KEM-1024 media and control key rotation initiation.
+message CallRekeyOffer {
+  // Target key epoch (strictly >= 1).
+  uint32 epoch = 1;
+  // Fresh ephemeral ML-KEM-1024 encapsulation key (1,568 bytes).
+  bytes kem_encapsulation_key = 2;
+  // Fresh 32-byte CSPRNG initiator nonce.
+  bytes nonce = 3;
+}
+
+// Mid-call ML-KEM-1024 media and control key rotation completion.
+message CallRekeyAnswer {
+  // Target key epoch matching the rekey offer (strictly >= 1).
+  uint32 epoch = 1;
+  // ML-KEM-1024 ciphertext encapsulated to the rekey offer's key (1,568 bytes).
+  bytes kem_ciphertext = 2;
+  // Fresh 32-byte CSPRNG responder nonce.
+  bytes nonce = 3;
+}
+
+// Mid-call WebRTC SDP renegotiation (e.g. toggling camera, screen sharing, or ICE restart).
+message CallRenegotiate {
+  // WebRTC SDP offer or answer (at most 32 KiB).
+  string sdp = 1;
+  // False for an SDP offer; true for an SDP answer.
+  bool is_answer = 2;
+  // Whether camera video is active.
+  bool video = 3;
+  // Whether screen sharing is active.
+  bool screen_sharing = 4;
+}
+
+// Advisory peer media state indicator.
+message CallMediaState {
+  // Whether the sender's microphone is muted.
+  bool audio_muted = 1;
+  // Whether the sender's camera video is enabled.
+  bool video_enabled = 2;
+  // Whether the sender is currently screen sharing.
+  bool screen_sharing = 3;
 }

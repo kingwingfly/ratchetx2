@@ -542,6 +542,7 @@ async fn crossed_start_tie_breaking_session_seq_and_max_direction_changes() {
         clock: 0,
         kind: Some(ContentKind::Hello(h5)),
         events: None,
+        call_signal: None,
     }
     .encode_to_vec();
     let s5_alice = alice
@@ -567,6 +568,7 @@ async fn crossed_start_tie_breaking_session_seq_and_max_direction_changes() {
         clock: 0,
         kind: Some(ContentKind::Hello(h3)),
         events: None,
+        call_signal: None,
     }
     .encode_to_vec();
     let _s3_alice = alice
@@ -809,4 +811,227 @@ async fn attachment_v1_end_to_end_upload_download_delete() {
         .await
         .expect_err("deleted chunk must be NotFound");
     assert_eq!(err.kind(), ErrorKind::NotFound);
+}
+
+#[tokio::test]
+async fn ephemeral_call_signaling_key_agreement_inband_rekey_and_voice_note() {
+    use protocol::content::{
+        AttachmentPointer, CallAnswer, CallMediaState, CallOffer, CallPayload, CallRekeyAnswer,
+        CallRekeyOffer, CallSignal, MAX_VOICE_WAVEFORM_BYTES,
+    };
+    use session::call::{CallInitiator, CallResponder, generate_call_id};
+
+    let env = TestEnv::new();
+    let mut alice = env.published_client(alice_root(), 4).await;
+    let mut bob = env.published_client(bob_root(), 4).await;
+    let (mut alice_sess, mut bob_sess, _) = env
+        .establish_session(&mut alice, &mut bob, b"Hello Bob for call")
+        .await;
+
+    // Both peers expose the exact same active handshake_id by value.
+    let alice_hid = alice_sess.handshake_id().expect("alice handshake_id");
+    let bob_hid = bob_sess.handshake_id().expect("bob handshake_id");
+    assert_eq!(alice_hid, bob_hid);
+    assert_eq!(Some(&alice_hid), alice_sess.active_handshake_id());
+
+    // 1. Alice starts an ephemeral pure-PQC call and sends CallOffer inside Content::call_signal.
+    let call_id = generate_call_id().expect("generate_call_id");
+    let alice_ctx = alice_sess
+        .call_context(call_id, true)
+        .expect("alice call_context");
+    let (initiator, offer_ek, caller_nonce) =
+        CallInitiator::start(alice_ctx).expect("CallInitiator::start");
+    let offer_signal = CallSignal {
+        call_id: call_id.to_vec(),
+        sent_at_ms: common::BASE_TIME_MS,
+        payload: Some(CallPayload::Offer(CallOffer {
+            video: true,
+            sdp: "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\n".into(),
+            kem_encapsulation_key: offer_ek.to_vec(),
+            nonce: caller_nonce.to_vec(),
+        })),
+    };
+    offer_signal.validate().expect("offer validate");
+    let offer_wire = offer_signal.to_content_bytes();
+    let decoded_offer_env = env
+        .send_and_receive(&mut alice_sess, &mut bob, &mut bob_sess, &offer_wire)
+        .await;
+    let bob_content = Content::from_bytes(&decoded_offer_env.content);
+    assert_eq!(bob_content.clock, 0);
+    assert!(bob_content.kind.is_none());
+    assert!(bob_content.events.is_none());
+    let bob_offer_sig = bob_content.call_signal.expect("call_signal present");
+    bob_offer_sig.validate().expect("bob offer validate");
+    let bob_call_id = bob_offer_sig.call_id_bytes().expect("call_id_bytes");
+    assert_eq!(bob_call_id, call_id);
+    let Some(CallPayload::Offer(bob_offer)) = bob_offer_sig.payload.as_ref() else {
+        panic!("expected CallOffer");
+    };
+
+    // 2. Bob accepts with CallResponder::accept and replies with CallAnswer over mailbox.v3.
+    let bob_ctx = bob_sess
+        .call_context(bob_call_id, false)
+        .expect("bob call_context");
+    assert_eq!(alice_ctx, bob_ctx);
+    let (answer_ct, callee_nonce, mut bob_call) =
+        CallResponder::accept(bob_ctx, &bob_offer.kem_encapsulation_key, &bob_offer.nonce)
+            .expect("CallResponder::accept");
+    let answer_signal = CallSignal {
+        call_id: bob_call_id.to_vec(),
+        sent_at_ms: common::BASE_TIME_MS + 1_200,
+        payload: Some(CallPayload::Answer(CallAnswer {
+            video: true,
+            sdp: "v=0\r\na=setup:active\r\n".into(),
+            kem_ciphertext: answer_ct.to_vec(),
+            nonce: callee_nonce.to_vec(),
+        })),
+    };
+    answer_signal.validate().expect("answer validate");
+    let decoded_answer_env = env
+        .send_and_receive(
+            &mut bob_sess,
+            &mut alice,
+            &mut alice_sess,
+            &answer_signal.to_content_bytes(),
+        )
+        .await;
+    let alice_content = Content::from_bytes(&decoded_answer_env.content);
+    assert_eq!(alice_content.clock, 0);
+    assert!(alice_content.kind.is_none());
+    let alice_answer_sig = alice_content.call_signal.expect("answer signal");
+    alice_answer_sig.validate().expect("alice answer validate");
+    let Some(CallPayload::Answer(alice_answer)) = alice_answer_sig.payload.as_ref() else {
+        panic!("expected CallAnswer");
+    };
+
+    // 3. Alice finishes epoch 0 key agreement; SAS and directional media keys match.
+    let mut alice_call = initiator
+        .finish(&alice_answer.kem_ciphertext, &alice_answer.nonce)
+        .expect("CallInitiator::finish");
+    assert_eq!(alice_call.sas_bytes(), bob_call.sas_bytes());
+    assert_eq!(alice_call.sas_digits(), bob_call.sas_digits());
+    assert_eq!(alice_call.sas_digits().len(), 11);
+    let a0 = alice_call.media_keys();
+    let b0 = bob_call.media_keys();
+    assert_eq!(a0.epoch, 0);
+    assert_eq!(b0.epoch, 0);
+    assert_eq!(a0.send_key, b0.recv_key);
+    assert_eq!(a0.send_iv, b0.recv_iv);
+    assert_eq!(b0.send_key, a0.recv_key);
+    assert_eq!(b0.send_iv, a0.recv_iv);
+
+    // 4. Exchange CallMediaState serialized directly with CallSignal::to_bytes inside RTCDataChannel.
+    let mute_sig = CallSignal {
+        call_id: call_id.to_vec(),
+        sent_at_ms: common::BASE_TIME_MS + 5_000,
+        payload: Some(CallPayload::MediaState(CallMediaState {
+            audio_muted: true,
+            video_enabled: true,
+            screen_sharing: false,
+        })),
+    };
+    let ctrl_frame = alice_call
+        .encrypt_control(&mute_sig.to_bytes())
+        .expect("encrypt_control");
+    let ctrl_plain = bob_call
+        .decrypt_control(&ctrl_frame)
+        .expect("decrypt_control");
+    assert_eq!(
+        CallSignal::from_bytes(&ctrl_plain).expect("from_bytes"),
+        mute_sig
+    );
+
+    // 5. Perform an in-band mid-call ML-KEM-1024 rekey over the encrypted control DataChannel.
+    let (next_epoch, rekey_ek, rekey_nonce) = alice_call.start_rekey().expect("start_rekey");
+    let rekey_offer_sig = CallSignal {
+        call_id: call_id.to_vec(),
+        sent_at_ms: common::BASE_TIME_MS + 60_000,
+        payload: Some(CallPayload::RekeyOffer(CallRekeyOffer {
+            epoch: next_epoch,
+            kem_encapsulation_key: rekey_ek.to_vec(),
+            nonce: rekey_nonce.to_vec(),
+        })),
+    };
+    let rekey_offer_frame = alice_call
+        .encrypt_control(&rekey_offer_sig.to_bytes())
+        .expect("encrypt rekey offer");
+    let bob_rekey_offer = CallSignal::from_bytes(
+        &bob_call
+            .decrypt_control(&rekey_offer_frame)
+            .expect("decrypt rekey offer"),
+    )
+    .expect("decode rekey offer");
+    let Some(CallPayload::RekeyOffer(ro)) = bob_rekey_offer.payload.as_ref() else {
+        panic!("expected CallRekeyOffer");
+    };
+    let (rekey_answer_frame, b1) = bob_call
+        .respond_rekey_with_control_reply(
+            ro.epoch,
+            &ro.kem_encapsulation_key,
+            &ro.nonce,
+            |ct, ans_nonce| {
+                CallSignal {
+                    call_id: call_id.to_vec(),
+                    sent_at_ms: common::BASE_TIME_MS + 60_050,
+                    payload: Some(CallPayload::RekeyAnswer(CallRekeyAnswer {
+                        epoch: ro.epoch,
+                        kem_ciphertext: ct.to_vec(),
+                        nonce: ans_nonce.to_vec(),
+                    })),
+                }
+                .to_bytes()
+            },
+        )
+        .expect("respond_rekey_with_control_reply");
+    let alice_rekey_answer = CallSignal::from_bytes(
+        &alice_call
+            .decrypt_control(&rekey_answer_frame)
+            .expect("decrypt rekey answer"),
+    )
+    .expect("decode rekey answer");
+    let Some(CallPayload::RekeyAnswer(ra)) = alice_rekey_answer.payload.as_ref() else {
+        panic!("expected CallRekeyAnswer");
+    };
+    let a1 = alice_call
+        .finish_rekey(ra.epoch, &ra.kem_ciphertext, &ra.nonce)
+        .expect("finish_rekey");
+    assert_eq!(a1.epoch, 1);
+    assert_eq!(b1.epoch, 1);
+    assert_eq!(a1.send_key, b1.recv_key);
+    assert_eq!(b1.send_key, a1.recv_key);
+    assert_ne!(a1.send_key, a0.send_key);
+
+    // 6. Voice-message AttachmentPointer metadata round-trips cleanly over Content.
+    let voice_ptr = AttachmentPointer {
+        id: vec![0x11; 16],
+        key: vec![0x22; 32],
+        size: 18_432,
+        name: "voice-note.webm".into(),
+        mime: "audio/webm;codecs=opus".into(),
+        expires: common::BASE_TIME_MS + common::DAY_MS,
+        voice_note: true,
+        duration_ms: 9_750,
+        waveform: vec![128; MAX_VOICE_WAVEFORM_BYTES],
+    };
+    voice_ptr.validate_voice_metadata().expect("voice metadata");
+    let voice_content = Content {
+        clock: 1,
+        kind: Some(ContentKind::Attachment(voice_ptr.clone())),
+        events: None,
+        call_signal: None,
+    }
+    .encode_to_vec();
+    let voice_env = env
+        .send_and_receive(&mut alice_sess, &mut bob, &mut bob_sess, &voice_content)
+        .await;
+    let decoded_voice = Content::from_bytes(&voice_env.content);
+    assert_eq!(decoded_voice.clock, 1);
+    assert!(decoded_voice.call_signal.is_none());
+    let Some(ContentKind::Attachment(got_ptr)) = decoded_voice.kind else {
+        panic!("expected AttachmentPointer");
+    };
+    assert_eq!(got_ptr, voice_ptr);
+    got_ptr
+        .validate_voice_metadata()
+        .expect("decoded voice metadata");
 }
