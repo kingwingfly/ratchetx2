@@ -3,7 +3,7 @@
 //! lifecycle, mid-call `ML-KEM-1024` rekeying, device switching, stats polling, and encrypted
 //! Vault call-log notes.
 
-use std::rc::Rc;
+use std::{collections::VecDeque, rc::Rc};
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -24,8 +24,9 @@ use crate::{
         },
         manager::{
             ActiveCallState, CALL_DISCONNECT_GRACE_MS, CALL_ICE_BATCH_DEBOUNCE_MS,
-            CALL_REKEY_INTERVAL_MS, CALL_RING_TIMEOUT_MS, CALL_STATS_INTERVAL_MS, GlareResolution,
-            IceBatcher, IceConfig, IncomingCallState, MAX_BUFFERED_REMOTE_ICE, call_id_hex,
+            CALL_REKEY_INTERVAL_MS, CALL_REKEY_TIMEOUT_MS, CALL_RING_TIMEOUT_MS,
+            CALL_STATS_INTERVAL_MS, GlareResolution, IceBatcher, IceConfig, InboundCallItem,
+            IncomingCallState, MAX_BUFFERED_REMOTE_ICE, MAX_PENDING_OUTBOUND_CONTROL, call_id_hex,
             end_reason_to_outcome, enforce_relay_policy, is_offer_stale, parse_ice_response_json,
             resolve_call_glare,
         },
@@ -315,6 +316,10 @@ impl<V: VaultStore> Engine<V> {
                 key_session: None,
                 control_open: false,
                 rekey_in_flight: false,
+                rekey_timeout: None,
+                dc_send_gated: false,
+                pending_rekey_dc_frame: None,
+                pending_outbound_control: VecDeque::new(),
                 started_at_ms: None,
                 connected_monotonic_ms: None,
                 elapsed_secs: 0,
@@ -419,9 +424,15 @@ impl<V: VaultStore> Engine<V> {
                 return Ok(());
             }
 
+            let sent_at_ms = self.server_now_ms().await;
+            if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
+                bridge.dispose();
+                return Ok(());
+            }
+
             let offer_signal = CallSignal {
                 call_id: call_id.to_vec(),
-                sent_at_ms: now(),
+                sent_at_ms,
                 payload: Some(CallPayload::Offer(CallOffer {
                     video,
                     sdp,
@@ -444,6 +455,7 @@ impl<V: VaultStore> Engine<V> {
                     return Ok(());
                 };
                 active.offer_sent = true;
+                active.ice_flush_timer = None;
                 active.ring_timeout = Some(timeout);
                 active.ice_batcher.drain_ready()
             };
@@ -580,6 +592,10 @@ impl<V: VaultStore> Engine<V> {
                 key_session: None,
                 control_open: false,
                 rekey_in_flight: false,
+                rekey_timeout: None,
+                dc_send_gated: false,
+                pending_rekey_dc_frame: None,
+                pending_outbound_control: VecDeque::new(),
                 started_at_ms: None,
                 connected_monotonic_ms: None,
                 elapsed_secs: 0,
@@ -735,6 +751,7 @@ impl<V: VaultStore> Engine<V> {
                     return Ok(());
                 };
                 active.offer_sent = true;
+                active.ice_flush_timer = None;
                 (
                     std::mem::take(&mut active.pending_remote_ice),
                     active.ice_batcher.drain_ready(),
@@ -1203,17 +1220,19 @@ impl<V: VaultStore> Engine<V> {
                 .active
                 .as_mut()
                 .ok_or_else(|| "No active call.".to_string())?;
-            if active.rekey_in_flight {
+            if active.rekey_in_flight || active.dc_send_gated {
                 return Err("A mid-call key rotation is already in progress.".to_string());
             }
+            let seq = active.seq;
             let ks = active
                 .key_session
                 .as_mut()
                 .ok_or_else(|| "Call encryption keys are not established yet.".to_string())?;
             let (next_epoch, ek, offer_nonce) = ks.start_rekey().map_err(|e| describe(&e))?;
             active.rekey_in_flight = true;
+            active.rekey_timeout = Some(self.make_rekey_timeout(vgen, seq, next_epoch));
             (
-                active.seq,
+                seq,
                 active.peer,
                 active.call_id,
                 next_epoch,
@@ -1232,20 +1251,24 @@ impl<V: VaultStore> Engine<V> {
             })),
         };
         if let Err(err) = self.send_in_call_signal(peer, signal).await {
-            let mut state = self.call.inner.borrow_mut();
-            if let Some(active) = state.active.as_mut().filter(|a| a.seq == seq) {
-                active.rekey_in_flight = false;
-                if let Some(ks) = active.key_session.as_mut() {
-                    ks.cancel_rekey();
-                }
-            }
+            self.call.cancel_in_flight_rekey(seq, next_epoch);
             return Err(err);
         }
         Ok(next_epoch)
     }
 
+    /// Current server-synced Unix timestamp in milliseconds from `inner.client.clock().now()`,
+    /// falling back gracefully to local wall-clock [`now()`] if `Inner` is unavailable.
+    #[allow(dead_code)] // Called by Engine::start_call (Phase 2b UI entrypoint) and tests.
+    pub(super) async fn server_now_ms(&self) -> u64 {
+        let guard = self.lock_inner().await;
+        guard
+            .as_ref()
+            .map_or_else(now, |inner| inner.client.clock().now())
+    }
+
     /// Enqueue validated incoming `CallSignal`s delivered via `mailbox.v3` (live or deferred
-    /// replay) or the in-call E2EE `RTCDataChannel`, draining them strictly in FIFO order.
+    /// replay), draining them strictly in FIFO order.
     pub(super) fn dispatch_received_call_signals(&self, signals: Vec<(AccountId, CallSignal)>) {
         if signals.is_empty() || self.shutting_down.get() || crate::glue::lock_released() {
             return;
@@ -1253,6 +1276,28 @@ impl<V: VaultStore> Engine<V> {
         if !self.call.enqueue_signals(signals) {
             return;
         }
+        self.schedule_signal_drain();
+    }
+
+    /// Enqueue a raw encrypted binary frame received over the ordered in-call `RTCDataChannel`
+    /// into the same FIFO queue so `ks.decrypt_control` executes sequentially after any prior
+    /// `CallRekeyAnswer(N)` advances the key epoch.
+    pub(super) fn dispatch_received_control_frame(
+        &self,
+        seq: u64,
+        peer: AccountId,
+        bytes: Vec<u8>,
+    ) {
+        if bytes.is_empty() || self.shutting_down.get() || crate::glue::lock_released() {
+            return;
+        }
+        if !self.call.enqueue_control_frame(seq, peer, bytes) {
+            return;
+        }
+        self.schedule_signal_drain();
+    }
+
+    fn schedule_signal_drain(&self) {
         let vgen = self.vault_gen();
         #[cfg(any(target_arch = "wasm32", not(test)))]
         {
@@ -1271,7 +1316,8 @@ impl<V: VaultStore> Engine<V> {
         }
     }
 
-    /// Sequentially process all queued incoming call signaling messages in arrival order.
+    /// Sequentially process all queued incoming call signaling messages and encrypted in-call
+    /// DataChannel control frames in arrival order.
     pub(super) async fn drain_incoming_call_signals(&self, vgen: u64) {
         let _guard = scopeguard::guard((), |()| {
             self.call.finish_draining_signals();
@@ -1280,10 +1326,33 @@ impl<V: VaultStore> Engine<V> {
             if !self.is_live(vgen) {
                 break;
             }
-            let Some((peer, signal)) = self.call.pop_signal() else {
+            let Some(item) = self.call.pop_inbound() else {
                 break;
             };
-            self.handle_call_signal(vgen, peer, signal).await;
+            match item {
+                InboundCallItem::MailboxSignal { peer, signal } => {
+                    self.handle_call_signal(vgen, peer, signal).await;
+                }
+                InboundCallItem::ControlFrame { seq, peer, bytes } => {
+                    let decoded = {
+                        let mut state = self.call.inner.borrow_mut();
+                        state
+                            .active
+                            .as_mut()
+                            .filter(|a| a.seq == seq && a.peer == peer)
+                            .and_then(|active| {
+                                let ks = active.key_session.as_mut()?;
+                                let plain = Zeroizing::new(ks.decrypt_control(&bytes).ok()?);
+                                let sig = CallSignal::from_bytes(&plain).ok()?;
+                                (sig.call_id_bytes().ok() == Some(active.call_id))
+                                    .then_some((active.peer, sig))
+                            })
+                    };
+                    if let Some((peer, sig)) = decoded {
+                        self.handle_call_signal(vgen, peer, sig).await;
+                    }
+                }
+            }
         }
     }
 
@@ -1388,23 +1457,9 @@ impl<V: VaultStore> Engine<V> {
         sent_at_ms: u64,
         offer: CallOffer,
     ) {
-        // 1. Stale offer check (> 45s old): log missed call locally, never ring.
-        if is_offer_stale(sent_at_ms, now()) {
-            self.record_call_log(
-                peer,
-                CallLogEntry {
-                    video: offer.video,
-                    outgoing: false,
-                    outcome: CallLogOutcome::Missed.into(),
-                    duration_secs: None,
-                },
-            )
-            .await;
-            return;
-        }
-
-        // 2. Validate accepted, non-provisional contact without critical security alerts.
-        let (me_id, peer_label) = {
+        // 1. Validate accepted, non-provisional contact without critical security alerts and
+        //    read the server-synced clock (`inner.client.clock().now()`).
+        let (server_now_ms, me_id, peer_label) = {
             let guard = self.lock_inner().await;
             if !self.is_live(vgen) {
                 return;
@@ -1425,8 +1480,28 @@ impl<V: VaultStore> Engine<V> {
             if view.has_critical_alert() {
                 return;
             }
-            (inner.client.account_id(), view.label())
+            (
+                inner.client.clock().now(),
+                inner.client.account_id(),
+                view.label(),
+            )
         };
+
+        // 2. Stale offer check (> 45s old) against server-synced clock: log missed call locally,
+        //    never ring.
+        if is_offer_stale(sent_at_ms, server_now_ms) {
+            self.record_call_log(
+                peer,
+                CallLogEntry {
+                    video: offer.video,
+                    outgoing: false,
+                    outcome: CallLogOutcome::Missed.into(),
+                    duration_secs: None,
+                },
+            )
+            .await;
+            return;
+        }
 
         // 3. Check duplicate, simultaneous glare, or busy state.
         enum OfferAction {
@@ -1850,8 +1925,13 @@ impl<V: VaultStore> Engine<V> {
                 match res {
                     Ok((dc_frame, next_media)) => {
                         active.rekey_in_flight = false;
+                        active.rekey_timeout = None;
                         active.epoch = next_media.epoch;
-                        Some((seq, bridge, next_media, Some(dc_frame), fallback_signal))
+                        // Gate outbound epoch-N DC control frames until `dc_frame` (encrypted
+                        // under epoch N-1) is sent on the ordered DataChannel.
+                        active.dc_send_gated = true;
+                        active.pending_rekey_dc_frame = Some(dc_frame);
+                        Some((seq, bridge, next_media, fallback_signal))
                     }
                     Err(e) => {
                         self.ui.log(format!(
@@ -1865,7 +1945,12 @@ impl<V: VaultStore> Engine<V> {
                 match ks.respond_rekey(rekey.epoch, &rekey.kem_encapsulation_key, &rekey.nonce) {
                     Ok((ct, answer_nonce, next_media)) => {
                         active.rekey_in_flight = false;
+                        active.rekey_timeout = None;
                         active.epoch = next_media.epoch;
+                        // Gate outbound DC sends until `CallRekeyAnswer(N)` is transmitted so a
+                        // newly opened DataChannel cannot emit epoch-N frames ahead of it.
+                        active.dc_send_gated = true;
+                        active.pending_rekey_dc_frame = None;
                         let sig = CallSignal {
                             call_id: call_id.to_vec(),
                             sent_at_ms: now(),
@@ -1875,7 +1960,7 @@ impl<V: VaultStore> Engine<V> {
                                 nonce: answer_nonce.to_vec(),
                             })),
                         };
-                        Some((seq, bridge, next_media, None, Some(sig)))
+                        Some((seq, bridge, next_media, Some(sig)))
                     }
                     Err(e) => {
                         self.ui.log(format!(
@@ -1887,7 +1972,7 @@ impl<V: VaultStore> Engine<V> {
                 }
             }
         };
-        let Some((seq, bridge, next_media, dc_frame, fallback_signal)) = prepared else {
+        let Some((seq, bridge, next_media, fallback_signal)) = prepared else {
             return;
         };
 
@@ -1901,6 +1986,19 @@ impl<V: VaultStore> Engine<V> {
             )
             .await
         {
+            // Keep `dc_send_gated = true` with no pending DC answer frame so `fail_active_call`'s
+            // hangup routes over `mailbox.v3` rather than an undecryptable epoch-N DC frame.
+            if let Some(active) = self
+                .call
+                .inner
+                .borrow_mut()
+                .active
+                .as_mut()
+                .filter(|a| a.seq == seq)
+            {
+                active.pending_rekey_dc_frame = None;
+                active.pending_outbound_control.clear();
+            }
             self.fail_active_call(vgen, seq, CallEndReason::Failed, Some(err))
                 .await;
             return;
@@ -1910,11 +2008,83 @@ impl<V: VaultStore> Engine<V> {
         }
         self.call.sync_active_ui(&self.ui);
 
+        let dc_frame = {
+            let mut state = self.call.inner.borrow_mut();
+            state
+                .active
+                .as_mut()
+                .filter(|a| a.seq == seq)
+                .and_then(|a| a.pending_rekey_dc_frame.take())
+        };
         let sent_over_dc = dc_frame
             .as_ref()
             .is_some_and(|frame| bridge.send_control_bytes(frame).is_ok());
-        if !sent_over_dc && let Some(sig) = fallback_signal {
-            let _ = self.push_call_signal(peer, sig).await;
+        if sent_over_dc {
+            // `dc_frame` (epoch N-1) is now queued on the ordered DataChannel. Release the gate
+            // and synchronously flush any epoch-N control signals buffered during `install_keys`
+            // without yielding between `dc_frame` and the queued frames.
+            let queued_frames: Vec<(Option<Vec<u8>>, CallSignal)> = {
+                let mut state = self.call.inner.borrow_mut();
+                if let Some(active) = state.active.as_mut().filter(|a| a.seq == seq) {
+                    active.dc_send_gated = false;
+                    let pending = std::mem::take(&mut active.pending_outbound_control);
+                    pending
+                        .into_iter()
+                        .map(|sig| {
+                            let frame = if active.control_open {
+                                active
+                                    .key_session
+                                    .as_mut()
+                                    .and_then(|ks| ks.encrypt_control(&sig.to_bytes()).ok())
+                            } else {
+                                None
+                            };
+                            (frame, sig)
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            };
+            let mut mailbox_fallbacks = Vec::new();
+            for (frame, sig) in queued_frames {
+                let ok = frame
+                    .as_ref()
+                    .is_some_and(|f| bridge.send_control_bytes(f).is_ok());
+                if !ok {
+                    mailbox_fallbacks.push(sig);
+                }
+            }
+            for sig in mailbox_fallbacks {
+                if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
+                    break;
+                }
+                let _ = self.push_call_signal(peer, sig).await;
+            }
+        } else {
+            if let Some(sig) = fallback_signal {
+                let _ = self.push_call_signal(peer, sig).await;
+            }
+            if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
+                return;
+            }
+            let queued = {
+                let mut state = self.call.inner.borrow_mut();
+                if let Some(active) = state.active.as_mut().filter(|a| a.seq == seq) {
+                    active.dc_send_gated = false;
+                    std::mem::take(&mut active.pending_outbound_control)
+                } else {
+                    VecDeque::new()
+                }
+            };
+            // Preserve ordering behind the `mailbox.v3` RekeyAnswer by pushing any signals
+            // buffered during the gate over `mailbox.v3` as well.
+            for sig in queued {
+                if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
+                    break;
+                }
+                let _ = self.push_call_signal(peer, sig).await;
+            }
         }
     }
 
@@ -1942,6 +2112,7 @@ impl<V: VaultStore> Engine<V> {
             match ks.finish_rekey(rekey.epoch, &rekey.kem_ciphertext, &rekey.nonce) {
                 Ok(next_media) => {
                     active.rekey_in_flight = false;
+                    active.rekey_timeout = None;
                     active.epoch = next_media.epoch;
                     Some((active.seq, bridge, next_media))
                 }
@@ -2128,29 +2299,60 @@ impl<V: VaultStore> Engine<V> {
 
     /// Send an in-call signal encrypted over the ordered E2EE `RTCDataChannel` when open, falling
     /// back transparently to `mailbox.v3` (`push_call_signal`) otherwise.
-    async fn send_in_call_signal(&self, peer: AccountId, signal: CallSignal) -> Result<(), String> {
-        let dc_attempt = {
+    pub(super) async fn send_in_call_signal(
+        &self,
+        peer: AccountId,
+        signal: CallSignal,
+    ) -> Result<(), String> {
+        enum SendPlan {
+            DcFrame(Rc<CallBridge>, Vec<u8>),
+            Queued,
+            Mailbox,
+        }
+        let is_hangup = matches!(signal.payload, Some(CallPayload::Hangup(_)));
+        let plan = {
             let mut state = self.call.inner.borrow_mut();
             if let Some(active) = state.active.as_mut()
                 && active.peer == peer
                 && active.call_id.as_slice() == signal.call_id.as_slice()
-                && active.control_open
-                && let (Some(bridge), Some(ks)) =
-                    (active.bridge.clone(), active.key_session.as_mut())
             {
-                ks.encrypt_control(&signal.to_bytes())
-                    .ok()
-                    .map(|frame| (bridge, frame))
+                if active.dc_send_gated {
+                    if is_hangup {
+                        // Never defer a Hangup behind an in-flight rekey gate: the caller is about
+                        // to tear down the active call, so deliver immediately over `mailbox.v3`.
+                        SendPlan::Mailbox
+                    } else {
+                        if active.pending_outbound_control.len() < MAX_PENDING_OUTBOUND_CONTROL {
+                            active.pending_outbound_control.push_back(signal.clone());
+                        }
+                        SendPlan::Queued
+                    }
+                } else if active.control_open
+                    && let (Some(bridge), Some(ks)) =
+                        (active.bridge.clone(), active.key_session.as_mut())
+                {
+                    match ks.encrypt_control(&signal.to_bytes()) {
+                        Ok(frame) => SendPlan::DcFrame(bridge, frame),
+                        Err(_) => SendPlan::Mailbox,
+                    }
+                } else {
+                    SendPlan::Mailbox
+                }
             } else {
-                None
+                SendPlan::Mailbox
             }
         };
-        if let Some((bridge, frame)) = dc_attempt
-            && bridge.send_control_bytes(&frame).is_ok()
-        {
-            return Ok(());
+        match plan {
+            SendPlan::Queued => Ok(()),
+            SendPlan::DcFrame(bridge, frame) => {
+                if bridge.send_control_bytes(&frame).is_ok() {
+                    Ok(())
+                } else {
+                    self.push_call_signal(peer, signal).await
+                }
+            }
+            SendPlan::Mailbox => self.push_call_signal(peer, signal).await,
         }
-        self.push_call_signal(peer, signal).await
     }
 
     fn spawn_media_state_signal(
@@ -2303,6 +2505,23 @@ impl<V: VaultStore> Engine<V> {
         })
     }
 
+    fn make_rekey_timeout(&self, vgen: u64, seq: u64, target_epoch: u32) -> Timeout {
+        let weak = self.handle.clone();
+        Timeout::new(CALL_REKEY_TIMEOUT_MS, move || {
+            let Some(engine) = weak.upgrade() else {
+                return;
+            };
+            if !engine.is_live(vgen) {
+                return;
+            }
+            if engine.call.cancel_in_flight_rekey(seq, target_epoch) {
+                engine.ui.log(format!(
+                    "mid-call key rotation to epoch {target_epoch} timed out; resetting rekey state"
+                ));
+            }
+        })
+    }
+
     fn make_disconnect_timeout(&self, vgen: u64, seq: u64) -> Timeout {
         let weak = self.handle.clone();
         Timeout::new(CALL_DISCONNECT_GRACE_MS, move || {
@@ -2380,6 +2599,7 @@ impl<V: VaultStore> Engine<V> {
                                 && a.phase == CallPhase::Connected
                                 && a.key_session.is_some()
                                 && !a.rekey_in_flight
+                                && !a.dc_send_gated
                         })
                     };
                     if should_rekey && let Err(err) = rekey_engine.rekey_call_now().await {
@@ -2414,13 +2634,14 @@ impl<V: VaultStore> Engine<V> {
                                 sdp_mid: info.sdp_mid.unwrap_or_default(),
                                 sdp_mline_index: info.sdp_mline_index,
                             };
-                            let immediate = active.ice_batcher.push_candidate(wire);
                             if !active.offer_sent {
-                                // Keep buffered until Offer/Answer has been sent so ICE never
-                                // outraces SDP on `mailbox.v3`.
+                                // Keep buffered without draining until Offer/Answer has been sent
+                                // so ICE never outraces SDP on `mailbox.v3` and >=16-candidate
+                                // bursts are never dropped.
+                                active.ice_batcher.buffer_candidate(wire);
                                 return;
                             }
-                            if let Some(batch) = immediate {
+                            if let Some(batch) = active.ice_batcher.push_candidate(wire) {
                                 active.ice_flush_timer = None;
                                 (active.peer, active.call_id, vec![batch], false)
                             } else {
@@ -2430,10 +2651,13 @@ impl<V: VaultStore> Engine<V> {
                         }
                         None => {
                             active.ice_flush_timer = None;
-                            let batches = active.ice_batcher.finish();
                             if !active.offer_sent {
+                                // Mark gathering complete without draining so `drain_ready()`
+                                // after `offer_sent = true` flushes all candidates + EOC cleanly.
+                                active.ice_batcher.mark_finished();
                                 return;
                             }
+                            let batches = active.ice_batcher.finish();
                             (active.peer, active.call_id, batches, false)
                         }
                     }
@@ -2692,30 +2916,19 @@ impl<V: VaultStore> Engine<V> {
                 let Some(engine) = weak.upgrade() else {
                     return;
                 };
-                if !engine.is_live(vgen) || !engine.call.is_active_seq(seq) {
+                if !engine.is_live(vgen) {
                     return;
                 }
-                let decoded = {
-                    let mut state = engine.call.inner.borrow_mut();
-                    let Some(active) = state.active.as_mut().filter(|a| a.seq == seq) else {
-                        return;
-                    };
-                    let Some(ks) = active.key_session.as_mut() else {
-                        return;
-                    };
-                    let Ok(plain) = ks.decrypt_control(&bytes) else {
-                        return;
-                    };
-                    let Ok(sig) = CallSignal::from_bytes(&plain) else {
-                        return;
-                    };
-                    if sig.call_id_bytes().ok() != Some(active.call_id) {
-                        return;
-                    }
-                    Some((active.peer, sig))
+                let peer = {
+                    let state = engine.call.inner.borrow();
+                    state
+                        .active
+                        .as_ref()
+                        .filter(|a| a.seq == seq)
+                        .map(|a| a.peer)
                 };
-                if let Some((peer, sig)) = decoded {
-                    engine.dispatch_received_call_signals(vec![(peer, sig)]);
+                if let Some(peer) = peer {
+                    engine.dispatch_received_control_frame(seq, peer, bytes);
                 }
             })
         };

@@ -2185,113 +2185,123 @@ export async function js_voice_start(onTick, onMaxReached, onError) {
   }
   rec.stream = stream;
 
-  const ctx = createAudioContext();
-  if (ctx) {
-    try {
-      if (ctx.state === 'suspended') {
-        ctx.resume().catch(() => {});
-      }
-      const source = ctx.createMediaStreamSource(stream);
-      const analyser = ctx.createAnalyser();
-      analyser.fftSize = 256;
-      source.connect(analyser);
-      rec.audioCtx = ctx;
-      rec.source = source;
-      rec.analyser = analyser;
-      rec.analyserBuf = new Float32Array(analyser.fftSize);
-    } catch {
-      try {
-        ctx.close().catch(() => {});
-      } catch {
-        // Ignore.
-      }
-    }
-  }
-
-  let recorder;
   try {
-    recorder = new MediaRecorder(stream, {
-      mimeType: format.mime,
-      audioBitsPerSecond: 32000,
-    });
-  } catch {
-    try {
-      recorder = new MediaRecorder(stream, { mimeType: format.mime });
-    } catch {
-      recorder = new MediaRecorder(stream);
-    }
-  }
-  rec.recorder = recorder;
-  recorder.ondataavailable = (event) => {
-    if (!rec.cancelled && event.data && event.data.size > 0) {
-      rec.chunks.push(event.data);
-    }
-  };
-  recorder.onerror = (event) => {
-    if (rec.cancelled) {
-      return;
-    }
-    const msg = event?.error?.message || 'Voice recording failed.';
-    js_voice_cancel_active();
-    if (typeof onError === 'function') {
+    const ctx = createAudioContext();
+    if (ctx) {
       try {
-        onError(String(msg));
+        if (ctx.state === 'suspended') {
+          ctx.resume().catch(() => {});
+        }
+        const source = ctx.createMediaStreamSource(stream);
+        const analyser = ctx.createAnalyser();
+        analyser.fftSize = 256;
+        source.connect(analyser);
+        rec.audioCtx = ctx;
+        rec.source = source;
+        rec.analyser = analyser;
+        rec.analyserBuf = new Float32Array(analyser.fftSize);
       } catch {
-        // Ignore callback errors.
-      }
-    }
-  };
-
-  rec.startedAt = performance.now();
-  recorder.start(250);
-
-  const sampleLevel = () => {
-    if (!rec.analyser || !rec.analyserBuf) {
-      return 0;
-    }
-    try {
-      rec.analyser.getFloatTimeDomainData(rec.analyserBuf);
-      let sum = 0;
-      for (let i = 0; i < rec.analyserBuf.length; i += 1) {
-        const v = rec.analyserBuf[i];
-        sum += v * v;
-      }
-      const rms = Math.sqrt(sum / rec.analyserBuf.length);
-      return Math.min(255, Math.round(Math.min(1, rms * 3.5) * 255));
-    } catch {
-      return 0;
-    }
-  };
-
-  rec.timer = setInterval(() => {
-    if (rec.cancelled || activeVoiceRec !== rec) {
-      return;
-    }
-    const elapsedMs = Math.min(
-      VOICE_MAX_DURATION_MS,
-      Math.max(0, Math.round(performance.now() - rec.startedAt)),
-    );
-    const level = sampleLevel();
-    rec.samples.push(level);
-    if (typeof onTick === 'function') {
-      try {
-        onTick(elapsedMs, level);
-      } catch {
-        // Ignore callback errors.
-      }
-    }
-    if (elapsedMs >= VOICE_MAX_DURATION_MS && !rec.maxFired) {
-      rec.maxFired = true;
-      void finalizeVoiceRecording(rec).catch(() => {});
-      if (typeof onMaxReached === 'function') {
         try {
-          onMaxReached();
+          ctx.close().catch(() => {});
+        } catch {
+          // Ignore.
+        }
+      }
+    }
+
+    let recorder;
+    try {
+      recorder = new MediaRecorder(stream, {
+        mimeType: format.mime,
+        audioBitsPerSecond: 32000,
+      });
+    } catch {
+      try {
+        recorder = new MediaRecorder(stream, { mimeType: format.mime });
+      } catch {
+        recorder = new MediaRecorder(stream);
+      }
+    }
+    rec.recorder = recorder;
+    recorder.ondataavailable = (event) => {
+      if (!rec.cancelled && event.data && event.data.size > 0) {
+        rec.chunks.push(event.data);
+      }
+    };
+    recorder.onerror = (event) => {
+      if (rec.cancelled) {
+        return;
+      }
+      const msg = event?.error?.message || 'Voice recording failed.';
+      js_voice_cancel_active();
+      if (typeof onError === 'function') {
+        try {
+          onError(String(msg));
         } catch {
           // Ignore callback errors.
         }
       }
+    };
+
+    rec.startedAt = performance.now();
+    recorder.start(250);
+
+    const sampleLevel = () => {
+      if (!rec.analyser || !rec.analyserBuf) {
+        return 0;
+      }
+      try {
+        rec.analyser.getFloatTimeDomainData(rec.analyserBuf);
+        let sum = 0;
+        for (let i = 0; i < rec.analyserBuf.length; i += 1) {
+          const v = rec.analyserBuf[i];
+          sum += v * v;
+        }
+        const rms = Math.sqrt(sum / rec.analyserBuf.length);
+        return Math.min(255, Math.round(Math.min(1, rms * 3.5) * 255));
+      } catch {
+        return 0;
+      }
+    };
+
+    rec.timer = setInterval(() => {
+      if (rec.cancelled || activeVoiceRec !== rec) {
+        return;
+      }
+      const elapsedMs = Math.min(
+        VOICE_MAX_DURATION_MS,
+        Math.max(0, Math.round(performance.now() - rec.startedAt)),
+      );
+      const level = sampleLevel();
+      rec.samples.push(level);
+      if (typeof onTick === 'function') {
+        try {
+          onTick(elapsedMs, level);
+        } catch {
+          // Ignore callback errors.
+        }
+      }
+      if (elapsedMs >= VOICE_MAX_DURATION_MS && !rec.maxFired) {
+        rec.maxFired = true;
+        void finalizeVoiceRecording(rec).catch(() => {});
+        if (typeof onMaxReached === 'function') {
+          try {
+            onMaxReached();
+          } catch {
+            // Ignore callback errors.
+          }
+        }
+      }
+    }, VOICE_TICK_MS);
+  } catch (err) {
+    if (activeVoiceRec === rec) {
+      js_voice_cancel_active();
+    } else {
+      rec.cancelled = true;
+      releaseVoiceResources(rec);
     }
-  }, VOICE_TICK_MS);
+    throw err;
+  }
 }
 
 export function js_voice_stop() {

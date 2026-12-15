@@ -30,12 +30,17 @@ pub const CALL_ICE_BATCH_DEBOUNCE_MS: i32 = 150;
 pub const CALL_ICE_BATCH_MAX: usize = 16;
 /// Periodic mid-call `ML-KEM-1024` rekey interval for the call initiator (5 minutes).
 pub const CALL_REKEY_INTERVAL_MS: i32 = 5 * 60 * 1_000;
+/// Timeout in milliseconds for an in-flight mid-call `ML-KEM-1024` rekey before resetting
+/// `rekey_in_flight` and cancelling the pending ephemeral KEM seed (20s).
+pub const CALL_REKEY_TIMEOUT_MS: i32 = 20_000;
 /// Periodic stats and elapsed-seconds refresh interval while connected (1 second).
 pub const CALL_STATS_INTERVAL_MS: i32 = 1_000;
 /// Grace period in milliseconds while `Reconnecting` before failing a dropped connection (15s).
 pub const CALL_DISCONNECT_GRACE_MS: i32 = 15_000;
 /// Maximum buffered remote trickle ICE candidates before `CallBridge` is ready.
 pub const MAX_BUFFERED_REMOTE_ICE: usize = 128;
+/// Maximum outbound control signals buffered while an epoch-`N` rekey answer is installing.
+pub const MAX_PENDING_OUTBOUND_CONTROL: usize = 64;
 
 /// Deterministic outcome when two peers transmit `CallOffer` to each other simultaneously.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,6 +161,20 @@ pub struct IceBatcher {
 }
 
 impl IceBatcher {
+    /// Buffer a newly gathered candidate without draining (used while `!offer_sent` so trickle
+    /// ICE candidates never outrace Offer/Answer on `mailbox.v3` and `>= 16`-candidate bursts are
+    /// never dropped).
+    pub fn buffer_candidate(&mut self, candidate: CallIceCandidate) {
+        self.pending.push(candidate);
+    }
+
+    /// Record that ICE gathering completed without draining (used when gathering finishes while
+    /// `!offer_sent`; a subsequent [`drain_ready`](Self::drain_ready) emits all buffered chunks
+    /// with `end_of_candidates = true` on the final chunk).
+    pub fn mark_finished(&mut self) {
+        self.end_of_candidates = true;
+    }
+
     /// Push a newly gathered candidate. Returns an immediately ready batch if [`CALL_ICE_BATCH_MAX`]
     /// was reached, otherwise `None` (caller should arm the 150ms debounce timer).
     pub fn push_candidate(
@@ -174,15 +193,8 @@ impl IceBatcher {
     /// Mark ICE gathering complete and drain all remaining batches (the final batch carries
     /// `end_of_candidates = true`).
     pub fn finish(&mut self) -> Vec<(Vec<CallIceCandidate>, bool)> {
-        self.end_of_candidates = true;
-        let mut out = Vec::new();
-        while self.pending.len() > CALL_ICE_BATCH_MAX {
-            let batch: Vec<_> = self.pending.drain(..CALL_ICE_BATCH_MAX).collect();
-            out.push((batch, false));
-        }
-        let rest = std::mem::take(&mut self.pending);
-        out.push((rest, true));
-        out
+        self.mark_finished();
+        self.drain_ready()
     }
 
     /// Drain all currently buffered candidates into bounded chunks (called when the 150ms debounce
@@ -252,6 +264,17 @@ pub(crate) struct ActiveCallState {
     pub(crate) key_session: Option<CallKeySession>,
     pub(crate) control_open: bool,
     pub(crate) rekey_in_flight: bool,
+    pub(crate) rekey_timeout: Option<Timeout>,
+    /// Gates outbound epoch-`N` DataChannel control frames while a peer-initiated rekey answer
+    /// (`CallRekeyAnswer(N)`, encrypted under epoch `N-1`) is installing media keys and pending
+    /// transmission so epoch-`N` frames can never overtake `CallRekeyAnswer(N)`.
+    pub(crate) dc_send_gated: bool,
+    /// Pre-encrypted epoch-`N-1` `CallRekeyAnswer(N)` frame waiting for `install_keys(N)` to
+    /// finish before transmission on the ordered control DataChannel.
+    pub(crate) pending_rekey_dc_frame: Option<Vec<u8>>,
+    /// Outbound control signals queued while `dc_send_gated == true`, flushed in FIFO order
+    /// immediately after `CallRekeyAnswer(N)` is transmitted.
+    pub(crate) pending_outbound_control: VecDeque<CallSignal>,
     pub(crate) started_at_ms: Option<u64>,
     pub(crate) connected_monotonic_ms: Option<u64>,
     pub(crate) elapsed_secs: u64,
@@ -336,6 +359,18 @@ impl ActiveCallState {
         let (Some(bridge), Some(ks)) = (self.bridge.as_ref(), self.key_session.as_mut()) else {
             return;
         };
+        if self.dc_send_gated {
+            // Flush any pending epoch-(N-1) CallRekeyAnswer first so the peer advances to epoch N
+            // before decrypting this epoch-N hangup; if none is ready, avoid emitting an
+            // undecryptable epoch-N frame.
+            let Some(rekey_frame) = self.pending_rekey_dc_frame.take() else {
+                return;
+            };
+            if bridge.send_control_bytes(&rekey_frame).is_err() {
+                return;
+            }
+            self.dc_send_gated = false;
+        }
         let signal = CallSignal {
             call_id: self.call_id.to_vec(),
             sent_at_ms: now(),
@@ -369,12 +404,35 @@ pub(crate) struct TornDownCall {
     pub(crate) bridge: Option<Rc<CallBridge>>,
 }
 
+/// Ordered inbound call-signaling item processed sequentially by
+/// [`crate::engine::Engine::drain_incoming_call_signals`].
+pub(crate) enum InboundCallItem {
+    /// Decrypted signaling message received via `mailbox.v3`.
+    MailboxSignal { peer: AccountId, signal: CallSignal },
+    /// Raw encrypted binary frame received over the ordered in-call `RTCDataChannel`.
+    /// Decrypted inside the sequential drain pump so an epoch-`N` frame arriving right after
+    /// `CallRekeyAnswer(N)` always decrypts AFTER `ks.finish_rekey(N, ...)` commits.
+    ControlFrame {
+        seq: u64,
+        peer: AccountId,
+        bytes: Vec<u8>,
+    },
+}
+
+impl InboundCallItem {
+    pub(crate) fn peer(&self) -> &AccountId {
+        match self {
+            Self::MailboxSignal { peer, .. } | Self::ControlFrame { peer, .. } => peer,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct CallManagerInner {
     pub(crate) next_seq: u64,
     pub(crate) active: Option<ActiveCallState>,
     pub(crate) incoming: Option<IncomingCallState>,
-    pub(crate) signal_queue: VecDeque<(AccountId, CallSignal)>,
+    pub(crate) signal_queue: VecDeque<InboundCallItem>,
     pub(crate) draining_signals: bool,
 }
 
@@ -417,14 +475,18 @@ impl CallManager {
             .is_some_and(|i| i.seq == seq)
     }
 
-    /// Enqueue incoming signaling messages into the ordered FIFO queue; returns `true` if the
-    /// caller should start the single-flight drain pump.
+    /// Enqueue incoming `mailbox.v3` signaling messages into the ordered FIFO queue; returns
+    /// `true` if the caller should start the single-flight drain pump.
     pub(crate) fn enqueue_signals(&self, signals: Vec<(AccountId, CallSignal)>) -> bool {
         if signals.is_empty() {
             return false;
         }
         let mut state = self.inner.borrow_mut();
-        state.signal_queue.extend(signals);
+        state.signal_queue.extend(
+            signals
+                .into_iter()
+                .map(|(peer, signal)| InboundCallItem::MailboxSignal { peer, signal }),
+        );
         if state.draining_signals {
             false
         } else {
@@ -433,12 +495,55 @@ impl CallManager {
         }
     }
 
-    pub(crate) fn pop_signal(&self) -> Option<(AccountId, CallSignal)> {
+    /// Enqueue a raw encrypted binary frame received over the ordered in-call `RTCDataChannel`
+    /// into the same FIFO queue so decryption runs strictly sequentially inside the drain pump.
+    /// Returns `true` if the caller should start the single-flight drain pump.
+    pub(crate) fn enqueue_control_frame(&self, seq: u64, peer: AccountId, bytes: Vec<u8>) -> bool {
+        if bytes.is_empty() {
+            return false;
+        }
+        let mut state = self.inner.borrow_mut();
+        state
+            .signal_queue
+            .push_back(InboundCallItem::ControlFrame { seq, peer, bytes });
+        if state.draining_signals {
+            false
+        } else {
+            state.draining_signals = true;
+            true
+        }
+    }
+
+    pub(crate) fn pop_inbound(&self) -> Option<InboundCallItem> {
         self.inner.borrow_mut().signal_queue.pop_front()
     }
 
     pub(crate) fn finish_draining_signals(&self) {
         self.inner.borrow_mut().draining_signals = false;
+    }
+
+    /// Cancel an in-flight mid-call rekey if the active call still matches `(seq, target_epoch)`.
+    /// Resets `rekey_in_flight = false`, clears `rekey_timeout`, and calls `ks.cancel_rekey()` so
+    /// future periodic or manual rekeys can proceed cleanly. Returns `true` if cancelled.
+    pub(crate) fn cancel_in_flight_rekey(&self, seq: u64, target_epoch: u32) -> bool {
+        let mut state = self.inner.borrow_mut();
+        if let Some(active) = state.active.as_mut().filter(|a| a.seq == seq)
+            && active.rekey_in_flight
+            && active
+                .key_session
+                .as_ref()
+                .and_then(|ks| ks.pending_rekey_epoch())
+                == Some(target_epoch)
+        {
+            active.rekey_in_flight = false;
+            active.rekey_timeout = None;
+            if let Some(ks) = active.key_session.as_mut() {
+                ks.cancel_rekey();
+            }
+            true
+        } else {
+            false
+        }
     }
 
     /// Snapshot and publish `ui.call` without holding any `RefCell` borrow across the signal write.
@@ -546,6 +651,10 @@ impl CallManager {
                 active.ring_timeout = None;
                 active.ice_flush_timer = None;
                 active.disconnect_timeout = None;
+                active.rekey_timeout = None;
+                active.dc_send_gated = false;
+                active.pending_rekey_dc_frame = None;
+                active.pending_outbound_control.clear();
                 let was_connected = active.started_at_ms.is_some();
                 let duration_secs = was_connected.then(|| active.current_elapsed_secs());
                 TornDownCall {
@@ -573,7 +682,7 @@ impl CallManager {
     pub(crate) fn teardown_peer(&self, peer: &AccountId, ui: &Ui) {
         let (mut active_to_drop, incoming_dropped) = {
             let mut state = self.inner.borrow_mut();
-            state.signal_queue.retain(|(p, _)| p != peer);
+            state.signal_queue.retain(|item| item.peer() != peer);
             let active = if state.active.as_ref().is_some_and(|a| a.peer == *peer) {
                 state.active.take()
             } else {
@@ -699,12 +808,294 @@ mod tests {
         assert_eq!(final_batches[0].0.len(), 2);
         assert!(final_batches[0].1);
 
-        // Empty finish still emits an end_of_candidates marker.
+        // Empty finish still emits an end_of_candidates marker, and a subsequent drain is empty.
         let mut empty_batcher = IceBatcher::default();
         let eoc_only = empty_batcher.finish();
         assert_eq!(eoc_only.len(), 1);
         assert!(eoc_only[0].0.is_empty());
         assert!(eoc_only[0].1);
+        assert!(empty_batcher.drain_ready().is_empty());
+    }
+
+    #[test]
+    fn ice_batcher_buffers_candidates_and_finish_before_offer_sent() {
+        let make = |i: usize| CallIceCandidate {
+            candidate: format!(
+                "candidate:{i} 1 UDP 2122252543 127.0.0.1 {} typ host",
+                51000 + i
+            ),
+            sdp_mid: "0".to_string(),
+            sdp_mline_index: Some(0),
+        };
+
+        // Fast LAN/localhost case: candidates and end-of-candidates arrive while `!offer_sent`.
+        let mut batcher = IceBatcher::default();
+        batcher.buffer_candidate(make(0));
+        batcher.buffer_candidate(make(1));
+        batcher.buffer_candidate(make(2));
+        batcher.mark_finished();
+        assert_eq!(batcher.pending_len(), 3);
+
+        let drained = batcher.drain_ready();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].0.len(), 3);
+        assert!(drained[0].1, "final chunk must carry end_of_candidates");
+        assert_eq!(batcher.pending_len(), 0);
+        assert!(
+            batcher.drain_ready().is_empty(),
+            "second drain must not re-emit end_of_candidates"
+        );
+
+        // Zero candidates gathered before end-of-candidates while `!offer_sent`.
+        let mut zero_batcher = IceBatcher::default();
+        zero_batcher.mark_finished();
+        let drained_zero = zero_batcher.drain_ready();
+        assert_eq!(drained_zero.len(), 1);
+        assert!(drained_zero[0].0.is_empty());
+        assert!(drained_zero[0].1);
+        assert!(zero_batcher.drain_ready().is_empty());
+    }
+
+    #[test]
+    fn ice_batcher_chunks_20_plus_pre_offer_candidates_with_final_eoc() {
+        let make = |i: usize| CallIceCandidate {
+            candidate: format!(
+                "candidate:{i} 1 UDP 2122252543 127.0.0.1 {} typ host",
+                52000 + i
+            ),
+            sdp_mid: "0".to_string(),
+            sdp_mline_index: Some(0),
+        };
+
+        // Buffer 22 candidates + mark_finished before `offer_sent = true` -> chunks of 16 and 6.
+        let mut batcher = IceBatcher::default();
+        for i in 0..22 {
+            batcher.buffer_candidate(make(i));
+        }
+        batcher.mark_finished();
+        assert_eq!(batcher.pending_len(), 22);
+
+        let chunks = batcher.drain_ready();
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].0.len(), CALL_ICE_BATCH_MAX);
+        assert!(!chunks[0].1);
+        assert_eq!(chunks[1].0.len(), 22 - CALL_ICE_BATCH_MAX);
+        assert!(chunks[1].1);
+        let flattened: Vec<String> = chunks
+            .into_iter()
+            .flat_map(|(cands, _)| cands.into_iter().map(|c| c.candidate.clone()))
+            .collect();
+        let expected: Vec<String> = (0..22).map(|i| make(i).candidate.clone()).collect();
+        assert_eq!(flattened, expected);
+        assert!(batcher.drain_ready().is_empty());
+
+        // Exact multiple (32 candidates) + mark_finished -> two full 16-candidate chunks, EOC on #2.
+        let mut exact = IceBatcher::default();
+        for i in 0..(CALL_ICE_BATCH_MAX * 2) {
+            exact.buffer_candidate(make(i));
+        }
+        exact.mark_finished();
+        let exact_chunks = exact.drain_ready();
+        assert_eq!(exact_chunks.len(), 2);
+        assert_eq!(exact_chunks[0].0.len(), CALL_ICE_BATCH_MAX);
+        assert!(!exact_chunks[0].1);
+        assert_eq!(exact_chunks[1].0.len(), CALL_ICE_BATCH_MAX);
+        assert!(exact_chunks[1].1);
+        assert!(exact.drain_ready().is_empty());
+
+        // 20 candidates buffered WITHOUT mark_finished -> chunks of 16 and 4, both EOC=false.
+        let mut open = IceBatcher::default();
+        for i in 0..20 {
+            open.buffer_candidate(make(i));
+        }
+        let open_chunks = open.drain_ready();
+        assert_eq!(open_chunks.len(), 2);
+        assert_eq!(open_chunks[0].0.len(), CALL_ICE_BATCH_MAX);
+        assert!(!open_chunks[0].1);
+        assert_eq!(open_chunks[1].0.len(), 4);
+        assert!(!open_chunks[1].1);
+        // Subsequent finish emits empty EOC marker once.
+        let fin = open.finish();
+        assert_eq!(fin.len(), 1);
+        assert!(fin[0].0.is_empty());
+        assert!(fin[0].1);
+        assert!(open.drain_ready().is_empty());
+    }
+
+    #[test]
+    fn queued_control_frames_preserve_rekey_order_and_rekey_timeout_recovers() {
+        use crate::content::{CallMediaState, CallRekeyAnswer};
+        use session::call::{CallContext, CallResponder};
+
+        let alice_id = AccountId::from_bytes([0x11; 32]);
+        let bob_id = AccountId::from_bytes([0x22; 32]);
+        let call_id = [0x33; CALL_ID_LENGTH];
+        let ctx = CallContext {
+            call_id,
+            initiator_account_id: *alice_id.as_bytes(),
+            responder_account_id: *bob_id.as_bytes(),
+            handshake_id: [0x44; session::HANDSHAKE_ID_LENGTH],
+        };
+        let (initiator, ek, caller_nonce) = CallInitiator::start(ctx).unwrap();
+        let (ct, callee_nonce, mut bob_ks) =
+            CallResponder::accept(ctx, &ek, &caller_nonce).unwrap();
+        let mut alice_ks = initiator.finish(&ct, &callee_nonce).unwrap();
+
+        // Alice initiates epoch-1 rekey; Bob replies with epoch-0 CallRekeyAnswer(1) and
+        // immediately follows with an epoch-1 CallMediaState on the ordered DataChannel.
+        let (epoch1, rekey_ek, offer_nonce) = alice_ks.start_rekey().unwrap();
+        assert_eq!(epoch1, 1);
+        let (rekey_answer_frame, _bob_epoch1) = bob_ks
+            .respond_rekey_with_control_reply(epoch1, &rekey_ek, &offer_nonce, |ans_ct, ans_n| {
+                CallSignal {
+                    call_id: call_id.to_vec(),
+                    sent_at_ms: 1_700_000_000_000,
+                    payload: Some(CallPayload::RekeyAnswer(CallRekeyAnswer {
+                        epoch: epoch1,
+                        kem_ciphertext: ans_ct.to_vec(),
+                        nonce: ans_n.to_vec(),
+                    })),
+                }
+                .to_bytes()
+            })
+            .unwrap();
+        let media_state_frame = bob_ks
+            .encrypt_control(
+                &CallSignal {
+                    call_id: call_id.to_vec(),
+                    sent_at_ms: 1_700_000_000_001,
+                    payload: Some(CallPayload::MediaState(CallMediaState {
+                        audio_muted: true,
+                        video_enabled: false,
+                        screen_sharing: false,
+                    })),
+                }
+                .to_bytes(),
+            )
+            .unwrap();
+
+        // Enqueue both raw frames BEFORE Alice calls finish_rekey (simulating back-to-back
+        // DataChannel `onmessage` arrivals before the async drain pump runs).
+        let mgr = CallManager::default();
+        let seq = mgr.inner.borrow_mut().alloc_seq();
+        assert!(mgr.enqueue_control_frame(seq, bob_id, rekey_answer_frame));
+        assert!(!mgr.enqueue_control_frame(seq, bob_id, media_state_frame));
+
+        // Sequential drain decrypts frame 1 under epoch 0, finishes rekey to epoch 1, then
+        // decrypts frame 2 cleanly under epoch 1 without dropping it.
+        let InboundCallItem::ControlFrame {
+            seq: s1,
+            peer: p1,
+            bytes: b1,
+        } = mgr.pop_inbound().expect("first frame")
+        else {
+            panic!("expected ControlFrame");
+        };
+        assert_eq!((s1, p1), (seq, bob_id));
+        let sig1 = CallSignal::from_bytes(&alice_ks.decrypt_control(&b1).unwrap()).unwrap();
+        let Some(CallPayload::RekeyAnswer(ref ans)) = sig1.payload else {
+            panic!("expected RekeyAnswer");
+        };
+        alice_ks
+            .finish_rekey(ans.epoch, &ans.kem_ciphertext, &ans.nonce)
+            .unwrap();
+        assert_eq!(alice_ks.epoch(), 1);
+
+        let InboundCallItem::ControlFrame { bytes: b2, .. } =
+            mgr.pop_inbound().expect("second frame")
+        else {
+            panic!("expected ControlFrame");
+        };
+        let sig2 = CallSignal::from_bytes(&alice_ks.decrypt_control(&b2).unwrap()).unwrap();
+        assert!(matches!(
+            sig2.payload,
+            Some(CallPayload::MediaState(CallMediaState {
+                audio_muted: true,
+                ..
+            }))
+        ));
+        mgr.finish_draining_signals();
+
+        // Simulate a lost RekeyOffer for epoch 2: `cancel_in_flight_rekey` resets `rekey_in_flight`
+        // and calls `ks.cancel_rekey()` so a subsequent rekey attempt succeeds cleanly.
+        let (epoch2, _, _) = alice_ks.start_rekey().unwrap();
+        assert_eq!(epoch2, 2);
+        assert_eq!(alice_ks.pending_rekey_epoch(), Some(2));
+        mgr.inner.borrow_mut().active = Some(ActiveCallState {
+            seq,
+            call_id,
+            call_id_hex: call_id_hex(&call_id),
+            peer: bob_id,
+            peer_label: "Bob".into(),
+            role: CallRole::Initiator,
+            outgoing: true,
+            video: false,
+            phase: CallPhase::Connected,
+            bridge: None,
+            initiator: None,
+            key_session: Some(alice_ks),
+            control_open: true,
+            rekey_in_flight: true,
+            rekey_timeout: Some(Timeout::new(CALL_REKEY_TIMEOUT_MS, || {})),
+            dc_send_gated: false,
+            pending_rekey_dc_frame: None,
+            pending_outbound_control: VecDeque::new(),
+            started_at_ms: Some(1_700_000_000_000),
+            connected_monotonic_ms: None,
+            elapsed_secs: 0,
+            sas_digits: None,
+            epoch: 1,
+            audio_muted: false,
+            video_enabled: false,
+            screen_sharing: false,
+            remote_audio_muted: false,
+            remote_video_enabled: false,
+            remote_screen_sharing: false,
+            local_speaking: false,
+            remote_speaking: false,
+            has_remote_video: false,
+            relay_used: false,
+            candidate_pair_type: String::new(),
+            rtt_ms: None,
+            e2ee_encrypted_frames: 0,
+            e2ee_decrypted_frames: 0,
+            e2ee_dropped_frames: 0,
+            minimized: false,
+            screen_share_supported: false,
+            devices: Vec::new(),
+            selected_audio_in: None,
+            selected_video_in: None,
+            selected_audio_out: None,
+            local_video_element_id: None,
+            remote_video_element_id: None,
+            remote_audio_element_id: None,
+            error: None,
+            ice_batcher: IceBatcher::default(),
+            ice_flush_timer: None,
+            ring_timeout: None,
+            disconnect_timeout: None,
+            pending_remote_ice: Vec::new(),
+            offer_sent: true,
+        });
+
+        // Wrong seq or epoch must not cancel the active rekey.
+        assert!(!mgr.cancel_in_flight_rekey(seq + 1, epoch2));
+        assert!(!mgr.cancel_in_flight_rekey(seq, epoch2 + 1));
+        assert!(mgr.inner.borrow().active.as_ref().unwrap().rekey_in_flight);
+
+        // Matching (seq, epoch) resets state and clears `pending_rekey_epoch`.
+        assert!(mgr.cancel_in_flight_rekey(seq, epoch2));
+        {
+            let mut state = mgr.inner.borrow_mut();
+            let active = state.active.as_mut().unwrap();
+            assert!(!active.rekey_in_flight);
+            assert!(active.rekey_timeout.is_none());
+            let ks = active.key_session.as_mut().unwrap();
+            assert_eq!(ks.pending_rekey_epoch(), None);
+            // A fresh rekey attempt succeeds cleanly after timeout recovery.
+            let (retry_epoch, _, _) = ks.start_rekey().unwrap();
+            assert_eq!(retry_epoch, 2);
+        }
     }
 
     #[test]

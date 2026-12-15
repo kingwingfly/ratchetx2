@@ -1667,6 +1667,9 @@ impl PendingUpload {
         self.key.zeroize();
         self.prefix_hash.zeroize();
         self.sealed_chunk_hash.zeroize();
+        self.waveform.zeroize();
+        self.duration_ms = 0;
+        self.voice_note = false;
     }
 }
 
@@ -2038,12 +2041,19 @@ impl HistoryEntry {
         (entry, Some(Zeroizing::new(data)))
     }
 
-    /// Wipe sensitive plaintext/key material (including `Kind::Hello.name`) from this copy
-    /// (`R48-P3-3`).
+    /// Wipe sensitive plaintext/key material (including `Kind::Hello.name`, `content.call_signal`,
+    /// and `call_log`) from this copy (`R48-P3-3`).
     pub fn zeroize_secrets(&mut self) {
-        if let Some(kind) = self.content.as_mut().and_then(|c| c.kind.as_mut()) {
-            wipe_kind(kind);
+        if let Some(content) = self.content.as_mut() {
+            if let Some(kind) = content.kind.as_mut() {
+                wipe_kind(kind);
+            }
+            if let Some(signal) = content.call_signal.as_mut() {
+                signal.zeroize();
+            }
+            content.call_signal = None;
         }
+        self.call_log = None;
     }
 }
 
@@ -4357,6 +4367,46 @@ mod tests {
         assert!(decoded_voice_upload.voice_note);
         assert_eq!(decoded_voice_upload.duration_ms, 14_200);
         assert_eq!(decoded_voice_upload.waveform, vec![8, 64, 192, 32]);
+
+        // `PendingUpload::clear_secrets` zeroes voice metadata alongside upload keys/tokens.
+        voice_upload.clear_secrets();
+        assert!(!voice_upload.voice_note);
+        assert_eq!(voice_upload.duration_ms, 0);
+        assert!(voice_upload.waveform.is_empty());
+        assert!(voice_upload.key.is_empty());
+        assert!(voice_upload.token.is_empty());
+
+        // `HistoryEntry::zeroize_secrets` clears `call_log` and zeroizes `content.call_signal`.
+        let mut call_secret_entry = HistoryEntry {
+            outgoing: true,
+            at: 1_700_000_002_000,
+            content: Some(Content {
+                call_signal: Some(crate::content::CallSignal {
+                    call_id: vec![0xAB; crate::content::CALL_ID_LENGTH],
+                    sent_at_ms: 1_700_000_002_000,
+                    payload: Some(crate::content::CallPayload::Ringing(
+                        crate::content::CallRinging { video: true },
+                    )),
+                }),
+                ..Content::default()
+            }),
+            call_log: Some(CallLogEntry {
+                video: true,
+                outgoing: true,
+                outcome: CallLogOutcome::Completed.into(),
+                duration_secs: Some(90),
+            }),
+            ..HistoryEntry::default()
+        };
+        call_secret_entry.zeroize_secrets();
+        assert!(call_secret_entry.call_log.is_none());
+        assert!(
+            call_secret_entry
+                .content
+                .as_ref()
+                .and_then(|c| c.call_signal.as_ref())
+                .is_none()
+        );
 
         // `wipe_kind` zeroizes sensitive attachment & voice metadata fields.
         let mut kind = Kind::Attachment(AttachmentPointer {

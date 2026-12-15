@@ -6,7 +6,7 @@
 //! or incoming call acceptance.
 
 #[cfg(target_arch = "wasm32")]
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 #[cfg(target_arch = "wasm32")]
 use js_sys::{Reflect, Uint8Array};
@@ -53,6 +53,7 @@ struct RecorderClosures {
 #[cfg(target_arch = "wasm32")]
 thread_local! {
     static ACTIVE_CLOSURES: RefCell<Option<RecorderClosures>> = const { RefCell::new(None) };
+    static NEXT_RECORDING_GEN: Cell<u64> = const { Cell::new(0) };
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -110,6 +111,11 @@ pub async fn start_recording(
     #[cfg(target_arch = "wasm32")]
     {
         cancel_active();
+        let rec_gen = NEXT_RECORDING_GEN.with(|slot| {
+            let next = slot.get().wrapping_add(1).max(1);
+            slot.set(next);
+            next
+        });
 
         let on_tick_cb = Closure::<dyn FnMut(u32, u8)>::new(move |elapsed_ms: u32, level: u8| {
             on_tick(elapsed_ms, level);
@@ -118,7 +124,9 @@ pub async fn start_recording(
             on_max_reached();
         });
         let on_err_cb = Closure::<dyn FnMut(String)>::new(move |msg: String| {
-            clear_closures_deferred();
+            if NEXT_RECORDING_GEN.with(|slot| slot.get() == rec_gen) {
+                clear_closures_deferred();
+            }
             on_error(msg);
         });
 
@@ -138,7 +146,9 @@ pub async fn start_recording(
         match JsFuture::from(promise).await {
             Ok(_) => Ok(()),
             Err(err) => {
-                clear_closures_deferred();
+                if NEXT_RECORDING_GEN.with(|slot| slot.get() == rec_gen) {
+                    cancel_active();
+                }
                 Err(js_error(err))
             }
         }

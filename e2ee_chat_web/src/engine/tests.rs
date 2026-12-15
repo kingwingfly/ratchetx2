@@ -2915,7 +2915,56 @@ mod cert_rotation_recovery_tests {
             assert_eq!(last.text, "Missed video call");
         });
 
-        // 5. `present()` stays true while an active/ringing call exists and `teardown_on_pagehide`
+        // 5. Offer staleness uses server-synced `inner.client.clock().now()` so >45s local wall
+        //    clock skew does not falsely reject a live server-timestamped `CallOffer` as stale.
+        let skewed_server_now = now_ms.saturating_sub(120_000);
+        futures::executor::block_on(async {
+            let g = bob_engine.lock_inner().await;
+            g.as_ref()
+                .unwrap()
+                .client
+                .clock()
+                .observe(skewed_server_now);
+        });
+        let observed_now = futures::executor::block_on(bob_engine.server_now_ms());
+        assert!(
+            observed_now.abs_diff(skewed_server_now) < 5_000,
+            "server_now_ms must reflect server-synced clock offset"
+        );
+        // Fresh offer stamped at server_now (120s behind local wall clock) must NOT be treated as
+        // stale (`Missed`): on native tests it advances to the fail-closed capability check and
+        // logs `Failed` (plus rejects with `Unsupported`).
+        let live_skewed_offer = CallSignal {
+            call_id: vec![0x55; crate::content::CALL_ID_LENGTH],
+            sent_at_ms: skewed_server_now,
+            payload: Some(CallPayload::Offer(CallOffer {
+                video: false,
+                sdp: "v=0\r\n".into(),
+                kem_encapsulation_key: vec![0xAB; 1568],
+                nonce: vec![0xCD; 32],
+            })),
+        };
+        bob_engine.dispatch_received_call_signals(vec![(alice_id, live_skewed_offer)]);
+        futures::executor::block_on(bob_engine.drain_incoming_call_signals(bob_engine.vault_gen()));
+        let skew_logged = bob_vault
+            .entries
+            .borrow()
+            .get(&(alice_id, 1))
+            .cloned()
+            .expect("live skewed CallOffer should pass staleness check and reach capability check");
+        assert_eq!(
+            skew_logged.call_log,
+            Some(CallLogEntry {
+                video: false,
+                outgoing: false,
+                outcome: CallLogOutcome::Failed.into(),
+                duration_secs: None,
+            })
+        );
+
+        // 6. `present()` stays true while an active/ringing call exists, `dc_send_gated` queues
+        //    non-hangup control signals (never emitting ahead of an installing rekey answer) while
+        //    allowing `Hangup` to fall back immediately to `mailbox.v3`, and `teardown_on_pagehide`
         //    synchronously clears active call state & reactive signals.
         {
             let mut st = bob_engine.call.inner.borrow_mut();
@@ -2933,13 +2982,17 @@ mod cert_rotation_recovery_tests {
                 bridge: None,
                 initiator: None,
                 key_session: None,
-                control_open: false,
+                control_open: true,
                 rekey_in_flight: false,
+                rekey_timeout: None,
+                dc_send_gated: true,
+                pending_rekey_dc_frame: None,
+                pending_outbound_control: std::collections::VecDeque::new(),
                 started_at_ms: Some(now_ms),
                 connected_monotonic_ms: None,
                 elapsed_secs: 5,
                 sas_digits: Some("123456".into()),
-                epoch: 0,
+                epoch: 1,
                 audio_muted: false,
                 video_enabled: false,
                 screen_sharing: false,
@@ -2979,11 +3032,53 @@ mod cert_rotation_recovery_tests {
         assert!(bob_engine.present());
         assert!(bob_engine.ui.call.get_untracked().is_some());
 
+        // While `dc_send_gated == true`, a MediaState signal is buffered in
+        // `pending_outbound_control` rather than emitted ahead of the rekey answer.
+        captured_push.replace(None);
+        let gated_media = CallSignal {
+            call_id: vec![0x11; crate::content::CALL_ID_LENGTH],
+            sent_at_ms: skewed_server_now,
+            payload: Some(CallPayload::MediaState(crate::content::CallMediaState {
+                audio_muted: true,
+                video_enabled: false,
+                screen_sharing: false,
+            })),
+        };
+        futures::executor::block_on(bob_engine.send_in_call_signal(alice_id, gated_media)).unwrap();
+        assert!(captured_push.borrow().is_none());
+        assert_eq!(
+            bob_engine
+                .call
+                .inner
+                .borrow()
+                .active
+                .as_ref()
+                .unwrap()
+                .pending_outbound_control
+                .len(),
+            1
+        );
+        // `Hangup` bypasses the gate over `mailbox.v3` so teardown never drops a hangup signal.
+        let gated_hangup = CallSignal {
+            call_id: vec![0x11; crate::content::CALL_ID_LENGTH],
+            sent_at_ms: skewed_server_now,
+            payload: Some(CallPayload::Hangup(crate::content::CallHangup {
+                reason: crate::content::CallEndReason::Normal.into(),
+            })),
+        };
+        futures::executor::block_on(bob_engine.send_in_call_signal(alice_id, gated_hangup))
+            .unwrap();
+        assert!(captured_push.borrow().is_some());
+
         bob_engine.teardown_on_pagehide();
         assert!(!bob_engine.has_active_or_ringing_call());
         assert!(bob_engine.ui.call.get_untracked().is_none());
         assert!(bob_engine.ui.incoming_call.get_untracked().is_none());
         assert!(bob_engine.ui.active_voice_id.get_untracked().is_none());
+
+        // Once locked (`Inner` unavailable), `server_now_ms` falls back gracefully to local wall clock.
+        let fallback_now = futures::executor::block_on(bob_engine.server_now_ms());
+        assert!(fallback_now.abs_diff(crate::util::now()) < 5_000);
     }
 
     #[test]
