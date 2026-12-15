@@ -268,7 +268,7 @@ h1, h2, h3 { margin: 0; font-weight: 550; color: var(--text-bright); }
 dialog { padding: 0; border: 1px solid var(--line-strong); border-radius: 12px; background: #101714; color: var(--text); box-shadow: 0 20px 120px #000b; }
 dialog::backdrop { background: #020706d9; backdrop-filter: blur(4px); }
 .modal { width: 460px; max-width: calc(100vw - 24px); }
-.modal form, .modal > div:not(.toast) { padding: 28px; display: flex; flex-direction: column; gap: 6px; }
+.modal form, .modal > div:not(.toast):not(.incoming-call-popover) { padding: 28px; display: flex; flex-direction: column; gap: 6px; }
 .modal h2 { font-size: 20px; margin-bottom: 4px; }
 .modal p { margin: 0 0 8px; color: var(--muted); font-size: 13px; line-height: 1.65; }
 .modal label { margin-top: 12px; font-size: 12px; color: var(--muted); }

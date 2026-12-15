@@ -297,20 +297,25 @@ pub(super) fn VoiceMessageBubble(remote: RemoteFile) -> impl IntoView {
                 release(&url);
                 return;
             }
-            if let Some(Some(old)) = src_url.try_set(Some(url.clone())) {
-                release(&old);
+            match src_url.try_update(|slot| slot.replace(url.clone())) {
+                Some(Some(old)) => release(&old),
+                Some(None) => {}
+                None => {
+                    release(&url);
+                    return;
+                }
             }
             let _ = loading.try_set(false);
             if let Some(audio) = audio_ref.try_get_untracked().flatten() {
                 audio.set_src(&url);
-                audio.set_playback_rate(speed.get_untracked());
+                audio.set_playback_rate(speed.try_get_untracked().unwrap_or(1.0));
                 let should_play = auto_play
                     && ui
                         .active_voice_id
                         .try_with_untracked(|cur| cur.as_deref() == Some(msg_id.as_str()))
                         == Some(true)
-                    && ui.call.with_untracked(Option::is_none)
-                    && ui.incoming_call.with_untracked(Option::is_none);
+                    && ui.call.try_with_untracked(Option::is_none) == Some(true)
+                    && ui.incoming_call.try_with_untracked(Option::is_none) == Some(true);
                 if should_play {
                     play_audio_element(&audio, playing);
                 }
@@ -392,19 +397,22 @@ pub(super) fn VoiceMessageBubble(remote: RemoteFile) -> impl IntoView {
     };
 
     let seek_to_secs = move |target_secs: f64| {
-        let dur = effective_voice_duration_secs(measured_duration.get_untracked(), duration_ms);
+        let dur = effective_voice_duration_secs(
+            measured_duration.try_get_untracked().unwrap_or(f64::NAN),
+            duration_ms,
+        );
         let clamped = if dur > 0.0 {
             target_secs.clamp(0.0, dur)
         } else {
             0.0
         };
-        current_secs.set(clamped);
-        if src_url.with_untracked(Option::is_some) {
+        let _ = current_secs.try_set(clamped);
+        if src_url.try_with_untracked(Option::is_some) == Some(true) {
             if let Some(audio) = audio_ref.try_get_untracked().flatten() {
                 audio.set_current_time(clamped);
             }
         } else {
-            pending_seek.set_value(Some(clamped));
+            let _ = pending_seek.try_set_value(Some(clamped));
         }
     };
 
@@ -417,7 +425,10 @@ pub(super) fn VoiceMessageBubble(remote: RemoteFile) -> impl IntoView {
             return;
         }
         let ratio = ((client_x - rect.left()) / rect.width()).clamp(0.0, 1.0);
-        let dur = effective_voice_duration_secs(measured_duration.get_untracked(), duration_ms);
+        let dur = effective_voice_duration_secs(
+            measured_duration.try_get_untracked().unwrap_or(f64::NAN),
+            duration_ms,
+        );
         if dur > 0.0 {
             seek_to_secs(ratio * dur);
         }
@@ -427,7 +438,7 @@ pub(super) fn VoiceMessageBubble(remote: RemoteFile) -> impl IntoView {
         if waiting_upload || event.button() != 0 {
             return;
         }
-        dragging.set_value(true);
+        let _ = dragging.try_set_value(true);
         seek_by_client_x(f64::from(event.client_x()));
     };
 
@@ -444,8 +455,11 @@ pub(super) fn VoiceMessageBubble(remote: RemoteFile) -> impl IntoView {
     let on_keydown = {
         let toggle_play = toggle_play.clone();
         move |event: ev::KeyboardEvent| {
-            let dur = effective_voice_duration_secs(measured_duration.get_untracked(), duration_ms);
-            let cur = current_secs.get_untracked();
+            let dur = effective_voice_duration_secs(
+                measured_duration.try_get_untracked().unwrap_or(f64::NAN),
+                duration_ms,
+            );
+            let cur = current_secs.try_get_untracked().unwrap_or(0.0);
             match event.key().as_str() {
                 "ArrowLeft" | "ArrowDown" => {
                     event.prevent_default();
@@ -475,7 +489,10 @@ pub(super) fn VoiceMessageBubble(remote: RemoteFile) -> impl IntoView {
     let on_audio_error = {
         let apply_src = apply_src.clone();
         move |_| {
-            let current = src_url.get_untracked();
+            if here.try_get_value().is_none() {
+                return;
+            }
+            let current = src_url.try_get_untracked().flatten();
             if let Some(audio) = audio_ref.try_get_untracked().flatten() {
                 stop_media(&audio);
             }
@@ -485,9 +502,12 @@ pub(super) fn VoiceMessageBubble(remote: RemoteFile) -> impl IntoView {
                 release(&url);
             }
             if is_sw_stream && stream_fallback_tried.try_get_value() == Some(false) {
-                stream_fallback_tried.set_value(true);
-                loading.set(true);
-                let remote = remote_stored.get_value();
+                let _ = stream_fallback_tried.try_set_value(true);
+                let _ = loading.try_set(true);
+                let Some(remote) = remote_stored.try_get_value() else {
+                    let _ = loading.try_set(false);
+                    return;
+                };
                 let apply_src = apply_src.clone();
                 spawn_local(async move {
                     match decrypt_voice_blob_url(&remote, here).await {
@@ -509,12 +529,15 @@ pub(super) fn VoiceMessageBubble(remote: RemoteFile) -> impl IntoView {
     };
 
     let on_loadedmetadata = move |_| {
+        if here.try_get_value().is_none() {
+            return;
+        }
         if let Some(audio) = audio_ref.try_get_untracked().flatten() {
             let dur = audio.duration();
             if dur.is_finite() && dur > 0.0 {
-                measured_duration.set(dur);
+                let _ = measured_duration.try_set(dur);
             }
-            audio.set_playback_rate(speed.get_untracked());
+            audio.set_playback_rate(speed.try_get_untracked().unwrap_or(1.0));
             if let Some(seek_t) = pending_seek.try_update_value(Option::take).flatten() {
                 audio.set_current_time(seek_t);
             }
@@ -522,22 +545,25 @@ pub(super) fn VoiceMessageBubble(remote: RemoteFile) -> impl IntoView {
     };
 
     let on_durationchange = move |_| {
+        if here.try_get_value().is_none() {
+            return;
+        }
         if let Some(audio) = audio_ref.try_get_untracked().flatten() {
             let dur = audio.duration();
             if dur.is_finite() && dur > 0.0 {
-                measured_duration.set(dur);
+                let _ = measured_duration.try_set(dur);
             }
         }
     };
 
     let on_timeupdate = move |_| {
-        if dragging.try_get_value() == Some(true) {
+        if here.try_get_value().is_none() || dragging.try_get_value() == Some(true) {
             return;
         }
         if let Some(audio) = audio_ref.try_get_untracked().flatten() {
             let t = audio.current_time();
             if t.is_finite() && t >= 0.0 {
-                current_secs.set(t);
+                let _ = current_secs.try_set(t);
             }
         }
     };
@@ -545,41 +571,46 @@ pub(super) fn VoiceMessageBubble(remote: RemoteFile) -> impl IntoView {
     let on_play = {
         let msg_id = msg_id.clone();
         move |_| {
-            playing.set(true);
-            loading.set(false);
+            if here.try_get_value().is_none() {
+                return;
+            }
+            let _ = playing.try_set(true);
+            let _ = loading.try_set(false);
             if ui
                 .active_voice_id
-                .with_untracked(|cur| cur.as_deref() != Some(msg_id.as_str()))
+                .try_with_untracked(|cur| cur.as_deref() != Some(msg_id.as_str()))
+                == Some(true)
             {
-                ui.active_voice_id.set(Some(msg_id.clone()));
+                let _ = ui.active_voice_id.try_set(Some(msg_id.clone()));
             }
         }
     };
 
     let on_pause = move |_| {
-        playing.set(false);
+        let _ = playing.try_set(false);
     };
 
     let on_ended = {
         let msg_id = msg_id.clone();
         move |_| {
-            playing.set(false);
-            current_secs.set(0.0);
+            let _ = playing.try_set(false);
+            let _ = current_secs.try_set(0.0);
             if let Some(audio) = audio_ref.try_get_untracked().flatten() {
                 audio.set_current_time(0.0);
             }
             if ui
                 .active_voice_id
-                .with_untracked(|cur| cur.as_deref() == Some(msg_id.as_str()))
+                .try_with_untracked(|cur| cur.as_deref() == Some(msg_id.as_str()))
+                == Some(true)
             {
-                ui.active_voice_id.set(None);
+                let _ = ui.active_voice_id.try_set(None);
             }
         }
     };
 
     let cycle_speed = move |_| {
-        let next = next_playback_speed(speed.get_untracked());
-        speed.set(next);
+        let next = next_playback_speed(speed.try_get_untracked().unwrap_or(1.0));
+        let _ = speed.try_set(next);
         if let Some(audio) = audio_ref.try_get_untracked().flatten() {
             audio.set_playback_rate(next);
         }

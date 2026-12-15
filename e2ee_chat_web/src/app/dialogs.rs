@@ -19,6 +19,7 @@ use crate::{
 use super::{
     ActivityList, Toast,
     auth::{CreateVault, Elsewhere, IncompatibleVault, SignInDialog, Unavailable, UnlockVault},
+    call::{IncomingCallLayer, IncomingCallPopover},
     chat::security_badge,
     common::{
         ConfirmGuard, ContactKey, CopyButton, CopyFeedbackButton, Copyable, InvitationLink,
@@ -185,6 +186,7 @@ pub(super) fn VaultDialog() -> impl IntoView {
                 _ => ().into_any(),
             }}
             <Toast />
+            <IncomingCallPopover layer=IncomingCallLayer::Dialog />
         </dialog>
     }
 }

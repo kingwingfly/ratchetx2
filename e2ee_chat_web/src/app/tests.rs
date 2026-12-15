@@ -5,14 +5,17 @@ use e2ee_chat_preview::{
 use pq_identity::{AccountId, RootPublicKey};
 
 use crate::{
-    call::bridge::{CallCapabilities, MediaDeviceKind, TransformMode},
+    call::bridge::{CallCapabilities, MediaDeviceInfo, MediaDeviceKind, TransformMode},
     icon::Icon,
     state::{CallPhase, LastMessage, LastMessageKind, SecurityAlert},
     util::{root_pk_to_text, root_pk_to_url, sanitize_filename, sanitize_shared_name},
 };
 
 use super::{
-    call::{call_disabled_reason, call_phase_label, candidate_pair_label, device_display_label},
+    call::{
+        IncomingCallLayer, active_incoming_call_layer, call_disabled_reason, call_phase_label,
+        candidate_pair_label, device_display_label, resolved_device_selection,
+    },
     chat::{security_badge_parts, upload_percent},
     common::{
         avatar_letters, extension, initials, invited_server_from_hash, make_contact,
@@ -647,6 +650,45 @@ fn call_ui_labels_format_phases_devices_and_ice_types() {
 
     assert_eq!(candidate_pair_label(""), "Negotiating…");
     assert_eq!(candidate_pair_label("relay/relay"), "relay/relay");
+
+    // Incoming call popover mounts in strictly one active topmost layer (Viewer > Dialog > Root).
+    assert_eq!(active_incoming_call_layer(false, false, false), None);
+    assert_eq!(active_incoming_call_layer(false, true, true), None);
+    assert_eq!(
+        active_incoming_call_layer(true, false, false),
+        Some(IncomingCallLayer::Root)
+    );
+    assert_eq!(
+        active_incoming_call_layer(true, false, true),
+        Some(IncomingCallLayer::Dialog)
+    );
+    assert_eq!(
+        active_incoming_call_layer(true, true, false),
+        Some(IncomingCallLayer::Viewer)
+    );
+    assert_eq!(
+        active_incoming_call_layer(true, true, true),
+        Some(IncomingCallLayer::Viewer)
+    );
+
+    // Device picker never defaults to blank when devices exist and falls back on unmatched IDs.
+    let mics = vec![
+        MediaDeviceInfo {
+            device_id: "mic-1".to_string(),
+            kind: MediaDeviceKind::AudioInput,
+            label: "Built-in".to_string(),
+        },
+        MediaDeviceInfo {
+            device_id: "mic-2".to_string(),
+            kind: MediaDeviceKind::AudioInput,
+            label: "USB".to_string(),
+        },
+    ];
+    assert_eq!(resolved_device_selection(&[], None), "");
+    assert_eq!(resolved_device_selection(&mics, None), "mic-1");
+    assert_eq!(resolved_device_selection(&mics, Some("")), "mic-1");
+    assert_eq!(resolved_device_selection(&mics, Some("missing")), "mic-1");
+    assert_eq!(resolved_device_selection(&mics, Some("mic-2")), "mic-2");
 }
 
 #[test]

@@ -9,13 +9,60 @@ use wasm_bindgen_futures::JsFuture;
 use crate::{
     call::bridge::{CallCapabilities, MediaDeviceInfo, MediaDeviceKind},
     icon::{Icon, icon},
-    state::{CallPhase, ContactView, Dialog, Phase, format_duration_secs},
+    state::{CallPhase, ContactView, Dialog, Phase, Ui, format_duration_secs},
 };
 
 use super::{
     common::{act_while, avatar_letters},
-    engine, ui,
+    engine, history,
+    media::cancel_pending_previews,
+    ui,
 };
+
+/// Which top-layer host should mount [`IncomingCallPopover`] so the incoming call card is always a
+/// DOM descendant of the topmost active modal `<dialog>` (preventing modal inertness from blocking
+/// Accept/Decline clicks) and strictly one `[data-testid="incoming-call-card"]` exists at a time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum IncomingCallLayer {
+    Root,
+    Dialog,
+    Viewer,
+}
+
+/// Determine which layer should host [`IncomingCallPopover`] given unlock and modal state.
+pub(super) fn active_incoming_call_layer(
+    unlocked: bool,
+    viewer_open: bool,
+    dialog_open: bool,
+) -> Option<IncomingCallLayer> {
+    if !unlocked {
+        None
+    } else if viewer_open {
+        Some(IncomingCallLayer::Viewer)
+    } else if dialog_open {
+        Some(IncomingCallLayer::Dialog)
+    } else {
+        Some(IncomingCallLayer::Root)
+    }
+}
+
+/// Resolve the `<select>` value for a device list: returns `selected` when it matches one of
+/// `devices`, otherwise defaults to the first device's `device_id` so dropdowns never open blank.
+pub(super) fn resolved_device_selection(
+    devices: &[MediaDeviceInfo],
+    selected: Option<&str>,
+) -> String {
+    if let Some(sel) = selected
+        && !sel.is_empty()
+        && devices.iter().any(|d| d.device_id == sel)
+    {
+        return sel.to_string();
+    }
+    devices
+        .first()
+        .map(|d| d.device_id.clone())
+        .unwrap_or_default()
+}
 
 /// Return a human-readable tooltip explaining why calling `contact` is currently unavailable,
 /// or `None` when audio/video calls can be started.
@@ -135,18 +182,52 @@ fn devices_of_kind(devices: &[MediaDeviceInfo], kind: MediaDeviceKind) -> Vec<Me
     devices.iter().filter(|d| d.kind == kind).cloned().collect()
 }
 
+/// Dismiss any unlocked modal `<dialog>` or file viewer when accepting a call so the newly opened
+/// `ActiveCallOverlay` (`z-index: 80`) is never obscured by a top-layer modal.
+fn dismiss_unlocked_modals(ui: Ui) {
+    cancel_pending_previews();
+    if ui.viewer.with_untracked(Option::is_some) {
+        ui.viewer.set(None);
+    }
+    if ui.opening.with_untracked(Option::is_some) {
+        ui.opening.set(None);
+    }
+    if ui.streaming.with_untracked(Option::is_some) {
+        ui.streaming.set(None);
+    }
+    if ui.phase.get_untracked() == Phase::Unlocked {
+        let (is_startup, is_sign_in) = ui.dialog.with_untracked(|d| {
+            (
+                matches!(d, Some(Dialog::NewChat { .. } | Dialog::SignIn)),
+                matches!(d, Some(Dialog::SignIn)),
+            )
+        });
+        if is_startup {
+            engine().cancel_active_startup_submission();
+            if is_sign_in {
+                engine().decline_sign_in_prompts();
+            }
+            history::cancel_active_reservation();
+        }
+        if ui.dialog.with_untracked(Option::is_some) {
+            ui.dialog.set(None);
+        }
+    }
+}
+
 /// Persistent remote audio sink mounted at root level whenever a call is active so audio never
-/// drops across minimize/expand or chat navigation transitions, plus the reactive media-binding
-/// `Effect` keeping `<video>` and `<audio>` elements attached to `CallBridge`.
+/// drops across minimize/expand or chat navigation transitions, plus the memoized media-binding
+/// `Effect` keeping `<video>` and `<audio>` elements attached to `CallBridge` without 1-second
+/// stats/speaking churn.
 #[component]
 pub(super) fn CallMediaSink() -> impl IntoView {
     let ui = ui();
-
-    Effect::new(move || {
+    let attach_gen = StoredValue::new(0u64);
+    let media_key = Memo::new(move |_| {
         if ui.phase.get() != Phase::Unlocked {
-            return;
+            return None;
         }
-        let media_key = ui.call.with(|call| {
+        ui.call.with(|call| {
             call.as_ref().map(|c| {
                 (
                     c.call_id_hex.clone(),
@@ -158,16 +239,22 @@ pub(super) fn CallMediaSink() -> impl IntoView {
                     c.remote_screen_sharing,
                 )
             })
-        });
+        })
+    });
+
+    Effect::new(move || {
+        let current = media_key.get();
+        let req_gen = attach_gen.with_value(|g| g.wrapping_add(1).max(1));
+        attach_gen.set_value(req_gen);
         let Some((
-            call_id,
+            _call_id,
             minimized,
             video_enabled,
             screen_sharing,
             has_remote_video,
             remote_video_enabled,
             remote_screen_sharing,
-        )) = media_key
+        )) = current
         else {
             return;
         };
@@ -191,11 +278,9 @@ pub(super) fn CallMediaSink() -> impl IntoView {
         };
         attach();
         request_animation_frame(move || {
-            let still_same = ui.call.with_untracked(|call| {
-                call.as_ref()
-                    .is_some_and(|c| c.call_id_hex == call_id && c.minimized == minimized)
-            });
-            if still_same {
+            if attach_gen.try_get_value() == Some(req_gen)
+                && ui.phase.try_get_untracked() == Some(Phase::Unlocked)
+            {
                 attach();
             }
         });
@@ -212,35 +297,60 @@ pub(super) fn CallMediaSink() -> impl IntoView {
     }
 }
 
-/// Top-layer floating incoming call card (`popover="manual"`), opened via `showPopover()` so it
-/// renders above any open `<dialog>` without blocking the rest of the page.
+/// Top-layer floating incoming call card (`popover="manual"`), mounted inside whichever layer
+/// (`Viewer`, `VaultDialog`, or root `App`) is currently topmost so it is never made inert by an
+/// open modal `<dialog>` and strictly one `[data-testid="incoming-call-card"]` exists in the DOM.
 #[component]
-pub(super) fn IncomingCallPopover() -> impl IntoView {
+pub(super) fn IncomingCallPopover(layer: IncomingCallLayer) -> impl IntoView {
+    let ui = ui();
+    let active_here = Memo::new(move |_| {
+        let unlocked = ui.phase.get() == Phase::Unlocked;
+        let has_incoming = ui.incoming_call.with(Option::is_some);
+        if !unlocked || !has_incoming {
+            return false;
+        }
+        let viewer_open = ui.viewer.with(Option::is_some)
+            || ui.opening.with(Option::is_some)
+            || ui.streaming.with(Option::is_some);
+        let dialog_open = ui.dialog.with(Option::is_some);
+        active_incoming_call_layer(unlocked, viewer_open, dialog_open) == Some(layer)
+    });
+
+    view! {
+        <Show when=move || active_here.get()>
+            <IncomingCallPopoverHost />
+        </Show>
+    }
+}
+
+#[component]
+fn IncomingCallPopoverHost() -> impl IntoView {
     let ui = ui();
     let popover_ref = NodeRef::<html::Div>::new();
     let action_busy = RwSignal::new(false);
+    let alive = StoredValue::new(true);
 
     Effect::new(move || {
-        let unlocked = ui.phase.get() == Phase::Unlocked;
-        let has_incoming = ui.incoming_call.with(Option::is_some);
-        // Track `ui.dialog` so if a modal dialog opens while ringing, we re-promote this manual
-        // popover on top of the top-layer stack.
-        let dialog_open = ui.dialog.with(Option::is_some);
         let Some(el) = popover_ref.get() else {
             return;
         };
-        if unlocked && has_incoming {
-            if dialog_open && is_popover_open(&el) {
-                hide_popover(&el);
+        show_popover(&el);
+        // Re-promote after the current frame so if the hosting `<dialog>` called `show_modal()`
+        // in the same reactive flush, this popover always sits above it in the top layer.
+        request_animation_frame(move || {
+            if alive.try_get_value() == Some(true)
+                && let Some(el) = popover_ref.try_get_untracked().flatten()
+            {
+                if is_popover_open(&el) {
+                    hide_popover(&el);
+                }
+                show_popover(&el);
             }
-            show_popover(&el);
-        } else {
-            hide_popover(&el);
-            let _ = action_busy.try_set(false);
-        }
+        });
     });
 
     on_cleanup(move || {
+        let _ = alive.try_set_value(false);
         if let Some(el) = popover_ref.try_get_untracked().flatten() {
             hide_popover(&el);
         }
@@ -255,114 +365,115 @@ pub(super) fn IncomingCallPopover() -> impl IntoView {
             aria-label="Incoming call"
             data-testid="incoming-call-card"
         >
-            <Show when=move || ui.phase.get() == Phase::Unlocked && ui.incoming_call.with(Option::is_some)>
-                {move || {
-                    let incoming = ui.incoming_call.get()?;
-                    let peer = incoming.peer;
-                    let letters = ui
-                        .contact(&peer)
-                        .map(|c| avatar_letters(&c.name, &peer))
-                        .unwrap_or_else(|| avatar_letters(&incoming.peer_label, &peer));
-                    let peer_label = incoming.peer_label.clone();
-                    let is_video = incoming.video;
-                    let kind_text = if is_video {
-                        "Incoming video call"
-                    } else {
-                        "Incoming voice call"
-                    };
-                    Some(view! {
-                        <div class="incoming-call-inner">
-                            <div class="incoming-call-head">
-                                <span class="incoming-call-avatar-wrap">
-                                    <span class="avatar">{letters}</span>
-                                </span>
-                                <div class="incoming-call-meta">
-                                    <strong class="incoming-call-name">{peer_label}</strong>
-                                    <div class="incoming-call-kind">
-                                        {icon(Icon::PhoneIncoming)}
-                                        <span>{kind_text}</span>
-                                    </div>
-                                    <span class="sec-badge pq incoming-call-badge">
-                                        {icon(Icon::ShieldCheck)}
-                                        <span>"Pure-PQC E2EE"</span>
-                                    </span>
+            {move || {
+                let incoming = ui.incoming_call.get()?;
+                let peer = incoming.peer;
+                let letters = ui
+                    .contact(&peer)
+                    .map(|c| avatar_letters(&c.name, &peer))
+                    .unwrap_or_else(|| avatar_letters(&incoming.peer_label, &peer));
+                let peer_label = incoming.peer_label.clone();
+                let is_video = incoming.video;
+                let kind_text = if is_video {
+                    "Incoming video call"
+                } else {
+                    "Incoming voice call"
+                };
+                Some(view! {
+                    <div class="incoming-call-inner">
+                        <div class="incoming-call-head">
+                            <span class="incoming-call-avatar-wrap">
+                                <span class="avatar">{letters}</span>
+                            </span>
+                            <div class="incoming-call-meta">
+                                <strong class="incoming-call-name">{peer_label}</strong>
+                                <div class="incoming-call-kind">
+                                    {icon(Icon::PhoneIncoming)}
+                                    <span>{kind_text}</span>
                                 </div>
-                            </div>
-                            <div class="incoming-call-actions">
-                                <button
-                                    type="button"
-                                    class="btn danger"
-                                    data-testid="call-decline-btn"
-                                    aria-label="Decline call"
-                                    disabled=move || action_busy.get()
-                                    on:click=move |_| {
-                                        act_while(action_busy, async move {
-                                            engine().decline_call().await
-                                        });
-                                    }
-                                >
-                                    {icon(Icon::PhoneOff)}
-                                    <span>"Decline"</span>
-                                </button>
-                                {if is_video {
-                                    view! {
-                                        <button
-                                            type="button"
-                                            class="btn"
-                                            data-testid="call-accept-audio-btn"
-                                            aria-label="Accept voice only"
-                                            disabled=move || action_busy.get()
-                                            on:click=move |_| {
-                                                act_while(action_busy, async move {
-                                                    engine().accept_call(false).await
-                                                });
-                                            }
-                                        >
-                                            {icon(Icon::Phone)}
-                                            <span>"Audio"</span>
-                                        </button>
-                                        <button
-                                            type="button"
-                                            class="btn primary"
-                                            data-testid="call-accept-video-btn"
-                                            aria-label="Accept video call"
-                                            disabled=move || action_busy.get()
-                                            on:click=move |_| {
-                                                act_while(action_busy, async move {
-                                                    engine().accept_call(true).await
-                                                });
-                                            }
-                                        >
-                                            {icon(Icon::Video)}
-                                            <span>"Accept"</span>
-                                        </button>
-                                    }
-                                    .into_any()
-                                } else {
-                                    view! {
-                                        <button
-                                            type="button"
-                                            class="btn primary"
-                                            data-testid="call-accept-audio-btn"
-                                            aria-label="Accept voice call"
-                                            disabled=move || action_busy.get()
-                                            on:click=move |_| {
-                                                act_while(action_busy, async move {
-                                                    engine().accept_call(false).await
-                                                });
-                                            }
-                                        >
-                                            {icon(Icon::Phone)}
-                                            <span>"Accept"</span>
-                                        </button>
-                                    }
-                                    .into_any()
-                                }}
+                                <span class="sec-badge pq incoming-call-badge">
+                                    {icon(Icon::ShieldCheck)}
+                                    <span>"Pure-PQC E2EE"</span>
+                                </span>
                             </div>
                         </div>
-                    })
-                }}
-            </Show>
+                        <div class="incoming-call-actions">
+                            <button
+                                type="button"
+                                class="btn danger"
+                                data-testid="call-decline-btn"
+                                aria-label="Decline call"
+                                disabled=move || action_busy.get()
+                                on:click=move |_| {
+                                    act_while(action_busy, async move {
+                                        engine().decline_call().await
+                                    });
+                                }
+                            >
+                                {icon(Icon::PhoneOff)}
+                                <span>"Decline"</span>
+                            </button>
+                            {if is_video {
+                                view! {
+                                    <button
+                                        type="button"
+                                        class="btn"
+                                        data-testid="call-accept-audio-btn"
+                                        aria-label="Accept voice only"
+                                        disabled=move || action_busy.get()
+                                        on:click=move |_| {
+                                            act_while(action_busy, async move {
+                                                dismiss_unlocked_modals(ui);
+                                                engine().accept_call(false).await
+                                            });
+                                        }
+                                    >
+                                        {icon(Icon::Phone)}
+                                        <span>"Audio"</span>
+                                    </button>
+                                    <button
+                                        type="button"
+                                        class="btn primary"
+                                        data-testid="call-accept-video-btn"
+                                        aria-label="Accept video call"
+                                        disabled=move || action_busy.get()
+                                        on:click=move |_| {
+                                            act_while(action_busy, async move {
+                                                dismiss_unlocked_modals(ui);
+                                                engine().accept_call(true).await
+                                            });
+                                        }
+                                    >
+                                        {icon(Icon::Video)}
+                                        <span>"Accept"</span>
+                                    </button>
+                                }
+                                .into_any()
+                            } else {
+                                view! {
+                                    <button
+                                        type="button"
+                                        class="btn primary"
+                                        data-testid="call-accept-audio-btn"
+                                        aria-label="Accept voice call"
+                                        disabled=move || action_busy.get()
+                                        on:click=move |_| {
+                                            act_while(action_busy, async move {
+                                                dismiss_unlocked_modals(ui);
+                                                engine().accept_call(false).await
+                                            });
+                                        }
+                                    >
+                                        {icon(Icon::Phone)}
+                                        <span>"Accept"</span>
+                                    </button>
+                                }
+                                .into_any()
+                            }}
+                        </div>
+                    </div>
+                })
+            }}
         </div>
     }
 }
@@ -702,25 +813,16 @@ fn ActiveCallOverlayBody() -> impl IntoView {
             .with(|c| c.as_ref().map(|c| c.devices.clone()).unwrap_or_default())
     });
     let sel_mic = Memo::new(move |_| {
-        ui.call.with(|c| {
-            c.as_ref()
-                .and_then(|c| c.selected_audio_in.clone())
-                .unwrap_or_default()
-        })
+        ui.call
+            .with(|c| c.as_ref().and_then(|c| c.selected_audio_in.clone()))
     });
     let sel_cam = Memo::new(move |_| {
-        ui.call.with(|c| {
-            c.as_ref()
-                .and_then(|c| c.selected_video_in.clone())
-                .unwrap_or_default()
-        })
+        ui.call
+            .with(|c| c.as_ref().and_then(|c| c.selected_video_in.clone()))
     });
     let sel_spk = Memo::new(move |_| {
-        ui.call.with(|c| {
-            c.as_ref()
-                .and_then(|c| c.selected_audio_out.clone())
-                .unwrap_or_default()
-        })
+        ui.call
+            .with(|c| c.as_ref().and_then(|c| c.selected_audio_out.clone()))
     });
 
     let toggle_devices = move |_| {
@@ -1128,17 +1230,39 @@ fn ActiveCallOverlayBody() -> impl IntoView {
                             view! {
                                 <div class="call-devices-fields">
                                     {(!mics.is_empty()).then(|| {
+                                        let mics_for_val = mics.clone();
+                                        let mics_for_err = mics.clone();
                                         view! {
                                             <label class="call-device-field">
                                                 <span>"Microphone"</span>
                                                 <select
                                                     data-testid="call-select-mic"
                                                     disabled=move || device_busy.get()
-                                                    prop:value=move || sel_mic.get()
+                                                    prop:value=move || {
+                                                        resolved_device_selection(
+                                                            &mics_for_val,
+                                                            sel_mic.get().as_deref(),
+                                                        )
+                                                    }
                                                     on:change=move |event| {
-                                                        let id = event_target_value(&event);
+                                                        let select: web_sys::HtmlSelectElement =
+                                                            event_target(&event);
+                                                        let id = select.value();
+                                                        let prev = resolved_device_selection(
+                                                            &mics_for_err,
+                                                            sel_mic
+                                                                .try_get_untracked()
+                                                                .flatten()
+                                                                .as_deref(),
+                                                        );
                                                         act_while(device_busy, async move {
-                                                            engine().switch_call_audio_input(id).await
+                                                            let res = engine()
+                                                                .switch_call_audio_input(id)
+                                                                .await;
+                                                            if res.is_err() {
+                                                                select.set_value(&prev);
+                                                            }
+                                                            res
                                                         });
                                                     }
                                                 >
@@ -1159,17 +1283,39 @@ fn ActiveCallOverlayBody() -> impl IntoView {
                                         }
                                     })}
                                     {(!cams.is_empty()).then(|| {
+                                        let cams_for_val = cams.clone();
+                                        let cams_for_err = cams.clone();
                                         view! {
                                             <label class="call-device-field">
                                                 <span>"Camera"</span>
                                                 <select
                                                     data-testid="call-select-cam"
                                                     disabled=move || device_busy.get()
-                                                    prop:value=move || sel_cam.get()
+                                                    prop:value=move || {
+                                                        resolved_device_selection(
+                                                            &cams_for_val,
+                                                            sel_cam.get().as_deref(),
+                                                        )
+                                                    }
                                                     on:change=move |event| {
-                                                        let id = event_target_value(&event);
+                                                        let select: web_sys::HtmlSelectElement =
+                                                            event_target(&event);
+                                                        let id = select.value();
+                                                        let prev = resolved_device_selection(
+                                                            &cams_for_err,
+                                                            sel_cam
+                                                                .try_get_untracked()
+                                                                .flatten()
+                                                                .as_deref(),
+                                                        );
                                                         act_while(device_busy, async move {
-                                                            engine().switch_call_video_input(id).await
+                                                            let res = engine()
+                                                                .switch_call_video_input(id)
+                                                                .await;
+                                                            if res.is_err() {
+                                                                select.set_value(&prev);
+                                                            }
+                                                            res
                                                         });
                                                     }
                                                 >
@@ -1190,17 +1336,39 @@ fn ActiveCallOverlayBody() -> impl IntoView {
                                         }
                                     })}
                                     {(!speakers.is_empty()).then(|| {
+                                        let spk_for_val = speakers.clone();
+                                        let spk_for_err = speakers.clone();
                                         view! {
                                             <label class="call-device-field">
                                                 <span>"Speaker"</span>
                                                 <select
                                                     data-testid="call-select-speaker"
                                                     disabled=move || device_busy.get()
-                                                    prop:value=move || sel_spk.get()
+                                                    prop:value=move || {
+                                                        resolved_device_selection(
+                                                            &spk_for_val,
+                                                            sel_spk.get().as_deref(),
+                                                        )
+                                                    }
                                                     on:change=move |event| {
-                                                        let id = event_target_value(&event);
+                                                        let select: web_sys::HtmlSelectElement =
+                                                            event_target(&event);
+                                                        let id = select.value();
+                                                        let prev = resolved_device_selection(
+                                                            &spk_for_err,
+                                                            sel_spk
+                                                                .try_get_untracked()
+                                                                .flatten()
+                                                                .as_deref(),
+                                                        );
                                                         act_while(device_busy, async move {
-                                                            engine().switch_call_audio_output(id).await
+                                                            let res = engine()
+                                                                .switch_call_audio_output(id)
+                                                                .await;
+                                                            if res.is_err() {
+                                                                select.set_value(&prev);
+                                                            }
+                                                            res
                                                         });
                                                     }
                                                 >

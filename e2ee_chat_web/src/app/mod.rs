@@ -32,7 +32,9 @@ use crate::{
 };
 
 use self::{
-    call::{ActiveCallOverlay, CallMediaSink, IncomingCallPopover, MinimizedCallBar},
+    call::{
+        ActiveCallOverlay, CallMediaSink, IncomingCallLayer, IncomingCallPopover, MinimizedCallBar,
+    },
     chat::ChatPane,
     common::{Copyable, InvitationLink, new_chat, send_files_to},
     dialogs::VaultDialog,
@@ -165,9 +167,9 @@ pub fn App() -> impl IntoView {
         </div>
         <CallMediaSink />
         <ActiveCallOverlay />
-        <IncomingCallPopover />
         <VaultDialog />
         <Viewer />
+        <IncomingCallPopover layer=IncomingCallLayer::Root />
         <Toast />
         <Dropzone />
     }
