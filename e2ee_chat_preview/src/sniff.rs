@@ -595,6 +595,352 @@ fn ogg_has_video_bos(data: &[u8]) -> bool {
     !((!truncated && offset == bounded.len()) || is_non_bos_page_prefix(&bounded[offset..]))
 }
 
+/// Maximum WebM/EBML prefix inspected for `EBML` `DocType` and `Segment` -> `Tracks` metadata.
+const MAX_WEBM_SCAN_BYTES: usize = 65_536;
+/// Maximum child elements inspected inside the `EBML` header.
+const MAX_EBML_HEADER_ELEMENTS: usize = 32;
+/// Maximum top-level elements inspected while locating the `Segment` after the `EBML` header.
+const MAX_WEBM_TOP_ELEMENTS: usize = 16;
+/// Maximum child elements inspected inside `Segment` before `Cluster` or segment end.
+const MAX_WEBM_SEGMENT_ELEMENTS: usize = 128;
+/// Maximum child elements inspected inside `Tracks`.
+const MAX_WEBM_TRACKS_ELEMENTS: usize = 64;
+/// Maximum child elements inspected inside a single `TrackEntry`.
+const MAX_WEBM_TRACK_ENTRY_ELEMENTS: usize = 128;
+
+const EBML_ID_HEADER: u32 = 0x1A45_DFA3;
+const EBML_ID_DOCTYPE: u32 = 0x4282;
+const EBML_ID_SEGMENT: u32 = 0x1853_8067;
+const EBML_ID_TRACKS: u32 = 0x1654_AE6B;
+const EBML_ID_TRACK_ENTRY: u32 = 0xAE;
+const EBML_ID_TRACK_TYPE: u32 = 0x83;
+const EBML_ID_VIDEO: u32 = 0xE0;
+const EBML_ID_CLUSTER: u32 = 0x1F43_B675;
+const EBML_ID_VOID: u32 = 0xEC;
+const EBML_ID_CRC32: u32 = 0xBF;
+
+/// Decoded EBML element data size (RFC 8794 §6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EbmlSize {
+    Known(u64),
+    /// All `VINT_DATA` bits are `1` (used for live-streamed `Segment` and `Cluster` elements).
+    Unknown,
+}
+
+/// Decoded EBML element header (Element ID, Element Data Size, and payload start offset).
+#[derive(Debug, Clone, Copy)]
+struct EbmlElement {
+    id: u32,
+    size: EbmlSize,
+    payload_start: usize,
+}
+
+/// Read a 1..=4 byte EBML Element ID (RFC 8794 §5, preserving the leading marker bit) at `offset`,
+/// rejecting zero leading bytes and reserved all-zero / all-one `VINT_DATA` values.
+fn read_ebml_id(buf: &[u8], offset: usize) -> Option<(u32, usize)> {
+    let first = *buf.get(offset)?;
+    if first == 0 {
+        return None;
+    }
+    let width = (first.leading_zeros() as usize) + 1;
+    if width > 4 {
+        return None;
+    }
+    let end = offset.checked_add(width)?;
+    let bytes = buf.get(offset..end)?;
+    let mut id = 0u32;
+    for &byte in bytes {
+        id = (id << 8) | u32::from(byte);
+    }
+    let data_mask = (1u32 << (7 * width)) - 1;
+    let id_data = id & data_mask;
+    if id_data == 0 || id_data == data_mask {
+        return None;
+    }
+    Some((id, end))
+}
+
+/// Read a 1..=8 byte EBML Element Data Size VINT (RFC 8794 §6) at `offset`, distinguishing
+/// unknown-size (`VINT_DATA` all ones) from finite sizes.
+fn read_ebml_size(buf: &[u8], offset: usize) -> Option<(EbmlSize, usize)> {
+    let first = *buf.get(offset)?;
+    if first == 0 {
+        return None;
+    }
+    let leading_zeros = first.leading_zeros() as usize;
+    let width = leading_zeros + 1;
+    let end = offset.checked_add(width)?;
+    let bytes = buf.get(offset..end)?;
+    let marker_mask = 0x80u8 >> leading_zeros;
+    let mut value = u64::from(first & !marker_mask);
+    for &byte in &bytes[1..] {
+        value = (value << 8) | u64::from(byte);
+    }
+    let all_ones = (1u64 << (7 * width)) - 1;
+    let size = if value == all_ones {
+        EbmlSize::Unknown
+    } else {
+        EbmlSize::Known(value)
+    };
+    Some((size, end))
+}
+
+/// Read one EBML element header (ID + size) at `offset`.
+fn read_ebml_element(buf: &[u8], offset: usize) -> Option<EbmlElement> {
+    let (id, size_off) = read_ebml_id(buf, offset)?;
+    let (size, payload_start) = read_ebml_size(buf, size_off)?;
+    Some(EbmlElement {
+        id,
+        size,
+        payload_start,
+    })
+}
+
+/// Compute the finite end offset of `elem` strictly within `limit`, returning `None` if the size
+/// is unknown, overflows `usize`, or extends past `limit`.
+fn finite_ebml_end(elem: EbmlElement, limit: usize) -> Option<usize> {
+    let EbmlSize::Known(len) = elem.size else {
+        return None;
+    };
+    let len = usize::try_from(len).ok()?;
+    let end = elem.payload_start.checked_add(len)?;
+    (end <= limit).then_some(end)
+}
+
+/// Decode a big-endian EBML unsigned integer payload (RFC 8794 §7.2, 0..=8 bytes).
+fn read_ebml_uint(payload: &[u8]) -> Option<u64> {
+    if payload.len() > 8 {
+        return None;
+    }
+    let mut value = 0u64;
+    for &byte in payload {
+        value = (value << 8) | u64::from(byte);
+    }
+    Some(value)
+}
+
+/// Parsed top-level `EBML` header summary.
+struct EbmlHeader {
+    is_webm: bool,
+    next_offset: usize,
+}
+
+/// Parse the leading `EBML` header (`0x1A45DFA3`) at offset 0 within `buf` to extract `DocType`
+/// (`0x4282`) and the offset immediately following the header.
+fn parse_ebml_header(buf: &[u8]) -> Option<EbmlHeader> {
+    let hdr = read_ebml_element(buf, 0)?;
+    if hdr.id != EBML_ID_HEADER {
+        return None;
+    }
+    let hdr_end = finite_ebml_end(hdr, buf.len())?;
+    let payload = &buf[hdr.payload_start..hdr_end];
+    let mut offset = 0usize;
+    let mut doc_type: Option<&[u8]> = None;
+    for _ in 0..MAX_EBML_HEADER_ELEMENTS {
+        if offset == payload.len() {
+            return Some(EbmlHeader {
+                is_webm: doc_type == Some(b"webm"),
+                next_offset: hdr_end,
+            });
+        }
+        let child = read_ebml_element(payload, offset)?;
+        let child_end = finite_ebml_end(child, payload.len())?;
+        if child.id == EBML_ID_DOCTYPE {
+            if doc_type.is_some() {
+                return None;
+            }
+            let raw = &payload[child.payload_start..child_end];
+            // RFC 8794 §7.4 permits trailing NUL padding octets on EBML ASCII string elements.
+            let end = raw
+                .iter()
+                .rposition(|&byte| byte != 0)
+                .map_or(0, |idx| idx + 1);
+            doc_type = Some(&raw[..end]);
+        }
+        offset = child_end;
+    }
+    (offset == payload.len()).then_some(EbmlHeader {
+        is_webm: doc_type == Some(b"webm"),
+        next_offset: hdr_end,
+    })
+}
+
+/// Inspect a single complete `TrackEntry` (`0xAE`) payload and return `Some(is_audio)` when valid,
+/// or `None` to fail closed to `video/webm` (video/complex/logo track, `Video` settings element,
+/// missing/duplicate/invalid `TrackType`, or malformed/over-budget children).
+fn inspect_webm_track_entry(entry: &[u8]) -> Option<bool> {
+    let mut offset = 0usize;
+    let mut track_type: Option<u64> = None;
+    for _ in 0..MAX_WEBM_TRACK_ENTRY_ELEMENTS {
+        if offset == entry.len() {
+            break;
+        }
+        let child = read_ebml_element(entry, offset)?;
+        let child_end = finite_ebml_end(child, entry.len())?;
+        if child.id == EBML_ID_VIDEO {
+            return None;
+        }
+        if child.id == EBML_ID_TRACK_TYPE {
+            if track_type.is_some() {
+                return None;
+            }
+            track_type = Some(read_ebml_uint(&entry[child.payload_start..child_end])?);
+        }
+        offset = child_end;
+    }
+    if offset != entry.len() {
+        return None;
+    }
+    match track_type? {
+        2 => Some(true),
+        0 | 1 | 3 | 16 => None,
+        _ => Some(false),
+    }
+}
+
+/// Inspect a complete `Tracks` (`0x1654AE6B`) payload and return `true` iff every `TrackEntry` is
+/// well-formed with zero video/complex/logo tracks and at least one audio track (`TrackType == 2`).
+fn inspect_webm_tracks(tracks: &[u8]) -> bool {
+    let mut offset = 0usize;
+    let mut has_audio = false;
+    for _ in 0..MAX_WEBM_TRACKS_ELEMENTS {
+        if offset == tracks.len() {
+            return has_audio;
+        }
+        let Some(elem) = read_ebml_element(tracks, offset) else {
+            return false;
+        };
+        let Some(child_end) = finite_ebml_end(elem, tracks.len()) else {
+            return false;
+        };
+        if elem.id == EBML_ID_TRACK_ENTRY {
+            match inspect_webm_track_entry(&tracks[elem.payload_start..child_end]) {
+                Some(is_audio) => has_audio |= is_audio,
+                None => return false,
+            }
+        }
+        offset = child_end;
+    }
+    offset == tracks.len() && has_audio
+}
+
+/// Walk the bounded `Segment` (`0x18538067`) following the `EBML` header at `offset` within
+/// `bounded`, returning `true` iff a complete `Tracks` element confirms audio-only WebM without
+/// hitting malformed elements, scan caps, duplicate `Tracks`, or chained EBML documents.
+fn webm_segment_audio_only(bounded: &[u8], mut offset: usize) -> bool {
+    let mut segment: Option<(usize, usize, bool)> = None;
+    for _ in 0..MAX_WEBM_TOP_ELEMENTS {
+        if offset == bounded.len() {
+            break;
+        }
+        let Some(elem) = read_ebml_element(bounded, offset) else {
+            return false;
+        };
+        if elem.id == EBML_ID_SEGMENT {
+            let (seg_end, ends_before_eof) = match elem.size {
+                EbmlSize::Unknown => (bounded.len(), false),
+                EbmlSize::Known(len) => match usize::try_from(len)
+                    .ok()
+                    .and_then(|n| elem.payload_start.checked_add(n))
+                {
+                    Some(end) if end < bounded.len() => (end, true),
+                    _ => (bounded.len(), false),
+                },
+            };
+            segment = Some((elem.payload_start, seg_end, ends_before_eof));
+            break;
+        }
+        if elem.id == EBML_ID_VOID || elem.id == EBML_ID_CRC32 {
+            let Some(child_end) = finite_ebml_end(elem, bounded.len()) else {
+                return false;
+            };
+            offset = child_end;
+        } else {
+            return false;
+        }
+    }
+    let Some((mut pos, seg_end, ends_before_eof)) = segment else {
+        return false;
+    };
+    // Reject trailing bytes after a finite `Segment` (e.g. a chained second WebM stream that
+    // could carry video).
+    if ends_before_eof {
+        return false;
+    }
+
+    let mut saw_tracks = false;
+    let mut has_audio = false;
+    for _ in 0..MAX_WEBM_SEGMENT_ELEMENTS {
+        if pos == seg_end {
+            return saw_tracks && has_audio;
+        }
+        let Some(elem) = read_ebml_element(bounded, pos) else {
+            return false;
+        };
+        if elem.id == EBML_ID_HEADER {
+            return false;
+        }
+        if elem.id == EBML_ID_CLUSTER {
+            if saw_tracks {
+                return has_audio;
+            }
+            let Some(cluster_end) = finite_ebml_end(elem, seg_end) else {
+                return false;
+            };
+            pos = cluster_end;
+            continue;
+        }
+        let Some(child_end) = finite_ebml_end(elem, seg_end) else {
+            return false;
+        };
+        if elem.id == EBML_ID_TRACKS {
+            if saw_tracks {
+                return false;
+            }
+            if !inspect_webm_tracks(&bounded[elem.payload_start..child_end]) {
+                return false;
+            }
+            saw_tracks = true;
+            has_audio = true;
+        }
+        pos = child_end;
+    }
+    pos == seg_end && saw_tracks && has_audio
+}
+
+/// Classify an EBML container (`0x1A 0x45 0xDF 0xA3`) as `audio/webm`, `video/webm`, or
+/// `video/x-matroska`.
+///
+/// Audio-only WebM is returned strictly when a valid `EBML` header declares `DocType == "webm"`
+/// and a complete `Tracks` element within the first 64 KiB proves at least one audio `TrackEntry`
+/// (`TrackType == 2`) and zero video/complex/logo tracks; truncated, missing-`Tracks`,
+/// over-budget, or malformed WebM inputs safely fall back to `video/webm`.
+fn sniff_ebml(data: &[u8]) -> Option<MediaKind> {
+    if !infer::video::is_webm(infer_prefix(data)) {
+        return None;
+    }
+    let bounded = &data[..data.len().min(MAX_WEBM_SCAN_BYTES)];
+    match parse_ebml_header(bounded) {
+        Some(EbmlHeader {
+            is_webm: true,
+            next_offset,
+        }) => Some(if webm_segment_audio_only(bounded, next_offset) {
+            MediaKind::Audio("audio/webm")
+        } else {
+            MediaKind::Video("video/webm")
+        }),
+        Some(EbmlHeader { is_webm: false, .. }) => Some(MediaKind::Video("video/x-matroska")),
+        None => {
+            let window = &data[..data.len().min(64)];
+            Some(if window.windows(4).any(|bytes| bytes == b"webm") {
+                MediaKind::Video("video/webm")
+            } else {
+                MediaKind::Video("video/x-matroska")
+            })
+        }
+    }
+}
+
 /// Sniff a basic web raster image (PNG, JPEG, GIF, WebP) from magic bytes. Never classifies SVG.
 pub fn sniff_basic_image(data: &[u8]) -> Option<&'static str> {
     let prefix = infer_prefix(data);
@@ -671,16 +1017,10 @@ pub fn sniff_media(name: &str, data: &[u8], svg_max: usize) -> Option<MediaKind>
     if let Some(iso) = sniff_isobmff(data) {
         return Some(iso);
     }
-    let prefix = infer_prefix(data);
-    let window = &data[..data.len().min(64)];
-    let has = |needle: &[u8]| window.windows(needle.len()).any(|bytes| bytes == needle);
-    if infer::video::is_webm(prefix) {
-        return Some(if has(b"webm") {
-            MediaKind::Video("video/webm")
-        } else {
-            MediaKind::Video("video/x-matroska")
-        });
+    if let Some(ebml) = sniff_ebml(data) {
+        return Some(ebml);
     }
+    let prefix = infer_prefix(data);
     if is_valid_ogg(data) {
         return Some(if ogg_has_video_bos(data) {
             MediaKind::Video("video/ogg")
@@ -1589,5 +1929,317 @@ mod tests {
             sniff_media("short_soun_hdlr.mp4", &short_soun_mp4, TEST_SVG_MAX),
             Some(MediaKind::Video("video/mp4"))
         );
+    }
+
+    #[test]
+    fn webm_discriminates_audio_only_from_video_and_fails_safe_on_truncated_or_malformed() {
+        fn ebml_vint_size(len: usize) -> Vec<u8> {
+            let len = len as u64;
+            if len < (1 << 7) - 1 {
+                vec![0x80 | (len as u8)]
+            } else if len < (1 << 14) - 1 {
+                let v = 0x4000u16 | (len as u16);
+                v.to_be_bytes().to_vec()
+            } else if len < (1 << 21) - 1 {
+                let v = 0x20_0000u32 | (len as u32);
+                v.to_be_bytes()[1..].to_vec()
+            } else {
+                let v = 0x1000_0000u32 | (len as u32);
+                v.to_be_bytes().to_vec()
+            }
+        }
+
+        fn ebml_id_bytes(id: u32) -> Vec<u8> {
+            if id <= 0xFF {
+                vec![id as u8]
+            } else if id <= 0xFFFF {
+                (id as u16).to_be_bytes().to_vec()
+            } else if id <= 0x00FF_FFFF {
+                id.to_be_bytes()[1..].to_vec()
+            } else {
+                id.to_be_bytes().to_vec()
+            }
+        }
+
+        fn ebml_elem(id: u32, payload: &[u8]) -> Vec<u8> {
+            let mut out = ebml_id_bytes(id);
+            out.extend_from_slice(&ebml_vint_size(payload.len()));
+            out.extend_from_slice(payload);
+            out
+        }
+
+        fn ebml_header(doc_type: &[u8]) -> Vec<u8> {
+            let mut body = Vec::new();
+            body.extend_from_slice(&ebml_elem(0x4286, &[1])); // EBMLVersion
+            body.extend_from_slice(&ebml_elem(0x42F7, &[1])); // EBMLReadVersion
+            body.extend_from_slice(&ebml_elem(0x42F2, &[4])); // EBMLMaxIDLength
+            body.extend_from_slice(&ebml_elem(0x42F3, &[8])); // EBMLMaxSizeLength
+            body.extend_from_slice(&ebml_elem(EBML_ID_DOCTYPE, doc_type));
+            body.extend_from_slice(&ebml_elem(0x4287, &[4])); // DocTypeVersion
+            body.extend_from_slice(&ebml_elem(0x4285, &[2])); // DocTypeReadVersion
+            ebml_elem(EBML_ID_HEADER, &body)
+        }
+
+        fn webm_info() -> Vec<u8> {
+            let mut body = Vec::new();
+            // TimestampScale = 1_000_000 ns
+            body.extend_from_slice(&ebml_elem(0x2A_D7B1, &1_000_000u32.to_be_bytes()));
+            // MuxingApp
+            body.extend_from_slice(&ebml_elem(0x4D80, b"Chrome"));
+            ebml_elem(0x1549_A966, &body)
+        }
+
+        fn track_entry(track_number: u8, track_type: u8, codec_id: &[u8]) -> Vec<u8> {
+            let mut body = Vec::new();
+            body.extend_from_slice(&ebml_elem(0xD7, &[track_number])); // TrackNumber
+            body.extend_from_slice(&ebml_elem(0x73C5, &[track_number])); // TrackUID
+            body.extend_from_slice(&ebml_elem(EBML_ID_TRACK_TYPE, &[track_type]));
+            body.extend_from_slice(&ebml_elem(0x86, codec_id)); // CodecID
+            ebml_elem(EBML_ID_TRACK_ENTRY, &body)
+        }
+
+        fn build_webm(unknown_segment: bool, seg_children: &[u8]) -> Vec<u8> {
+            let mut out = ebml_header(b"webm");
+            out.extend_from_slice(&ebml_id_bytes(EBML_ID_SEGMENT));
+            if unknown_segment {
+                out.extend_from_slice(&[0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+            } else {
+                out.extend_from_slice(&ebml_vint_size(seg_children.len()));
+            }
+            out.extend_from_slice(seg_children);
+            out
+        }
+
+        // 1. Audio-only WebM (Chromium MediaRecorder live layout: unknown-size Segment, Info,
+        //    Tracks with single Opus TrackEntry (TrackType = 2, CodecID = "A_OPUS"), and
+        //    unknown-size Cluster) -> `MediaKind::Audio("audio/webm")`.
+        let opus_track = track_entry(1, 2, b"A_OPUS");
+        let mut live_seg = webm_info();
+        live_seg.extend_from_slice(&ebml_elem(EBML_ID_TRACKS, &opus_track));
+        live_seg.extend_from_slice(&ebml_id_bytes(EBML_ID_CLUSTER));
+        live_seg.extend_from_slice(&[0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+        live_seg.extend_from_slice(&ebml_elem(0xE7, &[0])); // Cluster Timestamp = 0
+        let live_opus_webm = build_webm(true, &live_seg);
+        assert_eq!(
+            sniff_media("voice.weba", &live_opus_webm, TEST_SVG_MAX),
+            Some(MediaKind::Audio("audio/webm"))
+        );
+
+        // Known-size Segment with NUL-padded DocType `"webm\0"` and truncated known-size Cluster
+        // (simulating chunk-0 streaming of a multi-megabyte WebM audio file).
+        let mut known_seg_body = webm_info();
+        known_seg_body.extend_from_slice(&ebml_elem(EBML_ID_TRACKS, &opus_track));
+        known_seg_body.extend_from_slice(&ebml_id_bytes(EBML_ID_CLUSTER));
+        known_seg_body.extend_from_slice(&ebml_vint_size(1_000_000));
+        known_seg_body.extend_from_slice(&[0xAAu8; 32]);
+        let mut streamed_opus = ebml_header(b"webm\0");
+        streamed_opus.extend_from_slice(&ebml_id_bytes(EBML_ID_SEGMENT));
+        streamed_opus.extend_from_slice(&ebml_vint_size(2_000_000));
+        streamed_opus.extend_from_slice(&known_seg_body);
+        assert_eq!(
+            sniff_media("stream.webm", &streamed_opus, TEST_SVG_MAX),
+            Some(MediaKind::Audio("audio/webm"))
+        );
+
+        // Minimal finite WebM with no Cluster at all (EBML + Segment + Info + Tracks).
+        let mut minimal_seg = webm_info();
+        minimal_seg.extend_from_slice(&ebml_elem(EBML_ID_TRACKS, &opus_track));
+        let minimal_audio = build_webm(false, &minimal_seg);
+        assert_eq!(
+            sniff_media("minimal.weba", &minimal_audio, TEST_SVG_MAX),
+            Some(MediaKind::Audio("audio/webm"))
+        );
+
+        // 2. WebM with both VP8 video (TrackType = 1) and Opus audio (TrackType = 2) ->
+        //    `MediaKind::Video("video/webm")` regardless of track ordering.
+        let vp8_track = track_entry(2, 1, b"V_VP8");
+        let mut av_tracks = vp8_track.clone();
+        av_tracks.extend_from_slice(&opus_track);
+        let mut av_seg = webm_info();
+        av_seg.extend_from_slice(&ebml_elem(EBML_ID_TRACKS, &av_tracks));
+        assert_eq!(
+            sniff_media("clip.webm", &build_webm(false, &av_seg), TEST_SVG_MAX),
+            Some(MediaKind::Video("video/webm"))
+        );
+
+        let mut audio_then_video = opus_track.clone();
+        audio_then_video.extend_from_slice(&vp8_track);
+        let mut av_seg_rev = webm_info();
+        av_seg_rev.extend_from_slice(&ebml_elem(EBML_ID_TRACKS, &audio_then_video));
+        assert_eq!(
+            sniff_media(
+                "clip_rev.webm",
+                &build_webm(true, &av_seg_rev),
+                TEST_SVG_MAX
+            ),
+            Some(MediaKind::Video("video/webm"))
+        );
+
+        // Contradictory TrackEntry claiming TrackType = 2 while carrying a Video (0xE0) element
+        // must fail closed to `video/webm`.
+        let mut fake_audio_body = Vec::new();
+        fake_audio_body.extend_from_slice(&ebml_elem(EBML_ID_TRACK_TYPE, &[2]));
+        fake_audio_body.extend_from_slice(&ebml_elem(EBML_ID_VIDEO, &ebml_elem(0xB0, &[1])));
+        let fake_audio_tracks = ebml_elem(
+            EBML_ID_TRACKS,
+            &ebml_elem(EBML_ID_TRACK_ENTRY, &fake_audio_body),
+        );
+        assert_eq!(
+            sniff_media(
+                "contradict.webm",
+                &build_webm(false, &fake_audio_tracks),
+                TEST_SVG_MAX
+            ),
+            Some(MediaKind::Video("video/webm"))
+        );
+
+        // Matroska DocType with audio-only Tracks remains `video/x-matroska`.
+        let mut mkv_audio = ebml_header(b"matroska");
+        mkv_audio.extend_from_slice(&ebml_elem(EBML_ID_SEGMENT, &minimal_seg));
+        assert_eq!(
+            sniff_media("audio.mka", &mkv_audio, TEST_SVG_MAX),
+            Some(MediaKind::Video("video/x-matroska"))
+        );
+
+        // 3. Truncated / header-only WebM without `Tracks` (or with truncated `Tracks` / empty
+        //    `Tracks` / missing `TrackType`) safely falls back to `MediaKind::Video("video/webm")`.
+        let header_only = ebml_header(b"webm");
+        assert_eq!(
+            sniff_media("header_only.webm", &header_only, TEST_SVG_MAX),
+            Some(MediaKind::Video("video/webm"))
+        );
+        let info_only = build_webm(false, &webm_info());
+        assert_eq!(
+            sniff_media("info_only.webm", &info_only, TEST_SVG_MAX),
+            Some(MediaKind::Video("video/webm"))
+        );
+        // Truncate right in the middle of `Tracks` payload.
+        let truncated_tracks = &minimal_audio[..minimal_audio.len() - 4];
+        assert_eq!(
+            sniff_media("trunc_tracks.webm", truncated_tracks, TEST_SVG_MAX),
+            Some(MediaKind::Video("video/webm"))
+        );
+        // Empty `Tracks` element.
+        assert_eq!(
+            sniff_media(
+                "empty_tracks.webm",
+                &build_webm(false, &ebml_elem(EBML_ID_TRACKS, &[])),
+                TEST_SVG_MAX
+            ),
+            Some(MediaKind::Video("video/webm"))
+        );
+        // `TrackEntry` missing mandatory `TrackType`.
+        let missing_type = ebml_elem(EBML_ID_TRACK_ENTRY, &ebml_elem(0x86, b"A_OPUS"));
+        assert_eq!(
+            sniff_media(
+                "no_type.webm",
+                &build_webm(false, &ebml_elem(EBML_ID_TRACKS, &missing_type)),
+                TEST_SVG_MAX
+            ),
+            Some(MediaKind::Video("video/webm"))
+        );
+        // Duplicate `Tracks` (audio then video) fails closed to `video/webm`.
+        let mut dup_tracks = ebml_elem(EBML_ID_TRACKS, &opus_track);
+        dup_tracks.extend_from_slice(&ebml_elem(EBML_ID_TRACKS, &vp8_track));
+        assert_eq!(
+            sniff_media(
+                "dup_tracks.webm",
+                &build_webm(false, &dup_tracks),
+                TEST_SVG_MAX
+            ),
+            Some(MediaKind::Video("video/webm"))
+        );
+        // Chained second WebM document after a finite audio-only Segment fails closed.
+        let mut chained = minimal_audio.clone();
+        chained.extend_from_slice(&build_webm(false, &av_seg));
+        assert_eq!(
+            sniff_media("chained.webm", &chained, TEST_SVG_MAX),
+            Some(MediaKind::Video("video/webm"))
+        );
+        // Tracks padded with > MAX_WEBM_TRACKS_ELEMENTS `Void` elements before a video track
+        // exhausts scan budget and fails closed to `video/webm`.
+        let mut padded_tracks = opus_track.clone();
+        for _ in 0..MAX_WEBM_TRACKS_ELEMENTS {
+            padded_tracks.extend_from_slice(&ebml_elem(EBML_ID_VOID, &[]));
+        }
+        padded_tracks.extend_from_slice(&vp8_track);
+        assert_eq!(
+            sniff_media(
+                "padded_tracks.webm",
+                &build_webm(false, &ebml_elem(EBML_ID_TRACKS, &padded_tracks)),
+                TEST_SVG_MAX
+            ),
+            Some(MediaKind::Video("video/webm"))
+        );
+
+        // 4. Malformed VINTs, reserved IDs, zero-length floods, and oversized 8-byte EBML lengths:
+        //    never panic, never infinite-loop, always fail safe to `video/webm`.
+        let mut zero_vint_id = ebml_header(b"webm");
+        zero_vint_id.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
+        assert_eq!(
+            sniff_media("zero_id.webm", &zero_vint_id, TEST_SVG_MAX),
+            Some(MediaKind::Video("video/webm"))
+        );
+
+        let mut zero_vint_size = ebml_header(b"webm");
+        zero_vint_size.extend_from_slice(&ebml_id_bytes(EBML_ID_SEGMENT));
+        zero_vint_size.push(0x00);
+        assert_eq!(
+            sniff_media("zero_size.webm", &zero_vint_size, TEST_SVG_MAX),
+            Some(MediaKind::Video("video/webm"))
+        );
+
+        let mut reserved_id_ff = ebml_header(b"webm");
+        reserved_id_ff.extend_from_slice(&ebml_id_bytes(EBML_ID_SEGMENT));
+        reserved_id_ff.extend_from_slice(&[0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+        reserved_id_ff.extend_from_slice(&[0xFF, 0x80]); // reserved 1-byte ID 0xFF
+        assert_eq!(
+            sniff_media("reserved_ff.webm", &reserved_id_ff, TEST_SVG_MAX),
+            Some(MediaKind::Video("video/webm"))
+        );
+
+        // Oversized 8-byte finite VINT length (0x00FF_FFFF_FFFF_FFFE -> overflows 32-bit usize).
+        let mut oversized_tracks = ebml_header(b"webm");
+        oversized_tracks.extend_from_slice(&ebml_id_bytes(EBML_ID_SEGMENT));
+        oversized_tracks.extend_from_slice(&[0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+        oversized_tracks.extend_from_slice(&ebml_id_bytes(EBML_ID_TRACKS));
+        oversized_tracks.extend_from_slice(&[0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE]);
+        oversized_tracks.extend_from_slice(&opus_track);
+        assert_eq!(
+            sniff_media("oversized.webm", &oversized_tracks, TEST_SVG_MAX),
+            Some(MediaKind::Video("video/webm"))
+        );
+
+        // Repeated zero-length Void elements (0xEC 0x80) inside Segment must terminate cleanly.
+        let mut zero_len_flood = Vec::with_capacity(2048);
+        for _ in 0..1024 {
+            zero_len_flood.extend_from_slice(&[0xEC, 0x80]);
+        }
+        zero_len_flood.extend_from_slice(&ebml_elem(EBML_ID_TRACKS, &opus_track));
+        assert_eq!(
+            sniff_media(
+                "void_flood.webm",
+                &build_webm(true, &zero_len_flood),
+                TEST_SVG_MAX
+            ),
+            Some(MediaKind::Video("video/webm"))
+        );
+
+        // Direct unit coverage for malformed EBML primitives.
+        assert_eq!(read_ebml_id(&[], 0), None);
+        assert_eq!(read_ebml_id(&[0x00], 0), None);
+        assert_eq!(read_ebml_id(&[0x0F, 0x01, 0x02, 0x03, 0x04], 0), None); // 5-byte ID rejected
+        assert_eq!(read_ebml_id(&[0x80], 0), None); // all-zero VINT_DATA
+        assert_eq!(read_ebml_id(&[0xFF], 0), None); // all-one VINT_DATA
+        assert_eq!(read_ebml_id(&[0x40, 0x00], 0), None);
+        assert_eq!(read_ebml_id(&[0x7F, 0xFF], 0), None);
+        assert_eq!(read_ebml_size(&[], 0), None);
+        assert_eq!(read_ebml_size(&[0x00], 0), None);
+        assert_eq!(read_ebml_size(&[0x01, 0xFF], 0), None); // truncated 8-byte VINT
+        assert_eq!(read_ebml_size(&[0xFF], 0), Some((EbmlSize::Unknown, 1)));
+        assert_eq!(read_ebml_size(&[0x80], 0), Some((EbmlSize::Known(0), 1)));
+        assert_eq!(read_ebml_uint(&[0u8; 9]), None);
+        assert_eq!(read_ebml_uint(&[]), Some(0));
+        assert_eq!(read_ebml_uint(&[0x00, 0x02]), Some(2));
     }
 }
