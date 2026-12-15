@@ -47,6 +47,11 @@ name = "UPLOAD_RATE_LIMITER"
 namespace_id = "1004"
 simple = { limit = 30, period = 60 }
 
+[[ratelimits]]
+name = "ICE_RATE_LIMITER"
+namespace_id = "1005"
+simple = { limit = 20, period = 60 }
+
 [vars]
 RETENTION_DAYS = "30"
 FILE_RETENTION_DAYS = "90"

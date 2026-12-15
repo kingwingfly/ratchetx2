@@ -21,11 +21,18 @@ declare namespace Cloudflare {
     WS_RATE_LIMITER: RateLimit;
     HANDSHAKE_RATE_LIMITER: RateLimit;
     UPLOAD_RATE_LIMITER: RateLimit;
+    ICE_RATE_LIMITER: RateLimit;
     RETENTION_DAYS: string;
     FILE_RETENTION_DAYS: string;
     SESSION_DAYS: string;
     PASSWORD: string;
     AUTH_KEY: string;
     CONFORMANCE_TOKEN: string;
+    TURN_KEY_ID?: string;
+    TURN_API_TOKEN?: string;
+    TURN_SECRET?: string;
+    TURN_URLS?: string;
+    STUN_URLS?: string;
+    TURN_TTL_SECONDS?: string;
   }
 }

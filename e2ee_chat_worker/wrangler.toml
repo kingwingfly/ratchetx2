@@ -73,6 +73,11 @@ name = "UPLOAD_RATE_LIMITER"
 namespace_id = "1004"
 simple = { limit = 30, period = 60 }
 
+[[ratelimits]]
+name = "ICE_RATE_LIMITER"
+namespace_id = "1005"
+simple = { limit = 20, period = 60 }
+
 # How long, in days, unread messages and initial messages are kept, and attachments: the objects'
 # alarms delete them then.
 [vars]
@@ -83,6 +88,18 @@ SESSION_DAYS = "30"
 # Canonical audience (`host[:port]`) matching your custom domain in `routes` above. Defaults to
 # the request URL origin if omitted; set explicitly in production:
 # SERVER_ID = "chat.example.com"
+#
+# Optional WebRTC ICE (STUN/TURN) configuration for `POST /ice` (all optional; never required):
+# - Option A (Cloudflare Realtime TURN): set `TURN_KEY_ID` here (or as a secret) and bind
+#   `TURN_API_TOKEN` via `npx wrangler secret put TURN_API_TOKEN`.
+#   TURN_KEY_ID = "your-cloudflare-turn-key-id"
+# - Option B (Self-hosted coturn HMAC-SHA1): set `TURN_URLS` here and bind `TURN_SECRET` via
+#   `npx wrangler secret put TURN_SECRET`.
+#   TURN_URLS = "turn:turn.example.com:3478?transport=udp,turns:turn.example.com:5349?transport=tcp"
+# - Optional STUN servers (used standalone or alongside TURN):
+#   STUN_URLS = "stun:stun.example.com:3478"
+# - Optional ephemeral TURN credential lifetime in seconds (default 3600, clamped 60..=86400):
+#   TURN_TTL_SECONDS = "3600"
 
 # The secrets PASSWORD, which clients sign in with (use >= 128 bits of entropy, e.g.
 # `openssl rand -base64 24`), and AUTH_KEY, which signs their sign-ins' cookies: set with

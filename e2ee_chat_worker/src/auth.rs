@@ -274,7 +274,7 @@ pub async fn handle(request: Request, env: &Env) -> Result<Response> {
 }
 
 /// Whether `request` comes from this server's own page.
-fn same_origin(request: &Request) -> Result<bool> {
+pub(crate) fn same_origin(request: &Request) -> Result<bool> {
     let sec_fetch_site = request.headers().get("sec-fetch-site")?;
     let origin = request.headers().get("origin")?;
     let referer = request.headers().get("referer")?;
