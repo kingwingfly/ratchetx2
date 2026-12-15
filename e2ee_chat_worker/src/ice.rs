@@ -16,10 +16,12 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use base64::{Engine as _, prelude::BASE64_STANDARD};
+use futures_util::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::JsValue;
 use worker::{
-    Date, Env, Fetch, Headers, Method, Request, RequestInit, Response, Result, console_error,
+    Date, Env, Fetch, Headers, Method, Request, RequestInit, Response, ResponseBody, Result,
+    console_error,
 };
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -31,6 +33,8 @@ pub(crate) const ICE_RATE_LIMITER: &str = "ICE_RATE_LIMITER";
 pub(crate) const MAX_ICE_BODY_BYTES: usize = 1024;
 /// Maximum accepted upstream Cloudflare Realtime TURN JSON response size (64 KiB).
 const MAX_UPSTREAM_RESPONSE_BYTES: usize = 64 << 10;
+/// Fixed slab size used when coalescing multi-chunk upstream TURN responses into `Zeroizing` memory.
+const UPSTREAM_SLAB_BYTES: usize = 4 << 10;
 /// Maximum accepted length of a single STUN/TURN URI.
 const MAX_ICE_URL_LEN: usize = 256;
 /// Maximum number of validated URLs accepted from a single `STUN_URLS` or `TURN_URLS` variable.
@@ -219,7 +223,10 @@ fn read_trimmed_secret(env: &Env, name: &str) -> Option<Zeroizing<String>> {
     env.secret(name)
         .ok()
         .or_else(|| env.var(name).ok())
-        .map(|v| Zeroizing::new(v.to_string().trim().to_owned()))
+        .map(|v| {
+            let raw = Zeroizing::new(v.to_string());
+            Zeroizing::new(raw.trim().to_owned())
+        })
         .filter(|s| !s.is_empty())
 }
 
@@ -246,6 +253,119 @@ fn is_valid_turn_key_id(key_id: &str) -> bool {
         && key_id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn upstream_content_length_exceeds(header: Option<&str>, limit: usize) -> bool {
+    header
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .is_some_and(|len| len > limit as u64)
+}
+
+fn push_into_slabs(
+    slabs: &mut Vec<Zeroizing<Vec<u8>>>,
+    chunk: Zeroizing<Vec<u8>>,
+    slab_cap: usize,
+) {
+    let mut rem = chunk.as_slice();
+    if let Some(last) = slabs.last_mut() {
+        let spare = last.capacity().saturating_sub(last.len());
+        if spare > 0 {
+            let take = spare.min(rem.len());
+            last.extend_from_slice(&rem[..take]);
+            rem = &rem[take..];
+        }
+    }
+    while !rem.is_empty() {
+        let mut slab = Zeroizing::new(Vec::with_capacity(slab_cap));
+        let take = slab_cap.min(rem.len());
+        slab.extend_from_slice(&rem[..take]);
+        slabs.push(slab);
+        rem = &rem[take..];
+    }
+    drop(chunk);
+}
+
+async fn read_bounded_stream<S, E>(
+    stream: S,
+    limit: usize,
+) -> std::result::Result<Zeroizing<Vec<u8>>, &'static str>
+where
+    S: Stream<Item = std::result::Result<Vec<u8>, E>>,
+{
+    let mut stream = std::pin::pin!(stream);
+    let slab_cap = UPSTREAM_SLAB_BYTES.min(limit).max(1);
+    let mut first_chunk: Option<Zeroizing<Vec<u8>>> = None;
+    let mut slabs: Vec<Zeroizing<Vec<u8>>> = Vec::new();
+    let mut total_len = 0usize;
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = Zeroizing::new(chunk_res.map_err(|_| "failed reading upstream TURN response")?);
+        let Some(next_len) = total_len.checked_add(chunk.len()) else {
+            return Err("upstream TURN response exceeded size cap");
+        };
+        if next_len > limit {
+            return Err("upstream TURN response exceeded size cap");
+        }
+        total_len = next_len;
+        if chunk.is_empty() {
+            continue;
+        }
+        if slabs.is_empty() && first_chunk.is_none() {
+            first_chunk = Some(chunk);
+            continue;
+        }
+        if let Some(first) = first_chunk.take() {
+            push_into_slabs(&mut slabs, first, slab_cap);
+        }
+        push_into_slabs(&mut slabs, chunk, slab_cap);
+    }
+    if total_len == 0 {
+        return Ok(Zeroizing::new(Vec::new()));
+    }
+    if let Some(only) = first_chunk {
+        return Ok(only);
+    }
+    if slabs.len() == 1 && slabs[0].capacity() <= total_len.saturating_mul(2) {
+        return Ok(slabs.pop().expect("single slab"));
+    }
+    let mut body = Zeroizing::new(Vec::with_capacity(total_len));
+    for slab in slabs.drain(..) {
+        body.extend_from_slice(&slab);
+        drop(slab);
+    }
+    Ok(body)
+}
+
+async fn read_bounded_response(
+    mut response: Response,
+    limit: usize,
+) -> std::result::Result<Zeroizing<Vec<u8>>, &'static str> {
+    let content_length = response
+        .headers()
+        .get("content-length")
+        .map_err(|_| "failed reading upstream TURN headers")?;
+    if upstream_content_length_exceeds(content_length.as_deref(), limit) {
+        return Err("upstream TURN response exceeded size cap");
+    }
+    match response.body() {
+        ResponseBody::Empty => Ok(Zeroizing::new(Vec::new())),
+        ResponseBody::Body(_) => {
+            let (_init, body) = response.into_parts();
+            let ResponseBody::Body(bytes) = body else {
+                unreachable!("matched ResponseBody::Body");
+            };
+            let bytes = Zeroizing::new(bytes);
+            if bytes.len() > limit {
+                return Err("upstream TURN response exceeded size cap");
+            }
+            Ok(bytes)
+        }
+        ResponseBody::Stream(_) => {
+            let stream = response
+                .stream()
+                .map_err(|_| "failed reading upstream TURN response")?;
+            read_bounded_stream(stream, limit).await
+        }
+    }
 }
 
 async fn fetch_cloudflare_turn(
@@ -279,20 +399,14 @@ async fn fetch_cloudflare_turn(
     )
     .map_err(|_| "failed to build TURN request")?;
 
-    let mut response = Fetch::Request(request)
+    let response = Fetch::Request(request)
         .send()
         .await
         .map_err(|_| "upstream TURN request failed")?;
     if !(200..300).contains(&response.status_code()) {
         return Err("upstream TURN provider returned non-2xx status");
     }
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|_| "failed reading upstream TURN response")?;
-    if bytes.len() > MAX_UPSTREAM_RESPONSE_BYTES {
-        return Err("upstream TURN response exceeded size cap");
-    }
+    let bytes = read_bounded_response(response, MAX_UPSTREAM_RESPONSE_BYTES).await?;
     normalize_cloudflare_turn_response(&bytes)
 }
 
@@ -524,14 +638,14 @@ impl Sha1 {
             self.buf_len += take;
             data = &data[take..];
             if self.buf_len == 64 {
-                let block = self.buf;
+                let block = Zeroizing::new(self.buf);
                 self.compress(&block);
                 self.buf_len = 0;
             }
         }
         while data.len() >= 64 {
-            let block: [u8; 64] = data[..64].try_into().expect("slice len >= 64");
-            self.compress(&block);
+            let block: &[u8; 64] = data[..64].try_into().expect("slice len >= 64");
+            self.compress(block);
             data = &data[64..];
         }
         if !data.is_empty() {
@@ -546,13 +660,13 @@ impl Sha1 {
         self.buf_len += 1;
         if self.buf_len > 56 {
             self.buf[self.buf_len..64].fill(0);
-            let block = self.buf;
+            let block = Zeroizing::new(self.buf);
             self.compress(&block);
             self.buf_len = 0;
         }
         self.buf[self.buf_len..56].fill(0);
         self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
-        let final_block = self.buf;
+        let final_block = Zeroizing::new(self.buf);
         self.compress(&final_block);
 
         let mut out = Zeroizing::new([0u8; 20]);
@@ -928,5 +1042,97 @@ mod tests {
                 "ttl": 600,
             })
         );
+    }
+
+    #[test]
+    fn upstream_turn_response_cap_enforces_content_length_and_bounded_streaming() {
+        use futures_util::stream;
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+
+        fn block_on_ready<F: Future>(future: F) -> F::Output {
+            let mut future = std::pin::pin!(future);
+            let mut cx = Context::from_waker(Waker::noop());
+            match future.as_mut().poll(&mut cx) {
+                Poll::Ready(out) => out,
+                Poll::Pending => panic!("stream test future unexpectedly pending"),
+            }
+        }
+
+        assert!(!upstream_content_length_exceeds(
+            None,
+            MAX_UPSTREAM_RESPONSE_BYTES
+        ));
+        assert!(!upstream_content_length_exceeds(
+            Some("0"),
+            MAX_UPSTREAM_RESPONSE_BYTES
+        ));
+        assert!(!upstream_content_length_exceeds(
+            Some("65536"),
+            MAX_UPSTREAM_RESPONSE_BYTES
+        ));
+        assert!(!upstream_content_length_exceeds(
+            Some("not-a-number"),
+            MAX_UPSTREAM_RESPONSE_BYTES
+        ));
+        assert!(upstream_content_length_exceeds(
+            Some("65537"),
+            MAX_UPSTREAM_RESPONSE_BYTES
+        ));
+        assert!(upstream_content_length_exceeds(
+            Some(" 1048576 "),
+            MAX_UPSTREAM_RESPONSE_BYTES
+        ));
+
+        block_on_ready(async {
+            let empty = read_bounded_stream(
+                stream::iter(Vec::<std::result::Result<Vec<u8>, ()>>::new()),
+                MAX_UPSTREAM_RESPONSE_BYTES,
+            )
+            .await
+            .unwrap();
+            assert!(empty.is_empty());
+
+            let single = read_bounded_stream(
+                stream::iter([Ok::<_, ()>(b"{\"iceServers\":[]}".to_vec())]),
+                MAX_UPSTREAM_RESPONSE_BYTES,
+            )
+            .await
+            .unwrap();
+            assert_eq!(single.as_slice(), b"{\"iceServers\":[]}");
+
+            // Exact 64 KiB split across multiple chunks succeeds.
+            let half = vec![b'a'; MAX_UPSTREAM_RESPONSE_BYTES / 2];
+            let exact = read_bounded_stream(
+                stream::iter([Ok::<_, ()>(half.clone()), Ok(half)]),
+                MAX_UPSTREAM_RESPONSE_BYTES,
+            )
+            .await
+            .unwrap();
+            assert_eq!(exact.len(), MAX_UPSTREAM_RESPONSE_BYTES);
+
+            // Exceeding 64 KiB by 1 byte aborts BEFORE polling any subsequent stream items.
+            let over = read_bounded_stream(
+                stream::iter([
+                    Ok::<_, &'static str>(vec![b'x'; MAX_UPSTREAM_RESPONSE_BYTES]),
+                    Ok(vec![b'y']),
+                    Err("must not be polled after overflow"),
+                ]),
+                MAX_UPSTREAM_RESPONSE_BYTES,
+            )
+            .await;
+            assert_eq!(over, Err("upstream TURN response exceeded size cap"));
+
+            // Underlying stream error propagates cleanly.
+            let err = read_bounded_stream(
+                stream::iter([
+                    Ok::<_, &'static str>(b"partial".to_vec()),
+                    Err("io failure"),
+                ]),
+                MAX_UPSTREAM_RESPONSE_BYTES,
+            )
+            .await;
+            assert_eq!(err, Err("failed reading upstream TURN response"));
+        });
     }
 }

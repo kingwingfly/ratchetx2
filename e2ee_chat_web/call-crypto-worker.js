@@ -32,11 +32,18 @@ const STREAM_AUDIO = 1;
 const STREAM_VIDEO = 2;
 const MAX_RECV_EPOCHS = 3;
 const MAX_COUNTER = 0xffffffff;
+const MAX_ANNEXB_PREFIX = 512;
 const REPLAY_WINDOW = 64;
 const REPLAY_MASK = (1n << BigInt(REPLAY_WINDOW)) - 1n;
 
-/** Incremented by `clearKeys` so an in-flight `importKey` can never resurrect cleared keys. */
+/** Incremented by `clearKeys` so an in-flight `importKey` or `encrypt` can never use cleared keys. */
 let clearGeneration = 0;
+
+/** Highest installed key epoch in the current call (`-1` when no keys are installed). */
+let highestEpoch = -1;
+
+/** Serializes `setKeys` calls so concurrent `importKey` awaits cannot race. */
+let setKeysQueue = Promise.resolve();
 
 /**
  * Active outbound encryption state for the latest installed epoch.
@@ -143,11 +150,26 @@ function buildAad(trailerSlice, prefixSlice) {
 }
 
 /**
- * Find the next Annex-B start code (`00 00 01` or `00 00 00 01`) at or after `from`.
- * Returns `{ pos, len }` or `null`.
+ * Return the leading Annex-B start code length (`4` for `00 00 00 01`, `3` for `00 00 01`), or `0`
+ * if `bytes` does not start with an Annex-B start code.
  */
-function findAnnexBStartCode(bytes, from) {
+function leadingAnnexBStartLen(bytes) {
   const n = bytes.byteLength;
+  if (n >= 4 && bytes[0] === 0 && bytes[1] === 0 && bytes[2] === 0 && bytes[3] === 1) {
+    return 4;
+  }
+  if (n >= 3 && bytes[0] === 0 && bytes[1] === 0 && bytes[2] === 1) {
+    return 3;
+  }
+  return 0;
+}
+
+/**
+ * Find the next Annex-B start code (`00 00 01` or `00 00 00 01`) at or after `from`, stopping at
+ * `limit` bytes. Returns `{ pos, len }` or `null`.
+ */
+function findAnnexBStartCode(bytes, from, limit = bytes.byteLength) {
+  const n = Math.min(bytes.byteLength, limit);
   for (let i = from; i + 2 < n; i += 1) {
     if (bytes[i] === 0 && bytes[i + 1] === 0) {
       if (bytes[i + 2] === 1) {
@@ -163,48 +185,52 @@ function findAnnexBStartCode(bytes, from) {
 
 /**
  * Compute unencrypted prefix length for an H.264 Annex-B video frame.
- * Passes leading non-VCL parameter/metadata NAL units (AUD=9, SPS=7, PPS=8, SEI=6) plus the
- * start code and 1-byte NAL header of the first VCL slice NAL into AAD, while encrypting the
- * slice payload. Falls back to preserving only the first start code + 1-byte NAL header if no
- * VCL NAL is found.
+ * Passes leading non-VCL parameter/delimiter NAL units (SPS=7, PPS=8, AUD=9) plus the start code
+ * and 1-byte NAL header of the following NAL unit into AAD, bounded strictly by
+ * `MAX_ANNEXB_PREFIX`, while keeping SEI (6) and slice payloads encrypted. Falls back to preserving
+ * only the first start code + 1-byte NAL header on invalid headers, trailing EOF start codes,
+ * missing VCL slices, or prefixes exceeding `MAX_ANNEXB_PREFIX`.
  */
 function computeAnnexBPrefixLen(bytes) {
   const n = bytes.byteLength;
-  let firstStartLen = 0;
-  if (n >= 4 && bytes[0] === 0 && bytes[1] === 0 && bytes[2] === 0 && bytes[3] === 1) {
-    firstStartLen = 4;
-  } else if (n >= 3 && bytes[0] === 0 && bytes[1] === 0 && bytes[2] === 1) {
-    firstStartLen = 3;
-  } else {
+  const firstStartLen = leadingAnnexBStartLen(bytes);
+  if (firstStartLen === 0) {
     return 0;
   }
 
   let offset = 0;
   let startLen = firstStartLen;
-  const fallback = Math.min(firstStartLen + 1, n);
+  const fallback = Math.min(firstStartLen + 1, n, MAX_ANNEXB_PREFIX, 0xffff);
 
-  // Bounded scan over leading parameter NAL units so malformed streams cannot spin.
+  // Bounded scan over leading parameter NAL units so malformed streams cannot spin or leave
+  // oversized prefixes unencrypted.
   for (let hops = 0; hops < 16; hops += 1) {
     const nalHeaderPos = offset + startLen;
-    if (nalHeaderPos >= n) {
-      return Math.min(n, 0xffff);
+    if (nalHeaderPos >= n || nalHeaderPos + 1 > MAX_ANNEXB_PREFIX) {
+      return fallback;
     }
-    const nalType = bytes[nalHeaderPos] & 0x1f;
-    // Non-VCL leading units: SEI (6), SPS (7), PPS (8), AUD (9).
-    if (nalType === 6 || nalType === 7 || nalType === 8 || nalType === 9) {
-      const next = findAnnexBStartCode(bytes, nalHeaderPos + 1);
+    const nalHeader = bytes[nalHeaderPos];
+    // H.264 NAL unit header requires forbidden_zero_bit (MSB) === 0.
+    if ((nalHeader & 0x80) !== 0) {
+      return fallback;
+    }
+    const nalType = nalHeader & 0x1f;
+    // Leading non-VCL parameter/delimiter units only: SPS (7), PPS (8), AUD (9).
+    // SEI (6) is intentionally NOT skipped so arbitrary SEI metadata stays encrypted.
+    if (nalType === 7 || nalType === 8 || nalType === 9) {
+      const next = findAnnexBStartCode(bytes, nalHeaderPos + 1, MAX_ANNEXB_PREFIX);
       if (!next) {
-        // Standalone parameter-set frame without a VCL slice.
-        return Math.min(fallback, 0xffff);
+        // Standalone parameter-set frame or parameter prefix exceeding MAX_ANNEXB_PREFIX.
+        return fallback;
       }
       offset = next.pos;
       startLen = next.len;
       continue;
     }
-    return Math.min(nalHeaderPos + 1, n, 0xffff);
+    return Math.min(nalHeaderPos + 1, n, MAX_ANNEXB_PREFIX, 0xffff);
   }
 
-  return Math.min(fallback, 0xffff);
+  return fallback;
 }
 
 /**
@@ -219,20 +245,29 @@ function computePrefixLen(bytes, frameType, mediaKind, codecMime) {
 
   const mime = typeof codecMime === 'string' ? codecMime.toLowerCase() : '';
 
-  // H.264 / Annex-B start code (`00 00 00 01` or `00 00 01`).
-  if (
-    (n >= 4 && bytes[0] === 0 && bytes[1] === 0 && bytes[2] === 0 && bytes[3] === 1) ||
-    (n >= 3 && bytes[0] === 0 && bytes[1] === 0 && bytes[2] === 1)
-  ) {
-    return computeAnnexBPrefixLen(bytes);
-  }
-
+  // Check explicit non-Annex-B codec MIME types before Annex-B start-code sniffing so VP8/VP9/AV1
+  // frames beginning with `00 00 01` are never misparsed as H.264 NAL streams.
   if (mime.includes('vp9') || mime.includes('av1') || mime.includes('av01')) {
     return Math.min(1, n);
   }
 
-  // VP8 (or default when mimeType is omitted): 10 bytes for keyframe, 3 bytes for delta frame.
-  if (mime === '' || mime.includes('vp8')) {
+  if (mime.includes('vp8')) {
+    const isKey = frameType === 'key' || (bytes[0] & 1) === 0;
+    return Math.min(isKey ? 10 : 3, n);
+  }
+
+  // H.264 / Annex-B start code (`00 00 00 01` or `00 00 01`). When `mime` is omitted, also require
+  // a valid H.264 `forbidden_zero_bit === 0` on the leading NAL header before treating the frame as
+  // Annex-B (e.g., VP8 keyframes starting with `00 00 01 9d 01 2a` have MSB = 1 at byte 3).
+  const annexBStartLen = leadingAnnexBStartLen(bytes);
+  if (annexBStartLen > 0) {
+    if (mime !== '' || (annexBStartLen < n && (bytes[annexBStartLen] & 0x80) === 0)) {
+      return computeAnnexBPrefixLen(bytes);
+    }
+  }
+
+  // VP8 default when mimeType is omitted: 10 bytes for keyframe, 3 bytes for delta frame.
+  if (mime === '') {
     const isKey = frameType === 'key' || (bytes[0] & 1) === 0;
     return Math.min(isKey ? 10 : 3, n);
   }
@@ -308,6 +343,7 @@ function frameCodecMime(frame) {
 }
 
 async function encryptFrame(frame, mediaKind, controller) {
+  const clearGen = clearGeneration;
   const streamTag = streamTagForKind(mediaKind);
   const state = sendState;
   if (!state || streamTag === 0 || !frame || !(frame.data instanceof ArrayBuffer)) {
@@ -338,6 +374,11 @@ async function encryptFrame(frame, mediaKind, controller) {
       state.key,
       plaintext,
     );
+    // Drop in-flight encrypted frames if keys were cleared while SubtleCrypto awaited.
+    if (clearGen !== clearGeneration) {
+      stats.dropped += 1;
+      return;
+    }
     const ciphertext = new Uint8Array(ciphertextBuf);
     const output = new Uint8Array(prefixLen + ciphertext.byteLength + TRAILER_LEN);
     if (prefixLen > 0) {
@@ -483,14 +524,25 @@ function pruneRecvEpochs() {
   }
 }
 
-async function handleSetKeys(msg) {
+async function handleSetKeys(msg, clearGen) {
   const epoch = msg.epoch;
   const sendKeyBytes = toUint8Array(msg.sendKey);
   const sendIvBytes = toUint8Array(msg.sendIv);
   const recvKeyBytes = toUint8Array(msg.recvKey);
   const recvIvBytes = toUint8Array(msg.recvIv);
+  let sendIvCopy = null;
+  let recvIvCopy = null;
 
   try {
+    if (clearGen !== clearGeneration) {
+      self.postMessage({
+        type: 'keysError',
+        requestId: msg.requestId ?? null,
+        error: 'keys cleared during installation',
+      });
+      return;
+    }
+
     if (
       !Number.isInteger(epoch) ||
       epoch < 0 ||
@@ -512,50 +564,70 @@ async function handleSetKeys(msg) {
       return;
     }
 
-    const sendIvCopy = new Uint8Array(12);
+    // Strictly monotonic epoch progression prevents AES-256-GCM nonce reuse and replay-window
+    // resets on duplicate or stale `setKeys` invocations.
+    if (epoch <= highestEpoch || recvEpochs.has(epoch)) {
+      self.postMessage({
+        type: 'keysError',
+        requestId: msg.requestId ?? null,
+        error: `duplicate or stale key epoch ${epoch} (highest ${highestEpoch})`,
+      });
+      return;
+    }
+
+    sendIvCopy = new Uint8Array(12);
     sendIvCopy.set(sendIvBytes);
-    const recvIvCopy = new Uint8Array(12);
+    recvIvCopy = new Uint8Array(12);
     recvIvCopy.set(recvIvBytes);
     zeroBytes(sendIvBytes);
     zeroBytes(recvIvBytes);
 
-    const clearGen = clearGeneration;
     const [sendCryptoKey, recvCryptoKey] = await Promise.all([
       crypto.subtle.importKey('raw', sendKeyBytes, { name: 'AES-GCM' }, false, ['encrypt']),
       crypto.subtle.importKey('raw', recvKeyBytes, { name: 'AES-GCM' }, false, ['decrypt']),
     ]);
 
     if (clearGen !== clearGeneration) {
-      zeroBytes(sendIvCopy);
-      zeroBytes(recvIvCopy);
+      self.postMessage({
+        type: 'keysError',
+        requestId: msg.requestId ?? null,
+        error: 'keys cleared during installation',
+      });
       return;
     }
 
-    if (!sendState || epoch >= sendState.epoch) {
-      if (sendState) {
-        zeroBytes(sendState.baseIv);
-      }
-      sendState = {
-        epoch,
-        key: sendCryptoKey,
-        baseIv: sendIvCopy,
-        counters: {
-          [STREAM_AUDIO]: 1,
-          [STREAM_VIDEO]: 1,
-        },
-      };
-    } else {
-      zeroBytes(sendIvCopy);
+    if (epoch <= highestEpoch || recvEpochs.has(epoch)) {
+      self.postMessage({
+        type: 'keysError',
+        requestId: msg.requestId ?? null,
+        error: `duplicate or stale key epoch ${epoch} (highest ${highestEpoch})`,
+      });
+      return;
     }
 
-    const previousRecv = recvEpochs.get(epoch);
-    if (previousRecv) {
-      zeroBytes(previousRecv.baseIv);
+    if (sendState) {
+      zeroBytes(sendState.baseIv);
     }
+    const installedSendIv = sendIvCopy;
+    const installedRecvIv = recvIvCopy;
+    sendIvCopy = null;
+    recvIvCopy = null;
+
+    highestEpoch = epoch;
+    sendState = {
+      epoch,
+      key: sendCryptoKey,
+      baseIv: installedSendIv,
+      counters: {
+        [STREAM_AUDIO]: 1,
+        [STREAM_VIDEO]: 1,
+      },
+    };
+
     recvEpochs.set(epoch, {
       epoch,
       key: recvCryptoKey,
-      baseIv: recvIvCopy,
+      baseIv: installedRecvIv,
       replay: new Map(),
     });
     pruneRecvEpochs();
@@ -576,11 +648,23 @@ async function handleSetKeys(msg) {
     zeroBytes(recvKeyBytes);
     zeroBytes(sendIvBytes);
     zeroBytes(recvIvBytes);
+    zeroBytes(sendIvCopy);
+    zeroBytes(recvIvCopy);
   }
+}
+
+function enqueueSetKeys(msg) {
+  const clearGen = clearGeneration;
+  setKeysQueue = setKeysQueue
+    .then(() => handleSetKeys(msg, clearGen))
+    .catch(() => {
+      // Errors are handled and reported inside `handleSetKeys`.
+    });
 }
 
 function handleClearKeys(msg) {
   clearGeneration += 1;
+  highestEpoch = -1;
   if (sendState) {
     zeroBytes(sendState.baseIv);
     sendState = null;
@@ -615,7 +699,7 @@ self.onmessage = (event) => {
   }
   switch (msg.type) {
     case 'setKeys':
-      void handleSetKeys(msg);
+      enqueueSetKeys(msg);
       break;
     case 'clearKeys':
       handleClearKeys(msg);
