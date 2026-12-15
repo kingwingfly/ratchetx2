@@ -4,7 +4,8 @@
 # 2. Rewrites `init.js` with the hashed main JS/WASM URLs BEFORE hashing `init.js` ->
 #    `assets/init-<sha256>.js` and removes unhashed `init.js`.
 # 3. Auto-discovers every `*_loader.js` worker (preview workers, `vault_kdf`, `slh_signer`),
-#    content-hashes its JS/WASM/loader triplet into `assets/` with rooted URLs, and injects
+#    content-hashes its JS/WASM/loader triplet into `assets/` with rooted URLs, hashes standalone
+#    `call-crypto-worker.js` into `assets/call-crypto-worker-<sha256>.js`, and injects
 #    `<meta name="e2ee-worker-manifest" content='...'>`.
 # 3b. Content-hashes PWA PNG icons from `icons/` into `assets/`, rewrites `manifest.webmanifest`,
 #     and removes unhashed `icons/`.
@@ -53,12 +54,14 @@ STAGE="${TRUNK_STAGING_DIR:-}"
 ASSETS="$STAGE/assets"
 INDEX="$STAGE/index.html"
 RAW_INIT="$STAGE/init.js"
+RAW_CALL_WORKER="$STAGE/call-crypto-worker.js"
 MANIFEST="$STAGE/manifest.webmanifest"
 ICONS_DIR="$STAGE/icons"
 SW="$STAGE/media-worker.js"
 
 [ -f "$INDEX" ] || fail "missing $INDEX"
 [ -f "$RAW_INIT" ] || fail "missing $RAW_INIT"
+[ -f "$RAW_CALL_WORKER" ] || fail "missing $RAW_CALL_WORKER"
 [ -f "$MANIFEST" ] || fail "missing unhashed root manifest.webmanifest"
 [ -d "$ICONS_DIR" ] || fail "missing icons directory"
 [ -f "$SW" ] || fail "missing unhashed root media-worker.js"
@@ -280,6 +283,27 @@ ${worker_wasm_url}"
     MANIFEST_JSON="${MANIFEST_JSON}\"${key}\":\"${loader_url}\""
     LOADER_COUNT=$((LOADER_COUNT + 1))
 done
+
+# Content-hash standalone pure-JS WebRTC E2EE transform worker (`call-crypto-worker.js`) into
+# `$ASSETS` and register it under `"call-crypto"` in `<meta name="e2ee-worker-manifest">`.
+CALL_WORKER_HASH="$(hash_file "$RAW_CALL_WORKER")"
+[ -n "$CALL_WORKER_HASH" ] || fail "failed to compute SHA-256 hash of call-crypto-worker.js"
+CALL_WORKER_FILE="call-crypto-worker-${CALL_WORKER_HASH}.js"
+CALL_WORKER_URL="${PUBLIC_URL}assets/${CALL_WORKER_FILE}"
+mv "$RAW_CALL_WORKER" "$ASSETS/$CALL_WORKER_FILE"
+case " $MANIFEST_KEYS " in
+    *" call-crypto "*) fail "duplicate worker manifest key 'call-crypto'" ;;
+esac
+MANIFEST_KEYS="$MANIFEST_KEYS call-crypto"
+if [ "$MANIFEST_FIRST" -eq 1 ]; then
+    MANIFEST_FIRST=0
+else
+    MANIFEST_JSON="${MANIFEST_JSON},"
+fi
+MANIFEST_JSON="${MANIFEST_JSON}\"call-crypto\":\"${CALL_WORKER_URL}\""
+CORE_WORKER_URLS="${CORE_WORKER_URLS}
+${CALL_WORKER_URL}"
+
 MANIFEST_JSON="${MANIFEST_JSON}}"
 
 [ "$LOADER_COUNT" -ge 1 ] || fail "no *_loader.js workers found in $ASSETS"
@@ -382,13 +406,42 @@ END {
 mv "$TMP_INDEX" "$INDEX"
 
 # 4b. Stamp core app-shell cache manifest & version into `media-worker.js` (excluding `preview_*`).
-APP_SHELL_LIST="$(printf '%s\n%s\n%s\n%s\n%s\n%s\n' \
+# Include any `wasm-bindgen` inline JS snippets emitted for `e2ee_chat_web` under
+# `/assets/snippets/e2ee_chat_web-<hash>/*.js` so static ESM imports from the main bundle work
+# offline when launched from the PWA app-shell cache.
+CORE_SNIPPET_URLS=""
+CORE_SNIPPET_COUNT=0
+if [ -d "$ASSETS/snippets" ]; then
+    for snippet_dir in "$ASSETS/snippets"/*; do
+        [ -d "$snippet_dir" ] || continue
+        snippet_dir_name="$(basename "$snippet_dir")"
+        case "$snippet_dir_name" in
+            *-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]*) ;;
+            *) fail "unhashed snippet directory under immutable /assets/snippets/: $snippet_dir_name" ;;
+        esac
+        case "$snippet_dir_name" in
+            e2ee_chat_web-*)
+                for snippet_file in "$snippet_dir"/*.js; do
+                    [ -f "$snippet_file" ] || continue
+                    snippet_name="$(basename "$snippet_file")"
+                    snippet_url="${PUBLIC_URL}assets/snippets/${snippet_dir_name}/${snippet_name}"
+                    CORE_SNIPPET_URLS="${CORE_SNIPPET_URLS}
+${snippet_url}"
+                    CORE_SNIPPET_COUNT=$((CORE_SNIPPET_COUNT + 1))
+                done
+                ;;
+        esac
+    done
+fi
+
+APP_SHELL_LIST="$(printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n' \
     "$MAIN_CSS_URL" \
     "$INIT_URL" \
     "$MAIN_JS_URL" \
     "$MAIN_WASM_URL" \
     "$CORE_WORKER_URLS" \
-    "$CORE_ICON_URLS" | awk 'NF > 0' | LC_ALL=C sort)"
+    "$CORE_ICON_URLS" \
+    "$CORE_SNIPPET_URLS" | awk 'NF > 0' | LC_ALL=C sort)"
 
 APP_SHELL_JSON="["
 APP_SHELL_FIRST=1
@@ -406,7 +459,8 @@ for shell_url in $APP_SHELL_LIST; do
     APP_SHELL_COUNT=$((APP_SHELL_COUNT + 1))
 done
 APP_SHELL_JSON="${APP_SHELL_JSON}]"
-[ "$APP_SHELL_COUNT" -eq 15 ] || fail "expected 15 core app-shell assets, found $APP_SHELL_COUNT"
+EXPECTED_APP_SHELL_COUNT=$((16 + CORE_SNIPPET_COUNT))
+[ "$APP_SHELL_COUNT" -eq "$EXPECTED_APP_SHELL_COUNT" ] || fail "expected $EXPECTED_APP_SHELL_COUNT core app-shell assets, found $APP_SHELL_COUNT"
 
 {
     cat "$INDEX"
@@ -515,24 +569,33 @@ MANIFEST_FROM_HTML="$(awk '
 ' "$INDEX")"
 [ -n "$MANIFEST_FROM_HTML" ] || fail "failed to extract <meta name=\"e2ee-worker-manifest\"> from index.html"
 
-VERIFIED_MANIFEST_ENTRIES=0
+VERIFIED_WASM_LOADERS=0
+VERIFIED_JS_WORKERS=0
 for entry_url in $(printf '%s\n' "$MANIFEST_FROM_HTML" | awk -F'"' '{ for (i = 4; i <= NF; i += 4) print $i }'); do
     assert_stage_url "$entry_url" "manifest worker"
     case "$entry_url" in
-        "${PUBLIC_URL}assets/"*-[0-9a-f]*_loader.js) ;;
-        *) fail "manifest worker URL is not a hashed /assets/*_loader.js path: $entry_url" ;;
+        "${PUBLIC_URL}assets/call-crypto-worker-"[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]*.js)
+            VERIFIED_JS_WORKERS=$((VERIFIED_JS_WORKERS + 1))
+            ;;
+        "${PUBLIC_URL}assets/"*-[0-9a-f]*_loader.js)
+            loader_rel="${entry_url#"$PUBLIC_URL"}"
+            loader_refs="$(awk -F'"' '{ for (i = 2; i <= NF; i += 2) if ($i ~ /\.(js|wasm)$/) print $i }' "$STAGE/$loader_rel")"
+            loader_ref_count=0
+            for ref in $loader_refs; do
+                assert_stage_url "$ref" "worker loader ($loader_rel)"
+                loader_ref_count=$((loader_ref_count + 1))
+            done
+            [ "$loader_ref_count" -eq 2 ] || fail "expected 2 asset URLs (JS + WASM) in $loader_rel, found $loader_ref_count"
+            VERIFIED_WASM_LOADERS=$((VERIFIED_WASM_LOADERS + 1))
+            ;;
+        *)
+            fail "manifest worker URL is neither a hashed /assets/*_loader.js nor call-crypto-worker: $entry_url"
+            ;;
     esac
-    loader_rel="${entry_url#"$PUBLIC_URL"}"
-    loader_refs="$(awk -F'"' '{ for (i = 2; i <= NF; i += 2) if ($i ~ /\.(js|wasm)$/) print $i }' "$STAGE/$loader_rel")"
-    loader_ref_count=0
-    for ref in $loader_refs; do
-        assert_stage_url "$ref" "worker loader ($loader_rel)"
-        loader_ref_count=$((loader_ref_count + 1))
-    done
-    [ "$loader_ref_count" -eq 2 ] || fail "expected 2 asset URLs (JS + WASM) in $loader_rel, found $loader_ref_count"
-    VERIFIED_MANIFEST_ENTRIES=$((VERIFIED_MANIFEST_ENTRIES + 1))
 done
-[ "$VERIFIED_MANIFEST_ENTRIES" -eq "$LOADER_COUNT" ] || fail "manifest entry count mismatch: expected $LOADER_COUNT, verified $VERIFIED_MANIFEST_ENTRIES"
+[ "$VERIFIED_WASM_LOADERS" -eq "$LOADER_COUNT" ] || fail "manifest WASM loader count mismatch: expected $LOADER_COUNT, verified $VERIFIED_WASM_LOADERS"
+[ "$VERIFIED_JS_WORKERS" -eq 1 ] || fail "expected 1 standalone JS worker (call-crypto) in manifest, verified $VERIFIED_JS_WORKERS"
+[ ! -e "$STAGE/call-crypto-worker.js" ] || fail "unhashed root call-crypto-worker.js was not removed"
 
 assert_stage_url "$MAIN_JS_URL" "main JS"
 assert_stage_url "$MAIN_WASM_URL" "main WASM"
@@ -604,4 +667,4 @@ for shell_url in $(printf '%s\n' "$SW_SHELL_LINE" | awk -F'"' '{ for (i = 2; i <
     esac
     SW_SHELL_COUNT=$((SW_SHELL_COUNT + 1))
 done
-[ "$SW_SHELL_COUNT" -eq 15 ] || fail "expected 15 URLs in media-worker APP_SHELL_ASSETS, found $SW_SHELL_COUNT"
+[ "$SW_SHELL_COUNT" -eq "$EXPECTED_APP_SHELL_COUNT" ] || fail "expected $EXPECTED_APP_SHELL_COUNT URLs in media-worker APP_SHELL_ASSETS, found $SW_SHELL_COUNT"

@@ -14,6 +14,7 @@ import {
 const EXPECTED_WORKER_MANIFEST_KEYS = [
   'vault_kdf',
   'slh_signer',
+  'call-crypto',
   'pdf',
   'audio',
   'search',
@@ -149,8 +150,8 @@ test.describe('vault lifecycle', () => {
     const dialog = page.locator('dialog.modal');
     await expect(dialog.getByRole('heading', { name: 'Create your vault' })).toBeVisible();
 
-    // 1. Verify `<meta name="e2ee-worker-manifest">` contains all 11 expected hashed worker keys
-    //    (including `vault_kdf` and `slh_signer`).
+    // 1. Verify `<meta name="e2ee-worker-manifest">` contains all 12 expected hashed worker keys
+    //    (including `vault_kdf`, `slh_signer`, and `call-crypto`).
     const manifest = await page.evaluate(() => {
       const meta = document.querySelector('meta[name="e2ee-worker-manifest"]');
       return meta ? (JSON.parse(meta.getAttribute('content') || '{}') as Record<string, string>) : null;
@@ -158,10 +159,16 @@ test.describe('vault lifecycle', () => {
     expect(manifest).not.toBeNull();
     expect(Object.keys(manifest!).sort()).toEqual([...EXPECTED_WORKER_MANIFEST_KEYS].sort());
     for (const key of EXPECTED_WORKER_MANIFEST_KEYS) {
-      const prefix = key === 'vault_kdf' || key === 'slh_signer' ? key : `preview_${key}`;
-      expect(manifest![key], `manifest.${key}`).toMatch(
-        new RegExp(`^/assets/${prefix}-[0-9a-f]+_loader\\.js$`),
-      );
+      if (key === 'call-crypto') {
+        expect(manifest![key], `manifest.${key}`).toMatch(
+          /^\/assets\/call-crypto-worker-[0-9a-f]+\.js$/,
+        );
+      } else {
+        const prefix = key === 'vault_kdf' || key === 'slh_signer' ? key : `preview_${key}`;
+        expect(manifest![key], `manifest.${key}`).toMatch(
+          new RegExp(`^/assets/${prefix}-[0-9a-f]+_loader\\.js$`),
+        );
+      }
     }
 
     // 2. Cancel during Create: pause the `vault_kdf` worker script fetch deterministically so we

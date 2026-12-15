@@ -1,6 +1,7 @@
 // Streams attachments to the page's players as they are fetched, and caches the core app shell
-// (HTML, CSS, main WASM/JS, `vault_kdf`, `slh_signer`, manifest, and icons — excluding the heavy
-// `preview_*` workers) so an installed PWA can open offline to browse local vault history.
+// (HTML, CSS, main WASM/JS, `vault_kdf`, `slh_signer`, `call-crypto-worker`, manifest, and icons —
+// excluding the heavy `preview_*` workers) so an installed PWA can open offline to browse local
+// vault history.
 //
 // A player's request for `/media/<token>` goes to the page that opened the stream, which fetches
 // and decrypts the chunk the asked range starts in, and only it, so a video or audio plays, and

@@ -64,7 +64,7 @@ else
         trunk build
 fi
 
-# 3b. Verify 12-WASM & 11-worker-manifest bundle integrity on `e2ee_chat_web/dist`.
+# 3b. Verify 12-WASM & 12-worker-manifest bundle integrity on `e2ee_chat_web/dist`.
 verify_web_bundle() {
     dist_dir="$1"
     assets_dir="$dist_dir/assets"
@@ -174,8 +174,8 @@ verify_web_bundle() {
     }
     ' "$index_html"
 
-    # Assert `<meta name="e2ee-worker-manifest">` contains all 11 expected worker keys
-    # pointing to existing hashed `/assets/*_loader.js` files on disk.
+    # Assert `<meta name="e2ee-worker-manifest">` contains all 12 expected worker keys
+    # pointing to existing hashed `/assets/*_loader.js` or `/assets/call-crypto-worker-*.js` files.
     node - "$dist_dir" <<'EOF'
 const fs = require('node:fs');
 const path = require('node:path');
@@ -191,6 +191,7 @@ const manifest = JSON.parse(match[1]);
 const expectedKeys = [
   'vault_kdf',
   'slh_signer',
+  'call-crypto',
   'pdf',
   'audio',
   'search',
@@ -210,15 +211,20 @@ if (JSON.stringify(actualKeys) !== JSON.stringify(expectedKeys)) {
 }
 for (const key of expectedKeys) {
   const url = manifest[key];
-  const expectedPrefix = key === 'vault_kdf' || key === 'slh_signer' ? key : `preview_${key}`;
-  const pattern = new RegExp(`^/assets/${expectedPrefix}-[0-9a-f]{8,}_loader\\.js$`);
+  let pattern;
+  if (key === 'call-crypto') {
+    pattern = /^\/assets\/call-crypto-worker-[0-9a-f]{8,}\.js$/;
+  } else {
+    const expectedPrefix = key === 'vault_kdf' || key === 'slh_signer' ? key : `preview_${key}`;
+    pattern = new RegExp(`^/assets/${expectedPrefix}-[0-9a-f]{8,}_loader\\.js$`);
+  }
   if (typeof url !== 'string' || !pattern.test(url)) {
     console.error(`e2e.sh: invalid worker manifest URL for "${key}": ${String(url)}`);
     process.exit(1);
   }
   const diskPath = path.join(distDir, url.slice(1));
   if (!fs.existsSync(diskPath)) {
-    console.error(`e2e.sh: worker loader missing on disk for "${key}": ${diskPath}`);
+    console.error(`e2e.sh: worker script missing on disk for "${key}": ${diskPath}`);
     process.exit(1);
   }
 }
@@ -263,9 +269,36 @@ if (!swVerMatch || !swAssetsMatch) {
   process.exit(1);
 }
 const shellAssets = JSON.parse(swAssetsMatch[1]);
-if (!Array.isArray(shellAssets) || shellAssets.length !== 15) {
-  console.error(`e2e.sh: expected 15 core APP_SHELL_ASSETS in media-worker.js, found ${shellAssets.length}`);
+const snippetsRoot = path.join(distDir, 'assets', 'snippets');
+const expectedSnippets = [];
+if (fs.existsSync(snippetsRoot)) {
+  for (const dirName of fs.readdirSync(snippetsRoot)) {
+    if (!/^e2ee_chat_web-[0-9a-f]{8,}$/.test(dirName)) continue;
+    const dirPath = path.join(snippetsRoot, dirName);
+    if (!fs.statSync(dirPath).isDirectory()) continue;
+    for (const fileName of fs.readdirSync(dirPath)) {
+      if (fileName.endsWith('.js')) {
+        expectedSnippets.push(`/assets/snippets/${dirName}/${fileName}`);
+      }
+    }
+  }
+}
+const expectedShellCount = 16 + expectedSnippets.length;
+if (!Array.isArray(shellAssets) || shellAssets.length !== expectedShellCount) {
+  console.error(
+    `e2e.sh: expected ${expectedShellCount} core APP_SHELL_ASSETS in media-worker.js, found ${shellAssets.length}`,
+  );
   process.exit(1);
+}
+if (!shellAssets.some((u) => /^\/assets\/call-crypto-worker-[0-9a-f]{8,}\.js$/.test(u))) {
+  console.error('e2e.sh: missing hashed call-crypto-worker entry in APP_SHELL_ASSETS');
+  process.exit(1);
+}
+for (const snippetUrl of expectedSnippets) {
+  if (!shellAssets.includes(snippetUrl)) {
+    console.error(`e2e.sh: missing wasm-bindgen inline snippet in APP_SHELL_ASSETS: ${snippetUrl}`);
+    process.exit(1);
+  }
 }
 for (const assetUrl of shellAssets) {
   if (typeof assetUrl !== 'string' || assetUrl.includes('preview_')) {
@@ -279,7 +312,7 @@ for (const assetUrl of shellAssets) {
 }
 EOF
 
-    printf 'Verified web bundle integrity: 12 hashed *_bg.wasm files, 11 worker manifest entries, 0 inline <script> tags, PWA manifest + 5 hashed icons, 15-entry core app-shell SW cache, root media-worker.js & _headers present.\n'
+    printf 'Verified web bundle integrity: 12 hashed *_bg.wasm files, 12 worker manifest entries, 0 inline <script> tags, PWA manifest + 5 hashed icons, core app-shell SW cache, root media-worker.js & _headers present.\n'
 }
 
 run verify_web_bundle "$REPO_ROOT/e2ee_chat_web/dist"

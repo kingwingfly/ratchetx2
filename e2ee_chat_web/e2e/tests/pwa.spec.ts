@@ -145,7 +145,7 @@ test.describe('Chrome PWA installability, core app-shell cache, badging, and lau
       await expect(bobPage.locator('.messages .bubble', { hasText: secretHistory })).toBeVisible();
 
       // Verify `e2ee-shell-*` CacheStorage contains the core shell (HTML, manifest, CSS, init,
-      // main JS/WASM, vault_kdf, slh_signer, icons) and zero `preview_*` workers.
+      // main JS/WASM, vault_kdf, slh_signer, call-crypto-worker, icons) and zero `preview_*` workers.
       const cacheInfo = await alicePage.evaluate(async () => {
         await navigator.serviceWorker.ready;
         const names = (await caches.keys()).filter((n) => n.startsWith('e2ee-shell-'));
@@ -161,7 +161,10 @@ test.describe('Chrome PWA installability, core app-shell cache, badging, and lau
       });
 
       expect(cacheInfo.names).toHaveLength(1);
-      expect(cacheInfo.entries).toHaveLength(17);
+      const snippetEntries = cacheInfo.entries.filter((p) =>
+        /^\/assets\/snippets\/e2ee_chat_web-[0-9a-f]{8,}\/.+\.js$/.test(p),
+      );
+      expect(cacheInfo.entries).toHaveLength(18 + snippetEntries.length);
       expect(cacheInfo.entries).toContain('/');
       expect(cacheInfo.entries).toContain('/manifest.webmanifest');
       expect(cacheInfo.entries.some((p) => /^\/assets\/style-[0-9a-f]+\.css$/.test(p))).toBe(true);
@@ -174,6 +177,9 @@ test.describe('Chrome PWA installability, core app-shell cache, badging, and lau
       ).toBe(true);
       expect(
         cacheInfo.entries.some((p) => /^\/assets\/slh_signer-[0-9a-f]+_bg\.wasm$/.test(p)),
+      ).toBe(true);
+      expect(
+        cacheInfo.entries.some((p) => /^\/assets\/call-crypto-worker-[0-9a-f]+\.js$/.test(p)),
       ).toBe(true);
       expect(cacheInfo.entries.filter((p) => p.includes('preview_'))).toEqual([]);
 

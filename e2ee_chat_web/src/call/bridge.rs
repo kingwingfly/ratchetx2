@@ -1,0 +1,2573 @@
+//! Thin Rust/WASM bridge over browser WebRTC, MediaDevices, WebRTC Encoded Transform
+//! (`call-crypto-worker.js`), and Web Audio ringtone/speaking-level APIs.
+//!
+//! Uses `#[wasm_bindgen(inline_js = ...)]` on `wasm32` so the controller bundles directly into the
+//! content-hashed main JS asset under strict CSP (`script-src 'self' 'wasm-unsafe-eval'`,
+//! `worker-src 'self'`) without enabling `--cfg=web_sys_unstable_apis`.
+
+// Phase 2 integrates this bridge into the call engine and Leptos UI.
+#![allow(dead_code)]
+
+use std::rc::Rc;
+
+#[cfg(target_arch = "wasm32")]
+use std::cell::{Cell, RefCell};
+
+#[cfg(target_arch = "wasm32")]
+use js_sys::{Function, Object, Promise, Reflect, Uint8Array};
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen::{JsCast, JsValue, closure::Closure, prelude::wasm_bindgen};
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen_futures::{JsFuture, spawn_local};
+
+#[cfg(target_arch = "wasm32")]
+use crate::{util::js_error, workers::resolve_worker_script};
+
+/// Worker manifest key injected by `scripts/post_build.sh` for `call-crypto-worker.js`.
+pub const CALL_CRYPTO_WORKER_KEY: &str = "call-crypto";
+
+/// Which WebRTC Encoded Transform mechanism this browser exposes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransformMode {
+    /// Standard `RTCRtpScriptTransform` (Safari, Firefox, Chromium 118+).
+    ScriptTransform,
+    /// Legacy Chromium `RTCRtpSender.prototype.createEncodedStreams()`.
+    LegacyEncodedStreams,
+    /// Browser lacks WebRTC Encoded Transform support (calls must fail closed).
+    Unsupported,
+}
+
+impl TransformMode {
+    fn from_wire(value: &str) -> Self {
+        match value {
+            "script_transform" => Self::ScriptTransform,
+            "legacy_encoded_streams" => Self::LegacyEncodedStreams,
+            _ => Self::Unsupported,
+        }
+    }
+}
+
+/// Feature detection result for E2EE WebRTC calling in this browser.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallCapabilities {
+    /// `true` only when WebRTC, `getUserMedia`, Web Workers, `SubtleCrypto`, and a supported
+    /// Encoded Transform API are all present (strictly fail-closed).
+    pub supported: bool,
+    pub transform_mode: TransformMode,
+    pub screen_share_supported: bool,
+    /// Plain-English explanation when `supported == false`.
+    pub reason: Option<String>,
+}
+
+/// Trickle ICE candidate emitted by `RTCPeerConnection.onicecandidate`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IceCandidateInfo {
+    pub candidate: String,
+    pub sdp_mid: Option<String>,
+    pub sdp_mline_index: Option<u32>,
+}
+
+/// Normalized `RTCPeerConnection.connectionState`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionState {
+    New,
+    Connecting,
+    Connected,
+    Disconnected,
+    Failed,
+    Closed,
+}
+
+impl ConnectionState {
+    fn from_wire(value: &str) -> Self {
+        match value {
+            "new" => Self::New,
+            "connecting" => Self::Connecting,
+            "connected" => Self::Connected,
+            "disconnected" => Self::Disconnected,
+            "failed" => Self::Failed,
+            "closed" => Self::Closed,
+            _ => Self::New,
+        }
+    }
+}
+
+/// Normalized `RTCPeerConnection.iceConnectionState`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IceConnectionState {
+    New,
+    Checking,
+    Connected,
+    Completed,
+    Disconnected,
+    Failed,
+    Closed,
+}
+
+impl IceConnectionState {
+    fn from_wire(value: &str) -> Self {
+        match value {
+            "new" => Self::New,
+            "checking" => Self::Checking,
+            "connected" => Self::Connected,
+            "completed" => Self::Completed,
+            "disconnected" => Self::Disconnected,
+            "failed" => Self::Failed,
+            "closed" => Self::Closed,
+            _ => Self::New,
+        }
+    }
+}
+
+/// Active remote media tracks currently attached to the peer connection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RemoteMediaState {
+    pub has_audio: bool,
+    pub has_video: bool,
+}
+
+/// Kind of selectable media device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaDeviceKind {
+    AudioInput,
+    VideoInput,
+    AudioOutput,
+}
+
+impl MediaDeviceKind {
+    fn from_wire(value: &str) -> Option<Self> {
+        match value {
+            "audioinput" => Some(Self::AudioInput),
+            "videoinput" => Some(Self::VideoInput),
+            "audiooutput" => Some(Self::AudioOutput),
+            _ => None,
+        }
+    }
+}
+
+/// Enumerated microphone, camera, or speaker device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaDeviceInfo {
+    pub device_id: String,
+    pub kind: MediaDeviceKind,
+    pub label: String,
+}
+
+/// Periodic local and remote audio RMS speaking levels (0.0..=1.0).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SpeakingLevels {
+    pub local_level: f32,
+    pub remote_level: f32,
+    pub local_speaking: bool,
+    pub remote_speaking: bool,
+}
+
+/// Combined E2EE transform worker counters and WebRTC transport telemetry.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CallStats {
+    pub encrypted_frames: u64,
+    pub decrypted_frames: u64,
+    pub dropped_frames: u64,
+    pub active_send_epoch: Option<u32>,
+    pub audio_bytes_sent: u64,
+    pub audio_bytes_received: u64,
+    pub video_bytes_sent: u64,
+    pub video_bytes_received: u64,
+    pub video_frames_decoded: u64,
+    pub video_frames_encoded: u64,
+    pub round_trip_time_ms: Option<f64>,
+    pub candidate_pair_type: Option<String>,
+}
+
+/// Event callbacks delivered from [`CallBridge`] to the Rust call state machine.
+#[derive(Clone)]
+pub struct CallBridgeCallbacks {
+    /// Fired for each gathered ICE candidate (`Some`), and with `None` when ICE gathering completes.
+    pub on_ice_candidate: Rc<dyn Fn(Option<IceCandidateInfo>)>,
+    /// Fired whenever `RTCPeerConnection.connectionState` changes.
+    pub on_connection_state: Rc<dyn Fn(ConnectionState)>,
+    /// Fired whenever `RTCPeerConnection.iceConnectionState` changes.
+    pub on_ice_connection_state: Rc<dyn Fn(IceConnectionState)>,
+    /// Fired when remote audio/video track availability changes.
+    pub on_remote_track: Rc<dyn Fn(RemoteMediaState)>,
+    /// Fired when the ordered `"e2ee-call-ctrl"` `RTCDataChannel` opens.
+    pub on_control_open: Rc<dyn Fn()>,
+    /// Fired when the `"e2ee-call-ctrl"` `RTCDataChannel` closes.
+    pub on_control_close: Rc<dyn Fn()>,
+    /// Fired with raw encrypted binary frames received over `"e2ee-call-ctrl"`.
+    pub on_control_message: Rc<dyn Fn(Vec<u8>)>,
+    /// Fired when the browser stops an active screen share (e.g. native "Stop sharing" button).
+    pub on_screen_share_ended: Rc<dyn Fn()>,
+    /// Fired periodically (~150 ms) with local/remote speaking levels.
+    pub on_speaking_levels: Rc<dyn Fn(SpeakingLevels)>,
+    /// Fired on unrecoverable worker or WebRTC bridge errors.
+    pub on_error: Rc<dyn Fn(String)>,
+}
+
+impl Default for CallBridgeCallbacks {
+    fn default() -> Self {
+        Self {
+            on_ice_candidate: Rc::new(|_| {}),
+            on_connection_state: Rc::new(|_| {}),
+            on_ice_connection_state: Rc::new(|_| {}),
+            on_remote_track: Rc::new(|_| {}),
+            on_control_open: Rc::new(|| {}),
+            on_control_close: Rc::new(|| {}),
+            on_control_message: Rc::new(|_| {}),
+            on_screen_share_ended: Rc::new(|| {}),
+            on_speaking_levels: Rc::new(|_| {}),
+            on_error: Rc::new(|_| {}),
+        }
+    }
+}
+
+fn parse_capabilities_json(json: &str) -> CallCapabilities {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(json) else {
+        return CallCapabilities {
+            supported: false,
+            transform_mode: TransformMode::Unsupported,
+            screen_share_supported: false,
+            reason: Some("Could not inspect browser WebRTC capabilities.".to_string()),
+        };
+    };
+    let transform_mode = val
+        .get("transformMode")
+        .and_then(serde_json::Value::as_str)
+        .map(TransformMode::from_wire)
+        .unwrap_or(TransformMode::Unsupported);
+    let supported = val
+        .get("supported")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+        && transform_mode != TransformMode::Unsupported;
+    let screen_share_supported = val
+        .get("screenShareSupported")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let reason = val
+        .get("reason")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    CallCapabilities {
+        supported,
+        transform_mode,
+        screen_share_supported,
+        reason,
+    }
+}
+
+fn parse_ice_candidate_json(json: &str) -> Option<IceCandidateInfo> {
+    let val = serde_json::from_str::<serde_json::Value>(json).ok()?;
+    let candidate = val.get("candidate")?.as_str()?.to_string();
+    if candidate.is_empty() {
+        return None;
+    }
+    let sdp_mid = val
+        .get("sdpMid")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string);
+    let sdp_mline_index = val
+        .get("sdpMLineIndex")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok());
+    Some(IceCandidateInfo {
+        candidate,
+        sdp_mid,
+        sdp_mline_index,
+    })
+}
+
+fn parse_devices_json(json: &str) -> Result<Vec<MediaDeviceInfo>, String> {
+    let val = serde_json::from_str::<serde_json::Value>(json)
+        .map_err(|e| format!("invalid media devices payload: {e}"))?;
+    let arr = val
+        .as_array()
+        .ok_or_else(|| "media devices payload is not an array".to_string())?;
+    let mut devices = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(kind_str) = item.get("kind").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let Some(kind) = MediaDeviceKind::from_wire(kind_str) else {
+            continue;
+        };
+        let device_id = item
+            .get("deviceId")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let label = item
+            .get("label")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        devices.push(MediaDeviceInfo {
+            device_id,
+            kind,
+            label,
+        });
+    }
+    Ok(devices)
+}
+
+fn parse_stats_json(json: &str) -> Result<CallStats, String> {
+    let val = serde_json::from_str::<serde_json::Value>(json)
+        .map_err(|e| format!("invalid call stats payload: {e}"))?;
+    let u64_field = |key: &str| {
+        val.get(key)
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0)
+    };
+    let active_send_epoch = val
+        .get("activeSendEpoch")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok());
+    let round_trip_time_ms = val
+        .get("roundTripTimeMs")
+        .and_then(serde_json::Value::as_f64)
+        .filter(|v| v.is_finite() && *v >= 0.0);
+    let candidate_pair_type = val
+        .get("candidatePairType")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Ok(CallStats {
+        encrypted_frames: u64_field("encryptedFrames"),
+        decrypted_frames: u64_field("decryptedFrames"),
+        dropped_frames: u64_field("droppedFrames"),
+        active_send_epoch,
+        audio_bytes_sent: u64_field("audioBytesSent"),
+        audio_bytes_received: u64_field("audioBytesReceived"),
+        video_bytes_sent: u64_field("videoBytesSent"),
+        video_bytes_received: u64_field("videoBytesReceived"),
+        video_frames_decoded: u64_field("videoFramesDecoded"),
+        video_frames_encoded: u64_field("videoFramesEncoded"),
+        round_trip_time_ms,
+        candidate_pair_type,
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen(inline_js = r#"
+const SPEAKING_THRESHOLD = 0.03;
+const SPEAKING_POLL_MS = 150;
+const MAX_PENDING_CANDIDATES = 128;
+const WORKER_RPC_TIMEOUT_MS = 5000;
+
+let activeRingtone = null;
+
+function createAudioContext() {
+  const Ctor = globalThis.AudioContext || globalThis.webkitAudioContext;
+  if (typeof Ctor !== 'function') {
+    return null;
+  }
+  try {
+    return new Ctor();
+  } catch {
+    return null;
+  }
+}
+
+export function js_stop_all_ringtones() {
+  if (!activeRingtone) {
+    return;
+  }
+  const current = activeRingtone;
+  activeRingtone = null;
+  if (current.timer !== null) {
+    clearInterval(current.timer);
+  }
+  for (const t of current.timeouts) {
+    clearTimeout(t);
+  }
+  for (const osc of current.oscillators) {
+    try {
+      osc.stop();
+    } catch {
+      // Oscillator already ended.
+    }
+    try {
+      osc.disconnect();
+    } catch {
+      // Already disconnected.
+    }
+  }
+  if (current.ctx) {
+    try {
+      current.ctx.close().catch(() => {});
+    } catch {
+      // Context already closed.
+    }
+  }
+}
+
+function scheduleDualTone(state, freqs, durationSec, gainLevel, delayMs) {
+  const run = () => {
+    if (activeRingtone !== state || !state.ctx || state.ctx.state === 'closed') {
+      return;
+    }
+    try {
+      if (state.ctx.state === 'suspended') {
+        state.ctx.resume().catch(() => {});
+      }
+      const now = state.ctx.currentTime;
+      const gain = state.ctx.createGain();
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.exponentialRampToValueAtTime(gainLevel, now + 0.02);
+      gain.gain.setValueAtTime(gainLevel, now + Math.max(0.03, durationSec - 0.04));
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + durationSec);
+      gain.connect(state.ctx.destination);
+
+      for (const freq of freqs) {
+        const osc = state.ctx.createOscillator();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(freq, now);
+        osc.connect(gain);
+        state.oscillators.add(osc);
+        osc.onended = () => {
+          state.oscillators.delete(osc);
+          try {
+            osc.disconnect();
+          } catch {
+            // Ignore disconnect errors.
+          }
+        };
+        osc.start(now);
+        osc.stop(now + durationSec + 0.02);
+      }
+    } catch {
+      // Audio playback blocked by autoplay policy.
+    }
+  };
+  if (delayMs <= 0) {
+    run();
+  } else {
+    const id = setTimeout(() => {
+      state.timeouts.delete(id);
+      run();
+    }, delayMs);
+    state.timeouts.add(id);
+  }
+}
+
+export function js_play_ringtone(incoming) {
+  js_stop_all_ringtones();
+  const ctx = createAudioContext();
+  if (!ctx) {
+    return;
+  }
+  const state = {
+    ctx,
+    timer: null,
+    timeouts: new Set(),
+    oscillators: new Set(),
+  };
+  activeRingtone = state;
+
+  const playCycle = () => {
+    if (activeRingtone !== state) {
+      return;
+    }
+    if (incoming) {
+      // Gentle two-pulse chime (A4 + C#5).
+      scheduleDualTone(state, [440, 554.37], 0.35, 0.11, 0);
+      scheduleDualTone(state, [440, 554.37], 0.35, 0.11, 480);
+    } else {
+      // Soft standard ringback cadence (440 Hz + 480 Hz).
+      scheduleDualTone(state, [440, 480], 1.1, 0.055, 0);
+    }
+  };
+
+  playCycle();
+  state.timer = setInterval(playCycle, incoming ? 2800 : 3800);
+}
+
+export function js_check_capabilities() {
+  const hasPc = typeof globalThis.RTCPeerConnection === 'function';
+  const hasMedia =
+    typeof navigator !== 'undefined' &&
+    Boolean(navigator.mediaDevices) &&
+    typeof navigator.mediaDevices.getUserMedia === 'function';
+  const hasWorker = typeof globalThis.Worker === 'function';
+  const hasSubtle = typeof globalThis.crypto !== 'undefined' && Boolean(globalThis.crypto.subtle);
+  const screenShareSupported = Boolean(
+    typeof navigator !== 'undefined' &&
+      navigator.mediaDevices &&
+      typeof navigator.mediaDevices.getDisplayMedia === 'function',
+  );
+
+  let transformMode = 'unsupported';
+  if (typeof globalThis.RTCRtpScriptTransform === 'function') {
+    transformMode = 'script_transform';
+  } else if (
+    typeof globalThis.RTCRtpSender !== 'undefined' &&
+    typeof globalThis.RTCRtpSender.prototype?.createEncodedStreams === 'function' &&
+    typeof globalThis.RTCRtpReceiver !== 'undefined' &&
+    typeof globalThis.RTCRtpReceiver.prototype?.createEncodedStreams === 'function'
+  ) {
+    transformMode = 'legacy_encoded_streams';
+  }
+
+  let reason = null;
+  if (!hasPc || !hasMedia) {
+    reason = 'This browser does not support WebRTC media calling in this context.';
+  } else if (!hasWorker || !hasSubtle) {
+    reason = 'Web Workers and WebCrypto are required for end-to-end encrypted calls.';
+  } else if (transformMode === 'unsupported') {
+    reason =
+      'This browser does not support WebRTC Encoded Transforms required for post-quantum end-to-end encrypted calls.';
+  }
+
+  return JSON.stringify({
+    supported: reason === null,
+    transformMode,
+    screenShareSupported,
+    reason,
+  });
+}
+
+export async function js_enumerate_devices() {
+  if (
+    typeof navigator === 'undefined' ||
+    !navigator.mediaDevices ||
+    typeof navigator.mediaDevices.enumerateDevices !== 'function'
+  ) {
+    return '[]';
+  }
+  const devices = await navigator.mediaDevices.enumerateDevices();
+  const list = devices
+    .filter((d) => d.kind === 'audioinput' || d.kind === 'videoinput' || d.kind === 'audiooutput')
+    .map((d) => ({
+      deviceId: d.deviceId || '',
+      kind: d.kind,
+      label: d.label || '',
+    }));
+  return JSON.stringify(list);
+}
+
+function preferVp8CodecOnTransceiver(transceiver) {
+  try {
+    if (
+      !transceiver ||
+      typeof transceiver.setCodecPreferences !== 'function' ||
+      typeof globalThis.RTCRtpReceiver === 'undefined' ||
+      typeof globalThis.RTCRtpReceiver.getCapabilities !== 'function'
+    ) {
+      return;
+    }
+    const caps = globalThis.RTCRtpReceiver.getCapabilities('video');
+    if (!caps || !Array.isArray(caps.codecs) || caps.codecs.length === 0) {
+      return;
+    }
+    const vp8 = [];
+    const rest = [];
+    for (const codec of caps.codecs) {
+      if (typeof codec.mimeType === 'string' && codec.mimeType.toLowerCase() === 'video/vp8') {
+        vp8.push(codec);
+      } else {
+        rest.push(codec);
+      }
+    }
+    if (vp8.length > 0) {
+      transceiver.setCodecPreferences([...vp8, ...rest]);
+    }
+  } catch {
+    // Codec preference ordering is best-effort.
+  }
+}
+
+function stopTracks(tracks) {
+  for (const track of tracks) {
+    if (!track) {
+      continue;
+    }
+    try {
+      track.onended = null;
+      track.onmute = null;
+      track.onunmute = null;
+      track.stop();
+    } catch {
+      // Track already stopped.
+    }
+  }
+}
+
+export class JsCallController {
+  constructor(workerUrl, iceServersJson, relayOnly, callbacks) {
+    const caps = JSON.parse(js_check_capabilities());
+    if (!caps.supported) {
+      throw new Error(caps.reason || 'WebRTC E2EE calling is unsupported in this browser.');
+    }
+
+    let iceServers = [];
+    if (typeof iceServersJson === 'string' && iceServersJson.trim() !== '') {
+      const parsed = JSON.parse(iceServersJson);
+      if (Array.isArray(parsed)) {
+        iceServers = parsed;
+      } else if (parsed && Array.isArray(parsed.iceServers)) {
+        iceServers = parsed.iceServers;
+      }
+    }
+
+    this.disposed = false;
+    this.transformMode = caps.transformMode;
+    this.callbacks = callbacks || {};
+    this.nextReqId = 1;
+    this.pendingWorkerReqs = new Map();
+    this.transformedSenders = new WeakSet();
+    this.transformedReceivers = new WeakSet();
+    this.pendingRemoteCandidates = [];
+
+    this.localAudioTrack = null;
+    this.localVideoTrack = null;
+    this.screenTrack = null;
+    this.audioSender = null;
+    this.videoSender = null;
+    this.audioMuted = false;
+    this.videoEnabled = false;
+    this.localStream = new MediaStream();
+    this.remoteStream = new MediaStream();
+    this.localVideoElementId = null;
+    this.remoteVideoElementId = null;
+    this.remoteAudioElementId = null;
+    this.controlChannel = null;
+
+    this.analyserCtx = null;
+    this.localAnalyser = null;
+    this.localAnalyserSource = null;
+    this.localAnalyserBuf = null;
+    this.remoteAnalyser = null;
+    this.remoteAnalyserSource = null;
+    this.remoteAnalyserBuf = null;
+    this.speakingTimer = null;
+
+    this.worker = new Worker(workerUrl);
+    this.worker.onmessage = (event) => this._handleWorkerMessage(event);
+    this.worker.onerror = (event) => {
+      event.preventDefault?.();
+      this._rejectPendingWorkerReqs('call encryption worker failed');
+      this._emitError('Call encryption worker crashed.');
+    };
+    this.worker.onmessageerror = () => {
+      this._rejectPendingWorkerReqs('call encryption worker message error');
+      this._emitError('Call encryption worker message could not be decoded.');
+    };
+
+    const pcConfig = {
+      iceServers,
+      iceTransportPolicy: relayOnly ? 'relay' : 'all',
+      bundlePolicy: 'max-bundle',
+      rtcpMuxPolicy: 'require',
+    };
+    if (this.transformMode === 'legacy_encoded_streams') {
+      pcConfig.encodedInsertableStreams = true;
+    }
+
+    try {
+      this.pc = new RTCPeerConnection(pcConfig);
+    } catch (err) {
+      this.dispose();
+      throw err;
+    }
+
+    this.pc.onicecandidate = (event) => {
+      if (this.disposed) {
+        return;
+      }
+      if (!event.candidate || !event.candidate.candidate) {
+        this._call('onIceCandidate', '');
+        return;
+      }
+      this._call(
+        'onIceCandidate',
+        JSON.stringify({
+          candidate: event.candidate.candidate,
+          sdpMid: event.candidate.sdpMid ?? null,
+          sdpMLineIndex:
+            typeof event.candidate.sdpMLineIndex === 'number'
+              ? event.candidate.sdpMLineIndex
+              : null,
+        }),
+      );
+    };
+
+    this.pc.onconnectionstatechange = () => {
+      if (this.disposed || !this.pc) {
+        return;
+      }
+      this._call('onConnectionState', this.pc.connectionState || 'new');
+    };
+
+    this.pc.oniceconnectionstatechange = () => {
+      if (this.disposed || !this.pc) {
+        return;
+      }
+      this._call('onIceConnectionState', this.pc.iceConnectionState || 'new');
+    };
+
+    this.pc.ontrack = (event) => {
+      if (this.disposed) {
+        return;
+      }
+      const track = event.track;
+      if (event.receiver && track) {
+        this._attachReceiverTransform(event.receiver, track.kind);
+      }
+      if (!track) {
+        return;
+      }
+      // Replace any previous ended track of the same kind on remoteStream.
+      for (const existing of this.remoteStream.getTracks()) {
+        if (existing.kind === track.kind && existing.id !== track.id) {
+          this.remoteStream.removeTrack(existing);
+        }
+      }
+      if (!this.remoteStream.getTrackById(track.id)) {
+        this.remoteStream.addTrack(track);
+      }
+      track.onended = () => {
+        if (this.disposed) {
+          return;
+        }
+        this.remoteStream.removeTrack(track);
+        this._emitRemoteMediaState();
+      };
+      track.onmute = () => {
+        if (!this.disposed) {
+          this._emitRemoteMediaState();
+        }
+      };
+      track.onunmute = () => {
+        if (!this.disposed) {
+          this._emitRemoteMediaState();
+        }
+      };
+      if (track.kind === 'audio') {
+        this._setupRemoteAnalyser();
+      }
+      this._syncRemoteElements();
+      this._emitRemoteMediaState();
+    };
+
+    this.pc.ondatachannel = (event) => {
+      if (this.disposed || !event.channel) {
+        return;
+      }
+      if (event.channel.label === 'e2ee-call-ctrl') {
+        this._wireControlChannel(event.channel);
+      }
+    };
+  }
+
+  _call(name, ...args) {
+    if (this.disposed) {
+      return;
+    }
+    const fn = this.callbacks?.[name];
+    if (typeof fn === 'function') {
+      try {
+        fn(...args);
+      } catch {
+        // Never let callback errors crash browser event dispatch.
+      }
+    }
+  }
+
+  _emitError(message) {
+    this._call('onError', String(message));
+  }
+
+  _emitRemoteMediaState() {
+    const hasAudio = this.remoteStream
+      .getAudioTracks()
+      .some((t) => t.readyState === 'live');
+    const hasVideo = this.remoteStream
+      .getVideoTracks()
+      .some((t) => t.readyState === 'live');
+    this._call('onRemoteTrack', hasAudio, hasVideo);
+  }
+
+  _wireControlChannel(channel) {
+    if (this.controlChannel && this.controlChannel !== channel) {
+      try {
+        this.controlChannel.onopen = null;
+        this.controlChannel.onclose = null;
+        this.controlChannel.onmessage = null;
+        this.controlChannel.onerror = null;
+        this.controlChannel.close();
+      } catch {
+        // Ignore close errors.
+      }
+    }
+    this.controlChannel = channel;
+    channel.binaryType = 'arraybuffer';
+    channel.onopen = () => {
+      if (!this.disposed && this.controlChannel === channel) {
+        this._call('onControlOpen');
+      }
+    };
+    channel.onclose = () => {
+      if (!this.disposed && this.controlChannel === channel) {
+        this._call('onControlClose');
+      }
+    };
+    channel.onmessage = (event) => {
+      if (this.disposed || this.controlChannel !== channel) {
+        return;
+      }
+      const data = event.data;
+      if (data instanceof ArrayBuffer) {
+        this._call('onControlMessage', new Uint8Array(data));
+      } else if (ArrayBuffer.isView(data)) {
+        this._call(
+          'onControlMessage',
+          new Uint8Array(data.buffer, data.byteOffset, data.byteLength),
+        );
+      }
+    };
+    channel.onerror = () => {
+      // Closed state is handled by `onclose`.
+    };
+    if (channel.readyState === 'open') {
+      this._call('onControlOpen');
+    }
+  }
+
+  _attachSenderTransform(sender, mediaKind) {
+    if (!sender || this.transformedSenders.has(sender) || !this.worker) {
+      return;
+    }
+    if (this.transformMode === 'script_transform') {
+      sender.transform = new RTCRtpScriptTransform(this.worker, {
+        operation: 'encrypt',
+        mediaKind,
+      });
+      this.transformedSenders.add(sender);
+      return;
+    }
+    if (this.transformMode === 'legacy_encoded_streams') {
+      const streams = sender.createEncodedStreams();
+      this.worker.postMessage(
+        {
+          type: 'legacyTransform',
+          operation: 'encrypt',
+          mediaKind,
+          readable: streams.readable,
+          writable: streams.writable,
+        },
+        [streams.readable, streams.writable],
+      );
+      this.transformedSenders.add(sender);
+      return;
+    }
+    throw new Error('No supported WebRTC Encoded Transform API available.');
+  }
+
+  _attachReceiverTransform(receiver, mediaKind) {
+    if (!receiver || this.transformedReceivers.has(receiver) || !this.worker) {
+      return;
+    }
+    if (this.transformMode === 'script_transform') {
+      receiver.transform = new RTCRtpScriptTransform(this.worker, {
+        operation: 'decrypt',
+        mediaKind,
+      });
+      this.transformedReceivers.add(receiver);
+      return;
+    }
+    if (this.transformMode === 'legacy_encoded_streams') {
+      const streams = receiver.createEncodedStreams();
+      this.worker.postMessage(
+        {
+          type: 'legacyTransform',
+          operation: 'decrypt',
+          mediaKind,
+          readable: streams.readable,
+          writable: streams.writable,
+        },
+        [streams.readable, streams.writable],
+      );
+      this.transformedReceivers.add(receiver);
+      return;
+    }
+    throw new Error('No supported WebRTC Encoded Transform API available.');
+  }
+
+  _attachAllCurrentReceiverTransforms() {
+    if (!this.pc) {
+      return;
+    }
+    for (const transceiver of this.pc.getTransceivers()) {
+      const receiver = transceiver.receiver;
+      const kind = receiver?.track?.kind;
+      if (receiver && (kind === 'audio' || kind === 'video')) {
+        this._attachReceiverTransform(receiver, kind);
+      }
+      if (kind === 'video') {
+        preferVp8CodecOnTransceiver(transceiver);
+      }
+    }
+  }
+
+  _handleWorkerMessage(event) {
+    const msg = event?.data;
+    if (!msg || typeof msg !== 'object') {
+      return;
+    }
+    const reqId = msg.requestId;
+    if (reqId !== null && reqId !== undefined && this.pendingWorkerReqs.has(reqId)) {
+      const pending = this.pendingWorkerReqs.get(reqId);
+      this.pendingWorkerReqs.delete(reqId);
+      clearTimeout(pending.timer);
+      if (msg.type === 'keysError') {
+        pending.reject(new Error(msg.error || 'worker key installation failed'));
+      } else {
+        pending.resolve(msg);
+      }
+    }
+  }
+
+  _rejectPendingWorkerReqs(reason) {
+    const err = new Error(reason);
+    for (const pending of this.pendingWorkerReqs.values()) {
+      clearTimeout(pending.timer);
+      pending.reject(err);
+    }
+    this.pendingWorkerReqs.clear();
+  }
+
+  _workerRequest(message, transfer = []) {
+    if (this.disposed || !this.worker) {
+      return Promise.reject(new Error('call bridge is disposed'));
+    }
+    const requestId = this.nextReqId++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (this.pendingWorkerReqs.delete(requestId)) {
+          reject(new Error('call crypto worker request timed out'));
+        }
+      }, WORKER_RPC_TIMEOUT_MS);
+      this.pendingWorkerReqs.set(requestId, { resolve, reject, timer });
+      try {
+        this.worker.postMessage({ ...message, requestId }, transfer);
+      } catch (err) {
+        clearTimeout(timer);
+        this.pendingWorkerReqs.delete(requestId);
+        reject(err);
+      }
+    });
+  }
+
+  installKeys(epoch, sendKey, sendIv, recvKey, recvIv) {
+    if (this.disposed || !this.worker) {
+      return Promise.reject(new Error('call bridge is disposed'));
+    }
+    const sk = new Uint8Array(32);
+    sk.set(sendKey);
+    const si = new Uint8Array(12);
+    si.set(sendIv);
+    const rk = new Uint8Array(32);
+    rk.set(recvKey);
+    const ri = new Uint8Array(12);
+    ri.set(recvIv);
+    return this._workerRequest(
+      {
+        type: 'setKeys',
+        epoch: epoch >>> 0,
+        sendKey: sk,
+        sendIv: si,
+        recvKey: rk,
+        recvIv: ri,
+      },
+      [sk.buffer, si.buffer, rk.buffer, ri.buffer],
+    ).then(() => undefined);
+  }
+
+  clearKeys() {
+    if (this.disposed || !this.worker) {
+      return;
+    }
+    try {
+      this.worker.postMessage({ type: 'clearKeys' });
+    } catch {
+      // Worker already terminated.
+    }
+  }
+
+  _ensureAnalyserContext() {
+    if (this.disposed) {
+      return null;
+    }
+    if (!this.analyserCtx) {
+      this.analyserCtx = createAudioContext();
+    }
+    if (this.analyserCtx && this.analyserCtx.state === 'suspended') {
+      this.analyserCtx.resume().catch(() => {});
+    }
+    return this.analyserCtx;
+  }
+
+  _startSpeakingPoll() {
+    if (this.speakingTimer !== null || this.disposed) {
+      return;
+    }
+    const measureRms = (analyser, buf) => {
+      if (!analyser || !buf) {
+        return 0;
+      }
+      try {
+        analyser.getFloatTimeDomainData(buf);
+        let sum = 0;
+        for (let i = 0; i < buf.length; i += 1) {
+          const v = buf[i];
+          sum += v * v;
+        }
+        return Math.min(1, Math.sqrt(sum / buf.length));
+      } catch {
+        return 0;
+      }
+    };
+    this.speakingTimer = setInterval(() => {
+      if (this.disposed) {
+        return;
+      }
+      const localLevel =
+        this.localAudioTrack && this.localAudioTrack.enabled && this.localAudioTrack.readyState === 'live'
+          ? measureRms(this.localAnalyser, this.localAnalyserBuf)
+          : 0;
+      const remoteLevel = this.remoteStream
+        .getAudioTracks()
+        .some((t) => t.readyState === 'live')
+        ? measureRms(this.remoteAnalyser, this.remoteAnalyserBuf)
+        : 0;
+      this._call(
+        'onSpeakingLevels',
+        localLevel,
+        remoteLevel,
+        localLevel >= SPEAKING_THRESHOLD,
+        remoteLevel >= SPEAKING_THRESHOLD,
+      );
+    }, SPEAKING_POLL_MS);
+  }
+
+  _setupLocalAnalyser() {
+    if (this.localAnalyserSource) {
+      try {
+        this.localAnalyserSource.disconnect();
+      } catch {
+        // Ignore disconnect error.
+      }
+      this.localAnalyserSource = null;
+      this.localAnalyser = null;
+      this.localAnalyserBuf = null;
+    }
+    if (!this.localAudioTrack || this.localAudioTrack.readyState !== 'live') {
+      return;
+    }
+    const ctx = this._ensureAnalyserContext();
+    if (!ctx) {
+      return;
+    }
+    try {
+      const stream = new MediaStream([this.localAudioTrack]);
+      const source = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 256;
+      source.connect(analyser);
+      this.localAnalyserSource = source;
+      this.localAnalyser = analyser;
+      this.localAnalyserBuf = new Float32Array(analyser.fftSize);
+      this._startSpeakingPoll();
+    } catch {
+      // Speaking level detection is best-effort.
+    }
+  }
+
+  _setupRemoteAnalyser() {
+    if (this.remoteAnalyserSource) {
+      try {
+        this.remoteAnalyserSource.disconnect();
+      } catch {
+        // Ignore disconnect error.
+      }
+      this.remoteAnalyserSource = null;
+      this.remoteAnalyser = null;
+      this.remoteAnalyserBuf = null;
+    }
+    const tracks = this.remoteStream.getAudioTracks().filter((t) => t.readyState === 'live');
+    if (tracks.length === 0) {
+      return;
+    }
+    const ctx = this._ensureAnalyserContext();
+    if (!ctx) {
+      return;
+    }
+    try {
+      const stream = new MediaStream([tracks[0]]);
+      const source = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 256;
+      source.connect(analyser);
+      this.remoteAnalyserSource = source;
+      this.remoteAnalyser = analyser;
+      this.remoteAnalyserBuf = new Float32Array(analyser.fftSize);
+      this._startSpeakingPoll();
+    } catch {
+      // Speaking level detection is best-effort.
+    }
+  }
+
+  _activeLocalVideoTrack() {
+    if (this.screenTrack && this.screenTrack.readyState === 'live') {
+      return this.screenTrack;
+    }
+    if (this.localVideoTrack && this.localVideoTrack.readyState === 'live') {
+      return this.localVideoTrack;
+    }
+    return null;
+  }
+
+  _syncLocalVideoElement() {
+    if (!this.localVideoElementId || typeof document === 'undefined') {
+      return;
+    }
+    const el = document.getElementById(this.localVideoElementId);
+    if (!el) {
+      return;
+    }
+    const videoTrack = this._activeLocalVideoTrack();
+    el.muted = true;
+    el.playsInline = true;
+    el.srcObject = videoTrack ? new MediaStream([videoTrack]) : null;
+    if (videoTrack && typeof el.play === 'function') {
+      el.play().catch(() => {});
+    }
+  }
+
+  _syncRemoteElements() {
+    if (typeof document === 'undefined') {
+      return;
+    }
+    if (this.remoteVideoElementId) {
+      const videoEl = document.getElementById(this.remoteVideoElementId);
+      if (videoEl) {
+        videoEl.playsInline = true;
+        // If a separate remote audio element is attached, mute the video element to avoid double audio.
+        videoEl.muted = Boolean(this.remoteAudioElementId);
+        if (videoEl.srcObject !== this.remoteStream) {
+          videoEl.srcObject = this.remoteStream;
+        }
+        if (typeof videoEl.play === 'function') {
+          videoEl.play().catch(() => {});
+        }
+      }
+    }
+    if (this.remoteAudioElementId) {
+      const audioEl = document.getElementById(this.remoteAudioElementId);
+      if (audioEl) {
+        if (audioEl.srcObject !== this.remoteStream) {
+          audioEl.srcObject = this.remoteStream;
+        }
+        if (typeof audioEl.play === 'function') {
+          audioEl.play().catch(() => {});
+        }
+      }
+    }
+  }
+
+  async _attachOrReplaceSenderTrack(kind, track) {
+    if (!this.pc) {
+      throw new Error('call bridge is disposed');
+    }
+    const existingSender = kind === 'audio' ? this.audioSender : this.videoSender;
+    if (existingSender) {
+      await existingSender.replaceTrack(track);
+      return false;
+    }
+    const sender = this.pc.addTrack(track, this.localStream);
+    this._attachSenderTransform(sender, kind);
+    if (kind === 'audio') {
+      this.audioSender = sender;
+    } else {
+      this.videoSender = sender;
+      const transceiver = this.pc.getTransceivers().find((t) => t.sender === sender);
+      preferVp8CodecOnTransceiver(transceiver);
+    }
+    return true;
+  }
+
+  async startLocalMedia(audio, video, audioDeviceId, videoDeviceId) {
+    if (this.disposed || !this.pc) {
+      throw new Error('call bridge is disposed');
+    }
+    if (!audio && !video) {
+      return;
+    }
+    const constraints = {
+      audio: audio
+        ? audioDeviceId
+          ? { deviceId: { ideal: audioDeviceId } }
+          : true
+        : false,
+      video: video
+        ? videoDeviceId
+          ? { deviceId: { ideal: videoDeviceId } }
+          : true
+        : false,
+    };
+    const stream = await navigator.mediaDevices.getUserMedia(constraints);
+    if (this.disposed) {
+      stopTracks(stream.getTracks());
+      throw new Error('call bridge was disposed while acquiring media');
+    }
+
+    const newAudio = stream.getAudioTracks()[0] || null;
+    const newVideo = stream.getVideoTracks()[0] || null;
+
+    if (newAudio) {
+      const prev = this.localAudioTrack;
+      this.localAudioTrack = newAudio;
+      newAudio.enabled = !this.audioMuted;
+      if (prev) {
+        this.localStream.removeTrack(prev);
+      }
+      this.localStream.addTrack(newAudio);
+      await this._attachOrReplaceSenderTrack('audio', newAudio);
+      if (prev && prev !== newAudio) {
+        stopTracks([prev]);
+      }
+      this._setupLocalAnalyser();
+    }
+
+    if (newVideo) {
+      const prev = this.localVideoTrack;
+      this.localVideoTrack = newVideo;
+      this.videoEnabled = true;
+      newVideo.enabled = true;
+      if (prev) {
+        this.localStream.removeTrack(prev);
+      }
+      this.localStream.addTrack(newVideo);
+      if (!this.screenTrack) {
+        await this._attachOrReplaceSenderTrack('video', newVideo);
+      }
+      if (prev && prev !== newVideo) {
+        stopTracks([prev]);
+      }
+      this._syncLocalVideoElement();
+    }
+  }
+
+  async createOffer(iceRestart) {
+    if (this.disposed || !this.pc) {
+      throw new Error('call bridge is disposed');
+    }
+    if (!this.controlChannel) {
+      const channel = this.pc.createDataChannel('e2ee-call-ctrl', { ordered: true });
+      this._wireControlChannel(channel);
+    }
+    for (const transceiver of this.pc.getTransceivers()) {
+      if (transceiver.sender?.track?.kind === 'video') {
+        preferVp8CodecOnTransceiver(transceiver);
+      }
+    }
+    const offer = await this.pc.createOffer(iceRestart ? { iceRestart: true } : undefined);
+    if (this.disposed || !this.pc) {
+      throw new Error('call bridge is disposed');
+    }
+    await this.pc.setLocalDescription(offer);
+    return this.pc.localDescription?.sdp || offer.sdp || '';
+  }
+
+  async _flushPendingRemoteCandidates() {
+    if (this.disposed || !this.pc || !this.pc.remoteDescription) {
+      return;
+    }
+    const queued = this.pendingRemoteCandidates.splice(0);
+    for (const init of queued) {
+      if (this.disposed || !this.pc) {
+        return;
+      }
+      try {
+        await this.pc.addIceCandidate(init);
+      } catch {
+        // Ignore stale ICE candidates from earlier generation/restart.
+      }
+    }
+  }
+
+  async handleOfferAndCreateAnswer(sdp) {
+    if (this.disposed || !this.pc) {
+      throw new Error('call bridge is disposed');
+    }
+    await this.pc.setRemoteDescription({ type: 'offer', sdp });
+    if (this.disposed || !this.pc) {
+      throw new Error('call bridge is disposed');
+    }
+    this._attachAllCurrentReceiverTransforms();
+    await this._flushPendingRemoteCandidates();
+    if (this.disposed || !this.pc) {
+      throw new Error('call bridge is disposed');
+    }
+    const answer = await this.pc.createAnswer();
+    if (this.disposed || !this.pc) {
+      throw new Error('call bridge is disposed');
+    }
+    await this.pc.setLocalDescription(answer);
+    return this.pc.localDescription?.sdp || answer.sdp || '';
+  }
+
+  async handleAnswer(sdp) {
+    if (this.disposed || !this.pc) {
+      throw new Error('call bridge is disposed');
+    }
+    await this.pc.setRemoteDescription({ type: 'answer', sdp });
+    if (this.disposed || !this.pc) {
+      throw new Error('call bridge is disposed');
+    }
+    this._attachAllCurrentReceiverTransforms();
+    await this._flushPendingRemoteCandidates();
+  }
+
+  async addIceCandidate(candidate, sdpMid, sdpMLineIndex) {
+    if (this.disposed || !this.pc) {
+      return;
+    }
+    const init = {
+      candidate,
+      sdpMid: sdpMid ?? null,
+      sdpMLineIndex: sdpMLineIndex ?? null,
+    };
+    if (!this.pc.remoteDescription) {
+      if (this.pendingRemoteCandidates.length < MAX_PENDING_CANDIDATES) {
+        this.pendingRemoteCandidates.push(init);
+      }
+      return;
+    }
+    await this.pc.addIceCandidate(init);
+  }
+
+  sendControlBytes(bytes) {
+    if (this.disposed) {
+      throw new Error('call bridge is disposed');
+    }
+    if (!this.controlChannel || this.controlChannel.readyState !== 'open') {
+      throw new Error('control data channel is not open');
+    }
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    this.controlChannel.send(copy);
+  }
+
+  setAudioMuted(muted) {
+    if (this.disposed) {
+      throw new Error('call bridge is disposed');
+    }
+    this.audioMuted = Boolean(muted);
+    if (this.localAudioTrack) {
+      this.localAudioTrack.enabled = !this.audioMuted;
+    }
+  }
+
+  async setVideoEnabled(enabled) {
+    if (this.disposed || !this.pc) {
+      throw new Error('call bridge is disposed');
+    }
+    const want = Boolean(enabled);
+    this.videoEnabled = want;
+
+    if (!want) {
+      if (this.localVideoTrack) {
+        this.localVideoTrack.enabled = false;
+      }
+      this._syncLocalVideoElement();
+      return false;
+    }
+
+    if (this.localVideoTrack && this.localVideoTrack.readyState === 'live') {
+      this.localVideoTrack.enabled = true;
+      if (!this.screenTrack) {
+        const added = await this._attachOrReplaceSenderTrack('video', this.localVideoTrack);
+        this._syncLocalVideoElement();
+        return added;
+      }
+      this._syncLocalVideoElement();
+      return false;
+    }
+
+    const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+    if (this.disposed) {
+      stopTracks(stream.getTracks());
+      throw new Error('call bridge was disposed while enabling video');
+    }
+    const track = stream.getVideoTracks()[0];
+    if (!track) {
+      throw new Error('no camera track returned');
+    }
+    this.localVideoTrack = track;
+    this.localStream.addTrack(track);
+    let added = false;
+    if (!this.screenTrack) {
+      added = await this._attachOrReplaceSenderTrack('video', track);
+    }
+    this._syncLocalVideoElement();
+    return added;
+  }
+
+  async startScreenShare() {
+    if (this.disposed || !this.pc) {
+      throw new Error('call bridge is disposed');
+    }
+    if (
+      typeof navigator === 'undefined' ||
+      !navigator.mediaDevices ||
+      typeof navigator.mediaDevices.getDisplayMedia !== 'function'
+    ) {
+      throw new Error('Screen sharing is not supported in this browser.');
+    }
+    const stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
+    if (this.disposed) {
+      stopTracks(stream.getTracks());
+      throw new Error('call bridge was disposed while starting screen share');
+    }
+    const track = stream.getVideoTracks()[0];
+    if (!track) {
+      throw new Error('no display track returned');
+    }
+    if (this.screenTrack) {
+      stopTracks([this.screenTrack]);
+    }
+    this.screenTrack = track;
+    track.onended = () => {
+      if (this.disposed || this.screenTrack !== track) {
+        return;
+      }
+      void this.stopScreenShare().finally(() => {
+        this._call('onScreenShareEnded');
+      });
+    };
+    const added = await this._attachOrReplaceSenderTrack('video', track);
+    this._syncLocalVideoElement();
+    return added;
+  }
+
+  async stopScreenShare() {
+    if (!this.screenTrack) {
+      return;
+    }
+    const prevScreen = this.screenTrack;
+    this.screenTrack = null;
+    stopTracks([prevScreen]);
+    if (!this.disposed && this.videoSender) {
+      const fallback =
+        this.localVideoTrack && this.localVideoTrack.readyState === 'live'
+          ? this.localVideoTrack
+          : null;
+      if (fallback) {
+        fallback.enabled = this.videoEnabled;
+      }
+      await this.videoSender.replaceTrack(fallback);
+    }
+    this._syncLocalVideoElement();
+  }
+
+  async switchAudioDevice(deviceId) {
+    if (this.disposed || !this.pc) {
+      throw new Error('call bridge is disposed');
+    }
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: deviceId ? { deviceId: { exact: deviceId } } : true,
+      video: false,
+    });
+    if (this.disposed) {
+      stopTracks(stream.getTracks());
+      throw new Error('call bridge was disposed while switching microphone');
+    }
+    const track = stream.getAudioTracks()[0];
+    if (!track) {
+      throw new Error('no audio track returned');
+    }
+    const prev = this.localAudioTrack;
+    track.enabled = !this.audioMuted;
+    this.localAudioTrack = track;
+    if (prev) {
+      this.localStream.removeTrack(prev);
+    }
+    this.localStream.addTrack(track);
+    await this._attachOrReplaceSenderTrack('audio', track);
+    if (prev && prev !== track) {
+      stopTracks([prev]);
+    }
+    this._setupLocalAnalyser();
+  }
+
+  async switchVideoDevice(deviceId) {
+    if (this.disposed || !this.pc) {
+      throw new Error('call bridge is disposed');
+    }
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: deviceId ? { deviceId: { exact: deviceId } } : true,
+    });
+    if (this.disposed) {
+      stopTracks(stream.getTracks());
+      throw new Error('call bridge was disposed while switching camera');
+    }
+    const track = stream.getVideoTracks()[0];
+    if (!track) {
+      throw new Error('no video track returned');
+    }
+    const prev = this.localVideoTrack;
+    track.enabled = this.videoEnabled;
+    this.localVideoTrack = track;
+    if (prev) {
+      this.localStream.removeTrack(prev);
+    }
+    this.localStream.addTrack(track);
+    if (!this.screenTrack) {
+      await this._attachOrReplaceSenderTrack('video', track);
+    }
+    if (prev && prev !== track) {
+      stopTracks([prev]);
+    }
+    this._syncLocalVideoElement();
+  }
+
+  attachLocalVideo(elementId) {
+    if (this.disposed) {
+      return;
+    }
+    this.localVideoElementId = elementId || null;
+    this._syncLocalVideoElement();
+  }
+
+  attachRemoteMedia(videoElementId, audioElementId) {
+    if (this.disposed) {
+      return;
+    }
+    this.remoteVideoElementId = videoElementId || null;
+    this.remoteAudioElementId = audioElementId || null;
+    this._syncRemoteElements();
+  }
+
+  async setAudioOutputDevice(deviceId) {
+    if (this.disposed || typeof document === 'undefined') {
+      return;
+    }
+    const ids = [this.remoteAudioElementId, this.remoteVideoElementId].filter(Boolean);
+    for (const id of ids) {
+      const el = document.getElementById(id);
+      if (el && typeof el.setSinkId === 'function') {
+        await el.setSinkId(deviceId || '');
+      }
+    }
+  }
+
+  async getStats() {
+    if (this.disposed || !this.pc) {
+      throw new Error('call bridge is disposed');
+    }
+    const [workerStats, pcReport] = await Promise.all([
+      this._workerRequest({ type: 'getStats' }).catch(() => ({
+        encrypted: 0,
+        decrypted: 0,
+        dropped: 0,
+        activeSendEpoch: null,
+      })),
+      this.pc.getStats(),
+    ]);
+
+    let audioBytesSent = 0;
+    let audioBytesReceived = 0;
+    let videoBytesSent = 0;
+    let videoBytesReceived = 0;
+    let videoFramesDecoded = 0;
+    let videoFramesEncoded = 0;
+    let roundTripTimeMs = null;
+    let selectedLocalCandidateId = null;
+    let selectedRemoteCandidateId = null;
+    const candidates = new Map();
+
+    pcReport.forEach((stat) => {
+      if (stat.type === 'outbound-rtp') {
+        const kind = stat.kind || stat.mediaType;
+        if (kind === 'audio') {
+          audioBytesSent += stat.bytesSent || 0;
+        } else if (kind === 'video') {
+          videoBytesSent += stat.bytesSent || 0;
+          videoFramesEncoded += stat.framesEncoded || 0;
+        }
+      } else if (stat.type === 'inbound-rtp') {
+        const kind = stat.kind || stat.mediaType;
+        if (kind === 'audio') {
+          audioBytesReceived += stat.bytesReceived || 0;
+        } else if (kind === 'video') {
+          videoBytesReceived += stat.bytesReceived || 0;
+          videoFramesDecoded += stat.framesDecoded || 0;
+        }
+      } else if (stat.type === 'candidate-pair' && (stat.selected || stat.state === 'succeeded')) {
+        if (typeof stat.currentRoundTripTime === 'number') {
+          roundTripTimeMs = stat.currentRoundTripTime * 1000;
+        }
+        if (stat.selected || !selectedLocalCandidateId) {
+          selectedLocalCandidateId = stat.localCandidateId || null;
+          selectedRemoteCandidateId = stat.remoteCandidateId || null;
+        }
+      } else if (stat.type === 'local-candidate' || stat.type === 'remote-candidate') {
+        candidates.set(stat.id, stat.candidateType || '');
+      }
+    });
+
+    let candidatePairType = null;
+    if (selectedLocalCandidateId || selectedRemoteCandidateId) {
+      const localType = candidates.get(selectedLocalCandidateId) || '';
+      const remoteType = candidates.get(selectedRemoteCandidateId) || '';
+      if (localType || remoteType) {
+        candidatePairType =
+          localType && remoteType ? `${localType}/${remoteType}` : localType || remoteType;
+      }
+    }
+
+    return JSON.stringify({
+      encryptedFrames: workerStats.encrypted || 0,
+      decryptedFrames: workerStats.decrypted || 0,
+      droppedFrames: workerStats.dropped || 0,
+      activeSendEpoch:
+        typeof workerStats.activeSendEpoch === 'number' ? workerStats.activeSendEpoch : null,
+      audioBytesSent,
+      audioBytesReceived,
+      videoBytesSent,
+      videoBytesReceived,
+      videoFramesDecoded,
+      videoFramesEncoded,
+      roundTripTimeMs,
+      candidatePairType,
+    });
+  }
+
+  dispose() {
+    if (this.disposed) {
+      return;
+    }
+    this.disposed = true;
+    this.callbacks = {};
+
+    js_stop_all_ringtones();
+
+    if (this.speakingTimer !== null) {
+      clearInterval(this.speakingTimer);
+      this.speakingTimer = null;
+    }
+    if (this.localAnalyserSource) {
+      try {
+        this.localAnalyserSource.disconnect();
+      } catch {
+        // Ignore.
+      }
+      this.localAnalyserSource = null;
+    }
+    if (this.remoteAnalyserSource) {
+      try {
+        this.remoteAnalyserSource.disconnect();
+      } catch {
+        // Ignore.
+      }
+      this.remoteAnalyserSource = null;
+    }
+    this.localAnalyser = null;
+    this.localAnalyserBuf = null;
+    this.remoteAnalyser = null;
+    this.remoteAnalyserBuf = null;
+    if (this.analyserCtx) {
+      try {
+        this.analyserCtx.close().catch(() => {});
+      } catch {
+        // Ignore.
+      }
+      this.analyserCtx = null;
+    }
+
+    stopTracks([
+      this.localAudioTrack,
+      this.localVideoTrack,
+      this.screenTrack,
+      ...this.localStream.getTracks(),
+      ...this.remoteStream.getTracks(),
+    ]);
+    this.localAudioTrack = null;
+    this.localVideoTrack = null;
+    this.screenTrack = null;
+    this.audioSender = null;
+    this.videoSender = null;
+
+    if (typeof document !== 'undefined') {
+      for (const id of [
+        this.localVideoElementId,
+        this.remoteVideoElementId,
+        this.remoteAudioElementId,
+      ]) {
+        if (!id) {
+          continue;
+        }
+        const el = document.getElementById(id);
+        if (el) {
+          try {
+            el.srcObject = null;
+          } catch {
+            // Ignore detach error.
+          }
+        }
+      }
+    }
+    this.localVideoElementId = null;
+    this.remoteVideoElementId = null;
+    this.remoteAudioElementId = null;
+
+    this._rejectPendingWorkerReqs('call bridge disposed');
+    if (this.worker) {
+      this.worker.onmessage = null;
+      this.worker.onerror = null;
+      this.worker.onmessageerror = null;
+      try {
+        this.worker.postMessage({ type: 'clearKeys' });
+      } catch {
+        // Ignore.
+      }
+      try {
+        this.worker.terminate();
+      } catch {
+        // Ignore.
+      }
+      this.worker = null;
+    }
+
+    if (this.controlChannel) {
+      this.controlChannel.onopen = null;
+      this.controlChannel.onclose = null;
+      this.controlChannel.onmessage = null;
+      this.controlChannel.onerror = null;
+      try {
+        this.controlChannel.close();
+      } catch {
+        // Ignore.
+      }
+      this.controlChannel = null;
+    }
+
+    if (this.pc) {
+      this.pc.onicecandidate = null;
+      this.pc.onconnectionstatechange = null;
+      this.pc.oniceconnectionstatechange = null;
+      this.pc.ontrack = null;
+      this.pc.ondatachannel = null;
+      try {
+        this.pc.close();
+      } catch {
+        // Ignore.
+      }
+      this.pc = null;
+    }
+    this.pendingRemoteCandidates = [];
+  }
+}
+"#)]
+extern "C" {
+    fn js_check_capabilities() -> String;
+    fn js_enumerate_devices() -> Promise;
+    fn js_play_ringtone(incoming: bool);
+    fn js_stop_all_ringtones();
+
+    type JsCallController;
+
+    #[wasm_bindgen(constructor, catch)]
+    fn new(
+        worker_url: &str,
+        ice_servers_json: &str,
+        relay_only: bool,
+        callbacks: &JsValue,
+    ) -> Result<JsCallController, JsValue>;
+
+    #[wasm_bindgen(method, js_name = installKeys)]
+    fn install_keys(
+        this: &JsCallController,
+        epoch: u32,
+        send_key: &[u8],
+        send_iv: &[u8],
+        recv_key: &[u8],
+        recv_iv: &[u8],
+    ) -> Promise;
+
+    #[wasm_bindgen(method, js_name = clearKeys)]
+    fn clear_keys(this: &JsCallController);
+
+    #[wasm_bindgen(method, js_name = startLocalMedia)]
+    fn start_local_media(
+        this: &JsCallController,
+        audio: bool,
+        video: bool,
+        audio_device_id: Option<&str>,
+        video_device_id: Option<&str>,
+    ) -> Promise;
+
+    #[wasm_bindgen(method, js_name = createOffer)]
+    fn create_offer(this: &JsCallController, ice_restart: bool) -> Promise;
+
+    #[wasm_bindgen(method, js_name = handleOfferAndCreateAnswer)]
+    fn handle_offer_and_create_answer(this: &JsCallController, sdp: &str) -> Promise;
+
+    #[wasm_bindgen(method, js_name = handleAnswer)]
+    fn handle_answer(this: &JsCallController, sdp: &str) -> Promise;
+
+    #[wasm_bindgen(method, js_name = addIceCandidate)]
+    fn add_ice_candidate(
+        this: &JsCallController,
+        candidate: &str,
+        sdp_mid: Option<&str>,
+        sdp_mline_index: Option<u32>,
+    ) -> Promise;
+
+    #[wasm_bindgen(method, js_name = sendControlBytes, catch)]
+    fn send_control_bytes(this: &JsCallController, bytes: &[u8]) -> Result<(), JsValue>;
+
+    #[wasm_bindgen(method, js_name = setAudioMuted, catch)]
+    fn set_audio_muted(this: &JsCallController, muted: bool) -> Result<(), JsValue>;
+
+    #[wasm_bindgen(method, js_name = setVideoEnabled)]
+    fn set_video_enabled(this: &JsCallController, enabled: bool) -> Promise;
+
+    #[wasm_bindgen(method, js_name = startScreenShare)]
+    fn start_screen_share(this: &JsCallController) -> Promise;
+
+    #[wasm_bindgen(method, js_name = stopScreenShare)]
+    fn stop_screen_share(this: &JsCallController) -> Promise;
+
+    #[wasm_bindgen(method, js_name = switchAudioDevice)]
+    fn switch_audio_device(this: &JsCallController, device_id: &str) -> Promise;
+
+    #[wasm_bindgen(method, js_name = switchVideoDevice)]
+    fn switch_video_device(this: &JsCallController, device_id: &str) -> Promise;
+
+    #[wasm_bindgen(method, js_name = attachLocalVideo)]
+    fn attach_local_video(this: &JsCallController, element_id: &str);
+
+    #[wasm_bindgen(method, js_name = attachRemoteMedia)]
+    fn attach_remote_media(
+        this: &JsCallController,
+        video_element_id: Option<&str>,
+        audio_element_id: Option<&str>,
+    );
+
+    #[wasm_bindgen(method, js_name = setAudioOutputDevice)]
+    fn set_audio_output_device(this: &JsCallController, device_id: &str) -> Promise;
+
+    #[wasm_bindgen(method, js_name = getStats)]
+    fn get_stats(this: &JsCallController) -> Promise;
+
+    #[wasm_bindgen(method)]
+    fn dispose(this: &JsCallController);
+}
+
+/// Detect whether this browser supports fail-closed E2EE WebRTC calling.
+pub fn check_capabilities() -> CallCapabilities {
+    #[cfg(target_arch = "wasm32")]
+    {
+        parse_capabilities_json(&js_check_capabilities())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        CallCapabilities {
+            supported: false,
+            transform_mode: TransformMode::Unsupported,
+            screen_share_supported: false,
+            reason: Some("WebRTC is only available in a browser environment.".to_string()),
+        }
+    }
+}
+
+/// Enumerate available microphones, cameras, and audio output devices.
+pub async fn enumerate_devices() -> Result<Vec<MediaDeviceInfo>, String> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let raw = JsFuture::from(js_enumerate_devices())
+            .await
+            .map_err(js_error)?
+            .as_string()
+            .unwrap_or_else(|| "[]".to_string());
+        parse_devices_json(&raw)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        Ok(Vec::new())
+    }
+}
+
+/// Start playing the synthesized incoming-call chime (usable before a [`CallBridge`] is created).
+pub fn play_incoming_ringtone() {
+    #[cfg(target_arch = "wasm32")]
+    js_play_ringtone(true);
+}
+
+/// Start playing the synthesized outgoing ringback tone.
+pub fn play_outgoing_ringback() {
+    #[cfg(target_arch = "wasm32")]
+    js_play_ringtone(false);
+}
+
+/// Synchronously stop any active incoming ringtone or outgoing ringback tone.
+pub fn stop_all_ringtones() {
+    #[cfg(target_arch = "wasm32")]
+    js_stop_all_ringtones();
+}
+
+#[cfg(target_arch = "wasm32")]
+struct ClosureBag {
+    _on_ice_candidate: Closure<dyn FnMut(String)>,
+    _on_connection_state: Closure<dyn FnMut(String)>,
+    _on_ice_connection_state: Closure<dyn FnMut(String)>,
+    _on_remote_track: Closure<dyn FnMut(bool, bool)>,
+    _on_control_open: Closure<dyn FnMut()>,
+    _on_control_close: Closure<dyn FnMut()>,
+    _on_control_message: Closure<dyn FnMut(Uint8Array)>,
+    _on_screen_share_ended: Closure<dyn FnMut()>,
+    _on_speaking_levels: Closure<dyn FnMut(f32, f32, bool, bool)>,
+    _on_error: Closure<dyn FnMut(String)>,
+}
+
+#[cfg(target_arch = "wasm32")]
+struct ActiveBridge {
+    controller: JsCallController,
+    closures: ClosureBag,
+}
+
+/// Active WebRTC + E2EE Encoded Transform controller for a single 1:1 call.
+///
+/// Calling [`CallBridge::dispose`] (or dropping the bridge) synchronously stops all ringtones,
+/// media tracks, audio analysers, clears & terminates the encryption worker, closes the
+/// `RTCPeerConnection` and `RTCDataChannel`, and detaches media DOM elements.
+pub struct CallBridge {
+    #[cfg(target_arch = "wasm32")]
+    disposed: Cell<bool>,
+    #[cfg(target_arch = "wasm32")]
+    inner: RefCell<Option<ActiveBridge>>,
+}
+
+impl CallBridge {
+    /// Create a new fail-closed WebRTC call controller backed by `call-crypto-worker.js`.
+    pub fn new(
+        ice_servers_json: &str,
+        relay_only: bool,
+        callbacks: CallBridgeCallbacks,
+    ) -> Result<Self, String> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let worker_url = resolve_worker_script(CALL_CRYPTO_WORKER_KEY)?;
+
+            let on_ice_candidate = {
+                let cb = callbacks.on_ice_candidate;
+                Closure::<dyn FnMut(String)>::new(move |json: String| {
+                    if json.is_empty() {
+                        cb(None);
+                    } else {
+                        cb(parse_ice_candidate_json(&json));
+                    }
+                })
+            };
+            let on_connection_state = {
+                let cb = callbacks.on_connection_state;
+                Closure::<dyn FnMut(String)>::new(move |state: String| {
+                    cb(ConnectionState::from_wire(&state));
+                })
+            };
+            let on_ice_connection_state = {
+                let cb = callbacks.on_ice_connection_state;
+                Closure::<dyn FnMut(String)>::new(move |state: String| {
+                    cb(IceConnectionState::from_wire(&state));
+                })
+            };
+            let on_remote_track = {
+                let cb = callbacks.on_remote_track;
+                Closure::<dyn FnMut(bool, bool)>::new(move |has_audio: bool, has_video: bool| {
+                    cb(RemoteMediaState {
+                        has_audio,
+                        has_video,
+                    });
+                })
+            };
+            let on_control_open = {
+                let cb = callbacks.on_control_open;
+                Closure::<dyn FnMut()>::new(move || cb())
+            };
+            let on_control_close = {
+                let cb = callbacks.on_control_close;
+                Closure::<dyn FnMut()>::new(move || cb())
+            };
+            let on_control_message = {
+                let cb = callbacks.on_control_message;
+                Closure::<dyn FnMut(Uint8Array)>::new(move |bytes: Uint8Array| {
+                    cb(bytes.to_vec());
+                })
+            };
+            let on_screen_share_ended = {
+                let cb = callbacks.on_screen_share_ended;
+                Closure::<dyn FnMut()>::new(move || cb())
+            };
+            let on_speaking_levels = {
+                let cb = callbacks.on_speaking_levels;
+                Closure::<dyn FnMut(f32, f32, bool, bool)>::new(
+                    move |local_level: f32,
+                          remote_level: f32,
+                          local_speaking: bool,
+                          remote_speaking: bool| {
+                        cb(SpeakingLevels {
+                            local_level,
+                            remote_level,
+                            local_speaking,
+                            remote_speaking,
+                        });
+                    },
+                )
+            };
+            let on_error = {
+                let cb = callbacks.on_error;
+                Closure::<dyn FnMut(String)>::new(move |err: String| cb(err))
+            };
+
+            let cb_obj = Object::new();
+            let set_cb = |name: &str, f: &Function| -> Result<(), String> {
+                Reflect::set(&cb_obj, &JsValue::from_str(name), f)
+                    .map(|_| ())
+                    .map_err(js_error)
+            };
+            set_cb("onIceCandidate", on_ice_candidate.as_ref().unchecked_ref())?;
+            set_cb(
+                "onConnectionState",
+                on_connection_state.as_ref().unchecked_ref(),
+            )?;
+            set_cb(
+                "onIceConnectionState",
+                on_ice_connection_state.as_ref().unchecked_ref(),
+            )?;
+            set_cb("onRemoteTrack", on_remote_track.as_ref().unchecked_ref())?;
+            set_cb("onControlOpen", on_control_open.as_ref().unchecked_ref())?;
+            set_cb("onControlClose", on_control_close.as_ref().unchecked_ref())?;
+            set_cb(
+                "onControlMessage",
+                on_control_message.as_ref().unchecked_ref(),
+            )?;
+            set_cb(
+                "onScreenShareEnded",
+                on_screen_share_ended.as_ref().unchecked_ref(),
+            )?;
+            set_cb(
+                "onSpeakingLevels",
+                on_speaking_levels.as_ref().unchecked_ref(),
+            )?;
+            set_cb("onError", on_error.as_ref().unchecked_ref())?;
+
+            let controller =
+                JsCallController::new(&worker_url, ice_servers_json, relay_only, cb_obj.as_ref())
+                    .map_err(js_error)?;
+
+            Ok(Self {
+                disposed: Cell::new(false),
+                inner: RefCell::new(Some(ActiveBridge {
+                    controller,
+                    closures: ClosureBag {
+                        _on_ice_candidate: on_ice_candidate,
+                        _on_connection_state: on_connection_state,
+                        _on_ice_connection_state: on_ice_connection_state,
+                        _on_remote_track: on_remote_track,
+                        _on_control_open: on_control_open,
+                        _on_control_close: on_control_close,
+                        _on_control_message: on_control_message,
+                        _on_screen_share_ended: on_screen_share_ended,
+                        _on_speaking_levels: on_speaking_levels,
+                        _on_error: on_error,
+                    },
+                })),
+            })
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = (ice_servers_json, relay_only, callbacks);
+            Err("WebRTC call bridge is only available on wasm32.".to_string())
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn with_controller<T>(&self, f: impl FnOnce(&JsCallController) -> T) -> Result<T, String> {
+        if self.disposed.get() {
+            return Err("call bridge is disposed".to_string());
+        }
+        let guard = self.inner.borrow();
+        let active = guard
+            .as_ref()
+            .ok_or_else(|| "call bridge is disposed".to_string())?;
+        Ok(f(&active.controller))
+    }
+
+    /// Install directional AES-256-GCM media keys for `epoch` into `call-crypto-worker.js`,
+    /// waiting for the worker's non-extractable `CryptoKey` installation confirmation.
+    pub async fn install_keys(
+        &self,
+        epoch: u32,
+        send_key: &[u8; 32],
+        send_iv: &[u8; 12],
+        recv_key: &[u8; 32],
+        recv_iv: &[u8; 12],
+    ) -> Result<(), String> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let promise = self
+                .with_controller(|c| c.install_keys(epoch, send_key, send_iv, recv_key, recv_iv))?;
+            JsFuture::from(promise).await.map_err(js_error)?;
+            Ok(())
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = (epoch, send_key, send_iv, recv_key, recv_iv);
+            Err("WebRTC call bridge is only available on wasm32.".to_string())
+        }
+    }
+
+    /// Immediately wipe all media encryption/decryption keys in the worker.
+    pub fn clear_keys(&self) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = self.with_controller(JsCallController::clear_keys);
+        }
+    }
+
+    /// Capture local microphone and/or camera tracks, add them to `RTCPeerConnection`, and attach
+    /// outbound E2EE transforms immediately.
+    pub async fn start_local_media(
+        &self,
+        audio: bool,
+        video: bool,
+        audio_device_id: Option<&str>,
+        video_device_id: Option<&str>,
+    ) -> Result<(), String> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let promise = self.with_controller(|c| {
+                c.start_local_media(audio, video, audio_device_id, video_device_id)
+            })?;
+            JsFuture::from(promise).await.map_err(js_error)?;
+            Ok(())
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = (audio, video, audio_device_id, video_device_id);
+            Err("WebRTC call bridge is only available on wasm32.".to_string())
+        }
+    }
+
+    /// Create an SDP offer (ensuring the `"e2ee-call-ctrl"` DataChannel exists) and set it as
+    /// local description.
+    pub async fn create_offer(&self, ice_restart: bool) -> Result<String, String> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let promise = self.with_controller(|c| c.create_offer(ice_restart))?;
+            let value = JsFuture::from(promise).await.map_err(js_error)?;
+            value
+                .as_string()
+                .ok_or_else(|| "createOffer returned non-string SDP".to_string())
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = ice_restart;
+            Err("WebRTC call bridge is only available on wasm32.".to_string())
+        }
+    }
+
+    /// Apply a remote SDP offer, attach inbound E2EE transforms, flush queued ICE candidates, and
+    /// return the local SDP answer.
+    pub async fn handle_offer_and_create_answer(&self, sdp: &str) -> Result<String, String> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let promise = self.with_controller(|c| c.handle_offer_and_create_answer(sdp))?;
+            let value = JsFuture::from(promise).await.map_err(js_error)?;
+            value
+                .as_string()
+                .ok_or_else(|| "createAnswer returned non-string SDP".to_string())
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = sdp;
+            Err("WebRTC call bridge is only available on wasm32.".to_string())
+        }
+    }
+
+    /// Apply a remote SDP answer, attach inbound E2EE transforms, and flush queued ICE candidates.
+    pub async fn handle_answer(&self, sdp: &str) -> Result<(), String> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let promise = self.with_controller(|c| c.handle_answer(sdp))?;
+            JsFuture::from(promise).await.map_err(js_error)?;
+            Ok(())
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = sdp;
+            Err("WebRTC call bridge is only available on wasm32.".to_string())
+        }
+    }
+
+    /// Add a remote trickle ICE candidate (buffering until `setRemoteDescription` completes).
+    pub async fn add_ice_candidate(
+        &self,
+        candidate: &str,
+        sdp_mid: Option<&str>,
+        sdp_mline_index: Option<u32>,
+    ) -> Result<(), String> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let promise =
+                self.with_controller(|c| c.add_ice_candidate(candidate, sdp_mid, sdp_mline_index))?;
+            JsFuture::from(promise).await.map_err(js_error)?;
+            Ok(())
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = (candidate, sdp_mid, sdp_mline_index);
+            Err("WebRTC call bridge is only available on wasm32.".to_string())
+        }
+    }
+
+    /// Send an encrypted binary control message over the ordered `"e2ee-call-ctrl"` DataChannel.
+    pub fn send_control_bytes(&self, bytes: &[u8]) -> Result<(), String> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.with_controller(|c| c.send_control_bytes(bytes))?
+                .map_err(js_error)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = bytes;
+            Err("WebRTC call bridge is only available on wasm32.".to_string())
+        }
+    }
+
+    /// Mute or unmute the local microphone track without renegotiation.
+    pub fn set_audio_muted(&self, muted: bool) -> Result<(), String> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.with_controller(|c| c.set_audio_muted(muted))?
+                .map_err(js_error)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = muted;
+            Err("WebRTC call bridge is only available on wasm32.".to_string())
+        }
+    }
+
+    /// Enable or disable local camera video.
+    ///
+    /// Returns `Ok(true)` if a brand-new video sender was added (caller should run SDP
+    /// renegotiation via [`CallBridge::create_offer`]), or `Ok(false)` when toggling/replacing on
+    /// an existing video sender.
+    pub async fn set_video_enabled(&self, enabled: bool) -> Result<bool, String> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let promise = self.with_controller(|c| c.set_video_enabled(enabled))?;
+            let value = JsFuture::from(promise).await.map_err(js_error)?;
+            Ok(value.as_bool().unwrap_or(false))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = enabled;
+            Err("WebRTC call bridge is only available on wasm32.".to_string())
+        }
+    }
+
+    /// Start screen sharing via `getDisplayMedia`.
+    ///
+    /// Uses `RTCRtpSender.replaceTrack` when a video sender already exists (preserving its
+    /// attached E2EE transform with zero renegotiation), or adds a new video sender and returns
+    /// `Ok(true)` when SDP renegotiation is needed.
+    pub async fn start_screen_share(&self) -> Result<bool, String> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let promise = self.with_controller(JsCallController::start_screen_share)?;
+            let value = JsFuture::from(promise).await.map_err(js_error)?;
+            Ok(value.as_bool().unwrap_or(false))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Err("WebRTC call bridge is only available on wasm32.".to_string())
+        }
+    }
+
+    /// Stop an active screen share and restore the camera track (if active) via `replaceTrack`.
+    pub async fn stop_screen_share(&self) -> Result<(), String> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let promise = self.with_controller(JsCallController::stop_screen_share)?;
+            JsFuture::from(promise).await.map_err(js_error)?;
+            Ok(())
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Err("WebRTC call bridge is only available on wasm32.".to_string())
+        }
+    }
+
+    /// Enumerate available audio/video input and output devices.
+    pub async fn enumerate_devices(&self) -> Result<Vec<MediaDeviceInfo>, String> {
+        enumerate_devices().await
+    }
+
+    /// Switch the active microphone to `device_id` using `replaceTrack` (transform stays intact).
+    pub async fn switch_audio_device(&self, device_id: &str) -> Result<(), String> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let promise = self.with_controller(|c| c.switch_audio_device(device_id))?;
+            JsFuture::from(promise).await.map_err(js_error)?;
+            Ok(())
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = device_id;
+            Err("WebRTC call bridge is only available on wasm32.".to_string())
+        }
+    }
+
+    /// Switch the active camera to `device_id` using `replaceTrack` (transform stays intact).
+    pub async fn switch_video_device(&self, device_id: &str) -> Result<(), String> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let promise = self.with_controller(|c| c.switch_video_device(device_id))?;
+            JsFuture::from(promise).await.map_err(js_error)?;
+            Ok(())
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = device_id;
+            Err("WebRTC call bridge is only available on wasm32.".to_string())
+        }
+    }
+
+    /// Bind the active local video (camera or screen share) stream to `<video id=element_id>`.
+    pub fn attach_local_video(&self, element_id: &str) -> Result<(), String> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.with_controller(|c| c.attach_local_video(element_id))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = element_id;
+            Err("WebRTC call bridge is only available on wasm32.".to_string())
+        }
+    }
+
+    /// Bind the remote `MediaStream` to `<video>` and/or `<audio>` elements by DOM `id`.
+    pub fn attach_remote_media(
+        &self,
+        video_element_id: Option<&str>,
+        audio_element_id: Option<&str>,
+    ) -> Result<(), String> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.with_controller(|c| c.attach_remote_media(video_element_id, audio_element_id))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = (video_element_id, audio_element_id);
+            Err("WebRTC call bridge is only available on wasm32.".to_string())
+        }
+    }
+
+    /// Route remote call audio output to `device_id` on browsers supporting `HTMLMediaElement.setSinkId`.
+    pub async fn set_audio_output_device(&self, device_id: &str) -> Result<(), String> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let promise = self.with_controller(|c| c.set_audio_output_device(device_id))?;
+            JsFuture::from(promise).await.map_err(js_error)?;
+            Ok(())
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = device_id;
+            Err("WebRTC call bridge is only available on wasm32.".to_string())
+        }
+    }
+
+    /// Query combined E2EE frame transform counters and WebRTC `RTCPeerConnection.getStats()`.
+    pub async fn get_stats(&self) -> Result<CallStats, String> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let promise = self.with_controller(JsCallController::get_stats)?;
+            let raw = JsFuture::from(promise)
+                .await
+                .map_err(js_error)?
+                .as_string()
+                .ok_or_else(|| "getStats returned non-string JSON".to_string())?;
+            parse_stats_json(&raw)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Err("WebRTC call bridge is only available on wasm32.".to_string())
+        }
+    }
+
+    /// Play the synthesized incoming ringtone (`incoming == true`) or outgoing ringback tone.
+    pub fn play_ringtone(&self, incoming: bool) {
+        if incoming {
+            play_incoming_ringtone();
+        } else {
+            play_outgoing_ringback();
+        }
+    }
+
+    /// Stop any active synthesized ringtone or ringback tone.
+    pub fn stop_ringtone(&self) {
+        stop_all_ringtones();
+    }
+
+    /// Synchronously tear down all browser call resources (safe to invoke from `pagehide`, vault
+    /// lock, hangup, or inside a bridge callback). Idempotent.
+    pub fn dispose(&self) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            if self.disposed.replace(true) {
+                return;
+            }
+            stop_all_ringtones();
+            if let Some(active) = self.inner.borrow_mut().take() {
+                active.controller.dispose();
+                // Defer dropping JS-bound Rust closures until the next microtask so calling
+                // `dispose()` from inside a bridge callback never triggers a recursive borrow.
+                let closures = active.closures;
+                spawn_local(async move {
+                    drop(closures);
+                });
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            stop_all_ringtones();
+        }
+    }
+}
+
+impl Drop for CallBridge {
+    fn drop(&mut self) {
+        self.dispose();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capabilities_json_enforces_fail_closed_transform_requirement() {
+        let supported = parse_capabilities_json(
+            r#"{"supported":true,"transformMode":"script_transform","screenShareSupported":true,"reason":null}"#,
+        );
+        assert!(supported.supported);
+        assert_eq!(supported.transform_mode, TransformMode::ScriptTransform);
+        assert!(supported.screen_share_supported);
+        assert_eq!(supported.reason, None);
+
+        let legacy = parse_capabilities_json(
+            r#"{"supported":true,"transformMode":"legacy_encoded_streams","screenShareSupported":false,"reason":null}"#,
+        );
+        assert!(legacy.supported);
+        assert_eq!(legacy.transform_mode, TransformMode::LegacyEncodedStreams);
+        assert!(!legacy.screen_share_supported);
+
+        // Even if `supported: true` were somehow set, `unsupported` transform forces fail-closed.
+        let unsupported = parse_capabilities_json(
+            r#"{"supported":true,"transformMode":"unsupported","screenShareSupported":true,"reason":"no transform"}"#,
+        );
+        assert!(!unsupported.supported);
+        assert_eq!(unsupported.transform_mode, TransformMode::Unsupported);
+        assert_eq!(unsupported.reason.as_deref(), Some("no transform"));
+
+        let malformed = parse_capabilities_json("{not-json");
+        assert!(!malformed.supported);
+        assert_eq!(malformed.transform_mode, TransformMode::Unsupported);
+    }
+
+    #[test]
+    fn ice_candidate_devices_and_stats_json_parsers_handle_valid_and_empty_inputs() {
+        let cand = parse_ice_candidate_json(
+            r#"{"candidate":"candidate:1 1 UDP 2122252543 127.0.0.1 54321 typ host","sdpMid":"0","sdpMLineIndex":0}"#,
+        )
+        .expect("valid candidate");
+        assert_eq!(cand.sdp_mid.as_deref(), Some("0"));
+        assert_eq!(cand.sdp_mline_index, Some(0));
+        assert!(cand.candidate.contains("typ host"));
+
+        assert!(parse_ice_candidate_json(r#"{"candidate":""}"#).is_none());
+        assert!(parse_ice_candidate_json("invalid").is_none());
+
+        let devices = parse_devices_json(
+            r#"[
+                {"deviceId":"mic-1","kind":"audioinput","label":"USB Mic"},
+                {"deviceId":"cam-1","kind":"videoinput","label":"Webcam"},
+                {"deviceId":"spk-1","kind":"audiooutput","label":"Headphones"},
+                {"deviceId":"ign-1","kind":"unknown","label":"Ignored"}
+            ]"#,
+        )
+        .expect("valid devices");
+        assert_eq!(devices.len(), 3);
+        assert_eq!(devices[0].kind, MediaDeviceKind::AudioInput);
+        assert_eq!(devices[1].kind, MediaDeviceKind::VideoInput);
+        assert_eq!(devices[2].kind, MediaDeviceKind::AudioOutput);
+
+        let stats = parse_stats_json(
+            r#"{
+                "encryptedFrames": 42,
+                "decryptedFrames": 40,
+                "droppedFrames": 2,
+                "activeSendEpoch": 1,
+                "audioBytesSent": 1000,
+                "audioBytesReceived": 900,
+                "videoBytesSent": 50000,
+                "videoBytesReceived": 48000,
+                "videoFramesDecoded": 120,
+                "videoFramesEncoded": 125,
+                "roundTripTimeMs": 14.5,
+                "candidatePairType": "host/host"
+            }"#,
+        )
+        .expect("valid stats");
+        assert_eq!(stats.encrypted_frames, 42);
+        assert_eq!(stats.decrypted_frames, 40);
+        assert_eq!(stats.dropped_frames, 2);
+        assert_eq!(stats.active_send_epoch, Some(1));
+        assert_eq!(stats.video_frames_decoded, 120);
+        assert_eq!(stats.round_trip_time_ms, Some(14.5));
+        assert_eq!(stats.candidate_pair_type.as_deref(), Some("host/host"));
+    }
+
+    #[test]
+    fn connection_state_enums_normalize_strings() {
+        assert_eq!(
+            ConnectionState::from_wire("connected"),
+            ConnectionState::Connected
+        );
+        assert_eq!(
+            ConnectionState::from_wire("failed"),
+            ConnectionState::Failed
+        );
+        assert_eq!(ConnectionState::from_wire("unknown"), ConnectionState::New);
+
+        assert_eq!(
+            IceConnectionState::from_wire("completed"),
+            IceConnectionState::Completed
+        );
+        assert_eq!(
+            IceConnectionState::from_wire("checking"),
+            IceConnectionState::Checking
+        );
+        assert_eq!(
+            IceConnectionState::from_wire("disconnected"),
+            IceConnectionState::Disconnected
+        );
+    }
+}

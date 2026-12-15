@@ -29,6 +29,10 @@ ws = true
 [[proxy]]
 backend = "http://127.0.0.1:8787/auth"
 
+# Stateless ICE/TURN server discovery for E2EE WebRTC calls.
+[[proxy]]
+backend = "http://127.0.0.1:8787/ice"
+
 [[hooks]]
 stage = "post_build"
 command = "sh"

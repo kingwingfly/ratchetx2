@@ -21,6 +21,8 @@
     <link data-trunk rel="copy-dir" href="icons" />
     <!-- The service worker that streams media and caches the core app shell, which must be at the root to serve the page. -->
     <link data-trunk rel="copy-file" href="media-worker.js" />
+    <!-- Dedicated WebRTC Encoded Transform worker for E2EE calls (hashed into /assets/ by post_build.sh). -->
+    <link data-trunk rel="copy-file" href="call-crypto-worker.js" />
     <link data-trunk rel="copy-file" href="_headers" />
     <!-- The ephemeral Argon2id KDF worker, terminated immediately after key derivation. -->
     <link data-trunk rel="rust" data-type="worker" href="../e2ee_chat_kdf/Cargo.toml" data-bin="vault_kdf" data-loader-shim data-wasm-opt="z" data-target-path="assets" />
