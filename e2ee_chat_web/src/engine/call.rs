@@ -51,6 +51,19 @@ const CALL_DISCONNECT_ICE_RESTART_DELAY_MS: i32 = 1_500;
 /// while still `Reconnecting` (giving the initiator priority to avoid glare).
 const CALL_RESPONDER_FOREGROUND_ICE_RESTART_DELAY_MS: i32 = 2_000;
 
+/// Next action determined synchronously when `ConnectionState::Failed` or
+/// `IceConnectionState::Failed` fires on an active call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TransportFailAction {
+    /// Call was already connected: remain in `Reconnecting` under the 15s `disconnect_timeout`
+    /// window and attempt ICE restart rather than aborting after 250ms.
+    Recover { role: CallRole, ui_changed: bool },
+    /// Call never connected yet: tear down as failed unless it already connected before execution.
+    FailPreConnect,
+    /// Stale, inactive, or already recovered call: do nothing.
+    Ignore,
+}
+
 impl<V: VaultStore> Engine<V> {
     /// Whether an outgoing, incoming (ringing), connecting, connected, or reconnecting call is
     /// currently in progress. Used by `Engine::present()` to keep `/notifications` WS alive and
@@ -1298,10 +1311,10 @@ impl<V: VaultStore> Engine<V> {
             state.active.as_ref().map(|a| (a.seq, a.bridge.clone()))
         };
         if let Some((seq, bridge)) = active_info {
+            self.call.apply_autoplay_blocked(seq, false, &self.ui);
             if let Some(bridge) = bridge {
                 bridge.resume_media();
             }
-            self.call.apply_autoplay_blocked(seq, false, &self.ui);
         }
     }
 
@@ -1410,39 +1423,57 @@ impl<V: VaultStore> Engine<V> {
         });
     }
 
-    async fn attempt_ice_restart(&self, vgen: u64, seq: u64) {
+    pub(super) async fn attempt_ice_restart(&self, vgen: u64, seq: u64) {
         if !self.is_live(vgen) {
             return;
         }
         let now_mono = monotonic_now_ms();
-        let prepared = {
-            let mut state = self.call.inner.borrow_mut();
-            let Some(active) = state.active.as_mut().filter(|a| a.seq == seq) else {
+        let bridge = {
+            let state = self.call.inner.borrow();
+            let Some(active) = state.active.as_ref().filter(|a| a.seq == seq) else {
                 return;
             };
             if !active.offer_sent
                 || active.key_session.is_none()
                 || active.ice_restart_in_flight
+                || !matches!(
+                    active.phase,
+                    CallPhase::Reconnecting | CallPhase::Connecting
+                )
                 || (active.last_ice_restart_ms != 0
                     && now_mono.saturating_sub(active.last_ice_restart_ms)
                         < CALL_ICE_RESTART_COOLDOWN_MS)
             {
                 return;
             }
-            let Some(bridge) = active.bridge.clone() else {
+            active.bridge.clone()
+        };
+        let Some(bridge) = bridge else {
+            return;
+        };
+        // Guard against clobbering an in-flight SDP renegotiation (`signalingState !== 'stable'`)
+        // or restarting after ICE has already moved to `checking`/`connected`.
+        if !bridge.needs_ice_restart() {
+            return;
+        }
+        let prepared = {
+            let mut state = self.call.inner.borrow_mut();
+            let Some(active) = state.active.as_mut().filter(|a| a.seq == seq) else {
                 return;
             };
+            if active.ice_restart_in_flight {
+                return;
+            }
             active.ice_restart_in_flight = true;
             active.last_ice_restart_ms = now_mono;
             (
-                bridge,
                 active.peer,
                 active.call_id,
                 active.video_enabled,
                 active.screen_sharing,
             )
         };
-        let (bridge, peer, call_id, video_enabled, screen_sharing) = prepared;
+        let (peer, call_id, video_enabled, screen_sharing) = prepared;
 
         let sdp = match bridge.create_offer(true).await {
             Ok(sdp) => sdp,
@@ -1690,7 +1721,8 @@ impl<V: VaultStore> Engine<V> {
             };
             match item {
                 InboundCallItem::MailboxSignal { peer, signal } => {
-                    self.handle_call_signal(vgen, peer, signal).await;
+                    self.handle_call_signal_with_origin(vgen, peer, signal, true)
+                        .await;
                 }
                 InboundCallItem::ControlFrame { seq, peer, bytes } => {
                     let decoded = {
@@ -1708,19 +1740,31 @@ impl<V: VaultStore> Engine<V> {
                             })
                     };
                     if let Some((peer, sig)) = decoded {
-                        self.handle_call_signal(vgen, peer, sig).await;
+                        self.handle_call_signal_with_origin(vgen, peer, sig, false)
+                            .await;
                     }
                 }
             }
         }
     }
 
-    /// Process a single validated incoming [`CallSignal`] from `peer`.
-    pub(super) async fn handle_call_signal(
+    /// Process a single validated incoming [`CallSignal`] from `peer` (defaults to `mailbox.v3`
+    /// origin for direct test dispatch).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) async fn handle_call_signal(&self, vgen: u64, peer: AccountId, signal: CallSignal) {
+        self.handle_call_signal_with_origin(vgen, peer, signal, true)
+            .await;
+    }
+
+    /// Process a single validated incoming [`CallSignal`] from `peer`, preserving whether it was
+    /// delivered over `mailbox.v3` (`via_mailbox == true`) or the in-call `RTCDataChannel`
+    /// (`via_mailbox == false`).
+    pub(super) async fn handle_call_signal_with_origin(
         &self,
         vgen: u64,
         peer: AccountId,
         mut signal: CallSignal,
+        via_mailbox: bool,
     ) {
         if !self.is_live(vgen) || signal.validate().is_err() {
             return;
@@ -1794,7 +1838,7 @@ impl<V: VaultStore> Engine<V> {
                 }
             }
             CallPayload::Renegotiate(reneg) => {
-                self.handle_incoming_renegotiate(vgen, peer, call_id, reneg)
+                self.handle_incoming_renegotiate(vgen, peer, call_id, reneg, via_mailbox)
                     .await;
             }
             CallPayload::RekeyOffer(rekey) => {
@@ -2200,6 +2244,7 @@ impl<V: VaultStore> Engine<V> {
         peer: AccountId,
         call_id: [u8; CALL_ID_LENGTH],
         reneg: CallRenegotiate,
+        via_mailbox: bool,
     ) {
         let info = {
             let mut state = self.call.inner.borrow_mut();
@@ -2222,6 +2267,7 @@ impl<V: VaultStore> Engine<V> {
                     active.seq,
                     active.role,
                     active.phase,
+                    active.ice_restart_in_flight,
                     b,
                     active.video_enabled,
                     active.screen_sharing,
@@ -2229,7 +2275,9 @@ impl<V: VaultStore> Engine<V> {
             })
         };
         self.call.sync_active_ui(&self.ui);
-        let Some((seq, role, phase, bridge, local_video, local_screen)) = info else {
+        let Some((seq, role, phase, had_ice_restart_in_flight, bridge, local_video, local_screen)) =
+            info
+        else {
             return;
         };
 
@@ -2245,19 +2293,35 @@ impl<V: VaultStore> Engine<V> {
                 .await
             {
                 Ok(answer_sdp) if self.is_live(vgen) && self.call.is_active_seq(seq) => {
+                    let (current_phase, current_video, current_screen) = {
+                        let mut state = self.call.inner.borrow_mut();
+                        if let Some(active) = state.active.as_mut().filter(|a| a.seq == seq) {
+                            if polite {
+                                // Accepting the peer's offer (including polite rollback of a
+                                // simultaneous responder ICE restart) clears our own in-flight
+                                // ICE restart flag so future responder retries stay unlocked.
+                                active.ice_restart_in_flight = false;
+                            }
+                            (active.phase, active.video_enabled, active.screen_sharing)
+                        } else {
+                            (phase, local_video, local_screen)
+                        }
+                    };
                     let reply = CallSignal {
                         call_id: call_id.to_vec(),
                         sent_at_ms: now(),
                         payload: Some(CallPayload::Renegotiate(CallRenegotiate {
                             sdp: answer_sdp,
                             is_answer: true,
-                            video: local_video,
-                            screen_sharing: local_screen,
+                            video: current_video,
+                            screen_sharing: current_screen,
                         })),
                     };
-                    // While reconnecting (ICE restart), route the renegotiation answer over HTTPS
-                    // `mailbox.v3` rather than an impaired DataChannel.
-                    if phase == CallPhase::Reconnecting {
+                    // Route the SDP answer over HTTPS `mailbox.v3` whenever the offer arrived via
+                    // `mailbox.v3` (e.g. a peer's ICE restart while our side hasn't timed out ICE
+                    // yet and still appears `Connected` with `control_open == true`) OR while
+                    // locally `Reconnecting`, so answers are never swallowed by a dead SCTP buffer.
+                    if via_mailbox || current_phase == CallPhase::Reconnecting {
                         let _ = self.push_call_signal_inner(peer, reply, false).await;
                     } else {
                         let _ = self.send_in_call_signal(peer, reply).await;
@@ -2265,6 +2329,19 @@ impl<V: VaultStore> Engine<V> {
                 }
                 Ok(_) => {}
                 Err(err) => {
+                    if polite
+                        && had_ice_restart_in_flight
+                        && self.is_live(vgen)
+                        && let Some(active) = self
+                            .call
+                            .inner
+                            .borrow_mut()
+                            .active
+                            .as_mut()
+                            .filter(|a| a.seq == seq)
+                    {
+                        active.ice_restart_in_flight = false;
+                    }
                     self.ui
                         .log(format!("call renegotiation offer failed: {err}"));
                 }
@@ -2984,6 +3061,126 @@ impl<V: VaultStore> Engine<V> {
         })
     }
 
+    /// Synchronously transition call state when `ConnectionState::Failed` or
+    /// `IceConnectionState::Failed` fires:
+    /// - For already-connected calls (`started_at_ms.is_some()`), move to `Reconnecting`, arm the
+    ///   15s `disconnect_timeout` if not already armed, and recover via ICE restart under that
+    ///   15s grace window instead of aborting after 250ms.
+    /// - For pre-connect calls, fail unless the call already reached `Connected`.
+    pub(super) fn transition_on_transport_failed(
+        &self,
+        vgen: u64,
+        seq: u64,
+    ) -> TransportFailAction {
+        if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
+            return TransportFailAction::Ignore;
+        }
+        let timer = self.make_disconnect_timeout(vgen, seq);
+        let action = {
+            let mut state = self.call.inner.borrow_mut();
+            let Some(active) = state.active.as_mut().filter(|a| a.seq == seq) else {
+                return TransportFailAction::Ignore;
+            };
+            if active.started_at_ms.is_some() {
+                let ui_changed = active.phase != CallPhase::Reconnecting;
+                active.phase = CallPhase::Reconnecting;
+                if active.disconnect_timeout.is_none() {
+                    active.disconnect_timeout = Some(timer);
+                }
+                TransportFailAction::Recover {
+                    role: active.role,
+                    ui_changed,
+                }
+            } else if active.phase == CallPhase::Connected {
+                TransportFailAction::Ignore
+            } else {
+                TransportFailAction::FailPreConnect
+            }
+        };
+        if let TransportFailAction::Recover {
+            ui_changed: true, ..
+        } = action
+        {
+            self.call.sync_active_ui(&self.ui);
+        }
+        action
+    }
+
+    pub(super) async fn execute_transport_fail_action(
+        &self,
+        vgen: u64,
+        seq: u64,
+        action: TransportFailAction,
+        pre_connect_notice: &'static str,
+    ) {
+        match action {
+            TransportFailAction::Ignore => {}
+            TransportFailAction::Recover { role, .. } => {
+                let delay_ms = if role == CallRole::Initiator {
+                    // Brief grace so an in-flight `CallHangup(Normal)` over DC or `mailbox.v3`
+                    // wins cleanly over emitting an unnecessary ICE restart offer.
+                    CALL_CONNECTED_FAIL_GRACE_MS
+                } else {
+                    // Give the initiator priority to avoid glare; if the responder switched
+                    // networks and is still `Reconnecting`, recover under the 15s grace window.
+                    CALL_RESPONDER_FOREGROUND_ICE_RESTART_DELAY_MS
+                };
+                sleep(delay_ms).await;
+                if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
+                    return;
+                }
+                let still_reconnecting = {
+                    let state = self.call.inner.borrow();
+                    state
+                        .active
+                        .as_ref()
+                        .is_some_and(|a| a.seq == seq && a.phase == CallPhase::Reconnecting)
+                };
+                if still_reconnecting {
+                    self.attempt_ice_restart(vgen, seq).await;
+                }
+            }
+            TransportFailAction::FailPreConnect => {
+                if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
+                    return;
+                }
+                // Re-check that the call has not already recovered/connected before failing.
+                let already_connected = {
+                    let state = self.call.inner.borrow();
+                    state.active.as_ref().is_some_and(|a| {
+                        a.seq == seq
+                            && (a.phase == CallPhase::Connected || a.started_at_ms.is_some())
+                    })
+                };
+                if already_connected {
+                    return;
+                }
+                self.fail_active_call(
+                    vgen,
+                    seq,
+                    CallEndReason::Failed,
+                    Some(pre_connect_notice.to_string()),
+                )
+                .await;
+            }
+        }
+    }
+
+    fn handle_transport_failed(&self, vgen: u64, seq: u64, pre_connect_notice: &'static str) {
+        let action = self.transition_on_transport_failed(vgen, seq);
+        if matches!(action, TransportFailAction::Ignore) {
+            return;
+        }
+        let Some(engine) = self.handle.upgrade() else {
+            return;
+        };
+        spawn_local(async move {
+            engine
+                .execute_transport_fail_action(vgen, seq, action, pre_connect_notice)
+                .await;
+        });
+    }
+
     fn make_disconnect_timeout(&self, vgen: u64, seq: u64) -> Timeout {
         let weak = self.handle.clone();
         Timeout::new(CALL_DISCONNECT_GRACE_MS, move || {
@@ -3221,7 +3418,9 @@ impl<V: VaultStore> Engine<V> {
                             };
                             if active.phase == CallPhase::Connected {
                                 active.phase = CallPhase::Reconnecting;
-                                active.disconnect_timeout = Some(timer);
+                                if active.disconnect_timeout.is_none() {
+                                    active.disconnect_timeout = Some(timer);
+                                }
                                 Some(active.role)
                             } else {
                                 None
@@ -3233,31 +3432,7 @@ impl<V: VaultStore> Engine<V> {
                         }
                     }
                     ConnectionState::Failed => {
-                        let was_connected = engine
-                            .call
-                            .inner
-                            .borrow()
-                            .active
-                            .as_ref()
-                            .is_some_and(|a| a.seq == seq && a.started_at_ms.is_some());
-                        spawn_local(async move {
-                            if was_connected {
-                                // Allow an in-flight `CallHangup(Normal)` over DC or `mailbox.v3`
-                                // to finish before treating peer DTLS/ICE teardown as a failure.
-                                sleep(CALL_CONNECTED_FAIL_GRACE_MS).await;
-                                if !engine.is_live(vgen) || !engine.call.is_active_seq(seq) {
-                                    return;
-                                }
-                            }
-                            engine
-                                .fail_active_call(
-                                    vgen,
-                                    seq,
-                                    CallEndReason::Failed,
-                                    Some("Call connection failed.".to_string()),
-                                )
-                                .await;
-                        });
+                        engine.handle_transport_failed(vgen, seq, "Call connection failed.");
                     }
                     ConnectionState::Closed => {
                         spawn_local(async move {
@@ -3340,29 +3515,11 @@ impl<V: VaultStore> Engine<V> {
                         }
                     }
                     IceConnectionState::Failed => {
-                        let was_connected = engine
-                            .call
-                            .inner
-                            .borrow()
-                            .active
-                            .as_ref()
-                            .is_some_and(|a| a.seq == seq && a.started_at_ms.is_some());
-                        spawn_local(async move {
-                            if was_connected {
-                                sleep(CALL_CONNECTED_FAIL_GRACE_MS).await;
-                                if !engine.is_live(vgen) || !engine.call.is_active_seq(seq) {
-                                    return;
-                                }
-                            }
-                            engine
-                                .fail_active_call(
-                                    vgen,
-                                    seq,
-                                    CallEndReason::Failed,
-                                    Some("Could not establish peer media connection.".to_string()),
-                                )
-                                .await;
-                        });
+                        engine.handle_transport_failed(
+                            vgen,
+                            seq,
+                            "Could not establish peer media connection.",
+                        );
                     }
                     _ => {}
                 }

@@ -4176,4 +4176,597 @@ mod cert_rotation_recovery_tests {
         .expect("oversized range stays single-chunk");
         assert_eq!(bounded_chunk0.len(), CHUNK_SIZE);
     }
+
+    #[test]
+    fn ice_restart_renegotiate_routing_transport_failed_grace_and_glare_guards() {
+        use super::super::call::TransportFailAction;
+        use super::super::contact::Contact;
+        use crate::call::bridge::CallBridge;
+        use crate::call::manager::{ActiveCallState, IceBatcher};
+        use crate::content::{CALL_ID_LENGTH, CallPayload, CallRenegotiate, CallSignal};
+        use crate::state::CallPhase;
+        use leptos::prelude::{GetUntracked, Set};
+        use session::call::{CallInitiator, CallResponder, CallRole};
+        use session::protocol::mailbox_v3::{PushV3Request, PushV3Response};
+
+        let now_ms = crate::util::now();
+        let (alice_client, bob_client, alice_session, bob_session, _) = v3_handshake_pair(now_ms);
+        let alice_sk = fixture_alice_root();
+        let bob_sk = fixture_bob_root();
+        let alice_id = alice_client.account_id();
+        let bob_id = bob_client.account_id();
+        let alice_pk = alice_client.root_pk();
+        let bob_pk = bob_client.root_pk();
+
+        // Establish a real Pure-PQC CallKeySession pair so encrypted DataChannel control frames
+        // decrypt through the real `drain_incoming_call_signals` pipeline.
+        let call_id = [0x91; CALL_ID_LENGTH];
+        let alice_ctx = alice_session.call_context(call_id, true).unwrap();
+        let bob_ctx = bob_session.call_context(call_id, false).unwrap();
+        let (initiator, ek, caller_nonce) = CallInitiator::start(alice_ctx).unwrap();
+        let (ct, callee_nonce, bob_ks) =
+            CallResponder::accept(bob_ctx, &ek, &caller_nonce).unwrap();
+        let alice_ks = initiator.finish(&ct, &callee_nonce).unwrap();
+
+        let alice_vault = Rc::new(MemoryVault::default());
+        let bob_vault = Rc::new(MemoryVault::default());
+        let alice_engine = Engine::with_inner(
+            Ui::new(),
+            Inner::new(
+                Rc::clone(&alice_vault),
+                TEST_SERVER.into(),
+                TEST_AUDIENCE.into(),
+                AppState {
+                    name: "Alice".into(),
+                    server: TEST_SERVER.into(),
+                    ..AppState::default()
+                },
+                alice_client,
+                vec![Contact {
+                    peer: bob_id,
+                    root_pk: bob_pk,
+                    state: ContactState {
+                        peer: bob_id.as_bytes().to_vec(),
+                        name: "Bob".into(),
+                        conversation_gen: 1,
+                        ..ContactState::default()
+                    },
+                    session: alice_session,
+                    deferred_carried: 0,
+                }],
+                DeferredRecord::default(),
+            ),
+            &alice_sk,
+        );
+        let bob_engine = Engine::with_inner(
+            Ui::new(),
+            Inner::new(
+                Rc::clone(&bob_vault),
+                TEST_SERVER.into(),
+                TEST_AUDIENCE.into(),
+                AppState {
+                    name: "Bob".into(),
+                    server: TEST_SERVER.into(),
+                    ..AppState::default()
+                },
+                bob_client,
+                vec![Contact {
+                    peer: alice_id,
+                    root_pk: alice_pk,
+                    state: ContactState {
+                        peer: alice_id.as_bytes().to_vec(),
+                        name: "Alice".into(),
+                        conversation_gen: 1,
+                        ..ContactState::default()
+                    },
+                    session: bob_session,
+                    deferred_carried: 0,
+                }],
+                DeferredRecord::default(),
+            ),
+            &bob_sk,
+        );
+
+        let (alice_bridge, alice_mock) = CallBridge::new_test_mock();
+        let (bob_bridge, bob_mock) = CallBridge::new_test_mock();
+
+        let make_active =
+            |seq: u64,
+             peer: AccountId,
+             peer_label: &str,
+             role: CallRole,
+             outgoing: bool,
+             bridge: Rc<CallBridge>,
+             key_session: session::call::CallKeySession| ActiveCallState {
+                seq,
+                call_id,
+                call_id_hex: hex(&call_id),
+                peer,
+                peer_label: peer_label.into(),
+                role,
+                outgoing,
+                video: false,
+                phase: CallPhase::Connected,
+                bridge: Some(bridge),
+                initiator: None,
+                key_session: Some(key_session),
+                control_open: true,
+                rekey_in_flight: false,
+                rekey_timeout: None,
+                dc_send_gated: false,
+                pending_rekey_dc_frame: None,
+                pending_outbound_control: std::collections::VecDeque::new(),
+                started_at_ms: Some(now_ms),
+                connected_monotonic_ms: Some(1_000),
+                elapsed_secs: 5,
+                sas_digits: Some("12345 67890".into()),
+                epoch: 0,
+                audio_muted: false,
+                video_enabled: false,
+                screen_sharing: false,
+                remote_audio_muted: false,
+                remote_video_enabled: false,
+                remote_screen_sharing: false,
+                local_speaking: false,
+                remote_speaking: false,
+                has_remote_video: false,
+                relay_used: false,
+                candidate_pair_type: String::new(),
+                rtt_ms: None,
+                e2ee_encrypted_frames: 0,
+                e2ee_decrypted_frames: 0,
+                e2ee_dropped_frames: 0,
+                minimized: false,
+                screen_share_supported: false,
+                local_video_mirrored: true,
+                camera_facing: "user".to_string(),
+                audio_playback_blocked: false,
+                can_set_audio_output: false,
+                devices: Vec::new(),
+                selected_audio_in: None,
+                selected_video_in: None,
+                selected_audio_out: None,
+                local_video_element_id: None,
+                remote_video_element_id: None,
+                remote_audio_element_id: None,
+                error: None,
+                ice_batcher: IceBatcher::default(),
+                ice_flush_timer: None,
+                ring_timeout: None,
+                disconnect_timeout: None,
+                pending_remote_ice: Vec::new(),
+                pending_remote_ice_end_of_candidates: false,
+                ice_restart_in_flight: false,
+                last_ice_restart_ms: 0,
+                offer_sent: true,
+            };
+
+        let alice_seq = {
+            let mut st = alice_engine.call.inner.borrow_mut();
+            let seq = st.alloc_seq();
+            st.active = Some(make_active(
+                seq,
+                bob_id,
+                "Bob",
+                CallRole::Initiator,
+                true,
+                Rc::clone(&alice_bridge),
+                alice_ks,
+            ));
+            seq
+        };
+        let bob_seq = {
+            let mut st = bob_engine.call.inner.borrow_mut();
+            let seq = st.alloc_seq();
+            st.active = Some(make_active(
+                seq,
+                alice_id,
+                "Alice",
+                CallRole::Responder,
+                false,
+                Rc::clone(&bob_bridge),
+                bob_ks,
+            ));
+            seq
+        };
+        alice_engine.call.sync_active_ui(&alice_engine.ui);
+        bob_engine.call.sync_active_ui(&bob_engine.ui);
+
+        let pushed_count: Rc<std::cell::Cell<usize>> = Rc::new(std::cell::Cell::new(0));
+        let pushed_count_cb = Rc::clone(&pushed_count);
+        let _mock = mock_fetch(move |_server, path, body| {
+            match ProcedureV3::from_path(path).expect("known v3 path") {
+                ProcedureV3::PushV3 => {
+                    let _req = PushV3Request::decode(body.as_slice()).unwrap();
+                    pushed_count_cb.set(pushed_count_cb.get() + 1);
+                    Ok((200, PushV3Response { sequence: 1 }.encode_to_vec()))
+                }
+                other => panic!("unexpected RPC in ICE restart test: {other:?}"),
+            }
+        });
+
+        // 1. Finding #1: Mailbox-delivered ICE restart offer while Bob is still `Connected` with
+        //    `control_open == true` MUST route Bob's `CallRenegotiate(answer)` over `mailbox.v3`
+        //    (`PushV3`), NOT into the potentially blackholed `RTCDataChannel`.
+        let ice_restart_offer = CallSignal {
+            call_id: call_id.to_vec(),
+            sent_at_ms: now_ms,
+            payload: Some(CallPayload::Renegotiate(CallRenegotiate {
+                sdp: "v=0\r\na=ice-ufrag:new1\r\n".into(),
+                is_answer: false,
+                video: false,
+                screen_sharing: false,
+            })),
+        };
+        bob_engine.dispatch_received_call_signals(vec![(alice_id, ice_restart_offer.clone())]);
+        futures::executor::block_on(bob_engine.drain_incoming_call_signals(bob_engine.vault_gen()));
+        assert_eq!(
+            pushed_count.get(),
+            1,
+            "mailbox-delivered ICE restart offer must answer via mailbox.v3 even while Connected"
+        );
+        assert!(
+            bob_mock.control_frames_sent.borrow().is_empty(),
+            "mailbox-delivered ICE restart answer must not be swallowed by RTCDataChannel"
+        );
+        assert_eq!(bob_mock.glare_offers_handled.borrow().len(), 1);
+        assert!(
+            bob_mock.glare_offers_handled.borrow()[0].1,
+            "responder must pass polite=true"
+        );
+
+        // Normal DC-delivered renegotiate offer while Bob is `Connected` & `control_open == true`
+        // continues to answer over the in-call DataChannel (zero mailbox pushes).
+        pushed_count.set(0);
+        let dc_reneg_frame = {
+            let mut st = alice_engine.call.inner.borrow_mut();
+            st.active
+                .as_mut()
+                .unwrap()
+                .key_session
+                .as_mut()
+                .unwrap()
+                .encrypt_control(&ice_restart_offer.to_bytes())
+                .unwrap()
+        };
+        bob_engine.dispatch_received_control_frame(bob_seq, alice_id, dc_reneg_frame);
+        futures::executor::block_on(bob_engine.drain_incoming_call_signals(bob_engine.vault_gen()));
+        assert_eq!(
+            pushed_count.get(),
+            0,
+            "DC renegotiation while Connected should reply over open DataChannel"
+        );
+        assert_eq!(bob_mock.control_frames_sent.borrow().len(), 1);
+
+        // DC-delivered renegotiate offer while Bob is `Reconnecting` routes the answer via mailbox.
+        bob_mock.control_frames_sent.borrow_mut().clear();
+        bob_engine
+            .call
+            .inner
+            .borrow_mut()
+            .active
+            .as_mut()
+            .unwrap()
+            .phase = CallPhase::Reconnecting;
+        let dc_reneg_frame2 = {
+            let mut st = alice_engine.call.inner.borrow_mut();
+            st.active
+                .as_mut()
+                .unwrap()
+                .key_session
+                .as_mut()
+                .unwrap()
+                .encrypt_control(&ice_restart_offer.to_bytes())
+                .unwrap()
+        };
+        bob_engine.dispatch_received_control_frame(bob_seq, alice_id, dc_reneg_frame2);
+        futures::executor::block_on(bob_engine.drain_incoming_call_signals(bob_engine.vault_gen()));
+        assert_eq!(
+            pushed_count.get(),
+            1,
+            "renegotiate answer while Reconnecting must route via mailbox.v3"
+        );
+        assert!(bob_mock.control_frames_sent.borrow().is_empty());
+
+        // 2. Finding #7(a): Polite Responder rollback clears `ice_restart_in_flight = false` on
+        //    both `Ok` and `Err`, whereas impolite Initiator preserves `ice_restart_in_flight` on
+        //    rejected glare offers.
+        bob_engine
+            .call
+            .inner
+            .borrow_mut()
+            .active
+            .as_mut()
+            .unwrap()
+            .ice_restart_in_flight = true;
+        futures::executor::block_on(bob_engine.handle_call_signal_with_origin(
+            bob_engine.vault_gen(),
+            alice_id,
+            ice_restart_offer.clone(),
+            true,
+        ));
+        assert!(
+            !bob_engine
+                .call
+                .inner
+                .borrow()
+                .active
+                .as_ref()
+                .unwrap()
+                .ice_restart_in_flight,
+            "polite responder must reset ice_restart_in_flight after accepting peer offer"
+        );
+
+        bob_engine
+            .call
+            .inner
+            .borrow_mut()
+            .active
+            .as_mut()
+            .unwrap()
+            .ice_restart_in_flight = true;
+        *bob_mock.answer_result.borrow_mut() = Err("SDP apply failed after rollback".into());
+        futures::executor::block_on(bob_engine.handle_call_signal_with_origin(
+            bob_engine.vault_gen(),
+            alice_id,
+            ice_restart_offer.clone(),
+            true,
+        ));
+        assert!(
+            !bob_engine
+                .call
+                .inner
+                .borrow()
+                .active
+                .as_ref()
+                .unwrap()
+                .ice_restart_in_flight,
+            "polite responder must reset ice_restart_in_flight even if remote offer fails after rollback"
+        );
+        *bob_mock.answer_result.borrow_mut() =
+            Ok("v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n".into());
+
+        alice_engine
+            .call
+            .inner
+            .borrow_mut()
+            .active
+            .as_mut()
+            .unwrap()
+            .ice_restart_in_flight = true;
+        *alice_mock.answer_result.borrow_mut() = Err("impolite glare ignored".into());
+        futures::executor::block_on(alice_engine.handle_call_signal_with_origin(
+            alice_engine.vault_gen(),
+            bob_id,
+            ice_restart_offer,
+            true,
+        ));
+        assert!(
+            alice_engine
+                .call
+                .inner
+                .borrow()
+                .active
+                .as_ref()
+                .unwrap()
+                .ice_restart_in_flight,
+            "impolite initiator keeps its own ice_restart_in_flight when rejecting glare offer"
+        );
+        assert!(!alice_mock.glare_offers_handled.borrow()[0].1);
+
+        // 3. Finding #7(b): `attempt_ice_restart` checks `bridge.needs_ice_restart()` so it never
+        //    clobbers an in-flight renegotiation (`signalingState !== 'stable'`) or checking ICE.
+        pushed_count.set(0);
+        {
+            let mut st = alice_engine.call.inner.borrow_mut();
+            let active = st.active.as_mut().unwrap();
+            active.phase = CallPhase::Reconnecting;
+            active.ice_restart_in_flight = false;
+            active.last_ice_restart_ms = 0;
+        }
+        alice_mock.needs_ice_restart.set(false);
+        futures::executor::block_on(
+            alice_engine.attempt_ice_restart(alice_engine.vault_gen(), alice_seq),
+        );
+        assert!(
+            alice_mock.offers_created.borrow().is_empty(),
+            "must not call create_offer(true) when bridge.needs_ice_restart() is false"
+        );
+        assert!(
+            !alice_engine
+                .call
+                .inner
+                .borrow()
+                .active
+                .as_ref()
+                .unwrap()
+                .ice_restart_in_flight
+        );
+        assert_eq!(
+            alice_engine
+                .call
+                .inner
+                .borrow()
+                .active
+                .as_ref()
+                .unwrap()
+                .last_ice_restart_ms,
+            0
+        );
+        assert_eq!(pushed_count.get(), 0);
+
+        // 4. Finding #3: `was_connected` call hitting `ConnectionState::Failed` /
+        //    `IceConnectionState::Failed` transitions to `Reconnecting`, arms 15s
+        //    `disconnect_timeout`, and recovers via ICE restart instead of failing at 250ms.
+        {
+            let mut st = alice_engine.call.inner.borrow_mut();
+            let active = st.active.as_mut().unwrap();
+            active.phase = CallPhase::Connected;
+            active.started_at_ms = Some(now_ms);
+            active.disconnect_timeout = None;
+            active.ice_restart_in_flight = false;
+            active.last_ice_restart_ms = 0;
+        }
+        alice_engine.call.sync_active_ui(&alice_engine.ui);
+        alice_mock.needs_ice_restart.set(true);
+
+        let action1 =
+            alice_engine.transition_on_transport_failed(alice_engine.vault_gen(), alice_seq);
+        assert_eq!(
+            action1,
+            TransportFailAction::Recover {
+                role: CallRole::Initiator,
+                ui_changed: true,
+            }
+        );
+        {
+            let st = alice_engine.call.inner.borrow();
+            let active = st.active.as_ref().expect("was_connected call stays active");
+            assert_eq!(active.phase, CallPhase::Reconnecting);
+            assert!(
+                active.disconnect_timeout.is_some(),
+                "15s disconnect_timeout must be armed"
+            );
+        }
+        assert_eq!(
+            alice_engine.ui.call.get_untracked().unwrap().phase,
+            CallPhase::Reconnecting
+        );
+
+        // Second `Failed` event while already `Reconnecting` keeps existing timer and no-ops UI.
+        let action2 =
+            alice_engine.transition_on_transport_failed(alice_engine.vault_gen(), alice_seq);
+        assert_eq!(
+            action2,
+            TransportFailAction::Recover {
+                role: CallRole::Initiator,
+                ui_changed: false,
+            }
+        );
+
+        // Executing the recovery action initiates ICE restart over mailbox.v3 without killing call.
+        futures::executor::block_on(alice_engine.execute_transport_fail_action(
+            alice_engine.vault_gen(),
+            alice_seq,
+            action1,
+            "Call connection failed.",
+        ));
+        assert!(
+            alice_engine.call.inner.borrow().active.is_some(),
+            "was_connected call must NOT be killed after 250ms during ICE restart"
+        );
+        assert_eq!(alice_mock.offers_created.borrow().as_slice(), &[true]);
+        assert_eq!(pushed_count.get(), 1);
+        assert_eq!(alice_engine.ui.notice.get_untracked(), None);
+
+        // If the call recovered to `Connected` during the grace sleep, recovery action is a no-op.
+        alice_mock.offers_created.borrow_mut().clear();
+        pushed_count.set(0);
+        {
+            let mut st = alice_engine.call.inner.borrow_mut();
+            let active = st.active.as_mut().unwrap();
+            active.phase = CallPhase::Connected;
+            active.ice_restart_in_flight = false;
+            active.last_ice_restart_ms = 0;
+        }
+        futures::executor::block_on(alice_engine.execute_transport_fail_action(
+            alice_engine.vault_gen(),
+            alice_seq,
+            action2,
+            "Call connection failed.",
+        ));
+        assert!(alice_mock.offers_created.borrow().is_empty());
+        assert_eq!(pushed_count.get(), 0);
+        assert!(alice_engine.call.inner.borrow().active.is_some());
+
+        // 5. Finding #7(c): `resume_call_media()` clears `audio_playback_blocked` and invokes
+        //    `bridge.resume_media()`, and a subsequent `NotAllowedError` callback re-sets it.
+        alice_engine
+            .call
+            .apply_autoplay_blocked(alice_seq, true, &alice_engine.ui);
+        assert!(
+            alice_engine
+                .ui
+                .call
+                .get_untracked()
+                .unwrap()
+                .audio_playback_blocked
+        );
+        alice_engine.resume_call_media();
+        assert_eq!(alice_mock.resume_media_calls.get(), 1);
+        assert!(
+            !alice_engine
+                .ui
+                .call
+                .get_untracked()
+                .unwrap()
+                .audio_playback_blocked
+        );
+        alice_engine
+            .call
+            .apply_autoplay_blocked(alice_seq, true, &alice_engine.ui);
+        assert!(
+            alice_engine
+                .ui
+                .call
+                .get_untracked()
+                .unwrap()
+                .audio_playback_blocked
+        );
+
+        // 6. Pre-connect call (`started_at_ms = None`) hitting `Failed`: ignored if already
+        //    `Connected`, otherwise fails cleanly.
+        {
+            let mut st = alice_engine.call.inner.borrow_mut();
+            let active = st.active.as_mut().unwrap();
+            active.started_at_ms = None;
+            active.phase = CallPhase::Connecting;
+            active.disconnect_timeout = None;
+        }
+        let pre_action =
+            alice_engine.transition_on_transport_failed(alice_engine.vault_gen(), alice_seq);
+        assert_eq!(pre_action, TransportFailAction::FailPreConnect);
+
+        // If it connected before the spawned task ran, `FailPreConnect` must NOT kill the call.
+        alice_engine
+            .call
+            .inner
+            .borrow_mut()
+            .active
+            .as_mut()
+            .unwrap()
+            .phase = CallPhase::Connected;
+        futures::executor::block_on(alice_engine.execute_transport_fail_action(
+            alice_engine.vault_gen(),
+            alice_seq,
+            pre_action,
+            "Call connection failed.",
+        ));
+        assert!(
+            alice_engine.call.inner.borrow().active.is_some(),
+            "already-connected call must not be torn down by stale FailPreConnect task"
+        );
+
+        // When still `Connecting`, `FailPreConnect` tears down and surfaces the notice.
+        alice_engine.ui.notice.set(None);
+        alice_engine
+            .call
+            .inner
+            .borrow_mut()
+            .active
+            .as_mut()
+            .unwrap()
+            .phase = CallPhase::Connecting;
+        futures::executor::block_on(alice_engine.execute_transport_fail_action(
+            alice_engine.vault_gen(),
+            alice_seq,
+            pre_action,
+            "Call connection failed.",
+        ));
+        assert!(alice_engine.call.inner.borrow().active.is_none());
+        assert_eq!(
+            alice_engine.ui.notice.get_untracked().map(|(_, text)| text),
+            Some("Call connection failed.".to_string())
+        );
+    }
 }

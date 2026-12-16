@@ -10,7 +10,7 @@
 
 use std::rc::Rc;
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", test))]
 use std::cell::{Cell, RefCell};
 
 #[cfg(target_arch = "wasm32")]
@@ -793,20 +793,26 @@ function isOverconstrainedError(err) {
   return name === 'OverconstrainedError' || name === 'ConstraintNotSatisfiedError';
 }
 
+function inferFacingFromLabel(label, fallbackFacing = 'user') {
+  const lower = typeof label === 'string' ? label.toLowerCase() : '';
+  if (/(^|[^a-z0-9])(back|rear|environment)([^a-z0-9]|$)/.test(lower)) {
+    return 'environment';
+  }
+  if (/(^|[^a-z0-9])(front|user|facetime)([^a-z0-9]|$)/.test(lower)) {
+    return 'user';
+  }
+  return fallbackFacing === 'environment' ? 'environment' : 'user';
+}
+
 function detectTrackCameraInfo(track, fallbackFacing = 'user') {
   const settings = typeof track?.getSettings === 'function' ? track.getSettings() : null;
   const rawFacing =
     typeof settings?.facingMode === 'string' ? settings.facingMode.trim().toLowerCase() : '';
-  const label = typeof track?.label === 'string' ? track.label.toLowerCase() : '';
   let facingMode = '';
   if (rawFacing === 'environment' || rawFacing === 'user') {
     facingMode = rawFacing;
-  } else if (/(^|[^a-z0-9])(back|rear|environment)([^a-z0-9]|$)/.test(label)) {
-    facingMode = 'environment';
-  } else if (/(^|[^a-z0-9])(front|user|facetime)([^a-z0-9]|$)/.test(label)) {
-    facingMode = 'user';
   } else {
-    facingMode = fallbackFacing === 'environment' ? 'environment' : 'user';
+    facingMode = inferFacingFromLabel(track?.label, fallbackFacing);
   }
   const deviceId =
     typeof settings?.deviceId === 'string' && settings.deviceId.length > 0
@@ -886,6 +892,8 @@ export class JsCallController {
     this.controlChannel = null;
     this.wakeLock = null;
     this.wakeLockRequestId = 0;
+    this.cameraOpGen = 0;
+    this.audioOpGen = 0;
 
     this.analyserCtx = null;
     this.localAnalyser = null;
@@ -1596,13 +1604,18 @@ export class JsCallController {
           if (playRes && typeof playRes.then === 'function') {
             playRes.then(
               () => {
-                if (!this.disposed && this.autoplayBlocked) {
+                if (!this.disposed && !this.mediaStopped && this.autoplayBlocked) {
                   this.autoplayBlocked = false;
                   this._call('onAutoplayBlocked', false);
                 }
               },
               (err) => {
-                if (!this.disposed && err?.name === 'NotAllowedError' && !this.autoplayBlocked) {
+                if (
+                  !this.disposed &&
+                  !this.mediaStopped &&
+                  err?.name === 'NotAllowedError' &&
+                  (forcePlay || !this.autoplayBlocked)
+                ) {
                   this.autoplayBlocked = true;
                   this._call('onAutoplayBlocked', true);
                 }
@@ -1619,7 +1632,7 @@ export class JsCallController {
       return;
     }
     track.onended = () => {
-      if (this.disposed || this.localVideoTrack !== track) {
+      if (this.disposed || this.mediaStopped || this.localVideoTrack !== track) {
         return;
       }
       this.localStream.removeTrack(track);
@@ -1659,9 +1672,12 @@ export class JsCallController {
     return presets;
   }
 
-  async _getUserMediaWithVideoPresets(audioConstraint, videoPresets) {
+  async _getUserMediaWithVideoPresets(audioConstraint, videoPresets, isActive = null) {
     let lastErr = null;
     for (let i = 0; i < videoPresets.length; i += 1) {
+      if (this.disposed || this.mediaStopped || (isActive && !isActive())) {
+        throw new Error('call bridge was disposed while acquiring media');
+      }
       try {
         return await navigator.mediaDevices.getUserMedia({
           audio: audioConstraint,
@@ -1669,7 +1685,13 @@ export class JsCallController {
         });
       } catch (err) {
         lastErr = err;
-        if (!isOverconstrainedError(err) || i + 1 >= videoPresets.length) {
+        if (
+          this.disposed ||
+          this.mediaStopped ||
+          (isActive && !isActive()) ||
+          !isOverconstrainedError(err) ||
+          i + 1 >= videoPresets.length
+        ) {
           throw err;
         }
       }
@@ -1696,52 +1718,93 @@ export class JsCallController {
     }
   }
 
-  async _restorePreviousCamera(prevDeviceId, prevFacing, wasVideoEnabled) {
-    if (this.disposed || !this.pc) {
-      return;
+  _handleLostLocalCamera() {
+    this.videoEnabled = false;
+    if (!this.screenTrack && this.videoSender) {
+      this.videoSender.replaceTrack(null).catch(() => {});
     }
+    this._syncLocalVideoElement();
+    this._call('onLocalVideoEnded');
+  }
+
+  async _restorePreviousCamera(prevDeviceId, prevFacing, wasVideoEnabled, opGen) {
+    if (this.disposed || this.mediaStopped || !this.pc || opGen !== this.cameraOpGen) {
+      return false;
+    }
+    let track = null;
+    let committed = false;
+    let prevToStop = null;
     try {
       const stream = await this._getUserMediaWithVideoPresets(
         false,
         this._videoConstraintPresets(prevDeviceId, prevFacing),
+        () => opGen === this.cameraOpGen,
       );
-      const track = stream.getVideoTracks()[0] || null;
+      track = stream.getVideoTracks()[0] || null;
       const unused = stream.getTracks().filter((t) => t !== track);
       if (unused.length > 0) {
         stopTracks(unused);
       }
-      if (!track || this.disposed || !this.pc) {
-        stopTracks([track]);
-        return;
+      if (
+        !track ||
+        this.disposed ||
+        this.mediaStopped ||
+        !this.pc ||
+        opGen !== this.cameraOpGen
+      ) {
+        return false;
       }
       track.enabled = wasVideoEnabled;
       if (!this.screenTrack) {
         await this._attachOrReplaceSenderTrack('video', track);
       }
-      if (this.disposed) {
-        stopTracks([track]);
-        return;
+      if (this.disposed || this.mediaStopped || !this.pc || opGen !== this.cameraOpGen) {
+        return false;
       }
+      const prev = this.localVideoTrack;
       this.localVideoTrack = track;
+      if (prev && prev !== track) {
+        this.localStream.removeTrack(prev);
+        prevToStop = prev;
+      }
       if (!this.localStream.getTrackById(track.id)) {
         this.localStream.addTrack(track);
       }
       this._wireLocalVideoTrackLifecycle(track);
       this._recordCameraTrack(track, prevFacing, prevDeviceId);
+      committed = true;
       this._syncLocalVideoElement();
+      return true;
     } catch {
-      this._syncLocalVideoElement();
+      if (!this.disposed && !this.mediaStopped && opGen === this.cameraOpGen) {
+        this._syncLocalVideoElement();
+      }
+      return false;
+    } finally {
+      if (prevToStop) {
+        stopTracks([prevToStop]);
+      }
+      if (
+        track &&
+        (!committed || this.disposed || this.mediaStopped || opGen !== this.cameraOpGen)
+      ) {
+        if (this.localVideoTrack === track) {
+          this.localStream.removeTrack(track);
+          this.localVideoTrack = null;
+        }
+        stopTracks([track]);
+      }
     }
   }
 
   async _attachOrReplaceSenderTrack(kind, track) {
-    if (this.disposed || !this.pc || !this.worker) {
+    if (this.disposed || this.mediaStopped || !this.pc || !this.worker) {
       throw new Error('call bridge is disposed');
     }
     const existingSender = kind === 'audio' ? this.audioSender : this.videoSender;
     if (existingSender) {
       await existingSender.replaceTrack(track);
-      if (this.disposed) {
+      if (this.disposed || this.mediaStopped) {
         throw new Error('call bridge was disposed while replacing media track');
       }
       return false;
@@ -1769,7 +1832,7 @@ export class JsCallController {
         preferVp8CodecOnTransceiver(reusable);
       }
       await sender.replaceTrack(track);
-      if (this.disposed) {
+      if (this.disposed || this.mediaStopped) {
         throw new Error('call bridge was disposed while attaching media track');
       }
       if (prevDir === 'recvonly' || prevDir === 'inactive') {
@@ -1811,12 +1874,14 @@ export class JsCallController {
   }
 
   async startLocalMedia(audio, video, audioDeviceId, videoDeviceId) {
-    if (this.disposed || !this.pc) {
+    if (this.disposed || this.mediaStopped || !this.pc) {
       throw new Error('call bridge is disposed');
     }
     if (!audio && !video) {
       return;
     }
+    const audioOpGen = audio ? ++this.audioOpGen : this.audioOpGen;
+    const videoOpGen = video ? ++this.cameraOpGen : this.cameraOpGen;
     this._acquireWakeLock();
     const audioConstraint = audio
       ? audioDeviceId
@@ -1828,6 +1893,7 @@ export class JsCallController {
       ? await this._getUserMediaWithVideoPresets(
           audioConstraint,
           this._videoConstraintPresets(targetVideoDevice, this.preferredFacingMode),
+          () => !audio || audioOpGen === this.audioOpGen || videoOpGen === this.cameraOpGen,
         )
       : await navigator.mediaDevices.getUserMedia({ audio: audioConstraint, video: false });
     const newAudio = stream.getAudioTracks()[0] || null;
@@ -1836,7 +1902,7 @@ export class JsCallController {
     if (unused.length > 0) {
       stopTracks(unused);
     }
-    if (this.disposed) {
+    if (this.disposed || this.mediaStopped) {
       stopTracks([newAudio, newVideo]);
       throw new Error('call bridge was disposed while acquiring media');
     }
@@ -1846,47 +1912,51 @@ export class JsCallController {
     let prevAudioToStop = null;
     let prevVideoToStop = null;
     try {
-      if (newAudio) {
+      if (newAudio && audioOpGen === this.audioOpGen) {
         newAudio.enabled = !this.audioMuted;
         await this._attachOrReplaceSenderTrack('audio', newAudio);
-        if (this.disposed) {
+        if (this.disposed || this.mediaStopped) {
           throw new Error('call bridge was disposed while attaching audio');
         }
-        const prev = this.localAudioTrack;
-        this.localAudioTrack = newAudio;
-        if (prev && prev !== newAudio) {
-          this.localStream.removeTrack(prev);
-          prevAudioToStop = prev;
+        if (audioOpGen === this.audioOpGen) {
+          const prev = this.localAudioTrack;
+          this.localAudioTrack = newAudio;
+          if (prev && prev !== newAudio) {
+            this.localStream.removeTrack(prev);
+            prevAudioToStop = prev;
+          }
+          if (!this.localStream.getTrackById(newAudio.id)) {
+            this.localStream.addTrack(newAudio);
+          }
+          audioCommitted = true;
+          this._setupLocalAnalyser();
         }
-        if (!this.localStream.getTrackById(newAudio.id)) {
-          this.localStream.addTrack(newAudio);
-        }
-        audioCommitted = true;
-        this._setupLocalAnalyser();
       }
 
-      if (newVideo) {
+      if (newVideo && videoOpGen === this.cameraOpGen) {
         newVideo.enabled = true;
         if (!this.screenTrack) {
           await this._attachOrReplaceSenderTrack('video', newVideo);
-          if (this.disposed) {
+          if (this.disposed || this.mediaStopped) {
             throw new Error('call bridge was disposed while attaching video');
           }
         }
-        const prev = this.localVideoTrack;
-        this.localVideoTrack = newVideo;
-        this.videoEnabled = true;
-        if (prev && prev !== newVideo) {
-          this.localStream.removeTrack(prev);
-          prevVideoToStop = prev;
+        if (videoOpGen === this.cameraOpGen) {
+          const prev = this.localVideoTrack;
+          this.localVideoTrack = newVideo;
+          this.videoEnabled = true;
+          if (prev && prev !== newVideo) {
+            this.localStream.removeTrack(prev);
+            prevVideoToStop = prev;
+          }
+          if (!this.localStream.getTrackById(newVideo.id)) {
+            this.localStream.addTrack(newVideo);
+          }
+          this._wireLocalVideoTrackLifecycle(newVideo);
+          this._recordCameraTrack(newVideo, this.preferredFacingMode, targetVideoDevice);
+          videoCommitted = true;
+          this._syncLocalVideoElement();
         }
-        if (!this.localStream.getTrackById(newVideo.id)) {
-          this.localStream.addTrack(newVideo);
-        }
-        this._wireLocalVideoTrackLifecycle(newVideo);
-        this._recordCameraTrack(newVideo, this.preferredFacingMode, targetVideoDevice);
-        videoCommitted = true;
-        this._syncLocalVideoElement();
       }
     } finally {
       if (prevAudioToStop) {
@@ -1895,17 +1965,31 @@ export class JsCallController {
       if (prevVideoToStop) {
         stopTracks([prevVideoToStop]);
       }
-      if (newAudio && (!audioCommitted || this.disposed)) {
+      if (
+        newAudio &&
+        (!audioCommitted || this.disposed || this.mediaStopped || audioOpGen !== this.audioOpGen)
+      ) {
+        if (this.localAudioTrack === newAudio) {
+          this.localStream.removeTrack(newAudio);
+          this.localAudioTrack = null;
+        }
         stopTracks([newAudio]);
       }
-      if (newVideo && (!videoCommitted || this.disposed)) {
+      if (
+        newVideo &&
+        (!videoCommitted || this.disposed || this.mediaStopped || videoOpGen !== this.cameraOpGen)
+      ) {
+        if (this.localVideoTrack === newVideo) {
+          this.localStream.removeTrack(newVideo);
+          this.localVideoTrack = null;
+        }
         stopTracks([newVideo]);
       }
     }
   }
 
   async createOffer(iceRestart) {
-    if (this.disposed || !this.pc) {
+    if (this.disposed || this.mediaStopped || !this.pc) {
       throw new Error('call bridge is disposed');
     }
     if (!this.controlChannel) {
@@ -1919,7 +2003,7 @@ export class JsCallController {
       }
     }
     const offer = await this.pc.createOffer(iceRestart ? { iceRestart: true } : undefined);
-    if (this.disposed || !this.pc) {
+    if (this.disposed || this.mediaStopped || !this.pc) {
       throw new Error('call bridge is disposed');
     }
     await this.pc.setLocalDescription(offer);
@@ -1928,12 +2012,12 @@ export class JsCallController {
   }
 
   async _flushPendingRemoteCandidates() {
-    if (this.disposed || !this.pc || !this.pc.remoteDescription) {
+    if (this.disposed || this.mediaStopped || !this.pc || !this.pc.remoteDescription) {
       return;
     }
     const queued = this.pendingRemoteCandidates.splice(0);
     for (const init of queued) {
-      if (this.disposed || !this.pc) {
+      if (this.disposed || this.mediaStopped || !this.pc) {
         return;
       }
       try {
@@ -1945,27 +2029,27 @@ export class JsCallController {
   }
 
   async handleOfferAndCreateAnswer(sdp, polite = false) {
-    if (this.disposed || !this.pc) {
+    if (this.disposed || this.mediaStopped || !this.pc) {
       throw new Error('call bridge is disposed');
     }
     if (polite && this.pc.signalingState === 'have-local-offer') {
       await this.pc.setLocalDescription({ type: 'rollback' });
-      if (this.disposed || !this.pc) {
+      if (this.disposed || this.mediaStopped || !this.pc) {
         throw new Error('call bridge is disposed');
       }
     }
     await this.pc.setRemoteDescription({ type: 'offer', sdp });
-    if (this.disposed || !this.pc) {
+    if (this.disposed || this.mediaStopped || !this.pc) {
       throw new Error('call bridge is disposed');
     }
     this._attachAllCurrentReceiverTransforms();
     this._syncCodecHints();
     await this._flushPendingRemoteCandidates();
-    if (this.disposed || !this.pc) {
+    if (this.disposed || this.mediaStopped || !this.pc) {
       throw new Error('call bridge is disposed');
     }
     const answer = await this.pc.createAnswer();
-    if (this.disposed || !this.pc) {
+    if (this.disposed || this.mediaStopped || !this.pc) {
       throw new Error('call bridge is disposed');
     }
     await this.pc.setLocalDescription(answer);
@@ -1974,11 +2058,11 @@ export class JsCallController {
   }
 
   async handleAnswer(sdp) {
-    if (this.disposed || !this.pc) {
+    if (this.disposed || this.mediaStopped || !this.pc) {
       throw new Error('call bridge is disposed');
     }
     await this.pc.setRemoteDescription({ type: 'answer', sdp });
-    if (this.disposed || !this.pc) {
+    if (this.disposed || this.mediaStopped || !this.pc) {
       throw new Error('call bridge is disposed');
     }
     this._attachAllCurrentReceiverTransforms();
@@ -2036,13 +2120,14 @@ export class JsCallController {
   }
 
   async setVideoEnabled(enabled) {
-    if (this.disposed || !this.pc) {
+    if (this.disposed || this.mediaStopped || !this.pc) {
       throw new Error('call bridge is disposed');
     }
     const want = Boolean(enabled);
-    this.videoEnabled = want;
+    const opGen = ++this.cameraOpGen;
 
     if (!want) {
+      this.videoEnabled = false;
       if (this.localVideoTrack) {
         this.localVideoTrack.enabled = false;
       }
@@ -2051,12 +2136,36 @@ export class JsCallController {
     }
 
     if (this.localVideoTrack && this.localVideoTrack.readyState === 'live') {
-      this.localVideoTrack.enabled = true;
+      const track = this.localVideoTrack;
+      const prevEnabled = track.enabled;
+      track.enabled = true;
       if (!this.screenTrack) {
-        const added = await this._attachOrReplaceSenderTrack('video', this.localVideoTrack);
+        let added;
+        try {
+          added = await this._attachOrReplaceSenderTrack('video', track);
+        } catch (err) {
+          if (
+            !this.disposed &&
+            !this.mediaStopped &&
+            opGen === this.cameraOpGen &&
+            this.localVideoTrack === track
+          ) {
+            track.enabled = prevEnabled;
+          }
+          throw err;
+        }
+        if (this.disposed || this.mediaStopped || opGen !== this.cameraOpGen) {
+          throw new Error(
+            this.disposed || this.mediaStopped
+              ? 'call bridge was disposed while enabling video'
+              : 'camera operation superseded',
+          );
+        }
+        this.videoEnabled = true;
         this._syncLocalVideoElement();
         return added;
       }
+      this.videoEnabled = true;
       this._syncLocalVideoElement();
       return false;
     }
@@ -2064,15 +2173,20 @@ export class JsCallController {
     const stream = await this._getUserMediaWithVideoPresets(
       false,
       this._videoConstraintPresets(this.selectedVideoDeviceId, this.preferredFacingMode),
+      () => opGen === this.cameraOpGen,
     );
     const track = stream.getVideoTracks()[0] || null;
     const unused = stream.getTracks().filter((t) => t !== track);
     if (unused.length > 0) {
       stopTracks(unused);
     }
-    if (this.disposed) {
+    if (this.disposed || this.mediaStopped || opGen !== this.cameraOpGen) {
       stopTracks([track]);
-      throw new Error('call bridge was disposed while enabling video');
+      throw new Error(
+        this.disposed || this.mediaStopped
+          ? 'call bridge was disposed while enabling video'
+          : 'camera operation superseded',
+      );
     }
     if (!track) {
       throw new Error('no camera track returned');
@@ -2081,14 +2195,20 @@ export class JsCallController {
     let prevToStop = null;
     let added = false;
     try {
+      track.enabled = true;
       if (!this.screenTrack) {
         added = await this._attachOrReplaceSenderTrack('video', track);
-        if (this.disposed) {
-          throw new Error('call bridge was disposed while enabling video');
+        if (this.disposed || this.mediaStopped || opGen !== this.cameraOpGen) {
+          throw new Error(
+            this.disposed || this.mediaStopped
+              ? 'call bridge was disposed while enabling video'
+              : 'camera operation superseded',
+          );
         }
       }
       const prev = this.localVideoTrack;
       this.localVideoTrack = track;
+      this.videoEnabled = true;
       if (prev && prev !== track) {
         this.localStream.removeTrack(prev);
         prevToStop = prev;
@@ -2105,14 +2225,18 @@ export class JsCallController {
       if (prevToStop) {
         stopTracks([prevToStop]);
       }
-      if (!committed || this.disposed) {
+      if (!committed || this.disposed || this.mediaStopped || opGen !== this.cameraOpGen) {
+        if (this.localVideoTrack === track) {
+          this.localStream.removeTrack(track);
+          this.localVideoTrack = null;
+        }
         stopTracks([track]);
       }
     }
   }
 
   async startScreenShare() {
-    if (this.disposed || !this.pc) {
+    if (this.disposed || this.mediaStopped || !this.pc) {
       throw new Error('call bridge is disposed');
     }
     if (
@@ -2128,7 +2252,7 @@ export class JsCallController {
     if (unused.length > 0) {
       stopTracks(unused);
     }
-    if (this.disposed) {
+    if (this.disposed || this.mediaStopped) {
       stopTracks([track]);
       throw new Error('call bridge was disposed while starting screen share');
     }
@@ -2139,13 +2263,13 @@ export class JsCallController {
     let prevScreen = null;
     try {
       const added = await this._attachOrReplaceSenderTrack('video', track);
-      if (this.disposed) {
+      if (this.disposed || this.mediaStopped) {
         throw new Error('call bridge was disposed while starting screen share');
       }
       prevScreen = this.screenTrack;
       this.screenTrack = track;
       track.onended = () => {
-        if (this.disposed || this.screenTrack !== track) {
+        if (this.disposed || this.mediaStopped || this.screenTrack !== track) {
           return;
         }
         void this.stopScreenShare().finally(() => {
@@ -2159,7 +2283,10 @@ export class JsCallController {
       if (prevScreen && prevScreen !== track) {
         stopTracks([prevScreen]);
       }
-      if (!committed || this.disposed) {
+      if (!committed || this.disposed || this.mediaStopped) {
+        if (this.screenTrack === track) {
+          this.screenTrack = null;
+        }
         stopTracks([track]);
       }
     }
@@ -2172,7 +2299,7 @@ export class JsCallController {
     const prevScreen = this.screenTrack;
     this.screenTrack = null;
     stopTracks([prevScreen]);
-    if (!this.disposed && this.videoSender) {
+    if (!this.disposed && !this.mediaStopped && this.videoSender) {
       const fallback =
         this.localVideoTrack && this.localVideoTrack.readyState === 'live'
           ? this.localVideoTrack
@@ -2186,9 +2313,10 @@ export class JsCallController {
   }
 
   async switchAudioDevice(deviceId) {
-    if (this.disposed || !this.pc) {
+    if (this.disposed || this.mediaStopped || !this.pc) {
       throw new Error('call bridge is disposed');
     }
+    const opGen = ++this.audioOpGen;
     const stream = await navigator.mediaDevices.getUserMedia({
       audio: deviceId ? { deviceId: { exact: deviceId } } : true,
       video: false,
@@ -2198,9 +2326,13 @@ export class JsCallController {
     if (unused.length > 0) {
       stopTracks(unused);
     }
-    if (this.disposed) {
+    if (this.disposed || this.mediaStopped || opGen !== this.audioOpGen) {
       stopTracks([track]);
-      throw new Error('call bridge was disposed while switching microphone');
+      throw new Error(
+        this.disposed || this.mediaStopped
+          ? 'call bridge was disposed while switching microphone'
+          : 'microphone switch superseded',
+      );
     }
     if (!track) {
       throw new Error('no audio track returned');
@@ -2210,8 +2342,12 @@ export class JsCallController {
     try {
       track.enabled = !this.audioMuted;
       await this._attachOrReplaceSenderTrack('audio', track);
-      if (this.disposed) {
-        throw new Error('call bridge was disposed while switching microphone');
+      if (this.disposed || this.mediaStopped || opGen !== this.audioOpGen) {
+        throw new Error(
+          this.disposed || this.mediaStopped
+            ? 'call bridge was disposed while switching microphone'
+            : 'microphone switch superseded',
+        );
       }
       const prev = this.localAudioTrack;
       this.localAudioTrack = track;
@@ -2228,16 +2364,21 @@ export class JsCallController {
       if (prevToStop) {
         stopTracks([prevToStop]);
       }
-      if (!committed || this.disposed) {
+      if (!committed || this.disposed || this.mediaStopped || opGen !== this.audioOpGen) {
+        if (this.localAudioTrack === track) {
+          this.localStream.removeTrack(track);
+          this.localAudioTrack = null;
+        }
         stopTracks([track]);
       }
     }
   }
 
   async switchVideoDevice(deviceId) {
-    if (this.disposed || !this.pc) {
+    if (this.disposed || this.mediaStopped || !this.pc) {
       throw new Error('call bridge is disposed');
     }
+    const opGen = ++this.cameraOpGen;
     const prevDeviceId =
       this.selectedVideoDeviceId ||
       this.currentCameraInfo?.deviceId ||
@@ -2249,6 +2390,57 @@ export class JsCallController {
     );
     const wasVideoEnabled = this.videoEnabled;
 
+    // Audio-only / camera-off call: persist the preferred camera ID and inferred facing/mirroring
+    // without acquiring or attaching a camera track until video is actually enabled (so enabling
+    // video later properly performs SDP renegotiation when `videoSender` was not yet created).
+    if (!hadLiveLocalVideo && !wasVideoEnabled) {
+      const targetDeviceId = deviceId || null;
+      let facingMode = prevFacing;
+      if (
+        targetDeviceId &&
+        typeof navigator !== 'undefined' &&
+        navigator.mediaDevices &&
+        typeof navigator.mediaDevices.enumerateDevices === 'function'
+      ) {
+        try {
+          const all = await navigator.mediaDevices.enumerateDevices();
+          if (this.disposed || this.mediaStopped || opGen !== this.cameraOpGen) {
+            throw new Error(
+              this.disposed || this.mediaStopped
+                ? 'call bridge was disposed while switching camera'
+                : 'camera switch superseded',
+            );
+          }
+          const match = all.find((d) => d.kind === 'videoinput' && d.deviceId === targetDeviceId);
+          if (match?.label) {
+            facingMode = inferFacingFromLabel(match.label, facingMode);
+          }
+        } catch (err) {
+          if (this.disposed || this.mediaStopped || opGen !== this.cameraOpGen) {
+            throw err;
+          }
+          // Best-effort device label lookup.
+        }
+      }
+      if (this.disposed || this.mediaStopped || opGen !== this.cameraOpGen) {
+        throw new Error(
+          this.disposed || this.mediaStopped
+            ? 'call bridge was disposed while switching camera'
+            : 'camera switch superseded',
+        );
+      }
+      this.selectedVideoDeviceId = targetDeviceId;
+      this.preferredFacingMode = facingMode;
+      this.currentCameraInfo = {
+        facingMode,
+        deviceId: targetDeviceId,
+        mirrored: facingMode !== 'environment',
+      };
+      return;
+    }
+
+    const shouldRestore = hadLiveLocalVideo || wasVideoEnabled;
+
     // Release active camera hardware BEFORE calling `getUserMedia` so iOS Safari and Android
     // single-camera hardware locks do not reject with `NotReadableError`/`AbortError`.
     this._releaseLocalCameraForSwitch();
@@ -2257,64 +2449,98 @@ export class JsCallController {
       ? [{ deviceId: { exact: deviceId }, ...VIDEO_IDEAL_CAPS }, { deviceId: { exact: deviceId } }]
       : this._videoConstraintPresets(null, prevFacing);
 
-    let stream;
-    try {
-      stream = await this._getUserMediaWithVideoPresets(false, presets);
-    } catch (err) {
-      if (!this.disposed && hadLiveLocalVideo) {
-        await this._restorePreviousCamera(prevDeviceId, prevFacing, wasVideoEnabled);
-      }
-      throw err;
-    }
-
-    const track = stream.getVideoTracks()[0] || null;
-    const unused = stream.getTracks().filter((t) => t !== track);
-    if (unused.length > 0) {
-      stopTracks(unused);
-    }
-    if (this.disposed) {
-      stopTracks([track]);
-      throw new Error('call bridge was disposed while switching camera');
-    }
-    if (!track) {
-      if (hadLiveLocalVideo) {
-        await this._restorePreviousCamera(prevDeviceId, prevFacing, wasVideoEnabled);
-      }
-      throw new Error('no video track returned');
-    }
+    let track = null;
     let committed = false;
+    let prevToStop = null;
     try {
-      track.enabled = this.videoEnabled;
-      if (!this.screenTrack) {
-        await this._attachOrReplaceSenderTrack('video', track);
-        if (this.disposed) {
-          throw new Error('call bridge was disposed while switching camera');
+      // Inner `try/finally` ensures any newly acquired `track` is ALWAYS stopped BEFORE the outer
+      // `catch` attempts `_restorePreviousCamera` (preserving mobile single-camera hardware locks).
+      try {
+        const stream = await this._getUserMediaWithVideoPresets(
+          false,
+          presets,
+          () => opGen === this.cameraOpGen,
+        );
+        track = stream.getVideoTracks()[0] || null;
+        const unused = stream.getTracks().filter((t) => t !== track);
+        if (unused.length > 0) {
+          stopTracks(unused);
+        }
+        if (this.disposed || this.mediaStopped || opGen !== this.cameraOpGen) {
+          throw new Error(
+            this.disposed || this.mediaStopped
+              ? 'call bridge was disposed while switching camera'
+              : 'camera switch superseded',
+          );
+        }
+        if (!track) {
+          throw new Error('no video track returned');
+        }
+        track.enabled = this.videoEnabled;
+        if (!this.screenTrack) {
+          await this._attachOrReplaceSenderTrack('video', track);
+          if (this.disposed || this.mediaStopped || opGen !== this.cameraOpGen) {
+            throw new Error(
+              this.disposed || this.mediaStopped
+                ? 'call bridge was disposed while switching camera'
+                : 'camera switch superseded',
+            );
+          }
+        }
+        const prev = this.localVideoTrack;
+        this.localVideoTrack = track;
+        if (prev && prev !== track) {
+          this.localStream.removeTrack(prev);
+          prevToStop = prev;
+        }
+        if (!this.localStream.getTrackById(track.id)) {
+          this.localStream.addTrack(track);
+        }
+        this._wireLocalVideoTrackLifecycle(track);
+        this._recordCameraTrack(track, prevFacing, deviceId || null);
+        committed = true;
+        this._syncLocalVideoElement();
+      } finally {
+        if (prevToStop) {
+          stopTracks([prevToStop]);
+        }
+        if (
+          track &&
+          (!committed || this.disposed || this.mediaStopped || opGen !== this.cameraOpGen)
+        ) {
+          if (this.localVideoTrack === track) {
+            this.localStream.removeTrack(track);
+            this.localVideoTrack = null;
+          }
+          stopTracks([track]);
         }
       }
-      this.localVideoTrack = track;
-      if (!this.localStream.getTrackById(track.id)) {
-        this.localStream.addTrack(track);
-      }
-      this._wireLocalVideoTrackLifecycle(track);
-      this._recordCameraTrack(track, prevFacing, deviceId || null);
-      committed = true;
-      this._syncLocalVideoElement();
     } catch (err) {
-      if (!this.disposed && hadLiveLocalVideo) {
-        await this._restorePreviousCamera(prevDeviceId, prevFacing, wasVideoEnabled);
+      if (
+        !this.disposed &&
+        !this.mediaStopped &&
+        opGen === this.cameraOpGen &&
+        shouldRestore
+      ) {
+        const restored = await this._restorePreviousCamera(
+          prevDeviceId,
+          prevFacing,
+          wasVideoEnabled,
+          opGen,
+        );
+        if (!restored && !this.disposed && !this.mediaStopped && opGen === this.cameraOpGen) {
+          this._handleLostLocalCamera();
+        }
       }
       throw err;
-    } finally {
-      if (!committed || this.disposed) {
-        stopTracks([track]);
-      }
     }
   }
 
   async flipCamera() {
-    if (this.disposed || !this.pc) {
+    if (this.disposed || this.mediaStopped || !this.pc) {
       throw new Error('call bridge is disposed');
     }
+    const opGen = ++this.cameraOpGen;
     const prevFacing = this.currentCameraInfo?.facingMode || this.preferredFacingMode || 'user';
     const nextFacing = prevFacing === 'environment' ? 'user' : 'environment';
     const prevDeviceId =
@@ -2326,6 +2552,7 @@ export class JsCallController {
       this.localVideoTrack && this.localVideoTrack.readyState === 'live',
     );
     const wasVideoEnabled = this.videoEnabled;
+    const shouldRestore = hadLiveLocalVideo || wasVideoEnabled;
 
     // Enumerate video inputs before stopping the track so labels/IDs remain visible for desktop
     // multi-cam fallback.
@@ -2344,8 +2571,12 @@ export class JsCallController {
     } catch {
       // Best-effort enumeration.
     }
-    if (this.disposed || !this.pc) {
-      throw new Error('call bridge is disposed');
+    if (this.disposed || this.mediaStopped || !this.pc || opGen !== this.cameraOpGen) {
+      throw new Error(
+        this.disposed || this.mediaStopped || !this.pc
+          ? 'call bridge is disposed'
+          : 'camera flip superseded',
+      );
     }
 
     const pickNextDesktopDeviceId = () => {
@@ -2360,6 +2591,8 @@ export class JsCallController {
     this._releaseLocalCameraForSwitch();
 
     let track = null;
+    let committed = false;
+    let prevToStop = null;
     let fallbackFacing = nextFacing;
     let explicitDeviceId = null;
 
@@ -2371,76 +2604,129 @@ export class JsCallController {
       }
       return t;
     };
+    const isCurrentOp = () => opGen === this.cameraOpGen;
 
     try {
-      // 1. Try exact facingMode first (most reliable on iOS Safari & Android phones).
       try {
-        const s = await this._getUserMediaWithVideoPresets(false, [
-          { facingMode: { exact: nextFacing }, ...VIDEO_IDEAL_CAPS },
-          { facingMode: { exact: nextFacing } },
-        ]);
-        track = extractTrack(s);
-      } catch (err) {
-        if (!isOverconstrainedError(err)) {
-          throw err;
-        }
-      }
-
-      // 2. Fallback to ideal facingMode; if desktop multi-cam returns the exact same deviceId,
-      //    stop it and cycle to an alternate videoinput deviceId below.
-      if (!track && !this.disposed) {
+        // 1. Try exact facingMode first (most reliable on iOS Safari & Android phones).
         try {
-          const s = await this._getUserMediaWithVideoPresets(false, [
-            { facingMode: { ideal: nextFacing }, ...VIDEO_IDEAL_CAPS },
-            { facingMode: { ideal: nextFacing } },
-          ]);
-          const candidate = extractTrack(s);
-          const candidateId = candidate?.getSettings?.()?.deviceId || null;
-          const altId = pickNextDesktopDeviceId();
-          if (candidate && prevDeviceId && candidateId === prevDeviceId && altId) {
-            stopTracks([candidate]);
-          } else {
-            track = candidate;
+          const s = await this._getUserMediaWithVideoPresets(
+            false,
+            [
+              { facingMode: { exact: nextFacing }, ...VIDEO_IDEAL_CAPS },
+              { facingMode: { exact: nextFacing } },
+            ],
+            isCurrentOp,
+          );
+          track = extractTrack(s);
+          if (this.disposed || this.mediaStopped || opGen !== this.cameraOpGen) {
+            throw new Error(
+              this.disposed || this.mediaStopped
+                ? 'call bridge was disposed while flipping camera'
+                : 'camera flip superseded',
+            );
           }
         } catch (err) {
+          if (this.disposed || this.mediaStopped || opGen !== this.cameraOpGen) {
+            throw new Error(
+              this.disposed || this.mediaStopped
+                ? 'call bridge was disposed while flipping camera'
+                : 'camera flip superseded',
+            );
+          }
           if (!isOverconstrainedError(err)) {
             throw err;
           }
         }
-      }
 
-      // 3. Desktop multi-cam fallback: cycle to the next alternate videoinput deviceId.
-      if (!track && !this.disposed) {
-        const altId = pickNextDesktopDeviceId();
-        if (altId) {
-          const s = await this._getUserMediaWithVideoPresets(false, [
-            { deviceId: { exact: altId }, ...VIDEO_IDEAL_CAPS },
-            { deviceId: { exact: altId } },
-          ]);
-          track = extractTrack(s);
-          fallbackFacing = 'user';
-          explicitDeviceId = altId;
+        // 2. Fallback to ideal facingMode; if desktop multi-cam returns the exact same deviceId,
+        //    stop it and cycle to an alternate videoinput deviceId below.
+        if (!track && !this.disposed && !this.mediaStopped && opGen === this.cameraOpGen) {
+          try {
+            const s = await this._getUserMediaWithVideoPresets(
+              false,
+              [
+                { facingMode: { ideal: nextFacing }, ...VIDEO_IDEAL_CAPS },
+                { facingMode: { ideal: nextFacing } },
+              ],
+              isCurrentOp,
+            );
+            const candidate = extractTrack(s);
+            if (this.disposed || this.mediaStopped || opGen !== this.cameraOpGen) {
+              stopTracks([candidate]);
+              throw new Error(
+                this.disposed || this.mediaStopped
+                  ? 'call bridge was disposed while flipping camera'
+                  : 'camera flip superseded',
+              );
+            }
+            const candidateId = candidate?.getSettings?.()?.deviceId || null;
+            const altId = pickNextDesktopDeviceId();
+            if (candidate && prevDeviceId && candidateId === prevDeviceId && altId) {
+              stopTracks([candidate]);
+            } else {
+              track = candidate;
+            }
+          } catch (err) {
+            if (this.disposed || this.mediaStopped || opGen !== this.cameraOpGen) {
+              throw new Error(
+                this.disposed || this.mediaStopped
+                  ? 'call bridge was disposed while flipping camera'
+                  : 'camera flip superseded',
+              );
+            }
+            if (!isOverconstrainedError(err)) {
+              throw err;
+            }
+          }
         }
-      }
 
-      if (this.disposed) {
-        stopTracks([track]);
-        throw new Error('call bridge was disposed while flipping camera');
-      }
-      if (!track) {
-        throw new Error('No alternate camera is available on this device.');
-      }
+        // 3. Desktop multi-cam fallback: cycle to the next alternate videoinput deviceId.
+        if (!track && !this.disposed && !this.mediaStopped && opGen === this.cameraOpGen) {
+          const altId = pickNextDesktopDeviceId();
+          if (altId) {
+            const s = await this._getUserMediaWithVideoPresets(
+              false,
+              [
+                { deviceId: { exact: altId }, ...VIDEO_IDEAL_CAPS },
+                { deviceId: { exact: altId } },
+              ],
+              isCurrentOp,
+            );
+            track = extractTrack(s);
+            fallbackFacing = 'user';
+            explicitDeviceId = altId;
+          }
+        }
 
-      let committed = false;
-      try {
+        if (this.disposed || this.mediaStopped || opGen !== this.cameraOpGen) {
+          throw new Error(
+            this.disposed || this.mediaStopped
+              ? 'call bridge was disposed while flipping camera'
+              : 'camera flip superseded',
+          );
+        }
+        if (!track) {
+          throw new Error('No alternate camera is available on this device.');
+        }
+
         track.enabled = this.videoEnabled;
         if (!this.screenTrack) {
           await this._attachOrReplaceSenderTrack('video', track);
-          if (this.disposed) {
-            throw new Error('call bridge was disposed while flipping camera');
+          if (this.disposed || this.mediaStopped || opGen !== this.cameraOpGen) {
+            throw new Error(
+              this.disposed || this.mediaStopped
+                ? 'call bridge was disposed while flipping camera'
+                : 'camera flip superseded',
+            );
           }
         }
+        const prev = this.localVideoTrack;
         this.localVideoTrack = track;
+        if (prev && prev !== track) {
+          this.localStream.removeTrack(prev);
+          prevToStop = prev;
+        }
         if (!this.localStream.getTrackById(track.id)) {
           this.localStream.addTrack(track);
         }
@@ -2450,13 +2736,36 @@ export class JsCallController {
         this._syncLocalVideoElement();
         return JSON.stringify(info);
       } finally {
-        if (!committed || this.disposed) {
+        if (prevToStop) {
+          stopTracks([prevToStop]);
+        }
+        if (
+          track &&
+          (!committed || this.disposed || this.mediaStopped || opGen !== this.cameraOpGen)
+        ) {
+          if (this.localVideoTrack === track) {
+            this.localStream.removeTrack(track);
+            this.localVideoTrack = null;
+          }
           stopTracks([track]);
         }
       }
     } catch (err) {
-      if (!this.disposed && hadLiveLocalVideo) {
-        await this._restorePreviousCamera(prevDeviceId, prevFacing, wasVideoEnabled);
+      if (
+        !this.disposed &&
+        !this.mediaStopped &&
+        opGen === this.cameraOpGen &&
+        shouldRestore
+      ) {
+        const restored = await this._restorePreviousCamera(
+          prevDeviceId,
+          prevFacing,
+          wasVideoEnabled,
+          opGen,
+        );
+        if (!restored && !this.disposed && !this.mediaStopped && opGen === this.cameraOpGen) {
+          this._handleLostLocalCamera();
+        }
       }
       throw err;
     }
@@ -2470,6 +2779,7 @@ export class JsCallController {
     if (this.disposed || this.mediaStopped) {
       return;
     }
+    this.autoplayBlocked = false;
     js_unlock_audio_context();
     this._acquireWakeLock();
     this._syncLocalVideoElement();
@@ -2477,14 +2787,24 @@ export class JsCallController {
   }
 
   needsIceRestart() {
-    if (this.disposed || !this.pc || this.pc.signalingState !== 'stable') {
+    if (
+      this.disposed ||
+      this.mediaStopped ||
+      !this.pc ||
+      this.pc.signalingState !== 'stable'
+    ) {
+      return false;
+    }
+    const ice = this.pc.iceConnectionState;
+    const conn = this.pc.connectionState;
+    if (ice === 'checking') {
       return false;
     }
     return (
-      this.pc.iceConnectionState === 'disconnected' ||
-      this.pc.iceConnectionState === 'failed' ||
-      this.pc.connectionState === 'disconnected' ||
-      this.pc.connectionState === 'failed'
+      ice === 'disconnected' ||
+      ice === 'failed' ||
+      conn === 'disconnected' ||
+      conn === 'failed'
     );
   }
 
@@ -2642,6 +2962,8 @@ export class JsCallController {
 
   stopMediaAndKeys() {
     this.mediaStopped = true;
+    this.cameraOpGen += 1;
+    this.audioOpGen += 1;
     this.callbacks = {};
 
     js_stop_all_ringtones();
@@ -2806,6 +3128,8 @@ export class JsCallController {
       return;
     }
     this.disposed = true;
+    this.cameraOpGen += 1;
+    this.audioOpGen += 1;
     if (this.flushTimer !== null) {
       clearTimeout(this.flushTimer);
       this.flushTimer = null;
@@ -3496,6 +3820,34 @@ struct ActiveBridge {
     closures: ClosureBag,
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) struct TestCallBridgeMock {
+    pub(crate) needs_ice_restart: Cell<bool>,
+    pub(crate) offer_result: RefCell<Result<String, String>>,
+    pub(crate) answer_result: RefCell<Result<String, String>>,
+    pub(crate) send_control_ok: Cell<bool>,
+    pub(crate) offers_created: RefCell<Vec<bool>>,
+    pub(crate) glare_offers_handled: RefCell<Vec<(String, bool)>>,
+    pub(crate) control_frames_sent: RefCell<Vec<Vec<u8>>>,
+    pub(crate) resume_media_calls: Cell<usize>,
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+impl Default for TestCallBridgeMock {
+    fn default() -> Self {
+        Self {
+            needs_ice_restart: Cell::new(false),
+            offer_result: RefCell::new(Ok("v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n".into())),
+            answer_result: RefCell::new(Ok("v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n".into())),
+            send_control_ok: Cell::new(true),
+            offers_created: RefCell::new(Vec::new()),
+            glare_offers_handled: RefCell::new(Vec::new()),
+            control_frames_sent: RefCell::new(Vec::new()),
+            resume_media_calls: Cell::new(0),
+        }
+    }
+}
+
 /// Active WebRTC + E2EE Encoded Transform controller for a single 1:1 call.
 ///
 /// Calling [`CallBridge::dispose`] (or dropping the bridge) synchronously stops all ringtones,
@@ -3506,6 +3858,20 @@ pub struct CallBridge {
     disposed: Cell<bool>,
     #[cfg(target_arch = "wasm32")]
     inner: RefCell<Option<ActiveBridge>>,
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    test_mock: Option<Rc<TestCallBridgeMock>>,
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+impl CallBridge {
+    /// Construct an in-memory mock [`CallBridge`] for native unit tests.
+    pub(crate) fn new_test_mock() -> (Rc<Self>, Rc<TestCallBridgeMock>) {
+        let mock = Rc::new(TestCallBridgeMock::default());
+        let bridge = Rc::new(Self {
+            test_mock: Some(Rc::clone(&mock)),
+        });
+        (bridge, mock)
+    }
 }
 
 impl CallBridge {
@@ -3750,6 +4116,11 @@ impl CallBridge {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
+            #[cfg(test)]
+            if let Some(ref mock) = self.test_mock {
+                mock.offers_created.borrow_mut().push(ice_restart);
+                return mock.offer_result.borrow().clone();
+            }
             let _ = ice_restart;
             Err("WebRTC call bridge is only available on wasm32.".to_string())
         }
@@ -3780,6 +4151,13 @@ impl CallBridge {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
+            #[cfg(test)]
+            if let Some(ref mock) = self.test_mock {
+                mock.glare_offers_handled
+                    .borrow_mut()
+                    .push((sdp.to_string(), polite));
+                return mock.answer_result.borrow().clone();
+            }
             let _ = (sdp, polite);
             Err("WebRTC call bridge is only available on wasm32.".to_string())
         }
@@ -3830,6 +4208,14 @@ impl CallBridge {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
+            #[cfg(test)]
+            if let Some(ref mock) = self.test_mock {
+                if mock.send_control_ok.get() {
+                    mock.control_frames_sent.borrow_mut().push(bytes.to_vec());
+                    return Ok(());
+                }
+                return Err("mock control data channel closed".to_string());
+            }
             let _ = bytes;
             Err("WebRTC call bridge is only available on wasm32.".to_string())
         }
@@ -3979,6 +4365,11 @@ impl CallBridge {
         {
             let _ = self.with_controller(JsCallController::resume_media);
         }
+        #[cfg(all(test, not(target_arch = "wasm32")))]
+        if let Some(ref mock) = self.test_mock {
+            mock.resume_media_calls
+                .set(mock.resume_media_calls.get() + 1);
+        }
     }
 
     /// Whether the underlying `RTCPeerConnection` is currently `disconnected`/`failed` with
@@ -3991,6 +4382,10 @@ impl CallBridge {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
+            #[cfg(test)]
+            if let Some(ref mock) = self.test_mock {
+                return mock.needs_ice_restart.get();
+            }
             false
         }
     }
