@@ -137,7 +137,7 @@ pub(super) fn ChatPane(peer: AccountId) -> impl IntoView {
                 <div class="pane-title">
                     <strong>{label}</strong>
                     <div class="pane-sub">
-                        <span>{short(&peer)}</span>
+                        <span class="pane-peer-id">{short(&peer)}</span>
                         {move || contact().map(|c| security_badge(&c, false))}
                     </div>
                 </div>

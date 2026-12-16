@@ -22,13 +22,23 @@ enum RecorderPhase {
     Finishing,
 }
 
-/// Whether entering a chat should auto-focus the composer textarea.
+/// Whether entering a chat should auto-focus the composer textarea and submit on bare `Enter`.
 ///
-/// Desktop devices with a fine hovering pointer (mouse/trackpad) keep auto-focus so typing starts
-/// right away; touch-first portable devices (phones, tablets, 2-in-1s in tablet mode) skip
-/// auto-focus so the virtual keyboard does not pop up automatically.
-fn should_autofocus_composer(hover_none: bool, pointer_coarse: bool) -> bool {
+/// Desktop devices with a fine hovering pointer (mouse/trackpad) keep auto-focus and Enter-to-send
+/// so typing starts right away; touch-first portable devices (phones, tablets, 2-in-1s in tablet
+/// mode) skip auto-focus so the virtual keyboard does not pop up automatically and let Return
+/// insert newlines (sending via the Send button).
+pub(super) fn should_autofocus_composer(hover_none: bool, pointer_coarse: bool) -> bool {
     !(hover_none || pointer_coarse)
+}
+
+/// Virtual keyboard `enterkeyhint` attribute for the composer `<textarea>`.
+pub(super) fn composer_enterkeyhint(hover_none: bool, pointer_coarse: bool) -> &'static str {
+    if should_autofocus_composer(hover_none, pointer_coarse) {
+        "send"
+    } else {
+        "enter"
+    }
 }
 
 fn matches_media(query: &str) -> bool {
@@ -44,6 +54,11 @@ fn autofocus_allowed() -> bool {
         matches_media("(hover: none)"),
         matches_media("(pointer: coarse)"),
     )
+}
+
+/// Whether this device uses a touch / coarse non-hovering primary pointer.
+pub(super) fn is_touch_device() -> bool {
+    !autofocus_allowed()
 }
 
 #[component]
@@ -240,7 +255,11 @@ pub(super) fn Composer(
     };
 
     let on_keydown = move |event: ev::KeyboardEvent| {
-        if event.key() == "Enter" && !event.shift_key() && !event.is_composing() {
+        if autofocus_allowed()
+            && event.key() == "Enter"
+            && !event.shift_key()
+            && !event.is_composing()
+        {
             event.prevent_default();
             submit();
         }
@@ -326,6 +345,12 @@ pub(super) fn Composer(
                 <textarea
                     node_ref=textarea
                     rows=rows
+                    enterkeyhint=move || {
+                        composer_enterkeyhint(
+                            matches_media("(hover: none)"),
+                            matches_media("(pointer: coarse)"),
+                        )
+                    }
                     placeholder=move || placeholder.get()
                     disabled=disabled
                     prop:value=move || text.get()
@@ -346,7 +371,7 @@ pub(super) fn Composer(
                 <button
                     type="button"
                     class="btn icon primary"
-                    title="Send (Enter)"
+                    title=move || if autofocus_allowed() { "Send (Enter)" } else { "Send" }
                     aria-label="Send"
                     disabled=disabled
                     on:click=move |_| submit()

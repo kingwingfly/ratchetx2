@@ -14,13 +14,16 @@ use crate::{
 use super::{
     call::{
         IncomingCallLayer, active_incoming_call_layer, call_disabled_reason, call_phase_label,
-        candidate_pair_label, device_display_label, resolved_device_selection,
+        candidate_pair_label, device_display_label, flip_camera_label, is_fullscreen_supported,
+        resolved_device_selection, should_mirror_local_video, should_show_flip_camera,
+        should_show_speaker_picker,
     },
     chat::{security_badge_parts, upload_percent},
     common::{
         avatar_letters, extension, initials, invited_server_from_hash, make_contact,
         validate_invited_server,
     },
+    composer::{composer_enterkeyhint, should_autofocus_composer},
     dialogs::effective_invite_server,
     files::file_status_suffix,
     media::duration,
@@ -31,8 +34,9 @@ use super::{
         sanitize_archive_path,
     },
     voice::{
-        effective_voice_duration_secs, format_playback_speed, next_playback_speed, push_live_level,
-        voice_time_label, waveform_bar_rects,
+        can_seek_audio_ready_state, effective_voice_duration_secs, format_playback_speed,
+        next_playback_speed, normalize_declared_voice_mime, push_live_level,
+        voice_play_rejection_message, voice_time_label, waveform_bar_rects,
     },
 };
 
@@ -729,4 +733,111 @@ fn voice_helpers_handle_speeds_non_finite_durations_and_waveforms() {
     assert_eq!(rects.len(), 3);
     assert!(rects[0].height < rects[1].height && rects[1].height < rects[2].height);
     assert!(rects[0].x < rects[1].x && rects[1].x < rects[2].x);
+}
+
+#[test]
+fn call_flip_camera_visibility_mirroring_and_capability_gating() {
+    // Flip camera requires active local video (not screen sharing) plus either >=2 cameras or a
+    // touch device (iOS Safari may not enumerate multiple cameras before permission).
+    assert!(!should_show_flip_camera(false, false, 2, true));
+    assert!(!should_show_flip_camera(true, true, 2, true));
+    assert!(!should_show_flip_camera(true, false, 0, false));
+    assert!(!should_show_flip_camera(true, false, 1, false));
+    assert!(should_show_flip_camera(true, false, 2, false));
+    assert!(should_show_flip_camera(true, false, 0, true));
+    assert!(should_show_flip_camera(true, false, 1, true));
+
+    // Accessible label tracks front <-> rear facing mode.
+    assert_eq!(flip_camera_label("user", true), "Switch to rear camera");
+    assert_eq!(
+        flip_camera_label("environment", false),
+        "Switch to front camera"
+    );
+    assert_eq!(
+        flip_camera_label("ENVIRONMENT", true),
+        "Switch to front camera"
+    );
+    assert_eq!(flip_camera_label("", false), "Switch to front camera");
+
+    // Local preview mirrors only front camera, never rear camera or screen share.
+    assert!(should_mirror_local_video(false, true));
+    assert!(!should_mirror_local_video(false, false));
+    assert!(!should_mirror_local_video(true, true));
+    assert!(!should_mirror_local_video(true, false));
+
+    // Speaker selector is hidden whenever setSinkId is unsupported or no outputs exist.
+    assert!(!should_show_speaker_picker(false, 2));
+    assert!(!should_show_speaker_picker(true, 0));
+    assert!(should_show_speaker_picker(true, 1));
+
+    // Fullscreen toggle supports standard and Safari <16.4 webkit prefixes, and hides on iPhone.
+    assert!(is_fullscreen_supported(true, false, true));
+    assert!(is_fullscreen_supported(false, true, true));
+    assert!(!is_fullscreen_supported(false, false, true));
+    assert!(!is_fullscreen_supported(true, true, false));
+}
+
+#[test]
+fn voice_mime_normalization_seek_readiness_and_autoplay_rejection() {
+    assert_eq!(
+        normalize_declared_voice_mime("audio/mp4; codecs=mp4a.40.2"),
+        "audio/mp4"
+    );
+    assert_eq!(
+        normalize_declared_voice_mime("audio/mp4; codecs=\"mp4a.40.2\""),
+        "audio/mp4"
+    );
+    assert_eq!(normalize_declared_voice_mime("AUDIO/MP4"), "audio/mp4");
+    assert_eq!(normalize_declared_voice_mime("audio/x-m4a"), "audio/mp4");
+    assert_eq!(
+        normalize_declared_voice_mime("audio/ogg; codecs=opus"),
+        "audio/ogg"
+    );
+    assert_eq!(
+        normalize_declared_voice_mime("audio/webm; codecs=opus"),
+        "audio/webm"
+    );
+    assert_eq!(normalize_declared_voice_mime("audio/mpeg"), "audio/mpeg");
+    assert_eq!(
+        normalize_declared_voice_mime("audio/wav; charset=binary"),
+        "audio/wav"
+    );
+    assert_eq!(normalize_declared_voice_mime(""), "audio/webm");
+    assert_eq!(
+        normalize_declared_voice_mime("application/octet-stream"),
+        "audio/webm"
+    );
+
+    assert!(!can_seek_audio_ready_state(0));
+    assert!(can_seek_audio_ready_state(1));
+    assert!(can_seek_audio_ready_state(4));
+
+    assert_eq!(voice_play_rejection_message("AbortError"), None);
+    assert_eq!(
+        voice_play_rejection_message("NotAllowedError"),
+        Some("Tap again to play")
+    );
+    assert_eq!(
+        voice_play_rejection_message("NotSupportedError"),
+        Some("Could not play voice message.")
+    );
+    assert_eq!(
+        voice_play_rejection_message(""),
+        Some("Could not play voice message.")
+    );
+}
+
+#[test]
+fn composer_touch_enter_gating_and_enterkeyhint() {
+    assert!(should_autofocus_composer(false, false));
+    assert_eq!(composer_enterkeyhint(false, false), "send");
+
+    assert!(!should_autofocus_composer(true, false));
+    assert_eq!(composer_enterkeyhint(true, false), "enter");
+
+    assert!(!should_autofocus_composer(false, true));
+    assert_eq!(composer_enterkeyhint(false, true), "enter");
+
+    assert!(!should_autofocus_composer(true, true));
+    assert_eq!(composer_enterkeyhint(true, true), "enter");
 }

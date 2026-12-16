@@ -66,6 +66,8 @@ pub enum Icon {
     MicOff,
     /// A slashed camera: camera off.
     VideoOff,
+    /// A camera frame with opposing flip arrows: switch front/rear camera.
+    SwitchCamera,
     /// A display with an upward arrow: screen sharing.
     ScreenShare,
     /// A slashed display: stop screen sharing.
@@ -255,6 +257,13 @@ impl Icon {
                 "M10.5 7H14a2 2 0 0 1 2 2v1.5",
                 "M16 16a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2h1",
                 "M3 3l18 18",
+            ],
+            Self::SwitchCamera => &[
+                "M11 19H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h5",
+                "M13 5h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-5",
+                "M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6z",
+                "M18 22l-3-3 3-3",
+                "M6 2l3 3-3 3",
             ],
             Self::ScreenShare => &[
                 "M4 4h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z",

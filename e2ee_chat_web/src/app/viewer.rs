@@ -312,7 +312,7 @@ fn VideoView(url: String) -> impl IntoView {
     });
     view! {
         <div class="media">
-            <video node_ref=video_ref src=url controls></video>
+            <video node_ref=video_ref src=url controls playsinline webkit-playsinline=""></video>
         </div>
     }
 }
@@ -351,7 +351,14 @@ fn StreamedView(streamed: Streamed) -> impl IntoView {
     if streamed.video {
         view! {
             <div class="media">
-                <video node_ref=video_ref src=streamed.url controls on:error=unplayable></video>
+                <video
+                    node_ref=video_ref
+                    src=streamed.url
+                    controls
+                    playsinline
+                    webkit-playsinline=""
+                    on:error=unplayable
+                ></video>
             </div>
         }
         .into_any()

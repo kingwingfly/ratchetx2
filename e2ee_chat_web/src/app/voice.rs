@@ -3,12 +3,13 @@
 //! coordination and playback speed control.
 
 use leptos::{ev, html, prelude::*, task::spawn_local};
+use wasm_bindgen::JsValue;
 use wasm_bindgen_futures::JsFuture;
 
 use crate::{
     icon::{Icon, icon},
     preview,
-    state::{RemoteFile, format_duration_secs},
+    state::{RemoteFile, Ui, format_duration_secs},
     util::hex,
 };
 
@@ -167,13 +168,96 @@ pub(super) fn LiveWaveformMeter(bars: RwSignal<Vec<u8>>) -> impl IntoView {
     }
 }
 
-fn play_audio_element(audio: &web_sys::HtmlAudioElement, playing: RwSignal<bool>) {
-    if let Ok(promise) = audio.play() {
-        spawn_local(async move {
-            if JsFuture::from(promise).await.is_err() {
-                let _ = playing.try_set(false);
+/// Normalize a declared voice attachment MIME (stripping optional `; codecs=...` parameters)
+/// to a canonical audio MIME type for `Blob` playback.
+pub(super) fn normalize_declared_voice_mime(declared: &str) -> &'static str {
+    let essence = declared.split(';').next().unwrap_or("").trim();
+    if essence.eq_ignore_ascii_case("audio/mp4")
+        || essence.eq_ignore_ascii_case("audio/x-m4a")
+        || essence.eq_ignore_ascii_case("audio/aac")
+    {
+        "audio/mp4"
+    } else if essence.eq_ignore_ascii_case("audio/ogg")
+        || essence.eq_ignore_ascii_case("application/ogg")
+    {
+        "audio/ogg"
+    } else if essence.eq_ignore_ascii_case("audio/mpeg")
+        || essence.eq_ignore_ascii_case("audio/mp3")
+    {
+        "audio/mpeg"
+    } else if essence.eq_ignore_ascii_case("audio/wav")
+        || essence.eq_ignore_ascii_case("audio/wave")
+        || essence.eq_ignore_ascii_case("audio/x-wav")
+    {
+        "audio/wav"
+    } else if essence.eq_ignore_ascii_case("audio/flac") {
+        "audio/flac"
+    } else {
+        "audio/webm"
+    }
+}
+
+/// Whether `HTMLMediaElement.readyState` is at least `HAVE_METADATA` (1), so assigning
+/// `currentTime` will not throw `InvalidStateError` in WebKit.
+pub(super) fn can_seek_audio_ready_state(ready_state: u16) -> bool {
+    ready_state >= 1
+}
+
+/// User-facing status text when `audio.play()` rejects (`None` for benign `AbortError` when
+/// switching or pausing playback).
+pub(super) fn voice_play_rejection_message(err_name: &str) -> Option<&'static str> {
+    if err_name.eq_ignore_ascii_case("AbortError") {
+        None
+    } else if err_name.eq_ignore_ascii_case("NotAllowedError") {
+        Some("Tap again to play")
+    } else {
+        Some("Could not play voice message.")
+    }
+}
+
+fn js_error_name(err: &JsValue) -> String {
+    js_sys::Reflect::get(err, &JsValue::from_str("name"))
+        .ok()
+        .and_then(|v| v.as_string())
+        .unwrap_or_default()
+}
+
+fn play_audio_element(
+    audio: &web_sys::HtmlAudioElement,
+    playing: RwSignal<bool>,
+    loading: RwSignal<bool>,
+    error_msg: RwSignal<Option<String>>,
+    ui: Ui,
+    msg_id: String,
+) {
+    match audio.play() {
+        Ok(promise) => {
+            spawn_local(async move {
+                if let Err(err) = JsFuture::from(promise).await {
+                    let _ = playing.try_set(false);
+                    let _ = loading.try_set(false);
+                    let err_name = js_error_name(&err);
+                    if let Some(message) = voice_play_rejection_message(&err_name) {
+                        if ui
+                            .active_voice_id
+                            .try_with_untracked(|cur| cur.as_deref() == Some(msg_id.as_str()))
+                            == Some(true)
+                        {
+                            let _ = ui.active_voice_id.try_set(None);
+                        }
+                        let _ = error_msg.try_set(Some(message.to_string()));
+                    }
+                }
+            });
+        }
+        Err(err) => {
+            let _ = playing.try_set(false);
+            let _ = loading.try_set(false);
+            let err_name = js_error_name(&err);
+            if let Some(message) = voice_play_rejection_message(&err_name) {
+                let _ = error_msg.try_set(Some(message.to_string()));
             }
-        });
+        }
     }
 }
 
@@ -199,20 +283,7 @@ async fn decrypt_voice_blob_url(
     }
     let mime = preview::media_mime(&attachment.name, &attachment.mime, &attachment.data)
         .filter(|m| m.starts_with("audio/"))
-        .unwrap_or_else(|| {
-            if remote.pointer.mime.starts_with("audio/") {
-                // Standardize sniffed/declared audio MIME for blob URL playback.
-                match remote.pointer.mime.as_str() {
-                    "audio/ogg" => "audio/ogg",
-                    "audio/mp4" => "audio/mp4",
-                    "audio/mpeg" => "audio/mpeg",
-                    "audio/wav" => "audio/wav",
-                    _ => "audio/webm",
-                }
-            } else {
-                "audio/webm"
-            }
-        });
+        .unwrap_or_else(|| normalize_declared_voice_mime(&remote.pointer.mime));
     blob_url(&attachment.data, mime)
         .map(Some)
         .ok_or_else(|| "Could not prepare voice audio for playback.".to_string())
@@ -239,8 +310,9 @@ pub(super) fn VoiceMessageBubble(remote: RemoteFile) -> impl IntoView {
     let measured_duration = RwSignal::new(f64::NAN);
     let current_secs = RwSignal::new(0.0f64);
     let speed = RwSignal::new(1.0f64);
-    let pending_seek = StoredValue::new(None::<f64>);
+    let pending_seek = RwSignal::new(None::<f64>);
     let dragging = StoredValue::new(false);
+    let active_pointer_id = StoredValue::new(None::<i32>);
     let here = StoredValue::new(());
 
     let total_secs = move || effective_voice_duration_secs(measured_duration.get(), duration_ms);
@@ -317,7 +389,7 @@ pub(super) fn VoiceMessageBubble(remote: RemoteFile) -> impl IntoView {
                     && ui.call.try_with_untracked(Option::is_none) == Some(true)
                     && ui.incoming_call.try_with_untracked(Option::is_none) == Some(true);
                 if should_play {
-                    play_audio_element(&audio, playing);
+                    play_audio_element(&audio, playing, loading, error_msg, ui, msg_id.clone());
                 }
             }
         }
@@ -355,16 +427,23 @@ pub(super) fn VoiceMessageBubble(remote: RemoteFile) -> impl IntoView {
             if src_url.with_untracked(Option::is_some) {
                 if let Some(audio) = audio_ref.try_get_untracked().flatten() {
                     audio.set_playback_rate(speed.get_untracked());
-                    if let Some(seek_t) = pending_seek.try_update_value(Option::take).flatten() {
+                    if can_seek_audio_ready_state(audio.ready_state())
+                        && let Some(seek_t) = pending_seek.try_update(Option::take).flatten()
+                    {
                         audio.set_current_time(seek_t);
                     }
-                    play_audio_element(&audio, playing);
+                    play_audio_element(&audio, playing, loading, error_msg, ui, msg_id.clone());
                 }
                 return;
             }
 
             if loading.get_untracked() {
                 return;
+            }
+            // Synchronously prime `<audio>` inside the tap gesture before `spawn_local` awaits
+            // stream/blob preparation so iOS Safari preserves playback activation on first tap.
+            if let Some(audio) = audio_ref.try_get_untracked().flatten() {
+                audio.load();
             }
             loading.set(true);
             let remote = remote_stored.get_value();
@@ -407,12 +486,22 @@ pub(super) fn VoiceMessageBubble(remote: RemoteFile) -> impl IntoView {
             0.0
         };
         let _ = current_secs.try_set(clamped);
-        if src_url.try_with_untracked(Option::is_some) == Some(true) {
-            if let Some(audio) = audio_ref.try_get_untracked().flatten() {
-                audio.set_current_time(clamped);
-            }
+        let applied = src_url.try_with_untracked(Option::is_some) == Some(true)
+            && audio_ref
+                .try_get_untracked()
+                .flatten()
+                .is_some_and(|audio| {
+                    if can_seek_audio_ready_state(audio.ready_state()) {
+                        audio.set_current_time(clamped);
+                        true
+                    } else {
+                        false
+                    }
+                });
+        if applied {
+            let _ = pending_seek.try_set(None);
         } else {
-            let _ = pending_seek.try_set_value(Some(clamped));
+            let _ = pending_seek.try_set(Some(clamped));
         }
     };
 
@@ -438,18 +527,60 @@ pub(super) fn VoiceMessageBubble(remote: RemoteFile) -> impl IntoView {
         if waiting_upload || event.button() != 0 {
             return;
         }
+        event.prevent_default();
+        let pointer_id = event.pointer_id();
         let _ = dragging.try_set_value(true);
+        let _ = active_pointer_id.try_set_value(Some(pointer_id));
+        if let Some(wave) = wave_ref.try_get_untracked().flatten() {
+            let _ = wave.set_pointer_capture(pointer_id);
+        }
         seek_by_client_x(f64::from(event.client_x()));
     };
 
     let on_pointermove = move |event: ev::PointerEvent| {
-        if dragging.try_get_value() == Some(true) {
+        if dragging.try_get_value() == Some(true)
+            && active_pointer_id
+                .try_get_value()
+                .flatten()
+                .is_none_or(|id| id == event.pointer_id())
+        {
             seek_by_client_x(f64::from(event.client_x()));
         }
     };
 
-    let end_drag = move |_| {
+    let end_drag = move |event: ev::PointerEvent| {
+        let pointer_id = event.pointer_id();
+        if active_pointer_id
+            .try_get_value()
+            .flatten()
+            .is_some_and(|id| id != pointer_id)
+        {
+            return;
+        }
         let _ = dragging.try_set_value(false);
+        let _ = active_pointer_id.try_set_value(None);
+        if let Some(wave) = wave_ref.try_get_untracked().flatten()
+            && wave.has_pointer_capture(pointer_id)
+        {
+            let _ = wave.release_pointer_capture(pointer_id);
+        }
+    };
+
+    let on_pointerleave = move |event: ev::PointerEvent| {
+        let pointer_id = event.pointer_id();
+        let captured = wave_ref
+            .try_get_untracked()
+            .flatten()
+            .is_some_and(|wave| wave.has_pointer_capture(pointer_id));
+        if !captured
+            && active_pointer_id
+                .try_get_value()
+                .flatten()
+                .is_none_or(|id| id == pointer_id)
+        {
+            let _ = dragging.try_set_value(false);
+            let _ = active_pointer_id.try_set_value(None);
+        }
     };
 
     let on_keydown = {
@@ -492,12 +623,14 @@ pub(super) fn VoiceMessageBubble(remote: RemoteFile) -> impl IntoView {
             if here.try_get_value().is_none() {
                 return;
             }
-            let current = src_url.try_get_untracked().flatten();
+            let Some(current) = src_url.try_get_untracked().flatten() else {
+                return;
+            };
             if let Some(audio) = audio_ref.try_get_untracked().flatten() {
                 stop_media(&audio);
             }
             let _ = playing.try_set(false);
-            let is_sw_stream = current.as_deref().is_some_and(|u| u.starts_with("/media/"));
+            let is_sw_stream = current.starts_with("/media/");
             if let Some(Some(url)) = src_url.try_update(Option::take) {
                 release(&url);
             }
@@ -538,7 +671,9 @@ pub(super) fn VoiceMessageBubble(remote: RemoteFile) -> impl IntoView {
                 let _ = measured_duration.try_set(dur);
             }
             audio.set_playback_rate(speed.try_get_untracked().unwrap_or(1.0));
-            if let Some(seek_t) = pending_seek.try_update_value(Option::take).flatten() {
+            if can_seek_audio_ready_state(audio.ready_state())
+                && let Some(seek_t) = pending_seek.try_update(Option::take).flatten()
+            {
                 audio.set_current_time(seek_t);
             }
         }
@@ -576,6 +711,7 @@ pub(super) fn VoiceMessageBubble(remote: RemoteFile) -> impl IntoView {
             }
             let _ = playing.try_set(true);
             let _ = loading.try_set(false);
+            let _ = error_msg.try_set(None);
             if ui
                 .active_voice_id
                 .try_with_untracked(|cur| cur.as_deref() != Some(msg_id.as_str()))
@@ -595,7 +731,9 @@ pub(super) fn VoiceMessageBubble(remote: RemoteFile) -> impl IntoView {
         move |_| {
             let _ = playing.try_set(false);
             let _ = current_secs.try_set(0.0);
-            if let Some(audio) = audio_ref.try_get_untracked().flatten() {
+            if let Some(audio) = audio_ref.try_get_untracked().flatten()
+                && can_seek_audio_ready_state(audio.ready_state())
+            {
                 audio.set_current_time(0.0);
             }
             if ui
@@ -696,7 +834,7 @@ pub(super) fn VoiceMessageBubble(remote: RemoteFile) -> impl IntoView {
                     on:pointermove=on_pointermove
                     on:pointerup=end_drag
                     on:pointercancel=end_drag
-                    on:pointerleave=end_drag
+                    on:pointerleave=on_pointerleave
                     on:keydown=on_keydown
                 >
                     <svg
@@ -730,7 +868,11 @@ pub(super) fn VoiceMessageBubble(remote: RemoteFile) -> impl IntoView {
                     </svg>
                 </div>
                 <div class="voice-foot">
-                    <span class="voice-time" data-testid="voice-duration">
+                    <span
+                        class="voice-time"
+                        class:error=move || error_msg.with(Option::is_some)
+                        data-testid="voice-duration"
+                    >
                         {move || {
                             if let Some(err) = error_msg.get() {
                                 err

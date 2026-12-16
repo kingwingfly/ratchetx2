@@ -110,12 +110,14 @@ pub fn App() -> impl IntoView {
             engine().handle_launch_url(&target_url).await;
         });
     });
-    // Back on the page, sync now, and count what came to the open chat meanwhile as read: it
-    // shows already, so the chat needs no reloading.
+    // Back on the page, sync now, recover any paused/backgrounded call media & Wake Lock, and
+    // count what came to the open chat meanwhile as read: it shows already, so the chat needs no
+    // reloading.
     let _ = window_event_listener(ev::visibilitychange, move |_| {
         if !document().hidden() && ui.phase.get_untracked() == Phase::Unlocked {
             let engine = engine();
             engine.wake();
+            engine.handle_foreground_return();
             if let Some(peer) = ui.open.get_untracked() {
                 spawn_local(async move { engine.mark_read(peer).await });
             }

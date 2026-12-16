@@ -14,6 +14,7 @@ use crate::{
 
 use super::{
     common::{act_while, avatar_letters},
+    composer::is_touch_device,
     engine, history,
     media::cancel_pending_previews,
     ui,
@@ -159,17 +160,113 @@ fn hide_popover(element: &web_sys::Element) {
     }
 }
 
+/// Whether the dedicated one-tap Flip Camera control should be shown in `.call-dock`.
+///
+/// Shown whenever the local camera is active (not screen sharing) AND either the browser reports
+/// at least two video inputs or the device is touch-first (so phones/iOS Safari always get a
+/// one-tap front/rear flip button even before full multi-camera enumeration completes).
+pub(super) fn should_show_flip_camera(
+    video_enabled: bool,
+    screen_sharing: bool,
+    video_input_count: usize,
+    touch_device: bool,
+) -> bool {
+    video_enabled && !screen_sharing && (video_input_count >= 2 || touch_device)
+}
+
+/// Accessible label and tooltip for the Flip Camera button based on the current facing mode.
+pub(super) fn flip_camera_label(camera_facing: &str, local_video_mirrored: bool) -> &'static str {
+    if camera_facing.eq_ignore_ascii_case("environment") || !local_video_mirrored {
+        "Switch to front camera"
+    } else {
+        "Switch to rear camera"
+    }
+}
+
+/// Whether the local preview `<video>` should be horizontally mirrored (front camera only; never
+/// mirrored for rear `environment` camera or screen share).
+pub(super) fn should_mirror_local_video(screen_sharing: bool, local_video_mirrored: bool) -> bool {
+    !screen_sharing && local_video_mirrored
+}
+
+/// Whether the Speaker `<select>` picker should render inside `.call-devices-panel`.
+pub(super) fn should_show_speaker_picker(can_set_audio_output: bool, speaker_count: usize) -> bool {
+    can_set_audio_output && speaker_count > 0
+}
+
+/// Pure capability gate for showing the Fullscreen toggle button (requires either standard or
+/// prefixed WebKit fullscreen support AND a requestFullscreen method).
+pub(super) fn is_fullscreen_supported(
+    std_enabled: bool,
+    webkit_enabled: bool,
+    has_request_method: bool,
+) -> bool {
+    (std_enabled || webkit_enabled) && has_request_method
+}
+
+fn document_fullscreen_enabled(doc: &web_sys::Document) -> bool {
+    let std_enabled = doc.fullscreen_enabled();
+    let webkit_enabled = js_sys::Reflect::get(doc, &JsValue::from_str("webkitFullscreenEnabled"))
+        .ok()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let has_request_method = doc.document_element().is_some_and(|el| {
+        js_sys::Reflect::get(&el, &JsValue::from_str("requestFullscreen"))
+            .ok()
+            .is_some_and(|v| v.is_function())
+            || js_sys::Reflect::get(&el, &JsValue::from_str("webkitRequestFullscreen"))
+                .ok()
+                .is_some_and(|v| v.is_function())
+    });
+    is_fullscreen_supported(std_enabled, webkit_enabled, has_request_method)
+}
+
+fn current_fullscreen_element(doc: &web_sys::Document) -> Option<web_sys::Element> {
+    if let Some(el) = doc.fullscreen_element() {
+        return Some(el);
+    }
+    js_sys::Reflect::get(doc, &JsValue::from_str("webkitFullscreenElement"))
+        .ok()
+        .and_then(|v| v.dyn_into::<web_sys::Element>().ok())
+}
+
 fn overlay_in_fullscreen(element: &web_sys::Element) -> bool {
-    document()
-        .fullscreen_element()
-        .is_some_and(|fs| fs == *element)
+    current_fullscreen_element(&document()).is_some_and(|fs| fs == *element)
+}
+
+fn exit_fullscreen_any(doc: &web_sys::Document) {
+    if doc.fullscreen_element().is_some()
+        && let Ok(prop) = js_sys::Reflect::get(doc, &JsValue::from_str("exitFullscreen"))
+        && let Ok(func) = prop.dyn_into::<js_sys::Function>()
+    {
+        let _ = func.call0(doc);
+        return;
+    }
+    if let Ok(prop) = js_sys::Reflect::get(doc, &JsValue::from_str("webkitExitFullscreen"))
+        && let Ok(func) = prop.dyn_into::<js_sys::Function>()
+    {
+        let _ = func.call0(doc);
+        return;
+    }
+    if let Ok(prop) = js_sys::Reflect::get(doc, &JsValue::from_str("exitFullscreen"))
+        && let Ok(func) = prop.dyn_into::<js_sys::Function>()
+    {
+        let _ = func.call0(doc);
+    }
 }
 
 fn request_fullscreen_promise(
     element: &web_sys::Element,
 ) -> Result<Option<js_sys::Promise>, JsValue> {
-    let method = js_sys::Reflect::get(element, &JsValue::from_str("requestFullscreen"))?
-        .dyn_into::<js_sys::Function>()?;
+    let method = js_sys::Reflect::get(element, &JsValue::from_str("requestFullscreen"))
+        .ok()
+        .and_then(|v| v.dyn_into::<js_sys::Function>().ok())
+        .or_else(|| {
+            js_sys::Reflect::get(element, &JsValue::from_str("webkitRequestFullscreen"))
+                .ok()
+                .and_then(|v| v.dyn_into::<js_sys::Function>().ok())
+        })
+        .ok_or_else(|| JsValue::from_str("Fullscreen API is unavailable"))?;
     let result = method.call0(element)?;
     if result.is_undefined() || result.is_null() {
         Ok(None)
@@ -536,7 +633,13 @@ fn MinimizedCallBarBody() -> impl IntoView {
             aria-label="Minimized call"
             data-testid="call-minimized-bar"
         >
-            <div class="call-mini-info">
+            <button
+                type="button"
+                class="call-mini-info"
+                aria-label="Expand call"
+                title="Expand call"
+                on:click=move |_| engine().set_call_minimized(false)
+            >
                 <span class="dot call-live-dot" aria-hidden="true"></span>
                 <strong class="call-mini-peer">{peer_label}</strong>
                 <span class="call-mini-timer" data-testid="call-mini-timer">
@@ -549,7 +652,7 @@ fn MinimizedCallBarBody() -> impl IntoView {
                     {icon(Icon::ShieldCheck)}
                     <span>{sas_text}</span>
                 </span>
-            </div>
+            </button>
             <div class="call-mini-actions">
                 <button
                     type="button"
@@ -611,12 +714,14 @@ fn MinimizedCallBarBody() -> impl IntoView {
             class="call-mini-pip"
             hidden=move || !show_mini_video()
             data-testid="call-mini-pip"
+            on:click=move |_| engine().set_call_minimized(false)
         >
             <video
                 id="call-mini-video"
                 class="call-mini-video"
                 autoplay
                 playsinline
+                webkit-playsinline=""
                 muted
             ></video>
             <button
@@ -624,7 +729,10 @@ fn MinimizedCallBarBody() -> impl IntoView {
                 class="call-mini-pip-expand"
                 aria-label="Expand video call"
                 title="Expand call"
-                on:click=move |_| engine().set_call_minimized(false)
+                on:click=move |ev: ev::MouseEvent| {
+                    ev.stop_propagation();
+                    engine().set_call_minimized(false);
+                }
             >
                 {icon(Icon::Maximize)}
             </button>
@@ -660,9 +768,12 @@ fn ActiveCallOverlayBody() -> impl IntoView {
     let is_fullscreen = RwSignal::new(false);
     let rekey_busy = RwSignal::new(false);
     let video_busy = RwSignal::new(false);
+    let flip_busy = RwSignal::new(false);
     let share_busy = RwSignal::new(false);
     let hangup_busy = RwSignal::new(false);
     let device_busy = RwSignal::new(false);
+    let fullscreen_supported = StoredValue::new(document_fullscreen_enabled(&document()));
+    let touch_device = StoredValue::new(is_touch_device());
 
     // Reset sub-panels if a different call takes over.
     Effect::new(move |prev_id: Option<Option<String>>| {
@@ -674,13 +785,19 @@ fn ActiveCallOverlayBody() -> impl IntoView {
         cur_id
     });
 
-    // Track browser fullscreen transitions (e.g. Escape key exiting fullscreen).
-    let fs_listener = window_event_listener_untyped("fullscreenchange", move |_| {
+    // Track browser fullscreen transitions (standard + Safari <16.4 prefixed events).
+    let sync_fullscreen = move || {
         let active = overlay_ref
             .try_get_untracked()
             .flatten()
             .is_some_and(|el| overlay_in_fullscreen(&el));
         let _ = is_fullscreen.try_set(active);
+    };
+    let fs_listener = window_event_listener_untyped("fullscreenchange", move |_| {
+        sync_fullscreen();
+    });
+    let webkit_fs_listener = window_event_listener_untyped("webkitfullscreenchange", move |_| {
+        sync_fullscreen();
     });
 
     // Escape closes inline stats or device picker drawers without ending the call.
@@ -699,11 +816,12 @@ fn ActiveCallOverlayBody() -> impl IntoView {
 
     on_cleanup(move || {
         fs_listener.remove();
+        webkit_fs_listener.remove();
         key_listener.remove();
         if let Some(el) = overlay_ref.try_get_untracked().flatten()
             && overlay_in_fullscreen(&el)
         {
-            document().exit_fullscreen();
+            exit_fullscreen_any(&document());
         }
     });
 
@@ -713,25 +831,26 @@ fn ActiveCallOverlayBody() -> impl IntoView {
         };
         let doc = document();
         if overlay_in_fullscreen(&el) {
-            doc.exit_fullscreen();
+            exit_fullscreen_any(&doc);
         } else if is_fullscreen.get_untracked() {
             is_fullscreen.set(false);
-        } else if doc.fullscreen_enabled() {
+        } else if document_fullscreen_enabled(&doc) {
             match request_fullscreen_promise(&el) {
                 Ok(Some(promise)) => {
                     spawn_local(async move {
-                        if JsFuture::from(promise).await.is_err() {
-                            let _ = is_fullscreen.try_set(true);
-                        }
+                        let _ = JsFuture::from(promise).await;
+                        let active = overlay_ref
+                            .try_get_untracked()
+                            .flatten()
+                            .is_some_and(|el| overlay_in_fullscreen(&el));
+                        let _ = is_fullscreen.try_set(active);
                     });
                 }
                 Ok(None) => {
                     is_fullscreen.set(overlay_in_fullscreen(&el));
                 }
-                Err(_) => is_fullscreen.set(true),
+                Err(_) => is_fullscreen.set(false),
             }
-        } else {
-            is_fullscreen.set(true);
         }
     };
 
@@ -739,7 +858,7 @@ fn ActiveCallOverlayBody() -> impl IntoView {
         if let Some(el) = overlay_ref.get_untracked()
             && overlay_in_fullscreen(&el)
         {
-            document().exit_fullscreen();
+            exit_fullscreen_any(&document());
         }
         engine().set_call_minimized(true);
     };
@@ -805,6 +924,25 @@ fn ActiveCallOverlayBody() -> impl IntoView {
         })
     };
     let show_local_video = move || video_enabled() || screen_sharing();
+    let local_video_mirrored = move || {
+        ui.call
+            .with(|c| c.as_ref().is_some_and(|c| c.local_video_mirrored))
+    };
+    let camera_facing = move || {
+        ui.call.with(|c| {
+            c.as_ref()
+                .map(|c| c.camera_facing.clone())
+                .unwrap_or_default()
+        })
+    };
+    let audio_playback_blocked = move || {
+        ui.call
+            .with(|c| c.as_ref().is_some_and(|c| c.audio_playback_blocked))
+    };
+    let can_set_audio_output = Memo::new(move |_| {
+        ui.call
+            .with(|c| c.as_ref().is_some_and(|c| c.can_set_audio_output))
+    });
     let relay_used = move || ui.call.with(|c| c.as_ref().is_some_and(|c| c.relay_used));
     let call_error = move || ui.call.with(|c| c.as_ref().and_then(|c| c.error.clone()));
     // Memoized so 1-second timer/stats updates never remount open `<select>` device dropdowns.
@@ -812,6 +950,27 @@ fn ActiveCallOverlayBody() -> impl IntoView {
         ui.call
             .with(|c| c.as_ref().map(|c| c.devices.clone()).unwrap_or_default())
     });
+    let show_flip_camera = move || {
+        let cam_count = devices_memo.with(|devs| {
+            devs.iter()
+                .filter(|d| d.kind == MediaDeviceKind::VideoInput)
+                .count()
+        });
+        should_show_flip_camera(
+            video_enabled(),
+            screen_sharing(),
+            cam_count,
+            touch_device.get_value(),
+        )
+    };
+    let dismiss_drawers = move |_| {
+        if stats_open.get_untracked() {
+            stats_open.set(false);
+        }
+        if devices_open.get_untracked() {
+            devices_open.set(false);
+        }
+    };
     let sel_mic = Memo::new(move |_| {
         ui.call
             .with(|c| c.as_ref().and_then(|c| c.selected_audio_in.clone()))
@@ -926,184 +1085,70 @@ fn ActiveCallOverlayBody() -> impl IntoView {
                     >
                         {icon(Icon::Minimize)}
                     </button>
-                    <button
-                        type="button"
-                        class="btn icon"
-                        data-testid="call-fullscreen-btn"
-                        aria-label=move || {
-                            if is_fullscreen.get() {
-                                "Exit fullscreen"
-                            } else {
-                                "Enter fullscreen"
+                    <Show when=move || fullscreen_supported.get_value()>
+                        <button
+                            type="button"
+                            class="btn icon"
+                            data-testid="call-fullscreen-btn"
+                            aria-label=move || {
+                                if is_fullscreen.get() {
+                                    "Exit fullscreen"
+                                } else {
+                                    "Enter fullscreen"
+                                }
                             }
-                        }
-                        title=move || {
-                            if is_fullscreen.get() {
-                                "Exit fullscreen"
-                            } else {
-                                "Fullscreen"
+                            title=move || {
+                                if is_fullscreen.get() {
+                                    "Exit fullscreen"
+                                } else {
+                                    "Fullscreen"
+                                }
                             }
-                        }
-                        on:click=toggle_fullscreen
-                    >
-                        {move || {
-                            icon(if is_fullscreen.get() {
-                                Icon::LeaveFullScreen
-                            } else {
-                                Icon::FullScreen
-                            })
-                        }}
-                    </button>
+                            on:click=toggle_fullscreen
+                        >
+                            {move || {
+                                icon(if is_fullscreen.get() {
+                                    Icon::LeaveFullScreen
+                                } else {
+                                    Icon::FullScreen
+                                })
+                            }}
+                        </button>
+                    </Show>
                 </div>
             </header>
 
-            <Show when=move || stats_open.get()>
-                <div
-                    class="call-stats-drawer"
-                    role="region"
-                    aria-label="Call encryption verification and live stats"
-                    data-testid="call-stats-panel"
-                >
-                    <div class="call-panel-head">
-                        <div class="call-panel-title">
-                            {icon(Icon::ShieldCheck)}
-                            <strong>"Pure-PQC Call Verification & Telemetry"</strong>
-                        </div>
+            <div class="call-stage" on:click=dismiss_drawers>
+                <div class="call-stage-banners">
+                    {move || {
+                        call_error().map(|err| {
+                            view! {
+                                <div
+                                    class="call-error-banner"
+                                    role="alert"
+                                    on:click=move |ev: ev::MouseEvent| ev.stop_propagation()
+                                >
+                                    {err}
+                                </div>
+                            }
+                        })
+                    }}
+                    <Show when=audio_playback_blocked>
                         <button
                             type="button"
-                            class="btn icon small quiet"
-                            aria-label="Close verification panel"
-                            on:click=move |_| stats_open.set(false)
+                            class="call-resume-audio-banner"
+                            data-testid="call-resume-audio-btn"
+                            aria-label="Tap to unmute call audio"
+                            on:click=move |ev: ev::MouseEvent| {
+                                ev.stop_propagation();
+                                engine().resume_call_media();
+                            }
                         >
-                            {icon(Icon::Close)}
+                            {icon(Icon::Resume)}
+                            <span>"Audio paused — tap to unmute"</span>
                         </button>
-                    </div>
-                    <div class="call-stats-sas-block">
-                        <div class="call-stats-sas-row">
-                            <span class="call-stats-label">"Per-call SAS"</span>
-                            <span class="call-stats-sas-value" data-testid="call-stats-sas">
-                                {move || {
-                                    sas_digits()
-                                        .unwrap_or_else(|| "Deriving ML-KEM-1024 keys…".to_string())
-                                }}
-                            </span>
-                        </div>
-                        <p class="call-stats-hint">
-                            "Compare these 10 digits aloud with your peer. Matching codes verify \
-                             this call's ML-KEM-1024 frame keys with zero classical fallback."
-                        </p>
-                        <div class="call-stats-actions">
-                            <button
-                                type="button"
-                                class="btn small"
-                                data-testid="call-safety-number-btn"
-                                on:click=move |_| {
-                                    if let Some(peer) = ui.call.with_untracked(|c| c.as_ref().map(|c| c.peer)) {
-                                        ui.dialog.set(Some(Dialog::Contact(peer)));
-                                    }
-                                }
-                            >
-                                "View Safety Number"
-                            </button>
-                            <button
-                                type="button"
-                                class="btn small primary"
-                                data-testid="call-rekey-btn"
-                                disabled=move || rekey_busy.get() || phase() != CallPhase::Connected
-                                on:click=move |_| {
-                                    act_while(rekey_busy, async move {
-                                        let next_epoch = engine().rekey_call_now().await?;
-                                        ui.notify(format!(
-                                            "Rotated ML-KEM-1024 call keys to epoch #{next_epoch}."
-                                        ));
-                                        Ok(())
-                                    });
-                                }
-                            >
-                                {move || {
-                                    if rekey_busy.get() {
-                                        "Rekeying…"
-                                    } else {
-                                        "Rekey now"
-                                    }
-                                }}
-                            </button>
-                        </div>
-                    </div>
-                    <dl class="call-stats-grid">
-                        <dt>"PQC Key Epoch"</dt>
-                        <dd data-testid="call-epoch">{move || format!("Epoch #{}", epoch())}</dd>
-
-                        <dt>"ICE Path"</dt>
-                        <dd class="call-stats-ice">
-                            <span data-testid="call-ice-type">
-                                {move || {
-                                    ui.call.with(|c| {
-                                        candidate_pair_label(
-                                            c.as_ref()
-                                                .map(|c| c.candidate_pair_type.as_str())
-                                                .unwrap_or_default(),
-                                        )
-                                    })
-                                }}
-                            </span>
-                            <Show when=relay_used>
-                                <span class="sec-badge pq">"Relay"</span>
-                            </Show>
-                        </dd>
-
-                        <dt>"Round-trip time"</dt>
-                        <dd data-testid="call-rtt">
-                            {move || {
-                                ui.call.with(|c| {
-                                    c.as_ref()
-                                        .and_then(|c| c.rtt_ms)
-                                        .map(|ms| format!("{ms} ms"))
-                                        .unwrap_or_else(|| "—".to_string())
-                                })
-                            }}
-                        </dd>
-
-                        <dt>"Frames encrypted"</dt>
-                        <dd data-testid="call-stat-encrypted">
-                            {move || {
-                                ui.call.with(|c| {
-                                    c.as_ref().map_or(0, |c| c.e2ee_encrypted_frames)
-                                })
-                            }}
-                        </dd>
-
-                        <dt>"Frames decrypted"</dt>
-                        <dd data-testid="call-stat-decrypted">
-                            {move || {
-                                ui.call.with(|c| {
-                                    c.as_ref().map_or(0, |c| c.e2ee_decrypted_frames)
-                                })
-                            }}
-                        </dd>
-
-                        <dt>"Frames dropped"</dt>
-                        <dd data-testid="call-stat-dropped">
-                            {move || {
-                                ui.call.with(|c| {
-                                    c.as_ref().map_or(0, |c| c.e2ee_dropped_frames)
-                                })
-                            }}
-                        </dd>
-                    </dl>
+                    </Show>
                 </div>
-            </Show>
-
-            <div class="call-stage">
-                {move || {
-                    call_error().map(|err| {
-                        view! {
-                            <div class="call-error-banner" role="alert">
-                                {err}
-                            </div>
-                        }
-                    })
-                }}
 
                 <video
                     id="call-remote-video"
@@ -1112,6 +1157,7 @@ fn ActiveCallOverlayBody() -> impl IntoView {
                     hidden=move || !show_remote_video()
                     autoplay
                     playsinline
+                    webkit-playsinline=""
                     muted
                     data-testid="call-remote-video"
                 ></video>
@@ -1161,9 +1207,12 @@ fn ActiveCallOverlayBody() -> impl IntoView {
                     <video
                         id="call-local-video"
                         class="call-local-video"
-                        class:mirrored=move || !screen_sharing()
+                        class:mirrored=move || {
+                            should_mirror_local_video(screen_sharing(), local_video_mirrored())
+                        }
                         autoplay
                         playsinline
+                        webkit-playsinline=""
                         muted
                         data-testid="call-local-video"
                     ></video>
@@ -1190,12 +1239,151 @@ fn ActiveCallOverlayBody() -> impl IntoView {
                     </div>
                 </Show>
 
+                <Show when=move || stats_open.get()>
+                    <div
+                        class="call-stats-drawer"
+                        role="region"
+                        aria-label="Call encryption verification and live stats"
+                        data-testid="call-stats-panel"
+                        on:click=move |ev: ev::MouseEvent| ev.stop_propagation()
+                    >
+                        <div class="call-panel-head">
+                            <div class="call-panel-title">
+                                {icon(Icon::ShieldCheck)}
+                                <strong>"Pure-PQC Call Verification & Telemetry"</strong>
+                            </div>
+                            <button
+                                type="button"
+                                class="btn icon small quiet"
+                                aria-label="Close verification panel"
+                                on:click=move |_| stats_open.set(false)
+                            >
+                                {icon(Icon::Close)}
+                            </button>
+                        </div>
+                        <div class="call-stats-sas-block">
+                            <div class="call-stats-sas-row">
+                                <span class="call-stats-label">"Per-call SAS"</span>
+                                <span class="call-stats-sas-value" data-testid="call-stats-sas">
+                                    {move || {
+                                        sas_digits()
+                                            .unwrap_or_else(|| "Deriving ML-KEM-1024 keys…".to_string())
+                                    }}
+                                </span>
+                            </div>
+                            <p class="call-stats-hint">
+                                "Compare these 10 digits aloud with your peer. Matching codes verify \
+                                 this call's ML-KEM-1024 frame keys with zero classical fallback."
+                            </p>
+                            <div class="call-stats-actions">
+                                <button
+                                    type="button"
+                                    class="btn small"
+                                    data-testid="call-safety-number-btn"
+                                    on:click=move |_| {
+                                        if let Some(peer) = ui.call.with_untracked(|c| c.as_ref().map(|c| c.peer)) {
+                                            ui.dialog.set(Some(Dialog::Contact(peer)));
+                                        }
+                                    }
+                                >
+                                    "View Safety Number"
+                                </button>
+                                <button
+                                    type="button"
+                                    class="btn small primary"
+                                    data-testid="call-rekey-btn"
+                                    disabled=move || rekey_busy.get() || phase() != CallPhase::Connected
+                                    on:click=move |_| {
+                                        act_while(rekey_busy, async move {
+                                            let next_epoch = engine().rekey_call_now().await?;
+                                            ui.notify(format!(
+                                                "Rotated ML-KEM-1024 call keys to epoch #{next_epoch}."
+                                            ));
+                                            Ok(())
+                                        });
+                                    }
+                                >
+                                    {move || {
+                                        if rekey_busy.get() {
+                                            "Rekeying…"
+                                        } else {
+                                            "Rekey now"
+                                        }
+                                    }}
+                                </button>
+                            </div>
+                        </div>
+                        <dl class="call-stats-grid">
+                            <dt>"PQC Key Epoch"</dt>
+                            <dd data-testid="call-epoch">{move || format!("Epoch #{}", epoch())}</dd>
+
+                            <dt>"ICE Path"</dt>
+                            <dd class="call-stats-ice">
+                                <span data-testid="call-ice-type">
+                                    {move || {
+                                        ui.call.with(|c| {
+                                            candidate_pair_label(
+                                                c.as_ref()
+                                                    .map(|c| c.candidate_pair_type.as_str())
+                                                    .unwrap_or_default(),
+                                            )
+                                        })
+                                    }}
+                                </span>
+                                <Show when=relay_used>
+                                    <span class="sec-badge pq">"Relay"</span>
+                                </Show>
+                            </dd>
+
+                            <dt>"Round-trip time"</dt>
+                            <dd data-testid="call-rtt">
+                                {move || {
+                                    ui.call.with(|c| {
+                                        c.as_ref()
+                                            .and_then(|c| c.rtt_ms)
+                                            .map(|ms| format!("{ms} ms"))
+                                            .unwrap_or_else(|| "—".to_string())
+                                    })
+                                }}
+                            </dd>
+
+                            <dt>"Frames encrypted"</dt>
+                            <dd data-testid="call-stat-encrypted">
+                                {move || {
+                                    ui.call.with(|c| {
+                                        c.as_ref().map_or(0, |c| c.e2ee_encrypted_frames)
+                                    })
+                                }}
+                            </dd>
+
+                            <dt>"Frames decrypted"</dt>
+                            <dd data-testid="call-stat-decrypted">
+                                {move || {
+                                    ui.call.with(|c| {
+                                        c.as_ref().map_or(0, |c| c.e2ee_decrypted_frames)
+                                    })
+                                }}
+                            </dd>
+
+                            <dt>"Frames dropped"</dt>
+                            <dd data-testid="call-stat-dropped">
+                                {move || {
+                                    ui.call.with(|c| {
+                                        c.as_ref().map_or(0, |c| c.e2ee_dropped_frames)
+                                    })
+                                }}
+                            </dd>
+                        </dl>
+                    </div>
+                </Show>
+
                 <Show when=move || devices_open.get()>
                     <div
                         class="call-devices-panel"
                         role="region"
                         aria-label="Audio and video devices"
                         data-testid="call-devices-panel"
+                        on:click=move |ev: ev::MouseEvent| ev.stop_propagation()
                     >
                         <div class="call-panel-head">
                             <div class="call-panel-title">
@@ -1213,10 +1401,14 @@ fn ActiveCallOverlayBody() -> impl IntoView {
                         </div>
                         {move || {
                             let all_devices = devices_memo.get();
+                            let can_pick_speaker = can_set_audio_output.get();
                             let mics = devices_of_kind(&all_devices, MediaDeviceKind::AudioInput);
                             let cams = devices_of_kind(&all_devices, MediaDeviceKind::VideoInput);
-                            let speakers =
-                                devices_of_kind(&all_devices, MediaDeviceKind::AudioOutput);
+                            let speakers = if can_pick_speaker {
+                                devices_of_kind(&all_devices, MediaDeviceKind::AudioOutput)
+                            } else {
+                                Vec::new()
+                            };
 
                             if mics.is_empty() && cams.is_empty() && speakers.is_empty() {
                                 return view! {
@@ -1290,7 +1482,7 @@ fn ActiveCallOverlayBody() -> impl IntoView {
                                                 <span>"Camera"</span>
                                                 <select
                                                     data-testid="call-select-cam"
-                                                    disabled=move || device_busy.get()
+                                                    disabled=move || device_busy.get() || flip_busy.get()
                                                     prop:value=move || {
                                                         resolved_device_selection(
                                                             &cams_for_val,
@@ -1335,7 +1527,7 @@ fn ActiveCallOverlayBody() -> impl IntoView {
                                             </label>
                                         }
                                     })}
-                                    {(!speakers.is_empty()).then(|| {
+                                    {should_show_speaker_picker(can_pick_speaker, speakers.len()).then(|| {
                                         let spk_for_val = speakers.clone();
                                         let spk_for_err = speakers.clone();
                                         view! {
@@ -1447,7 +1639,7 @@ fn ActiveCallOverlayBody() -> impl IntoView {
                                 "Turn camera on"
                             }
                         }
-                        disabled=move || video_busy.get()
+                        disabled=move || video_busy.get() || flip_busy.get()
                         on:click=move |_| {
                             act_while(video_busy, async move {
                                 engine().toggle_call_video().await.map(|_| ())
@@ -1456,6 +1648,28 @@ fn ActiveCallOverlayBody() -> impl IntoView {
                     >
                         {move || icon(if video_enabled() { Icon::Video } else { Icon::VideoOff })}
                     </button>
+
+                    <Show when=show_flip_camera>
+                        <button
+                            type="button"
+                            class="btn icon call-ctrl"
+                            data-testid="call-flip-camera-btn"
+                            aria-label=move || {
+                                flip_camera_label(&camera_facing(), local_video_mirrored())
+                            }
+                            title=move || {
+                                flip_camera_label(&camera_facing(), local_video_mirrored())
+                            }
+                            disabled=move || flip_busy.get() || video_busy.get()
+                            on:click=move |_| {
+                                act_while(flip_busy, async move {
+                                    engine().flip_call_camera().await.map(|_| ())
+                                });
+                            }
+                        >
+                            {icon(Icon::SwitchCamera)}
+                        </button>
+                    </Show>
 
                     <Show when=screen_share_supported>
                         <button
