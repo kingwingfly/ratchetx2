@@ -272,7 +272,7 @@ function parseRange(header) {
   return { invalid: true };
 }
 
-function createChunkedStream(page, token, firstBytes, initialOffset, endExclusive, rangeEnd, signal) {
+function createChunkedStream(page, token, firstBytes, initialOffset, endExclusive, signal) {
   let offset = initialOffset;
   let first = firstBytes;
   const streamAbort = new AbortController();
@@ -301,11 +301,9 @@ function createChunkedStream(page, token, firstBytes, initialOffset, endExclusiv
         }
         return;
       }
-      const nextMsg =
-        rangeEnd !== undefined
-          ? { media: token, start: offset, end: rangeEnd }
-          : { media: token, start: offset };
-      const next = await fetchRange(page, nextMsg, streamAbort.signal);
+      // Omit `end` so each pull transfers at most one 2 MiB chunk rather than triggering
+      // multi-chunk contiguous assembly in WASM RAM; `endExclusive` clamps the tail below.
+      const next = await fetchRange(page, { media: token, start: offset }, streamAbort.signal);
       if (next.aborted || streamAbort.signal.aborted) {
         cleanupAbort();
         controller.error(new DOMException('Aborted', 'AbortError'));
@@ -411,7 +409,6 @@ async function serve(request, clientId, token) {
       new Uint8Array(bytes),
       start + bytes.byteLength,
       endExclusive,
-      explicitTargetEnd,
       request.signal,
     );
     return new Response(body, { status: 206, headers: rangeHeaders });
@@ -445,7 +442,6 @@ async function serve(request, clientId, token) {
     new Uint8Array(bytes),
     bytes.byteLength,
     size,
-    undefined,
     request.signal,
   );
   return new Response(body, { status: 200, headers });

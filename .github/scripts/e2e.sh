@@ -177,6 +177,7 @@ verify_web_bundle() {
     # Assert `<meta name="e2ee-worker-manifest">` contains all 12 expected worker keys
     # pointing to existing hashed `/assets/*_loader.js` or `/assets/call-crypto-worker-*.js` files.
     node - "$dist_dir" <<'EOF'
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 
@@ -269,19 +270,123 @@ if (!swVerMatch || !swAssetsMatch) {
   process.exit(1);
 }
 const shellAssets = JSON.parse(swAssetsMatch[1]);
+
+function hashSnippetDir(dirPath) {
+  const relFiles = [];
+  (function walk(cur, prefix) {
+    for (const entry of fs.readdirSync(cur, { withFileTypes: true })) {
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+      const full = path.join(cur, entry.name);
+      if (entry.isDirectory()) {
+        walk(full, rel);
+      } else if (entry.isFile()) {
+        relFiles.push(rel);
+      } else {
+        console.error(`e2e.sh: unexpected non-regular entry in snippet dir: ${full}`);
+        process.exit(1);
+      }
+    }
+  })(dirPath, '');
+  relFiles.sort((a, b) => Buffer.compare(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8')));
+  if (relFiles.length === 0) {
+    console.error(`e2e.sh: empty snippet directory: ${dirPath}`);
+    process.exit(1);
+  }
+  const manifest = relFiles
+    .map((rel) => {
+      const fileSha = crypto
+        .createHash('sha256')
+        .update(fs.readFileSync(path.join(dirPath, rel)))
+        .digest('hex');
+      return `${fileSha}  ${rel}\n`;
+    })
+    .join('');
+  return crypto.createHash('sha256').update(manifest, 'utf8').digest('hex').slice(0, 16);
+}
+
 const snippetsRoot = path.join(distDir, 'assets', 'snippets');
 const expectedSnippets = [];
 if (fs.existsSync(snippetsRoot)) {
-  for (const dirName of fs.readdirSync(snippetsRoot)) {
-    if (!/^e2ee_chat_web-[0-9a-f]{8,}$/.test(dirName)) continue;
-    const dirPath = path.join(snippetsRoot, dirName);
-    if (!fs.statSync(dirPath).isDirectory()) continue;
-    for (const fileName of fs.readdirSync(dirPath)) {
-      if (fileName.endsWith('.js')) {
-        expectedSnippets.push(`/assets/snippets/${dirName}/${fileName}`);
-      }
+  for (const entry of fs.readdirSync(snippetsRoot, { withFileTypes: true })) {
+    const dirPath = path.join(snippetsRoot, entry.name);
+    if (!entry.isDirectory()) {
+      console.error(`e2e.sh: unexpected non-directory entry under /assets/snippets/: ${entry.name}`);
+      process.exit(1);
+    }
+    const dirMatch = entry.name.match(/^(.+)-([0-9a-f]{16})$/);
+    if (!dirMatch) {
+      console.error(`e2e.sh: snippet directory missing 16-hex content hash: ${entry.name}`);
+      process.exit(1);
+    }
+    const expectedHash = hashSnippetDir(dirPath);
+    if (dirMatch[2] !== expectedHash) {
+      console.error(
+        `e2e.sh: snippet directory content hash mismatch for ${entry.name} (expected ${expectedHash})`,
+      );
+      process.exit(1);
+    }
+    if (entry.name.startsWith('e2ee_chat_web-')) {
+      (function collectJs(cur, prefix) {
+        for (const sub of fs.readdirSync(cur, { withFileTypes: true })) {
+          const rel = prefix ? `${prefix}/${sub.name}` : sub.name;
+          const full = path.join(cur, sub.name);
+          if (sub.isDirectory()) {
+            collectJs(full, rel);
+          } else if (sub.isFile() && sub.name.endsWith('.js')) {
+            expectedSnippets.push(`/assets/snippets/${entry.name}/${rel}`);
+          }
+        }
+      })(dirPath, '');
     }
   }
+}
+
+const mainJsFiles = fs
+  .readdirSync(path.join(distDir, 'assets'))
+  .filter((name) => /^e2ee_chat_web-[0-9a-f]{8,}\.js$/.test(name));
+if (mainJsFiles.length !== 1) {
+  console.error(`e2e.sh: expected 1 hashed e2ee_chat_web-*.js, found ${mainJsFiles.length}`);
+  process.exit(1);
+}
+const mainJsUrl = `/assets/${mainJsFiles[0]}`;
+const mainJsRaw = fs.readFileSync(path.join(distDir, 'assets', mainJsFiles[0]));
+const mainJsSrc = mainJsRaw.toString('utf8');
+if (expectedSnippets.length > 0) {
+  const expectedMainJsHash = crypto.createHash('sha256').update(mainJsRaw).digest('hex').slice(0, 16);
+  if (mainJsFiles[0] !== `e2ee_chat_web-${expectedMainJsHash}.js`) {
+    console.error(
+      `e2e.sh: main JS bundle hash mismatch: ${mainJsFiles[0]} (expected e2ee_chat_web-${expectedMainJsHash}.js)`,
+    );
+    process.exit(1);
+  }
+}
+for (const m of mainJsSrc.matchAll(/\.\/snippets\/([^"'\s;)]+)/g)) {
+  const snippetPath = path.join(distDir, 'assets', 'snippets', m[1]);
+  if (!fs.existsSync(snippetPath)) {
+    console.error(`e2e.sh: main JS references missing snippet file: ${m[0]}`);
+    process.exit(1);
+  }
+}
+const preloadMatch = html.match(/<link\s+rel="modulepreload"\s+href="([^"]+)"/);
+if (!preloadMatch || preloadMatch[1] !== mainJsUrl) {
+  console.error(
+    `e2e.sh: index.html modulepreload (${String(preloadMatch?.[1])}) does not match ${mainJsUrl}`,
+  );
+  process.exit(1);
+}
+const initScriptMatch = html.match(/<script\s+type="module"\s+src="(\/assets\/init-[0-9a-f]{8,}\.js)"/);
+if (!initScriptMatch) {
+  console.error('e2e.sh: missing hashed init-*.js <script> tag in dist/index.html');
+  process.exit(1);
+}
+const initJsSrc = fs.readFileSync(path.join(distDir, initScriptMatch[1].slice(1)), 'utf8');
+if (!initJsSrc.includes(`"${mainJsUrl}"`) && !initJsSrc.includes(`'${mainJsUrl}'`)) {
+  console.error(`e2e.sh: ${initScriptMatch[1]} does not import ${mainJsUrl}`);
+  process.exit(1);
+}
+if (!shellAssets.includes(mainJsUrl)) {
+  console.error(`e2e.sh: APP_SHELL_ASSETS missing main JS bundle ${mainJsUrl}`);
+  process.exit(1);
 }
 const expectedShellCount = 16 + expectedSnippets.length;
 if (!Array.isArray(shellAssets) || shellAssets.length !== expectedShellCount) {

@@ -45,6 +45,7 @@ const STREAM_VIDEO = 2;
 const MAX_RECV_EPOCHS = 3;
 const MAX_COUNTER = 0xffffffff;
 const MAX_ANNEXB_PREFIX = 2048;
+const ANNEXB_VCL_SLICE_HEADER_BYTES = 2;
 const MAX_ANNEXB_SEI_NAL_BYTES = 256;
 const MAX_ANNEXB_SEI_TOTAL_BYTES = 512;
 const KEYFRAME_REQUEST_THROTTLE_MS = 1000;
@@ -61,7 +62,7 @@ let highestEpoch = -1;
 let setKeysQueue = Promise.resolve();
 
 /**
- * Active outbound encryption state for the latest installed epoch.
+ * Active outbound encryption state for the current send epoch.
  * @type {null | {
  *   epoch: number,
  *   key: CryptoKey,
@@ -70,6 +71,19 @@ let setKeysQueue = Promise.resolve();
  * }}
  */
 let sendState = null;
+
+/**
+ * Deferred outbound encryption state staged via `setKeys({ deferSendActivation: true })` so a
+ * Responder can keep sending on the previous epoch until the first authenticated inbound frame of
+ * the new epoch arrives (or until explicitly activated via `{ type: "activateSendEpoch", epoch }`).
+ * @type {null | {
+ *   epoch: number,
+ *   key: CryptoKey,
+ *   baseIv: Uint8Array,
+ *   counters: Record<number, number>,
+ * }}
+ */
+let stagedSendState = null;
 
 /**
  * Retained inbound decryption epochs (current + previous 2 epochs).
@@ -341,13 +355,80 @@ function findAnnexBStartCode(bytes, from, limit = bytes.byteLength) {
 }
 
 /**
+ * Canonicalize every 3-byte Annex-B start code (`00 00 01`) inside `prefix` into a 4-byte start
+ * code (`00 00 00 01`) without altering existing 4-byte start codes (`00 00 00 01`), so RFC 6184
+ * `VideoRtpDepacketizerH264`'s unconditional 4-byte reconstruction matches `prefix` and
+ * `prefixLen` byte-for-byte on receive.
+ *
+ * Returns `null` if the canonicalized prefix would exceed `maxLen`.
+ */
+function canonicalizeAnnexBPrefix(prefix, maxLen = MAX_ANNEXB_PREFIX) {
+  const n = prefix.byteLength;
+  let extra = 0;
+  for (let i = 0; i < n; ) {
+    if (
+      i + 3 < n &&
+      prefix[i] === 0 &&
+      prefix[i + 1] === 0 &&
+      prefix[i + 2] === 0 &&
+      prefix[i + 3] === 1
+    ) {
+      i += 4;
+    } else if (i + 2 < n && prefix[i] === 0 && prefix[i + 1] === 0 && prefix[i + 2] === 1) {
+      extra += 1;
+      i += 3;
+    } else {
+      i += 1;
+    }
+  }
+  const canonicalLen = n + extra;
+  if (canonicalLen > maxLen) {
+    return null;
+  }
+  if (extra === 0) {
+    return prefix;
+  }
+  const out = new Uint8Array(canonicalLen);
+  let w = 0;
+  for (let i = 0; i < n; ) {
+    if (
+      i + 3 < n &&
+      prefix[i] === 0 &&
+      prefix[i + 1] === 0 &&
+      prefix[i + 2] === 0 &&
+      prefix[i + 3] === 1
+    ) {
+      out[w] = 0;
+      out[w + 1] = 0;
+      out[w + 2] = 0;
+      out[w + 3] = 1;
+      w += 4;
+      i += 4;
+    } else if (i + 2 < n && prefix[i] === 0 && prefix[i + 1] === 0 && prefix[i + 2] === 1) {
+      out[w] = 0;
+      out[w + 1] = 0;
+      out[w + 2] = 0;
+      out[w + 3] = 1;
+      w += 4;
+      i += 3;
+    } else {
+      out[w] = prefix[i];
+      w += 1;
+      i += 1;
+    }
+  }
+  return out;
+}
+
+/**
  * Compute unencrypted prefix length for an H.264 Annex-B video frame.
  * Passes leading non-VCL parameter/delimiter NAL units (SPS=7, PPS=8, AUD=9), plus bounded small
  * SEI (6) NAL units (each <= 256 B, total <= 512 B) when immediately followed by a VCL slice NAL
- * (1..5) — e.g. Apple VideoToolbox `SPS(7) -> PPS(8) -> SEI(6) -> IDR(5)` — plus the start code
- * and 1-byte NAL header of the following VCL slice NAL into AAD, bounded strictly by
- * `MAX_ANNEXB_PREFIX`, while keeping large/unbounded/standalone SEI and all slice payloads
- * encrypted.
+ * (1..5) — e.g. Apple VideoToolbox `SPS(7) -> PPS(8) -> SEI(6) -> IDR(5)` — plus the start code,
+ * 1-byte NAL header, and up to 2 VCL slice-header bytes (`first_mb_in_slice`/`slice_type`/
+ * `pic_parameter_set_id`) of the following VCL slice NAL into AAD, bounded strictly so the
+ * 4-byte-start-code-canonicalized prefix fits within `MAX_ANNEXB_PREFIX`, while keeping
+ * large/unbounded/standalone SEI and all slice payloads encrypted.
  */
 function computeAnnexBPrefixLen(bytes) {
   const n = bytes.byteLength;
@@ -358,7 +439,9 @@ function computeAnnexBPrefixLen(bytes) {
 
   let offset = 0;
   let startLen = firstStartLen;
-  const fallback = Math.min(firstStartLen + 1, n, MAX_ANNEXB_PREFIX, 0x3fff);
+  let canonicalExtra = firstStartLen === 3 ? 1 : 0;
+  const maxCanonical = Math.min(MAX_ANNEXB_PREFIX, 0x3fff);
+  const fallback = Math.min(firstStartLen + 1, n, maxCanonical - canonicalExtra);
   let totalSeiBytes = 0;
   let firstSkippedSeiStop = null;
 
@@ -366,7 +449,7 @@ function computeAnnexBPrefixLen(bytes) {
   // oversized prefixes or unbounded SEI metadata unencrypted.
   for (let hops = 0; hops < 16; hops += 1) {
     const nalHeaderPos = offset + startLen;
-    if (nalHeaderPos >= n || nalHeaderPos + 1 > MAX_ANNEXB_PREFIX) {
+    if (nalHeaderPos >= n || nalHeaderPos + 1 + canonicalExtra > maxCanonical) {
       return firstSkippedSeiStop ?? fallback;
     }
     const nalHeader = bytes[nalHeaderPos];
@@ -380,20 +463,23 @@ function computeAnnexBPrefixLen(bytes) {
       if (firstSkippedSeiStop !== null) {
         return firstSkippedSeiStop;
       }
-      const next = findAnnexBStartCode(bytes, nalHeaderPos + 1, MAX_ANNEXB_PREFIX);
+      const next = findAnnexBStartCode(bytes, nalHeaderPos + 1, maxCanonical - canonicalExtra);
       if (!next) {
         // Standalone parameter-set frame or parameter prefix exceeding MAX_ANNEXB_PREFIX.
         return fallback;
       }
       offset = next.pos;
       startLen = next.len;
+      if (startLen === 3) {
+        canonicalExtra += 1;
+      }
       continue;
     }
     // Bounded small SEI (6) immediately preceding a VCL slice NAL (1..5). Large, unbounded, or
     // non-VCL-followed SEI payloads stay encrypted.
     if (nalType === 6) {
-      const seiStop = Math.min(nalHeaderPos + 1, n, MAX_ANNEXB_PREFIX, 0x3fff);
-      const next = findAnnexBStartCode(bytes, nalHeaderPos + 1, MAX_ANNEXB_PREFIX);
+      const seiStop = Math.min(nalHeaderPos + 1, n, maxCanonical - canonicalExtra);
+      const next = findAnnexBStartCode(bytes, nalHeaderPos + 1, maxCanonical - canonicalExtra);
       if (!next) {
         return firstSkippedSeiStop ?? seiStop;
       }
@@ -410,16 +496,29 @@ function computeAnnexBPrefixLen(bytes) {
       totalSeiBytes += seiBytes;
       offset = next.pos;
       startLen = next.len;
+      if (startLen === 3) {
+        canonicalExtra += 1;
+      }
       continue;
     }
-    // VCL slice NAL (1..5): preserve start code + 1-byte NAL header for RTP packetization.
+    // VCL slice NAL (1..5): preserve start code + 1-byte NAL header + up to 2 slice-header bytes
+    // so libwebrtc's receiver SPS/PPS tracker can parse the slice header without dropping IDRs.
     if (nalType >= 1 && nalType <= 5) {
-      return Math.min(nalHeaderPos + 1, n, MAX_ANNEXB_PREFIX, 0x3fff);
+      let vclEnd = Math.min(
+        nalHeaderPos + 1 + ANNEXB_VCL_SLICE_HEADER_BYTES,
+        n,
+        maxCanonical - canonicalExtra,
+      );
+      const next = findAnnexBStartCode(bytes, nalHeaderPos + 1, Math.min(n, vclEnd + 3));
+      if (next && next.pos < vclEnd) {
+        vclEnd = next.pos;
+      }
+      return vclEnd;
     }
     if (firstSkippedSeiStop !== null) {
       return firstSkippedSeiStop;
     }
-    return Math.min(nalHeaderPos + 1, n, MAX_ANNEXB_PREFIX, 0x3fff);
+    return Math.min(nalHeaderPos + 1, n, maxCanonical - canonicalExtra);
   }
 
   return firstSkippedSeiStop ?? fallback;
@@ -449,12 +548,19 @@ function computePrefixInfo(bytes, frameType, mediaKind, codecMime) {
     return { prefixLen: Math.min(isKey ? 10 : 3, n), isAnnexB: false };
   }
 
+  // HEVC / H.265 uses 2-byte NAL headers and must never be routed into 1-byte H.264 Annex-B
+  // parsing (e.g. HEVC IDR header `0x26` has `0x26 & 0x1f === 6`, which H.264 treats as SEI).
+  if (mime.includes('h265') || mime.includes('hevc')) {
+    return { prefixLen: Math.min(2, n), isAnnexB: false };
+  }
+
   // H.264 / Annex-B start code (`00 00 00 01` or `00 00 01`). When `mime` is omitted, also require
   // a valid H.264 `forbidden_zero_bit === 0` on the leading NAL header before treating the frame as
   // Annex-B (e.g., VP8 keyframes starting with `00 00 01 9d 01 2a` have MSB = 1 at byte 3).
   const annexBStartLen = leadingAnnexBStartLen(bytes);
   if (annexBStartLen > 0) {
-    if (mime !== '' || (annexBStartLen < n && (bytes[annexBStartLen] & 0x80) === 0)) {
+    const isExplicitH264 = mime.includes('h264') || mime.includes('avc');
+    if (isExplicitH264 || (mime === '' && annexBStartLen < n && (bytes[annexBStartLen] & 0x80) === 0)) {
       return { prefixLen: computeAnnexBPrefixLen(bytes), isAnnexB: true };
     }
   }
@@ -645,12 +751,42 @@ async function encryptFrame(frame, mediaKind, controller, pipeCodecMime = '') {
 
   const input = new Uint8Array(frame.data);
   const codecMime = resolveCodecMime(frame, 'encrypt', mediaKind, pipeCodecMime);
-  const { prefixLen, isAnnexB } = computePrefixInfo(input, frame.type, mediaKind, codecMime);
-  const prefix = input.subarray(0, prefixLen);
-  const plaintext = input.subarray(prefixLen);
+  const { prefixLen: rawPrefixLen, isAnnexB } = computePrefixInfo(
+    input,
+    frame.type,
+    mediaKind,
+    codecMime,
+  );
   const iv = deriveFrameIv(state.baseIv, streamTag, state.epoch, counter);
 
   if (isAnnexB) {
+    let rawPrefix = input.subarray(0, rawPrefixLen);
+    let plaintext = input.subarray(rawPrefixLen);
+    let prefix = canonicalizeAnnexBPrefix(rawPrefix, MAX_ANNEXB_PREFIX);
+    if (!prefix) {
+      // Defensive fallback if canonicalizing unexpected 3-byte start codes inside a large prefix
+      // would exceed `MAX_ANNEXB_PREFIX`: preserve only the canonicalized leading NAL header
+      // (plus up to 2 VCL slice-header bytes if the leading NAL itself is a VCL slice).
+      const firstStartLen = leadingAnnexBStartLen(input);
+      let fallbackRawLen = Math.min(firstStartLen + 1, input.byteLength);
+      if (firstStartLen > 0 && firstStartLen < input.byteLength) {
+        const firstNalType = input[firstStartLen] & 0x1f;
+        if ((input[firstStartLen] & 0x80) === 0 && firstNalType >= 1 && firstNalType <= 5) {
+          fallbackRawLen = Math.min(
+            firstStartLen + 1 + ANNEXB_VCL_SLICE_HEADER_BYTES,
+            input.byteLength,
+          );
+          const next = findAnnexBStartCode(input, firstStartLen + 1, Math.min(input.byteLength, fallbackRawLen + 3));
+          if (next && next.pos < fallbackRawLen) {
+            fallbackRawLen = next.pos;
+          }
+        }
+      }
+      rawPrefix = input.subarray(0, fallbackRawLen);
+      plaintext = input.subarray(fallbackRawLen);
+      prefix = canonicalizeAnnexBPrefix(rawPrefix, MAX_ANNEXB_PREFIX) ?? rawPrefix;
+    }
+    const prefixLen = prefix.byteLength;
     const header = new Uint8Array(TRAILER_LEN);
     const metaView = new DataView(header.buffer, header.byteOffset, ANNEXB_META_LEN);
     metaView.setUint32(0, state.epoch >>> 0, false);
@@ -690,6 +826,9 @@ async function encryptFrame(frame, mediaKind, controller, pipeCodecMime = '') {
     return;
   }
 
+  const prefixLen = rawPrefixLen;
+  const prefix = input.subarray(0, prefixLen);
+  const plaintext = input.subarray(prefixLen);
   const trailer = new Uint8Array(TRAILER_LEN);
   writeTrailer(trailer, 0, state.epoch, counter, prefixLen, streamTag);
   const aad = buildAad(trailer, prefix);
@@ -842,6 +981,12 @@ async function decryptFrame(frame, mediaKind, controller) {
     }
     replayCommit(replayWin, counter);
 
+    // Promote deferred Responder send state as soon as the first authenticated inbound frame of
+    // the staged epoch is decrypted, avoiding a 1-RTT media gap during mid-call rekeying.
+    if (stagedSendState && epoch >= stagedSendState.epoch) {
+      promoteStagedSendState();
+    }
+
     const plaintext = new Uint8Array(plaintextBuf);
     const output = new Uint8Array(prefixLen + plaintext.byteLength);
     if (prefixLen > 0) {
@@ -915,6 +1060,18 @@ function attachTransformPipe(
         activeVideoReceivers.delete(transformer);
       }
     });
+}
+
+function promoteStagedSendState() {
+  if (!stagedSendState) {
+    return null;
+  }
+  if (sendState) {
+    zeroBytes(sendState.baseIv);
+  }
+  sendState = stagedSendState;
+  stagedSendState = null;
+  return sendState.epoch;
 }
 
 function pruneRecvEpochs() {
@@ -1013,16 +1170,12 @@ async function handleSetKeys(msg, clearGen) {
       return;
     }
 
-    if (sendState) {
-      zeroBytes(sendState.baseIv);
-    }
     const installedSendIv = sendIvCopy;
     const installedRecvIv = recvIvCopy;
     sendIvCopy = null;
     recvIvCopy = null;
 
-    highestEpoch = epoch;
-    sendState = {
+    const nextSendState = {
       epoch,
       key: sendCryptoKey,
       baseIv: installedSendIv,
@@ -1031,6 +1184,24 @@ async function handleSetKeys(msg, clearGen) {
         [STREAM_VIDEO]: 1,
       },
     };
+    const deferSend = Boolean(msg.deferSendActivation);
+
+    highestEpoch = epoch;
+    if (deferSend) {
+      if (stagedSendState) {
+        zeroBytes(stagedSendState.baseIv);
+      }
+      stagedSendState = nextSendState;
+    } else {
+      if (stagedSendState) {
+        zeroBytes(stagedSendState.baseIv);
+        stagedSendState = null;
+      }
+      if (sendState) {
+        zeroBytes(sendState.baseIv);
+      }
+      sendState = nextSendState;
+    }
 
     recvEpochs.set(epoch, {
       epoch,
@@ -1047,6 +1218,9 @@ async function handleSetKeys(msg, clearGen) {
       type: 'keysInstalled',
       requestId: msg.requestId ?? null,
       epoch,
+      sendActivated: !deferSend,
+      activeSendEpoch: sendState ? sendState.epoch : null,
+      stagedSendEpoch: stagedSendState ? stagedSendState.epoch : null,
     });
   } catch (err) {
     self.postMessage({
@@ -1073,12 +1247,48 @@ function enqueueSetKeys(msg) {
     });
 }
 
+function handleActivateSendEpoch(msg, clearGen) {
+  let activated = false;
+  if (clearGen === clearGeneration && stagedSendState) {
+    const requestedEpoch = msg.epoch;
+    if (
+      requestedEpoch === undefined ||
+      requestedEpoch === null ||
+      (Number.isInteger(requestedEpoch) && stagedSendState.epoch === requestedEpoch)
+    ) {
+      promoteStagedSendState();
+      activated = true;
+    }
+  }
+  self.postMessage({
+    type: 'sendEpochActivated',
+    requestId: msg.requestId ?? null,
+    epoch: sendState ? sendState.epoch : null,
+    activated,
+    activeSendEpoch: sendState ? sendState.epoch : null,
+    stagedSendEpoch: stagedSendState ? stagedSendState.epoch : null,
+  });
+}
+
+function enqueueActivateSendEpoch(msg) {
+  const clearGen = clearGeneration;
+  setKeysQueue = setKeysQueue
+    .then(() => handleActivateSendEpoch(msg, clearGen))
+    .catch(() => {
+      // Activation errors are not expected; keep queue healthy.
+    });
+}
+
 function handleClearKeys(msg) {
   clearGeneration += 1;
   highestEpoch = -1;
   awaitingVideoKeyframe = true;
   lastKeyFrameRequestAt = 0;
   codecHints.clear();
+  if (stagedSendState) {
+    zeroBytes(stagedSendState.baseIv);
+    stagedSendState = null;
+  }
   if (sendState) {
     zeroBytes(sendState.baseIv);
     sendState = null;
@@ -1117,6 +1327,9 @@ self.onmessage = (event) => {
     case 'setKeys':
       enqueueSetKeys(msg);
       break;
+    case 'activateSendEpoch':
+      enqueueActivateSendEpoch(msg);
+      break;
     case 'clearKeys':
       handleClearKeys(msg);
       break;
@@ -1147,6 +1360,7 @@ self.onmessage = (event) => {
         decrypted: stats.decrypted,
         dropped: stats.dropped,
         activeSendEpoch: sendState ? sendState.epoch : null,
+        stagedSendEpoch: stagedSendState ? stagedSendState.epoch : null,
         recvEpochs: Array.from(recvEpochs.keys()).sort((a, b) => a - b),
       });
       break;

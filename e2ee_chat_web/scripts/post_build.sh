@@ -1,6 +1,8 @@
 #!/bin/sh
 # Trunk post_build hook for content-hashed assets under strict CSP (zero inline scripts):
-# 1. Locates the hashed main JS/WASM/CSS bundle under `$TRUNK_STAGING_DIR/assets/`.
+# 1. Locates the hashed main JS/WASM/CSS bundle under `$TRUNK_STAGING_DIR/assets/`, content-hashes
+#    every `wasm-bindgen` snippet directory under `assets/snippets/*/`, rewrites `./snippets/...`
+#    imports inside the main JS bundle, and re-hashes/renames the main JS bundle.
 # 2. Rewrites `init.js` with the hashed main JS/WASM URLs BEFORE hashing `init.js` ->
 #    `assets/init-<sha256>.js` and removes unhashed `init.js`.
 # 3. Auto-discovers every `*_loader.js` worker (preview workers, `vault_kdf`, `slh_signer`),
@@ -25,14 +27,18 @@ fail() {
     exit 1
 }
 
-hash_file() {
+hash_file_full() {
     if command -v sha256sum >/dev/null 2>&1; then
-        sha256sum "$1" | awk '{print substr($1, 1, 16)}'
+        sha256sum "$1" | awk '{print $1}'
     elif command -v shasum >/dev/null 2>&1; then
-        shasum -a 256 "$1" | awk '{print substr($1, 1, 16)}'
+        shasum -a 256 "$1" | awk '{print $1}'
     else
         fail "neither sha256sum nor shasum is available"
     fi
+}
+
+hash_file() {
+    hash_file_full "$1" | awk '{print substr($1, 1, 16)}'
 }
 
 is_hex_hash() {
@@ -45,6 +51,33 @@ is_hex_hash() {
             ;;
         *) return 1 ;;
     esac
+}
+
+is_hex16() {
+    [ "${#1}" -eq 16 ] && is_hex_hash "$1"
+}
+
+# Compute a deterministic 16-hex SHA-256 content hash over all files in a snippet directory
+# (sorted relative paths + full SHA-256 of each file's contents).
+hash_snippet_dir() {
+    _hsd_dir="$1"
+    _hsd_bad="$(find "$_hsd_dir" ! -type d ! -type f -print)"
+    [ -z "$_hsd_bad" ] || fail "unexpected non-regular entry in snippet directory $_hsd_dir: $_hsd_bad"
+    (
+        cd "$_hsd_dir"
+        find . -type f | sed 's|^\./||' | LC_ALL=C sort
+    ) > "$TMP_SNIPPET_FILES"
+    : > "$TMP_SNIPPET_MANIFEST"
+    _hsd_count=0
+    while IFS= read -r _hsd_rel; do
+        [ -n "$_hsd_rel" ] || continue
+        _hsd_sha="$(hash_file_full "$_hsd_dir/$_hsd_rel")"
+        [ -n "$_hsd_sha" ] || fail "failed to compute SHA-256 hash of $_hsd_dir/$_hsd_rel"
+        printf '%s  %s\n' "$_hsd_sha" "$_hsd_rel" >> "$TMP_SNIPPET_MANIFEST"
+        _hsd_count=$((_hsd_count + 1))
+    done < "$TMP_SNIPPET_FILES"
+    [ "$_hsd_count" -ge 1 ] || fail "empty snippet directory under immutable /assets/snippets/: $_hsd_dir"
+    hash_file "$TMP_SNIPPET_MANIFEST"
 }
 
 STAGE="${TRUNK_STAGING_DIR:-}"
@@ -126,14 +159,107 @@ MAIN_JS_URL="${PUBLIC_URL}assets/${MAIN_JS}"
 MAIN_WASM_URL="${PUBLIC_URL}assets/${MAIN_WASM}"
 MAIN_CSS_URL="${PUBLIC_URL}assets/${MAIN_CSS}"
 
-# 2. Rewrite `init.js` with hashed main JS & WASM URLs BEFORE hashing `init.js`.
 TMP_INIT="$STAGE/.init.rewritten.tmp"
 TMP_INDEX="$STAGE/.index.rewritten.tmp"
 TMP_LOADER="$STAGE/.loader.rewritten.tmp"
 TMP_MANIFEST="$STAGE/.manifest.rewritten.tmp"
 TMP_SW="$STAGE/.media-worker.rewritten.tmp"
 TMP_SHELL_HASH="$STAGE/.shell-version.tmp"
-trap 'rm -f "$TMP_INIT" "$TMP_INDEX" "$TMP_LOADER" "$TMP_MANIFEST" "$TMP_SW" "$TMP_SHELL_HASH"' EXIT
+TMP_MAIN_JS="$STAGE/.main-js.rewritten.tmp"
+TMP_SNIPPET_FILES="$STAGE/.snippet-files.tmp"
+TMP_SNIPPET_MANIFEST="$STAGE/.snippet-manifest.tmp"
+trap 'rm -f "$TMP_INIT" "$TMP_INDEX" "$TMP_LOADER" "$TMP_MANIFEST" "$TMP_SW" "$TMP_SHELL_HASH" "$TMP_MAIN_JS" "$TMP_SNIPPET_FILES" "$TMP_SNIPPET_MANIFEST"' EXIT
+
+# 1b. Content-hash every `wasm-bindgen` snippet directory under `$ASSETS/snippets/*/` so
+#     edits to `inline_js` always produce a new immutable URL, rewrite `./snippets/<old-dir>/`
+#     specifiers inside the main JS bundle, and re-hash/rename the main JS bundle BEFORE
+#     `init.js`, `index.html`, and `media-worker.js` are stamped.
+OLD_MAIN_JS="$MAIN_JS"
+OLD_SNIPPET_DIRS=""
+OLD_SNIPPET_HASHES=""
+SNIPPET_DIR_COUNT=0
+
+if [ -d "$ASSETS/snippets" ]; then
+    for snippet_dir in "$ASSETS/snippets"/*; do
+        [ -e "$snippet_dir" ] || continue
+        [ -d "$snippet_dir" ] || fail "unexpected non-directory entry under immutable /assets/snippets/: $(basename "$snippet_dir")"
+        SNIPPET_DIR_COUNT=$((SNIPPET_DIR_COUNT + 1))
+        old_dir="$(basename "$snippet_dir")"
+        case "$old_dir" in
+            *-*)
+                old_hash="${old_dir##*-}"
+                crate_prefix="${old_dir%-*}"
+                ;;
+            *)
+                fail "unhashed snippet directory under immutable /assets/snippets/: $old_dir"
+                ;;
+        esac
+        [ -n "$crate_prefix" ] || fail "missing crate prefix in snippet directory: $old_dir"
+        is_hex_hash "$old_hash" || fail "unhashed snippet directory under immutable /assets/snippets/: $old_dir"
+
+        content_hash="$(hash_snippet_dir "$snippet_dir")"
+        is_hex16 "$content_hash" || fail "failed to compute 16-hex content hash for snippet directory: $old_dir"
+        new_dir="${crate_prefix}-${content_hash}"
+
+        if [ "$old_dir" != "$new_dir" ]; then
+            [ ! -e "$ASSETS/snippets/$new_dir" ] || fail "snippet directory hash collision: $ASSETS/snippets/$new_dir already exists"
+            mv "$ASSETS/snippets/$old_dir" "$ASSETS/snippets/$new_dir"
+            awk -v needle="./snippets/${old_dir}/" -v repl="./snippets/${new_dir}/" '
+            BEGIN { hits = 0; nlen = length(needle) }
+            {
+                line = $0
+                out = ""
+                while ((pos = index(line, needle)) > 0) {
+                    out = out substr(line, 1, pos - 1) repl
+                    line = substr(line, pos + nlen)
+                    hits++
+                }
+                print out line
+            }
+            END {
+                if (hits < 1) {
+                    printf("post_build.sh: expected at least 1 reference to %s in main JS (got %d)\n", needle, hits) > "/dev/stderr"
+                    exit 1
+                }
+            }
+            ' "$ASSETS/$MAIN_JS" > "$TMP_MAIN_JS"
+            mv "$TMP_MAIN_JS" "$ASSETS/$MAIN_JS"
+            OLD_SNIPPET_DIRS="${OLD_SNIPPET_DIRS}
+${old_dir}"
+            OLD_SNIPPET_HASHES="${OLD_SNIPPET_HASHES}
+${old_hash}"
+        fi
+    done
+fi
+
+if [ "$SNIPPET_DIR_COUNT" -ge 1 ]; then
+    NEW_MAIN_JS_HASH="$(hash_file "$ASSETS/$MAIN_JS")"
+    is_hex16 "$NEW_MAIN_JS_HASH" || fail "failed to compute SHA-256 hash of rewritten main JS"
+    NEW_MAIN_JS="e2ee_chat_web-${NEW_MAIN_JS_HASH}.js"
+    if [ "$NEW_MAIN_JS" != "$MAIN_JS" ]; then
+        [ ! -e "$ASSETS/$NEW_MAIN_JS" ] || fail "rewritten main JS collides with existing file: $NEW_MAIN_JS"
+        mv "$ASSETS/$MAIN_JS" "$ASSETS/$NEW_MAIN_JS"
+        MAIN_JS="$NEW_MAIN_JS"
+        MAIN_JS_URL="${PUBLIC_URL}assets/${MAIN_JS}"
+    fi
+    if [ "$OLD_MAIN_JS" != "$MAIN_JS" ] && grep -Fq "$OLD_MAIN_JS" "$INDEX"; then
+        awk -v needle="$OLD_MAIN_JS" -v repl="$MAIN_JS" '
+        BEGIN { nlen = length(needle) }
+        {
+            line = $0
+            out = ""
+            while ((pos = index(line, needle)) > 0) {
+                out = out substr(line, 1, pos - 1) repl
+                line = substr(line, pos + nlen)
+            }
+            print out line
+        }
+        ' "$INDEX" > "$TMP_INDEX"
+        mv "$TMP_INDEX" "$INDEX"
+    fi
+fi
+
+# 2. Rewrite `init.js` with hashed main JS & WASM URLs BEFORE hashing `init.js`.
 
 awk -v js_url="$MAIN_JS_URL" -v wasm_url="$MAIN_WASM_URL" '
 BEGIN { js_hits = 0; wasm_hits = 0 }
@@ -413,22 +539,26 @@ CORE_SNIPPET_URLS=""
 CORE_SNIPPET_COUNT=0
 if [ -d "$ASSETS/snippets" ]; then
     for snippet_dir in "$ASSETS/snippets"/*; do
-        [ -d "$snippet_dir" ] || continue
+        [ -e "$snippet_dir" ] || continue
+        [ -d "$snippet_dir" ] || fail "unexpected non-directory entry under immutable /assets/snippets/: $(basename "$snippet_dir")"
         snippet_dir_name="$(basename "$snippet_dir")"
         case "$snippet_dir_name" in
-            *-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]*) ;;
-            *) fail "unhashed snippet directory under immutable /assets/snippets/: $snippet_dir_name" ;;
+            *-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
+            *) fail "unhashed or non-16-hex snippet directory under immutable /assets/snippets/: $snippet_dir_name" ;;
         esac
         case "$snippet_dir_name" in
             e2ee_chat_web-*)
-                for snippet_file in "$snippet_dir"/*.js; do
-                    [ -f "$snippet_file" ] || continue
-                    snippet_name="$(basename "$snippet_file")"
-                    snippet_url="${PUBLIC_URL}assets/snippets/${snippet_dir_name}/${snippet_name}"
+                (
+                    cd "$snippet_dir"
+                    find . -type f -name '*.js' | sed 's|^\./||' | LC_ALL=C sort
+                ) > "$TMP_SNIPPET_FILES"
+                while IFS= read -r snippet_rel; do
+                    [ -n "$snippet_rel" ] || continue
+                    snippet_url="${PUBLIC_URL}assets/snippets/${snippet_dir_name}/${snippet_rel}"
                     CORE_SNIPPET_URLS="${CORE_SNIPPET_URLS}
 ${snippet_url}"
                     CORE_SNIPPET_COUNT=$((CORE_SNIPPET_COUNT + 1))
-                done
+                done < "$TMP_SNIPPET_FILES"
                 ;;
         esac
     done
@@ -668,3 +798,80 @@ for shell_url in $(printf '%s\n' "$SW_SHELL_LINE" | awk -F'"' '{ for (i = 2; i <
     SW_SHELL_COUNT=$((SW_SHELL_COUNT + 1))
 done
 [ "$SW_SHELL_COUNT" -eq "$EXPECTED_APP_SHELL_COUNT" ] || fail "expected $EXPECTED_APP_SHELL_COUNT URLs in media-worker APP_SHELL_ASSETS, found $SW_SHELL_COUNT"
+
+# (d) Verify every snippet directory's 16-hex suffix equals its actual SHA-256 content prefix,
+#     every `./snippets/...` specifier in the main JS resolves on disk, the rewritten main JS hash
+#     matches its actual SHA-256 prefix, and zero references to any old snippet directory/hash or
+#     old main JS filename remain anywhere in `$STAGE`.
+if [ -d "$ASSETS/snippets" ]; then
+    for snippet_dir in "$ASSETS/snippets"/*; do
+        [ -e "$snippet_dir" ] || continue
+        [ -d "$snippet_dir" ] || fail "unexpected non-directory entry in $ASSETS/snippets: $(basename "$snippet_dir")"
+        snippet_dir_name="$(basename "$snippet_dir")"
+        case "$snippet_dir_name" in
+            *-*)
+                actual_snippet_hash="${snippet_dir_name##*-}"
+                ;;
+            *)
+                fail "snippet directory missing content hash suffix: $snippet_dir_name"
+                ;;
+        esac
+        is_hex16 "$actual_snippet_hash" || fail "snippet directory hash is not 16 lowercase hex chars: $snippet_dir_name"
+        expected_snippet_hash="$(hash_snippet_dir "$snippet_dir")"
+        [ "$actual_snippet_hash" = "$expected_snippet_hash" ] || \
+            fail "snippet directory content hash mismatch for $snippet_dir_name (expected $expected_snippet_hash)"
+    done
+fi
+
+MAIN_JS_SNIPPET_REFS="$(awk '
+{
+    line = $0
+    while (match(line, /\.\/snippets\/[^"'\'' \t\r\n;)]+/)) {
+        print substr(line, RSTART, RLENGTH)
+        line = substr(line, RSTART + RLENGTH)
+    }
+}
+' "$ASSETS/$MAIN_JS" | LC_ALL=C sort -u)"
+for snippet_ref in $MAIN_JS_SNIPPET_REFS; do
+    snippet_rel="${snippet_ref#./}"
+    [ -f "$ASSETS/$snippet_rel" ] || fail "main JS references missing snippet file: $ASSETS/$snippet_rel"
+done
+
+if [ "$SNIPPET_DIR_COUNT" -ge 1 ]; then
+    ACTUAL_MAIN_JS_HASH="${MAIN_JS#e2ee_chat_web-}"
+    ACTUAL_MAIN_JS_HASH="${ACTUAL_MAIN_JS_HASH%.js}"
+    EXPECTED_MAIN_JS_HASH="$(hash_file "$ASSETS/$MAIN_JS")"
+    [ "$ACTUAL_MAIN_JS_HASH" = "$EXPECTED_MAIN_JS_HASH" ] || \
+        fail "rewritten main JS hash mismatch: $MAIN_JS (expected $EXPECTED_MAIN_JS_HASH)"
+fi
+
+find "$STAGE" -type f \( -name '*.html' -o -name '*.js' -o -name '*.css' -o -name '*.webmanifest' -o -name '_headers' \) | LC_ALL=C sort > "$TMP_SNIPPET_FILES"
+
+for old_dir in $OLD_SNIPPET_DIRS; do
+    [ ! -e "$ASSETS/snippets/$old_dir" ] || fail "old snippet directory still exists: $ASSETS/snippets/$old_dir"
+    while IFS= read -r text_file; do
+        [ -n "$text_file" ] || continue
+        if grep -Fq "$old_dir" "$text_file"; then
+            fail "stale reference to old snippet directory '$old_dir' left in $text_file"
+        fi
+    done < "$TMP_SNIPPET_FILES"
+done
+
+for old_hash in $OLD_SNIPPET_HASHES; do
+    while IFS= read -r text_file; do
+        [ -n "$text_file" ] || continue
+        if grep -Fq "$old_hash" "$text_file"; then
+            fail "stale reference to old snippet hash '$old_hash' left in $text_file"
+        fi
+    done < "$TMP_SNIPPET_FILES"
+done
+
+if [ "$OLD_MAIN_JS" != "$MAIN_JS" ]; then
+    [ ! -e "$ASSETS/$OLD_MAIN_JS" ] || fail "old main JS file still exists: $ASSETS/$OLD_MAIN_JS"
+    while IFS= read -r text_file; do
+        [ -n "$text_file" ] || continue
+        if grep -Fq "$OLD_MAIN_JS" "$text_file"; then
+            fail "stale reference to old main JS '$OLD_MAIN_JS' left in $text_file"
+        fi
+    done < "$TMP_SNIPPET_FILES"
+fi
