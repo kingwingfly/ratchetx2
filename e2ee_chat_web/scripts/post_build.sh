@@ -1,8 +1,9 @@
 #!/bin/sh
 # Trunk post_build hook for content-hashed assets under strict CSP (zero inline scripts):
 # 1. Locates the hashed main JS/WASM/CSS bundle under `$TRUNK_STAGING_DIR/assets/`, content-hashes
-#    every `wasm-bindgen` snippet directory under `assets/snippets/*/`, rewrites `./snippets/...`
-#    imports inside the main JS bundle, and re-hashes/renames the main JS bundle.
+#    every `wasm-bindgen` snippet directory under `assets/snippets/*/`, rewrites only ESM
+#    `./snippets/...` module specifiers (preserving WASM `importObject` keys in
+#    `__wbg_get_imports()`), and re-hashes/renames the main JS bundle.
 # 2. Rewrites `init.js` with the hashed main JS/WASM URLs BEFORE hashing `init.js` ->
 #    `assets/init-<sha256>.js` and removes unhashed `init.js`.
 # 3. Auto-discovers every `*_loader.js` worker (preview workers, `vault_kdf`, `slh_signer`),
@@ -100,6 +101,7 @@ SW="$STAGE/media-worker.js"
 [ -f "$SW" ] || fail "missing unhashed root media-worker.js"
 [ -f "$STAGE/_headers" ] || fail "missing root _headers"
 [ -d "$ASSETS" ] || fail "missing $ASSETS directory (expected data-target-path=\"assets\")"
+command -v node >/dev/null 2>&1 || fail "node is required for snippet ESM import rewriting and WebAssembly import verification"
 
 PUBLIC_URL="${TRUNK_PUBLIC_URL:-/}"
 case "$PUBLIC_URL" in
@@ -165,72 +167,1100 @@ TMP_LOADER="$STAGE/.loader.rewritten.tmp"
 TMP_MANIFEST="$STAGE/.manifest.rewritten.tmp"
 TMP_SW="$STAGE/.media-worker.rewritten.tmp"
 TMP_SHELL_HASH="$STAGE/.shell-version.tmp"
-TMP_MAIN_JS="$STAGE/.main-js.rewritten.tmp"
 TMP_SNIPPET_FILES="$STAGE/.snippet-files.tmp"
 TMP_SNIPPET_MANIFEST="$STAGE/.snippet-manifest.tmp"
-trap 'rm -f "$TMP_INIT" "$TMP_INDEX" "$TMP_LOADER" "$TMP_MANIFEST" "$TMP_SW" "$TMP_SHELL_HASH" "$TMP_MAIN_JS" "$TMP_SNIPPET_FILES" "$TMP_SNIPPET_MANIFEST"' EXIT
+TMP_SNIPPET_TOOLS="$STAGE/.snippet-tools.tmp.cjs"
+TMP_RENAMED_SNIPPETS="$STAGE/.snippet-renamed.tmp"
+trap 'rm -f "$TMP_INIT" "$TMP_INDEX" "$TMP_LOADER" "$TMP_MANIFEST" "$TMP_SW" "$TMP_SHELL_HASH" "$TMP_SNIPPET_FILES" "$TMP_SNIPPET_MANIFEST" "$TMP_SNIPPET_TOOLS" "$TMP_RENAMED_SNIPPETS"' EXIT
+
+cat <<'EOF' > "$TMP_SNIPPET_TOOLS"
+'use strict';
+
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const path = require('node:path');
+
+function fail(msg) {
+  console.error(`post_build.sh: ${msg}`);
+  process.exit(1);
+}
+
+function isHexHash(s) {
+  return /^[0-9a-f]{8,}$/.test(s);
+}
+
+function isHex16(s) {
+  return /^[0-9a-f]{16}$/.test(s);
+}
+
+function compareUtf8(a, b) {
+  return Buffer.compare(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'));
+}
+
+function hashSnippetDir(dirPath) {
+  const relFiles = [];
+  (function walk(cur, prefix) {
+    const entries = fs
+      .readdirSync(cur, { withFileTypes: true })
+      .sort((a, b) => compareUtf8(a.name, b.name));
+    for (const entry of entries) {
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+      const full = path.join(cur, entry.name);
+      if (entry.isDirectory()) {
+        walk(full, rel);
+      } else if (entry.isFile()) {
+        relFiles.push(rel);
+      } else {
+        fail(`unexpected non-regular entry in snippet directory ${dirPath}: ${full}`);
+      }
+    }
+  })(dirPath, '');
+  relFiles.sort(compareUtf8);
+  if (relFiles.length === 0) {
+    fail(`empty snippet directory under immutable /assets/snippets/: ${dirPath}`);
+  }
+  const manifest = relFiles
+    .map((rel) => {
+      const fileSha = crypto
+        .createHash('sha256')
+        .update(fs.readFileSync(path.join(dirPath, rel)))
+        .digest('hex');
+      return `${fileSha}  ${rel}\n`;
+    })
+    .join('');
+  return crypto.createHash('sha256').update(manifest, 'utf8').digest('hex').slice(0, 16);
+}
+
+function collectSnippetJsFiles(snippetsRoot) {
+  const out = [];
+  if (!fs.existsSync(snippetsRoot)) return out;
+  const dirs = fs
+    .readdirSync(snippetsRoot, { withFileTypes: true })
+    .sort((a, b) => compareUtf8(a.name, b.name));
+  for (const dir of dirs) {
+    if (!dir.isDirectory()) continue;
+    const dirPath = path.join(snippetsRoot, dir.name);
+    (function walk(cur, prefix) {
+      const subs = fs
+        .readdirSync(cur, { withFileTypes: true })
+        .sort((a, b) => compareUtf8(a.name, b.name));
+      for (const sub of subs) {
+        const rel = prefix ? `${prefix}/${sub.name}` : sub.name;
+        const full = path.join(cur, sub.name);
+        if (sub.isDirectory()) {
+          walk(full, rel);
+        } else if (sub.isFile() && sub.name.endsWith('.js')) {
+          out.push({ dirName: dir.name, relInDir: rel, fullPath: full });
+        }
+      }
+    })(dirPath, '');
+  }
+  return out;
+}
+
+function tokenizeJs(src, label) {
+  const tokens = [];
+  const len = src.length;
+  let i = 0;
+  let braceDepth = 0;
+  const templateBraceStack = [];
+  const parenControlStack = [];
+  const controlParenKeywords = new Set(['if', 'while', 'for', 'with']);
+  const regexAllowedKeywords = new Set([
+    'return', 'throw', 'case', 'default', 'delete', 'void', 'typeof',
+    'yield', 'await', 'in', 'instanceof', 'new', 'of', 'else', 'do',
+  ]);
+  const regexDisallowPunct = new Set([')', ']', '++', '--']);
+  const memberPunct = new Set(['.', '?.', '#']);
+  const punct3 = new Set(['===', '!==', '>>>', '...', '<<=', '>>=', '**=', '&&=', '||=', '??=']);
+  const punct2 = new Set([
+    '++', '--', '=>', '==', '!=', '<=', '>=', '&&', '||', '??', '**',
+    '<<', '>>', '+=', '-=', '*=', '/=', '%=', '&=', '|=', '^=',
+  ]);
+
+  const lastToken = () => (tokens.length > 0 ? tokens[tokens.length - 1] : null);
+  const isIdentStart = (ch, code) =>
+    (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch === '_' || ch === '$' || code >= 0x80;
+  const isIdentPart = (ch, code) => isIdentStart(ch, code) || (ch >= '0' && ch <= '9');
+
+  function regexAllowed() {
+    const prev = lastToken();
+    if (!prev) return true;
+    if (prev.type === 'punct') {
+      return prev.value === ')' ? Boolean(prev.afterControl) : !regexDisallowPunct.has(prev.value);
+    }
+    if (prev.type === 'ident') {
+      const beforePrev = tokens.length >= 2 ? tokens[tokens.length - 2] : null;
+      if (beforePrev && beforePrev.type === 'punct' && memberPunct.has(beforePrev.value)) {
+        return false;
+      }
+      return regexAllowedKeywords.has(prev.value);
+    }
+    return prev.type === 'template_head';
+  }
+
+  function decodeStringLiteral(raw) {
+    const inner = raw.slice(1, -1);
+    const simpleEsc = { n: '\n', r: '\r', t: '\t', b: '\b', f: '\f', v: '\v' };
+    let out = '';
+    for (let k = 0; k < inner.length; k++) {
+      const ch = inner[k];
+      if (ch !== '\\') {
+        out += ch;
+        continue;
+      }
+      if (++k >= inner.length) break;
+      const esc = inner[k];
+      if (esc === '\r') {
+        if (inner[k + 1] === '\n') k++;
+      } else if (esc === '\n' || esc === '\u2028' || esc === '\u2029') {
+        // Line continuation
+      } else if (simpleEsc[esc]) {
+        out += simpleEsc[esc];
+      } else if (esc === '0' && !/[0-9]/.test(inner[k + 1] || '')) {
+        out += '\0';
+      } else if (esc === 'x' && /^[0-9a-fA-F]{2}$/.test(inner.slice(k + 1, k + 3))) {
+        out += String.fromCharCode(parseInt(inner.slice(k + 1, k + 3), 16));
+        k += 2;
+      } else if (esc === 'u' && inner[k + 1] === '{') {
+        const endBrace = inner.indexOf('}', k + 2);
+        if (endBrace !== -1) {
+          out += String.fromCodePoint(parseInt(inner.slice(k + 2, endBrace), 16));
+          k = endBrace;
+        }
+      } else if (esc === 'u' && /^[0-9a-fA-F]{4}$/.test(inner.slice(k + 1, k + 5))) {
+        out += String.fromCharCode(parseInt(inner.slice(k + 1, k + 5), 16));
+        k += 4;
+      } else {
+        out += esc;
+      }
+    }
+    return out;
+  }
+
+  function scanTemplateChunk(start) {
+    while (i < len) {
+      const ch = src[i];
+      if (ch === '\\') {
+        i += src[i + 1] === '\r' && src[i + 2] === '\n' ? 3 : 2;
+        continue;
+      }
+      if (ch === '`') {
+        i++;
+        tokens.push({ type: 'template_tail', start, end: i, braceDepth });
+        return;
+      }
+      if (ch === '$' && src[i + 1] === '{') {
+        i += 2;
+        tokens.push({ type: 'template_head', start, end: i, braceDepth });
+        braceDepth++;
+        templateBraceStack.push(braceDepth);
+        return;
+      }
+      i++;
+    }
+    fail(`unterminated template literal in ${label} at offset ${start}`);
+  }
+
+  if (src.startsWith('#!')) {
+    while (i < len && src[i] !== '\n' && src[i] !== '\r') i++;
+  }
+
+  while (i < len) {
+    const ch = src[i];
+    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f' || ch === '\v' || ch === '\ufeff') {
+      i++;
+      continue;
+    }
+    if (ch === '/') {
+      if (src[i + 1] === '/') {
+        i += 2;
+        while (i < len && src[i] !== '\n' && src[i] !== '\r') i++;
+        continue;
+      }
+      if (src[i + 1] === '*') {
+        i += 2;
+        while (i < len && !(src[i] === '*' && src[i + 1] === '/')) i++;
+        if (i >= len) fail(`unterminated block comment in ${label}`);
+        i += 2;
+        continue;
+      }
+      if (regexAllowed()) {
+        const start = i++;
+        let inClass = false;
+        let closed = false;
+        while (i < len) {
+          const rc = src[i];
+          if (rc === '\\') {
+            i += 2;
+            continue;
+          }
+          if (rc === '[') inClass = true;
+          else if (rc === ']') inClass = false;
+          else if (rc === '/' && !inClass) {
+            i++;
+            while (i < len && /[a-zA-Z]/.test(src[i])) i++;
+            closed = true;
+            break;
+          } else if (rc === '\n' || rc === '\r') {
+            fail(`unterminated regex literal in ${label} at offset ${start}`);
+          }
+          i++;
+        }
+        if (!closed) fail(`unterminated regex literal in ${label} at offset ${start}`);
+        tokens.push({ type: 'regex', start, end: i, braceDepth });
+        continue;
+      }
+    }
+    if (ch === "'" || ch === '"') {
+      const start = i++;
+      let closed = false;
+      while (i < len) {
+        const sc = src[i];
+        if (sc === '\\') {
+          i += src[i + 1] === '\r' && src[i + 2] === '\n' ? 3 : 2;
+          continue;
+        }
+        if (sc === ch) {
+          i++;
+          closed = true;
+          break;
+        }
+        if (sc === '\n' || sc === '\r') fail(`unterminated string literal in ${label} at offset ${start}`);
+        i++;
+      }
+      if (!closed) fail(`unterminated string literal in ${label} at offset ${start}`);
+      tokens.push({
+        type: 'string',
+        quote: ch,
+        value: decodeStringLiteral(src.slice(start, i)),
+        start,
+        end: i,
+        braceDepth,
+      });
+      continue;
+    }
+    if (ch === '`') {
+      scanTemplateChunk(i++);
+      continue;
+    }
+    if (ch === '{') {
+      tokens.push({ type: 'punct', value: '{', start: i, end: i + 1, braceDepth });
+      braceDepth++;
+      i++;
+      continue;
+    }
+    if (ch === '}') {
+      const start = i++;
+      if (templateBraceStack.length > 0 && templateBraceStack[templateBraceStack.length - 1] === braceDepth) {
+        templateBraceStack.pop();
+        braceDepth--;
+        scanTemplateChunk(start);
+        continue;
+      }
+      braceDepth--;
+      tokens.push({ type: 'punct', value: '}', start, end: i, braceDepth });
+      continue;
+    }
+    if (ch === '(') {
+      const prev = lastToken();
+      const beforePrev = tokens.length >= 2 ? tokens[tokens.length - 2] : null;
+      const prevIsMember = beforePrev && beforePrev.type === 'punct' && memberPunct.has(beforePrev.value);
+      const isControl = !prevIsMember && Boolean(
+        prev && prev.type === 'ident' && (
+          controlParenKeywords.has(prev.value) ||
+          (prev.value === 'await' && beforePrev && beforePrev.type === 'ident' && beforePrev.value === 'for')
+        ),
+      );
+      parenControlStack.push(isControl);
+      tokens.push({ type: 'punct', value: '(', start: i, end: i + 1, braceDepth });
+      i++;
+      continue;
+    }
+    if (ch === ')') {
+      const afterControl = parenControlStack.length > 0 ? parenControlStack.pop() : false;
+      tokens.push({ type: 'punct', value: ')', start: i, end: i + 1, braceDepth, afterControl });
+      i++;
+      continue;
+    }
+    if ((ch >= '0' && ch <= '9') || (ch === '.' && src[i + 1] >= '0' && src[i + 1] <= '9')) {
+      const start = i++;
+      while (i < len) {
+        const nc = src[i];
+        if ((nc === 'e' || nc === 'E') && (src[i + 1] === '+' || src[i + 1] === '-')) i += 2;
+        else if (/[0-9a-zA-Z_.]/.test(nc)) i++;
+        else break;
+      }
+      tokens.push({ type: 'number', start, end: i, braceDepth });
+      continue;
+    }
+    if (isIdentStart(ch, src.charCodeAt(i))) {
+      const start = i++;
+      while (i < len && isIdentPart(src[i], src.charCodeAt(i))) i++;
+      tokens.push({ type: 'ident', value: src.slice(start, i), start, end: i, braceDepth });
+      continue;
+    }
+    const two = src.slice(i, i + 2);
+    let p = ch;
+    if (src.slice(i, i + 4) === '>>>=') p = '>>>=';
+    else if (punct3.has(src.slice(i, i + 3))) p = src.slice(i, i + 3);
+    else if (two === '?.' && !(src[i + 2] >= '0' && src[i + 2] <= '9')) p = '?.';
+    else if (punct2.has(two)) p = two;
+    tokens.push({ type: 'punct', value: p, start: i, end: i + p.length, braceDepth });
+    i += p.length;
+  }
+
+  if (braceDepth !== 0) {
+    fail(`unbalanced braces while parsing ${label} (braceDepth=${braceDepth})`);
+  }
+  return tokens;
+}
+
+function extractEsmSpecifiers(tokens) {
+  const specs = [];
+  const importBindings = new Map();
+  const n = tokens.length;
+  const isPunct = (idx, val) => idx < n && tokens[idx].type === 'punct' && tokens[idx].value === val;
+  const isIdent = (idx, val) =>
+    idx < n && tokens[idx].type === 'ident' && (val === undefined || tokens[idx].value === val);
+
+  for (let i = 0; i < n; i++) {
+    const tok = tokens[i];
+    if (tok.type !== 'ident') continue;
+    const prev = i > 0 ? tokens[i - 1] : null;
+    if (prev && prev.type === 'punct' && (prev.value === '.' || prev.value === '?.' || prev.value === '#')) {
+      continue;
+    }
+
+    // Dynamic `import('spec')` / `import('spec', options)` at any brace depth
+    if (
+      tok.value === 'import' &&
+      isPunct(i + 1, '(') &&
+      i + 2 < n &&
+      tokens[i + 2].type === 'string' &&
+      (isPunct(i + 3, ')') || isPunct(i + 3, ','))
+    ) {
+      specs.push({ kind: 'dynamic-import', token: tokens[i + 2] });
+      continue;
+    }
+
+    // Top-level static `import` declarations (`braceDepth === 0`)
+    if (tok.value === 'import' && tok.braceDepth === 0) {
+      if (i + 1 >= n || isPunct(i + 1, '.')) continue;
+      if (tokens[i + 1].type === 'string') {
+        specs.push({ kind: 'import', token: tokens[i + 1] });
+        continue;
+      }
+      let j = i + 1;
+      let innerBrace = 0;
+      const boundIdents = [];
+      while (j < n) {
+        const t = tokens[j];
+        if (innerBrace === 0) {
+          if (isIdent(j, 'from') && j + 1 < n && tokens[j + 1].type === 'string') {
+            const specTok = tokens[j + 1];
+            specs.push({ kind: 'import', token: specTok });
+            for (const ident of boundIdents) importBindings.set(ident, specTok);
+            i = j + 1;
+            break;
+          }
+          if (isPunct(j, '{')) {
+            innerBrace++;
+          } else if (isPunct(j, '*')) {
+            if (isIdent(j + 1, 'as') && isIdent(j + 2)) {
+              boundIdents.push(tokens[j + 2].value);
+              j += 2;
+            }
+          } else if (isPunct(j, ',')) {
+            // continue import clause
+          } else if (t.type === 'ident') {
+            if (j === i + 1 && (isIdent(j + 1, 'from') || isPunct(j + 1, ','))) {
+              boundIdents.push(t.value);
+            }
+          } else {
+            break;
+          }
+        } else {
+          if (isPunct(j, '{')) innerBrace++;
+          else if (isPunct(j, '}')) innerBrace--;
+        }
+        j++;
+      }
+      continue;
+    }
+
+    // Top-level static re-export declarations (`export ... from '...'`)
+    if (tok.value === 'export' && tok.braceDepth === 0) {
+      if (isPunct(i + 1, '*')) {
+        let j = i + 2;
+        if (isIdent(j, 'as') && j + 1 < n && (tokens[j + 1].type === 'ident' || tokens[j + 1].type === 'string')) {
+          j += 2;
+        }
+        if (isIdent(j, 'from') && j + 1 < n && tokens[j + 1].type === 'string') {
+          specs.push({ kind: 'export', token: tokens[j + 1] });
+          i = j + 1;
+        }
+      } else if (isPunct(i + 1, '{')) {
+        let j = i + 2;
+        let innerBrace = 1;
+        while (j < n && innerBrace > 0) {
+          if (isPunct(j, '{')) innerBrace++;
+          else if (isPunct(j, '}')) innerBrace--;
+          j++;
+        }
+        if (isIdent(j, 'from') && j + 1 < n && tokens[j + 1].type === 'string') {
+          specs.push({ kind: 'export', token: tokens[j + 1] });
+          i = j + 1;
+        }
+      }
+    }
+  }
+
+  return { specs, importBindings };
+}
+
+function extractWbgGetImportsKeys(tokens) {
+  const n = tokens.length;
+  const isPunct = (idx, val) => idx < n && tokens[idx].type === 'punct' && tokens[idx].value === val;
+  const isIdent = (idx, val) =>
+    idx < n && tokens[idx].type === 'ident' && (val === undefined || tokens[idx].value === val);
+
+  let fnBodyStart = -1;
+  let fnBodyEnd = -1;
+  let fnBodyDepth = -1;
+  for (let i = 0; i + 4 < n; i++) {
+    if (isIdent(i, 'function') && isIdent(i + 1, '__wbg_get_imports') && isPunct(i + 2, '(')) {
+      let j = i + 3;
+      for (let pDepth = 1; j < n && pDepth > 0; j++) {
+        if (isPunct(j, '(')) pDepth++;
+        else if (isPunct(j, ')')) pDepth--;
+      }
+      if (isPunct(j, '{')) {
+        fnBodyStart = j;
+        fnBodyDepth = tokens[j].braceDepth + 1;
+        for (let k = j + 1; k < n; k++) {
+          if (isPunct(k, '}') && tokens[k].braceDepth === fnBodyDepth - 1) {
+            fnBodyEnd = k;
+            break;
+          }
+        }
+        break;
+      }
+    }
+  }
+  if (fnBodyStart === -1 || fnBodyEnd === -1) return null;
+
+  const entries = [];
+  const readSimpleIdentValue = (valIdx, terminators) => {
+    if (valIdx >= fnBodyEnd || tokens[valIdx].type !== 'ident') return null;
+    const after = valIdx + 1 < fnBodyEnd ? tokens[valIdx + 1] : null;
+    if (!after || (after.type === 'punct' && terminators.includes(after.value))) {
+      return tokens[valIdx].value;
+    }
+    return null;
+  };
+
+  function collectObjectLiteralProps(openBraceIdx) {
+    const propDepth = tokens[openBraceIdx].braceDepth + 1;
+    let expectKey = true;
+    let parenDepth = 0;
+    let bracketDepth = 0;
+    for (let k = openBraceIdx + 1; k < fnBodyEnd; k++) {
+      const t = tokens[k];
+      if (t.type === 'punct' && t.value === '}' && t.braceDepth === propDepth - 1) return k;
+      if (t.braceDepth !== propDepth) continue;
+      if (parenDepth === 0 && bracketDepth === 0) {
+        if (expectKey) {
+          if ((t.type === 'string' || t.type === 'ident') && isPunct(k + 1, ':')) {
+            entries.push({
+              key: t.value,
+              isString: t.type === 'string',
+              token: t,
+              valueIdent: readSimpleIdentValue(k + 2, [',', '}']),
+            });
+            expectKey = false;
+            k += 1;
+            continue;
+          }
+          if (isPunct(k, '[') && k + 3 < fnBodyEnd && tokens[k + 1].type === 'string' && isPunct(k + 2, ']') && isPunct(k + 3, ':')) {
+            entries.push({
+              key: tokens[k + 1].value,
+              isString: true,
+              token: tokens[k + 1],
+              valueIdent: readSimpleIdentValue(k + 4, [',', '}']),
+            });
+            expectKey = false;
+            k += 3;
+            continue;
+          }
+          expectKey = false;
+        } else if (t.type === 'punct' && t.value === ',') {
+          expectKey = true;
+          continue;
+        }
+      }
+      if (t.type === 'punct') {
+        if (t.value === '(') parenDepth++;
+        else if (t.value === ')' && parenDepth > 0) parenDepth--;
+        else if (t.value === '[') bracketDepth++;
+        else if (t.value === ']' && bracketDepth > 0) bracketDepth--;
+      }
+    }
+    return fnBodyEnd;
+  }
+
+  const returnedIdents = new Set();
+  for (let k = fnBodyStart + 1; k < fnBodyEnd; k++) {
+    const t = tokens[k];
+    if (t.braceDepth !== fnBodyDepth || t.type !== 'ident' || t.value !== 'return') continue;
+    let nextIdx = k + 1;
+    while (nextIdx < fnBodyEnd && isPunct(nextIdx, '(')) nextIdx++;
+    if (isPunct(nextIdx, '{')) k = collectObjectLiteralProps(nextIdx);
+    else if (isIdent(nextIdx)) returnedIdents.add(tokens[nextIdx].value);
+  }
+
+  if (returnedIdents.size > 0) {
+    for (let k = fnBodyStart + 1; k < fnBodyEnd; k++) {
+      const t = tokens[k];
+      if (t.braceDepth !== fnBodyDepth || t.type !== 'ident' || !returnedIdents.has(t.value)) continue;
+      if (isPunct(k + 1, '=') && isPunct(k + 2, '{')) {
+        k = collectObjectLiteralProps(k + 2);
+      } else if (isPunct(k + 1, '[') && k + 4 < fnBodyEnd && tokens[k + 2].type === 'string' && isPunct(k + 3, ']') && isPunct(k + 4, '=')) {
+        entries.push({
+          key: tokens[k + 2].value,
+          isString: true,
+          token: tokens[k + 2],
+          valueIdent: readSimpleIdentValue(k + 5, [';', ',']),
+        });
+      } else if (isPunct(k + 1, '.') && isIdent(k + 2) && isPunct(k + 3, '=')) {
+        entries.push({
+          key: tokens[k + 2].value,
+          isString: false,
+          token: tokens[k + 2],
+          valueIdent: readSimpleIdentValue(k + 4, [';', ',']),
+        });
+      }
+    }
+  }
+
+  return entries;
+}
+
+function escapeForQuote(value, quote) {
+  let out = '';
+  for (const ch of value) {
+    if (ch === '\\') out += '\\\\';
+    else if (ch === quote) out += `\\${quote}`;
+    else if (ch === '\n') out += '\\n';
+    else if (ch === '\r') out += '\\r';
+    else if (ch === '\u2028') out += '\\u2028';
+    else if (ch === '\u2029') out += '\\u2029';
+    else out += ch;
+  }
+  return out;
+}
+
+function applyTokenRewrites(src, replacements) {
+  if (replacements.length === 0) return src;
+  const sorted = replacements.slice().sort((a, b) => b.start - a.start);
+  let out = src;
+  for (let i = 0; i < sorted.length; i++) {
+    const rep = sorted[i];
+    if (i > 0 && rep.end > sorted[i - 1].start) {
+      fail('internal error: overlapping ESM specifier rewrite spans');
+    }
+    out = out.slice(0, rep.start) + rep.text + out.slice(rep.end);
+  }
+  return out;
+}
+
+function cmdRewrite(assetsDir, mainJsFile, renamedOutFile) {
+  const snippetsRoot = path.join(assetsDir, 'snippets');
+  if (!fs.existsSync(snippetsRoot)) {
+    fs.writeFileSync(renamedOutFile, '', 'utf8');
+    process.stdout.write('0\n');
+    return;
+  }
+
+  const entries = fs
+    .readdirSync(snippetsRoot, { withFileTypes: true })
+    .sort((a, b) => compareUtf8(a.name, b.name));
+  if (entries.length === 0) {
+    fs.writeFileSync(renamedOutFile, '', 'utf8');
+    process.stdout.write('0\n');
+    return;
+  }
+
+  const origToCurrent = new Map();
+  for (const entry of entries) {
+    if (!entry.isDirectory()) {
+      fail(`unexpected non-directory entry under immutable /assets/snippets/: ${entry.name}`);
+    }
+    const dashIdx = entry.name.lastIndexOf('-');
+    if (dashIdx <= 0) {
+      fail(`unhashed snippet directory under immutable /assets/snippets/: ${entry.name}`);
+    }
+    const cratePrefix = entry.name.slice(0, dashIdx);
+    const oldHash = entry.name.slice(dashIdx + 1);
+    if (!cratePrefix) {
+      fail(`missing crate prefix in snippet directory: ${entry.name}`);
+    }
+    if (!isHexHash(oldHash)) {
+      fail(`unhashed snippet directory under immutable /assets/snippets/: ${entry.name}`);
+    }
+    origToCurrent.set(entry.name, entry.name);
+  }
+
+  const mainJsPath = path.join(assetsDir, mainJsFile);
+  let mainSrc = fs.readFileSync(mainJsPath, 'utf8');
+  const wbgBefore = extractWbgGetImportsKeys(tokenizeJs(mainSrc, mainJsFile));
+  const wbgSnapshotBefore = wbgBefore
+    ? wbgBefore.map((e) => ({ key: e.key, isString: e.isString, valueIdent: e.valueIdent }))
+    : null;
+
+  const totalHitsByOrig = new Map();
+  const maxIter = entries.length + 2;
+  let converged = false;
+
+  for (let iter = 0; iter < maxIter; iter++) {
+    const roundRenames = new Map();
+    for (const [origDir, curDir] of origToCurrent.entries()) {
+      const cratePrefix = origDir.slice(0, origDir.lastIndexOf('-'));
+      const contentHash = hashSnippetDir(path.join(snippetsRoot, curDir));
+      if (!isHex16(contentHash)) {
+        fail(`failed to compute 16-hex content hash for snippet directory: ${curDir}`);
+      }
+      const nextDir = `${cratePrefix}-${contentHash}`;
+      if (curDir !== nextDir) {
+        const nextPath = path.join(snippetsRoot, nextDir);
+        if (fs.existsSync(nextPath)) {
+          fail(`snippet directory hash collision: ${nextPath} already exists`);
+        }
+        fs.renameSync(path.join(snippetsRoot, curDir), nextPath);
+        roundRenames.set(curDir, nextDir);
+        origToCurrent.set(origDir, nextDir);
+      }
+    }
+
+    if (roundRenames.size === 0) {
+      converged = true;
+      break;
+    }
+
+    const currentToOrig = new Map();
+    for (const [origDir, curDir] of origToCurrent.entries()) {
+      currentToOrig.set(curDir, origDir);
+    }
+
+    // Rewrite ONLY ESM module specifiers in main JS (never `__wbg_get_imports()` keys).
+    const mainTokens = tokenizeJs(mainSrc, mainJsFile);
+    const { specs: mainSpecs } = extractEsmSpecifiers(mainTokens);
+    const mainReplacements = [];
+    for (const { token } of mainSpecs) {
+      const spec = token.value;
+      if (!spec.startsWith('./snippets/')) continue;
+      const rest = spec.slice('./snippets/'.length);
+      const slash = rest.indexOf('/');
+      if (slash <= 0) continue;
+      const seg = rest.slice(0, slash);
+      const tail = rest.slice(slash + 1);
+      if (roundRenames.has(seg)) {
+        const nextDir = roundRenames.get(seg);
+        const newSpec = `./snippets/${nextDir}/${tail}`;
+        mainReplacements.push({
+          start: token.start,
+          end: token.end,
+          text: `${token.quote}${escapeForQuote(newSpec, token.quote)}${token.quote}`,
+        });
+        const origDir = currentToOrig.get(nextDir);
+        totalHitsByOrig.set(origDir, (totalHitsByOrig.get(origDir) || 0) + 1);
+      }
+    }
+    if (mainReplacements.length > 0) {
+      mainSrc = applyTokenRewrites(mainSrc, mainReplacements);
+      fs.writeFileSync(mainJsPath, mainSrc, 'utf8');
+    }
+
+    // Also rewrite ESM module specifiers inside snippet JS files if they cross-import snippets.
+    let anySnippetChanged = false;
+    for (const snippetFile of collectSnippetJsFiles(snippetsRoot)) {
+      const src = fs.readFileSync(snippetFile.fullPath, 'utf8');
+      const toks = tokenizeJs(src, `${snippetFile.dirName}/${snippetFile.relInDir}`);
+      const { specs } = extractEsmSpecifiers(toks);
+      const replacements = [];
+      const fileDir = path.dirname(snippetFile.fullPath);
+
+      for (const { token } of specs) {
+        const spec = token.value;
+        if (spec.startsWith('./') || spec.startsWith('../')) {
+          const resolved = path.resolve(fileDir, spec);
+          const relFromSnippets = path.relative(snippetsRoot, resolved).split(path.sep).join('/');
+          if (
+            relFromSnippets &&
+            !relFromSnippets.startsWith('..') &&
+            !path.isAbsolute(relFromSnippets)
+          ) {
+            const slash = relFromSnippets.indexOf('/');
+            if (slash > 0) {
+              const seg = relFromSnippets.slice(0, slash);
+              const tail = relFromSnippets.slice(slash + 1);
+              if (roundRenames.has(seg)) {
+                const nextDir = roundRenames.get(seg);
+                const newTarget = path.join(snippetsRoot, nextDir, tail);
+                let newRel = path.relative(fileDir, newTarget).split(path.sep).join('/');
+                if (!newRel.startsWith('.')) newRel = `./${newRel}`;
+                replacements.push({
+                  start: token.start,
+                  end: token.end,
+                  text: `${token.quote}${escapeForQuote(newRel, token.quote)}${token.quote}`,
+                });
+                const origDir = currentToOrig.get(nextDir);
+                totalHitsByOrig.set(origDir, (totalHitsByOrig.get(origDir) || 0) + 1);
+              }
+            }
+          }
+        }
+      }
+
+      if (replacements.length > 0) {
+        fs.writeFileSync(snippetFile.fullPath, applyTokenRewrites(src, replacements), 'utf8');
+        anySnippetChanged = true;
+      }
+    }
+
+    if (!anySnippetChanged) {
+      converged = true;
+      break;
+    }
+  }
+
+  if (!converged) {
+    fail('snippet cross-import content hashing did not converge (possible cyclic cross-import)');
+  }
+
+  // Assert every renamed snippet directory had at least 1 ESM specifier rewritten.
+  const renamedLines = [];
+  for (const [origDir, finalDir] of origToCurrent.entries()) {
+    if (origDir !== finalDir) {
+      const hits = totalHitsByOrig.get(origDir) || 0;
+      if (hits < 1) {
+        fail(
+          `expected at least 1 ESM import/export reference to ./snippets/${origDir}/ in main JS or snippet JS (got ${hits})`,
+        );
+      }
+      renamedLines.push(`${origDir}\t${finalDir}`);
+    }
+  }
+
+  // Assert `__wbg_get_imports()` keys in main JS were completely untouched.
+  const wbgAfter = extractWbgGetImportsKeys(tokenizeJs(mainSrc, mainJsFile));
+  const wbgSnapshotAfter = wbgAfter
+    ? wbgAfter.map((e) => ({ key: e.key, isString: e.isString, valueIdent: e.valueIdent }))
+    : null;
+  if (JSON.stringify(wbgSnapshotBefore) !== JSON.stringify(wbgSnapshotAfter)) {
+    fail('__wbg_get_imports() importObject keys were unexpectedly modified during snippet ESM rewrite');
+  }
+
+  fs.writeFileSync(
+    renamedOutFile,
+    renamedLines.length > 0 ? `${renamedLines.join('\n')}\n` : '',
+    'utf8',
+  );
+  process.stdout.write(`${origToCurrent.size}\n`);
+}
+
+function cmdVerify(stageDir, publicUrl, mainJsFile, mainWasmFile, swPath, renamedFile) {
+  const assetsDir = path.join(stageDir, 'assets');
+  const snippetsRoot = path.join(assetsDir, 'snippets');
+  const mainJsPath = path.join(assetsDir, mainJsFile);
+  const mainWasmPath = path.join(assetsDir, mainWasmFile);
+
+  const swSrc = fs.readFileSync(swPath, 'utf8');
+  const swAssetsMatch = swSrc.match(/^const APP_SHELL_ASSETS = (\[.*\]);$/m);
+  if (!swAssetsMatch) {
+    fail('missing stamped APP_SHELL_ASSETS array in media-worker.js');
+  }
+  const shellAssets = new Set(JSON.parse(swAssetsMatch[1]));
+
+  const renamedOrigDirs = new Set();
+  const renamedFinalDirs = new Set();
+  if (fs.existsSync(renamedFile)) {
+    const raw = fs.readFileSync(renamedFile, 'utf8').trim();
+    if (raw) {
+      for (const line of raw.split('\n')) {
+        const [origDir, finalDir] = line.split('\t');
+        if (origDir && finalDir) {
+          renamedOrigDirs.add(origDir);
+          renamedFinalDirs.add(finalDir);
+        }
+      }
+    }
+  }
+
+  const mainJsSrc = fs.readFileSync(mainJsPath, 'utf8');
+  const mainTokens = tokenizeJs(mainJsSrc, mainJsFile);
+  const { specs: mainSpecs, importBindings: mainBindings } = extractEsmSpecifiers(mainTokens);
+  const wbgEntries = extractWbgGetImportsKeys(mainTokens);
+
+  let snippetDirCount = 0;
+  if (fs.existsSync(snippetsRoot)) {
+    for (const entry of fs.readdirSync(snippetsRoot, { withFileTypes: true })) {
+      if (entry.isDirectory()) snippetDirCount++;
+    }
+  }
+
+  // (a) Verify every ESM import/export specifier referencing `./snippets/...` in main JS
+  //     and relative snippet imports inside snippet JS files resolve to existing content-hashed
+  //     files on disk AND (for `.js`) are precached in `APP_SHELL_ASSETS`.
+  let snippetEsmRefCount = 0;
+  for (const { token } of mainSpecs) {
+    const spec = token.value;
+    if (!spec.startsWith('./') && !spec.startsWith('../')) continue;
+    const resolved = path.resolve(assetsDir, spec);
+    const relFromSnippets = path.relative(snippetsRoot, resolved).split(path.sep).join('/');
+    const targetsSnippets =
+      spec.startsWith('./snippets/') ||
+      (relFromSnippets && !relFromSnippets.startsWith('..') && !path.isAbsolute(relFromSnippets));
+    if (!targetsSnippets) continue;
+
+    if (!relFromSnippets || relFromSnippets.startsWith('..') || path.isAbsolute(relFromSnippets)) {
+      fail(`main JS snippet ESM specifier escapes assets/snippets/: ${spec}`);
+    }
+    const dirName = relFromSnippets.split('/')[0];
+    if (!/^.+-[0-9a-f]{16}$/.test(dirName)) {
+      fail(`main JS snippet ESM specifier does not use a 16-hex content-hashed directory: ${spec}`);
+    }
+    if (renamedOrigDirs.has(dirName)) {
+      fail(`main JS ESM specifier still references renamed old snippet directory: ${spec}`);
+    }
+    if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
+      fail(`main JS ESM specifier references missing snippet file: ${resolved} (from ${spec})`);
+    }
+    if (relFromSnippets.endsWith('.js')) {
+      const expectedUrl = `${publicUrl}assets/snippets/${relFromSnippets}`;
+      if (!shellAssets.has(expectedUrl)) {
+        fail(`main JS snippet import missing from media-worker APP_SHELL_ASSETS: ${expectedUrl}`);
+      }
+    }
+    snippetEsmRefCount++;
+  }
+
+  for (const snippetFile of collectSnippetJsFiles(snippetsRoot)) {
+    const src = fs.readFileSync(snippetFile.fullPath, 'utf8');
+    const toks = tokenizeJs(src, `${snippetFile.dirName}/${snippetFile.relInDir}`);
+    const { specs } = extractEsmSpecifiers(toks);
+    const fileDir = path.dirname(snippetFile.fullPath);
+
+    for (const { token } of specs) {
+      const spec = token.value;
+      if (!spec.startsWith('./') && !spec.startsWith('../')) continue;
+      const resolved = path.resolve(fileDir, spec);
+      const relFromSnippets = path.relative(snippetsRoot, resolved).split(path.sep).join('/');
+      if (!relFromSnippets || relFromSnippets.startsWith('..') || path.isAbsolute(relFromSnippets)) {
+        continue;
+      }
+      const dirName = relFromSnippets.split('/')[0];
+      if (!/^.+-[0-9a-f]{16}$/.test(dirName)) {
+        fail(
+          `snippet file ${snippetFile.dirName}/${snippetFile.relInDir} references unhashed snippet dir: ${spec}`,
+        );
+      }
+      if (renamedOrigDirs.has(dirName)) {
+        fail(
+          `snippet file ${snippetFile.dirName}/${snippetFile.relInDir} references renamed old snippet dir: ${spec}`,
+        );
+      }
+      if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
+        fail(
+          `snippet file ${snippetFile.dirName}/${snippetFile.relInDir} references missing snippet file: ${resolved}`,
+        );
+      }
+      if (relFromSnippets.endsWith('.js')) {
+        const expectedUrl = `${publicUrl}assets/snippets/${relFromSnippets}`;
+        if (!shellAssets.has(expectedUrl)) {
+          fail(
+            `snippet cross-import missing from media-worker APP_SHELL_ASSETS: ${expectedUrl}`,
+          );
+        }
+      }
+      snippetEsmRefCount++;
+    }
+  }
+
+  if (snippetDirCount > 0 && snippetEsmRefCount < 1) {
+    fail('snippet directories exist under assets/snippets/ but no ESM import/export specifier references them');
+  }
+
+  // (b) Verify `WebAssembly.Module.imports` against literal `importObject` property keys in
+  //     `__wbg_get_imports()` of the paired main JS file.
+  const wasmModule = new WebAssembly.Module(fs.readFileSync(mainWasmPath));
+  const wasmImports = WebAssembly.Module.imports(wasmModule);
+  const wasmModules = new Set(wasmImports.map((imp) => imp.module));
+
+  if (wasmModules.size > 0 && !wbgEntries) {
+    fail(
+      `missing function __wbg_get_imports() in ${mainJsFile} (WASM imports ${wasmModules.size} module(s))`,
+    );
+  }
+
+  const wbgStringKeyEntries = new Map();
+  const wbgAllKeys = new Set();
+  for (const entry of wbgEntries || []) {
+    wbgAllKeys.add(entry.key);
+    if (entry.isString) {
+      if (!wbgStringKeyEntries.has(entry.key)) {
+        wbgStringKeyEntries.set(entry.key, []);
+      }
+      wbgStringKeyEntries.get(entry.key).push(entry);
+    }
+  }
+
+  for (const modName of wasmModules) {
+    if (modName.startsWith('./snippets/')) {
+      const matchingEntries = wbgStringKeyEntries.get(modName);
+      if (!matchingEntries || matchingEntries.length === 0) {
+        fail(
+          `WASM snippet import module "${modName}" in ${mainWasmFile} is missing as a literal importObject key in __wbg_get_imports() of ${mainJsFile}`,
+        );
+      }
+      for (const entry of matchingEntries) {
+        if (entry.valueIdent && mainBindings.has(entry.valueIdent)) {
+          const boundSpec = mainBindings.get(entry.valueIdent).value;
+          const boundPath = path.resolve(assetsDir, boundSpec);
+          const relFromSnippets = path
+            .relative(snippetsRoot, boundPath)
+            .split(path.sep)
+            .join('/');
+          if (
+            !boundSpec.startsWith('./snippets/') ||
+            !relFromSnippets ||
+            relFromSnippets.startsWith('..') ||
+            !fs.existsSync(boundPath) ||
+            !fs.statSync(boundPath).isFile()
+          ) {
+            fail(
+              `__wbg_get_imports() key "${modName}" binds ${entry.valueIdent} to missing or invalid snippet target "${boundSpec}"`,
+            );
+          }
+        }
+      }
+    } else if (!wbgAllKeys.has(modName)) {
+      fail(
+        `WASM import module "${modName}" in ${mainWasmFile} is missing from __wbg_get_imports() of ${mainJsFile}`,
+      );
+    }
+  }
+
+  for (const entry of wbgEntries || []) {
+    if (entry.isString && entry.key.startsWith('./snippets/')) {
+      const seg = entry.key.slice('./snippets/'.length).split('/')[0];
+      if (renamedFinalDirs.has(seg) && !wasmModules.has(entry.key)) {
+        fail(
+          `__wbg_get_imports() contains rewritten snippet key "${entry.key}" which does not match WebAssembly.Module.imports of ${mainWasmFile}`,
+        );
+      }
+    }
+  }
+
+  // (c) Verify zero stale references to any renamed old snippet directory/hash remain anywhere
+  //     in `$STAGE` outside legitimate `__wbg_get_imports()` WASM importObject keys in main JS.
+  if (renamedOrigDirs.size > 0) {
+    const allowedSpans = [];
+    for (const entry of wbgEntries || []) {
+      if (entry.isString && entry.key.startsWith('./snippets/')) {
+        const seg = entry.key.slice('./snippets/'.length).split('/')[0];
+        if (renamedOrigDirs.has(seg)) {
+          allowedSpans.push({ start: entry.token.start, end: entry.token.end });
+        }
+      }
+    }
+    allowedSpans.sort((a, b) => a.start - b.start);
+    let blankedMainJs = '';
+    let cursor = 0;
+    for (const span of allowedSpans) {
+      if (span.start < cursor) continue;
+      blankedMainJs += mainJsSrc.slice(cursor, span.start);
+      blankedMainJs += ' '.repeat(span.end - span.start);
+      cursor = span.end;
+    }
+    blankedMainJs += mainJsSrc.slice(cursor);
+
+    const textFiles = [];
+    const textExts = new Set(['.html', '.js', '.css', '.webmanifest']);
+    (function walkStage(cur) {
+      const entries = fs
+        .readdirSync(cur, { withFileTypes: true })
+        .sort((a, b) => compareUtf8(a.name, b.name));
+      for (const entry of entries) {
+        const full = path.join(cur, entry.name);
+        if (entry.isDirectory()) {
+          walkStage(full);
+        } else if (entry.isFile()) {
+          if (entry.name === '_headers' || textExts.has(path.extname(entry.name))) {
+            textFiles.push(full);
+          }
+        }
+      }
+    })(stageDir);
+
+    const canonicalMainJs = path.resolve(mainJsPath);
+    for (const origDir of renamedOrigDirs) {
+      const oldDirPath = path.join(snippetsRoot, origDir);
+      if (fs.existsSync(oldDirPath)) {
+        fail(`old snippet directory still exists: ${oldDirPath}`);
+      }
+      const origHash = origDir.slice(origDir.lastIndexOf('-') + 1);
+      if (blankedMainJs.includes(origDir)) {
+        fail(
+          `stale reference to old snippet directory '${origDir}' left outside __wbg_get_imports() keys in ${mainJsPath}`,
+        );
+      }
+      if (blankedMainJs.includes(origHash)) {
+        fail(
+          `stale reference to old snippet hash '${origHash}' left outside __wbg_get_imports() keys in ${mainJsPath}`,
+        );
+      }
+      for (const textFile of textFiles) {
+        if (path.resolve(textFile) === canonicalMainJs) continue;
+        const content = fs.readFileSync(textFile, 'utf8');
+        if (content.includes(origDir)) {
+          fail(`stale reference to old snippet directory '${origDir}' left in ${textFile}`);
+        }
+        if (content.includes(origHash)) {
+          fail(`stale reference to old snippet hash '${origHash}' left in ${textFile}`);
+        }
+      }
+    }
+  }
+}
+
+const cmd = process.argv[2];
+if (cmd === 'rewrite') {
+  cmdRewrite(process.argv[3], process.argv[4], process.argv[5]);
+} else if (cmd === 'verify') {
+  cmdVerify(
+    process.argv[3],
+    process.argv[4],
+    process.argv[5],
+    process.argv[6],
+    process.argv[7],
+    process.argv[8],
+  );
+} else {
+  fail(`unknown snippet-tools subcommand: ${String(cmd)}`);
+}
+EOF
 
 # 1b. Content-hash every `wasm-bindgen` snippet directory under `$ASSETS/snippets/*/` so
-#     edits to `inline_js` always produce a new immutable URL, rewrite `./snippets/<old-dir>/`
-#     specifiers inside the main JS bundle, and re-hash/rename the main JS bundle BEFORE
-#     `init.js`, `index.html`, and `media-worker.js` are stamped.
+#     edits to `inline_js` always produce a new immutable URL, rewrite ONLY ESM module
+#     specifiers referencing `./snippets/<old-dir>/` (preserving WASM `importObject` keys
+#     in `__wbg_get_imports()`), and re-hash/rename the main JS bundle BEFORE `init.js`,
+#     `index.html`, and `media-worker.js` are stamped.
 OLD_MAIN_JS="$MAIN_JS"
-OLD_SNIPPET_DIRS=""
-OLD_SNIPPET_HASHES=""
-SNIPPET_DIR_COUNT=0
-
-if [ -d "$ASSETS/snippets" ]; then
-    for snippet_dir in "$ASSETS/snippets"/*; do
-        [ -e "$snippet_dir" ] || continue
-        [ -d "$snippet_dir" ] || fail "unexpected non-directory entry under immutable /assets/snippets/: $(basename "$snippet_dir")"
-        SNIPPET_DIR_COUNT=$((SNIPPET_DIR_COUNT + 1))
-        old_dir="$(basename "$snippet_dir")"
-        case "$old_dir" in
-            *-*)
-                old_hash="${old_dir##*-}"
-                crate_prefix="${old_dir%-*}"
-                ;;
-            *)
-                fail "unhashed snippet directory under immutable /assets/snippets/: $old_dir"
-                ;;
-        esac
-        [ -n "$crate_prefix" ] || fail "missing crate prefix in snippet directory: $old_dir"
-        is_hex_hash "$old_hash" || fail "unhashed snippet directory under immutable /assets/snippets/: $old_dir"
-
-        content_hash="$(hash_snippet_dir "$snippet_dir")"
-        is_hex16 "$content_hash" || fail "failed to compute 16-hex content hash for snippet directory: $old_dir"
-        new_dir="${crate_prefix}-${content_hash}"
-
-        if [ "$old_dir" != "$new_dir" ]; then
-            [ ! -e "$ASSETS/snippets/$new_dir" ] || fail "snippet directory hash collision: $ASSETS/snippets/$new_dir already exists"
-            mv "$ASSETS/snippets/$old_dir" "$ASSETS/snippets/$new_dir"
-            awk -v needle="./snippets/${old_dir}/" -v repl="./snippets/${new_dir}/" '
-            BEGIN { hits = 0; nlen = length(needle) }
-            {
-                line = $0
-                out = ""
-                while ((pos = index(line, needle)) > 0) {
-                    out = out substr(line, 1, pos - 1) repl
-                    line = substr(line, pos + nlen)
-                    hits++
-                }
-                print out line
-            }
-            END {
-                if (hits < 1) {
-                    printf("post_build.sh: expected at least 1 reference to %s in main JS (got %d)\n", needle, hits) > "/dev/stderr"
-                    exit 1
-                }
-            }
-            ' "$ASSETS/$MAIN_JS" > "$TMP_MAIN_JS"
-            mv "$TMP_MAIN_JS" "$ASSETS/$MAIN_JS"
-            OLD_SNIPPET_DIRS="${OLD_SNIPPET_DIRS}
-${old_dir}"
-            OLD_SNIPPET_HASHES="${OLD_SNIPPET_HASHES}
-${old_hash}"
-        fi
-    done
-fi
+SNIPPET_DIR_COUNT="$(node "$TMP_SNIPPET_TOOLS" rewrite "$ASSETS" "$MAIN_JS" "$TMP_RENAMED_SNIPPETS")"
+case "$SNIPPET_DIR_COUNT" in
+    ""|*[!0-9]*) fail "invalid snippet directory count from rewrite helper: '$SNIPPET_DIR_COUNT'" ;;
+esac
 
 if [ "$SNIPPET_DIR_COUNT" -ge 1 ]; then
     NEW_MAIN_JS_HASH="$(hash_file "$ASSETS/$MAIN_JS")"
@@ -796,9 +1826,12 @@ done
 [ "$SW_SHELL_COUNT" -eq "$EXPECTED_APP_SHELL_COUNT" ] || fail "expected $EXPECTED_APP_SHELL_COUNT URLs in media-worker APP_SHELL_ASSETS, found $SW_SHELL_COUNT"
 
 # (d) Verify every snippet directory's 16-hex suffix equals its actual SHA-256 content prefix,
-#     every `./snippets/...` specifier in the main JS resolves on disk, the rewritten main JS hash
-#     matches its actual SHA-256 prefix, and zero references to any old snippet directory/hash or
-#     old main JS filename remain anywhere in `$STAGE`.
+#     every ESM `./snippets/...` import/export specifier resolves on disk and is precached in
+#     `APP_SHELL_ASSETS`, every WASM `./snippets/...` import module in `$MAIN_WASM` still has a
+#     matching literal `importObject` key in `__wbg_get_imports()` of `$MAIN_JS`, the rewritten
+#     main JS hash matches its actual SHA-256 prefix, and zero stale references to any renamed
+#     old snippet directory/hash (outside `__wbg_get_imports()` keys) or old main JS filename
+#     remain anywhere in `$STAGE`.
 if [ -d "$ASSETS/snippets" ]; then
     for snippet_dir in "$ASSETS/snippets"/*; do
         [ -e "$snippet_dir" ] || continue
@@ -819,27 +1852,7 @@ if [ -d "$ASSETS/snippets" ]; then
     done
 fi
 
-MAIN_JS_SNIPPET_REFS="$(awk '
-{
-    line = $0
-    while (match(line, /\.\/snippets\/[^"'\'' \t\r\n;)]+/)) {
-        print substr(line, RSTART, RLENGTH)
-        line = substr(line, RSTART + RLENGTH)
-    }
-}
-' "$ASSETS/$MAIN_JS" | LC_ALL=C sort -u)"
-for snippet_ref in $MAIN_JS_SNIPPET_REFS; do
-    snippet_rel="${snippet_ref#./}"
-    [ -f "$ASSETS/$snippet_rel" ] || fail "main JS references missing snippet file: $ASSETS/$snippet_rel"
-    case "$snippet_rel" in
-        *.js)
-            case "$SW_SHELL_LINE" in
-                *"\"${PUBLIC_URL}assets/${snippet_rel}\""*) ;;
-                *) fail "main JS snippet import missing from media-worker APP_SHELL_ASSETS: ${PUBLIC_URL}assets/${snippet_rel}" ;;
-            esac
-            ;;
-    esac
-done
+node "$TMP_SNIPPET_TOOLS" verify "$STAGE" "$PUBLIC_URL" "$MAIN_JS" "$MAIN_WASM" "$SW" "$TMP_RENAMED_SNIPPETS"
 
 if [ "$SNIPPET_DIR_COUNT" -ge 1 ]; then
     ACTUAL_MAIN_JS_HASH="${MAIN_JS#e2ee_chat_web-}"
@@ -849,29 +1862,9 @@ if [ "$SNIPPET_DIR_COUNT" -ge 1 ]; then
         fail "rewritten main JS hash mismatch: $MAIN_JS (expected $EXPECTED_MAIN_JS_HASH)"
 fi
 
-find "$STAGE" -type f \( -name '*.html' -o -name '*.js' -o -name '*.css' -o -name '*.webmanifest' -o -name '_headers' \) | LC_ALL=C sort > "$TMP_SNIPPET_FILES"
-
-for old_dir in $OLD_SNIPPET_DIRS; do
-    [ ! -e "$ASSETS/snippets/$old_dir" ] || fail "old snippet directory still exists: $ASSETS/snippets/$old_dir"
-    while IFS= read -r text_file; do
-        [ -n "$text_file" ] || continue
-        if grep -Fq "$old_dir" "$text_file"; then
-            fail "stale reference to old snippet directory '$old_dir' left in $text_file"
-        fi
-    done < "$TMP_SNIPPET_FILES"
-done
-
-for old_hash in $OLD_SNIPPET_HASHES; do
-    while IFS= read -r text_file; do
-        [ -n "$text_file" ] || continue
-        if grep -Fq "$old_hash" "$text_file"; then
-            fail "stale reference to old snippet hash '$old_hash' left in $text_file"
-        fi
-    done < "$TMP_SNIPPET_FILES"
-done
-
 if [ "$OLD_MAIN_JS" != "$MAIN_JS" ]; then
     [ ! -e "$ASSETS/$OLD_MAIN_JS" ] || fail "old main JS file still exists: $ASSETS/$OLD_MAIN_JS"
+    find "$STAGE" -type f \( -name '*.html' -o -name '*.js' -o -name '*.css' -o -name '*.webmanifest' -o -name '_headers' \) | LC_ALL=C sort > "$TMP_SNIPPET_FILES"
     while IFS= read -r text_file; do
         [ -n "$text_file" ] || continue
         if grep -Fq "$OLD_MAIN_JS" "$text_file"; then
