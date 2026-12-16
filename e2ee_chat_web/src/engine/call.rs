@@ -23,12 +23,12 @@ use crate::{
             MediaDeviceInfo,
         },
         manager::{
-            ActiveCallState, CALL_DISCONNECT_GRACE_MS, CALL_ICE_BATCH_DEBOUNCE_MS,
-            CALL_REKEY_INTERVAL_MS, CALL_REKEY_TIMEOUT_MS, CALL_RING_TIMEOUT_MS,
-            CALL_STATS_INTERVAL_MS, GlareResolution, IceBatcher, IceConfig, InboundCallItem,
-            IncomingCallState, MAX_BUFFERED_REMOTE_ICE, MAX_PENDING_OUTBOUND_CONTROL, call_id_hex,
-            end_reason_to_outcome, enforce_relay_policy, is_offer_stale, parse_ice_response_json,
-            resolve_call_glare,
+            ActiveCallState, CALL_CONNECTED_FAIL_GRACE_MS, CALL_DISCONNECT_GRACE_MS,
+            CALL_HANGUP_FLUSH_MS, CALL_ICE_BATCH_DEBOUNCE_MS, CALL_REKEY_INTERVAL_MS,
+            CALL_REKEY_TIMEOUT_MS, CALL_RING_TIMEOUT_MS, CALL_STATS_INTERVAL_MS, GlareResolution,
+            IceBatcher, IceConfig, InboundCallItem, IncomingCallState, MAX_BUFFERED_REMOTE_ICE,
+            MAX_PENDING_OUTBOUND_CONTROL, TornDownCall, call_id_hex, end_reason_to_outcome,
+            enforce_relay_policy, is_offer_stale, parse_ice_response_json, resolve_call_glare,
         },
     },
     content::{
@@ -141,6 +141,15 @@ impl<V: VaultStore> Engine<V> {
         peer: AccountId,
         signal: CallSignal,
     ) -> Result<(), String> {
+        self.push_call_signal_inner(peer, signal, true).await
+    }
+
+    async fn push_call_signal_inner(
+        &self,
+        peer: AccountId,
+        signal: CallSignal,
+        prompt_sign_in: bool,
+    ) -> Result<(), String> {
         signal.validate().map_err(|e| describe(&e))?;
         let vgen = self.vault_gen();
         if !self.is_live(vgen) {
@@ -212,7 +221,7 @@ impl<V: VaultStore> Engine<V> {
                 Ok(())
             }
             Err(e) if e.kind() == ErrorKind::SignInRequired => {
-                if signs_in_here {
+                if prompt_sign_in && signs_in_here {
                     self.ask_sign_in();
                 }
                 Err("Sign in to the server to place or answer calls.".to_string())
@@ -369,6 +378,7 @@ impl<V: VaultStore> Engine<V> {
 
             let (initiator, ek, caller_nonce) =
                 CallInitiator::start(ctx).map_err(|e| describe(&e))?;
+            self.call.dispose_draining_bridges();
             let callbacks = self.build_bridge_callbacks(vgen, seq);
             let bridge = Rc::new(CallBridge::new(
                 &ice.ice_servers_json,
@@ -446,20 +456,32 @@ impl<V: VaultStore> Engine<V> {
                 return Ok(());
             }
 
-            // Mark offer sent, arm 45s outgoing ring timeout, start ringback, and flush any
-            // trickle ICE candidates gathered during `setLocalDescription`.
-            let timeout = self.make_outgoing_ring_timeout(vgen, seq);
-            let initial_ice = {
+            // Mark offer sent, arm 45s outgoing ring timeout + ringback only if the peer has not
+            // already answered while `push_call_signal` settled, and flush any trickle ICE
+            // candidates gathered during `setLocalDescription`.
+            let (still_ringing, initial_ice) = {
                 let mut state = self.call.inner.borrow_mut();
                 let Some(active) = state.active.as_mut().filter(|a| a.seq == seq) else {
                     return Ok(());
                 };
                 active.offer_sent = true;
                 active.ice_flush_timer = None;
-                active.ring_timeout = Some(timeout);
-                active.ice_batcher.drain_ready()
+                let still_ringing = matches!(active.phase, CallPhase::Calling | CallPhase::Ringing);
+                (still_ringing, active.ice_batcher.drain_ready())
             };
-            bridge::play_outgoing_ringback();
+            if still_ringing {
+                let timeout = self.make_outgoing_ring_timeout(vgen, seq);
+                let mut armed = false;
+                if let Some(active) = self.call.inner.borrow_mut().active.as_mut().filter(|a| {
+                    a.seq == seq && matches!(a.phase, CallPhase::Calling | CallPhase::Ringing)
+                }) {
+                    active.ring_timeout = Some(timeout);
+                    armed = true;
+                }
+                if armed {
+                    bridge::play_outgoing_ringback();
+                }
+            }
             self.spawn_ice_batches(vgen, seq, peer, call_id, initial_ice);
             self.call.sync_active_ui(&self.ui);
             Ok(())
@@ -467,10 +489,12 @@ impl<V: VaultStore> Engine<V> {
         .await;
 
         if let Err(err) = setup_res {
-            let torn = self.call.take_active(Some(seq), &self.ui);
-            if let Some(torn) = torn
-                && torn.offer_sent
-            {
+            let Some(torn) = self.call.take_active(Some(seq), &self.ui) else {
+                // The call was already hung up or ended remotely while setup awaited a bridge
+                // promise; exit quietly without popping a stale disposed-bridge error toast.
+                return Ok(());
+            };
+            if torn.offer_sent {
                 let _ = self
                     .record_call_log(
                         torn.peer,
@@ -652,6 +676,7 @@ impl<V: VaultStore> Engine<V> {
             let epoch0 = key_session.media_keys();
             let sas_digits = key_session.sas_digits();
 
+            self.call.dispose_draining_bridges();
             let callbacks = self.build_bridge_callbacks(vgen, seq);
             let bridge = Rc::new(CallBridge::new(
                 &ice.ice_servers_json,
@@ -769,22 +794,24 @@ impl<V: VaultStore> Engine<V> {
         .await;
 
         if let Err(err) = setup_res {
-            let torn = self.call.take_active(Some(seq), &self.ui);
+            let Some(torn) = self.call.take_active(Some(seq), &self.ui) else {
+                // Call was already ended locally or remotely while setup awaited media/SDP; do not
+                // send a spurious `CallReject(Failed)` or surface a disposed-bridge error toast.
+                return Ok(());
+            };
             let _ = self
                 .send_reject_signal(peer, call_id, CallEndReason::Failed)
                 .await;
-            if let Some(torn) = torn {
-                self.record_call_log(
-                    torn.peer,
-                    CallLogEntry {
-                        video: torn.video,
-                        outgoing: false,
-                        outcome: CallLogOutcome::Failed.into(),
-                        duration_secs: None,
-                    },
-                )
-                .await;
-            }
+            self.record_call_log(
+                torn.peer,
+                CallLogEntry {
+                    video: torn.video,
+                    outgoing: false,
+                    outcome: CallLogOutcome::Failed.into(),
+                    duration_secs: None,
+                },
+            )
+            .await;
             return Err(err);
         }
         Ok(())
@@ -819,49 +846,35 @@ impl<V: VaultStore> Engine<V> {
         Ok(())
     }
 
-    /// End the currently active call (or decline if only an incoming call is ringing).
+    /// End the currently active call cleanly (never implicitly declining an unrelated incoming
+    /// call).
     #[allow(dead_code)] // Consumed by Phase 2b call UI.
     pub async fn hangup_call(&self) -> Result<(), String> {
-        let has_active = self.call.inner.borrow().active.is_some();
-        if !has_active {
-            if self.call.inner.borrow().incoming.is_some() {
-                return self.decline_call().await;
-            }
+        let vgen = self.vault_gen();
+        let seq = self.call.inner.borrow().active.as_ref().map(|a| a.seq);
+        let Some(seq) = seq else {
             return Ok(());
-        }
-
-        // Send hangup BEFORE tearing down the bridge so an open E2EE DataChannel can deliver it
-        // instantaneously (falling back to `mailbox.v3` if DC is not open).
-        let target = {
-            let state = self.call.inner.borrow();
-            state.active.as_ref().map(|a| (a.seq, a.peer, a.call_id))
         };
-        if let Some((seq, peer, call_id)) = target {
-            let hangup = CallSignal {
-                call_id: call_id.to_vec(),
-                sent_at_ms: now(),
-                payload: Some(CallPayload::Hangup(CallHangup {
-                    reason: CallEndReason::Normal.into(),
-                })),
+        if let Some(torn) = self
+            .send_hangup_and_teardown(vgen, seq, CallEndReason::Normal)
+            .await
+            && self.is_live(vgen)
+        {
+            let outcome = if torn.was_connected {
+                CallLogOutcome::Completed
+            } else {
+                CallLogOutcome::Missed
             };
-            let _ = self.send_in_call_signal(peer, hangup).await;
-            if let Some(torn) = self.call.take_active(Some(seq), &self.ui) {
-                let outcome = if torn.was_connected {
-                    CallLogOutcome::Completed
-                } else {
-                    CallLogOutcome::Missed
-                };
-                self.record_call_log(
-                    torn.peer,
-                    CallLogEntry {
-                        video: torn.video,
-                        outgoing: torn.outgoing,
-                        outcome: outcome.into(),
-                        duration_secs: torn.duration_secs,
-                    },
-                )
-                .await;
-            }
+            self.record_call_log(
+                torn.peer,
+                CallLogEntry {
+                    video: torn.video,
+                    outgoing: torn.outgoing,
+                    outcome: outcome.into(),
+                    duration_secs: torn.duration_secs,
+                },
+            )
+            .await;
         }
         Ok(())
     }
@@ -927,7 +940,15 @@ impl<V: VaultStore> Engine<V> {
             )
         };
 
-        let needs_reneg = bridge.set_video_enabled(want).await?;
+        let needs_reneg = match bridge.set_video_enabled(want).await {
+            Ok(v) => v,
+            Err(err) => {
+                if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
+                    return Ok(want);
+                }
+                return Err(err);
+            }
+        };
         if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
             return Ok(want);
         }
@@ -943,7 +964,15 @@ impl<V: VaultStore> Engine<V> {
         self.call.sync_active_ui(&self.ui);
 
         if needs_reneg {
-            let sdp = bridge.create_offer(false).await?;
+            let sdp = match bridge.create_offer(false).await {
+                Ok(sdp) => sdp,
+                Err(err) => {
+                    if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
+                        return Ok(want);
+                    }
+                    return Err(err);
+                }
+            };
             if self.is_live(vgen) && self.call.is_active_seq(seq) {
                 let signal = CallSignal {
                     call_id: call_id.to_vec(),
@@ -999,7 +1028,12 @@ impl<V: VaultStore> Engine<V> {
         };
 
         if currently_sharing {
-            bridge.stop_screen_share().await?;
+            if let Err(err) = bridge.stop_screen_share().await {
+                if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
+                    return Ok(false);
+                }
+                return Err(err);
+            }
             if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
                 return Ok(false);
             }
@@ -1023,7 +1057,15 @@ impl<V: VaultStore> Engine<V> {
             return Ok(false);
         }
 
-        let needs_reneg = bridge.start_screen_share().await?;
+        let needs_reneg = match bridge.start_screen_share().await {
+            Ok(v) => v,
+            Err(err) => {
+                if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
+                    return Ok(false);
+                }
+                return Err(err);
+            }
+        };
         if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
             return Ok(true);
         }
@@ -1037,7 +1079,15 @@ impl<V: VaultStore> Engine<V> {
         self.call.sync_active_ui(&self.ui);
 
         if needs_reneg {
-            let sdp = bridge.create_offer(false).await?;
+            let sdp = match bridge.create_offer(false).await {
+                Ok(sdp) => sdp,
+                Err(err) => {
+                    if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
+                        return Ok(true);
+                    }
+                    return Err(err);
+                }
+            };
             if self.is_live(vgen) && self.call.is_active_seq(seq) {
                 let signal = CallSignal {
                     call_id: call_id.to_vec(),
@@ -1108,7 +1158,12 @@ impl<V: VaultStore> Engine<V> {
     pub async fn switch_call_audio_input(&self, device_id: String) -> Result<(), String> {
         let vgen = self.vault_gen();
         let (seq, bridge) = self.active_seq_and_bridge()?;
-        bridge.switch_audio_device(&device_id).await?;
+        if let Err(err) = bridge.switch_audio_device(&device_id).await {
+            if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
+                return Ok(());
+            }
+            return Err(err);
+        }
         if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
             return Ok(());
         }
@@ -1126,7 +1181,12 @@ impl<V: VaultStore> Engine<V> {
     pub async fn switch_call_video_input(&self, device_id: String) -> Result<(), String> {
         let vgen = self.vault_gen();
         let (seq, bridge) = self.active_seq_and_bridge()?;
-        bridge.switch_video_device(&device_id).await?;
+        if let Err(err) = bridge.switch_video_device(&device_id).await {
+            if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
+                return Ok(());
+            }
+            return Err(err);
+        }
         if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
             return Ok(());
         }
@@ -1144,7 +1204,12 @@ impl<V: VaultStore> Engine<V> {
     pub async fn switch_call_audio_output(&self, device_id: String) -> Result<(), String> {
         let vgen = self.vault_gen();
         let (seq, bridge) = self.active_seq_and_bridge()?;
-        bridge.set_audio_output_device(&device_id).await?;
+        if let Err(err) = bridge.set_audio_output_device(&device_id).await {
+            if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
+                return Ok(());
+            }
+            return Err(err);
+        }
         if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
             return Ok(());
         }
@@ -2206,7 +2271,7 @@ impl<V: VaultStore> Engine<V> {
         if !self.is_live(vgen) {
             return;
         }
-        if is_reject {
+        if is_reject && !torn.was_connected {
             let notice = match reason {
                 CallEndReason::Busy => Some("Contact is busy on another call."),
                 CallEndReason::Declined => Some("Call declined."),
@@ -2234,6 +2299,88 @@ impl<V: VaultStore> Engine<V> {
         .await;
     }
 
+    /// Send a terminal `CallHangup` signal and tear down the active call immediately.
+    ///
+    /// When the in-call `RTCDataChannel` is open and ungated, sends `CallHangup` over DC first,
+    /// immediately stops local media/worker/UI (`stop_media_and_keys`), and lets the SCTP channel
+    /// flush briefly before closing `RTCPeerConnection` (falling back to `mailbox.v3` if the peer
+    /// does not close within [`CALL_HANGUP_FLUSH_MS`]). Otherwise disposes immediately and sends
+    /// `CallHangup` over `mailbox.v3`.
+    async fn send_hangup_and_teardown(
+        &self,
+        vgen: u64,
+        seq: u64,
+        reason: CallEndReason,
+    ) -> Option<TornDownCall> {
+        let prepared = {
+            let mut state = self.call.inner.borrow_mut();
+            let active = state.active.as_mut().filter(|a| a.seq == seq)?;
+            let peer = active.peer;
+            let hangup = CallSignal {
+                call_id: active.call_id.to_vec(),
+                sent_at_ms: now(),
+                payload: Some(CallPayload::Hangup(CallHangup {
+                    reason: reason.into(),
+                })),
+            };
+            let dc_sent = if active.control_open
+                && !active.dc_send_gated
+                && let (Some(bridge), Some(ks)) =
+                    (active.bridge.as_ref(), active.key_session.as_mut())
+                && let Ok(frame) = ks.encrypt_control(&hangup.to_bytes())
+            {
+                bridge.send_control_bytes(&frame).is_ok()
+            } else {
+                false
+            };
+            Some((peer, hangup, dc_sent))
+        }?;
+        let (peer, hangup, dc_sent) = prepared;
+
+        let torn = self
+            .call
+            .take_active_with_options(Some(seq), dc_sent, &self.ui)?;
+
+        if dc_sent {
+            if let Some(bridge) = torn.bridge.clone() {
+                self.spawn_hangup_flush_and_fallback(vgen, peer, hangup, bridge);
+            } else {
+                let _ = self.push_call_signal_inner(peer, hangup, false).await;
+            }
+        } else {
+            let _ = self.push_call_signal_inner(peer, hangup, false).await;
+        }
+        Some(torn)
+    }
+
+    fn spawn_hangup_flush_and_fallback(
+        &self,
+        vgen: u64,
+        peer: AccountId,
+        hangup: CallSignal,
+        bridge: Rc<CallBridge>,
+    ) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let Some(engine) = self.handle.upgrade() else {
+                self.call.finish_draining_bridge(&bridge);
+                return;
+            };
+            spawn_local(async move {
+                let peer_closed = bridge.wait_control_flush(CALL_HANGUP_FLUSH_MS).await;
+                engine.call.finish_draining_bridge(&bridge);
+                if !peer_closed && engine.is_live(vgen) {
+                    let _ = engine.push_call_signal_inner(peer, hangup, false).await;
+                }
+            });
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = (vgen, peer, hangup, CALL_HANGUP_FLUSH_MS);
+            self.call.finish_draining_bridge(&bridge);
+        }
+    }
+
     async fn fail_active_call(
         &self,
         vgen: u64,
@@ -2241,25 +2388,7 @@ impl<V: VaultStore> Engine<V> {
         reason: CallEndReason,
         notice: Option<String>,
     ) {
-        let target = {
-            let state = self.call.inner.borrow();
-            state
-                .active
-                .as_ref()
-                .filter(|a| a.seq == seq)
-                .map(|a| (a.peer, a.call_id))
-        };
-        if let Some((peer, call_id)) = target {
-            let hangup = CallSignal {
-                call_id: call_id.to_vec(),
-                sent_at_ms: now(),
-                payload: Some(CallPayload::Hangup(CallHangup {
-                    reason: reason.into(),
-                })),
-            };
-            let _ = self.send_in_call_signal(peer, hangup).await;
-        }
-        let Some(torn) = self.call.take_active(Some(seq), &self.ui) else {
+        let Some(torn) = self.send_hangup_and_teardown(vgen, seq, reason).await else {
             return;
         };
         if !self.is_live(vgen) {
@@ -2769,7 +2898,22 @@ impl<V: VaultStore> Engine<V> {
                         }
                     }
                     ConnectionState::Failed => {
+                        let was_connected = engine
+                            .call
+                            .inner
+                            .borrow()
+                            .active
+                            .as_ref()
+                            .is_some_and(|a| a.seq == seq && a.started_at_ms.is_some());
                         spawn_local(async move {
+                            if was_connected {
+                                // Allow an in-flight `CallHangup(Normal)` over DC or `mailbox.v3`
+                                // to finish before treating peer DTLS/ICE teardown as a failure.
+                                sleep(CALL_CONNECTED_FAIL_GRACE_MS).await;
+                                if !engine.is_live(vgen) || !engine.call.is_active_seq(seq) {
+                                    return;
+                                }
+                            }
                             engine
                                 .fail_active_call(
                                     vgen,
@@ -2837,7 +2981,20 @@ impl<V: VaultStore> Engine<V> {
                         }
                     }
                     IceConnectionState::Failed => {
+                        let was_connected = engine
+                            .call
+                            .inner
+                            .borrow()
+                            .active
+                            .as_ref()
+                            .is_some_and(|a| a.seq == seq && a.started_at_ms.is_some());
                         spawn_local(async move {
+                            if was_connected {
+                                sleep(CALL_CONNECTED_FAIL_GRACE_MS).await;
+                                if !engine.is_live(vgen) || !engine.call.is_active_seq(seq) {
+                                    return;
+                                }
+                            }
                             engine
                                 .fail_active_call(
                                     vgen,

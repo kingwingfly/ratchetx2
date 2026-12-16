@@ -641,6 +641,8 @@ export class JsCallController {
     this.remoteAnalyserSource = null;
     this.remoteAnalyserBuf = null;
     this.speakingTimer = null;
+    this.flushTimer = null;
+    this.flushResolve = null;
 
     this.worker = new Worker(workerUrl);
     this.worker.onmessage = (event) => this._handleWorkerMessage(event);
@@ -1800,11 +1802,7 @@ export class JsCallController {
     });
   }
 
-  dispose() {
-    if (this.disposed) {
-      return;
-    }
-    this.disposed = true;
+  stopMediaAndKeys() {
     this.callbacks = {};
 
     js_stop_all_ringtones();
@@ -1901,6 +1899,86 @@ export class JsCallController {
       this.controlChannel.onclose = null;
       this.controlChannel.onmessage = null;
       this.controlChannel.onerror = null;
+    }
+
+    if (this.pc) {
+      this.pc.onicecandidate = null;
+      this.pc.onconnectionstatechange = null;
+      this.pc.oniceconnectionstatechange = null;
+      this.pc.ontrack = null;
+      this.pc.ondatachannel = null;
+    }
+    this.pendingRemoteCandidates = [];
+  }
+
+  waitControlFlush(timeoutMs) {
+    if (this.disposed) {
+      return Promise.resolve(false);
+    }
+    const channel = this.controlChannel;
+    if (!channel) {
+      return Promise.resolve(false);
+    }
+    if (channel.readyState === 'closed') {
+      return Promise.resolve(true);
+    }
+    const ms = Math.max(0, Number(timeoutMs) || 0);
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (peerClosed) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        if (this.flushTimer !== null) {
+          clearTimeout(this.flushTimer);
+          this.flushTimer = null;
+        }
+        if (this.flushResolve === finish) {
+          this.flushResolve = null;
+        }
+        if (this.controlChannel === channel) {
+          channel.onclose = null;
+        }
+        if (this.pc) {
+          this.pc.onconnectionstatechange = null;
+        }
+        resolve(Boolean(peerClosed));
+      };
+      if (this.flushResolve) {
+        this.flushResolve(false);
+      }
+      this.flushResolve = finish;
+      channel.onclose = () => finish(true);
+      if (this.pc) {
+        this.pc.onconnectionstatechange = () => {
+          if (this.pc && this.pc.connectionState === 'closed') {
+            finish(true);
+          }
+        };
+      }
+      this.flushTimer = setTimeout(() => finish(false), ms);
+    });
+  }
+
+  dispose() {
+    if (this.disposed) {
+      return;
+    }
+    this.disposed = true;
+    if (this.flushTimer !== null) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = null;
+    }
+    if (this.flushResolve) {
+      const resolveFlush = this.flushResolve;
+      this.flushResolve = null;
+      resolveFlush(false);
+    }
+
+    this.stopMediaAndKeys();
+
+    if (this.controlChannel) {
       try {
         this.controlChannel.close();
       } catch {
@@ -1910,11 +1988,6 @@ export class JsCallController {
     }
 
     if (this.pc) {
-      this.pc.onicecandidate = null;
-      this.pc.onconnectionstatechange = null;
-      this.pc.oniceconnectionstatechange = null;
-      this.pc.ontrack = null;
-      this.pc.ondatachannel = null;
       try {
         this.pc.close();
       } catch {
@@ -1922,7 +1995,6 @@ export class JsCallController {
       }
       this.pc = null;
     }
-    this.pendingRemoteCandidates = [];
   }
 }
 
@@ -2416,6 +2488,12 @@ extern "C" {
 
     #[wasm_bindgen(method, js_name = getStats)]
     fn get_stats(this: &JsCallController) -> Promise;
+
+    #[wasm_bindgen(method, js_name = stopMediaAndKeys)]
+    fn stop_media_and_keys(this: &JsCallController);
+
+    #[wasm_bindgen(method, js_name = waitControlFlush)]
+    fn wait_control_flush(this: &JsCallController, timeout_ms: u32) -> Promise;
 
     #[wasm_bindgen(method)]
     fn dispose(this: &JsCallController);
@@ -2977,6 +3055,43 @@ impl CallBridge {
     /// Stop any active synthesized ringtone or ringback tone.
     pub fn stop_ringtone(&self) {
         stop_all_ringtones();
+    }
+
+    /// Synchronously stop local/remote media tracks, analysers, ringtones, callbacks, and media
+    /// encryption worker keys while keeping the `RTCDataChannel` and `RTCPeerConnection` open
+    /// briefly so a queued `CallHangup` control frame can flush before [`Self::dispose`].
+    pub fn stop_media_and_keys(&self) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            stop_all_ringtones();
+            let _ = self.with_controller(JsCallController::stop_media_and_keys);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            stop_all_ringtones();
+        }
+    }
+
+    /// Wait up to `timeout_ms` for the remote peer to close the control `RTCDataChannel` after
+    /// receiving a queued `CallHangup` frame. Returns `true` if the peer closed cleanly, or
+    /// `false` on timeout/disposal (signaling the caller to send a `mailbox.v3` hangup backup).
+    pub async fn wait_control_flush(&self, timeout_ms: u32) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let Ok(promise) = self.with_controller(|c| c.wait_control_flush(timeout_ms)) else {
+                return false;
+            };
+            JsFuture::from(promise)
+                .await
+                .ok()
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = timeout_ms;
+            false
+        }
     }
 
     /// Synchronously tear down all browser call resources (safe to invoke from `pagehide`, vault

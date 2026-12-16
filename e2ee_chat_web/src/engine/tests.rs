@@ -3082,6 +3082,475 @@ mod cert_rotation_recovery_tests {
     }
 
     #[test]
+    fn connected_call_hangup_local_and_remote_never_show_declined_or_error_toast() {
+        use super::super::contact::Contact;
+        use crate::call::manager::{ActiveCallState, IceBatcher, IncomingCallState};
+        use crate::content::{
+            CALL_ID_LENGTH, CallEndReason, CallOffer, CallPayload, CallReject, CallSignal,
+        };
+        use crate::state::{CallLogOutcome, CallPhase};
+        use crate::vault::CallLogEntry;
+        use leptos::prelude::Set;
+        use session::protocol::mailbox_v3::{PushV3Request, PushV3Response};
+
+        let now_ms = crate::util::now();
+        let (alice_client, bob_client, alice_session, bob_session, _) = v3_handshake_pair(now_ms);
+        let alice_sk = fixture_alice_root();
+        let bob_sk = fixture_bob_root();
+        let alice_id = alice_client.account_id();
+        let bob_id = bob_client.account_id();
+        let alice_pk = alice_client.root_pk();
+        let bob_pk = bob_client.root_pk();
+
+        let alice_vault = Rc::new(MemoryVault::default());
+        let bob_vault = Rc::new(MemoryVault::default());
+
+        let alice_contact = Contact {
+            peer: bob_id,
+            root_pk: bob_pk,
+            state: ContactState {
+                peer: bob_id.as_bytes().to_vec(),
+                name: "Bob".into(),
+                conversation_gen: 1,
+                ..ContactState::default()
+            },
+            session: alice_session,
+            deferred_carried: 0,
+        };
+        let bob_inbound_hash = bob_session
+            .active_inbound_token_hash()
+            .expect("bob inbound mailbox token hash");
+        let bob_contact = Contact {
+            peer: alice_id,
+            root_pk: alice_pk,
+            state: ContactState {
+                peer: alice_id.as_bytes().to_vec(),
+                name: "Alice".into(),
+                conversation_gen: 1,
+                ..ContactState::default()
+            },
+            session: bob_session,
+            deferred_carried: 0,
+        };
+
+        let alice_engine = Engine::with_inner(
+            Ui::new(),
+            Inner::new(
+                Rc::clone(&alice_vault),
+                TEST_SERVER.into(),
+                TEST_AUDIENCE.into(),
+                AppState {
+                    name: "Alice".into(),
+                    server: TEST_SERVER.into(),
+                    ..AppState::default()
+                },
+                alice_client,
+                vec![alice_contact],
+                DeferredRecord::default(),
+            ),
+            &alice_sk,
+        );
+        let bob_engine = Engine::with_inner(
+            Ui::new(),
+            Inner::new(
+                Rc::clone(&bob_vault),
+                TEST_SERVER.into(),
+                TEST_AUDIENCE.into(),
+                AppState {
+                    name: "Bob".into(),
+                    server: TEST_SERVER.into(),
+                    ..AppState::default()
+                },
+                bob_client,
+                vec![bob_contact],
+                DeferredRecord::default(),
+            ),
+            &bob_sk,
+        );
+
+        let make_active = |seq: u64,
+                           call_id: [u8; CALL_ID_LENGTH],
+                           peer: AccountId,
+                           peer_label: &str,
+                           role: session::call::CallRole,
+                           outgoing: bool,
+                           video: bool,
+                           started_at_ms: Option<u64>,
+                           elapsed_secs: u64| ActiveCallState {
+            seq,
+            call_id,
+            call_id_hex: crate::util::hex(&call_id),
+            peer,
+            peer_label: peer_label.into(),
+            role,
+            outgoing,
+            video,
+            phase: if started_at_ms.is_some() {
+                CallPhase::Connected
+            } else {
+                CallPhase::Ringing
+            },
+            bridge: None,
+            initiator: None,
+            key_session: None,
+            control_open: true,
+            rekey_in_flight: false,
+            rekey_timeout: None,
+            dc_send_gated: false,
+            pending_rekey_dc_frame: None,
+            pending_outbound_control: std::collections::VecDeque::new(),
+            started_at_ms,
+            connected_monotonic_ms: None,
+            elapsed_secs,
+            sas_digits: Some("12345 67890".into()),
+            epoch: 0,
+            audio_muted: false,
+            video_enabled: video,
+            screen_sharing: false,
+            remote_audio_muted: false,
+            remote_video_enabled: video,
+            remote_screen_sharing: false,
+            local_speaking: false,
+            remote_speaking: false,
+            has_remote_video: video,
+            relay_used: false,
+            candidate_pair_type: String::new(),
+            rtt_ms: None,
+            e2ee_encrypted_frames: 0,
+            e2ee_decrypted_frames: 0,
+            e2ee_dropped_frames: 0,
+            minimized: false,
+            screen_share_supported: false,
+            devices: Vec::new(),
+            selected_audio_in: None,
+            selected_video_in: None,
+            selected_audio_out: None,
+            local_video_element_id: None,
+            remote_video_element_id: None,
+            remote_audio_element_id: None,
+            error: None,
+            ice_batcher: IceBatcher::default(),
+            ice_flush_timer: None,
+            ring_timeout: None,
+            disconnect_timeout: None,
+            pending_remote_ice: Vec::new(),
+            offer_sent: true,
+        };
+
+        let captured_push: Rc<RefCell<Option<PushV3Request>>> = Rc::new(RefCell::new(None));
+        let force_403: Rc<std::cell::Cell<bool>> = Rc::new(std::cell::Cell::new(false));
+        let captured_push_cb = Rc::clone(&captured_push);
+        let force_403_cb = Rc::clone(&force_403);
+        let _mock = mock_fetch(move |_server, path, body| {
+            match ProcedureV3::from_path(path).expect("known v3 path") {
+                ProcedureV3::PushV3 => {
+                    if force_403_cb.get() {
+                        return Ok((
+                            403,
+                            br#"{"code":"permission_denied","message":"sign in required"}"#
+                                .to_vec(),
+                        ));
+                    }
+                    let req = PushV3Request::decode(body.as_slice()).unwrap();
+                    captured_push_cb.replace(Some(req));
+                    Ok((200, PushV3Response { sequence: 1 }.encode_to_vec()))
+                }
+                ProcedureV3::FetchSignedV3 => {
+                    let mut pushed = captured_push_cb
+                        .borrow_mut()
+                        .take()
+                        .expect("pushed CallHangup");
+                    Ok((
+                        200,
+                        FetchSignedV3Response {
+                            messages: vec![EnvelopeV3 {
+                                sequence: 1,
+                                token_hash: Bytes::from(bob_inbound_hash.to_vec()),
+                                message: pushed.message.take(),
+                                ..Default::default()
+                            }],
+                            has_more: false,
+                        }
+                        .encode_to_vec(),
+                    ))
+                }
+                ProcedureV3::AckMessagesV3 => {
+                    Ok((200, AckMessagesV3Response { deleted: 1 }.encode_to_vec()))
+                }
+                other => panic!("unexpected RPC in connected hangup test: {other:?}"),
+            }
+        });
+
+        // 1. Local hangup after talking (Alice) + remote `CallHangup(Normal)` receipt (Bob):
+        //    both peers close cleanly with ZERO toast/notice and record `CallLogOutcome::Completed`.
+        let call_id = [0xAA; CALL_ID_LENGTH];
+        {
+            let mut st = alice_engine.call.inner.borrow_mut();
+            let seq = st.alloc_seq();
+            st.active = Some(make_active(
+                seq,
+                call_id,
+                bob_id,
+                "Bob",
+                session::call::CallRole::Initiator,
+                true,
+                false,
+                Some(now_ms),
+                12,
+            ));
+        }
+        alice_engine.call.sync_active_ui(&alice_engine.ui);
+        {
+            let mut st = bob_engine.call.inner.borrow_mut();
+            let seq = st.alloc_seq();
+            st.active = Some(make_active(
+                seq,
+                call_id,
+                alice_id,
+                "Alice",
+                session::call::CallRole::Responder,
+                false,
+                false,
+                Some(now_ms),
+                12,
+            ));
+        }
+        bob_engine.call.sync_active_ui(&bob_engine.ui);
+
+        futures::executor::block_on(alice_engine.hangup_call()).unwrap();
+        assert!(alice_engine.ui.call.get_untracked().is_none());
+        assert_eq!(
+            alice_engine.ui.notice.get_untracked(),
+            None,
+            "local hangup must not show any denied/declined/error toast"
+        );
+        assert!(
+            captured_push.borrow().is_some(),
+            "CallHangup(Normal) must be transmitted to peer"
+        );
+        let alice_logged = alice_vault
+            .entries
+            .borrow()
+            .get(&(bob_id, 0))
+            .cloned()
+            .expect("Alice local hangup call log");
+        assert_eq!(
+            alice_logged.call_log,
+            Some(CallLogEntry {
+                video: false,
+                outgoing: true,
+                outcome: CallLogOutcome::Completed.into(),
+                duration_secs: Some(12),
+            })
+        );
+
+        let updated = futures::executor::block_on(bob_engine.receive_mailbox()).unwrap();
+        assert_eq!(updated, vec![alice_id]);
+        futures::executor::block_on(bob_engine.drain_incoming_call_signals(bob_engine.vault_gen()));
+        assert!(bob_engine.ui.call.get_untracked().is_none());
+        assert_eq!(
+            bob_engine.ui.notice.get_untracked(),
+            None,
+            "remote CallHangup(Normal) must not show any denied/declined/error toast"
+        );
+        let bob_logged = bob_vault
+            .entries
+            .borrow()
+            .get(&(alice_id, 0))
+            .cloned()
+            .expect("Bob remote hangup call log");
+        assert_eq!(
+            bob_logged.call_log,
+            Some(CallLogEntry {
+                video: false,
+                outgoing: false,
+                outcome: CallLogOutcome::Completed.into(),
+                duration_secs: Some(12),
+            })
+        );
+
+        // 2. Late/spurious `CallReject(Declined)` after a call already connected must NEVER pop
+        //    `"Call declined."` or downgrade the call log from `Completed` to `Declined`.
+        let call_id_2 = [0xBB; CALL_ID_LENGTH];
+        {
+            let mut st = alice_engine.call.inner.borrow_mut();
+            let seq = st.alloc_seq();
+            st.active = Some(make_active(
+                seq,
+                call_id_2,
+                bob_id,
+                "Bob",
+                session::call::CallRole::Initiator,
+                true,
+                true,
+                Some(now_ms),
+                7,
+            ));
+        }
+        alice_engine.call.sync_active_ui(&alice_engine.ui);
+        let late_reject = CallSignal {
+            call_id: call_id_2.to_vec(),
+            sent_at_ms: now_ms,
+            payload: Some(CallPayload::Reject(CallReject {
+                reason: CallEndReason::Declined.into(),
+            })),
+        };
+        futures::executor::block_on(alice_engine.handle_call_signal(
+            alice_engine.vault_gen(),
+            bob_id,
+            late_reject,
+        ));
+        assert!(alice_engine.ui.call.get_untracked().is_none());
+        assert_eq!(
+            alice_engine.ui.notice.get_untracked(),
+            None,
+            "connected call must never show a Call declined toast"
+        );
+        let alice_logged_2 = alice_vault
+            .entries
+            .borrow()
+            .get(&(bob_id, 1))
+            .cloned()
+            .expect("Alice post-connect call log");
+        assert_eq!(
+            alice_logged_2.call_log,
+            Some(CallLogEntry {
+                video: true,
+                outgoing: true,
+                outcome: CallLogOutcome::Completed.into(),
+                duration_secs: Some(7),
+            })
+        );
+
+        // 3. Pre-connect `CallReject(Declined)` while still ringing STILL displays `"Call declined."`
+        //    and logs `CallLogOutcome::Declined`.
+        let call_id_3 = [0xCC; CALL_ID_LENGTH];
+        {
+            let mut st = alice_engine.call.inner.borrow_mut();
+            let seq = st.alloc_seq();
+            st.active = Some(make_active(
+                seq,
+                call_id_3,
+                bob_id,
+                "Bob",
+                session::call::CallRole::Initiator,
+                true,
+                false,
+                None,
+                0,
+            ));
+        }
+        alice_engine.call.sync_active_ui(&alice_engine.ui);
+        let pre_connect_reject = CallSignal {
+            call_id: call_id_3.to_vec(),
+            sent_at_ms: now_ms,
+            payload: Some(CallPayload::Reject(CallReject {
+                reason: CallEndReason::Declined.into(),
+            })),
+        };
+        futures::executor::block_on(alice_engine.handle_call_signal(
+            alice_engine.vault_gen(),
+            bob_id,
+            pre_connect_reject,
+        ));
+        assert_eq!(
+            alice_engine.ui.notice.get_untracked().map(|(_, text)| text),
+            Some("Call declined.".to_string())
+        );
+        let alice_logged_3 = alice_vault
+            .entries
+            .borrow()
+            .get(&(bob_id, 2))
+            .cloned()
+            .expect("Alice pre-connect declined call log");
+        assert_eq!(
+            alice_logged_3.call_log,
+            Some(CallLogEntry {
+                video: false,
+                outgoing: true,
+                outcome: CallLogOutcome::Declined.into(),
+                duration_secs: None,
+            })
+        );
+        alice_engine.ui.notice.set(None);
+
+        // 4. `hangup_call()` when no active call exists must NOT silently decline an unrelated
+        //    incoming ringing call (which would emit `CallReject(Declined)`).
+        captured_push.replace(None);
+        {
+            let mut st = bob_engine.call.inner.borrow_mut();
+            let seq = st.alloc_seq();
+            st.incoming = Some(IncomingCallState {
+                seq,
+                call_id: [0xDD; CALL_ID_LENGTH],
+                call_id_hex: "dd".repeat(CALL_ID_LENGTH),
+                peer: alice_id,
+                peer_label: "Alice".into(),
+                offer: CallOffer {
+                    video: false,
+                    sdp: "v=0\r\n".into(),
+                    kem_encapsulation_key: vec![0xAB; 1568],
+                    nonce: vec![0xCD; 32],
+                },
+                received_at_ms: now_ms,
+                pending_ice: Vec::new(),
+                ring_timeout: None,
+            });
+        }
+        bob_engine.call.sync_incoming_ui(&bob_engine.ui);
+        futures::executor::block_on(bob_engine.hangup_call()).unwrap();
+        assert!(
+            bob_engine.call.inner.borrow().incoming.is_some(),
+            "hangup_call must leave an unrelated incoming call untouched"
+        );
+        assert!(
+            captured_push.borrow().is_none(),
+            "hangup_call with no active call must not push CallReject(Declined)"
+        );
+        assert_eq!(bob_engine.ui.notice.get_untracked(), None);
+
+        // 5. `hangup_call()` when `PushV3` returns 403 `permission_denied` tears down cleanly
+        //    without surfacing a `denied` toast or hijacking with a sign-in modal.
+        force_403.set(true);
+        let call_id_4 = [0xEE; CALL_ID_LENGTH];
+        {
+            let mut st = alice_engine.call.inner.borrow_mut();
+            let seq = st.alloc_seq();
+            st.active = Some(make_active(
+                seq,
+                call_id_4,
+                bob_id,
+                "Bob",
+                session::call::CallRole::Initiator,
+                true,
+                false,
+                Some(now_ms),
+                9,
+            ));
+        }
+        alice_engine.call.sync_active_ui(&alice_engine.ui);
+        futures::executor::block_on(alice_engine.hangup_call()).unwrap();
+        assert!(alice_engine.ui.call.get_untracked().is_none());
+        assert_eq!(alice_engine.ui.notice.get_untracked(), None);
+        assert_eq!(alice_engine.ui.dialog.get_untracked(), None);
+        let alice_logged_4 = alice_vault
+            .entries
+            .borrow()
+            .get(&(bob_id, 3))
+            .cloned()
+            .expect("Alice 403-fallback hangup call log");
+        assert_eq!(
+            alice_logged_4.call_log,
+            Some(CallLogEntry {
+                video: false,
+                outgoing: true,
+                outcome: CallLogOutcome::Completed.into(),
+                duration_secs: Some(9),
+            })
+        );
+    }
+
+    #[test]
     fn voice_note_attachment_pipeline_validates_waveform_and_persists_across_signin_hold() {
         use super::super::attachments::ChunkSource;
         use super::super::contact::Contact;

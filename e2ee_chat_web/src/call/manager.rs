@@ -37,6 +37,13 @@ pub const CALL_REKEY_TIMEOUT_MS: i32 = 20_000;
 pub const CALL_STATS_INTERVAL_MS: i32 = 1_000;
 /// Grace period in milliseconds while `Reconnecting` before failing a dropped connection (15s).
 pub const CALL_DISCONNECT_GRACE_MS: i32 = 15_000;
+/// Bounded flush window (ms) keeping the closed-media `RTCDataChannel` open after sending
+/// `CallHangup` so the peer receives it cleanly before `RTCPeerConnection.close()` runs.
+pub const CALL_HANGUP_FLUSH_MS: u32 = 300;
+/// Short grace window (ms) on `ConnectionState::Failed` / `IceConnectionState::Failed` after a
+/// call was already connected so an in-flight `CallHangup(Normal)` over DC or `mailbox.v3` wins
+/// over DTLS/ICE teardown.
+pub const CALL_CONNECTED_FAIL_GRACE_MS: i32 = 250;
 /// Maximum buffered remote trickle ICE candidates before `CallBridge` is ready.
 pub const MAX_BUFFERED_REMOTE_ICE: usize = 128;
 /// Maximum outbound control signals buffered while an epoch-`N` rekey answer is installing.
@@ -136,13 +143,21 @@ pub fn enforce_relay_policy(relay_only: bool, config: &IceConfig) -> Result<(), 
 }
 
 /// Map a wire [`CallEndReason`] + whether media ever connected to a local [`CallLogOutcome`].
+///
+/// Once media connected (`was_connected == true`), pre-connect rejection reasons (`Declined`,
+/// `Busy`, `Timeout`) cannot retroactively turn a completed conversation into a declined/missed
+/// call.
 pub fn end_reason_to_outcome(reason: CallEndReason, was_connected: bool) -> CallLogOutcome {
     match reason {
-        CallEndReason::Busy => CallLogOutcome::Busy,
-        CallEndReason::Declined => CallLogOutcome::Declined,
-        CallEndReason::Timeout => CallLogOutcome::Missed,
         CallEndReason::Failed | CallEndReason::Unsupported => CallLogOutcome::Failed,
-        CallEndReason::Normal | CallEndReason::Unspecified => {
+        CallEndReason::Busy if !was_connected => CallLogOutcome::Busy,
+        CallEndReason::Declined if !was_connected => CallLogOutcome::Declined,
+        CallEndReason::Timeout if !was_connected => CallLogOutcome::Missed,
+        CallEndReason::Busy
+        | CallEndReason::Declined
+        | CallEndReason::Timeout
+        | CallEndReason::Normal
+        | CallEndReason::Unspecified => {
             if was_connected {
                 CallLogOutcome::Completed
             } else {
@@ -434,6 +449,9 @@ pub(crate) struct CallManagerInner {
     pub(crate) incoming: Option<IncomingCallState>,
     pub(crate) signal_queue: VecDeque<InboundCallItem>,
     pub(crate) draining_signals: bool,
+    /// Bridges whose media/worker/UI are already stopped while briefly flushing a queued
+    /// `CallHangup` over `RTCDataChannel` before final `dispose()`.
+    pub(crate) draining_bridges: Vec<Rc<CallBridge>>,
 }
 
 impl CallManagerInner {
@@ -638,6 +656,21 @@ impl CallManager {
     /// Take down the active call (if `expected_seq` is `None` or matches), disposing its bridge
     /// synchronously after releasing the `RefCell` borrow.
     pub(crate) fn take_active(&self, expected_seq: Option<u64>, ui: &Ui) -> Option<TornDownCall> {
+        self.take_active_with_options(expected_seq, false, ui)
+    }
+
+    /// Take down the active call (if `expected_seq` is `None` or matches).
+    ///
+    /// When `defer_bridge_dispose` is `true`, media tracks, analysers, callbacks, ringtones, and
+    /// encryption worker keys are stopped synchronously while the bridge's `RTCDataChannel` and
+    /// `RTCPeerConnection` stay tracked in `draining_bridges` for a short bounded `CallHangup`
+    /// flush before [`Self::finish_draining_bridge`] calls `dispose()`.
+    pub(crate) fn take_active_with_options(
+        &self,
+        expected_seq: Option<u64>,
+        defer_bridge_dispose: bool,
+        ui: &Ui,
+    ) -> Option<TornDownCall> {
         let taken = {
             let mut state = self.inner.borrow_mut();
             let matches = state
@@ -657,6 +690,10 @@ impl CallManager {
                 active.pending_outbound_control.clear();
                 let was_connected = active.started_at_ms.is_some();
                 let duration_secs = was_connected.then(|| active.current_elapsed_secs());
+                let bridge = active.bridge.take();
+                if defer_bridge_dispose && let Some(ref draining) = bridge {
+                    state.draining_bridges.push(Rc::clone(draining));
+                }
                 TornDownCall {
                     peer: active.peer,
                     video: active.video,
@@ -664,23 +701,50 @@ impl CallManager {
                     was_connected,
                     duration_secs,
                     offer_sent: active.offer_sent,
-                    bridge: active.bridge.take(),
+                    bridge,
                 }
             })
         };
         if let Some(ref torn) = taken {
             stop_all_ringtones();
             if let Some(ref bridge) = torn.bridge {
-                bridge.dispose();
+                if defer_bridge_dispose {
+                    bridge.stop_media_and_keys();
+                } else {
+                    bridge.dispose();
+                }
             }
             let _ = ui.call.try_set(None);
         }
         taken
     }
 
+    /// Remove `bridge` from `draining_bridges` and synchronously dispose its `RTCDataChannel` and
+    /// `RTCPeerConnection`.
+    pub(crate) fn finish_draining_bridge(&self, bridge: &Rc<CallBridge>) {
+        {
+            let mut state = self.inner.borrow_mut();
+            state
+                .draining_bridges
+                .retain(|existing| !Rc::ptr_eq(existing, bridge));
+        }
+        bridge.dispose();
+    }
+
+    /// Immediately dispose every bridge still waiting for a post-hangup control flush.
+    pub(crate) fn dispose_draining_bridges(&self) {
+        let draining = {
+            let mut state = self.inner.borrow_mut();
+            std::mem::take(&mut state.draining_bridges)
+        };
+        for bridge in draining {
+            bridge.dispose();
+        }
+    }
+
     /// Synchronously tear down any active or ringing call with a deleted `peer` (no call log).
     pub(crate) fn teardown_peer(&self, peer: &AccountId, ui: &Ui) {
-        let (mut active_to_drop, incoming_dropped) = {
+        let (mut active_to_drop, incoming_dropped, draining) = {
             let mut state = self.inner.borrow_mut();
             state.signal_queue.retain(|item| item.peer() != peer);
             let active = if state.active.as_ref().is_some_and(|a| a.peer == *peer) {
@@ -693,8 +757,12 @@ impl CallManager {
             } else {
                 None
             };
-            (active, incoming.is_some())
+            let draining = std::mem::take(&mut state.draining_bridges);
+            (active, incoming.is_some(), draining)
         };
+        for bridge in draining {
+            bridge.dispose();
+        }
         if let Some(ref mut active) = active_to_drop {
             active.send_sync_hangup_if_open();
             if let Some(bridge) = active.bridge.take() {
@@ -713,13 +781,20 @@ impl CallManager {
     /// `pagehide` or manual vault lock. Sends a best-effort synchronous encrypted `CallHangup` if
     /// the in-call `RTCDataChannel` is currently open.
     pub(crate) fn teardown_on_pagehide(&self, ui: &Ui) {
-        let (mut active, incoming) = {
+        let (mut active, incoming, draining) = {
             let mut state = self.inner.borrow_mut();
             let _ = state.alloc_seq();
             state.signal_queue.clear();
             state.draining_signals = false;
-            (state.active.take(), state.incoming.take())
+            (
+                state.active.take(),
+                state.incoming.take(),
+                std::mem::take(&mut state.draining_bridges),
+            )
         };
+        for bridge in draining {
+            bridge.dispose();
+        }
         if let Some(ref mut active) = active {
             active.send_sync_hangup_if_open();
             if let Some(bridge) = active.bridge.take() {
@@ -1141,12 +1216,24 @@ mod tests {
             CallLogOutcome::Declined
         );
         assert_eq!(
+            end_reason_to_outcome(CallEndReason::Declined, true),
+            CallLogOutcome::Completed
+        );
+        assert_eq!(
             end_reason_to_outcome(CallEndReason::Busy, false),
             CallLogOutcome::Busy
         );
         assert_eq!(
+            end_reason_to_outcome(CallEndReason::Busy, true),
+            CallLogOutcome::Completed
+        );
+        assert_eq!(
             end_reason_to_outcome(CallEndReason::Timeout, false),
             CallLogOutcome::Missed
+        );
+        assert_eq!(
+            end_reason_to_outcome(CallEndReason::Timeout, true),
+            CallLogOutcome::Completed
         );
         assert_eq!(
             end_reason_to_outcome(CallEndReason::Failed, true),
