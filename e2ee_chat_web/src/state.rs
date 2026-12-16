@@ -367,6 +367,10 @@ pub struct ActiveCallUi {
     pub elapsed_secs: u64,
     pub sas_digits: Option<String>,
     pub epoch: u32,
+    /// `true` while a mid-call `ML-KEM-1024` key rotation is in flight awaiting peer completion.
+    pub rekey_in_flight: bool,
+    /// `true` once initial local microphone/camera acquisition (`start_local_media`) has completed.
+    pub media_ready: bool,
     pub audio_muted: bool,
     pub video_enabled: bool,
     pub screen_sharing: bool,

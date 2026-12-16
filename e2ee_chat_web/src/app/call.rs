@@ -173,19 +173,72 @@ pub(super) fn can_toggle_call_media(phase: CallPhase) -> bool {
     phase == CallPhase::Connected
 }
 
-/// Whether camera dock controls (`call-camera-btn` and `call-flip-camera-btn`) must be disabled.
+/// Whether the camera dock toggle (`call-camera-btn`) must be disabled.
+///
+/// Turning the camera **OFF** (`video_enabled == true`) needs no SDP renegotiation and is
+/// permitted during `Calling`/`Ringing`/`Connecting`/`Connected`/`Reconnecting` once initial local
+/// media is ready (`media_ready == true`). Turning the camera **ON** remains strictly gated on
+/// `CallPhase::Connected`.
 pub(super) fn is_camera_control_disabled(
     phase: CallPhase,
+    video_enabled: bool,
+    media_ready: bool,
     video_busy: bool,
     flip_busy: bool,
     device_busy: bool,
 ) -> bool {
-    !can_toggle_call_media(phase) || is_camera_busy(video_busy, flip_busy, device_busy)
+    if !media_ready || is_camera_busy(video_busy, flip_busy, device_busy) {
+        return true;
+    }
+    if video_enabled {
+        !matches!(
+            phase,
+            CallPhase::Calling
+                | CallPhase::Ringing
+                | CallPhase::Connecting
+                | CallPhase::Connected
+                | CallPhase::Reconnecting
+        )
+    } else {
+        !can_toggle_call_media(phase)
+    }
+}
+
+/// Whether the Flip Camera dock control (`call-flip-camera-btn`) must be disabled.
+pub(super) fn is_flip_camera_disabled(
+    phase: CallPhase,
+    media_ready: bool,
+    video_busy: bool,
+    flip_busy: bool,
+    device_busy: bool,
+) -> bool {
+    !can_toggle_call_media(phase)
+        || !media_ready
+        || is_camera_busy(video_busy, flip_busy, device_busy)
 }
 
 /// Whether the screen-share dock control (`call-screen-share-btn`) must be disabled.
-pub(super) fn is_screen_share_disabled(phase: CallPhase, share_busy: bool) -> bool {
-    !can_toggle_call_media(phase) || share_busy
+pub(super) fn is_screen_share_disabled(
+    phase: CallPhase,
+    media_ready: bool,
+    share_busy: bool,
+) -> bool {
+    !can_toggle_call_media(phase) || !media_ready || share_busy
+}
+
+/// Whether an audio/video device `<select>` picker must be disabled (locked until initial
+/// `start_local_media` resolves so device switches cannot race with initial track setup).
+pub(super) fn is_device_picker_disabled(media_ready: bool, busy: bool) -> bool {
+    !media_ready || busy
+}
+
+/// Whether the manual "Rekey now" control (`call-rekey-btn`) must be disabled.
+pub(super) fn is_rekey_button_disabled(
+    phase: CallPhase,
+    rekey_busy: bool,
+    rekey_in_flight: bool,
+) -> bool {
+    phase != CallPhase::Connected || rekey_busy || rekey_in_flight
 }
 
 /// Whether the dedicated one-tap Flip Camera control should be shown in `.call-dock`.
@@ -916,6 +969,11 @@ fn ActiveCallOverlayBody() -> impl IntoView {
             .with(|c| c.as_ref().and_then(|c| c.sas_digits.clone()))
     };
     let epoch = move || ui.call.with(|c| c.as_ref().map_or(0, |c| c.epoch));
+    let rekey_in_flight = move || {
+        ui.call
+            .with(|c| c.as_ref().is_some_and(|c| c.rekey_in_flight))
+    };
+    let media_ready = move || ui.call.with(|c| c.as_ref().is_some_and(|c| c.media_ready));
     let audio_muted = move || ui.call.with(|c| c.as_ref().is_some_and(|c| c.audio_muted));
     let video_enabled = move || {
         ui.call
@@ -1321,19 +1379,21 @@ fn ActiveCallOverlayBody() -> impl IntoView {
                                     type="button"
                                     class="btn small primary"
                                     data-testid="call-rekey-btn"
-                                    disabled=move || rekey_busy.get() || phase() != CallPhase::Connected
+                                    disabled=move || {
+                                        is_rekey_button_disabled(
+                                            phase(),
+                                            rekey_busy.get(),
+                                            rekey_in_flight(),
+                                        )
+                                    }
                                     on:click=move |_| {
                                         act_while(rekey_busy, async move {
-                                            let next_epoch = engine().rekey_call_now().await?;
-                                            ui.notify(format!(
-                                                "Rotated ML-KEM-1024 call keys to epoch #{next_epoch}."
-                                            ));
-                                            Ok(())
+                                            engine().rekey_call_now().await.map(|_| ())
                                         });
                                     }
                                 >
                                     {move || {
-                                        if rekey_busy.get() {
+                                        if rekey_busy.get() || rekey_in_flight() {
                                             "Rekeying…"
                                         } else {
                                             "Rekey now"
@@ -1458,7 +1518,12 @@ fn ActiveCallOverlayBody() -> impl IntoView {
                                                 <span>"Microphone"</span>
                                                 <select
                                                     data-testid="call-select-mic"
-                                                    disabled=move || device_busy.get()
+                                                    disabled=move || {
+                                                        is_device_picker_disabled(
+                                                            media_ready(),
+                                                            device_busy.get(),
+                                                        )
+                                                    }
                                                     prop:value=move || {
                                                         resolved_device_selection(
                                                             &mics_for_val,
@@ -1511,7 +1576,12 @@ fn ActiveCallOverlayBody() -> impl IntoView {
                                                 <span>"Camera"</span>
                                                 <select
                                                     data-testid="call-select-cam"
-                                                    disabled=camera_busy
+                                                    disabled=move || {
+                                                        is_device_picker_disabled(
+                                                            media_ready(),
+                                                            camera_busy(),
+                                                        )
+                                                    }
                                                     prop:value=move || {
                                                         resolved_device_selection(
                                                             &cams_for_val,
@@ -1564,7 +1634,12 @@ fn ActiveCallOverlayBody() -> impl IntoView {
                                                 <span>"Speaker"</span>
                                                 <select
                                                     data-testid="call-select-speaker"
-                                                    disabled=move || device_busy.get()
+                                                    disabled=move || {
+                                                        is_device_picker_disabled(
+                                                            media_ready(),
+                                                            device_busy.get(),
+                                                        )
+                                                    }
                                                     prop:value=move || {
                                                         resolved_device_selection(
                                                             &spk_for_val,
@@ -1671,6 +1746,8 @@ fn ActiveCallOverlayBody() -> impl IntoView {
                         disabled=move || {
                             is_camera_control_disabled(
                                 phase(),
+                                video_enabled(),
+                                media_ready(),
                                 video_busy.get(),
                                 flip_busy.get(),
                                 device_busy.get(),
@@ -1697,8 +1774,9 @@ fn ActiveCallOverlayBody() -> impl IntoView {
                                 flip_camera_label(&camera_facing(), local_video_mirrored())
                             }
                             disabled=move || {
-                                is_camera_control_disabled(
+                                is_flip_camera_disabled(
                                     phase(),
+                                    media_ready(),
                                     video_busy.get(),
                                     flip_busy.get(),
                                     device_busy.get(),
@@ -1735,7 +1813,9 @@ fn ActiveCallOverlayBody() -> impl IntoView {
                                     "Share screen"
                                 }
                             }
-                            disabled=move || is_screen_share_disabled(phase(), share_busy.get())
+                            disabled=move || {
+                                is_screen_share_disabled(phase(), media_ready(), share_busy.get())
+                            }
                             on:click=move |_| {
                                 act_while(share_busy, async move {
                                     engine().toggle_screen_share().await.map(|_| ())

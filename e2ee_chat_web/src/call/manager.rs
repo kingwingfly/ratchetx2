@@ -39,11 +39,21 @@ pub const CALL_REKEY_TIMEOUT_MS: i32 = 20_000;
 /// (initial send + 2 retries over 60s) before failing closed.
 pub const CALL_REKEY_MAX_ATTEMPTS: u8 = 3;
 /// Fallback delay in milliseconds before a rekey Responder promotes deferred epoch-`N` send keys
-/// if no epoch-`N` media frame has arrived from the Initiator yet (e.g. muted Initiator, 2s).
-pub const CALL_REKEY_SEND_ACTIVATE_DELAY_MS: i32 = 2_000;
+/// if no epoch-`N` media frame has arrived from the Initiator yet (65s: exceeds the full
+/// Initiator rekey retry budget so a lost `CallRekeyAnswer` never triggers a premature send-key
+/// switch and one-way undecryptable audio, while normal calls still promote within ~0.5 RTT on the
+/// first authenticated inbound epoch-`N` frame).
+pub const CALL_REKEY_SEND_ACTIVATE_DELAY_MS: i32 =
+    CALL_REKEY_TIMEOUT_MS * (CALL_REKEY_MAX_ATTEMPTS as i32) + 5_000;
 /// Bounded timeout in milliseconds for an unanswered ICE restart offer before clearing
 /// `ice_restart_in_flight` and superseding it with a fresh ICE restart offer (6s).
 pub const CALL_ICE_RESTART_TIMEOUT_MS: i32 = 6_000;
+/// Shorter retry timeout in milliseconds when an ICE restart offer already moved `RTCPeerConnection`
+/// to `have-local-offer` but `mailbox.v3` signaling failed transiently (2.5s), so recovery retries
+/// promptly once network connectivity returns instead of disarming the supersede watchdog.
+pub const CALL_ICE_RESTART_PUSH_RETRY_MS: i32 = 2_500;
+/// Refresh margin in milliseconds before ephemeral TURN credentials from `POST /ice` expire (60s).
+pub const CALL_ICE_REFRESH_MARGIN_MS: u64 = 60_000;
 /// Periodic stats and elapsed-seconds refresh interval while connected (1 second).
 pub const CALL_STATS_INTERVAL_MS: i32 = 1_000;
 /// Grace period in milliseconds while `Reconnecting` before failing a dropped connection (15s).
@@ -151,6 +161,24 @@ pub fn enforce_relay_policy(relay_only: bool, config: &IceConfig) -> Result<(), 
         );
     }
     Ok(())
+}
+
+/// Compute the local wall-clock expiration timestamp (ms) for ephemeral ICE/TURN credentials
+/// returned by `POST /ice`, or `None` when no ICE servers or TTL were provided.
+pub fn compute_ice_expires_at_ms(config: &IceConfig, now_ms: u64) -> Option<u64> {
+    let trimmed = config.ice_servers_json.trim();
+    let has_servers = config.relay_available || (!trimmed.is_empty() && trimmed != "[]");
+    if has_servers && config.ttl > 0 {
+        Some(now_ms.saturating_add(config.ttl.saturating_mul(1_000)))
+    } else {
+        None
+    }
+}
+
+/// Whether cached ephemeral ICE/TURN credentials are expired or within
+/// [`CALL_ICE_REFRESH_MARGIN_MS`] (60s) of expiry and should be refreshed before an ICE restart.
+pub fn should_refresh_ice_credentials(expires_at_ms: Option<u64>, now_ms: u64) -> bool {
+    expires_at_ms.is_some_and(|exp| now_ms.saturating_add(CALL_ICE_REFRESH_MARGIN_MS) >= exp)
 }
 
 /// Map a wire [`CallEndReason`] + whether media ever connected to a local [`CallLogOutcome`].
@@ -325,6 +353,9 @@ pub(crate) struct ActiveCallState {
     pub(crate) key_session: Option<CallKeySession>,
     pub(crate) control_open: bool,
     pub(crate) rekey_in_flight: bool,
+    /// `true` when the in-flight rekey was triggered manually by the user ("Rekey now") so a
+    /// completion toast is emitted only after `finish_rekey` + worker key installation succeed.
+    pub(crate) manual_rekey_notify: bool,
     pub(crate) rekey_attempts: u8,
     pub(crate) rekey_timeout: Option<Timeout>,
     pub(crate) rekey_send_activate_timeout: Option<Timeout>,
@@ -343,6 +374,9 @@ pub(crate) struct ActiveCallState {
     pub(crate) elapsed_secs: u64,
     pub(crate) sas_digits: Option<String>,
     pub(crate) epoch: u32,
+    /// `true` once initial `start_local_media` acquisition has completed so device pickers and
+    /// mid-call camera controls cannot race with initial track setup.
+    pub(crate) media_ready: bool,
     pub(crate) audio_muted: bool,
     pub(crate) video_enabled: bool,
     pub(crate) screen_sharing: bool,
@@ -383,6 +417,11 @@ pub(crate) struct ActiveCallState {
     pub(crate) ice_restart_gen: u64,
     pub(crate) ice_restart_timeout: Option<Timeout>,
     pub(crate) last_ice_restart_ms: u64,
+    /// Wall-clock expiration timestamp (ms) of the ephemeral ICE/TURN credentials currently
+    /// configured on `bridge`, used to refresh `/ice` before ICE restarts on long-running calls.
+    pub(crate) ice_expires_at_ms: Option<u64>,
+    /// Whether this call enforces `iceTransportPolicy: "relay"` fail-closed across ICE restarts.
+    pub(crate) relay_only: bool,
     pub(crate) video_toggle_in_flight: bool,
     pub(crate) screen_share_toggle_in_flight: bool,
     pub(crate) offer_sent: bool,
@@ -400,6 +439,8 @@ impl ActiveCallState {
             elapsed_secs: self.elapsed_secs,
             sas_digits: self.sas_digits.clone(),
             epoch: self.epoch,
+            rekey_in_flight: self.rekey_in_flight,
+            media_ready: self.media_ready,
             audio_muted: self.audio_muted,
             video_enabled: self.video_enabled,
             screen_sharing: self.screen_sharing,
@@ -483,11 +524,27 @@ pub(crate) struct TornDownCall {
     pub(crate) bridge: Option<Rc<CallBridge>>,
 }
 
+/// Validated call signal decrypted from `mailbox.v3`, carrying the decrypting session provenance
+/// so archived-session `CallOffer`s are never bound to a newly replaced session's `handshake_id`.
+pub(crate) struct ReceivedMailboxCallSignal {
+    pub(crate) peer: AccountId,
+    pub(crate) signal: CallSignal,
+    /// `true` when `decrypt_envelope` decrypted this signal under an archived/replaced session.
+    pub(crate) earlier_session: bool,
+    /// Active session `handshake_id` captured at decryption time when `!earlier_session`.
+    pub(crate) handshake_id: Option<[u8; session::HANDSHAKE_ID_LENGTH]>,
+}
+
 /// Ordered inbound call-signaling item processed sequentially by
 /// [`crate::engine::Engine::drain_incoming_call_signals`].
 pub(crate) enum InboundCallItem {
     /// Decrypted signaling message received via `mailbox.v3`.
-    MailboxSignal { peer: AccountId, signal: CallSignal },
+    MailboxSignal {
+        peer: AccountId,
+        signal: CallSignal,
+        earlier_session: bool,
+        handshake_id: Option<[u8; session::HANDSHAKE_ID_LENGTH]>,
+    },
     /// Raw encrypted binary frame received over the ordered in-call `RTCDataChannel`.
     /// Decrypted inside the sequential drain pump so an epoch-`N` frame arriving right after
     /// `CallRekeyAnswer(N)` always decrypts AFTER `ks.finish_rekey(N, ...)` commits.
@@ -558,18 +615,26 @@ impl CallManager {
             .is_some_and(|i| i.seq == seq)
     }
 
-    /// Enqueue incoming `mailbox.v3` signaling messages into the ordered FIFO queue; returns
-    /// `true` if the caller should start the single-flight drain pump.
-    pub(crate) fn enqueue_signals(&self, signals: Vec<(AccountId, CallSignal)>) -> bool {
+    /// Enqueue incoming `mailbox.v3` signaling messages (with decrypting session provenance) into
+    /// the ordered FIFO queue; returns `true` if the caller should start the single-flight drain
+    /// pump.
+    pub(crate) fn enqueue_mailbox_signals(&self, signals: Vec<ReceivedMailboxCallSignal>) -> bool {
         if signals.is_empty() {
             return false;
         }
         let mut state = self.inner.borrow_mut();
-        state.signal_queue.extend(
-            signals
-                .into_iter()
-                .map(|(peer, signal)| InboundCallItem::MailboxSignal { peer, signal }),
-        );
+        state
+            .signal_queue
+            .extend(
+                signals
+                    .into_iter()
+                    .map(|received| InboundCallItem::MailboxSignal {
+                        peer: received.peer,
+                        signal: received.signal,
+                        earlier_session: received.earlier_session,
+                        handshake_id: received.handshake_id,
+                    }),
+            );
         if state.draining_signals {
             false
         } else {
@@ -640,6 +705,7 @@ impl CallManager {
             key_session: None,
             control_open: false,
             rekey_in_flight: false,
+            manual_rekey_notify: false,
             rekey_attempts: 0,
             rekey_timeout: None,
             rekey_send_activate_timeout: None,
@@ -651,6 +717,7 @@ impl CallManager {
             elapsed_secs: 0,
             sas_digits: None,
             epoch: 0,
+            media_ready: false,
             audio_muted: false,
             video_enabled: with_video,
             screen_sharing: false,
@@ -691,6 +758,8 @@ impl CallManager {
             ice_restart_gen: 0,
             ice_restart_timeout: None,
             last_ice_restart_ms: 0,
+            ice_expires_at_ms: None,
+            relay_only: false,
             video_toggle_in_flight: false,
             screen_share_toggle_in_flight: false,
             offer_sent: false,
@@ -775,6 +844,32 @@ impl CallManager {
             active.rekey_timeout = None;
             RekeyRetryAction::Exhausted
         }
+    }
+
+    /// Mark initial local media acquisition complete on active call `seq`, optionally replacing
+    /// its `Connecting` watchdog with a fresh timer once mic/camera permission prompts resolve.
+    pub(crate) fn mark_media_ready(
+        &self,
+        seq: u64,
+        refreshed_connect_timeout: Option<Timeout>,
+        ui: &Ui,
+    ) -> bool {
+        let snap = {
+            let mut state = self.inner.borrow_mut();
+            let Some(active) = state.active.as_mut().filter(|a| a.seq == seq) else {
+                return false;
+            };
+            active.media_ready = true;
+            if let Some(timer) = refreshed_connect_timeout
+                && active.phase == CallPhase::Connecting
+                && active.started_at_ms.is_none()
+            {
+                active.connect_timeout = Some(timer);
+            }
+            Some(active.to_ui())
+        };
+        let _ = ui.call.try_set(snap);
+        true
     }
 
     /// Snapshot and publish `ui.call` without holding any `RefCell` borrow across the signal write.
@@ -1409,6 +1504,7 @@ mod tests {
             key_session: Some(alice_ks),
             control_open: true,
             rekey_in_flight: true,
+            manual_rekey_notify: false,
             rekey_attempts: 1,
             rekey_timeout: Some(Timeout::new(CALL_REKEY_TIMEOUT_MS, || {})),
             rekey_send_activate_timeout: None,
@@ -1420,6 +1516,7 @@ mod tests {
             elapsed_secs: 0,
             sas_digits: None,
             epoch: 1,
+            media_ready: true,
             audio_muted: false,
             video_enabled: false,
             screen_sharing: false,
@@ -1460,6 +1557,8 @@ mod tests {
             ice_restart_gen: 0,
             ice_restart_timeout: None,
             last_ice_restart_ms: 0,
+            ice_expires_at_ms: None,
+            relay_only: false,
             video_toggle_in_flight: false,
             screen_share_toggle_in_flight: false,
             offer_sent: true,
@@ -1524,6 +1623,7 @@ mod tests {
         ));
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn teardown_peer_only_disposes_matching_peers_draining_bridges() {
         let mgr = CallManager::default();
@@ -1681,6 +1781,117 @@ mod tests {
         assert_eq!(
             end_reason_to_outcome(CallEndReason::Unsupported, false),
             CallLogOutcome::Failed
+        );
+    }
+
+    #[test]
+    fn ice_credential_expiry_helpers_and_deferred_rekey_delay_budget() {
+        let now_ms = 1_700_000_000_000u64;
+
+        // Empty ICE config (even with non-zero TTL) does not schedule refreshes.
+        let empty = IceConfig {
+            ice_servers_json: "[]".to_string(),
+            relay_available: false,
+            ttl: 600,
+        };
+        assert_eq!(compute_ice_expires_at_ms(&empty, now_ms), None);
+        assert!(!should_refresh_ice_credentials(None, now_ms));
+
+        // TURN relay config with 600s TTL expires at now + 600_000ms and refreshes within 60s.
+        let turn = IceConfig {
+            ice_servers_json: r#"[{"urls":["turns:turn.example:443"]}]"#.to_string(),
+            relay_available: true,
+            ttl: 600,
+        };
+        let exp = compute_ice_expires_at_ms(&turn, now_ms).expect("TURN expiry");
+        assert_eq!(exp, now_ms + 600_000);
+        assert!(!should_refresh_ice_credentials(
+            Some(exp),
+            exp - CALL_ICE_REFRESH_MARGIN_MS - 1
+        ));
+        assert!(should_refresh_ice_credentials(
+            Some(exp),
+            exp - CALL_ICE_REFRESH_MARGIN_MS
+        ));
+        assert!(should_refresh_ice_credentials(Some(exp), exp + 10_000));
+
+        // Zero TTL does not report a finite expiry.
+        let no_ttl = IceConfig { ttl: 0, ..turn };
+        assert_eq!(compute_ice_expires_at_ms(&no_ttl, now_ms), None);
+
+        // Responder deferred send-key fallback must exceed the full Initiator rekey retry window.
+        let full_retry_window = CALL_REKEY_TIMEOUT_MS * i32::from(CALL_REKEY_MAX_ATTEMPTS);
+        assert!(
+            CALL_REKEY_SEND_ACTIVATE_DELAY_MS > full_retry_window,
+            "deferred send activation ({CALL_REKEY_SEND_ACTIVATE_DELAY_MS}ms) must exceed \
+             full retry budget ({full_retry_window}ms)"
+        );
+        assert_eq!(CALL_REKEY_SEND_ACTIVATE_DELAY_MS, 65_000);
+    }
+
+    #[test]
+    fn mark_media_ready_publishes_ui_and_rearms_connect_timeout() {
+        let mgr = CallManager::default();
+        let ui = Ui::new();
+        let peer = AccountId::from_bytes([0x55; 32]);
+        let call_id = [0x66; CALL_ID_LENGTH];
+        {
+            let mut st = mgr.inner.borrow_mut();
+            let seq = st.alloc_seq();
+            st.incoming = Some(IncomingCallState {
+                seq,
+                call_id,
+                call_id_hex: call_id_hex(&call_id),
+                peer,
+                peer_label: "Peer".into(),
+                offer: CallOffer {
+                    video: true,
+                    sdp: "v=0\r\n".into(),
+                    kem_encapsulation_key: vec![0xAB; 1568],
+                    nonce: vec![0xCD; 32],
+                },
+                handshake_id: [0x12; session::HANDSHAKE_ID_LENGTH],
+                received_at_ms: 1_700_000_000_000,
+                pending_ice: Vec::new(),
+                pending_ice_end_of_candidates: false,
+                ring_timeout: None,
+            });
+        }
+        let AcceptIncomingOutcome::Staged(staged) =
+            mgr.accept_incoming_atomically(true, true, true, |_| {
+                Timeout::new(CALL_CONNECT_TIMEOUT_MS, || {})
+            })
+        else {
+            panic!("expected staged accept");
+        };
+        mgr.sync_active_ui(&ui);
+        assert!(!ui.call.get_untracked().unwrap().media_ready);
+
+        // Wrong seq is a no-op.
+        assert!(!mgr.mark_media_ready(staged.seq + 1, None, &ui));
+        assert!(!ui.call.get_untracked().unwrap().media_ready);
+
+        // Matching seq sets `media_ready = true` and replaces `connect_timeout` while Connecting.
+        mgr.inner
+            .borrow_mut()
+            .active
+            .as_mut()
+            .unwrap()
+            .connect_timeout = None;
+        assert!(mgr.mark_media_ready(
+            staged.seq,
+            Some(Timeout::new(CALL_CONNECT_TIMEOUT_MS, || {})),
+            &ui
+        ));
+        assert!(ui.call.get_untracked().unwrap().media_ready);
+        assert!(
+            mgr.inner
+                .borrow()
+                .active
+                .as_ref()
+                .unwrap()
+                .connect_timeout
+                .is_some()
         );
     }
 }

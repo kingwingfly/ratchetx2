@@ -901,6 +901,19 @@ function stopTracks(tracks) {
   }
 }
 
+function parseIceServersJson(iceServersJson) {
+  let iceServers = [];
+  if (typeof iceServersJson === 'string' && iceServersJson.trim() !== '') {
+    const parsed = JSON.parse(iceServersJson);
+    if (Array.isArray(parsed)) {
+      iceServers = parsed;
+    } else if (parsed && Array.isArray(parsed.iceServers)) {
+      iceServers = parsed.iceServers;
+    }
+  }
+  return iceServers;
+}
+
 export class JsCallController {
   constructor(workerUrl, iceServersJson, relayOnly, callbacks) {
     const caps = JSON.parse(js_check_capabilities());
@@ -908,15 +921,7 @@ export class JsCallController {
       throw new Error(caps.reason || 'WebRTC E2EE calling is unsupported in this browser.');
     }
 
-    let iceServers = [];
-    if (typeof iceServersJson === 'string' && iceServersJson.trim() !== '') {
-      const parsed = JSON.parse(iceServersJson);
-      if (Array.isArray(parsed)) {
-        iceServers = parsed;
-      } else if (parsed && Array.isArray(parsed.iceServers)) {
-        iceServers = parsed.iceServers;
-      }
-    }
+    const iceServers = parseIceServersJson(iceServersJson);
 
     this.disposed = false;
     this.mediaStopped = false;
@@ -955,6 +960,8 @@ export class JsCallController {
     this.cameraOpGen = 0;
     this.cameraOpQueue = Promise.resolve();
     this.audioOpGen = 0;
+    this.audioOpQueue = Promise.resolve();
+    this.initialMediaInFlight = false;
 
     this.analyserCtx = null;
     this.localAnalyser = null;
@@ -1766,6 +1773,24 @@ export class JsCallController {
     return next;
   }
 
+  _enqueueAudioOp(opGen, supersededMessage, fn) {
+    const run = async () => {
+      if (this.disposed || this.mediaStopped || !this.pc) {
+        throw new Error('call bridge is disposed');
+      }
+      if (opGen !== this.audioOpGen) {
+        throw new Error(supersededMessage);
+      }
+      return await fn();
+    };
+    const next = this.audioOpQueue.then(run, run);
+    this.audioOpQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
   async _getUserMediaWithVideoPresets(audioConstraint, videoPresets, isActive = null) {
     let lastErr = null;
     for (let i = 0; i < videoPresets.length; i += 1) {
@@ -1900,11 +1925,38 @@ export class JsCallController {
     }
     const existingSender = kind === 'audio' ? this.audioSender : this.videoSender;
     if (existingSender) {
-      await existingSender.replaceTrack(track);
-      if (this.disposed || this.mediaStopped) {
-        throw new Error('call bridge was disposed while replacing media track');
+      const existingTransceiver = this.pc
+        .getTransceivers()
+        .find((t) => !t.stopped && t.sender === existingSender);
+      if (existingTransceiver) {
+        this._attachSenderTransform(existingSender, kind);
+        if (existingTransceiver.receiver) {
+          this._attachReceiverTransform(existingTransceiver.receiver, kind);
+        }
+        if (kind === 'video') {
+          preferVp8CodecOnTransceiver(existingTransceiver);
+        }
+        await existingSender.replaceTrack(track);
+        if (this.disposed || this.mediaStopped) {
+          throw new Error('call bridge was disposed while replacing media track');
+        }
+        if (
+          existingTransceiver.direction === 'recvonly' ||
+          existingTransceiver.direction === 'inactive'
+        ) {
+          existingTransceiver.direction = 'sendrecv';
+        }
+        this._syncCodecHints();
+        return (
+          existingTransceiver.currentDirection !== 'sendrecv' &&
+          existingTransceiver.currentDirection !== 'sendonly'
+        );
       }
-      return false;
+      if (kind === 'audio') {
+        this.audioSender = null;
+      } else {
+        this.videoSender = null;
+      }
     }
 
     // Reuse an existing non-stopped transceiver of the same kind (e.g. a `recvonly` video
@@ -1979,6 +2031,7 @@ export class JsCallController {
     }
     const audioOpGen = audio ? ++this.audioOpGen : this.audioOpGen;
     const videoOpGen = video ? ++this.cameraOpGen : this.cameraOpGen;
+    this.initialMediaInFlight = true;
     const run = async () => {
       if (this.disposed || this.mediaStopped || !this.pc) {
         throw new Error('call bridge is disposed');
@@ -2088,10 +2141,40 @@ export class JsCallController {
         }
       }
     };
-    if (video) {
-      return await this._enqueueCameraOp(videoOpGen, 'camera operation superseded', run);
+    try {
+      const runWithVideoQueue = () =>
+        video ? this._enqueueCameraOp(videoOpGen, 'camera operation superseded', run) : run();
+      if (audio) {
+        return await this._enqueueAudioOp(
+          audioOpGen,
+          'microphone operation superseded',
+          runWithVideoQueue,
+        );
+      }
+      return await runWithVideoQueue();
+    } finally {
+      this.initialMediaInFlight = false;
     }
-    return await run();
+  }
+
+  updateIceServers(iceServersJson, relayOnly) {
+    if (this.disposed || this.mediaStopped || !this.pc) {
+      throw new Error('call bridge is disposed');
+    }
+    if (typeof this.pc.setConfiguration !== 'function') {
+      throw new Error('RTCPeerConnection.setConfiguration is unavailable');
+    }
+    const iceServers = parseIceServersJson(iceServersJson);
+    const pcConfig = {
+      iceServers,
+      iceTransportPolicy: relayOnly ? 'relay' : 'all',
+      bundlePolicy: 'max-bundle',
+      rtcpMuxPolicy: 'require',
+    };
+    if (this.transformMode === 'legacy_encoded_streams') {
+      pcConfig.encodedInsertableStreams = true;
+    }
+    this.pc.setConfiguration(pcConfig);
   }
 
   async createOffer(iceRestart, createControlChannel = false) {
@@ -2231,6 +2314,9 @@ export class JsCallController {
   setVideoEnabled(enabled) {
     if (this.disposed || this.mediaStopped || !this.pc) {
       return Promise.reject(new Error('call bridge is disposed'));
+    }
+    if (this.initialMediaInFlight) {
+      return Promise.reject(new Error('Call media is still initializing.'));
     }
     const want = Boolean(enabled);
     const opGen = ++this.cameraOpGen;
@@ -2423,71 +2509,79 @@ export class JsCallController {
     this._syncLocalVideoElement();
   }
 
-  async switchAudioDevice(deviceId) {
+  switchAudioDevice(deviceId) {
     if (this.disposed || this.mediaStopped || !this.pc) {
-      throw new Error('call bridge is disposed');
+      return Promise.reject(new Error('call bridge is disposed'));
+    }
+    if (this.initialMediaInFlight) {
+      return Promise.reject(new Error('Call media is still initializing.'));
     }
     const opGen = ++this.audioOpGen;
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: deviceId ? { deviceId: { exact: deviceId } } : true,
-      video: false,
-    });
-    const track = stream.getAudioTracks()[0] || null;
-    const unused = stream.getTracks().filter((t) => t !== track);
-    if (unused.length > 0) {
-      stopTracks(unused);
-    }
-    if (this.disposed || this.mediaStopped || opGen !== this.audioOpGen) {
-      stopTracks([track]);
-      throw new Error(
-        this.disposed || this.mediaStopped
-          ? 'call bridge was disposed while switching microphone'
-          : 'microphone switch superseded',
-      );
-    }
-    if (!track) {
-      throw new Error('no audio track returned');
-    }
-    let committed = false;
-    let prevToStop = null;
-    try {
-      track.enabled = !this.audioMuted;
-      await this._attachOrReplaceSenderTrack('audio', track);
+    return this._enqueueAudioOp(opGen, 'microphone switch superseded', async () => {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: deviceId ? { deviceId: { exact: deviceId } } : true,
+        video: false,
+      });
+      const track = stream.getAudioTracks()[0] || null;
+      const unused = stream.getTracks().filter((t) => t !== track);
+      if (unused.length > 0) {
+        stopTracks(unused);
+      }
       if (this.disposed || this.mediaStopped || opGen !== this.audioOpGen) {
+        stopTracks([track]);
         throw new Error(
           this.disposed || this.mediaStopped
             ? 'call bridge was disposed while switching microphone'
             : 'microphone switch superseded',
         );
       }
-      const prev = this.localAudioTrack;
-      this.localAudioTrack = track;
-      if (prev && prev !== track) {
-        this.localStream.removeTrack(prev);
-        prevToStop = prev;
+      if (!track) {
+        throw new Error('no audio track returned');
       }
-      if (!this.localStream.getTrackById(track.id)) {
-        this.localStream.addTrack(track);
-      }
-      committed = true;
-      this._setupLocalAnalyser();
-    } finally {
-      if (prevToStop) {
-        stopTracks([prevToStop]);
-      }
-      if (!committed || this.disposed || this.mediaStopped || opGen !== this.audioOpGen) {
-        if (this.localAudioTrack === track) {
-          this.localStream.removeTrack(track);
-          this.localAudioTrack = null;
+      let committed = false;
+      let prevToStop = null;
+      try {
+        track.enabled = !this.audioMuted;
+        await this._attachOrReplaceSenderTrack('audio', track);
+        if (this.disposed || this.mediaStopped || opGen !== this.audioOpGen) {
+          throw new Error(
+            this.disposed || this.mediaStopped
+              ? 'call bridge was disposed while switching microphone'
+              : 'microphone switch superseded',
+          );
         }
-        stopTracks([track]);
+        const prev = this.localAudioTrack;
+        this.localAudioTrack = track;
+        if (prev && prev !== track) {
+          this.localStream.removeTrack(prev);
+          prevToStop = prev;
+        }
+        if (!this.localStream.getTrackById(track.id)) {
+          this.localStream.addTrack(track);
+        }
+        committed = true;
+        this._setupLocalAnalyser();
+      } finally {
+        if (prevToStop) {
+          stopTracks([prevToStop]);
+        }
+        if (!committed || this.disposed || this.mediaStopped || opGen !== this.audioOpGen) {
+          if (this.localAudioTrack === track) {
+            this.localStream.removeTrack(track);
+            this.localAudioTrack = null;
+          }
+          stopTracks([track]);
+        }
       }
-    }
+    });
   }
 
   switchVideoDevice(deviceId) {
     if (this.disposed || this.mediaStopped || !this.pc) {
       return Promise.reject(new Error('call bridge is disposed'));
+    }
+    if (this.initialMediaInFlight) {
+      return Promise.reject(new Error('Call media is still initializing.'));
     }
     const opGen = ++this.cameraOpGen;
     return this._enqueueCameraOp(opGen, 'camera switch superseded', async () => {
@@ -2657,6 +2751,9 @@ export class JsCallController {
   flipCamera() {
     if (this.disposed || this.mediaStopped || !this.pc) {
       return Promise.reject(new Error('call bridge is disposed'));
+    }
+    if (this.initialMediaInFlight) {
+      return Promise.reject(new Error('Call media is still initializing.'));
     }
     const opGen = ++this.cameraOpGen;
     return this._enqueueCameraOp(opGen, 'camera flip superseded', async () => {
@@ -3857,6 +3954,13 @@ extern "C" {
         video_device_id: Option<&str>,
     ) -> Promise;
 
+    #[wasm_bindgen(method, js_name = updateIceServers, catch)]
+    fn update_ice_servers(
+        this: &JsCallController,
+        ice_servers_json: &str,
+        relay_only: bool,
+    ) -> Result<(), JsValue>;
+
     #[wasm_bindgen(method, js_name = createOffer)]
     fn create_offer(
         this: &JsCallController,
@@ -4042,6 +4146,10 @@ pub(crate) struct TestCallBridgeMock {
     pub(crate) activated_send_epochs: RefCell<Vec<u32>>,
     pub(crate) offer_result: RefCell<Result<String, String>>,
     pub(crate) answer_result: RefCell<Result<String, String>>,
+    pub(crate) handle_answer_result: RefCell<Result<(), String>>,
+    pub(crate) handle_answer_calls: RefCell<Vec<String>>,
+    pub(crate) updated_ice_servers: RefCell<Vec<(String, bool)>>,
+    pub(crate) update_ice_servers_result: RefCell<Result<(), String>>,
     pub(crate) send_control_ok: Cell<bool>,
     pub(crate) offers_created: RefCell<Vec<(bool, bool)>>,
     pub(crate) glare_offers_handled: RefCell<Vec<(String, bool)>>,
@@ -4051,6 +4159,7 @@ pub(crate) struct TestCallBridgeMock {
     pub(crate) set_video_enabled_calls: RefCell<Vec<bool>>,
     pub(crate) start_screen_share_result: RefCell<Result<bool, String>>,
     pub(crate) stop_screen_share_result: RefCell<Result<(), String>>,
+    pub(crate) switch_audio_device_result: RefCell<Result<(), String>>,
     pub(crate) switch_video_device_result: RefCell<Result<(), String>>,
     pub(crate) flip_camera_result: RefCell<Result<CameraInfo, String>>,
     pub(crate) control_frames_sent: RefCell<Vec<Vec<u8>>>,
@@ -4070,6 +4179,10 @@ impl Default for TestCallBridgeMock {
             activated_send_epochs: RefCell::new(Vec::new()),
             offer_result: RefCell::new(Ok("v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n".into())),
             answer_result: RefCell::new(Ok("v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n".into())),
+            handle_answer_result: RefCell::new(Ok(())),
+            handle_answer_calls: RefCell::new(Vec::new()),
+            updated_ice_servers: RefCell::new(Vec::new()),
+            update_ice_servers_result: RefCell::new(Ok(())),
             send_control_ok: Cell::new(true),
             offers_created: RefCell::new(Vec::new()),
             glare_offers_handled: RefCell::new(Vec::new()),
@@ -4079,6 +4192,7 @@ impl Default for TestCallBridgeMock {
             set_video_enabled_calls: RefCell::new(Vec::new()),
             start_screen_share_result: RefCell::new(Ok(false)),
             stop_screen_share_result: RefCell::new(Ok(())),
+            switch_audio_device_result: RefCell::new(Ok(())),
             switch_video_device_result: RefCell::new(Ok(())),
             flip_camera_result: RefCell::new(Ok(CameraInfo::default())),
             control_frames_sent: RefCell::new(Vec::new()),
@@ -4405,6 +4519,32 @@ impl CallBridge {
         }
     }
 
+    /// Refresh `RTCPeerConnection` ICE servers via `setConfiguration`, preserving
+    /// `iceTransportPolicy` (`"relay"` when `relay_only == true`) and legacy encoded-stream mode.
+    pub fn update_ice_servers(
+        &self,
+        ice_servers_json: &str,
+        relay_only: bool,
+    ) -> Result<(), String> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.with_controller(|c| c.update_ice_servers(ice_servers_json, relay_only))?
+                .map_err(js_error)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            #[cfg(test)]
+            if let Some(ref mock) = self.test_mock {
+                mock.updated_ice_servers
+                    .borrow_mut()
+                    .push((ice_servers_json.to_string(), relay_only));
+                return mock.update_ice_servers_result.borrow().clone();
+            }
+            let _ = (ice_servers_json, relay_only);
+            Err("WebRTC call bridge is only available on wasm32.".to_string())
+        }
+    }
+
     /// Create an SDP offer and set it as local description.
     ///
     /// Pass `create_control_channel == true` **only** for the initial Initiator offer so the
@@ -4485,6 +4625,11 @@ impl CallBridge {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
+            #[cfg(test)]
+            if let Some(ref mock) = self.test_mock {
+                mock.handle_answer_calls.borrow_mut().push(sdp.to_string());
+                return mock.handle_answer_result.borrow().clone();
+            }
             let _ = sdp;
             Err("WebRTC call bridge is only available on wasm32.".to_string())
         }
@@ -4626,6 +4771,11 @@ impl CallBridge {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
+            #[cfg(test)]
+            if let Some(ref mock) = self.test_mock {
+                let _ = device_id;
+                return mock.switch_audio_device_result.borrow().clone();
+            }
             let _ = device_id;
             Err("WebRTC call bridge is only available on wasm32.".to_string())
         }

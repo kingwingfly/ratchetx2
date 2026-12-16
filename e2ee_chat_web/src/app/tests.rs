@@ -15,7 +15,8 @@ use super::{
     call::{
         IncomingCallLayer, active_incoming_call_layer, call_disabled_reason, call_phase_label,
         can_toggle_call_media, candidate_pair_label, device_display_label, flip_camera_label,
-        is_camera_busy, is_camera_control_disabled, is_fullscreen_supported,
+        is_camera_busy, is_camera_control_disabled, is_device_picker_disabled,
+        is_flip_camera_disabled, is_fullscreen_supported, is_rekey_button_disabled,
         is_screen_share_disabled, resolved_device_selection, should_mirror_local_video,
         should_show_flip_camera, should_show_speaker_picker,
     },
@@ -37,8 +38,8 @@ use super::{
     voice::{
         TOUCH_SCRUB_THRESHOLD_PX, WaveformPointerAction, WaveformPointerState,
         can_seek_audio_ready_state, effective_voice_duration_secs, format_playback_speed,
-        next_playback_speed, normalize_declared_voice_mime, push_live_level,
-        voice_play_rejection_message, voice_time_label, waveform_bar_rects,
+        is_touch_like_pointer_type, next_playback_speed, normalize_declared_voice_mime,
+        push_live_level, voice_play_rejection_message, voice_time_label, waveform_bar_rects,
     },
 };
 
@@ -859,18 +860,74 @@ fn call_media_controls_gate_pre_connect_and_cross_disable_camera_busy() {
         CallPhase::Ended,
     ] {
         assert!(!can_toggle_call_media(pre_or_non_connected));
+        // Turning camera ON (`video_enabled == false`) is strictly gated on Connected.
         assert!(is_camera_control_disabled(
             pre_or_non_connected,
+            false,
+            true,
             false,
             false,
             false
         ));
-        assert!(is_screen_share_disabled(pre_or_non_connected, false));
+        assert!(is_flip_camera_disabled(
+            pre_or_non_connected,
+            true,
+            false,
+            false,
+            false
+        ));
+        assert!(is_screen_share_disabled(pre_or_non_connected, true, false));
+        assert!(is_rekey_button_disabled(pre_or_non_connected, false, false));
     }
 
+    // Turning camera OFF (`video_enabled == true`) needs no renegotiation and is permitted during
+    // Calling/Ringing/Connecting/Connected/Reconnecting once `media_ready == true`, never when
+    // `!media_ready` or `Ended`.
+    for active_phase in [
+        CallPhase::Calling,
+        CallPhase::Ringing,
+        CallPhase::Connecting,
+        CallPhase::Connected,
+        CallPhase::Reconnecting,
+    ] {
+        assert!(
+            !is_camera_control_disabled(active_phase, true, true, false, false, false),
+            "turning camera OFF should be allowed in {active_phase:?} once media_ready"
+        );
+        assert!(
+            is_camera_control_disabled(active_phase, true, false, false, false, false),
+            "turning camera OFF must stay disabled while !media_ready in {active_phase:?}"
+        );
+    }
+    assert!(is_camera_control_disabled(
+        CallPhase::Ended,
+        true,
+        true,
+        false,
+        false,
+        false
+    ));
+
+    // Device pickers stay disabled until initial `start_local_media` completes (`media_ready`).
+    assert!(is_device_picker_disabled(false, false));
+    assert!(is_device_picker_disabled(false, true));
+    assert!(is_device_picker_disabled(true, true));
+    assert!(!is_device_picker_disabled(true, false));
+
+    // Rekey button stays disabled while `rekey_in_flight` even after `rekey_busy` clears.
+    assert!(!is_rekey_button_disabled(
+        CallPhase::Connected,
+        false,
+        false
+    ));
+    assert!(is_rekey_button_disabled(CallPhase::Connected, true, false));
+    assert!(is_rekey_button_disabled(CallPhase::Connected, false, true));
+    assert!(is_rekey_button_disabled(CallPhase::Connected, true, true));
+
     assert!(can_toggle_call_media(CallPhase::Connected));
-    assert!(!is_screen_share_disabled(CallPhase::Connected, false));
-    assert!(is_screen_share_disabled(CallPhase::Connected, true));
+    assert!(!is_screen_share_disabled(CallPhase::Connected, true, false));
+    assert!(is_screen_share_disabled(CallPhase::Connected, false, false));
+    assert!(is_screen_share_disabled(CallPhase::Connected, true, true));
 
     // Shared `camera_busy` cross-disables camera toggle, flip button, and camera picker whenever
     // any camera transition (`video_busy`, `flip_busy`, or `device_busy`) is in flight.
@@ -880,7 +937,15 @@ fn call_media_controls_gate_pre_connect_and_cross_disable_camera_busy() {
                 let expected = v || f || d;
                 assert_eq!(is_camera_busy(v, f, d), expected);
                 assert_eq!(
-                    is_camera_control_disabled(CallPhase::Connected, v, f, d),
+                    is_camera_control_disabled(CallPhase::Connected, false, true, v, f, d),
+                    expected
+                );
+                assert_eq!(
+                    is_camera_control_disabled(CallPhase::Connected, true, true, v, f, d),
+                    expected
+                );
+                assert_eq!(
+                    is_flip_camera_disabled(CallPhase::Connected, true, v, f, d),
                     expected
                 );
             }
@@ -892,7 +957,43 @@ fn call_media_controls_gate_pre_connect_and_cross_disable_camera_busy() {
 fn voice_waveform_pointer_state_separates_mouse_scrub_touch_scroll_and_clean_tap() {
     assert_eq!(TOUCH_SCRUB_THRESHOLD_PX, 8.0);
 
-    // Mouse/pen: immediate click-and-drag seek with capture on pointerdown.
+    // Stylus (`"pen"`) and `"touch"` (anything non-`"mouse"`) use the touch-like scroll/tap state
+    // machine so vertical `pan-y` pen scrolls never jump the playhead.
+    assert!(!is_touch_like_pointer_type("mouse"));
+    assert!(!is_touch_like_pointer_type("MOUSE"));
+    assert!(is_touch_like_pointer_type("touch"));
+    assert!(is_touch_like_pointer_type("TOUCH"));
+    assert!(is_touch_like_pointer_type("pen"));
+    assert!(is_touch_like_pointer_type("PEN"));
+    assert!(is_touch_like_pointer_type(""));
+
+    // Pen vertical scroll does not seek on pointerdown and aborts cleanly on vertical drag.
+    let mut pen = WaveformPointerState::Idle;
+    let pen_is_touch = is_touch_like_pointer_type("pen");
+    assert_eq!(
+        pen.on_pointerdown(30, pen_is_touch, true, 100.0, 40.0),
+        WaveformPointerAction::None
+    );
+    assert_eq!(
+        pen.on_pointermove(30, 101.0, 52.0),
+        WaveformPointerAction::None
+    );
+    assert_eq!(pen, WaveformPointerState::Idle);
+    assert_eq!(
+        pen.on_pointerup(30, 101.0, 52.0),
+        WaveformPointerAction::None
+    );
+    // Pen clean tap (< 8 px) seeks once on pointerup.
+    assert_eq!(
+        pen.on_pointerdown(31, pen_is_touch, true, 100.0, 40.0),
+        WaveformPointerAction::None
+    );
+    assert_eq!(
+        pen.on_pointerup(31, 102.0, 41.0),
+        WaveformPointerAction::TapSeek
+    );
+
+    // Mouse: immediate click-and-drag seek with capture on pointerdown.
     let mut mouse = WaveformPointerState::Idle;
     assert_eq!(
         mouse.on_pointerdown(1, false, true, 50.0, 20.0),

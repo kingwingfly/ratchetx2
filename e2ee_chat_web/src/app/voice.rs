@@ -206,6 +206,16 @@ impl WaveformPointerState {
     }
 }
 
+/// Whether `pointer_type` (`PointerEvent.pointerType`) should use the touch-like 8 px drag
+/// threshold + tap-to-seek state machine instead of immediate pointerdown scrubbing.
+///
+/// Treats both `"touch"` and `"pen"` (Apple Pencil / Android stylus) — any pointer other than
+/// `"mouse"` — as touch-like so vertical `touch-action: pan-y` scroll swipes never jump the
+/// playhead.
+pub(super) fn is_touch_like_pointer_type(pointer_type: &str) -> bool {
+    !pointer_type.eq_ignore_ascii_case("mouse")
+}
+
 /// Precomputed SVG rectangle geometry for a single waveform bar (strict CSP: zero inline CSS).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct WaveformBar {
@@ -709,7 +719,7 @@ pub(super) fn VoiceMessageBubble(remote: RemoteFile) -> impl IntoView {
             return;
         }
         let pointer_id = event.pointer_id();
-        let is_touch = event.pointer_type().eq_ignore_ascii_case("touch");
+        let is_touch = is_touch_like_pointer_type(&event.pointer_type());
         let is_primary = event.is_primary();
         let x = f64::from(event.client_x());
         let y = f64::from(event.client_y());

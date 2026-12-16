@@ -908,10 +908,12 @@ impl CallKeySession {
     /// `CallRekeyAnswer` control payload under the **previous** epoch's send key right before
     /// zeroizing that key and committing `epoch`.
     ///
-    /// If `epoch == self.epoch()` and `(encapsulation_key, offer_nonce)` matches the cached offer
-    /// digest of the last rekey this peer answered, idempotently replays the cached ciphertext and
-    /// answer nonce and freshly seals `build_reply` under the current control key. Mismatched
-    /// digests or older epochs are rejected with [`ErrorKind::StaleVersion`].
+    /// Duplicate-offer retries (`epoch <= self.epoch()`, including `epoch == self.epoch()`) are
+    /// rejected with [`ErrorKind::StaleVersion`] because the previous epoch's send control key has
+    /// already been zeroized; sealing a replay under `self.epoch()` would produce a frame that a
+    /// peer still on `epoch - 1` cannot decrypt. Callers handling duplicate `CallRekeyOffer`
+    /// retries must use [`respond_rekey`](Self::respond_rekey) and deliver the cached replay over
+    /// out-of-band signaling (`mailbox.v3`).
     ///
     /// This allows in-band rekey completion over an ordered `RTCDataChannel` without retaining
     /// retired send keys after the rekey commits. Returns `(encrypted_control_frame, next_media_keys)`.
@@ -922,13 +924,6 @@ impl CallKeySession {
         offer_nonce: &[u8],
         build_reply: impl FnOnce(&[u8; CALL_KEM_CT_LENGTH], &[u8; CALL_NONCE_LENGTH]) -> Vec<u8>,
     ) -> Result<(Vec<u8>, MediaEpochKeys)> {
-        if epoch > 0 && epoch == self.epoch {
-            let (ct, answer_nonce, media) =
-                self.match_cached_rekey_reply(epoch, encapsulation_key, offer_nonce)?;
-            let reply_plaintext = Zeroizing::new(build_reply(&ct, &answer_nonce));
-            let frame = self.encrypt_control(&reply_plaintext)?;
-            return Ok((frame, media));
-        }
         let PreparedRekeyResponse {
             ct,
             answer_nonce,
@@ -1442,8 +1437,10 @@ mod tests {
             .expect("pending offer retained for retry");
         assert_eq!((retry_epoch, retry_ek, retry_nonce), (e1, ek1, n1));
 
-        // Bob idempotently replays the cached reply for both `respond_rekey` and
-        // `respond_rekey_with_control_reply` (freshly sealing under current control epoch).
+        // Bob idempotently replays the cached reply via `respond_rekey` (for out-of-band
+        // signaling), while `respond_rekey_with_control_reply` rejects duplicate-epoch retries
+        // with StaleVersion so callers can never seal a replay under epoch N that a peer still on
+        // epoch N - 1 cannot decrypt.
         let (ct1_dup, rn1_dup, bob_media1_dup) = bob
             .respond_rekey(retry_epoch, &retry_ek, &retry_nonce)
             .unwrap();
@@ -1451,23 +1448,16 @@ mod tests {
         assert_eq!(rn1_dup, rn1);
         assert_eq!(bob_media1_dup, bob_media1);
 
-        let (replayed_ctrl_frame, bob_media1_ctrl) = bob
-            .respond_rekey_with_control_reply(
-                retry_epoch,
-                &retry_ek,
-                &retry_nonce,
-                |ct, ans_nonce| {
-                    let mut raw = Vec::with_capacity(ct.len() + ans_nonce.len());
-                    raw.extend_from_slice(ct);
-                    raw.extend_from_slice(ans_nonce);
-                    raw
-                },
-            )
-            .unwrap();
-        assert_eq!(bob_media1_ctrl, bob_media1);
-        assert_eq!(&replayed_ctrl_frame[1..5], &1u32.to_be_bytes());
+        assert_eq!(
+            bob.respond_rekey_with_control_reply(retry_epoch, &retry_ek, &retry_nonce, |_, _| {
+                Vec::new()
+            })
+            .unwrap_err()
+            .kind(),
+            ErrorKind::StaleVersion
+        );
 
-        // Mismatched EK or nonce at epoch 1 is rejected with StaleVersion on both paths.
+        // Mismatched EK or nonce at epoch 1 is also rejected with StaleVersion on both paths.
         let mut altered_ek = retry_ek;
         altered_ek[0] ^= 0x01;
         assert_eq!(
@@ -1489,10 +1479,6 @@ mod tests {
         assert!(alice.pending_rekey_offer().is_none());
         assert_eq!(alice_media1.send_key, bob_media1.recv_key);
         assert_eq!(alice_media1.recv_key, bob_media1.send_key);
-        // The freshly sealed epoch-1 control frame from the replay decrypts cleanly on Alice too.
-        let ctrl_plain = alice.decrypt_control(&replayed_ctrl_frame).unwrap();
-        assert_eq!(&ctrl_plain[..CALL_KEM_CT_LENGTH], &ct1);
-        assert_eq!(&ctrl_plain[CALL_KEM_CT_LENGTH..], &rn1);
 
         // Advancing to epoch 2 evicts Bob's cached epoch-1 reply so epoch 1 now returns StaleVersion.
         let (e2, ek2, n2) = alice.start_rekey().unwrap();
