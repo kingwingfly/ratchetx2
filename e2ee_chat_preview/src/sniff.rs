@@ -341,11 +341,16 @@ enum Mp4BoxStep {
     },
     /// Clean end-of-buffer (`offset == buf.len()`).
     Eof,
-    /// Valid header of an `mdat` box whose declared size extends past `buf.len()` (supported for
-    /// fast-start MP4 prefixes where complete `moov` precedes truncated media data).
-    TruncatedMdat,
-    /// Malformed header, invalid box size, truncated non-`mdat` box, or trailing garbage bytes.
+    /// Valid header of a media or fragment box (`mdat`, `moof`, `styp`, `sidx`, `mfra`) whose
+    /// declared size extends past `buf.len()` (supported for fast-start MP4 and fMP4 chunk-0
+    /// prefixes where a complete `moov` precedes truncated media/fragment data).
+    TruncatedMediaOrFragment,
+    /// Malformed header, invalid box size, truncated non-media box, or trailing garbage bytes.
     Malformed,
+}
+
+fn is_mp4_media_or_fragment_box(box_type: &[u8; 4]) -> bool {
+    matches!(box_type, b"moof" | b"mdat" | b"styp" | b"sidx" | b"mfra")
 }
 
 /// Parse one ISO BMFF box header at `offset` within `buf`. Supports standard 32-bit sizes,
@@ -388,15 +393,15 @@ fn next_mp4_box_step(buf: &[u8], offset: usize) -> Mp4BoxStep {
         (header_end, offset.checked_add(size32 as usize))
     };
     let Some(box_end) = box_end_opt else {
-        return if &box_type == b"mdat" {
-            Mp4BoxStep::TruncatedMdat
+        return if is_mp4_media_or_fragment_box(&box_type) {
+            Mp4BoxStep::TruncatedMediaOrFragment
         } else {
             Mp4BoxStep::Malformed
         };
     };
     if box_end > buf.len() {
-        return if &box_type == b"mdat" {
-            Mp4BoxStep::TruncatedMdat
+        return if is_mp4_media_or_fragment_box(&box_type) {
+            Mp4BoxStep::TruncatedMediaOrFragment
         } else {
             Mp4BoxStep::Malformed
         };
@@ -414,14 +419,20 @@ fn next_mp4_box_step(buf: &[u8], offset: usize) -> Mp4BoxStep {
 /// Inspect bounded `moov` -> `trak` -> `mdia` -> `hdlr` track handlers in an ISO BMFF buffer and
 /// return `true` iff at least one `soun` track and zero `vide`/`pict` tracks are present, failing
 /// closed (`false` -> `video/mp4`) whenever any container walk stops early due to a box-count cap,
-/// malformed top-level or child box, or truncated non-`mdat` box (`R46-P3-7`, `R47-P3-4`,
-/// `R48-P3-4`).
+/// malformed top-level or child box, chained `ftyp`, or truncated non-media/fragment box
+/// (`R46-P3-7`, `R47-P3-4`, `R48-P3-4`).
+///
+/// Once a complete `moov` box has confirmed audio-only tracks, encountering a valid top-level
+/// fragment or media box (`moof`, `mdat`, `styp`, `sidx`, `mfra`) — complete or truncated at a
+/// streaming chunk boundary — returns `true` immediately, matching [`webm_segment_audio_only`]
+/// stopping at `Cluster` so long Safari fMP4 voice notes with >64 fragments classify as `audio/mp4`.
 fn isobmff_audio_only(data: &[u8]) -> bool {
     const MAX_TOP_BOXES: usize = 64;
     const MAX_MOOV_BOXES: usize = 128;
     const MAX_TRAK_BOXES: usize = 64;
     const MAX_MDIA_BOXES: usize = 64;
 
+    let mut saw_ftyp = false;
     let mut has_audio = false;
     let mut top_off = 0usize;
     for _ in 0..MAX_TOP_BOXES {
@@ -432,18 +443,26 @@ fn isobmff_audio_only(data: &[u8]) -> bool {
                 box_end,
             } => (box_type, payload_start, box_end),
             Mp4BoxStep::Eof => break,
-            Mp4BoxStep::TruncatedMdat => {
-                top_off = data.len();
-                break;
-            }
+            Mp4BoxStep::TruncatedMediaOrFragment => return has_audio,
             Mp4BoxStep::Malformed => return false,
         };
         top_off = box_end;
+        if &box_type == b"ftyp" {
+            if saw_ftyp {
+                return false;
+            }
+            saw_ftyp = true;
+            continue;
+        }
+        if has_audio && is_mp4_media_or_fragment_box(&box_type) {
+            return true;
+        }
         if &box_type != b"moov" {
             continue;
         }
         let moov = &data[payload_start..box_end];
         let mut moov_off = 0usize;
+        let mut moov_has_audio = false;
         for _ in 0..MAX_MOOV_BOXES {
             let (m_type, m_start, m_end) = match next_mp4_box_step(moov, moov_off) {
                 Mp4BoxStep::Box {
@@ -452,7 +471,7 @@ fn isobmff_audio_only(data: &[u8]) -> bool {
                     box_end,
                 } => (box_type, payload_start, box_end),
                 Mp4BoxStep::Eof => break,
-                Mp4BoxStep::TruncatedMdat | Mp4BoxStep::Malformed => return false,
+                Mp4BoxStep::TruncatedMediaOrFragment | Mp4BoxStep::Malformed => return false,
             };
             moov_off = m_end;
             if &m_type != b"trak" {
@@ -468,7 +487,7 @@ fn isobmff_audio_only(data: &[u8]) -> bool {
                         box_end,
                     } => (box_type, payload_start, box_end),
                     Mp4BoxStep::Eof => break,
-                    Mp4BoxStep::TruncatedMdat | Mp4BoxStep::Malformed => return false,
+                    Mp4BoxStep::TruncatedMediaOrFragment | Mp4BoxStep::Malformed => return false,
                 };
                 trak_off = t_end;
                 if &t_type != b"mdia" {
@@ -484,7 +503,9 @@ fn isobmff_audio_only(data: &[u8]) -> bool {
                             box_end,
                         } => (box_type, payload_start, box_end),
                         Mp4BoxStep::Eof => break,
-                        Mp4BoxStep::TruncatedMdat | Mp4BoxStep::Malformed => return false,
+                        Mp4BoxStep::TruncatedMediaOrFragment | Mp4BoxStep::Malformed => {
+                            return false;
+                        }
                     };
                     mdia_off = d_end;
                     if &d_type != b"hdlr" {
@@ -499,7 +520,7 @@ fn isobmff_audio_only(data: &[u8]) -> bool {
                         return false;
                     }
                     match &hdlr[8..12] {
-                        b"soun" => has_audio = true,
+                        b"soun" => moov_has_audio = true,
                         b"vide" | b"pict" => return false,
                         _ => {}
                     }
@@ -515,6 +536,7 @@ fn isobmff_audio_only(data: &[u8]) -> bool {
         if moov_off != moov.len() {
             return false;
         }
+        has_audio |= moov_has_audio;
     }
     if top_off != data.len() {
         return false;
@@ -2463,5 +2485,169 @@ mod tests {
         assert_eq!(read_ebml_uint(&[0u8; 9]), None);
         assert_eq!(read_ebml_uint(&[]), Some(0));
         assert_eq!(read_ebml_uint(&[0x00, 0x02]), Some(2));
+    }
+
+    #[test]
+    fn safari_fmp4_audio_only_and_fail_closed_edge_cases() {
+        fn mp4_box(box_type: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(8 + payload.len());
+            out.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+            out.extend_from_slice(box_type);
+            out.extend_from_slice(payload);
+            out
+        }
+        fn hdlr_box(handler_type: &[u8; 4]) -> Vec<u8> {
+            let mut payload = Vec::with_capacity(25);
+            payload.extend_from_slice(&[0u8; 4]); // version + flags
+            payload.extend_from_slice(&[0u8; 4]); // pre_defined
+            payload.extend_from_slice(handler_type);
+            payload.extend_from_slice(&[0u8; 12]); // reserved
+            payload.push(0); // name
+            mp4_box(b"hdlr", &payload)
+        }
+        fn trak_box(handler_type: &[u8; 4]) -> Vec<u8> {
+            let mdia = mp4_box(b"mdia", &hdlr_box(handler_type));
+            mp4_box(b"trak", &mdia)
+        }
+
+        // Safari MediaRecorder audio/mp4 emits generic `iso5`/`mp41`/`isom` ftyp (no `M4A ` brand).
+        let mut ftyp_payload = Vec::new();
+        ftyp_payload.extend_from_slice(b"iso5");
+        ftyp_payload.extend_from_slice(&1u32.to_be_bytes());
+        ftyp_payload.extend_from_slice(b"iso5iso6mp41");
+        let ftyp = mp4_box(b"ftyp", &ftyp_payload);
+        let audio_moov = mp4_box(b"moov", &trak_box(b"soun"));
+
+        // 1. Safari 100-fragment audio-only fMP4 (> 64 top-level boxes: 1 ftyp + 1 moov + 200
+        //    moof/mdat boxes = 202 boxes) MUST classify as `Audio("audio/mp4")`.
+        let mut safari_100_frags = ftyp.clone();
+        safari_100_frags.extend_from_slice(&audio_moov);
+        for _ in 0..100 {
+            safari_100_frags.extend_from_slice(&mp4_box(b"moof", &[0u8; 16]));
+            safari_100_frags.extend_from_slice(&mp4_box(b"mdat", &[0xAAu8; 32]));
+        }
+        assert_eq!(
+            sniff_media("voice.mp4", &safari_100_frags, TEST_SVG_MAX),
+            Some(MediaKind::Audio("audio/mp4"))
+        );
+
+        // Also confirm `styp`, `sidx`, and `mfra` fragment boxes after `moov(soun)` classify as
+        // `Audio("audio/mp4")`.
+        for frag_type in [b"styp", b"sidx", b"mfra"] {
+            let mut buf = ftyp.clone();
+            buf.extend_from_slice(&audio_moov);
+            buf.extend_from_slice(&mp4_box(frag_type, &[0u8; 12]));
+            for _ in 0..70 {
+                buf.extend_from_slice(&mp4_box(b"moof", &[0u8; 8]));
+                buf.extend_from_slice(&mp4_box(b"mdat", &[0u8; 8]));
+            }
+            assert_eq!(
+                sniff_media("voice_frag.mp4", &buf, TEST_SVG_MAX),
+                Some(MediaKind::Audio("audio/mp4")),
+                "fragment box {frag_type:?} after audio moov must classify as audio/mp4"
+            );
+        }
+
+        // 2. Chunk-0 truncated mid-`moof` audio fMP4 (both immediately after `moov` with 32-bit
+        //    or 64-bit largesize header, and mid-fragment stream) MUST classify as `Audio("audio/mp4")`.
+        let mut trunc_first_moof = ftyp.clone();
+        trunc_first_moof.extend_from_slice(&audio_moov);
+        trunc_first_moof.extend_from_slice(&4096u32.to_be_bytes());
+        trunc_first_moof.extend_from_slice(b"moof");
+        trunc_first_moof.extend_from_slice(&[0x11u8; 24]);
+        assert_eq!(
+            sniff_media("chunk0_mid_moof.mp4", &trunc_first_moof, TEST_SVG_MAX),
+            Some(MediaKind::Audio("audio/mp4"))
+        );
+
+        let mut trunc_first_moof_64 = ftyp.clone();
+        trunc_first_moof_64.extend_from_slice(&audio_moov);
+        trunc_first_moof_64.extend_from_slice(&1u32.to_be_bytes());
+        trunc_first_moof_64.extend_from_slice(b"moof");
+        trunc_first_moof_64.extend_from_slice(&8192u64.to_be_bytes());
+        trunc_first_moof_64.extend_from_slice(&[0x22u8; 16]);
+        assert_eq!(
+            sniff_media("chunk0_mid_moof64.mp4", &trunc_first_moof_64, TEST_SVG_MAX),
+            Some(MediaKind::Audio("audio/mp4"))
+        );
+
+        // Truncated `styp`/`sidx` after `moov(soun)` MUST also classify as `Audio("audio/mp4")`.
+        let mut trunc_sidx = ftyp.clone();
+        trunc_sidx.extend_from_slice(&audio_moov);
+        trunc_sidx.extend_from_slice(&512u32.to_be_bytes());
+        trunc_sidx.extend_from_slice(b"sidx");
+        trunc_sidx.extend_from_slice(&[0u8; 12]);
+        assert_eq!(
+            sniff_media("chunk0_mid_sidx.mp4", &trunc_sidx, TEST_SVG_MAX),
+            Some(MediaKind::Audio("audio/mp4"))
+        );
+
+        // 3. Fragmented video+audio MP4 MUST classify as `Video("video/mp4")`.
+        let mut av_moov_payload = trak_box(b"soun");
+        av_moov_payload.extend_from_slice(&trak_box(b"vide"));
+        let mut fragmented_av = ftyp.clone();
+        fragmented_av.extend_from_slice(&mp4_box(b"moov", &av_moov_payload));
+        for _ in 0..100 {
+            fragmented_av.extend_from_slice(&mp4_box(b"moof", &[0u8; 16]));
+            fragmented_av.extend_from_slice(&mp4_box(b"mdat", &[0xBBu8; 32]));
+        }
+        assert_eq!(
+            sniff_media("clip_fmp4.mp4", &fragmented_av, TEST_SVG_MAX),
+            Some(MediaKind::Video("video/mp4"))
+        );
+
+        // Fragmented `soun` + `pict` MP4 MUST classify as `Video("video/mp4")`.
+        let mut pict_moov_payload = trak_box(b"soun");
+        pict_moov_payload.extend_from_slice(&trak_box(b"pict"));
+        let mut fragmented_pict = ftyp.clone();
+        fragmented_pict.extend_from_slice(&mp4_box(b"moov", &pict_moov_payload));
+        fragmented_pict.extend_from_slice(&mp4_box(b"moof", &[0u8; 16]));
+        assert_eq!(
+            sniff_media("pict_fmp4.mp4", &fragmented_pict, TEST_SVG_MAX),
+            Some(MediaKind::Video("video/mp4"))
+        );
+
+        // 4. `moof`-before-`moov` truncated MP4 (moov not yet seen) MUST fail safe to `Video("video/mp4")`.
+        let mut moof_before_moov_trunc = ftyp.clone();
+        moof_before_moov_trunc.extend_from_slice(&4096u32.to_be_bytes());
+        moof_before_moov_trunc.extend_from_slice(b"moof");
+        moof_before_moov_trunc.extend_from_slice(&[0x33u8; 24]);
+        assert_eq!(
+            sniff_media(
+                "moof_before_moov.mp4",
+                &moof_before_moov_trunc,
+                TEST_SVG_MAX
+            ),
+            Some(MediaKind::Video("video/mp4"))
+        );
+
+        // Empty `moov` (no `soun` track) followed by `moof` MUST fail safe to `Video("video/mp4")`.
+        let mut empty_moov_fmp4 = ftyp.clone();
+        empty_moov_fmp4.extend_from_slice(&mp4_box(b"moov", &[]));
+        empty_moov_fmp4.extend_from_slice(&mp4_box(b"moof", &[0u8; 16]));
+        assert_eq!(
+            sniff_media("empty_moov.mp4", &empty_moov_fmp4, TEST_SVG_MAX),
+            Some(MediaKind::Video("video/mp4"))
+        );
+
+        // 5. Chained `ftyp` appearing after `moov(soun)` before media/fragment boxes MUST fail
+        //    closed to `Video("video/mp4")`.
+        let mut chained_ftyp = ftyp.clone();
+        chained_ftyp.extend_from_slice(&audio_moov);
+        chained_ftyp.extend_from_slice(&ftyp);
+        chained_ftyp.extend_from_slice(&mp4_box(b"moof", &[0u8; 16]));
+        assert_eq!(
+            sniff_media("chained_ftyp.mp4", &chained_ftyp, TEST_SVG_MAX),
+            Some(MediaKind::Video("video/mp4"))
+        );
+
+        // Malformed `moof` header (declared size 4 < 8) after `moov(soun)` MUST fail closed.
+        let mut bad_moof = ftyp;
+        bad_moof.extend_from_slice(&audio_moov);
+        bad_moof.extend_from_slice(&[0x00, 0x00, 0x00, 0x04, b'm', b'o', b'o', b'f']);
+        assert_eq!(
+            sniff_media("bad_moof.mp4", &bad_moof, TEST_SVG_MAX),
+            Some(MediaKind::Video("video/mp4"))
+        );
     }
 }

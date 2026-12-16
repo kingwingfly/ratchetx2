@@ -249,7 +249,8 @@ function errorResponse(status, size) {
 }
 
 function parseRange(header) {
-  const forward = /^bytes=(\d+)-(\d*)$/.exec(header);
+  const trimmed = header.trim();
+  const forward = /^bytes=(\d+)-(\d*)$/.exec(trimmed);
   if (forward) {
     const start = Number(forward[1]);
     const end = forward[2] ? Number(forward[2]) : undefined;
@@ -261,7 +262,7 @@ function parseRange(header) {
     }
     return { invalid: true };
   }
-  const suffix = /^bytes=-(\d+)$/.exec(header);
+  const suffix = /^bytes=-(\d+)$/.exec(trimmed);
   if (suffix) {
     const length = Number(suffix[1]);
     if (Number.isSafeInteger(length) && length > 0) {
@@ -271,14 +272,81 @@ function parseRange(header) {
   return { invalid: true };
 }
 
+function createChunkedStream(page, token, firstBytes, initialOffset, endExclusive, rangeEnd, signal) {
+  let offset = initialOffset;
+  let first = firstBytes;
+  const streamAbort = new AbortController();
+  const onRequestAbort = () => streamAbort.abort();
+  const cleanupAbort = () => {
+    if (signal) {
+      signal.removeEventListener('abort', onRequestAbort);
+    }
+  };
+  if (signal) {
+    signal.addEventListener('abort', onRequestAbort, { once: true });
+  }
+  return new ReadableStream({
+    async pull(controller) {
+      if (streamAbort.signal.aborted) {
+        cleanupAbort();
+        controller.error(new DOMException('Aborted', 'AbortError'));
+        return;
+      }
+      if (first !== null) {
+        controller.enqueue(first);
+        first = null;
+        if (offset >= endExclusive) {
+          cleanupAbort();
+          controller.close();
+        }
+        return;
+      }
+      const nextMsg =
+        rangeEnd !== undefined
+          ? { media: token, start: offset, end: rangeEnd }
+          : { media: token, start: offset };
+      const next = await fetchRange(page, nextMsg, streamAbort.signal);
+      if (next.aborted || streamAbort.signal.aborted) {
+        cleanupAbort();
+        controller.error(new DOMException('Aborted', 'AbortError'));
+        return;
+      }
+      if (next.error !== undefined || !next.bytes || next.bytes.byteLength === 0) {
+        cleanupAbort();
+        controller.error(new Error(`media stream failed (${next.error ?? 'empty'})`));
+        return;
+      }
+      let nextChunk = new Uint8Array(next.bytes);
+      const remaining = endExclusive - offset;
+      if (nextChunk.byteLength > remaining) {
+        nextChunk = nextChunk.subarray(0, remaining);
+      }
+      controller.enqueue(nextChunk);
+      offset += nextChunk.byteLength;
+      if (offset >= endExclusive) {
+        cleanupAbort();
+        controller.close();
+      }
+    },
+    cancel() {
+      cleanupAbort();
+      streamAbort.abort();
+    },
+  });
+}
+
 async function serve(request, clientId, token) {
   if (request.method !== 'GET') {
     return errorResponse(405);
   }
-  if (
-    request.mode === 'navigate' ||
-    (request.destination !== 'audio' && request.destination !== 'video')
-  ) {
+  // Allow `<audio>`/`<video>` destinations plus Safari/iOS AVFoundation media requests that emit
+  // `destination === ''` with a `Range` header, while continuing to reject navigations and
+  // non-Range generic fetches.
+  const isAllowedDestination =
+    request.destination === 'audio' ||
+    request.destination === 'video' ||
+    (request.destination === '' && request.headers.has('Range'));
+  if (request.mode === 'navigate' || !isAllowedDestination) {
     return errorResponse(403);
   }
   const page = clientId && (await self.clients.get(clientId));
@@ -287,7 +355,7 @@ async function serve(request, clientId, token) {
   }
   const rangeHeader = request.headers.get('Range');
   if (rangeHeader !== null) {
-    const spec = parseRange(rangeHeader);
+    const spec = parseRange(rangeHeader.trim());
     const reply = await fetchRange(page, { media: token, ...spec }, request.signal);
     if (reply.aborted) {
       return errorResponse(499);
@@ -296,17 +364,57 @@ async function serve(request, clientId, token) {
     if (error !== undefined) {
       return errorResponse(error, size);
     }
-    // As much of the range as the chunk holds: the player asks for the rest.
-    return new Response(bytes, {
-      status: 206,
-      headers: {
-        ...SECURITY_HEADERS,
-        'Accept-Ranges': 'bytes',
-        'Content-Length': String(bytes.byteLength),
-        'Content-Range': `bytes ${start}-${start + bytes.byteLength - 1}/${size}`,
-        'Content-Type': safeMediaMime(mime),
-      },
-    });
+    if (size === 0 || !bytes || bytes.byteLength === 0) {
+      return errorResponse(416, size);
+    }
+    const explicitTargetEnd =
+      spec.end !== undefined
+        ? Math.min(spec.end, size - 1)
+        : spec.suffix !== undefined
+          ? size - 1
+          : null;
+    if (explicitTargetEnd !== null && start > explicitTargetEnd) {
+      return errorResponse(416, size);
+    }
+    if (explicitTargetEnd === null || start + bytes.byteLength - 1 >= explicitTargetEnd) {
+      // Open-ended range (single chunk so player asks for the rest) or closed/suffix range
+      // satisfied in a single reply.
+      const slice =
+        explicitTargetEnd !== null && start + bytes.byteLength - 1 > explicitTargetEnd
+          ? new Uint8Array(bytes).subarray(0, explicitTargetEnd - start + 1)
+          : bytes;
+      return new Response(slice, {
+        status: 206,
+        headers: {
+          ...SECURITY_HEADERS,
+          'Accept-Ranges': 'bytes',
+          'Content-Length': String(slice.byteLength),
+          'Content-Range': `bytes ${start}-${start + slice.byteLength - 1}/${size}`,
+          'Content-Type': safeMediaMime(mime),
+        },
+      });
+    }
+    if (request.signal && request.signal.aborted) {
+      return errorResponse(499);
+    }
+    const endExclusive = explicitTargetEnd + 1;
+    const rangeHeaders = {
+      ...SECURITY_HEADERS,
+      'Accept-Ranges': 'bytes',
+      'Content-Length': String(endExclusive - start),
+      'Content-Range': `bytes ${start}-${explicitTargetEnd}/${size}`,
+      'Content-Type': safeMediaMime(mime),
+    };
+    const body = createChunkedStream(
+      page,
+      token,
+      new Uint8Array(bytes),
+      start + bytes.byteLength,
+      endExclusive,
+      explicitTargetEnd,
+      request.signal,
+    );
+    return new Response(body, { status: 206, headers: rangeHeaders });
   }
 
   // Non-Range GET: respond with RFC 9110 200 OK (including 0-byte streams) and stream chunks on
@@ -331,56 +439,14 @@ async function serve(request, clientId, token) {
   if (request.signal && request.signal.aborted) {
     return errorResponse(499);
   }
-  let offset = bytes.byteLength;
-  let first = new Uint8Array(bytes);
-  const streamAbort = new AbortController();
-  const onRequestAbort = () => streamAbort.abort();
-  const cleanupAbort = () => {
-    if (request.signal) {
-      request.signal.removeEventListener('abort', onRequestAbort);
-    }
-  };
-  if (request.signal) {
-    request.signal.addEventListener('abort', onRequestAbort, { once: true });
-  }
-  const body = new ReadableStream({
-    async pull(controller) {
-      if (streamAbort.signal.aborted) {
-        cleanupAbort();
-        controller.error(new DOMException('Aborted', 'AbortError'));
-        return;
-      }
-      if (first !== null) {
-        controller.enqueue(first);
-        first = null;
-        if (offset >= size) {
-          cleanupAbort();
-          controller.close();
-        }
-        return;
-      }
-      const next = await fetchRange(page, { media: token, start: offset }, streamAbort.signal);
-      if (next.aborted || streamAbort.signal.aborted) {
-        cleanupAbort();
-        controller.error(new DOMException('Aborted', 'AbortError'));
-        return;
-      }
-      if (next.error !== undefined || !next.bytes || next.bytes.byteLength === 0) {
-        cleanupAbort();
-        controller.error(new Error(`media stream failed (${next.error ?? 'empty'})`));
-        return;
-      }
-      controller.enqueue(new Uint8Array(next.bytes));
-      offset += next.bytes.byteLength;
-      if (offset >= size) {
-        cleanupAbort();
-        controller.close();
-      }
-    },
-    cancel() {
-      cleanupAbort();
-      streamAbort.abort();
-    },
-  });
+  const body = createChunkedStream(
+    page,
+    token,
+    new Uint8Array(bytes),
+    bytes.byteLength,
+    size,
+    undefined,
+    request.signal,
+  );
   return new Response(body, { status: 200, headers });
 }

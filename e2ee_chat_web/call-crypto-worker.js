@@ -13,26 +13,41 @@
 // - Per-(epoch, stream_tag) 64-frame sliding replay window committed only after tag verification.
 // - Multi-epoch receive ring retaining current + previous 2 epochs for seamless mid-call rekeying.
 //
-// Frame wire layout:
+// Frame wire layouts:
+//
+// 1. Standard non-Annex-B frames (Opus, VP8, VP9, AV1 — magic `0x52`):
 //   [ unencrypted_prefix (prefix_len B) ]
 //   [ AES-256-GCM ciphertext + 16 B authentication tag ]
 //   [ trailer (12 B):
 //       epoch (u32 BE) | counter (u32 BE) | prefix_len (u16 BE) | stream_tag (u8) | magic (0x52) ]
+//   AAD: [ trailer (12 B) || unencrypted_prefix (prefix_len B) ]
 //
-// AAD layout:
-//   [ trailer (12 B) || unencrypted_prefix (prefix_len B) ]
+// 2. H.264 Annex-B video frames (magic `0x53`, RBSP emulation-prevention stuffed):
+//   [ unencrypted_prefix (prefix_len B) ]
+//   [ RBSP-stuffed( AES-256-GCM ciphertext + 16 B tag || epoch (u32 BE) | counter (u32 BE) ) ]
+//   [ footer (4 B, all bytes >= 0x80 or 0x53 — never contains 0x00):
+//       0x80 | ((prefix_len >> 7) & 0x7f) | 0x80 | (prefix_len & 0x7f) |
+//       0x80 | (stream_tag & 0x7f)        | magic (0x53) ]
+//   AAD: [ epoch (u32 BE) | counter (u32 BE) | footer (4 B) || unencrypted_prefix (prefix_len B) ]
 
 'use strict';
 
 const VERSION_MAGIC = 0x52;
+const VERSION_MAGIC_ANNEXB = 0x53;
 const TRAILER_LEN = 12;
+const ANNEXB_META_LEN = 8;
+const ANNEXB_FOOTER_LEN = 4;
 const GCM_TAG_LEN = 16;
 const MIN_ENCRYPTED_LEN = TRAILER_LEN + GCM_TAG_LEN;
+const MIN_ANNEXB_ENCRYPTED_LEN = GCM_TAG_LEN + ANNEXB_META_LEN + ANNEXB_FOOTER_LEN;
 const STREAM_AUDIO = 1;
 const STREAM_VIDEO = 2;
 const MAX_RECV_EPOCHS = 3;
 const MAX_COUNTER = 0xffffffff;
-const MAX_ANNEXB_PREFIX = 512;
+const MAX_ANNEXB_PREFIX = 2048;
+const MAX_ANNEXB_SEI_NAL_BYTES = 256;
+const MAX_ANNEXB_SEI_TOTAL_BYTES = 512;
+const KEYFRAME_REQUEST_THROTTLE_MS = 1000;
 const REPLAY_WINDOW = 64;
 const REPLAY_MASK = (1n << BigInt(REPLAY_WINDOW)) - 1n;
 
@@ -72,6 +87,29 @@ const stats = {
   decrypted: 0,
   dropped: 0,
 };
+
+/**
+ * Negotiated codec MIME hints keyed by `"<operation>:<mediaKind>"` or `"<mediaKind>"`, used when
+ * `frame.getMetadata?.()?.mimeType` is absent (Firefox and some Safari builds).
+ * @type {Map<string, string>}
+ */
+const codecHints = new Map();
+
+/**
+ * Active inbound video `RTCRtpScriptTransformer` instances for PLI keyframe requests on `setKeys`
+ * and initial decrypt drops.
+ * @type {Set<any>}
+ */
+const activeVideoReceivers = new Set();
+
+/** Timestamp (ms) of the last `sendKeyFrameRequest()` invocation for drop-triggered throttling. */
+let lastKeyFrameRequestAt = 0;
+
+/**
+ * Whether inbound video is awaiting a clean decrypted frame (set on key installation / new video
+ * receiver attach, cleared once a video frame decrypts cleanly).
+ */
+let awaitingVideoKeyframe = true;
 
 function zeroBytes(bytes) {
   if (bytes instanceof Uint8Array) {
@@ -149,6 +187,125 @@ function buildAad(trailerSlice, prefixSlice) {
   return aad;
 }
 
+function writeAnnexBFooter(dest, offset, prefixLen, streamTag) {
+  dest[offset] = 0x80 | ((prefixLen >> 7) & 0x7f);
+  dest[offset + 1] = 0x80 | (prefixLen & 0x7f);
+  dest[offset + 2] = 0x80 | (streamTag & 0x7f);
+  dest[offset + 3] = VERSION_MAGIC_ANNEXB;
+}
+
+function readAnnexBFooter(bytes) {
+  const offset = bytes.byteLength - ANNEXB_FOOTER_LEN;
+  const b0 = bytes[offset];
+  const b1 = bytes[offset + 1];
+  const b2 = bytes[offset + 2];
+  const b3 = bytes[offset + 3];
+  if (
+    (b0 & 0x80) === 0 ||
+    (b1 & 0x80) === 0 ||
+    (b2 & 0x80) === 0 ||
+    b3 !== VERSION_MAGIC_ANNEXB
+  ) {
+    return null;
+  }
+  return {
+    prefixLen: ((b0 & 0x7f) << 7) | (b1 & 0x7f),
+    streamTag: b2 & 0x7f,
+    magic: b3,
+  };
+}
+
+function countTrailingZeros(bytes) {
+  const n = bytes.byteLength;
+  if (n >= 2 && bytes[n - 1] === 0 && bytes[n - 2] === 0) {
+    return 2;
+  }
+  if (n >= 1 && bytes[n - 1] === 0) {
+    return 1;
+  }
+  return 0;
+}
+
+/**
+ * Apply canonical H.264 Annex-B RBSP emulation-prevention byte stuffing (`00 00 00..03` ->
+ * `00 00 03 00..03`), initialized with `initZeros` trailing zeros from the preceding prefix so
+ * neither ciphertext nor metadata can ever form a false `00 00 01` or `00 00 00 01` start code.
+ */
+function rbspStuff(raw, initZeros = 0) {
+  let zeros = initZeros;
+  let extra = 0;
+  for (let i = 0; i < raw.byteLength; i += 1) {
+    const b = raw[i];
+    if (zeros === 2 && b <= 0x03) {
+      extra += 1;
+      zeros = 0;
+    }
+    zeros = b === 0 ? Math.min(zeros + 1, 2) : 0;
+  }
+  if (extra === 0) {
+    return raw;
+  }
+  const out = new Uint8Array(raw.byteLength + extra);
+  zeros = initZeros;
+  let w = 0;
+  for (let i = 0; i < raw.byteLength; i += 1) {
+    const b = raw[i];
+    if (zeros === 2 && b <= 0x03) {
+      out[w] = 0x03;
+      w += 1;
+      zeros = 0;
+    }
+    out[w] = b;
+    w += 1;
+    zeros = b === 0 ? Math.min(zeros + 1, 2) : 0;
+  }
+  return out;
+}
+
+/**
+ * Reverse canonical H.264 Annex-B RBSP emulation-prevention byte stuffing strictly forward from
+ * `initZeros`, rejecting any non-canonical unescaped `00 00 00..02` or invalid `00 00 03` escape.
+ */
+function rbspUnstuff(stuffed, initZeros = 0) {
+  const n = stuffed.byteLength;
+  let zeros = initZeros;
+  let removed = 0;
+  for (let i = 0; i < n; i += 1) {
+    const b = stuffed[i];
+    if (zeros === 2) {
+      if (b === 0x03) {
+        if (i + 1 >= n || stuffed[i + 1] > 0x03) {
+          return null;
+        }
+        removed += 1;
+        zeros = 0;
+        continue;
+      }
+      if (b <= 0x02) {
+        return null;
+      }
+    }
+    zeros = b === 0 ? Math.min(zeros + 1, 2) : 0;
+  }
+  if (removed === 0) {
+    return stuffed;
+  }
+  const out = new Uint8Array(n - removed);
+  zeros = initZeros;
+  let w = 0;
+  for (let i = 0; i < n; i += 1) {
+    const b = stuffed[i];
+    if (zeros === 2 && b === 0x03) {
+      zeros = 0;
+      continue;
+    }
+    out[w] = b;
+    w += 1;
+    zeros = b === 0 ? Math.min(zeros + 1, 2) : 0;
+  }
+  return out;
+}
+
 /**
  * Return the leading Annex-B start code length (`4` for `00 00 00 01`, `3` for `00 00 01`), or `0`
  * if `bytes` does not start with an Annex-B start code.
@@ -185,11 +342,12 @@ function findAnnexBStartCode(bytes, from, limit = bytes.byteLength) {
 
 /**
  * Compute unencrypted prefix length for an H.264 Annex-B video frame.
- * Passes leading non-VCL parameter/delimiter NAL units (SPS=7, PPS=8, AUD=9) plus the start code
- * and 1-byte NAL header of the following NAL unit into AAD, bounded strictly by
- * `MAX_ANNEXB_PREFIX`, while keeping SEI (6) and slice payloads encrypted. Falls back to preserving
- * only the first start code + 1-byte NAL header on invalid headers, trailing EOF start codes,
- * missing VCL slices, or prefixes exceeding `MAX_ANNEXB_PREFIX`.
+ * Passes leading non-VCL parameter/delimiter NAL units (SPS=7, PPS=8, AUD=9), plus bounded small
+ * SEI (6) NAL units (each <= 256 B, total <= 512 B) when immediately followed by a VCL slice NAL
+ * (1..5) — e.g. Apple VideoToolbox `SPS(7) -> PPS(8) -> SEI(6) -> IDR(5)` — plus the start code
+ * and 1-byte NAL header of the following VCL slice NAL into AAD, bounded strictly by
+ * `MAX_ANNEXB_PREFIX`, while keeping large/unbounded/standalone SEI and all slice payloads
+ * encrypted.
  */
 function computeAnnexBPrefixLen(bytes) {
   const n = bytes.byteLength;
@@ -200,24 +358,28 @@ function computeAnnexBPrefixLen(bytes) {
 
   let offset = 0;
   let startLen = firstStartLen;
-  const fallback = Math.min(firstStartLen + 1, n, MAX_ANNEXB_PREFIX, 0xffff);
+  const fallback = Math.min(firstStartLen + 1, n, MAX_ANNEXB_PREFIX, 0x3fff);
+  let totalSeiBytes = 0;
+  let firstSkippedSeiStop = null;
 
   // Bounded scan over leading parameter NAL units so malformed streams cannot spin or leave
-  // oversized prefixes unencrypted.
+  // oversized prefixes or unbounded SEI metadata unencrypted.
   for (let hops = 0; hops < 16; hops += 1) {
     const nalHeaderPos = offset + startLen;
     if (nalHeaderPos >= n || nalHeaderPos + 1 > MAX_ANNEXB_PREFIX) {
-      return fallback;
+      return firstSkippedSeiStop ?? fallback;
     }
     const nalHeader = bytes[nalHeaderPos];
     // H.264 NAL unit header requires forbidden_zero_bit (MSB) === 0.
     if ((nalHeader & 0x80) !== 0) {
-      return fallback;
+      return firstSkippedSeiStop ?? fallback;
     }
     const nalType = nalHeader & 0x1f;
-    // Leading non-VCL parameter/delimiter units only: SPS (7), PPS (8), AUD (9).
-    // SEI (6) is intentionally NOT skipped so arbitrary SEI metadata stays encrypted.
+    // Leading non-VCL parameter/delimiter units: SPS (7), PPS (8), AUD (9).
     if (nalType === 7 || nalType === 8 || nalType === 9) {
+      if (firstSkippedSeiStop !== null) {
+        return firstSkippedSeiStop;
+      }
       const next = findAnnexBStartCode(bytes, nalHeaderPos + 1, MAX_ANNEXB_PREFIX);
       if (!next) {
         // Standalone parameter-set frame or parameter prefix exceeding MAX_ANNEXB_PREFIX.
@@ -227,33 +389,64 @@ function computeAnnexBPrefixLen(bytes) {
       startLen = next.len;
       continue;
     }
-    return Math.min(nalHeaderPos + 1, n, MAX_ANNEXB_PREFIX, 0xffff);
+    // Bounded small SEI (6) immediately preceding a VCL slice NAL (1..5). Large, unbounded, or
+    // non-VCL-followed SEI payloads stay encrypted.
+    if (nalType === 6) {
+      const seiStop = Math.min(nalHeaderPos + 1, n, MAX_ANNEXB_PREFIX, 0x3fff);
+      const next = findAnnexBStartCode(bytes, nalHeaderPos + 1, MAX_ANNEXB_PREFIX);
+      if (!next) {
+        return firstSkippedSeiStop ?? seiStop;
+      }
+      const seiBytes = next.pos - nalHeaderPos;
+      if (
+        seiBytes > MAX_ANNEXB_SEI_NAL_BYTES ||
+        totalSeiBytes + seiBytes > MAX_ANNEXB_SEI_TOTAL_BYTES
+      ) {
+        return firstSkippedSeiStop ?? seiStop;
+      }
+      if (firstSkippedSeiStop === null) {
+        firstSkippedSeiStop = seiStop;
+      }
+      totalSeiBytes += seiBytes;
+      offset = next.pos;
+      startLen = next.len;
+      continue;
+    }
+    // VCL slice NAL (1..5): preserve start code + 1-byte NAL header for RTP packetization.
+    if (nalType >= 1 && nalType <= 5) {
+      return Math.min(nalHeaderPos + 1, n, MAX_ANNEXB_PREFIX, 0x3fff);
+    }
+    if (firstSkippedSeiStop !== null) {
+      return firstSkippedSeiStop;
+    }
+    return Math.min(nalHeaderPos + 1, n, MAX_ANNEXB_PREFIX, 0x3fff);
   }
 
-  return fallback;
+  return firstSkippedSeiStop ?? fallback;
 }
 
 /**
  * Determine how many leading bytes of an encoded media frame stay unencrypted (and authenticated
- * in AAD) so browser RTP packetizers/depacketizers can frame the payload cleanly.
+ * in AAD) so browser RTP packetizers/depacketizers can frame the payload cleanly, and whether
+ * H.264 Annex-B RBSP byte stuffing (`VERSION_MAGIC_ANNEXB`) must be applied.
  */
-function computePrefixLen(bytes, frameType, mediaKind, codecMime) {
+function computePrefixInfo(bytes, frameType, mediaKind, codecMime) {
   const n = bytes.byteLength;
   if (n === 0 || mediaKind === 'audio') {
-    return 0;
+    return { prefixLen: 0, isAnnexB: false };
   }
 
-  const mime = typeof codecMime === 'string' ? codecMime.toLowerCase() : '';
+  const mime = typeof codecMime === 'string' ? codecMime.trim().toLowerCase() : '';
 
   // Check explicit non-Annex-B codec MIME types before Annex-B start-code sniffing so VP8/VP9/AV1
   // frames beginning with `00 00 01` are never misparsed as H.264 NAL streams.
   if (mime.includes('vp9') || mime.includes('av1') || mime.includes('av01')) {
-    return Math.min(1, n);
+    return { prefixLen: Math.min(1, n), isAnnexB: false };
   }
 
   if (mime.includes('vp8')) {
     const isKey = frameType === 'key' || (bytes[0] & 1) === 0;
-    return Math.min(isKey ? 10 : 3, n);
+    return { prefixLen: Math.min(isKey ? 10 : 3, n), isAnnexB: false };
   }
 
   // H.264 / Annex-B start code (`00 00 00 01` or `00 00 01`). When `mime` is omitted, also require
@@ -262,18 +455,18 @@ function computePrefixLen(bytes, frameType, mediaKind, codecMime) {
   const annexBStartLen = leadingAnnexBStartLen(bytes);
   if (annexBStartLen > 0) {
     if (mime !== '' || (annexBStartLen < n && (bytes[annexBStartLen] & 0x80) === 0)) {
-      return computeAnnexBPrefixLen(bytes);
+      return { prefixLen: computeAnnexBPrefixLen(bytes), isAnnexB: true };
     }
   }
 
   // VP8 default when mimeType is omitted: 10 bytes for keyframe, 3 bytes for delta frame.
   if (mime === '') {
     const isKey = frameType === 'key' || (bytes[0] & 1) === 0;
-    return Math.min(isKey ? 10 : 3, n);
+    return { prefixLen: Math.min(isKey ? 10 : 3, n), isAnnexB: false };
   }
 
   // Fallback for any other video codec: preserve minimal 1-byte header.
-  return Math.min(1, n);
+  return { prefixLen: Math.min(1, n), isAnnexB: false };
 }
 
 function getReplayWindow(epochEntry, streamTag) {
@@ -327,13 +520,19 @@ function frameCodecMime(frame) {
     return '';
   }
   if (typeof frame.mimeType === 'string') {
-    return frame.mimeType;
+    const trimmed = frame.mimeType.trim();
+    if (trimmed) {
+      return trimmed;
+    }
   }
   if (typeof frame.getMetadata === 'function') {
     try {
       const meta = frame.getMetadata();
       if (meta && typeof meta.mimeType === 'string') {
-        return meta.mimeType;
+        const trimmed = meta.mimeType.trim();
+        if (trimmed) {
+          return trimmed;
+        }
       }
     } catch {
       // Metadata lookup is best-effort.
@@ -342,7 +541,93 @@ function frameCodecMime(frame) {
   return '';
 }
 
-async function encryptFrame(frame, mediaKind, controller) {
+function normalizeCodecHint(mimeType) {
+  return typeof mimeType === 'string' ? mimeType.trim() : '';
+}
+
+function normalizeHintOperation(op) {
+  if (op === 'encrypt' || op === 'send' || op === 'outbound') {
+    return 'encrypt';
+  }
+  if (op === 'decrypt' || op === 'recv' || op === 'receive' || op === 'inbound') {
+    return 'decrypt';
+  }
+  return '';
+}
+
+function setCodecHint(mediaKind, mimeType, operation = '') {
+  if (mediaKind !== 'audio' && mediaKind !== 'video') {
+    return;
+  }
+  const hint = normalizeCodecHint(mimeType);
+  const op = normalizeHintOperation(operation);
+  const key = op ? `${op}:${mediaKind}` : mediaKind;
+  if (hint) {
+    codecHints.set(key, hint);
+  } else {
+    codecHints.delete(key);
+  }
+}
+
+function resolveCodecMime(frame, operation, mediaKind, pipeCodecMime = '') {
+  const fromFrame = frameCodecMime(frame);
+  if (fromFrame) {
+    return fromFrame;
+  }
+  const op = normalizeHintOperation(operation);
+  if (op) {
+    const directed = codecHints.get(`${op}:${mediaKind}`);
+    if (directed) {
+      return directed;
+    }
+  }
+  const shared = codecHints.get(mediaKind);
+  if (shared) {
+    return shared;
+  }
+  return normalizeCodecHint(pipeCodecMime);
+}
+
+/**
+ * Best-effort PLI keyframe request on active video receiver `RTCRtpScriptTransformer` instances.
+ * Forced on `setKeys` / new video receiver attach; throttled to at most once per
+ * `KEYFRAME_REQUEST_THROTTLE_MS` on initial inbound video decrypt drops.
+ */
+function requestVideoKeyFrames({ force = false, receiver = null } = {}) {
+  const now = Date.now();
+  if (!force && now - lastKeyFrameRequestAt < KEYFRAME_REQUEST_THROTTLE_MS) {
+    return;
+  }
+  const targets = receiver ? [receiver] : Array.from(activeVideoReceivers);
+  let sent = false;
+  for (const transformer of targets) {
+    if (!transformer || typeof transformer.sendKeyFrameRequest !== 'function') {
+      continue;
+    }
+    try {
+      const maybePromise = transformer.sendKeyFrameRequest();
+      if (maybePromise && typeof maybePromise.catch === 'function') {
+        maybePromise.catch(() => {
+          // Best-effort PLI; receiver may not be ready or may not support sendKeyFrameRequest.
+        });
+      }
+      sent = true;
+    } catch {
+      // Best-effort PLI; ignore unsupported or invalid-state errors.
+    }
+  }
+  if (sent) {
+    lastKeyFrameRequestAt = now;
+  }
+}
+
+function noteVideoDecryptDrop() {
+  if (recvEpochs.size > 0 && awaitingVideoKeyframe) {
+    requestVideoKeyFrames({ force: false });
+  }
+}
+
+async function encryptFrame(frame, mediaKind, controller, pipeCodecMime = '') {
   const clearGen = clearGeneration;
   const streamTag = streamTagForKind(mediaKind);
   const state = sendState;
@@ -359,14 +644,55 @@ async function encryptFrame(frame, mediaKind, controller) {
   state.counters[streamTag] = counter + 1;
 
   const input = new Uint8Array(frame.data);
-  const prefixLen = computePrefixLen(input, frame.type, mediaKind, frameCodecMime(frame));
+  const codecMime = resolveCodecMime(frame, 'encrypt', mediaKind, pipeCodecMime);
+  const { prefixLen, isAnnexB } = computePrefixInfo(input, frame.type, mediaKind, codecMime);
   const prefix = input.subarray(0, prefixLen);
   const plaintext = input.subarray(prefixLen);
+  const iv = deriveFrameIv(state.baseIv, streamTag, state.epoch, counter);
+
+  if (isAnnexB) {
+    const header = new Uint8Array(TRAILER_LEN);
+    const metaView = new DataView(header.buffer, header.byteOffset, ANNEXB_META_LEN);
+    metaView.setUint32(0, state.epoch >>> 0, false);
+    metaView.setUint32(4, counter >>> 0, false);
+    writeAnnexBFooter(header, ANNEXB_META_LEN, prefixLen, streamTag);
+    const aad = buildAad(header, prefix);
+
+    try {
+      const ciphertextBuf = await crypto.subtle.encrypt(
+        { name: 'AES-GCM', iv, additionalData: aad, tagLength: 128 },
+        state.key,
+        plaintext,
+      );
+      // Drop in-flight encrypted frames if keys were cleared while SubtleCrypto awaited.
+      if (clearGen !== clearGeneration) {
+        stats.dropped += 1;
+        return;
+      }
+      const ciphertext = new Uint8Array(ciphertextBuf);
+      const rawBody = new Uint8Array(ciphertext.byteLength + ANNEXB_META_LEN);
+      rawBody.set(ciphertext, 0);
+      rawBody.set(header.subarray(0, ANNEXB_META_LEN), ciphertext.byteLength);
+      const stuffedBody = rbspStuff(rawBody, countTrailingZeros(prefix));
+
+      const output = new Uint8Array(prefixLen + stuffedBody.byteLength + ANNEXB_FOOTER_LEN);
+      if (prefixLen > 0) {
+        output.set(prefix, 0);
+      }
+      output.set(stuffedBody, prefixLen);
+      output.set(header.subarray(ANNEXB_META_LEN), prefixLen + stuffedBody.byteLength);
+      frame.data = output.buffer;
+      stats.encrypted += 1;
+      controller.enqueue(frame);
+    } catch {
+      stats.dropped += 1;
+    }
+    return;
+  }
 
   const trailer = new Uint8Array(TRAILER_LEN);
   writeTrailer(trailer, 0, state.epoch, counter, prefixLen, streamTag);
   const aad = buildAad(trailer, prefix);
-  const iv = deriveFrameIv(state.baseIv, streamTag, state.epoch, counter);
 
   try {
     const ciphertextBuf = await crypto.subtle.encrypt(
@@ -396,51 +722,110 @@ async function encryptFrame(frame, mediaKind, controller) {
 
 async function decryptFrame(frame, mediaKind, controller) {
   const expectedTag = streamTagForKind(mediaKind);
+  const drop = () => {
+    stats.dropped += 1;
+    if (expectedTag === STREAM_VIDEO) {
+      noteVideoDecryptDrop();
+    }
+  };
   if (
     expectedTag === 0 ||
     recvEpochs.size === 0 ||
     !frame ||
     !(frame.data instanceof ArrayBuffer)
   ) {
-    stats.dropped += 1;
+    drop();
     return;
   }
 
   const input = new Uint8Array(frame.data);
-  if (input.byteLength < MIN_ENCRYPTED_LEN) {
-    stats.dropped += 1;
+  if (input.byteLength < Math.min(MIN_ENCRYPTED_LEN, MIN_ANNEXB_ENCRYPTED_LEN)) {
+    drop();
     return;
   }
 
-  const trailer = readTrailer(input);
-  if (trailer.magic !== VERSION_MAGIC || trailer.streamTag !== expectedTag) {
-    stats.dropped += 1;
+  const magic = input[input.byteLength - 1];
+  let epoch = 0;
+  let counter = 0;
+  let prefixLen = 0;
+  let prefix = null;
+  let ciphertext = null;
+  let aad = null;
+
+  if (magic === VERSION_MAGIC) {
+    if (input.byteLength < MIN_ENCRYPTED_LEN) {
+      drop();
+      return;
+    }
+    const trailer = readTrailer(input);
+    if (trailer.streamTag !== expectedTag) {
+      drop();
+      return;
+    }
+    const maxPrefix = input.byteLength - MIN_ENCRYPTED_LEN;
+    if (trailer.prefixLen > maxPrefix) {
+      drop();
+      return;
+    }
+    epoch = trailer.epoch;
+    counter = trailer.counter;
+    prefixLen = trailer.prefixLen;
+    prefix = input.subarray(0, prefixLen);
+    ciphertext = input.subarray(prefixLen, input.byteLength - TRAILER_LEN);
+    const trailerSlice = input.subarray(input.byteLength - TRAILER_LEN);
+    aad = buildAad(trailerSlice, prefix);
+  } else if (magic === VERSION_MAGIC_ANNEXB) {
+    if (input.byteLength < MIN_ANNEXB_ENCRYPTED_LEN) {
+      drop();
+      return;
+    }
+    const footer = readAnnexBFooter(input);
+    if (!footer || footer.streamTag !== expectedTag) {
+      drop();
+      return;
+    }
+    const maxPrefix = input.byteLength - MIN_ANNEXB_ENCRYPTED_LEN;
+    if (footer.prefixLen > maxPrefix) {
+      drop();
+      return;
+    }
+    prefixLen = footer.prefixLen;
+    prefix = input.subarray(0, prefixLen);
+    const stuffedBody = input.subarray(prefixLen, input.byteLength - ANNEXB_FOOTER_LEN);
+    const rawBody = rbspUnstuff(stuffedBody, countTrailingZeros(prefix));
+    if (!rawBody || rawBody.byteLength < GCM_TAG_LEN + ANNEXB_META_LEN) {
+      drop();
+      return;
+    }
+    const metaOffset = rawBody.byteLength - ANNEXB_META_LEN;
+    const metaSlice = rawBody.subarray(metaOffset);
+    const metaView = new DataView(metaSlice.buffer, metaSlice.byteOffset, ANNEXB_META_LEN);
+    epoch = metaView.getUint32(0, false);
+    counter = metaView.getUint32(4, false);
+    ciphertext = rawBody.subarray(0, metaOffset);
+
+    const header = new Uint8Array(TRAILER_LEN);
+    header.set(metaSlice, 0);
+    header.set(input.subarray(input.byteLength - ANNEXB_FOOTER_LEN), ANNEXB_META_LEN);
+    aad = buildAad(header, prefix);
+  } else {
+    drop();
     return;
   }
 
-  const maxPrefix = input.byteLength - MIN_ENCRYPTED_LEN;
-  if (trailer.prefixLen > maxPrefix) {
-    stats.dropped += 1;
-    return;
-  }
-
-  const epochEntry = recvEpochs.get(trailer.epoch);
+  const epochEntry = recvEpochs.get(epoch);
   if (!epochEntry) {
-    stats.dropped += 1;
+    drop();
     return;
   }
 
   const replayWin = getReplayWindow(epochEntry, expectedTag);
-  if (!replayAllows(replayWin, trailer.counter)) {
-    stats.dropped += 1;
+  if (!replayAllows(replayWin, counter)) {
+    drop();
     return;
   }
 
-  const prefix = input.subarray(0, trailer.prefixLen);
-  const ciphertext = input.subarray(trailer.prefixLen, input.byteLength - TRAILER_LEN);
-  const trailerSlice = input.subarray(input.byteLength - TRAILER_LEN);
-  const aad = buildAad(trailerSlice, prefix);
-  const iv = deriveFrameIv(epochEntry.baseIv, expectedTag, trailer.epoch, trailer.counter);
+  const iv = deriveFrameIv(epochEntry.baseIv, expectedTag, epoch, counter);
 
   try {
     const plaintextBuf = await crypto.subtle.decrypt(
@@ -451,33 +836,36 @@ async function decryptFrame(frame, mediaKind, controller) {
 
     // Re-verify epoch retention and replay window before committing, in case keys rotated or
     // cleared while SubtleCrypto awaited.
-    if (recvEpochs.get(trailer.epoch) !== epochEntry || !replayAllows(replayWin, trailer.counter)) {
-      stats.dropped += 1;
+    if (recvEpochs.get(epoch) !== epochEntry || !replayAllows(replayWin, counter)) {
+      drop();
       return;
     }
-    replayCommit(replayWin, trailer.counter);
+    replayCommit(replayWin, counter);
 
     const plaintext = new Uint8Array(plaintextBuf);
-    const output = new Uint8Array(trailer.prefixLen + plaintext.byteLength);
-    if (trailer.prefixLen > 0) {
+    const output = new Uint8Array(prefixLen + plaintext.byteLength);
+    if (prefixLen > 0) {
       output.set(prefix, 0);
     }
     if (plaintext.byteLength > 0) {
-      output.set(plaintext, trailer.prefixLen);
+      output.set(plaintext, prefixLen);
     }
     frame.data = output.buffer;
     stats.decrypted += 1;
+    if (expectedTag === STREAM_VIDEO) {
+      awaitingVideoKeyframe = false;
+    }
     controller.enqueue(frame);
   } catch {
-    stats.dropped += 1;
+    drop();
   }
 }
 
-function createFrameTransform(operation, mediaKind) {
+function createFrameTransform(operation, mediaKind, pipeCodecMime = '') {
   if (operation === 'encrypt') {
     return new TransformStream({
       transform(frame, controller) {
-        return encryptFrame(frame, mediaKind, controller);
+        return encryptFrame(frame, mediaKind, controller, pipeCodecMime);
       },
     });
   }
@@ -496,16 +884,36 @@ function createFrameTransform(operation, mediaKind) {
   });
 }
 
-function attachTransformPipe(readable, writable, operation, mediaKind) {
+function attachTransformPipe(
+  readable,
+  writable,
+  operation,
+  mediaKind,
+  codecMime = '',
+  transformer = null,
+) {
   if (!readable || !writable) {
     return;
   }
-  const transform = createFrameTransform(operation, mediaKind);
+  const trackVideoReceiver = operation === 'decrypt' && mediaKind === 'video' && Boolean(transformer);
+  if (trackVideoReceiver) {
+    activeVideoReceivers.add(transformer);
+    awaitingVideoKeyframe = true;
+    if (recvEpochs.size > 0) {
+      requestVideoKeyFrames({ force: true, receiver: transformer });
+    }
+  }
+  const transform = createFrameTransform(operation, mediaKind, codecMime);
   readable
     .pipeThrough(transform)
     .pipeTo(writable)
     .catch(() => {
       // Stream closed during hangup or track replacement.
+    })
+    .finally(() => {
+      if (trackVideoReceiver) {
+        activeVideoReceivers.delete(transformer);
+      }
     });
 }
 
@@ -632,6 +1040,9 @@ async function handleSetKeys(msg, clearGen) {
     });
     pruneRecvEpochs();
 
+    awaitingVideoKeyframe = true;
+    requestVideoKeyFrames({ force: true });
+
     self.postMessage({
       type: 'keysInstalled',
       requestId: msg.requestId ?? null,
@@ -665,6 +1076,9 @@ function enqueueSetKeys(msg) {
 function handleClearKeys(msg) {
   clearGeneration += 1;
   highestEpoch = -1;
+  awaitingVideoKeyframe = true;
+  lastKeyFrameRequestAt = 0;
+  codecHints.clear();
   if (sendState) {
     zeroBytes(sendState.baseIv);
     sendState = null;
@@ -689,6 +1103,8 @@ self.onrtctransform = (event) => {
     transformer?.writable,
     options.operation,
     options.mediaKind,
+    options.codecMime,
+    transformer,
   );
 };
 
@@ -704,8 +1120,24 @@ self.onmessage = (event) => {
     case 'clearKeys':
       handleClearKeys(msg);
       break;
+    case 'setCodecHint':
+      setCodecHint(msg.mediaKind, msg.mimeType ?? msg.codecMime, msg.operation ?? msg.direction);
+      if (msg.requestId !== undefined && msg.requestId !== null) {
+        self.postMessage({
+          type: 'codecHintSet',
+          requestId: msg.requestId,
+          mediaKind: msg.mediaKind ?? null,
+        });
+      }
+      break;
     case 'legacyTransform':
-      attachTransformPipe(msg.readable, msg.writable, msg.operation, msg.mediaKind);
+      attachTransformPipe(
+        msg.readable,
+        msg.writable,
+        msg.operation,
+        msg.mediaKind,
+        msg.codecMime,
+      );
       break;
     case 'getStats':
       self.postMessage({
