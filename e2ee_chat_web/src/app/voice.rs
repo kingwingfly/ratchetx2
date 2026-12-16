@@ -25,6 +25,187 @@ pub(super) const LIVE_WAVEFORM_BARS: usize = 32;
 /// Minimum recorded duration in milliseconds before sending (guards against accidental taps).
 pub(super) const MIN_VOICE_DURATION_MS: u32 = 200;
 
+/// Horizontal movement threshold (in CSS pixels) before a touch gesture on `.voice-waveform`
+/// commits to horizontal scrubbing instead of yielding to vertical chat scrolling (`pan-y`).
+pub(super) const TOUCH_SCRUB_THRESHOLD_PX: f64 = 8.0;
+
+/// Active pointer gesture state for `.voice-waveform` seeking.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum WaveformPointerState {
+    Idle,
+    /// Touch `pointerdown` recorded without seeking or capturing yet; waiting to see whether
+    /// the gesture becomes a horizontal scrub, a vertical scroll, or a clean tap.
+    TouchPending {
+        pointer_id: i32,
+        start_x: f64,
+        start_y: f64,
+    },
+    /// Actively scrubbing (immediately on mouse/pen `pointerdown`, or once a touch gesture
+    /// exceeds [`TOUCH_SCRUB_THRESHOLD_PX`] horizontally).
+    Scrubbing {
+        pointer_id: i32,
+    },
+}
+
+/// Side effect requested by a [`WaveformPointerState`] transition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WaveformPointerAction {
+    /// No DOM capture/seek action needed.
+    None,
+    /// Capture the pointer, prevent default scrolling/selection, and seek to the current `x`.
+    BeginScrubAndSeek,
+    /// Continue seeking to the current `x` during an active scrub.
+    Seek,
+    /// Release pointer capture if held (gesture ended or cancelled).
+    ReleaseCapture,
+    /// Clean touch tap completed on `pointerup`: seek once to the tapped `x`.
+    TapSeek,
+}
+
+impl WaveformPointerState {
+    pub(super) fn is_scrubbing(&self) -> bool {
+        matches!(self, Self::Scrubbing { .. })
+    }
+
+    pub(super) fn on_pointerdown(
+        &mut self,
+        pointer_id: i32,
+        is_touch: bool,
+        is_primary: bool,
+        x: f64,
+        y: f64,
+    ) -> WaveformPointerAction {
+        if !matches!(*self, Self::Idle) && is_touch && !is_primary {
+            return WaveformPointerAction::None;
+        }
+        if is_touch {
+            *self = Self::TouchPending {
+                pointer_id,
+                start_x: x,
+                start_y: y,
+            };
+            WaveformPointerAction::None
+        } else {
+            *self = Self::Scrubbing { pointer_id };
+            WaveformPointerAction::BeginScrubAndSeek
+        }
+    }
+
+    pub(super) fn on_pointermove(
+        &mut self,
+        pointer_id: i32,
+        x: f64,
+        y: f64,
+    ) -> WaveformPointerAction {
+        match *self {
+            Self::Idle => WaveformPointerAction::None,
+            Self::Scrubbing { pointer_id: active } => {
+                if active == pointer_id {
+                    WaveformPointerAction::Seek
+                } else {
+                    WaveformPointerAction::None
+                }
+            }
+            Self::TouchPending {
+                pointer_id: active,
+                start_x,
+                start_y,
+            } => {
+                if active != pointer_id {
+                    return WaveformPointerAction::None;
+                }
+                let dx = (x - start_x).abs();
+                let dy = (y - start_y).abs();
+                if dx > TOUCH_SCRUB_THRESHOLD_PX && dx >= dy {
+                    *self = Self::Scrubbing { pointer_id: active };
+                    WaveformPointerAction::BeginScrubAndSeek
+                } else if dy > TOUCH_SCRUB_THRESHOLD_PX && dy > dx {
+                    // Predominantly vertical movement: abort pending tap so vertical scroll
+                    // (even at a scroll boundary where `pointercancel` may not fire) never seeks.
+                    *self = Self::Idle;
+                    WaveformPointerAction::None
+                } else {
+                    WaveformPointerAction::None
+                }
+            }
+        }
+    }
+
+    pub(super) fn on_pointerup(
+        &mut self,
+        pointer_id: i32,
+        x: f64,
+        y: f64,
+    ) -> WaveformPointerAction {
+        match *self {
+            Self::Idle => WaveformPointerAction::None,
+            Self::Scrubbing { pointer_id: active } => {
+                if active != pointer_id {
+                    return WaveformPointerAction::None;
+                }
+                *self = Self::Idle;
+                WaveformPointerAction::ReleaseCapture
+            }
+            Self::TouchPending {
+                pointer_id: active,
+                start_x,
+                start_y,
+            } => {
+                if active != pointer_id {
+                    return WaveformPointerAction::None;
+                }
+                *self = Self::Idle;
+                let dx = (x - start_x).abs();
+                let dy = (y - start_y).abs();
+                if dx < TOUCH_SCRUB_THRESHOLD_PX && dy < TOUCH_SCRUB_THRESHOLD_PX {
+                    WaveformPointerAction::TapSeek
+                } else {
+                    WaveformPointerAction::None
+                }
+            }
+        }
+    }
+
+    pub(super) fn on_pointercancel(&mut self, pointer_id: i32) -> WaveformPointerAction {
+        match *self {
+            Self::Idle => WaveformPointerAction::None,
+            Self::TouchPending {
+                pointer_id: active, ..
+            } => {
+                if active != pointer_id {
+                    return WaveformPointerAction::None;
+                }
+                *self = Self::Idle;
+                WaveformPointerAction::None
+            }
+            Self::Scrubbing { pointer_id: active } => {
+                if active != pointer_id {
+                    return WaveformPointerAction::None;
+                }
+                *self = Self::Idle;
+                WaveformPointerAction::ReleaseCapture
+            }
+        }
+    }
+
+    pub(super) fn on_pointerleave(&mut self, pointer_id: i32, captured: bool) {
+        if captured {
+            return;
+        }
+        match *self {
+            Self::TouchPending {
+                pointer_id: active, ..
+            }
+            | Self::Scrubbing { pointer_id: active }
+                if active == pointer_id =>
+            {
+                *self = Self::Idle;
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Precomputed SVG rectangle geometry for a single waveform bar (strict CSP: zero inline CSS).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct WaveformBar {
@@ -175,6 +356,7 @@ pub(super) fn normalize_declared_voice_mime(declared: &str) -> &'static str {
     if essence.eq_ignore_ascii_case("audio/mp4")
         || essence.eq_ignore_ascii_case("audio/x-m4a")
         || essence.eq_ignore_ascii_case("audio/aac")
+        || essence.eq_ignore_ascii_case("video/mp4")
     {
         "audio/mp4"
     } else if essence.eq_ignore_ascii_case("audio/ogg")
@@ -311,8 +493,7 @@ pub(super) fn VoiceMessageBubble(remote: RemoteFile) -> impl IntoView {
     let current_secs = RwSignal::new(0.0f64);
     let speed = RwSignal::new(1.0f64);
     let pending_seek = RwSignal::new(None::<f64>);
-    let dragging = StoredValue::new(false);
-    let active_pointer_id = StoredValue::new(None::<i32>);
+    let pointer_state = StoredValue::new(WaveformPointerState::Idle);
     let here = StoredValue::new(());
 
     let total_secs = move || effective_voice_duration_secs(measured_duration.get(), duration_ms);
@@ -527,39 +708,73 @@ pub(super) fn VoiceMessageBubble(remote: RemoteFile) -> impl IntoView {
         if waiting_upload || event.button() != 0 {
             return;
         }
-        event.prevent_default();
         let pointer_id = event.pointer_id();
-        let _ = dragging.try_set_value(true);
-        let _ = active_pointer_id.try_set_value(Some(pointer_id));
-        if let Some(wave) = wave_ref.try_get_untracked().flatten() {
-            let _ = wave.set_pointer_capture(pointer_id);
+        let is_touch = event.pointer_type().eq_ignore_ascii_case("touch");
+        let is_primary = event.is_primary();
+        let x = f64::from(event.client_x());
+        let y = f64::from(event.client_y());
+        let action = pointer_state
+            .try_update_value(|state| state.on_pointerdown(pointer_id, is_touch, is_primary, x, y))
+            .unwrap_or(WaveformPointerAction::None);
+        if action == WaveformPointerAction::BeginScrubAndSeek {
+            event.prevent_default();
+            if let Some(wave) = wave_ref.try_get_untracked().flatten() {
+                let _ = wave.set_pointer_capture(pointer_id);
+            }
+            seek_by_client_x(x);
         }
-        seek_by_client_x(f64::from(event.client_x()));
     };
 
     let on_pointermove = move |event: ev::PointerEvent| {
-        if dragging.try_get_value() == Some(true)
-            && active_pointer_id
-                .try_get_value()
-                .flatten()
-                .is_none_or(|id| id == event.pointer_id())
-        {
-            seek_by_client_x(f64::from(event.client_x()));
+        let pointer_id = event.pointer_id();
+        let x = f64::from(event.client_x());
+        let y = f64::from(event.client_y());
+        let action = pointer_state
+            .try_update_value(|state| state.on_pointermove(pointer_id, x, y))
+            .unwrap_or(WaveformPointerAction::None);
+        match action {
+            WaveformPointerAction::BeginScrubAndSeek => {
+                event.prevent_default();
+                if let Some(wave) = wave_ref.try_get_untracked().flatten() {
+                    let _ = wave.set_pointer_capture(pointer_id);
+                }
+                seek_by_client_x(x);
+            }
+            WaveformPointerAction::Seek => {
+                event.prevent_default();
+                seek_by_client_x(x);
+            }
+            _ => {}
         }
     };
 
-    let end_drag = move |event: ev::PointerEvent| {
+    let on_pointerup = move |event: ev::PointerEvent| {
         let pointer_id = event.pointer_id();
-        if active_pointer_id
-            .try_get_value()
-            .flatten()
-            .is_some_and(|id| id != pointer_id)
-        {
-            return;
+        let x = f64::from(event.client_x());
+        let y = f64::from(event.client_y());
+        let action = pointer_state
+            .try_update_value(|state| state.on_pointerup(pointer_id, x, y))
+            .unwrap_or(WaveformPointerAction::None);
+        match action {
+            WaveformPointerAction::TapSeek => seek_by_client_x(x),
+            WaveformPointerAction::ReleaseCapture => {
+                if let Some(wave) = wave_ref.try_get_untracked().flatten()
+                    && wave.has_pointer_capture(pointer_id)
+                {
+                    let _ = wave.release_pointer_capture(pointer_id);
+                }
+            }
+            _ => {}
         }
-        let _ = dragging.try_set_value(false);
-        let _ = active_pointer_id.try_set_value(None);
-        if let Some(wave) = wave_ref.try_get_untracked().flatten()
+    };
+
+    let on_pointercancel = move |event: ev::PointerEvent| {
+        let pointer_id = event.pointer_id();
+        let action = pointer_state
+            .try_update_value(|state| state.on_pointercancel(pointer_id))
+            .unwrap_or(WaveformPointerAction::None);
+        if action == WaveformPointerAction::ReleaseCapture
+            && let Some(wave) = wave_ref.try_get_untracked().flatten()
             && wave.has_pointer_capture(pointer_id)
         {
             let _ = wave.release_pointer_capture(pointer_id);
@@ -572,15 +787,7 @@ pub(super) fn VoiceMessageBubble(remote: RemoteFile) -> impl IntoView {
             .try_get_untracked()
             .flatten()
             .is_some_and(|wave| wave.has_pointer_capture(pointer_id));
-        if !captured
-            && active_pointer_id
-                .try_get_value()
-                .flatten()
-                .is_none_or(|id| id == pointer_id)
-        {
-            let _ = dragging.try_set_value(false);
-            let _ = active_pointer_id.try_set_value(None);
-        }
+        let _ = pointer_state.try_update_value(|state| state.on_pointerleave(pointer_id, captured));
     };
 
     let on_keydown = {
@@ -692,7 +899,9 @@ pub(super) fn VoiceMessageBubble(remote: RemoteFile) -> impl IntoView {
     };
 
     let on_timeupdate = move |_| {
-        if here.try_get_value().is_none() || dragging.try_get_value() == Some(true) {
+        if here.try_get_value().is_none()
+            || pointer_state.try_with_value(WaveformPointerState::is_scrubbing) == Some(true)
+        {
             return;
         }
         if let Some(audio) = audio_ref.try_get_untracked().flatten() {
@@ -832,8 +1041,8 @@ pub(super) fn VoiceMessageBubble(remote: RemoteFile) -> impl IntoView {
                     }
                     on:pointerdown=on_pointerdown
                     on:pointermove=on_pointermove
-                    on:pointerup=end_drag
-                    on:pointercancel=end_drag
+                    on:pointerup=on_pointerup
+                    on:pointercancel=on_pointercancel
                     on:pointerleave=on_pointerleave
                     on:keydown=on_keydown
                 >

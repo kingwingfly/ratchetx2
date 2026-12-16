@@ -160,6 +160,34 @@ fn hide_popover(element: &web_sys::Element) {
     }
 }
 
+/// Whether any camera hardware transition (toggle, front/rear flip, or device switch) is in
+/// flight, so all camera controls cross-disable together and never open concurrent `getUserMedia`
+/// streams on single-camera mobile hardware.
+pub(super) fn is_camera_busy(video_busy: bool, flip_busy: bool, device_busy: bool) -> bool {
+    video_busy || flip_busy || device_busy
+}
+
+/// Whether call media controls that may renegotiate SDP or switch active video tracks
+/// (camera toggle, camera flip, screen share) are permitted in `phase`.
+pub(super) fn can_toggle_call_media(phase: CallPhase) -> bool {
+    phase == CallPhase::Connected
+}
+
+/// Whether camera dock controls (`call-camera-btn` and `call-flip-camera-btn`) must be disabled.
+pub(super) fn is_camera_control_disabled(
+    phase: CallPhase,
+    video_busy: bool,
+    flip_busy: bool,
+    device_busy: bool,
+) -> bool {
+    !can_toggle_call_media(phase) || is_camera_busy(video_busy, flip_busy, device_busy)
+}
+
+/// Whether the screen-share dock control (`call-screen-share-btn`) must be disabled.
+pub(super) fn is_screen_share_disabled(phase: CallPhase, share_busy: bool) -> bool {
+    !can_toggle_call_media(phase) || share_busy
+}
+
 /// Whether the dedicated one-tap Flip Camera control should be shown in `.call-dock`.
 ///
 /// Shown whenever the local camera is active (not screen sharing) AND either the browser reports
@@ -772,6 +800,7 @@ fn ActiveCallOverlayBody() -> impl IntoView {
     let share_busy = RwSignal::new(false);
     let hangup_busy = RwSignal::new(false);
     let device_busy = RwSignal::new(false);
+    let camera_busy = move || is_camera_busy(video_busy.get(), flip_busy.get(), device_busy.get());
     let fullscreen_supported = StoredValue::new(document_fullscreen_enabled(&document()));
     let touch_device = StoredValue::new(is_touch_device());
 
@@ -1482,7 +1511,7 @@ fn ActiveCallOverlayBody() -> impl IntoView {
                                                 <span>"Camera"</span>
                                                 <select
                                                     data-testid="call-select-cam"
-                                                    disabled=move || device_busy.get() || flip_busy.get()
+                                                    disabled=camera_busy
                                                     prop:value=move || {
                                                         resolved_device_selection(
                                                             &cams_for_val,
@@ -1639,7 +1668,14 @@ fn ActiveCallOverlayBody() -> impl IntoView {
                                 "Turn camera on"
                             }
                         }
-                        disabled=move || video_busy.get() || flip_busy.get()
+                        disabled=move || {
+                            is_camera_control_disabled(
+                                phase(),
+                                video_busy.get(),
+                                flip_busy.get(),
+                                device_busy.get(),
+                            )
+                        }
                         on:click=move |_| {
                             act_while(video_busy, async move {
                                 engine().toggle_call_video().await.map(|_| ())
@@ -1660,7 +1696,14 @@ fn ActiveCallOverlayBody() -> impl IntoView {
                             title=move || {
                                 flip_camera_label(&camera_facing(), local_video_mirrored())
                             }
-                            disabled=move || flip_busy.get() || video_busy.get()
+                            disabled=move || {
+                                is_camera_control_disabled(
+                                    phase(),
+                                    video_busy.get(),
+                                    flip_busy.get(),
+                                    device_busy.get(),
+                                )
+                            }
                             on:click=move |_| {
                                 act_while(flip_busy, async move {
                                     engine().flip_call_camera().await.map(|_| ())
@@ -1692,7 +1735,7 @@ fn ActiveCallOverlayBody() -> impl IntoView {
                                     "Share screen"
                                 }
                             }
-                            disabled=move || share_busy.get()
+                            disabled=move || is_screen_share_disabled(phase(), share_busy.get())
                             on:click=move |_| {
                                 act_while(share_busy, async move {
                                     engine().toggle_screen_share().await.map(|_| ())

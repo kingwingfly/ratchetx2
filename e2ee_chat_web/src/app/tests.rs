@@ -14,9 +14,10 @@ use crate::{
 use super::{
     call::{
         IncomingCallLayer, active_incoming_call_layer, call_disabled_reason, call_phase_label,
-        candidate_pair_label, device_display_label, flip_camera_label, is_fullscreen_supported,
-        resolved_device_selection, should_mirror_local_video, should_show_flip_camera,
-        should_show_speaker_picker,
+        can_toggle_call_media, candidate_pair_label, device_display_label, flip_camera_label,
+        is_camera_busy, is_camera_control_disabled, is_fullscreen_supported,
+        is_screen_share_disabled, resolved_device_selection, should_mirror_local_video,
+        should_show_flip_camera, should_show_speaker_picker,
     },
     chat::{security_badge_parts, upload_percent},
     common::{
@@ -34,6 +35,7 @@ use super::{
         sanitize_archive_path,
     },
     voice::{
+        TOUCH_SCRUB_THRESHOLD_PX, WaveformPointerAction, WaveformPointerState,
         can_seek_audio_ready_state, effective_voice_duration_secs, format_playback_speed,
         next_playback_speed, normalize_declared_voice_mime, push_live_level,
         voice_play_rejection_message, voice_time_label, waveform_bar_rects,
@@ -789,6 +791,11 @@ fn voice_mime_normalization_seek_readiness_and_autoplay_rejection() {
     );
     assert_eq!(normalize_declared_voice_mime("AUDIO/MP4"), "audio/mp4");
     assert_eq!(normalize_declared_voice_mime("audio/x-m4a"), "audio/mp4");
+    assert_eq!(normalize_declared_voice_mime("video/mp4"), "audio/mp4");
+    assert_eq!(
+        normalize_declared_voice_mime("VIDEO/MP4; codecs=mp4a.40.2"),
+        "audio/mp4"
+    );
     assert_eq!(
         normalize_declared_voice_mime("audio/ogg; codecs=opus"),
         "audio/ogg"
@@ -840,4 +847,197 @@ fn composer_touch_enter_gating_and_enterkeyhint() {
 
     assert!(!should_autofocus_composer(true, true));
     assert_eq!(composer_enterkeyhint(true, true), "enter");
+}
+
+#[test]
+fn call_media_controls_gate_pre_connect_and_cross_disable_camera_busy() {
+    for pre_or_non_connected in [
+        CallPhase::Calling,
+        CallPhase::Ringing,
+        CallPhase::Connecting,
+        CallPhase::Reconnecting,
+        CallPhase::Ended,
+    ] {
+        assert!(!can_toggle_call_media(pre_or_non_connected));
+        assert!(is_camera_control_disabled(
+            pre_or_non_connected,
+            false,
+            false,
+            false
+        ));
+        assert!(is_screen_share_disabled(pre_or_non_connected, false));
+    }
+
+    assert!(can_toggle_call_media(CallPhase::Connected));
+    assert!(!is_screen_share_disabled(CallPhase::Connected, false));
+    assert!(is_screen_share_disabled(CallPhase::Connected, true));
+
+    // Shared `camera_busy` cross-disables camera toggle, flip button, and camera picker whenever
+    // any camera transition (`video_busy`, `flip_busy`, or `device_busy`) is in flight.
+    for v in [false, true] {
+        for f in [false, true] {
+            for d in [false, true] {
+                let expected = v || f || d;
+                assert_eq!(is_camera_busy(v, f, d), expected);
+                assert_eq!(
+                    is_camera_control_disabled(CallPhase::Connected, v, f, d),
+                    expected
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn voice_waveform_pointer_state_separates_mouse_scrub_touch_scroll_and_clean_tap() {
+    assert_eq!(TOUCH_SCRUB_THRESHOLD_PX, 8.0);
+
+    // Mouse/pen: immediate click-and-drag seek with capture on pointerdown.
+    let mut mouse = WaveformPointerState::Idle;
+    assert_eq!(
+        mouse.on_pointerdown(1, false, true, 50.0, 20.0),
+        WaveformPointerAction::BeginScrubAndSeek
+    );
+    assert!(mouse.is_scrubbing());
+    assert_eq!(
+        mouse.on_pointermove(1, 80.0, 20.0),
+        WaveformPointerAction::Seek
+    );
+    // Captured pointer keeps scrubbing across pointerleave.
+    mouse.on_pointerleave(1, true);
+    assert!(mouse.is_scrubbing());
+    assert_eq!(
+        mouse.on_pointerup(1, 80.0, 20.0),
+        WaveformPointerAction::ReleaseCapture
+    );
+    assert!(!mouse.is_scrubbing());
+
+    // Uncaptured pointerleave clears active state.
+    assert_eq!(
+        mouse.on_pointerdown(2, false, true, 40.0, 10.0),
+        WaveformPointerAction::BeginScrubAndSeek
+    );
+    mouse.on_pointerleave(2, false);
+    assert!(!mouse.is_scrubbing());
+
+    // Touch clean tap (< 8 px): no seek on pointerdown, seeks once on pointerup.
+    let mut tap = WaveformPointerState::Idle;
+    assert_eq!(
+        tap.on_pointerdown(10, true, true, 100.0, 40.0),
+        WaveformPointerAction::None
+    );
+    assert!(!tap.is_scrubbing());
+    assert_eq!(
+        tap.on_pointermove(10, 104.0, 43.0),
+        WaveformPointerAction::None
+    );
+    assert!(!tap.is_scrubbing());
+    assert_eq!(
+        tap.on_pointerup(10, 104.0, 43.0),
+        WaveformPointerAction::TapSeek
+    );
+    assert_eq!(tap, WaveformPointerState::Idle);
+
+    // Touch horizontal scrub: waits until |dx| > 8.0 && |dx| >= |dy|, then captures & seeks.
+    let mut scrub = WaveformPointerState::Idle;
+    assert_eq!(
+        scrub.on_pointerdown(11, true, true, 100.0, 40.0),
+        WaveformPointerAction::None
+    );
+    // Exactly 8.0 px does not commit yet.
+    assert_eq!(
+        scrub.on_pointermove(11, 108.0, 40.0),
+        WaveformPointerAction::None
+    );
+    assert!(!scrub.is_scrubbing());
+    // Diagonal with |dx| > 8.0 and |dx| == |dy| commits to horizontal scrub.
+    assert_eq!(
+        scrub.on_pointermove(11, 91.0, 49.0),
+        WaveformPointerAction::BeginScrubAndSeek
+    );
+    assert!(scrub.is_scrubbing());
+    assert_eq!(
+        scrub.on_pointermove(11, 70.0, 50.0),
+        WaveformPointerAction::Seek
+    );
+    // Secondary touch finger is ignored while primary finger scrubs.
+    assert_eq!(
+        scrub.on_pointerdown(12, true, false, 200.0, 40.0),
+        WaveformPointerAction::None
+    );
+    assert_eq!(
+        scrub.on_pointermove(12, 220.0, 40.0),
+        WaveformPointerAction::None
+    );
+    assert_eq!(
+        scrub.on_pointerup(12, 220.0, 40.0),
+        WaveformPointerAction::None
+    );
+    assert!(scrub.is_scrubbing());
+    assert_eq!(
+        scrub.on_pointerup(11, 70.0, 50.0),
+        WaveformPointerAction::ReleaseCapture
+    );
+    assert_eq!(scrub, WaveformPointerState::Idle);
+
+    // Touch vertical scroll cancelled by browser (`pointercancel`): aborts cleanly without seeking.
+    let mut scroll_cancel = WaveformPointerState::Idle;
+    assert_eq!(
+        scroll_cancel.on_pointerdown(20, true, true, 100.0, 40.0),
+        WaveformPointerAction::None
+    );
+    assert_eq!(
+        scroll_cancel.on_pointermove(20, 102.0, 46.0),
+        WaveformPointerAction::None
+    );
+    assert_eq!(
+        scroll_cancel.on_pointercancel(20),
+        WaveformPointerAction::None
+    );
+    assert_eq!(scroll_cancel, WaveformPointerState::Idle);
+    assert_eq!(
+        scroll_cancel.on_pointerup(20, 102.0, 46.0),
+        WaveformPointerAction::None
+    );
+
+    // Touch vertical drag at scroll boundary (no `pointercancel` from browser): aborts on vertical
+    // move so lifting the finger never triggers a spurious tap seek.
+    let mut scroll_boundary = WaveformPointerState::Idle;
+    assert_eq!(
+        scroll_boundary.on_pointerdown(21, true, true, 100.0, 40.0),
+        WaveformPointerAction::None
+    );
+    assert_eq!(
+        scroll_boundary.on_pointermove(21, 102.0, 50.0),
+        WaveformPointerAction::None
+    );
+    assert_eq!(scroll_boundary, WaveformPointerState::Idle);
+    assert_eq!(
+        scroll_boundary.on_pointerup(21, 100.0, 40.0),
+        WaveformPointerAction::None
+    );
+
+    // Direct pointerup >= 8 px away without intermediate move is not a clean tap.
+    let mut flick = WaveformPointerState::Idle;
+    assert_eq!(
+        flick.on_pointerdown(22, true, true, 100.0, 40.0),
+        WaveformPointerAction::None
+    );
+    assert_eq!(
+        flick.on_pointerup(22, 100.0, 48.0),
+        WaveformPointerAction::None
+    );
+    assert_eq!(flick, WaveformPointerState::Idle);
+
+    // Pointercancel during an active scrub releases capture cleanly without seeking.
+    let mut scrub_cancel = WaveformPointerState::Idle;
+    assert_eq!(
+        scrub_cancel.on_pointerdown(23, false, true, 50.0, 20.0),
+        WaveformPointerAction::BeginScrubAndSeek
+    );
+    assert_eq!(
+        scrub_cancel.on_pointercancel(23),
+        WaveformPointerAction::ReleaseCapture
+    );
+    assert_eq!(scrub_cancel, WaveformPointerState::Idle);
 }

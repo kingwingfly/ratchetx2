@@ -94,6 +94,9 @@ test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-
       await expect(alice.page.getByTestId('call-video-btn')).toBeEnabled();
       await alice.page.getByTestId('call-video-btn').click();
       await expect(alice.page.getByTestId('call-overlay')).toBeVisible();
+      // Pre-connect media controls that renegotiate SDP stay disabled until Connected.
+      await expect(alice.page.getByTestId('call-camera-btn')).toBeDisabled();
+      await expect(alice.page.getByTestId('call-screen-share-btn')).toBeDisabled();
 
       // Bob receives strictly one incoming call popover cleanly above the open Settings modal.
       const incomingCards = bob.page.getByTestId('incoming-call-card');
@@ -140,6 +143,8 @@ test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-
       await expect
         .poll(async () => parseTimerSecs((await bobTimer.textContent()) ?? ''))
         .toBeGreaterThanOrEqual(1);
+      await expect(alice.page.getByTestId('call-camera-btn')).toBeEnabled();
+      await expect(alice.page.getByTestId('call-screen-share-btn')).toBeEnabled();
 
       // Per-call SAS digits (`XXXXX XXXXX`) match identically on Alice and Bob.
       const aliceSasEl = alice.page.getByTestId('call-sas-digits');
@@ -250,6 +255,35 @@ test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-
         )
         .toBe(true);
 
+      // Observe any toast emitted during or after normal connected-call hangup on both peers.
+      for (const p of [alice.page, bob.page]) {
+        await p.evaluate(() => {
+          const seen: string[] = [];
+          (window as unknown as { __e2eHangupToasts?: string[] }).__e2eHangupToasts = seen;
+          const toast = document.querySelector('body > .toast');
+          if (!toast) return;
+          const initialText = toast.classList.contains('visible')
+            ? (toast.textContent ?? '').trim()
+            : '';
+          const record = () => {
+            if (toast.classList.contains('visible')) {
+              const text = (toast.textContent ?? '').trim();
+              if (text && text !== initialText && seen[seen.length - 1] !== text) seen.push(text);
+            }
+          };
+          const obs = new MutationObserver(record);
+          obs.observe(toast, {
+            attributes: true,
+            attributeFilter: ['class'],
+            childList: true,
+            characterData: true,
+            subtree: true,
+          });
+          (window as unknown as { __e2eHangupToastObs?: MutationObserver }).__e2eHangupToastObs =
+            obs;
+        });
+      }
+
       // Hang up -> overlays close cleanly on both peers and compact call-log notes appear.
       await alice.page.getByTestId('call-hangup-btn').click();
       await expect(alice.page.getByTestId('call-overlay')).toHaveCount(0);
@@ -262,6 +296,32 @@ test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-
         /Video call · \d+:\d{2}/,
       );
       await expect(bob.page.locator('.messages .bubble', { hasText: midCallText })).toBeVisible();
+
+      // Let deferred post-hangup DC flush/close callbacks (~300 ms) settle, then verify zero
+      // error or declined toasts appeared on either peer during or after normal hangup.
+      await alice.page.waitForTimeout(400);
+      for (const [name, p] of [
+        ['alice', alice.page],
+        ['bob', bob.page],
+      ] as const) {
+        const hangupToasts = await p.evaluate(() => {
+          const w = window as unknown as {
+            __e2eHangupToasts?: string[];
+            __e2eHangupToastObs?: MutationObserver;
+          };
+          w.__e2eHangupToastObs?.disconnect();
+          return w.__e2eHangupToasts ?? [];
+        });
+        expect(hangupToasts, `${name} zero toasts emitted on normal hangup`).toEqual([]);
+        const unexpectedVisible = (await p.locator('body > .toast.visible').allTextContents())
+          .map((t) => t.trim())
+          .filter((t) => t.length > 0 && !/^Rotated ML-KEM-1024 call keys to epoch #1\.$/.test(t));
+        expect(
+          unexpectedVisible,
+          `${name} zero error/declined toasts visible after normal hangup`,
+        ).toEqual([]);
+      }
+      await expect(bob.page.locator('body > .toast.visible')).toHaveCount(0);
 
       const domCsp = [
         ...(await collectDomCspViolations(alice.page, 'alice')),
@@ -354,7 +414,7 @@ test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-
       await expect(alice.page.getByTestId('voice-bubble')).toHaveCount(0);
       await expect(bob.page.getByTestId('voice-bubble')).toHaveCount(0);
 
-      // 4. Record ~2.2s and Send -> encrypted voice bubble arrives on Bob (NOT a `<video>`!).
+      // 4. Record ~4s and Send -> encrypted voice bubble arrives on Bob (NOT a `<video>`!).
       await alice.page.getByTestId('voice-record-btn').click();
       await expect(alice.page.getByTestId('voice-recorder-bar')).toBeVisible();
       await expect(alice.page.getByTestId('voice-send-btn')).toBeEnabled();
@@ -362,7 +422,7 @@ test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-
         .poll(async () =>
           parseTimerSecs((await alice.page.getByTestId('voice-rec-timer').textContent()) ?? ''),
         )
-        .toBeGreaterThanOrEqual(2);
+        .toBeGreaterThanOrEqual(4);
 
       await alice.page.getByTestId('voice-send-btn').click();
       await expect(alice.page.getByTestId('voice-recorder-bar')).toHaveCount(0);
@@ -380,85 +440,86 @@ test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-
       await expect(bobVoiceBubble.getByTestId('voice-waveform')).toBeVisible();
       await expect(bobVoiceBubble.getByTestId('voice-duration')).toContainText(/\d+:\d{2}/);
 
-      // 5. Bob plays the encrypted voice note, cycles speed `1× -> 1.5× -> 2×`, and pauses cleanly.
+      // 5. Bob plays the encrypted voice note at 1×, pauses mid-clip (proving Pause truly stops
+      // playback rather than waiting for natural end), resumes, and cycles speed `1× -> 1.5× -> 2×`.
       const playBtn = bobVoiceBubble.getByTestId('voice-play-btn');
       const speedBtn = bobVoiceBubble.getByTestId('voice-speed-btn');
       await expect(speedBtn).toHaveText('1×');
 
+      const readVoiceAudioState = () =>
+        bob.page.evaluate(() => {
+          const a = document.querySelector(
+            '[data-testid="voice-bubble"] audio',
+          ) as HTMLAudioElement | null;
+          if (!a) return null;
+          const fallbackDur = Number.parseFloat(
+            document
+              .querySelector('[data-testid="voice-bubble"] [data-testid="voice-waveform"]')
+              ?.getAttribute('aria-valuemax') ?? '0',
+          );
+          const duration =
+            Number.isFinite(a.duration) && a.duration > 0 ? a.duration : fallbackDur;
+          return {
+            paused: a.paused,
+            ended: a.ended,
+            readyState: a.readyState,
+            currentTime: a.currentTime,
+            duration,
+            playbackRate: a.playbackRate,
+          };
+        });
+
       await playBtn.click();
       await expect
-        .poll(() =>
-          bob.page.evaluate(() => {
-            const a = document.querySelector(
-              '[data-testid="voice-bubble"] audio',
-            ) as HTMLAudioElement | null;
-            return Boolean(a && a.readyState >= 2 && a.currentTime > 0.05);
-          }),
-        )
+        .poll(async () => {
+          const st = await readVoiceAudioState();
+          return Boolean(st && st.readyState >= 2 && !st.paused && !st.ended && st.currentTime > 0.05);
+        })
         .toBe(true);
+      await expect(playBtn).toHaveAttribute('aria-label', 'Pause voice message');
+
+      // Pause while still at 1× well before the end of the ~4s clip.
+      await playBtn.click();
+      const pausedState = await readVoiceAudioState();
+      expect(pausedState).not.toBeNull();
+      expect(pausedState!.paused, 'audio is paused immediately after clicking Pause').toBe(true);
+      expect(pausedState!.ended, 'audio did not simply reach natural end').toBe(false);
+      expect(pausedState!.duration, 'recorded voice clip has finite duration').toBeGreaterThan(1);
+      expect(pausedState!.currentTime, 'paused mid-clip rather than reset to 0').toBeGreaterThan(
+        0.05,
+      );
+      expect(
+        pausedState!.currentTime,
+        'paused strictly before end of clip',
+      ).toBeLessThan(pausedState!.duration - 0.1);
+      await expect(playBtn).toHaveAttribute('aria-label', 'Play voice message');
+
+      // Confirm currentTime stays frozen across 350 ms while paused.
+      await bob.page.waitForTimeout(350);
+      const afterPauseWait = await readVoiceAudioState();
+      expect(afterPauseWait).not.toBeNull();
+      expect(afterPauseWait!.paused).toBe(true);
+      expect(afterPauseWait!.ended).toBe(false);
+      expect(
+        Math.abs(afterPauseWait!.currentTime - pausedState!.currentTime),
+        'currentTime stayed frozen while paused',
+      ).toBeLessThan(0.01);
+
+      // Resume playback and cycle playback speed `1× -> 1.5× -> 2×`.
+      await playBtn.click();
+      await expect(playBtn).toHaveAttribute('aria-label', 'Pause voice message');
 
       await speedBtn.click();
       await expect(speedBtn).toHaveText('1.5×');
       await expect
-        .poll(() =>
-          bob.page.evaluate(() => {
-            const a = document.querySelector(
-              '[data-testid="voice-bubble"] audio',
-            ) as HTMLAudioElement | null;
-            return a?.playbackRate ?? 0;
-          }),
-        )
+        .poll(async () => (await readVoiceAudioState())?.playbackRate ?? 0)
         .toBe(1.5);
 
       await speedBtn.click();
       await expect(speedBtn).toHaveText('2×');
       await expect
-        .poll(() =>
-          bob.page.evaluate(() => {
-            const a = document.querySelector(
-              '[data-testid="voice-bubble"] audio',
-            ) as HTMLAudioElement | null;
-            return a?.playbackRate ?? 0;
-          }),
-        )
+        .poll(async () => (await readVoiceAudioState())?.playbackRate ?? 0)
         .toBe(2);
-
-      // Pause cleanly if still playing (or if clip ended right as speed reached 2x, restart briefly
-      // and pause immediately so pause control is deterministically exercised).
-      const stillPlaying = await bob.page.evaluate(() => {
-        const a = document.querySelector(
-          '[data-testid="voice-bubble"] audio',
-        ) as HTMLAudioElement | null;
-        return Boolean(a && !a.paused);
-      });
-      if (!stillPlaying) {
-        // Reset speed back to 1x and restart briefly so we can verify pause stops active playback.
-        await speedBtn.click();
-        await expect(speedBtn).toHaveText('1×');
-        await playBtn.click();
-        await expect
-          .poll(() =>
-            bob.page.evaluate(() => {
-              const a = document.querySelector(
-                '[data-testid="voice-bubble"] audio',
-              ) as HTMLAudioElement | null;
-              return Boolean(a && !a.paused && a.currentTime > 0.05);
-            }),
-          )
-          .toBe(true);
-      }
-      await playBtn.click();
-      await expect
-        .poll(() =>
-          bob.page.evaluate(() => {
-            const a = document.querySelector(
-              '[data-testid="voice-bubble"] audio',
-            ) as HTMLAudioElement | null;
-            return Boolean(a && a.paused);
-          }),
-        )
-        .toBe(true);
-      await expect(playBtn).toHaveAttribute('aria-label', 'Play voice message');
 
       await maybeCaptureScreenshot(bob.page, '04-call-log-and-voice-message.png');
 

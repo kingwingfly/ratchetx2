@@ -349,14 +349,22 @@ fn ChatItem(peer: AccountId) -> impl IntoView {
             {move || {
                 if ringing() {
                     view! {
-                        <span class="chat-call-indicator ringing" aria-label="Incoming call">
+                        <span
+                            class="chat-call-indicator ringing"
+                            role="img"
+                            aria-label="Incoming call"
+                        >
                             {icon(Icon::PhoneIncoming)}
                         </span>
                     }
                     .into_any()
                 } else if in_call() {
                     view! {
-                        <span class="chat-call-indicator active" aria-label="In call">
+                        <span
+                            class="chat-call-indicator active"
+                            role="img"
+                            aria-label="In call"
+                        >
                             {icon(Icon::Phone)}
                         </span>
                     }
