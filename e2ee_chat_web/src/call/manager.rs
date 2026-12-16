@@ -22,6 +22,8 @@ use crate::{
 
 /// Ringing timeout in milliseconds before unanswered outgoing/incoming calls time out (45s).
 pub const CALL_RING_TIMEOUT_MS: i32 = 45_000;
+/// Watchdog timeout in milliseconds while a call stays in `Connecting` before failing (30s).
+pub const CALL_CONNECT_TIMEOUT_MS: i32 = 30_000;
 /// Age threshold in milliseconds above which an incoming `CallOffer` is treated as stale (45s).
 pub const CALL_OFFER_STALE_MS: u64 = 45_000;
 /// Debounce window in milliseconds for batching local trickle ICE candidates (~150ms).
@@ -30,9 +32,18 @@ pub const CALL_ICE_BATCH_DEBOUNCE_MS: i32 = 150;
 pub const CALL_ICE_BATCH_MAX: usize = 16;
 /// Periodic mid-call `ML-KEM-1024` rekey interval for the call initiator (5 minutes).
 pub const CALL_REKEY_INTERVAL_MS: i32 = 5 * 60 * 1_000;
-/// Timeout in milliseconds for an in-flight mid-call `ML-KEM-1024` rekey before resetting
-/// `rekey_in_flight` and cancelling the pending ephemeral KEM seed (20s).
+/// Timeout in milliseconds for an in-flight mid-call `ML-KEM-1024` rekey attempt before
+/// retransmitting the exact same pending `CallRekeyOffer` over `mailbox.v3` (20s).
 pub const CALL_REKEY_TIMEOUT_MS: i32 = 20_000;
+/// Maximum number of transmission attempts for a single mid-call `ML-KEM-1024` rekey epoch
+/// (initial send + 2 retries over 60s) before failing closed.
+pub const CALL_REKEY_MAX_ATTEMPTS: u8 = 3;
+/// Fallback delay in milliseconds before a rekey Responder promotes deferred epoch-`N` send keys
+/// if no epoch-`N` media frame has arrived from the Initiator yet (e.g. muted Initiator, 2s).
+pub const CALL_REKEY_SEND_ACTIVATE_DELAY_MS: i32 = 2_000;
+/// Bounded timeout in milliseconds for an unanswered ICE restart offer before clearing
+/// `ice_restart_in_flight` and superseding it with a fresh ICE restart offer (6s).
+pub const CALL_ICE_RESTART_TIMEOUT_MS: i32 = 6_000;
 /// Periodic stats and elapsed-seconds refresh interval while connected (1 second).
 pub const CALL_STATS_INTERVAL_MS: i32 = 1_000;
 /// Grace period in milliseconds while `Reconnecting` before failing a dropped connection (15s).
@@ -246,10 +257,44 @@ pub(crate) struct IncomingCallState {
     pub(crate) peer: AccountId,
     pub(crate) peer_label: String,
     pub(crate) offer: CallOffer,
+    /// Session `handshake_id` captured when `CallOffer` arrived so key derivation stays bound to
+    /// the offer's session even if the parent chat session rotates while ringing.
+    pub(crate) handshake_id: [u8; session::HANDSHAKE_ID_LENGTH],
     pub(crate) received_at_ms: u64,
     pub(crate) pending_ice: Vec<CallIceCandidate>,
     pub(crate) pending_ice_end_of_candidates: bool,
     pub(crate) ring_timeout: Option<Timeout>,
+}
+
+/// Snapshot of an atomically staged accepted incoming call handed to async media/SDP setup.
+pub(crate) struct StagedAcceptedCall {
+    pub(crate) seq: u64,
+    pub(crate) peer: AccountId,
+    pub(crate) call_id: [u8; CALL_ID_LENGTH],
+    pub(crate) offer: CallOffer,
+    pub(crate) handshake_id: [u8; session::HANDSHAKE_ID_LENGTH],
+    pub(crate) with_video: bool,
+}
+
+/// Result of attempting to atomically transition `incoming -> active` on accept tap.
+pub(crate) enum AcceptIncomingOutcome {
+    NoIncoming,
+    Busy(IncomingCallState),
+    Staged(StagedAcceptedCall),
+}
+
+/// Next action decided when an in-flight mid-call rekey attempt's 20s timer fires.
+pub(crate) enum RekeyRetryAction {
+    Ignore,
+    Retry {
+        peer: AccountId,
+        call_id: [u8; CALL_ID_LENGTH],
+        epoch: u32,
+        ek: Box<[u8; session::call::CALL_KEM_EK_LENGTH]>,
+        nonce: [u8; session::call::CALL_NONCE_LENGTH],
+        attempt: u8,
+    },
+    Exhausted,
 }
 
 impl IncomingCallState {
@@ -280,7 +325,9 @@ pub(crate) struct ActiveCallState {
     pub(crate) key_session: Option<CallKeySession>,
     pub(crate) control_open: bool,
     pub(crate) rekey_in_flight: bool,
+    pub(crate) rekey_attempts: u8,
     pub(crate) rekey_timeout: Option<Timeout>,
+    pub(crate) rekey_send_activate_timeout: Option<Timeout>,
     /// Gates outbound epoch-`N` DataChannel control frames while a peer-initiated rekey answer
     /// (`CallRekeyAnswer(N)`, encrypted under epoch `N-1`) is installing media keys and pending
     /// transmission so epoch-`N` frames can never overtake `CallRekeyAnswer(N)`.
@@ -328,11 +375,16 @@ pub(crate) struct ActiveCallState {
     pub(crate) ice_batcher: IceBatcher,
     pub(crate) ice_flush_timer: Option<Timeout>,
     pub(crate) ring_timeout: Option<Timeout>,
+    pub(crate) connect_timeout: Option<Timeout>,
     pub(crate) disconnect_timeout: Option<Timeout>,
     pub(crate) pending_remote_ice: Vec<CallIceCandidate>,
     pub(crate) pending_remote_ice_end_of_candidates: bool,
     pub(crate) ice_restart_in_flight: bool,
+    pub(crate) ice_restart_gen: u64,
+    pub(crate) ice_restart_timeout: Option<Timeout>,
     pub(crate) last_ice_restart_ms: u64,
+    pub(crate) video_toggle_in_flight: bool,
+    pub(crate) screen_share_toggle_in_flight: bool,
     pub(crate) offer_sent: bool,
 }
 
@@ -462,8 +514,9 @@ pub(crate) struct CallManagerInner {
     pub(crate) signal_queue: VecDeque<InboundCallItem>,
     pub(crate) draining_signals: bool,
     /// Bridges whose media/worker/UI are already stopped while briefly flushing a queued
-    /// `CallHangup` over `RTCDataChannel` before final `dispose()`.
-    pub(crate) draining_bridges: Vec<Rc<CallBridge>>,
+    /// `CallHangup` over `RTCDataChannel` before final `dispose()`, tagged by peer so
+    /// [`CallManager::teardown_peer`] never disposes an unrelated peer's draining bridge.
+    pub(crate) draining_bridges: Vec<(AccountId, Rc<CallBridge>)>,
 }
 
 impl CallManagerInner {
@@ -552,27 +605,175 @@ impl CallManager {
         self.inner.borrow_mut().draining_signals = false;
     }
 
-    /// Cancel an in-flight mid-call rekey if the active call still matches `(seq, target_epoch)`.
-    /// Resets `rekey_in_flight = false`, clears `rekey_timeout`, and calls `ks.cancel_rekey()` so
-    /// future periodic or manual rekeys can proceed cleanly. Returns `true` if cancelled.
-    pub(crate) fn cancel_in_flight_rekey(&self, seq: u64, target_epoch: u32) -> bool {
+    /// Atomically transition a staged `IncomingCallState` into `ActiveCallState` (`Connecting`)
+    /// inside a single borrow before any async `await` runs (shared by `accept_call` and glare
+    /// auto-accept).
+    pub(crate) fn stage_accepted_active_state(
+        state: &mut CallManagerInner,
+        mut incoming: IncomingCallState,
+        with_video: bool,
+        screen_share_supported: bool,
+        can_set_audio_output: bool,
+        make_connect_timeout: impl FnOnce(u64) -> Timeout,
+    ) -> StagedAcceptedCall {
+        incoming.ring_timeout = None;
+        let peer = incoming.peer;
+        let call_id = incoming.call_id;
+        let offer_video = incoming.offer.video;
+        // SDP answers cannot add a new `m=video` section to an audio-only offer; the callee can
+        // enable video right after connecting via `toggle_call_video()` (which renegotiates).
+        let with_video = with_video && offer_video;
+        let seq = state.alloc_seq();
+        let connect_timeout = make_connect_timeout(seq);
+        state.active = Some(ActiveCallState {
+            seq,
+            call_id,
+            call_id_hex: call_id_hex(&call_id),
+            peer,
+            peer_label: incoming.peer_label,
+            role: CallRole::Responder,
+            outgoing: false,
+            video: with_video || offer_video,
+            phase: CallPhase::Connecting,
+            bridge: None,
+            initiator: None,
+            key_session: None,
+            control_open: false,
+            rekey_in_flight: false,
+            rekey_attempts: 0,
+            rekey_timeout: None,
+            rekey_send_activate_timeout: None,
+            dc_send_gated: false,
+            pending_rekey_dc_frame: None,
+            pending_outbound_control: VecDeque::new(),
+            started_at_ms: None,
+            connected_monotonic_ms: None,
+            elapsed_secs: 0,
+            sas_digits: None,
+            epoch: 0,
+            audio_muted: false,
+            video_enabled: with_video,
+            screen_sharing: false,
+            remote_audio_muted: false,
+            remote_video_enabled: offer_video,
+            remote_screen_sharing: false,
+            local_speaking: false,
+            remote_speaking: false,
+            has_remote_video: false,
+            relay_used: false,
+            candidate_pair_type: String::new(),
+            rtt_ms: None,
+            e2ee_encrypted_frames: 0,
+            e2ee_decrypted_frames: 0,
+            e2ee_dropped_frames: 0,
+            minimized: false,
+            screen_share_supported,
+            local_video_mirrored: true,
+            camera_facing: "user".to_string(),
+            audio_playback_blocked: false,
+            can_set_audio_output,
+            devices: Vec::new(),
+            selected_audio_in: None,
+            selected_video_in: None,
+            selected_audio_out: None,
+            local_video_element_id: None,
+            remote_video_element_id: None,
+            remote_audio_element_id: None,
+            error: None,
+            ice_batcher: IceBatcher::default(),
+            ice_flush_timer: None,
+            ring_timeout: None,
+            connect_timeout: Some(connect_timeout),
+            disconnect_timeout: None,
+            pending_remote_ice: std::mem::take(&mut incoming.pending_ice),
+            pending_remote_ice_end_of_candidates: incoming.pending_ice_end_of_candidates,
+            ice_restart_in_flight: false,
+            ice_restart_gen: 0,
+            ice_restart_timeout: None,
+            last_ice_restart_ms: 0,
+            video_toggle_in_flight: false,
+            screen_share_toggle_in_flight: false,
+            offer_sent: false,
+        });
+        StagedAcceptedCall {
+            seq,
+            peer,
+            call_id,
+            offer: incoming.offer,
+            handshake_id: incoming.handshake_id,
+            with_video,
+        }
+    }
+
+    /// Atomically move `state.incoming` into `state.active` (`CallPhase::Connecting`) inside one
+    /// borrow BEFORE any async `await`, preventing a concurrent caller `Hangup` from missing both
+    /// slots and preventing a 2nd peer's `CallOffer` from ringing alongside the accepted call.
+    pub(crate) fn accept_incoming_atomically(
+        &self,
+        with_video: bool,
+        screen_share_supported: bool,
+        can_set_audio_output: bool,
+        make_connect_timeout: impl FnOnce(u64) -> Timeout,
+    ) -> AcceptIncomingOutcome {
         let mut state = self.inner.borrow_mut();
-        if let Some(active) = state.active.as_mut().filter(|a| a.seq == seq)
-            && active.rekey_in_flight
-            && active
-                .key_session
-                .as_ref()
-                .and_then(|ks| ks.pending_rekey_epoch())
-                == Some(target_epoch)
-        {
-            active.rekey_in_flight = false;
-            active.rekey_timeout = None;
-            if let Some(ks) = active.key_session.as_mut() {
-                ks.cancel_rekey();
+        let Some(incoming) = state.incoming.take() else {
+            return AcceptIncomingOutcome::NoIncoming;
+        };
+        if state.active.is_some() {
+            return AcceptIncomingOutcome::Busy(incoming);
+        }
+        AcceptIncomingOutcome::Staged(Self::stage_accepted_active_state(
+            &mut state,
+            incoming,
+            with_video,
+            screen_share_supported,
+            can_set_audio_output,
+            make_connect_timeout,
+        ))
+    }
+
+    /// Advance an in-flight mid-call rekey attempt when its 20s timeout fires WITHOUT calling
+    /// `ks.cancel_rekey()`: retains the ephemeral `KemSeed` so the exact same `CallRekeyOffer`
+    /// can be retransmitted up to [`CALL_REKEY_MAX_ATTEMPTS`] times and any late
+    /// `CallRekeyAnswer(N)` still finishes cleanly. Returns [`RekeyRetryAction::Exhausted`] once
+    /// all attempts have timed out so the caller fails closed.
+    pub(crate) fn advance_rekey_retry(
+        &self,
+        seq: u64,
+        target_epoch: u32,
+        make_next_timeout: impl FnOnce() -> Timeout,
+    ) -> RekeyRetryAction {
+        let mut state = self.inner.borrow_mut();
+        let Some(active) = state.active.as_mut().filter(|a| a.seq == seq) else {
+            return RekeyRetryAction::Ignore;
+        };
+        if !active.rekey_in_flight {
+            return RekeyRetryAction::Ignore;
+        }
+        let Some((pending_epoch, ek, nonce)) = active
+            .key_session
+            .as_ref()
+            .and_then(CallKeySession::pending_rekey_offer)
+        else {
+            return RekeyRetryAction::Ignore;
+        };
+        if pending_epoch != target_epoch {
+            return RekeyRetryAction::Ignore;
+        }
+        if active.rekey_attempts < CALL_REKEY_MAX_ATTEMPTS {
+            active.rekey_attempts = active.rekey_attempts.saturating_add(1);
+            active.rekey_timeout = Some(make_next_timeout());
+            RekeyRetryAction::Retry {
+                peer: active.peer,
+                call_id: active.call_id,
+                epoch: target_epoch,
+                ek: Box::new(ek),
+                nonce,
+                attempt: active.rekey_attempts,
             }
-            true
         } else {
-            false
+            active.rekey_timeout = None;
+            RekeyRetryAction::Exhausted
         }
     }
 
@@ -764,9 +965,12 @@ impl CallManager {
             }
             state.active.take().map(|mut active| {
                 active.ring_timeout = None;
+                active.connect_timeout = None;
                 active.ice_flush_timer = None;
                 active.disconnect_timeout = None;
                 active.rekey_timeout = None;
+                active.rekey_send_activate_timeout = None;
+                active.ice_restart_timeout = None;
                 active.dc_send_gated = false;
                 active.pending_rekey_dc_frame = None;
                 active.pending_outbound_control.clear();
@@ -774,7 +978,9 @@ impl CallManager {
                 let duration_secs = was_connected.then(|| active.current_elapsed_secs());
                 let bridge = active.bridge.take();
                 if defer_bridge_dispose && let Some(ref draining) = bridge {
-                    state.draining_bridges.push(Rc::clone(draining));
+                    state
+                        .draining_bridges
+                        .push((active.peer, Rc::clone(draining)));
                 }
                 TornDownCall {
                     peer: active.peer,
@@ -808,7 +1014,7 @@ impl CallManager {
             let mut state = self.inner.borrow_mut();
             state
                 .draining_bridges
-                .retain(|existing| !Rc::ptr_eq(existing, bridge));
+                .retain(|(_, existing)| !Rc::ptr_eq(existing, bridge));
         }
         bridge.dispose();
     }
@@ -819,12 +1025,13 @@ impl CallManager {
             let mut state = self.inner.borrow_mut();
             std::mem::take(&mut state.draining_bridges)
         };
-        for bridge in draining {
+        for (_, bridge) in draining {
             bridge.dispose();
         }
     }
 
-    /// Synchronously tear down any active or ringing call with a deleted `peer` (no call log).
+    /// Synchronously tear down any active or ringing call with a deleted `peer` (no call log),
+    /// disposing only `peer`'s draining bridges without cutting short unrelated peers' flushes.
     pub(crate) fn teardown_peer(&self, peer: &AccountId, ui: &Ui) {
         let (mut active_to_drop, incoming_dropped, draining) = {
             let mut state = self.inner.borrow_mut();
@@ -839,8 +1046,16 @@ impl CallManager {
             } else {
                 None
             };
-            let draining = std::mem::take(&mut state.draining_bridges);
-            (active, incoming.is_some(), draining)
+            let mut peer_draining = Vec::new();
+            let mut i = 0;
+            while i < state.draining_bridges.len() {
+                if state.draining_bridges[i].0 == *peer {
+                    peer_draining.push(state.draining_bridges.swap_remove(i).1);
+                } else {
+                    i += 1;
+                }
+            }
+            (active, incoming.is_some(), peer_draining)
         };
         for bridge in draining {
             bridge.dispose();
@@ -874,7 +1089,7 @@ impl CallManager {
                 std::mem::take(&mut state.draining_bridges),
             )
         };
-        for bridge in draining {
+        for (_, bridge) in draining {
             bridge.dispose();
         }
         if let Some(ref mut active) = active {
@@ -1173,11 +1388,12 @@ mod tests {
         ));
         mgr.finish_draining_signals();
 
-        // Simulate a lost RekeyOffer for epoch 2: `cancel_in_flight_rekey` resets `rekey_in_flight`
-        // and calls `ks.cancel_rekey()` so a subsequent rekey attempt succeeds cleanly.
-        let (epoch2, _, _) = alice_ks.start_rekey().unwrap();
+        // Simulate a lost RekeyAnswer for epoch 2: `advance_rekey_retry` retains the pending KEM
+        // seed across up to CALL_REKEY_MAX_ATTEMPTS attempts so the exact same offer can be
+        // retransmitted and a late RekeyAnswer still finishes cleanly before exhaustion fails closed.
+        let (epoch2, ek2, nonce2) = alice_ks.start_rekey().unwrap();
         assert_eq!(epoch2, 2);
-        assert_eq!(alice_ks.pending_rekey_epoch(), Some(2));
+        assert_eq!(alice_ks.pending_rekey_offer(), Some((epoch2, ek2, nonce2)));
         mgr.inner.borrow_mut().active = Some(ActiveCallState {
             seq,
             call_id,
@@ -1193,7 +1409,9 @@ mod tests {
             key_session: Some(alice_ks),
             control_open: true,
             rekey_in_flight: true,
+            rekey_attempts: 1,
             rekey_timeout: Some(Timeout::new(CALL_REKEY_TIMEOUT_MS, || {})),
+            rekey_send_activate_timeout: None,
             dc_send_gated: false,
             pending_rekey_dc_frame: None,
             pending_outbound_control: VecDeque::new(),
@@ -1234,32 +1452,164 @@ mod tests {
             ice_batcher: IceBatcher::default(),
             ice_flush_timer: None,
             ring_timeout: None,
+            connect_timeout: None,
             disconnect_timeout: None,
             pending_remote_ice: Vec::new(),
             pending_remote_ice_end_of_candidates: false,
             ice_restart_in_flight: false,
+            ice_restart_gen: 0,
+            ice_restart_timeout: None,
             last_ice_restart_ms: 0,
+            video_toggle_in_flight: false,
+            screen_share_toggle_in_flight: false,
             offer_sent: true,
         });
 
-        // Wrong seq or epoch must not cancel the active rekey.
-        assert!(!mgr.cancel_in_flight_rekey(seq + 1, epoch2));
-        assert!(!mgr.cancel_in_flight_rekey(seq, epoch2 + 1));
-        assert!(mgr.inner.borrow().active.as_ref().unwrap().rekey_in_flight);
+        // Wrong seq or epoch must be ignored without mutating rekey state.
+        assert!(matches!(
+            mgr.advance_rekey_retry(seq + 1, epoch2, || Timeout::new(1, || {})),
+            RekeyRetryAction::Ignore
+        ));
+        assert!(matches!(
+            mgr.advance_rekey_retry(seq, epoch2 + 1, || Timeout::new(1, || {})),
+            RekeyRetryAction::Ignore
+        ));
 
-        // Matching (seq, epoch) resets state and clears `pending_rekey_epoch`.
-        assert!(mgr.cancel_in_flight_rekey(seq, epoch2));
-        {
-            let mut state = mgr.inner.borrow_mut();
-            let active = state.active.as_mut().unwrap();
-            assert!(!active.rekey_in_flight);
-            assert!(active.rekey_timeout.is_none());
-            let ks = active.key_session.as_mut().unwrap();
-            assert_eq!(ks.pending_rekey_epoch(), None);
-            // A fresh rekey attempt succeeds cleanly after timeout recovery.
-            let (retry_epoch, _, _) = ks.start_rekey().unwrap();
-            assert_eq!(retry_epoch, 2);
+        // Attempt 1 -> 2 and 2 -> 3 emit the EXACT same offer without dropping the pending seed.
+        match mgr.advance_rekey_retry(seq, epoch2, || Timeout::new(CALL_REKEY_TIMEOUT_MS, || {})) {
+            RekeyRetryAction::Retry {
+                epoch,
+                ek,
+                nonce,
+                attempt,
+                ..
+            } => {
+                assert_eq!((epoch, attempt), (epoch2, 2));
+                assert_eq!(*ek, ek2);
+                assert_eq!(nonce, nonce2);
+            }
+            _ => panic!("expected retry attempt 2"),
         }
+        match mgr.advance_rekey_retry(seq, epoch2, || Timeout::new(CALL_REKEY_TIMEOUT_MS, || {})) {
+            RekeyRetryAction::Retry {
+                epoch,
+                ek,
+                nonce,
+                attempt,
+                ..
+            } => {
+                assert_eq!((epoch, attempt), (epoch2, 3));
+                assert_eq!(*ek, ek2);
+                assert_eq!(nonce, nonce2);
+            }
+            _ => panic!("expected retry attempt 3"),
+        }
+        // Pending seed is STILL retained after retry 3 so a late RekeyAnswer can still finish!
+        assert_eq!(
+            mgr.inner
+                .borrow()
+                .active
+                .as_ref()
+                .unwrap()
+                .key_session
+                .as_ref()
+                .unwrap()
+                .pending_rekey_offer(),
+            Some((epoch2, ek2, nonce2))
+        );
+        // Once attempt 3 times out, `advance_rekey_retry` reports `Exhausted` so the caller fails closed.
+        assert!(matches!(
+            mgr.advance_rekey_retry(seq, epoch2, || Timeout::new(1, || {})),
+            RekeyRetryAction::Exhausted
+        ));
+    }
+
+    #[test]
+    fn teardown_peer_only_disposes_matching_peers_draining_bridges() {
+        let mgr = CallManager::default();
+        let ui = Ui::new();
+        let alice = AccountId::from_bytes([0xA1; 32]);
+        let bob = AccountId::from_bytes([0xB2; 32]);
+        let (alice_bridge, alice_mock) = CallBridge::new_test_mock();
+        let (bob_bridge, bob_mock) = CallBridge::new_test_mock();
+        {
+            let mut st = mgr.inner.borrow_mut();
+            st.draining_bridges.push((alice, Rc::clone(&alice_bridge)));
+            st.draining_bridges.push((bob, Rc::clone(&bob_bridge)));
+        }
+
+        mgr.teardown_peer(&alice, &ui);
+        assert!(
+            alice_mock.disposed.get(),
+            "deleted peer's draining bridge must be disposed immediately"
+        );
+        assert!(
+            !bob_mock.disposed.get(),
+            "unrelated peer's draining bridge must stay alive for its hangup flush"
+        );
+        assert_eq!(mgr.inner.borrow().draining_bridges.len(), 1);
+        assert_eq!(mgr.inner.borrow().draining_bridges[0].0, bob);
+
+        mgr.finish_draining_bridge(&bob_bridge);
+        assert!(bob_mock.disposed.get());
+        assert!(mgr.inner.borrow().draining_bridges.is_empty());
+    }
+
+    #[test]
+    fn accept_incoming_atomically_moves_incoming_to_connecting_active_in_one_borrow() {
+        let mgr = CallManager::default();
+        let peer = AccountId::from_bytes([0x77; 32]);
+        let call_id = [0x88; CALL_ID_LENGTH];
+        let offer_handshake_id = [0x5A; session::HANDSHAKE_ID_LENGTH];
+        let cand = CallIceCandidate {
+            candidate: "candidate:1 1 UDP 2122252543 127.0.0.1 55555 typ host".into(),
+            sdp_mid: "0".into(),
+            sdp_mline_index: Some(0),
+        };
+        {
+            let mut st = mgr.inner.borrow_mut();
+            let seq = st.alloc_seq();
+            st.incoming = Some(IncomingCallState {
+                seq,
+                call_id,
+                call_id_hex: call_id_hex(&call_id),
+                peer,
+                peer_label: "Peer".into(),
+                offer: CallOffer {
+                    video: true,
+                    sdp: "v=0\r\n".into(),
+                    kem_encapsulation_key: vec![0xAB; 1568],
+                    nonce: vec![0xCD; 32],
+                },
+                handshake_id: offer_handshake_id,
+                received_at_ms: 1_700_000_000_000,
+                pending_ice: vec![cand.clone()],
+                pending_ice_end_of_candidates: true,
+                ring_timeout: Some(Timeout::new(CALL_RING_TIMEOUT_MS, || {})),
+            });
+        }
+
+        let AcceptIncomingOutcome::Staged(staged) =
+            mgr.accept_incoming_atomically(true, true, true, |_| {
+                Timeout::new(CALL_CONNECT_TIMEOUT_MS, || {})
+            })
+        else {
+            panic!("expected staged accepted call");
+        };
+        assert_eq!(staged.peer, peer);
+        assert_eq!(staged.call_id, call_id);
+        assert_eq!(staged.handshake_id, offer_handshake_id);
+        assert!(staged.with_video);
+
+        let st = mgr.inner.borrow();
+        assert!(st.incoming.is_none());
+        let active = st.active.as_ref().expect("active call staged atomically");
+        assert_eq!(active.seq, staged.seq);
+        assert_eq!(active.phase, CallPhase::Connecting);
+        assert_eq!(active.role, CallRole::Responder);
+        assert!(active.connect_timeout.is_some());
+        assert_eq!(active.pending_remote_ice, vec![cand]);
+        assert!(active.pending_remote_ice_end_of_candidates);
     }
 
     #[test]

@@ -71,6 +71,7 @@ const CALL_INIT_LABEL: &[u8] = b"init\0";
 const CALL_REKEY_LABEL: &[u8] = b"rekey\0";
 const CALL_CONTROL_AAD_DOMAIN: &[u8] = b"ratchetx2.call.v1/ctrl\0";
 const CALL_KEM_TRANSCRIPT_DOMAIN: &[u8] = b"ratchetx2.call.v1/kem\0";
+const CALL_REKEY_OFFER_DIGEST_DOMAIN: &[u8] = b"ratchetx2.call.v1/rekey-offer\0";
 
 const DIR_INIT_TO_RESP: u8 = 0x01;
 const DIR_RESP_TO_INIT: u8 = 0x02;
@@ -118,6 +119,18 @@ fn kem_transcript_hash(ek: &[u8; CALL_KEM_EK_LENGTH], ct: &[u8; CALL_KEM_CT_LENG
         .chain_update(CALL_KEM_TRANSCRIPT_DOMAIN)
         .chain_update(ek)
         .chain_update(ct)
+        .finalize()
+        .into()
+}
+
+fn rekey_offer_digest(
+    ek: &[u8; CALL_KEM_EK_LENGTH],
+    offer_nonce: &[u8; CALL_NONCE_LENGTH],
+) -> [u8; 64] {
+    Sha512::new()
+        .chain_update(CALL_REKEY_OFFER_DIGEST_DOMAIN)
+        .chain_update(ek)
+        .chain_update(offer_nonce)
         .finalize()
         .into()
 }
@@ -400,6 +413,15 @@ impl Drop for PendingRekey {
 
 impl ZeroizeOnDrop for PendingRekey {}
 
+#[derive(Zeroize, ZeroizeOnDrop)]
+struct CachedRekeyReply {
+    epoch: u32,
+    offer_digest: [u8; 64],
+    ct: [u8; CALL_KEM_CT_LENGTH],
+    answer_nonce: [u8; CALL_NONCE_LENGTH],
+    media_keys: MediaEpochKeys,
+}
+
 /// Active ephemeral pure-PQC call key session for one 1:1 WebRTC call.
 ///
 /// Holds the current epoch's directional media keys, directional `AES-256-GCM` control
@@ -419,6 +441,7 @@ pub struct CallKeySession {
     chain_secret: Zeroizing<[u8; CALL_KEY_LENGTH]>,
     sas: [u8; CALL_SAS_LENGTH],
     pending_rekey: Option<PendingRekey>,
+    last_rekey_reply: Option<CachedRekeyReply>,
 }
 
 impl Drop for CallKeySession {
@@ -433,6 +456,7 @@ impl Drop for CallKeySession {
         self.chain_secret.zeroize();
         self.sas.zeroize();
         self.pending_rekey = None;
+        self.last_rekey_reply = None;
     }
 }
 
@@ -456,6 +480,13 @@ struct DerivedEpoch {
     send_ctrl: ControlSendEpoch,
     recv_ctrl: ControlRecvEpoch,
     chain_secret: Zeroizing<[u8; CALL_KEY_LENGTH]>,
+}
+
+struct PreparedRekeyResponse {
+    ct: [u8; CALL_KEM_CT_LENGTH],
+    answer_nonce: [u8; CALL_NONCE_LENGTH],
+    offer_digest: [u8; 64],
+    derived: DerivedEpoch,
 }
 
 fn split_epoch_material(role: CallRole, epoch: u32, okm: &[u8]) -> DerivedEpoch {
@@ -566,6 +597,7 @@ fn derive_initial_session(
         chain_secret: derived.chain_secret,
         sas,
         pending_rekey: None,
+        last_rekey_reply: None,
     }
 }
 
@@ -693,7 +725,25 @@ impl CallKeySession {
         self.pending_rekey.as_ref().map(|p| p.epoch)
     }
 
+    /// Pending local rekey offer `(epoch, kem_encapsulation_key, offer_nonce)` initiated via
+    /// [`start_rekey`](Self::start_rekey), if any.
+    ///
+    /// Allows callers to retransmit the exact same `CallRekeyOffer` on timeout or transient send
+    /// failure without discarding the ephemeral `ML-KEM-1024` decapsulation seed.
+    #[must_use]
+    pub fn pending_rekey_offer(
+        &self,
+    ) -> Option<(u32, [u8; CALL_KEM_EK_LENGTH], [u8; CALL_NONCE_LENGTH])> {
+        self.pending_rekey
+            .as_ref()
+            .map(|p| (p.epoch, *p.ek.as_bytes(), *p.nonce))
+    }
+
     /// Abort any in-flight local rekey and immediately zeroize its ephemeral `KemSeed`.
+    ///
+    /// Intended for glare deferral before sending or call teardown; callers should retain the
+    /// pending rekey across retransmit timeouts and use [`pending_rekey_offer`](Self::pending_rekey_offer)
+    /// to retry idempotently.
     pub fn cancel_rekey(&mut self) {
         self.pending_rekey = None;
     }
@@ -812,6 +862,12 @@ impl CallKeySession {
     /// installing the next epoch's keys immediately (retaining the previous receive epoch for
     /// in-flight control frames and clearing any superseded pending local rekey).
     ///
+    /// If `epoch == self.epoch()` and `(encapsulation_key, offer_nonce)` matches the cached offer
+    /// digest of the last rekey this peer answered, idempotently replays the cached
+    /// `(kem_ciphertext, answer_nonce, media_keys)` without mutating keys or failing with
+    /// [`ErrorKind::StaleVersion`]. Mismatched digests or older epochs (`epoch < self.epoch()`)
+    /// are still rejected with [`ErrorKind::StaleVersion`].
+    ///
     /// Returns `(kem_ciphertext, answer_nonce, next_media_keys)`.
     ///
     /// If the `CallRekeyAnswer` itself must be sent encrypted over the in-call control
@@ -827,15 +883,35 @@ impl CallKeySession {
         [u8; CALL_NONCE_LENGTH],
         MediaEpochKeys,
     )> {
-        let (ct, answer_nonce, derived) =
-            self.prepare_respond_rekey(epoch, encapsulation_key, offer_nonce)?;
+        if epoch > 0 && epoch == self.epoch {
+            return self.match_cached_rekey_reply(epoch, encapsulation_key, offer_nonce);
+        }
+        let PreparedRekeyResponse {
+            ct,
+            answer_nonce,
+            offer_digest,
+            derived,
+        } = self.prepare_respond_rekey(epoch, encapsulation_key, offer_nonce)?;
         self.commit_epoch(epoch, derived);
-        Ok((ct, answer_nonce, self.media.clone()))
+        let media = self.media.clone();
+        self.last_rekey_reply = Some(CachedRekeyReply {
+            epoch,
+            offer_digest,
+            ct,
+            answer_nonce,
+            media_keys: media.clone(),
+        });
+        Ok((ct, answer_nonce, media))
     }
 
     /// Respond to a peer's `CallRekeyOffer` for `epoch == self.epoch() + 1` AND encrypt the
     /// `CallRekeyAnswer` control payload under the **previous** epoch's send key right before
     /// zeroizing that key and committing `epoch`.
+    ///
+    /// If `epoch == self.epoch()` and `(encapsulation_key, offer_nonce)` matches the cached offer
+    /// digest of the last rekey this peer answered, idempotently replays the cached ciphertext and
+    /// answer nonce and freshly seals `build_reply` under the current control key. Mismatched
+    /// digests or older epochs are rejected with [`ErrorKind::StaleVersion`].
     ///
     /// This allows in-band rekey completion over an ordered `RTCDataChannel` without retaining
     /// retired send keys after the rekey commits. Returns `(encrypted_control_frame, next_media_keys)`.
@@ -846,13 +922,32 @@ impl CallKeySession {
         offer_nonce: &[u8],
         build_reply: impl FnOnce(&[u8; CALL_KEM_CT_LENGTH], &[u8; CALL_NONCE_LENGTH]) -> Vec<u8>,
     ) -> Result<(Vec<u8>, MediaEpochKeys)> {
-        let (ct, answer_nonce, derived) =
-            self.prepare_respond_rekey(epoch, encapsulation_key, offer_nonce)?;
+        if epoch > 0 && epoch == self.epoch {
+            let (ct, answer_nonce, media) =
+                self.match_cached_rekey_reply(epoch, encapsulation_key, offer_nonce)?;
+            let reply_plaintext = Zeroizing::new(build_reply(&ct, &answer_nonce));
+            let frame = self.encrypt_control(&reply_plaintext)?;
+            return Ok((frame, media));
+        }
+        let PreparedRekeyResponse {
+            ct,
+            answer_nonce,
+            offer_digest,
+            derived,
+        } = self.prepare_respond_rekey(epoch, encapsulation_key, offer_nonce)?;
         let reply_plaintext = Zeroizing::new(build_reply(&ct, &answer_nonce));
         // Encrypt the answer under the outgoing epoch BEFORE committing the new epoch.
         let frame = self.encrypt_control(&reply_plaintext)?;
         self.commit_epoch(epoch, derived);
-        Ok((frame, self.media.clone()))
+        let media = self.media.clone();
+        self.last_rekey_reply = Some(CachedRekeyReply {
+            epoch,
+            offer_digest,
+            ct,
+            answer_nonce,
+            media_keys: media.clone(),
+        });
+        Ok((frame, media))
     }
 
     /// Complete an in-flight mid-call rekey initiated with [`start_rekey`](Self::start_rekey)
@@ -904,7 +999,7 @@ impl CallKeySession {
         Ok(())
     }
 
-    fn prepare_respond_rekey(
+    fn match_cached_rekey_reply(
         &self,
         epoch: u32,
         encapsulation_key: &[u8],
@@ -912,11 +1007,33 @@ impl CallKeySession {
     ) -> Result<(
         [u8; CALL_KEM_CT_LENGTH],
         [u8; CALL_NONCE_LENGTH],
-        DerivedEpoch,
+        MediaEpochKeys,
     )> {
+        let offer_nonce = fixed_nonce(offer_nonce)?;
+        let ek_bytes: &[u8; CALL_KEM_EK_LENGTH] = encapsulation_key
+            .try_into()
+            .map_err(|_| ErrorKind::InvalidKeys)?;
+        let digest = rekey_offer_digest(ek_bytes, &offer_nonce);
+        match self.last_rekey_reply.as_ref() {
+            Some(cached)
+                if cached.epoch == epoch && bool::from(cached.offer_digest.ct_eq(&digest)) =>
+            {
+                Ok((cached.ct, cached.answer_nonce, cached.media_keys.clone()))
+            }
+            _ => Err(ErrorKind::StaleVersion.into()),
+        }
+    }
+
+    fn prepare_respond_rekey(
+        &self,
+        epoch: u32,
+        encapsulation_key: &[u8],
+        offer_nonce: &[u8],
+    ) -> Result<PreparedRekeyResponse> {
         self.check_next_epoch(epoch)?;
         let offer_nonce = fixed_nonce(offer_nonce)?;
         let ek = KemEncapsulationKey::from_bytes(encapsulation_key)?;
+        let offer_digest = rekey_offer_digest(ek.as_bytes(), &offer_nonce);
         let (ct_vec, ss) = ek.encapsulate()?;
         let mut ct = [0u8; CALL_KEM_CT_LENGTH];
         ct.copy_from_slice(&ct_vec);
@@ -932,7 +1049,12 @@ impl CallKeySession {
             &answer_nonce,
             &kem_transcript,
         );
-        Ok((ct, answer_nonce, derived))
+        Ok(PreparedRekeyResponse {
+            ct,
+            answer_nonce,
+            offer_digest,
+            derived,
+        })
     }
 
     fn commit_epoch(&mut self, epoch: u32, derived: DerivedEpoch) {
@@ -947,6 +1069,7 @@ impl CallKeySession {
         self.chain_secret = derived.chain_secret;
         self.epoch = epoch;
         self.pending_rekey = None;
+        self.last_rekey_reply = None;
     }
 }
 
@@ -954,6 +1077,8 @@ const _: () = {
     const fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
     assert_zeroize_on_drop::<MediaEpochKeys>();
     assert_zeroize_on_drop::<CallInitiator>();
+    assert_zeroize_on_drop::<PendingRekey>();
+    assert_zeroize_on_drop::<CachedRekeyReply>();
     assert_zeroize_on_drop::<CallKeySession>();
 };
 
@@ -1271,14 +1396,110 @@ mod tests {
         // Rekey glare: starting local rekey then deferring to peer clears pending_rekey cleanly.
         let (e1_a, ek_a, n_a) = alice.start_rekey().unwrap();
         let (_e1_b, _ek_b, _n_b) = bob.start_rekey().unwrap();
-        let (ct, rn, _) = bob.respond_rekey(e1_a, &ek_a, &n_a).unwrap();
+        let (ct, rn, bob_e1_media) = bob.respond_rekey(e1_a, &ek_a, &n_a).unwrap();
         assert_eq!(bob.pending_rekey_epoch(), None);
         assert_eq!(bob.epoch(), 1);
         alice.finish_rekey(e1_a, &ct, &rn).unwrap();
         assert_eq!(alice.epoch(), 1);
-        // Replaying epoch 1 now returns StaleVersion.
+        // Replaying the EXACT same epoch 1 offer idempotently replays the cached answer on Bob.
+        let (ct_replay, rn_replay, bob_e1_replay) = bob.respond_rekey(1, &ek_a, &n_a).unwrap();
+        assert_eq!(ct_replay, ct);
+        assert_eq!(rn_replay, rn);
+        assert_eq!(bob_e1_replay, bob_e1_media);
+        // Mismatched offer digest at epoch 1 is rejected with StaleVersion.
+        let mut wrong_nonce = n_a;
+        wrong_nonce[0] ^= 0x01;
         assert_eq!(
-            bob.respond_rekey(1, &ek_a, &n_a).unwrap_err().kind(),
+            bob.respond_rekey(1, &ek_a, &wrong_nonce)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::StaleVersion
+        );
+        // Initiator (Alice) did not answer epoch 1 so replaying epoch 1 to Alice returns StaleVersion.
+        assert_eq!(
+            alice.respond_rekey(1, &ek_a, &n_a).unwrap_err().kind(),
+            ErrorKind::StaleVersion
+        );
+    }
+
+    #[test]
+    fn idempotent_rekey_offer_retry_late_answer_and_cached_reply_eviction() {
+        let (mut alice, mut bob) = establish_pair(test_context(0x60));
+
+        // Initiator starts epoch 1 and retains the exact pending offer for idempotent retries.
+        assert!(alice.pending_rekey_offer().is_none());
+        let (e1, ek1, n1) = alice.start_rekey().unwrap();
+        assert_eq!(alice.pending_rekey_offer(), Some((e1, ek1, n1)));
+
+        // Bob answers epoch 1, but simulate the first RekeyAnswer being lost in transit.
+        let (ct1, rn1, bob_media1) = bob.respond_rekey(e1, &ek1, &n1).unwrap();
+        assert_eq!(bob.epoch(), 1);
+        assert_eq!(alice.epoch(), 0);
+
+        // Initiator retries using `pending_rekey_offer()` without cancelling or regenerating seed.
+        let (retry_epoch, retry_ek, retry_nonce) = alice
+            .pending_rekey_offer()
+            .expect("pending offer retained for retry");
+        assert_eq!((retry_epoch, retry_ek, retry_nonce), (e1, ek1, n1));
+
+        // Bob idempotently replays the cached reply for both `respond_rekey` and
+        // `respond_rekey_with_control_reply` (freshly sealing under current control epoch).
+        let (ct1_dup, rn1_dup, bob_media1_dup) = bob
+            .respond_rekey(retry_epoch, &retry_ek, &retry_nonce)
+            .unwrap();
+        assert_eq!(ct1_dup, ct1);
+        assert_eq!(rn1_dup, rn1);
+        assert_eq!(bob_media1_dup, bob_media1);
+
+        let (replayed_ctrl_frame, bob_media1_ctrl) = bob
+            .respond_rekey_with_control_reply(
+                retry_epoch,
+                &retry_ek,
+                &retry_nonce,
+                |ct, ans_nonce| {
+                    let mut raw = Vec::with_capacity(ct.len() + ans_nonce.len());
+                    raw.extend_from_slice(ct);
+                    raw.extend_from_slice(ans_nonce);
+                    raw
+                },
+            )
+            .unwrap();
+        assert_eq!(bob_media1_ctrl, bob_media1);
+        assert_eq!(&replayed_ctrl_frame[1..5], &1u32.to_be_bytes());
+
+        // Mismatched EK or nonce at epoch 1 is rejected with StaleVersion on both paths.
+        let mut altered_ek = retry_ek;
+        altered_ek[0] ^= 0x01;
+        assert_eq!(
+            bob.respond_rekey(1, &altered_ek, &retry_nonce)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::StaleVersion
+        );
+        assert_eq!(
+            bob.respond_rekey_with_control_reply(1, &altered_ek, &retry_nonce, |_, _| Vec::new())
+                .unwrap_err()
+                .kind(),
+            ErrorKind::StaleVersion
+        );
+
+        // Late RekeyAnswer arrives on Alice -> finishes cleanly and matches Bob's epoch-1 keys!
+        let alice_media1 = alice.finish_rekey(e1, &ct1_dup, &rn1_dup).unwrap();
+        assert_eq!(alice.epoch(), 1);
+        assert!(alice.pending_rekey_offer().is_none());
+        assert_eq!(alice_media1.send_key, bob_media1.recv_key);
+        assert_eq!(alice_media1.recv_key, bob_media1.send_key);
+        // The freshly sealed epoch-1 control frame from the replay decrypts cleanly on Alice too.
+        let ctrl_plain = alice.decrypt_control(&replayed_ctrl_frame).unwrap();
+        assert_eq!(&ctrl_plain[..CALL_KEM_CT_LENGTH], &ct1);
+        assert_eq!(&ctrl_plain[CALL_KEM_CT_LENGTH..], &rn1);
+
+        // Advancing to epoch 2 evicts Bob's cached epoch-1 reply so epoch 1 now returns StaleVersion.
+        let (e2, ek2, n2) = alice.start_rekey().unwrap();
+        let (ct2, rn2, _) = bob.respond_rekey(e2, &ek2, &n2).unwrap();
+        alice.finish_rekey(e2, &ct2, &rn2).unwrap();
+        assert_eq!(
+            bob.respond_rekey(1, &ek1, &n1).unwrap_err().kind(),
             ErrorKind::StaleVersion
         );
     }

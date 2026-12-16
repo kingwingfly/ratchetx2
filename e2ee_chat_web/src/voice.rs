@@ -118,6 +118,11 @@ thread_local! {
     static NEXT_RECORDING_GEN: Cell<u64> = const { Cell::new(0) };
 }
 
+#[cfg(any(target_arch = "wasm32", test))]
+const fn should_clear_closures_for_gen(current_gen: u64, captured_gen: u64) -> bool {
+    current_gen == captured_gen
+}
+
 #[cfg(target_arch = "wasm32")]
 fn clear_closures_deferred() {
     let old = ACTIVE_CLOSURES.with(|slot| slot.borrow_mut().take());
@@ -189,7 +194,7 @@ pub async fn start_recording(
             on_max_reached();
         });
         let on_err_cb = Closure::<dyn FnMut(String)>::new(move |msg: String| {
-            if NEXT_RECORDING_GEN.with(|slot| slot.get() == rec_gen) {
+            if NEXT_RECORDING_GEN.with(|slot| should_clear_closures_for_gen(slot.get(), rec_gen)) {
                 clear_closures_deferred();
             }
             on_error(msg);
@@ -211,7 +216,9 @@ pub async fn start_recording(
         match JsFuture::from(promise).await {
             Ok(_) => Ok(()),
             Err(err) => {
-                if NEXT_RECORDING_GEN.with(|slot| slot.get() == rec_gen) {
+                if NEXT_RECORDING_GEN
+                    .with(|slot| should_clear_closures_for_gen(slot.get(), rec_gen))
+                {
                     cancel_active();
                 }
                 Err(js_error(err))
@@ -231,8 +238,11 @@ pub async fn start_recording(
 pub async fn stop_and_collect() -> Result<RecordedVoice, String> {
     #[cfg(target_arch = "wasm32")]
     {
+        let rec_gen = NEXT_RECORDING_GEN.with(Cell::get);
         let res = JsFuture::from(js_voice_stop()).await;
-        clear_closures_deferred();
+        if NEXT_RECORDING_GEN.with(|slot| should_clear_closures_for_gen(slot.get(), rec_gen)) {
+            clear_closures_deferred();
+        }
         let value = res.map_err(js_error)?;
 
         let file_val = Reflect::get(&value, &JsValue::from_str("file")).map_err(js_error)?;
@@ -366,5 +376,12 @@ mod tests {
             normalize_voice_mime(None, "audio/mp4"),
             ("audio/mp4".to_string(), "m4a".to_string())
         );
+    }
+
+    #[test]
+    fn stop_and_collect_generation_guard_only_clears_matching_recording() {
+        assert!(should_clear_closures_for_gen(1, 1));
+        assert!(!should_clear_closures_for_gen(2, 1));
+        assert!(!should_clear_closures_for_gen(0, 1));
     }
 }
