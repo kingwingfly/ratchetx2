@@ -9,7 +9,7 @@ use session::call::{CallInitiator, CallKeySession, CallRole};
 
 use crate::{
     call::bridge::{
-        CallBridge, CallStats, MediaDeviceInfo, RemoteMediaState, SpeakingLevels,
+        CallBridge, CallStats, CameraInfo, MediaDeviceInfo, RemoteMediaState, SpeakingLevels,
         stop_all_ringtones,
     },
     content::{
@@ -248,6 +248,7 @@ pub(crate) struct IncomingCallState {
     pub(crate) offer: CallOffer,
     pub(crate) received_at_ms: u64,
     pub(crate) pending_ice: Vec<CallIceCandidate>,
+    pub(crate) pending_ice_end_of_candidates: bool,
     pub(crate) ring_timeout: Option<Timeout>,
 }
 
@@ -312,6 +313,10 @@ pub(crate) struct ActiveCallState {
     pub(crate) e2ee_dropped_frames: u64,
     pub(crate) minimized: bool,
     pub(crate) screen_share_supported: bool,
+    pub(crate) local_video_mirrored: bool,
+    pub(crate) camera_facing: String,
+    pub(crate) audio_playback_blocked: bool,
+    pub(crate) can_set_audio_output: bool,
     pub(crate) devices: Vec<MediaDeviceInfo>,
     pub(crate) selected_audio_in: Option<String>,
     pub(crate) selected_video_in: Option<String>,
@@ -325,6 +330,9 @@ pub(crate) struct ActiveCallState {
     pub(crate) ring_timeout: Option<Timeout>,
     pub(crate) disconnect_timeout: Option<Timeout>,
     pub(crate) pending_remote_ice: Vec<CallIceCandidate>,
+    pub(crate) pending_remote_ice_end_of_candidates: bool,
+    pub(crate) ice_restart_in_flight: bool,
+    pub(crate) last_ice_restart_ms: u64,
     pub(crate) offer_sent: bool,
 }
 
@@ -357,6 +365,10 @@ impl ActiveCallState {
             e2ee_dropped_frames: self.e2ee_dropped_frames,
             minimized: self.minimized,
             screen_share_supported: self.screen_share_supported,
+            local_video_mirrored: self.local_video_mirrored,
+            camera_facing: self.camera_facing.clone(),
+            audio_playback_blocked: self.audio_playback_blocked,
+            can_set_audio_output: self.can_set_audio_output,
             devices: self.devices.clone(),
             selected_audio_in: self.selected_audio_in.clone(),
             selected_video_in: self.selected_video_in.clone(),
@@ -651,6 +663,76 @@ impl CallManager {
             Some(active.to_ui())
         };
         let _ = ui.call.try_set(snap);
+    }
+
+    /// Update active camera metadata (`camera_facing`, `local_video_mirrored`, and
+    /// `selected_video_in`) and publish the updated `ActiveCallUi`.
+    pub(crate) fn apply_camera_info(
+        &self,
+        seq: u64,
+        info: &CameraInfo,
+        fallback_device_id: Option<String>,
+        ui: &Ui,
+    ) {
+        let snap = {
+            let mut state = self.inner.borrow_mut();
+            let Some(active) = state.active.as_mut() else {
+                return;
+            };
+            if active.seq != seq {
+                return;
+            }
+            active.camera_facing = info.facing_mode.clone();
+            active.local_video_mirrored = info.mirrored;
+            if let Some(dev_id) = info.device_id.clone().or(fallback_device_id) {
+                active.selected_video_in = Some(dev_id);
+            }
+            Some(active.to_ui())
+        };
+        let _ = ui.call.try_set(snap);
+    }
+
+    /// Update `audio_playback_blocked` (Safari/iOS autoplay restriction) and publish `Ui` only on
+    /// change.
+    pub(crate) fn apply_autoplay_blocked(&self, seq: u64, blocked: bool, ui: &Ui) {
+        let snap = {
+            let mut state = self.inner.borrow_mut();
+            let Some(active) = state.active.as_mut() else {
+                return;
+            };
+            if active.seq != seq || active.audio_playback_blocked == blocked {
+                return;
+            }
+            active.audio_playback_blocked = blocked;
+            Some(active.to_ui())
+        };
+        let _ = ui.call.try_set(snap);
+    }
+
+    /// Handle unexpected OS termination of the local camera track (e.g. mobile backgrounding),
+    /// clearing `video_enabled` and returning peer media-state context if state changed.
+    pub(crate) fn apply_local_video_ended(
+        &self,
+        seq: u64,
+        ui: &Ui,
+    ) -> Option<(AccountId, [u8; CALL_ID_LENGTH], bool, bool)> {
+        let (snap, media_info) = {
+            let mut state = self.inner.borrow_mut();
+            let active = state.active.as_mut()?;
+            if active.seq != seq || !active.video_enabled {
+                return None;
+            }
+            active.video_enabled = false;
+            let info = (
+                active.peer,
+                active.call_id,
+                active.audio_muted,
+                active.screen_sharing,
+            );
+            (Some(active.to_ui()), info)
+        };
+        let _ = ui.call.try_set(snap);
+        Some(media_info)
     }
 
     /// Take down the active call (if `expected_seq` is `None` or matches), disposing its bridge
@@ -1137,6 +1219,10 @@ mod tests {
             e2ee_dropped_frames: 0,
             minimized: false,
             screen_share_supported: false,
+            local_video_mirrored: true,
+            camera_facing: "user".to_string(),
+            audio_playback_blocked: false,
+            can_set_audio_output: false,
             devices: Vec::new(),
             selected_audio_in: None,
             selected_video_in: None,
@@ -1150,6 +1236,9 @@ mod tests {
             ring_timeout: None,
             disconnect_timeout: None,
             pending_remote_ice: Vec::new(),
+            pending_remote_ice_end_of_candidates: false,
+            ice_restart_in_flight: false,
+            last_ice_restart_ms: 0,
             offer_sent: true,
         });
 

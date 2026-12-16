@@ -568,12 +568,14 @@ fn call_disabled_reason_gates_all_ineligible_states() {
         supported: true,
         transform_mode: TransformMode::ScriptTransform,
         screen_share_supported: true,
+        can_set_audio_output: true,
         reason: None,
     };
     let unsupported = CallCapabilities {
         supported: false,
         transform_mode: TransformMode::Unsupported,
         screen_share_supported: false,
+        can_set_audio_output: false,
         reason: Some("Missing RTCRtpScriptTransform".to_string()),
     };
 

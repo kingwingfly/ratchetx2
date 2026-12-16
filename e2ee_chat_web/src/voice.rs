@@ -19,7 +19,7 @@ use wasm_bindgen_futures::{JsFuture, spawn_local};
 use crate::{
     call::bridge::{
         js_voice_cancel_active, js_voice_is_recording, js_voice_is_supported, js_voice_start,
-        js_voice_stop,
+        js_voice_stop, unlock_audio_context,
     },
     content::MAX_VOICE_WAVEFORM_BYTES,
     util::js_error,
@@ -31,6 +31,68 @@ pub const MAX_VOICE_DURATION_MS: u32 = 600_000;
 /// Target number of quantized waveform peak bars (`0..=255`) per recorded voice note.
 #[allow(dead_code)]
 pub const VOICE_WAVEFORM_BARS: usize = 40;
+/// Preferred `MediaRecorder` MIME candidates in cross-browser compatibility priority order
+/// (AAC-in-MP4 first so recordings from Safari, Chrome 126+, and Android play universally on all
+/// iOS/macOS Safari, Chrome, and Firefox versions, falling back to WebM Opus then Ogg Opus).
+#[allow(dead_code)]
+pub const VOICE_MIME_CANDIDATES: &[(&str, &str, &str)] = &[
+    ("audio/mp4;codecs=mp4a.40.2", "m4a", "audio/mp4"),
+    ("audio/mp4", "m4a", "audio/mp4"),
+    ("audio/webm;codecs=opus", "weba", "audio/webm"),
+    ("audio/webm", "weba", "audio/webm"),
+    ("audio/ogg;codecs=opus", "ogg", "audio/ogg"),
+];
+
+/// Normalize an observed `MediaRecorder.mimeType` (which may carry codec parameters or be empty)
+/// into a canonical `(clean_mime, file_extension)` pair, falling back to `fallback_mime`.
+#[allow(dead_code)]
+pub fn normalize_voice_mime(actual_mime: Option<&str>, fallback_mime: &str) -> (String, String) {
+    let pick = |raw: &str| -> Option<(&'static str, &'static str)> {
+        let essence = raw.split(';').next().unwrap_or("").trim();
+        if essence.eq_ignore_ascii_case("audio/mp4")
+            || essence.eq_ignore_ascii_case("audio/x-m4a")
+            || essence.eq_ignore_ascii_case("audio/aac")
+            || essence.eq_ignore_ascii_case("video/mp4")
+        {
+            Some(("audio/mp4", "m4a"))
+        } else if essence.eq_ignore_ascii_case("audio/webm")
+            || essence.eq_ignore_ascii_case("video/webm")
+        {
+            Some(("audio/webm", "weba"))
+        } else if essence.eq_ignore_ascii_case("audio/ogg")
+            || essence.eq_ignore_ascii_case("application/ogg")
+        {
+            Some(("audio/ogg", "ogg"))
+        } else if essence.eq_ignore_ascii_case("audio/wav")
+            || essence.eq_ignore_ascii_case("audio/wave")
+            || essence.eq_ignore_ascii_case("audio/x-wav")
+        {
+            Some(("audio/wav", "wav"))
+        } else {
+            None
+        }
+    };
+
+    if let Some(raw) = actual_mime.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some((clean, ext)) = pick(raw) {
+            return (clean.to_string(), ext.to_string());
+        }
+        let essence = raw
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if essence.starts_with("audio/") {
+            let fallback_ext = pick(fallback_mime).map_or("m4a", |(_, ext)| ext);
+            return (essence, fallback_ext.to_string());
+        }
+    }
+    if let Some((clean, ext)) = pick(fallback_mime) {
+        return (clean.to_string(), ext.to_string());
+    }
+    ("audio/mp4".to_string(), "m4a".to_string())
+}
 
 /// Finished voice-message recording ready to pass to
 /// [`Engine::send_voice_note`](crate::engine::Engine::send_voice_note).
@@ -69,7 +131,7 @@ fn clear_closures_deferred() {
 }
 
 /// Whether this browser exposes `MediaRecorder`, `getUserMedia`, and at least one supported
-/// voice-recording audio format (`audio/ogg;codecs=opus`, `audio/webm;codecs=opus`, or `audio/mp4`).
+/// voice-recording audio format (`audio/mp4`, `audio/webm;codecs=opus`, or `audio/ogg;codecs=opus`).
 #[allow(dead_code)]
 pub fn is_supported() -> bool {
     #[cfg(target_arch = "wasm32")]
@@ -110,6 +172,9 @@ pub async fn start_recording(
 ) -> Result<(), String> {
     #[cfg(target_arch = "wasm32")]
     {
+        // Synchronously unlock the shared Web Audio context inside the user click gesture before
+        // `getUserMedia` awaits so live recording waveform analysers work on iOS Safari.
+        unlock_audio_context();
         cancel_active();
         let rec_gen = NEXT_RECORDING_GEN.with(|slot| {
             let next = slot.get().wrapping_add(1).max(1);
@@ -210,8 +275,8 @@ pub async fn stop_and_collect() -> Result<RecordedVoice, String> {
 }
 
 /// Synchronously abort any active voice recording: stops `MediaRecorder`, stops all microphone
-/// tracks, closes `AudioContext`, and discards unsent audio buffers. Safe to call on `pagehide`,
-/// vault lock, or incoming call acceptance.
+/// tracks, disconnects the shared `AudioContext` analyser, and discards unsent audio buffers. Safe
+/// to call on `pagehide`, vault lock, or incoming call acceptance.
 pub fn cancel_active() {
     #[cfg(target_arch = "wasm32")]
     {
@@ -255,5 +320,51 @@ mod tests {
         assert_eq!(bars[0], 4);
         assert_eq!(*bars.last().unwrap(), 199);
         assert!(bars.windows(2).all(|w| w[0] <= w[1]));
+    }
+
+    #[test]
+    fn voice_mime_candidates_prioritize_universal_safari_compatible_mp4() {
+        let mimes: Vec<&str> = VOICE_MIME_CANDIDATES.iter().map(|(m, _, _)| *m).collect();
+        assert_eq!(
+            mimes,
+            vec![
+                "audio/mp4;codecs=mp4a.40.2",
+                "audio/mp4",
+                "audio/webm;codecs=opus",
+                "audio/webm",
+                "audio/ogg;codecs=opus",
+            ]
+        );
+    }
+
+    #[test]
+    fn normalize_voice_mime_derives_clean_mime_and_ext_from_actual_recorder_type() {
+        assert_eq!(
+            normalize_voice_mime(Some("audio/mp4; codecs=\"mp4a.40.2\""), "audio/webm"),
+            ("audio/mp4".to_string(), "m4a".to_string())
+        );
+        assert_eq!(
+            normalize_voice_mime(Some("audio/webm;codecs=opus"), "audio/mp4"),
+            ("audio/webm".to_string(), "weba".to_string())
+        );
+        assert_eq!(
+            normalize_voice_mime(Some("audio/ogg;codecs=opus"), "audio/mp4"),
+            ("audio/ogg".to_string(), "ogg".to_string())
+        );
+        // Safari/fallback `new MediaRecorder(stream)` reporting `video/mp4` for audio-only stream
+        // still normalizes to `audio/mp4` + `.m4a`.
+        assert_eq!(
+            normalize_voice_mime(Some("video/mp4"), "audio/webm"),
+            ("audio/mp4".to_string(), "m4a".to_string())
+        );
+        // Empty or missing `recorder.mimeType` falls back to the selected candidate format.
+        assert_eq!(
+            normalize_voice_mime(Some(""), "audio/webm;codecs=opus"),
+            ("audio/webm".to_string(), "weba".to_string())
+        );
+        assert_eq!(
+            normalize_voice_mime(None, "audio/mp4"),
+            ("audio/mp4".to_string(), "m4a".to_string())
+        );
     }
 }

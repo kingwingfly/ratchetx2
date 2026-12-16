@@ -3010,6 +3010,10 @@ mod cert_rotation_recovery_tests {
                 e2ee_dropped_frames: 0,
                 minimized: false,
                 screen_share_supported: false,
+                local_video_mirrored: true,
+                camera_facing: "user".to_string(),
+                audio_playback_blocked: false,
+                can_set_audio_output: false,
                 devices: Vec::new(),
                 selected_audio_in: None,
                 selected_video_in: None,
@@ -3023,6 +3027,9 @@ mod cert_rotation_recovery_tests {
                 ring_timeout: None,
                 disconnect_timeout: None,
                 pending_remote_ice: Vec::new(),
+                pending_remote_ice_end_of_candidates: false,
+                ice_restart_in_flight: false,
+                last_ice_restart_ms: 0,
                 offer_sent: true,
             });
         }
@@ -3221,6 +3228,10 @@ mod cert_rotation_recovery_tests {
             e2ee_dropped_frames: 0,
             minimized: false,
             screen_share_supported: false,
+            local_video_mirrored: true,
+            camera_facing: "user".to_string(),
+            audio_playback_blocked: false,
+            can_set_audio_output: false,
             devices: Vec::new(),
             selected_audio_in: None,
             selected_video_in: None,
@@ -3234,6 +3245,9 @@ mod cert_rotation_recovery_tests {
             ring_timeout: None,
             disconnect_timeout: None,
             pending_remote_ice: Vec::new(),
+            pending_remote_ice_end_of_candidates: false,
+            ice_restart_in_flight: false,
+            last_ice_restart_ms: 0,
             offer_sent: true,
         };
 
@@ -3494,6 +3508,7 @@ mod cert_rotation_recovery_tests {
                 },
                 received_at_ms: now_ms,
                 pending_ice: Vec::new(),
+                pending_ice_end_of_candidates: false,
                 ring_timeout: None,
             });
         }
@@ -3640,5 +3655,525 @@ mod cert_rotation_recovery_tests {
         assert!(pending.voice_note);
         assert_eq!(pending.duration_ms, 14_200);
         assert_eq!(pending.waveform, expected_waveform);
+    }
+
+    #[test]
+    fn call_camera_flip_mirroring_autoplay_and_ice_end_of_candidates_state() {
+        use super::super::contact::Contact;
+        use crate::call::bridge::CameraInfo;
+        use crate::call::manager::{ActiveCallState, IceBatcher, IncomingCallState};
+        use crate::content::{
+            CALL_ID_LENGTH, CallIce, CallIceCandidate, CallOffer, CallPayload, CallSignal,
+        };
+        use crate::state::CallPhase;
+        use leptos::prelude::GetUntracked;
+
+        let now_ms = crate::util::now();
+        let (alice_client, bob_client, alice_session, _bob_session, _) = v3_handshake_pair(now_ms);
+        let alice_sk = fixture_alice_root();
+        let bob_id = bob_client.account_id();
+        let bob_pk = bob_client.root_pk();
+
+        let vault = Rc::new(MemoryVault::default());
+        let contact = Contact {
+            peer: bob_id,
+            root_pk: bob_pk,
+            state: ContactState {
+                peer: bob_id.as_bytes().to_vec(),
+                name: "Bob".into(),
+                conversation_gen: 1,
+                ..ContactState::default()
+            },
+            session: alice_session,
+            deferred_carried: 0,
+        };
+        let engine = Engine::with_inner(
+            Ui::new(),
+            Inner::new(
+                Rc::clone(&vault),
+                TEST_SERVER.into(),
+                TEST_AUDIENCE.into(),
+                AppState {
+                    name: "Alice".into(),
+                    server: TEST_SERVER.into(),
+                    ..AppState::default()
+                },
+                alice_client,
+                vec![contact],
+                DeferredRecord::default(),
+            ),
+            &alice_sk,
+        );
+
+        // 1. `CallIce.end_of_candidates` is recorded even when `candidates` is empty (both on an
+        //    incoming ringing call and on an active call before `CallBridge` initializes).
+        let incoming_call_id = [0x41; CALL_ID_LENGTH];
+        {
+            let mut st = engine.call.inner.borrow_mut();
+            let seq = st.alloc_seq();
+            st.incoming = Some(IncomingCallState {
+                seq,
+                call_id: incoming_call_id,
+                call_id_hex: hex(&incoming_call_id),
+                peer: bob_id,
+                peer_label: "Bob".into(),
+                offer: CallOffer {
+                    video: true,
+                    sdp: "v=0\r\n".into(),
+                    kem_encapsulation_key: vec![0xAB; 1568],
+                    nonce: vec![0xCD; 32],
+                },
+                received_at_ms: now_ms,
+                pending_ice: Vec::new(),
+                pending_ice_end_of_candidates: false,
+                ring_timeout: None,
+            });
+        }
+        // Empty candidates with `end_of_candidates = false` is a no-op.
+        let noop_ice = CallSignal {
+            call_id: incoming_call_id.to_vec(),
+            sent_at_ms: now_ms,
+            payload: Some(CallPayload::Ice(CallIce {
+                candidates: Vec::new(),
+                end_of_candidates: false,
+            })),
+        };
+        futures::executor::block_on(engine.handle_call_signal(
+            engine.vault_gen(),
+            bob_id,
+            noop_ice,
+        ));
+        assert!(
+            !engine
+                .call
+                .inner
+                .borrow()
+                .incoming
+                .as_ref()
+                .unwrap()
+                .pending_ice_end_of_candidates
+        );
+        // Empty candidates with `end_of_candidates = true` MUST NOT return early.
+        let empty_eoc_ice = CallSignal {
+            call_id: incoming_call_id.to_vec(),
+            sent_at_ms: now_ms,
+            payload: Some(CallPayload::Ice(CallIce {
+                candidates: Vec::new(),
+                end_of_candidates: true,
+            })),
+        };
+        futures::executor::block_on(engine.handle_call_signal(
+            engine.vault_gen(),
+            bob_id,
+            empty_eoc_ice,
+        ));
+        assert!(
+            engine
+                .call
+                .inner
+                .borrow()
+                .incoming
+                .as_ref()
+                .unwrap()
+                .pending_ice_end_of_candidates
+        );
+
+        // 2. Active call state reflects front/rear mirroring, camera facing, autoplay blocked
+        //    recovery (`resume_call_media`), local video ended cleanup, and active-call EOC buffer.
+        let active_call_id = [0x42; CALL_ID_LENGTH];
+        let seq = {
+            let mut st = engine.call.inner.borrow_mut();
+            st.incoming = None;
+            let seq = st.alloc_seq();
+            st.active = Some(ActiveCallState {
+                seq,
+                call_id: active_call_id,
+                call_id_hex: hex(&active_call_id),
+                peer: bob_id,
+                peer_label: "Bob".into(),
+                role: session::call::CallRole::Initiator,
+                outgoing: true,
+                video: true,
+                phase: CallPhase::Connected,
+                bridge: None,
+                initiator: None,
+                key_session: None,
+                control_open: false,
+                rekey_in_flight: false,
+                rekey_timeout: None,
+                dc_send_gated: false,
+                pending_rekey_dc_frame: None,
+                pending_outbound_control: std::collections::VecDeque::new(),
+                started_at_ms: Some(now_ms),
+                connected_monotonic_ms: None,
+                elapsed_secs: 0,
+                sas_digits: Some("11111 22222".into()),
+                epoch: 0,
+                audio_muted: false,
+                video_enabled: true,
+                screen_sharing: false,
+                remote_audio_muted: false,
+                remote_video_enabled: true,
+                remote_screen_sharing: false,
+                local_speaking: false,
+                remote_speaking: false,
+                has_remote_video: true,
+                relay_used: false,
+                candidate_pair_type: String::new(),
+                rtt_ms: None,
+                e2ee_encrypted_frames: 0,
+                e2ee_decrypted_frames: 0,
+                e2ee_dropped_frames: 0,
+                minimized: false,
+                screen_share_supported: false,
+                local_video_mirrored: true,
+                camera_facing: "user".to_string(),
+                audio_playback_blocked: false,
+                can_set_audio_output: false,
+                devices: Vec::new(),
+                selected_audio_in: None,
+                selected_video_in: None,
+                selected_audio_out: None,
+                local_video_element_id: None,
+                remote_video_element_id: None,
+                remote_audio_element_id: None,
+                error: None,
+                ice_batcher: IceBatcher::default(),
+                ice_flush_timer: None,
+                ring_timeout: None,
+                disconnect_timeout: None,
+                pending_remote_ice: Vec::new(),
+                pending_remote_ice_end_of_candidates: false,
+                ice_restart_in_flight: false,
+                last_ice_restart_ms: 0,
+                offer_sent: true,
+            });
+            seq
+        };
+        engine.call.sync_active_ui(&engine.ui);
+        let ui_initial = engine.ui.call.get_untracked().expect("active call ui");
+        assert!(ui_initial.local_video_mirrored);
+        assert_eq!(ui_initial.camera_facing, "user");
+        assert!(!ui_initial.audio_playback_blocked);
+        assert!(!ui_initial.can_set_audio_output);
+
+        // Flip to rear (`environment`) camera -> mirroring turns OFF.
+        let rear = CameraInfo {
+            facing_mode: "environment".to_string(),
+            device_id: Some("cam-rear".to_string()),
+            mirrored: false,
+        };
+        engine.call.apply_camera_info(seq, &rear, None, &engine.ui);
+        let ui_rear = engine.ui.call.get_untracked().expect("rear camera ui");
+        assert!(!ui_rear.local_video_mirrored);
+        assert_eq!(ui_rear.camera_facing, "environment");
+        assert_eq!(ui_rear.selected_video_in.as_deref(), Some("cam-rear"));
+
+        // Flip back to front (`user`) camera -> mirroring turns ON.
+        let front = CameraInfo {
+            facing_mode: "user".to_string(),
+            device_id: Some("cam-front".to_string()),
+            mirrored: true,
+        };
+        engine.call.apply_camera_info(seq, &front, None, &engine.ui);
+        let ui_front = engine.ui.call.get_untracked().expect("front camera ui");
+        assert!(ui_front.local_video_mirrored);
+        assert_eq!(ui_front.camera_facing, "user");
+        assert_eq!(ui_front.selected_video_in.as_deref(), Some("cam-front"));
+
+        // Autoplay blocked -> surfaced in `ActiveCallUi`, cleared synchronously by `resume_call_media`.
+        engine.call.apply_autoplay_blocked(seq, true, &engine.ui);
+        assert!(
+            engine
+                .ui
+                .call
+                .get_untracked()
+                .unwrap()
+                .audio_playback_blocked
+        );
+        engine.resume_call_media();
+        assert!(
+            !engine
+                .ui
+                .call
+                .get_untracked()
+                .unwrap()
+                .audio_playback_blocked
+        );
+
+        // Active call with `bridge == None` buffers both candidates and empty-candidate EOC.
+        let active_ice = CallSignal {
+            call_id: active_call_id.to_vec(),
+            sent_at_ms: now_ms,
+            payload: Some(CallPayload::Ice(CallIce {
+                candidates: vec![CallIceCandidate {
+                    candidate: "candidate:1 1 UDP 2122252543 127.0.0.1 50000 typ host".into(),
+                    sdp_mid: "0".into(),
+                    sdp_mline_index: Some(0),
+                }],
+                end_of_candidates: false,
+            })),
+        };
+        let active_eoc = CallSignal {
+            call_id: active_call_id.to_vec(),
+            sent_at_ms: now_ms,
+            payload: Some(CallPayload::Ice(CallIce {
+                candidates: Vec::new(),
+                end_of_candidates: true,
+            })),
+        };
+        futures::executor::block_on(engine.handle_call_signal(
+            engine.vault_gen(),
+            bob_id,
+            active_ice,
+        ));
+        futures::executor::block_on(engine.handle_call_signal(
+            engine.vault_gen(),
+            bob_id,
+            active_eoc,
+        ));
+        {
+            let st = engine.call.inner.borrow();
+            let active = st.active.as_ref().unwrap();
+            assert_eq!(active.pending_remote_ice.len(), 1);
+            assert!(active.pending_remote_ice_end_of_candidates);
+        }
+
+        // Unexpected OS camera stop updates `video_enabled = false`, and `flip_call_camera`
+        // refuses cleanly when the camera is off.
+        let ended_info = engine
+            .call
+            .apply_local_video_ended(seq, &engine.ui)
+            .expect("video_enabled transitioned true -> false");
+        assert_eq!(ended_info.0, bob_id);
+        assert!(!engine.ui.call.get_untracked().unwrap().video_enabled);
+        let flip_err = futures::executor::block_on(engine.flip_call_camera())
+            .expect_err("flip_call_camera must fail when camera is disabled");
+        assert!(flip_err.contains("Enable your camera"));
+    }
+
+    #[test]
+    fn media_range_streams_bounded_multi_chunk_explicit_and_suffix_ranges() {
+        use super::super::contact::Contact;
+        use super::super::streaming::MAX_MULTI_CHUNK_RANGE_BYTES;
+        use crate::glue::{MediaError, MediaRange};
+        use session::attachment::{self, CHUNK_SIZE};
+
+        let now_ms = crate::util::now();
+        let (alice_client, bob_client, alice_session, _bob_session, _) = v3_handshake_pair(now_ms);
+        let alice_sk = fixture_alice_root();
+        let bob_id = bob_client.account_id();
+
+        let vault = Rc::new(MemoryVault::default());
+        let contact = Contact {
+            peer: bob_id,
+            root_pk: bob_client.root_pk(),
+            state: ContactState {
+                peer: bob_id.as_bytes().to_vec(),
+                name: "Bob".into(),
+                conversation_gen: 1,
+                ..ContactState::default()
+            },
+            session: alice_session,
+            deferred_carried: 0,
+        };
+        let engine = Engine::with_inner(
+            Ui::new(),
+            Inner::new(
+                Rc::clone(&vault),
+                TEST_SERVER.into(),
+                TEST_AUDIENCE.into(),
+                AppState {
+                    name: "Alice".into(),
+                    server: TEST_SERVER.into(),
+                    ..AppState::default()
+                },
+                alice_client,
+                vec![contact],
+                DeferredRecord::default(),
+            ),
+            &alice_sk,
+        );
+
+        // Build a 3-chunk (~4.3 MiB) voice note stored encrypted in `MemoryVault`.
+        let att_id = [0x77u8; 16];
+        let key = [0x5Au8; 32];
+        let tail_len = 123_456usize;
+        let total_size = (CHUNK_SIZE * 2 + tail_len) as u64;
+        let chunk0: Vec<u8> = (0..CHUNK_SIZE)
+            .map(|i| ((i * 31 + 1) & 0xff) as u8)
+            .collect();
+        let chunk1: Vec<u8> = (0..CHUNK_SIZE)
+            .map(|i| ((i * 17 + 2) & 0xff) as u8)
+            .collect();
+        let chunk2: Vec<u8> = (0..tail_len).map(|i| ((i * 13 + 3) & 0xff) as u8).collect();
+        let ct0 = attachment::encrypt_chunk(&key, &att_id, 0, false, &chunk0);
+        let ct1 = attachment::encrypt_chunk(&key, &att_id, 1, false, &chunk1);
+        let ct2 = attachment::encrypt_chunk(&key, &att_id, 2, true, &chunk2);
+        futures::executor::block_on(async {
+            vault.put_chunk(&bob_id, &att_id, 0, &ct0).await.unwrap();
+            vault.put_chunk(&bob_id, &att_id, 1, &ct1).await.unwrap();
+            vault.put_chunk(&bob_id, &att_id, 2, &ct2).await.unwrap();
+        });
+
+        let pointer = AttachmentPointer {
+            id: att_id.to_vec(),
+            key: key.to_vec(),
+            size: total_size,
+            name: "voice-long.m4a".into(),
+            mime: "audio/mp4".into(),
+            expires: 0,
+            voice_note: true,
+            duration_ms: 480_000,
+            waveform: vec![10, 20, 30],
+        };
+        let url =
+            futures::executor::block_on(engine.stream(bob_id, 0, &pointer, 0)).expect("stream url");
+        let token = url.strip_prefix("/media/").expect("media prefix");
+        let never_aborted = || false;
+
+        // 1. Safari AVFoundation 2-byte probe `bytes=0-1`.
+        let (size, start, mime, probe) = futures::executor::block_on(engine.media_range(
+            token,
+            &MediaRange::From {
+                start: 0,
+                end: Some(1),
+            },
+            &never_aborted,
+        ))
+        .ok()
+        .expect("probe range");
+        assert_eq!((size, start, mime.as_str()), (total_size, 0, "audio/mp4"));
+        assert_eq!(probe.as_slice(), &chunk0[..2]);
+
+        // 2. Safari AVFoundation full explicit range `bytes=0-<size-1>` across all 3 chunks!
+        let (size, start, _, full) = futures::executor::block_on(engine.media_range(
+            token,
+            &MediaRange::From {
+                start: 0,
+                end: Some(total_size - 1),
+            },
+            &never_aborted,
+        ))
+        .ok()
+        .expect("full multi-chunk range");
+        assert_eq!(size, total_size);
+        assert_eq!(start, 0);
+        assert_eq!(full.len() as u64, total_size);
+        assert_eq!(&full[..CHUNK_SIZE], chunk0.as_slice());
+        assert_eq!(&full[CHUNK_SIZE..CHUNK_SIZE * 2], chunk1.as_slice());
+        assert_eq!(&full[CHUNK_SIZE * 2..], chunk2.as_slice());
+
+        // 3. Explicit range crossing chunk 0 -> chunk 1 boundary (`[CHUNK_SIZE-64 .. CHUNK_SIZE+63]`).
+        let cross_start = (CHUNK_SIZE - 64) as u64;
+        let cross_end = (CHUNK_SIZE + 63) as u64;
+        let (_, start, _, cross) = futures::executor::block_on(engine.media_range(
+            token,
+            &MediaRange::From {
+                start: cross_start,
+                end: Some(cross_end),
+            },
+            &never_aborted,
+        ))
+        .ok()
+        .expect("cross-boundary range");
+        assert_eq!(start, cross_start);
+        assert_eq!(cross.len(), 128);
+        assert_eq!(&cross[..64], &chunk0[CHUNK_SIZE - 64..]);
+        assert_eq!(&cross[64..], &chunk1[..64]);
+
+        // 4. Suffix range crossing chunk 1 -> chunk 2 boundary.
+        let suffix_len = (tail_len + 100) as u64;
+        let (_, start, _, suffix_bytes) = futures::executor::block_on(engine.media_range(
+            token,
+            &MediaRange::Suffix(suffix_len),
+            &never_aborted,
+        ))
+        .ok()
+        .expect("cross-chunk suffix range");
+        assert_eq!(start, total_size - suffix_len);
+        assert_eq!(suffix_bytes.len() as u64, suffix_len);
+        assert_eq!(&suffix_bytes[..100], &chunk1[CHUNK_SIZE - 100..]);
+        assert_eq!(&suffix_bytes[100..], chunk2.as_slice());
+
+        // 5. Open-ended `Range: bytes=0-` and `Whole` stay single-chunk for incremental streaming.
+        let (_, _, _, open_bytes) = futures::executor::block_on(engine.media_range(
+            token,
+            &MediaRange::From {
+                start: 0,
+                end: None,
+            },
+            &never_aborted,
+        ))
+        .ok()
+        .expect("open-ended range");
+        assert_eq!(open_bytes.len(), CHUNK_SIZE);
+
+        let (_, _, _, whole_bytes) = futures::executor::block_on(engine.media_range(
+            token,
+            &MediaRange::Whole,
+            &never_aborted,
+        ))
+        .ok()
+        .expect("whole range");
+        assert_eq!(whole_bytes.len(), CHUNK_SIZE);
+
+        // 6. Explicit end past EOF clamps cleanly to `size - 1` (RFC 9110).
+        let (_, _, _, clamped) = futures::executor::block_on(engine.media_range(
+            token,
+            &MediaRange::From {
+                start: total_size - 32,
+                end: Some(total_size + 5_000),
+            },
+            &never_aborted,
+        ))
+        .ok()
+        .expect("clamped range");
+        assert_eq!(clamped.as_slice(), &chunk2[tail_len - 32..]);
+
+        // 7. Invalid range (`start >= size` or `end < start`) returns 416 OutOfRange.
+        assert!(matches!(
+            futures::executor::block_on(engine.media_range(
+                token,
+                &MediaRange::From {
+                    start: total_size,
+                    end: Some(total_size + 10),
+                },
+                &never_aborted,
+            )),
+            Err(MediaError::OutOfRange { size }) if size == total_size
+        ));
+
+        // 8. Oversized explicit range exceeding `MAX_MULTI_CHUNK_RANGE_BYTES` stays single-chunk.
+        let huge_chunks = ((MAX_MULTI_CHUNK_RANGE_BYTES / CHUNK_SIZE as u64) + 2) as u32;
+        let huge_size = u64::from(huge_chunks) * CHUNK_SIZE as u64;
+        let huge_id = [0x88u8; 16];
+        let huge_ct0 = attachment::encrypt_chunk(&key, &huge_id, 0, false, &chunk0);
+        futures::executor::block_on(vault.put_chunk(&bob_id, &huge_id, 0, &huge_ct0)).unwrap();
+        let huge_pointer = AttachmentPointer {
+            id: huge_id.to_vec(),
+            key: key.to_vec(),
+            size: huge_size,
+            name: "big-video.mp4".into(),
+            mime: "video/mp4".into(),
+            expires: 0,
+            voice_note: false,
+            duration_ms: 0,
+            waveform: Vec::new(),
+        };
+        let huge_url = futures::executor::block_on(engine.stream(bob_id, 1, &huge_pointer, 0))
+            .expect("huge stream url");
+        let huge_token = huge_url.strip_prefix("/media/").expect("media prefix");
+        let (_, _, _, bounded_chunk0) = futures::executor::block_on(engine.media_range(
+            huge_token,
+            &MediaRange::From {
+                start: 0,
+                end: Some(huge_size - 1),
+            },
+            &never_aborted,
+        ))
+        .ok()
+        .expect("oversized range stays single-chunk");
+        assert_eq!(bounded_chunk0.len(), CHUNK_SIZE);
     }
 }

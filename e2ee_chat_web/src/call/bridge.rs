@@ -55,8 +55,93 @@ pub struct CallCapabilities {
     pub supported: bool,
     pub transform_mode: TransformMode,
     pub screen_share_supported: bool,
+    /// `true` when `HTMLMediaElement.prototype.setSinkId` is available for audio output routing.
+    pub can_set_audio_output: bool,
     /// Plain-English explanation when `supported == false`.
     pub reason: Option<String>,
+}
+
+/// Active local camera metadata returned after camera acquisition, switching, or flipping.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CameraInfo {
+    /// Active facing direction (`"user"` for front/selfie camera, `"environment"` for rear camera).
+    pub facing_mode: String,
+    /// Active `videoinput` device ID when reported by `MediaStreamTrack.getSettings()`.
+    pub device_id: Option<String>,
+    /// Whether the local preview should be horizontally mirrored (`facing_mode != "environment"`).
+    pub mirrored: bool,
+}
+
+impl Default for CameraInfo {
+    fn default() -> Self {
+        Self {
+            facing_mode: "user".to_string(),
+            device_id: None,
+            mirrored: true,
+        }
+    }
+}
+
+/// Infer `(facing_mode, mirrored)` from `MediaStreamTrack.getSettings().facingMode`, device
+/// `label` heuristics (`back|rear|environment` vs `front|user|facetime`), and `fallback_facing`.
+pub fn infer_camera_facing(
+    settings_facing: Option<&str>,
+    label: &str,
+    fallback_facing: &str,
+) -> (String, bool) {
+    if let Some(raw) = settings_facing.map(str::trim) {
+        if raw.eq_ignore_ascii_case("environment") {
+            return ("environment".to_string(), false);
+        }
+        if raw.eq_ignore_ascii_case("user") {
+            return ("user".to_string(), true);
+        }
+    }
+    let lower = label.to_ascii_lowercase();
+    let has_word = |words: &[&str]| {
+        lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|token| words.contains(&token))
+    };
+    if has_word(&["back", "rear", "environment"]) {
+        return ("environment".to_string(), false);
+    }
+    if has_word(&["front", "user", "facetime"]) {
+        return ("user".to_string(), true);
+    }
+    if fallback_facing.eq_ignore_ascii_case("environment") {
+        ("environment".to_string(), false)
+    } else {
+        ("user".to_string(), true)
+    }
+}
+
+fn parse_camera_info_json(json: &str) -> Result<CameraInfo, String> {
+    let val = serde_json::from_str::<serde_json::Value>(json)
+        .map_err(|e| format!("invalid camera info payload: {e}"))?;
+    let facing_raw = val
+        .get("facingMode")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("user");
+    let facing_mode = if facing_raw.eq_ignore_ascii_case("environment") {
+        "environment".to_string()
+    } else {
+        "user".to_string()
+    };
+    let device_id = val
+        .get("deviceId")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mirrored = val
+        .get("mirrored")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(facing_mode != "environment");
+    Ok(CameraInfo {
+        facing_mode,
+        device_id,
+        mirrored,
+    })
 }
 
 /// Trickle ICE candidate emitted by `RTCPeerConnection.onicecandidate`.
@@ -198,6 +283,11 @@ pub struct CallBridgeCallbacks {
     pub on_control_message: Rc<dyn Fn(Vec<u8>)>,
     /// Fired when the browser stops an active screen share (e.g. native "Stop sharing" button).
     pub on_screen_share_ended: Rc<dyn Fn()>,
+    /// Fired when the OS unexpectedly terminates the local camera track (e.g. mobile backgrounding).
+    pub on_local_video_ended: Rc<dyn Fn()>,
+    /// Fired when Safari/iOS blocks remote audio playback (`true` on `NotAllowedError`) or resumes
+    /// playback (`false`).
+    pub on_autoplay_blocked: Rc<dyn Fn(bool)>,
     /// Fired periodically (~150 ms) with local/remote speaking levels.
     pub on_speaking_levels: Rc<dyn Fn(SpeakingLevels)>,
     /// Fired on unrecoverable worker or WebRTC bridge errors.
@@ -215,6 +305,8 @@ impl Default for CallBridgeCallbacks {
             on_control_close: Rc::new(|| {}),
             on_control_message: Rc::new(|_| {}),
             on_screen_share_ended: Rc::new(|| {}),
+            on_local_video_ended: Rc::new(|| {}),
+            on_autoplay_blocked: Rc::new(|_| {}),
             on_speaking_levels: Rc::new(|_| {}),
             on_error: Rc::new(|_| {}),
         }
@@ -227,6 +319,7 @@ fn parse_capabilities_json(json: &str) -> CallCapabilities {
             supported: false,
             transform_mode: TransformMode::Unsupported,
             screen_share_supported: false,
+            can_set_audio_output: false,
             reason: Some("Could not inspect browser WebRTC capabilities.".to_string()),
         };
     };
@@ -244,6 +337,10 @@ fn parse_capabilities_json(json: &str) -> CallCapabilities {
         .get("screenShareSupported")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
+    let can_set_audio_output = val
+        .get("canSetAudioOutput")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
     let reason = val
         .get("reason")
         .and_then(serde_json::Value::as_str)
@@ -253,6 +350,7 @@ fn parse_capabilities_json(json: &str) -> CallCapabilities {
         supported,
         transform_mode,
         screen_share_supported,
+        can_set_audio_output,
         reason,
     }
 }
@@ -354,19 +452,68 @@ const SPEAKING_THRESHOLD = 0.03;
 const SPEAKING_POLL_MS = 150;
 const MAX_PENDING_CANDIDATES = 128;
 const WORKER_RPC_TIMEOUT_MS = 5000;
+const VIDEO_IDEAL_CAPS = {
+  width: { ideal: 1280, max: 1920 },
+  height: { ideal: 720, max: 1920 },
+  frameRate: { ideal: 30, max: 30 },
+};
 
 let activeRingtone = null;
+let sharedAudioCtx = null;
 
-function createAudioContext() {
-  const Ctor = globalThis.AudioContext || globalThis.webkitAudioContext;
-  if (typeof Ctor !== 'function') {
-    return null;
+function getSharedAudioContext(createIfMissing = true) {
+  if (sharedAudioCtx && sharedAudioCtx.state === 'closed') {
+    sharedAudioCtx = null;
   }
+  if (!sharedAudioCtx && createIfMissing) {
+    const Ctor = globalThis.AudioContext || globalThis.webkitAudioContext;
+    if (typeof Ctor === 'function') {
+      try {
+        sharedAudioCtx = new Ctor();
+      } catch {
+        sharedAudioCtx = null;
+      }
+    }
+  }
+  return sharedAudioCtx;
+}
+
+function resumeAudioContextIfNeeded(ctx) {
+  if (!ctx) {
+    return;
+  }
+  if (ctx.state === 'suspended' || ctx.state === 'interrupted') {
+    try {
+      const p = ctx.resume();
+      if (p && typeof p.catch === 'function') {
+        p.catch(() => {});
+      }
+    } catch {
+      // Resume requires user gesture on Safari/iOS.
+    }
+  }
+}
+
+export function js_unlock_audio_context() {
+  const ctx = getSharedAudioContext(true);
+  if (!ctx || ctx.state === 'closed') {
+    return;
+  }
+  resumeAudioContextIfNeeded(ctx);
   try {
-    return new Ctor();
+    const buf = ctx.createBuffer(1, 1, ctx.sampleRate || 22050);
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    src.connect(ctx.destination);
+    src.start(0);
   } catch {
-    return null;
+    // Best-effort iOS Safari Web Audio unlock.
   }
+}
+
+export function js_resume_audio_context() {
+  const ctx = getSharedAudioContext(false);
+  resumeAudioContextIfNeeded(ctx);
 }
 
 export function js_stop_all_ringtones() {
@@ -393,13 +540,7 @@ export function js_stop_all_ringtones() {
       // Already disconnected.
     }
   }
-  if (current.ctx) {
-    try {
-      current.ctx.close().catch(() => {});
-    } catch {
-      // Context already closed.
-    }
-  }
+  // Keep `sharedAudioCtx` alive and unlocked for call analysers and voice recording.
 }
 
 function scheduleDualTone(state, freqs, durationSec, gainLevel, delayMs) {
@@ -408,8 +549,10 @@ function scheduleDualTone(state, freqs, durationSec, gainLevel, delayMs) {
       return;
     }
     try {
-      if (state.ctx.state === 'suspended') {
-        state.ctx.resume().catch(() => {});
+      resumeAudioContextIfNeeded(state.ctx);
+      if (state.ctx.state !== 'running') {
+        // Never schedule oscillators while suspended/interrupted so bursts do not pile up at t=0.
+        return;
       }
       const now = state.ctx.currentTime;
       const gain = state.ctx.createGain();
@@ -453,10 +596,11 @@ function scheduleDualTone(state, freqs, durationSec, gainLevel, delayMs) {
 
 export function js_play_ringtone(incoming) {
   js_stop_all_ringtones();
-  const ctx = createAudioContext();
+  const ctx = getSharedAudioContext(true);
   if (!ctx) {
     return;
   }
+  resumeAudioContextIfNeeded(ctx);
   const state = {
     ctx,
     timer: null,
@@ -483,6 +627,14 @@ export function js_play_ringtone(incoming) {
   state.timer = setInterval(playCycle, incoming ? 2800 : 3800);
 }
 
+function canSetAudioOutput() {
+  return (
+    typeof globalThis.HTMLMediaElement !== 'undefined' &&
+    Boolean(globalThis.HTMLMediaElement.prototype) &&
+    'setSinkId' in globalThis.HTMLMediaElement.prototype
+  );
+}
+
 export function js_check_capabilities() {
   const hasPc = typeof globalThis.RTCPeerConnection === 'function';
   const hasMedia =
@@ -496,9 +648,18 @@ export function js_check_capabilities() {
       navigator.mediaDevices &&
       typeof navigator.mediaDevices.getDisplayMedia === 'function',
   );
+  const audioOutputSupported = canSetAudioOutput();
 
   let transformMode = 'unsupported';
-  if (typeof globalThis.RTCRtpScriptTransform === 'function') {
+  if (
+    typeof globalThis.RTCRtpScriptTransform === 'function' &&
+    typeof globalThis.RTCRtpSender !== 'undefined' &&
+    Boolean(globalThis.RTCRtpSender.prototype) &&
+    'transform' in globalThis.RTCRtpSender.prototype &&
+    typeof globalThis.RTCRtpReceiver !== 'undefined' &&
+    Boolean(globalThis.RTCRtpReceiver.prototype) &&
+    'transform' in globalThis.RTCRtpReceiver.prototype
+  ) {
     transformMode = 'script_transform';
   } else if (
     typeof globalThis.RTCRtpSender !== 'undefined' &&
@@ -523,6 +684,7 @@ export function js_check_capabilities() {
     supported: reason === null,
     transformMode,
     screenShareSupported,
+    canSetAudioOutput: audioOutputSupported,
     reason,
   });
 }
@@ -535,9 +697,15 @@ export async function js_enumerate_devices() {
   ) {
     return '[]';
   }
+  const allowAudioOutput = canSetAudioOutput();
   const devices = await navigator.mediaDevices.enumerateDevices();
   const list = devices
-    .filter((d) => d.kind === 'audioinput' || d.kind === 'videoinput' || d.kind === 'audiooutput')
+    .filter(
+      (d) =>
+        d.kind === 'audioinput' ||
+        d.kind === 'videoinput' ||
+        (allowAudioOutput && d.kind === 'audiooutput'),
+    )
     .map((d) => ({
       deviceId: d.deviceId || '',
       kind: d.kind,
@@ -562,19 +730,93 @@ function preferVp8CodecOnTransceiver(transceiver) {
     }
     const vp8 = [];
     const rest = [];
-    for (const codec of caps.codecs) {
+    let hasPairedRtx = false;
+    for (let i = 0; i < caps.codecs.length; i += 1) {
+      const codec = caps.codecs[i];
       if (typeof codec.mimeType === 'string' && codec.mimeType.toLowerCase() === 'video/vp8') {
         vp8.push(codec);
+        const next = caps.codecs[i + 1];
+        if (next && typeof next.mimeType === 'string' && next.mimeType.toLowerCase() === 'video/rtx') {
+          vp8.push(next);
+          hasPairedRtx = true;
+          i += 1;
+        }
       } else {
         rest.push(codec);
       }
     }
     if (vp8.length > 0) {
+      if (!hasPairedRtx) {
+        const rtxIdx = rest.findIndex(
+          (c) => typeof c.mimeType === 'string' && c.mimeType.toLowerCase() === 'video/rtx',
+        );
+        if (rtxIdx >= 0) {
+          vp8.push(rest.splice(rtxIdx, 1)[0]);
+        }
+      }
       transceiver.setCodecPreferences([...vp8, ...rest]);
     }
   } catch {
     // Codec preference ordering is best-effort.
   }
+}
+
+function pickPrimaryCodecMime(params, kind) {
+  const codecs = params?.codecs;
+  if (!Array.isArray(codecs) || codecs.length === 0) {
+    return '';
+  }
+  const prefix = `${kind}/`;
+  for (const codec of codecs) {
+    const mime = typeof codec?.mimeType === 'string' ? codec.mimeType.trim() : '';
+    const lower = mime.toLowerCase();
+    if (!lower.startsWith(prefix)) {
+      continue;
+    }
+    if (
+      lower === 'video/rtx' ||
+      lower === 'video/red' ||
+      lower === 'video/ulpfec' ||
+      lower === 'video/flexfec-03' ||
+      lower === 'audio/cn' ||
+      lower === 'audio/telephone-event'
+    ) {
+      continue;
+    }
+    return mime;
+  }
+  return typeof codecs[0]?.mimeType === 'string' ? codecs[0].mimeType.trim() : '';
+}
+
+function isOverconstrainedError(err) {
+  const name = err?.name;
+  return name === 'OverconstrainedError' || name === 'ConstraintNotSatisfiedError';
+}
+
+function detectTrackCameraInfo(track, fallbackFacing = 'user') {
+  const settings = typeof track?.getSettings === 'function' ? track.getSettings() : null;
+  const rawFacing =
+    typeof settings?.facingMode === 'string' ? settings.facingMode.trim().toLowerCase() : '';
+  const label = typeof track?.label === 'string' ? track.label.toLowerCase() : '';
+  let facingMode = '';
+  if (rawFacing === 'environment' || rawFacing === 'user') {
+    facingMode = rawFacing;
+  } else if (/(^|[^a-z0-9])(back|rear|environment)([^a-z0-9]|$)/.test(label)) {
+    facingMode = 'environment';
+  } else if (/(^|[^a-z0-9])(front|user|facetime)([^a-z0-9]|$)/.test(label)) {
+    facingMode = 'user';
+  } else {
+    facingMode = fallbackFacing === 'environment' ? 'environment' : 'user';
+  }
+  const deviceId =
+    typeof settings?.deviceId === 'string' && settings.deviceId.length > 0
+      ? settings.deviceId
+      : null;
+  return {
+    facingMode,
+    deviceId,
+    mirrored: facingMode !== 'environment',
+  };
 }
 
 function stopTracks(tracks) {
@@ -611,6 +853,7 @@ export class JsCallController {
     }
 
     this.disposed = false;
+    this.mediaStopped = false;
     this.transformMode = caps.transformMode;
     this.callbacks = callbacks || {};
     this.nextReqId = 1;
@@ -618,6 +861,7 @@ export class JsCallController {
     this.transformedSenders = new WeakSet();
     this.transformedReceivers = new WeakSet();
     this.pendingRemoteCandidates = [];
+    this.lastCodecHints = new Map();
 
     this.localAudioTrack = null;
     this.localVideoTrack = null;
@@ -626,12 +870,22 @@ export class JsCallController {
     this.videoSender = null;
     this.audioMuted = false;
     this.videoEnabled = false;
+    this.preferredFacingMode = 'user';
+    this.selectedVideoDeviceId = null;
+    this.currentCameraInfo = { facingMode: 'user', deviceId: null, mirrored: true };
     this.localStream = new MediaStream();
     this.remoteStream = new MediaStream();
+    this.remoteVideoStream = null;
+    this.remoteAudioStream = null;
+    this.lastRemoteVideoTrackIds = '';
+    this.lastRemoteAudioTrackIds = '';
+    this.autoplayBlocked = false;
     this.localVideoElementId = null;
     this.remoteVideoElementId = null;
     this.remoteAudioElementId = null;
     this.controlChannel = null;
+    this.wakeLock = null;
+    this.wakeLockRequestId = 0;
 
     this.analyserCtx = null;
     this.localAnalyser = null;
@@ -716,10 +970,14 @@ export class JsCallController {
       if (event.receiver && track) {
         this._attachReceiverTransform(event.receiver, track.kind);
       }
+      if (track?.kind === 'video' && event.transceiver) {
+        preferVp8CodecOnTransceiver(event.transceiver);
+      }
+      this._syncCodecHints();
       if (!track) {
         return;
       }
-      // Replace any previous ended track of the same kind on remoteStream.
+      // Replace any previous track of the same kind on remoteStream.
       for (const existing of this.remoteStream.getTracks()) {
         if (existing.kind === track.kind && existing.id !== track.id) {
           this.remoteStream.removeTrack(existing);
@@ -733,6 +991,7 @@ export class JsCallController {
           return;
         }
         this.remoteStream.removeTrack(track);
+        this._syncRemoteElements();
         this._emitRemoteMediaState();
       };
       track.onmute = () => {
@@ -760,6 +1019,8 @@ export class JsCallController {
         this._wireControlChannel(event.channel);
       }
     };
+
+    this._acquireWakeLock();
   }
 
   _call(name, ...args) {
@@ -914,12 +1175,113 @@ export class JsCallController {
     }
     for (const transceiver of this.pc.getTransceivers()) {
       const receiver = transceiver.receiver;
-      const kind = receiver?.track?.kind;
+      const kind = receiver?.track?.kind || transceiver.sender?.track?.kind;
       if (receiver && (kind === 'audio' || kind === 'video')) {
         this._attachReceiverTransform(receiver, kind);
       }
       if (kind === 'video') {
         preferVp8CodecOnTransceiver(transceiver);
+      }
+    }
+  }
+
+  _postCodecHint(operation, mediaKind, mimeType) {
+    if (this.disposed || !this.worker || !mimeType) {
+      return;
+    }
+    const key = `${operation}:${mediaKind}`;
+    if (this.lastCodecHints.get(key) === mimeType) {
+      return;
+    }
+    this.lastCodecHints.set(key, mimeType);
+    try {
+      this.worker.postMessage({
+        type: 'setCodecHint',
+        operation,
+        mediaKind,
+        mimeType,
+      });
+    } catch {
+      // Worker already terminated.
+    }
+  }
+
+  _syncCodecHints() {
+    if (this.disposed || !this.pc || !this.worker) {
+      return;
+    }
+    for (const transceiver of this.pc.getTransceivers()) {
+      const kind = transceiver.sender?.track?.kind || transceiver.receiver?.track?.kind;
+      if (kind !== 'audio' && kind !== 'video') {
+        continue;
+      }
+      try {
+        if (transceiver.sender && typeof transceiver.sender.getParameters === 'function') {
+          const sendMime = pickPrimaryCodecMime(transceiver.sender.getParameters(), kind);
+          if (sendMime) {
+            this._postCodecHint('encrypt', kind, sendMime);
+          }
+        }
+      } catch {
+        // getParameters is best-effort.
+      }
+      try {
+        if (transceiver.receiver && typeof transceiver.receiver.getParameters === 'function') {
+          const recvMime = pickPrimaryCodecMime(transceiver.receiver.getParameters(), kind);
+          if (recvMime) {
+            this._postCodecHint('decrypt', kind, recvMime);
+          }
+        }
+      } catch {
+        // getParameters is best-effort.
+      }
+    }
+  }
+
+  _acquireWakeLock() {
+    if (
+      this.disposed ||
+      this.mediaStopped ||
+      this.wakeLock ||
+      typeof navigator === 'undefined' ||
+      !navigator.wakeLock ||
+      typeof navigator.wakeLock.request !== 'function'
+    ) {
+      return;
+    }
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+      return;
+    }
+    const reqId = ++this.wakeLockRequestId;
+    navigator.wakeLock
+      .request('screen')
+      .then((sentinel) => {
+        if (this.disposed || this.mediaStopped || reqId !== this.wakeLockRequestId) {
+          sentinel.release().catch(() => {});
+          return;
+        }
+        this.wakeLock = sentinel;
+        sentinel.onrelease = () => {
+          if (this.wakeLock === sentinel) {
+            this.wakeLock = null;
+          }
+        };
+      })
+      .catch(() => {
+        // Screen Wake Lock is best-effort across mobile browsers.
+      });
+  }
+
+  _releaseWakeLock() {
+    this.wakeLockRequestId += 1;
+    const sentinel = this.wakeLock;
+    this.wakeLock = null;
+    if (sentinel) {
+      sentinel.onrelease = null;
+      try {
+        sentinel.release().catch(() => {});
+      } catch {
+        // Already released.
       }
     }
   }
@@ -1013,6 +1375,7 @@ export class JsCallController {
   }
 
   clearKeys() {
+    this.lastCodecHints.clear();
     if (this.disposed || !this.worker) {
       return;
     }
@@ -1027,12 +1390,8 @@ export class JsCallController {
     if (this.disposed) {
       return null;
     }
-    if (!this.analyserCtx) {
-      this.analyserCtx = createAudioContext();
-    }
-    if (this.analyserCtx && this.analyserCtx.state === 'suspended') {
-      this.analyserCtx.resume().catch(() => {});
-    }
+    this.analyserCtx = getSharedAudioContext(true);
+    resumeAudioContextIfNeeded(this.analyserCtx);
     return this.analyserCtx;
   }
 
@@ -1173,20 +1532,50 @@ export class JsCallController {
     }
   }
 
-  _syncRemoteElements() {
+  _syncRemoteElements(forcePlay = false) {
     if (typeof document === 'undefined') {
       return;
     }
+    const videoTracks = this.remoteStream.getVideoTracks().filter((t) => t.readyState === 'live');
+    const audioTracks = this.remoteStream.getAudioTracks().filter((t) => t.readyState === 'live');
+    const videoIds = videoTracks
+      .map((t) => t.id)
+      .sort()
+      .join(',');
+    const audioIds = audioTracks
+      .map((t) => t.id)
+      .sort()
+      .join(',');
+
+    if (videoIds !== this.lastRemoteVideoTrackIds) {
+      this.lastRemoteVideoTrackIds = videoIds;
+      this.remoteVideoStream = videoTracks.length > 0 ? new MediaStream(videoTracks) : null;
+    } else if (videoTracks.length > 0 && !this.remoteVideoStream) {
+      this.remoteVideoStream = new MediaStream(videoTracks);
+    }
+
+    if (audioIds !== this.lastRemoteAudioTrackIds) {
+      this.lastRemoteAudioTrackIds = audioIds;
+      this.remoteAudioStream = audioTracks.length > 0 ? new MediaStream(audioTracks) : null;
+    } else if (audioTracks.length > 0 && !this.remoteAudioStream) {
+      this.remoteAudioStream = new MediaStream(audioTracks);
+    }
+
     if (this.remoteVideoElementId) {
       const videoEl = document.getElementById(this.remoteVideoElementId);
       if (videoEl) {
         videoEl.playsInline = true;
         // If a separate remote audio element is attached, mute the video element to avoid double audio.
         videoEl.muted = Boolean(this.remoteAudioElementId);
-        if (videoEl.srcObject !== this.remoteStream) {
-          videoEl.srcObject = this.remoteStream;
+        const videoSrcChanged = videoEl.srcObject !== this.remoteVideoStream;
+        if (videoSrcChanged) {
+          videoEl.srcObject = this.remoteVideoStream;
         }
-        if (typeof videoEl.play === 'function') {
+        if (
+          this.remoteVideoStream &&
+          typeof videoEl.play === 'function' &&
+          (forcePlay || videoSrcChanged || videoEl.paused)
+        ) {
           videoEl.play().catch(() => {});
         }
       }
@@ -1194,13 +1583,154 @@ export class JsCallController {
     if (this.remoteAudioElementId) {
       const audioEl = document.getElementById(this.remoteAudioElementId);
       if (audioEl) {
-        if (audioEl.srcObject !== this.remoteStream) {
-          audioEl.srcObject = this.remoteStream;
+        const audioSrcChanged = audioEl.srcObject !== this.remoteAudioStream;
+        if (audioSrcChanged) {
+          audioEl.srcObject = this.remoteAudioStream;
         }
-        if (typeof audioEl.play === 'function') {
-          audioEl.play().catch(() => {});
+        if (
+          this.remoteAudioStream &&
+          typeof audioEl.play === 'function' &&
+          (forcePlay || audioSrcChanged || (!this.autoplayBlocked && audioEl.paused))
+        ) {
+          const playRes = audioEl.play();
+          if (playRes && typeof playRes.then === 'function') {
+            playRes.then(
+              () => {
+                if (!this.disposed && this.autoplayBlocked) {
+                  this.autoplayBlocked = false;
+                  this._call('onAutoplayBlocked', false);
+                }
+              },
+              (err) => {
+                if (!this.disposed && err?.name === 'NotAllowedError' && !this.autoplayBlocked) {
+                  this.autoplayBlocked = true;
+                  this._call('onAutoplayBlocked', true);
+                }
+              },
+            );
+          }
         }
       }
+    }
+  }
+
+  _wireLocalVideoTrackLifecycle(track) {
+    if (!track) {
+      return;
+    }
+    track.onended = () => {
+      if (this.disposed || this.localVideoTrack !== track) {
+        return;
+      }
+      this.localStream.removeTrack(track);
+      this.localVideoTrack = null;
+      this.videoEnabled = false;
+      if (!this.screenTrack && this.videoSender) {
+        this.videoSender.replaceTrack(null).catch(() => {});
+      }
+      this._syncLocalVideoElement();
+      this._call('onLocalVideoEnded');
+    };
+  }
+
+  _recordCameraTrack(track, fallbackFacing, explicitDeviceId = null) {
+    const info = detectTrackCameraInfo(track, fallbackFacing || this.preferredFacingMode || 'user');
+    if (!info.deviceId && explicitDeviceId) {
+      info.deviceId = explicitDeviceId;
+    }
+    this.currentCameraInfo = info;
+    this.preferredFacingMode = info.facingMode;
+    if (info.deviceId) {
+      this.selectedVideoDeviceId = info.deviceId;
+    }
+    return info;
+  }
+
+  _videoConstraintPresets(videoDeviceId, facingMode) {
+    const idealFacing = facingMode === 'environment' ? 'environment' : 'user';
+    const presets = [];
+    if (videoDeviceId) {
+      presets.push({ deviceId: { ideal: videoDeviceId }, ...VIDEO_IDEAL_CAPS });
+      presets.push({ deviceId: { ideal: videoDeviceId } });
+    }
+    presets.push({ facingMode: { ideal: idealFacing }, ...VIDEO_IDEAL_CAPS });
+    presets.push({ facingMode: { ideal: idealFacing } });
+    presets.push(true);
+    return presets;
+  }
+
+  async _getUserMediaWithVideoPresets(audioConstraint, videoPresets) {
+    let lastErr = null;
+    for (let i = 0; i < videoPresets.length; i += 1) {
+      try {
+        return await navigator.mediaDevices.getUserMedia({
+          audio: audioConstraint,
+          video: videoPresets[i],
+        });
+      } catch (err) {
+        lastErr = err;
+        if (!isOverconstrainedError(err) || i + 1 >= videoPresets.length) {
+          throw err;
+        }
+      }
+    }
+    throw lastErr || new Error('Could not acquire camera stream.');
+  }
+
+  _releaseLocalCameraForSwitch() {
+    if (!this.screenTrack && this.localVideoElementId && typeof document !== 'undefined') {
+      const el = document.getElementById(this.localVideoElementId);
+      if (el) {
+        try {
+          el.srcObject = null;
+        } catch {
+          // Ignore detach error.
+        }
+      }
+    }
+    const prev = this.localVideoTrack;
+    this.localVideoTrack = null;
+    if (prev) {
+      this.localStream.removeTrack(prev);
+      stopTracks([prev]);
+    }
+  }
+
+  async _restorePreviousCamera(prevDeviceId, prevFacing, wasVideoEnabled) {
+    if (this.disposed || !this.pc) {
+      return;
+    }
+    try {
+      const stream = await this._getUserMediaWithVideoPresets(
+        false,
+        this._videoConstraintPresets(prevDeviceId, prevFacing),
+      );
+      const track = stream.getVideoTracks()[0] || null;
+      const unused = stream.getTracks().filter((t) => t !== track);
+      if (unused.length > 0) {
+        stopTracks(unused);
+      }
+      if (!track || this.disposed || !this.pc) {
+        stopTracks([track]);
+        return;
+      }
+      track.enabled = wasVideoEnabled;
+      if (!this.screenTrack) {
+        await this._attachOrReplaceSenderTrack('video', track);
+      }
+      if (this.disposed) {
+        stopTracks([track]);
+        return;
+      }
+      this.localVideoTrack = track;
+      if (!this.localStream.getTrackById(track.id)) {
+        this.localStream.addTrack(track);
+      }
+      this._wireLocalVideoTrackLifecycle(track);
+      this._recordCameraTrack(track, prevFacing, prevDeviceId);
+      this._syncLocalVideoElement();
+    } catch {
+      this._syncLocalVideoElement();
     }
   }
 
@@ -1216,6 +1746,44 @@ export class JsCallController {
       }
       return false;
     }
+
+    // Reuse an existing non-stopped transceiver of the same kind (e.g. a `recvonly` video
+    // transceiver created when callee accepted a video call audio-only) instead of adding a
+    // duplicate second `m=video` transceiver.
+    const reusable = this.pc.getTransceivers().find((t) => {
+      if (t.stopped || !t.sender) {
+        return false;
+      }
+      const tKind = t.receiver?.track?.kind || t.sender?.track?.kind;
+      return tKind === kind && !t.sender.track;
+    });
+    if (reusable) {
+      const sender = reusable.sender;
+      const prevDir = reusable.direction;
+      const curDir = reusable.currentDirection;
+      this._attachSenderTransform(sender, kind);
+      if (reusable.receiver) {
+        this._attachReceiverTransform(reusable.receiver, kind);
+      }
+      if (kind === 'video') {
+        preferVp8CodecOnTransceiver(reusable);
+      }
+      await sender.replaceTrack(track);
+      if (this.disposed) {
+        throw new Error('call bridge was disposed while attaching media track');
+      }
+      if (prevDir === 'recvonly' || prevDir === 'inactive') {
+        reusable.direction = 'sendrecv';
+      }
+      if (kind === 'audio') {
+        this.audioSender = sender;
+      } else {
+        this.videoSender = sender;
+      }
+      this._syncCodecHints();
+      return curDir !== 'sendrecv' && curDir !== 'sendonly';
+    }
+
     const sender = this.pc.addTrack(track, this.localStream);
     try {
       this._attachSenderTransform(sender, kind);
@@ -1249,19 +1817,19 @@ export class JsCallController {
     if (!audio && !video) {
       return;
     }
-    const constraints = {
-      audio: audio
-        ? audioDeviceId
-          ? { deviceId: { ideal: audioDeviceId } }
-          : true
-        : false,
-      video: video
-        ? videoDeviceId
-          ? { deviceId: { ideal: videoDeviceId } }
-          : true
-        : false,
-    };
-    const stream = await navigator.mediaDevices.getUserMedia(constraints);
+    this._acquireWakeLock();
+    const audioConstraint = audio
+      ? audioDeviceId
+        ? { deviceId: { ideal: audioDeviceId } }
+        : true
+      : false;
+    const targetVideoDevice = videoDeviceId || this.selectedVideoDeviceId || null;
+    const stream = video
+      ? await this._getUserMediaWithVideoPresets(
+          audioConstraint,
+          this._videoConstraintPresets(targetVideoDevice, this.preferredFacingMode),
+        )
+      : await navigator.mediaDevices.getUserMedia({ audio: audioConstraint, video: false });
     const newAudio = stream.getAudioTracks()[0] || null;
     const newVideo = stream.getVideoTracks()[0] || null;
     const unused = stream.getTracks().filter((t) => t !== newAudio && t !== newVideo);
@@ -1315,6 +1883,8 @@ export class JsCallController {
         if (!this.localStream.getTrackById(newVideo.id)) {
           this.localStream.addTrack(newVideo);
         }
+        this._wireLocalVideoTrackLifecycle(newVideo);
+        this._recordCameraTrack(newVideo, this.preferredFacingMode, targetVideoDevice);
         videoCommitted = true;
         this._syncLocalVideoElement();
       }
@@ -1343,7 +1913,8 @@ export class JsCallController {
       this._wireControlChannel(channel);
     }
     for (const transceiver of this.pc.getTransceivers()) {
-      if (transceiver.sender?.track?.kind === 'video') {
+      const kind = transceiver.sender?.track?.kind || transceiver.receiver?.track?.kind;
+      if (kind === 'video') {
         preferVp8CodecOnTransceiver(transceiver);
       }
     }
@@ -1352,6 +1923,7 @@ export class JsCallController {
       throw new Error('call bridge is disposed');
     }
     await this.pc.setLocalDescription(offer);
+    this._syncCodecHints();
     return this.pc.localDescription?.sdp || offer.sdp || '';
   }
 
@@ -1372,15 +1944,22 @@ export class JsCallController {
     }
   }
 
-  async handleOfferAndCreateAnswer(sdp) {
+  async handleOfferAndCreateAnswer(sdp, polite = false) {
     if (this.disposed || !this.pc) {
       throw new Error('call bridge is disposed');
+    }
+    if (polite && this.pc.signalingState === 'have-local-offer') {
+      await this.pc.setLocalDescription({ type: 'rollback' });
+      if (this.disposed || !this.pc) {
+        throw new Error('call bridge is disposed');
+      }
     }
     await this.pc.setRemoteDescription({ type: 'offer', sdp });
     if (this.disposed || !this.pc) {
       throw new Error('call bridge is disposed');
     }
     this._attachAllCurrentReceiverTransforms();
+    this._syncCodecHints();
     await this._flushPendingRemoteCandidates();
     if (this.disposed || !this.pc) {
       throw new Error('call bridge is disposed');
@@ -1390,6 +1969,7 @@ export class JsCallController {
       throw new Error('call bridge is disposed');
     }
     await this.pc.setLocalDescription(answer);
+    this._syncCodecHints();
     return this.pc.localDescription?.sdp || answer.sdp || '';
   }
 
@@ -1402,6 +1982,7 @@ export class JsCallController {
       throw new Error('call bridge is disposed');
     }
     this._attachAllCurrentReceiverTransforms();
+    this._syncCodecHints();
     await this._flushPendingRemoteCandidates();
   }
 
@@ -1409,18 +1990,27 @@ export class JsCallController {
     if (this.disposed || !this.pc) {
       return;
     }
-    const init = {
-      candidate,
-      sdpMid: sdpMid ?? null,
-      sdpMLineIndex: sdpMLineIndex ?? null,
-    };
+    // Empty candidate string signals end-of-candidates (`pc.addIceCandidate(null)`).
+    const init = !candidate
+      ? null
+      : {
+          candidate,
+          sdpMid: sdpMid ?? null,
+          sdpMLineIndex: sdpMLineIndex ?? null,
+        };
     if (!this.pc.remoteDescription) {
       if (this.pendingRemoteCandidates.length < MAX_PENDING_CANDIDATES) {
         this.pendingRemoteCandidates.push(init);
       }
       return;
     }
-    await this.pc.addIceCandidate(init);
+    try {
+      await this.pc.addIceCandidate(init);
+    } catch (err) {
+      if (init !== null) {
+        throw err;
+      }
+    }
   }
 
   sendControlBytes(bytes) {
@@ -1471,7 +2061,10 @@ export class JsCallController {
       return false;
     }
 
-    const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+    const stream = await this._getUserMediaWithVideoPresets(
+      false,
+      this._videoConstraintPresets(this.selectedVideoDeviceId, this.preferredFacingMode),
+    );
     const track = stream.getVideoTracks()[0] || null;
     const unused = stream.getTracks().filter((t) => t !== track);
     if (unused.length > 0) {
@@ -1503,6 +2096,8 @@ export class JsCallController {
       if (!this.localStream.getTrackById(track.id)) {
         this.localStream.addTrack(track);
       }
+      this._wireLocalVideoTrackLifecycle(track);
+      this._recordCameraTrack(track, this.preferredFacingMode, this.selectedVideoDeviceId);
       committed = true;
       this._syncLocalVideoElement();
       return added;
@@ -1643,10 +2238,35 @@ export class JsCallController {
     if (this.disposed || !this.pc) {
       throw new Error('call bridge is disposed');
     }
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: false,
-      video: deviceId ? { deviceId: { exact: deviceId } } : true,
-    });
+    const prevDeviceId =
+      this.selectedVideoDeviceId ||
+      this.currentCameraInfo?.deviceId ||
+      this.localVideoTrack?.getSettings?.()?.deviceId ||
+      null;
+    const prevFacing = this.currentCameraInfo?.facingMode || this.preferredFacingMode || 'user';
+    const hadLiveLocalVideo = Boolean(
+      this.localVideoTrack && this.localVideoTrack.readyState === 'live',
+    );
+    const wasVideoEnabled = this.videoEnabled;
+
+    // Release active camera hardware BEFORE calling `getUserMedia` so iOS Safari and Android
+    // single-camera hardware locks do not reject with `NotReadableError`/`AbortError`.
+    this._releaseLocalCameraForSwitch();
+
+    const presets = deviceId
+      ? [{ deviceId: { exact: deviceId }, ...VIDEO_IDEAL_CAPS }, { deviceId: { exact: deviceId } }]
+      : this._videoConstraintPresets(null, prevFacing);
+
+    let stream;
+    try {
+      stream = await this._getUserMediaWithVideoPresets(false, presets);
+    } catch (err) {
+      if (!this.disposed && hadLiveLocalVideo) {
+        await this._restorePreviousCamera(prevDeviceId, prevFacing, wasVideoEnabled);
+      }
+      throw err;
+    }
+
     const track = stream.getVideoTracks()[0] || null;
     const unused = stream.getTracks().filter((t) => t !== track);
     if (unused.length > 0) {
@@ -1657,10 +2277,12 @@ export class JsCallController {
       throw new Error('call bridge was disposed while switching camera');
     }
     if (!track) {
+      if (hadLiveLocalVideo) {
+        await this._restorePreviousCamera(prevDeviceId, prevFacing, wasVideoEnabled);
+      }
       throw new Error('no video track returned');
     }
     let committed = false;
-    let prevToStop = null;
     try {
       track.enabled = this.videoEnabled;
       if (!this.screenTrack) {
@@ -1669,25 +2291,212 @@ export class JsCallController {
           throw new Error('call bridge was disposed while switching camera');
         }
       }
-      const prev = this.localVideoTrack;
       this.localVideoTrack = track;
-      if (prev && prev !== track) {
-        this.localStream.removeTrack(prev);
-        prevToStop = prev;
-      }
       if (!this.localStream.getTrackById(track.id)) {
         this.localStream.addTrack(track);
       }
+      this._wireLocalVideoTrackLifecycle(track);
+      this._recordCameraTrack(track, prevFacing, deviceId || null);
       committed = true;
       this._syncLocalVideoElement();
-    } finally {
-      if (prevToStop) {
-        stopTracks([prevToStop]);
+    } catch (err) {
+      if (!this.disposed && hadLiveLocalVideo) {
+        await this._restorePreviousCamera(prevDeviceId, prevFacing, wasVideoEnabled);
       }
+      throw err;
+    } finally {
       if (!committed || this.disposed) {
         stopTracks([track]);
       }
     }
+  }
+
+  async flipCamera() {
+    if (this.disposed || !this.pc) {
+      throw new Error('call bridge is disposed');
+    }
+    const prevFacing = this.currentCameraInfo?.facingMode || this.preferredFacingMode || 'user';
+    const nextFacing = prevFacing === 'environment' ? 'user' : 'environment';
+    const prevDeviceId =
+      this.selectedVideoDeviceId ||
+      this.currentCameraInfo?.deviceId ||
+      this.localVideoTrack?.getSettings?.()?.deviceId ||
+      null;
+    const hadLiveLocalVideo = Boolean(
+      this.localVideoTrack && this.localVideoTrack.readyState === 'live',
+    );
+    const wasVideoEnabled = this.videoEnabled;
+
+    // Enumerate video inputs before stopping the track so labels/IDs remain visible for desktop
+    // multi-cam fallback.
+    let videoInputIds = [];
+    try {
+      if (
+        typeof navigator !== 'undefined' &&
+        navigator.mediaDevices &&
+        typeof navigator.mediaDevices.enumerateDevices === 'function'
+      ) {
+        const all = await navigator.mediaDevices.enumerateDevices();
+        videoInputIds = all
+          .filter((d) => d.kind === 'videoinput' && d.deviceId)
+          .map((d) => d.deviceId);
+      }
+    } catch {
+      // Best-effort enumeration.
+    }
+    if (this.disposed || !this.pc) {
+      throw new Error('call bridge is disposed');
+    }
+
+    const pickNextDesktopDeviceId = () => {
+      if (videoInputIds.length < 2) {
+        return null;
+      }
+      const idx = prevDeviceId ? videoInputIds.indexOf(prevDeviceId) : -1;
+      return videoInputIds[(idx + 1) % videoInputIds.length] || null;
+    };
+
+    // Release active camera track + preview BEFORE acquiring the flipped camera (iOS/Android lock).
+    this._releaseLocalCameraForSwitch();
+
+    let track = null;
+    let fallbackFacing = nextFacing;
+    let explicitDeviceId = null;
+
+    const extractTrack = (stream) => {
+      const t = stream.getVideoTracks()[0] || null;
+      const unused = stream.getTracks().filter((x) => x !== t);
+      if (unused.length > 0) {
+        stopTracks(unused);
+      }
+      return t;
+    };
+
+    try {
+      // 1. Try exact facingMode first (most reliable on iOS Safari & Android phones).
+      try {
+        const s = await this._getUserMediaWithVideoPresets(false, [
+          { facingMode: { exact: nextFacing }, ...VIDEO_IDEAL_CAPS },
+          { facingMode: { exact: nextFacing } },
+        ]);
+        track = extractTrack(s);
+      } catch (err) {
+        if (!isOverconstrainedError(err)) {
+          throw err;
+        }
+      }
+
+      // 2. Fallback to ideal facingMode; if desktop multi-cam returns the exact same deviceId,
+      //    stop it and cycle to an alternate videoinput deviceId below.
+      if (!track && !this.disposed) {
+        try {
+          const s = await this._getUserMediaWithVideoPresets(false, [
+            { facingMode: { ideal: nextFacing }, ...VIDEO_IDEAL_CAPS },
+            { facingMode: { ideal: nextFacing } },
+          ]);
+          const candidate = extractTrack(s);
+          const candidateId = candidate?.getSettings?.()?.deviceId || null;
+          const altId = pickNextDesktopDeviceId();
+          if (candidate && prevDeviceId && candidateId === prevDeviceId && altId) {
+            stopTracks([candidate]);
+          } else {
+            track = candidate;
+          }
+        } catch (err) {
+          if (!isOverconstrainedError(err)) {
+            throw err;
+          }
+        }
+      }
+
+      // 3. Desktop multi-cam fallback: cycle to the next alternate videoinput deviceId.
+      if (!track && !this.disposed) {
+        const altId = pickNextDesktopDeviceId();
+        if (altId) {
+          const s = await this._getUserMediaWithVideoPresets(false, [
+            { deviceId: { exact: altId }, ...VIDEO_IDEAL_CAPS },
+            { deviceId: { exact: altId } },
+          ]);
+          track = extractTrack(s);
+          fallbackFacing = 'user';
+          explicitDeviceId = altId;
+        }
+      }
+
+      if (this.disposed) {
+        stopTracks([track]);
+        throw new Error('call bridge was disposed while flipping camera');
+      }
+      if (!track) {
+        throw new Error('No alternate camera is available on this device.');
+      }
+
+      let committed = false;
+      try {
+        track.enabled = this.videoEnabled;
+        if (!this.screenTrack) {
+          await this._attachOrReplaceSenderTrack('video', track);
+          if (this.disposed) {
+            throw new Error('call bridge was disposed while flipping camera');
+          }
+        }
+        this.localVideoTrack = track;
+        if (!this.localStream.getTrackById(track.id)) {
+          this.localStream.addTrack(track);
+        }
+        this._wireLocalVideoTrackLifecycle(track);
+        const info = this._recordCameraTrack(track, fallbackFacing, explicitDeviceId);
+        committed = true;
+        this._syncLocalVideoElement();
+        return JSON.stringify(info);
+      } finally {
+        if (!committed || this.disposed) {
+          stopTracks([track]);
+        }
+      }
+    } catch (err) {
+      if (!this.disposed && hadLiveLocalVideo) {
+        await this._restorePreviousCamera(prevDeviceId, prevFacing, wasVideoEnabled);
+      }
+      throw err;
+    }
+  }
+
+  getCameraInfo() {
+    return JSON.stringify(this.currentCameraInfo);
+  }
+
+  resumeMedia() {
+    if (this.disposed || this.mediaStopped) {
+      return;
+    }
+    js_unlock_audio_context();
+    this._acquireWakeLock();
+    this._syncLocalVideoElement();
+    this._syncRemoteElements(true);
+  }
+
+  needsIceRestart() {
+    if (this.disposed || !this.pc || this.pc.signalingState !== 'stable') {
+      return false;
+    }
+    return (
+      this.pc.iceConnectionState === 'disconnected' ||
+      this.pc.iceConnectionState === 'failed' ||
+      this.pc.connectionState === 'disconnected' ||
+      this.pc.connectionState === 'failed'
+    );
+  }
+
+  onForegroundReturn() {
+    if (this.disposed || this.mediaStopped) {
+      return false;
+    }
+    js_resume_audio_context();
+    this._acquireWakeLock();
+    this._syncLocalVideoElement();
+    this._syncRemoteElements(true);
+    return this.needsIceRestart();
   }
 
   attachLocalVideo(elementId) {
@@ -1741,8 +2550,8 @@ export class JsCallController {
     let videoFramesDecoded = 0;
     let videoFramesEncoded = 0;
     let roundTripTimeMs = null;
-    let selectedLocalCandidateId = null;
-    let selectedRemoteCandidateId = null;
+    let transportSelectedPairId = null;
+    const candidatePairs = new Map();
     const candidates = new Map();
 
     pcReport.forEach((stat) => {
@@ -1762,23 +2571,52 @@ export class JsCallController {
           videoBytesReceived += stat.bytesReceived || 0;
           videoFramesDecoded += stat.framesDecoded || 0;
         }
-      } else if (stat.type === 'candidate-pair' && (stat.selected || stat.state === 'succeeded')) {
-        if (typeof stat.currentRoundTripTime === 'number') {
-          roundTripTimeMs = stat.currentRoundTripTime * 1000;
-        }
-        if (stat.selected || !selectedLocalCandidateId) {
-          selectedLocalCandidateId = stat.localCandidateId || null;
-          selectedRemoteCandidateId = stat.remoteCandidateId || null;
-        }
+      } else if (stat.type === 'transport' && stat.selectedCandidatePairId) {
+        transportSelectedPairId = stat.selectedCandidatePairId;
+      } else if (stat.type === 'candidate-pair') {
+        candidatePairs.set(stat.id, stat);
       } else if (stat.type === 'local-candidate' || stat.type === 'remote-candidate') {
         candidates.set(stat.id, stat.candidateType || '');
       }
     });
 
+    let activePair = transportSelectedPairId ? candidatePairs.get(transportSelectedPairId) : null;
+    if (!activePair) {
+      for (const pair of candidatePairs.values()) {
+        if (pair.selected) {
+          activePair = pair;
+          break;
+        }
+      }
+    }
+    if (!activePair) {
+      for (const pair of candidatePairs.values()) {
+        if (pair.nominated && pair.state === 'succeeded') {
+          activePair = pair;
+          break;
+        }
+      }
+    }
+    if (!activePair) {
+      for (const pair of candidatePairs.values()) {
+        if (pair.state === 'succeeded') {
+          activePair = pair;
+          break;
+        }
+      }
+    }
+
     let candidatePairType = null;
-    if (selectedLocalCandidateId || selectedRemoteCandidateId) {
-      const localType = candidates.get(selectedLocalCandidateId) || '';
-      const remoteType = candidates.get(selectedRemoteCandidateId) || '';
+    if (activePair) {
+      if (typeof activePair.currentRoundTripTime === 'number') {
+        roundTripTimeMs = activePair.currentRoundTripTime * 1000;
+      }
+      const localType = activePair.localCandidateId
+        ? candidates.get(activePair.localCandidateId) || ''
+        : '';
+      const remoteType = activePair.remoteCandidateId
+        ? candidates.get(activePair.remoteCandidateId) || ''
+        : '';
       if (localType || remoteType) {
         candidatePairType =
           localType && remoteType ? `${localType}/${remoteType}` : localType || remoteType;
@@ -1803,9 +2641,11 @@ export class JsCallController {
   }
 
   stopMediaAndKeys() {
+    this.mediaStopped = true;
     this.callbacks = {};
 
     js_stop_all_ringtones();
+    this._releaseWakeLock();
 
     if (this.speakingTimer !== null) {
       clearInterval(this.speakingTimer);
@@ -1831,14 +2671,8 @@ export class JsCallController {
     this.localAnalyserBuf = null;
     this.remoteAnalyser = null;
     this.remoteAnalyserBuf = null;
-    if (this.analyserCtx) {
-      try {
-        this.analyserCtx.close().catch(() => {});
-      } catch {
-        // Ignore.
-      }
-      this.analyserCtx = null;
-    }
+    // Do not close `sharedAudioCtx` — keep it gesture-unlocked for subsequent calls & voice notes.
+    this.analyserCtx = null;
 
     stopTracks([
       this.localAudioTrack,
@@ -1852,6 +2686,12 @@ export class JsCallController {
     this.screenTrack = null;
     this.audioSender = null;
     this.videoSender = null;
+    this.remoteVideoStream = null;
+    this.remoteAudioStream = null;
+    this.lastRemoteVideoTrackIds = '';
+    this.lastRemoteAudioTrackIds = '';
+    this.autoplayBlocked = false;
+    this.lastCodecHints.clear();
 
     if (typeof document !== 'undefined') {
       for (const id of [
@@ -2006,11 +2846,11 @@ const VOICE_MAX_DURATION_MS = 600000;
 const VOICE_WAVEFORM_BARS = 40;
 const VOICE_TICK_MS = 100;
 const VOICE_MIME_CANDIDATES = [
-  { mime: 'audio/ogg;codecs=opus', ext: 'ogg', cleanMime: 'audio/ogg' },
-  { mime: 'audio/webm;codecs=opus', ext: 'weba', cleanMime: 'audio/webm' },
   { mime: 'audio/mp4;codecs=mp4a.40.2', ext: 'm4a', cleanMime: 'audio/mp4' },
   { mime: 'audio/mp4', ext: 'm4a', cleanMime: 'audio/mp4' },
+  { mime: 'audio/webm;codecs=opus', ext: 'weba', cleanMime: 'audio/webm' },
   { mime: 'audio/webm', ext: 'weba', cleanMime: 'audio/webm' },
+  { mime: 'audio/ogg;codecs=opus', ext: 'ogg', cleanMime: 'audio/ogg' },
 ];
 
 let activeVoiceRec = null;
@@ -2034,6 +2874,35 @@ function pickVoiceFormat() {
     }
   }
   return null;
+}
+
+function resolveVoiceMimeAndExt(actualMime, fallbackFormat) {
+  const raw = typeof actualMime === 'string' ? actualMime.trim() : '';
+  const essence = raw ? raw.split(';')[0].trim().toLowerCase() : '';
+  if (
+    essence === 'audio/mp4' ||
+    essence === 'audio/x-m4a' ||
+    essence === 'audio/aac' ||
+    essence === 'video/mp4'
+  ) {
+    return { cleanMime: 'audio/mp4', ext: 'm4a' };
+  }
+  if (essence === 'audio/webm' || essence === 'video/webm') {
+    return { cleanMime: 'audio/webm', ext: 'weba' };
+  }
+  if (essence === 'audio/ogg' || essence === 'application/ogg') {
+    return { cleanMime: 'audio/ogg', ext: 'ogg' };
+  }
+  if (essence === 'audio/wav' || essence === 'audio/wave' || essence === 'audio/x-wav') {
+    return { cleanMime: 'audio/wav', ext: 'wav' };
+  }
+  if (essence.startsWith('audio/')) {
+    return { cleanMime: essence, ext: fallbackFormat?.ext || 'm4a' };
+  }
+  return {
+    cleanMime: fallbackFormat?.cleanMime || 'audio/mp4',
+    ext: fallbackFormat?.ext || 'm4a',
+  };
 }
 
 function downsampleVoicePeaks(samples, targetBars) {
@@ -2081,14 +2950,8 @@ function releaseVoiceResources(rec) {
   }
   rec.analyser = null;
   rec.analyserBuf = null;
-  if (rec.audioCtx) {
-    try {
-      rec.audioCtx.close().catch(() => {});
-    } catch {
-      // Ignore close failure.
-    }
-    rec.audioCtx = null;
-  }
+  // Keep `sharedAudioCtx` open and gesture-unlocked across recordings and calls.
+  rec.audioCtx = null;
   if (rec.stream) {
     stopTracks(rec.stream.getTracks());
     rec.stream = null;
@@ -2159,8 +3022,13 @@ function finalizeVoiceRecording(rec) {
         VOICE_MAX_DURATION_MS,
         Math.max(1, Math.round((rec.stoppedAt || performance.now()) - rec.startedAt)),
       );
-      const mime = rec.format.cleanMime;
-      const filename = buildVoiceFilename(rec.format.ext);
+      const observedMime =
+        (rec.recorder && typeof rec.recorder.mimeType === 'string' && rec.recorder.mimeType) ||
+        rec.actualMime ||
+        '';
+      const resolved = resolveVoiceMimeAndExt(observedMime, rec.format);
+      const mime = resolved.cleanMime;
+      const filename = buildVoiceFilename(resolved.ext);
       const blob = new Blob(rec.chunks, { type: mime });
       const waveform = downsampleVoicePeaks(rec.samples, VOICE_WAVEFORM_BARS);
       rec.chunks.length = 0;
@@ -2208,6 +3076,8 @@ function finalizeVoiceRecording(rec) {
 }
 
 export async function js_voice_start(onTick, onMaxReached, onError) {
+  // Synchronously unlock the shared AudioContext inside the user tap before `getUserMedia` awaits.
+  js_unlock_audio_context();
   js_voice_cancel_active();
   const format = pickVoiceFormat();
   if (!format) {
@@ -2223,6 +3093,7 @@ export async function js_voice_start(onTick, onMaxReached, onError) {
   const rec = {
     id: ++voiceRecSeq,
     format,
+    actualMime: '',
     cancelled: false,
     stream: null,
     audioCtx: null,
@@ -2257,13 +3128,27 @@ export async function js_voice_start(onTick, onMaxReached, onError) {
   }
   rec.stream = stream;
 
+  for (const track of stream.getAudioTracks()) {
+    track.onended = () => {
+      if (rec.cancelled || activeVoiceRec !== rec || rec.stopPromise) {
+        return;
+      }
+      js_voice_cancel_active();
+      if (typeof onError === 'function') {
+        try {
+          onError('Microphone capture was interrupted.');
+        } catch {
+          // Ignore callback errors.
+        }
+      }
+    };
+  }
+
   try {
-    const ctx = createAudioContext();
+    const ctx = getSharedAudioContext(true);
     if (ctx) {
       try {
-        if (ctx.state === 'suspended') {
-          ctx.resume().catch(() => {});
-        }
+        resumeAudioContextIfNeeded(ctx);
         const source = ctx.createMediaStreamSource(stream);
         const analyser = ctx.createAnalyser();
         analyser.fftSize = 256;
@@ -2273,11 +3158,7 @@ export async function js_voice_start(onTick, onMaxReached, onError) {
         rec.analyser = analyser;
         rec.analyserBuf = new Float32Array(analyser.fftSize);
       } catch {
-        try {
-          ctx.close().catch(() => {});
-        } catch {
-          // Ignore.
-        }
+        // Live waveform analysis is best-effort; never close `sharedAudioCtx`.
       }
     }
 
@@ -2295,8 +3176,14 @@ export async function js_voice_start(onTick, onMaxReached, onError) {
       }
     }
     rec.recorder = recorder;
+    if (typeof recorder.mimeType === 'string' && recorder.mimeType.trim()) {
+      rec.actualMime = recorder.mimeType.trim();
+    }
     recorder.ondataavailable = (event) => {
       if (!rec.cancelled && event.data && event.data.size > 0) {
+        if (!rec.actualMime && typeof event.data.type === 'string' && event.data.type.trim()) {
+          rec.actualMime = event.data.type.trim();
+        }
         rec.chunks.push(event.data);
       }
     };
@@ -2316,7 +3203,11 @@ export async function js_voice_start(onTick, onMaxReached, onError) {
     };
 
     rec.startedAt = performance.now();
-    recorder.start(250);
+    // Omit timeslice to avoid Safari fMP4 fragmentation (data emits cleanly on `recorder.stop()`).
+    recorder.start();
+    if (!rec.actualMime && typeof recorder.mimeType === 'string' && recorder.mimeType.trim()) {
+      rec.actualMime = recorder.mimeType.trim();
+    }
 
     const sampleLevel = () => {
       if (!rec.analyser || !rec.analyserBuf) {
@@ -2393,6 +3284,8 @@ extern "C" {
     fn js_enumerate_devices() -> Promise;
     fn js_play_ringtone(incoming: bool);
     fn js_stop_all_ringtones();
+    fn js_unlock_audio_context();
+    fn js_resume_audio_context();
     pub(crate) fn js_voice_is_supported() -> bool;
     pub(crate) fn js_voice_is_recording() -> bool;
     pub(crate) fn js_voice_start(
@@ -2439,7 +3332,7 @@ extern "C" {
     fn create_offer(this: &JsCallController, ice_restart: bool) -> Promise;
 
     #[wasm_bindgen(method, js_name = handleOfferAndCreateAnswer)]
-    fn handle_offer_and_create_answer(this: &JsCallController, sdp: &str) -> Promise;
+    fn handle_offer_and_create_answer(this: &JsCallController, sdp: &str, polite: bool) -> Promise;
 
     #[wasm_bindgen(method, js_name = handleAnswer)]
     fn handle_answer(this: &JsCallController, sdp: &str) -> Promise;
@@ -2472,6 +3365,21 @@ extern "C" {
 
     #[wasm_bindgen(method, js_name = switchVideoDevice)]
     fn switch_video_device(this: &JsCallController, device_id: &str) -> Promise;
+
+    #[wasm_bindgen(method, js_name = flipCamera)]
+    fn flip_camera(this: &JsCallController) -> Promise;
+
+    #[wasm_bindgen(method, js_name = getCameraInfo)]
+    fn get_camera_info(this: &JsCallController) -> String;
+
+    #[wasm_bindgen(method, js_name = resumeMedia)]
+    fn resume_media(this: &JsCallController);
+
+    #[wasm_bindgen(method, js_name = needsIceRestart)]
+    fn needs_ice_restart(this: &JsCallController) -> bool;
+
+    #[wasm_bindgen(method, js_name = onForegroundReturn)]
+    fn on_foreground_return(this: &JsCallController) -> bool;
 
     #[wasm_bindgen(method, js_name = attachLocalVideo)]
     fn attach_local_video(this: &JsCallController, element_id: &str);
@@ -2511,9 +3419,24 @@ pub fn check_capabilities() -> CallCapabilities {
             supported: false,
             transform_mode: TransformMode::Unsupported,
             screen_share_supported: false,
+            can_set_audio_output: false,
             reason: Some("WebRTC is only available in a browser environment.".to_string()),
         }
     }
+}
+
+/// Synchronously unlock/resume the shared Web Audio context inside a user gesture (for iOS Safari
+/// ringtones, speaking levels, and voice recording waveform analysers).
+pub fn unlock_audio_context() {
+    #[cfg(target_arch = "wasm32")]
+    js_unlock_audio_context();
+}
+
+/// Best-effort resume of an existing shared Web Audio context (e.g. after returning to foreground
+/// from iOS Safari `'interrupted'` or `'suspended'` state).
+pub fn resume_audio_context() {
+    #[cfg(target_arch = "wasm32")]
+    js_resume_audio_context();
 }
 
 /// Enumerate available microphones, cameras, and audio output devices.
@@ -2561,6 +3484,8 @@ struct ClosureBag {
     _on_control_close: Closure<dyn FnMut()>,
     _on_control_message: Closure<dyn FnMut(Uint8Array)>,
     _on_screen_share_ended: Closure<dyn FnMut()>,
+    _on_local_video_ended: Closure<dyn FnMut()>,
+    _on_autoplay_blocked: Closure<dyn FnMut(bool)>,
     _on_speaking_levels: Closure<dyn FnMut(f32, f32, bool, bool)>,
     _on_error: Closure<dyn FnMut(String)>,
 }
@@ -2643,6 +3568,14 @@ impl CallBridge {
                 let cb = callbacks.on_screen_share_ended;
                 Closure::<dyn FnMut()>::new(move || cb())
             };
+            let on_local_video_ended = {
+                let cb = callbacks.on_local_video_ended;
+                Closure::<dyn FnMut()>::new(move || cb())
+            };
+            let on_autoplay_blocked = {
+                let cb = callbacks.on_autoplay_blocked;
+                Closure::<dyn FnMut(bool)>::new(move |blocked: bool| cb(blocked))
+            };
             let on_speaking_levels = {
                 let cb = callbacks.on_speaking_levels;
                 Closure::<dyn FnMut(f32, f32, bool, bool)>::new(
@@ -2691,6 +3624,14 @@ impl CallBridge {
                 on_screen_share_ended.as_ref().unchecked_ref(),
             )?;
             set_cb(
+                "onLocalVideoEnded",
+                on_local_video_ended.as_ref().unchecked_ref(),
+            )?;
+            set_cb(
+                "onAutoplayBlocked",
+                on_autoplay_blocked.as_ref().unchecked_ref(),
+            )?;
+            set_cb(
                 "onSpeakingLevels",
                 on_speaking_levels.as_ref().unchecked_ref(),
             )?;
@@ -2713,6 +3654,8 @@ impl CallBridge {
                         _on_control_close: on_control_close,
                         _on_control_message: on_control_message,
                         _on_screen_share_ended: on_screen_share_ended,
+                        _on_local_video_ended: on_local_video_ended,
+                        _on_autoplay_blocked: on_autoplay_blocked,
                         _on_speaking_levels: on_speaking_levels,
                         _on_error: on_error,
                     },
@@ -2815,9 +3758,21 @@ impl CallBridge {
     /// Apply a remote SDP offer, attach inbound E2EE transforms, flush queued ICE candidates, and
     /// return the local SDP answer.
     pub async fn handle_offer_and_create_answer(&self, sdp: &str) -> Result<String, String> {
+        self.handle_offer_and_create_answer_with_glare(sdp, false)
+            .await
+    }
+
+    /// Apply a remote SDP offer with optional polite rollback on glare (`have-local-offer`), attach
+    /// inbound E2EE transforms, flush queued ICE candidates, and return the local SDP answer.
+    pub async fn handle_offer_and_create_answer_with_glare(
+        &self,
+        sdp: &str,
+        polite: bool,
+    ) -> Result<String, String> {
         #[cfg(target_arch = "wasm32")]
         {
-            let promise = self.with_controller(|c| c.handle_offer_and_create_answer(sdp))?;
+            let promise =
+                self.with_controller(|c| c.handle_offer_and_create_answer(sdp, polite))?;
             let value = JsFuture::from(promise).await.map_err(js_error)?;
             value
                 .as_string()
@@ -2825,7 +3780,7 @@ impl CallBridge {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let _ = sdp;
+            let _ = (sdp, polite);
             Err("WebRTC call bridge is only available on wasm32.".to_string())
         }
     }
@@ -2977,6 +3932,81 @@ impl CallBridge {
         {
             let _ = device_id;
             Err("WebRTC call bridge is only available on wasm32.".to_string())
+        }
+    }
+
+    /// Flip between front (`"user"`) and rear (`"environment"`) cameras (releasing active camera
+    /// hardware first for iOS/Android single-camera locks, falling back to alternate desktop
+    /// cameras, and restoring the previous camera on failure).
+    pub async fn flip_camera(&self) -> Result<CameraInfo, String> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let promise = self.with_controller(JsCallController::flip_camera)?;
+            let raw = JsFuture::from(promise)
+                .await
+                .map_err(js_error)?
+                .as_string()
+                .ok_or_else(|| "flipCamera returned non-string camera metadata".to_string())?;
+            parse_camera_info_json(&raw)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Err("WebRTC call bridge is only available on wasm32.".to_string())
+        }
+    }
+
+    /// Inspect the currently active local camera's detected `facing_mode`, `device_id`, and
+    /// `mirrored` preference.
+    pub fn camera_info(&self) -> CameraInfo {
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.with_controller(JsCallController::get_camera_info)
+                .ok()
+                .and_then(|raw| parse_camera_info_json(&raw).ok())
+                .unwrap_or_default()
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            CameraInfo::default()
+        }
+    }
+
+    /// Synchronously unlock the shared `AudioContext`, re-acquire Screen Wake Lock, and re-trigger
+    /// `.play()` on attached local/remote media elements (called from a user tap when Safari/iOS
+    /// blocked audio autoplay).
+    pub fn resume_media(&self) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = self.with_controller(JsCallController::resume_media);
+        }
+    }
+
+    /// Whether the underlying `RTCPeerConnection` is currently `disconnected`/`failed` with
+    /// `signalingState === "stable"` and eligible for an ICE restart offer.
+    pub fn needs_ice_restart(&self) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.with_controller(JsCallController::needs_ice_restart)
+                .unwrap_or(false)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            false
+        }
+    }
+
+    /// Recover browser media resources after returning to the foreground (`visibilitychange`):
+    /// resumes suspended/interrupted `AudioContext`, re-acquires Screen Wake Lock, replays paused
+    /// Safari `<video>`/`<audio>`, and returns `true` if ICE needs restart.
+    pub fn on_foreground_return(&self) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.with_controller(JsCallController::on_foreground_return)
+                .unwrap_or(false)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            false
         }
     }
 
@@ -3133,19 +4163,21 @@ mod tests {
     #[test]
     fn capabilities_json_enforces_fail_closed_transform_requirement() {
         let supported = parse_capabilities_json(
-            r#"{"supported":true,"transformMode":"script_transform","screenShareSupported":true,"reason":null}"#,
+            r#"{"supported":true,"transformMode":"script_transform","screenShareSupported":true,"canSetAudioOutput":true,"reason":null}"#,
         );
         assert!(supported.supported);
         assert_eq!(supported.transform_mode, TransformMode::ScriptTransform);
         assert!(supported.screen_share_supported);
+        assert!(supported.can_set_audio_output);
         assert_eq!(supported.reason, None);
 
         let legacy = parse_capabilities_json(
-            r#"{"supported":true,"transformMode":"legacy_encoded_streams","screenShareSupported":false,"reason":null}"#,
+            r#"{"supported":true,"transformMode":"legacy_encoded_streams","screenShareSupported":false,"canSetAudioOutput":false,"reason":null}"#,
         );
         assert!(legacy.supported);
         assert_eq!(legacy.transform_mode, TransformMode::LegacyEncodedStreams);
         assert!(!legacy.screen_share_supported);
+        assert!(!legacy.can_set_audio_output);
 
         // Even if `supported: true` were somehow set, `unsupported` transform forces fail-closed.
         let unsupported = parse_capabilities_json(
@@ -3153,11 +4185,66 @@ mod tests {
         );
         assert!(!unsupported.supported);
         assert_eq!(unsupported.transform_mode, TransformMode::Unsupported);
+        assert!(!unsupported.can_set_audio_output);
         assert_eq!(unsupported.reason.as_deref(), Some("no transform"));
 
         let malformed = parse_capabilities_json("{not-json");
         assert!(!malformed.supported);
         assert_eq!(malformed.transform_mode, TransformMode::Unsupported);
+        assert!(!malformed.can_set_audio_output);
+    }
+
+    #[test]
+    fn camera_facing_and_info_parsers_disable_mirroring_for_rear_camera() {
+        assert_eq!(
+            infer_camera_facing(Some("environment"), "Front Camera", "user"),
+            ("environment".to_string(), false)
+        );
+        assert_eq!(
+            infer_camera_facing(Some("user"), "Back Camera", "environment"),
+            ("user".to_string(), true)
+        );
+        assert_eq!(
+            infer_camera_facing(None, "Back Triple Camera", "user"),
+            ("environment".to_string(), false)
+        );
+        assert_eq!(
+            infer_camera_facing(None, "camera2 0, facing back", "user"),
+            ("environment".to_string(), false)
+        );
+        assert_eq!(
+            infer_camera_facing(None, "Rear Camera", "user"),
+            ("environment".to_string(), false)
+        );
+        assert_eq!(
+            infer_camera_facing(None, "FaceTime HD Camera", "environment"),
+            ("user".to_string(), true)
+        );
+        // Unknown label falls back to `fallback_facing`.
+        assert_eq!(
+            infer_camera_facing(None, "USB Webcam", "user"),
+            ("user".to_string(), true)
+        );
+        assert_eq!(
+            infer_camera_facing(None, "USB Webcam", "environment"),
+            ("environment".to_string(), false)
+        );
+
+        let rear = parse_camera_info_json(
+            r#"{"facingMode":"environment","deviceId":"cam-rear-1","mirrored":false}"#,
+        )
+        .expect("rear camera json");
+        assert_eq!(rear.facing_mode, "environment");
+        assert_eq!(rear.device_id.as_deref(), Some("cam-rear-1"));
+        assert!(!rear.mirrored);
+
+        let front = parse_camera_info_json(r#"{"facingMode":"user","deviceId":""}"#)
+            .expect("front camera json");
+        assert_eq!(front.facing_mode, "user");
+        assert_eq!(front.device_id, None);
+        assert!(front.mirrored);
+
+        assert!(parse_camera_info_json("bad-json").is_err());
     }
 
     #[test]

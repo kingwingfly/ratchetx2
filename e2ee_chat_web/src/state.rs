@@ -384,6 +384,16 @@ pub struct ActiveCallUi {
     pub e2ee_dropped_frames: u64,
     pub minimized: bool,
     pub screen_share_supported: bool,
+    /// Whether the local camera preview should be horizontally mirrored (`true` for front/`user`,
+    /// `false` for rear/`environment`).
+    pub local_video_mirrored: bool,
+    /// Active local camera facing direction (`"user"` or `"environment"`).
+    pub camera_facing: String,
+    /// `true` when Safari/iOS blocked remote audio autoplay (`NotAllowedError`) and a user tap
+    /// (`Engine::resume_call_media`) is needed to unlock playback.
+    pub audio_playback_blocked: bool,
+    /// Whether this browser supports `HTMLMediaElement.prototype.setSinkId` for speaker routing.
+    pub can_set_audio_output: bool,
     pub devices: Vec<MediaDeviceInfo>,
     pub selected_audio_in: Option<String>,
     pub selected_video_in: Option<String>,

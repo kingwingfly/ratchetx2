@@ -42,6 +42,15 @@ use crate::{
     vault::{CallLogEntry, HistoryEntry},
 };
 
+/// Minimum cooldown in milliseconds between consecutive ICE restart offers on the same call.
+const CALL_ICE_RESTART_COOLDOWN_MS: u64 = 3_000;
+/// Short debounce before the call initiator triggers an automatic ICE restart on `Disconnected`
+/// so brief transient glitches self-heal without unnecessary SDP renegotiation.
+const CALL_DISCONNECT_ICE_RESTART_DELAY_MS: i32 = 1_500;
+/// Fallback delay before the call responder initiates an ICE restart after returning to foreground
+/// while still `Reconnecting` (giving the initiator priority to avoid glare).
+const CALL_RESPONDER_FOREGROUND_ICE_RESTART_DELAY_MS: i32 = 2_000;
+
 impl<V: VaultStore> Engine<V> {
     /// Whether an outgoing, incoming (ringing), connecting, connected, or reconnecting call is
     /// currently in progress. Used by `Engine::present()` to keep `/notifications` WS alive and
@@ -236,6 +245,9 @@ impl<V: VaultStore> Engine<V> {
     /// Start an outgoing 1:1 Pure-PQC E2EE voice or video call with `peer`.
     #[allow(dead_code)] // Consumed by Phase 2b call UI.
     pub async fn start_call(&self, peer: AccountId, video: bool) -> Result<(), String> {
+        // Synchronously unlock the shared Web Audio context inside the user tap before any `await`
+        // so outgoing ringback and speaking-level analysers work on iOS Safari.
+        bridge::unlock_audio_context();
         let vgen = self.vault_gen();
         if !self.is_live(vgen) {
             return Err("locked".into());
@@ -351,6 +363,10 @@ impl<V: VaultStore> Engine<V> {
                 e2ee_dropped_frames: 0,
                 minimized: false,
                 screen_share_supported: caps.screen_share_supported,
+                local_video_mirrored: true,
+                camera_facing: "user".to_string(),
+                audio_playback_blocked: false,
+                can_set_audio_output: caps.can_set_audio_output,
                 devices: Vec::new(),
                 selected_audio_in: None,
                 selected_video_in: None,
@@ -364,6 +380,9 @@ impl<V: VaultStore> Engine<V> {
                 ring_timeout: None,
                 disconnect_timeout: None,
                 pending_remote_ice: Vec::new(),
+                pending_remote_ice_end_of_candidates: false,
+                ice_restart_in_flight: false,
+                last_ice_restart_ms: 0,
                 offer_sent: false,
             });
             seq
@@ -415,6 +434,10 @@ impl<V: VaultStore> Engine<V> {
             if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
                 bridge.dispose();
                 return Ok(());
+            }
+            if video {
+                let info = bridge.camera_info();
+                self.call.apply_camera_info(seq, &info, None, &self.ui);
             }
             if let Ok(devices) = bridge::enumerate_devices().await
                 && self.is_live(vgen)
@@ -516,6 +539,8 @@ impl<V: VaultStore> Engine<V> {
     /// audio + camera (`with_video == true`).
     #[allow(dead_code)] // Consumed by Phase 2b call UI.
     pub async fn accept_call(&self, with_video: bool) -> Result<(), String> {
+        // Synchronously unlock the shared Web Audio context inside the Accept tap before awaiting.
+        bridge::unlock_audio_context();
         let incoming = {
             let mut state = self.call.inner.borrow_mut();
             state.incoming.take()
@@ -642,6 +667,10 @@ impl<V: VaultStore> Engine<V> {
                 e2ee_dropped_frames: 0,
                 minimized: false,
                 screen_share_supported: caps.screen_share_supported,
+                local_video_mirrored: true,
+                camera_facing: "user".to_string(),
+                audio_playback_blocked: false,
+                can_set_audio_output: caps.can_set_audio_output,
                 devices: Vec::new(),
                 selected_audio_in: None,
                 selected_video_in: None,
@@ -655,6 +684,9 @@ impl<V: VaultStore> Engine<V> {
                 ring_timeout: None,
                 disconnect_timeout: None,
                 pending_remote_ice: std::mem::take(&mut incoming.pending_ice),
+                pending_remote_ice_end_of_candidates: incoming.pending_ice_end_of_candidates,
+                ice_restart_in_flight: false,
+                last_ice_restart_ms: 0,
                 offer_sent: false,
             });
             seq
@@ -734,6 +766,10 @@ impl<V: VaultStore> Engine<V> {
                 bridge.dispose();
                 return Ok(());
             }
+            if with_video {
+                let info = bridge.camera_info();
+                self.call.apply_camera_info(seq, &info, None, &self.ui);
+            }
             if let Ok(devices) = bridge::enumerate_devices().await
                 && self.is_live(vgen)
                 && self.call.is_active_seq(seq)
@@ -770,7 +806,7 @@ impl<V: VaultStore> Engine<V> {
                 return Ok(());
             }
 
-            let (buffered_remote_ice, gathered_local_ice) = {
+            let (buffered_remote_ice, buffered_remote_eoc, gathered_local_ice) = {
                 let mut state = self.call.inner.borrow_mut();
                 let Some(active) = state.active.as_mut().filter(|a| a.seq == seq) else {
                     return Ok(());
@@ -779,6 +815,7 @@ impl<V: VaultStore> Engine<V> {
                 active.ice_flush_timer = None;
                 (
                     std::mem::take(&mut active.pending_remote_ice),
+                    std::mem::take(&mut active.pending_remote_ice_end_of_candidates),
                     active.ice_batcher.drain_ready(),
                 )
             };
@@ -787,6 +824,9 @@ impl<V: VaultStore> Engine<V> {
                 let _ = bridge
                     .add_ice_candidate(&cand.candidate, mid, cand.sdp_mline_index)
                     .await;
+            }
+            if buffered_remote_eoc && self.is_live(vgen) && self.call.is_active_seq(seq) {
+                let _ = bridge.add_ice_candidate("", None, None).await;
             }
             self.spawn_ice_batches(vgen, seq, peer, call_id, gathered_local_ice);
             Ok(())
@@ -953,11 +993,19 @@ impl<V: VaultStore> Engine<V> {
             return Ok(want);
         }
         {
+            let cam_info = want.then(|| bridge.camera_info());
             let mut state = self.call.inner.borrow_mut();
             if let Some(active) = state.active.as_mut().filter(|a| a.seq == seq) {
                 active.video_enabled = want;
                 if want {
                     active.video = true;
+                    if let Some(info) = cam_info {
+                        active.camera_facing = info.facing_mode;
+                        active.local_video_mirrored = info.mirrored;
+                        if let Some(dev_id) = info.device_id {
+                            active.selected_video_in = Some(dev_id);
+                        }
+                    }
                 }
             }
         }
@@ -997,6 +1045,10 @@ impl<V: VaultStore> Engine<V> {
                 })),
             };
             let _ = self.send_in_call_signal(peer, signal).await;
+        }
+        // On iOS Safari, camera IDs/labels only populate after video permission is granted.
+        if want && self.is_live(vgen) && self.call.is_active_seq(seq) {
+            let _ = self.refresh_call_devices().await;
         }
         Ok(want)
     }
@@ -1190,13 +1242,255 @@ impl<V: VaultStore> Engine<V> {
         if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
             return Ok(());
         }
-        if let Some(active) = self.call.inner.borrow_mut().active.as_mut()
-            && active.seq == seq
-        {
-            active.selected_video_in = Some(device_id);
-        }
-        self.call.sync_active_ui(&self.ui);
+        let info = bridge.camera_info();
+        self.call
+            .apply_camera_info(seq, &info, Some(device_id), &self.ui);
         Ok(())
+    }
+
+    /// Flip between front (`"user"`) and rear (`"environment"`) cameras during an active video
+    /// call (with desktop multi-cam fallback), updating `ActiveCallUi` mirroring/facing state and
+    /// refreshing enumerated devices. Returns the new `local_video_mirrored` value.
+    #[allow(dead_code)] // Consumed by Wave 2 mobile call UI.
+    pub async fn flip_call_camera(&self) -> Result<bool, String> {
+        let vgen = self.vault_gen();
+        let (seq, bridge) = {
+            let state = self.call.inner.borrow();
+            let active = state
+                .active
+                .as_ref()
+                .ok_or_else(|| "No active call.".to_string())?;
+            if !active.video_enabled {
+                return Err("Enable your camera before flipping cameras.".to_string());
+            }
+            let bridge = active
+                .bridge
+                .clone()
+                .ok_or_else(|| "Call media is still initializing.".to_string())?;
+            (active.seq, bridge)
+        };
+        let info = match bridge.flip_camera().await {
+            Ok(info) => info,
+            Err(err) => {
+                if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
+                    return Ok(true);
+                }
+                return Err(err);
+            }
+        };
+        if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
+            return Ok(info.mirrored);
+        }
+        let mirrored = info.mirrored;
+        self.call.apply_camera_info(seq, &info, None, &self.ui);
+        let _ = self.refresh_call_devices().await;
+        Ok(mirrored)
+    }
+
+    /// Synchronously unlock the shared Web Audio context and re-trigger `.play()` on attached call
+    /// `<video>`/`<audio>` elements (called from a user tap when Safari/iOS blocked autoplay),
+    /// clearing `ActiveCallUi::audio_playback_blocked`.
+    #[allow(dead_code)] // Consumed by Wave 2 mobile call UI.
+    pub fn resume_call_media(&self) {
+        bridge::unlock_audio_context();
+        let active_info = {
+            let state = self.call.inner.borrow();
+            state.active.as_ref().map(|a| (a.seq, a.bridge.clone()))
+        };
+        if let Some((seq, bridge)) = active_info {
+            if let Some(bridge) = bridge {
+                bridge.resume_media();
+            }
+            self.call.apply_autoplay_blocked(seq, false, &self.ui);
+        }
+    }
+
+    /// Recover active call media and transport after returning from mobile background/screen-lock
+    /// (`visibilitychange` when `!document.hidden`):
+    /// - Resumes `'suspended'` / `'interrupted'` shared `AudioContext`,
+    /// - Re-acquires Screen Wake Lock on an active call,
+    /// - Re-triggers `.play()` on paused Safari `<video>`/`<audio>`,
+    /// - Initiates an ICE restart (`createOffer(true)` via `CallRenegotiate` over `mailbox.v3`) if
+    ///   ICE is `disconnected` or `failed`.
+    #[allow(dead_code)] // Consumed by Wave 2 `app/mod.rs` `visibilitychange` hook.
+    pub fn handle_foreground_return(&self) {
+        bridge::resume_audio_context();
+        let vgen = self.vault_gen();
+        if !self.is_live(vgen) {
+            return;
+        }
+        let active_info = {
+            let state = self.call.inner.borrow();
+            state.active.as_ref().and_then(|a| {
+                a.bridge
+                    .clone()
+                    .map(|bridge| (a.seq, a.role, a.phase, a.offer_sent, bridge))
+            })
+        };
+        let Some((seq, role, phase, offer_sent, bridge)) = active_info else {
+            return;
+        };
+        let needs_ice_restart = bridge.on_foreground_return();
+        if !offer_sent || (!needs_ice_restart && phase != CallPhase::Reconnecting) {
+            return;
+        }
+        // Ensure `Reconnecting` + disconnect grace timeout if the OS froze JS timers while hidden.
+        if phase == CallPhase::Connected {
+            let timer = self.make_disconnect_timeout(vgen, seq);
+            let changed = {
+                let mut state = self.call.inner.borrow_mut();
+                if let Some(active) = state.active.as_mut().filter(|a| a.seq == seq)
+                    && active.phase == CallPhase::Connected
+                {
+                    active.phase = CallPhase::Reconnecting;
+                    if active.disconnect_timeout.is_none() {
+                        active.disconnect_timeout = Some(timer);
+                    }
+                    true
+                } else {
+                    false
+                }
+            };
+            if changed {
+                self.call.sync_active_ui(&self.ui);
+            }
+        }
+        let Some(engine) = self.handle.upgrade() else {
+            return;
+        };
+        if role == CallRole::Initiator {
+            spawn_local(async move {
+                engine.attempt_ice_restart(vgen, seq).await;
+            });
+        } else {
+            // Give the initiator first crack at restarting ICE to avoid glare; if the responder's
+            // phone switched networks and the connection is still down after 2s, recover cleanly.
+            spawn_local(async move {
+                sleep(CALL_RESPONDER_FOREGROUND_ICE_RESTART_DELAY_MS).await;
+                if !engine.is_live(vgen) || !engine.call.is_active_seq(seq) {
+                    return;
+                }
+                let still_needs = {
+                    let state = engine.call.inner.borrow();
+                    state.active.as_ref().is_some_and(|a| {
+                        a.seq == seq
+                            && a.phase == CallPhase::Reconnecting
+                            && a.bridge.as_ref().is_some_and(|b| b.needs_ice_restart())
+                    })
+                };
+                if still_needs {
+                    engine.attempt_ice_restart(vgen, seq).await;
+                }
+            });
+        }
+    }
+
+    fn schedule_disconnect_ice_restart(&self, vgen: u64, seq: u64, role: CallRole) {
+        if role != CallRole::Initiator {
+            return;
+        }
+        let Some(engine) = self.handle.upgrade() else {
+            return;
+        };
+        spawn_local(async move {
+            sleep(CALL_DISCONNECT_ICE_RESTART_DELAY_MS).await;
+            if !engine.is_live(vgen) || !engine.call.is_active_seq(seq) {
+                return;
+            }
+            let still_reconnecting = {
+                let state = engine.call.inner.borrow();
+                state
+                    .active
+                    .as_ref()
+                    .is_some_and(|a| a.seq == seq && a.phase == CallPhase::Reconnecting)
+            };
+            if still_reconnecting {
+                engine.attempt_ice_restart(vgen, seq).await;
+            }
+        });
+    }
+
+    async fn attempt_ice_restart(&self, vgen: u64, seq: u64) {
+        if !self.is_live(vgen) {
+            return;
+        }
+        let now_mono = monotonic_now_ms();
+        let prepared = {
+            let mut state = self.call.inner.borrow_mut();
+            let Some(active) = state.active.as_mut().filter(|a| a.seq == seq) else {
+                return;
+            };
+            if !active.offer_sent
+                || active.key_session.is_none()
+                || active.ice_restart_in_flight
+                || (active.last_ice_restart_ms != 0
+                    && now_mono.saturating_sub(active.last_ice_restart_ms)
+                        < CALL_ICE_RESTART_COOLDOWN_MS)
+            {
+                return;
+            }
+            let Some(bridge) = active.bridge.clone() else {
+                return;
+            };
+            active.ice_restart_in_flight = true;
+            active.last_ice_restart_ms = now_mono;
+            (
+                bridge,
+                active.peer,
+                active.call_id,
+                active.video_enabled,
+                active.screen_sharing,
+            )
+        };
+        let (bridge, peer, call_id, video_enabled, screen_sharing) = prepared;
+
+        let sdp = match bridge.create_offer(true).await {
+            Ok(sdp) => sdp,
+            Err(err) => {
+                if let Some(active) = self
+                    .call
+                    .inner
+                    .borrow_mut()
+                    .active
+                    .as_mut()
+                    .filter(|a| a.seq == seq)
+                {
+                    active.ice_restart_in_flight = false;
+                }
+                self.ui.log(format!("call ICE restart offer failed: {err}"));
+                return;
+            }
+        };
+        if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
+            return;
+        }
+
+        let signal = CallSignal {
+            call_id: call_id.to_vec(),
+            sent_at_ms: now(),
+            payload: Some(CallPayload::Renegotiate(CallRenegotiate {
+                sdp,
+                is_answer: false,
+                video: video_enabled,
+                screen_sharing,
+            })),
+        };
+        // Route ICE restart offers over HTTPS `mailbox.v3` rather than the potentially blackholed
+        // in-call `RTCDataChannel` so network switches (Wi-Fi <-> 5G) deliver reliably.
+        if let Err(err) = self.push_call_signal_inner(peer, signal, false).await {
+            if let Some(active) = self
+                .call
+                .inner
+                .borrow_mut()
+                .active
+                .as_mut()
+                .filter(|a| a.seq == seq)
+            {
+                active.ice_restart_in_flight = false;
+            }
+            self.ui
+                .log(format!("call ICE restart signaling failed: {err}"));
+        }
     }
 
     /// Route remote call audio output to `device_id` on browsers supporting `setSinkId`.
@@ -1644,6 +1938,7 @@ impl<V: VaultStore> Engine<V> {
                     offer,
                     received_at_ms: now(),
                     pending_ice: Vec::new(),
+                    pending_ice_end_of_candidates: false,
                     ring_timeout: None,
                 };
                 if let Err(err) = self.accept_incoming_state(incoming, want_video).await
@@ -1696,6 +1991,7 @@ impl<V: VaultStore> Engine<V> {
                     offer,
                     received_at_ms: now(),
                     pending_ice: Vec::new(),
+                    pending_ice_end_of_candidates: false,
                     ring_timeout: Some(timeout),
                 });
                 Some(seq)
@@ -1813,13 +2109,18 @@ impl<V: VaultStore> Engine<V> {
             return;
         }
 
-        let buffered_ice = {
+        let (buffered_ice, buffered_eoc) = {
             let mut state = self.call.inner.borrow_mut();
             state
                 .active
                 .as_mut()
                 .filter(|a| a.seq == seq)
-                .map(|a| std::mem::take(&mut a.pending_remote_ice))
+                .map(|a| {
+                    (
+                        std::mem::take(&mut a.pending_remote_ice),
+                        std::mem::take(&mut a.pending_remote_ice_end_of_candidates),
+                    )
+                })
                 .unwrap_or_default()
         };
         for cand in buffered_ice {
@@ -1827,6 +2128,9 @@ impl<V: VaultStore> Engine<V> {
             let _ = bridge
                 .add_ice_candidate(&cand.candidate, mid, cand.sdp_mline_index)
                 .await;
+        }
+        if buffered_eoc && self.is_live(vgen) && self.call.is_active_seq(seq) {
+            let _ = bridge.add_ice_candidate("", None, None).await;
         }
     }
 
@@ -1838,7 +2142,8 @@ impl<V: VaultStore> Engine<V> {
         mut ice: CallIce,
     ) {
         let candidates = std::mem::take(&mut ice.candidates);
-        if candidates.is_empty() {
+        let end_of_candidates = ice.end_of_candidates;
+        if candidates.is_empty() && !end_of_candidates {
             return;
         }
         let bridge = {
@@ -1851,6 +2156,9 @@ impl<V: VaultStore> Engine<V> {
                 incoming
                     .pending_ice
                     .extend(candidates.into_iter().take(room));
+                if end_of_candidates {
+                    incoming.pending_ice_end_of_candidates = true;
+                }
                 return;
             }
             let Some(active) = state.active.as_mut() else {
@@ -1866,6 +2174,9 @@ impl<V: VaultStore> Engine<V> {
                 active
                     .pending_remote_ice
                     .extend(candidates.into_iter().take(room));
+                if end_of_candidates {
+                    active.pending_remote_ice_end_of_candidates = true;
+                }
                 return;
             }
         };
@@ -1877,6 +2188,9 @@ impl<V: VaultStore> Engine<V> {
             let _ = bridge
                 .add_ice_candidate(&cand.candidate, mid, cand.sdp_mline_index)
                 .await;
+        }
+        if end_of_candidates && self.is_live(vgen) {
+            let _ = bridge.add_ice_candidate("", None, None).await;
         }
     }
 
@@ -1900,13 +2214,22 @@ impl<V: VaultStore> Engine<V> {
             if reneg.video || reneg.screen_sharing {
                 active.video = true;
             }
-            active
-                .bridge
-                .clone()
-                .map(|b| (active.seq, b, active.video_enabled, active.screen_sharing))
+            if reneg.is_answer {
+                active.ice_restart_in_flight = false;
+            }
+            active.bridge.clone().map(|b| {
+                (
+                    active.seq,
+                    active.role,
+                    active.phase,
+                    b,
+                    active.video_enabled,
+                    active.screen_sharing,
+                )
+            })
         };
         self.call.sync_active_ui(&self.ui);
-        let Some((seq, bridge, local_video, local_screen)) = info else {
+        let Some((seq, role, phase, bridge, local_video, local_screen)) = info else {
             return;
         };
 
@@ -1916,7 +2239,11 @@ impl<V: VaultStore> Engine<V> {
                     .log(format!("call renegotiation answer failed: {err}"));
             }
         } else {
-            match bridge.handle_offer_and_create_answer(&reneg.sdp).await {
+            let polite = role == CallRole::Responder;
+            match bridge
+                .handle_offer_and_create_answer_with_glare(&reneg.sdp, polite)
+                .await
+            {
                 Ok(answer_sdp) if self.is_live(vgen) && self.call.is_active_seq(seq) => {
                     let reply = CallSignal {
                         call_id: call_id.to_vec(),
@@ -1928,7 +2255,13 @@ impl<V: VaultStore> Engine<V> {
                             screen_sharing: local_screen,
                         })),
                     };
-                    let _ = self.send_in_call_signal(peer, reply).await;
+                    // While reconnecting (ICE restart), route the renegotiation answer over HTTPS
+                    // `mailbox.v3` rather than an impaired DataChannel.
+                    if phase == CallPhase::Reconnecting {
+                        let _ = self.push_call_signal_inner(peer, reply, false).await;
+                    } else {
+                        let _ = self.send_in_call_signal(peer, reply).await;
+                    }
                 }
                 Ok(_) => {}
                 Err(err) => {
@@ -2845,6 +3178,7 @@ impl<V: VaultStore> Engine<V> {
                             };
                             active.ring_timeout = None;
                             active.disconnect_timeout = None;
+                            active.ice_restart_in_flight = false;
                             active.phase = CallPhase::Connected;
                             let first_connect = active.started_at_ms.is_none();
                             if first_connect {
@@ -2879,7 +3213,7 @@ impl<V: VaultStore> Engine<V> {
                     }
                     ConnectionState::Disconnected => {
                         let timer = engine.make_disconnect_timeout(vgen, seq);
-                        let changed = {
+                        let restart_role = {
                             let mut state = engine.call.inner.borrow_mut();
                             let Some(active) = state.active.as_mut().filter(|a| a.seq == seq)
                             else {
@@ -2888,13 +3222,14 @@ impl<V: VaultStore> Engine<V> {
                             if active.phase == CallPhase::Connected {
                                 active.phase = CallPhase::Reconnecting;
                                 active.disconnect_timeout = Some(timer);
-                                true
+                                Some(active.role)
                             } else {
-                                false
+                                None
                             }
                         };
-                        if changed {
+                        if let Some(role) = restart_role {
                             engine.call.sync_active_ui(&engine.ui);
+                            engine.schedule_disconnect_ice_restart(vgen, seq, role);
                         }
                     }
                     ConnectionState::Failed => {
@@ -2966,18 +3301,42 @@ impl<V: VaultStore> Engine<V> {
                     IceConnectionState::Connected | IceConnectionState::Completed => {
                         let restored = {
                             let mut state = engine.call.inner.borrow_mut();
-                            if let Some(active) = state.active.as_mut().filter(|a| a.seq == seq)
-                                && active.phase == CallPhase::Reconnecting
-                            {
-                                active.disconnect_timeout = None;
-                                active.phase = CallPhase::Connected;
-                                true
+                            if let Some(active) = state.active.as_mut().filter(|a| a.seq == seq) {
+                                active.ice_restart_in_flight = false;
+                                if active.phase == CallPhase::Reconnecting {
+                                    active.disconnect_timeout = None;
+                                    active.phase = CallPhase::Connected;
+                                    true
+                                } else {
+                                    false
+                                }
                             } else {
                                 false
                             }
                         };
                         if restored {
                             engine.call.sync_active_ui(&engine.ui);
+                        }
+                    }
+                    IceConnectionState::Disconnected => {
+                        let timer = engine.make_disconnect_timeout(vgen, seq);
+                        let restart_role = {
+                            let mut state = engine.call.inner.borrow_mut();
+                            if let Some(active) = state.active.as_mut().filter(|a| a.seq == seq)
+                                && active.phase == CallPhase::Connected
+                            {
+                                active.phase = CallPhase::Reconnecting;
+                                if active.disconnect_timeout.is_none() {
+                                    active.disconnect_timeout = Some(timer);
+                                }
+                                Some(active.role)
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(role) = restart_role {
+                            engine.call.sync_active_ui(&engine.ui);
+                            engine.schedule_disconnect_ice_restart(vgen, seq, role);
                         }
                     }
                     IceConnectionState::Failed => {
@@ -3120,6 +3479,40 @@ impl<V: VaultStore> Engine<V> {
             })
         };
 
+        let on_local_video_ended = {
+            let weak = self.handle.clone();
+            Rc::new(move || {
+                let Some(engine) = weak.upgrade() else {
+                    return;
+                };
+                if !engine.is_live(vgen) || !engine.call.is_active_seq(seq) {
+                    return;
+                }
+                if let Some((peer, call_id, audio_muted, screen_sharing)) =
+                    engine.call.apply_local_video_ended(seq, &engine.ui)
+                {
+                    engine.spawn_media_state_signal(
+                        peer,
+                        call_id,
+                        audio_muted,
+                        false,
+                        screen_sharing,
+                    );
+                }
+            })
+        };
+
+        let on_autoplay_blocked = {
+            let weak = self.handle.clone();
+            Rc::new(move |blocked: bool| {
+                if let Some(engine) = weak.upgrade()
+                    && engine.is_live(vgen)
+                {
+                    engine.call.apply_autoplay_blocked(seq, blocked, &engine.ui);
+                }
+            })
+        };
+
         let on_speaking_levels = {
             let weak = self.handle.clone();
             Rc::new(move |levels| {
@@ -3157,6 +3550,8 @@ impl<V: VaultStore> Engine<V> {
             on_control_close,
             on_control_message,
             on_screen_share_ended,
+            on_local_video_ended,
+            on_autoplay_blocked,
             on_speaking_levels,
             on_error,
         }
