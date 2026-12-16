@@ -532,9 +532,9 @@ END {
 mv "$TMP_INDEX" "$INDEX"
 
 # 4b. Stamp core app-shell cache manifest & version into `media-worker.js` (excluding `preview_*`).
-# Include any `wasm-bindgen` inline JS snippets emitted for `e2ee_chat_web` under
-# `/assets/snippets/e2ee_chat_web-<hash>/*.js` so static ESM imports from the main bundle work
-# offline when launched from the PWA app-shell cache.
+# Include every `wasm-bindgen` inline JS snippet under `/assets/snippets/*-<hash>/**/*.js` so
+# static ESM imports from the main bundle (whether from `e2ee_chat_web` or any dependency crate)
+# work offline when launched from the PWA app-shell cache.
 CORE_SNIPPET_URLS=""
 CORE_SNIPPET_COUNT=0
 if [ -d "$ASSETS/snippets" ]; then
@@ -546,21 +546,17 @@ if [ -d "$ASSETS/snippets" ]; then
             *-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
             *) fail "unhashed or non-16-hex snippet directory under immutable /assets/snippets/: $snippet_dir_name" ;;
         esac
-        case "$snippet_dir_name" in
-            e2ee_chat_web-*)
-                (
-                    cd "$snippet_dir"
-                    find . -type f -name '*.js' | sed 's|^\./||' | LC_ALL=C sort
-                ) > "$TMP_SNIPPET_FILES"
-                while IFS= read -r snippet_rel; do
-                    [ -n "$snippet_rel" ] || continue
-                    snippet_url="${PUBLIC_URL}assets/snippets/${snippet_dir_name}/${snippet_rel}"
-                    CORE_SNIPPET_URLS="${CORE_SNIPPET_URLS}
+        (
+            cd "$snippet_dir"
+            find . -type f -name '*.js' | sed 's|^\./||' | LC_ALL=C sort
+        ) > "$TMP_SNIPPET_FILES"
+        while IFS= read -r snippet_rel; do
+            [ -n "$snippet_rel" ] || continue
+            snippet_url="${PUBLIC_URL}assets/snippets/${snippet_dir_name}/${snippet_rel}"
+            CORE_SNIPPET_URLS="${CORE_SNIPPET_URLS}
 ${snippet_url}"
-                    CORE_SNIPPET_COUNT=$((CORE_SNIPPET_COUNT + 1))
-                done < "$TMP_SNIPPET_FILES"
-                ;;
-        esac
+            CORE_SNIPPET_COUNT=$((CORE_SNIPPET_COUNT + 1))
+        done < "$TMP_SNIPPET_FILES"
     done
 fi
 
@@ -835,6 +831,14 @@ MAIN_JS_SNIPPET_REFS="$(awk '
 for snippet_ref in $MAIN_JS_SNIPPET_REFS; do
     snippet_rel="${snippet_ref#./}"
     [ -f "$ASSETS/$snippet_rel" ] || fail "main JS references missing snippet file: $ASSETS/$snippet_rel"
+    case "$snippet_rel" in
+        *.js)
+            case "$SW_SHELL_LINE" in
+                *"\"${PUBLIC_URL}assets/${snippet_rel}\""*) ;;
+                *) fail "main JS snippet import missing from media-worker APP_SHELL_ASSETS: ${PUBLIC_URL}assets/${snippet_rel}" ;;
+            esac
+            ;;
+    esac
 done
 
 if [ "$SNIPPET_DIR_COUNT" -ge 1 ]; then

@@ -1,7 +1,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { expect, test, type Browser, type BrowserContext, type Page } from '@playwright/test';
-import { establishChat, openSettings, sendTextMessage } from './helpers.ts';
+import {
+  expect,
+  test,
+  type Browser,
+  type BrowserContext,
+  type Page,
+  type Response,
+} from '@playwright/test';
+import { establishChat, openSettings, sendFiles, sendTextMessage } from './helpers.ts';
 
 const SCREENSHOT_DIR = process.env.E2E_SCREENSHOT_DIR?.trim() || '';
 const MEDIA_VIEWPORT = { width: 1280, height: 800 };
@@ -67,6 +74,124 @@ function parseTimerSecs(raw: string): number {
   if (parts.length === 2) return parts[0] * 60 + parts[1];
   if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
   return -1;
+}
+
+async function readRemoteVideoProgress(page: Page): Promise<{
+  ready: boolean;
+  totalVideoFrames: number;
+  hasPlaybackQuality: boolean;
+  currentTime: number;
+}> {
+  return page.evaluate(() => {
+    const v = document.getElementById('call-remote-video') as HTMLVideoElement | null;
+    if (!v) {
+      return { ready: false, totalVideoFrames: 0, hasPlaybackQuality: false, currentTime: 0 };
+    }
+    const ready = v.videoWidth > 0 && v.videoHeight > 0 && v.readyState >= 2;
+    const quality =
+      typeof v.getVideoPlaybackQuality === 'function' ? v.getVideoPlaybackQuality() : null;
+    const totalVideoFrames =
+      quality && Number.isFinite(quality.totalVideoFrames) ? quality.totalVideoFrames : 0;
+    return {
+      ready,
+      totalVideoFrames,
+      hasPlaybackQuality: quality !== null,
+      currentTime: Number.isFinite(v.currentTime) ? v.currentTime : 0,
+    };
+  });
+}
+
+/**
+ * Build a minimal, standards-compliant, Chromium-playable audio-only WebM/Opus container in memory
+ * (EBML header `DocType="webm"`, Segment, Info, Tracks with single `A_OPUS` `TrackType=2` track,
+ * and a Cluster of five 20 ms RFC 6716 Opus silence frames) for end-to-end container sniffing tests.
+ */
+function buildAudioOnlyOpusWebm(): Buffer {
+  const ebmlId = (id: number): Buffer => {
+    const bytes: number[] = [];
+    for (let v = id; v > 0; v = Math.floor(v / 256)) bytes.unshift(v & 0xff);
+    return Buffer.from(bytes);
+  };
+  const ebmlSize = (len: number): Buffer => {
+    if (len < 0x7f) return Buffer.from([0x80 | len]);
+    if (len < 0x3fff) return Buffer.from([0x40 | (len >> 8), len & 0xff]);
+    return Buffer.from([
+      0x10 | ((len >> 24) & 0x0f),
+      (len >> 16) & 0xff,
+      (len >> 8) & 0xff,
+      len & 0xff,
+    ]);
+  };
+  const ebmlElem = (id: number, payload: Buffer): Buffer =>
+    Buffer.concat([ebmlId(id), ebmlSize(payload.length), payload]);
+  const f32 = (n: number): Buffer => {
+    const b = Buffer.alloc(4);
+    b.writeFloatBE(n, 0);
+    return b;
+  };
+
+  const ebmlHeader = ebmlElem(
+    0x1a45dfa3,
+    Buffer.concat([
+      ebmlElem(0x4286, Buffer.from([1])), // EBMLVersion = 1
+      ebmlElem(0x42f7, Buffer.from([1])), // EBMLReadVersion = 1
+      ebmlElem(0x42f2, Buffer.from([4])), // EBMLMaxIDLength = 4
+      ebmlElem(0x42f3, Buffer.from([8])), // EBMLMaxSizeLength = 8
+      ebmlElem(0x4282, Buffer.from('webm', 'ascii')), // DocType = "webm"
+      ebmlElem(0x4287, Buffer.from([4])), // DocTypeVersion = 4
+      ebmlElem(0x4285, Buffer.from([2])), // DocTypeReadVersion = 2
+    ]),
+  );
+
+  const info = ebmlElem(
+    0x1549a966,
+    Buffer.concat([
+      ebmlElem(0x2ad7b1, Buffer.from([0x0f, 0x42, 0x40])), // TimestampScale = 1_000_000 ns
+      ebmlElem(0x4489, f32(100.0)), // Duration = 100 ms
+    ]),
+  );
+
+  const opusHead = Buffer.alloc(19);
+  opusHead.write('OpusHead', 0, 'ascii');
+  opusHead[8] = 1; // version
+  opusHead[9] = 1; // channels = 1 (mono)
+  opusHead.writeUInt16LE(312, 10); // pre-skip
+  opusHead.writeUInt32LE(48000, 12); // input sample rate
+  opusHead.writeInt16LE(0, 16); // output gain
+  opusHead[18] = 0; // channel mapping family
+
+  const audioSettings = ebmlElem(
+    0xe1,
+    Buffer.concat([
+      ebmlElem(0xb5, f32(48000.0)), // SamplingFrequency
+      ebmlElem(0x9f, Buffer.from([1])), // Channels = 1
+    ]),
+  );
+
+  const trackEntry = ebmlElem(
+    0xae,
+    Buffer.concat([
+      ebmlElem(0xd7, Buffer.from([1])), // TrackNumber = 1
+      ebmlElem(0x73c5, Buffer.from([1])), // TrackUID = 1
+      ebmlElem(0x83, Buffer.from([2])), // TrackType = 2 (audio)
+      ebmlElem(0x86, Buffer.from('A_OPUS', 'ascii')), // CodecID = "A_OPUS"
+      ebmlElem(0x63a2, opusHead), // CodecPrivate (OpusHead)
+      ebmlElem(0x56aa, Buffer.from([0x63, 0x2e, 0xa0])), // CodecDelay = 6.5 ms
+      ebmlElem(0x56bb, Buffer.from([0x04, 0xc4, 0xb4, 0x00])), // SeekPreRoll = 80 ms
+      audioSettings,
+    ]),
+  );
+  const tracks = ebmlElem(0x1654ae6b, trackEntry);
+
+  const blocks = [0, 20, 40, 60, 80].map((ts) =>
+    ebmlElem(0xa3, Buffer.from([0x81, (ts >> 8) & 0xff, ts & 0xff, 0x80, 0xf8, 0xff, 0xfe])),
+  );
+  const cluster = ebmlElem(
+    0x1f43b675,
+    Buffer.concat([ebmlElem(0xe7, Buffer.from([0])), ...blocks]),
+  );
+  const segment = ebmlElem(0x18538067, Buffer.concat([info, tracks, cluster]));
+  return Buffer.concat([ebmlHeader, segment]);
 }
 
 test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-media)', () => {
@@ -201,31 +326,79 @@ test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-
       await expect(aliceMuteBtn).toHaveAttribute('aria-pressed', 'false');
       await expect(bob.page.getByTestId('call-remote-muted')).toHaveCount(0);
 
-      // Mid-call ML-KEM-1024 rekey: epoch advances to #1 on BOTH peers and media continues flowing.
-      const aliceEncBefore = await readIntTestId(alice.page, 'call-stat-encrypted');
-      const aliceDecBefore = await readIntTestId(alice.page, 'call-stat-decrypted');
-      const bobEncBefore = await readIntTestId(bob.page, 'call-stat-encrypted');
-      const bobDecBefore = await readIntTestId(bob.page, 'call-stat-decrypted');
-
+      // Mid-call ML-KEM-1024 rekey: epoch advances to #1 on BOTH peers, rekey button re-enables
+      // cleanly, and bidirectional Epoch #1 media + remote video decoding continue strictly after.
       const rekeyBtn = alice.page.getByTestId('call-rekey-btn');
       await expect(rekeyBtn).toBeEnabled();
       await rekeyBtn.click();
 
       await expect(alice.page.getByTestId('call-epoch')).toHaveText('Epoch #1');
       await expect(bob.page.getByTestId('call-epoch')).toHaveText('Epoch #1');
+      await expect(rekeyBtn).toBeEnabled();
+
+      // Wait one 1 s stats refresh cycle AFTER both peers reach Epoch #1 so any epoch-0 frames
+      // straddling the transition are flushed before capturing fresh post-rekey baselines.
+      const aliceEncAtEpoch1 = await readIntTestId(alice.page, 'call-stat-encrypted');
+      const aliceDecAtEpoch1 = await readIntTestId(alice.page, 'call-stat-decrypted');
+      const bobEncAtEpoch1 = await readIntTestId(bob.page, 'call-stat-encrypted');
+      const bobDecAtEpoch1 = await readIntTestId(bob.page, 'call-stat-decrypted');
 
       await expect
         .poll(() => readIntTestId(alice.page, 'call-stat-encrypted'))
-        .toBeGreaterThan(aliceEncBefore);
+        .toBeGreaterThan(aliceEncAtEpoch1);
       await expect
         .poll(() => readIntTestId(alice.page, 'call-stat-decrypted'))
-        .toBeGreaterThan(aliceDecBefore);
+        .toBeGreaterThan(aliceDecAtEpoch1);
       await expect
         .poll(() => readIntTestId(bob.page, 'call-stat-encrypted'))
-        .toBeGreaterThan(bobEncBefore);
+        .toBeGreaterThan(bobEncAtEpoch1);
       await expect
         .poll(() => readIntTestId(bob.page, 'call-stat-decrypted'))
-        .toBeGreaterThan(bobDecBefore);
+        .toBeGreaterThan(bobDecAtEpoch1);
+
+      // Capture fresh post-rekey baselines (both E2EE counters and decoded remote video frames)
+      // strictly AFTER Epoch #1 has settled, then verify both peers' counters and remote `<video>`
+      // decoded frame counts continue advancing on Epoch #1.
+      const aliceEncPostRekey = await readIntTestId(alice.page, 'call-stat-encrypted');
+      const aliceDecPostRekey = await readIntTestId(alice.page, 'call-stat-decrypted');
+      const bobEncPostRekey = await readIntTestId(bob.page, 'call-stat-encrypted');
+      const bobDecPostRekey = await readIntTestId(bob.page, 'call-stat-decrypted');
+      const aliceVideoPostRekey = await readRemoteVideoProgress(alice.page);
+      const bobVideoPostRekey = await readRemoteVideoProgress(bob.page);
+      expect(aliceVideoPostRekey.ready, 'alice remote video ready after Epoch #1').toBe(true);
+      expect(bobVideoPostRekey.ready, 'bob remote video ready after Epoch #1').toBe(true);
+
+      await expect
+        .poll(() => readIntTestId(alice.page, 'call-stat-encrypted'))
+        .toBeGreaterThan(aliceEncPostRekey);
+      await expect
+        .poll(() => readIntTestId(alice.page, 'call-stat-decrypted'))
+        .toBeGreaterThan(aliceDecPostRekey);
+      await expect
+        .poll(() => readIntTestId(bob.page, 'call-stat-encrypted'))
+        .toBeGreaterThan(bobEncPostRekey);
+      await expect
+        .poll(() => readIntTestId(bob.page, 'call-stat-decrypted'))
+        .toBeGreaterThan(bobDecPostRekey);
+
+      for (const [name, p, baseline] of [
+        ['alice', alice.page, aliceVideoPostRekey],
+        ['bob', bob.page, bobVideoPostRekey],
+      ] as const) {
+        await expect
+          .poll(
+            async () => {
+              const cur = await readRemoteVideoProgress(p);
+              if (!cur.ready) return false;
+              if (cur.hasPlaybackQuality && baseline.hasPlaybackQuality) {
+                return cur.totalVideoFrames > baseline.totalVideoFrames;
+              }
+              return cur.currentTime > baseline.currentTime;
+            },
+            { message: `${name} remote video decoded new frames after Epoch #1 rekey` },
+          )
+          .toBe(true);
+      }
 
       await maybeCaptureScreenshot(alice.page, '02-active-video-call-stats.png');
 
@@ -297,9 +470,10 @@ test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-
       );
       await expect(bob.page.locator('.messages .bubble', { hasText: midCallText })).toBeVisible();
 
-      // Let deferred post-hangup DC flush/close callbacks (~300 ms) settle, then verify zero
-      // error or declined toasts appeared on either peer during or after normal hangup.
-      await alice.page.waitForTimeout(400);
+      // Let deferred post-hangup DC flush/close callbacks and delayed teardown timers (~1 s)
+      // settle, then verify zero error or declined toasts appeared on either peer during or after
+      // normal hangup.
+      await alice.page.waitForTimeout(1_000);
       for (const [name, p] of [
         ['alice', alice.page],
         ['bob', bob.page],
@@ -522,6 +696,80 @@ test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-
         .toBe(2);
 
       await maybeCaptureScreenshot(bob.page, '04-call-log-and-voice-message.png');
+
+      // 6. Audio-only WebM container sniffing independent of `voice_note` metadata:
+      //    Send an ordinary `.weba` file attachment carrying a minimal valid Opus-only WebM
+      //    container with generic `application/octet-stream` declared MIME so ONLY chunk-0 EBML
+      //    sniffing (`DocType="webm"`, single `TrackType=2` `A_OPUS` track) can classify and serve
+      //    it as `audio/webm` (strictly NOT `video/webm`), rendered as an inline `<audio>` element
+      //    with zero `<video>` elements in the timeline.
+      const mediaResponses = new Map<string, Array<{ status: number; contentType: string }>>();
+      const onBobResponse = (res: Response) => {
+        const pathname = new URL(res.url()).pathname;
+        if (!pathname.startsWith('/media/')) return;
+        const list = mediaResponses.get(pathname) ?? [];
+        list.push({
+          status: res.status(),
+          contentType: (res.headers()['content-type'] ?? '').trim().toLowerCase(),
+        });
+        mediaResponses.set(pathname, list);
+      };
+      bob.page.on('response', onBobResponse);
+      try {
+        await sendFiles(alice.page, [
+          {
+            name: 'audio-only-opus.weba',
+            mimeType: 'application/octet-stream',
+            buffer: buildAudioOnlyOpusWebm(),
+          },
+        ]);
+
+        const webmInline = bob.page.locator('.messages .inline-media', {
+          hasText: 'audio-only-opus.weba',
+        });
+        await expect(webmInline).toBeAttached();
+        await webmInline.scrollIntoViewIfNeeded();
+
+        // Ordinary attachment (NOT `voice_note`): voice-bubble count stays 1, inline element is
+        // strictly `<audio>` inside `.clip.audio`, and zero `<video>` elements appear on either peer.
+        await expect(bob.page.getByTestId('voice-bubble')).toHaveCount(1);
+        const webmAudio = webmInline.locator('.clip.audio audio');
+        await expect(webmAudio).toHaveCount(1);
+        await expect(webmInline.locator('video')).toHaveCount(0);
+        await expect(bob.page.locator('.messages video')).toHaveCount(0);
+        await expect(alice.page.locator('.messages video')).toHaveCount(0);
+
+        // Wait for `<audio src="/media/<token>">` to fetch through `media-worker.js` and decode
+        // metadata cleanly, then assert the served `Content-Type` is strictly `audio/webm`.
+        await expect
+          .poll(async () => {
+            const state = await webmAudio.evaluate((el: HTMLAudioElement) => ({
+              src: el.getAttribute('src') ?? '',
+              readyState: el.readyState,
+              hasError: el.error !== null,
+            }));
+            if (!state.src.startsWith('/media/') || state.hasError || state.readyState < 1) {
+              return null;
+            }
+            const resps = mediaResponses.get(state.src);
+            return resps && resps.length > 0 ? { src: state.src, resps } : null;
+          })
+          .not.toBeNull();
+
+        const webmSrc = (await webmAudio.getAttribute('src')) ?? '';
+        expect(webmSrc).toMatch(/^\/media\/[0-9a-f]+$/);
+        const served = mediaResponses.get(webmSrc) ?? [];
+        expect(served.length, 'media-worker.js served at least one response for audio-only WebM').toBeGreaterThan(0);
+        for (const resp of served) {
+          expect([200, 206]).toContain(resp.status);
+          expect(
+            resp.contentType,
+            'container sniffing must serve audio/webm (never video/webm or octet-stream)',
+          ).toBe('audio/webm');
+        }
+      } finally {
+        bob.page.off('response', onBobResponse);
+      }
 
       const domCsp = [
         ...(await collectDomCspViolations(alice.page, 'alice')),

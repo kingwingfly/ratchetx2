@@ -306,8 +306,12 @@ function hashSnippetDir(dirPath) {
 
 const snippetsRoot = path.join(distDir, 'assets', 'snippets');
 const expectedSnippets = [];
+let snippetDirCount = 0;
 if (fs.existsSync(snippetsRoot)) {
-  for (const entry of fs.readdirSync(snippetsRoot, { withFileTypes: true })) {
+  const snippetEntries = fs
+    .readdirSync(snippetsRoot, { withFileTypes: true })
+    .sort((a, b) => Buffer.compare(Buffer.from(a.name, 'utf8'), Buffer.from(b.name, 'utf8')));
+  for (const entry of snippetEntries) {
     const dirPath = path.join(snippetsRoot, entry.name);
     if (!entry.isDirectory()) {
       console.error(`e2e.sh: unexpected non-directory entry under /assets/snippets/: ${entry.name}`);
@@ -325,21 +329,24 @@ if (fs.existsSync(snippetsRoot)) {
       );
       process.exit(1);
     }
-    if (entry.name.startsWith('e2ee_chat_web-')) {
-      (function collectJs(cur, prefix) {
-        for (const sub of fs.readdirSync(cur, { withFileTypes: true })) {
-          const rel = prefix ? `${prefix}/${sub.name}` : sub.name;
-          const full = path.join(cur, sub.name);
-          if (sub.isDirectory()) {
-            collectJs(full, rel);
-          } else if (sub.isFile() && sub.name.endsWith('.js')) {
-            expectedSnippets.push(`/assets/snippets/${entry.name}/${rel}`);
-          }
+    snippetDirCount += 1;
+    (function collectJs(cur, prefix) {
+      const subs = fs
+        .readdirSync(cur, { withFileTypes: true })
+        .sort((a, b) => Buffer.compare(Buffer.from(a.name, 'utf8'), Buffer.from(b.name, 'utf8')));
+      for (const sub of subs) {
+        const rel = prefix ? `${prefix}/${sub.name}` : sub.name;
+        const full = path.join(cur, sub.name);
+        if (sub.isDirectory()) {
+          collectJs(full, rel);
+        } else if (sub.isFile() && sub.name.endsWith('.js')) {
+          expectedSnippets.push(`/assets/snippets/${entry.name}/${rel}`);
         }
-      })(dirPath, '');
-    }
+      }
+    })(dirPath, '');
   }
 }
+expectedSnippets.sort((a, b) => Buffer.compare(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8')));
 
 const mainJsFiles = fs
   .readdirSync(path.join(distDir, 'assets'))
@@ -351,7 +358,7 @@ if (mainJsFiles.length !== 1) {
 const mainJsUrl = `/assets/${mainJsFiles[0]}`;
 const mainJsRaw = fs.readFileSync(path.join(distDir, 'assets', mainJsFiles[0]));
 const mainJsSrc = mainJsRaw.toString('utf8');
-if (expectedSnippets.length > 0) {
+if (snippetDirCount > 0) {
   const expectedMainJsHash = crypto.createHash('sha256').update(mainJsRaw).digest('hex').slice(0, 16);
   if (mainJsFiles[0] !== `e2ee_chat_web-${expectedMainJsHash}.js`) {
     console.error(
@@ -364,6 +371,10 @@ for (const m of mainJsSrc.matchAll(/\.\/snippets\/([^"'\s;)]+)/g)) {
   const snippetPath = path.join(distDir, 'assets', 'snippets', m[1]);
   if (!fs.existsSync(snippetPath)) {
     console.error(`e2e.sh: main JS references missing snippet file: ${m[0]}`);
+    process.exit(1);
+  }
+  if (m[1].endsWith('.js') && !shellAssets.includes(`/assets/snippets/${m[1]}`)) {
+    console.error(`e2e.sh: main JS snippet import missing from APP_SHELL_ASSETS: /assets/snippets/${m[1]}`);
     process.exit(1);
   }
 }
