@@ -2,6 +2,7 @@ use leptos::{ev, prelude::*, task::spawn_local};
 
 use crate::{
     engine::{origin, same_server},
+    icon::{Icon, icon},
     state::{Dialog, SignIn, Ui},
     theme::{DarkTheme, LightTheme, ResolvedTheme, ThemeMode, ThemePreference},
     util::{day, full_date},
@@ -144,6 +145,7 @@ fn SingleThemeCard(
 #[component]
 fn AppearanceSection() -> impl IntoView {
     let ui = ui();
+    let picker_open = RwSignal::new(false);
 
     let is_auto = move || ui.theme.get().mode == ThemeMode::Auto;
     let is_fixed = move || ui.theme.get().mode == ThemeMode::Fixed;
@@ -186,163 +188,205 @@ fn AppearanceSection() -> impl IntoView {
                 </span>
             </div>
             <div class="settings-card">
-                <div class="theme-mode-bar">
-                    <div class="theme-mode-toggle" role="radiogroup" aria-label="Theme mode">
-                        <button
-                            type="button"
-                            role="radio"
-                            class="theme-mode-btn"
-                            class:active=is_auto
-                            data-testid="theme-mode-auto"
-                            aria-checked=move || if is_auto() { "true" } else { "false" }
-                            on:click=move |_| {
-                                let next = ui.theme.get_untracked().with_auto_mode();
-                                apply_theme_change(ui, next);
-                            }
-                        >
-                            "System Auto"
-                        </button>
-                        <button
-                            type="button"
-                            role="radio"
-                            class="theme-mode-btn"
-                            class:active=is_fixed
-                            data-testid="theme-mode-fixed"
-                            aria-checked=move || if is_fixed() { "true" } else { "false" }
-                            on:click=move |_| {
-                                let next = ui
-                                    .theme
-                                    .get_untracked()
-                                    .with_fixed_mode(ui.os_dark.get_untracked());
-                                apply_theme_change(ui, next);
-                            }
-                        >
-                            "Fixed"
-                        </button>
-                    </div>
-                    <p class="theme-mode-hint" data-testid="theme-mode-hint">
-                        {move || ui.theme.get().mode_hint_text(ui.os_dark.get())}
-                    </p>
-                </div>
-                <div class="theme-grid" data-testid="theme-grid">
+                <button
+                    type="button"
+                    class="theme-disclosure-toggle"
+                    class:open=move || picker_open.get()
+                    data-testid="theme-picker-toggle"
+                    aria-expanded=move || if picker_open.get() { "true" } else { "false" }
+                    aria-controls="theme-picker-panel"
+                    on:click=move |_| picker_open.update(|open| *open = !*open)
+                >
+                    <span
+                        class="theme-swatch"
+                        data-swatch=move || ui.theme.get().resolve(ui.os_dark.get()).as_slug()
+                        aria-hidden="true"
+                    ></span>
+                    <span class="theme-disclosure-copy">
+                        <strong>
+                            {move || ui.theme.get().resolve(ui.os_dark.get()).label()}
+                        </strong>
+                        <small>
+                            {move || ui.theme.get().mode_hint_text(ui.os_dark.get())}
+                        </small>
+                    </span>
+                    <span class="theme-disclosure-action">
+                        {move || if picker_open.get() { "Hide themes" } else { "Choose theme" }}
+                    </span>
+                </button>
+                <Show when=move || picker_open.get()>
                     <div
-                        class="theme-card"
-                        class:selected=lg_selected
-                        class:selected-light=lg_selected_light
-                        class:selected-dark=lg_selected_dark
-                        data-theme-card="liquid-glass"
-                        data-testid="theme-card-liquid-glass"
+                        id="theme-picker-panel"
+                        class="theme-picker-panel"
+                        data-testid="theme-picker-panel"
                     >
-                        <button
-                            type="button"
-                            class="theme-card-trigger"
-                            data-testid="theme-select-liquid-glass"
-                            aria-pressed=move || if lg_selected() { "true" } else { "false" }
-                            on:click=move |_| {
-                                let next = ui
-                                    .theme
-                                    .get_untracked()
-                                    .select_liquid_glass_card(ui.os_dark.get_untracked());
-                                apply_theme_change(ui, next);
-                            }
-                        >
-                            <span
-                                class="theme-preview"
-                                data-preview="liquid-glass"
-                                aria-hidden="true"
+                        <div class="theme-mode-bar">
+                            <div class="theme-mode-toggle" role="radiogroup" aria-label="Theme mode">
+                                <button
+                                    type="button"
+                                    role="radio"
+                                    class="theme-mode-btn"
+                                    class:active=is_auto
+                                    data-testid="theme-mode-auto"
+                                    aria-checked=move || if is_auto() { "true" } else { "false" }
+                                    on:click=move |_| {
+                                        let next = ui.theme.get_untracked().with_auto_mode();
+                                        apply_theme_change(ui, next);
+                                    }
+                                >
+                                    "System Auto"
+                                </button>
+                                <button
+                                    type="button"
+                                    role="radio"
+                                    class="theme-mode-btn"
+                                    class:active=is_fixed
+                                    data-testid="theme-mode-fixed"
+                                    aria-checked=move || if is_fixed() { "true" } else { "false" }
+                                    on:click=move |_| {
+                                        let next = ui
+                                            .theme
+                                            .get_untracked()
+                                            .with_fixed_mode(ui.os_dark.get_untracked());
+                                        apply_theme_change(ui, next);
+                                    }
+                                >
+                                    "Fixed"
+                                </button>
+                            </div>
+                            <p class="theme-mode-hint" data-testid="theme-mode-hint">
+                                {move || ui.theme.get().mode_hint_text(ui.os_dark.get())}
+                            </p>
+                        </div>
+                        <div class="theme-grid" data-testid="theme-grid">
+                            <div
+                                class="theme-card"
+                                class:selected=lg_selected
+                                class:selected-light=lg_selected_light
+                                class:selected-dark=lg_selected_dark
+                                data-theme-card="liquid-glass"
+                                data-testid="theme-card-liquid-glass"
                             >
-                                <span class="tp-split">
-                                    <span class="tp-half tp-half-light">
-                                        {theme_mini_preview()}
+                                <button
+                                    type="button"
+                                    class="theme-card-trigger"
+                                    data-testid="theme-select-liquid-glass"
+                                    aria-pressed=move || {
+                                        if lg_selected() { "true" } else { "false" }
+                                    }
+                                    on:click=move |_| {
+                                        let next = ui
+                                            .theme
+                                            .get_untracked()
+                                            .select_liquid_glass_card(ui.os_dark.get_untracked());
+                                        apply_theme_change(ui, next);
+                                    }
+                                >
+                                    <span
+                                        class="theme-preview"
+                                        data-preview="liquid-glass"
+                                        aria-hidden="true"
+                                    >
+                                        <span class="tp-split">
+                                            <span class="tp-half tp-half-light">
+                                                {theme_mini_preview()}
+                                            </span>
+                                            <span class="tp-half tp-half-dark">
+                                                {theme_mini_preview()}
+                                            </span>
+                                        </span>
                                     </span>
-                                    <span class="tp-half tp-half-dark">
-                                        {theme_mini_preview()}
+                                    <span class="theme-card-meta">
+                                        <span class="theme-card-title-row">
+                                            <strong class="theme-card-name">"Liquid Glass"</strong>
+                                            <span class="theme-card-badges">
+                                                <Show when=lg_selected_light>
+                                                    <span class="theme-slot-badge light">"Light"</span>
+                                                </Show>
+                                                <Show when=lg_selected_dark>
+                                                    <span class="theme-slot-badge dark">"Dark"</span>
+                                                </Show>
+                                                <Show when=lg_selected_fixed>
+                                                    <span class="theme-slot-badge active">"Active"</span>
+                                                </Show>
+                                            </span>
+                                        </span>
+                                        <small class="theme-card-desc">
+                                            "Frosted glass · Light & Dark"
+                                        </small>
                                     </span>
-                                </span>
-                            </span>
-                            <span class="theme-card-meta">
-                                <span class="theme-card-title-row">
-                                    <strong class="theme-card-name">"Liquid Glass"</strong>
-                                    <span class="theme-card-badges">
-                                        <Show when=lg_selected_light>
-                                            <span class="theme-slot-badge light">"Light"</span>
-                                        </Show>
-                                        <Show when=lg_selected_dark>
-                                            <span class="theme-slot-badge dark">"Dark"</span>
-                                        </Show>
-                                        <Show when=lg_selected_fixed>
-                                            <span class="theme-slot-badge active">"Active"</span>
-                                        </Show>
-                                    </span>
-                                </span>
-                                <small class="theme-card-desc">
-                                    "Frosted glass · Light & Dark"
-                                </small>
-                            </span>
-                        </button>
-                        <div
-                            class="theme-variant-chips"
-                            role="group"
-                            aria-label="Liquid Glass appearance"
-                        >
-                            <button
-                                type="button"
-                                class="theme-chip"
-                                class:active=lg_chip_light_active
-                                data-testid="theme-lg-light"
-                                aria-pressed=move || {
-                                    if lg_chip_light_active() { "true" } else { "false" }
-                                }
-                                on:click=move |_| {
-                                    let next = ui.theme.get_untracked().select_liquid_glass_light();
-                                    apply_theme_change(ui, next);
-                                }
-                            >
-                                "Light"
-                            </button>
-                            <button
-                                type="button"
-                                class="theme-chip"
-                                class:active=lg_chip_dark_active
-                                data-testid="theme-lg-dark"
-                                aria-pressed=move || {
-                                    if lg_chip_dark_active() { "true" } else { "false" }
-                                }
-                                on:click=move |_| {
-                                    let next = ui.theme.get_untracked().select_liquid_glass_dark();
-                                    apply_theme_change(ui, next);
-                                }
-                            >
-                                "Dark"
-                            </button>
+                                </button>
+                                <div
+                                    class="theme-variant-chips"
+                                    role="group"
+                                    aria-label="Liquid Glass appearance"
+                                >
+                                    <button
+                                        type="button"
+                                        class="theme-chip"
+                                        class:active=lg_chip_light_active
+                                        data-testid="theme-lg-light"
+                                        aria-pressed=move || {
+                                            if lg_chip_light_active() { "true" } else { "false" }
+                                        }
+                                        on:click=move |_| {
+                                            let next = ui
+                                                .theme
+                                                .get_untracked()
+                                                .select_liquid_glass_light();
+                                            apply_theme_change(ui, next);
+                                        }
+                                    >
+                                        "Light"
+                                    </button>
+                                    <button
+                                        type="button"
+                                        class="theme-chip"
+                                        class:active=lg_chip_dark_active
+                                        data-testid="theme-lg-dark"
+                                        aria-pressed=move || {
+                                            if lg_chip_dark_active() { "true" } else { "false" }
+                                        }
+                                        on:click=move |_| {
+                                            let next = ui
+                                                .theme
+                                                .get_untracked()
+                                                .select_liquid_glass_dark();
+                                            apply_theme_change(ui, next);
+                                        }
+                                    >
+                                        "Dark"
+                                    </button>
+                                </div>
+                            </div>
+                            <SingleThemeCard
+                                theme=SingleCardTheme::Light(LightTheme::AtomOneLight)
+                                name="Atom One Light"
+                                desc="Crisp daytime studio"
+                            />
+                            <SingleThemeCard
+                                theme=SingleCardTheme::Dark(DarkTheme::AtomOneDark)
+                                name="Atom One Dark"
+                                desc="Classic slate dark"
+                            />
+                            <SingleThemeCard
+                                theme=SingleCardTheme::Light(LightTheme::SakuraAquaNeko)
+                                name="Sakura Aqua Neko"
+                                desc="Pastel blossom & paw prints"
+                            />
+                            <SingleThemeCard
+                                theme=SingleCardTheme::Dark(DarkTheme::TerminalForest)
+                                name="Terminal Forest"
+                                desc="Classic dark-green terminal"
+                            />
+                            <SingleThemeCard
+                                theme=SingleCardTheme::Dark(DarkTheme::PureOledBlack)
+                                name="Pure OLED Black"
+                                desc="True black · high contrast"
+                            />
                         </div>
                     </div>
-                    <SingleThemeCard
-                        theme=SingleCardTheme::Light(LightTheme::AtomOneLight)
-                        name="Atom One Light"
-                        desc="Crisp daytime studio"
-                    />
-                    <SingleThemeCard
-                        theme=SingleCardTheme::Dark(DarkTheme::AtomOneDark)
-                        name="Atom One Dark"
-                        desc="Classic slate dark"
-                    />
-                    <SingleThemeCard
-                        theme=SingleCardTheme::Light(LightTheme::SakuraAquaNeko)
-                        name="Sakura Aqua Neko"
-                        desc="Pastel blossom & paw prints"
-                    />
-                    <SingleThemeCard
-                        theme=SingleCardTheme::Dark(DarkTheme::TerminalForest)
-                        name="Terminal Forest"
-                        desc="Classic dark-green terminal"
-                    />
-                    <SingleThemeCard
-                        theme=SingleCardTheme::Dark(DarkTheme::PureOledBlack)
-                        name="Pure OLED Black"
-                        desc="True black · high contrast"
-                    />
-                </div>
+                </Show>
             </div>
         </section>
     }
@@ -565,201 +609,206 @@ pub(super) fn Settings() -> impl IntoView {
 
     view! {
         <form class="settings-form" on:submit=submit>
-            <h2>"Settings"</h2>
-            <AppearanceSection />
-            <section class="settings-section">
-                <div class="settings-section-head">
-                    <h3>"Encryption"</h3>
-                    <span
-                        class="sec-badge pq"
-                        title="NIST Category-5 pure post-quantum cryptography (SLH-DSA-SHA2-256f, ML-DSA-87, ML-KEM-1024)"
-                    >
-                        "Pure PQC · Cat-5"
-                    </span>
-                </div>
-                <div class="settings-card">
-                    <div class="settings-status-row">
-                        <div class="settings-copy">
-                            <strong>"NIST Category-5 pure post-quantum encryption"</strong>
-                            <small>
-                                "Root identity: SLH-DSA-SHA2-256f · Operational signing: ML-DSA-87 · \
-                                 Key agreement & continuous ratchet: ML-KEM-1024 (zero elliptic-curve fallback)."
-                            </small>
-                        </div>
-                    </div>
-                </div>
-            </section>
-            <section class="settings-section">
-                <div class="settings-section-head">
-                    <h3>"Operational Signing Key"</h3>
-                    <span class="sec-badge neutral">
-                        {move || {
-                            ui.me.with(|m| {
-                                m.as_ref()
-                                    .map(|m| format!("Cert #{}", m.cert_seq))
-                                    .unwrap_or_default()
-                            })
-                        }}
-                    </span>
-                </div>
-                <div class="settings-card">
-                    <div class="settings-status-row">
-                        <div class="settings-copy">
-                            <strong>
-                                {move || {
-                                    ui.me.with(|m| match m.as_ref() {
-                                        Some(m) => format!(
-                                            "Active certificate #{} (ML-DSA-87)",
-                                            m.cert_seq
-                                        ),
-                                        None => String::new(),
-                                    })
-                                }}
-                            </strong>
-                            <small>
-                                {move || {
-                                    ui.me.with(|m| match m.as_ref() {
-                                        Some(m) if m.cert_expires_at > 0 => format!(
-                                            "Expires {}. Renews automatically in the background after 50 days.",
-                                            full_date(m.cert_expires_at)
-                                        ),
-                                        _ => "Certificate expiry unavailable.".to_string(),
-                                    })
-                                }}
-                            </small>
-                        </div>
-                    </div>
-                    <div class="settings-block">
-                        <Show when=move || is_rotating.get()>
-                            <p class="error working" role="status" aria-live="polite" aria-busy="true">
-                                <span class="kdf-spinner" aria-hidden="true"></span>
-                                <span>
-                                    {move || {
-                                        let msg = rotation_status.get();
-                                        if msg.is_empty() {
-                                            "Rotating operational signing key off-thread…".to_string()
-                                        } else {
-                                            msg
-                                        }
-                                    }}
-                                </span>
-                            </p>
-                        </Show>
-                        <Show when=move || !rotation_error.with(String::is_empty)>
-                            <p class="error" role="alert">
-                                {move || rotation_error.get()}
-                            </p>
-                        </Show>
-                        <Show when=move || confirm_revoke.is_armed()>
-                            <div class="isolated-confirm" role="alert">
-                                <p>
-                                    "Compromise revocation immediately invalidates every earlier \
-                                     operational certificate, rejecting even in-flight chat requests \
-                                     signed by the previous key, and installs a fresh signed prekey \
-                                     generation. Click again to confirm."
-                                </p>
-                            </div>
-                        </Show>
-                        <div class="banner-actions">
-                            <button
-                                type="button"
-                                class="btn small"
-                                disabled=move || actions_disabled.get()
-                                on:click=rotate_graceful
-                            >
-                                "Rotate key"
-                            </button>
-                            <button
-                                type="button"
-                                class="btn danger small"
-                                disabled=move || actions_disabled.get()
-                                on:click=revoke_compromised
-                            >
-                                {move || {
-                                    if confirm_revoke.is_armed() {
-                                        "Confirm revoke compromised key"
-                                    } else {
-                                        "Revoke compromised key"
-                                    }
-                                }}
-                            </button>
-                        </div>
-                    </div>
-                </div>
-            </section>
-            <section class="settings-section">
-                <div class="settings-section-head">
-                    <h3>"Call privacy"</h3>
-                </div>
-                <div class="settings-card">
-                    <label
-                        class="switch-row"
-                        class:disabled=move || actions_disabled.get()
-                    >
-                        <span class="switch-copy">
-                            <strong>"Relay calls through TURN only (hide IP address)"</strong>
-                            <small>
-                                "Prevents peers from seeing your IP address during voice and video \
-                                 calls. Requires a configured TURN server; calls fail closed if no \
-                                 TURN relay is available."
-                            </small>
-                        </span>
-                        <span class="switch">
-                            <input
-                                type="checkbox"
-                                data-testid="relay-only-toggle"
-                                aria-label="Relay calls through TURN only (hide IP address)"
-                                prop:checked=move || ui.relay_only.get()
-                                disabled=move || actions_disabled.get()
-                                on:change=toggle_relay_only
-                            />
-                            <span class="switch-track" aria-hidden="true">
-                                <span class="switch-thumb"></span>
-                            </span>
-                        </span>
-                    </label>
-                </div>
-            </section>
-            <section class="settings-section">
-                <div class="settings-section-head">
-                    <h3>"Server"</h3>
-                </div>
-                <div class="settings-card">{server_row}</div>
-            </section>
-            <Show when=move || ui.install_available.get()>
-                <section class="settings-section">
-                    <div class="settings-section-head">
-                        <h3>"App"</h3>
-                    </div>
-                    <div class="settings-card">
-                        <div class="settings-server-row">
-                            <div class="settings-copy">
-                                <strong>"Install ratchetx2 chat"</strong>
-                                <small>
-                                    "Open in its own window from your dock, taskbar, or home screen."
-                                </small>
-                            </div>
-                            <button
-                                type="button"
-                                class="btn small"
-                                disabled=move || actions_disabled.get()
-                                on:click=install_app
-                            >
-                                "Install app"
-                            </button>
-                        </div>
-                    </div>
-                </section>
-            </Show>
-            <div class="actions">
+            <div class="settings-header">
+                <h2>"Settings"</h2>
                 <button
                     type="button"
-                    class="btn primary"
+                    class="btn icon quiet settings-close"
+                    data-testid="settings-close"
+                    aria-label="Close"
+                    title="Close"
                     disabled=move || actions_disabled.get()
                     on:click=move |_| close_dialog()
                 >
-                    "Close"
+                    {icon(Icon::Close)}
                 </button>
+            </div>
+            <div class="settings-body">
+                <AppearanceSection />
+                <section class="settings-section">
+                    <div class="settings-section-head">
+                        <h3>"Encryption"</h3>
+                        <span
+                            class="sec-badge pq"
+                            title="NIST Category-5 pure post-quantum cryptography (SLH-DSA-SHA2-256f, ML-DSA-87, ML-KEM-1024)"
+                        >
+                            "Pure PQC · Cat-5"
+                        </span>
+                    </div>
+                    <div class="settings-card">
+                        <div class="settings-status-row">
+                            <div class="settings-copy">
+                                <strong>"NIST Category-5 pure post-quantum encryption"</strong>
+                                <small>
+                                    "Root identity: SLH-DSA-SHA2-256f · Operational signing: ML-DSA-87 · \
+                                     Key agreement & continuous ratchet: ML-KEM-1024 (zero elliptic-curve fallback)."
+                                </small>
+                            </div>
+                        </div>
+                    </div>
+                </section>
+                <section class="settings-section">
+                    <div class="settings-section-head">
+                        <h3>"Operational Signing Key"</h3>
+                        <span class="sec-badge neutral">
+                            {move || {
+                                ui.me.with(|m| {
+                                    m.as_ref()
+                                        .map(|m| format!("Cert #{}", m.cert_seq))
+                                        .unwrap_or_default()
+                                })
+                            }}
+                        </span>
+                    </div>
+                    <div class="settings-card">
+                        <div class="settings-status-row">
+                            <div class="settings-copy">
+                                <strong>
+                                    {move || {
+                                        ui.me.with(|m| match m.as_ref() {
+                                            Some(m) => format!(
+                                                "Active certificate #{} (ML-DSA-87)",
+                                                m.cert_seq
+                                            ),
+                                            None => String::new(),
+                                        })
+                                    }}
+                                </strong>
+                                <small>
+                                    {move || {
+                                        ui.me.with(|m| match m.as_ref() {
+                                            Some(m) if m.cert_expires_at > 0 => format!(
+                                                "Expires {}. Renews automatically in the background after 50 days.",
+                                                full_date(m.cert_expires_at)
+                                            ),
+                                            _ => "Certificate expiry unavailable.".to_string(),
+                                        })
+                                    }}
+                                </small>
+                            </div>
+                        </div>
+                        <div class="settings-block">
+                            <Show when=move || is_rotating.get()>
+                                <p class="error working" role="status" aria-live="polite" aria-busy="true">
+                                    <span class="kdf-spinner" aria-hidden="true"></span>
+                                    <span>
+                                        {move || {
+                                            let msg = rotation_status.get();
+                                            if msg.is_empty() {
+                                                "Rotating operational signing key off-thread…".to_string()
+                                            } else {
+                                                msg
+                                            }
+                                        }}
+                                    </span>
+                                </p>
+                            </Show>
+                            <Show when=move || !rotation_error.with(String::is_empty)>
+                                <p class="error" role="alert">
+                                    {move || rotation_error.get()}
+                                </p>
+                            </Show>
+                            <Show when=move || confirm_revoke.is_armed()>
+                                <div class="isolated-confirm" role="alert">
+                                    <p>
+                                        "Compromise revocation immediately invalidates every earlier \
+                                         operational certificate, rejecting even in-flight chat requests \
+                                         signed by the previous key, and installs a fresh signed prekey \
+                                         generation. Click again to confirm."
+                                    </p>
+                                </div>
+                            </Show>
+                            <div class="banner-actions">
+                                <button
+                                    type="button"
+                                    class="btn small"
+                                    disabled=move || actions_disabled.get()
+                                    on:click=rotate_graceful
+                                >
+                                    "Rotate key"
+                                </button>
+                                <button
+                                    type="button"
+                                    class="btn danger small"
+                                    disabled=move || actions_disabled.get()
+                                    on:click=revoke_compromised
+                                >
+                                    {move || {
+                                        if confirm_revoke.is_armed() {
+                                            "Confirm revoke compromised key"
+                                        } else {
+                                            "Revoke compromised key"
+                                        }
+                                    }}
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                </section>
+                <section class="settings-section">
+                    <div class="settings-section-head">
+                        <h3>"Call privacy"</h3>
+                    </div>
+                    <div class="settings-card">
+                        <label
+                            class="switch-row"
+                            class:disabled=move || actions_disabled.get()
+                        >
+                            <span class="switch-copy">
+                                <strong>"Relay calls through TURN only (hide IP address)"</strong>
+                                <small>
+                                    "Prevents peers from seeing your IP address during voice and video \
+                                     calls. Requires a configured TURN server; calls fail closed if no \
+                                     TURN relay is available."
+                                </small>
+                            </span>
+                            <span class="switch">
+                                <input
+                                    type="checkbox"
+                                    data-testid="relay-only-toggle"
+                                    aria-label="Relay calls through TURN only (hide IP address)"
+                                    prop:checked=move || ui.relay_only.get()
+                                    disabled=move || actions_disabled.get()
+                                    on:change=toggle_relay_only
+                                />
+                                <span class="switch-track" aria-hidden="true">
+                                    <span class="switch-thumb"></span>
+                                </span>
+                            </span>
+                        </label>
+                    </div>
+                </section>
+                <section class="settings-section">
+                    <div class="settings-section-head">
+                        <h3>"Server"</h3>
+                    </div>
+                    <div class="settings-card">{server_row}</div>
+                </section>
+                <Show when=move || ui.install_available.get()>
+                    <section class="settings-section">
+                        <div class="settings-section-head">
+                            <h3>"App"</h3>
+                        </div>
+                        <div class="settings-card">
+                            <div class="settings-server-row">
+                                <div class="settings-copy">
+                                    <strong>"Install ratchetx2 chat"</strong>
+                                    <small>
+                                        "Open in its own window from your dock, taskbar, or home screen."
+                                    </small>
+                                </div>
+                                <button
+                                    type="button"
+                                    class="btn small"
+                                    disabled=move || actions_disabled.get()
+                                    on:click=install_app
+                                >
+                                    "Install app"
+                                </button>
+                            </div>
+                        </div>
+                    </section>
+                </Show>
             </div>
         </form>
     }
