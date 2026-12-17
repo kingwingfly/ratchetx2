@@ -302,6 +302,7 @@ pub(crate) struct StagedAcceptedCall {
     pub(crate) offer: CallOffer,
     pub(crate) handshake_id: [u8; session::HANDSHAKE_ID_LENGTH],
     pub(crate) with_video: bool,
+    pub(crate) initial_audio_muted: bool,
 }
 
 /// Result of attempting to atomically transition `incoming -> active` on accept tap.
@@ -420,6 +421,7 @@ pub(crate) struct ActiveCallState {
     pub(crate) pending_remote_ice: Vec<CallIceCandidate>,
     pub(crate) pending_remote_ice_end_of_candidates: bool,
     pub(crate) ice_restart_in_flight: bool,
+    pub(crate) ice_restart_offer_sent: bool,
     pub(crate) ice_restart_gen: u64,
     pub(crate) ice_restart_timeout: Option<Timeout>,
     pub(crate) last_ice_restart_ms: u64,
@@ -583,6 +585,8 @@ pub(crate) struct CallManagerInner {
     /// `CallHangup` over `RTCDataChannel` before final `dispose()`, tagged by peer so
     /// [`CallManager::teardown_peer`] never disposes an unrelated peer's draining bridge.
     pub(crate) draining_bridges: Vec<(AccountId, Rc<CallBridge>)>,
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) last_glare_staged: Option<StagedAcceptedCall>,
 }
 
 impl CallManagerInner {
@@ -682,10 +686,12 @@ impl CallManager {
     /// Atomically transition a staged `IncomingCallState` into `ActiveCallState` (`Connecting`)
     /// inside a single borrow before any async `await` runs (shared by `accept_call` and glare
     /// auto-accept).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn stage_accepted_active_state(
         state: &mut CallManagerInner,
         mut incoming: IncomingCallState,
         with_video: bool,
+        initial_audio_muted: bool,
         screen_share_supported: bool,
         can_set_audio_output: bool,
         pip_supported: bool,
@@ -728,7 +734,7 @@ impl CallManager {
             sas_digits: None,
             epoch: 0,
             media_ready: false,
-            audio_muted: false,
+            audio_muted: initial_audio_muted,
             video_enabled: with_video,
             screen_sharing: false,
             screen_audio_sharing: false,
@@ -771,6 +777,7 @@ impl CallManager {
             pending_remote_ice: std::mem::take(&mut incoming.pending_ice),
             pending_remote_ice_end_of_candidates: incoming.pending_ice_end_of_candidates,
             ice_restart_in_flight: false,
+            ice_restart_offer_sent: false,
             ice_restart_gen: 0,
             ice_restart_timeout: None,
             last_ice_restart_ms: 0,
@@ -787,6 +794,7 @@ impl CallManager {
             offer: incoming.offer,
             handshake_id: incoming.handshake_id,
             with_video,
+            initial_audio_muted,
         }
     }
 
@@ -796,6 +804,7 @@ impl CallManager {
     pub(crate) fn accept_incoming_atomically(
         &self,
         with_video: bool,
+        initial_audio_muted: bool,
         screen_share_supported: bool,
         can_set_audio_output: bool,
         pip_supported: bool,
@@ -812,6 +821,7 @@ impl CallManager {
             &mut state,
             incoming,
             with_video,
+            initial_audio_muted,
             screen_share_supported,
             can_set_audio_output,
             pip_supported,
@@ -1599,6 +1609,7 @@ mod tests {
             pending_remote_ice: Vec::new(),
             pending_remote_ice_end_of_candidates: false,
             ice_restart_in_flight: false,
+            ice_restart_offer_sent: false,
             ice_restart_gen: 0,
             ice_restart_timeout: None,
             last_ice_restart_ms: 0,
@@ -1735,7 +1746,7 @@ mod tests {
         }
 
         let AcceptIncomingOutcome::Staged(staged) =
-            mgr.accept_incoming_atomically(true, true, true, true, |_| {
+            mgr.accept_incoming_atomically(true, false, true, true, true, |_| {
                 Timeout::new(CALL_CONNECT_TIMEOUT_MS, || {})
             })
         else {
@@ -1745,6 +1756,7 @@ mod tests {
         assert_eq!(staged.call_id, call_id);
         assert_eq!(staged.handshake_id, offer_handshake_id);
         assert!(staged.with_video);
+        assert!(!staged.initial_audio_muted);
 
         let st = mgr.inner.borrow();
         assert!(st.incoming.is_none());
@@ -1903,7 +1915,7 @@ mod tests {
             });
         }
         let AcceptIncomingOutcome::Staged(staged) =
-            mgr.accept_incoming_atomically(true, true, true, true, |_| {
+            mgr.accept_incoming_atomically(true, false, true, true, true, |_| {
                 Timeout::new(CALL_CONNECT_TIMEOUT_MS, || {})
             })
         else {

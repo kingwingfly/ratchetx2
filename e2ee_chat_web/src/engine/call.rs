@@ -74,6 +74,17 @@ pub(super) enum TransportFailAction {
     Ignore,
 }
 
+/// Outcome of attempting to refresh expiring/expired ephemeral ICE/TURN credentials from `POST /ice`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IceRefreshOutcome {
+    /// Credentials were already fresh, refreshed successfully, or non-relay-only best-effort failed.
+    FreshOrNotNeeded,
+    /// Call ended, vault locked, or this ICE restart generation was superseded mid-await.
+    Aborted,
+    /// Fail-closed `relay_only` refresh failed (`/ice` error or `update_ice_servers` error).
+    RelayFailed,
+}
+
 impl<V: VaultStore> Engine<V> {
     /// Whether an outgoing, incoming (ringing), connecting, connected, or reconnecting call is
     /// currently in progress. Used by `Engine::present()` to keep `/notifications` WS alive and
@@ -310,9 +321,9 @@ impl<V: VaultStore> Engine<V> {
         let Some(inner) = guard.as_mut() else {
             return;
         };
-        let prev_in = inner.state.preferred_audio_in.clone();
-        let prev_vid = inner.state.preferred_video_in.clone();
-        let prev_out = inner.state.preferred_audio_out.clone();
+        let prev_in = Zeroizing::new(inner.state.preferred_audio_in.clone());
+        let prev_vid = Zeroizing::new(inner.state.preferred_video_in.clone());
+        let prev_out = Zeroizing::new(inner.state.preferred_audio_out.clone());
         let mut changed = false;
         if let Some(id) = audio_in
             && !id.is_empty()
@@ -339,9 +350,9 @@ impl<V: VaultStore> Engine<V> {
             return;
         }
         if let Err(err) = inner.save(&[]).await {
-            inner.state.preferred_audio_in = prev_in;
-            inner.state.preferred_video_in = prev_vid;
-            inner.state.preferred_audio_out = prev_out;
+            inner.state.preferred_audio_in = (*prev_in).clone();
+            inner.state.preferred_video_in = (*prev_vid).clone();
+            inner.state.preferred_audio_out = (*prev_out).clone();
             self.ui.log(format!(
                 "could not persist preferred call device: {}",
                 describe(&err)
@@ -516,6 +527,7 @@ impl<V: VaultStore> Engine<V> {
                 pending_remote_ice: Vec::new(),
                 pending_remote_ice_end_of_candidates: false,
                 ice_restart_in_flight: false,
+                ice_restart_offer_sent: false,
                 ice_restart_gen: 0,
                 ice_restart_timeout: None,
                 last_ice_restart_ms: 0,
@@ -730,6 +742,7 @@ impl<V: VaultStore> Engine<V> {
         let pip_supported = bridge::is_pip_supported();
         let outcome = self.call.accept_incoming_atomically(
             with_video,
+            false,
             caps.screen_share_supported,
             caps.can_set_audio_output,
             pip_supported,
@@ -779,6 +792,7 @@ impl<V: VaultStore> Engine<V> {
         let peer = staged.peer;
         let call_id = staged.call_id;
         let with_video = staged.with_video;
+        let initial_audio_muted = staged.initial_audio_muted;
         let offer_handshake_id = staged.handshake_id;
 
         let setup_res: Result<(), String> = async {
@@ -892,7 +906,7 @@ impl<V: VaultStore> Engine<V> {
                 return Ok(());
             }
 
-            let attached = {
+            let (attached, pre_media_audio_muted) = {
                 let mut state = self.call.inner.borrow_mut();
                 let Some(active) = state.active.as_mut().filter(|a| a.seq == seq) else {
                     drop(state);
@@ -906,16 +920,24 @@ impl<V: VaultStore> Engine<V> {
                 active.ice_expires_at_ms = ice_expires_at_ms;
                 active.relay_only = relay_only;
                 (
-                    active.using_multi_stream_attach,
-                    active.remote_camera_element_id.clone(),
-                    active.remote_screen_element_id.clone(),
-                    active.local_camera_element_id.clone(),
-                    active.local_screen_element_id.clone(),
-                    active.remote_audio_element_id.clone(),
+                    (
+                        active.using_multi_stream_attach,
+                        active.remote_camera_element_id.clone(),
+                        active.remote_screen_element_id.clone(),
+                        active.local_camera_element_id.clone(),
+                        active.local_screen_element_id.clone(),
+                        active.remote_audio_element_id.clone(),
+                    ),
+                    active.audio_muted || initial_audio_muted,
                 )
             };
             self.call.sync_active_ui(&self.ui);
             Self::replay_attached_elements(&bridge, attached);
+            // Apply preserved glare mute state BEFORE acquiring microphone tracks so `startLocalMedia`
+            // creates the audio track disabled from the very first frame.
+            if pre_media_audio_muted {
+                let _ = bridge.set_audio_muted(true);
+            }
 
             bridge
                 .start_local_media(
@@ -929,6 +951,17 @@ impl<V: VaultStore> Engine<V> {
             if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
                 bridge.dispose();
                 return Ok(());
+            }
+            let post_media_audio_muted = self
+                .call
+                .inner
+                .borrow()
+                .active
+                .as_ref()
+                .filter(|a| a.seq == seq)
+                .map_or(pre_media_audio_muted, |a| a.audio_muted);
+            if post_media_audio_muted {
+                let _ = bridge.set_audio_muted(true);
             }
             // Mark local media ready and re-arm the 30s `Connecting` watchdog now that browser
             // mic/camera permission prompts have resolved so slow iOS Safari grants do not trip
@@ -961,16 +994,27 @@ impl<V: VaultStore> Engine<V> {
             let answer_sdp = bridge
                 .handle_offer_and_create_answer(&staged.offer.sdp)
                 .await?;
+            if answer_sdp.is_empty() {
+                return Err("failed to create SDP answer".to_string());
+            }
             if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
                 bridge.dispose();
                 return Ok(());
             }
 
+            let current_video_enabled = self
+                .call
+                .inner
+                .borrow()
+                .active
+                .as_ref()
+                .filter(|a| a.seq == seq)
+                .map_or(with_video, |a| a.video_enabled);
             let answer_signal = CallSignal {
                 call_id: call_id.to_vec(),
                 sent_at_ms: now(),
                 payload: Some(CallPayload::Answer(CallAnswer {
-                    video: with_video,
+                    video: current_video_enabled,
                     sdp: answer_sdp,
                     kem_ciphertext: kem_ct.to_vec(),
                     nonce: callee_nonce.to_vec(),
@@ -982,7 +1026,7 @@ impl<V: VaultStore> Engine<V> {
                 return Ok(());
             }
 
-            let (buffered_remote_ice, buffered_remote_eoc, gathered_local_ice) = {
+            let (buffered_remote_ice, buffered_remote_eoc, gathered_local_ice, final_audio_muted, final_video_enabled) = {
                 let mut state = self.call.inner.borrow_mut();
                 let Some(active) = state.active.as_mut().filter(|a| a.seq == seq) else {
                     return Ok(());
@@ -993,8 +1037,24 @@ impl<V: VaultStore> Engine<V> {
                     std::mem::take(&mut active.pending_remote_ice),
                     std::mem::take(&mut active.pending_remote_ice_end_of_candidates),
                     active.ice_batcher.drain_ready(),
+                    active.audio_muted,
+                    active.video_enabled,
                 )
             };
+            if final_audio_muted {
+                // Notify the caller immediately when glare auto-accept preserves a muted mic
+                // (also re-synced when the ordered control DataChannel opens).
+                let media_signal = CallSignal {
+                    call_id: call_id.to_vec(),
+                    sent_at_ms: now(),
+                    payload: Some(CallPayload::MediaState(CallMediaState {
+                        audio_muted: final_audio_muted,
+                        video_enabled: final_video_enabled,
+                        screen_sharing: false,
+                    })),
+                };
+                let _ = self.send_in_call_signal(peer, media_signal).await;
+            }
             for cand in buffered_remote_ice {
                 let mid = (!cand.sdp_mid.is_empty()).then_some(cand.sdp_mid.as_str());
                 let _ = bridge
@@ -1308,7 +1368,25 @@ impl<V: VaultStore> Engine<V> {
                         screen_sharing: latest_screen_sharing,
                     })),
                 };
-                self.send_in_call_signal(peer, signal).await?;
+                if let Err(err) = self.send_in_call_signal(peer, signal).await {
+                    if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
+                        return Ok(want);
+                    }
+                    let _ = bridge.rollback_local_offer().await;
+                    if let Some(active) = self
+                        .call
+                        .inner
+                        .borrow_mut()
+                        .active
+                        .as_mut()
+                        .filter(|a| a.seq == seq)
+                    {
+                        active.video_enabled = false;
+                    }
+                    self.call.sync_active_ui(&self.ui);
+                    let _ = bridge.set_video_enabled(false).await;
+                    return Err(err);
+                }
             }
         } else if offer_sent {
             let signal = CallSignal {
@@ -1508,7 +1586,26 @@ impl<V: VaultStore> Engine<V> {
                         screen_sharing: true,
                     })),
                 };
-                self.send_in_call_signal(peer, signal).await?;
+                if let Err(err) = self.send_in_call_signal(peer, signal).await {
+                    if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
+                        return Ok(true);
+                    }
+                    let _ = bridge.rollback_local_offer().await;
+                    if let Some(active) = self
+                        .call
+                        .inner
+                        .borrow_mut()
+                        .active
+                        .as_mut()
+                        .filter(|a| a.seq == seq)
+                    {
+                        active.screen_sharing = false;
+                        active.screen_audio_sharing = false;
+                    }
+                    self.call.sync_active_ui(&self.ui);
+                    let _ = bridge.stop_screen_share().await;
+                    return Err(err);
+                }
             }
         } else {
             let signal = CallSignal {
@@ -1809,6 +1906,99 @@ impl<V: VaultStore> Engine<V> {
         });
     }
 
+    fn is_active_ice_restart(&self, seq: u64, restart_gen: u64) -> bool {
+        self.call.inner.borrow().active.as_ref().is_some_and(|a| {
+            a.seq == seq && a.ice_restart_in_flight && a.ice_restart_gen == restart_gen
+        })
+    }
+
+    async fn refresh_ice_servers_if_expiring(
+        &self,
+        vgen: u64,
+        seq: u64,
+        expected_restart_gen: Option<u64>,
+        bridge: &CallBridge,
+        ice_expires_at_ms: Option<u64>,
+        call_relay_only: bool,
+    ) -> IceRefreshOutcome {
+        if !should_refresh_ice_credentials(ice_expires_at_ms, now()) {
+            return IceRefreshOutcome::FreshOrNotNeeded;
+        }
+        let still_valid = || {
+            if !self.is_live(vgen) {
+                return false;
+            }
+            match expected_restart_gen {
+                Some(gen_id) => self.is_active_ice_restart(seq, gen_id),
+                None => self.call.is_active_seq(seq),
+            }
+        };
+        let refresh_ctx = {
+            let guard = self.lock_inner().await;
+            if !still_valid() {
+                return IceRefreshOutcome::Aborted;
+            }
+            guard.as_ref().map(|inner| {
+                (
+                    inner.server.clone(),
+                    call_relay_only || inner.state.relay_only,
+                )
+            })
+        };
+        let Some((server, effective_relay_only)) = refresh_ctx else {
+            return IceRefreshOutcome::Aborted;
+        };
+        match self.fetch_ice_config(&server, effective_relay_only).await {
+            Ok(ice) => {
+                if !still_valid() {
+                    return IceRefreshOutcome::Aborted;
+                }
+                let trimmed = ice.ice_servers_json.trim();
+                let has_servers = ice.relay_available || (!trimmed.is_empty() && trimmed != "[]");
+                if effective_relay_only || has_servers {
+                    match bridge.update_ice_servers(&ice.ice_servers_json, effective_relay_only) {
+                        Ok(()) => {
+                            let next_exp = compute_ice_expires_at_ms(&ice, now());
+                            if let Some(active) =
+                                self.call.inner.borrow_mut().active.as_mut().filter(|a| {
+                                    a.seq == seq
+                                        && expected_restart_gen.is_none_or(|g| {
+                                            a.ice_restart_in_flight && a.ice_restart_gen == g
+                                        })
+                                })
+                            {
+                                active.ice_expires_at_ms = next_exp;
+                                active.relay_only = effective_relay_only;
+                            } else {
+                                return IceRefreshOutcome::Aborted;
+                            }
+                        }
+                        Err(err) => {
+                            self.ui
+                                .log(format!("failed to apply refreshed ICE servers: {err}"));
+                            if effective_relay_only {
+                                return IceRefreshOutcome::RelayFailed;
+                            }
+                        }
+                    }
+                }
+                IceRefreshOutcome::FreshOrNotNeeded
+            }
+            Err(err) => {
+                if !still_valid() {
+                    return IceRefreshOutcome::Aborted;
+                }
+                self.ui
+                    .log(format!("failed to refresh TURN credentials: {err}"));
+                if effective_relay_only {
+                    IceRefreshOutcome::RelayFailed
+                } else {
+                    IceRefreshOutcome::FreshOrNotNeeded
+                }
+            }
+        }
+    }
+
     pub(super) async fn attempt_ice_restart(&self, vgen: u64, seq: u64) {
         self.attempt_ice_restart_inner(vgen, seq, false).await;
     }
@@ -1857,6 +2047,7 @@ impl<V: VaultStore> Engine<V> {
             }
             let restart_gen = active.ice_restart_gen.wrapping_add(1).max(1);
             active.ice_restart_in_flight = true;
+            active.ice_restart_offer_sent = false;
             active.ice_restart_gen = restart_gen;
             active.ice_restart_timeout =
                 Some(self.make_ice_restart_timeout(vgen, seq, restart_gen));
@@ -1864,88 +2055,32 @@ impl<V: VaultStore> Engine<V> {
             (
                 active.peer,
                 active.call_id,
-                active.video_enabled,
-                active.screen_sharing,
                 restart_gen,
                 active.ice_expires_at_ms,
                 active.relay_only,
             )
         };
-        let (
-            peer,
-            call_id,
-            video_enabled,
-            screen_sharing,
-            restart_gen,
-            ice_expires_at_ms,
-            call_relay_only,
-        ) = prepared;
+        let (peer, call_id, restart_gen, ice_expires_at_ms, call_relay_only) = prepared;
 
-        if should_refresh_ice_credentials(ice_expires_at_ms, now()) {
-            let refresh_ctx = {
-                let guard = self.lock_inner().await;
-                if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
-                    return;
-                }
-                guard.as_ref().map(|inner| {
-                    (
-                        inner.server.clone(),
-                        call_relay_only || inner.state.relay_only,
-                    )
-                })
-            };
-            if let Some((server, effective_relay_only)) = refresh_ctx {
-                match self.fetch_ice_config(&server, effective_relay_only).await {
-                    Ok(ice) => {
-                        if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
-                            return;
-                        }
-                        let trimmed = ice.ice_servers_json.trim();
-                        let has_servers =
-                            ice.relay_available || (!trimmed.is_empty() && trimmed != "[]");
-                        if effective_relay_only || has_servers {
-                            match bridge
-                                .update_ice_servers(&ice.ice_servers_json, effective_relay_only)
-                            {
-                                Ok(()) => {
-                                    let next_exp = compute_ice_expires_at_ms(&ice, now());
-                                    if let Some(active) = self
-                                        .call
-                                        .inner
-                                        .borrow_mut()
-                                        .active
-                                        .as_mut()
-                                        .filter(|a| a.seq == seq)
-                                    {
-                                        active.ice_expires_at_ms = next_exp;
-                                        active.relay_only = effective_relay_only;
-                                    }
-                                }
-                                Err(err) => {
-                                    self.ui.log(format!(
-                                        "failed to apply refreshed ICE servers before restart: {err}"
-                                    ));
-                                    if effective_relay_only {
-                                        self.rearm_ice_restart_retry_timer(vgen, seq, restart_gen);
-                                        return;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        self.ui.log(format!(
-                            "failed to refresh TURN credentials before ICE restart: {err}"
-                        ));
-                        if effective_relay_only {
-                            self.rearm_ice_restart_retry_timer(vgen, seq, restart_gen);
-                            return;
-                        }
-                    }
-                }
+        match self
+            .refresh_ice_servers_if_expiring(
+                vgen,
+                seq,
+                Some(restart_gen),
+                &bridge,
+                ice_expires_at_ms,
+                call_relay_only,
+            )
+            .await
+        {
+            IceRefreshOutcome::FreshOrNotNeeded => {}
+            IceRefreshOutcome::Aborted => return,
+            IceRefreshOutcome::RelayFailed => {
+                self.rearm_ice_restart_retry_timer(vgen, seq, restart_gen);
+                return;
             }
         }
-        if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
+        if !self.is_live(vgen) || !self.is_active_ice_restart(seq, restart_gen) {
             return;
         }
 
@@ -1953,15 +2088,11 @@ impl<V: VaultStore> Engine<V> {
             Ok(sdp) => sdp,
             Err(err) => {
                 if self.is_live(vgen)
-                    && let Some(active) = self
-                        .call
-                        .inner
-                        .borrow_mut()
-                        .active
-                        .as_mut()
-                        .filter(|a| a.seq == seq && a.ice_restart_gen == restart_gen)
+                    && let Some(active) = self.call.inner.borrow_mut().active.as_mut().filter(|a| {
+                        a.seq == seq && a.ice_restart_in_flight && a.ice_restart_gen == restart_gen
+                    })
                 {
-                    if allow_supersede_offer && active.ice_restart_in_flight {
+                    if allow_supersede_offer {
                         active.ice_restart_timeout =
                             Some(self.make_ice_restart_timeout_with_delay(
                                 vgen,
@@ -1971,6 +2102,7 @@ impl<V: VaultStore> Engine<V> {
                             ));
                     } else {
                         active.ice_restart_in_flight = false;
+                        active.ice_restart_offer_sent = false;
                         active.ice_restart_timeout = None;
                     }
                 }
@@ -1978,9 +2110,34 @@ impl<V: VaultStore> Engine<V> {
                 return;
             }
         };
-        if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
+        if !self.is_live(vgen) {
             return;
         }
+        let offer_media_flags = {
+            let mut state = self.call.inner.borrow_mut();
+            if let Some(active) = state.active.as_mut().filter(|a| {
+                a.seq == seq && a.ice_restart_in_flight && a.ice_restart_gen == restart_gen
+            }) {
+                active.ice_restart_offer_sent = true;
+                Some((active.video_enabled, active.screen_sharing))
+            } else {
+                None
+            }
+        };
+        let Some((video_enabled, screen_sharing)) = offer_media_flags else {
+            // This ICE restart was superseded/cancelled while `create_offer(true, false)` ran.
+            // Roll back our orphaned local offer if no newer offer owns `have-local-offer`.
+            let should_rollback = self.call.inner.borrow().active.as_ref().is_some_and(|a| {
+                a.seq == seq
+                    && !a.ice_restart_offer_sent
+                    && !a.video_toggle_in_flight
+                    && !a.screen_share_toggle_in_flight
+            });
+            if should_rollback {
+                let _ = bridge.rollback_local_offer().await;
+            }
+            return;
+        };
 
         let signal = CallSignal {
             call_id: call_id.to_vec(),
@@ -2069,6 +2226,7 @@ impl<V: VaultStore> Engine<V> {
                 return;
             }
             active.ice_restart_in_flight = false;
+            active.ice_restart_offer_sent = false;
             active.ice_restart_timeout = None;
             active.last_ice_restart_ms = 0;
             matches!(
@@ -2677,7 +2835,11 @@ impl<V: VaultStore> Engine<V> {
         enum OfferAction {
             IgnoreDuplicate,
             GlareLocalWins,
-            GlareRemoteWins { want_video: bool, old_seq: u64 },
+            GlareRemoteWins {
+                want_video: bool,
+                initial_audio_muted: bool,
+                old_seq: u64,
+            },
             Busy,
             Ring,
         }
@@ -2702,7 +2864,8 @@ impl<V: VaultStore> Engine<V> {
                     match resolve_call_glare(&me_id, &peer) {
                         GlareResolution::LocalWinsInitiator => OfferAction::GlareLocalWins,
                         GlareResolution::RemoteWinsInitiator => OfferAction::GlareRemoteWins {
-                            want_video: active.video,
+                            want_video: active.video_enabled,
+                            initial_audio_muted: active.audio_muted,
                             old_seq: active.seq,
                         },
                     }
@@ -2736,6 +2899,7 @@ impl<V: VaultStore> Engine<V> {
             }
             OfferAction::GlareRemoteWins {
                 want_video,
+                initial_audio_muted,
                 old_seq,
             } => {
                 // Silently drop our outgoing attempt, stage the winning peer's accepted call
@@ -2788,6 +2952,7 @@ impl<V: VaultStore> Engine<V> {
                             &mut state,
                             incoming,
                             want_video,
+                            initial_audio_muted,
                             screen_share_supported,
                             can_set_audio_output,
                             pip_supported,
@@ -3076,8 +3241,10 @@ impl<V: VaultStore> Engine<V> {
                     active.seq,
                     active.role,
                     active.phase,
-                    active.ice_restart_in_flight,
-                    active.ice_restart_gen,
+                    (active.ice_restart_in_flight && active.ice_restart_offer_sent)
+                        .then_some(active.ice_restart_gen),
+                    active.ice_expires_at_ms,
+                    active.relay_only,
                     b,
                     active.video_enabled,
                     active.screen_sharing,
@@ -3089,8 +3256,9 @@ impl<V: VaultStore> Engine<V> {
             seq,
             role,
             phase,
-            had_ice_restart_in_flight,
-            expected_restart_gen,
+            expected_answer_restart_gen,
+            ice_expires_at_ms,
+            call_relay_only,
             bridge,
             local_video,
             local_screen,
@@ -3102,13 +3270,18 @@ impl<V: VaultStore> Engine<V> {
         if reneg.is_answer {
             match bridge.handle_answer(&reneg.sdp).await {
                 Ok(()) => {
-                    if self.is_live(vgen)
+                    if let Some(expected_gen) = expected_answer_restart_gen
+                        && self.is_live(vgen)
                         && let Some(active) =
                             self.call.inner.borrow_mut().active.as_mut().filter(|a| {
-                                a.seq == seq && a.ice_restart_gen == expected_restart_gen
+                                a.seq == seq
+                                    && a.ice_restart_in_flight
+                                    && a.ice_restart_offer_sent
+                                    && a.ice_restart_gen == expected_gen
                             })
                     {
                         active.ice_restart_in_flight = false;
+                        active.ice_restart_offer_sent = false;
                         active.ice_restart_timeout = None;
                     }
                 }
@@ -3120,11 +3293,41 @@ impl<V: VaultStore> Engine<V> {
                 }
             }
         } else {
+            // Refresh expiring/expired TURN credentials BEFORE answering a remote offer (e.g.
+            // remote ICE restart) so this side gathers fresh relay candidates; fail closed when
+            // `relay_only` is enabled.
+            match self
+                .refresh_ice_servers_if_expiring(
+                    vgen,
+                    seq,
+                    None,
+                    &bridge,
+                    ice_expires_at_ms,
+                    call_relay_only,
+                )
+                .await
+            {
+                IceRefreshOutcome::FreshOrNotNeeded => {}
+                IceRefreshOutcome::Aborted | IceRefreshOutcome::RelayFailed => return,
+            }
+            let (had_ice_restart_in_flight, expected_restart_gen) = {
+                let state = self.call.inner.borrow();
+                let Some(active) = state.active.as_ref().filter(|a| a.seq == seq) else {
+                    return;
+                };
+                (active.ice_restart_in_flight, active.ice_restart_gen)
+            };
             let polite = role == CallRole::Responder;
             match bridge
                 .handle_offer_and_create_answer_with_glare(&reneg.sdp, polite)
                 .await
             {
+                Ok(answer_sdp) if answer_sdp.is_empty() => {
+                    // W3C Perfect Negotiation: impolite peer ignored a colliding remote offer
+                    // while making or holding its own local offer.
+                    self.ui
+                        .log("ignored colliding remote renegotiation offer on impolite peer");
+                }
                 Ok(answer_sdp) if self.is_live(vgen) && self.call.is_active_seq(seq) => {
                     let (current_phase, current_video, current_screen) = {
                         let mut state = self.call.inner.borrow_mut();
@@ -3134,6 +3337,7 @@ impl<V: VaultStore> Engine<V> {
                                 // simultaneous responder ICE restart) clears our own in-flight
                                 // ICE restart flag/timer so future responder retries stay unlocked.
                                 active.ice_restart_in_flight = false;
+                                active.ice_restart_offer_sent = false;
                                 active.ice_restart_timeout = None;
                             }
                             (active.phase, active.video_enabled, active.screen_sharing)
@@ -3242,6 +3446,11 @@ impl<V: VaultStore> Engine<V> {
                                                 self.send_in_call_signal(peer, followup).await
                                             };
                                             if let Err(err) = res {
+                                                if self.is_live(vgen)
+                                                    && self.call.is_active_seq(seq)
+                                                {
+                                                    let _ = bridge.rollback_local_offer().await;
+                                                }
                                                 self.ui.log(format!(
                                                     "follow-up video renegotiation failed: {err}"
                                                 ));
@@ -3269,15 +3478,15 @@ impl<V: VaultStore> Engine<V> {
                     if polite
                         && had_ice_restart_in_flight
                         && self.is_live(vgen)
-                        && let Some(active) = self
-                            .call
-                            .inner
-                            .borrow_mut()
-                            .active
-                            .as_mut()
-                            .filter(|a| a.seq == seq)
+                        && let Some(active) =
+                            self.call.inner.borrow_mut().active.as_mut().filter(|a| {
+                                a.seq == seq
+                                    && a.ice_restart_in_flight
+                                    && a.ice_restart_gen == expected_restart_gen
+                            })
                     {
                         active.ice_restart_in_flight = false;
+                        active.ice_restart_offer_sent = false;
                         active.ice_restart_timeout = None;
                     }
                     self.ui
@@ -3301,7 +3510,6 @@ impl<V: VaultStore> Engine<V> {
                 bridge: Rc<CallBridge>,
                 next_media: session::call::MediaEpochKeys,
                 fallback_signal: Option<CallSignal>,
-                notify_manual: bool,
             },
         }
 
@@ -3374,12 +3582,14 @@ impl<V: VaultStore> Engine<V> {
                     );
                     match res {
                         Ok((dc_frame, next_media)) => {
-                            let notify_manual = std::mem::take(&mut active.manual_rekey_notify);
-                            active.rekey_in_flight = false;
+                            // Keep `rekey_in_flight = true`, defer `active.epoch` bump until
+                            // `bridge.install_keys` succeeds, and defer consuming
+                            // `manual_rekey_notify` until BOTH `install_keys` AND transmitting
+                            // `CallRekeyAnswer` succeed.
+                            active.rekey_in_flight = true;
                             active.rekey_attempts = 0;
                             active.rekey_timeout = None;
                             active.rekey_send_activate_timeout = None;
-                            active.epoch = next_media.epoch;
                             // Gate outbound epoch-N DC control frames until `dc_frame` (encrypted
                             // under epoch N-1) is sent on the ordered DataChannel.
                             active.dc_send_gated = true;
@@ -3389,7 +3599,6 @@ impl<V: VaultStore> Engine<V> {
                                 bridge,
                                 next_media,
                                 fallback_signal,
-                                notify_manual,
                             })
                         }
                         Err(e) => {
@@ -3404,12 +3613,10 @@ impl<V: VaultStore> Engine<V> {
                     match ks.respond_rekey(rekey.epoch, &rekey.kem_encapsulation_key, &rekey.nonce)
                     {
                         Ok((ct, answer_nonce, next_media)) => {
-                            let notify_manual = std::mem::take(&mut active.manual_rekey_notify);
-                            active.rekey_in_flight = false;
+                            active.rekey_in_flight = true;
                             active.rekey_attempts = 0;
                             active.rekey_timeout = None;
                             active.rekey_send_activate_timeout = None;
-                            active.epoch = next_media.epoch;
                             // Gate outbound DC sends until `CallRekeyAnswer(N)` is transmitted so a
                             // newly opened DataChannel cannot emit epoch-N frames ahead of it.
                             active.dc_send_gated = true;
@@ -3428,7 +3635,6 @@ impl<V: VaultStore> Engine<V> {
                                 bridge,
                                 next_media,
                                 fallback_signal: Some(sig),
-                                notify_manual,
                             })
                         }
                         Err(e) => {
@@ -3446,7 +3652,7 @@ impl<V: VaultStore> Engine<V> {
             return;
         };
 
-        let (seq, bridge, next_media, fallback_signal, notify_manual) = match plan {
+        let (seq, bridge, next_media, fallback_signal) = match plan {
             RekeyOfferPlan::ReplayMailbox(sig) => {
                 if let Err(err) = self.push_call_signal_inner(peer, sig, false, None).await {
                     self.ui
@@ -3459,8 +3665,7 @@ impl<V: VaultStore> Engine<V> {
                 bridge,
                 next_media,
                 fallback_signal,
-                notify_manual,
-            } => (seq, bridge, next_media, fallback_signal, notify_manual),
+            } => (seq, bridge, next_media, fallback_signal),
         };
 
         // Responder installs epoch-N recv keys immediately while deferring outbound send-key
@@ -3487,6 +3692,8 @@ impl<V: VaultStore> Engine<V> {
                 .as_mut()
                 .filter(|a| a.seq == seq)
             {
+                active.rekey_in_flight = false;
+                active.manual_rekey_notify = false;
                 active.pending_rekey_dc_frame = None;
                 active.pending_outbound_control.clear();
             }
@@ -3497,36 +3704,31 @@ impl<V: VaultStore> Engine<V> {
         if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
             return;
         }
-        self.call.sync_active_ui(&self.ui);
-        if notify_manual {
-            self.ui.notify(format!(
-                "Rotated ML-KEM-1024 call keys to epoch #{}.",
-                next_media.epoch
-            ));
-        }
 
         let dc_frame = {
             let mut state = self.call.inner.borrow_mut();
-            state
-                .active
-                .as_mut()
-                .filter(|a| a.seq == seq)
-                .and_then(|a| a.pending_rekey_dc_frame.take())
+            let Some(active) = state.active.as_mut().filter(|a| a.seq == seq) else {
+                return;
+            };
+            active.epoch = next_media.epoch;
+            active.pending_rekey_dc_frame.take()
         };
         let sent_over_dc = dc_frame
             .as_ref()
             .is_some_and(|frame| bridge.send_control_bytes(frame).is_ok());
         if sent_over_dc {
             self.arm_rekey_send_activate_timeout(vgen, seq, next_media.epoch);
-            // `dc_frame` (epoch N-1) is now queued on the ordered DataChannel. Release the gate
-            // and synchronously flush any epoch-N control signals buffered during `install_keys`
-            // without yielding between `dc_frame` and the queued frames.
-            let queued_frames: Vec<(Option<Vec<u8>>, CallSignal)> = {
+            // `dc_frame` (epoch N-1) is now queued on the ordered DataChannel. Release the gate,
+            // finalize `rekey_in_flight`, consume any pending manual-rekey toast, and synchronously
+            // flush any epoch-N control signals buffered during `install_keys`.
+            let (notify_manual, queued_frames) = {
                 let mut state = self.call.inner.borrow_mut();
                 if let Some(active) = state.active.as_mut().filter(|a| a.seq == seq) {
                     active.dc_send_gated = false;
+                    active.rekey_in_flight = false;
+                    let notify = std::mem::take(&mut active.manual_rekey_notify);
                     let pending = std::mem::take(&mut active.pending_outbound_control);
-                    pending
+                    let frames: Vec<(Option<Vec<u8>>, CallSignal)> = pending
                         .into_iter()
                         .map(|sig| {
                             let frame = if active.control_open {
@@ -3539,11 +3741,19 @@ impl<V: VaultStore> Engine<V> {
                             };
                             (frame, sig)
                         })
-                        .collect()
+                        .collect();
+                    (notify, frames)
                 } else {
-                    Vec::new()
+                    (false, Vec::new())
                 }
             };
+            self.call.sync_active_ui(&self.ui);
+            if notify_manual {
+                self.ui.notify(format!(
+                    "Rotated ML-KEM-1024 call keys to epoch #{}.",
+                    next_media.epoch
+                ));
+            }
             let mut mailbox_fallbacks = Vec::new();
             for (frame, sig) in queued_frames {
                 let ok = frame
@@ -3560,22 +3770,44 @@ impl<V: VaultStore> Engine<V> {
                 let _ = self.push_call_signal(peer, sig).await;
             }
         } else {
-            if let Some(sig) = fallback_signal {
-                let _ = self.push_call_signal(peer, sig).await;
-            }
+            let answer_sent = if let Some(sig) = fallback_signal {
+                match self.push_call_signal(peer, sig).await {
+                    Ok(()) => true,
+                    Err(err) => {
+                        self.ui.log(format!(
+                            "failed to send mid-call rekey answer via mailbox: {err}"
+                        ));
+                        false
+                    }
+                }
+            } else {
+                false
+            };
             if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
                 return;
             }
             self.arm_rekey_send_activate_timeout(vgen, seq, next_media.epoch);
-            let queued = {
+            let (notify_manual, queued) = {
                 let mut state = self.call.inner.borrow_mut();
                 if let Some(active) = state.active.as_mut().filter(|a| a.seq == seq) {
                     active.dc_send_gated = false;
-                    std::mem::take(&mut active.pending_outbound_control)
+                    active.rekey_in_flight = false;
+                    let had_manual = std::mem::take(&mut active.manual_rekey_notify);
+                    (
+                        answer_sent && had_manual,
+                        std::mem::take(&mut active.pending_outbound_control),
+                    )
                 } else {
-                    VecDeque::new()
+                    (false, VecDeque::new())
                 }
             };
+            self.call.sync_active_ui(&self.ui);
+            if notify_manual {
+                self.ui.notify(format!(
+                    "Rotated ML-KEM-1024 call keys to epoch #{}.",
+                    next_media.epoch
+                ));
+            }
             // Preserve ordering behind the `mailbox.v3` RekeyAnswer by pushing any signals
             // buffered during the gate over `mailbox.v3` as well.
             for sig in queued {
@@ -3610,13 +3842,14 @@ impl<V: VaultStore> Engine<V> {
             };
             match ks.finish_rekey(rekey.epoch, &rekey.kem_ciphertext, &rekey.nonce) {
                 Ok(next_media) => {
-                    let notify_manual = std::mem::take(&mut active.manual_rekey_notify);
-                    active.rekey_in_flight = false;
+                    // Keep `rekey_in_flight = true`, `active.epoch`, and `manual_rekey_notify`
+                    // untouched until `bridge.install_keys` succeeds so UI state never flips
+                    // prematurely and concurrent rekeys stay blocked during worker key install.
+                    active.rekey_in_flight = true;
                     active.rekey_attempts = 0;
                     active.rekey_timeout = None;
                     active.rekey_send_activate_timeout = None;
-                    active.epoch = next_media.epoch;
-                    Some((active.seq, bridge, next_media, notify_manual))
+                    Some((active.seq, bridge, next_media))
                 }
                 Err(e) => {
                     self.ui.log(format!(
@@ -3627,7 +3860,7 @@ impl<V: VaultStore> Engine<V> {
                 }
             }
         };
-        let Some((seq, bridge, next_media, notify_manual)) = prepared else {
+        let Some((seq, bridge, next_media)) = prepared else {
             return;
         };
 
@@ -3641,6 +3874,17 @@ impl<V: VaultStore> Engine<V> {
             )
             .await
         {
+            if let Some(active) = self
+                .call
+                .inner
+                .borrow_mut()
+                .active
+                .as_mut()
+                .filter(|a| a.seq == seq)
+            {
+                active.rekey_in_flight = false;
+                active.manual_rekey_notify = false;
+            }
             self.fail_active_call(vgen, seq, CallEndReason::Failed, Some(err))
                 .await;
             return;
@@ -3648,6 +3892,15 @@ impl<V: VaultStore> Engine<V> {
         if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
             return;
         }
+        let notify_manual = {
+            let mut state = self.call.inner.borrow_mut();
+            let Some(active) = state.active.as_mut().filter(|a| a.seq == seq) else {
+                return;
+            };
+            active.rekey_in_flight = false;
+            active.epoch = next_media.epoch;
+            std::mem::take(&mut active.manual_rekey_notify)
+        };
         self.call.sync_active_ui(&self.ui);
         if notify_manual {
             self.ui.notify(format!(
@@ -3971,7 +4224,8 @@ impl<V: VaultStore> Engine<V> {
         }
         #[cfg(all(test, not(target_arch = "wasm32")))]
         {
-            let _ = (vgen, staged);
+            let _ = vgen;
+            self.call.inner.borrow_mut().last_glare_staged = Some(staged);
         }
     }
 
@@ -4565,6 +4819,7 @@ impl<V: VaultStore> Engine<V> {
                             active.connect_timeout = None;
                             active.disconnect_timeout = None;
                             active.ice_restart_in_flight = false;
+                            active.ice_restart_offer_sent = false;
                             active.ice_restart_timeout = None;
                             active.phase = CallPhase::Connected;
                             let first_connect = active.started_at_ms.is_none();
@@ -4674,6 +4929,7 @@ impl<V: VaultStore> Engine<V> {
                             let mut state = engine.call.inner.borrow_mut();
                             if let Some(active) = state.active.as_mut().filter(|a| a.seq == seq) {
                                 active.ice_restart_in_flight = false;
+                                active.ice_restart_offer_sent = false;
                                 active.ice_restart_timeout = None;
                                 if active.phase == CallPhase::Reconnecting {
                                     active.disconnect_timeout = None;

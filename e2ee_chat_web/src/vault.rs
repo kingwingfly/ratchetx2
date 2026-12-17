@@ -1137,6 +1137,9 @@ impl AppState {
         }
         self.pending_attachment_deletes.clear();
         self.deferred_initials_digest.zeroize();
+        self.preferred_audio_in.zeroize();
+        self.preferred_video_in.zeroize();
+        self.preferred_audio_out.zeroize();
     }
 }
 
@@ -4305,12 +4308,17 @@ mod tests {
         state_with_devices.preferred_audio_in = "mic-usb-42".into();
         state_with_devices.preferred_video_in = "cam-brio-9".into();
         state_with_devices.preferred_audio_out = "spk-headphones-7".into();
-        let decoded_devices =
+        let mut decoded_devices =
             AppState::decode(state_with_devices.encode_to_vec().as_slice()).unwrap();
         assert_eq!(decoded_devices.preferred_audio_in, "mic-usb-42");
         assert_eq!(decoded_devices.preferred_video_in, "cam-brio-9");
         assert_eq!(decoded_devices.preferred_audio_out, "spk-headphones-7");
         assert!(decoded_devices.relay_only);
+        // `AppState::zeroize_secrets` wipes persisted device identifiers (tags 29-31).
+        decoded_devices.zeroize_secrets();
+        assert!(decoded_devices.preferred_audio_in.is_empty());
+        assert!(decoded_devices.preferred_video_in.is_empty());
+        assert!(decoded_devices.preferred_audio_out.is_empty());
 
         // Legacy HistoryEntry without tag 13 (`call_log`) decodes with `call_log == None`.
         let legacy_entry = HistoryEntry {
