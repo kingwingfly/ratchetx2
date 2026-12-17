@@ -266,148 +266,478 @@ pub(super) fn flip_camera_label(camera_facing: &str, local_video_mirrored: bool)
     }
 }
 
-/// Which independent video stream occupies a call stage or floating PiP slot.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum CallVideoSlot {
-    RemoteCamera,
+/// Independent video media sources that can occupy the main stage or any of the 3 preview windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum CallVideoSource {
     RemoteScreen,
+    RemoteCamera,
     LocalCamera,
     LocalScreen,
 }
 
-/// Active media flags and optional user-selected focus used to compute [`CallVideoLayout`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(super) struct CallVideoInputs {
-    pub has_remote_video: bool,
-    pub remote_video_enabled: bool,
-    pub has_remote_screen: bool,
-    pub remote_screen_sharing: bool,
-    pub local_video_enabled: bool,
-    pub local_screen_sharing: bool,
-    pub focused_slot: Option<CallVideoSlot>,
-}
+impl CallVideoSource {
+    pub(super) const fn is_screen(self) -> bool {
+        matches!(self, Self::RemoteScreen | Self::LocalScreen)
+    }
 
-/// Deterministic assignment of live call video streams across the main stage and floating PiP
-/// tiles. Every [`CallVideoSlot`] appears in at most one field so `Engine::attach_call_streams`
-/// always receives a disjoint element mapping.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(super) struct CallVideoLayout {
-    /// Stream shown on `#call-remote-video` (main stage), or `None` for the avatar stage.
-    pub main: Option<CallVideoSlot>,
-    /// Stream shown on `#call-remote-secondary-video` (`.call-remote-secondary-pip`).
-    pub remote_secondary: Option<CallVideoSlot>,
-    /// Stream shown on `#call-local-video` (`.call-local-pip`).
-    pub local_pip: Option<CallVideoSlot>,
-    /// Stream shown on `#call-local-screen-video` (`.call-local-screen-pip`).
-    pub local_screen_pip: Option<CallVideoSlot>,
-    /// Non-default stream currently pinned to main stage by the user (`None` when using default
-    /// layout or after a focused stream stops).
-    pub effective_focus: Option<CallVideoSlot>,
-}
+    pub(super) const fn is_local(self) -> bool {
+        matches!(self, Self::LocalCamera | Self::LocalScreen)
+    }
 
-impl CallVideoLayout {
-    /// Return the DOM `<video>` element ID assigned to `slot`, or `None` when not displayed.
-    pub(super) fn element_for(self, slot: CallVideoSlot) -> Option<&'static str> {
-        if self.main == Some(slot) {
-            Some("call-remote-video")
-        } else if self.remote_secondary == Some(slot) {
-            Some("call-remote-secondary-video")
-        } else if self.local_pip == Some(slot) {
-            Some("call-local-video")
-        } else if self.local_screen_pip == Some(slot) {
-            Some("call-local-screen-video")
-        } else {
-            None
+    #[cfg(test)]
+    pub(super) const fn is_remote(self) -> bool {
+        matches!(self, Self::RemoteCamera | Self::RemoteScreen)
+    }
+
+    pub(super) const fn as_attr(self) -> &'static str {
+        match self {
+            Self::RemoteScreen => "remote-screen",
+            Self::RemoteCamera => "remote-camera",
+            Self::LocalCamera => "local-camera",
+            Self::LocalScreen => "local-screen",
+        }
+    }
+
+    pub(super) fn display_label(self, peer_label: &str, screen_audio_sharing: bool) -> String {
+        match self {
+            Self::LocalCamera => "You".to_string(),
+            Self::LocalScreen => {
+                if screen_audio_sharing {
+                    "Your screen · audio".to_string()
+                } else {
+                    "Your screen".to_string()
+                }
+            }
+            Self::RemoteCamera => {
+                let peer = peer_label.trim();
+                if peer.is_empty() {
+                    "Peer".to_string()
+                } else {
+                    peer.to_string()
+                }
+            }
+            Self::RemoteScreen => {
+                let peer = peer_label.trim();
+                if peer.is_empty() {
+                    "Shared screen".to_string()
+                } else {
+                    format!("{peer}'s screen")
+                }
+            }
+        }
+    }
+
+    const fn index(self) -> usize {
+        match self {
+            Self::RemoteScreen => 0,
+            Self::RemoteCamera => 1,
+            Self::LocalCamera => 2,
+            Self::LocalScreen => 3,
+        }
+    }
+
+    const fn preferred_slots(self) -> [usize; PREVIEW_WINDOW_COUNT] {
+        match self {
+            Self::LocalCamera => [0, 1, 2],
+            Self::RemoteCamera | Self::RemoteScreen => [1, 2, 0],
+            Self::LocalScreen => [2, 1, 0],
         }
     }
 }
 
-/// Compute the deterministic main-stage and floating PiP video layout for simultaneous remote
-/// camera, remote screen, local camera, and local screen streams.
-pub(super) fn resolve_call_video_layout(inputs: CallVideoInputs) -> CallVideoLayout {
-    let rem_scr = inputs.has_remote_screen && inputs.remote_screen_sharing;
-    let rem_cam = inputs.has_remote_video && inputs.remote_video_enabled;
-    let loc_cam = inputs.local_video_enabled;
-    let loc_scr = inputs.local_screen_sharing;
+/// Snapshot of which independent video streams are currently live in the active call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) struct AvailableVideoSources {
+    pub remote_screen: bool,
+    pub remote_camera: bool,
+    pub local_camera: bool,
+    pub local_screen: bool,
+}
 
-    let is_live = |slot: CallVideoSlot| match slot {
-        CallVideoSlot::RemoteScreen => rem_scr,
-        CallVideoSlot::RemoteCamera => rem_cam,
-        CallVideoSlot::LocalCamera => loc_cam,
-        CallVideoSlot::LocalScreen => loc_scr,
-    };
-
-    let default_main = if rem_scr {
-        Some(CallVideoSlot::RemoteScreen)
-    } else if rem_cam {
-        Some(CallVideoSlot::RemoteCamera)
-    } else if loc_scr {
-        Some(CallVideoSlot::LocalScreen)
-    } else {
-        None
-    };
-
-    let (main, effective_focus) = match inputs.focused_slot {
-        Some(slot) if is_live(slot) => {
-            let focus = (Some(slot) != default_main).then_some(slot);
-            (Some(slot), focus)
+impl AvailableVideoSources {
+    pub(super) const fn contains(self, source: CallVideoSource) -> bool {
+        match source {
+            CallVideoSource::RemoteScreen => self.remote_screen,
+            CallVideoSource::RemoteCamera => self.remote_camera,
+            CallVideoSource::LocalCamera => self.local_camera,
+            CallVideoSource::LocalScreen => self.local_screen,
         }
-        _ => (default_main, None),
-    };
+    }
 
-    let remote_secondary = if rem_scr && main != Some(CallVideoSlot::RemoteScreen) {
-        Some(CallVideoSlot::RemoteScreen)
-    } else if rem_cam && main != Some(CallVideoSlot::RemoteCamera) {
-        Some(CallVideoSlot::RemoteCamera)
+    pub(super) const fn from_call_flags(
+        has_remote_video: bool,
+        remote_video_enabled: bool,
+        has_remote_screen: bool,
+        remote_screen_sharing: bool,
+        local_video_enabled: bool,
+        local_screen_sharing: bool,
+    ) -> Self {
+        Self {
+            remote_screen: has_remote_screen && remote_screen_sharing,
+            remote_camera: has_remote_video && remote_video_enabled,
+            local_camera: local_video_enabled,
+            local_screen: local_screen_sharing,
+        }
+    }
+}
+
+/// Default main-stage video priority: `RemoteScreen > RemoteCamera > LocalScreen > None`.
+pub(super) const fn default_main_source(avail: AvailableVideoSources) -> Option<CallVideoSource> {
+    if avail.remote_screen {
+        Some(CallVideoSource::RemoteScreen)
+    } else if avail.remote_camera {
+        Some(CallVideoSource::RemoteCamera)
+    } else if avail.local_screen {
+        Some(CallVideoSource::LocalScreen)
     } else {
         None
-    };
+    }
+}
 
-    let local_pip = if loc_cam && main != Some(CallVideoSlot::LocalCamera) {
-        Some(CallVideoSlot::LocalCamera)
-    } else if !loc_cam && loc_scr && main != Some(CallVideoSlot::LocalScreen) {
-        Some(CallVideoSlot::LocalScreen)
-    } else {
+/// Number of identical persistent floating preview window slots on the expanded call stage.
+pub(super) const PREVIEW_WINDOW_COUNT: usize = 3;
+
+/// Fixed DOM `<video>` element ID for the expanded main stage.
+pub(super) const MAIN_VIDEO_ELEMENT_ID: &str = "call-remote-video";
+
+/// Fixed DOM `<video>` element IDs for preview window slots `0`, `1`, and `2`.
+pub(super) const PREVIEW_VIDEO_ELEMENT_IDS: [&str; PREVIEW_WINDOW_COUNT] = [
+    "call-preview-video-0",
+    "call-preview-video-1",
+    "call-preview-video-2",
+];
+
+/// Default corner `(x, y)` grid coordinates for each of the 3 persistent preview window slots.
+pub(super) const fn default_preview_corner(slot: usize) -> (u8, u8) {
+    match slot {
+        0 => (PIP_GRID_STEPS, PIP_GRID_STEPS),
+        1 => (PIP_GRID_STEPS, 0),
+        _ => (0, PIP_GRID_STEPS),
+    }
+}
+
+/// Persistent floating preview window slot. Coordinates `(x, y)`, width step `w_step`, `hidden`,
+/// and `z_rank` belong to this window slot itself rather than to whichever media source currently
+/// occupies it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct PreviewWindow {
+    pub source: Option<CallVideoSource>,
+    pub x: u8,
+    pub y: u8,
+    pub w_step: u8,
+    pub hidden: bool,
+    pub z_rank: u8,
+}
+
+impl PreviewWindow {
+    pub(super) const fn is_visible(self) -> bool {
+        self.source.is_some() && !self.hidden
+    }
+}
+
+/// Disjoint DOM `<video>` element ID assignment for `Engine::attach_call_streams`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) struct StreamElementIds {
+    pub remote_camera: Option<&'static str>,
+    pub remote_screen: Option<&'static str>,
+    pub local_camera: Option<&'static str>,
+    pub local_screen: Option<&'static str>,
+}
+
+/// Unified pure state machine for the expanded call window compositor (`1 Main Stage + 3 identical
+/// Preview Window slots`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CallCompositorState {
+    pub main: Option<CallVideoSource>,
+    pub previews: [PreviewWindow; PREVIEW_WINDOW_COUNT],
+    pub custom_focus: bool,
+}
+
+impl Default for CallCompositorState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CallCompositorState {
+    pub(super) const fn new() -> Self {
+        let (x0, y0) = default_preview_corner(0);
+        let (x1, y1) = default_preview_corner(1);
+        let (x2, y2) = default_preview_corner(2);
+        Self {
+            main: None,
+            previews: [
+                // Slot 0: bottom-right
+                PreviewWindow {
+                    source: None,
+                    x: x0,
+                    y: y0,
+                    w_step: DEFAULT_PIP_W_STEP,
+                    hidden: false,
+                    z_rank: 1,
+                },
+                // Slot 1: top-right
+                PreviewWindow {
+                    source: None,
+                    x: x1,
+                    y: y1,
+                    w_step: DEFAULT_PIP_W_STEP,
+                    hidden: false,
+                    z_rank: 2,
+                },
+                // Slot 2: bottom-left
+                PreviewWindow {
+                    source: None,
+                    x: x2,
+                    y: y2,
+                    w_step: DEFAULT_PIP_W_STEP,
+                    hidden: false,
+                    z_rank: 3,
+                },
+            ],
+            custom_focus: false,
+        }
+    }
+
+    /// Swap ONLY the media content between `previews[slot]` and `main`, leaving the preview
+    /// window's `x`, `y`, `w_step`, and `hidden` state completely untouched.
+    pub(super) fn swap_with_main(&mut self, slot: usize) {
+        if slot >= PREVIEW_WINDOW_COUNT {
+            return;
+        }
+        let Some(preview_src) = self.previews[slot].source else {
+            return;
+        };
+        let old_main = self.main;
+        self.main = Some(preview_src);
+        self.previews[slot].source = old_main;
+        self.custom_focus = true;
+        if old_main.is_some() {
+            self.raise_preview(slot);
+        }
+    }
+
+    /// Move preview window `slot` to quantized grid coordinates `(x, y)` in `0..=50` and bring it
+    /// to the front of the preview stacking order.
+    pub(super) fn move_preview(&mut self, slot: usize, x: u8, y: u8) {
+        if slot >= PREVIEW_WINDOW_COUNT {
+            return;
+        }
+        self.previews[slot].x = x.min(PIP_GRID_STEPS);
+        self.previews[slot].y = y.min(PIP_GRID_STEPS);
+        self.raise_preview(slot);
+    }
+
+    /// Resize preview window `slot` atomically to quantized width step `w_step` (`0..=24`) and
+    /// anchored grid coordinates `(x, y)` (`0..=50`), bringing it to the front.
+    pub(super) fn resize_preview(&mut self, slot: usize, w_step: u8, x: u8, y: u8) {
+        if slot >= PREVIEW_WINDOW_COUNT {
+            return;
+        }
+        self.previews[slot].w_step = w_step.min(PIP_W_STEPS);
+        self.previews[slot].x = x.min(PIP_GRID_STEPS);
+        self.previews[slot].y = y.min(PIP_GRID_STEPS);
+        self.raise_preview(slot);
+    }
+
+    /// Bring preview window `slot` to top `z_rank` (`3`) while preserving the relative stacking
+    /// order of the remaining slots in `1..=2`.
+    pub(super) fn raise_preview(&mut self, slot: usize) {
+        if slot >= PREVIEW_WINDOW_COUNT {
+            return;
+        }
+        let top = PREVIEW_WINDOW_COUNT as u8;
+        let old_rank = self.previews[slot].z_rank;
+        if old_rank == top {
+            return;
+        }
+        for preview in &mut self.previews {
+            if preview.z_rank > old_rank {
+                preview.z_rank = preview.z_rank.saturating_sub(1).max(1);
+            }
+        }
+        self.previews[slot].z_rank = top;
+    }
+
+    /// Hide or restore preview window `slot` while preserving its `x`, `y`, `w_step`, and `source`.
+    pub(super) fn set_preview_hidden(&mut self, slot: usize, hidden: bool) {
+        if slot >= PREVIEW_WINDOW_COUNT {
+            return;
+        }
+        self.previews[slot].hidden = hidden;
+        if !hidden {
+            self.raise_preview(slot);
+        }
+    }
+
+    /// Whether the user has customized the call layout away from defaults (swapped main focus,
+    /// moved or resized an occupied preview window, or hidden an occupied preview window).
+    pub(super) fn is_customized(&self, avail: AvailableVideoSources) -> bool {
+        if self.main != default_main_source(avail) {
+            return true;
+        }
+        self.previews.iter().enumerate().any(|(slot, p)| {
+            p.source.is_some()
+                && ((p.x, p.y) != default_preview_corner(slot)
+                    || p.w_step != DEFAULT_PIP_W_STEP
+                    || p.hidden)
+        })
+    }
+
+    /// Reset main focus, all preview window positions/sizes/visibility/z-order, and reconcile
+    /// against `avail` in one click.
+    pub(super) fn reset_all(&mut self, avail: AvailableVideoSources) {
+        *self = Self::new();
+        self.reconcile(avail);
+    }
+
+    /// Reconcile compositor slots against the currently live video streams without disturbing
+    /// preview window coordinates, sizes, or explicit user focus.
+    pub(super) fn reconcile(&mut self, avail: AvailableVideoSources) {
+        // 1. Remove any stream that is no longer live (preserving preview slot x/y/size).
+        if let Some(src) = self.main
+            && !avail.contains(src)
+        {
+            self.main = None;
+        }
+        for preview in &mut self.previews {
+            if let Some(src) = preview.source
+                && !avail.contains(src)
+            {
+                preview.source = None;
+                preview.hidden = false;
+            }
+        }
+
+        // 2. Defensive deduplication across main and all 3 preview slots.
+        let mut seen = [false; 4];
+        if let Some(src) = self.main {
+            seen[src.index()] = true;
+        }
+        for preview in &mut self.previews {
+            if let Some(src) = preview.source {
+                if seen[src.index()] {
+                    preview.source = None;
+                    preview.hidden = false;
+                } else {
+                    seen[src.index()] = true;
+                }
+            }
+        }
+
+        // 3. Determine default main source (`RemoteScreen > RemoteCamera > LocalScreen > None`).
+        let default_main = default_main_source(avail);
+
+        // 4. Main stage promotion.
+        if self.main.is_none() {
+            if let Some(target) = default_main {
+                self.vacate_preview_holding(target);
+                self.main = Some(target);
+            }
+            self.custom_focus = false;
+        } else if !self.custom_focus
+            && let Some(target) = default_main
+            && self.main != Some(target)
+        {
+            let displaced = self.main.replace(target);
+            self.vacate_preview_holding(target);
+            if let Some(old_main) = displaced {
+                self.place_in_preferred_empty_preview(old_main);
+            }
+        }
+
+        // 5. Place any remaining live sources into unoccupied preview slots only (never moving an
+        // already-occupied preview).
+        for src in [
+            CallVideoSource::LocalCamera,
+            CallVideoSource::RemoteCamera,
+            CallVideoSource::RemoteScreen,
+            CallVideoSource::LocalScreen,
+        ] {
+            if avail.contains(src) && !self.contains_source(src) {
+                self.place_in_preferred_empty_preview(src);
+            }
+        }
+
+        // 6. Returning to the default main stream clears custom focus.
+        if self.main == default_main {
+            self.custom_focus = false;
+        }
+    }
+
+    /// Map each of the 4 media sources to its active fixed `<video>` DOM element ID (or `None`
+    /// when absent or currently hidden in a preview window).
+    pub(super) fn stream_element_ids(&self) -> StreamElementIds {
+        let mut ids = StreamElementIds::default();
+        let mut assign = |source: CallVideoSource, element_id: &'static str| match source {
+            CallVideoSource::RemoteCamera => ids.remote_camera = Some(element_id),
+            CallVideoSource::RemoteScreen => ids.remote_screen = Some(element_id),
+            CallVideoSource::LocalCamera => ids.local_camera = Some(element_id),
+            CallVideoSource::LocalScreen => ids.local_screen = Some(element_id),
+        };
+        if let Some(src) = self.main {
+            assign(src, MAIN_VIDEO_ELEMENT_ID);
+        }
+        for (slot, preview) in self.previews.iter().enumerate() {
+            if !preview.hidden
+                && let Some(src) = preview.source
+            {
+                assign(src, PREVIEW_VIDEO_ELEMENT_IDS[slot]);
+            }
+        }
+        ids
+    }
+
+    fn contains_source(&self, source: CallVideoSource) -> bool {
+        self.main == Some(source) || self.previews.iter().any(|p| p.source == Some(source))
+    }
+
+    fn vacate_preview_holding(&mut self, source: CallVideoSource) {
+        for preview in &mut self.previews {
+            if preview.source == Some(source) {
+                preview.source = None;
+                preview.hidden = false;
+            }
+        }
+    }
+
+    fn place_in_preferred_empty_preview(&mut self, source: CallVideoSource) -> Option<usize> {
+        for slot in source.preferred_slots() {
+            if self.previews[slot].source.is_none() {
+                self.previews[slot].source = Some(source);
+                self.previews[slot].hidden = false;
+                return Some(slot);
+            }
+        }
         None
-    };
-
-    let local_screen_pip = if loc_cam && loc_scr && main != Some(CallVideoSlot::LocalScreen) {
-        Some(CallVideoSlot::LocalScreen)
-    } else {
-        None
-    };
-
-    CallVideoLayout {
-        main,
-        remote_secondary,
-        local_pip,
-        local_screen_pip,
-        effective_focus,
     }
 }
 
 /// Choose which remote stream renders inside the minimized PiP (`#call-mini-video`), preferring
 /// live remote screen share over remote camera.
-pub(super) fn resolve_minimized_video_slot(
+pub(super) fn resolve_minimized_video_source(
     has_remote_video: bool,
     remote_video_enabled: bool,
     has_remote_screen: bool,
     remote_screen_sharing: bool,
-) -> Option<CallVideoSlot> {
+) -> Option<CallVideoSource> {
     if has_remote_screen && remote_screen_sharing {
-        Some(CallVideoSlot::RemoteScreen)
+        Some(CallVideoSource::RemoteScreen)
     } else if has_remote_video && remote_video_enabled {
-        Some(CallVideoSlot::RemoteCamera)
+        Some(CallVideoSource::RemoteCamera)
     } else {
         None
     }
 }
 
-/// Mirroring invariant: ONLY whichever `<video>` currently displays [`CallVideoSlot::LocalCamera`]
+/// Mirroring invariant: ONLY whichever `<video>` currently displays [`CallVideoSource::LocalCamera`]
 /// gets horizontally mirrored (and only when `local_video_mirrored` is true for front camera).
 /// Never mirror `RemoteCamera`, `RemoteScreen`, or `LocalScreen`.
-pub(super) fn should_mirror_slot(slot: Option<CallVideoSlot>, local_video_mirrored: bool) -> bool {
-    slot == Some(CallVideoSlot::LocalCamera) && local_video_mirrored
+pub(super) fn should_mirror_source(
+    source: Option<CallVideoSource>,
+    local_video_mirrored: bool,
+) -> bool {
+    source == Some(CallVideoSource::LocalCamera) && local_video_mirrored
 }
 
 /// Top-bar pill text for local screen sharing (distinguishing screen+audio vs screen-only).
@@ -428,16 +758,13 @@ pub(super) fn local_share_pill_label(
 /// frame) rather than `object-fit: cover`. Defaults to `contain` for screen shares and `cover` for
 /// camera feeds while honoring any explicit user toggle override.
 pub(super) fn resolve_video_fit_contain(
-    main_slot: Option<CallVideoSlot>,
+    main_source: Option<CallVideoSource>,
     fit_override: Option<bool>,
 ) -> bool {
     if let Some(contain) = fit_override {
         return contain;
     }
-    matches!(
-        main_slot,
-        Some(CallVideoSlot::RemoteScreen | CallVideoSlot::LocalScreen)
-    )
+    main_source.is_some_and(CallVideoSource::is_screen)
 }
 
 /// Quantization resolution (`0..=50`, 2% steps) for strict-CSP `data-pip-x`/`data-pip-y` positioning.
@@ -460,47 +787,360 @@ pub(super) fn quantize_pip_step(value: f64, min: f64, max: f64) -> u8 {
     (ratio * f64::from(PIP_GRID_STEPS)).round() as u8
 }
 
-/// Discrete floating PiP size preset mapped via static CSS `[data-pip-size="sm|md|lg"]`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(super) enum PipSize {
-    Sm,
-    #[default]
-    Md,
-    Lg,
+/// Quantization resolution (`0..=24`) for strict-CSP continuous `data-pip-w` width sizing.
+pub(super) const PIP_W_STEPS: u8 = 24;
+
+/// Default quantized width step (`7 / 24`, ~220 px on desktop / ~113 px on mobile).
+pub(super) const DEFAULT_PIP_W_STEP: u8 = 7;
+
+/// Corner handle of a floating preview window dragged to perform aspect-ratio-preserving resize.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PipResizeCorner {
+    Nw,
+    Ne,
+    Sw,
+    Se,
 }
 
-impl PipSize {
-    pub(super) const fn as_attr(self) -> &'static str {
+impl PipResizeCorner {
+    const ALL: [Self; 4] = [Self::Nw, Self::Ne, Self::Sw, Self::Se];
+
+    const fn index(self) -> usize {
         match self {
-            Self::Sm => "sm",
-            Self::Md => "md",
-            Self::Lg => "lg",
+            Self::Nw => 0,
+            Self::Ne => 1,
+            Self::Sw => 2,
+            Self::Se => 3,
         }
     }
 
-    pub(super) const fn badge_text(self) -> &'static str {
+    const fn suffix(self) -> &'static str {
         match self {
-            Self::Sm => "S",
-            Self::Md => "M",
-            Self::Lg => "L",
+            Self::Nw => "nw",
+            Self::Ne => "ne",
+            Self::Sw => "sw",
+            Self::Se => "se",
         }
     }
 
-    /// Cycle `md -> lg -> sm -> md`.
-    pub(super) const fn next(self) -> Self {
+    const fn aria_label(self) -> &'static str {
         match self {
-            Self::Md => Self::Lg,
-            Self::Lg => Self::Sm,
-            Self::Sm => Self::Md,
+            Self::Nw => "Resize preview from top-left corner",
+            Self::Ne => "Resize preview from top-right corner",
+            Self::Sw => "Resize preview from bottom-left corner",
+            Self::Se => "Resize preview from bottom-right corner",
+        }
+    }
+}
+
+/// Padded client-coordinate bounding rectangle in which floating PiP windows travel and resize.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct StageRect {
+    pub left: f64,
+    pub top: f64,
+    pub right: f64,
+    pub bottom: f64,
+}
+
+/// 2D point in CSS client coordinates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct ClientPoint {
+    pub x: f64,
+    pub y: f64,
+}
+
+/// Compute quantized `(w_step, x, y)` for continuous aspect-ratio-preserving corner resize while
+/// keeping `anchor` (the opposite corner) pinned inside `stage_box`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn compute_corner_resize(
+    corner: PipResizeCorner,
+    client_x: f64,
+    client_y: f64,
+    anchor: ClientPoint,
+    aspect: f64,
+    stage_box: StageRect,
+    min_w: f64,
+    max_w: f64,
+) -> (u8, u8, u8) {
+    let safe_aspect = if aspect.is_finite() && aspect > 0.0 {
+        aspect
+    } else {
+        16.0 / 9.0
+    };
+    let safe_min_w = if min_w.is_finite() && min_w > 0.0 {
+        min_w
+    } else {
+        120.0
+    };
+    let safe_max_w = if max_w.is_finite() && max_w >= safe_min_w {
+        max_w
+    } else {
+        safe_min_w
+    };
+    let cx = if client_x.is_finite() {
+        client_x
+    } else {
+        anchor.x
+    };
+    let cy = if client_y.is_finite() {
+        client_y
+    } else {
+        anchor.y
+    };
+
+    let (dx, dy, avail_w, avail_h) = match corner {
+        PipResizeCorner::Se => (
+            cx - anchor.x,
+            cy - anchor.y,
+            (stage_box.right - anchor.x).max(0.0),
+            (stage_box.bottom - anchor.y).max(0.0),
+        ),
+        PipResizeCorner::Nw => (
+            anchor.x - cx,
+            anchor.y - cy,
+            (anchor.x - stage_box.left).max(0.0),
+            (anchor.y - stage_box.top).max(0.0),
+        ),
+        PipResizeCorner::Sw => (
+            anchor.x - cx,
+            cy - anchor.y,
+            (anchor.x - stage_box.left).max(0.0),
+            (stage_box.bottom - anchor.y).max(0.0),
+        ),
+        PipResizeCorner::Ne => (
+            cx - anchor.x,
+            anchor.y - cy,
+            (stage_box.right - anchor.x).max(0.0),
+            (anchor.y - stage_box.top).max(0.0),
+        ),
+    };
+
+    // Orthogonal projection onto the aspect ray `(w, w / aspect)` grows and shrinks smoothly
+    // along diagonals as well as horizontal or vertical corner drags.
+    let desired_w = ((dx * safe_aspect + dy) / (safe_aspect * safe_aspect + 1.0)) * safe_aspect;
+    let stage_cap_w = avail_w.min(avail_h * safe_aspect);
+    let upper_w = safe_max_w.min(stage_cap_w).max(safe_min_w);
+    let clamped_w = desired_w.clamp(safe_min_w, upper_w);
+
+    let span = safe_max_w - safe_min_w;
+    let (w_step, snapped_w) = if span <= 0.0 {
+        (0, safe_min_w)
+    } else {
+        let max_allowed_step = (((upper_w - safe_min_w) / span).clamp(0.0, 1.0)
+            * f64::from(PIP_W_STEPS))
+        .floor() as u8;
+        let raw_step = (((clamped_w - safe_min_w) / span).clamp(0.0, 1.0) * f64::from(PIP_W_STEPS))
+            .round() as u8;
+        let step = raw_step.min(max_allowed_step).min(PIP_W_STEPS);
+        let width = safe_min_w + (f64::from(step) / f64::from(PIP_W_STEPS)) * span;
+        (step, width)
+    };
+    let snapped_h = snapped_w / safe_aspect;
+
+    let (new_left, new_top) = match corner {
+        PipResizeCorner::Se => (anchor.x, anchor.y),
+        PipResizeCorner::Nw => (anchor.x - snapped_w, anchor.y - snapped_h),
+        PipResizeCorner::Sw => (anchor.x - snapped_w, anchor.y),
+        PipResizeCorner::Ne => (anchor.x, anchor.y - snapped_h),
+    };
+
+    let x = quantize_pip_step(new_left, stage_box.left, stage_box.right - snapped_w);
+    let y = quantize_pip_step(new_top, stage_box.top, stage_box.bottom - snapped_h);
+    (w_step, x, y)
+}
+
+/// Pure pointer gesture state machine for aspect-ratio-preserving corner drag-to-resize.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum PipResizeState {
+    Idle,
+    Active {
+        corner: PipResizeCorner,
+        pointer_id: i32,
+        anchor: ClientPoint,
+        grab_dx: f64,
+        grab_dy: f64,
+        aspect: f64,
+        stage_box: StageRect,
+        min_w: f64,
+        max_w: f64,
+    },
+}
+
+/// Side effect returned by a [`PipResizeState`] transition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PipResizeAction {
+    None,
+    Resize { w_step: u8, x: u8, y: u8 },
+    EndResize,
+}
+
+impl PipResizeState {
+    #[cfg(test)]
+    pub(super) fn is_resizing(self) -> bool {
+        matches!(self, Self::Active { .. })
+    }
+
+    pub(super) fn active_corner_and_pointer(self) -> Option<(PipResizeCorner, i32)> {
+        match self {
+            Self::Idle => None,
+            Self::Active {
+                corner, pointer_id, ..
+            } => Some((corner, pointer_id)),
         }
     }
 
-    pub(super) const fn next_label(self) -> &'static str {
-        match self {
-            Self::Md => "Larger preview",
-            Self::Lg => "Smaller preview",
-            Self::Sm => "Medium preview",
+    pub(super) fn reset(&mut self) -> bool {
+        let was_active = matches!(*self, Self::Active { .. });
+        *self = Self::Idle;
+        was_active
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn on_pointerdown(
+        &mut self,
+        corner: PipResizeCorner,
+        pointer_id: i32,
+        is_primary: bool,
+        button: i16,
+        client_x: f64,
+        client_y: f64,
+        tile_left: f64,
+        tile_top: f64,
+        tile_width: f64,
+        tile_height: f64,
+        stage_box: StageRect,
+        min_w: f64,
+        max_w: f64,
+    ) -> bool {
+        if !matches!(*self, Self::Idle) || !is_primary || button != 0 {
+            return false;
         }
+        let tile_right = tile_left + tile_width;
+        let tile_bottom = tile_top + tile_height;
+        let (anchor, dragged_corner) = match corner {
+            PipResizeCorner::Nw => (
+                ClientPoint {
+                    x: tile_right,
+                    y: tile_bottom,
+                },
+                ClientPoint {
+                    x: tile_left,
+                    y: tile_top,
+                },
+            ),
+            PipResizeCorner::Ne => (
+                ClientPoint {
+                    x: tile_left,
+                    y: tile_bottom,
+                },
+                ClientPoint {
+                    x: tile_right,
+                    y: tile_top,
+                },
+            ),
+            PipResizeCorner::Sw => (
+                ClientPoint {
+                    x: tile_right,
+                    y: tile_top,
+                },
+                ClientPoint {
+                    x: tile_left,
+                    y: tile_bottom,
+                },
+            ),
+            PipResizeCorner::Se => (
+                ClientPoint {
+                    x: tile_left,
+                    y: tile_top,
+                },
+                ClientPoint {
+                    x: tile_right,
+                    y: tile_bottom,
+                },
+            ),
+        };
+        let aspect = if tile_width.is_finite()
+            && tile_height.is_finite()
+            && tile_width > 0.0
+            && tile_height > 0.0
+        {
+            tile_width / tile_height
+        } else {
+            16.0 / 9.0
+        };
+        *self = Self::Active {
+            corner,
+            pointer_id,
+            anchor,
+            grab_dx: dragged_corner.x - client_x,
+            grab_dy: dragged_corner.y - client_y,
+            aspect,
+            stage_box,
+            min_w,
+            max_w,
+        };
+        true
+    }
+
+    pub(super) fn on_pointermove(
+        &mut self,
+        pointer_id: i32,
+        buttons: u16,
+        client_x: f64,
+        client_y: f64,
+    ) -> PipResizeAction {
+        if buttons == 0 {
+            return self.on_pointercancel(pointer_id);
+        }
+        let Self::Active {
+            corner,
+            pointer_id: active,
+            anchor,
+            grab_dx,
+            grab_dy,
+            aspect,
+            stage_box,
+            min_w,
+            max_w,
+        } = *self
+        else {
+            return PipResizeAction::None;
+        };
+        if active != pointer_id {
+            return PipResizeAction::None;
+        }
+        let (w_step, x, y) = compute_corner_resize(
+            corner,
+            client_x + grab_dx,
+            client_y + grab_dy,
+            anchor,
+            aspect,
+            stage_box,
+            min_w,
+            max_w,
+        );
+        PipResizeAction::Resize { w_step, x, y }
+    }
+
+    pub(super) fn on_pointerup(&mut self, pointer_id: i32) -> PipResizeAction {
+        self.on_pointercancel(pointer_id)
+    }
+
+    pub(super) fn on_pointercancel(&mut self, pointer_id: i32) -> PipResizeAction {
+        match *self {
+            Self::Active {
+                pointer_id: active, ..
+            } if active == pointer_id => {
+                *self = Self::Idle;
+                PipResizeAction::EndResize
+            }
+            _ => PipResizeAction::None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn on_lostpointercapture(&mut self, pointer_id: i32) -> PipResizeAction {
+        self.on_pointercancel(pointer_id)
     }
 }
 
@@ -883,7 +1523,39 @@ fn read_computed_pip_pads(
     )
 }
 
-fn stage_pip_bounds(stage: &web_sys::Element, tile: &web_sys::Element) -> (f64, f64, PipBounds) {
+fn read_computed_pip_width_range(tile: &web_sys::Element, is_mini: bool) -> (f64, f64) {
+    let (vw, vh) = viewport_size();
+    let (fallback_min, fallback_max) = if is_mini {
+        if vw <= 720.0 {
+            (92.0, (vw * 0.58).min(220.0))
+        } else {
+            (112.0, (vw * 0.60).min(360.0))
+        }
+    } else if vh <= 500.0 && vw > vh {
+        (88.0, (vw * 0.42).min(260.0))
+    } else if vw <= 720.0 {
+        (76.0, (vw * 0.55).min(204.0))
+    } else {
+        (120.0, (vw * 0.55).min(460.0))
+    };
+    let tile_style = window().get_computed_style(tile).ok().flatten();
+    let resolve = |var_name: &str, default: f64| -> f64 {
+        tile_style
+            .as_ref()
+            .and_then(|s| s.get_property_value(var_name).ok())
+            .and_then(|v| parse_css_px(&v))
+            .filter(|v| *v > 0.0)
+            .unwrap_or(default)
+    };
+    let min_w = resolve("--pip-w-min", fallback_min);
+    let max_w = resolve("--pip-w-max", fallback_max).max(min_w);
+    (min_w, max_w)
+}
+
+fn stage_pip_rect(
+    stage: &web_sys::Element,
+    tile: &web_sys::Element,
+) -> (web_sys::DomRect, StageRect) {
     let stage_rect = stage.get_bounding_client_rect();
     let tile_rect = tile.get_bounding_client_rect();
     let (vw, vh) = viewport_size();
@@ -895,16 +1567,16 @@ fn stage_pip_bounds(stage: &web_sys::Element, tile: &web_sys::Element) -> (f64, 
         (16.0, 16.0, 16.0, 16.0)
     };
     let (pad_l, pad_r, pad_t, pad_b) = read_computed_pip_pads(tile, Some(stage), fallback);
-    let bounds = PipBounds {
-        min_x: stage_rect.left() + pad_l,
-        max_x: stage_rect.right() - pad_r - tile_rect.width(),
-        min_y: stage_rect.top() + pad_t,
-        max_y: stage_rect.bottom() - pad_b - tile_rect.height(),
+    let box_rect = StageRect {
+        left: stage_rect.left() + pad_l,
+        right: stage_rect.right() - pad_r,
+        top: stage_rect.top() + pad_t,
+        bottom: stage_rect.bottom() - pad_b,
     };
-    (tile_rect.left(), tile_rect.top(), bounds)
+    (tile_rect, box_rect)
 }
 
-fn viewport_pip_bounds(tile: &web_sys::Element) -> (f64, f64, PipBounds) {
+fn viewport_pip_rect(tile: &web_sys::Element) -> (web_sys::DomRect, StageRect) {
     let tile_rect = tile.get_bounding_client_rect();
     let (vw, vh) = viewport_size();
     let fallback = if vw <= 720.0 {
@@ -913,11 +1585,33 @@ fn viewport_pip_bounds(tile: &web_sys::Element) -> (f64, f64, PipBounds) {
         (16.0, 16.0, 64.0, 78.0)
     };
     let (pad_l, pad_r, pad_t, pad_b) = read_computed_pip_pads(tile, None, fallback);
+    let box_rect = StageRect {
+        left: pad_l,
+        right: vw - pad_r,
+        top: pad_t,
+        bottom: vh - pad_b,
+    };
+    (tile_rect, box_rect)
+}
+
+fn stage_pip_bounds(stage: &web_sys::Element, tile: &web_sys::Element) -> (f64, f64, PipBounds) {
+    let (tile_rect, box_rect) = stage_pip_rect(stage, tile);
     let bounds = PipBounds {
-        min_x: pad_l,
-        max_x: vw - pad_r - tile_rect.width(),
-        min_y: pad_t,
-        max_y: vh - pad_b - tile_rect.height(),
+        min_x: box_rect.left,
+        max_x: box_rect.right - tile_rect.width(),
+        min_y: box_rect.top,
+        max_y: box_rect.bottom - tile_rect.height(),
+    };
+    (tile_rect.left(), tile_rect.top(), bounds)
+}
+
+fn viewport_pip_bounds(tile: &web_sys::Element) -> (f64, f64, PipBounds) {
+    let (tile_rect, box_rect) = viewport_pip_rect(tile);
+    let bounds = PipBounds {
+        min_x: box_rect.left,
+        max_x: box_rect.right - tile_rect.width(),
+        min_y: box_rect.top,
+        max_y: box_rect.bottom - tile_rect.height(),
     };
     (tile_rect.left(), tile_rect.top(), bounds)
 }
@@ -953,12 +1647,23 @@ fn blur_clicked_button(event: &ev::MouseEvent) {
     }
 }
 
+#[derive(Clone, Copy)]
+enum PipDragTarget {
+    Standalone {
+        x: RwSignal<u8>,
+        y: RwSignal<u8>,
+    },
+    CompositorSlot {
+        compositor: RwSignal<CallCompositorState>,
+        slot: usize,
+    },
+}
+
 /// Reusable strict-CSP draggable PiP state bound to `data-pip-x`/`data-pip-y` attributes.
 #[derive(Clone, Copy)]
 struct PipDragBinding {
     tile_ref: NodeRef<html::Div>,
-    x: RwSignal<u8>,
-    y: RwSignal<u8>,
+    target: PipDragTarget,
     dragging: RwSignal<bool>,
     state: StoredValue<PipDragState>,
     suppress_click: StoredValue<bool>,
@@ -966,15 +1671,88 @@ struct PipDragBinding {
 }
 
 impl PipDragBinding {
-    fn new(default_x: u8, default_y: u8, shared_drags: Option<RwSignal<u8>>) -> Self {
+    fn new_standalone(
+        tile_ref: NodeRef<html::Div>,
+        x: RwSignal<u8>,
+        y: RwSignal<u8>,
+        shared_drags: Option<RwSignal<u8>>,
+    ) -> Self {
         Self {
-            tile_ref: NodeRef::new(),
-            x: RwSignal::new(default_x),
-            y: RwSignal::new(default_y),
+            tile_ref,
+            target: PipDragTarget::Standalone { x, y },
             dragging: RwSignal::new(false),
             state: StoredValue::new(PipDragState::Idle),
             suppress_click: StoredValue::new(false),
             shared_drags,
+        }
+    }
+
+    fn for_slot(
+        tile_ref: NodeRef<html::Div>,
+        compositor: RwSignal<CallCompositorState>,
+        slot: usize,
+        shared_drags: Option<RwSignal<u8>>,
+    ) -> Self {
+        Self {
+            tile_ref,
+            target: PipDragTarget::CompositorSlot { compositor, slot },
+            dragging: RwSignal::new(false),
+            state: StoredValue::new(PipDragState::Idle),
+            suppress_click: StoredValue::new(false),
+            shared_drags,
+        }
+    }
+
+    fn pos_x(self) -> u8 {
+        match self.target {
+            PipDragTarget::Standalone { x, .. } => x.get(),
+            PipDragTarget::CompositorSlot { compositor, slot } => {
+                compositor.with(|c| c.previews[slot].x)
+            }
+        }
+    }
+
+    fn pos_y(self) -> u8 {
+        match self.target {
+            PipDragTarget::Standalone { y, .. } => y.get(),
+            PipDragTarget::CompositorSlot { compositor, slot } => {
+                compositor.with(|c| c.previews[slot].y)
+            }
+        }
+    }
+
+    fn apply_position(self, next_x: u8, next_y: u8) {
+        match self.target {
+            PipDragTarget::Standalone { x, y } => {
+                let _ = x.try_set(next_x);
+                let _ = y.try_set(next_y);
+            }
+            PipDragTarget::CompositorSlot { compositor, slot } => {
+                let clamped_x = next_x.min(PIP_GRID_STEPS);
+                let clamped_y = next_y.min(PIP_GRID_STEPS);
+                let changed = compositor
+                    .try_with_untracked(|c| {
+                        let p = c.previews[slot];
+                        p.x != clamped_x
+                            || p.y != clamped_y
+                            || p.z_rank != PREVIEW_WINDOW_COUNT as u8
+                    })
+                    .unwrap_or(false);
+                if changed {
+                    let _ = compositor.try_update(|c| c.move_preview(slot, clamped_x, clamped_y));
+                }
+            }
+        }
+    }
+
+    fn raise_if_slotted(self) {
+        if let PipDragTarget::CompositorSlot { compositor, slot } = self.target {
+            let needs_raise = compositor
+                .try_with_untracked(|c| c.previews[slot].z_rank != PREVIEW_WINDOW_COUNT as u8)
+                .unwrap_or(false);
+            if needs_raise {
+                let _ = compositor.try_update(|c| c.raise_preview(slot));
+            }
         }
     }
 
@@ -1000,12 +1778,6 @@ impl PipDragBinding {
         }
         self.set_dragging(false);
         let _ = self.suppress_click.try_set_value(false);
-    }
-
-    fn reset_position(self, default_x: u8, default_y: u8) {
-        self.cancel_active_drag();
-        let _ = self.x.try_set(default_x);
-        let _ = self.y.try_set(default_y);
     }
 
     fn set_dragging(self, active: bool) {
@@ -1057,6 +1829,7 @@ impl PipDragBinding {
             })
             .unwrap_or(false);
         if captured {
+            self.raise_if_slotted();
             let _ = tile.set_pointer_capture(pointer_id);
         }
     }
@@ -1087,13 +1860,11 @@ impl PipDragBinding {
                 {
                     let _ = tile.set_pointer_capture(pointer_id);
                 }
-                let _ = self.x.try_set(x);
-                let _ = self.y.try_set(y);
+                self.apply_position(x, y);
             }
             PipDragAction::Move { x, y } => {
                 event.prevent_default();
-                let _ = self.x.try_set(x);
-                let _ = self.y.try_set(y);
+                self.apply_position(x, y);
             }
             PipDragAction::EndDrag => {
                 self.set_dragging(false);
@@ -1152,6 +1923,332 @@ impl PipDragBinding {
         let _ = self.suppress_click.try_set_value(false);
         was_drag
     }
+}
+
+#[derive(Clone, Copy)]
+enum PipResizeTarget {
+    Standalone {
+        x: RwSignal<u8>,
+        y: RwSignal<u8>,
+        w_step: RwSignal<u8>,
+    },
+    CompositorSlot {
+        compositor: RwSignal<CallCompositorState>,
+        slot: usize,
+    },
+}
+
+/// Reusable strict-CSP corner resize binding synced to `data-pip-w`, `data-pip-x`, and `data-pip-y`.
+#[derive(Clone, Copy)]
+struct PipResizeBinding {
+    tile_ref: NodeRef<html::Div>,
+    handle_refs: [NodeRef<html::Span>; 4],
+    target: PipResizeTarget,
+    resizing: RwSignal<bool>,
+    state: StoredValue<PipResizeState>,
+    shared_drags: Option<RwSignal<u8>>,
+}
+
+impl PipResizeBinding {
+    fn new_standalone(
+        tile_ref: NodeRef<html::Div>,
+        x: RwSignal<u8>,
+        y: RwSignal<u8>,
+        w_step: RwSignal<u8>,
+        shared_drags: Option<RwSignal<u8>>,
+    ) -> Self {
+        Self {
+            tile_ref,
+            handle_refs: [
+                NodeRef::new(),
+                NodeRef::new(),
+                NodeRef::new(),
+                NodeRef::new(),
+            ],
+            target: PipResizeTarget::Standalone { x, y, w_step },
+            resizing: RwSignal::new(false),
+            state: StoredValue::new(PipResizeState::Idle),
+            shared_drags,
+        }
+    }
+
+    fn for_slot(
+        tile_ref: NodeRef<html::Div>,
+        compositor: RwSignal<CallCompositorState>,
+        slot: usize,
+        shared_drags: Option<RwSignal<u8>>,
+    ) -> Self {
+        Self {
+            tile_ref,
+            handle_refs: [
+                NodeRef::new(),
+                NodeRef::new(),
+                NodeRef::new(),
+                NodeRef::new(),
+            ],
+            target: PipResizeTarget::CompositorSlot { compositor, slot },
+            resizing: RwSignal::new(false),
+            state: StoredValue::new(PipResizeState::Idle),
+            shared_drags,
+        }
+    }
+
+    fn handle_ref(self, corner: PipResizeCorner) -> NodeRef<html::Span> {
+        self.handle_refs[corner.index()]
+    }
+
+    fn release_handle_capture(self, corner: PipResizeCorner, pointer_id: i32) {
+        if let Some(handle) = self.handle_ref(corner).try_get_untracked().flatten()
+            && handle.has_pointer_capture(pointer_id)
+        {
+            let _ = handle.release_pointer_capture(pointer_id);
+        }
+    }
+
+    fn set_resizing(self, active: bool) {
+        let prev = self.resizing.try_get_untracked().unwrap_or(false);
+        if prev == active {
+            return;
+        }
+        let _ = self.resizing.try_set(active);
+        if let Some(shared) = self.shared_drags {
+            let _ = shared.try_update(|count| {
+                if active {
+                    *count = count.saturating_add(1);
+                } else {
+                    *count = count.saturating_sub(1);
+                }
+            });
+        }
+    }
+
+    fn cancel_active_resize(self) {
+        let active = self
+            .state
+            .try_update_value(|state| {
+                let info = state.active_corner_and_pointer();
+                state.reset();
+                info
+            })
+            .flatten();
+        if let Some((corner, pid)) = active {
+            self.release_handle_capture(corner, pid);
+        }
+        self.set_resizing(false);
+    }
+
+    fn raise_if_slotted(self) {
+        if let PipResizeTarget::CompositorSlot { compositor, slot } = self.target {
+            let needs_raise = compositor
+                .try_with_untracked(|c| c.previews[slot].z_rank != PREVIEW_WINDOW_COUNT as u8)
+                .unwrap_or(false);
+            if needs_raise {
+                let _ = compositor.try_update(|c| c.raise_preview(slot));
+            }
+        }
+    }
+
+    fn apply_resize(self, next_w: u8, next_x: u8, next_y: u8) {
+        let clamped_w = next_w.min(PIP_W_STEPS);
+        let clamped_x = next_x.min(PIP_GRID_STEPS);
+        let clamped_y = next_y.min(PIP_GRID_STEPS);
+        match self.target {
+            PipResizeTarget::Standalone { x, y, w_step } => {
+                let _ = w_step.try_set(clamped_w);
+                let _ = x.try_set(clamped_x);
+                let _ = y.try_set(clamped_y);
+            }
+            PipResizeTarget::CompositorSlot { compositor, slot } => {
+                let changed = compositor
+                    .try_with_untracked(|c| {
+                        let p = c.previews[slot];
+                        p.w_step != clamped_w
+                            || p.x != clamped_x
+                            || p.y != clamped_y
+                            || p.z_rank != PREVIEW_WINDOW_COUNT as u8
+                    })
+                    .unwrap_or(false);
+                if changed {
+                    let _ = compositor
+                        .try_update(|c| c.resize_preview(slot, clamped_w, clamped_x, clamped_y));
+                }
+            }
+        }
+    }
+
+    fn handle_pointerdown(
+        self,
+        corner: PipResizeCorner,
+        event: ev::PointerEvent,
+        stage_ref: Option<NodeRef<html::Div>>,
+    ) {
+        event.stop_propagation();
+        let Some(tile) = self.tile_ref.try_get_untracked().flatten() else {
+            return;
+        };
+        let (tile_rect, stage_box, is_mini) = match stage_ref {
+            Some(stage_node) => {
+                let Some(stage) = stage_node.try_get_untracked().flatten() else {
+                    return;
+                };
+                let (tr, sb) = stage_pip_rect(&stage, &tile);
+                (tr, sb, false)
+            }
+            None => {
+                let (tr, sb) = viewport_pip_rect(&tile);
+                (tr, sb, true)
+            }
+        };
+        let (min_w, max_w) = read_computed_pip_width_range(&tile, is_mini);
+        let pointer_id = event.pointer_id();
+        let captured = self
+            .state
+            .try_update_value(|state| {
+                state.on_pointerdown(
+                    corner,
+                    pointer_id,
+                    event.is_primary(),
+                    event.button(),
+                    f64::from(event.client_x()),
+                    f64::from(event.client_y()),
+                    tile_rect.left(),
+                    tile_rect.top(),
+                    tile_rect.width(),
+                    tile_rect.height(),
+                    stage_box,
+                    min_w,
+                    max_w,
+                )
+            })
+            .unwrap_or(false);
+        if captured {
+            event.prevent_default();
+            self.raise_if_slotted();
+            self.set_resizing(true);
+            if let Some(handle) = self.handle_ref(corner).try_get_untracked().flatten() {
+                let _ = handle.set_pointer_capture(pointer_id);
+            }
+        }
+    }
+
+    fn handle_pointermove(self, event: ev::PointerEvent) {
+        event.stop_propagation();
+        let pointer_id = event.pointer_id();
+        let buttons = event.buttons();
+        let (action, active_corner) = self
+            .state
+            .try_update_value(|state| {
+                let active_corner = state
+                    .active_corner_and_pointer()
+                    .and_then(|(c, pid)| (pid == pointer_id).then_some(c));
+                let action = state.on_pointermove(
+                    pointer_id,
+                    buttons,
+                    f64::from(event.client_x()),
+                    f64::from(event.client_y()),
+                );
+                (action, active_corner)
+            })
+            .unwrap_or((PipResizeAction::None, None));
+        match action {
+            PipResizeAction::Resize { w_step, x, y } => {
+                event.prevent_default();
+                self.apply_resize(w_step, x, y);
+            }
+            PipResizeAction::EndResize => {
+                self.set_resizing(false);
+                if let Some(corner) = active_corner {
+                    self.release_handle_capture(corner, pointer_id);
+                }
+            }
+            PipResizeAction::None => {}
+        }
+    }
+
+    fn handle_pointerup(self, event: ev::PointerEvent) {
+        event.stop_propagation();
+        let pointer_id = event.pointer_id();
+        let (action, active_corner) = self
+            .state
+            .try_update_value(|state| {
+                let active_corner = state
+                    .active_corner_and_pointer()
+                    .and_then(|(c, pid)| (pid == pointer_id).then_some(c));
+                let action = state.on_pointerup(pointer_id);
+                (action, active_corner)
+            })
+            .unwrap_or((PipResizeAction::None, None));
+        if action == PipResizeAction::EndResize {
+            self.set_resizing(false);
+            if let Some(corner) = active_corner {
+                self.release_handle_capture(corner, pointer_id);
+            }
+        }
+    }
+
+    fn handle_pointercancel(self, event: ev::PointerEvent) {
+        event.stop_propagation();
+        let pointer_id = event.pointer_id();
+        let (action, active_corner) = self
+            .state
+            .try_update_value(|state| {
+                let active_corner = state
+                    .active_corner_and_pointer()
+                    .and_then(|(c, pid)| (pid == pointer_id).then_some(c));
+                let action = state.on_pointercancel(pointer_id);
+                (action, active_corner)
+            })
+            .unwrap_or((PipResizeAction::None, None));
+        if action == PipResizeAction::EndResize {
+            self.set_resizing(false);
+            if let Some(corner) = active_corner {
+                self.release_handle_capture(corner, pointer_id);
+            }
+        }
+    }
+}
+
+fn render_resize_handles(
+    resize: PipResizeBinding,
+    stage_ref: Option<NodeRef<html::Div>>,
+    slot_suffix: Option<usize>,
+) -> impl IntoView {
+    PipResizeCorner::ALL
+        .into_iter()
+        .map(move |corner| {
+            let suffix = corner.suffix();
+            let testid = match slot_suffix {
+                Some(slot) => format!("call-preview-resize-{suffix}-{slot}"),
+                None => format!("call-mini-pip-resize-{suffix}"),
+            };
+            view! {
+                <span
+                    class=format!("call-pip-resize call-pip-resize-{suffix}")
+                    node_ref=resize.handle_ref(corner)
+                    data-testid=testid
+                    role="presentation"
+                    aria-label=corner.aria_label()
+                    title="Drag corner to resize"
+                    on:pointerdown=move |ev: ev::PointerEvent| {
+                        resize.handle_pointerdown(corner, ev, stage_ref);
+                    }
+                    on:pointermove=move |ev: ev::PointerEvent| {
+                        resize.handle_pointermove(ev);
+                    }
+                    on:pointerup=move |ev: ev::PointerEvent| {
+                        resize.handle_pointerup(ev);
+                    }
+                    on:pointercancel=move |ev: ev::PointerEvent| {
+                        resize.handle_pointercancel(ev);
+                    }
+                    on:lostpointercapture=move |ev: ev::PointerEvent| {
+                        resize.handle_pointercancel(ev);
+                    }
+                    on:click=move |ev: ev::MouseEvent| ev.stop_propagation()
+                ></span>
+            }
+        })
+        .collect_view()
 }
 
 /// Whether the Speaker `<select>` picker should render inside `.call-devices-panel`.
@@ -1321,16 +2418,16 @@ pub(super) fn CallMediaSink() -> impl IntoView {
         if !minimized {
             return;
         }
-        let mini_slot = resolve_minimized_video_slot(
+        let mini_source = resolve_minimized_video_source(
             has_remote_video,
             remote_video_enabled,
             has_remote_screen,
             remote_screen_sharing,
         );
         let rem_cam_el =
-            (mini_slot == Some(CallVideoSlot::RemoteCamera)).then_some("call-mini-video");
+            (mini_source == Some(CallVideoSource::RemoteCamera)).then_some("call-mini-video");
         let rem_scr_el =
-            (mini_slot == Some(CallVideoSlot::RemoteScreen)).then_some("call-mini-video");
+            (mini_source == Some(CallVideoSource::RemoteScreen)).then_some("call-mini-video");
         let attach = move || {
             let _ = engine().attach_call_streams(
                 rem_cam_el,
@@ -1569,8 +2666,13 @@ pub(super) fn MinimizedCallBar() -> impl IntoView {
 fn MinimizedCallBarBody() -> impl IntoView {
     let ui = ui();
     let hangup_busy = RwSignal::new(false);
-    let mini_pip = PipDragBinding::new(PIP_GRID_STEPS, PIP_GRID_STEPS, None);
-    let mini_pip_size = RwSignal::new(PipSize::Md);
+    let mini_pip_ref = NodeRef::<html::Div>::new();
+    let mini_pip_x = RwSignal::new(PIP_GRID_STEPS);
+    let mini_pip_y = RwSignal::new(PIP_GRID_STEPS);
+    let mini_pip_w = RwSignal::new(DEFAULT_PIP_W_STEP);
+    let mini_pip = PipDragBinding::new_standalone(mini_pip_ref, mini_pip_x, mini_pip_y, None);
+    let mini_pip_resize =
+        PipResizeBinding::new_standalone(mini_pip_ref, mini_pip_x, mini_pip_y, mini_pip_w, None);
 
     let peer_label = move || {
         ui.call
@@ -1591,10 +2693,10 @@ fn MinimizedCallBarBody() -> impl IntoView {
         })
     };
     let audio_muted = move || ui.call.with(|c| c.as_ref().is_some_and(|c| c.audio_muted));
-    let mini_video_slot = move || {
+    let mini_video_source = move || {
         ui.call.with(|c| {
             c.as_ref().and_then(|c| {
-                resolve_minimized_video_slot(
+                resolve_minimized_video_source(
                     c.has_remote_video,
                     c.remote_video_enabled,
                     c.has_remote_screen,
@@ -1603,11 +2705,12 @@ fn MinimizedCallBarBody() -> impl IntoView {
             })
         })
     };
-    let show_mini_video = move || mini_video_slot().is_some();
+    let show_mini_video = move || mini_video_source().is_some();
 
     Effect::new(move || {
         if !show_mini_video() {
             mini_pip.cancel_active_drag();
+            mini_pip_resize.cancel_active_resize();
         }
     });
 
@@ -1698,13 +2801,14 @@ fn MinimizedCallBarBody() -> impl IntoView {
         <div
             class="call-mini-pip call-pip-draggable"
             class:dragging=move || mini_pip.dragging.get()
+            class:resizing=move || mini_pip_resize.resizing.get()
             node_ref=mini_pip.tile_ref
-            data-pip-x=move || mini_pip.x.get().to_string()
-            data-pip-y=move || mini_pip.y.get().to_string()
-            data-pip-size=move || mini_pip_size.get().as_attr()
+            data-pip-x=move || mini_pip.pos_x().to_string()
+            data-pip-y=move || mini_pip.pos_y().to_string()
+            data-pip-w=move || mini_pip_w.get().to_string()
             hidden=move || !show_mini_video()
             data-testid="call-mini-pip"
-            title="Click to expand · Drag to move"
+            title="Click to expand · Drag to move · Drag corners to resize"
             on:pointerdown=move |ev: ev::PointerEvent| mini_pip.handle_pointerdown(ev, None)
             on:pointermove=move |ev: ev::PointerEvent| mini_pip.handle_pointermove(ev)
             on:pointerup=move |ev: ev::PointerEvent| mini_pip.handle_pointerup(ev)
@@ -1719,27 +2823,14 @@ fn MinimizedCallBarBody() -> impl IntoView {
             <video
                 id="call-mini-video"
                 class="call-mini-video"
-                class:screen-share=move || mini_video_slot() == Some(CallVideoSlot::RemoteScreen)
+                class:screen-share=move || mini_video_source() == Some(CallVideoSource::RemoteScreen)
                 autoplay
                 playsinline
                 webkit-playsinline=""
                 muted
             ></video>
+            {render_resize_handles(mini_pip_resize, None, None)}
             <div class="call-pip-controls">
-                <button
-                    type="button"
-                    class="call-pip-btn call-pip-size-btn"
-                    data-testid="call-pip-size-btn"
-                    aria-label=move || mini_pip_size.get().next_label()
-                    title=move || mini_pip_size.get().next_label()
-                    on:pointerdown=move |ev: ev::PointerEvent| ev.stop_propagation()
-                    on:click=move |ev: ev::MouseEvent| {
-                        ev.stop_propagation();
-                        mini_pip_size.update(|size| *size = size.next());
-                    }
-                >
-                    <span>{move || mini_pip_size.get().badge_text()}</span>
-                </button>
                 <button
                     type="button"
                     class="call-pip-btn call-mini-pip-expand"
@@ -1753,6 +2844,201 @@ fn MinimizedCallBarBody() -> impl IntoView {
                 >
                     {icon(Icon::Maximize)}
                 </button>
+            </div>
+        </div>
+    }
+}
+
+/// Unified persistent floating preview window tile used identically for all 3 preview slots.
+/// Position (`x`, `y`), width (`w_step`), `hidden`, and `z_rank` belong to the window slot itself
+/// while media content swaps cleanly with the main stage.
+#[component]
+fn PreviewWindowTile<F>(
+    window_slot: usize,
+    compositor: RwSignal<CallCompositorState>,
+    avail: Memo<AvailableVideoSources>,
+    drag: PipDragBinding,
+    resize: PipResizeBinding,
+    stage_ref: NodeRef<html::Div>,
+    on_activity: F,
+) -> impl IntoView
+where
+    F: Fn() + Copy + 'static,
+{
+    let slot = window_slot;
+    let ui = ui();
+    let local_speaking = move || {
+        ui.call
+            .with(|c| c.as_ref().is_some_and(|c| c.local_speaking))
+    };
+    let remote_speaking = move || {
+        ui.call
+            .with(|c| c.as_ref().is_some_and(|c| c.remote_speaking))
+    };
+    let local_video_mirrored = move || {
+        ui.call
+            .with(|c| c.as_ref().is_some_and(|c| c.local_video_mirrored))
+    };
+    let audio_muted = move || ui.call.with(|c| c.as_ref().is_some_and(|c| c.audio_muted));
+    let remote_audio_muted = move || {
+        ui.call
+            .with(|c| c.as_ref().is_some_and(|c| c.remote_audio_muted))
+    };
+    let screen_audio_sharing = move || {
+        ui.call
+            .with(|c| c.as_ref().is_some_and(|c| c.screen_audio_sharing))
+    };
+    let peer_label = move || {
+        ui.call
+            .with(|c| c.as_ref().map(|c| c.peer_label.clone()).unwrap_or_default())
+    };
+
+    let do_swap = move || {
+        let cur_avail = avail.get_untracked();
+        compositor.update(|state| {
+            state.swap_with_main(slot);
+            state.reconcile(cur_avail);
+        });
+        on_activity();
+    };
+
+    view! {
+        <div
+            class="call-stage-pip call-preview-window call-pip-draggable"
+            class:is-screen=move || {
+                compositor.with(|c| {
+                    c.previews[slot]
+                        .source
+                        .is_some_and(CallVideoSource::is_screen)
+                })
+            }
+            class:is-local-camera=move || {
+                compositor.with(|c| c.previews[slot].source == Some(CallVideoSource::LocalCamera))
+            }
+            class:speaking=move || {
+                compositor.with(|c| match c.previews[slot].source {
+                    Some(CallVideoSource::LocalCamera) => local_speaking(),
+                    Some(CallVideoSource::RemoteCamera) => remote_speaking(),
+                    _ => false,
+                })
+            }
+            class:dragging=move || drag.dragging.get()
+            class:resizing=move || resize.resizing.get()
+            node_ref=drag.tile_ref
+            data-testid=format!("call-preview-{slot}")
+            data-preview-slot=slot.to_string()
+            data-video-source=move || {
+                compositor.with(|c| {
+                    c.previews[slot]
+                        .source
+                        .map(CallVideoSource::as_attr)
+                        .unwrap_or("")
+                })
+            }
+            data-pip-x=move || compositor.with(|c| c.previews[slot].x.to_string())
+            data-pip-y=move || compositor.with(|c| c.previews[slot].y.to_string())
+            data-pip-w=move || compositor.with(|c| c.previews[slot].w_step.to_string())
+            data-pip-z=move || compositor.with(|c| c.previews[slot].z_rank.to_string())
+            hidden=move || compositor.with(|c| !c.previews[slot].is_visible())
+            title="Click to swap to main stage · Drag to move · Drag corners to resize"
+            on:pointerdown=move |ev: ev::PointerEvent| {
+                drag.handle_pointerdown(ev, Some(stage_ref));
+            }
+            on:pointermove=move |ev: ev::PointerEvent| {
+                drag.handle_pointermove(ev);
+            }
+            on:pointerup=move |ev: ev::PointerEvent| {
+                drag.handle_pointerup(ev);
+            }
+            on:pointercancel=move |ev: ev::PointerEvent| {
+                drag.handle_pointercancel(ev);
+            }
+            on:lostpointercapture=move |ev: ev::PointerEvent| {
+                drag.handle_pointercancel(ev);
+            }
+            on:click=move |ev: ev::MouseEvent| {
+                ev.stop_propagation();
+                if !drag.consume_suppressed_click() {
+                    do_swap();
+                }
+            }
+        >
+            <video
+                id=PREVIEW_VIDEO_ELEMENT_IDS[slot]
+                data-testid=PREVIEW_VIDEO_ELEMENT_IDS[slot]
+                class="call-pip-video"
+                class:mirrored=move || {
+                    should_mirror_source(
+                        compositor.with(|c| c.previews[slot].source),
+                        local_video_mirrored(),
+                    )
+                }
+                class:screen-share=move || {
+                    compositor.with(|c| {
+                        c.previews[slot]
+                            .source
+                            .is_some_and(CallVideoSource::is_screen)
+                    })
+                }
+                autoplay
+                playsinline
+                webkit-playsinline=""
+                muted
+            ></video>
+            {render_resize_handles(resize, Some(stage_ref), Some(slot))}
+            <div class="call-pip-controls">
+                <button
+                    type="button"
+                    class="call-pip-btn call-pip-swap-btn"
+                    data-testid=format!("call-preview-swap-btn-{slot}")
+                    aria-label="Swap with main view"
+                    title="Swap with main view"
+                    on:pointerdown=move |ev: ev::PointerEvent| ev.stop_propagation()
+                    on:click=move |ev: ev::MouseEvent| {
+                        ev.stop_propagation();
+                        blur_clicked_button(&ev);
+                        do_swap();
+                    }
+                >
+                    {icon(Icon::Swap)}
+                </button>
+                <button
+                    type="button"
+                    class="call-pip-btn call-pip-hide-btn"
+                    data-testid=format!("call-preview-hide-btn-{slot}")
+                    aria-label="Hide preview"
+                    title="Hide preview"
+                    on:pointerdown=move |ev: ev::PointerEvent| ev.stop_propagation()
+                    on:click=move |ev: ev::MouseEvent| {
+                        ev.stop_propagation();
+                        blur_clicked_button(&ev);
+                        compositor.update(|c| c.set_preview_hidden(slot, true));
+                        on_activity();
+                    }
+                >
+                    {icon(Icon::EyeOff)}
+                </button>
+            </div>
+            <div class="call-local-pip-tag">
+                <Show when=move || {
+                    compositor.with(|c| match c.previews[slot].source {
+                        Some(src) if src.is_local() => audio_muted(),
+                        Some(_) => remote_audio_muted(),
+                        None => false,
+                    })
+                }>
+                    {icon(Icon::MicOff)}
+                </Show>
+                <span>
+                    {move || {
+                        compositor.with(|c| {
+                            c.previews[slot]
+                                .source
+                                .map(|src| src.display_label(&peer_label(), screen_audio_sharing()))
+                                .unwrap_or_default()
+                        })
+                    }}
+                </span>
             </div>
         </div>
     }
@@ -1792,18 +3078,45 @@ fn ActiveCallOverlayBody() -> impl IntoView {
     let hangup_busy = RwSignal::new(false);
     let device_busy = RwSignal::new(false);
     let pip_busy = RwSignal::new(false);
-    let focused_slot = RwSignal::new(None::<CallVideoSlot>);
-    let local_pip_size = RwSignal::new(PipSize::Md);
-    let local_pip_hidden = RwSignal::new(false);
     let video_fit_override = RwSignal::new(None::<bool>);
     let chrome_hidden = RwSignal::new(false);
     let ptt_active = RwSignal::new(false);
     let active_drags = RwSignal::new(0u8);
     let is_dragging = move || active_drags.get() > 0;
 
-    let local_pip_drag = PipDragBinding::new(PIP_GRID_STEPS, PIP_GRID_STEPS, Some(active_drags));
-    let remote_secondary_drag = PipDragBinding::new(PIP_GRID_STEPS, 0, Some(active_drags));
-    let local_screen_drag = PipDragBinding::new(0, PIP_GRID_STEPS, Some(active_drags));
+    let initial_avail = ui.call.with_untracked(|c| {
+        c.as_ref()
+            .map(|c| {
+                AvailableVideoSources::from_call_flags(
+                    c.has_remote_video,
+                    c.remote_video_enabled,
+                    c.has_remote_screen,
+                    c.remote_screen_sharing,
+                    c.video_enabled,
+                    c.screen_sharing,
+                )
+            })
+            .unwrap_or_default()
+    });
+    let mut initial_compositor = CallCompositorState::default();
+    initial_compositor.reconcile(initial_avail);
+    let compositor = RwSignal::new(initial_compositor);
+
+    let preview_tile_refs = [
+        NodeRef::<html::Div>::new(),
+        NodeRef::<html::Div>::new(),
+        NodeRef::<html::Div>::new(),
+    ];
+    let preview_drags = [
+        PipDragBinding::for_slot(preview_tile_refs[0], compositor, 0, Some(active_drags)),
+        PipDragBinding::for_slot(preview_tile_refs[1], compositor, 1, Some(active_drags)),
+        PipDragBinding::for_slot(preview_tile_refs[2], compositor, 2, Some(active_drags)),
+    ];
+    let preview_resizes = [
+        PipResizeBinding::for_slot(preview_tile_refs[0], compositor, 0, Some(active_drags)),
+        PipResizeBinding::for_slot(preview_tile_refs[1], compositor, 1, Some(active_drags)),
+        PipResizeBinding::for_slot(preview_tile_refs[2], compositor, 2, Some(active_drags)),
+    ];
 
     let alive = StoredValue::new(true);
     let attach_gen = StoredValue::new(0u64);
@@ -1815,19 +3128,57 @@ fn ActiveCallOverlayBody() -> impl IntoView {
     let fullscreen_supported = StoredValue::new(document_fullscreen_enabled(&document()));
     let touch_device = StoredValue::new(is_touch_device());
 
-    // Reset sub-panels, focus overrides, and PiP positions if a different call takes over.
+    let call_media_key = Memo::new(move |_| {
+        ui.call.with(|c| {
+            c.as_ref().map(|c| {
+                (
+                    c.call_id_hex.clone(),
+                    AvailableVideoSources::from_call_flags(
+                        c.has_remote_video,
+                        c.remote_video_enabled,
+                        c.has_remote_screen,
+                        c.remote_screen_sharing,
+                        c.video_enabled,
+                        c.screen_sharing,
+                    ),
+                )
+            })
+        })
+    });
+    let avail_memo = Memo::new(move |_| {
+        call_media_key.with(|k| {
+            k.as_ref()
+                .map_or_else(AvailableVideoSources::default, |(_, avail)| *avail)
+        })
+    });
+
+    // Reset sub-panels and compositor state when a different call takes over, and reconcile
+    // active streams into the 1-main + 3-preview compositor whenever media availability changes.
     Effect::new(move |prev_id: Option<Option<String>>| {
-        let cur_id = ui.call.with(|c| c.as_ref().map(|c| c.call_id_hex.clone()));
+        let current = call_media_key.get();
+        let cur_id = current.as_ref().map(|(id, _)| id.clone());
+        let cur_avail = current.map_or_else(AvailableVideoSources::default, |(_, avail)| avail);
         if prev_id.as_ref().is_some_and(|prev| *prev != cur_id) {
             stats_open.set(false);
             devices_open.set(false);
-            focused_slot.set(None);
-            local_pip_hidden.set(false);
             video_fit_override.set(None);
             chrome_hidden.set(false);
-            local_pip_drag.reset_position(PIP_GRID_STEPS, PIP_GRID_STEPS);
-            remote_secondary_drag.reset_position(PIP_GRID_STEPS, 0);
-            local_screen_drag.reset_position(0, PIP_GRID_STEPS);
+            for drag in preview_drags {
+                drag.cancel_active_drag();
+            }
+            for resize in preview_resizes {
+                resize.cancel_active_resize();
+            }
+            let mut fresh = CallCompositorState::default();
+            fresh.reconcile(cur_avail);
+            compositor.set(fresh);
+        } else {
+            let prev_state = compositor.get_untracked();
+            let mut next_state = prev_state.clone();
+            next_state.reconcile(cur_avail);
+            if next_state != prev_state {
+                compositor.set(next_state);
+            }
         }
         cur_id
     });
@@ -1977,62 +3328,36 @@ fn ActiveCallOverlayBody() -> impl IntoView {
     let relay_used = move || ui.call.with(|c| c.as_ref().is_some_and(|c| c.relay_used));
     let call_error = move || ui.call.with(|c| c.as_ref().and_then(|c| c.error.clone()));
 
-    let layout_key = Memo::new(move |_| {
-        let focus = focused_slot.get();
-        ui.call.with(|c| {
-            c.as_ref().map(|c| {
-                (
-                    c.call_id_hex.clone(),
-                    CallVideoInputs {
-                        has_remote_video: c.has_remote_video,
-                        remote_video_enabled: c.remote_video_enabled,
-                        has_remote_screen: c.has_remote_screen,
-                        remote_screen_sharing: c.remote_screen_sharing,
-                        local_video_enabled: c.video_enabled,
-                        local_screen_sharing: c.screen_sharing,
-                        focused_slot: focus,
-                    },
-                )
-            })
-        })
-    });
-
-    let layout_memo = Memo::new(move |_| {
-        layout_key
-            .with(|k| {
-                k.as_ref()
-                    .map(|(_, inputs)| resolve_call_video_layout(*inputs))
-            })
-            .unwrap_or_default()
-    });
-    let show_main_video = move || layout_memo.get().main.is_some();
+    let show_main_video = move || compositor.with(|c| c.main.is_some());
     let main_fit_contain =
-        move || resolve_video_fit_contain(layout_memo.get().main, video_fit_override.get());
+        move || resolve_video_fit_contain(compositor.with(|c| c.main), video_fit_override.get());
     let has_any_local_video = move || video_enabled() || screen_sharing();
+    let has_hidden_previews =
+        move || compositor.with(|c| c.previews.iter().any(|p| p.source.is_some() && p.hidden));
+
+    // Memoized on `(call_id, StreamElementIds)` so dragging, resizing, or z-reordering preview
+    // windows never churns DOM `<video>` stream attachments.
+    let stream_attach_key = Memo::new(move |_| {
+        let call_id = call_media_key.with(|k| k.as_ref().map(|(id, _)| id.clone()))?;
+        let ids = compositor.with(CallCompositorState::stream_element_ids);
+        Some((call_id, ids))
+    });
 
     // Expanded multi-stream attachment: binds all four independent video streams + remote audio
-    // without 1-second timer/stats churn, and auto-clears stale user focus if a stream stops.
+    // without 1-second timer/stats churn.
     Effect::new(move || {
-        let current = layout_key.get();
+        let current = stream_attach_key.get();
         let req_gen = attach_gen.with_value(|g| g.wrapping_add(1).max(1));
         attach_gen.set_value(req_gen);
-        let Some((_call_id, inputs)) = current else {
+        let Some((_call_id, ids)) = current else {
             return;
         };
-        let layout = resolve_call_video_layout(inputs);
-        if inputs.focused_slot.is_some() && layout.effective_focus.is_none() {
-            let _ = focused_slot.try_set(None);
-        }
-        let rem_cam_el = layout.element_for(CallVideoSlot::RemoteCamera);
-        let rem_scr_el = layout.element_for(CallVideoSlot::RemoteScreen);
-        let loc_cam_el = layout.element_for(CallVideoSlot::LocalCamera);
-        let loc_scr_el = layout.element_for(CallVideoSlot::LocalScreen);
         let attach = move || {
             let _ = engine().attach_call_streams(
-                rem_cam_el,
-                rem_scr_el,
-                loc_cam_el,
-                loc_scr_el,
+                ids.remote_camera,
+                ids.remote_screen,
+                ids.local_camera,
+                ids.local_screen,
                 Some("call-remote-audio"),
             );
         };
@@ -2051,19 +3376,21 @@ fn ActiveCallOverlayBody() -> impl IntoView {
         });
     });
 
-    // Clear any active PiP drag immediately when its tile becomes hidden (e.g. peer stops screen
-    // share or user hides self-view mid-drag) so `active_drags` never permanently disables chrome
-    // auto-hide or leaves a tile stuck on hover when it reappears.
+    // Clear any active preview drag immediately when its window becomes hidden or vacated so
+    // `active_drags` never permanently disables chrome auto-hide or leaves a tile stuck on hover.
     Effect::new(move || {
-        let layout = layout_memo.get();
-        if layout.remote_secondary.is_none() {
-            remote_secondary_drag.cancel_active_drag();
-        }
-        if layout.local_pip.is_none() || local_pip_hidden.get() {
-            local_pip_drag.cancel_active_drag();
-        }
-        if layout.local_screen_pip.is_none() {
-            local_screen_drag.cancel_active_drag();
+        let visible = compositor.with(|c| {
+            [
+                c.previews[0].is_visible(),
+                c.previews[1].is_visible(),
+                c.previews[2].is_visible(),
+            ]
+        });
+        for (slot, is_visible) in visible.into_iter().enumerate() {
+            if !is_visible {
+                preview_drags[slot].cancel_active_drag();
+                preview_resizes[slot].cancel_active_resize();
+            }
         }
     });
 
@@ -2119,29 +3446,6 @@ fn ActiveCallOverlayBody() -> impl IntoView {
             let _ = chrome_timer.try_set_value(None);
         }
     });
-
-    let focus_tile_slot = move |slot: CallVideoSlot| {
-        let default_main = ui.call.with_untracked(|c| {
-            c.as_ref().and_then(|c| {
-                resolve_call_video_layout(CallVideoInputs {
-                    has_remote_video: c.has_remote_video,
-                    remote_video_enabled: c.remote_video_enabled,
-                    has_remote_screen: c.has_remote_screen,
-                    remote_screen_sharing: c.remote_screen_sharing,
-                    local_video_enabled: c.video_enabled,
-                    local_screen_sharing: c.screen_sharing,
-                    focused_slot: None,
-                })
-                .main
-            })
-        });
-        if Some(slot) == default_main {
-            focused_slot.set(None);
-        } else {
-            focused_slot.set(Some(slot));
-        }
-        reset_chrome_timer(true);
-    };
 
     let release_ptt = move || {
         if ptt_active.try_get_untracked() == Some(true) {
@@ -2502,7 +3806,7 @@ fn ActiveCallOverlayBody() -> impl IntoView {
                             }
                             on:click=move |_| {
                                 let cur = resolve_video_fit_contain(
-                                    layout_memo.get_untracked().main,
+                                    compositor.with_untracked(|c| c.main),
                                     video_fit_override.get_untracked(),
                                 );
                                 video_fit_override.set(Some(!cur));
@@ -2624,7 +3928,10 @@ fn ActiveCallOverlayBody() -> impl IntoView {
                     class:fit-contain=main_fit_contain
                     class:fit-cover=move || !main_fit_contain()
                     class:mirrored=move || {
-                        should_mirror_slot(layout_memo.get().main, local_video_mirrored())
+                        should_mirror_source(compositor.with(|c| c.main), local_video_mirrored())
+                    }
+                    data-video-source=move || {
+                        compositor.with(|c| c.main.map(CallVideoSource::as_attr).unwrap_or(""))
                     }
                     hidden=move || !show_main_video()
                     autoplay
@@ -2675,256 +3982,100 @@ fn ActiveCallOverlayBody() -> impl IntoView {
                     </div>
                 </Show>
 
-                <Show when=move || layout_memo.get().effective_focus.is_some()>
+                <Show when=move || compositor.with(|c| c.is_customized(avail_memo.get()))>
                     <button
                         type="button"
-                        class="call-reset-focus-btn"
-                        data-testid="call-reset-focus-btn"
-                        aria-label="Reset video layout"
-                        title="Return to default stage view"
+                        class="call-reset-focus-btn call-reset-layout-btn"
+                        data-testid="call-reset-layout-btn"
+                        aria-label="Reset call layout"
+                        title="Reset positions, sizes, visibility, and focus"
                         on:click=move |ev: ev::MouseEvent| {
                             ev.stop_propagation();
-                            focused_slot.set(None);
+                            blur_clicked_button(&ev);
+                            for drag in preview_drags {
+                                drag.cancel_active_drag();
+                            }
+                            for resize in preview_resizes {
+                                resize.cancel_active_resize();
+                            }
+                            let avail = avail_memo.get_untracked();
+                            compositor.update(|c| c.reset_all(avail));
                             reset_chrome_timer(true);
                         }
                     >
                         {icon(Icon::Swap)}
-                        <span>"Reset view"</span>
+                        <span>"Reset layout"</span>
                     </button>
                 </Show>
 
-                <div
-                    class="call-stage-pip call-remote-secondary-pip call-pip-draggable"
-                    class:speaking=move || {
-                        layout_memo.get().remote_secondary == Some(CallVideoSlot::RemoteCamera)
-                            && remote_speaking()
-                    }
-                    class:dragging=move || remote_secondary_drag.dragging.get()
-                    node_ref=remote_secondary_drag.tile_ref
-                    data-pip-x=move || remote_secondary_drag.x.get().to_string()
-                    data-pip-y=move || remote_secondary_drag.y.get().to_string()
-                    hidden=move || layout_memo.get().remote_secondary.is_none()
-                    data-testid="call-remote-secondary-pip"
-                    title="Click to swap to main stage · Drag to move"
-                    on:pointerdown=move |ev: ev::PointerEvent| {
-                        remote_secondary_drag.handle_pointerdown(ev, Some(stage_ref));
-                    }
-                    on:pointermove=move |ev: ev::PointerEvent| {
-                        remote_secondary_drag.handle_pointermove(ev);
-                    }
-                    on:pointerup=move |ev: ev::PointerEvent| {
-                        remote_secondary_drag.handle_pointerup(ev);
-                    }
-                    on:pointercancel=move |ev: ev::PointerEvent| {
-                        remote_secondary_drag.handle_pointercancel(ev);
-                    }
-                    on:lostpointercapture=move |ev: ev::PointerEvent| {
-                        remote_secondary_drag.handle_pointercancel(ev);
-                    }
-                    on:click=move |ev: ev::MouseEvent| {
-                        ev.stop_propagation();
-                        if !remote_secondary_drag.consume_suppressed_click()
-                            && let Some(slot) = layout_memo.get_untracked().remote_secondary
-                        {
-                            focus_tile_slot(slot);
+                {(0..PREVIEW_WINDOW_COUNT)
+                    .map(|window_slot| {
+                        view! {
+                            <PreviewWindowTile
+                                window_slot=window_slot
+                                compositor=compositor
+                                avail=avail_memo
+                                drag=preview_drags[window_slot]
+                                resize=preview_resizes[window_slot]
+                                stage_ref=stage_ref
+                                on_activity=move || reset_chrome_timer(true)
+                            />
                         }
-                    }
-                >
-                    <video
-                        id="call-remote-secondary-video"
-                        class="call-pip-video"
-                        class:screen-share=move || {
-                            layout_memo.get().remote_secondary == Some(CallVideoSlot::RemoteScreen)
-                        }
-                        autoplay
-                        playsinline
-                        webkit-playsinline=""
-                        muted
-                        data-testid="call-remote-secondary-video"
-                    ></video>
-                    <span class="call-pip-swap-hint" aria-hidden="true">
-                        {icon(Icon::Swap)}
-                    </span>
-                    <div class="call-local-pip-tag">
-                        <Show when=remote_audio_muted>
-                            {icon(Icon::MicOff)}
-                        </Show>
-                        <span>
-                            {move || {
-                                if layout_memo.get().remote_secondary
-                                    == Some(CallVideoSlot::RemoteScreen)
-                                {
-                                    "Shared screen".to_string()
-                                } else {
-                                    peer_label()
-                                }
-                            }}
-                        </span>
-                    </div>
-                </div>
+                    })
+                    .collect_view()}
 
-                <div
-                    class="call-stage-pip call-local-pip call-pip-draggable"
-                    class:speaking=local_speaking
-                    class:dragging=move || local_pip_drag.dragging.get()
-                    node_ref=local_pip_drag.tile_ref
-                    data-pip-x=move || local_pip_drag.x.get().to_string()
-                    data-pip-y=move || local_pip_drag.y.get().to_string()
-                    data-pip-size=move || local_pip_size.get().as_attr()
-                    hidden=move || layout_memo.get().local_pip.is_none() || local_pip_hidden.get()
-                    data-testid="call-local-pip"
-                    title="Click to swap to main stage · Drag to move"
-                    on:pointerdown=move |ev: ev::PointerEvent| {
-                        local_pip_drag.handle_pointerdown(ev, Some(stage_ref));
-                    }
-                    on:pointermove=move |ev: ev::PointerEvent| {
-                        local_pip_drag.handle_pointermove(ev);
-                    }
-                    on:pointerup=move |ev: ev::PointerEvent| {
-                        local_pip_drag.handle_pointerup(ev);
-                    }
-                    on:pointercancel=move |ev: ev::PointerEvent| {
-                        local_pip_drag.handle_pointercancel(ev);
-                    }
-                    on:lostpointercapture=move |ev: ev::PointerEvent| {
-                        local_pip_drag.handle_pointercancel(ev);
-                    }
-                    on:click=move |ev: ev::MouseEvent| {
-                        ev.stop_propagation();
-                        if !local_pip_drag.consume_suppressed_click()
-                            && let Some(slot) = layout_memo.get_untracked().local_pip
-                        {
-                            focus_tile_slot(slot);
-                        }
-                    }
-                >
-                    <video
-                        id="call-local-video"
-                        class="call-local-video call-pip-video"
-                        class:mirrored=move || {
-                            should_mirror_slot(layout_memo.get().local_pip, local_video_mirrored())
-                        }
-                        class:screen-share=move || {
-                            layout_memo.get().local_pip == Some(CallVideoSlot::LocalScreen)
-                        }
-                        autoplay
-                        playsinline
-                        webkit-playsinline=""
-                        muted
-                        data-testid="call-local-video"
-                    ></video>
-                    <div class="call-pip-controls">
-                        <button
-                            type="button"
-                            class="call-pip-btn call-pip-size-btn"
-                            data-testid="call-pip-size-btn"
-                            aria-label=move || local_pip_size.get().next_label()
-                            title=move || local_pip_size.get().next_label()
-                            on:pointerdown=move |ev: ev::PointerEvent| ev.stop_propagation()
-                            on:click=move |ev: ev::MouseEvent| {
-                                ev.stop_propagation();
-                                local_pip_size.update(|size| *size = size.next());
-                            }
-                        >
-                            <span>{move || local_pip_size.get().badge_text()}</span>
-                        </button>
-                        <button
-                            type="button"
-                            class="call-pip-btn call-pip-hide-btn"
-                            data-testid="call-pip-hide-btn"
-                            aria-label="Hide self-view preview"
-                            title="Hide preview"
-                            on:pointerdown=move |ev: ev::PointerEvent| ev.stop_propagation()
-                            on:click=move |ev: ev::MouseEvent| {
-                                ev.stop_propagation();
-                                local_pip_hidden.set(true);
-                            }
-                        >
-                            {icon(Icon::EyeOff)}
-                        </button>
-                    </div>
-                    <div class="call-local-pip-tag">
-                        <Show when=audio_muted>
-                            {icon(Icon::MicOff)}
-                        </Show>
-                        <span>
-                            {move || {
-                                if layout_memo.get().local_pip == Some(CallVideoSlot::LocalScreen) {
-                                    "Screen"
-                                } else {
-                                    "You"
+                <Show when=has_hidden_previews>
+                    <div class="call-hidden-pips-bar" data-testid="call-hidden-pips-bar">
+                        {(0..PREVIEW_WINDOW_COUNT)
+                            .map(|slot| {
+                                let is_hidden_occupied = move || {
+                                    compositor.with(|c| {
+                                        let p = c.previews[slot];
+                                        p.source.is_some() && p.hidden
+                                    })
+                                };
+                                let restore_label = move || {
+                                    compositor.with(|c| {
+                                        c.previews[slot]
+                                            .source
+                                            .map(|src| {
+                                                format!(
+                                                    "Show {}",
+                                                    src.display_label(
+                                                        &peer_label(),
+                                                        screen_audio_sharing(),
+                                                    )
+                                                )
+                                            })
+                                            .unwrap_or_default()
+                                    })
+                                };
+                                view! {
+                                    <Show when=is_hidden_occupied>
+                                        <button
+                                            type="button"
+                                            class="call-pip-show-btn"
+                                            data-testid=format!("call-preview-show-btn-{slot}")
+                                            aria-label=restore_label
+                                            title=restore_label
+                                            on:click=move |ev: ev::MouseEvent| {
+                                                ev.stop_propagation();
+                                                blur_clicked_button(&ev);
+                                                compositor.update(|c| {
+                                                    c.set_preview_hidden(slot, false);
+                                                });
+                                                reset_chrome_timer(true);
+                                            }
+                                        >
+                                            {icon(Icon::Eye)}
+                                            <span>{restore_label}</span>
+                                        </button>
+                                    </Show>
                                 }
-                            }}
-                        </span>
+                            })
+                            .collect_view()}
                     </div>
-                </div>
-
-                <Show when=move || local_pip_hidden.get() && layout_memo.get().local_pip.is_some()>
-                    <button
-                        type="button"
-                        class="call-pip-show-btn"
-                        data-testid="call-pip-show-btn"
-                        aria-label="Show self-view preview"
-                        title="Show preview"
-                        on:click=move |ev: ev::MouseEvent| {
-                            ev.stop_propagation();
-                            local_pip_hidden.set(false);
-                        }
-                    >
-                        {icon(Icon::Eye)}
-                        <span>"Show preview"</span>
-                    </button>
                 </Show>
-
-                <div
-                    class="call-stage-pip call-local-screen-pip call-pip-draggable"
-                    class:dragging=move || local_screen_drag.dragging.get()
-                    node_ref=local_screen_drag.tile_ref
-                    data-pip-x=move || local_screen_drag.x.get().to_string()
-                    data-pip-y=move || local_screen_drag.y.get().to_string()
-                    hidden=move || layout_memo.get().local_screen_pip.is_none()
-                    data-testid="call-local-screen-pip"
-                    title="Click to swap to main stage · Drag to move"
-                    on:pointerdown=move |ev: ev::PointerEvent| {
-                        local_screen_drag.handle_pointerdown(ev, Some(stage_ref));
-                    }
-                    on:pointermove=move |ev: ev::PointerEvent| {
-                        local_screen_drag.handle_pointermove(ev);
-                    }
-                    on:pointerup=move |ev: ev::PointerEvent| {
-                        local_screen_drag.handle_pointerup(ev);
-                    }
-                    on:pointercancel=move |ev: ev::PointerEvent| {
-                        local_screen_drag.handle_pointercancel(ev);
-                    }
-                    on:lostpointercapture=move |ev: ev::PointerEvent| {
-                        local_screen_drag.handle_pointercancel(ev);
-                    }
-                    on:click=move |ev: ev::MouseEvent| {
-                        ev.stop_propagation();
-                        if !local_screen_drag.consume_suppressed_click()
-                            && let Some(slot) = layout_memo.get_untracked().local_screen_pip
-                        {
-                            focus_tile_slot(slot);
-                        }
-                    }
-                >
-                    <video
-                        id="call-local-screen-video"
-                        class="call-pip-video screen-share"
-                        autoplay
-                        playsinline
-                        webkit-playsinline=""
-                        muted
-                        data-testid="call-local-screen-video"
-                    ></video>
-                    <span class="call-pip-swap-hint" aria-hidden="true">
-                        {icon(Icon::Swap)}
-                    </span>
-                    <div class="call-local-pip-tag">
-                        <span>"Your screen"</span>
-                    </div>
-                </div>
 
                 <Show when=move || !has_any_local_video() && (local_speaking() || audio_muted())>
                     <div

@@ -13,17 +13,20 @@ use crate::{
 
 use super::{
     call::{
-        CallShortcutAction, CallVideoInputs, CallVideoSlot, IncomingCallLayer,
-        PIP_DRAG_THRESHOLD_PX, PIP_GRID_STEPS, PipBounds, PipDragAction, PipDragState, PipSize,
-        active_incoming_call_layer, call_disabled_reason, call_phase_label,
-        can_auto_hide_call_chrome, can_toggle_call_media, candidate_pair_label,
+        AvailableVideoSources, CallCompositorState, CallShortcutAction, CallVideoSource,
+        ClientPoint, DEFAULT_PIP_W_STEP, IncomingCallLayer, MAIN_VIDEO_ELEMENT_ID,
+        PIP_DRAG_THRESHOLD_PX, PIP_GRID_STEPS, PIP_W_STEPS, PREVIEW_VIDEO_ELEMENT_IDS,
+        PREVIEW_WINDOW_COUNT, PipBounds, PipDragAction, PipDragState, PipResizeAction,
+        PipResizeCorner, PipResizeState, StageRect, StreamElementIds, active_incoming_call_layer,
+        call_disabled_reason, call_phase_label, can_auto_hide_call_chrome, can_toggle_call_media,
+        candidate_pair_label, compute_corner_resize, default_main_source, default_preview_corner,
         device_display_label, flip_camera_label, in_call_chat_unread_count, is_camera_busy,
         is_camera_control_disabled, is_device_picker_disabled, is_flip_camera_disabled,
         is_fullscreen_supported, is_rekey_button_disabled, is_screen_share_disabled,
         local_share_pill_label, map_call_shortcut_key, parse_css_px, quantize_pip_step,
-        resolve_call_video_layout, resolve_minimized_video_slot, resolve_video_fit_contain,
-        resolved_device_selection, should_ignore_call_shortcut, should_mirror_slot,
-        should_show_flip_camera, should_show_speaker_picker,
+        resolve_minimized_video_source, resolve_video_fit_contain, resolved_device_selection,
+        should_ignore_call_shortcut, should_mirror_source, should_show_flip_camera,
+        should_show_speaker_picker,
     },
     chat::{security_badge_parts, upload_percent},
     common::{
@@ -771,12 +774,27 @@ fn call_flip_camera_visibility_mirroring_and_capability_gating() {
     assert_eq!(flip_camera_label("", false), "Switch to front camera");
 
     // Mirroring invariant: ONLY LocalCamera with local_video_mirrored == true gets mirrored.
-    assert!(should_mirror_slot(Some(CallVideoSlot::LocalCamera), true));
-    assert!(!should_mirror_slot(Some(CallVideoSlot::LocalCamera), false));
-    assert!(!should_mirror_slot(Some(CallVideoSlot::LocalScreen), true));
-    assert!(!should_mirror_slot(Some(CallVideoSlot::RemoteCamera), true));
-    assert!(!should_mirror_slot(Some(CallVideoSlot::RemoteScreen), true));
-    assert!(!should_mirror_slot(None, true));
+    assert!(should_mirror_source(
+        Some(CallVideoSource::LocalCamera),
+        true
+    ));
+    assert!(!should_mirror_source(
+        Some(CallVideoSource::LocalCamera),
+        false
+    ));
+    assert!(!should_mirror_source(
+        Some(CallVideoSource::LocalScreen),
+        true
+    ));
+    assert!(!should_mirror_source(
+        Some(CallVideoSource::RemoteCamera),
+        true
+    ));
+    assert!(!should_mirror_source(
+        Some(CallVideoSource::RemoteScreen),
+        true
+    ));
+    assert!(!should_mirror_source(None, true));
 
     // Speaker selector is hidden whenever setSinkId is unsupported or no outputs exist.
     assert!(!should_show_speaker_picker(false, 2));
@@ -1154,203 +1172,278 @@ fn voice_waveform_pointer_state_separates_mouse_scrub_touch_scroll_and_clean_tap
 }
 
 #[test]
-fn call_video_layout_routes_dual_streams_swaps_and_enforces_disjointness() {
-    // 1. Remote camera + local camera (standard 1:1 video call).
-    let cam_only = resolve_call_video_layout(CallVideoInputs {
-        has_remote_video: true,
-        remote_video_enabled: true,
-        local_video_enabled: true,
+fn call_compositor_1_2_3_and_4_sources_disjoint_corners_and_metadata() {
+    // Source predicates, attribute names, and display labels.
+    assert!(CallVideoSource::RemoteScreen.is_screen());
+    assert!(CallVideoSource::RemoteScreen.is_remote());
+    assert!(!CallVideoSource::RemoteScreen.is_local());
+    assert_eq!(CallVideoSource::RemoteScreen.as_attr(), "remote-screen");
+    assert_eq!(
+        CallVideoSource::RemoteScreen.display_label("Alice", false),
+        "Alice's screen"
+    );
+    assert_eq!(
+        CallVideoSource::RemoteScreen.display_label("  ", false),
+        "Shared screen"
+    );
+
+    assert!(!CallVideoSource::RemoteCamera.is_screen());
+    assert!(CallVideoSource::RemoteCamera.is_remote());
+    assert!(!CallVideoSource::RemoteCamera.is_local());
+    assert_eq!(CallVideoSource::RemoteCamera.as_attr(), "remote-camera");
+    assert_eq!(
+        CallVideoSource::RemoteCamera.display_label("Alice", false),
+        "Alice"
+    );
+    assert_eq!(
+        CallVideoSource::RemoteCamera.display_label("", false),
+        "Peer"
+    );
+
+    assert!(!CallVideoSource::LocalCamera.is_screen());
+    assert!(CallVideoSource::LocalCamera.is_local());
+    assert!(!CallVideoSource::LocalCamera.is_remote());
+    assert_eq!(CallVideoSource::LocalCamera.as_attr(), "local-camera");
+    assert_eq!(
+        CallVideoSource::LocalCamera.display_label("Alice", false),
+        "You"
+    );
+
+    assert!(CallVideoSource::LocalScreen.is_screen());
+    assert!(CallVideoSource::LocalScreen.is_local());
+    assert!(!CallVideoSource::LocalScreen.is_remote());
+    assert_eq!(CallVideoSource::LocalScreen.as_attr(), "local-screen");
+    assert_eq!(
+        CallVideoSource::LocalScreen.display_label("Alice", false),
+        "Your screen"
+    );
+    assert_eq!(
+        CallVideoSource::LocalScreen.display_label("Alice", true),
+        "Your screen · audio"
+    );
+
+    // Default preview window corners are strictly disjoint (`(50,50)`, `(50,0)`, `(0,50)`).
+    let fresh = CallCompositorState::default();
+    assert_eq!(PREVIEW_WINDOW_COUNT, 3);
+    assert_eq!(PIP_W_STEPS, 24);
+    assert_eq!(DEFAULT_PIP_W_STEP, 7);
+    assert_eq!(default_preview_corner(0), (50, 50));
+    assert_eq!(default_preview_corner(1), (50, 0));
+    assert_eq!(default_preview_corner(2), (0, 50));
+    assert_eq!(fresh.main, None);
+    assert!(!fresh.custom_focus);
+    assert_eq!(
+        (
+            fresh.previews[0].x,
+            fresh.previews[0].y,
+            fresh.previews[0].w_step,
+            fresh.previews[0].z_rank
+        ),
+        (50, 50, DEFAULT_PIP_W_STEP, 1)
+    );
+    assert_eq!(
+        (
+            fresh.previews[1].x,
+            fresh.previews[1].y,
+            fresh.previews[1].w_step,
+            fresh.previews[1].z_rank
+        ),
+        (50, 0, DEFAULT_PIP_W_STEP, 2)
+    );
+    assert_eq!(
+        (
+            fresh.previews[2].x,
+            fresh.previews[2].y,
+            fresh.previews[2].w_step,
+            fresh.previews[2].z_rank
+        ),
+        (0, 50, DEFAULT_PIP_W_STEP, 3)
+    );
+
+    // 1 source: LocalCamera only -> avatar main, bottom-right preview 0.
+    let mut one_local = CallCompositorState::default();
+    let avail_one_local = AvailableVideoSources {
+        local_camera: true,
+        ..Default::default()
+    };
+    one_local.reconcile(avail_one_local);
+    assert_eq!(one_local.main, None);
+    assert_eq!(
+        one_local.previews[0].source,
+        Some(CallVideoSource::LocalCamera)
+    );
+    assert_eq!(one_local.previews[1].source, None);
+    assert_eq!(one_local.previews[2].source, None);
+    assert_eq!(
+        one_local.stream_element_ids(),
+        StreamElementIds {
+            local_camera: Some("call-preview-video-0"),
+            ..Default::default()
+        }
+    );
+
+    // 2 sources: RemoteCamera + LocalCamera (standard 1:1 video call).
+    let mut two_cams = CallCompositorState::default();
+    two_cams.reconcile(AvailableVideoSources {
+        remote_camera: true,
+        local_camera: true,
         ..Default::default()
     });
-    assert_eq!(cam_only.main, Some(CallVideoSlot::RemoteCamera));
-    assert_eq!(cam_only.remote_secondary, None);
-    assert_eq!(cam_only.local_pip, Some(CallVideoSlot::LocalCamera));
-    assert_eq!(cam_only.local_screen_pip, None);
-    assert_eq!(cam_only.effective_focus, None);
+    assert_eq!(two_cams.main, Some(CallVideoSource::RemoteCamera));
     assert_eq!(
-        cam_only.element_for(CallVideoSlot::RemoteCamera),
-        Some("call-remote-video")
+        two_cams.previews[0].source,
+        Some(CallVideoSource::LocalCamera)
     );
+    assert_eq!(two_cams.previews[1].source, None);
+    assert_eq!(two_cams.previews[2].source, None);
     assert_eq!(
-        cam_only.element_for(CallVideoSlot::LocalCamera),
-        Some("call-local-video")
+        two_cams.stream_element_ids(),
+        StreamElementIds {
+            remote_camera: Some(MAIN_VIDEO_ELEMENT_ID),
+            local_camera: Some(PREVIEW_VIDEO_ELEMENT_IDS[0]),
+            ..Default::default()
+        }
     );
 
-    // 2. Remote screen + remote camera simultaneous: screen defaults to main, camera to secondary.
-    let dual_remote = resolve_call_video_layout(CallVideoInputs {
-        has_remote_video: true,
-        remote_video_enabled: true,
-        has_remote_screen: true,
-        remote_screen_sharing: true,
-        local_video_enabled: true,
+    // 2 sources: LocalCamera + LocalScreen (remote audio-only) -> LocalScreen on main.
+    let mut two_local = CallCompositorState::default();
+    two_local.reconcile(AvailableVideoSources {
+        local_camera: true,
+        local_screen: true,
         ..Default::default()
     });
-    assert_eq!(dual_remote.main, Some(CallVideoSlot::RemoteScreen));
+    assert_eq!(two_local.main, Some(CallVideoSource::LocalScreen));
     assert_eq!(
-        dual_remote.remote_secondary,
-        Some(CallVideoSlot::RemoteCamera)
+        two_local.previews[0].source,
+        Some(CallVideoSource::LocalCamera)
     );
-    assert_eq!(dual_remote.local_pip, Some(CallVideoSlot::LocalCamera));
-    assert_eq!(dual_remote.local_screen_pip, None);
-    assert_eq!(
-        dual_remote.element_for(CallVideoSlot::RemoteScreen),
-        Some("call-remote-video")
-    );
-    assert_eq!(
-        dual_remote.element_for(CallVideoSlot::RemoteCamera),
-        Some("call-remote-secondary-video")
-    );
+    assert_eq!(two_local.previews[1].source, None);
+    assert_eq!(two_local.previews[2].source, None);
 
-    // 3. User tap-to-swap puts RemoteCamera on main and moves RemoteScreen to secondary tile.
-    let swapped_remote = resolve_call_video_layout(CallVideoInputs {
-        has_remote_video: true,
-        remote_video_enabled: true,
-        has_remote_screen: true,
-        remote_screen_sharing: true,
-        local_video_enabled: true,
-        focused_slot: Some(CallVideoSlot::RemoteCamera),
-        ..Default::default()
+    // 3 sources: RemoteScreen + RemoteCamera + LocalCamera -> RemoteScreen main, disjoint previews.
+    let mut three_remote_dual = CallCompositorState::default();
+    three_remote_dual.reconcile(AvailableVideoSources {
+        remote_screen: true,
+        remote_camera: true,
+        local_camera: true,
+        local_screen: false,
     });
-    assert_eq!(swapped_remote.main, Some(CallVideoSlot::RemoteCamera));
+    assert_eq!(three_remote_dual.main, Some(CallVideoSource::RemoteScreen));
     assert_eq!(
-        swapped_remote.remote_secondary,
-        Some(CallVideoSlot::RemoteScreen)
+        three_remote_dual.previews[0].source,
+        Some(CallVideoSource::LocalCamera)
     );
     assert_eq!(
-        swapped_remote.effective_focus,
-        Some(CallVideoSlot::RemoteCamera)
+        three_remote_dual.previews[1].source,
+        Some(CallVideoSource::RemoteCamera)
     );
+    assert_eq!(three_remote_dual.previews[2].source, None);
 
-    // 4. User tap-to-swap puts LocalCamera on main (mirrored) and moves RemoteCamera to secondary.
-    let swapped_local = resolve_call_video_layout(CallVideoInputs {
-        has_remote_video: true,
-        remote_video_enabled: true,
-        local_video_enabled: true,
-        focused_slot: Some(CallVideoSlot::LocalCamera),
-        ..Default::default()
+    // 3 sources: RemoteCamera + LocalCamera + LocalScreen -> LocalScreen at bottom-left preview 2.
+    let mut three_local_dual = CallCompositorState::default();
+    three_local_dual.reconcile(AvailableVideoSources {
+        remote_screen: false,
+        remote_camera: true,
+        local_camera: true,
+        local_screen: true,
     });
-    assert_eq!(swapped_local.main, Some(CallVideoSlot::LocalCamera));
+    assert_eq!(three_local_dual.main, Some(CallVideoSource::RemoteCamera));
     assert_eq!(
-        swapped_local.remote_secondary,
-        Some(CallVideoSlot::RemoteCamera)
+        three_local_dual.previews[0].source,
+        Some(CallVideoSource::LocalCamera)
     );
-    assert_eq!(swapped_local.local_pip, None);
-    assert!(should_mirror_slot(swapped_local.main, true));
-    assert!(!should_mirror_slot(swapped_local.remote_secondary, true));
-
-    // 5. Auto fallback when swapped stream stops: focused LocalCamera turned off -> RemoteCamera.
-    let fallback = resolve_call_video_layout(CallVideoInputs {
-        has_remote_video: true,
-        remote_video_enabled: true,
-        local_video_enabled: false,
-        focused_slot: Some(CallVideoSlot::LocalCamera),
-        ..Default::default()
-    });
-    assert_eq!(fallback.main, Some(CallVideoSlot::RemoteCamera));
-    assert_eq!(fallback.remote_secondary, None);
-    assert_eq!(fallback.effective_focus, None);
-
-    // 6. Local camera + local screen simultaneous (with remote camera): sharer sees both own tiles.
-    let local_dual = resolve_call_video_layout(CallVideoInputs {
-        has_remote_video: true,
-        remote_video_enabled: true,
-        local_video_enabled: true,
-        local_screen_sharing: true,
-        ..Default::default()
-    });
-    assert_eq!(local_dual.main, Some(CallVideoSlot::RemoteCamera));
-    assert_eq!(local_dual.local_pip, Some(CallVideoSlot::LocalCamera));
+    assert_eq!(three_local_dual.previews[1].source, None);
     assert_eq!(
-        local_dual.local_screen_pip,
-        Some(CallVideoSlot::LocalScreen)
-    );
-    assert!(should_mirror_slot(local_dual.local_pip, true));
-    assert!(!should_mirror_slot(local_dual.local_screen_pip, true));
-
-    // 7. Local camera + local screen when remote has NO video: LocalScreen takes main stage.
-    let local_screen_main = resolve_call_video_layout(CallVideoInputs {
-        local_video_enabled: true,
-        local_screen_sharing: true,
-        ..Default::default()
-    });
-    assert_eq!(local_screen_main.main, Some(CallVideoSlot::LocalScreen));
-    assert_eq!(
-        local_screen_main.local_pip,
-        Some(CallVideoSlot::LocalCamera)
-    );
-    assert_eq!(local_screen_main.local_screen_pip, None);
-
-    // 8. Local screen only (camera off) with remote video: LocalScreen uses local_pip slot.
-    let local_screen_pip_only = resolve_call_video_layout(CallVideoInputs {
-        has_remote_video: true,
-        remote_video_enabled: true,
-        local_video_enabled: false,
-        local_screen_sharing: true,
-        ..Default::default()
-    });
-    assert_eq!(
-        local_screen_pip_only.local_pip,
-        Some(CallVideoSlot::LocalScreen)
-    );
-    assert_eq!(local_screen_pip_only.local_screen_pip, None);
-    assert!(!should_mirror_slot(local_screen_pip_only.local_pip, true));
-
-    // 9. All 4 streams simultaneously map to 4 distinct DOM `<video>` elements.
-    let all_four = resolve_call_video_layout(CallVideoInputs {
-        has_remote_video: true,
-        remote_video_enabled: true,
-        has_remote_screen: true,
-        remote_screen_sharing: true,
-        local_video_enabled: true,
-        local_screen_sharing: true,
-        focused_slot: None,
-    });
-    assert_eq!(
-        all_four.element_for(CallVideoSlot::RemoteScreen),
-        Some("call-remote-video")
-    );
-    assert_eq!(
-        all_four.element_for(CallVideoSlot::RemoteCamera),
-        Some("call-remote-secondary-video")
-    );
-    assert_eq!(
-        all_four.element_for(CallVideoSlot::LocalCamera),
-        Some("call-local-video")
-    );
-    assert_eq!(
-        all_four.element_for(CallVideoSlot::LocalScreen),
-        Some("call-local-screen-video")
+        three_local_dual.previews[2].source,
+        Some(CallVideoSource::LocalScreen)
     );
 
-    // 10. Exhaustive disjointness invariant across all 80 stream + focus combinations.
-    for rem_cam in [false, true] {
-        for rem_scr in [false, true] {
-            for loc_cam in [false, true] {
-                for loc_scr in [false, true] {
-                    for focus in [
-                        None,
-                        Some(CallVideoSlot::RemoteCamera),
-                        Some(CallVideoSlot::RemoteScreen),
-                        Some(CallVideoSlot::LocalCamera),
-                        Some(CallVideoSlot::LocalScreen),
-                    ] {
-                        let l = resolve_call_video_layout(CallVideoInputs {
-                            has_remote_video: rem_cam,
-                            remote_video_enabled: rem_cam,
-                            has_remote_screen: rem_scr,
-                            remote_screen_sharing: rem_scr,
-                            local_video_enabled: loc_cam,
-                            local_screen_sharing: loc_scr,
-                            focused_slot: focus,
-                        });
-                        let slots: Vec<_> =
-                            [l.main, l.remote_secondary, l.local_pip, l.local_screen_pip]
-                                .into_iter()
-                                .flatten()
-                                .collect();
-                        for (i, a) in slots.iter().enumerate() {
-                            for b in &slots[i + 1..] {
-                                assert_ne!(a, b, "duplicate slot {a:?} in {l:?}");
+    // All 4 simultaneous live sources map to Main + 3 disjoint corner previews with 0 duplicates.
+    let all_four = AvailableVideoSources {
+        remote_screen: true,
+        remote_camera: true,
+        local_camera: true,
+        local_screen: true,
+    };
+    let mut state = CallCompositorState::default();
+    state.reconcile(all_four);
+    assert_eq!(state.main, Some(CallVideoSource::RemoteScreen));
+    assert_eq!(state.previews[0].source, Some(CallVideoSource::LocalCamera));
+    assert_eq!(
+        state.previews[1].source,
+        Some(CallVideoSource::RemoteCamera)
+    );
+    assert_eq!(state.previews[2].source, Some(CallVideoSource::LocalScreen));
+    assert!(!state.is_customized(all_four));
+    assert_eq!(
+        state.stream_element_ids(),
+        StreamElementIds {
+            remote_screen: Some("call-remote-video"),
+            local_camera: Some("call-preview-video-0"),
+            remote_camera: Some("call-preview-video-1"),
+            local_screen: Some("call-preview-video-2"),
+        }
+    );
+
+    // Exhaustive invariant check across all 16 stream combinations and swaps: zero duplicates, every
+    // live source assigned a distinct element ID.
+    for remote_screen in [false, true] {
+        for remote_camera in [false, true] {
+            for local_camera in [false, true] {
+                for local_screen in [false, true] {
+                    let avail = AvailableVideoSources {
+                        remote_screen,
+                        remote_camera,
+                        local_camera,
+                        local_screen,
+                    };
+                    let expected_live = usize::from(remote_screen)
+                        + usize::from(remote_camera)
+                        + usize::from(local_camera)
+                        + usize::from(local_screen);
+                    let mut c = CallCompositorState::default();
+                    c.reconcile(avail);
+                    assert_eq!(c.main, default_main_source(avail));
+                    for slot_action in [None, Some(0), Some(1), Some(2)] {
+                        let mut variant = c.clone();
+                        if let Some(slot) = slot_action {
+                            variant.swap_with_main(slot);
+                            variant.reconcile(avail);
+                        }
+                        let placed: Vec<_> = [
+                            variant.main,
+                            variant.previews[0].source,
+                            variant.previews[1].source,
+                            variant.previews[2].source,
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .collect();
+                        assert_eq!(
+                            placed.len(),
+                            expected_live,
+                            "avail={avail:?} variant={variant:?}"
+                        );
+                        for (i, a) in placed.iter().enumerate() {
+                            assert!(avail.contains(*a));
+                            for b in &placed[i + 1..] {
+                                assert_ne!(a, b, "duplicate source {a:?} in {variant:?}");
+                            }
+                        }
+                        let ids = variant.stream_element_ids();
+                        let assigned_ids: Vec<_> = [
+                            ids.remote_camera,
+                            ids.remote_screen,
+                            ids.local_camera,
+                            ids.local_screen,
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .collect();
+                        assert_eq!(assigned_ids.len(), expected_live);
+                        for (i, a) in assigned_ids.iter().enumerate() {
+                            for b in &assigned_ids[i + 1..] {
+                                assert_ne!(a, b, "duplicate element id {a} in {ids:?}");
                             }
                         }
                     }
@@ -1361,18 +1454,21 @@ fn call_video_layout_routes_dual_streams_swaps_and_enforces_disjointness() {
 
     // Minimized PiP prefers RemoteScreen over RemoteCamera.
     assert_eq!(
-        resolve_minimized_video_slot(false, false, false, false),
+        resolve_minimized_video_source(false, false, false, false),
         None
     );
     assert_eq!(
-        resolve_minimized_video_slot(true, true, false, false),
-        Some(CallVideoSlot::RemoteCamera)
+        resolve_minimized_video_source(true, true, false, false),
+        Some(CallVideoSource::RemoteCamera)
     );
     assert_eq!(
-        resolve_minimized_video_slot(true, true, true, true),
-        Some(CallVideoSlot::RemoteScreen)
+        resolve_minimized_video_source(true, true, true, true),
+        Some(CallVideoSource::RemoteScreen)
     );
-    assert_eq!(resolve_minimized_video_slot(true, false, true, false), None);
+    assert_eq!(
+        resolve_minimized_video_source(true, false, true, false),
+        None
+    );
 
     // Local screen-share audio pill text.
     assert_eq!(local_share_pill_label(false, false), None);
@@ -1385,7 +1481,880 @@ fn call_video_layout_routes_dual_streams_swaps_and_enforces_disjointness() {
 }
 
 #[test]
-fn pip_drag_state_quantization_threshold_and_size_cycling() {
+fn call_compositor_swap_preserves_window_geometry_and_is_customized_reset_all() {
+    let all_four = AvailableVideoSources {
+        remote_screen: true,
+        remote_camera: true,
+        local_camera: true,
+        local_screen: true,
+    };
+    let mut state = CallCompositorState::default();
+    state.reconcile(all_four);
+    assert!(!state.is_customized(all_four));
+
+    // Drag Preview 2 (`LocalScreen`) to `(14, 22)` and resize to `w_step = 18`.
+    state.resize_preview(2, 18, 14, 22);
+    assert_eq!(state.previews[2].source, Some(CallVideoSource::LocalScreen));
+    assert_eq!((state.previews[2].x, state.previews[2].y), (14, 22));
+    assert_eq!(state.previews[2].w_step, 18);
+    assert!(state.is_customized(all_four));
+
+    // Swap Preview 2 with Main: ONLY content swaps, Preview 2 stays fixed at `(14, 22)` & `w_step = 18`.
+    state.swap_with_main(2);
+    assert_eq!(state.main, Some(CallVideoSource::LocalScreen));
+    assert_eq!(
+        state.previews[2].source,
+        Some(CallVideoSource::RemoteScreen)
+    );
+    assert_eq!((state.previews[2].x, state.previews[2].y), (14, 22));
+    assert_eq!(state.previews[2].w_step, 18);
+    assert!(!state.previews[2].hidden);
+    assert_eq!(state.previews[2].z_rank, 3);
+    assert!(state.custom_focus);
+    assert!(state.is_customized(all_four));
+    assert_eq!(
+        state.stream_element_ids(),
+        StreamElementIds {
+            local_screen: Some("call-remote-video"),
+            local_camera: Some("call-preview-video-0"),
+            remote_camera: Some("call-preview-video-1"),
+            remote_screen: Some("call-preview-video-2"),
+        }
+    );
+
+    // Swap Preview 2 back: original content returns AND Preview 2 is still at `(14, 22)` & `w_step = 18`.
+    state.swap_with_main(2);
+    assert_eq!(state.main, Some(CallVideoSource::RemoteScreen));
+    assert_eq!(state.previews[2].source, Some(CallVideoSource::LocalScreen));
+    assert_eq!((state.previews[2].x, state.previews[2].y), (14, 22));
+    assert_eq!(state.previews[2].w_step, 18);
+    // Still customized because Preview 2 has custom coordinates and width!
+    assert!(state.is_customized(all_four));
+    state.reconcile(all_four);
+    assert!(!state.custom_focus);
+
+    // Customize all 3 preview window geometries & visibility, then do a 3-hop swap (0 -> 1 -> 2).
+    state.resize_preview(0, 2, 40, 38);
+    state.resize_preview(1, 20, 32, 6);
+
+    state.swap_with_main(0);
+    assert_eq!(state.main, Some(CallVideoSource::LocalCamera));
+    assert_eq!(
+        state.previews[0].source,
+        Some(CallVideoSource::RemoteScreen)
+    );
+
+    state.swap_with_main(1);
+    assert_eq!(state.main, Some(CallVideoSource::RemoteCamera));
+    assert_eq!(state.previews[1].source, Some(CallVideoSource::LocalCamera));
+
+    state.swap_with_main(2);
+    assert_eq!(state.main, Some(CallVideoSource::LocalScreen));
+    assert_eq!(
+        state.previews[2].source,
+        Some(CallVideoSource::RemoteCamera)
+    );
+    state.set_preview_hidden(1, true);
+
+    // All 3 preview window coordinates & widths remained untouched across all 3 hops.
+    assert_eq!(
+        (
+            state.previews[0].x,
+            state.previews[0].y,
+            state.previews[0].w_step
+        ),
+        (40, 38, 2)
+    );
+    assert_eq!(
+        (
+            state.previews[1].x,
+            state.previews[1].y,
+            state.previews[1].w_step,
+            state.previews[1].hidden
+        ),
+        (32, 6, 20, true)
+    );
+    assert_eq!(
+        (
+            state.previews[2].x,
+            state.previews[2].y,
+            state.previews[2].w_step
+        ),
+        (14, 22, 18)
+    );
+    assert!(state.is_customized(all_four));
+
+    // One-click `reset_all` resets focus, all positions, widths, visibility, and z-order to defaults.
+    state.reset_all(all_four);
+    assert_eq!(state.main, Some(CallVideoSource::RemoteScreen));
+    assert!(!state.custom_focus);
+    assert!(!state.is_customized(all_four));
+    assert_eq!(state.previews[0].source, Some(CallVideoSource::LocalCamera));
+    assert_eq!(
+        state.previews[1].source,
+        Some(CallVideoSource::RemoteCamera)
+    );
+    assert_eq!(state.previews[2].source, Some(CallVideoSource::LocalScreen));
+    assert_eq!(
+        (
+            state.previews[0].x,
+            state.previews[0].y,
+            state.previews[0].w_step,
+            state.previews[0].hidden,
+            state.previews[0].z_rank
+        ),
+        (50, 50, DEFAULT_PIP_W_STEP, false, 1)
+    );
+    assert_eq!(
+        (
+            state.previews[1].x,
+            state.previews[1].y,
+            state.previews[1].w_step,
+            state.previews[1].hidden,
+            state.previews[1].z_rank
+        ),
+        (50, 0, DEFAULT_PIP_W_STEP, false, 2)
+    );
+    assert_eq!(
+        (
+            state.previews[2].x,
+            state.previews[2].y,
+            state.previews[2].w_step,
+            state.previews[2].hidden,
+            state.previews[2].z_rank
+        ),
+        (0, 50, DEFAULT_PIP_W_STEP, false, 3)
+    );
+
+    // Individual `is_customized` triggers on clean default state:
+    // 1) Swap only -> true, swap same slot back -> false.
+    state.swap_with_main(0);
+    assert!(state.is_customized(all_four));
+    state.swap_with_main(0);
+    assert!(!state.is_customized(all_four));
+    // 2) Move occupied preview -> true; reset_all -> false.
+    state.move_preview(1, 25, 25);
+    assert!(state.is_customized(all_four));
+    state.reset_all(all_four);
+    assert!(!state.is_customized(all_four));
+    // 3) Resize occupied preview (keeping default corner) -> true; reset_all -> false.
+    state.resize_preview(0, 12, 50, 50);
+    assert!(state.is_customized(all_four));
+    state.reset_all(all_four);
+    assert!(!state.is_customized(all_four));
+    // 4) Hide occupied preview -> true; unhide -> false.
+    state.set_preview_hidden(2, true);
+    assert!(state.is_customized(all_four));
+    state.set_preview_hidden(2, false);
+    assert!(!state.is_customized(all_four));
+
+    // Unoccupied preview slot modifications do NOT trigger `is_customized`; LocalCamera-only swap
+    // onto empty Main DOES trigger `is_customized`, and `reset_all` restores default avatar stage.
+    let local_only = AvailableVideoSources {
+        local_camera: true,
+        ..Default::default()
+    };
+    let mut solo = CallCompositorState::default();
+    solo.reconcile(local_only);
+    solo.move_preview(2, 10, 10); // slot 2 is unoccupied
+    assert!(!solo.is_customized(local_only));
+    solo.resize_preview(0, 16, 12, 34);
+    solo.swap_with_main(0);
+    assert_eq!(solo.main, Some(CallVideoSource::LocalCamera));
+    assert_eq!(solo.previews[0].source, None);
+    assert_eq!(
+        (
+            solo.previews[0].x,
+            solo.previews[0].y,
+            solo.previews[0].w_step
+        ),
+        (12, 34, 16)
+    );
+    assert!(solo.is_customized(local_only));
+
+    solo.reset_all(local_only);
+    assert_eq!(solo.main, None);
+    assert!(!solo.custom_focus);
+    assert!(!solo.is_customized(local_only));
+    assert_eq!(solo.previews[0].source, Some(CallVideoSource::LocalCamera));
+    assert_eq!(
+        (
+            solo.previews[0].x,
+            solo.previews[0].y,
+            solo.previews[0].w_step
+        ),
+        (50, 50, DEFAULT_PIP_W_STEP)
+    );
+}
+
+#[test]
+fn call_compositor_uniform_hide_show_and_stream_detachment() {
+    let all_four = AvailableVideoSources {
+        remote_screen: true,
+        remote_camera: true,
+        local_camera: true,
+        local_screen: true,
+    };
+    let mut state = CallCompositorState::default();
+    state.reconcile(all_four);
+    state.resize_preview(0, 16, 42, 44);
+    state.resize_preview(1, 2, 36, 4);
+    state.move_preview(2, 8, 40);
+
+    // Hide all 3 preview slots uniformly; each detaches only its own video element ID and keeps
+    // its saved `(x, y, w_step, source)`.
+    state.set_preview_hidden(0, true);
+    assert!(state.previews[0].hidden);
+    assert!(!state.previews[0].is_visible());
+    assert_eq!(state.previews[0].source, Some(CallVideoSource::LocalCamera));
+    assert_eq!(
+        state.stream_element_ids(),
+        StreamElementIds {
+            remote_screen: Some("call-remote-video"),
+            local_camera: None,
+            remote_camera: Some("call-preview-video-1"),
+            local_screen: Some("call-preview-video-2"),
+        }
+    );
+
+    state.set_preview_hidden(1, true);
+    state.set_preview_hidden(2, true);
+    assert_eq!(
+        state.stream_element_ids(),
+        StreamElementIds {
+            remote_screen: Some("call-remote-video"),
+            local_camera: None,
+            remote_camera: None,
+            local_screen: None,
+        }
+    );
+
+    // Restoring each slot preserves exact `(x, y, w_step)`, raises it to top z_rank, and re-attaches.
+    state.set_preview_hidden(1, false);
+    assert!(state.previews[1].is_visible());
+    assert_eq!(
+        (
+            state.previews[1].x,
+            state.previews[1].y,
+            state.previews[1].w_step,
+            state.previews[1].z_rank
+        ),
+        (36, 4, 2, 3)
+    );
+    assert_eq!(
+        state.stream_element_ids().remote_camera,
+        Some("call-preview-video-1")
+    );
+
+    state.set_preview_hidden(2, false);
+    state.set_preview_hidden(0, false);
+    assert_eq!(
+        (
+            state.previews[0].x,
+            state.previews[0].y,
+            state.previews[0].w_step,
+            state.previews[0].z_rank
+        ),
+        (42, 44, 16, 3)
+    );
+    assert_eq!(
+        (
+            state.previews[2].x,
+            state.previews[2].y,
+            state.previews[2].w_step
+        ),
+        (8, 40, DEFAULT_PIP_W_STEP)
+    );
+    assert_eq!(
+        state.stream_element_ids(),
+        StreamElementIds {
+            remote_screen: Some("call-remote-video"),
+            local_camera: Some("call-preview-video-0"),
+            remote_camera: Some("call-preview-video-1"),
+            local_screen: Some("call-preview-video-2"),
+        }
+    );
+
+    // Hiding a preview after a swap and calling `reset_all` restores default visibility & geometry.
+    state.swap_with_main(2);
+    state.set_preview_hidden(2, true);
+    assert_eq!(
+        state.previews[2].source,
+        Some(CallVideoSource::RemoteScreen)
+    );
+    assert!(state.previews[2].hidden);
+    state.reset_all(all_four);
+    assert_eq!(state.main, Some(CallVideoSource::RemoteScreen));
+    assert_eq!(state.previews[2].source, Some(CallVideoSource::LocalScreen));
+    assert!(!state.previews[2].hidden);
+    assert_eq!(
+        (
+            state.previews[2].x,
+            state.previews[2].y,
+            state.previews[2].w_step
+        ),
+        (0, 50, DEFAULT_PIP_W_STEP)
+    );
+}
+
+#[test]
+fn call_compositor_live_stream_lifecycle_custom_focus_and_z_order() {
+    let mut state = CallCompositorState::default();
+
+    // 1. Audio-only call.
+    state.reconcile(AvailableVideoSources::default());
+    assert_eq!(state.main, None);
+    assert!(state.previews.iter().all(|p| p.source.is_none()));
+
+    // 2. Local camera ON -> Preview 0; drag and resize Preview 0.
+    let loc_cam = AvailableVideoSources {
+        local_camera: true,
+        ..Default::default()
+    };
+    state.reconcile(loc_cam);
+    assert_eq!(state.main, None);
+    assert_eq!(state.previews[0].source, Some(CallVideoSource::LocalCamera));
+    state.resize_preview(0, 15, 44, 42);
+
+    // 3. Local screen ON -> auto-promotes to Main while Preview 0 keeps `(44, 42)` & `w_step = 15`.
+    let loc_both = AvailableVideoSources {
+        local_camera: true,
+        local_screen: true,
+        ..Default::default()
+    };
+    state.reconcile(loc_both);
+    assert_eq!(state.main, Some(CallVideoSource::LocalScreen));
+    assert_eq!(state.previews[0].source, Some(CallVideoSource::LocalCamera));
+    assert_eq!(
+        (
+            state.previews[0].x,
+            state.previews[0].y,
+            state.previews[0].w_step
+        ),
+        (44, 42, 15)
+    );
+
+    // 4. Remote screen ON while `!custom_focus` -> auto-promotes to Main, displaces LocalScreen to
+    //    Preview 2, leaving Preview 0 completely untouched.
+    let with_rem_scr = AvailableVideoSources {
+        remote_screen: true,
+        local_camera: true,
+        local_screen: true,
+        ..Default::default()
+    };
+    state.reconcile(with_rem_scr);
+    assert_eq!(state.main, Some(CallVideoSource::RemoteScreen));
+    assert_eq!(state.previews[0].source, Some(CallVideoSource::LocalCamera));
+    assert_eq!(state.previews[2].source, Some(CallVideoSource::LocalScreen));
+    assert_eq!(
+        (
+            state.previews[0].x,
+            state.previews[0].y,
+            state.previews[0].w_step
+        ),
+        (44, 42, 15)
+    );
+
+    // 5. Remote screen OFF -> Main falls back to LocalScreen (vacating Preview 2 while preserving
+    //    Preview 2's saved coordinates).
+    state.move_preview(2, 6, 44);
+    state.reconcile(loc_both);
+    assert_eq!(state.main, Some(CallVideoSource::LocalScreen));
+    assert_eq!(state.previews[2].source, None);
+    assert_eq!((state.previews[2].x, state.previews[2].y), (6, 44));
+
+    // 6. User explicitly swaps LocalCamera onto Main (`custom_focus = true`), then RemoteScreen
+    //    turns ON again -> RemoteScreen MUST stay in a preview instead of hijacking Main.
+    state.swap_with_main(0);
+    assert_eq!(state.main, Some(CallVideoSource::LocalCamera));
+    assert_eq!(state.previews[0].source, Some(CallVideoSource::LocalScreen));
+    assert!(state.custom_focus);
+
+    state.reconcile(with_rem_scr);
+    assert_eq!(state.main, Some(CallVideoSource::LocalCamera));
+    assert_eq!(state.previews[0].source, Some(CallVideoSource::LocalScreen));
+    assert_eq!(
+        state.previews[1].source,
+        Some(CallVideoSource::RemoteScreen)
+    );
+    assert!(state.custom_focus);
+
+    // 7. Stream on Main (`LocalCamera`) dies while other streams remain live -> auto-recovers to
+    //    default main (`RemoteScreen`) and clears `custom_focus`.
+    let no_loc_cam = AvailableVideoSources {
+        remote_screen: true,
+        local_screen: true,
+        ..Default::default()
+    };
+    state.reconcile(no_loc_cam);
+    assert_eq!(state.main, Some(CallVideoSource::RemoteScreen));
+    assert_eq!(state.previews[0].source, Some(CallVideoSource::LocalScreen));
+    assert_eq!(state.previews[1].source, None);
+    assert!(!state.custom_focus);
+
+    // 8. Remote screen OFF, then Local screen OFF -> clean return to audio-only while keeping
+    //    previously saved preview coordinates and resetting `hidden = false`.
+    state.set_preview_hidden(0, true);
+    state.reconcile(AvailableVideoSources {
+        local_screen: true,
+        ..Default::default()
+    });
+    assert_eq!(state.main, Some(CallVideoSource::LocalScreen));
+    assert_eq!(state.previews[0].source, None);
+    assert!(!state.previews[0].hidden);
+    assert_eq!((state.previews[0].x, state.previews[0].y), (44, 42));
+
+    state.reconcile(AvailableVideoSources::default());
+    assert_eq!(state.main, None);
+    assert!(
+        state
+            .previews
+            .iter()
+            .all(|p| p.source.is_none() && !p.hidden)
+    );
+
+    // 9. `z_rank` raising preserves a strict permutation of `{1, 2, 3}` and relative order, and
+    //    `move_preview`/`resize_preview` clamp to `0..=50` / `0..=24`.
+    let mut z = CallCompositorState::default();
+    assert_eq!(
+        [
+            z.previews[0].z_rank,
+            z.previews[1].z_rank,
+            z.previews[2].z_rank
+        ],
+        [1, 2, 3]
+    );
+    z.raise_preview(0);
+    assert_eq!(
+        [
+            z.previews[0].z_rank,
+            z.previews[1].z_rank,
+            z.previews[2].z_rank
+        ],
+        [3, 1, 2]
+    );
+    z.move_preview(1, 200, 99);
+    assert_eq!((z.previews[1].x, z.previews[1].y), (50, 50));
+    assert_eq!(
+        [
+            z.previews[0].z_rank,
+            z.previews[1].z_rank,
+            z.previews[2].z_rank
+        ],
+        [2, 3, 1]
+    );
+    z.resize_preview(2, 200, 200, 200);
+    assert_eq!(
+        (z.previews[2].w_step, z.previews[2].x, z.previews[2].y),
+        (PIP_W_STEPS, PIP_GRID_STEPS, PIP_GRID_STEPS)
+    );
+    assert_eq!(
+        [
+            z.previews[0].z_rank,
+            z.previews[1].z_rank,
+            z.previews[2].z_rank
+        ],
+        [1, 2, 3]
+    );
+    // Out-of-bounds slots and empty swaps are safe no-ops.
+    let snap = z.clone();
+    z.swap_with_main(0);
+    z.swap_with_main(99);
+    z.move_preview(99, 10, 10);
+    z.resize_preview(99, 12, 10, 10);
+    z.raise_preview(99);
+    z.set_preview_hidden(99, true);
+    assert_eq!(z, snap);
+
+    // Defensive deduplication removes duplicate sources cleanly.
+    let mut dup = CallCompositorState {
+        main: Some(CallVideoSource::RemoteCamera),
+        ..Default::default()
+    };
+    dup.previews[0].source = Some(CallVideoSource::RemoteCamera);
+    dup.previews[1].source = Some(CallVideoSource::LocalCamera);
+    dup.previews[2].source = Some(CallVideoSource::LocalCamera);
+    dup.reconcile(AvailableVideoSources {
+        remote_camera: true,
+        local_camera: true,
+        ..Default::default()
+    });
+    assert_eq!(dup.main, Some(CallVideoSource::RemoteCamera));
+    assert_eq!(dup.previews[0].source, None);
+    assert_eq!(dup.previews[1].source, Some(CallVideoSource::LocalCamera));
+    assert_eq!(dup.previews[2].source, None);
+}
+
+#[test]
+fn call_compositor_mirroring_strictly_follows_local_camera() {
+    // Only `LocalCamera` mirrors, and only when front-facing (`local_video_mirrored == true`).
+    assert!(should_mirror_source(
+        Some(CallVideoSource::LocalCamera),
+        true
+    ));
+    assert!(!should_mirror_source(
+        Some(CallVideoSource::LocalCamera),
+        false
+    ));
+    assert!(!should_mirror_source(
+        Some(CallVideoSource::LocalScreen),
+        true
+    ));
+    assert!(!should_mirror_source(
+        Some(CallVideoSource::RemoteCamera),
+        true
+    ));
+    assert!(!should_mirror_source(
+        Some(CallVideoSource::RemoteScreen),
+        true
+    ));
+    assert!(!should_mirror_source(None, true));
+
+    let all_four = AvailableVideoSources {
+        remote_screen: true,
+        remote_camera: true,
+        local_camera: true,
+        local_screen: true,
+    };
+    let mut state = CallCompositorState::default();
+    state.reconcile(all_four);
+
+    let assert_mirror_only_at = |c: &CallCompositorState, expected_loc: &str| {
+        let slots = [
+            ("main", c.main),
+            ("preview-0", c.previews[0].source),
+            ("preview-1", c.previews[1].source),
+            ("preview-2", c.previews[2].source),
+        ];
+        for (name, src) in slots {
+            assert_eq!(
+                should_mirror_source(src, true),
+                name == expected_loc,
+                "expected mirroring only on {expected_loc}, checked {name} ({src:?})"
+            );
+            assert!(!should_mirror_source(src, false));
+        }
+    };
+
+    // Initially LocalCamera is in Preview 0.
+    assert_mirror_only_at(&state, "preview-0");
+    // Swap Preview 0 -> LocalCamera moves to Main.
+    state.swap_with_main(0);
+    assert_mirror_only_at(&state, "main");
+    // Swap Preview 1 -> LocalCamera moves to Preview 1.
+    state.swap_with_main(1);
+    assert_mirror_only_at(&state, "preview-1");
+    // Swap Preview 1 back to Main, then swap Preview 2 -> LocalCamera moves to Preview 2.
+    state.swap_with_main(1);
+    assert_mirror_only_at(&state, "main");
+    state.swap_with_main(2);
+    assert_mirror_only_at(&state, "preview-2");
+}
+
+#[test]
+fn pip_corner_resize_anchors_opposite_corner_preserves_aspect_and_clamps_stage() {
+    let stage = StageRect {
+        left: 0.0,
+        top: 0.0,
+        right: 1000.0,
+        bottom: 600.0,
+    };
+    let min_w = 120.0;
+    let max_w = 460.0;
+    let aspect = 16.0 / 9.0;
+
+    // 1. NW corner drag on bottom-right slot `(50, 50)`: bottom-right anchor `(1000, 600)` stays
+    //    rock-solid pinned at `(50, 50)` as width grows to ~340 px (`step = 16`).
+    let (w_nw, x_nw, y_nw) = compute_corner_resize(
+        PipResizeCorner::Nw,
+        1000.0 - 340.0,
+        600.0 - 340.0 / aspect,
+        ClientPoint {
+            x: 1000.0,
+            y: 600.0,
+        },
+        aspect,
+        stage,
+        min_w,
+        max_w,
+    );
+    assert_eq!((w_nw, x_nw, y_nw), (16, 50, 50));
+
+    // 2. SW corner drag on top-right slot `(50, 0)`: top-right anchor `(1000, 0)` stays pinned.
+    let (w_sw, x_sw, y_sw) = compute_corner_resize(
+        PipResizeCorner::Sw,
+        1000.0 - 340.0,
+        340.0 / aspect,
+        ClientPoint { x: 1000.0, y: 0.0 },
+        aspect,
+        stage,
+        min_w,
+        max_w,
+    );
+    assert_eq!((w_sw, x_sw, y_sw), (16, 50, 0));
+
+    // 3. NE corner drag on bottom-left slot `(0, 50)`: bottom-left anchor `(0, 600)` stays pinned.
+    let (w_ne, x_ne, y_ne) = compute_corner_resize(
+        PipResizeCorner::Ne,
+        340.0,
+        600.0 - 340.0 / aspect,
+        ClientPoint { x: 0.0, y: 600.0 },
+        aspect,
+        stage,
+        min_w,
+        max_w,
+    );
+    assert_eq!((w_ne, x_ne, y_ne), (16, 0, 50));
+
+    // 4. SE corner drag on a mid-stage tile anchored at `(300, 200)`: recomputed CSS top-left
+    //    stays tightly anchored to `(300, 200)` within one 2% grid step while growing & shrinking.
+    let anchor_se = ClientPoint { x: 300.0, y: 200.0 };
+    let (w_se, x_se, y_se) = compute_corner_resize(
+        PipResizeCorner::Se,
+        300.0 + 340.0,
+        200.0 + 340.0 / aspect,
+        anchor_se,
+        aspect,
+        stage,
+        min_w,
+        max_w,
+    );
+    assert_eq!(w_se, 16);
+    let snapped_w = min_w + (f64::from(w_se) / f64::from(PIP_W_STEPS)) * (max_w - min_w);
+    let snapped_h = snapped_w / aspect;
+    let resolved_left =
+        stage.left + (f64::from(x_se) / f64::from(PIP_GRID_STEPS)) * (1000.0 - snapped_w);
+    let resolved_top =
+        stage.top + (f64::from(y_se) / f64::from(PIP_GRID_STEPS)) * (600.0 - snapped_h);
+    assert!((resolved_left - 300.0).abs() <= 8.0);
+    assert!((resolved_top - 200.0).abs() <= 5.0);
+
+    // 5. Shrinking purely horizontally from `(340, 340/aspect)` shrinks smoothly (no max() stall),
+    //    and dragging past the anchor clamps cleanly to `w_step = 0`.
+    let (w_shrink_h, _, _) = compute_corner_resize(
+        PipResizeCorner::Se,
+        300.0 + 140.0,
+        200.0 + 340.0 / aspect,
+        anchor_se,
+        aspect,
+        stage,
+        min_w,
+        max_w,
+    );
+    assert!(w_shrink_h < w_se);
+    let (w_floor, _, _) = compute_corner_resize(
+        PipResizeCorner::Se,
+        100.0,
+        50.0,
+        anchor_se,
+        aspect,
+        stage,
+        min_w,
+        max_w,
+    );
+    assert_eq!(w_floor, 0);
+
+    // 6. Stage-bound clamping: height-constrained SE drag (`avail_h = 150 px`, `150 * 16/9 = 266.67`)
+    //    never rounds past available height or overflows `stage.bottom`.
+    let (w_hcap, _, y_hcap) = compute_corner_resize(
+        PipResizeCorner::Se,
+        1500.0,
+        1200.0,
+        ClientPoint { x: 100.0, y: 450.0 },
+        aspect,
+        stage,
+        min_w,
+        max_w,
+    );
+    let capped_w = min_w + (f64::from(w_hcap) / f64::from(PIP_W_STEPS)) * (max_w - min_w);
+    let capped_h = capped_w / aspect;
+    assert!(
+        capped_h <= 150.0 + 1e-6,
+        "height {capped_h} exceeded 150 px"
+    );
+    assert!(capped_w < max_w);
+    assert_eq!(y_hcap, 50);
+
+    // 7. Width-constrained NW drag (`avail_w = 240 px`) caps cleanly within `avail_w`.
+    let (w_wcap, x_wcap, _) = compute_corner_resize(
+        PipResizeCorner::Nw,
+        -200.0,
+        -200.0,
+        ClientPoint { x: 240.0, y: 500.0 },
+        aspect,
+        stage,
+        min_w,
+        max_w,
+    );
+    let capped_w2 = min_w + (f64::from(w_wcap) / f64::from(PIP_W_STEPS)) * (max_w - min_w);
+    assert!(
+        capped_w2 <= 240.0 + 1e-6,
+        "width {capped_w2} exceeded 240 px"
+    );
+    assert!(x_wcap <= 2);
+
+    // 8. Portrait aspect ratio (`3:4` mobile local camera) clamps height properly (`w / 0.75`).
+    let portrait_aspect = 0.75;
+    let (w_port, _, _) = compute_corner_resize(
+        PipResizeCorner::Nw,
+        0.0,
+        0.0,
+        ClientPoint { x: 350.0, y: 200.0 },
+        portrait_aspect,
+        StageRect {
+            left: 0.0,
+            top: 0.0,
+            right: 360.0,
+            bottom: 640.0,
+        },
+        76.0,
+        204.0,
+    );
+    let port_w = 76.0 + (f64::from(w_port) / f64::from(PIP_W_STEPS)) * (204.0 - 76.0);
+    let port_h = port_w / portrait_aspect;
+    assert!(
+        port_h <= 200.0 + 1e-6,
+        "portrait height {port_h} exceeded 200 px"
+    );
+
+    // 9. Non-finite inputs and degenerate `[min_w, max_w]` never panic or produce out-of-range steps.
+    let (w_nan, x_nan, y_nan) = compute_corner_resize(
+        PipResizeCorner::Se,
+        f64::NAN,
+        f64::INFINITY,
+        ClientPoint { x: 100.0, y: 100.0 },
+        f64::NAN,
+        stage,
+        200.0,
+        200.0,
+    );
+    assert_eq!(w_nan, 0);
+    assert!(x_nan <= PIP_GRID_STEPS);
+    assert!(y_nan <= PIP_GRID_STEPS);
+
+    // 10. `PipResizeState` pointer lifecycle: non-primary/non-left ignored, grab offset prevents
+    //     initial jump, secondary pointer ignored, `buttons == 0` / `lostpointercapture` / `reset`.
+    let mut rs = PipResizeState::Idle;
+    assert!(!rs.on_pointerdown(
+        PipResizeCorner::Nw,
+        1,
+        false,
+        0,
+        785.0,
+        480.0,
+        780.0,
+        476.25,
+        220.0,
+        123.75,
+        stage,
+        min_w,
+        max_w
+    ));
+    assert!(!rs.on_pointerdown(
+        PipResizeCorner::Nw,
+        1,
+        true,
+        2,
+        785.0,
+        480.0,
+        780.0,
+        476.25,
+        220.0,
+        123.75,
+        stage,
+        min_w,
+        max_w
+    ));
+    // Grab 5px inside NW corner (`(785, 480)` for corner `(780, 476.25)`): initial move at grab
+    // point preserves current width (`w_step = 7`) and corner `(50, 50)` without jumping!
+    assert!(rs.on_pointerdown(
+        PipResizeCorner::Nw,
+        7,
+        true,
+        0,
+        785.0,
+        480.0,
+        780.0,
+        476.25,
+        220.0,
+        123.75,
+        stage,
+        min_w,
+        max_w
+    ));
+    assert!(rs.is_resizing());
+    assert_eq!(
+        rs.active_corner_and_pointer(),
+        Some((PipResizeCorner::Nw, 7))
+    );
+    assert_eq!(
+        rs.on_pointermove(7, 1, 785.0, 480.0),
+        PipResizeAction::Resize {
+            w_step: DEFAULT_PIP_W_STEP,
+            x: 50,
+            y: 50
+        }
+    );
+    // Secondary pointer ignored while pointer 7 owns resize.
+    assert_eq!(rs.on_pointermove(8, 1, 500.0, 300.0), PipResizeAction::None);
+    assert_eq!(rs.on_pointerup(8), PipResizeAction::None);
+    // Drag up-left by 120 px along diagonal -> grows cleanly while keeping bottom-right pinned.
+    assert_eq!(
+        rs.on_pointermove(7, 1, 785.0 - 120.0, 480.0 - 120.0 / aspect),
+        PipResizeAction::Resize {
+            w_step: 16,
+            x: 50,
+            y: 50
+        }
+    );
+    // Mouse released outside viewport (`buttons == 0`) cancels immediately.
+    assert_eq!(
+        rs.on_pointermove(7, 0, 500.0, 300.0),
+        PipResizeAction::EndResize
+    );
+    assert!(!rs.is_resizing());
+
+    // `lostpointercapture` and `reset()` cleanly clear active resize.
+    assert!(rs.on_pointerdown(
+        PipResizeCorner::Se,
+        9,
+        true,
+        0,
+        300.0,
+        200.0,
+        80.0,
+        76.25,
+        220.0,
+        123.75,
+        stage,
+        min_w,
+        max_w
+    ));
+    assert_eq!(rs.on_lostpointercapture(9), PipResizeAction::EndResize);
+    assert_eq!(rs, PipResizeState::Idle);
+
+    assert!(rs.on_pointerdown(
+        PipResizeCorner::Ne,
+        10,
+        true,
+        0,
+        220.0,
+        476.25,
+        0.0,
+        476.25,
+        220.0,
+        123.75,
+        stage,
+        min_w,
+        max_w
+    ));
+    assert!(rs.reset());
+    assert!(!rs.reset());
+    assert_eq!(rs, PipResizeState::Idle);
+}
+
+#[test]
+fn pip_drag_state_quantization_and_threshold() {
     assert_eq!(PIP_GRID_STEPS, 50);
     assert_eq!(PIP_DRAG_THRESHOLD_PX, 8.0);
 
@@ -1398,15 +2367,6 @@ fn pip_drag_state_quantization_threshold_and_size_cycling() {
     assert_eq!(quantize_pip_step(50.0, 100.0, 100.0), 25);
     assert_eq!(quantize_pip_step(50.0, 120.0, 80.0), 25);
     assert_eq!(quantize_pip_step(f64::NAN, 0.0, 100.0), 50);
-
-    // Size cycling: md -> lg -> sm -> md.
-    assert_eq!(PipSize::default(), PipSize::Md);
-    assert_eq!(PipSize::Md.as_attr(), "md");
-    assert_eq!(PipSize::Md.next(), PipSize::Lg);
-    assert_eq!(PipSize::Lg.as_attr(), "lg");
-    assert_eq!(PipSize::Lg.next(), PipSize::Sm);
-    assert_eq!(PipSize::Sm.as_attr(), "sm");
-    assert_eq!(PipSize::Sm.next(), PipSize::Md);
 
     let bounds = PipBounds {
         min_x: 0.0,
@@ -1770,28 +2730,28 @@ fn call_shortcuts_auto_hide_fit_and_unread_badge_helpers() {
 
     // Video fit auto-default: contain for screen shares, cover for camera, override honored.
     assert!(resolve_video_fit_contain(
-        Some(CallVideoSlot::RemoteScreen),
+        Some(CallVideoSource::RemoteScreen),
         None
     ));
     assert!(resolve_video_fit_contain(
-        Some(CallVideoSlot::LocalScreen),
+        Some(CallVideoSource::LocalScreen),
         None
     ));
     assert!(!resolve_video_fit_contain(
-        Some(CallVideoSlot::RemoteCamera),
+        Some(CallVideoSource::RemoteCamera),
         None
     ));
     assert!(!resolve_video_fit_contain(
-        Some(CallVideoSlot::LocalCamera),
+        Some(CallVideoSource::LocalCamera),
         None
     ));
     assert!(!resolve_video_fit_contain(None, None));
     assert!(resolve_video_fit_contain(
-        Some(CallVideoSlot::RemoteCamera),
+        Some(CallVideoSource::RemoteCamera),
         Some(true)
     ));
     assert!(!resolve_video_fit_contain(
-        Some(CallVideoSlot::RemoteScreen),
+        Some(CallVideoSource::RemoteScreen),
         Some(false)
     ));
 
