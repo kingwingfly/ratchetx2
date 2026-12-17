@@ -275,6 +275,80 @@ impl<V: VaultStore> Engine<V> {
         }
     }
 
+    /// Enforce mutual exclusion with voice recording and inline voice playback.
+    fn clear_voice_playback_for_call(&self) {
+        crate::voice::cancel_active();
+        let _ = self.ui.active_voice_id.try_set(None);
+        let _ = self.ui.voice_autoplay_next.try_set(None);
+    }
+
+    /// Read non-empty persisted call device preferences from Vault state.
+    pub(super) fn read_preferred_call_devices(
+        state: &crate::vault::AppState,
+    ) -> (Option<String>, Option<String>, Option<String>) {
+        let non_empty = |s: &str| (!s.is_empty()).then(|| s.to_string());
+        (
+            non_empty(&state.preferred_audio_in),
+            non_empty(&state.preferred_video_in),
+            non_empty(&state.preferred_audio_out),
+        )
+    }
+
+    /// Best-effort persistence of a newly selected non-empty call device ID into Vault v4.
+    /// Never fails an active device switch if Vault persistence returns an error.
+    async fn persist_preferred_device(
+        &self,
+        vgen: u64,
+        audio_in: Option<&str>,
+        video_in: Option<&str>,
+        audio_out: Option<&str>,
+    ) {
+        let mut guard = self.lock_inner().await;
+        if !self.is_live(vgen) {
+            return;
+        }
+        let Some(inner) = guard.as_mut() else {
+            return;
+        };
+        let prev_in = inner.state.preferred_audio_in.clone();
+        let prev_vid = inner.state.preferred_video_in.clone();
+        let prev_out = inner.state.preferred_audio_out.clone();
+        let mut changed = false;
+        if let Some(id) = audio_in
+            && !id.is_empty()
+            && inner.state.preferred_audio_in != id
+        {
+            inner.state.preferred_audio_in = id.to_string();
+            changed = true;
+        }
+        if let Some(id) = video_in
+            && !id.is_empty()
+            && inner.state.preferred_video_in != id
+        {
+            inner.state.preferred_video_in = id.to_string();
+            changed = true;
+        }
+        if let Some(id) = audio_out
+            && !id.is_empty()
+            && inner.state.preferred_audio_out != id
+        {
+            inner.state.preferred_audio_out = id.to_string();
+            changed = true;
+        }
+        if !changed {
+            return;
+        }
+        if let Err(err) = inner.save(&[]).await {
+            inner.state.preferred_audio_in = prev_in;
+            inner.state.preferred_video_in = prev_vid;
+            inner.state.preferred_audio_out = prev_out;
+            self.ui.log(format!(
+                "could not persist preferred call device: {}",
+                describe(&err)
+            ));
+        }
+    }
+
     /// Start an outgoing 1:1 Pure-PQC E2EE voice or video call with `peer`.
     #[allow(dead_code)] // Consumed by Phase 2b call UI.
     pub async fn start_call(&self, peer: AccountId, video: bool) -> Result<(), String> {
@@ -291,15 +365,23 @@ impl<V: VaultStore> Engine<V> {
                 "This browser does not support end-to-end encrypted calls.".to_string()
             }));
         }
+        let pip_supported = bridge::is_pip_supported();
         if self.has_active_or_ringing_call() {
             return Err("Another call is already in progress.".to_string());
         }
 
-        // Enforce mutual exclusion with voice recording and inline voice playback.
-        crate::voice::cancel_active();
-        let _ = self.ui.active_voice_id.try_set(None);
+        self.clear_voice_playback_for_call();
 
-        let (ctx, call_id, peer_label, server, relay_only) = {
+        let (
+            ctx,
+            call_id,
+            peer_label,
+            server,
+            relay_only,
+            pref_audio_in,
+            pref_video_in,
+            pref_audio_out,
+        ) = {
             let guard = self.lock_inner().await;
             if !self.is_live(vgen) {
                 return Err("locked".into());
@@ -340,12 +422,17 @@ impl<V: VaultStore> Engine<V> {
                 .session
                 .call_context(call_id, true)
                 .map_err(|e| describe(&e))?;
+            let (pref_audio_in, pref_video_in, pref_audio_out) =
+                Self::read_preferred_call_devices(&inner.state);
             (
                 ctx,
                 call_id,
                 view.label(),
                 inner.server.clone(),
                 inner.state.relay_only,
+                pref_audio_in,
+                pref_video_in,
+                pref_audio_out,
             )
         };
 
@@ -386,12 +473,14 @@ impl<V: VaultStore> Engine<V> {
                 audio_muted: false,
                 video_enabled: video,
                 screen_sharing: false,
+                screen_audio_sharing: false,
                 remote_audio_muted: false,
                 remote_video_enabled: false,
                 remote_screen_sharing: false,
                 local_speaking: false,
                 remote_speaking: false,
                 has_remote_video: false,
+                has_remote_screen: false,
                 relay_used: false,
                 candidate_pair_type: String::new(),
                 rtt_ms: None,
@@ -400,17 +489,24 @@ impl<V: VaultStore> Engine<V> {
                 e2ee_dropped_frames: 0,
                 minimized: false,
                 screen_share_supported: caps.screen_share_supported,
+                pip_supported,
                 local_video_mirrored: true,
                 camera_facing: "user".to_string(),
                 audio_playback_blocked: false,
                 can_set_audio_output: caps.can_set_audio_output,
                 devices: Vec::new(),
-                selected_audio_in: None,
-                selected_video_in: None,
-                selected_audio_out: None,
-                local_video_element_id: None,
-                remote_video_element_id: None,
+                selected_audio_in: pref_audio_in.clone(),
+                selected_video_in: pref_video_in.clone(),
+                selected_audio_out: caps
+                    .can_set_audio_output
+                    .then(|| pref_audio_out.clone())
+                    .flatten(),
+                remote_camera_element_id: None,
+                remote_screen_element_id: None,
+                local_camera_element_id: None,
+                local_screen_element_id: None,
                 remote_audio_element_id: None,
+                using_multi_stream_attach: false,
                 error: None,
                 ice_batcher: IceBatcher::default(),
                 ice_flush_timer: None,
@@ -450,7 +546,7 @@ impl<V: VaultStore> Engine<V> {
                 callbacks,
             )?);
 
-            let (attached_local, attached_remote_v, attached_remote_a) = {
+            let attached = {
                 let mut state = self.call.inner.borrow_mut();
                 let Some(active) = state.active.as_mut().filter(|a| a.seq == seq) else {
                     drop(state);
@@ -462,31 +558,38 @@ impl<V: VaultStore> Engine<V> {
                 active.ice_expires_at_ms = ice_expires_at_ms;
                 active.relay_only = relay_only;
                 (
-                    active.local_video_element_id.clone(),
-                    active.remote_video_element_id.clone(),
+                    active.using_multi_stream_attach,
+                    active.remote_camera_element_id.clone(),
+                    active.remote_screen_element_id.clone(),
+                    active.local_camera_element_id.clone(),
+                    active.local_screen_element_id.clone(),
                     active.remote_audio_element_id.clone(),
                 )
             };
-            if let Some(ref id) = attached_local {
-                let _ = bridge.attach_local_video(id);
-            }
-            if attached_remote_v.is_some() || attached_remote_a.is_some() {
-                let _ = bridge.attach_remote_media(
-                    attached_remote_v.as_deref(),
-                    attached_remote_a.as_deref(),
-                );
-            }
+            Self::replay_attached_elements(&bridge, attached);
 
-            bridge.start_local_media(true, video, None, None).await?;
+            bridge
+                .start_local_media(
+                    true,
+                    video,
+                    pref_audio_in.as_deref(),
+                    pref_video_in.as_deref(),
+                    pref_audio_out.as_deref(),
+                )
+                .await?;
             if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
                 bridge.dispose();
                 return Ok(());
             }
             self.call.mark_media_ready(seq, None, &self.ui);
-            if video {
-                let info = bridge.camera_info();
-                self.call.apply_camera_info(seq, &info, None, &self.ui);
-            }
+            self.sync_selected_devices_from_bridge(
+                seq,
+                &bridge,
+                video,
+                pref_audio_in,
+                pref_video_in,
+                pref_audio_out,
+            );
             if let Ok(devices) = bridge::enumerate_devices().await
                 && self.is_live(vgen)
                 && self.call.is_active_seq(seq)
@@ -624,10 +727,12 @@ impl<V: VaultStore> Engine<V> {
             }));
         }
 
+        let pip_supported = bridge::is_pip_supported();
         let outcome = self.call.accept_incoming_atomically(
             with_video,
             caps.screen_share_supported,
             caps.can_set_audio_output,
+            pip_supported,
             |seq| self.make_connect_timeout(vgen, seq),
         );
         bridge::stop_all_ringtones();
@@ -657,9 +762,7 @@ impl<V: VaultStore> Engine<V> {
             AcceptIncomingOutcome::Staged(staged) => staged,
         };
 
-        // Enforce mutual exclusion with voice recording and inline voice playback.
-        crate::voice::cancel_active();
-        let _ = self.ui.active_voice_id.try_set(None);
+        self.clear_voice_playback_for_call();
         self.call.sync_active_ui(&self.ui);
 
         self.finish_accept_setup(vgen, staged).await
@@ -683,7 +786,7 @@ impl<V: VaultStore> Engine<V> {
                 return Ok(());
             }
 
-            let (ctx, peer_label, server, relay_only) = {
+            let (ctx, peer_label, server, relay_only, pref_audio_in, pref_video_in, pref_audio_out) = {
                 let guard = self.lock_inner().await;
                 if !self.is_live(vgen) {
                     return Err("locked".into());
@@ -718,11 +821,16 @@ impl<V: VaultStore> Engine<V> {
                     responder_account_id: *inner.client.account_id().as_bytes(),
                     handshake_id: offer_handshake_id,
                 };
+                let (pref_audio_in, pref_video_in, pref_audio_out) =
+                    Self::read_preferred_call_devices(&inner.state);
                 (
                     ctx,
                     view.label(),
                     inner.server.clone(),
                     inner.state.relay_only,
+                    pref_audio_in,
+                    pref_video_in,
+                    pref_audio_out,
                 )
             };
 
@@ -739,6 +847,11 @@ impl<V: VaultStore> Engine<V> {
             {
                 active.peer_label = peer_label;
                 active.relay_only = relay_only;
+                active.selected_audio_in = pref_audio_in.clone();
+                active.selected_video_in = pref_video_in.clone();
+                if active.can_set_audio_output {
+                    active.selected_audio_out = pref_audio_out.clone();
+                }
             }
 
             let ice = self.fetch_ice_config(&server, relay_only).await?;
@@ -779,7 +892,7 @@ impl<V: VaultStore> Engine<V> {
                 return Ok(());
             }
 
-            let (attached_local, attached_remote_v, attached_remote_a) = {
+            let attached = {
                 let mut state = self.call.inner.borrow_mut();
                 let Some(active) = state.active.as_mut().filter(|a| a.seq == seq) else {
                     drop(state);
@@ -793,24 +906,25 @@ impl<V: VaultStore> Engine<V> {
                 active.ice_expires_at_ms = ice_expires_at_ms;
                 active.relay_only = relay_only;
                 (
-                    active.local_video_element_id.clone(),
-                    active.remote_video_element_id.clone(),
+                    active.using_multi_stream_attach,
+                    active.remote_camera_element_id.clone(),
+                    active.remote_screen_element_id.clone(),
+                    active.local_camera_element_id.clone(),
+                    active.local_screen_element_id.clone(),
                     active.remote_audio_element_id.clone(),
                 )
             };
             self.call.sync_active_ui(&self.ui);
-            if let Some(ref id) = attached_local {
-                let _ = bridge.attach_local_video(id);
-            }
-            if attached_remote_v.is_some() || attached_remote_a.is_some() {
-                let _ = bridge.attach_remote_media(
-                    attached_remote_v.as_deref(),
-                    attached_remote_a.as_deref(),
-                );
-            }
+            Self::replay_attached_elements(&bridge, attached);
 
             bridge
-                .start_local_media(true, with_video, None, None)
+                .start_local_media(
+                    true,
+                    with_video,
+                    pref_audio_in.as_deref(),
+                    pref_video_in.as_deref(),
+                    pref_audio_out.as_deref(),
+                )
                 .await?;
             if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
                 bridge.dispose();
@@ -824,10 +938,14 @@ impl<V: VaultStore> Engine<V> {
                 Some(self.make_connect_timeout(vgen, seq)),
                 &self.ui,
             );
-            if with_video {
-                let info = bridge.camera_info();
-                self.call.apply_camera_info(seq, &info, None, &self.ui);
-            }
+            self.sync_selected_devices_from_bridge(
+                seq,
+                &bridge,
+                with_video,
+                pref_audio_in,
+                pref_video_in,
+                pref_audio_out,
+            );
             if let Ok(devices) = bridge::enumerate_devices().await
                 && self.is_live(vgen)
                 && self.call.is_active_seq(seq)
@@ -1105,7 +1223,7 @@ impl<V: VaultStore> Engine<V> {
         if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
             return Ok(want);
         }
-        let (still_connected, offer_sent) = {
+        let (still_connected, offer_sent, current_audio_muted, current_screen_sharing) = {
             let cam_info = want.then(|| bridge.camera_info());
             let mut state = self.call.inner.borrow_mut();
             if let Some(active) = state.active.as_mut().filter(|a| a.seq == seq) {
@@ -1120,9 +1238,14 @@ impl<V: VaultStore> Engine<V> {
                         }
                     }
                 }
-                (active.phase == CallPhase::Connected, active.offer_sent)
+                (
+                    active.phase == CallPhase::Connected,
+                    active.offer_sent,
+                    active.audio_muted,
+                    active.screen_sharing,
+                )
             } else {
-                (false, false)
+                (false, false, audio_muted, screen_sharing)
             }
         };
         self.call.sync_active_ui(&self.ui);
@@ -1167,6 +1290,14 @@ impl<V: VaultStore> Engine<V> {
                 }
             };
             if self.is_live(vgen) && self.call.is_active_seq(seq) {
+                let latest_screen_sharing = self
+                    .call
+                    .inner
+                    .borrow()
+                    .active
+                    .as_ref()
+                    .filter(|a| a.seq == seq)
+                    .map_or(current_screen_sharing, |a| a.screen_sharing);
                 let signal = CallSignal {
                     call_id: call_id.to_vec(),
                     sent_at_ms: now(),
@@ -1174,7 +1305,7 @@ impl<V: VaultStore> Engine<V> {
                         sdp,
                         is_answer: false,
                         video: want,
-                        screen_sharing,
+                        screen_sharing: latest_screen_sharing,
                     })),
                 };
                 self.send_in_call_signal(peer, signal).await?;
@@ -1184,9 +1315,9 @@ impl<V: VaultStore> Engine<V> {
                 call_id: call_id.to_vec(),
                 sent_at_ms: now(),
                 payload: Some(CallPayload::MediaState(CallMediaState {
-                    audio_muted,
+                    audio_muted: current_audio_muted,
                     video_enabled: want,
-                    screen_sharing,
+                    screen_sharing: current_screen_sharing,
                 })),
             };
             let _ = self.send_in_call_signal(peer, signal).await;
@@ -1198,8 +1329,9 @@ impl<V: VaultStore> Engine<V> {
         Ok(want)
     }
 
-    /// Start or stop screen sharing during a connected call, renegotiating SDP if needed. Returns
-    /// the new `screen_sharing` state.
+    /// Start or stop screen sharing on dedicated Slot 1 during a connected call (leaving camera
+    /// Slot 0 and `video_enabled` untouched), renegotiating SDP if needed. Returns the new
+    /// `screen_sharing` state.
     #[allow(dead_code)] // Consumed by Phase 2b call UI.
     pub async fn toggle_screen_share(&self) -> Result<bool, String> {
         let vgen = self.vault_gen();
@@ -1259,19 +1391,23 @@ impl<V: VaultStore> Engine<V> {
             if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
                 return Ok(false);
             }
-            {
+            let (current_audio_muted, current_video_enabled) = {
                 let mut state = self.call.inner.borrow_mut();
                 if let Some(active) = state.active.as_mut().filter(|a| a.seq == seq) {
                     active.screen_sharing = false;
+                    active.screen_audio_sharing = false;
+                    (active.audio_muted, active.video_enabled)
+                } else {
+                    (audio_muted, video_enabled)
                 }
-            }
+            };
             self.call.sync_active_ui(&self.ui);
             let signal = CallSignal {
                 call_id: call_id.to_vec(),
                 sent_at_ms: now(),
                 payload: Some(CallPayload::MediaState(CallMediaState {
-                    audio_muted,
-                    video_enabled,
+                    audio_muted: current_audio_muted,
+                    video_enabled: current_video_enabled,
                     screen_sharing: false,
                 })),
             };
@@ -1279,7 +1415,7 @@ impl<V: VaultStore> Engine<V> {
             return Ok(false);
         }
 
-        let needs_reneg = match bridge.start_screen_share().await {
+        let start_res = match bridge.start_screen_share().await {
             Ok(v) => v,
             Err(err) => {
                 if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
@@ -1294,19 +1430,24 @@ impl<V: VaultStore> Engine<V> {
         if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
             return Ok(true);
         }
-        let still_connected = {
+        let (still_connected, current_audio_muted, current_video_enabled) = {
             let mut state = self.call.inner.borrow_mut();
             if let Some(active) = state.active.as_mut().filter(|a| a.seq == seq) {
                 active.screen_sharing = true;
+                active.screen_audio_sharing = start_res.has_audio;
                 active.video = true;
-                active.phase == CallPhase::Connected
+                (
+                    active.phase == CallPhase::Connected,
+                    active.audio_muted,
+                    active.video_enabled,
+                )
             } else {
-                false
+                (false, audio_muted, video_enabled)
             }
         };
         self.call.sync_active_ui(&self.ui);
 
-        if needs_reneg {
+        if start_res.needs_reneg {
             if !still_connected {
                 if let Some(active) = self
                     .call
@@ -1317,6 +1458,7 @@ impl<V: VaultStore> Engine<V> {
                     .filter(|a| a.seq == seq)
                 {
                     active.screen_sharing = false;
+                    active.screen_audio_sharing = false;
                 }
                 self.call.sync_active_ui(&self.ui);
                 let _ = bridge.stop_screen_share().await;
@@ -1340,6 +1482,7 @@ impl<V: VaultStore> Engine<V> {
                         .filter(|a| a.seq == seq)
                     {
                         active.screen_sharing = false;
+                        active.screen_audio_sharing = false;
                     }
                     self.call.sync_active_ui(&self.ui);
                     let _ = bridge.stop_screen_share().await;
@@ -1347,13 +1490,21 @@ impl<V: VaultStore> Engine<V> {
                 }
             };
             if self.is_live(vgen) && self.call.is_active_seq(seq) {
+                let latest_video = self
+                    .call
+                    .inner
+                    .borrow()
+                    .active
+                    .as_ref()
+                    .filter(|a| a.seq == seq)
+                    .map_or(current_video_enabled, |a| a.video_enabled);
                 let signal = CallSignal {
                     call_id: call_id.to_vec(),
                     sent_at_ms: now(),
                     payload: Some(CallPayload::Renegotiate(CallRenegotiate {
                         sdp,
                         is_answer: false,
-                        video: video_enabled,
+                        video: latest_video,
                         screen_sharing: true,
                     })),
                 };
@@ -1364,8 +1515,8 @@ impl<V: VaultStore> Engine<V> {
                 call_id: call_id.to_vec(),
                 sent_at_ms: now(),
                 payload: Some(CallPayload::MediaState(CallMediaState {
-                    audio_muted,
-                    video_enabled,
+                    audio_muted: current_audio_muted,
+                    video_enabled: current_video_enabled,
                     screen_sharing: true,
                 })),
             };
@@ -1411,7 +1562,7 @@ impl<V: VaultStore> Engine<V> {
         Ok(devices)
     }
 
-    /// Switch the active microphone during a call.
+    /// Switch the active microphone during a call and best-effort persist it to Vault v4.
     #[allow(dead_code)] // Consumed by Phase 2b call UI.
     pub async fn switch_call_audio_input(&self, device_id: String) -> Result<(), String> {
         let vgen = self.vault_gen();
@@ -1428,13 +1579,17 @@ impl<V: VaultStore> Engine<V> {
         if let Some(active) = self.call.inner.borrow_mut().active.as_mut()
             && active.seq == seq
         {
-            active.selected_audio_in = Some(device_id);
+            active.selected_audio_in = Some(device_id.clone());
         }
         self.call.sync_active_ui(&self.ui);
+        if !device_id.is_empty() {
+            self.persist_preferred_device(vgen, Some(&device_id), None, None)
+                .await;
+        }
         Ok(())
     }
 
-    /// Switch the active camera during a call.
+    /// Switch the active camera during a call and best-effort persist it to Vault v4.
     #[allow(dead_code)] // Consumed by Phase 2b call UI.
     pub async fn switch_call_video_input(&self, device_id: String) -> Result<(), String> {
         let vgen = self.vault_gen();
@@ -1450,7 +1605,11 @@ impl<V: VaultStore> Engine<V> {
         }
         let info = bridge.camera_info();
         self.call
-            .apply_camera_info(seq, &info, Some(device_id), &self.ui);
+            .apply_camera_info(seq, &info, Some(device_id.clone()), &self.ui);
+        if !device_id.is_empty() {
+            self.persist_preferred_device(vgen, None, Some(&device_id), None)
+                .await;
+        }
         Ok(())
     }
 
@@ -1904,7 +2063,8 @@ impl<V: VaultStore> Engine<V> {
         }
     }
 
-    /// Route remote call audio output to `device_id` on browsers supporting `setSinkId`.
+    /// Route remote call audio output to `device_id` on browsers supporting `setSinkId` and
+    /// best-effort persist it to Vault v4.
     #[allow(dead_code)] // Consumed by Phase 2b call UI.
     pub async fn switch_call_audio_output(&self, device_id: String) -> Result<(), String> {
         let vgen = self.vault_gen();
@@ -1921,9 +2081,130 @@ impl<V: VaultStore> Engine<V> {
         if let Some(active) = self.call.inner.borrow_mut().active.as_mut()
             && active.seq == seq
         {
-            active.selected_audio_out = Some(device_id);
+            active.selected_audio_out = Some(device_id.clone());
         }
         self.call.sync_active_ui(&self.ui);
+        if !device_id.is_empty() {
+            self.persist_preferred_device(vgen, None, None, Some(&device_id))
+                .await;
+        }
+        Ok(())
+    }
+
+    /// Toggle browser Picture-in-Picture on `<video id=video_el_id>` during an active call,
+    /// returning `Ok(true)` when PiP entered and `Ok(false)` when PiP exited.
+    #[allow(dead_code)] // Consumed by Wave 2 call UI.
+    pub async fn toggle_call_browser_pip(&self, video_el_id: &str) -> Result<bool, String> {
+        if self.call.inner.borrow().active.is_none() {
+            return Err("No active call.".to_string());
+        }
+        bridge::toggle_video_pip(video_el_id).await
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn replay_attached_elements(
+        bridge: &CallBridge,
+        attached: (
+            bool,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ),
+    ) {
+        let (multi, rem_cam, rem_scr, loc_cam, loc_scr, rem_aud) = attached;
+        if multi {
+            let _ = bridge.attach_media_streams(
+                rem_cam.as_deref(),
+                rem_scr.as_deref(),
+                loc_cam.as_deref(),
+                loc_scr.as_deref(),
+                rem_aud.as_deref(),
+            );
+        } else {
+            if let Some(ref id) = loc_cam {
+                let _ = bridge.attach_local_video(id);
+            }
+            if rem_cam.is_some() || rem_aud.is_some() {
+                let _ = bridge.attach_remote_media(rem_cam.as_deref(), rem_aud.as_deref());
+            }
+        }
+    }
+
+    fn sync_selected_devices_from_bridge(
+        &self,
+        seq: u64,
+        bridge: &CallBridge,
+        video: bool,
+        pref_audio_in: Option<String>,
+        pref_video_in: Option<String>,
+        pref_audio_out: Option<String>,
+    ) {
+        let actual_audio_in = bridge.selected_audio_device_id().or(pref_audio_in);
+        let actual_audio_out = bridge.selected_audio_output_device_id().or(pref_audio_out);
+        let cam_info = video.then(|| bridge.camera_info());
+        {
+            let mut state = self.call.inner.borrow_mut();
+            if let Some(active) = state.active.as_mut().filter(|a| a.seq == seq) {
+                if let Some(id) = actual_audio_in {
+                    active.selected_audio_in = Some(id);
+                }
+                if active.can_set_audio_output
+                    && let Some(id) = actual_audio_out
+                {
+                    active.selected_audio_out = Some(id);
+                }
+                if let Some(info) = cam_info {
+                    active.camera_facing = info.facing_mode;
+                    active.local_video_mirrored = info.mirrored;
+                    if let Some(id) = info.device_id.or(pref_video_in) {
+                        active.selected_video_in = Some(id);
+                    }
+                } else if let Some(id) = pref_video_in {
+                    active.selected_video_in = Some(id);
+                }
+            }
+        }
+        self.call.sync_active_ui(&self.ui);
+    }
+
+    /// Bind all simultaneous call media streams (remote camera, remote screen, local camera,
+    /// local screen, and remote audio) to DOM elements by `id`. Safe to call before `CallBridge`
+    /// finishes initializing; element IDs are remembered and applied once ready.
+    #[allow(dead_code)] // Consumed by Wave 2 dual-stream call UI.
+    pub fn attach_call_streams(
+        &self,
+        remote_camera_el: Option<&str>,
+        remote_screen_el: Option<&str>,
+        local_camera_el: Option<&str>,
+        local_screen_el: Option<&str>,
+        remote_audio_el: Option<&str>,
+    ) -> Result<(), String> {
+        let norm = |id: Option<&str>| id.filter(|s| !s.is_empty()).map(str::to_string);
+        let bridge = {
+            let mut state = self.call.inner.borrow_mut();
+            let active = state
+                .active
+                .as_mut()
+                .ok_or_else(|| "No active call.".to_string())?;
+            active.using_multi_stream_attach = true;
+            active.remote_camera_element_id = norm(remote_camera_el);
+            active.remote_screen_element_id = norm(remote_screen_el);
+            active.local_camera_element_id = norm(local_camera_el);
+            active.local_screen_element_id = norm(local_screen_el);
+            active.remote_audio_element_id = norm(remote_audio_el);
+            active.bridge.clone()
+        };
+        if let Some(bridge) = bridge {
+            bridge.attach_media_streams(
+                remote_camera_el,
+                remote_screen_el,
+                local_camera_el,
+                local_screen_el,
+                remote_audio_el,
+            )?;
+        }
         Ok(())
     }
 
@@ -1938,8 +2219,10 @@ impl<V: VaultStore> Engine<V> {
                 .active
                 .as_mut()
                 .ok_or_else(|| "No active call.".to_string())?;
-            active.local_video_element_id =
+            active.using_multi_stream_attach = false;
+            active.local_camera_element_id =
                 (!element_id.is_empty()).then(|| element_id.to_string());
+            active.local_screen_element_id = None;
             active.bridge.clone()
         };
         if let Some(bridge) = bridge {
@@ -1962,9 +2245,11 @@ impl<V: VaultStore> Engine<V> {
                 .active
                 .as_mut()
                 .ok_or_else(|| "No active call.".to_string())?;
-            active.remote_video_element_id = video_element_id
+            active.using_multi_stream_attach = false;
+            active.remote_camera_element_id = video_element_id
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
+            active.remote_screen_element_id = None;
             active.remote_audio_element_id = audio_element_id
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
@@ -2438,16 +2723,26 @@ impl<V: VaultStore> Engine<V> {
                 // `/ice` setup in a spawned task so `drain_incoming_call_signals` never blocks on
                 // permission prompts or network RTT while subsequent `CallIce`/`CallHangup`/`Offer`
                 // messages arrive.
-                let (screen_share_supported, can_set_audio_output) = {
+                let (screen_share_supported, can_set_audio_output, pip_supported) = {
                     let state = self.call.inner.borrow();
                     state
                         .active
                         .as_ref()
                         .filter(|a| a.seq == old_seq)
-                        .map(|a| (a.screen_share_supported, a.can_set_audio_output))
+                        .map(|a| {
+                            (
+                                a.screen_share_supported,
+                                a.can_set_audio_output,
+                                a.pip_supported,
+                            )
+                        })
                         .unwrap_or_else(|| {
                             let caps = bridge::check_capabilities();
-                            (caps.screen_share_supported, caps.can_set_audio_output)
+                            (
+                                caps.screen_share_supported,
+                                caps.can_set_audio_output,
+                                bridge::is_pip_supported(),
+                            )
                         })
                 };
                 let _ = self.call.take_active(Some(old_seq), &self.ui);
@@ -2475,13 +2770,13 @@ impl<V: VaultStore> Engine<V> {
                             want_video,
                             screen_share_supported,
                             can_set_audio_output,
+                            pip_supported,
                             |seq| self.make_connect_timeout(vgen, seq),
                         ))
                     }
                 };
                 if let Some(staged) = staged {
-                    crate::voice::cancel_active();
-                    let _ = self.ui.active_voice_id.try_set(None);
+                    self.clear_voice_playback_for_call();
                     self.call.sync_active_ui(&self.ui);
                     self.spawn_glare_accept(vgen, staged);
                 }
@@ -4504,10 +4799,11 @@ impl<V: VaultStore> Engine<V> {
                     let Some(active) = state.active.as_mut().filter(|a| a.seq == seq) else {
                         return;
                     };
-                    if !active.screen_sharing {
+                    if !active.screen_sharing && !active.screen_audio_sharing {
                         return;
                     }
                     active.screen_sharing = false;
+                    active.screen_audio_sharing = false;
                     (
                         active.peer,
                         active.call_id,
@@ -4517,6 +4813,17 @@ impl<V: VaultStore> Engine<V> {
                 };
                 engine.call.sync_active_ui(&engine.ui);
                 engine.spawn_media_state_signal(info.0, info.1, info.2, info.3, false);
+            })
+        };
+
+        let on_screen_audio_ended = {
+            let weak = self.handle.clone();
+            Rc::new(move || {
+                if let Some(engine) = weak.upgrade()
+                    && engine.is_live(vgen)
+                {
+                    engine.call.apply_screen_audio_ended(seq, &engine.ui);
+                }
             })
         };
 
@@ -4591,6 +4898,7 @@ impl<V: VaultStore> Engine<V> {
             on_control_close,
             on_control_message,
             on_screen_share_ended,
+            on_screen_audio_ended,
             on_local_video_ended,
             on_autoplay_blocked,
             on_speaking_levels,

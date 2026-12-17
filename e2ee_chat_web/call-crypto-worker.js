@@ -7,7 +7,7 @@
 // - Non-extractable WebCrypto `CryptoKey`s; transferred key `Uint8Array` buffers are zeroed
 //   immediately after `crypto.subtle.importKey`.
 // - Unique 96-bit IV per (epoch, stream_tag, counter): `base_iv XOR (stream_tag || epoch || counter)`
-//   where `stream_tag` is 1 for audio and 2 for video, preventing IV reuse across media tracks.
+//   where `stream_tag` is 1 for audio, 2 for video, and 3 for screen, preventing IV reuse across media tracks.
 // - Codec payload header preservation: keeps minimal packetizer headers at byte 0 and
 //   authenticates both the 12-byte trailer and unencrypted prefix bytes in AES-256-GCM AAD.
 // - Per-(epoch, stream_tag) 64-frame sliding replay window committed only after tag verification.
@@ -42,6 +42,7 @@ const MIN_ENCRYPTED_LEN = TRAILER_LEN + GCM_TAG_LEN;
 const MIN_ANNEXB_ENCRYPTED_LEN = GCM_TAG_LEN + ANNEXB_META_LEN + ANNEXB_FOOTER_LEN;
 const STREAM_AUDIO = 1;
 const STREAM_VIDEO = 2;
+const STREAM_SCREEN = 3;
 const MAX_RECV_EPOCHS = 3;
 const MAX_COUNTER = 0xffffffff;
 const MAX_ANNEXB_PREFIX = 2048;
@@ -110,20 +111,26 @@ const stats = {
 const codecHints = new Map();
 
 /**
- * Active inbound video `RTCRtpScriptTransformer` instances for PLI keyframe requests on `setKeys`
- * and initial decrypt drops.
+ * Active inbound video/screen `RTCRtpScriptTransformer` instances for PLI keyframe requests on
+ * `setKeys` and initial decrypt drops.
  * @type {Set<any>}
  */
 const activeVideoReceivers = new Set();
 
-/** Timestamp (ms) of the last `sendKeyFrameRequest()` invocation for drop-triggered throttling. */
-let lastKeyFrameRequestAt = 0;
+/**
+ * Per-receiver timestamp (ms) of the last `sendKeyFrameRequest()` invocation for drop-triggered
+ * throttling, so a recent PLI on camera video never throttles a newly attached screen stream.
+ * @type {WeakMap<any, number>}
+ */
+const lastKeyFrameRequestByReceiver = new WeakMap();
 
 /**
- * Whether inbound video is awaiting a clean decrypted frame (set on key installation / new video
- * receiver attach, cleared once a video frame decrypts cleanly).
+ * Inbound video/screen receiver `RTCRtpScriptTransformer` instances still awaiting their first
+ * cleanly decrypted frame (populated on receiver attach and `setKeys`, cleared per receiver once
+ * a frame on that receiver decrypts cleanly).
+ * @type {Set<any>}
  */
-let awaitingVideoKeyframe = true;
+const receiversAwaitingKeyframe = new Set();
 
 function zeroBytes(bytes) {
   if (bytes instanceof Uint8Array) {
@@ -144,12 +151,23 @@ function toUint8Array(value) {
   return null;
 }
 
+function isVideoKind(mediaKind) {
+  return mediaKind === 'video' || mediaKind === 'screen';
+}
+
+function isVideoTag(tag) {
+  return tag === STREAM_VIDEO || tag === STREAM_SCREEN;
+}
+
 function streamTagForKind(mediaKind) {
   if (mediaKind === 'audio') {
     return STREAM_AUDIO;
   }
   if (mediaKind === 'video') {
     return STREAM_VIDEO;
+  }
+  if (mediaKind === 'screen') {
+    return STREAM_SCREEN;
   }
   return 0;
 }
@@ -531,7 +549,7 @@ function computeAnnexBPrefixLen(bytes) {
  */
 function computePrefixInfo(bytes, frameType, mediaKind, codecMime) {
   const n = bytes.byteLength;
-  if (n === 0 || mediaKind === 'audio') {
+  if (n === 0 || !isVideoKind(mediaKind)) {
     return { prefixLen: 0, isAnnexB: false };
   }
 
@@ -662,7 +680,7 @@ function normalizeHintOperation(op) {
 }
 
 function setCodecHint(mediaKind, mimeType, operation = '') {
-  if (mediaKind !== 'audio' && mediaKind !== 'video') {
+  if (mediaKind !== 'audio' && !isVideoKind(mediaKind)) {
     return;
   }
   const hint = normalizeCodecHint(mimeType);
@@ -691,24 +709,38 @@ function resolveCodecMime(frame, operation, mediaKind, pipeCodecMime = '') {
   if (shared) {
     return shared;
   }
+  if (mediaKind === 'screen') {
+    if (op) {
+      const videoDirected = codecHints.get(`${op}:video`);
+      if (videoDirected) {
+        return videoDirected;
+      }
+    }
+    const videoShared = codecHints.get('video');
+    if (videoShared) {
+      return videoShared;
+    }
+  }
   return normalizeCodecHint(pipeCodecMime);
 }
 
 /**
- * Best-effort PLI keyframe request on active video receiver `RTCRtpScriptTransformer` instances.
- * Forced on `setKeys` / new video receiver attach; throttled to at most once per
- * `KEYFRAME_REQUEST_THROTTLE_MS` on initial inbound video decrypt drops.
+ * Best-effort PLI keyframe request on active video/screen receiver `RTCRtpScriptTransformer`
+ * instances. Forced on `setKeys` / new video/screen receiver attach; throttled per receiver to at
+ * most once per `KEYFRAME_REQUEST_THROTTLE_MS` on initial inbound decrypt drops.
  */
 function requestVideoKeyFrames({ force = false, receiver = null } = {}) {
   const now = Date.now();
-  if (!force && now - lastKeyFrameRequestAt < KEYFRAME_REQUEST_THROTTLE_MS) {
-    return;
-  }
   const targets = receiver ? [receiver] : Array.from(activeVideoReceivers);
-  let sent = false;
   for (const transformer of targets) {
     if (!transformer || typeof transformer.sendKeyFrameRequest !== 'function') {
       continue;
+    }
+    if (!force) {
+      const lastAt = lastKeyFrameRequestByReceiver.get(transformer) ?? 0;
+      if (now - lastAt < KEYFRAME_REQUEST_THROTTLE_MS) {
+        continue;
+      }
     }
     try {
       const maybePromise = transformer.sendKeyFrameRequest();
@@ -717,19 +749,25 @@ function requestVideoKeyFrames({ force = false, receiver = null } = {}) {
           // Best-effort PLI; receiver may not be ready or may not support sendKeyFrameRequest.
         });
       }
-      sent = true;
+      lastKeyFrameRequestByReceiver.set(transformer, now);
     } catch {
       // Best-effort PLI; ignore unsupported or invalid-state errors.
     }
   }
-  if (sent) {
-    lastKeyFrameRequestAt = now;
-  }
 }
 
-function noteVideoDecryptDrop() {
-  if (recvEpochs.size > 0 && awaitingVideoKeyframe) {
-    requestVideoKeyFrames({ force: false });
+function noteVideoDecryptDrop(transformer = null) {
+  if (recvEpochs.size === 0) {
+    return;
+  }
+  if (transformer) {
+    if (receiversAwaitingKeyframe.has(transformer)) {
+      requestVideoKeyFrames({ force: false, receiver: transformer });
+    }
+    return;
+  }
+  for (const rx of receiversAwaitingKeyframe) {
+    requestVideoKeyFrames({ force: false, receiver: rx });
   }
 }
 
@@ -742,7 +780,7 @@ async function encryptFrame(frame, mediaKind, controller, pipeCodecMime = '') {
     return;
   }
 
-  const counter = state.counters[streamTag] ?? 1;
+  const counter = state.counters[streamTag] ?? 0;
   if (counter > MAX_COUNTER) {
     stats.dropped += 1;
     return;
@@ -859,12 +897,12 @@ async function encryptFrame(frame, mediaKind, controller, pipeCodecMime = '') {
   }
 }
 
-async function decryptFrame(frame, mediaKind, controller) {
+async function decryptFrame(frame, mediaKind, controller, transformer = null) {
   const expectedTag = streamTagForKind(mediaKind);
   const drop = () => {
     stats.dropped += 1;
-    if (expectedTag === STREAM_VIDEO) {
-      noteVideoDecryptDrop();
+    if (isVideoTag(expectedTag)) {
+      noteVideoDecryptDrop(transformer);
     }
   };
   if (
@@ -997,8 +1035,8 @@ async function decryptFrame(frame, mediaKind, controller) {
     }
     frame.data = output.buffer;
     stats.decrypted += 1;
-    if (expectedTag === STREAM_VIDEO) {
-      awaitingVideoKeyframe = false;
+    if (isVideoTag(expectedTag) && transformer) {
+      receiversAwaitingKeyframe.delete(transformer);
     }
     controller.enqueue(frame);
   } catch {
@@ -1006,7 +1044,7 @@ async function decryptFrame(frame, mediaKind, controller) {
   }
 }
 
-function createFrameTransform(operation, mediaKind, pipeCodecMime = '') {
+function createFrameTransform(operation, mediaKind, pipeCodecMime = '', transformer = null) {
   if (operation === 'encrypt') {
     return new TransformStream({
       transform(frame, controller) {
@@ -1017,7 +1055,7 @@ function createFrameTransform(operation, mediaKind, pipeCodecMime = '') {
   if (operation === 'decrypt') {
     return new TransformStream({
       transform(frame, controller) {
-        return decryptFrame(frame, mediaKind, controller);
+        return decryptFrame(frame, mediaKind, controller, transformer);
       },
     });
   }
@@ -1040,15 +1078,16 @@ function attachTransformPipe(
   if (!readable || !writable) {
     return;
   }
-  const trackVideoReceiver = operation === 'decrypt' && mediaKind === 'video' && Boolean(transformer);
+  const trackVideoReceiver =
+    operation === 'decrypt' && isVideoKind(mediaKind) && Boolean(transformer);
   if (trackVideoReceiver) {
     activeVideoReceivers.add(transformer);
-    awaitingVideoKeyframe = true;
+    receiversAwaitingKeyframe.add(transformer);
     if (recvEpochs.size > 0) {
       requestVideoKeyFrames({ force: true, receiver: transformer });
     }
   }
-  const transform = createFrameTransform(operation, mediaKind, codecMime);
+  const transform = createFrameTransform(operation, mediaKind, codecMime, transformer);
   readable
     .pipeThrough(transform)
     .pipeTo(writable)
@@ -1058,6 +1097,7 @@ function attachTransformPipe(
     .finally(() => {
       if (trackVideoReceiver) {
         activeVideoReceivers.delete(transformer);
+        receiversAwaitingKeyframe.delete(transformer);
       }
     });
 }
@@ -1180,8 +1220,9 @@ async function handleSetKeys(msg, clearGen) {
       key: sendCryptoKey,
       baseIv: installedSendIv,
       counters: {
-        [STREAM_AUDIO]: 1,
-        [STREAM_VIDEO]: 1,
+        [STREAM_AUDIO]: 0,
+        [STREAM_VIDEO]: 0,
+        [STREAM_SCREEN]: 0,
       },
     };
     const deferSend = Boolean(msg.deferSendActivation);
@@ -1211,7 +1252,9 @@ async function handleSetKeys(msg, clearGen) {
     });
     pruneRecvEpochs();
 
-    awaitingVideoKeyframe = true;
+    for (const rx of activeVideoReceivers) {
+      receiversAwaitingKeyframe.add(rx);
+    }
     requestVideoKeyFrames({ force: true });
 
     self.postMessage({
@@ -1282,8 +1325,11 @@ function enqueueActivateSendEpoch(msg) {
 function handleClearKeys(msg) {
   clearGeneration += 1;
   highestEpoch = -1;
-  awaitingVideoKeyframe = true;
-  lastKeyFrameRequestAt = 0;
+  receiversAwaitingKeyframe.clear();
+  for (const rx of activeVideoReceivers) {
+    receiversAwaitingKeyframe.add(rx);
+    lastKeyFrameRequestByReceiver.delete(rx);
+  }
   codecHints.clear();
   if (stagedSendState) {
     zeroBytes(stagedSendState.baseIv);

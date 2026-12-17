@@ -1034,6 +1034,15 @@ pub struct AppState {
     /// Persisted IP-privacy preference forcing `iceTransportPolicy: "relay"` on calls.
     #[prost(bool, tag = "28")]
     pub relay_only: bool,
+    /// Persisted preferred microphone `deviceId` (empty = browser default).
+    #[prost(string, tag = "29")]
+    pub preferred_audio_in: String,
+    /// Persisted preferred camera `deviceId` (empty = browser default).
+    #[prost(string, tag = "30")]
+    pub preferred_video_in: String,
+    /// Persisted preferred audio output (speaker) `deviceId` (empty = browser default).
+    #[prost(string, tag = "31")]
+    pub preferred_audio_out: String,
 }
 
 // Only the unlock migration reads the previous draft's field 26. AppState cannot serialize it.
@@ -4286,6 +4295,22 @@ mod tests {
         let round_tripped_state =
             AppState::decode(state_with_relay.encode_to_vec().as_slice()).unwrap();
         assert!(round_tripped_state.relay_only);
+        // Legacy AppState without tags 29-31 decodes preferred device fields as empty strings.
+        assert!(decoded_legacy_state.preferred_audio_in.is_empty());
+        assert!(decoded_legacy_state.preferred_video_in.is_empty());
+        assert!(decoded_legacy_state.preferred_audio_out.is_empty());
+
+        // Tags 29-31 (`preferred_audio_in`, `preferred_video_in`, `preferred_audio_out`) round-trip cleanly.
+        let mut state_with_devices = round_tripped_state;
+        state_with_devices.preferred_audio_in = "mic-usb-42".into();
+        state_with_devices.preferred_video_in = "cam-brio-9".into();
+        state_with_devices.preferred_audio_out = "spk-headphones-7".into();
+        let decoded_devices =
+            AppState::decode(state_with_devices.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(decoded_devices.preferred_audio_in, "mic-usb-42");
+        assert_eq!(decoded_devices.preferred_video_in, "cam-brio-9");
+        assert_eq!(decoded_devices.preferred_audio_out, "spk-headphones-7");
+        assert!(decoded_devices.relay_only);
 
         // Legacy HistoryEntry without tag 13 (`call_log`) decodes with `call_log == None`.
         let legacy_entry = HistoryEntry {

@@ -18,8 +18,8 @@ use wasm_bindgen_futures::{JsFuture, spawn_local};
 #[cfg(target_arch = "wasm32")]
 use crate::{
     call::bridge::{
-        js_voice_cancel_active, js_voice_is_recording, js_voice_is_supported, js_voice_start,
-        js_voice_stop, unlock_audio_context,
+        js_voice_cancel_active, js_voice_is_paused, js_voice_is_recording, js_voice_is_supported,
+        js_voice_pause, js_voice_resume, js_voice_start, js_voice_stop, unlock_audio_context,
     },
     content::MAX_VOICE_WAVEFORM_BYTES,
     util::js_error,
@@ -155,6 +155,46 @@ pub fn is_recording() -> bool {
     #[cfg(target_arch = "wasm32")]
     {
         js_voice_is_recording()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        false
+    }
+}
+
+/// Pause the active voice recording (`MediaRecorder.pause()`), freezing elapsed duration and
+/// waveform sampling until [`resume_recording`] or [`stop_and_collect`]. Returns `true` if paused.
+#[allow(dead_code)]
+pub fn pause_recording() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        js_voice_pause()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        false
+    }
+}
+
+/// Resume a paused voice recording (`MediaRecorder.resume()`). Returns `true` if resumed.
+#[allow(dead_code)]
+pub fn resume_recording() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        js_voice_resume()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        false
+    }
+}
+
+/// Whether the currently active voice recording is paused.
+#[allow(dead_code)]
+pub fn is_paused() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        js_voice_is_paused()
     }
     #[cfg(not(target_arch = "wasm32"))]
     {

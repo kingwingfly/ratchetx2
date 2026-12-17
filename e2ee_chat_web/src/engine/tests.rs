@@ -3013,12 +3013,14 @@ mod cert_rotation_recovery_tests {
                 audio_muted: false,
                 video_enabled: false,
                 screen_sharing: false,
+                screen_audio_sharing: false,
                 remote_audio_muted: false,
                 remote_video_enabled: false,
                 remote_screen_sharing: false,
                 local_speaking: false,
                 remote_speaking: false,
                 has_remote_video: false,
+                has_remote_screen: false,
                 relay_used: false,
                 candidate_pair_type: String::new(),
                 rtt_ms: None,
@@ -3027,6 +3029,7 @@ mod cert_rotation_recovery_tests {
                 e2ee_dropped_frames: 0,
                 minimized: false,
                 screen_share_supported: false,
+                pip_supported: false,
                 local_video_mirrored: true,
                 camera_facing: "user".to_string(),
                 audio_playback_blocked: false,
@@ -3035,9 +3038,12 @@ mod cert_rotation_recovery_tests {
                 selected_audio_in: None,
                 selected_video_in: None,
                 selected_audio_out: None,
-                local_video_element_id: None,
-                remote_video_element_id: None,
+                remote_camera_element_id: None,
+                remote_screen_element_id: None,
+                local_camera_element_id: None,
+                local_screen_element_id: None,
                 remote_audio_element_id: None,
+                using_multi_stream_attach: false,
                 error: None,
                 ice_batcher: crate::call::manager::IceBatcher::default(),
                 ice_flush_timer: None,
@@ -3242,12 +3248,14 @@ mod cert_rotation_recovery_tests {
             audio_muted: false,
             video_enabled: video,
             screen_sharing: false,
+            screen_audio_sharing: false,
             remote_audio_muted: false,
             remote_video_enabled: video,
             remote_screen_sharing: false,
             local_speaking: false,
             remote_speaking: false,
             has_remote_video: video,
+            has_remote_screen: false,
             relay_used: false,
             candidate_pair_type: String::new(),
             rtt_ms: None,
@@ -3256,6 +3264,7 @@ mod cert_rotation_recovery_tests {
             e2ee_dropped_frames: 0,
             minimized: false,
             screen_share_supported: false,
+            pip_supported: false,
             local_video_mirrored: true,
             camera_facing: "user".to_string(),
             audio_playback_blocked: false,
@@ -3264,9 +3273,12 @@ mod cert_rotation_recovery_tests {
             selected_audio_in: None,
             selected_video_in: None,
             selected_audio_out: None,
-            local_video_element_id: None,
-            remote_video_element_id: None,
+            remote_camera_element_id: None,
+            remote_screen_element_id: None,
+            local_camera_element_id: None,
+            local_screen_element_id: None,
             remote_audio_element_id: None,
+            using_multi_stream_attach: false,
             error: None,
             ice_batcher: IceBatcher::default(),
             ice_flush_timer: None,
@@ -3853,12 +3865,14 @@ mod cert_rotation_recovery_tests {
                 audio_muted: false,
                 video_enabled: true,
                 screen_sharing: false,
+                screen_audio_sharing: false,
                 remote_audio_muted: false,
                 remote_video_enabled: true,
                 remote_screen_sharing: false,
                 local_speaking: false,
                 remote_speaking: false,
                 has_remote_video: true,
+                has_remote_screen: false,
                 relay_used: false,
                 candidate_pair_type: String::new(),
                 rtt_ms: None,
@@ -3867,6 +3881,7 @@ mod cert_rotation_recovery_tests {
                 e2ee_dropped_frames: 0,
                 minimized: false,
                 screen_share_supported: false,
+                pip_supported: false,
                 local_video_mirrored: true,
                 camera_facing: "user".to_string(),
                 audio_playback_blocked: false,
@@ -3875,9 +3890,12 @@ mod cert_rotation_recovery_tests {
                 selected_audio_in: None,
                 selected_video_in: None,
                 selected_audio_out: None,
-                local_video_element_id: None,
-                remote_video_element_id: None,
+                remote_camera_element_id: None,
+                remote_screen_element_id: None,
+                local_camera_element_id: None,
+                local_screen_element_id: None,
                 remote_audio_element_id: None,
+                using_multi_stream_attach: false,
                 error: None,
                 ice_batcher: IceBatcher::default(),
                 ice_flush_timer: None,
@@ -4356,12 +4374,14 @@ mod cert_rotation_recovery_tests {
                 audio_muted: false,
                 video_enabled: false,
                 screen_sharing: false,
+                screen_audio_sharing: false,
                 remote_audio_muted: false,
                 remote_video_enabled: false,
                 remote_screen_sharing: false,
                 local_speaking: false,
                 remote_speaking: false,
                 has_remote_video: false,
+                has_remote_screen: false,
                 relay_used: false,
                 candidate_pair_type: String::new(),
                 rtt_ms: None,
@@ -4370,6 +4390,7 @@ mod cert_rotation_recovery_tests {
                 e2ee_dropped_frames: 0,
                 minimized: false,
                 screen_share_supported: false,
+                pip_supported: false,
                 local_video_mirrored: true,
                 camera_facing: "user".to_string(),
                 audio_playback_blocked: false,
@@ -4378,9 +4399,12 @@ mod cert_rotation_recovery_tests {
                 selected_audio_in: None,
                 selected_video_in: None,
                 selected_audio_out: None,
-                local_video_element_id: None,
-                remote_video_element_id: None,
+                remote_camera_element_id: None,
+                remote_screen_element_id: None,
+                local_camera_element_id: None,
+                local_screen_element_id: None,
                 remote_audio_element_id: None,
+                using_multi_stream_attach: false,
                 error: None,
                 ice_batcher: IceBatcher::default(),
                 ice_flush_timer: None,
@@ -4971,12 +4995,14 @@ mod cert_rotation_recovery_tests {
                 audio_muted: false,
                 video_enabled: false,
                 screen_sharing: false,
+                screen_audio_sharing: false,
                 remote_audio_muted: false,
                 remote_video_enabled: false,
                 remote_screen_sharing: false,
                 local_speaking: false,
                 remote_speaking: false,
                 has_remote_video: false,
+                has_remote_screen: false,
                 relay_used: false,
                 candidate_pair_type: String::new(),
                 rtt_ms: None,
@@ -4985,6 +5011,7 @@ mod cert_rotation_recovery_tests {
                 e2ee_dropped_frames: 0,
                 minimized: false,
                 screen_share_supported: true,
+                pip_supported: false,
                 local_video_mirrored: true,
                 camera_facing: "user".to_string(),
                 audio_playback_blocked: false,
@@ -4993,9 +5020,12 @@ mod cert_rotation_recovery_tests {
                 selected_audio_in: None,
                 selected_video_in: None,
                 selected_audio_out: None,
-                local_video_element_id: None,
-                remote_video_element_id: None,
+                remote_camera_element_id: None,
+                remote_screen_element_id: None,
+                local_camera_element_id: None,
+                local_screen_element_id: None,
                 remote_audio_element_id: None,
+                using_multi_stream_attach: false,
                 error: None,
                 ice_batcher: IceBatcher::default(),
                 ice_flush_timer: None,
@@ -5364,7 +5394,11 @@ mod cert_rotation_recovery_tests {
             .unwrap()
             .phase = CallPhase::Connected;
         *alice_mock.set_video_enabled_result.borrow_mut() = Ok(true);
-        *alice_mock.start_screen_share_result.borrow_mut() = Ok(true);
+        *alice_mock.start_screen_share_result.borrow_mut() =
+            Ok(crate::call::bridge::ScreenShareStartResult {
+                needs_reneg: true,
+                has_audio: false,
+            });
         assert!(futures::executor::block_on(alice_engine.toggle_call_video()).unwrap());
         assert!(futures::executor::block_on(alice_engine.toggle_screen_share()).unwrap());
         assert_eq!(
@@ -5474,7 +5508,7 @@ mod cert_rotation_recovery_tests {
         let AcceptIncomingOutcome::Staged(staged) =
             bob_engine
                 .call
-                .accept_incoming_atomically(false, true, false, |_| {
+                .accept_incoming_atomically(false, true, false, false, |_| {
                     Timeout::new(CALL_CONNECT_TIMEOUT_MS, || {})
                 })
         else {
@@ -5513,7 +5547,7 @@ mod cert_rotation_recovery_tests {
         let AcceptIncomingOutcome::Staged(staged2) =
             bob_engine
                 .call
-                .accept_incoming_atomically(false, true, false, |_| {
+                .accept_incoming_atomically(false, true, false, false, |_| {
                     Timeout::new(CALL_CONNECT_TIMEOUT_MS, || {})
                 })
         else {
@@ -5591,7 +5625,7 @@ mod cert_rotation_recovery_tests {
         let AcceptIncomingOutcome::Staged(staged4) =
             bob_engine
                 .call
-                .accept_incoming_atomically(false, true, false, |_| {
+                .accept_incoming_atomically(false, true, false, false, |_| {
                     Timeout::new(CALL_CONNECT_TIMEOUT_MS, || {})
                 })
         else {
@@ -6539,6 +6573,230 @@ mod cert_rotation_recovery_tests {
         assert!(
             alice_engine.call.inner.borrow().active.is_none(),
             "failed key install must fail closed"
+        );
+    }
+
+    #[test]
+    fn dual_screen_camera_state_preservation_remote_projection_and_device_persistence() {
+        use crate::call::bridge::{CameraInfo, RemoteMediaState, ScreenShareStartResult};
+        use crate::content::{CALL_ID_LENGTH, CallMediaState, CallPayload, CallRenegotiate};
+        use leptos::prelude::{GetUntracked, Set};
+        use session::protocol::mailbox_v3::PushV3Response;
+
+        let call_id = [0xE4; CALL_ID_LENGTH];
+        let (
+            alice_engine,
+            bob_engine,
+            alice_vault,
+            _,
+            alice_id,
+            bob_id,
+            alice_seq,
+            bob_seq,
+            alice_mock,
+            bob_mock,
+        ) = make_connected_call_pair(call_id);
+        let _mock = mock_fetch(move |_server, path, _body| {
+            match ProcedureV3::from_path(path).expect("known v3 path") {
+                ProcedureV3::PushV3 => Ok((200, PushV3Response { sequence: 1 }.encode_to_vec())),
+                other => panic!("unexpected RPC in wave-1 dual-stream test: {other:?}"),
+            }
+        });
+
+        // 1. Start with camera ON, then enable screen share with tab audio:
+        //    `video_enabled` stays `true`, `screen_sharing` & `screen_audio_sharing` become `true`,
+        //    renegotiation offer carries BOTH `video: true` and `screen_sharing: true`.
+        *alice_mock.set_video_enabled_result.borrow_mut() = Ok(false);
+        assert!(futures::executor::block_on(alice_engine.toggle_call_video()).unwrap());
+        assert!(alice_engine.ui.call.get_untracked().unwrap().video_enabled);
+
+        alice_mock.control_frames_sent.borrow_mut().clear();
+        alice_mock.offers_created.borrow_mut().clear();
+        *alice_mock.start_screen_share_result.borrow_mut() = Ok(ScreenShareStartResult {
+            needs_reneg: true,
+            has_audio: true,
+        });
+        assert!(futures::executor::block_on(alice_engine.toggle_screen_share()).unwrap());
+
+        let alice_ui = alice_engine.ui.call.get_untracked().unwrap();
+        assert!(
+            alice_ui.video_enabled,
+            "starting screen share must preserve video_enabled = true"
+        );
+        assert!(alice_ui.screen_sharing);
+        assert!(alice_ui.screen_audio_sharing);
+        assert_eq!(
+            alice_mock.offers_created.borrow().as_slice(),
+            &[(false, false)]
+        );
+
+        // Deliver Alice's renegotiation offer to Bob -> Bob sees BOTH remote video AND remote screen!
+        let reneg_dc = alice_mock.control_frames_sent.borrow()[0].clone();
+        bob_engine.dispatch_received_control_frame(bob_seq, alice_id, reneg_dc);
+        futures::executor::block_on(bob_engine.drain_incoming_call_signals(bob_engine.vault_gen()));
+        let bob_ui = bob_engine.ui.call.get_untracked().unwrap();
+        assert!(bob_ui.remote_video_enabled);
+        assert!(bob_ui.remote_screen_sharing);
+        assert!(!bob_ui.has_remote_screen);
+
+        // Remote track callback projects `has_remote_video` AND `has_remote_screen` independently.
+        bob_engine.call.apply_remote_track(
+            bob_seq,
+            RemoteMediaState {
+                has_audio: true,
+                has_video: true,
+                has_screen: true,
+            },
+            &bob_engine.ui,
+        );
+        let bob_ui = bob_engine.ui.call.get_untracked().unwrap();
+        assert!(bob_ui.has_remote_video);
+        assert!(bob_ui.has_remote_screen);
+
+        // 2. While screen sharing, camera controls (`toggle_call_video`, `flip_call_camera`,
+        //    `switch_call_video_input`) operate independently without disrupting screen share!
+        *alice_mock.flip_camera_result.borrow_mut() = Ok(CameraInfo {
+            facing_mode: "environment".into(),
+            device_id: Some("cam-rear-2".into()),
+            mirrored: false,
+        });
+        assert!(!futures::executor::block_on(alice_engine.flip_call_camera()).unwrap());
+        let alice_ui = alice_engine.ui.call.get_untracked().unwrap();
+        assert!(alice_ui.screen_sharing);
+        assert!(alice_ui.screen_audio_sharing);
+        assert!(!alice_ui.local_video_mirrored);
+        assert_eq!(alice_ui.camera_facing, "environment");
+
+        // Toggle camera OFF then back ON while screen sharing stays active.
+        assert!(!futures::executor::block_on(alice_engine.toggle_call_video()).unwrap());
+        assert!(alice_engine.ui.call.get_untracked().unwrap().screen_sharing);
+        assert!(!alice_engine.ui.call.get_untracked().unwrap().video_enabled);
+        assert!(futures::executor::block_on(alice_engine.toggle_call_video()).unwrap());
+        assert!(alice_engine.ui.call.get_untracked().unwrap().screen_sharing);
+        assert!(alice_engine.ui.call.get_untracked().unwrap().video_enabled);
+
+        // Screen audio ending independently clears only `screen_audio_sharing`, keeping `screen_sharing`.
+        alice_engine
+            .call
+            .apply_screen_audio_ended(alice_seq, &alice_engine.ui);
+        let alice_ui = alice_engine.ui.call.get_untracked().unwrap();
+        assert!(alice_ui.screen_sharing);
+        assert!(!alice_ui.screen_audio_sharing);
+
+        // 3. Stopping screen share preserves `video_enabled == true` and notifies Bob via
+        //    `CallMediaState { video_enabled: true, screen_sharing: false }`.
+        alice_mock.control_frames_sent.borrow_mut().clear();
+        assert!(!futures::executor::block_on(alice_engine.toggle_screen_share()).unwrap());
+        assert_eq!(alice_mock.stop_screen_share_calls.get(), 1);
+        let alice_ui = alice_engine.ui.call.get_untracked().unwrap();
+        assert!(!alice_ui.screen_sharing);
+        assert!(!alice_ui.screen_audio_sharing);
+        assert!(
+            alice_ui.video_enabled,
+            "stopping screen share must keep camera video_enabled = true"
+        );
+        let stop_dc = alice_mock.control_frames_sent.borrow()[0].clone();
+        // Also deliver Bob's earlier Renegotiate answer first if any, then deliver stop MediaState.
+        let _ = bob_mock.control_frames_sent.borrow().len();
+        bob_engine.dispatch_received_control_frame(bob_seq, alice_id, stop_dc);
+        futures::executor::block_on(bob_engine.drain_incoming_call_signals(bob_engine.vault_gen()));
+        let bob_ui = bob_engine.ui.call.get_untracked().unwrap();
+        assert!(bob_ui.remote_video_enabled);
+        assert!(!bob_ui.remote_screen_sharing);
+
+        // 4. Multi-stream attachment (`attach_call_streams`) forwards all 5 element IDs cleanly.
+        alice_engine
+            .attach_call_streams(
+                Some("remote-cam"),
+                Some("remote-screen"),
+                Some("local-cam"),
+                Some("local-screen"),
+                Some("remote-audio"),
+            )
+            .unwrap();
+        assert_eq!(
+            alice_mock.attached_media_streams.borrow().as_slice(),
+            &[(
+                Some("remote-cam".to_string()),
+                Some("remote-screen".to_string()),
+                Some("local-cam".to_string()),
+                Some("local-screen".to_string()),
+                Some("remote-audio".to_string()),
+            )]
+        );
+
+        // 5. Device switches persist `preferred_{audio_in,video_in,audio_out}` to encrypted Vault
+        //    and `read_preferred_call_devices` reloads them cleanly on subsequent calls.
+        futures::executor::block_on(alice_engine.switch_call_audio_input("mic-shure-1".into()))
+            .unwrap();
+        futures::executor::block_on(alice_engine.switch_call_video_input("cam-sony-2".into()))
+            .unwrap();
+        futures::executor::block_on(alice_engine.switch_call_audio_output("spk-dac-3".into()))
+            .unwrap();
+
+        let persisted_state = alice_vault.state.borrow().clone();
+        assert_eq!(persisted_state.preferred_audio_in, "mic-shure-1");
+        assert_eq!(persisted_state.preferred_video_in, "cam-sony-2");
+        assert_eq!(persisted_state.preferred_audio_out, "spk-dac-3");
+        assert_eq!(
+            Engine::<MemoryVault>::read_preferred_call_devices(&persisted_state),
+            (
+                Some("mic-shure-1".to_string()),
+                Some("cam-sony-2".to_string()),
+                Some("spk-dac-3".to_string()),
+            )
+        );
+        // Empty string preferences map to `None` (browser default).
+        assert_eq!(
+            Engine::<MemoryVault>::read_preferred_call_devices(&AppState::default()),
+            (None, None, None)
+        );
+
+        // Best-effort persistence: even if Vault save fails, switching an active device succeeds
+        // and rolls back the failed in-memory preference!
+        alice_vault.fail_save.set(true);
+        futures::executor::block_on(alice_engine.switch_call_audio_input("mic-transient".into()))
+            .expect("device switch must succeed even if vault persistence fails");
+        assert_eq!(
+            alice_engine
+                .ui
+                .call
+                .get_untracked()
+                .unwrap()
+                .selected_audio_in
+                .as_deref(),
+            Some("mic-transient")
+        );
+        assert_eq!(alice_vault.state.borrow().preferred_audio_in, "mic-shure-1");
+        // Verify in-memory `Inner.state.preferred_audio_in` was also rolled back on save failure.
+        let in_mem_audio_in = futures::executor::block_on(async {
+            let guard = alice_engine.lock_inner().await;
+            guard.as_ref().unwrap().state.preferred_audio_in.clone()
+        });
+        assert_eq!(in_mem_audio_in, "mic-shure-1");
+        alice_vault.fail_save.set(false);
+
+        // 6. `voice_autoplay_next` resets cleanly alongside `active_voice_id` on pagehide/lock.
+        alice_engine.ui.active_voice_id.set(Some("voice-1".into()));
+        alice_engine
+            .ui
+            .voice_autoplay_next
+            .set(Some("voice-2".into()));
+        alice_engine.call.teardown_on_pagehide(&alice_engine.ui);
+        assert!(alice_engine.ui.active_voice_id.get_untracked().is_none());
+        assert!(
+            alice_engine
+                .ui
+                .voice_autoplay_next
+                .get_untracked()
+                .is_none()
+        );
+
+        // Suppress unused import warnings for explicit protocol assertions above.
+        let _ = (
+            bob_id,
+            CallMediaState::default(),
+            CallPayload::Renegotiate(CallRenegotiate::default()),
         );
     }
 }

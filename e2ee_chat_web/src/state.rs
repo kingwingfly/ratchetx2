@@ -374,12 +374,16 @@ pub struct ActiveCallUi {
     pub audio_muted: bool,
     pub video_enabled: bool,
     pub screen_sharing: bool,
+    /// `true` when captured tab/system audio is being mixed alongside local mic during screen share.
+    pub screen_audio_sharing: bool,
     pub remote_audio_muted: bool,
     pub remote_video_enabled: bool,
     pub remote_screen_sharing: bool,
     pub local_speaking: bool,
     pub remote_speaking: bool,
     pub has_remote_video: bool,
+    /// `true` when a live remote screen-share video track (Slot 1) is attached.
+    pub has_remote_screen: bool,
     pub relay_used: bool,
     pub candidate_pair_type: String,
     pub rtt_ms: Option<u32>,
@@ -388,6 +392,9 @@ pub struct ActiveCallUi {
     pub e2ee_dropped_frames: u64,
     pub minimized: bool,
     pub screen_share_supported: bool,
+    /// Whether this browser supports Picture-in-Picture (`document.pictureInPictureEnabled` or
+    /// Safari `webkitSetPresentationMode`).
+    pub pip_supported: bool,
     /// Whether the local camera preview should be horizontally mirrored (`true` for front/`user`,
     /// `false` for rear/`environment`).
     pub local_video_mirrored: bool,
@@ -1051,6 +1058,8 @@ pub struct Ui {
     pub relay_only: RwSignal<bool>,
     /// Single-active-player coordination key for inline voice message bubbles.
     pub active_voice_id: RwSignal<Option<String>>,
+    /// Next inline voice-message key queued for automatic sequential playback.
+    pub voice_autoplay_next: RwSignal<Option<String>>,
 }
 
 /// A video or audio attachment playing as it is fetched, from the URL of its stream, see
@@ -1092,6 +1101,7 @@ impl Ui {
             incoming_call: RwSignal::new(None),
             relay_only: RwSignal::new(false),
             active_voice_id: RwSignal::new(None),
+            voice_autoplay_next: RwSignal::new(None),
         }
     }
 

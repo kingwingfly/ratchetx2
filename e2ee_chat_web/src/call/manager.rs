@@ -380,12 +380,14 @@ pub(crate) struct ActiveCallState {
     pub(crate) audio_muted: bool,
     pub(crate) video_enabled: bool,
     pub(crate) screen_sharing: bool,
+    pub(crate) screen_audio_sharing: bool,
     pub(crate) remote_audio_muted: bool,
     pub(crate) remote_video_enabled: bool,
     pub(crate) remote_screen_sharing: bool,
     pub(crate) local_speaking: bool,
     pub(crate) remote_speaking: bool,
     pub(crate) has_remote_video: bool,
+    pub(crate) has_remote_screen: bool,
     pub(crate) relay_used: bool,
     pub(crate) candidate_pair_type: String,
     pub(crate) rtt_ms: Option<u32>,
@@ -394,6 +396,7 @@ pub(crate) struct ActiveCallState {
     pub(crate) e2ee_dropped_frames: u64,
     pub(crate) minimized: bool,
     pub(crate) screen_share_supported: bool,
+    pub(crate) pip_supported: bool,
     pub(crate) local_video_mirrored: bool,
     pub(crate) camera_facing: String,
     pub(crate) audio_playback_blocked: bool,
@@ -402,9 +405,12 @@ pub(crate) struct ActiveCallState {
     pub(crate) selected_audio_in: Option<String>,
     pub(crate) selected_video_in: Option<String>,
     pub(crate) selected_audio_out: Option<String>,
-    pub(crate) local_video_element_id: Option<String>,
-    pub(crate) remote_video_element_id: Option<String>,
+    pub(crate) remote_camera_element_id: Option<String>,
+    pub(crate) remote_screen_element_id: Option<String>,
+    pub(crate) local_camera_element_id: Option<String>,
+    pub(crate) local_screen_element_id: Option<String>,
     pub(crate) remote_audio_element_id: Option<String>,
+    pub(crate) using_multi_stream_attach: bool,
     pub(crate) error: Option<String>,
     pub(crate) ice_batcher: IceBatcher,
     pub(crate) ice_flush_timer: Option<Timeout>,
@@ -444,12 +450,14 @@ impl ActiveCallState {
             audio_muted: self.audio_muted,
             video_enabled: self.video_enabled,
             screen_sharing: self.screen_sharing,
+            screen_audio_sharing: self.screen_audio_sharing,
             remote_audio_muted: self.remote_audio_muted,
             remote_video_enabled: self.remote_video_enabled,
             remote_screen_sharing: self.remote_screen_sharing,
             local_speaking: self.local_speaking,
             remote_speaking: self.remote_speaking,
             has_remote_video: self.has_remote_video,
+            has_remote_screen: self.has_remote_screen,
             relay_used: self.relay_used,
             candidate_pair_type: self.candidate_pair_type.clone(),
             rtt_ms: self.rtt_ms,
@@ -458,6 +466,7 @@ impl ActiveCallState {
             e2ee_dropped_frames: self.e2ee_dropped_frames,
             minimized: self.minimized,
             screen_share_supported: self.screen_share_supported,
+            pip_supported: self.pip_supported,
             local_video_mirrored: self.local_video_mirrored,
             camera_facing: self.camera_facing.clone(),
             audio_playback_blocked: self.audio_playback_blocked,
@@ -679,6 +688,7 @@ impl CallManager {
         with_video: bool,
         screen_share_supported: bool,
         can_set_audio_output: bool,
+        pip_supported: bool,
         make_connect_timeout: impl FnOnce(u64) -> Timeout,
     ) -> StagedAcceptedCall {
         incoming.ring_timeout = None;
@@ -721,12 +731,14 @@ impl CallManager {
             audio_muted: false,
             video_enabled: with_video,
             screen_sharing: false,
+            screen_audio_sharing: false,
             remote_audio_muted: false,
             remote_video_enabled: offer_video,
             remote_screen_sharing: false,
             local_speaking: false,
             remote_speaking: false,
             has_remote_video: false,
+            has_remote_screen: false,
             relay_used: false,
             candidate_pair_type: String::new(),
             rtt_ms: None,
@@ -735,6 +747,7 @@ impl CallManager {
             e2ee_dropped_frames: 0,
             minimized: false,
             screen_share_supported,
+            pip_supported,
             local_video_mirrored: true,
             camera_facing: "user".to_string(),
             audio_playback_blocked: false,
@@ -743,9 +756,12 @@ impl CallManager {
             selected_audio_in: None,
             selected_video_in: None,
             selected_audio_out: None,
-            local_video_element_id: None,
-            remote_video_element_id: None,
+            remote_camera_element_id: None,
+            remote_screen_element_id: None,
+            local_camera_element_id: None,
+            local_screen_element_id: None,
             remote_audio_element_id: None,
+            using_multi_stream_attach: false,
             error: None,
             ice_batcher: IceBatcher::default(),
             ice_flush_timer: None,
@@ -782,6 +798,7 @@ impl CallManager {
         with_video: bool,
         screen_share_supported: bool,
         can_set_audio_output: bool,
+        pip_supported: bool,
         make_connect_timeout: impl FnOnce(u64) -> Timeout,
     ) -> AcceptIncomingOutcome {
         let mut state = self.inner.borrow_mut();
@@ -797,6 +814,7 @@ impl CallManager {
             with_video,
             screen_share_supported,
             can_set_audio_output,
+            pip_supported,
             make_connect_timeout,
         ))
     }
@@ -952,10 +970,30 @@ impl CallManager {
             if active.seq != seq {
                 return;
             }
-            if active.has_remote_video == media.has_video {
+            if active.has_remote_video == media.has_video
+                && active.has_remote_screen == media.has_screen
+            {
                 return;
             }
             active.has_remote_video = media.has_video;
+            active.has_remote_screen = media.has_screen;
+            Some(active.to_ui())
+        };
+        let _ = ui.call.try_set(snap);
+    }
+
+    /// Clear `screen_audio_sharing` when the browser stops a captured tab/system audio track
+    /// independently of screen video.
+    pub(crate) fn apply_screen_audio_ended(&self, seq: u64, ui: &Ui) {
+        let snap = {
+            let mut state = self.inner.borrow_mut();
+            let Some(active) = state.active.as_mut() else {
+                return;
+            };
+            if active.seq != seq || !active.screen_audio_sharing {
+                return;
+            }
+            active.screen_audio_sharing = false;
             Some(active.to_ui())
         };
         let _ = ui.call.try_set(snap);
@@ -1200,6 +1238,7 @@ impl CallManager {
         let _ = ui.incoming_call.try_set(None);
         let _ = ui.relay_only.try_set(false);
         let _ = ui.active_voice_id.try_set(None);
+        let _ = ui.voice_autoplay_next.try_set(None);
     }
 }
 
@@ -1520,12 +1559,14 @@ mod tests {
             audio_muted: false,
             video_enabled: false,
             screen_sharing: false,
+            screen_audio_sharing: false,
             remote_audio_muted: false,
             remote_video_enabled: false,
             remote_screen_sharing: false,
             local_speaking: false,
             remote_speaking: false,
             has_remote_video: false,
+            has_remote_screen: false,
             relay_used: false,
             candidate_pair_type: String::new(),
             rtt_ms: None,
@@ -1534,6 +1575,7 @@ mod tests {
             e2ee_dropped_frames: 0,
             minimized: false,
             screen_share_supported: false,
+            pip_supported: false,
             local_video_mirrored: true,
             camera_facing: "user".to_string(),
             audio_playback_blocked: false,
@@ -1542,9 +1584,12 @@ mod tests {
             selected_audio_in: None,
             selected_video_in: None,
             selected_audio_out: None,
-            local_video_element_id: None,
-            remote_video_element_id: None,
+            remote_camera_element_id: None,
+            remote_screen_element_id: None,
+            local_camera_element_id: None,
+            local_screen_element_id: None,
             remote_audio_element_id: None,
+            using_multi_stream_attach: false,
             error: None,
             ice_batcher: IceBatcher::default(),
             ice_flush_timer: None,
@@ -1690,7 +1735,7 @@ mod tests {
         }
 
         let AcceptIncomingOutcome::Staged(staged) =
-            mgr.accept_incoming_atomically(true, true, true, |_| {
+            mgr.accept_incoming_atomically(true, true, true, true, |_| {
                 Timeout::new(CALL_CONNECT_TIMEOUT_MS, || {})
             })
         else {
@@ -1858,7 +1903,7 @@ mod tests {
             });
         }
         let AcceptIncomingOutcome::Staged(staged) =
-            mgr.accept_incoming_atomically(true, true, true, |_| {
+            mgr.accept_incoming_atomically(true, true, true, true, |_| {
                 Timeout::new(CALL_CONNECT_TIMEOUT_MS, || {})
             })
         else {
