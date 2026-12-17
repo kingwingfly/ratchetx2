@@ -147,6 +147,7 @@ pub(super) fn VaultDialog() -> impl IntoView {
         <dialog
             class="modal"
             class:wide=move || matches!(ui.dialog.get(), Some(Dialog::Files(_)))
+            class:settings=move || matches!(ui.dialog.get(), Some(Dialog::Settings))
             node_ref=dialog
             on:cancel=on_cancel
             on:close=on_close

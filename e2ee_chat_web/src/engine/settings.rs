@@ -4,13 +4,18 @@ use super::{
     Engine, MANUAL_CERT_ROTATION_COOLDOWN_MS, ONE_TIME_PREKEYS, ProtocolRpcScope, VaultStore,
     origin, same_server,
 };
+use crate::state::Phase;
+use crate::theme::{ThemePreference, apply_preference, write_stored_preference};
 use crate::transport::Fetch;
 use crate::util::{describe, monotonic_now_ms, now};
-use crate::vault::SECURITY_ALERT_NONE;
+use crate::vault::{SECURITY_ALERT_NONE, ThemeState};
 use bytes::Bytes;
+use leptos::prelude::*;
 use pq_identity::AccountId;
 use session::protocol::handshake_v3::{GetManifestV3Request, LocalHandshakeV3};
 use session::{ErrorKind, ReconcileOutcome};
+use std::future::Future;
+use std::rc::Rc;
 
 /// Explicit trigger for [`Engine::rotate_operational_key_for_reason`] so reactive recovery
 /// (`ServerAhead` after `StaleCertSeq` + `RotationRequired`, or `ServerCertExpired` after
@@ -804,5 +809,116 @@ impl<V: VaultStore> Engine<V> {
         .await?;
         self.wake();
         Ok(())
+    }
+
+    /// Synchronously apply `pref` to `ui.theme`, `localStorage`, and the DOM, and stage it as the
+    /// latest desired preference for serialized Vault v4 persistence.
+    fn stage_theme_preference(&self, pref: ThemePreference) -> Result<u64, String> {
+        let vgen = self.vault_gen();
+        if !self.is_live(vgen) || self.ui.phase.get_untracked() != Phase::Unlocked {
+            return Err("locked".into());
+        }
+        let seq = self.theme_save_seq.get().wrapping_add(1).max(1);
+        self.theme_save_seq.set(seq);
+        self.theme_desired.set(Some((vgen, seq, pref)));
+        self.ui.theme.set(pref);
+        write_stored_preference(pref);
+        apply_preference(pref, self.ui.os_dark.get_untracked());
+        Ok(vgen)
+    }
+
+    /// Persist the latest staged appearance preference into Vault v4 `AppState`, coalescing
+    /// concurrent rapid selections so the latest preference always wins and rolling back only if
+    /// persistence fails with no newer selection superseding it.
+    async fn persist_staged_theme(&self, vgen: u64) -> Result<(), String> {
+        let _theme_guard = self.theme_save_lock.lock().await;
+        if !self.is_live(vgen) {
+            return Err("locked".into());
+        }
+        let Some((dvgen, _, _)) = self.theme_desired.get() else {
+            return Ok(());
+        };
+        if dvgen != vgen {
+            return Err("locked".into());
+        }
+
+        let mut guard = self.lock_inner().await;
+        if !self.is_live(vgen) {
+            return Err("locked".into());
+        }
+        let Some((dvgen, target_seq, target_pref)) = self.theme_desired.get() else {
+            return Ok(());
+        };
+        if dvgen != vgen {
+            return Err("locked".into());
+        }
+        let Some(inner) = guard.as_mut() else {
+            self.theme_desired.set(None);
+            return Err("locked".into());
+        };
+
+        let desired_state = ThemeState::from_preference(target_pref);
+        if inner.state.theme.as_ref() == Some(&desired_state) {
+            if self
+                .theme_desired
+                .get()
+                .is_some_and(|(cur_vgen, cur_seq, _)| cur_vgen == vgen && cur_seq == target_seq)
+            {
+                self.theme_desired.set(None);
+            }
+            return Ok(());
+        }
+
+        let prev_theme = inner.state.theme.clone();
+        inner.state.set_theme_preference(target_pref);
+        if let Err(err) = inner.save(&[]).await {
+            inner.state.theme = prev_theme;
+            if !self.is_live(vgen) {
+                return Err("locked".into());
+            }
+            let still_latest = self
+                .theme_desired
+                .get()
+                .is_some_and(|(cur_vgen, cur_seq, _)| cur_vgen == vgen && cur_seq == target_seq);
+            if still_latest {
+                self.theme_desired.set(None);
+                let rollback_pref = inner.state.theme_preference();
+                self.ui.theme.set(rollback_pref);
+                write_stored_preference(rollback_pref);
+                apply_preference(rollback_pref, self.ui.os_dark.get_untracked());
+                return Err(describe(&err));
+            }
+            // A newer theme selection superseded this failed attempt; leave the newer optimistic
+            // state in place so the queued persistence pass commits it.
+            return Ok(());
+        }
+        if !self.is_live(vgen) {
+            return Err("locked".into());
+        }
+        if self
+            .theme_desired
+            .get()
+            .is_some_and(|(cur_vgen, cur_seq, _)| cur_vgen == vgen && cur_seq == target_seq)
+        {
+            self.theme_desired.set(None);
+        }
+        Ok(())
+    }
+
+    /// Update `ui.theme`, `localStorage`, and the DOM synchronously, then return a future that
+    /// persists the latest appearance preference into encrypted Vault v4 `AppState`.
+    pub fn set_theme_preference(
+        self: &Rc<Self>,
+        pref: ThemePreference,
+    ) -> impl Future<Output = Result<(), String>> + 'static
+    where
+        V: 'static,
+    {
+        let staged = self.stage_theme_preference(pref);
+        let engine = Rc::clone(self);
+        async move {
+            let vgen = staged?;
+            engine.persist_staged_theme(vgen).await
+        }
     }
 }

@@ -6,8 +6,8 @@
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
-  "background_color": "#0b0f0e",
-  "theme_color": "#0b0f0e",
+  "background_color": "#eef3f9",
+  "theme_color": "#eef3f9",
   "launch_handler": {
     "client_mode": ["focus-existing", "auto"]
   },

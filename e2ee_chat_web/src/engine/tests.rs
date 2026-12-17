@@ -7742,3 +7742,219 @@ mod cert_rotation_recovery_tests {
         );
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+mod theme_tests {
+    use super::*;
+    use crate::theme::{DarkTheme, LightTheme, ResolvedTheme, ThemeMode, ThemePreference};
+    use crate::vault::ThemeState;
+    use futures::task::noop_waker;
+    use leptos::prelude::GetUntracked;
+    use std::future::Future;
+    use std::pin::pin;
+    use std::rc::Rc;
+    use std::task::{Context, Poll};
+
+    fn make_theme_engine(
+        initial_theme: Option<ThemePreference>,
+    ) -> (Rc<Engine<MemoryVault>>, Rc<MemoryVault>) {
+        let root_sk = fixture_alice_root();
+        let (client, _) = make_v3_client(&root_sk, crate::util::now());
+        let vault = Rc::new(MemoryVault::default());
+        let state = AppState {
+            name: "Alice".into(),
+            server: TEST_SERVER.into(),
+            theme: initial_theme.map(ThemeState::from_preference),
+            ..AppState::default()
+        };
+        vault.state.replace(state.clone());
+        let inner = Inner::new(
+            Rc::clone(&vault),
+            TEST_SERVER.into(),
+            TEST_AUDIENCE.into(),
+            state,
+            client,
+            Vec::new(),
+            DeferredRecord::default(),
+        );
+        let engine = Engine::with_inner(Ui::new(), inner, &root_sk);
+        (engine, vault)
+    }
+
+    #[test]
+    fn set_theme_preference_persists_restores_and_rolls_back_on_error() {
+        // Legacy vault without tag 32 starts at System Auto Liquid Glass Light/Dark.
+        let (engine, vault) = make_theme_engine(None);
+        assert_eq!(engine.ui.theme.get_untracked(), ThemePreference::default());
+
+        let sakura_oled = ThemePreference {
+            mode: ThemeMode::Auto,
+            fixed: ResolvedTheme::SakuraAquaNeko,
+            auto_light: LightTheme::SakuraAquaNeko,
+            auto_dark: DarkTheme::PureOledBlack,
+        };
+        futures::executor::block_on(engine.set_theme_preference(sakura_oled)).unwrap();
+        assert_eq!(engine.ui.theme.get_untracked(), sakura_oled);
+        assert_eq!(vault.state.borrow().theme_preference(), sakura_oled);
+
+        // Restoring an engine from Vault AppState loads the persisted preference into `ui.theme`.
+        let (restored, _) = make_theme_engine(Some(sakura_oled));
+        assert_eq!(restored.ui.theme.get_untracked(), sakura_oled);
+
+        // Vault save failure with no superseding change rolls back `ui.theme` and returns Err.
+        vault.fail_save.set(true);
+        let fixed_terminal = ThemePreference {
+            mode: ThemeMode::Fixed,
+            fixed: ResolvedTheme::TerminalForest,
+            ..sakura_oled
+        };
+        let err = futures::executor::block_on(engine.set_theme_preference(fixed_terminal))
+            .expect_err("failed vault save must surface error");
+        assert!(err.contains("save failed"), "unexpected error: {err}");
+        assert_eq!(engine.ui.theme.get_untracked(), sakura_oled);
+        assert_eq!(vault.state.borrow().theme_preference(), sakura_oled);
+    }
+
+    #[test]
+    fn rapid_theme_updates_coalesce_and_latest_preference_wins() {
+        let (engine, vault) = make_theme_engine(None);
+        let p1 = ThemePreference {
+            mode: ThemeMode::Fixed,
+            fixed: ResolvedTheme::AtomOneLight,
+            ..ThemePreference::default()
+        };
+        let p2 = ThemePreference {
+            mode: ThemeMode::Fixed,
+            fixed: ResolvedTheme::AtomOneDark,
+            ..ThemePreference::default()
+        };
+        let p3 = ThemePreference {
+            mode: ThemeMode::Auto,
+            fixed: ResolvedTheme::SakuraAquaNeko,
+            auto_light: LightTheme::SakuraAquaNeko,
+            auto_dark: DarkTheme::TerminalForest,
+        };
+
+        let (release_tx, release_rx) = futures_channel::oneshot::channel();
+        vault.pause_save.replace(Some(release_rx));
+
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        let mut f1 = pin!(engine.set_theme_preference(p1));
+        assert!(matches!(f1.as_mut().poll(&mut cx), Poll::Pending));
+        // Optimistic UI update happened immediately before Vault save completed.
+        assert_eq!(engine.ui.theme.get_untracked(), p1);
+        assert_eq!(vault.save_count.get(), 0);
+
+        // Two rapid subsequent clicks arrive while f1 is mid-save.
+        let mut f2 = pin!(engine.set_theme_preference(p2));
+        assert!(matches!(f2.as_mut().poll(&mut cx), Poll::Pending));
+        assert_eq!(engine.ui.theme.get_untracked(), p2);
+
+        let mut f3 = pin!(engine.set_theme_preference(p3));
+        assert!(matches!(f3.as_mut().poll(&mut cx), Poll::Pending));
+        assert_eq!(engine.ui.theme.get_untracked(), p3);
+
+        // Unblock f1's Vault save and complete all three futures in order.
+        release_tx.send(()).unwrap();
+        assert_eq!(f1.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
+        assert_eq!(f2.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
+        assert_eq!(f3.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
+
+        // Latest selection (`p3`) won in both UI and Vault, coalescing `p2` + `p3` into one write.
+        assert_eq!(engine.ui.theme.get_untracked(), p3);
+        assert_eq!(vault.state.borrow().theme_preference(), p3);
+        assert_eq!(vault.save_count.get(), 2);
+    }
+
+    #[test]
+    fn superseded_failed_theme_save_does_not_roll_back_newer_selection() {
+        let initial = ThemePreference {
+            mode: ThemeMode::Fixed,
+            fixed: ResolvedTheme::AtomOneDark,
+            ..ThemePreference::default()
+        };
+        let (engine, vault) = make_theme_engine(Some(initial));
+
+        let p1 = ThemePreference {
+            mode: ThemeMode::Fixed,
+            fixed: ResolvedTheme::SakuraAquaNeko,
+            ..initial
+        };
+        let p2 = ThemePreference {
+            mode: ThemeMode::Fixed,
+            fixed: ResolvedTheme::PureOledBlack,
+            ..initial
+        };
+
+        // Pause f1 and make it fail when resumed, while f2 supersedes it with p2.
+        let (release_tx, release_rx) = futures_channel::oneshot::channel();
+        vault.pause_save.replace(Some(release_rx));
+        vault.fail_save.set(true);
+
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        let mut f1 = pin!(engine.set_theme_preference(p1));
+        assert!(matches!(f1.as_mut().poll(&mut cx), Poll::Pending));
+        assert_eq!(engine.ui.theme.get_untracked(), p1);
+
+        let mut f2 = pin!(engine.set_theme_preference(p2));
+        assert!(matches!(f2.as_mut().poll(&mut cx), Poll::Pending));
+        assert_eq!(engine.ui.theme.get_untracked(), p2);
+
+        // f1 fails, sees it was superseded by p2, and leaves `ui.theme` on p2 without rolling back.
+        release_tx.send(()).unwrap();
+        assert_eq!(f1.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
+        assert_eq!(engine.ui.theme.get_untracked(), p2);
+        assert_eq!(vault.state.borrow().theme_preference(), initial);
+
+        // Now allow f2's Vault save to succeed: p2 commits cleanly.
+        vault.fail_save.set(false);
+        assert_eq!(f2.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
+        assert_eq!(engine.ui.theme.get_untracked(), p2);
+        assert_eq!(vault.state.borrow().theme_preference(), p2);
+
+        // If a subsequent un-superseded save fails, UI rolls back to p2 (the last durable state).
+        let p3 = ThemePreference {
+            mode: ThemeMode::Fixed,
+            fixed: ResolvedTheme::TerminalForest,
+            ..p2
+        };
+        vault.fail_save.set(true);
+        assert!(futures::executor::block_on(engine.set_theme_preference(p3)).is_err());
+        assert_eq!(engine.ui.theme.get_untracked(), p2);
+        assert_eq!(vault.state.borrow().theme_preference(), p2);
+    }
+
+    #[test]
+    fn vault_reset_clears_theme_to_default_while_lock_preserves_it() {
+        let custom = ThemePreference {
+            mode: ThemeMode::Fixed,
+            fixed: ResolvedTheme::SakuraAquaNeko,
+            auto_light: LightTheme::AtomOneLight,
+            auto_dark: DarkTheme::PureOledBlack,
+        };
+        let (engine, _vault) = make_theme_engine(Some(custom));
+        assert_eq!(engine.ui.theme.get_untracked(), custom);
+
+        // Vault reset hook resets `ui.theme` back to default.
+        crate::theme::clear_and_reset();
+        assert_eq!(engine.ui.theme.get_untracked(), ThemePreference::default());
+
+        // Re-apply custom theme, then simulate lock/pagehide teardown: theme stays intact for
+        // the lock screen, while further writes while locked are rejected without mutating UI.
+        futures::executor::block_on(engine.set_theme_preference(custom)).unwrap();
+        assert_eq!(engine.ui.theme.get_untracked(), custom);
+        engine.teardown_on_pagehide();
+        assert_eq!(engine.ui.theme.get_untracked(), custom);
+        let rejected = futures::executor::block_on(engine.set_theme_preference(ThemePreference {
+            mode: ThemeMode::Fixed,
+            fixed: ResolvedTheme::TerminalForest,
+            ..custom
+        }));
+        assert!(rejected.is_err());
+        assert_eq!(engine.ui.theme.get_untracked(), custom);
+    }
+}

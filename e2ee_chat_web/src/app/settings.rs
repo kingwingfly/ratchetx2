@@ -2,7 +2,8 @@ use leptos::{ev, prelude::*, task::spawn_local};
 
 use crate::{
     engine::{origin, same_server},
-    state::{Dialog, SignIn},
+    state::{Dialog, SignIn, Ui},
+    theme::{DarkTheme, LightTheme, ResolvedTheme, ThemeMode, ThemePreference},
     util::{day, full_date},
 };
 
@@ -10,6 +11,342 @@ use super::{
     common::{ConfirmGuard, act_while, close_dialog},
     engine, ui,
 };
+
+#[derive(Clone, Copy)]
+enum SingleCardTheme {
+    Light(LightTheme),
+    Dark(DarkTheme),
+}
+
+impl SingleCardTheme {
+    const fn resolved(self) -> ResolvedTheme {
+        match self {
+            Self::Light(light) => light.into_resolved(),
+            Self::Dark(dark) => dark.into_resolved(),
+        }
+    }
+
+    const fn card_id(self) -> &'static str {
+        self.resolved().as_slug()
+    }
+}
+
+fn theme_mini_preview() -> impl IntoView {
+    view! {
+        <span class="tp-topbar">
+            <span class="tp-brand"></span>
+            <span class="tp-dot"></span>
+        </span>
+        <span class="tp-body">
+            <span class="tp-sidebar">
+                <span class="tp-row tp-row-active"></span>
+                <span class="tp-row"></span>
+                <span class="tp-row"></span>
+            </span>
+            <span class="tp-chat">
+                <span class="tp-bubble tp-in"></span>
+                <span class="tp-bubble tp-out"></span>
+                <span class="tp-bubble tp-in tp-short"></span>
+            </span>
+        </span>
+    }
+}
+
+fn apply_theme_change(ui: Ui, next: ThemePreference) {
+    if ui.theme.get_untracked() == next {
+        return;
+    }
+    let engine = engine();
+    let persist = engine.set_theme_preference(next);
+    spawn_local(async move {
+        if let Err(err) = persist.await {
+            engine.ui().notify(format!("Could not save theme: {err}"));
+        }
+    });
+}
+
+#[component]
+fn SingleThemeCard(
+    theme: SingleCardTheme,
+    name: &'static str,
+    desc: &'static str,
+) -> impl IntoView {
+    let ui = ui();
+    let card_id = theme.card_id();
+    let resolved = theme.resolved();
+    let card_testid = format!("theme-card-{card_id}");
+    let select_testid = format!("theme-select-{card_id}");
+
+    let selected_light = move || {
+        let pref = ui.theme.get();
+        matches!(theme, SingleCardTheme::Light(light) if pref.mode == ThemeMode::Auto && pref.auto_light == light)
+    };
+    let selected_dark = move || {
+        let pref = ui.theme.get();
+        matches!(theme, SingleCardTheme::Dark(dark) if pref.mode == ThemeMode::Auto && pref.auto_dark == dark)
+    };
+    let selected_fixed = move || {
+        let pref = ui.theme.get();
+        pref.mode == ThemeMode::Fixed && pref.fixed == resolved
+    };
+    let selected = move || selected_light() || selected_dark() || selected_fixed();
+
+    let on_select = move |_| {
+        let current = ui.theme.get_untracked();
+        let next = match theme {
+            SingleCardTheme::Light(light) => current.select_light_card(light),
+            SingleCardTheme::Dark(dark) => current.select_dark_card(dark),
+        };
+        apply_theme_change(ui, next);
+    };
+
+    view! {
+        <div
+            class="theme-card"
+            class:selected=selected
+            class:selected-light=selected_light
+            class:selected-dark=selected_dark
+            data-theme-card=card_id
+            data-testid=card_testid
+        >
+            <button
+                type="button"
+                class="theme-card-trigger"
+                data-testid=select_testid
+                aria-pressed=move || if selected() { "true" } else { "false" }
+                on:click=on_select
+            >
+                <span class="theme-preview" data-preview=card_id aria-hidden="true">
+                    {theme_mini_preview()}
+                </span>
+                <span class="theme-card-meta">
+                    <span class="theme-card-title-row">
+                        <strong class="theme-card-name">{name}</strong>
+                        <span class="theme-card-badges">
+                            <Show when=selected_light>
+                                <span class="theme-slot-badge light">"Light"</span>
+                            </Show>
+                            <Show when=selected_dark>
+                                <span class="theme-slot-badge dark">"Dark"</span>
+                            </Show>
+                            <Show when=selected_fixed>
+                                <span class="theme-slot-badge active">"Active"</span>
+                            </Show>
+                        </span>
+                    </span>
+                    <small class="theme-card-desc">{desc}</small>
+                </span>
+            </button>
+        </div>
+    }
+}
+
+#[component]
+fn AppearanceSection() -> impl IntoView {
+    let ui = ui();
+
+    let is_auto = move || ui.theme.get().mode == ThemeMode::Auto;
+    let is_fixed = move || ui.theme.get().mode == ThemeMode::Fixed;
+
+    let lg_selected_light = move || {
+        let pref = ui.theme.get();
+        pref.mode == ThemeMode::Auto && pref.auto_light == LightTheme::LiquidGlassLight
+    };
+    let lg_selected_dark = move || {
+        let pref = ui.theme.get();
+        pref.mode == ThemeMode::Auto && pref.auto_dark == DarkTheme::LiquidGlassDark
+    };
+    let lg_selected_fixed = move || {
+        let pref = ui.theme.get();
+        pref.mode == ThemeMode::Fixed && pref.fixed.is_liquid_glass()
+    };
+    let lg_selected = move || lg_selected_light() || lg_selected_dark() || lg_selected_fixed();
+
+    let lg_chip_light_active = move || {
+        let pref = ui.theme.get();
+        match pref.mode {
+            ThemeMode::Auto => pref.auto_light == LightTheme::LiquidGlassLight,
+            ThemeMode::Fixed => pref.fixed == ResolvedTheme::LiquidGlassLight,
+        }
+    };
+    let lg_chip_dark_active = move || {
+        let pref = ui.theme.get();
+        match pref.mode {
+            ThemeMode::Auto => pref.auto_dark == DarkTheme::LiquidGlassDark,
+            ThemeMode::Fixed => pref.fixed == ResolvedTheme::LiquidGlassDark,
+        }
+    };
+
+    view! {
+        <section class="settings-section" data-testid="appearance-section">
+            <div class="settings-section-head">
+                <h3>"Appearance"</h3>
+                <span class="sec-badge neutral" data-testid="theme-active-badge">
+                    {move || ui.theme.get().active_badge_text(ui.os_dark.get())}
+                </span>
+            </div>
+            <div class="settings-card">
+                <div class="theme-mode-bar">
+                    <div class="theme-mode-toggle" role="radiogroup" aria-label="Theme mode">
+                        <button
+                            type="button"
+                            role="radio"
+                            class="theme-mode-btn"
+                            class:active=is_auto
+                            data-testid="theme-mode-auto"
+                            aria-checked=move || if is_auto() { "true" } else { "false" }
+                            on:click=move |_| {
+                                let next = ui.theme.get_untracked().with_auto_mode();
+                                apply_theme_change(ui, next);
+                            }
+                        >
+                            "System Auto"
+                        </button>
+                        <button
+                            type="button"
+                            role="radio"
+                            class="theme-mode-btn"
+                            class:active=is_fixed
+                            data-testid="theme-mode-fixed"
+                            aria-checked=move || if is_fixed() { "true" } else { "false" }
+                            on:click=move |_| {
+                                let next = ui
+                                    .theme
+                                    .get_untracked()
+                                    .with_fixed_mode(ui.os_dark.get_untracked());
+                                apply_theme_change(ui, next);
+                            }
+                        >
+                            "Fixed"
+                        </button>
+                    </div>
+                    <p class="theme-mode-hint" data-testid="theme-mode-hint">
+                        {move || ui.theme.get().mode_hint_text(ui.os_dark.get())}
+                    </p>
+                </div>
+                <div class="theme-grid" data-testid="theme-grid">
+                    <div
+                        class="theme-card"
+                        class:selected=lg_selected
+                        class:selected-light=lg_selected_light
+                        class:selected-dark=lg_selected_dark
+                        data-theme-card="liquid-glass"
+                        data-testid="theme-card-liquid-glass"
+                    >
+                        <button
+                            type="button"
+                            class="theme-card-trigger"
+                            data-testid="theme-select-liquid-glass"
+                            aria-pressed=move || if lg_selected() { "true" } else { "false" }
+                            on:click=move |_| {
+                                let next = ui
+                                    .theme
+                                    .get_untracked()
+                                    .select_liquid_glass_card(ui.os_dark.get_untracked());
+                                apply_theme_change(ui, next);
+                            }
+                        >
+                            <span
+                                class="theme-preview"
+                                data-preview="liquid-glass"
+                                aria-hidden="true"
+                            >
+                                <span class="tp-split">
+                                    <span class="tp-half tp-half-light">
+                                        {theme_mini_preview()}
+                                    </span>
+                                    <span class="tp-half tp-half-dark">
+                                        {theme_mini_preview()}
+                                    </span>
+                                </span>
+                            </span>
+                            <span class="theme-card-meta">
+                                <span class="theme-card-title-row">
+                                    <strong class="theme-card-name">"Liquid Glass"</strong>
+                                    <span class="theme-card-badges">
+                                        <Show when=lg_selected_light>
+                                            <span class="theme-slot-badge light">"Light"</span>
+                                        </Show>
+                                        <Show when=lg_selected_dark>
+                                            <span class="theme-slot-badge dark">"Dark"</span>
+                                        </Show>
+                                        <Show when=lg_selected_fixed>
+                                            <span class="theme-slot-badge active">"Active"</span>
+                                        </Show>
+                                    </span>
+                                </span>
+                                <small class="theme-card-desc">
+                                    "Frosted glass · Light & Dark"
+                                </small>
+                            </span>
+                        </button>
+                        <div
+                            class="theme-variant-chips"
+                            role="group"
+                            aria-label="Liquid Glass appearance"
+                        >
+                            <button
+                                type="button"
+                                class="theme-chip"
+                                class:active=lg_chip_light_active
+                                data-testid="theme-lg-light"
+                                aria-pressed=move || {
+                                    if lg_chip_light_active() { "true" } else { "false" }
+                                }
+                                on:click=move |_| {
+                                    let next = ui.theme.get_untracked().select_liquid_glass_light();
+                                    apply_theme_change(ui, next);
+                                }
+                            >
+                                "Light"
+                            </button>
+                            <button
+                                type="button"
+                                class="theme-chip"
+                                class:active=lg_chip_dark_active
+                                data-testid="theme-lg-dark"
+                                aria-pressed=move || {
+                                    if lg_chip_dark_active() { "true" } else { "false" }
+                                }
+                                on:click=move |_| {
+                                    let next = ui.theme.get_untracked().select_liquid_glass_dark();
+                                    apply_theme_change(ui, next);
+                                }
+                            >
+                                "Dark"
+                            </button>
+                        </div>
+                    </div>
+                    <SingleThemeCard
+                        theme=SingleCardTheme::Light(LightTheme::AtomOneLight)
+                        name="Atom One Light"
+                        desc="Crisp daytime studio"
+                    />
+                    <SingleThemeCard
+                        theme=SingleCardTheme::Dark(DarkTheme::AtomOneDark)
+                        name="Atom One Dark"
+                        desc="Classic slate dark"
+                    />
+                    <SingleThemeCard
+                        theme=SingleCardTheme::Light(LightTheme::SakuraAquaNeko)
+                        name="Sakura Aqua Neko"
+                        desc="Pastel blossom & paw prints"
+                    />
+                    <SingleThemeCard
+                        theme=SingleCardTheme::Dark(DarkTheme::TerminalForest)
+                        name="Terminal Forest"
+                        desc="Classic dark-green terminal"
+                    />
+                    <SingleThemeCard
+                        theme=SingleCardTheme::Dark(DarkTheme::PureOledBlack)
+                        name="Pure OLED Black"
+                        desc="True black · high contrast"
+                    />
+                </div>
+            </div>
+        </section>
+    }
+}
 
 #[component]
 pub(super) fn Settings() -> impl IntoView {
@@ -229,6 +566,7 @@ pub(super) fn Settings() -> impl IntoView {
     view! {
         <form class="settings-form" on:submit=submit>
             <h2>"Settings"</h2>
+            <AppearanceSection />
             <section class="settings-section">
                 <div class="settings-section-head">
                     <h3>"Encryption"</h3>
