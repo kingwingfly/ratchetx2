@@ -1630,13 +1630,25 @@ impl<V: VaultStore> Engine<V> {
     /// Minimize or expand the active call view (allowing chat navigation during a call).
     #[allow(dead_code)] // Consumed by Phase 2b call UI.
     pub fn set_call_minimized(&self, minimized: bool) {
-        {
+        let (changed, bridge) = {
             let mut state = self.call.inner.borrow_mut();
-            if let Some(active) = state.active.as_mut() {
-                active.minimized = minimized;
-            } else {
+            let Some(active) = state.active.as_mut() else {
                 return;
-            }
+            };
+            let changed = active.minimized != minimized;
+            active.minimized = minimized;
+            (changed, active.bridge.clone())
+        };
+        if changed && let Some(bridge) = bridge {
+            // Minimizing unmounts `#call-remote-video`; expanding unmounts `#call-mini-video`.
+            // Exit any browser PiP tied to the unmounting element before Leptos detaches it so
+            // Chromium never leaves a frozen detached PiP window or blocks subsequent Auto-PiP.
+            let unmounting_el = if minimized {
+                "call-remote-video"
+            } else {
+                "call-mini-video"
+            };
+            bridge.exit_pip_if_detached(Some(unmounting_el));
         }
         self.call.sync_active_ui(&self.ui);
         if minimized {
@@ -2277,7 +2289,6 @@ impl<V: VaultStore> Engine<V> {
     /// Toggle browser Picture-in-Picture on `<video id=video_el_id>` during an active call via
     /// the active [`CallBridge`], returning `Ok(true)` when PiP entered and `Ok(false)` when PiP
     /// exited.
-    #[allow(dead_code)] // Consumed by Wave 2 call UI.
     pub async fn toggle_call_browser_pip(&self, video_el_id: &str) -> Result<bool, String> {
         let vgen = self.vault_gen();
         let (seq, bridge) = {

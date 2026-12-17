@@ -2052,16 +2052,9 @@ test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-
 
     await alice.ctx.addInitScript(() => {
       type MediaSessionSpy = {
-        handlers: Record<string, ((details?: unknown) => void) | null>;
-        micActiveHistory: boolean[];
-        camActiveHistory: boolean[];
-        lastMicActive: boolean | null;
-        lastCamActive: boolean | null;
-        pipEnterCount: number;
-        pipExitCount: number;
-        lastPipElementId: string | null;
         trigger: (action: string) => void;
         setVisibility: (state: DocumentVisibilityState) => void;
+        simulateOsPipClose: () => void;
         snapshot: () => {
           metadata: { title: string; artist: string } | null;
           playbackState: string;
@@ -2076,14 +2069,11 @@ test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-
       };
 
       const handlers: Record<string, ((details?: unknown) => void) | null> = {};
-      const micActiveHistory: boolean[] = [];
-      const camActiveHistory: boolean[] = [];
       let lastMicActive: boolean | null = null;
       let lastCamActive: boolean | null = null;
       let fakePipEl: HTMLVideoElement | null = null;
       let pipEnterCount = 0;
       let pipExitCount = 0;
-      let lastPipElementId: string | null = null;
       let visState: DocumentVisibilityState = 'visible';
 
       const ms = navigator.mediaSession as unknown as {
@@ -2116,7 +2106,6 @@ test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-
         ms.setMicrophoneActive = (active: boolean) => {
           const val = Boolean(active);
           lastMicActive = val;
-          micActiveHistory.push(val);
           if (origSetMic) {
             try {
               origSetMic(val);
@@ -2131,7 +2120,6 @@ test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-
         ms.setCameraActive = (active: boolean) => {
           const val = Boolean(active);
           lastCamActive = val;
-          camActiveHistory.push(val);
           if (origSetCam) {
             try {
               origSetCam(val);
@@ -2222,7 +2210,6 @@ test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-
         }
         fakePipEl = this;
         pipEnterCount += 1;
-        lastPipElementId = this.id || null;
         this.dispatchEvent(new Event('enterpictureinpicture'));
         return { width: 320, height: 180 } as unknown as PictureInPictureWindow;
       };
@@ -2237,14 +2224,6 @@ test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-
       };
 
       const spy: MediaSessionSpy = {
-        handlers,
-        micActiveHistory,
-        camActiveHistory,
-        lastMicActive,
-        lastCamActive,
-        pipEnterCount,
-        pipExitCount,
-        lastPipElementId,
         trigger(action: string) {
           const fn = handlers[action];
           if (typeof fn !== 'function') {
@@ -2256,6 +2235,13 @@ test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-
           visState = state;
           document.dispatchEvent(new Event('visibilitychange'));
         },
+        simulateOsPipClose() {
+          const prev = fakePipEl;
+          fakePipEl = null;
+          if (prev) {
+            prev.dispatchEvent(new Event('leavepictureinpicture'));
+          }
+        },
         snapshot() {
           const meta = ms?.metadata
             ? { title: String(ms.metadata.title ?? ''), artist: String(ms.metadata.artist ?? '') }
@@ -2265,6 +2251,8 @@ test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-
             metadata: meta,
             playbackState,
             registeredActions: {
+              play: typeof handlers.play === 'function',
+              pause: typeof handlers.pause === 'function',
               togglemicrophone: typeof handlers.togglemicrophone === 'function',
               togglecamera: typeof handlers.togglecamera === 'function',
               hangup: typeof handlers.hangup === 'function',
@@ -2326,12 +2314,15 @@ test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-
         );
       }
 
-      // 1. Privacy-safe MediaSession metadata, playbackState, and all 4 action handlers.
+      // 1. Privacy-safe MediaSession metadata, playbackState, and all 6 action handlers (including
+      //    `play`/`pause` live-call guards).
       await expect
         .poll(async () => {
           const snap = await readSpy();
           return (
             snap.playbackState === 'playing' &&
+            snap.registeredActions.play &&
+            snap.registeredActions.pause &&
             snap.registeredActions.togglemicrophone &&
             snap.registeredActions.togglecamera &&
             snap.registeredActions.hangup &&
@@ -2351,6 +2342,16 @@ test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-
       expect(activeSnap.playbackState).toBe('playing');
       expect(activeSnap.lastMicActive).toBe(true);
       expect(activeSnap.lastCamActive).toBe(true);
+
+      // Headset/keyboard media Pause must be a no-op so remote call audio is never muted.
+      const remoteAudioStillPlaying = await alice.page.evaluate(() => {
+        (window as unknown as { __e2eMediaSession: { trigger: (a: string) => void } })
+          .__e2eMediaSession.trigger('pause');
+        const audioEl = document.getElementById('call-remote-audio') as HTMLAudioElement | null;
+        return audioEl ? !audioEl.paused : true;
+      });
+      expect(remoteAudioStillPlaying).toBe(true);
+      expect((await readSpy()).playbackState).toBe('playing');
 
       // 2. Triggering `togglemicrophone` toggles `call-mute-btn` and `setMicrophoneActive`.
       const aliceMuteBtn = alice.page.getByTestId('call-mute-btn');
@@ -2396,8 +2397,16 @@ test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-
       await expect(alicePipBtn).toHaveAttribute('title', 'Picture-in-Picture');
 
       await alice.page.evaluate(() => {
-        (window as unknown as { __e2eMediaSession: { trigger: (a: string) => void } })
-          .__e2eMediaSession.trigger('enterpictureinpicture');
+        const ms = (
+          window as unknown as {
+            __e2eMediaSession: {
+              setVisibility: (s: DocumentVisibilityState) => void;
+              trigger: (a: string) => void;
+            };
+          }
+        ).__e2eMediaSession;
+        ms.setVisibility('hidden');
+        ms.trigger('enterpictureinpicture');
       });
       await expect(alicePipBtn).toHaveClass(/\bactive\b/);
       await expect(alicePipBtn).toHaveAttribute('aria-pressed', 'true');
@@ -2420,8 +2429,9 @@ test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-
       await expect(alicePipBtn).toHaveAttribute('title', 'Picture-in-Picture');
       await expect.poll(async () => (await readSpy()).pipActive).toBe(false);
 
-      // 5. Manual PiP toggle via button stays open across `visibilitychange -> visible` and exits
-      //    when clicked again.
+      // 5. Manual PiP toggle stays open across `visibilitychange -> visible`, responds cleanly to
+      //    native OS PiP close (`leavepictureinpicture`), exits cleanly on minimize (M1) so
+      //    expanding never shows stale "Exit Picture-in-Picture", and exits via button click.
       await wakeCallChrome(alice.page);
       await alicePipBtn.click();
       await expect(alicePipBtn).toHaveClass(/\bactive\b/);
@@ -2440,13 +2450,51 @@ test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-
       await expect(alicePipBtn).toHaveAttribute('aria-pressed', 'true');
       expect((await readSpy()).pipActive).toBe(true);
 
+      // Native OS `×` close fires `leavepictureinpicture` without calling `exitPictureInPicture`.
+      await alice.page.evaluate(() => {
+        (window as unknown as { __e2eMediaSession: { simulateOsPipClose: () => void } })
+          .__e2eMediaSession.simulateOsPipClose();
+      });
+      await expect(alicePipBtn).not.toHaveClass(/\bactive\b/);
+      await expect(alicePipBtn).toHaveAttribute('aria-pressed', 'false');
+      await expect(alicePipBtn).toHaveAttribute('aria-label', 'Picture-in-Picture');
+      expect((await readSpy()).pipActive).toBe(false);
+
+      // Re-enter manual PiP, then minimize the call -> PiP MUST exit and clear `pip_active`.
+      await wakeCallChrome(alice.page);
+      await alicePipBtn.click();
+      await expect(alicePipBtn).toHaveClass(/\bactive\b/);
+      await expect(alicePipBtn).toHaveAttribute('aria-pressed', 'true');
+      expect((await readSpy()).pipActive).toBe(true);
+
+      await wakeCallChrome(alice.page);
+      await alice.page.getByTestId('call-minimize-btn').click();
+      await expect(alice.page.getByTestId('call-minimized-bar')).toBeVisible();
+      await expect(alice.page.getByTestId('call-overlay')).toHaveCount(0);
+      await expect.poll(async () => (await readSpy()).pipActive).toBe(false);
+
+      // Expanding back shows `Picture-in-Picture` (not stuck on `Exit Picture-in-Picture`), and
+      // manual toggle enters and exits cleanly on the remounted `#call-remote-video`.
+      await alice.page.getByTestId('call-expand-btn').click();
+      await expect(alice.page.getByTestId('call-overlay')).toBeVisible();
+      await expectVideoFramesAdvancing(alice.page, 'call-remote-video', 'alice remote video after expand');
+      await wakeCallChrome(alice.page);
+      await expect(alicePipBtn).not.toHaveClass(/\bactive\b/);
+      await expect(alicePipBtn).toHaveAttribute('aria-pressed', 'false');
+      await expect(alicePipBtn).toHaveAttribute('aria-label', 'Picture-in-Picture');
+
+      await alicePipBtn.click();
+      await expect(alicePipBtn).toHaveClass(/\bactive\b/);
+      await expect(alicePipBtn).toHaveAttribute('aria-pressed', 'true');
+      expect((await readSpy()).pipActive).toBe(true);
+
       await wakeCallChrome(alice.page);
       await alicePipBtn.click();
       await expect(alicePipBtn).not.toHaveClass(/\bactive\b/);
       await expect(alicePipBtn).toHaveAttribute('aria-pressed', 'false');
       expect((await readSpy()).pipActive).toBe(false);
 
-      // 6. Triggering `hangup` via MediaSession ends the call on both peers and clears all 4
+      // 6. Triggering `hangup` via MediaSession ends the call on both peers and clears all 6
       //    handlers to `null`, `metadata === null`, `playbackState === 'none'`.
       await alice.page.evaluate(() => {
         (window as unknown as { __e2eMediaSession: { trigger: (a: string) => void } })
@@ -2461,6 +2509,8 @@ test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-
           return (
             snap.metadata === null &&
             snap.playbackState === 'none' &&
+            !snap.registeredActions.play &&
+            !snap.registeredActions.pause &&
             !snap.registeredActions.togglemicrophone &&
             !snap.registeredActions.togglecamera &&
             !snap.registeredActions.hangup &&
