@@ -571,17 +571,24 @@ impl CallCompositorState {
     }
 
     /// Whether the user has customized the call layout away from defaults (swapped main focus,
-    /// moved or resized an occupied preview window, or hidden an occupied preview window).
+    /// permuted preview slot sources, moved or resized any preview slot including vacated slots,
+    /// or hidden a preview window). Ignores z-order (`z_rank`).
     pub(super) fn is_customized(&self, avail: AvailableVideoSources) -> bool {
-        if self.main != default_main_source(avail) {
+        let mut def = Self::new();
+        def.reconcile(avail);
+        if self.main != def.main {
             return true;
         }
-        self.previews.iter().enumerate().any(|(slot, p)| {
-            p.source.is_some()
-                && ((p.x, p.y) != default_preview_corner(slot)
-                    || p.w_step != DEFAULT_PIP_W_STEP
-                    || p.hidden)
-        })
+        self.previews
+            .iter()
+            .zip(def.previews.iter())
+            .any(|(cur, exp)| {
+                cur.source != exp.source
+                    || cur.x != exp.x
+                    || cur.y != exp.y
+                    || cur.w_step != exp.w_step
+                    || cur.hidden != exp.hidden
+            })
     }
 
     /// Reset main focus, all preview window positions/sizes/visibility/z-order, and reconcile
@@ -820,15 +827,6 @@ impl PipResizeCorner {
             Self::Ne => "ne",
             Self::Sw => "sw",
             Self::Se => "se",
-        }
-    }
-
-    const fn aria_label(self) -> &'static str {
-        match self {
-            Self::Nw => "Resize preview from top-left corner",
-            Self::Ne => "Resize preview from top-right corner",
-            Self::Sw => "Resize preview from bottom-left corner",
-            Self::Se => "Resize preview from bottom-right corner",
         }
     }
 }
@@ -1797,10 +1795,33 @@ impl PipDragBinding {
         }
     }
 
+    fn recover_stale_drag(self) {
+        let Some(old_pid) = self
+            .state
+            .try_with_value(|state| state.active_pointer_id())
+            .flatten()
+        else {
+            return;
+        };
+        let still_captured = self
+            .tile_ref
+            .try_get_untracked()
+            .flatten()
+            .is_some_and(|tile| tile.has_pointer_capture(old_pid));
+        if !still_captured {
+            let _ = self.state.try_update_value(PipDragState::reset);
+            self.set_dragging(false);
+        }
+    }
+
     fn handle_pointerdown(self, event: ev::PointerEvent, stage_ref: Option<NodeRef<html::Div>>) {
+        if !event.is_primary() || event.button() != 0 {
+            return;
+        }
         let Some(tile) = self.tile_ref.try_get_untracked().flatten() else {
             return;
         };
+        self.recover_stale_drag();
         let (el_left, el_top, bounds) = match stage_ref {
             Some(stage_node) => {
                 let Some(stage) = stage_node.try_get_untracked().flatten() else {
@@ -1811,10 +1832,12 @@ impl PipDragBinding {
             None => viewport_pip_bounds(&tile),
         };
         let pointer_id = event.pointer_id();
-        let _ = self.suppress_click.try_set_value(false);
-        let captured = self
+        let started = self
             .state
             .try_update_value(|state| {
+                if state.active_pointer_id().is_some() {
+                    return false;
+                }
                 state.on_pointerdown(
                     pointer_id,
                     event.is_primary(),
@@ -1828,7 +1851,8 @@ impl PipDragBinding {
                 state.active_pointer_id() == Some(pointer_id)
             })
             .unwrap_or(false);
-        if captured {
+        if started {
+            let _ = self.suppress_click.try_set_value(false);
             self.raise_if_slotted();
             let _ = tile.set_pointer_capture(pointer_id);
         }
@@ -1946,6 +1970,7 @@ struct PipResizeBinding {
     target: PipResizeTarget,
     resizing: RwSignal<bool>,
     state: StoredValue<PipResizeState>,
+    suppress_click: StoredValue<bool>,
     shared_drags: Option<RwSignal<u8>>,
 }
 
@@ -1968,6 +1993,7 @@ impl PipResizeBinding {
             target: PipResizeTarget::Standalone { x, y, w_step },
             resizing: RwSignal::new(false),
             state: StoredValue::new(PipResizeState::Idle),
+            suppress_click: StoredValue::new(false),
             shared_drags,
         }
     }
@@ -1989,6 +2015,7 @@ impl PipResizeBinding {
             target: PipResizeTarget::CompositorSlot { compositor, slot },
             resizing: RwSignal::new(false),
             state: StoredValue::new(PipResizeState::Idle),
+            suppress_click: StoredValue::new(false),
             shared_drags,
         }
     }
@@ -2035,6 +2062,26 @@ impl PipResizeBinding {
             self.release_handle_capture(corner, pid);
         }
         self.set_resizing(false);
+        let _ = self.suppress_click.try_set_value(false);
+    }
+
+    fn recover_stale_resize(self) {
+        let Some((old_corner, old_pid)) = self
+            .state
+            .try_with_value(|state| state.active_corner_and_pointer())
+            .flatten()
+        else {
+            return;
+        };
+        let still_captured = self
+            .handle_ref(old_corner)
+            .try_get_untracked()
+            .flatten()
+            .is_some_and(|handle| handle.has_pointer_capture(old_pid));
+        if !still_captured {
+            let _ = self.state.try_update_value(PipResizeState::reset);
+            self.set_resizing(false);
+        }
     }
 
     fn raise_if_slotted(self) {
@@ -2083,9 +2130,16 @@ impl PipResizeBinding {
         stage_ref: Option<NodeRef<html::Div>>,
     ) {
         event.stop_propagation();
+        if !event.is_primary() || event.button() != 0 {
+            return;
+        }
         let Some(tile) = self.tile_ref.try_get_untracked().flatten() else {
             return;
         };
+        let Some(handle) = self.handle_ref(corner).try_get_untracked().flatten() else {
+            return;
+        };
+        self.recover_stale_resize();
         let (tile_rect, stage_box, is_mini) = match stage_ref {
             Some(stage_node) => {
                 let Some(stage) = stage_node.try_get_untracked().flatten() else {
@@ -2101,7 +2155,7 @@ impl PipResizeBinding {
         };
         let (min_w, max_w) = read_computed_pip_width_range(&tile, is_mini);
         let pointer_id = event.pointer_id();
-        let captured = self
+        let started = self
             .state
             .try_update_value(|state| {
                 state.on_pointerdown(
@@ -2121,12 +2175,15 @@ impl PipResizeBinding {
                 )
             })
             .unwrap_or(false);
-        if captured {
-            event.prevent_default();
-            self.raise_if_slotted();
-            self.set_resizing(true);
-            if let Some(handle) = self.handle_ref(corner).try_get_untracked().flatten() {
-                let _ = handle.set_pointer_capture(pointer_id);
+        if started {
+            if handle.set_pointer_capture(pointer_id).is_ok() {
+                event.prevent_default();
+                let _ = self.suppress_click.try_set_value(false);
+                self.raise_if_slotted();
+                self.set_resizing(true);
+            } else {
+                let _ = self.state.try_update_value(PipResizeState::reset);
+                self.set_resizing(false);
             }
         }
     }
@@ -2153,9 +2210,11 @@ impl PipResizeBinding {
         match action {
             PipResizeAction::Resize { w_step, x, y } => {
                 event.prevent_default();
+                let _ = self.suppress_click.try_set_value(true);
                 self.apply_resize(w_step, x, y);
             }
             PipResizeAction::EndResize => {
+                let _ = self.suppress_click.try_set_value(true);
                 self.set_resizing(false);
                 if let Some(corner) = active_corner {
                     self.release_handle_capture(corner, pointer_id);
@@ -2179,6 +2238,7 @@ impl PipResizeBinding {
             })
             .unwrap_or((PipResizeAction::None, None));
         if action == PipResizeAction::EndResize {
+            let _ = self.suppress_click.try_set_value(true);
             self.set_resizing(false);
             if let Some(corner) = active_corner {
                 self.release_handle_capture(corner, pointer_id);
@@ -2200,11 +2260,23 @@ impl PipResizeBinding {
             })
             .unwrap_or((PipResizeAction::None, None));
         if action == PipResizeAction::EndResize {
+            let _ = self.suppress_click.try_set_value(true);
             self.set_resizing(false);
             if let Some(corner) = active_corner {
                 self.release_handle_capture(corner, pointer_id);
             }
         }
+    }
+
+    /// Consume click suppression after a completed resize (`true` = was a resize, skip click action).
+    fn consume_suppressed_click(&self) -> bool {
+        let was_resize = self.suppress_click.try_get_value().unwrap_or(false);
+        let _ = self.suppress_click.try_set_value(false);
+        was_resize
+    }
+
+    fn clear_suppressed_click(self) {
+        let _ = self.suppress_click.try_set_value(false);
     }
 }
 
@@ -2226,8 +2298,7 @@ fn render_resize_handles(
                     class=format!("call-pip-resize call-pip-resize-{suffix}")
                     node_ref=resize.handle_ref(corner)
                     data-testid=testid
-                    role="presentation"
-                    aria-label=corner.aria_label()
+                    aria-hidden="true"
                     title="Drag corner to resize"
                     on:pointerdown=move |ev: ev::PointerEvent| {
                         resize.handle_pointerdown(corner, ev, stage_ref);
@@ -2244,7 +2315,10 @@ fn render_resize_handles(
                     on:lostpointercapture=move |ev: ev::PointerEvent| {
                         resize.handle_pointercancel(ev);
                     }
-                    on:click=move |ev: ev::MouseEvent| ev.stop_propagation()
+                    on:click=move |ev: ev::MouseEvent| {
+                        ev.stop_propagation();
+                        let _ = resize.consume_suppressed_click();
+                    }
                 ></span>
             }
         })
@@ -2809,13 +2883,21 @@ fn MinimizedCallBarBody() -> impl IntoView {
             hidden=move || !show_mini_video()
             data-testid="call-mini-pip"
             title="Click to expand · Drag to move · Drag corners to resize"
-            on:pointerdown=move |ev: ev::PointerEvent| mini_pip.handle_pointerdown(ev, None)
+            on:pointerdown=move |ev: ev::PointerEvent| {
+                if ev.is_primary() && ev.button() == 0 {
+                    mini_pip_resize.recover_stale_resize();
+                    mini_pip_resize.clear_suppressed_click();
+                }
+                mini_pip.handle_pointerdown(ev, None);
+            }
             on:pointermove=move |ev: ev::PointerEvent| mini_pip.handle_pointermove(ev)
             on:pointerup=move |ev: ev::PointerEvent| mini_pip.handle_pointerup(ev)
             on:pointercancel=move |ev: ev::PointerEvent| mini_pip.handle_pointercancel(ev)
             on:lostpointercapture=move |ev: ev::PointerEvent| mini_pip.handle_pointercancel(ev)
             on:click=move |_| {
-                if !mini_pip.consume_suppressed_click() {
+                let drag_suppressed = mini_pip.consume_suppressed_click();
+                let resize_suppressed = mini_pip_resize.consume_suppressed_click();
+                if !drag_suppressed && !resize_suppressed {
                     engine().set_call_minimized(false);
                 }
             }
@@ -2942,6 +3024,10 @@ where
             hidden=move || compositor.with(|c| !c.previews[slot].is_visible())
             title="Click to swap to main stage · Drag to move · Drag corners to resize"
             on:pointerdown=move |ev: ev::PointerEvent| {
+                if ev.is_primary() && ev.button() == 0 {
+                    resize.recover_stale_resize();
+                    resize.clear_suppressed_click();
+                }
                 drag.handle_pointerdown(ev, Some(stage_ref));
             }
             on:pointermove=move |ev: ev::PointerEvent| {
@@ -2958,7 +3044,9 @@ where
             }
             on:click=move |ev: ev::MouseEvent| {
                 ev.stop_propagation();
-                if !drag.consume_suppressed_click() {
+                let drag_suppressed = drag.consume_suppressed_click();
+                let resize_suppressed = resize.consume_suppressed_click();
+                if !drag_suppressed && !resize_suppressed {
                     do_swap();
                 }
             }

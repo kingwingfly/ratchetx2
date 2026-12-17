@@ -1648,15 +1648,18 @@ fn call_compositor_swap_preserves_window_geometry_and_is_customized_reset_all() 
     state.set_preview_hidden(2, false);
     assert!(!state.is_customized(all_four));
 
-    // Unoccupied preview slot modifications do NOT trigger `is_customized`; LocalCamera-only swap
-    // onto empty Main DOES trigger `is_customized`, and `reset_all` restores default avatar stage.
+    // Moving even an unoccupied/vacated preview slot triggers `is_customized` so "Reset layout"
+    // stays available to restore default corners; `LocalCamera`-only swap onto empty Main also
+    // triggers `is_customized`, and `reset_all` restores the default avatar stage and corners.
     let local_only = AvailableVideoSources {
         local_camera: true,
         ..Default::default()
     };
     let mut solo = CallCompositorState::default();
     solo.reconcile(local_only);
-    solo.move_preview(2, 10, 10); // slot 2 is unoccupied
+    solo.move_preview(2, 10, 10); // slot 2 is unoccupied but retains custom geometry
+    assert!(solo.is_customized(local_only));
+    solo.reset_all(local_only);
     assert!(!solo.is_customized(local_only));
     solo.resize_preview(0, 16, 12, 34);
     solo.swap_with_main(0);
@@ -1685,6 +1688,65 @@ fn call_compositor_swap_preserves_window_geometry_and_is_customized_reset_all() 
         ),
         (50, 50, DEFAULT_PIP_W_STEP)
     );
+}
+
+#[test]
+fn call_compositor_is_customized_detects_multi_hop_permutation_and_vacated_slots() {
+    let all_four = AvailableVideoSources {
+        remote_screen: true,
+        remote_camera: true,
+        local_camera: true,
+        local_screen: true,
+    };
+    let mut state = CallCompositorState::default();
+    state.reconcile(all_four);
+    assert!(!state.is_customized(all_four));
+
+    // Z-order raise alone does NOT count as layout customization.
+    state.raise_preview(0);
+    assert!(!state.is_customized(all_four));
+
+    // Multi-hop permutation: `swap p0 -> swap p1 -> swap p0` returns `RemoteScreen` to Main
+    // while leaving `RemoteCamera` in slot 0 and `LocalCamera` in slot 1 (all coordinates and
+    // widths still at defaults). `is_customized` MUST stay true so "Reset layout" restores slots.
+    state.swap_with_main(0);
+    state.swap_with_main(1);
+    state.swap_with_main(0);
+    state.reconcile(all_four);
+    assert_eq!(state.main, Some(CallVideoSource::RemoteScreen));
+    assert_eq!(
+        state.previews[0].source,
+        Some(CallVideoSource::RemoteCamera)
+    );
+    assert_eq!(state.previews[1].source, Some(CallVideoSource::LocalCamera));
+    assert_eq!(state.previews[2].source, Some(CallVideoSource::LocalScreen));
+    assert!(state.is_customized(all_four));
+
+    state.reset_all(all_four);
+    assert!(!state.is_customized(all_four));
+    assert_eq!(state.previews[0].source, Some(CallVideoSource::LocalCamera));
+    assert_eq!(
+        state.previews[1].source,
+        Some(CallVideoSource::RemoteCamera)
+    );
+    assert_eq!(state.previews[2].source, Some(CallVideoSource::LocalScreen));
+
+    // Moving an occupied slot whose stream then stops (vacating the slot while retaining its
+    // saved custom coordinates) still reports `is_customized == true` until `reset_all`.
+    state.move_preview(2, 15, 25);
+    assert!(state.is_customized(all_four));
+    let without_local_screen = AvailableVideoSources {
+        local_screen: false,
+        ..all_four
+    };
+    state.reconcile(without_local_screen);
+    assert_eq!(state.previews[2].source, None);
+    assert_eq!((state.previews[2].x, state.previews[2].y), (15, 25));
+    assert!(state.is_customized(without_local_screen));
+
+    state.reset_all(without_local_screen);
+    assert!(!state.is_customized(without_local_screen));
+    assert_eq!((state.previews[2].x, state.previews[2].y), (0, 50));
 }
 
 #[test]

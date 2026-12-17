@@ -697,7 +697,7 @@ pre.code.diff-virtual { --diff-line-height: 22px; position: relative; padding: 2
 @property --pip-pad-b { syntax: "<length>"; inherits: false; initial-value: 0px; }
 @property --pip-w-min { syntax: "<length>"; inherits: true; initial-value: 120px; }
 @property --pip-w-max { syntax: "<length>"; inherits: true; initial-value: 460px; }
-.call-mini-pip { position: fixed; --pip-x: 1; --pip-y: 1; --pip-w-min: 112px; --pip-w-max: min(360px, 60vw); --pip-w-t: .291667; --pip-pad-l: calc(16px + env(safe-area-inset-left, 0px)); --pip-pad-r: calc(16px + env(safe-area-inset-right, 0px)); --pip-pad-t: calc(64px + env(safe-area-inset-top, 0px)); --pip-pad-b: calc(78px + env(safe-area-inset-bottom, 0px)); left: calc(var(--pip-pad-l) + var(--pip-x) * (100% - var(--pip-pad-l) - var(--pip-pad-r))); top: calc(var(--pip-pad-t) + var(--pip-y) * (100% - var(--pip-pad-t) - var(--pip-pad-b))); transform: translate(calc(var(--pip-x) * -100%), calc(var(--pip-y) * -100%)); z-index: 75; width: calc(var(--pip-w-min) + var(--pip-w-t) * (var(--pip-w-max) - var(--pip-w-min))); aspect-ratio: 16 / 9; border: 1px solid var(--accent-line); border-radius: 12px; overflow: hidden; background: var(--sunken); box-shadow: 0 12px 36px #000a; }
+.call-mini-pip { position: fixed; --pip-x: 1; --pip-y: 1; --pip-w-min: 112px; --pip-w-max: max(112px, min(360px, 60vw)); --pip-w-t: .291667; --pip-pad-l: calc(16px + env(safe-area-inset-left, 0px)); --pip-pad-r: calc(16px + env(safe-area-inset-right, 0px)); --pip-pad-t: calc(64px + env(safe-area-inset-top, 0px)); --pip-pad-b: calc(78px + env(safe-area-inset-bottom, 0px)); left: calc(var(--pip-pad-l) + var(--pip-x) * (100% - var(--pip-pad-l) - var(--pip-pad-r))); top: calc(var(--pip-pad-t) + var(--pip-y) * (100% - var(--pip-pad-t) - var(--pip-pad-b))); transform: translate(calc(var(--pip-x) * -100%), calc(var(--pip-y) * -100%)); z-index: 75; width: calc(var(--pip-w-min) + var(--pip-w-t) * (var(--pip-w-max) - var(--pip-w-min))); aspect-ratio: 16 / 9; border: 1px solid var(--accent-line); border-radius: 12px; overflow: hidden; background: var(--sunken); box-shadow: 0 12px 36px #000a; }
 .call-mini-pip.dragging, .call-mini-pip.resizing { z-index: 78; }
 .call-mini-video { display: block; width: 100%; height: 100%; object-fit: cover; pointer-events: none; }
 .call-mini-video.screen-share { object-fit: contain; }
@@ -797,7 +797,7 @@ pre.code.diff-virtual { --diff-line-height: 22px; position: relative; padding: 2
 .call-reset-focus-btn:active { background: var(--raised-strong); border-color: var(--accent); }
 .call-reset-focus-btn .glyph { flex: none; width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
 
-.call-stage-pip { position: absolute; --pip-x: 1; --pip-y: 1; --pip-w-min: 120px; --pip-w-max: min(460px, 55vw); --pip-w-t: .291667; --pip-pad-l: calc(16px + env(safe-area-inset-left, 0px)); --pip-pad-r: calc(16px + env(safe-area-inset-right, 0px)); --pip-pad-t: 16px; --pip-pad-b: 16px; left: calc(var(--pip-pad-l) + var(--pip-x) * (100% - var(--pip-pad-l) - var(--pip-pad-r))); top: calc(var(--pip-pad-t) + var(--pip-y) * (100% - var(--pip-pad-t) - var(--pip-pad-b))); transform: translate(calc(var(--pip-x) * -100%), calc(var(--pip-y) * -100%)); z-index: 82; width: calc(var(--pip-w-min) + var(--pip-w-t) * (var(--pip-w-max) - var(--pip-w-min))); aspect-ratio: 16 / 9; border: 2px solid var(--line-strong); border-radius: 12px; overflow: hidden; background: var(--sunken); box-shadow: 0 12px 36px #000a; transition: border-color .18s ease, box-shadow .18s ease; }
+.call-stage-pip { position: absolute; --pip-x: 1; --pip-y: 1; --pip-w-min: 120px; --pip-w-max: max(120px, min(460px, 55vw)); --pip-w-t: .291667; --pip-pad-l: calc(16px + env(safe-area-inset-left, 0px)); --pip-pad-r: calc(16px + env(safe-area-inset-right, 0px)); --pip-pad-t: 16px; --pip-pad-b: 16px; left: calc(var(--pip-pad-l) + var(--pip-x) * (100% - var(--pip-pad-l) - var(--pip-pad-r))); top: calc(var(--pip-pad-t) + var(--pip-y) * (100% - var(--pip-pad-t) - var(--pip-pad-b))); transform: translate(calc(var(--pip-x) * -100%), calc(var(--pip-y) * -100%)); z-index: 82; width: calc(var(--pip-w-min) + var(--pip-w-t) * (var(--pip-w-max) - var(--pip-w-min))); aspect-ratio: 16 / 9; border: 2px solid var(--line-strong); border-radius: 12px; overflow: hidden; background: var(--sunken); box-shadow: 0 12px 36px #000a; transition: border-color .18s ease, box-shadow .18s ease; }
 .call-stage-pip[data-pip-z="1"] { z-index: 82; }
 .call-stage-pip[data-pip-z="2"] { z-index: 83; }
 .call-stage-pip[data-pip-z="3"] { z-index: 84; }
@@ -1038,13 +1038,13 @@ pre.code.diff-virtual { --diff-line-height: 22px; position: relative; padding: 2
   .incoming-call-popover { top: calc(10px + env(safe-area-inset-top)); right: calc(12px + env(safe-area-inset-right)); left: calc(12px + env(safe-area-inset-left)); width: auto; }
   .call-mini-bar { padding: 8px calc(12px + env(safe-area-inset-right)) 8px calc(12px + env(safe-area-inset-left)); gap: 6px 10px; }
   .call-mini-sas { display: none; }
-  .call-mini-pip { --pip-pad-l: calc(12px + env(safe-area-inset-left, 0px)); --pip-pad-r: calc(12px + env(safe-area-inset-right, 0px)); --pip-pad-t: calc(58px + env(safe-area-inset-top, 0px)); --pip-pad-b: calc(88px + env(safe-area-inset-bottom, 0px)); --pip-w-min: 92px; --pip-w-max: min(220px, 58vw); }
+  .call-mini-pip { --pip-pad-l: calc(12px + env(safe-area-inset-left, 0px)); --pip-pad-r: calc(12px + env(safe-area-inset-right, 0px)); --pip-pad-t: calc(58px + env(safe-area-inset-top, 0px)); --pip-pad-b: calc(88px + env(safe-area-inset-bottom, 0px)); --pip-w-min: 92px; --pip-w-max: max(92px, min(220px, 58vw)); }
   .call-topbar { padding: calc(8px + env(safe-area-inset-top)) calc(10px + env(safe-area-inset-right)) 8px calc(10px + env(safe-area-inset-left)); flex-wrap: wrap; gap: 8px; }
   .call-topbar-peer { flex: 1 1 0; min-width: 0; }
   .call-topbar-actions .btn.icon { width: 40px; height: 40px; }
   .call-sas-btn { order: 3; width: 100%; min-height: 40px; justify-content: center; }
   .call-stage { padding: 10px calc(10px + env(safe-area-inset-right)) 10px calc(10px + env(safe-area-inset-left)); }
-  .call-stage-pip { --pip-pad-l: calc(10px + env(safe-area-inset-left, 0px)); --pip-pad-r: calc(10px + env(safe-area-inset-right, 0px)); --pip-pad-t: 10px; --pip-pad-b: 10px; --pip-w-min: 76px; --pip-w-max: min(204px, 55vw); }
+  .call-stage-pip { --pip-pad-l: calc(10px + env(safe-area-inset-left, 0px)); --pip-pad-r: calc(10px + env(safe-area-inset-right, 0px)); --pip-pad-t: 10px; --pip-pad-b: 10px; --pip-w-min: 76px; --pip-w-max: max(76px, min(204px, 55vw)); }
   .call-stage-pip.is-local-camera { aspect-ratio: 3 / 4; }
   .call-stage-pip .call-pip-controls { top: 4px; right: 8px; gap: 3px; }
   .call-stage-pip .call-pip-btn { width: 24px; height: 24px; font-size: 10px; }
@@ -1082,7 +1082,7 @@ pre.code.diff-virtual { --diff-line-height: 22px; position: relative; padding: 2
   .call-avatar-ring { padding: 5px; }
   .avatar.call-avatar-lg { width: 64px; height: 64px; font-size: 22px; }
   .call-avatar-name { font-size: 16px; }
-  .call-stage-pip { --pip-pad-l: calc(12px + env(safe-area-inset-left, 0px)); --pip-pad-r: calc(12px + env(safe-area-inset-right, 0px)); --pip-pad-t: 8px; --pip-pad-b: 10px; --pip-w-min: 88px; --pip-w-max: min(260px, 42vw); }
+  .call-stage-pip { --pip-pad-l: calc(12px + env(safe-area-inset-left, 0px)); --pip-pad-r: calc(12px + env(safe-area-inset-right, 0px)); --pip-pad-t: 8px; --pip-pad-b: 10px; --pip-w-min: 88px; --pip-w-max: max(88px, min(260px, 42vw)); }
   .call-stage-pip.is-local-camera { aspect-ratio: 16 / 9; }
   .call-hidden-pips-bar { bottom: 10px; }
   .call-remote-muted-badge { left: calc(12px + env(safe-area-inset-left)); bottom: 10px; }
