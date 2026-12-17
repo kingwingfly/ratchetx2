@@ -202,6 +202,13 @@ pub struct Engine<V = Vault> {
     /// and strictly above `Engine::inner`, and disjoint from `publish_lock`, `inbox_lock`, and
     /// `mailbox_lock`.
     grant_sync_lock: Mutex<()>,
+    /// Serializes appearance theme Vault saves outside `self.inner` so rapid Settings clicks
+    /// coalesce onto the latest selection without racing or losing updates.
+    theme_save_lock: Mutex<()>,
+    /// Monotonic counter bumped on each staged theme preference update.
+    theme_save_seq: Cell<u64>,
+    /// Latest staged `(vault_gen, seq, pref)` awaiting Vault persistence.
+    theme_desired: Cell<Option<(u64, u64, crate::theme::ThemePreference)>>,
     /// Whether `take_initial_messages_with_replayed` has cleanly drained the relay inbox (`has_more
     /// == false` with zero unacked deferred items and empty `pending_inbox_acks`) since the latest
     /// unlock or inbox list start. Conservative `false` until proven clean so manual/mandatory
@@ -530,6 +537,7 @@ impl<V: VaultStore> Engine<V> {
         engine.refresh_me(&inner);
         engine.refresh_contacts(&inner);
         engine.ui.relay_only.set(inner.state.relay_only);
+        engine.ui.theme.set(inner.state.theme_preference());
         engine.ui.phase.set(Phase::Unlocked);
         *engine.inner.try_lock().expect("fresh engine mutex") = Some(inner);
         engine
@@ -550,6 +558,9 @@ impl<V: VaultStore> Engine<V> {
             cert_rotating: Cell::new(false),
             last_manual_cert_rotation_ms: Cell::new(0),
             grant_sync_lock: Mutex::new(()),
+            theme_save_lock: Mutex::new(()),
+            theme_save_seq: Cell::new(0),
+            theme_desired: Cell::new(None),
             inbox_drained_clean: Cell::new(false),
             vault_generation: Rc::new(Cell::new(0)),
             shutting_down: Rc::new(Cell::new(false)),
@@ -584,6 +595,12 @@ impl<V: VaultStore> Engine<V> {
                 engine.warn_clock_skew(offset_ms);
             }
         });
+        let weak = engine.handle.clone();
+        crate::theme::on_reset(move || {
+            if let Some(engine) = weak.upgrade() {
+                engine.reset_theme_ui();
+            }
+        });
         engine
     }
 
@@ -608,7 +625,21 @@ impl<V: VaultStore> Engine<V> {
         self.vault_generation.set(next);
         self.root.reset(next);
         self.inbox_drained_clean.set(false);
+        self.theme_desired.set(None);
         next
+    }
+
+    /// Reset reactive theme UI state and DOM to default (called when the vault is destroyed/reset).
+    pub(crate) fn reset_theme_ui(&self) {
+        let default = crate::theme::ThemePreference::default();
+        self.theme_desired.set(None);
+        let _ = self.ui.theme.try_set(default);
+        let os_dark = self
+            .ui
+            .os_dark
+            .try_get_untracked()
+            .unwrap_or_else(crate::theme::os_prefers_dark);
+        crate::theme::apply_preference(default, os_dark);
     }
 
     pub(super) fn vault_gen(&self) -> u64 {
@@ -1583,6 +1614,7 @@ impl Engine<Vault> {
         self.refresh_me(&inner);
         self.refresh_contacts(&inner);
         self.ui.relay_only.set(inner.state.relay_only);
+        let theme = inner.state.theme_preference();
         if !self.is_live(vgen) {
             return false;
         }
@@ -1643,6 +1675,9 @@ impl Engine<Vault> {
             self.abort_cancelled_unlock(vgen).await;
             return false;
         }
+        self.ui.theme.set(theme);
+        crate::theme::write_stored_preference(theme);
+        crate::theme::apply_preference(theme, self.ui.os_dark.get_untracked());
         self.ui.phase.set(Phase::Unlocked);
         self.ui.log("vault unlocked");
         self.restore_uploads_from_vault().await;

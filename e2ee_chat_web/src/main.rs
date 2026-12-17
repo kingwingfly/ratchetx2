@@ -14,6 +14,7 @@ mod qr;
 mod search;
 mod signer;
 mod state;
+mod theme;
 mod transport;
 mod util;
 mod vault;

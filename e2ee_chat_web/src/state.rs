@@ -11,6 +11,7 @@ use crate::{
     call::bridge::MediaDeviceInfo,
     content::AttachmentPointer,
     preview::Sort,
+    theme::{ThemePreference, os_prefers_dark, read_stored_preference},
     util::{now, short},
 };
 
@@ -1058,6 +1059,10 @@ pub struct Ui {
     pub incoming_call: RwSignal<Option<IncomingCallUi>>,
     /// Persisted IP-privacy preference forcing `iceTransportPolicy: "relay"` on all calls.
     pub relay_only: RwSignal<bool>,
+    /// Active appearance theme preference (`System Auto` vs `Fixed` and selected slots).
+    pub theme: RwSignal<ThemePreference>,
+    /// Live operating-system `prefers-color-scheme: dark` preference.
+    pub os_dark: RwSignal<bool>,
     /// Single-active-player coordination key for inline voice message bubbles.
     pub active_voice_id: RwSignal<Option<String>>,
     /// Next inline voice-message key queued for automatic sequential playback.
@@ -1102,6 +1107,8 @@ impl Ui {
             call: RwSignal::new(None),
             incoming_call: RwSignal::new(None),
             relay_only: RwSignal::new(false),
+            theme: RwSignal::new(read_stored_preference()),
+            os_dark: RwSignal::new(os_prefers_dark()),
             active_voice_id: RwSignal::new(None),
             voice_autoplay_next: RwSignal::new(None),
         }

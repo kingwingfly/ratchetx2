@@ -1466,7 +1466,7 @@ pub(super) fn is_call_mute_button_testid(testid: Option<&str>) -> bool {
 /// Space is exempted on focused `<button>` targets EXCEPT strictly for the Mute button
 /// (`data-testid="call-mute-btn"`) while muted (or actively holding push-to-talk), so clicking or
 /// focusing Mute and holding Space triggers push-to-talk instead of activating Mute on `keyup`,
-/// while Space on all other call buttons (Hang Up, Hide Preview, Swap, Camera, Screen Share,
+/// while Space on all other call buttons (Hang Up, Hide Preview, Camera, Screen Share,
 /// Minimize, etc.) preserves standard accessible button activation.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn should_ignore_call_shortcut(
@@ -3047,6 +3047,16 @@ where
             .with(|c| c.as_ref().map(|c| c.peer_label.clone()).unwrap_or_default())
     };
 
+    let source_label = move || {
+        compositor.with(|c| {
+            c.previews[slot]
+                .source
+                .map(|src| src.display_label(&peer_label(), screen_audio_sharing()))
+                .unwrap_or_default()
+        })
+    };
+
+    let swap_hit_ref = NodeRef::<html::Div>::new();
     let do_swap = move || {
         let cur_avail = avail.get_untracked();
         compositor.update(|state| {
@@ -3076,6 +3086,15 @@ where
             class:dragging=move || drag.dragging.get()
             class:resizing=move || resize.resizing.get()
             node_ref=drag.tile_ref
+            role="group"
+            aria-label=move || {
+                let label = source_label();
+                if label.is_empty() {
+                    "Preview video".to_string()
+                } else {
+                    format!("{label} preview")
+                }
+            }
             data-testid=format!("call-preview-{slot}")
             data-preview-slot=slot.to_string()
             data-video-source=move || {
@@ -3091,7 +3110,6 @@ where
             data-pip-w=move || compositor.with(|c| c.previews[slot].w_step.to_string())
             data-pip-z=move || compositor.with(|c| c.previews[slot].z_rank.to_string())
             hidden=move || compositor.with(|c| !c.previews[slot].is_visible())
-            title="Click to swap to main stage · Drag to move · Drag corners to resize"
             on:pointerdown=move |ev: ev::PointerEvent| {
                 if ev.is_primary() && ev.button() == 0 {
                     resize.recover_stale_resize();
@@ -3113,6 +3131,11 @@ where
             }
             on:click=move |ev: ev::MouseEvent| {
                 ev.stop_propagation();
+                if ev.detail() > 0
+                    && let Some(hit) = swap_hit_ref.try_get_untracked().flatten()
+                {
+                    let _ = hit.blur();
+                }
                 let drag_suppressed = drag.consume_suppressed_click();
                 let resize_suppressed = resize.consume_suppressed_click();
                 if !drag_suppressed && !resize_suppressed {
@@ -3143,23 +3166,37 @@ where
                 disablepictureinpicture=""
                 muted
             ></video>
-            {render_resize_handles(resize, Some(stage_ref), Some(slot))}
-            <div class="call-pip-controls">
-                <button
-                    type="button"
-                    class="call-pip-btn call-pip-swap-btn"
-                    data-testid=format!("call-preview-swap-btn-{slot}")
-                    aria-label="Swap with main view"
-                    title="Swap with main view"
-                    on:pointerdown=move |ev: ev::PointerEvent| ev.stop_propagation()
-                    on:click=move |ev: ev::MouseEvent| {
+            <div
+                class="call-pip-swap-hit"
+                node_ref=swap_hit_ref
+                data-testid=format!("call-preview-swap-hit-{slot}")
+                role="button"
+                tabindex="0"
+                aria-label=move || {
+                    let label = source_label();
+                    if label.is_empty() {
+                        "Swap preview with main view".to_string()
+                    } else {
+                        format!("Swap {label} with main view")
+                    }
+                }
+                aria-keyshortcuts="Enter"
+                title="Click to swap to main stage · Drag to move · Drag corners to resize"
+                on:keydown=move |ev: ev::KeyboardEvent| {
+                    if ev.key() == "Enter"
+                        && !ev.repeat()
+                        && !ev.ctrl_key()
+                        && !ev.meta_key()
+                        && !ev.alt_key()
+                    {
+                        ev.prevent_default();
                         ev.stop_propagation();
-                        blur_clicked_button(&ev);
                         do_swap();
                     }
-                >
-                    {icon(Icon::Swap)}
-                </button>
+                }
+            ></div>
+            {render_resize_handles(resize, Some(stage_ref), Some(slot))}
+            <div class="call-pip-controls">
                 <button
                     type="button"
                     class="call-pip-btn call-pip-hide-btn"
@@ -3187,16 +3224,7 @@ where
                 }>
                     {icon(Icon::MicOff)}
                 </Show>
-                <span>
-                    {move || {
-                        compositor.with(|c| {
-                            c.previews[slot]
-                                .source
-                                .map(|src| src.display_label(&peer_label(), screen_audio_sharing()))
-                                .unwrap_or_default()
-                        })
-                    }}
-                </span>
+                <span>{source_label}</span>
             </div>
         </div>
     }

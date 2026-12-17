@@ -68,6 +68,24 @@ pub(super) fn is_shutting_down() -> bool {
 #[component]
 pub fn App() -> impl IntoView {
     let ui = Ui::new();
+    // Track OS `prefers-color-scheme: dark` changes and keep `html[data-theme]` and
+    // `<meta name="theme-color">` synced across every phase (locked, create, unlocked).
+    #[cfg(target_arch = "wasm32")]
+    if let Some(mql) = window()
+        .match_media("(prefers-color-scheme: dark)")
+        .ok()
+        .flatten()
+    {
+        ui.os_dark.set(mql.matches());
+        let mql_for_cb = mql.clone();
+        crate::util::EventListener::new(&mql, "change", move |_| {
+            let _ = ui.os_dark.try_set(mql_for_cb.matches());
+        })
+        .forget();
+    }
+    Effect::new(move || {
+        crate::theme::apply_preference(ui.theme.get(), ui.os_dark.get());
+    });
     // The app mounts once.
     let _ = ENGINE.with(|cell| cell.set(Engine::new(ui)));
     spawn_local(async move { engine().start().await });

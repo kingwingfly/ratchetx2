@@ -25,6 +25,7 @@ test.describe('Chrome PWA installability, core app-shell cache, badging, and lau
     browserName,
     page,
   }) => {
+    await page.emulateMedia({ colorScheme: 'light' });
     await page.goto('/');
 
     // Wait for `media-worker.js` to register and control the page.
@@ -88,7 +89,7 @@ test.describe('Chrome PWA installability, core app-shell cache, badging, and lau
     });
 
     expect(meta.manifestHref).toBe('/manifest.webmanifest');
-    expect(meta.themeColor).toBe('#0b0f0e');
+    expect(meta.themeColor).toBe('#eef3f9');
     expect(meta.appleIconHref).toMatch(/^\/assets\/apple-touch-icon-[0-9a-f]{8,}\.png$/);
     expect(meta.appleStatus).toBe(200);
     expect(meta.appleContentType).toContain('image/png');
@@ -104,8 +105,8 @@ test.describe('Chrome PWA installability, core app-shell cache, badging, and lau
     expect(meta.manifestJson.start_url).toBe('/');
     expect(meta.manifestJson.scope).toBe('/');
     expect(meta.manifestJson.display).toBe('standalone');
-    expect(meta.manifestJson.background_color).toBe('#0b0f0e');
-    expect(meta.manifestJson.theme_color).toBe('#0b0f0e');
+    expect(meta.manifestJson.background_color).toBe('#eef3f9');
+    expect(meta.manifestJson.theme_color).toBe('#eef3f9');
     expect(meta.manifestJson.launch_handler).toEqual({
       client_mode: ['focus-existing', 'auto'],
     });

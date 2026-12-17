@@ -39,6 +39,7 @@ use super::{
     files::file_status_suffix,
     media::duration,
     pdf::{MAX_PDF_PAGES, cap_pdf_pages, pdf_aspect_ratio},
+    settings::should_notify_theme_save_error,
     sidebar::{ChatItemMeta, ChatItemSubtitle, KindBadge, chat_item_meta, last_message_badge},
     viewer::{
         EnhancePlan, MAX_ENHANCE_BLOCKS, plan_enhance_block, preview_fragment_candidates,
@@ -2723,7 +2724,7 @@ fn call_shortcuts_auto_hide_fit_and_unread_badge_helpers() {
     ));
     // Space on focused `<button>` triggers PTT ONLY when focused on `call-mute-btn` while muted
     // (or PTT active), preventing sticky unmute on keyup; when unmuted or focused on any other
-    // call button (`call-hangup-btn`, `call-preview-hide-btn-0`, `call-preview-swap-btn-0`, etc.),
+    // call button (`call-hangup-btn`, `call-preview-hide-btn-0`, `call-reset-layout-btn`, etc.),
     // normal accessible button activation is preserved.
     assert!(is_call_mute_button_testid(Some("call-mute-btn")));
     assert!(!should_ignore_call_shortcut(
@@ -2751,7 +2752,7 @@ fn call_shortcuts_auto_hide_fit_and_unread_badge_helpers() {
     for unrelated_btn in [
         Some("call-hangup-btn"),
         Some("call-preview-hide-btn-0"),
-        Some("call-preview-swap-btn-0"),
+        Some("call-reset-layout-btn"),
         Some("call-camera-btn"),
         Some("call-screen-share-btn"),
         Some("call-minimize-btn"),
@@ -3071,7 +3072,20 @@ fn browser_pip_button_labels_and_preview_disable_pip_invariants() {
 
     let call_src = include_str!("call.rs");
     // Only the 3 preview `<video>` tiles carry `disablepictureinpicture=""` (so Firefox's hover
-    // toggle never obscures Swap/Hide buttons); `#call-remote-video` and `#call-mini-video` do not.
+    // toggle never obscures the Hide preview button); `#call-remote-video` and `#call-mini-video`
+    // do not. Also guard that the redundant Swap overlay button stays removed from previews.
+    assert!(
+        !call_src.contains("call-preview-swap-btn-"),
+        "PreviewWindowTile must not render redundant swap overlay button"
+    );
+    assert!(
+        !call_src.contains("call-pip-swap-btn"),
+        "PreviewWindowTile must not render redundant swap overlay button class"
+    );
+    assert!(
+        call_src.contains("call-preview-hide-btn-"),
+        "PreviewWindowTile must retain the Hide preview button"
+    );
     assert_eq!(
         call_src.matches("disablepictureinpicture=\"\"").count(),
         1,
@@ -3099,5 +3113,132 @@ fn browser_pip_button_labels_and_preview_disable_pip_invariants() {
         !call_src[main_video_start..main_video_start + main_video_end]
             .contains("disablepictureinpicture"),
         "#call-remote-video must remain eligible for Picture-in-Picture"
+    );
+
+    // PreviewWindowTile keeps outer `role="group"` non-focusable and renders a sibling full-tile
+    // accessible `<div class="call-pip-swap-hit" role="button" tabindex="0">` strictly between
+    // `<video>` and the resize handles / `.call-pip-controls` so Space still routes to Push-to-Talk
+    // while screen readers and keyboard Tab + Enter announce and activate preview swapping cleanly.
+    let tile_start = call_src
+        .find("fn PreviewWindowTile<F>")
+        .expect("PreviewWindowTile definition");
+    let tile_end = call_src[tile_start..]
+        .find("fn ActiveCallOverlay()")
+        .expect("ActiveCallOverlay after PreviewWindowTile");
+    let tile_src = &call_src[tile_start..tile_start + tile_end];
+    let video_close = tile_src
+        .find("</video>")
+        .expect("preview video closing tag");
+    let outer_open = tile_src
+        .find("class=\"call-stage-pip call-preview-window call-pip-draggable\"")
+        .expect("PreviewWindowTile outer div");
+    let outer_header = &tile_src[outer_open..video_close];
+    assert!(
+        outer_header.contains("role=\"group\""),
+        "PreviewWindowTile outer container must keep role=\"group\""
+    );
+    assert!(
+        !outer_header.contains("tabindex=\"0\""),
+        "PreviewWindowTile outer group must not carry tabindex=\"0\""
+    );
+    assert!(
+        !outer_header.contains("on:keydown="),
+        "PreviewWindowTile outer group must not handle on:keydown directly"
+    );
+    let swap_hit_pos = tile_src
+        .find("class=\"call-pip-swap-hit\"")
+        .expect("sibling call-pip-swap-hit overlay");
+    let resize_pos = tile_src
+        .find("render_resize_handles(")
+        .expect("preview resize handles");
+    let controls_pos = tile_src
+        .find("class=\"call-pip-controls\"")
+        .expect("preview controls container");
+    assert!(
+        video_close < swap_hit_pos && swap_hit_pos < resize_pos && resize_pos < controls_pos,
+        "call-pip-swap-hit must mount immediately after </video> and before resize handles and controls"
+    );
+    let swap_hit_src = &tile_src[swap_hit_pos..resize_pos];
+    assert!(swap_hit_src.contains("data-testid=format!(\"call-preview-swap-hit-{slot}\")"));
+    assert!(swap_hit_src.contains("role=\"button\""));
+    assert!(swap_hit_src.contains("tabindex=\"0\""));
+    assert!(swap_hit_src.contains("aria-keyshortcuts=\"Enter\""));
+    assert!(
+        swap_hit_src.contains(
+            "title=\"Click to swap to main stage · Drag to move · Drag corners to resize\""
+        )
+    );
+    assert!(swap_hit_src.contains("ev.key() == \"Enter\""));
+}
+
+#[test]
+fn settings_theme_toast_suppression_aria_and_submit_invariants() {
+    // Error toasts fire only for genuine storage failures while unlocked and live.
+    assert!(should_notify_theme_save_error(
+        "storage quota exceeded",
+        false,
+        false
+    ));
+    assert!(!should_notify_theme_save_error("locked", false, false));
+    assert!(!should_notify_theme_save_error(
+        "storage failed",
+        true,
+        false
+    ));
+    assert!(!should_notify_theme_save_error(
+        "storage failed",
+        false,
+        true
+    ));
+    assert!(!should_notify_theme_save_error("locked", true, true));
+
+    let settings_src = include_str!("settings.rs");
+    // `aria-controls="theme-picker-panel"` always targets a mounted DOM container toggled via `hidden`.
+    let panel_pos = settings_src
+        .find("id=\"theme-picker-panel\"")
+        .expect("theme-picker-panel container");
+    let inner_show_pos = settings_src[panel_pos..]
+        .find("<Show when=move || picker_open.get()>")
+        .expect("inner <Show> inside theme-picker-panel");
+    assert!(
+        settings_src[panel_pos..panel_pos + inner_show_pos]
+            .contains("hidden=move || !picker_open.get()"),
+        "theme-picker-panel must stay mounted and toggle via hidden attribute"
+    );
+    assert!(
+        !settings_src.contains("role=\"radiogroup\"")
+            && !settings_src.contains("role=\"radio\"")
+            && !settings_src.contains("aria-checked="),
+        "theme mode toggle must use role=\"group\" + aria-pressed instead of radiogroup/radio"
+    );
+    assert!(
+        settings_src
+            .contains("<div class=\"theme-mode-toggle\" role=\"group\" aria-label=\"Theme mode\">"),
+        "theme mode toggle must declare role=\"group\""
+    );
+    assert_eq!(
+        settings_src.matches("aria-label=\"Close\"").count(),
+        1,
+        "Settings must render strictly one accessible Close button"
+    );
+    assert_eq!(
+        settings_src.matches("class=\"switch-row\"").count(),
+        1,
+        "Settings must render strictly one label.switch-row"
+    );
+    assert!(
+        !settings_src.contains("style=") && !settings_src.contains("style:"),
+        "Settings must emit zero inline styles"
+    );
+    let submit_start = settings_src
+        .find("let submit = move |event: ev::SubmitEvent|")
+        .expect("Settings submit handler");
+    let submit_end = settings_src[submit_start..]
+        .find("};")
+        .expect("end of submit handler");
+    assert!(
+        settings_src[submit_start..submit_start + submit_end]
+            .contains("!actions_disabled.get_untracked()"),
+        "Settings submit handler must guard close_dialog() with !actions_disabled.get_untracked()"
     );
 }

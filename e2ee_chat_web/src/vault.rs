@@ -1043,6 +1043,49 @@ pub struct AppState {
     /// Persisted preferred audio output (speaker) `deviceId` (empty = browser default).
     #[prost(string, tag = "31")]
     pub preferred_audio_out: String,
+    /// Persisted multi-theme appearance preference (`System Auto` vs `Fixed` and theme slots).
+    #[prost(message, optional, tag = "32")]
+    pub theme: Option<ThemeState>,
+}
+
+/// Persisted multi-theme appearance preference stored inside encrypted Vault v4 [`AppState`].
+#[derive(Clone, PartialEq, Eq, Hash, prost::Message)]
+pub struct ThemeState {
+    /// Theme mode slug (`"auto"` or `"fixed"`).
+    #[prost(string, tag = "1")]
+    pub mode: String,
+    /// Fixed resolved theme slug (one of the 7 resolved theme slugs).
+    #[prost(string, tag = "2")]
+    pub fixed: String,
+    /// Preferred light theme slug in `System Auto` mode.
+    #[prost(string, tag = "3")]
+    pub auto_light: String,
+    /// Preferred dark theme slug in `System Auto` mode.
+    #[prost(string, tag = "4")]
+    pub auto_dark: String,
+}
+
+impl ThemeState {
+    pub fn from_preference(pref: crate::theme::ThemePreference) -> Self {
+        Self {
+            mode: pref.mode.as_slug().to_string(),
+            fixed: pref.fixed.as_slug().to_string(),
+            auto_light: pref.auto_light.as_slug().to_string(),
+            auto_dark: pref.auto_dark.as_slug().to_string(),
+        }
+    }
+
+    pub fn to_preference(&self) -> crate::theme::ThemePreference {
+        let defaults = crate::theme::ThemePreference::default();
+        crate::theme::ThemePreference {
+            mode: crate::theme::ThemeMode::from_slug(&self.mode).unwrap_or(defaults.mode),
+            fixed: crate::theme::ResolvedTheme::from_slug(&self.fixed).unwrap_or(defaults.fixed),
+            auto_light: crate::theme::LightTheme::from_slug(&self.auto_light)
+                .unwrap_or(defaults.auto_light),
+            auto_dark: crate::theme::DarkTheme::from_slug(&self.auto_dark)
+                .unwrap_or(defaults.auto_dark),
+        }
+    }
 }
 
 // Only the unlock migration reads the previous draft's field 26. AppState cannot serialize it.
@@ -1119,6 +1162,20 @@ impl Drop for PendingAttachmentDelete {
 impl ZeroizeOnDrop for PendingAttachmentDelete {}
 
 impl AppState {
+    /// Read the persisted appearance theme preference, defaulting to `System Auto`
+    /// (`Liquid Glass Light` / `Liquid Glass Dark`) for legacy vaults without tag 32.
+    pub fn theme_preference(&self) -> crate::theme::ThemePreference {
+        self.theme.as_ref().map_or_else(
+            crate::theme::ThemePreference::default,
+            ThemeState::to_preference,
+        )
+    }
+
+    /// Store `pref` into tag 32 (`theme`).
+    pub fn set_theme_preference(&mut self, pref: crate::theme::ThemePreference) {
+        self.theme = Some(ThemeState::from_preference(pref));
+    }
+
     /// Wipe secret key material and sensitive buffers held in this protobuf copy.
     pub fn zeroize_secrets(&mut self) {
         // `session::proto::ClientState` derives `ZeroizeOnDrop`.
@@ -3705,6 +3762,7 @@ impl Vault {
         result?;
         ensure_vault_lock_owned(lock_generation)?;
         clear_rollback_anchor();
+        crate::theme::clear_and_reset();
         Ok(())
     }
 
@@ -4463,6 +4521,72 @@ mod tests {
             }
             _ => panic!("expected attachment kind"),
         }
+    }
+
+    #[test]
+    fn vault_v4_theme_state_backward_compatible_and_round_trips_all_combinations() {
+        use crate::theme::{DarkTheme, LightTheme, ResolvedTheme, ThemeMode, ThemePreference};
+
+        // Legacy AppState without tag 32 (`theme`) decodes to `theme == None` and resolves to
+        // System Auto Liquid Glass Light / Liquid Glass Dark.
+        let legacy_state = AppState {
+            name: "Alice".into(),
+            server: "https://chat.example".into(),
+            ..AppState::default()
+        };
+        let decoded_legacy = AppState::decode(legacy_state.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(decoded_legacy.theme, None);
+        assert_eq!(
+            decoded_legacy.theme_preference(),
+            ThemePreference::default()
+        );
+        assert_eq!(
+            decoded_legacy.theme_preference().resolve(false),
+            ResolvedTheme::LiquidGlassLight
+        );
+        assert_eq!(
+            decoded_legacy.theme_preference().resolve(true),
+            ResolvedTheme::LiquidGlassDark
+        );
+
+        // Every combination of mode, fixed, auto_light, and auto_dark round-trips cleanly.
+        for mode in [ThemeMode::Auto, ThemeMode::Fixed] {
+            for fixed in ResolvedTheme::ALL {
+                for auto_light in LightTheme::ALL {
+                    for auto_dark in DarkTheme::ALL {
+                        let pref = ThemePreference {
+                            mode,
+                            fixed,
+                            auto_light,
+                            auto_dark,
+                        };
+                        let mut state = AppState {
+                            name: "Alice".into(),
+                            ..AppState::default()
+                        };
+                        state.set_theme_preference(pref);
+                        let decoded = AppState::decode(state.encode_to_vec().as_slice()).unwrap();
+                        assert_eq!(decoded.theme_preference(), pref);
+                    }
+                }
+            }
+        }
+
+        // Corrupt or mismatched polarity fields in ThemeState safely fall back to defaults.
+        let corrupt = AppState {
+            theme: Some(ThemeState {
+                mode: "bogus".into(),
+                fixed: "not-a-theme".into(),
+                auto_light: "atom-one-dark".into(),
+                auto_dark: "sakura-aqua-neko".into(),
+            }),
+            ..AppState::default()
+        };
+        let decoded_corrupt = AppState::decode(corrupt.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(
+            decoded_corrupt.theme_preference(),
+            ThemePreference::default()
+        );
     }
 }
 
