@@ -53,6 +53,16 @@ fn theme_mini_preview() -> impl IntoView {
     }
 }
 
+/// Suppress post-lock / post-teardown `"locked"` errors when an in-flight theme save aborts
+/// cleanly during vault lock or `pagehide` teardown.
+pub(super) fn should_notify_theme_save_error(
+    err: &str,
+    shutting_down: bool,
+    lock_released: bool,
+) -> bool {
+    err != "locked" && !shutting_down && !lock_released
+}
+
 fn apply_theme_change(ui: Ui, next: ThemePreference) {
     if ui.theme.get_untracked() == next {
         return;
@@ -60,7 +70,13 @@ fn apply_theme_change(ui: Ui, next: ThemePreference) {
     let engine = engine();
     let persist = engine.set_theme_preference(next);
     spawn_local(async move {
-        if let Err(err) = persist.await {
+        if let Err(err) = persist.await
+            && should_notify_theme_save_error(
+                &err,
+                engine.is_shutting_down(),
+                crate::glue::lock_released(),
+            )
+        {
             engine.ui().notify(format!("Could not save theme: {err}"));
         }
     });
@@ -214,21 +230,21 @@ fn AppearanceSection() -> impl IntoView {
                         {move || if picker_open.get() { "Hide themes" } else { "Choose theme" }}
                     </span>
                 </button>
-                <Show when=move || picker_open.get()>
-                    <div
-                        id="theme-picker-panel"
-                        class="theme-picker-panel"
-                        data-testid="theme-picker-panel"
-                    >
+                <div
+                    id="theme-picker-panel"
+                    class="theme-picker-panel"
+                    data-testid="theme-picker-panel"
+                    hidden=move || !picker_open.get()
+                >
+                    <Show when=move || picker_open.get()>
                         <div class="theme-mode-bar">
-                            <div class="theme-mode-toggle" role="radiogroup" aria-label="Theme mode">
+                            <div class="theme-mode-toggle" role="group" aria-label="Theme mode">
                                 <button
                                     type="button"
-                                    role="radio"
                                     class="theme-mode-btn"
                                     class:active=is_auto
                                     data-testid="theme-mode-auto"
-                                    aria-checked=move || if is_auto() { "true" } else { "false" }
+                                    aria-pressed=move || if is_auto() { "true" } else { "false" }
                                     on:click=move |_| {
                                         let next = ui.theme.get_untracked().with_auto_mode();
                                         apply_theme_change(ui, next);
@@ -238,11 +254,10 @@ fn AppearanceSection() -> impl IntoView {
                                 </button>
                                 <button
                                     type="button"
-                                    role="radio"
                                     class="theme-mode-btn"
                                     class:active=is_fixed
                                     data-testid="theme-mode-fixed"
-                                    aria-checked=move || if is_fixed() { "true" } else { "false" }
+                                    aria-pressed=move || if is_fixed() { "true" } else { "false" }
                                     on:click=move |_| {
                                         let next = ui
                                             .theme
@@ -385,8 +400,8 @@ fn AppearanceSection() -> impl IntoView {
                                 desc="True black · high contrast"
                             />
                         </div>
-                    </div>
-                </Show>
+                    </Show>
+                </div>
             </div>
         </section>
     }
@@ -534,7 +549,9 @@ pub(super) fn Settings() -> impl IntoView {
 
     let submit = move |event: ev::SubmitEvent| {
         event.prevent_default();
-        close_dialog();
+        if !actions_disabled.get_untracked() {
+            close_dialog();
+        }
     };
 
     let server_row = move || {

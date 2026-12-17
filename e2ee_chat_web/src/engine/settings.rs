@@ -53,6 +53,41 @@ pub(super) enum CertRecoveryNeed {
     RotateThenRetry(CertRotationReason),
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(super) mod test_theme_mirror {
+    use crate::theme::ThemePreference;
+    use std::cell::RefCell;
+
+    thread_local! {
+        static MIRROR: RefCell<Option<ThemePreference>> = const { RefCell::new(None) };
+        static WRITES: RefCell<Vec<ThemePreference>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(in crate::engine) fn reset(initial: Option<ThemePreference>) {
+        MIRROR.with(|cell| *cell.borrow_mut() = initial);
+        WRITES.with(|cell| cell.borrow_mut().clear());
+    }
+
+    pub(in crate::engine) fn record(pref: ThemePreference) {
+        MIRROR.with(|cell| *cell.borrow_mut() = Some(pref));
+        WRITES.with(|cell| cell.borrow_mut().push(pref));
+    }
+
+    pub(in crate::engine) fn current() -> Option<ThemePreference> {
+        MIRROR.with(|cell| *cell.borrow())
+    }
+
+    pub(in crate::engine) fn writes() -> Vec<ThemePreference> {
+        WRITES.with(|cell| cell.borrow().clone())
+    }
+}
+
+fn mirror_theme_preference(pref: ThemePreference) {
+    write_stored_preference(pref);
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    test_theme_mirror::record(pref);
+}
+
 impl<V: VaultStore> super::Inner<V> {
     pub(super) fn has_pending_operation(&self, id: &[u8]) -> bool {
         self.client
@@ -811,8 +846,10 @@ impl<V: VaultStore> Engine<V> {
         Ok(())
     }
 
-    /// Synchronously apply `pref` to `ui.theme`, `localStorage`, and the DOM, and stage it as the
-    /// latest desired preference for serialized Vault v4 persistence.
+    /// Synchronously apply `pref` to `ui.theme` and the DOM, and stage it as the latest desired
+    /// preference for serialized Vault v4 persistence. Writing the `localStorage` boot mirror is
+    /// deferred until Vault v4 persistence commits so locking or `pagehide` mid-save never leaves
+    /// `localStorage` ahead of the encrypted vault.
     fn stage_theme_preference(&self, pref: ThemePreference) -> Result<u64, String> {
         let vgen = self.vault_gen();
         if !self.is_live(vgen) || self.ui.phase.get_untracked() != Phase::Unlocked {
@@ -822,7 +859,6 @@ impl<V: VaultStore> Engine<V> {
         self.theme_save_seq.set(seq);
         self.theme_desired.set(Some((vgen, seq, pref)));
         self.ui.theme.set(pref);
-        write_stored_preference(pref);
         apply_preference(pref, self.ui.os_dark.get_untracked());
         Ok(vgen)
     }
@@ -830,6 +866,10 @@ impl<V: VaultStore> Engine<V> {
     /// Persist the latest staged appearance preference into Vault v4 `AppState`, coalescing
     /// concurrent rapid selections so the latest preference always wins and rolling back only if
     /// persistence fails with no newer selection superseding it.
+    ///
+    /// Updates the `localStorage` boot mirror only after durable Vault v4 persistence commits (or
+    /// when Vault already holds the exact target preference), and restores mirror parity on
+    /// un-superseded rollback.
     async fn persist_staged_theme(&self, vgen: u64) -> Result<(), String> {
         let _theme_guard = self.theme_save_lock.lock().await;
         if !self.is_live(vgen) {
@@ -859,6 +899,7 @@ impl<V: VaultStore> Engine<V> {
 
         let desired_state = ThemeState::from_preference(target_pref);
         if inner.state.theme.as_ref() == Some(&desired_state) {
+            mirror_theme_preference(target_pref);
             if self
                 .theme_desired
                 .get()
@@ -884,7 +925,7 @@ impl<V: VaultStore> Engine<V> {
                 self.theme_desired.set(None);
                 let rollback_pref = inner.state.theme_preference();
                 self.ui.theme.set(rollback_pref);
-                write_stored_preference(rollback_pref);
+                mirror_theme_preference(rollback_pref);
                 apply_preference(rollback_pref, self.ui.os_dark.get_untracked());
                 return Err(describe(&err));
             }
@@ -895,6 +936,7 @@ impl<V: VaultStore> Engine<V> {
         if !self.is_live(vgen) {
             return Err("locked".into());
         }
+        mirror_theme_preference(target_pref);
         if self
             .theme_desired
             .get()
@@ -905,8 +947,9 @@ impl<V: VaultStore> Engine<V> {
         Ok(())
     }
 
-    /// Update `ui.theme`, `localStorage`, and the DOM synchronously, then return a future that
-    /// persists the latest appearance preference into encrypted Vault v4 `AppState`.
+    /// Update `ui.theme` and the DOM synchronously, then return a future that persists the latest
+    /// appearance preference into encrypted Vault v4 `AppState` and updates the `localStorage`
+    /// boot mirror only once durable persistence commits.
     pub fn set_theme_preference(
         self: &Rc<Self>,
         pref: ThemePreference,

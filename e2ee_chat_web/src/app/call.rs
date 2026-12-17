@@ -3056,6 +3056,7 @@ where
         })
     };
 
+    let swap_hit_ref = NodeRef::<html::Div>::new();
     let do_swap = move || {
         let cur_avail = avail.get_untracked();
         compositor.update(|state| {
@@ -3086,13 +3087,12 @@ where
             class:resizing=move || resize.resizing.get()
             node_ref=drag.tile_ref
             role="group"
-            tabindex="0"
             aria-label=move || {
                 let label = source_label();
                 if label.is_empty() {
-                    "Swap preview with main view".to_string()
+                    "Preview video".to_string()
                 } else {
-                    format!("Swap {label} with main view")
+                    format!("{label} preview")
                 }
             }
             data-testid=format!("call-preview-{slot}")
@@ -3110,7 +3110,6 @@ where
             data-pip-w=move || compositor.with(|c| c.previews[slot].w_step.to_string())
             data-pip-z=move || compositor.with(|c| c.previews[slot].z_rank.to_string())
             hidden=move || compositor.with(|c| !c.previews[slot].is_visible())
-            title="Click to swap to main stage · Drag to move · Drag corners to resize"
             on:pointerdown=move |ev: ev::PointerEvent| {
                 if ev.is_primary() && ev.button() == 0 {
                     resize.recover_stale_resize();
@@ -3133,27 +3132,13 @@ where
             on:click=move |ev: ev::MouseEvent| {
                 ev.stop_propagation();
                 if ev.detail() > 0
-                    && let Some(tile) = drag.tile_ref.try_get_untracked().flatten()
+                    && let Some(hit) = swap_hit_ref.try_get_untracked().flatten()
                 {
-                    let _ = tile.blur();
+                    let _ = hit.blur();
                 }
                 let drag_suppressed = drag.consume_suppressed_click();
                 let resize_suppressed = resize.consume_suppressed_click();
                 if !drag_suppressed && !resize_suppressed {
-                    do_swap();
-                }
-            }
-            on:keydown=move |ev: ev::KeyboardEvent| {
-                if ev.key() == "Enter"
-                    && !ev.repeat()
-                    && !ev.ctrl_key()
-                    && !ev.meta_key()
-                    && !ev.alt_key()
-                    && ev.target().is_some()
-                    && ev.target() == ev.current_target()
-                {
-                    ev.prevent_default();
-                    ev.stop_propagation();
                     do_swap();
                 }
             }
@@ -3181,6 +3166,35 @@ where
                 disablepictureinpicture=""
                 muted
             ></video>
+            <div
+                class="call-pip-swap-hit"
+                node_ref=swap_hit_ref
+                data-testid=format!("call-preview-swap-hit-{slot}")
+                role="button"
+                tabindex="0"
+                aria-label=move || {
+                    let label = source_label();
+                    if label.is_empty() {
+                        "Swap preview with main view".to_string()
+                    } else {
+                        format!("Swap {label} with main view")
+                    }
+                }
+                aria-keyshortcuts="Enter"
+                title="Click to swap to main stage · Drag to move · Drag corners to resize"
+                on:keydown=move |ev: ev::KeyboardEvent| {
+                    if ev.key() == "Enter"
+                        && !ev.repeat()
+                        && !ev.ctrl_key()
+                        && !ev.meta_key()
+                        && !ev.alt_key()
+                    {
+                        ev.prevent_default();
+                        ev.stop_propagation();
+                        do_swap();
+                    }
+                }
+            ></div>
             {render_resize_handles(resize, Some(stage_ref), Some(slot))}
             <div class="call-pip-controls">
                 <button

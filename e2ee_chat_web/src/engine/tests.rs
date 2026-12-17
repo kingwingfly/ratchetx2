@@ -7745,6 +7745,7 @@ mod cert_rotation_recovery_tests {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod theme_tests {
+    use super::super::settings::test_theme_mirror;
     use super::*;
     use crate::theme::{DarkTheme, LightTheme, ResolvedTheme, ThemeMode, ThemePreference};
     use crate::vault::ThemeState;
@@ -7758,6 +7759,7 @@ mod theme_tests {
     fn make_theme_engine(
         initial_theme: Option<ThemePreference>,
     ) -> (Rc<Engine<MemoryVault>>, Rc<MemoryVault>) {
+        test_theme_mirror::reset(initial_theme);
         let root_sk = fixture_alice_root();
         let (client, _) = make_v3_client(&root_sk, crate::util::now());
         let vault = Rc::new(MemoryVault::default());
@@ -7786,6 +7788,7 @@ mod theme_tests {
         // Legacy vault without tag 32 starts at System Auto Liquid Glass Light/Dark.
         let (engine, vault) = make_theme_engine(None);
         assert_eq!(engine.ui.theme.get_untracked(), ThemePreference::default());
+        assert_eq!(test_theme_mirror::current(), None);
 
         let sakura_oled = ThemePreference {
             mode: ThemeMode::Auto,
@@ -7796,12 +7799,23 @@ mod theme_tests {
         futures::executor::block_on(engine.set_theme_preference(sakura_oled)).unwrap();
         assert_eq!(engine.ui.theme.get_untracked(), sakura_oled);
         assert_eq!(vault.state.borrow().theme_preference(), sakura_oled);
+        assert_eq!(test_theme_mirror::current(), Some(sakura_oled));
+        assert_eq!(test_theme_mirror::writes(), vec![sakura_oled]);
+
+        // Already-persisted no-op path restores mirror parity without an extra Vault save.
+        let saves_before_noop = vault.save_count.get();
+        test_theme_mirror::reset(None);
+        futures::executor::block_on(engine.set_theme_preference(sakura_oled)).unwrap();
+        assert_eq!(vault.save_count.get(), saves_before_noop);
+        assert_eq!(test_theme_mirror::current(), Some(sakura_oled));
+        assert_eq!(test_theme_mirror::writes(), vec![sakura_oled]);
 
         // Restoring an engine from Vault AppState loads the persisted preference into `ui.theme`.
         let (restored, _) = make_theme_engine(Some(sakura_oled));
         assert_eq!(restored.ui.theme.get_untracked(), sakura_oled);
 
-        // Vault save failure with no superseding change rolls back `ui.theme` and returns Err.
+        // Vault save failure with no superseding change rolls back `ui.theme` and mirror, and returns Err.
+        test_theme_mirror::reset(Some(sakura_oled));
         vault.fail_save.set(true);
         let fixed_terminal = ThemePreference {
             mode: ThemeMode::Fixed,
@@ -7813,6 +7827,8 @@ mod theme_tests {
         assert!(err.contains("save failed"), "unexpected error: {err}");
         assert_eq!(engine.ui.theme.get_untracked(), sakura_oled);
         assert_eq!(vault.state.borrow().theme_preference(), sakura_oled);
+        assert_eq!(test_theme_mirror::current(), Some(sakura_oled));
+        assert_eq!(test_theme_mirror::writes(), vec![sakura_oled]);
     }
 
     #[test]
@@ -7843,29 +7859,37 @@ mod theme_tests {
 
         let mut f1 = pin!(engine.set_theme_preference(p1));
         assert!(matches!(f1.as_mut().poll(&mut cx), Poll::Pending));
-        // Optimistic UI update happened immediately before Vault save completed.
+        // Optimistic UI update happened immediately before Vault save completed,
+        // while the `localStorage` mirror stays deferred until durable commit.
         assert_eq!(engine.ui.theme.get_untracked(), p1);
         assert_eq!(vault.save_count.get(), 0);
+        assert_eq!(test_theme_mirror::current(), None);
+        assert!(test_theme_mirror::writes().is_empty());
 
         // Two rapid subsequent clicks arrive while f1 is mid-save.
         let mut f2 = pin!(engine.set_theme_preference(p2));
         assert!(matches!(f2.as_mut().poll(&mut cx), Poll::Pending));
         assert_eq!(engine.ui.theme.get_untracked(), p2);
+        assert!(test_theme_mirror::writes().is_empty());
 
         let mut f3 = pin!(engine.set_theme_preference(p3));
         assert!(matches!(f3.as_mut().poll(&mut cx), Poll::Pending));
         assert_eq!(engine.ui.theme.get_untracked(), p3);
+        assert!(test_theme_mirror::writes().is_empty());
 
         // Unblock f1's Vault save and complete all three futures in order.
         release_tx.send(()).unwrap();
         assert_eq!(f1.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
+        assert_eq!(test_theme_mirror::current(), Some(p1));
         assert_eq!(f2.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
         assert_eq!(f3.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
 
-        // Latest selection (`p3`) won in both UI and Vault, coalescing `p2` + `p3` into one write.
+        // Latest selection (`p3`) won in UI, Vault, and mirror, coalescing `p2` + `p3` into one write.
         assert_eq!(engine.ui.theme.get_untracked(), p3);
         assert_eq!(vault.state.borrow().theme_preference(), p3);
         assert_eq!(vault.save_count.get(), 2);
+        assert_eq!(test_theme_mirror::current(), Some(p3));
+        assert_eq!(test_theme_mirror::writes(), vec![p1, p3]);
     }
 
     #[test]
@@ -7899,24 +7923,31 @@ mod theme_tests {
         let mut f1 = pin!(engine.set_theme_preference(p1));
         assert!(matches!(f1.as_mut().poll(&mut cx), Poll::Pending));
         assert_eq!(engine.ui.theme.get_untracked(), p1);
+        assert_eq!(test_theme_mirror::current(), Some(initial));
 
         let mut f2 = pin!(engine.set_theme_preference(p2));
         assert!(matches!(f2.as_mut().poll(&mut cx), Poll::Pending));
         assert_eq!(engine.ui.theme.get_untracked(), p2);
+        assert_eq!(test_theme_mirror::current(), Some(initial));
 
-        // f1 fails, sees it was superseded by p2, and leaves `ui.theme` on p2 without rolling back.
+        // f1 fails, sees it was superseded by p2, and leaves `ui.theme` on p2 without rolling back
+        // or ever writing the uncommitted `p1` to the mirror.
         release_tx.send(()).unwrap();
         assert_eq!(f1.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
         assert_eq!(engine.ui.theme.get_untracked(), p2);
         assert_eq!(vault.state.borrow().theme_preference(), initial);
+        assert_eq!(test_theme_mirror::current(), Some(initial));
+        assert!(test_theme_mirror::writes().is_empty());
 
-        // Now allow f2's Vault save to succeed: p2 commits cleanly.
+        // Now allow f2's Vault save to succeed: p2 commits cleanly to Vault and mirror.
         vault.fail_save.set(false);
         assert_eq!(f2.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
         assert_eq!(engine.ui.theme.get_untracked(), p2);
         assert_eq!(vault.state.borrow().theme_preference(), p2);
+        assert_eq!(test_theme_mirror::current(), Some(p2));
+        assert_eq!(test_theme_mirror::writes(), vec![p2]);
 
-        // If a subsequent un-superseded save fails, UI rolls back to p2 (the last durable state).
+        // If a subsequent un-superseded save fails, UI and mirror roll back to p2 (the last durable state).
         let p3 = ThemePreference {
             mode: ThemeMode::Fixed,
             fixed: ResolvedTheme::TerminalForest,
@@ -7926,6 +7957,143 @@ mod theme_tests {
         assert!(futures::executor::block_on(engine.set_theme_preference(p3)).is_err());
         assert_eq!(engine.ui.theme.get_untracked(), p2);
         assert_eq!(vault.state.borrow().theme_preference(), p2);
+        assert_eq!(test_theme_mirror::current(), Some(p2));
+        assert_eq!(test_theme_mirror::writes(), vec![p2, p2]);
+    }
+
+    #[test]
+    fn locking_during_pending_theme_save_never_writes_uncommitted_mirror() {
+        let initial = ThemePreference {
+            mode: ThemeMode::Fixed,
+            fixed: ResolvedTheme::AtomOneDark,
+            ..ThemePreference::default()
+        };
+        let p1 = ThemePreference {
+            mode: ThemeMode::Fixed,
+            fixed: ResolvedTheme::SakuraAquaNeko,
+            ..initial
+        };
+        let p2 = ThemePreference {
+            mode: ThemeMode::Fixed,
+            fixed: ResolvedTheme::PureOledBlack,
+            ..initial
+        };
+
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        // Case 1: Vault locks/tears down while `persist_staged_theme` is blocked waiting on `inner`.
+        {
+            let (engine, vault) = make_theme_engine(Some(initial));
+            let held_inner = engine.inner.try_lock().expect("inner should be unlocked");
+
+            let mut f1 = pin!(engine.set_theme_preference(p1));
+            assert!(matches!(f1.as_mut().poll(&mut cx), Poll::Pending));
+            assert_eq!(engine.ui.theme.get_untracked(), p1);
+            assert_eq!(test_theme_mirror::current(), Some(initial));
+            assert!(test_theme_mirror::writes().is_empty());
+
+            engine.teardown_on_pagehide();
+            drop(held_inner);
+
+            assert_eq!(
+                f1.as_mut().poll(&mut cx),
+                Poll::Ready(Err("locked".to_string()))
+            );
+            assert_eq!(vault.save_count.get(), 0);
+            assert_eq!(vault.state.borrow().theme_preference(), initial);
+            assert_eq!(test_theme_mirror::current(), Some(initial));
+            assert!(test_theme_mirror::writes().is_empty());
+            assert!(engine.theme_desired.get().is_none());
+            assert!(
+                engine.inner.try_lock().expect("inner released").is_none(),
+                "InnerGuard must scrub Inner on teardown"
+            );
+        }
+
+        // Case 2: Vault locks/tears down while `persist_staged_theme` is blocked on `theme_save_lock`.
+        {
+            let (engine, vault) = make_theme_engine(Some(initial));
+            let held_theme_lock = engine
+                .theme_save_lock
+                .try_lock()
+                .expect("theme_save_lock should be unlocked");
+
+            let mut f1 = pin!(engine.set_theme_preference(p1));
+            assert!(matches!(f1.as_mut().poll(&mut cx), Poll::Pending));
+            assert_eq!(engine.ui.theme.get_untracked(), p1);
+            assert_eq!(test_theme_mirror::current(), Some(initial));
+            assert!(test_theme_mirror::writes().is_empty());
+
+            engine.teardown_on_pagehide();
+            drop(held_theme_lock);
+
+            assert_eq!(
+                f1.as_mut().poll(&mut cx),
+                Poll::Ready(Err("locked".to_string()))
+            );
+            assert_eq!(vault.save_count.get(), 0);
+            assert_eq!(vault.state.borrow().theme_preference(), initial);
+            assert_eq!(test_theme_mirror::current(), Some(initial));
+            assert!(test_theme_mirror::writes().is_empty());
+            assert!(engine.theme_desired.get().is_none());
+        }
+
+        // Case 3: Vault locks/tears down mid-save with a second selection queued on `theme_save_lock`.
+        {
+            let (engine, vault) = make_theme_engine(Some(initial));
+            let (release_tx, release_rx) = futures_channel::oneshot::channel();
+            vault.pause_save.replace(Some(release_rx));
+
+            let mut f1 = pin!(engine.set_theme_preference(p1));
+            assert!(matches!(f1.as_mut().poll(&mut cx), Poll::Pending));
+            let mut f2 = pin!(engine.set_theme_preference(p2));
+            assert!(matches!(f2.as_mut().poll(&mut cx), Poll::Pending));
+            assert_eq!(engine.ui.theme.get_untracked(), p2);
+            assert_eq!(test_theme_mirror::current(), Some(initial));
+            assert!(test_theme_mirror::writes().is_empty());
+
+            // Simulate aborted IDB save + synchronous `pagehide`/lock teardown.
+            vault.fail_save.set(true);
+            engine.teardown_on_pagehide();
+            release_tx.send(()).unwrap();
+
+            assert_eq!(
+                f1.as_mut().poll(&mut cx),
+                Poll::Ready(Err("locked".to_string()))
+            );
+            assert_eq!(
+                f2.as_mut().poll(&mut cx),
+                Poll::Ready(Err("locked".to_string()))
+            );
+            assert_eq!(vault.save_count.get(), 0);
+            assert_eq!(vault.state.borrow().theme_preference(), initial);
+            assert_eq!(test_theme_mirror::current(), Some(initial));
+            assert!(test_theme_mirror::writes().is_empty());
+            assert!(engine.theme_desired.get().is_none());
+        }
+
+        // Case 4: Even if an in-flight save resolves `Ok(())` as teardown fires, the revoked
+        // generation aborts with `"locked"` and never mutates the mirror post-teardown.
+        {
+            let (engine, vault) = make_theme_engine(Some(initial));
+            let (release_tx, release_rx) = futures_channel::oneshot::channel();
+            vault.pause_save.replace(Some(release_rx));
+
+            let mut f1 = pin!(engine.set_theme_preference(p1));
+            assert!(matches!(f1.as_mut().poll(&mut cx), Poll::Pending));
+            assert!(test_theme_mirror::writes().is_empty());
+
+            engine.teardown_on_pagehide();
+            release_tx.send(()).unwrap();
+
+            assert_eq!(
+                f1.as_mut().poll(&mut cx),
+                Poll::Ready(Err("locked".to_string()))
+            );
+            assert_eq!(test_theme_mirror::current(), Some(initial));
+            assert!(test_theme_mirror::writes().is_empty());
+        }
     }
 
     #[test]
@@ -7944,17 +8112,21 @@ mod theme_tests {
         assert_eq!(engine.ui.theme.get_untracked(), ThemePreference::default());
 
         // Re-apply custom theme, then simulate lock/pagehide teardown: theme stays intact for
-        // the lock screen, while further writes while locked are rejected without mutating UI.
+        // the lock screen, while further writes while locked are rejected without mutating UI or mirror.
         futures::executor::block_on(engine.set_theme_preference(custom)).unwrap();
         assert_eq!(engine.ui.theme.get_untracked(), custom);
+        assert_eq!(test_theme_mirror::current(), Some(custom));
         engine.teardown_on_pagehide();
         assert_eq!(engine.ui.theme.get_untracked(), custom);
+        let writes_before_rejected = test_theme_mirror::writes().len();
         let rejected = futures::executor::block_on(engine.set_theme_preference(ThemePreference {
             mode: ThemeMode::Fixed,
             fixed: ResolvedTheme::TerminalForest,
             ..custom
         }));
-        assert!(rejected.is_err());
+        assert_eq!(rejected, Err("locked".to_string()));
         assert_eq!(engine.ui.theme.get_untracked(), custom);
+        assert_eq!(test_theme_mirror::current(), Some(custom));
+        assert_eq!(test_theme_mirror::writes().len(), writes_before_rejected);
     }
 }
