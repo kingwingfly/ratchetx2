@@ -341,11 +341,16 @@ enum Mp4BoxStep {
     },
     /// Clean end-of-buffer (`offset == buf.len()`).
     Eof,
-    /// Valid header of an `mdat` box whose declared size extends past `buf.len()` (supported for
-    /// fast-start MP4 prefixes where complete `moov` precedes truncated media data).
-    TruncatedMdat,
-    /// Malformed header, invalid box size, truncated non-`mdat` box, or trailing garbage bytes.
+    /// Valid header of a media or fragment box (`mdat`, `moof`, `styp`, `sidx`, `mfra`) whose
+    /// declared size extends past `buf.len()` (supported for fast-start MP4 and fMP4 chunk-0
+    /// prefixes where a complete `moov` precedes truncated media/fragment data).
+    TruncatedMediaOrFragment,
+    /// Malformed header, invalid box size, truncated non-media box, or trailing garbage bytes.
     Malformed,
+}
+
+fn is_mp4_media_or_fragment_box(box_type: &[u8; 4]) -> bool {
+    matches!(box_type, b"moof" | b"mdat" | b"styp" | b"sidx" | b"mfra")
 }
 
 /// Parse one ISO BMFF box header at `offset` within `buf`. Supports standard 32-bit sizes,
@@ -388,15 +393,15 @@ fn next_mp4_box_step(buf: &[u8], offset: usize) -> Mp4BoxStep {
         (header_end, offset.checked_add(size32 as usize))
     };
     let Some(box_end) = box_end_opt else {
-        return if &box_type == b"mdat" {
-            Mp4BoxStep::TruncatedMdat
+        return if is_mp4_media_or_fragment_box(&box_type) {
+            Mp4BoxStep::TruncatedMediaOrFragment
         } else {
             Mp4BoxStep::Malformed
         };
     };
     if box_end > buf.len() {
-        return if &box_type == b"mdat" {
-            Mp4BoxStep::TruncatedMdat
+        return if is_mp4_media_or_fragment_box(&box_type) {
+            Mp4BoxStep::TruncatedMediaOrFragment
         } else {
             Mp4BoxStep::Malformed
         };
@@ -414,15 +419,26 @@ fn next_mp4_box_step(buf: &[u8], offset: usize) -> Mp4BoxStep {
 /// Inspect bounded `moov` -> `trak` -> `mdia` -> `hdlr` track handlers in an ISO BMFF buffer and
 /// return `true` iff at least one `soun` track and zero `vide`/`pict` tracks are present, failing
 /// closed (`false` -> `video/mp4`) whenever any container walk stops early due to a box-count cap,
-/// malformed top-level or child box, or truncated non-`mdat` box (`R46-P3-7`, `R47-P3-4`,
-/// `R48-P3-4`).
+/// malformed top-level or child box, chained `ftyp`, or truncated non-media/fragment box
+/// (`R46-P3-7`, `R47-P3-4`, `R48-P3-4`).
+///
+/// Once a complete `moov` box has confirmed audio-only tracks, scanning continues across up to
+/// `MAX_TOP_BOXES` top-level boxes while tracking `in_media_or_fragment` so concatenated MP4s
+/// (chained `ftyp`), dual-`moov` video polyglots, and trailing malformed boxes after `mdat`/`moof`
+/// still fail closed to `video/mp4`. Returning `has_audio` is allowed cleanly at EOF, on a
+/// `TruncatedMediaOrFragment` chunk boundary after a validated audio `moov`, or when reaching
+/// `MAX_TOP_BOXES` inside an uninterrupted validated media/fragment stream (preserving long
+/// Safari fMP4 voice notes with >64 fragments).
 fn isobmff_audio_only(data: &[u8]) -> bool {
     const MAX_TOP_BOXES: usize = 64;
     const MAX_MOOV_BOXES: usize = 128;
     const MAX_TRAK_BOXES: usize = 64;
     const MAX_MDIA_BOXES: usize = 64;
 
+    let mut saw_ftyp = false;
     let mut has_audio = false;
+    let mut in_media_or_fragment = false;
+    let mut non_media_after_media = false;
     let mut top_off = 0usize;
     for _ in 0..MAX_TOP_BOXES {
         let (box_type, payload_start, box_end) = match next_mp4_box_step(data, top_off) {
@@ -432,18 +448,37 @@ fn isobmff_audio_only(data: &[u8]) -> bool {
                 box_end,
             } => (box_type, payload_start, box_end),
             Mp4BoxStep::Eof => break,
-            Mp4BoxStep::TruncatedMdat => {
-                top_off = data.len();
-                break;
-            }
+            Mp4BoxStep::TruncatedMediaOrFragment => return has_audio,
             Mp4BoxStep::Malformed => return false,
         };
         top_off = box_end;
+        if &box_type == b"ftyp" {
+            if saw_ftyp {
+                return false;
+            }
+            saw_ftyp = true;
+            if in_media_or_fragment {
+                non_media_after_media = true;
+            }
+            in_media_or_fragment = false;
+            continue;
+        }
+        if is_mp4_media_or_fragment_box(&box_type) {
+            if has_audio {
+                in_media_or_fragment = true;
+            }
+            continue;
+        }
+        if in_media_or_fragment {
+            non_media_after_media = true;
+        }
+        in_media_or_fragment = false;
         if &box_type != b"moov" {
             continue;
         }
         let moov = &data[payload_start..box_end];
         let mut moov_off = 0usize;
+        let mut moov_has_audio = false;
         for _ in 0..MAX_MOOV_BOXES {
             let (m_type, m_start, m_end) = match next_mp4_box_step(moov, moov_off) {
                 Mp4BoxStep::Box {
@@ -452,7 +487,7 @@ fn isobmff_audio_only(data: &[u8]) -> bool {
                     box_end,
                 } => (box_type, payload_start, box_end),
                 Mp4BoxStep::Eof => break,
-                Mp4BoxStep::TruncatedMdat | Mp4BoxStep::Malformed => return false,
+                Mp4BoxStep::TruncatedMediaOrFragment | Mp4BoxStep::Malformed => return false,
             };
             moov_off = m_end;
             if &m_type != b"trak" {
@@ -468,7 +503,7 @@ fn isobmff_audio_only(data: &[u8]) -> bool {
                         box_end,
                     } => (box_type, payload_start, box_end),
                     Mp4BoxStep::Eof => break,
-                    Mp4BoxStep::TruncatedMdat | Mp4BoxStep::Malformed => return false,
+                    Mp4BoxStep::TruncatedMediaOrFragment | Mp4BoxStep::Malformed => return false,
                 };
                 trak_off = t_end;
                 if &t_type != b"mdia" {
@@ -484,7 +519,9 @@ fn isobmff_audio_only(data: &[u8]) -> bool {
                             box_end,
                         } => (box_type, payload_start, box_end),
                         Mp4BoxStep::Eof => break,
-                        Mp4BoxStep::TruncatedMdat | Mp4BoxStep::Malformed => return false,
+                        Mp4BoxStep::TruncatedMediaOrFragment | Mp4BoxStep::Malformed => {
+                            return false;
+                        }
                     };
                     mdia_off = d_end;
                     if &d_type != b"hdlr" {
@@ -499,7 +536,7 @@ fn isobmff_audio_only(data: &[u8]) -> bool {
                         return false;
                     }
                     match &hdlr[8..12] {
-                        b"soun" => has_audio = true,
+                        b"soun" => moov_has_audio = true,
                         b"vide" | b"pict" => return false,
                         _ => {}
                     }
@@ -515,9 +552,17 @@ fn isobmff_audio_only(data: &[u8]) -> bool {
         if moov_off != moov.len() {
             return false;
         }
+        has_audio |= moov_has_audio;
     }
     if top_off != data.len() {
-        return false;
+        if !(has_audio && in_media_or_fragment && !non_media_after_media) {
+            return false;
+        }
+        return match next_mp4_box_step(data, top_off) {
+            Mp4BoxStep::Box { box_type, .. } => is_mp4_media_or_fragment_box(&box_type),
+            Mp4BoxStep::TruncatedMediaOrFragment | Mp4BoxStep::Eof => true,
+            Mp4BoxStep::Malformed => false,
+        };
     }
     has_audio
 }
@@ -593,6 +638,390 @@ fn ogg_has_video_bos(data: &[u8]) -> bool {
         offset = next_offset;
     }
     !((!truncated && offset == bounded.len()) || is_non_bos_page_prefix(&bounded[offset..]))
+}
+
+/// Maximum WebM/EBML prefix inspected for `EBML` `DocType` and `Segment` -> `Tracks` metadata.
+const MAX_WEBM_SCAN_BYTES: usize = 65_536;
+/// Maximum child elements inspected inside the `EBML` header.
+const MAX_EBML_HEADER_ELEMENTS: usize = 32;
+/// Maximum top-level elements inspected while locating the `Segment` after the `EBML` header.
+const MAX_WEBM_TOP_ELEMENTS: usize = 16;
+/// Maximum child elements inspected inside `Segment` before `Cluster` or segment end.
+const MAX_WEBM_SEGMENT_ELEMENTS: usize = 128;
+/// Maximum child elements inspected inside `Tracks`.
+const MAX_WEBM_TRACKS_ELEMENTS: usize = 64;
+/// Maximum child elements inspected inside a single `TrackEntry`.
+const MAX_WEBM_TRACK_ENTRY_ELEMENTS: usize = 128;
+
+const EBML_ID_HEADER: u32 = 0x1A45_DFA3;
+const EBML_ID_DOCTYPE: u32 = 0x4282;
+const EBML_ID_SEGMENT: u32 = 0x1853_8067;
+const EBML_ID_TRACKS: u32 = 0x1654_AE6B;
+const EBML_ID_TRACK_ENTRY: u32 = 0xAE;
+const EBML_ID_TRACK_TYPE: u32 = 0x83;
+const EBML_ID_CODEC_ID: u32 = 0x86;
+const EBML_ID_VIDEO: u32 = 0xE0;
+const EBML_ID_CLUSTER: u32 = 0x1F43_B675;
+const EBML_ID_VOID: u32 = 0xEC;
+const EBML_ID_CRC32: u32 = 0xBF;
+
+/// Decoded EBML element data size (RFC 8794 §6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EbmlSize {
+    Known(u64),
+    /// All `VINT_DATA` bits are `1` (used for live-streamed `Segment` and `Cluster` elements).
+    Unknown,
+}
+
+/// Decoded EBML element header (Element ID, Element Data Size, and payload start offset).
+#[derive(Debug, Clone, Copy)]
+struct EbmlElement {
+    id: u32,
+    size: EbmlSize,
+    payload_start: usize,
+}
+
+/// Read a 1..=4 byte EBML Element ID (RFC 8794 §5, preserving the leading marker bit) at `offset`,
+/// rejecting zero leading bytes and reserved all-zero / all-one `VINT_DATA` values.
+fn read_ebml_id(buf: &[u8], offset: usize) -> Option<(u32, usize)> {
+    let first = *buf.get(offset)?;
+    if first == 0 {
+        return None;
+    }
+    let width = (first.leading_zeros() as usize) + 1;
+    if width > 4 {
+        return None;
+    }
+    let end = offset.checked_add(width)?;
+    let bytes = buf.get(offset..end)?;
+    let mut id = 0u32;
+    for &byte in bytes {
+        id = (id << 8) | u32::from(byte);
+    }
+    let data_mask = (1u32 << (7 * width)) - 1;
+    let id_data = id & data_mask;
+    if id_data == 0 || id_data == data_mask {
+        return None;
+    }
+    Some((id, end))
+}
+
+/// Read a 1..=8 byte EBML Element Data Size VINT (RFC 8794 §6) at `offset`, distinguishing
+/// unknown-size (`VINT_DATA` all ones) from finite sizes.
+fn read_ebml_size(buf: &[u8], offset: usize) -> Option<(EbmlSize, usize)> {
+    let first = *buf.get(offset)?;
+    if first == 0 {
+        return None;
+    }
+    let leading_zeros = first.leading_zeros() as usize;
+    let width = leading_zeros + 1;
+    let end = offset.checked_add(width)?;
+    let bytes = buf.get(offset..end)?;
+    let marker_mask = 0x80u8 >> leading_zeros;
+    let mut value = u64::from(first & !marker_mask);
+    for &byte in &bytes[1..] {
+        value = (value << 8) | u64::from(byte);
+    }
+    let all_ones = (1u64 << (7 * width)) - 1;
+    let size = if value == all_ones {
+        EbmlSize::Unknown
+    } else {
+        EbmlSize::Known(value)
+    };
+    Some((size, end))
+}
+
+/// Read one EBML element header (ID + size) at `offset`.
+fn read_ebml_element(buf: &[u8], offset: usize) -> Option<EbmlElement> {
+    let (id, size_off) = read_ebml_id(buf, offset)?;
+    let (size, payload_start) = read_ebml_size(buf, size_off)?;
+    Some(EbmlElement {
+        id,
+        size,
+        payload_start,
+    })
+}
+
+/// Compute the finite end offset of `elem` strictly within `limit`, returning `None` if the size
+/// is unknown, overflows `usize`, or extends past `limit`.
+fn finite_ebml_end(elem: EbmlElement, limit: usize) -> Option<usize> {
+    let EbmlSize::Known(len) = elem.size else {
+        return None;
+    };
+    let len = usize::try_from(len).ok()?;
+    let end = elem.payload_start.checked_add(len)?;
+    (end <= limit).then_some(end)
+}
+
+/// Decode a big-endian EBML unsigned integer payload (RFC 8794 §7.2, 0..=8 bytes).
+fn read_ebml_uint(payload: &[u8]) -> Option<u64> {
+    if payload.len() > 8 {
+        return None;
+    }
+    let mut value = 0u64;
+    for &byte in payload {
+        value = (value << 8) | u64::from(byte);
+    }
+    Some(value)
+}
+
+/// Parsed top-level `EBML` header summary.
+struct EbmlHeader {
+    is_webm: bool,
+    next_offset: usize,
+}
+
+/// Parse the leading `EBML` header (`0x1A45DFA3`) at offset 0 within `buf` to extract `DocType`
+/// (`0x4282`) and the offset immediately following the header.
+fn parse_ebml_header(buf: &[u8]) -> Option<EbmlHeader> {
+    let hdr = read_ebml_element(buf, 0)?;
+    if hdr.id != EBML_ID_HEADER {
+        return None;
+    }
+    let hdr_end = finite_ebml_end(hdr, buf.len())?;
+    let payload = &buf[hdr.payload_start..hdr_end];
+    let mut offset = 0usize;
+    let mut doc_type: Option<&[u8]> = None;
+    for _ in 0..MAX_EBML_HEADER_ELEMENTS {
+        if offset == payload.len() {
+            return Some(EbmlHeader {
+                is_webm: doc_type == Some(b"webm"),
+                next_offset: hdr_end,
+            });
+        }
+        let child = read_ebml_element(payload, offset)?;
+        let child_end = finite_ebml_end(child, payload.len())?;
+        if child.id == EBML_ID_DOCTYPE {
+            if doc_type.is_some() {
+                return None;
+            }
+            let raw = &payload[child.payload_start..child_end];
+            // RFC 8794 §7.4 permits trailing NUL padding octets on EBML ASCII string elements.
+            let end = raw
+                .iter()
+                .rposition(|&byte| byte != 0)
+                .map_or(0, |idx| idx + 1);
+            doc_type = Some(&raw[..end]);
+        }
+        offset = child_end;
+    }
+    (offset == payload.len()).then_some(EbmlHeader {
+        is_webm: doc_type == Some(b"webm"),
+        next_offset: hdr_end,
+    })
+}
+
+/// Inspect a single complete `TrackEntry` (`0xAE`) payload and return `Some(is_audio)` when valid,
+/// or `None` to fail closed to `video/webm` (video/complex/logo/unknown track, `Video` settings
+/// element, duplicate or video `CodecID`, missing/duplicate/invalid `TrackType`, or
+/// malformed/over-budget children).
+fn inspect_webm_track_entry(entry: &[u8]) -> Option<bool> {
+    let mut offset = 0usize;
+    let mut track_type: Option<u64> = None;
+    let mut codec_id: Option<&[u8]> = None;
+    for _ in 0..MAX_WEBM_TRACK_ENTRY_ELEMENTS {
+        if offset == entry.len() {
+            break;
+        }
+        let child = read_ebml_element(entry, offset)?;
+        let child_end = finite_ebml_end(child, entry.len())?;
+        if child.id == EBML_ID_VIDEO {
+            return None;
+        }
+        if child.id == EBML_ID_TRACK_TYPE {
+            if track_type.is_some() {
+                return None;
+            }
+            track_type = Some(read_ebml_uint(&entry[child.payload_start..child_end])?);
+        } else if child.id == EBML_ID_CODEC_ID {
+            if codec_id.is_some() {
+                return None;
+            }
+            let raw = &entry[child.payload_start..child_end];
+            // RFC 8794 §7.4 permits trailing NUL padding octets on EBML ASCII string elements.
+            let end = raw
+                .iter()
+                .rposition(|&byte| byte != 0)
+                .map_or(0, |idx| idx + 1);
+            let trimmed = &raw[..end];
+            if !trimmed.iter().all(|b| (0x20..=0x7E).contains(b))
+                || trimmed
+                    .trim_ascii_start()
+                    .get(..2)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"V_"))
+            {
+                return None;
+            }
+            codec_id = Some(trimmed);
+        }
+        offset = child_end;
+    }
+    if offset != entry.len() {
+        return None;
+    }
+    match track_type? {
+        2 => Some(true),
+        17 | 33 => Some(false),
+        _ => None,
+    }
+}
+
+/// Inspect a complete `Tracks` (`0x1654AE6B`) payload and return `true` iff every `TrackEntry` is
+/// well-formed with zero video/complex/logo tracks and at least one audio track (`TrackType == 2`).
+fn inspect_webm_tracks(tracks: &[u8]) -> bool {
+    let mut offset = 0usize;
+    let mut has_audio = false;
+    for _ in 0..MAX_WEBM_TRACKS_ELEMENTS {
+        if offset == tracks.len() {
+            return has_audio;
+        }
+        let Some(elem) = read_ebml_element(tracks, offset) else {
+            return false;
+        };
+        let Some(child_end) = finite_ebml_end(elem, tracks.len()) else {
+            return false;
+        };
+        if elem.id == EBML_ID_TRACK_ENTRY {
+            match inspect_webm_track_entry(&tracks[elem.payload_start..child_end]) {
+                Some(is_audio) => has_audio |= is_audio,
+                None => return false,
+            }
+        }
+        offset = child_end;
+    }
+    offset == tracks.len() && has_audio
+}
+
+/// Walk the bounded `Segment` (`0x18538067`) following the `EBML` header at `offset` within
+/// `bounded` (a prefix of the full `total_len`-byte input), returning `true` iff a complete
+/// `Tracks` element confirms audio-only WebM without hitting malformed elements, scan caps,
+/// duplicate `Tracks`, 64 KiB boundary truncation before `Cluster`, or chained EBML documents.
+fn webm_segment_audio_only(bounded: &[u8], total_len: usize, mut offset: usize) -> bool {
+    let mut segment: Option<(usize, usize, bool, bool)> = None;
+    for _ in 0..MAX_WEBM_TOP_ELEMENTS {
+        if offset == bounded.len() {
+            break;
+        }
+        let Some(elem) = read_ebml_element(bounded, offset) else {
+            return false;
+        };
+        if elem.id == EBML_ID_SEGMENT {
+            let (seg_end, ends_before_eof, segment_complete_at_end) = match elem.size {
+                EbmlSize::Unknown => (bounded.len(), false, false),
+                EbmlSize::Known(len) => match usize::try_from(len)
+                    .ok()
+                    .and_then(|n| elem.payload_start.checked_add(n))
+                {
+                    Some(declared_end) if declared_end < total_len => {
+                        (declared_end.min(bounded.len()), true, false)
+                    }
+                    Some(declared_end)
+                        if declared_end == total_len && total_len <= bounded.len() =>
+                    {
+                        (declared_end, false, true)
+                    }
+                    _ => (bounded.len(), false, false),
+                },
+            };
+            segment = Some((
+                elem.payload_start,
+                seg_end,
+                ends_before_eof,
+                segment_complete_at_end,
+            ));
+            break;
+        }
+        if elem.id == EBML_ID_VOID || elem.id == EBML_ID_CRC32 {
+            let Some(child_end) = finite_ebml_end(elem, bounded.len()) else {
+                return false;
+            };
+            offset = child_end;
+        } else {
+            return false;
+        }
+    }
+    let Some((mut pos, seg_end, ends_before_eof, segment_complete_at_end)) = segment else {
+        return false;
+    };
+    // Reject trailing bytes after a finite `Segment` (e.g. a chained second WebM stream that
+    // could carry video), including when the finite `Segment` ends at or beyond 64 KiB.
+    if ends_before_eof {
+        return false;
+    }
+
+    let mut saw_tracks = false;
+    let mut has_audio = false;
+    for _ in 0..MAX_WEBM_SEGMENT_ELEMENTS {
+        if pos == seg_end {
+            return segment_complete_at_end && saw_tracks && has_audio;
+        }
+        let Some(elem) = read_ebml_element(bounded, pos) else {
+            return false;
+        };
+        if elem.id == EBML_ID_HEADER {
+            return false;
+        }
+        if elem.id == EBML_ID_CLUSTER {
+            if saw_tracks {
+                return has_audio;
+            }
+            let Some(cluster_end) = finite_ebml_end(elem, seg_end) else {
+                return false;
+            };
+            pos = cluster_end;
+            continue;
+        }
+        let Some(child_end) = finite_ebml_end(elem, seg_end) else {
+            return false;
+        };
+        if elem.id == EBML_ID_TRACKS {
+            if saw_tracks {
+                return false;
+            }
+            if !inspect_webm_tracks(&bounded[elem.payload_start..child_end]) {
+                return false;
+            }
+            saw_tracks = true;
+            has_audio = true;
+        }
+        pos = child_end;
+    }
+    pos == seg_end && segment_complete_at_end && saw_tracks && has_audio
+}
+
+/// Classify an EBML container (`0x1A 0x45 0xDF 0xA3`) as `audio/webm`, `video/webm`, or
+/// `video/x-matroska`.
+///
+/// Audio-only WebM is returned strictly when a valid `EBML` header declares `DocType == "webm"`
+/// and a complete `Tracks` element within the first 64 KiB proves at least one audio `TrackEntry`
+/// (`TrackType == 2`) and zero video/complex/logo tracks; truncated, missing-`Tracks`,
+/// over-budget, or malformed WebM inputs safely fall back to `video/webm`.
+fn sniff_ebml(data: &[u8]) -> Option<MediaKind> {
+    if !infer::video::is_webm(infer_prefix(data)) {
+        return None;
+    }
+    let bounded = &data[..data.len().min(MAX_WEBM_SCAN_BYTES)];
+    match parse_ebml_header(bounded) {
+        Some(EbmlHeader {
+            is_webm: true,
+            next_offset,
+        }) => Some(
+            if webm_segment_audio_only(bounded, data.len(), next_offset) {
+                MediaKind::Audio("audio/webm")
+            } else {
+                MediaKind::Video("video/webm")
+            },
+        ),
+        Some(EbmlHeader { is_webm: false, .. }) => Some(MediaKind::Video("video/x-matroska")),
+        None => {
+            let window = &data[..data.len().min(64)];
+            Some(if window.windows(4).any(|bytes| bytes == b"webm") {
+                MediaKind::Video("video/webm")
+            } else {
+                MediaKind::Video("video/x-matroska")
+            })
+        }
+    }
 }
 
 /// Sniff a basic web raster image (PNG, JPEG, GIF, WebP) from magic bytes. Never classifies SVG.
@@ -671,16 +1100,10 @@ pub fn sniff_media(name: &str, data: &[u8], svg_max: usize) -> Option<MediaKind>
     if let Some(iso) = sniff_isobmff(data) {
         return Some(iso);
     }
-    let prefix = infer_prefix(data);
-    let window = &data[..data.len().min(64)];
-    let has = |needle: &[u8]| window.windows(needle.len()).any(|bytes| bytes == needle);
-    if infer::video::is_webm(prefix) {
-        return Some(if has(b"webm") {
-            MediaKind::Video("video/webm")
-        } else {
-            MediaKind::Video("video/x-matroska")
-        });
+    if let Some(ebml) = sniff_ebml(data) {
+        return Some(ebml);
     }
+    let prefix = infer_prefix(data);
     if is_valid_ogg(data) {
         return Some(if ogg_has_video_bos(data) {
             MediaKind::Video("video/ogg")
@@ -1587,6 +2010,753 @@ mod tests {
         short_soun_mp4.extend_from_slice(&mp4_box(b"moov", &short_soun_trak));
         assert_eq!(
             sniff_media("short_soun_hdlr.mp4", &short_soun_mp4, TEST_SVG_MAX),
+            Some(MediaKind::Video("video/mp4"))
+        );
+    }
+
+    #[test]
+    fn webm_discriminates_audio_only_from_video_and_fails_safe_on_truncated_or_malformed() {
+        fn ebml_vint_size(len: usize) -> Vec<u8> {
+            let len = len as u64;
+            if len < (1 << 7) - 1 {
+                vec![0x80 | (len as u8)]
+            } else if len < (1 << 14) - 1 {
+                let v = 0x4000u16 | (len as u16);
+                v.to_be_bytes().to_vec()
+            } else if len < (1 << 21) - 1 {
+                let v = 0x20_0000u32 | (len as u32);
+                v.to_be_bytes()[1..].to_vec()
+            } else {
+                let v = 0x1000_0000u32 | (len as u32);
+                v.to_be_bytes().to_vec()
+            }
+        }
+
+        fn ebml_id_bytes(id: u32) -> Vec<u8> {
+            if id <= 0xFF {
+                vec![id as u8]
+            } else if id <= 0xFFFF {
+                (id as u16).to_be_bytes().to_vec()
+            } else if id <= 0x00FF_FFFF {
+                id.to_be_bytes()[1..].to_vec()
+            } else {
+                id.to_be_bytes().to_vec()
+            }
+        }
+
+        fn ebml_elem(id: u32, payload: &[u8]) -> Vec<u8> {
+            let mut out = ebml_id_bytes(id);
+            out.extend_from_slice(&ebml_vint_size(payload.len()));
+            out.extend_from_slice(payload);
+            out
+        }
+
+        fn ebml_header(doc_type: &[u8]) -> Vec<u8> {
+            let mut body = Vec::new();
+            body.extend_from_slice(&ebml_elem(0x4286, &[1])); // EBMLVersion
+            body.extend_from_slice(&ebml_elem(0x42F7, &[1])); // EBMLReadVersion
+            body.extend_from_slice(&ebml_elem(0x42F2, &[4])); // EBMLMaxIDLength
+            body.extend_from_slice(&ebml_elem(0x42F3, &[8])); // EBMLMaxSizeLength
+            body.extend_from_slice(&ebml_elem(EBML_ID_DOCTYPE, doc_type));
+            body.extend_from_slice(&ebml_elem(0x4287, &[4])); // DocTypeVersion
+            body.extend_from_slice(&ebml_elem(0x4285, &[2])); // DocTypeReadVersion
+            ebml_elem(EBML_ID_HEADER, &body)
+        }
+
+        fn webm_info() -> Vec<u8> {
+            let mut body = Vec::new();
+            // TimestampScale = 1_000_000 ns
+            body.extend_from_slice(&ebml_elem(0x2A_D7B1, &1_000_000u32.to_be_bytes()));
+            // MuxingApp
+            body.extend_from_slice(&ebml_elem(0x4D80, b"Chrome"));
+            ebml_elem(0x1549_A966, &body)
+        }
+
+        fn track_entry(track_number: u8, track_type: u8, codec_id: &[u8]) -> Vec<u8> {
+            let mut body = Vec::new();
+            body.extend_from_slice(&ebml_elem(0xD7, &[track_number])); // TrackNumber
+            body.extend_from_slice(&ebml_elem(0x73C5, &[track_number])); // TrackUID
+            body.extend_from_slice(&ebml_elem(EBML_ID_TRACK_TYPE, &[track_type]));
+            body.extend_from_slice(&ebml_elem(0x86, codec_id)); // CodecID
+            ebml_elem(EBML_ID_TRACK_ENTRY, &body)
+        }
+
+        fn build_webm(unknown_segment: bool, seg_children: &[u8]) -> Vec<u8> {
+            let mut out = ebml_header(b"webm");
+            out.extend_from_slice(&ebml_id_bytes(EBML_ID_SEGMENT));
+            if unknown_segment {
+                out.extend_from_slice(&[0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+            } else {
+                out.extend_from_slice(&ebml_vint_size(seg_children.len()));
+            }
+            out.extend_from_slice(seg_children);
+            out
+        }
+
+        // 1. Audio-only WebM (Chromium MediaRecorder live layout: unknown-size Segment, Info,
+        //    Tracks with single Opus TrackEntry (TrackType = 2, CodecID = "A_OPUS"), and
+        //    unknown-size Cluster) -> `MediaKind::Audio("audio/webm")`.
+        let opus_track = track_entry(1, 2, b"A_OPUS");
+        let mut live_seg = webm_info();
+        live_seg.extend_from_slice(&ebml_elem(EBML_ID_TRACKS, &opus_track));
+        live_seg.extend_from_slice(&ebml_id_bytes(EBML_ID_CLUSTER));
+        live_seg.extend_from_slice(&[0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+        live_seg.extend_from_slice(&ebml_elem(0xE7, &[0])); // Cluster Timestamp = 0
+        let live_opus_webm = build_webm(true, &live_seg);
+        assert_eq!(
+            sniff_media("voice.weba", &live_opus_webm, TEST_SVG_MAX),
+            Some(MediaKind::Audio("audio/webm"))
+        );
+
+        // Known-size Segment with NUL-padded DocType `"webm\0"` and truncated known-size Cluster
+        // (simulating chunk-0 streaming of a multi-megabyte WebM audio file).
+        let mut known_seg_body = webm_info();
+        known_seg_body.extend_from_slice(&ebml_elem(EBML_ID_TRACKS, &opus_track));
+        known_seg_body.extend_from_slice(&ebml_id_bytes(EBML_ID_CLUSTER));
+        known_seg_body.extend_from_slice(&ebml_vint_size(1_000_000));
+        known_seg_body.extend_from_slice(&[0xAAu8; 32]);
+        let mut streamed_opus = ebml_header(b"webm\0");
+        streamed_opus.extend_from_slice(&ebml_id_bytes(EBML_ID_SEGMENT));
+        streamed_opus.extend_from_slice(&ebml_vint_size(2_000_000));
+        streamed_opus.extend_from_slice(&known_seg_body);
+        assert_eq!(
+            sniff_media("stream.webm", &streamed_opus, TEST_SVG_MAX),
+            Some(MediaKind::Audio("audio/webm"))
+        );
+
+        // Minimal finite WebM with no Cluster at all (EBML + Segment + Info + Tracks).
+        let mut minimal_seg = webm_info();
+        minimal_seg.extend_from_slice(&ebml_elem(EBML_ID_TRACKS, &opus_track));
+        let minimal_audio = build_webm(false, &minimal_seg);
+        assert_eq!(
+            sniff_media("minimal.weba", &minimal_audio, TEST_SVG_MAX),
+            Some(MediaKind::Audio("audio/webm"))
+        );
+
+        // 2. WebM with both VP8 video (TrackType = 1) and Opus audio (TrackType = 2) ->
+        //    `MediaKind::Video("video/webm")` regardless of track ordering.
+        let vp8_track = track_entry(2, 1, b"V_VP8");
+        let mut av_tracks = vp8_track.clone();
+        av_tracks.extend_from_slice(&opus_track);
+        let mut av_seg = webm_info();
+        av_seg.extend_from_slice(&ebml_elem(EBML_ID_TRACKS, &av_tracks));
+        assert_eq!(
+            sniff_media("clip.webm", &build_webm(false, &av_seg), TEST_SVG_MAX),
+            Some(MediaKind::Video("video/webm"))
+        );
+
+        let mut audio_then_video = opus_track.clone();
+        audio_then_video.extend_from_slice(&vp8_track);
+        let mut av_seg_rev = webm_info();
+        av_seg_rev.extend_from_slice(&ebml_elem(EBML_ID_TRACKS, &audio_then_video));
+        assert_eq!(
+            sniff_media(
+                "clip_rev.webm",
+                &build_webm(true, &av_seg_rev),
+                TEST_SVG_MAX
+            ),
+            Some(MediaKind::Video("video/webm"))
+        );
+
+        // Contradictory TrackEntry claiming TrackType = 2 while carrying a Video (0xE0) element
+        // must fail closed to `video/webm`.
+        let mut fake_audio_body = Vec::new();
+        fake_audio_body.extend_from_slice(&ebml_elem(EBML_ID_TRACK_TYPE, &[2]));
+        fake_audio_body.extend_from_slice(&ebml_elem(EBML_ID_VIDEO, &ebml_elem(0xB0, &[1])));
+        let fake_audio_tracks = ebml_elem(
+            EBML_ID_TRACKS,
+            &ebml_elem(EBML_ID_TRACK_ENTRY, &fake_audio_body),
+        );
+        assert_eq!(
+            sniff_media(
+                "contradict.webm",
+                &build_webm(false, &fake_audio_tracks),
+                TEST_SVG_MAX
+            ),
+            Some(MediaKind::Video("video/webm"))
+        );
+
+        // Matroska DocType with audio-only Tracks remains `video/x-matroska`.
+        let mut mkv_audio = ebml_header(b"matroska");
+        mkv_audio.extend_from_slice(&ebml_elem(EBML_ID_SEGMENT, &minimal_seg));
+        assert_eq!(
+            sniff_media("audio.mka", &mkv_audio, TEST_SVG_MAX),
+            Some(MediaKind::Video("video/x-matroska"))
+        );
+
+        // 3. Truncated / header-only WebM without `Tracks` (or with truncated `Tracks` / empty
+        //    `Tracks` / missing `TrackType`) safely falls back to `MediaKind::Video("video/webm")`.
+        let header_only = ebml_header(b"webm");
+        assert_eq!(
+            sniff_media("header_only.webm", &header_only, TEST_SVG_MAX),
+            Some(MediaKind::Video("video/webm"))
+        );
+        let info_only = build_webm(false, &webm_info());
+        assert_eq!(
+            sniff_media("info_only.webm", &info_only, TEST_SVG_MAX),
+            Some(MediaKind::Video("video/webm"))
+        );
+        // Truncate right in the middle of `Tracks` payload.
+        let truncated_tracks = &minimal_audio[..minimal_audio.len() - 4];
+        assert_eq!(
+            sniff_media("trunc_tracks.webm", truncated_tracks, TEST_SVG_MAX),
+            Some(MediaKind::Video("video/webm"))
+        );
+        // Empty `Tracks` element.
+        assert_eq!(
+            sniff_media(
+                "empty_tracks.webm",
+                &build_webm(false, &ebml_elem(EBML_ID_TRACKS, &[])),
+                TEST_SVG_MAX
+            ),
+            Some(MediaKind::Video("video/webm"))
+        );
+        // `TrackEntry` missing mandatory `TrackType`.
+        let missing_type = ebml_elem(EBML_ID_TRACK_ENTRY, &ebml_elem(0x86, b"A_OPUS"));
+        assert_eq!(
+            sniff_media(
+                "no_type.webm",
+                &build_webm(false, &ebml_elem(EBML_ID_TRACKS, &missing_type)),
+                TEST_SVG_MAX
+            ),
+            Some(MediaKind::Video("video/webm"))
+        );
+        // Duplicate `Tracks` (audio then video) fails closed to `video/webm`.
+        let mut dup_tracks = ebml_elem(EBML_ID_TRACKS, &opus_track);
+        dup_tracks.extend_from_slice(&ebml_elem(EBML_ID_TRACKS, &vp8_track));
+        assert_eq!(
+            sniff_media(
+                "dup_tracks.webm",
+                &build_webm(false, &dup_tracks),
+                TEST_SVG_MAX
+            ),
+            Some(MediaKind::Video("video/webm"))
+        );
+        // Chained second WebM document after a finite audio-only Segment fails closed.
+        let mut chained = minimal_audio.clone();
+        chained.extend_from_slice(&build_webm(false, &av_seg));
+        assert_eq!(
+            sniff_media("chained.webm", &chained, TEST_SVG_MAX),
+            Some(MediaKind::Video("video/webm"))
+        );
+
+        // 5. Exact-64 KiB boundary truncation and exact-64 KiB chained WebM regression tests.
+        //    Pad a finite audio-only Segment with `Void` so the entire first WebM document ends at
+        //    exact byte 65,536 (`MAX_WEBM_SCAN_BYTES`).
+        let header_bytes = ebml_header(b"webm");
+        let seg_prefix = minimal_seg.clone();
+        // Segment header: 4-byte ID (`18 53 80 67`) + 3-byte VINT size (for payloads ~65 KiB).
+        let target_seg_payload = MAX_WEBM_SCAN_BYTES - header_bytes.len() - 4 - 3;
+        // Void header: 1-byte ID (`EC`) + 3-byte VINT size (for payloads >= 16,383 bytes).
+        let void_payload_len = target_seg_payload - seg_prefix.len() - 1 - 3;
+        let mut exact_64k_seg = seg_prefix.clone();
+        exact_64k_seg.extend_from_slice(&ebml_elem(EBML_ID_VOID, &vec![0u8; void_payload_len]));
+        let exact_64k_audio = build_webm(false, &exact_64k_seg);
+        assert_eq!(exact_64k_audio.len(), MAX_WEBM_SCAN_BYTES);
+        // Standalone finite audio-only WebM ending cleanly at exact 64 KiB -> `audio/webm`.
+        assert_eq!(
+            sniff_media("exact_64k.weba", &exact_64k_audio, TEST_SVG_MAX),
+            Some(MediaKind::Audio("audio/webm"))
+        );
+
+        // Chained video WebM appended immediately at byte 65,536 -> MUST fail closed to
+        // `video/webm` (even when the first Segment also contained a Cluster before 64 KiB).
+        let mut chained_at_64k = exact_64k_audio.clone();
+        chained_at_64k.extend_from_slice(&build_webm(false, &av_seg));
+        assert!(chained_at_64k.len() > MAX_WEBM_SCAN_BYTES);
+        assert_eq!(
+            sniff_media("chained_at_64k.webm", &chained_at_64k, TEST_SVG_MAX),
+            Some(MediaKind::Video("video/webm"))
+        );
+
+        let cluster_elem = ebml_elem(EBML_ID_CLUSTER, &ebml_elem(0xE7, &[0]));
+        let mut exact_64k_with_cluster_seg = seg_prefix.clone();
+        exact_64k_with_cluster_seg.extend_from_slice(&cluster_elem);
+        let void_after_cluster = target_seg_payload - exact_64k_with_cluster_seg.len() - 1 - 3;
+        exact_64k_with_cluster_seg
+            .extend_from_slice(&ebml_elem(EBML_ID_VOID, &vec![0u8; void_after_cluster]));
+        let mut chained_cluster_at_64k = build_webm(false, &exact_64k_with_cluster_seg);
+        assert_eq!(chained_cluster_at_64k.len(), MAX_WEBM_SCAN_BYTES);
+        chained_cluster_at_64k.extend_from_slice(&build_webm(false, &av_seg));
+        assert_eq!(
+            sniff_media(
+                "chained_cluster_at_64k.webm",
+                &chained_cluster_at_64k,
+                TEST_SVG_MAX
+            ),
+            Some(MediaKind::Video("video/webm"))
+        );
+
+        // Exact-64 KiB boundary truncation before `Cluster`:
+        // (a) Unknown-size Segment whose `Tracks + Void` lands at exact byte 65,536, followed by a
+        //     second `Tracks` with video past 64 KiB -> MUST fail closed to `video/webm`.
+        let unknown_void_len =
+            MAX_WEBM_SCAN_BYTES - header_bytes.len() - 4 - 8 - seg_prefix.len() - 1 - 3;
+        let mut unknown_trunc_seg = seg_prefix.clone();
+        unknown_trunc_seg.extend_from_slice(&ebml_elem(EBML_ID_VOID, &vec![0u8; unknown_void_len]));
+        let mut unknown_trunc_64k = build_webm(true, &unknown_trunc_seg);
+        assert_eq!(unknown_trunc_64k.len(), MAX_WEBM_SCAN_BYTES);
+        assert_eq!(
+            sniff_media(
+                "unknown_no_cluster_64k.webm",
+                &unknown_trunc_64k,
+                TEST_SVG_MAX
+            ),
+            Some(MediaKind::Video("video/webm"))
+        );
+        unknown_trunc_64k.extend_from_slice(&ebml_elem(EBML_ID_TRACKS, &vp8_track));
+        assert_eq!(
+            sniff_media("unknown_trunc_64k.webm", &unknown_trunc_64k, TEST_SVG_MAX),
+            Some(MediaKind::Video("video/webm"))
+        );
+
+        // (b) Finite Segment > 64 KiB whose `Tracks + Void` lands at exact byte 65,536 without a
+        //     `Cluster`, followed by a duplicate `Tracks` carrying video past byte 65,536 -> MUST
+        //     fail closed to `video/webm`.
+        let mut finite_past_64k_seg = exact_64k_seg;
+        finite_past_64k_seg.extend_from_slice(&ebml_elem(EBML_ID_TRACKS, &vp8_track));
+        let finite_past_64k = build_webm(false, &finite_past_64k_seg);
+        assert!(finite_past_64k.len() > MAX_WEBM_SCAN_BYTES);
+        assert_eq!(
+            sniff_media("finite_trunc_64k.webm", &finite_past_64k, TEST_SVG_MAX),
+            Some(MediaKind::Video("video/webm"))
+        );
+
+        // (c) Finite Segment truncated mid-Segment before `Cluster` (`declared_end > data.len()`)
+        //     -> MUST fail closed to `video/webm`.
+        let mut trunc_before_cluster = ebml_header(b"webm");
+        trunc_before_cluster.extend_from_slice(&ebml_id_bytes(EBML_ID_SEGMENT));
+        trunc_before_cluster.extend_from_slice(&ebml_vint_size(2_000_000));
+        trunc_before_cluster.extend_from_slice(&minimal_seg);
+        assert_eq!(
+            sniff_media(
+                "trunc_before_cluster.webm",
+                &trunc_before_cluster,
+                TEST_SVG_MAX
+            ),
+            Some(MediaKind::Video("video/webm"))
+        );
+
+        // 6. CodecID (`0x86`) video-codec spoofing and `TrackType` allowlist regression tests.
+        //    `TrackType = 2` (audio) carrying a `V_*` CodecID (any case, or NUL-prefixed) without
+        //    a `Video (0xE0)` element MUST fail closed to `video/webm`.
+        for spoofed_codec in [
+            b"V_VP8".as_slice(),
+            b"v_vp9".as_slice(),
+            b"V_AV1\0".as_slice(),
+            b"\0V_VP8".as_slice(),
+        ] {
+            let spoofed_track = track_entry(1, 2, spoofed_codec);
+            let mut seg = webm_info();
+            seg.extend_from_slice(&ebml_elem(EBML_ID_TRACKS, &spoofed_track));
+            assert_eq!(
+                sniff_media("spoofed_codec.webm", &build_webm(false, &seg), TEST_SVG_MAX),
+                Some(MediaKind::Video("video/webm")),
+                "CodecID {spoofed_codec:?} on TrackType=2 must fail closed"
+            );
+        }
+
+        // Duplicate `CodecID` inside a single `TrackEntry` MUST fail closed to `video/webm`.
+        let mut dup_codec_body = Vec::new();
+        dup_codec_body.extend_from_slice(&ebml_elem(EBML_ID_TRACK_TYPE, &[2]));
+        dup_codec_body.extend_from_slice(&ebml_elem(EBML_ID_CODEC_ID, b"A_OPUS"));
+        dup_codec_body.extend_from_slice(&ebml_elem(EBML_ID_CODEC_ID, b"A_VORBIS"));
+        let dup_codec_tracks = ebml_elem(
+            EBML_ID_TRACKS,
+            &ebml_elem(EBML_ID_TRACK_ENTRY, &dup_codec_body),
+        );
+        assert_eq!(
+            sniff_media(
+                "dup_codec.webm",
+                &build_webm(false, &dup_codec_tracks),
+                TEST_SVG_MAX
+            ),
+            Some(MediaKind::Video("video/webm"))
+        );
+
+        // Unknown / non-allowlisted `TrackType` values (e.g., 18 buttons, 32 control, 99 unknown)
+        // MUST fail closed to `video/webm`, even alongside a valid audio track.
+        for bad_track_type in [0u8, 1, 3, 16, 18, 32, 99] {
+            let mut tracks = opus_track.clone();
+            tracks.extend_from_slice(&track_entry(2, bad_track_type, b"S_TEXT/WEBVTT"));
+            let mut seg = webm_info();
+            seg.extend_from_slice(&ebml_elem(EBML_ID_TRACKS, &tracks));
+            assert_eq!(
+                sniff_media(
+                    "bad_track_type.webm",
+                    &build_webm(false, &seg),
+                    TEST_SVG_MAX
+                ),
+                Some(MediaKind::Video("video/webm")),
+                "TrackType={bad_track_type} must fail closed"
+            );
+        }
+
+        // Allowlisted non-visual `TrackType` values (`17` subtitle, `33` metadata) alongside an
+        // audio track classify as `audio/webm`, while without an audio track they stay `video/webm`.
+        for (non_visual_type, codec) in [
+            (17u8, b"S_TEXT/WEBVTT".as_slice()),
+            (33u8, b"D_WEBVTT/METADATA".as_slice()),
+        ] {
+            let non_visual = track_entry(2, non_visual_type, codec);
+            let mut audio_plus = opus_track.clone();
+            audio_plus.extend_from_slice(&non_visual);
+            let mut seg_with_audio = webm_info();
+            seg_with_audio.extend_from_slice(&ebml_elem(EBML_ID_TRACKS, &audio_plus));
+            assert_eq!(
+                sniff_media(
+                    "audio_plus_non_visual.weba",
+                    &build_webm(false, &seg_with_audio),
+                    TEST_SVG_MAX
+                ),
+                Some(MediaKind::Audio("audio/webm"))
+            );
+
+            let mut seg_only_non_visual = webm_info();
+            seg_only_non_visual.extend_from_slice(&ebml_elem(EBML_ID_TRACKS, &non_visual));
+            assert_eq!(
+                sniff_media(
+                    "only_non_visual.webm",
+                    &build_webm(false, &seg_only_non_visual),
+                    TEST_SVG_MAX
+                ),
+                Some(MediaKind::Video("video/webm"))
+            );
+        }
+        // Tracks padded with > MAX_WEBM_TRACKS_ELEMENTS `Void` elements before a video track
+        // exhausts scan budget and fails closed to `video/webm`.
+        let mut padded_tracks = opus_track.clone();
+        for _ in 0..MAX_WEBM_TRACKS_ELEMENTS {
+            padded_tracks.extend_from_slice(&ebml_elem(EBML_ID_VOID, &[]));
+        }
+        padded_tracks.extend_from_slice(&vp8_track);
+        assert_eq!(
+            sniff_media(
+                "padded_tracks.webm",
+                &build_webm(false, &ebml_elem(EBML_ID_TRACKS, &padded_tracks)),
+                TEST_SVG_MAX
+            ),
+            Some(MediaKind::Video("video/webm"))
+        );
+
+        // 4. Malformed VINTs, reserved IDs, zero-length floods, and oversized 8-byte EBML lengths:
+        //    never panic, never infinite-loop, always fail safe to `video/webm`.
+        let mut zero_vint_id = ebml_header(b"webm");
+        zero_vint_id.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
+        assert_eq!(
+            sniff_media("zero_id.webm", &zero_vint_id, TEST_SVG_MAX),
+            Some(MediaKind::Video("video/webm"))
+        );
+
+        let mut zero_vint_size = ebml_header(b"webm");
+        zero_vint_size.extend_from_slice(&ebml_id_bytes(EBML_ID_SEGMENT));
+        zero_vint_size.push(0x00);
+        assert_eq!(
+            sniff_media("zero_size.webm", &zero_vint_size, TEST_SVG_MAX),
+            Some(MediaKind::Video("video/webm"))
+        );
+
+        let mut reserved_id_ff = ebml_header(b"webm");
+        reserved_id_ff.extend_from_slice(&ebml_id_bytes(EBML_ID_SEGMENT));
+        reserved_id_ff.extend_from_slice(&[0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+        reserved_id_ff.extend_from_slice(&[0xFF, 0x80]); // reserved 1-byte ID 0xFF
+        assert_eq!(
+            sniff_media("reserved_ff.webm", &reserved_id_ff, TEST_SVG_MAX),
+            Some(MediaKind::Video("video/webm"))
+        );
+
+        // Oversized 8-byte finite VINT length (0x00FF_FFFF_FFFF_FFFE -> overflows 32-bit usize).
+        let mut oversized_tracks = ebml_header(b"webm");
+        oversized_tracks.extend_from_slice(&ebml_id_bytes(EBML_ID_SEGMENT));
+        oversized_tracks.extend_from_slice(&[0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+        oversized_tracks.extend_from_slice(&ebml_id_bytes(EBML_ID_TRACKS));
+        oversized_tracks.extend_from_slice(&[0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE]);
+        oversized_tracks.extend_from_slice(&opus_track);
+        assert_eq!(
+            sniff_media("oversized.webm", &oversized_tracks, TEST_SVG_MAX),
+            Some(MediaKind::Video("video/webm"))
+        );
+
+        // Repeated zero-length Void elements (0xEC 0x80) inside Segment must terminate cleanly.
+        let mut zero_len_flood = Vec::with_capacity(2048);
+        for _ in 0..1024 {
+            zero_len_flood.extend_from_slice(&[0xEC, 0x80]);
+        }
+        zero_len_flood.extend_from_slice(&ebml_elem(EBML_ID_TRACKS, &opus_track));
+        assert_eq!(
+            sniff_media(
+                "void_flood.webm",
+                &build_webm(true, &zero_len_flood),
+                TEST_SVG_MAX
+            ),
+            Some(MediaKind::Video("video/webm"))
+        );
+
+        // Direct unit coverage for malformed EBML primitives.
+        assert_eq!(read_ebml_id(&[], 0), None);
+        assert_eq!(read_ebml_id(&[0x00], 0), None);
+        assert_eq!(read_ebml_id(&[0x0F, 0x01, 0x02, 0x03, 0x04], 0), None); // 5-byte ID rejected
+        assert_eq!(read_ebml_id(&[0x80], 0), None); // all-zero VINT_DATA
+        assert_eq!(read_ebml_id(&[0xFF], 0), None); // all-one VINT_DATA
+        assert_eq!(read_ebml_id(&[0x40, 0x00], 0), None);
+        assert_eq!(read_ebml_id(&[0x7F, 0xFF], 0), None);
+        assert_eq!(read_ebml_size(&[], 0), None);
+        assert_eq!(read_ebml_size(&[0x00], 0), None);
+        assert_eq!(read_ebml_size(&[0x01, 0xFF], 0), None); // truncated 8-byte VINT
+        assert_eq!(read_ebml_size(&[0xFF], 0), Some((EbmlSize::Unknown, 1)));
+        assert_eq!(read_ebml_size(&[0x80], 0), Some((EbmlSize::Known(0), 1)));
+        assert_eq!(read_ebml_uint(&[0u8; 9]), None);
+        assert_eq!(read_ebml_uint(&[]), Some(0));
+        assert_eq!(read_ebml_uint(&[0x00, 0x02]), Some(2));
+    }
+
+    #[test]
+    fn safari_fmp4_audio_only_and_fail_closed_edge_cases() {
+        fn mp4_box(box_type: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(8 + payload.len());
+            out.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+            out.extend_from_slice(box_type);
+            out.extend_from_slice(payload);
+            out
+        }
+        fn hdlr_box(handler_type: &[u8; 4]) -> Vec<u8> {
+            let mut payload = Vec::with_capacity(25);
+            payload.extend_from_slice(&[0u8; 4]); // version + flags
+            payload.extend_from_slice(&[0u8; 4]); // pre_defined
+            payload.extend_from_slice(handler_type);
+            payload.extend_from_slice(&[0u8; 12]); // reserved
+            payload.push(0); // name
+            mp4_box(b"hdlr", &payload)
+        }
+        fn trak_box(handler_type: &[u8; 4]) -> Vec<u8> {
+            let mdia = mp4_box(b"mdia", &hdlr_box(handler_type));
+            mp4_box(b"trak", &mdia)
+        }
+
+        // Safari MediaRecorder audio/mp4 emits generic `iso5`/`mp41`/`isom` ftyp (no `M4A ` brand).
+        let mut ftyp_payload = Vec::new();
+        ftyp_payload.extend_from_slice(b"iso5");
+        ftyp_payload.extend_from_slice(&1u32.to_be_bytes());
+        ftyp_payload.extend_from_slice(b"iso5iso6mp41");
+        let ftyp = mp4_box(b"ftyp", &ftyp_payload);
+        let audio_moov = mp4_box(b"moov", &trak_box(b"soun"));
+
+        // 1. Safari 100-fragment audio-only fMP4 (> 64 top-level boxes: 1 ftyp + 1 moov + 200
+        //    moof/mdat boxes = 202 boxes) MUST classify as `Audio("audio/mp4")`.
+        let mut safari_100_frags = ftyp.clone();
+        safari_100_frags.extend_from_slice(&audio_moov);
+        for _ in 0..100 {
+            safari_100_frags.extend_from_slice(&mp4_box(b"moof", &[0u8; 16]));
+            safari_100_frags.extend_from_slice(&mp4_box(b"mdat", &[0xAAu8; 32]));
+        }
+        assert_eq!(
+            sniff_media("voice.mp4", &safari_100_frags, TEST_SVG_MAX),
+            Some(MediaKind::Audio("audio/mp4"))
+        );
+
+        // Also confirm `styp`, `sidx`, and `mfra` fragment boxes after `moov(soun)` classify as
+        // `Audio("audio/mp4")`.
+        for frag_type in [b"styp", b"sidx", b"mfra"] {
+            let mut buf = ftyp.clone();
+            buf.extend_from_slice(&audio_moov);
+            buf.extend_from_slice(&mp4_box(frag_type, &[0u8; 12]));
+            for _ in 0..70 {
+                buf.extend_from_slice(&mp4_box(b"moof", &[0u8; 8]));
+                buf.extend_from_slice(&mp4_box(b"mdat", &[0u8; 8]));
+            }
+            assert_eq!(
+                sniff_media("voice_frag.mp4", &buf, TEST_SVG_MAX),
+                Some(MediaKind::Audio("audio/mp4")),
+                "fragment box {frag_type:?} after audio moov must classify as audio/mp4"
+            );
+        }
+
+        // 2. Chunk-0 truncated mid-`moof` audio fMP4 (both immediately after `moov` with 32-bit
+        //    or 64-bit largesize header, and mid-fragment stream) MUST classify as `Audio("audio/mp4")`.
+        let mut trunc_first_moof = ftyp.clone();
+        trunc_first_moof.extend_from_slice(&audio_moov);
+        trunc_first_moof.extend_from_slice(&4096u32.to_be_bytes());
+        trunc_first_moof.extend_from_slice(b"moof");
+        trunc_first_moof.extend_from_slice(&[0x11u8; 24]);
+        assert_eq!(
+            sniff_media("chunk0_mid_moof.mp4", &trunc_first_moof, TEST_SVG_MAX),
+            Some(MediaKind::Audio("audio/mp4"))
+        );
+
+        let mut trunc_first_moof_64 = ftyp.clone();
+        trunc_first_moof_64.extend_from_slice(&audio_moov);
+        trunc_first_moof_64.extend_from_slice(&1u32.to_be_bytes());
+        trunc_first_moof_64.extend_from_slice(b"moof");
+        trunc_first_moof_64.extend_from_slice(&8192u64.to_be_bytes());
+        trunc_first_moof_64.extend_from_slice(&[0x22u8; 16]);
+        assert_eq!(
+            sniff_media("chunk0_mid_moof64.mp4", &trunc_first_moof_64, TEST_SVG_MAX),
+            Some(MediaKind::Audio("audio/mp4"))
+        );
+
+        // Truncated `styp`/`sidx` after `moov(soun)` MUST also classify as `Audio("audio/mp4")`.
+        let mut trunc_sidx = ftyp.clone();
+        trunc_sidx.extend_from_slice(&audio_moov);
+        trunc_sidx.extend_from_slice(&512u32.to_be_bytes());
+        trunc_sidx.extend_from_slice(b"sidx");
+        trunc_sidx.extend_from_slice(&[0u8; 12]);
+        assert_eq!(
+            sniff_media("chunk0_mid_sidx.mp4", &trunc_sidx, TEST_SVG_MAX),
+            Some(MediaKind::Audio("audio/mp4"))
+        );
+
+        // 3. Fragmented video+audio MP4 MUST classify as `Video("video/mp4")`.
+        let mut av_moov_payload = trak_box(b"soun");
+        av_moov_payload.extend_from_slice(&trak_box(b"vide"));
+        let mut fragmented_av = ftyp.clone();
+        fragmented_av.extend_from_slice(&mp4_box(b"moov", &av_moov_payload));
+        for _ in 0..100 {
+            fragmented_av.extend_from_slice(&mp4_box(b"moof", &[0u8; 16]));
+            fragmented_av.extend_from_slice(&mp4_box(b"mdat", &[0xBBu8; 32]));
+        }
+        assert_eq!(
+            sniff_media("clip_fmp4.mp4", &fragmented_av, TEST_SVG_MAX),
+            Some(MediaKind::Video("video/mp4"))
+        );
+
+        // Fragmented `soun` + `pict` MP4 MUST classify as `Video("video/mp4")`.
+        let mut pict_moov_payload = trak_box(b"soun");
+        pict_moov_payload.extend_from_slice(&trak_box(b"pict"));
+        let mut fragmented_pict = ftyp.clone();
+        fragmented_pict.extend_from_slice(&mp4_box(b"moov", &pict_moov_payload));
+        fragmented_pict.extend_from_slice(&mp4_box(b"moof", &[0u8; 16]));
+        assert_eq!(
+            sniff_media("pict_fmp4.mp4", &fragmented_pict, TEST_SVG_MAX),
+            Some(MediaKind::Video("video/mp4"))
+        );
+
+        // 4. `moof`-before-`moov` truncated MP4 (moov not yet seen) MUST fail safe to `Video("video/mp4")`.
+        let mut moof_before_moov_trunc = ftyp.clone();
+        moof_before_moov_trunc.extend_from_slice(&4096u32.to_be_bytes());
+        moof_before_moov_trunc.extend_from_slice(b"moof");
+        moof_before_moov_trunc.extend_from_slice(&[0x33u8; 24]);
+        assert_eq!(
+            sniff_media(
+                "moof_before_moov.mp4",
+                &moof_before_moov_trunc,
+                TEST_SVG_MAX
+            ),
+            Some(MediaKind::Video("video/mp4"))
+        );
+
+        // Empty `moov` (no `soun` track) followed by `moof` MUST fail safe to `Video("video/mp4")`.
+        let mut empty_moov_fmp4 = ftyp.clone();
+        empty_moov_fmp4.extend_from_slice(&mp4_box(b"moov", &[]));
+        empty_moov_fmp4.extend_from_slice(&mp4_box(b"moof", &[0u8; 16]));
+        assert_eq!(
+            sniff_media("empty_moov.mp4", &empty_moov_fmp4, TEST_SVG_MAX),
+            Some(MediaKind::Video("video/mp4"))
+        );
+
+        // 5. Chained `ftyp` appearing after `moov(soun)` before media/fragment boxes MUST fail
+        //    closed to `Video("video/mp4")`.
+        let mut chained_ftyp = ftyp.clone();
+        chained_ftyp.extend_from_slice(&audio_moov);
+        chained_ftyp.extend_from_slice(&ftyp);
+        chained_ftyp.extend_from_slice(&mp4_box(b"moof", &[0u8; 16]));
+        assert_eq!(
+            sniff_media("chained_ftyp.mp4", &chained_ftyp, TEST_SVG_MAX),
+            Some(MediaKind::Video("video/mp4"))
+        );
+
+        // Malformed `moof` header (declared size 4 < 8) after `moov(soun)` MUST fail closed.
+        let mut bad_moof = ftyp.clone();
+        bad_moof.extend_from_slice(&audio_moov);
+        bad_moof.extend_from_slice(&[0x00, 0x00, 0x00, 0x04, b'm', b'o', b'o', b'f']);
+        assert_eq!(
+            sniff_media("bad_moof.mp4", &bad_moof, TEST_SVG_MAX),
+            Some(MediaKind::Video("video/mp4"))
+        );
+
+        // 6. Concatenated MP4 (`[ftyp|moov(soun)|mdat] || [ftyp|moov(vide)|mdat]`), dual-`moov`
+        //    polyglot (`ftyp|moov(soun)|mdat|moov(vide)`), trailing malformed box after `mdat`,
+        //    non-media padding after `mdat` pushing `moov(vide)` past `MAX_TOP_BOXES`, and a
+        //    chained `ftyp` sitting exactly at box index 64 MUST all fail closed to `video/mp4`.
+        let video_moov = mp4_box(b"moov", &trak_box(b"vide"));
+        let mut concat_mp4 = ftyp.clone();
+        concat_mp4.extend_from_slice(&audio_moov);
+        concat_mp4.extend_from_slice(&mp4_box(b"mdat", &[0xAAu8; 16]));
+        concat_mp4.extend_from_slice(&ftyp);
+        concat_mp4.extend_from_slice(&video_moov);
+        concat_mp4.extend_from_slice(&mp4_box(b"mdat", &[0xBBu8; 16]));
+        assert_eq!(
+            sniff_media("concat_av.mp4", &concat_mp4, TEST_SVG_MAX),
+            Some(MediaKind::Video("video/mp4"))
+        );
+
+        let mut dual_moov_polyglot = ftyp.clone();
+        dual_moov_polyglot.extend_from_slice(&audio_moov);
+        dual_moov_polyglot.extend_from_slice(&mp4_box(b"mdat", &[0xAAu8; 16]));
+        dual_moov_polyglot.extend_from_slice(&video_moov);
+        assert_eq!(
+            sniff_media("dual_moov_video.mp4", &dual_moov_polyglot, TEST_SVG_MAX),
+            Some(MediaKind::Video("video/mp4"))
+        );
+
+        let mut dual_moov_pict = ftyp.clone();
+        dual_moov_pict.extend_from_slice(&audio_moov);
+        dual_moov_pict.extend_from_slice(&mp4_box(b"moof", &[0u8; 16]));
+        dual_moov_pict.extend_from_slice(&mp4_box(b"mdat", &[0xAAu8; 16]));
+        dual_moov_pict.extend_from_slice(&mp4_box(b"moov", &trak_box(b"pict")));
+        assert_eq!(
+            sniff_media("dual_moov_pict.mp4", &dual_moov_pict, TEST_SVG_MAX),
+            Some(MediaKind::Video("video/mp4"))
+        );
+
+        let mut mdat_then_malformed = ftyp.clone();
+        mdat_then_malformed.extend_from_slice(&audio_moov);
+        mdat_then_malformed.extend_from_slice(&mp4_box(b"mdat", &[0xAAu8; 16]));
+        mdat_then_malformed.extend_from_slice(&[0x00, 0x00, 0x00, 0x04, b'f', b'r', b'e', b'e']);
+        assert_eq!(
+            sniff_media("mdat_malformed.mp4", &mdat_then_malformed, TEST_SVG_MAX),
+            Some(MediaKind::Video("video/mp4"))
+        );
+
+        let mut mdat_then_truncated_free = ftyp.clone();
+        mdat_then_truncated_free.extend_from_slice(&audio_moov);
+        mdat_then_truncated_free.extend_from_slice(&mp4_box(b"mdat", &[0xAAu8; 16]));
+        mdat_then_truncated_free.extend_from_slice(&256u32.to_be_bytes());
+        mdat_then_truncated_free.extend_from_slice(b"free");
+        mdat_then_truncated_free.extend_from_slice(&[0u8; 8]);
+        assert_eq!(
+            sniff_media(
+                "mdat_trunc_free.mp4",
+                &mdat_then_truncated_free,
+                TEST_SVG_MAX
+            ),
+            Some(MediaKind::Video("video/mp4"))
+        );
+
+        let mut padded_after_mdat = ftyp.clone();
+        padded_after_mdat.extend_from_slice(&audio_moov);
+        padded_after_mdat.extend_from_slice(&mp4_box(b"mdat", &[0xAAu8; 8]));
+        for _ in 0..64 {
+            padded_after_mdat.extend_from_slice(&mp4_box(b"free", &[]));
+        }
+        padded_after_mdat.extend_from_slice(&mp4_box(b"mdat", &[0xAAu8; 8]));
+        padded_after_mdat.extend_from_slice(&video_moov);
+        assert_eq!(
+            sniff_media("padded_after_mdat.mp4", &padded_after_mdat, TEST_SVG_MAX),
+            Some(MediaKind::Video("video/mp4"))
+        );
+
+        // Chained `ftyp` sitting right at box index 64 (after `ftyp` + `moov` + 62 `moof`/`mdat`
+        // boxes) MUST also fail closed.
+        let mut ftyp_at_cap = ftyp.clone();
+        ftyp_at_cap.extend_from_slice(&audio_moov);
+        for _ in 0..31 {
+            ftyp_at_cap.extend_from_slice(&mp4_box(b"moof", &[0u8; 8]));
+            ftyp_at_cap.extend_from_slice(&mp4_box(b"mdat", &[0u8; 8]));
+        }
+        ftyp_at_cap.extend_from_slice(&ftyp);
+        ftyp_at_cap.extend_from_slice(&video_moov);
+        assert_eq!(
+            sniff_media("ftyp_at_cap.mp4", &ftyp_at_cap, TEST_SVG_MAX),
             Some(MediaKind::Video("video/mp4"))
         );
     }

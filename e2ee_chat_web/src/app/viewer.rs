@@ -24,6 +24,7 @@ use crate::{
 
 use super::{
     Toast,
+    call::{IncomingCallLayer, IncomingCallPopover},
     common::{act, download_blob},
     engine,
     media::{
@@ -280,6 +281,7 @@ pub(super) fn Viewer() -> impl IntoView {
             </div>
             <div class="viewer-content" node_ref=shown_content>{content}</div>
             <Toast />
+            <IncomingCallPopover layer=IncomingCallLayer::Viewer />
         </dialog>
         <a hidden node_ref=download_anchor></a>
     }
@@ -310,7 +312,7 @@ fn VideoView(url: String) -> impl IntoView {
     });
     view! {
         <div class="media">
-            <video node_ref=video_ref src=url controls></video>
+            <video node_ref=video_ref src=url controls playsinline webkit-playsinline=""></video>
         </div>
     }
 }
@@ -349,7 +351,14 @@ fn StreamedView(streamed: Streamed) -> impl IntoView {
     if streamed.video {
         view! {
             <div class="media">
-                <video node_ref=video_ref src=streamed.url controls on:error=unplayable></video>
+                <video
+                    node_ref=video_ref
+                    src=streamed.url
+                    controls
+                    playsinline
+                    webkit-playsinline=""
+                    on:error=unplayable
+                ></video>
             </div>
         }
         .into_any()

@@ -1,6 +1,7 @@
 //! The page: the chat list beside the open chat, the dialogs, the viewer and the dropzone.
 
 mod auth;
+mod call;
 mod chat;
 mod common;
 mod composer;
@@ -14,6 +15,7 @@ mod sidebar;
 #[cfg(test)]
 mod tests;
 mod viewer;
+mod voice;
 
 pub(crate) use media::{cancel_pending_previews, revoke_all_blob_urls};
 
@@ -30,6 +32,9 @@ use crate::{
 };
 
 use self::{
+    call::{
+        ActiveCallOverlay, CallMediaSink, IncomingCallLayer, IncomingCallPopover, MinimizedCallBar,
+    },
     chat::ChatPane,
     common::{Copyable, InvitationLink, new_chat, send_files_to},
     dialogs::VaultDialog,
@@ -81,10 +86,18 @@ pub fn App() -> impl IntoView {
                     .saturating_add(u32::from(contact.request))
             })
         });
-        document().set_title(&match unread {
-            0 => "ratchetx2 chat".to_string(),
-            unread => format!("({unread}) ratchetx2 chat"),
-        });
+        let incoming = ui.incoming_call.get();
+        if let Some(incoming) = incoming {
+            document().set_title(&format!(
+                "Incoming call · {} · ratchetx2 chat",
+                incoming.peer_label
+            ));
+        } else {
+            document().set_title(&match unread {
+                0 => "ratchetx2 chat".to_string(),
+                unread => format!("({unread}) ratchetx2 chat"),
+            });
+        }
         crate::glue::set_app_badge(unread);
     });
     // Capture browser PWA installability quietly (for Settings) and handle `launchQueue` URLs so
@@ -97,12 +110,14 @@ pub fn App() -> impl IntoView {
             engine().handle_launch_url(&target_url).await;
         });
     });
-    // Back on the page, sync now, and count what came to the open chat meanwhile as read: it
-    // shows already, so the chat needs no reloading.
+    // Back on the page, sync now, recover any paused/backgrounded call media & Wake Lock, and
+    // count what came to the open chat meanwhile as read: it shows already, so the chat needs no
+    // reloading.
     let _ = window_event_listener(ev::visibilitychange, move |_| {
         if !document().hidden() && ui.phase.get_untracked() == Phase::Unlocked {
             let engine = engine();
             engine.wake();
+            engine.handle_foreground_return();
             if let Some(peer) = ui.open.get_untracked() {
                 spawn_local(async move { engine.mark_read(peer).await });
             }
@@ -114,6 +129,7 @@ pub fn App() -> impl IntoView {
     view! {
         <div class="app">
             <TopBar />
+            <MinimizedCallBar />
             <UpdateRequiredBanner />
             <Show
                 when=move || ui.phase.get() == Phase::Unlocked
@@ -151,8 +167,11 @@ pub fn App() -> impl IntoView {
                 </div>
             </Show>
         </div>
+        <CallMediaSink />
+        <ActiveCallOverlay />
         <VaultDialog />
         <Viewer />
+        <IncomingCallPopover layer=IncomingCallLayer::Root />
         <Toast />
         <Dropzone />
     }
@@ -372,6 +391,9 @@ fn Dropzone() -> impl IntoView {
             && ui.viewer.with_untracked(Option::is_none)
             && ui.opening.with_untracked(Option::is_none)
             && ui.streaming.with_untracked(Option::is_none)
+            && !ui
+                .call
+                .with_untracked(|c| c.as_ref().is_some_and(|c| !c.minimized))
             && ui
                 .open
                 .get_untracked()
@@ -417,6 +439,7 @@ fn Dropzone() -> impl IntoView {
             && ui.viewer.with(Option::is_none)
             && ui.opening.with(Option::is_none)
             && ui.streaming.with(Option::is_none)
+            && !ui.call.with(|c| c.as_ref().is_some_and(|c| !c.minimized))
             && ui
                 .open
                 .get()

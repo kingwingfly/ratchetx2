@@ -5,18 +5,20 @@ use wasm_bindgen::JsCast;
 use crate::{
     icon::{Icon, icon},
     state::{
-        Body, ContactView, Delivery, Dialog, MessageRow, SecurityAlert, SharedContact, UploadState,
-        UploadView,
+        Body, CallLogOutcome, ContactView, Delivery, Dialog, MessageRow, SecurityAlert,
+        SharedContact, UploadState, UploadView,
     },
     util::{clock, hex, sanitize_filename, sanitize_shared_name, short},
 };
 
 use super::{
+    call::call_disabled_reason,
     common::{act, act_while, avatar_letters, extension, open_new_chat_for_shared},
     composer::Composer,
     engine, history,
     media::{InlineMedia, Source, file_card, inline_media},
     ui,
+    voice::VoiceMessageBubble,
 };
 
 /// Compute `(css_class, label, tooltip)` for a contact's security badge (`detailed` shows the full
@@ -107,6 +109,13 @@ pub(super) fn ChatPane(peer: AccountId) -> impl IntoView {
         }
     };
     let sec_busy = RwSignal::new(false);
+    let call_starting = RwSignal::new(false);
+    let call_caps = StoredValue::new(crate::call::bridge::check_capabilities());
+    let call_disabled = Memo::new(move |_| {
+        let has_call = ui.call.with(Option::is_some) || ui.incoming_call.with(Option::is_some);
+        let current = contact();
+        call_caps.with_value(|caps| call_disabled_reason(current.as_ref(), has_call, caps))
+    });
     view! {
         <section class="pane">
             <header class="pane-head">
@@ -128,10 +137,44 @@ pub(super) fn ChatPane(peer: AccountId) -> impl IntoView {
                 <div class="pane-title">
                     <strong>{label}</strong>
                     <div class="pane-sub">
-                        <span>{short(&peer)}</span>
+                        <span class="pane-peer-id">{short(&peer)}</span>
                         {move || contact().map(|c| security_badge(&c, false))}
                     </div>
                 </div>
+                <button
+                    type="button"
+                    class="btn icon"
+                    data-testid="call-audio-btn"
+                    title=move || {
+                        call_disabled.get().unwrap_or_else(|| "Voice call".to_string())
+                    }
+                    aria-label="Voice call"
+                    disabled=move || call_disabled.get().is_some() || call_starting.get()
+                    on:click=move |_| {
+                        act_while(call_starting, async move {
+                            engine().start_call(peer, false).await
+                        });
+                    }
+                >
+                    {icon(Icon::Phone)}
+                </button>
+                <button
+                    type="button"
+                    class="btn icon"
+                    data-testid="call-video-btn"
+                    title=move || {
+                        call_disabled.get().unwrap_or_else(|| "Video call".to_string())
+                    }
+                    aria-label="Video call"
+                    disabled=move || call_disabled.get().is_some() || call_starting.get()
+                    on:click=move |_| {
+                        act_while(call_starting, async move {
+                            engine().start_call(peer, true).await
+                        });
+                    }
+                >
+                    {icon(Icon::Video)}
+                </button>
                 <button
                     class="btn icon"
                     title="Files of this chat"
@@ -264,6 +307,8 @@ pub(super) fn ChatPane(peer: AccountId) -> impl IntoView {
                 greeting_unsent=Signal::derive(greeting_unsent)
                 greeting_uncertain=Signal::derive(greeting_uncertain)
                 awaiting_acceptance=Signal::derive(awaiting_acceptance)
+                call_disabled=Signal::from(call_disabled)
+                call_starting
             />
             <Uploads peer />
             <Composer
@@ -322,6 +367,8 @@ fn Messages(
     greeting_unsent: Signal<bool>,
     greeting_uncertain: Signal<bool>,
     awaiting_acceptance: Signal<bool>,
+    call_disabled: Signal<Option<String>>,
+    call_starting: RwSignal<bool>,
 ) -> impl IntoView {
     let ui = ui();
     let list = NodeRef::<html::Div>::new();
@@ -444,6 +491,8 @@ fn Messages(
                         greeting_unsent,
                         greeting_uncertain,
                         awaiting_acceptance,
+                        call_disabled,
+                        call_starting,
                     )
                 }
             />
@@ -455,6 +504,7 @@ fn Messages(
 /// The notes name the peer by `label`, which changes once a request is accepted.
 /// Delivery ticks and held-attachment pointer upgrades update via per-row reactive signals in O(1)
 /// without rescanning `ui.messages` or remounting active `<InlineMedia>` players.
+#[allow(clippy::too_many_arguments)]
 fn message_item(
     chat_peer: AccountId,
     message: MessageRow,
@@ -462,6 +512,8 @@ fn message_item(
     greeting_unsent: Signal<bool>,
     greeting_uncertain: Signal<bool>,
     awaiting_acceptance: Signal<bool>,
+    call_disabled: Signal<Option<String>>,
+    call_starting: RwSignal<bool>,
 ) -> AnyView {
     let ui = ui();
     let index = message.index;
@@ -494,6 +546,12 @@ fn message_item(
                 let current = remote_body_signal
                     .and_then(|signal| signal.try_get())
                     .unwrap_or_else(|| initial_body.clone());
+                if let Body::Remote(ref remote) = current
+                    && remote.is_voice_note()
+                    && !remote.gone
+                {
+                    return view! { <VoiceMessageBubble remote=remote.clone() /> }.into_any();
+                }
                 match inline_media(&current) {
                     Some((source, sort)) => view! { <InlineMedia source sort /> }.into_any(),
                     None => match Source::of(&current) {
@@ -531,6 +589,67 @@ fn message_item(
                 )
             };
             return view! { <div class="note evicted" data-index=index>{note}</div> }.into_any();
+        }
+        Body::CallLog(log) => {
+            let glyph = match log.outcome {
+                CallLogOutcome::Missed
+                | CallLogOutcome::Declined
+                | CallLogOutcome::Busy
+                | CallLogOutcome::Failed => Icon::PhoneMissed,
+                CallLogOutcome::Completed => {
+                    if log.video {
+                        Icon::Video
+                    } else {
+                        Icon::Phone
+                    }
+                }
+            };
+            let missed = matches!(
+                log.outcome,
+                CallLogOutcome::Missed | CallLogOutcome::Declined | CallLogOutcome::Failed
+            );
+            let summary = log.summary();
+            let is_video = log.video;
+            let callback_glyph = if is_video { Icon::Video } else { Icon::Phone };
+            let default_title = if is_video {
+                "Video call back"
+            } else {
+                "Voice call back"
+            };
+            return view! {
+                <div
+                    class="note call-log-note"
+                    class:missed=missed
+                    data-index=index
+                    data-testid="call-log-note"
+                >
+                    {icon(glyph)}
+                    <span class="call-log-summary">{summary}</span>
+                    <span class="call-log-sep" aria-hidden="true">"·"</span>
+                    <span class="call-log-time">{time}</span>
+                    <button
+                        type="button"
+                        class="btn quiet small call-log-callback"
+                        data-testid="call-log-callback-btn"
+                        aria-label=default_title
+                        title=move || {
+                            call_disabled
+                                .get()
+                                .unwrap_or_else(|| default_title.to_string())
+                        }
+                        disabled=move || call_disabled.get().is_some() || call_starting.get()
+                        on:click=move |_| {
+                            act_while(call_starting, async move {
+                                engine().start_call(chat_peer, is_video).await
+                            });
+                        }
+                    >
+                        {icon(callback_glyph)}
+                        <span>"Call back"</span>
+                    </button>
+                </div>
+            }
+            .into_any();
         }
         Body::Unknown => {
             let note = move || {

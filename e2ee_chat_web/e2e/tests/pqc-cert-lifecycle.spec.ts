@@ -89,7 +89,14 @@ test.describe('Pure-PQC v3 identity, invites, and operational cert lifecycle', (
         settingsDialog.getByRole('button', { name: 'Revoke compromised key', exact: true }),
       ).toBeVisible();
       await expect(settingsDialog.locator('select')).toHaveCount(0);
-      await expect(settingsDialog.locator('input[type="checkbox"]')).toHaveCount(0);
+      await expect(
+        settingsDialog.getByRole('heading', { name: 'Call privacy', exact: true }),
+      ).toBeVisible();
+      const checkboxes = settingsDialog.locator('input[type="checkbox"]');
+      await expect(checkboxes).toHaveCount(1);
+      const relayOnlyToggle = settingsDialog.getByTestId('relay-only-toggle');
+      await expect(relayOnlyToggle).toBeVisible();
+      await expect(relayOnlyToggle).not.toBeChecked();
       await expect(settingsDialog).not.toContainText(/strict_pq|ML-KEM-768|classical|isolated/i);
       await settingsDialog.getByRole('button', { name: 'Close', exact: true }).click();
       await expect(settingsDialog).not.toHaveAttribute('open', '');

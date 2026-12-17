@@ -1,6 +1,6 @@
 # About
 
-![The web client: a post-quantum chat with read receipts, a file and an image](image/screenshot.png)
+![The web client: a Pure-PQC v3 chat with read receipts, a file, an image, a voice message, and audio/video calls](image/screenshot.png)
 
 **Cryptographic posture (Pure-PQC v3)**: **NIST Category-5 pure post-quantum cryptography** across the entire application layer and `Cargo.lock`, with zero elliptic-curve or RSA primitives (permanently enforced in CI):
 

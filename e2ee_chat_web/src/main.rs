@@ -2,6 +2,7 @@
 //! relays. See the README.
 
 mod app;
+mod call;
 mod content;
 mod engine;
 mod glue;
@@ -16,6 +17,7 @@ mod state;
 mod transport;
 mod util;
 mod vault;
+mod voice;
 mod workers;
 
 #[cfg(all(test, target_arch = "wasm32"))]

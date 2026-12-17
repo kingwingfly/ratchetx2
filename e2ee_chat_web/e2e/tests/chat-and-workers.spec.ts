@@ -67,6 +67,7 @@ test.describe('chat handshake, encrypted exchange, and compiled preview workers'
       const expectedManifestKeys = [
         'vault_kdf',
         'slh_signer',
+        'call-crypto',
         'pdf',
         'audio',
         'search',
@@ -79,10 +80,16 @@ test.describe('chat handshake, encrypted exchange, and compiled preview workers'
       ];
       expect(Object.keys(assetMeta.manifest).sort()).toEqual([...expectedManifestKeys].sort());
       for (const key of expectedManifestKeys) {
-        const prefix = key === 'vault_kdf' || key === 'slh_signer' ? key : `preview_${key}`;
-        expect(assetMeta.manifest[key], `manifest.${key}`).toMatch(
-          new RegExp(`^/assets/${prefix}-[0-9a-f]+_loader\\.js$`),
-        );
+        if (key === 'call-crypto') {
+          expect(assetMeta.manifest[key], `manifest.${key}`).toMatch(
+            /^\/assets\/call-crypto-worker-[0-9a-f]+\.js$/,
+          );
+        } else {
+          const prefix = key === 'vault_kdf' || key === 'slh_signer' ? key : `preview_${key}`;
+          expect(assetMeta.manifest[key], `manifest.${key}`).toMatch(
+            new RegExp(`^/assets/${prefix}-[0-9a-f]+_loader\\.js$`),
+          );
+        }
       }
       expect(assetMeta.scripts).toHaveLength(1);
       expect(assetMeta.scripts[0].src).toMatch(/^\/assets\/init-[0-9a-f]+\.js$/);

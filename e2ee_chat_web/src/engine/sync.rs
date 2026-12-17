@@ -684,6 +684,13 @@ impl<V: VaultStore> Engine<V> {
         if self.shutting_down.get() || crate::glue::lock_released() {
             return false;
         }
+        if self.has_active_or_ringing_call() {
+            self.away_since.set(None);
+            if self.ui.away.get_untracked() {
+                self.ui.away.set(false);
+            }
+            return true;
+        }
         let document = document();
         let grace = if document.hidden() {
             Some(HIDDEN_GRACE)
@@ -2363,6 +2370,8 @@ impl<V: VaultStore> Engine<V> {
                 session::protocol::mailbox_v3::AckMessagesV3Request,
             )> = None;
             let mut should_break = false;
+            let mut page_call_signals: Vec<crate::call::manager::ReceivedMailboxCallSignal> =
+                Vec::new();
             {
                 let mut guard = self.lock_inner().await;
                 if !self.is_live(vgen) {
@@ -2515,6 +2524,24 @@ impl<V: VaultStore> Engine<V> {
                                     .entry(peer)
                                     .or_default()
                                     .extend(told.settled_outbox);
+                                if content.kind.is_none() && content.call_signal.is_none() {
+                                    continue;
+                                }
+                            }
+                            if let Some(signal) = content.call_signal.take() {
+                                if signal.validate().is_ok() {
+                                    let handshake_id = (!decrypted.earlier)
+                                        .then(|| contact.session.handshake_id())
+                                        .flatten();
+                                    page_call_signals.push(
+                                        crate::call::manager::ReceivedMailboxCallSignal {
+                                            peer,
+                                            signal,
+                                            earlier_session: decrypted.earlier,
+                                            handshake_id,
+                                        },
+                                    );
+                                }
                                 if content.kind.is_none() {
                                     continue;
                                 }
@@ -2842,6 +2869,10 @@ impl<V: VaultStore> Engine<V> {
                         }
                     }
                 }
+            }
+
+            if !page_call_signals.is_empty() && self.is_live(vgen) {
+                self.dispatch_received_mailbox_call_signals(page_call_signals);
             }
 
             if let Some((ack_server, up_to, mut ack_req)) = explicit_ack {
@@ -3251,6 +3282,8 @@ impl<V: VaultStore> Engine<V> {
             BTreeMap::new();
         let mut peer_deleted: BTreeSet<AccountId> = BTreeSet::new();
         let mut skipped_counts: HashMap<AccountId, usize> = HashMap::new();
+        let mut replayed_call_signals: Vec<crate::call::manager::ReceivedMailboxCallSignal> =
+            Vec::new();
 
         for env in to_replay {
             let Ok(peer) = AccountId::from_slice(env.peer.as_slice()) else {
@@ -3285,6 +3318,24 @@ impl<V: VaultStore> Engine<V> {
                             .entry(peer)
                             .or_default()
                             .extend(told.settled_outbox);
+                        if content.kind.is_none() && content.call_signal.is_none() {
+                            continue;
+                        }
+                    }
+                    if let Some(signal) = content.call_signal.take() {
+                        if signal.validate().is_ok() {
+                            let handshake_id = (!decrypted.earlier)
+                                .then(|| contact.session.handshake_id())
+                                .flatten();
+                            replayed_call_signals.push(
+                                crate::call::manager::ReceivedMailboxCallSignal {
+                                    peer,
+                                    signal,
+                                    earlier_session: decrypted.earlier,
+                                    handshake_id,
+                                },
+                            );
+                        }
                         if content.kind.is_none() {
                             continue;
                         }
@@ -3525,6 +3576,10 @@ impl<V: VaultStore> Engine<V> {
         }
         if self.is_live(vgen) {
             self.refresh_contacts(inner);
+        }
+        drop(guard);
+        if !replayed_call_signals.is_empty() && self.is_live(vgen) {
+            self.dispatch_received_mailbox_call_signals(replayed_call_signals);
         }
         Ok((replayed_peers, grant_peers))
     }

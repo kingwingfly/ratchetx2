@@ -680,6 +680,9 @@ mod tests {
             name: name.to_string(),
             mime: mime.to_string(),
             expires: 0,
+            voice_note: false,
+            duration_ms: 0,
+            waveform: Vec::new(),
         };
         FileView {
             index,

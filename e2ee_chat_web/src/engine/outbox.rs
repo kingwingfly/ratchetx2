@@ -41,6 +41,9 @@ pub(super) fn attachment_pointer_only_key_damaged(
         || history_ptr.size != verified_ptr.size
         || history_ptr.mime != verified_ptr.mime
         || history_ptr.expires != verified_ptr.expires
+        || history_ptr.voice_note != verified_ptr.voice_note
+        || history_ptr.duration_ms != verified_ptr.duration_ms
+        || history_ptr.waveform != verified_ptr.waveform
     {
         return false;
     }
@@ -3613,6 +3616,7 @@ impl<V: VaultStore> Engine<V> {
                                                     clock: cclock,
                                                     kind: Some(full_kind),
                                                     events: None,
+                                                    call_signal: None,
                                                 });
                                                 entry.file = 0;
                                             }
@@ -5376,6 +5380,9 @@ impl<V: VaultStore> Inner<V> {
                     name: String::new(),
                     mime: String::new(),
                     expires: 0,
+                    voice_note: false,
+                    duration_ms: 0,
+                    waveform: Vec::new(),
                 }));
             } else if let Ok(id) = <[u8; 16]>::try_from(raw_att_id) {
                 fabricated_placeholder = true;
@@ -5386,6 +5393,9 @@ impl<V: VaultStore> Inner<V> {
                     name: String::new(),
                     mime: String::new(),
                     expires: 0,
+                    voice_note: false,
+                    duration_ms: 0,
+                    waveform: Vec::new(),
                 }));
             }
         }
@@ -5399,6 +5409,7 @@ impl<V: VaultStore> Inner<V> {
                 clock: restored_place,
                 kind: Some(kind),
                 events: None,
+                call_signal: None,
             }),
             ..HistoryEntry::default()
         };
@@ -5674,8 +5685,12 @@ impl<V: VaultStore> Inner<V> {
                                     name: String::new(),
                                     mime: String::new(),
                                     expires: 0,
+                                    voice_note: false,
+                                    duration_ms: 0,
+                                    waveform: Vec::new(),
                                 })),
                                 events: None,
+                                call_signal: None,
                             })
                         } else {
                             expected_att_id.map(|id| Content {
@@ -5687,8 +5702,12 @@ impl<V: VaultStore> Inner<V> {
                                     name: String::new(),
                                     mime: String::new(),
                                     expires: 0,
+                                    voice_note: false,
+                                    duration_ms: 0,
+                                    waveform: Vec::new(),
                                 })),
                                 events: None,
+                                call_signal: None,
                             })
                         };
                         let mut tombstone = HistoryEntry {
@@ -7884,6 +7903,7 @@ impl RequeueOutcome {
                         clock,
                         kind: Some(full_kind),
                         events: None,
+                        call_signal: None,
                     });
                     taken_entry.file = 0;
                 }
@@ -8021,8 +8041,12 @@ impl RequeueOutcome {
                         name: String::new(),
                         mime: String::new(),
                         expires: 0,
+                        voice_note: false,
+                        duration_ms: 0,
+                        waveform: Vec::new(),
                     })),
                     events: None,
+                    call_signal: None,
                 });
                 let mut tombstone = HistoryEntry {
                     outgoing: true,

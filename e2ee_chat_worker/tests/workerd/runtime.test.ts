@@ -6,7 +6,7 @@ import {
   runInDurableObject,
   waitOnExecutionContext,
 } from "cloudflare:test";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import WorkerEntrypoint from "../../build/worker/shim.mjs";
 import {
   AUDIENCE,
@@ -2028,5 +2028,346 @@ describe("workerd Pure-PQC v3 runtime", () => {
     expect(base64UrlEncode(new Uint8Array([1, 2, 3])).length).toBeGreaterThan(0);
     expect(fromHex("abcd")).toEqual(new Uint8Array([0xab, 0xcd]));
     expect(pbBytes(1, new Uint8Array([1])).length).toBeGreaterThan(0);
+  });
+
+  // -------------------------------------------------------------------------
+  // 10. Stateless zero-knowledge POST /ice endpoint
+  // -------------------------------------------------------------------------
+  it("enforces auth, same-origin, method, body cap, rate limit, coturn HMAC, and zero-DO isolation on POST /ice", async () => {
+    const cookie = await signInCookie(env.PASSWORD, "198.51.100.230");
+
+    // 10a. Non-POST methods -> 405 with Allow: POST and no-cache headers.
+    for (const method of ["GET", "PUT", "DELETE", "OPTIONS"]) {
+      const res = await exports.default.fetch(`${ORIGIN}/ice`, {
+        method,
+        headers: {
+          "Sec-Fetch-Site": "same-origin",
+          Cookie: cookie,
+          "CF-Connecting-IP": "198.51.100.230",
+        },
+      });
+      expect(res.status, `expected 405 for ${method} /ice`).toBe(405);
+      expect(res.headers.get("allow")).toBe("POST");
+      expect(res.headers.get("cache-control")).toBe("no-store");
+      expect(res.headers.get("pragma")).toBe("no-cache");
+      expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(res.headers.get("referrer-policy")).toBe("no-referrer");
+    }
+
+    // 10b. Cross-origin POSTs -> 403 (even with a valid session cookie).
+    for (const headers of [
+      { "Sec-Fetch-Site": "cross-site", Cookie: cookie },
+      { "Sec-Fetch-Site": "same-site", Cookie: cookie },
+      { Origin: "https://evil.example", Cookie: cookie },
+      { Referer: "https://evil.example/call", Cookie: cookie },
+      { Origin: "https://evil.example" },
+    ]) {
+      const res = await exports.default.fetch(`${ORIGIN}/ice`, {
+        method: "POST",
+        headers: { ...headers, "CF-Connecting-IP": "198.51.100.230" },
+      });
+      expect(res.status).toBe(403);
+      expect(res.headers.get("cache-control")).toBe("no-store");
+      expect(res.headers.get("pragma")).toBe("no-cache");
+    }
+
+    // 10c. Unauthenticated same-origin POSTs -> 401.
+    const tamperedCookie = `${cookie.slice(0, -1)}${cookie.endsWith("A") ? "B" : "A"}`;
+    for (const cookieHeader of [undefined, tamperedCookie, `${cookie}; ${cookie}`]) {
+      const headers: Record<string, string> = {
+        "Sec-Fetch-Site": "same-origin",
+        "CF-Connecting-IP": "198.51.100.230",
+      };
+      if (cookieHeader !== undefined) {
+        headers.Cookie = cookieHeader;
+      }
+      const res = await exports.default.fetch(`${ORIGIN}/ice`, {
+        method: "POST",
+        headers,
+      });
+      expect(res.status).toBe(401);
+      expect(res.headers.get("cache-control")).toBe("no-store");
+      expect(res.headers.get("pragma")).toBe("no-cache");
+    }
+
+    // 10d. Oversized request body (> 1024 bytes) -> 413.
+    const oversized = await exports.default.fetch(`${ORIGIN}/ice`, {
+      method: "POST",
+      headers: {
+        "Sec-Fetch-Site": "same-origin",
+        Cookie: cookie,
+        "CF-Connecting-IP": "198.51.100.230",
+      },
+      body: "a".repeat(1025),
+    });
+    expect(oversized.status).toBe(413);
+    expect(oversized.headers.get("cache-control")).toBe("no-store");
+    expect(oversized.headers.get("pragma")).toBe("no-cache");
+
+    // 10e. Valid cookie + same-origin with default (unconfigured) env -> empty 200 OK JSON.
+    const emptyRes = await exports.default.fetch(`${ORIGIN}/ice`, {
+      method: "POST",
+      headers: {
+        "Sec-Fetch-Site": "same-origin",
+        Cookie: cookie,
+        "CF-Connecting-IP": "198.51.100.230",
+      },
+      body: "{}",
+    });
+    expect(emptyRes.status).toBe(200);
+    expect(emptyRes.headers.get("content-type")).toBe("application/json");
+    expect(emptyRes.headers.get("cache-control")).toBe("no-store");
+    expect(emptyRes.headers.get("pragma")).toBe("no-cache");
+    expect(emptyRes.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(emptyRes.headers.get("referrer-policy")).toBe("no-referrer");
+    expect(emptyRes.headers.get("date")).toBeTruthy();
+    expect(await emptyRes.json()).toEqual({
+      iceServers: [],
+      relayAvailable: false,
+      ttl: 3600,
+    });
+
+    // 10f. STUN_URLS-only env -> relayAvailable: false, no DO calls.
+    {
+      const ctx = createExecutionContext();
+      let doCalls = 0;
+      const spyNs = {
+        idFromName() {
+          doCalls++;
+          throw new Error("POST /ice must never touch Durable Objects");
+        },
+      };
+      const stunEnv = Object.assign(Object.create(Object.getPrototypeOf(env)), env, {
+        IDENTITIES: spyNs,
+        ATTACHMENTS: spyNs,
+        STUN_URLS: "STUN:stun.example.com:3478, https://ignored.example",
+      });
+      const worker = new WorkerEntrypoint(ctx, stunEnv);
+      const res = await worker.fetch(
+        new Request(`${ORIGIN}/ice`, {
+          method: "POST",
+          headers: {
+            "Sec-Fetch-Site": "same-origin",
+            Cookie: cookie,
+            "CF-Connecting-IP": "198.51.100.231",
+          },
+        }),
+      );
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({
+        iceServers: [{ urls: ["stun:stun.example.com:3478"] }],
+        relayAvailable: false,
+        ttl: 3600,
+      });
+      expect(doCalls).toBe(0);
+      await waitOnExecutionContext(ctx);
+    }
+
+    // 10g. Self-hosted coturn HMAC-SHA1 env -> relayAvailable: true + verifiable HMAC credential.
+    {
+      const ctx = createExecutionContext();
+      const turnSecret = "coturn-test-shared-secret-value";
+      const coturnEnv = Object.assign(Object.create(Object.getPrototypeOf(env)), env, {
+        TURN_SECRET: turnSecret,
+        TURN_URLS:
+          "turn:turn.example.com:3478?transport=UDP, turns:turn.example.com:5349?transport=tcp, http://evil.example",
+        STUN_URLS: "stun:stun.example.com:3478",
+        TURN_TTL_SECONDS: "600",
+      });
+      const worker = new WorkerEntrypoint(ctx, coturnEnv);
+      const beforeSecs = Math.floor(Date.now() / 1000);
+      const res = await worker.fetch(
+        new Request(`${ORIGIN}/ice`, {
+          method: "POST",
+          headers: {
+            Origin: ORIGIN,
+            Cookie: cookie,
+            "CF-Connecting-IP": "198.51.100.232",
+          },
+        }),
+      );
+      const afterSecs = Math.ceil(Date.now() / 1000);
+      expect(res.status).toBe(200);
+      expect(res.headers.get("cache-control")).toBe("no-store");
+      expect(res.headers.get("pragma")).toBe("no-cache");
+      const body = (await res.json()) as {
+        iceServers: Array<{ urls: string[]; username?: string; credential?: string }>;
+        relayAvailable: boolean;
+        ttl: number;
+      };
+      expect(body.relayAvailable).toBe(true);
+      expect(body.ttl).toBe(600);
+      expect(body.iceServers.length).toBe(2);
+      expect(body.iceServers[0]).toEqual({ urls: ["stun:stun.example.com:3478"] });
+      const turn = body.iceServers[1];
+      expect(turn.urls).toEqual([
+        "turn:turn.example.com:3478?transport=udp",
+        "turns:turn.example.com:5349?transport=tcp",
+      ]);
+      expect(turn.username).toMatch(/^\d+:[0-9a-f]{32}$/);
+      const expiry = Number(turn.username!.split(":")[0]);
+      expect(expiry).toBeGreaterThanOrEqual(beforeSecs + 600);
+      expect(expiry).toBeLessThanOrEqual(afterSecs + 600);
+
+      // Independently verify HMAC-SHA1 credential using WebCrypto.
+      const hmacKey = await crypto.subtle.importKey(
+        "raw",
+        utf8(turnSecret),
+        { name: "HMAC", hash: "SHA-1" },
+        false,
+        ["sign"],
+      );
+      const sig = new Uint8Array(
+        await crypto.subtle.sign("HMAC", hmacKey, utf8(turn.username!)),
+      );
+      const expectedB64 = btoa(String.fromCharCode(...sig));
+      expect(turn.credential).toBe(expectedB64);
+      await waitOnExecutionContext(ctx);
+    }
+
+    // 10h. Cloudflare Realtime TURN env -> calls generate-ice-servers, normalizes object/array
+    //      responses, and maps upstream errors to 502 with no-store.
+    {
+      const cfKeyId = "cf-turn-key-123";
+      const cfToken = "cf-turn-api-token-secret";
+      const cfEnv = Object.assign(Object.create(Object.getPrototypeOf(env)), env, {
+        TURN_KEY_ID: cfKeyId,
+        TURN_API_TOKEN: cfToken,
+        TURN_TTL_SECONDS: "900",
+      });
+      const expectedUrl = `https://rtc.live.cloudflare.com/v1/turn/keys/${cfKeyId}/credentials/generate-ice-servers`;
+      const fetchSpy = vi.spyOn(globalThis, "fetch");
+      try {
+        fetchSpy.mockImplementationOnce(async (input) => {
+          const req = input instanceof Request ? input : new Request(input);
+          expect(req.url).toBe(expectedUrl);
+          expect(req.method).toBe("POST");
+          expect(req.headers.get("authorization")).toBe(`Bearer ${cfToken}`);
+          expect(req.headers.get("content-type")).toBe("application/json");
+          expect(await req.json()).toEqual({ ttl: 900 });
+          return new Response(
+            JSON.stringify({
+              iceServers: {
+                urls: [
+                  "stun:stun.cloudflare.com:3478",
+                  "turn:turn.cloudflare.com:3478?transport=udp",
+                  "turns:turn.cloudflare.com:5349?transport=tcp",
+                ],
+                username: "cf-ephemeral-user",
+                credential: "cf-ephemeral-cred",
+              },
+            }),
+            { status: 201, headers: { "content-type": "application/json" } },
+          );
+        });
+
+        const ctxOk = createExecutionContext();
+        const workerOk = new WorkerEntrypoint(ctxOk, cfEnv);
+        const cfRes = await workerOk.fetch(
+          new Request(`${ORIGIN}/ice`, {
+            method: "POST",
+            headers: {
+              "Sec-Fetch-Site": "same-origin",
+              Cookie: cookie,
+              "CF-Connecting-IP": "198.51.100.235",
+            },
+          }),
+        );
+        expect(cfRes.status).toBe(200);
+        expect(cfRes.headers.get("cache-control")).toBe("no-store");
+        expect(cfRes.headers.get("pragma")).toBe("no-cache");
+        expect(await cfRes.json()).toEqual({
+          iceServers: [
+            {
+              urls: [
+                "stun:stun.cloudflare.com:3478",
+                "turn:turn.cloudflare.com:3478?transport=udp",
+                "turns:turn.cloudflare.com:5349?transport=tcp",
+              ],
+              username: "cf-ephemeral-user",
+              credential: "cf-ephemeral-cred",
+            },
+          ],
+          relayAvailable: true,
+          ttl: 900,
+        });
+        await waitOnExecutionContext(ctxOk);
+
+        // Upstream 500 -> 502 with no-store (never leaks upstream body/token).
+        fetchSpy.mockImplementationOnce(
+          async () => new Response("upstream failure", { status: 500 }),
+        );
+        const ctxErr = createExecutionContext();
+        const workerErr = new WorkerEntrypoint(ctxErr, cfEnv);
+        const cfErrRes = await workerErr.fetch(
+          new Request(`${ORIGIN}/ice`, {
+            method: "POST",
+            headers: {
+              "Sec-Fetch-Site": "same-origin",
+              Cookie: cookie,
+              "CF-Connecting-IP": "198.51.100.236",
+            },
+          }),
+        );
+        expect(cfErrRes.status).toBe(502);
+        expect(cfErrRes.headers.get("cache-control")).toBe("no-store");
+        expect(cfErrRes.headers.get("pragma")).toBe("no-cache");
+        expect(await cfErrRes.text()).not.toContain(cfToken);
+        await waitOnExecutionContext(ctxErr);
+        expect(fetchSpy).toHaveBeenCalledTimes(2);
+      } finally {
+        fetchSpy.mockRestore();
+      }
+    }
+
+    // 10i. ICE_RATE_LIMITER (20/60s) -> 429 + Retry-After: 60, and fails closed when missing.
+    {
+      const iceIp = "198.51.100.233";
+      // Ensure a distinct expiry millisecond so `rlCookie` gets a fresh rate-limit token bucket.
+      await new Promise((resolve) => setTimeout(resolve, 2));
+      const rlCookie = await signInCookie(env.PASSWORD, iceIp);
+      expect(rlCookie).not.toBe(cookie);
+      for (let i = 0; i < 20; i++) {
+        const ok = await exports.default.fetch(`${ORIGIN}/ice`, {
+          method: "POST",
+          headers: {
+            "Sec-Fetch-Site": "same-origin",
+            Cookie: rlCookie,
+            "CF-Connecting-IP": iceIp,
+          },
+        });
+        expect(ok.status).toBe(200);
+      }
+      const limited = await exports.default.fetch(`${ORIGIN}/ice`, {
+        method: "POST",
+        headers: {
+          "Sec-Fetch-Site": "same-origin",
+          Cookie: rlCookie,
+          "CF-Connecting-IP": iceIp,
+        },
+      });
+      expect(limited.status).toBe(429);
+      expect(limited.headers.get("retry-after")).toBe("60");
+      expect(limited.headers.get("cache-control")).toBe("no-store");
+      expect(limited.headers.get("pragma")).toBe("no-cache");
+
+      const ctx = createExecutionContext();
+      const missingRlEnv = Object.assign(Object.create(Object.getPrototypeOf(env)), env, {
+        ICE_RATE_LIMITER: undefined,
+      });
+      const worker = new WorkerEntrypoint(ctx, missingRlEnv);
+      const failClosed = await worker.fetch(
+        new Request(`${ORIGIN}/ice`, {
+          method: "POST",
+          headers: {
+            "Sec-Fetch-Site": "same-origin",
+            Cookie: rlCookie,
+            "CF-Connecting-IP": "198.51.100.234",
+          },
+        }),
+      );
+      expect(failClosed.status).toBe(429);
+      await waitOnExecutionContext(ctx);
+    }
   });
 });

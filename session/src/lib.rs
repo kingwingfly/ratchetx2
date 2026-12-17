@@ -6,6 +6,7 @@
 )]
 
 pub mod attachment;
+pub mod call;
 mod clock;
 pub mod error;
 mod owner;
@@ -2498,6 +2499,35 @@ impl<M> Session<M> {
     #[must_use]
     pub fn active_handshake_id(&self) -> Option<&[u8; HANDSHAKE_ID_LENGTH]> {
         self.state.active.as_ref().map(|active| &active.id)
+    }
+
+    /// Deterministic 32-byte `handshake_id` of the active session, copied by value.
+    #[must_use]
+    pub fn handshake_id(&self) -> Option<[u8; HANDSHAKE_ID_LENGTH]> {
+        self.active_handshake_id().copied()
+    }
+
+    /// Build a [`call::CallContext`] bound to this session's active `handshake_id` and peer
+    /// account identities, or fail with [`ErrorKind::NoSession`] if no active session exists.
+    pub fn call_context(
+        &self,
+        call_id: [u8; call::CALL_ID_LENGTH],
+        local_is_initiator: bool,
+    ) -> Result<call::CallContext> {
+        let handshake_id = self.handshake_id().ok_or(ErrorKind::NoSession)?;
+        let me = *self.me_account_id().as_bytes();
+        let peer = *self.peer_account_id().as_bytes();
+        let (initiator_account_id, responder_account_id) = if local_is_initiator {
+            (me, peer)
+        } else {
+            (peer, me)
+        };
+        Ok(call::CallContext {
+            call_id,
+            initiator_account_id,
+            responder_account_id,
+            handshake_id,
+        })
     }
 
     /// Whether the peer is known to have the active session.

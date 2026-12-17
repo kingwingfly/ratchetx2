@@ -16,6 +16,7 @@ compile_error!("e2ee_chat_worker feature `conformance` must never be enabled in 
 mod auth;
 #[cfg(feature = "conformance")]
 mod conformance_pqc;
+mod ice;
 mod objects;
 mod store;
 
@@ -372,6 +373,9 @@ async fn fetch(request: Request, env: Env, _context: Context) -> Result<Response
 
     if request.path() == NOTIFICATIONS_PATH {
         return subscribe(request, &env).await;
+    }
+    if request.path() == "/ice" {
+        return with_metadata(ice::handle(request, &env).await?);
     }
     if request.path() == "/auth" || request.path().starts_with("/auth/") {
         return with_metadata(auth::handle(request, &env).await?);

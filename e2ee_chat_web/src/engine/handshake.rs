@@ -2611,6 +2611,7 @@ impl<V: VaultStore> Engine<V> {
                     clock: 1,
                     kind: Some(hello),
                     events: None,
+                    call_signal: None,
                 }),
                 delivery: Delivery::Sent.into(),
                 place: 1,

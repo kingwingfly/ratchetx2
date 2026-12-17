@@ -1,17 +1,17 @@
 //! Contact state, message views and delivery receipts.
 
 use super::EVENTS_KEPT;
-use crate::content::{Content, Events, Kind};
+use crate::content::{Content, Events, Kind, MAX_VOICE_WAVEFORM_BYTES};
 #[cfg(test)]
 use crate::state::message_order_key;
 use crate::state::{
-    Attachment, Body, ContactView, Delivery, LastMessageKind, LocalFile, MessageView, RemoteFile,
-    SecurityAlert, SharedContact, Step,
+    Attachment, Body, CallLogOutcome, CallLogView, ContactView, Delivery, LastMessageKind,
+    LocalFile, MessageView, RemoteFile, SecurityAlert, SharedContact, Step, format_duration_ms,
 };
 use crate::transport::{Connect, Fetch};
 use crate::util::{describe, now, sanitize_filename, sanitize_preview_text, short};
 use crate::vault::{
-    Awaiting, ContactState, GREETING_DELIVERY_CONFIRMED, GREETING_DELIVERY_UNCERTAIN,
+    Awaiting, CallLogEntry, ContactState, GREETING_DELIVERY_CONFIRMED, GREETING_DELIVERY_UNCERTAIN,
     GREETING_DELIVERY_UNSENT, HistoryEntry, IndexRange, LastMessageRecord,
     SECURITY_ALERT_CERT_EQUIVOCATION, SECURITY_ALERT_CERT_REVOKED, SECURITY_ALERT_DOWNGRADE,
     SECURITY_ALERT_MANIFEST_EXPIRED,
@@ -42,6 +42,15 @@ fn sanitized_file_preview_name(name: &str) -> String {
     }
 }
 
+pub(super) fn call_log_view(entry: &CallLogEntry) -> CallLogView {
+    CallLogView {
+        video: entry.video,
+        outgoing: entry.outgoing,
+        outcome: CallLogOutcome::try_from(entry.outcome).unwrap_or(CallLogOutcome::Failed),
+        duration_secs: entry.duration_secs,
+    }
+}
+
 /// Build a bounded, typed single-line chat-list preview for `entry`.
 pub(super) fn preview_for_entry(entry: &HistoryEntry) -> LastMessageRecord {
     let make = |kind: LastMessageKind, outgoing: bool, text: String| LastMessageRecord {
@@ -49,6 +58,10 @@ pub(super) fn preview_for_entry(entry: &HistoryEntry) -> LastMessageRecord {
         outgoing,
         text,
     };
+    if let Some(ref log) = entry.call_log {
+        let view = call_log_view(log);
+        return make(LastMessageKind::Call, log.outgoing, view.summary());
+    }
     if entry.evicted {
         return make(LastMessageKind::Evicted, false, String::new());
     }
@@ -78,6 +91,13 @@ pub(super) fn preview_for_entry(entry: &HistoryEntry) -> LastMessageRecord {
         Some(Kind::Attachment(pointer)) => {
             if entry.synthetic_attachment_placeholder {
                 make(LastMessageKind::Unknown, entry.outgoing, String::new())
+            } else if pointer.voice_note {
+                let text = if pointer.duration_ms > 0 {
+                    format_duration_ms(pointer.duration_ms)
+                } else {
+                    String::new()
+                };
+                make(LastMessageKind::Voice, entry.outgoing, text)
             } else {
                 let sort = preview::sort(&pointer.name, &pointer.mime, &[]);
                 make(
@@ -809,7 +829,9 @@ impl Contact {
                 mime,
             })
         };
-        let body = if entry.evicted {
+        let body = if let Some(ref log) = entry.call_log {
+            Body::CallLog(call_log_view(log))
+        } else if entry.evicted {
             Body::Evicted
         } else {
             match kind {
@@ -839,10 +861,13 @@ impl Contact {
                 ),
                 Some(Kind::Hello(hello)) => Body::Hello(super::sanitize_shared_name(&hello.name)),
                 Some(Kind::Deleted(_)) => Body::Deleted,
-                Some(Kind::Attachment(pointer)) => {
+                Some(Kind::Attachment(mut pointer)) => {
                     if entry.synthetic_attachment_placeholder {
                         Body::Unknown
                     } else {
+                        if pointer.waveform.len() > MAX_VOICE_WAVEFORM_BYTES {
+                            pointer.waveform.truncate(MAX_VOICE_WAVEFORM_BYTES);
+                        }
                         let gone = entry.gone
                             || self.is_attachment_deleted(&pointer.id)
                             || (pointer.expires > 0 && pointer.expires <= server_now);

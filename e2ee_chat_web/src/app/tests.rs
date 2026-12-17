@@ -5,17 +5,36 @@ use e2ee_chat_preview::{
 use pq_identity::{AccountId, RootPublicKey};
 
 use crate::{
+    call::bridge::{CallCapabilities, MediaDeviceInfo, MediaDeviceKind, TransformMode},
     icon::Icon,
-    state::{LastMessage, LastMessageKind, SecurityAlert},
+    state::{CallPhase, LastMessage, LastMessageKind, SecurityAlert},
     util::{root_pk_to_text, root_pk_to_url, sanitize_filename, sanitize_shared_name},
 };
 
 use super::{
+    call::{
+        AvailableVideoSources, CallCompositorState, CallShortcutAction, CallVideoSource,
+        ClientPoint, DEFAULT_PIP_W_STEP, IncomingCallLayer, MAIN_VIDEO_ELEMENT_ID,
+        PIP_DRAG_THRESHOLD_PX, PIP_GRID_STEPS, PIP_W_STEPS, PREVIEW_VIDEO_ELEMENT_IDS,
+        PREVIEW_WINDOW_COUNT, PipBounds, PipDragAction, PipDragState, PipResizeAction,
+        PipResizeCorner, PipResizeState, StageRect, StreamElementIds, active_incoming_call_layer,
+        browser_pip_label, call_disabled_reason, call_phase_label, can_auto_hide_call_chrome,
+        can_toggle_call_media, candidate_pair_label, compute_corner_resize, default_main_source,
+        default_preview_corner, device_display_label, flip_camera_label, in_call_chat_unread_count,
+        is_call_mute_button_testid, is_camera_busy, is_camera_control_disabled,
+        is_device_picker_disabled, is_flip_camera_disabled, is_fullscreen_supported,
+        is_rekey_button_disabled, is_screen_share_disabled, local_share_pill_label,
+        map_call_shortcut_key, parse_css_px, quantize_pip_step, resolve_minimized_video_source,
+        resolve_video_fit_contain, resolved_device_selection, should_ignore_call_shortcut,
+        should_mirror_source, should_show_flip_camera, should_show_speaker_picker,
+        sync_call_compositor_state,
+    },
     chat::{security_badge_parts, upload_percent},
     common::{
         avatar_letters, extension, initials, invited_server_from_hash, make_contact,
         validate_invited_server,
     },
+    composer::{composer_enterkeyhint, should_autofocus_composer},
     dialogs::effective_invite_server,
     files::file_status_suffix,
     media::duration,
@@ -24,6 +43,12 @@ use super::{
     viewer::{
         EnhancePlan, MAX_ENHANCE_BLOCKS, plan_enhance_block, preview_fragment_candidates,
         sanitize_archive_path,
+    },
+    voice::{
+        TOUCH_SCRUB_THRESHOLD_PX, WaveformPointerAction, WaveformPointerState,
+        can_seek_audio_ready_state, effective_voice_duration_secs, format_playback_speed,
+        is_touch_like_pointer_type, next_playback_speed, normalize_declared_voice_mime,
+        push_live_level, voice_play_rejection_message, voice_time_label, waveform_bar_rects,
     },
 };
 
@@ -523,4 +548,2556 @@ fn upload_percent_clamps_and_avoids_overflow() {
     assert_eq!(upload_percent(120, 100), 100);
     assert_eq!(upload_percent(u64::MAX, u64::MAX), 100);
     assert_eq!(upload_percent((u64::MAX - 1) / 2, u64::MAX - 1), 50);
+}
+
+#[test]
+fn sidebar_badges_use_mic_and_phone_icons_for_voice_and_call() {
+    assert_eq!(
+        last_message_badge(&LastMessage {
+            kind: LastMessageKind::Voice,
+            outgoing: true,
+            text: "0:14".to_string(),
+        }),
+        Some(KindBadge {
+            icon: Some(Icon::Mic),
+            label: "Voice message",
+            class: "chat-kind-badge",
+        })
+    );
+    assert_eq!(
+        last_message_badge(&LastMessage {
+            kind: LastMessageKind::Call,
+            outgoing: false,
+            text: "Video call · 4:12".to_string(),
+        }),
+        Some(KindBadge {
+            icon: Some(Icon::Phone),
+            label: "Call",
+            class: "chat-kind-badge neutral",
+        })
+    );
+}
+
+#[test]
+fn call_disabled_reason_gates_all_ineligible_states() {
+    let supported = CallCapabilities {
+        supported: true,
+        transform_mode: TransformMode::ScriptTransform,
+        screen_share_supported: true,
+        can_set_audio_output: true,
+        reason: None,
+    };
+    let unsupported = CallCapabilities {
+        supported: false,
+        transform_mode: TransformMode::Unsupported,
+        screen_share_supported: false,
+        can_set_audio_output: false,
+        reason: Some("Missing RTCRtpScriptTransform".to_string()),
+    };
+
+    let ready = make_contact(9, "Alice");
+    assert_eq!(call_disabled_reason(Some(&ready), false, &supported), None);
+    assert_eq!(
+        call_disabled_reason(Some(&ready), false, &unsupported),
+        Some("Missing RTCRtpScriptTransform".to_string())
+    );
+    assert!(call_disabled_reason(Some(&ready), true, &supported).is_some());
+    assert!(call_disabled_reason(None, false, &supported).is_some());
+
+    let mut req = ready.clone();
+    req.request = true;
+    assert!(call_disabled_reason(Some(&req), false, &supported).is_some());
+
+    let mut unsent = ready.clone();
+    unsent.greeting_unsent = true;
+    assert!(call_disabled_reason(Some(&unsent), false, &supported).is_some());
+
+    let mut uncertain = ready.clone();
+    uncertain.greeting_uncertain = true;
+    assert!(call_disabled_reason(Some(&uncertain), false, &supported).is_some());
+
+    let mut awaiting = ready.clone();
+    awaiting.awaiting_acceptance = true;
+    assert!(call_disabled_reason(Some(&awaiting), false, &supported).is_some());
+
+    let mut alert = ready.clone();
+    alert.alert = SecurityAlert::CertRevoked;
+    assert!(call_disabled_reason(Some(&alert), false, &supported).is_some());
+
+    let mut ended = ready.clone();
+    ended.has_active_session = false;
+    assert!(call_disabled_reason(Some(&ended), false, &supported).is_some());
+
+    // Non-critical ManifestExpired does not disable calls.
+    let mut expired = ready;
+    expired.alert = SecurityAlert::ManifestExpired;
+    assert_eq!(
+        call_disabled_reason(Some(&expired), false, &supported),
+        None
+    );
+}
+
+#[test]
+fn call_ui_labels_format_phases_devices_and_ice_types() {
+    assert_eq!(call_phase_label(CallPhase::Calling, 0), "Calling…");
+    assert_eq!(call_phase_label(CallPhase::Ringing, 0), "Ringing…");
+    assert_eq!(call_phase_label(CallPhase::Connecting, 0), "Connecting…");
+    assert_eq!(call_phase_label(CallPhase::Connected, 75), "1:15");
+    assert_eq!(
+        call_phase_label(CallPhase::Reconnecting, 75),
+        "Reconnecting…"
+    );
+    assert_eq!(call_phase_label(CallPhase::Ended, 75), "Ended");
+
+    assert_eq!(
+        device_display_label(MediaDeviceKind::AudioInput, "  Built-in Mic ", 0),
+        "Built-in Mic"
+    );
+    assert_eq!(
+        device_display_label(MediaDeviceKind::AudioInput, "", 1),
+        "Microphone 2"
+    );
+    assert_eq!(
+        device_display_label(MediaDeviceKind::VideoInput, "   ", 0),
+        "Camera 1"
+    );
+    assert_eq!(
+        device_display_label(MediaDeviceKind::AudioOutput, "", 2),
+        "Speaker 3"
+    );
+
+    assert_eq!(candidate_pair_label(""), "Negotiating…");
+    assert_eq!(candidate_pair_label("relay/relay"), "relay/relay");
+
+    // Incoming call popover mounts in strictly one active topmost layer (Viewer > Dialog > Root).
+    assert_eq!(active_incoming_call_layer(false, false, false), None);
+    assert_eq!(active_incoming_call_layer(false, true, true), None);
+    assert_eq!(
+        active_incoming_call_layer(true, false, false),
+        Some(IncomingCallLayer::Root)
+    );
+    assert_eq!(
+        active_incoming_call_layer(true, false, true),
+        Some(IncomingCallLayer::Dialog)
+    );
+    assert_eq!(
+        active_incoming_call_layer(true, true, false),
+        Some(IncomingCallLayer::Viewer)
+    );
+    assert_eq!(
+        active_incoming_call_layer(true, true, true),
+        Some(IncomingCallLayer::Viewer)
+    );
+
+    // Device picker never defaults to blank when devices exist and falls back on unmatched IDs.
+    let mics = vec![
+        MediaDeviceInfo {
+            device_id: "mic-1".to_string(),
+            kind: MediaDeviceKind::AudioInput,
+            label: "Built-in".to_string(),
+        },
+        MediaDeviceInfo {
+            device_id: "mic-2".to_string(),
+            kind: MediaDeviceKind::AudioInput,
+            label: "USB".to_string(),
+        },
+    ];
+    assert_eq!(resolved_device_selection(&[], None), "");
+    assert_eq!(resolved_device_selection(&mics, None), "mic-1");
+    assert_eq!(resolved_device_selection(&mics, Some("")), "mic-1");
+    assert_eq!(resolved_device_selection(&mics, Some("missing")), "mic-1");
+    assert_eq!(resolved_device_selection(&mics, Some("mic-2")), "mic-2");
+}
+
+#[test]
+fn voice_helpers_handle_speeds_non_finite_durations_and_waveforms() {
+    assert_eq!(next_playback_speed(1.0), 1.5);
+    assert_eq!(next_playback_speed(1.5), 2.0);
+    assert_eq!(next_playback_speed(2.0), 1.0);
+    assert_eq!(format_playback_speed(1.0), "1×");
+    assert_eq!(format_playback_speed(1.5), "1.5×");
+    assert_eq!(format_playback_speed(2.0), "2×");
+
+    // Chromium WebM blobs often report NaN/Infinity for audio.duration; fall back to duration_ms.
+    assert!((effective_voice_duration_secs(f64::NAN, 14_200) - 14.2).abs() < 1e-6);
+    assert!((effective_voice_duration_secs(f64::INFINITY, 8_000) - 8.0).abs() < 1e-6);
+    assert!((effective_voice_duration_secs(12.5, 14_200) - 12.5).abs() < 1e-6);
+    assert_eq!(effective_voice_duration_secs(f64::NAN, 0), 0.0);
+
+    assert_eq!(voice_time_label(0.0, 14.0, false), "0:14");
+    assert_eq!(voice_time_label(4.2, 14.0, true), "0:04 / 0:14");
+    assert_eq!(voice_time_label(4.2, 14.0, false), "0:04 / 0:14");
+
+    let mut live = vec![0u8; 4];
+    push_live_level(&mut live, 80, 4);
+    push_live_level(&mut live, 200, 4);
+    assert_eq!(live, vec![0, 0, 80, 200]);
+
+    let empty_rects = waveform_bar_rects(&[], 200.0, 32.0);
+    assert_eq!(empty_rects.len(), 32);
+    assert!(
+        empty_rects
+            .iter()
+            .all(|b| b.height >= 3.0 && b.height <= 28.0)
+    );
+
+    let rects = waveform_bar_rects(&[0, 128, 255], 200.0, 32.0);
+    assert_eq!(rects.len(), 3);
+    assert!(rects[0].height < rects[1].height && rects[1].height < rects[2].height);
+    assert!(rects[0].x < rects[1].x && rects[1].x < rects[2].x);
+}
+
+#[test]
+fn call_flip_camera_visibility_mirroring_and_capability_gating() {
+    // Flip camera requires active local video (including while simultaneously screen sharing)
+    // plus either >=2 cameras or a touch device (iOS Safari may not enumerate multiple cameras
+    // before permission).
+    assert!(!should_show_flip_camera(false, false, 2, true));
+    assert!(!should_show_flip_camera(false, true, 2, true));
+    assert!(should_show_flip_camera(true, true, 2, true));
+    assert!(should_show_flip_camera(true, true, 2, false));
+    assert!(!should_show_flip_camera(true, false, 0, false));
+    assert!(!should_show_flip_camera(true, false, 1, false));
+    assert!(should_show_flip_camera(true, false, 2, false));
+    assert!(should_show_flip_camera(true, false, 0, true));
+    assert!(should_show_flip_camera(true, false, 1, true));
+
+    // Accessible label tracks front <-> rear facing mode.
+    assert_eq!(flip_camera_label("user", true), "Switch to rear camera");
+    assert_eq!(
+        flip_camera_label("environment", false),
+        "Switch to front camera"
+    );
+    assert_eq!(
+        flip_camera_label("ENVIRONMENT", true),
+        "Switch to front camera"
+    );
+    assert_eq!(flip_camera_label("", false), "Switch to front camera");
+
+    // Mirroring invariant: ONLY LocalCamera with local_video_mirrored == true gets mirrored.
+    assert!(should_mirror_source(
+        Some(CallVideoSource::LocalCamera),
+        true
+    ));
+    assert!(!should_mirror_source(
+        Some(CallVideoSource::LocalCamera),
+        false
+    ));
+    assert!(!should_mirror_source(
+        Some(CallVideoSource::LocalScreen),
+        true
+    ));
+    assert!(!should_mirror_source(
+        Some(CallVideoSource::RemoteCamera),
+        true
+    ));
+    assert!(!should_mirror_source(
+        Some(CallVideoSource::RemoteScreen),
+        true
+    ));
+    assert!(!should_mirror_source(None, true));
+
+    // Speaker selector is hidden whenever setSinkId is unsupported or no outputs exist.
+    assert!(!should_show_speaker_picker(false, 2));
+    assert!(!should_show_speaker_picker(true, 0));
+    assert!(should_show_speaker_picker(true, 1));
+
+    // Fullscreen toggle supports standard and Safari <16.4 webkit prefixes, and hides on iPhone.
+    assert!(is_fullscreen_supported(true, false, true));
+    assert!(is_fullscreen_supported(false, true, true));
+    assert!(!is_fullscreen_supported(false, false, true));
+    assert!(!is_fullscreen_supported(true, true, false));
+}
+
+#[test]
+fn voice_mime_normalization_seek_readiness_and_autoplay_rejection() {
+    assert_eq!(
+        normalize_declared_voice_mime("audio/mp4; codecs=mp4a.40.2"),
+        "audio/mp4"
+    );
+    assert_eq!(
+        normalize_declared_voice_mime("audio/mp4; codecs=\"mp4a.40.2\""),
+        "audio/mp4"
+    );
+    assert_eq!(normalize_declared_voice_mime("AUDIO/MP4"), "audio/mp4");
+    assert_eq!(normalize_declared_voice_mime("audio/x-m4a"), "audio/mp4");
+    assert_eq!(normalize_declared_voice_mime("video/mp4"), "audio/mp4");
+    assert_eq!(
+        normalize_declared_voice_mime("VIDEO/MP4; codecs=mp4a.40.2"),
+        "audio/mp4"
+    );
+    assert_eq!(
+        normalize_declared_voice_mime("audio/ogg; codecs=opus"),
+        "audio/ogg"
+    );
+    assert_eq!(
+        normalize_declared_voice_mime("audio/webm; codecs=opus"),
+        "audio/webm"
+    );
+    assert_eq!(normalize_declared_voice_mime("audio/mpeg"), "audio/mpeg");
+    assert_eq!(
+        normalize_declared_voice_mime("audio/wav; charset=binary"),
+        "audio/wav"
+    );
+    assert_eq!(normalize_declared_voice_mime(""), "audio/webm");
+    assert_eq!(
+        normalize_declared_voice_mime("application/octet-stream"),
+        "audio/webm"
+    );
+
+    assert!(!can_seek_audio_ready_state(0));
+    assert!(can_seek_audio_ready_state(1));
+    assert!(can_seek_audio_ready_state(4));
+
+    assert_eq!(voice_play_rejection_message("AbortError"), None);
+    assert_eq!(
+        voice_play_rejection_message("NotAllowedError"),
+        Some("Tap again to play")
+    );
+    assert_eq!(
+        voice_play_rejection_message("NotSupportedError"),
+        Some("Could not play voice message.")
+    );
+    assert_eq!(
+        voice_play_rejection_message(""),
+        Some("Could not play voice message.")
+    );
+}
+
+#[test]
+fn composer_touch_enter_gating_and_enterkeyhint() {
+    assert!(should_autofocus_composer(false, false));
+    assert_eq!(composer_enterkeyhint(false, false), "send");
+
+    assert!(!should_autofocus_composer(true, false));
+    assert_eq!(composer_enterkeyhint(true, false), "enter");
+
+    assert!(!should_autofocus_composer(false, true));
+    assert_eq!(composer_enterkeyhint(false, true), "enter");
+
+    assert!(!should_autofocus_composer(true, true));
+    assert_eq!(composer_enterkeyhint(true, true), "enter");
+}
+
+#[test]
+fn call_media_controls_gate_pre_connect_and_cross_disable_camera_busy() {
+    for pre_or_non_connected in [
+        CallPhase::Calling,
+        CallPhase::Ringing,
+        CallPhase::Connecting,
+        CallPhase::Reconnecting,
+        CallPhase::Ended,
+    ] {
+        assert!(!can_toggle_call_media(pre_or_non_connected));
+        // Turning camera ON (`video_enabled == false`) is strictly gated on Connected.
+        assert!(is_camera_control_disabled(
+            pre_or_non_connected,
+            false,
+            true,
+            false,
+            false,
+            false
+        ));
+        assert!(is_flip_camera_disabled(
+            pre_or_non_connected,
+            true,
+            false,
+            false,
+            false
+        ));
+        assert!(is_screen_share_disabled(pre_or_non_connected, true, false));
+        assert!(is_rekey_button_disabled(pre_or_non_connected, false, false));
+    }
+
+    // Turning camera OFF (`video_enabled == true`) needs no renegotiation and is permitted during
+    // Calling/Ringing/Connecting/Connected/Reconnecting once `media_ready == true`, never when
+    // `!media_ready` or `Ended`.
+    for active_phase in [
+        CallPhase::Calling,
+        CallPhase::Ringing,
+        CallPhase::Connecting,
+        CallPhase::Connected,
+        CallPhase::Reconnecting,
+    ] {
+        assert!(
+            !is_camera_control_disabled(active_phase, true, true, false, false, false),
+            "turning camera OFF should be allowed in {active_phase:?} once media_ready"
+        );
+        assert!(
+            is_camera_control_disabled(active_phase, true, false, false, false, false),
+            "turning camera OFF must stay disabled while !media_ready in {active_phase:?}"
+        );
+    }
+    assert!(is_camera_control_disabled(
+        CallPhase::Ended,
+        true,
+        true,
+        false,
+        false,
+        false
+    ));
+
+    // Device pickers stay disabled until initial `start_local_media` completes (`media_ready`).
+    assert!(is_device_picker_disabled(false, false));
+    assert!(is_device_picker_disabled(false, true));
+    assert!(is_device_picker_disabled(true, true));
+    assert!(!is_device_picker_disabled(true, false));
+
+    // Rekey button stays disabled while `rekey_in_flight` even after `rekey_busy` clears.
+    assert!(!is_rekey_button_disabled(
+        CallPhase::Connected,
+        false,
+        false
+    ));
+    assert!(is_rekey_button_disabled(CallPhase::Connected, true, false));
+    assert!(is_rekey_button_disabled(CallPhase::Connected, false, true));
+    assert!(is_rekey_button_disabled(CallPhase::Connected, true, true));
+
+    assert!(can_toggle_call_media(CallPhase::Connected));
+    assert!(!is_screen_share_disabled(CallPhase::Connected, true, false));
+    assert!(is_screen_share_disabled(CallPhase::Connected, false, false));
+    assert!(is_screen_share_disabled(CallPhase::Connected, true, true));
+
+    // Shared `camera_busy` cross-disables camera toggle, flip button, and camera picker whenever
+    // any camera transition (`video_busy`, `flip_busy`, or `device_busy`) is in flight.
+    for v in [false, true] {
+        for f in [false, true] {
+            for d in [false, true] {
+                let expected = v || f || d;
+                assert_eq!(is_camera_busy(v, f, d), expected);
+                assert_eq!(
+                    is_camera_control_disabled(CallPhase::Connected, false, true, v, f, d),
+                    expected
+                );
+                assert_eq!(
+                    is_camera_control_disabled(CallPhase::Connected, true, true, v, f, d),
+                    expected
+                );
+                assert_eq!(
+                    is_flip_camera_disabled(CallPhase::Connected, true, v, f, d),
+                    expected
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn voice_waveform_pointer_state_separates_mouse_scrub_touch_scroll_and_clean_tap() {
+    assert_eq!(TOUCH_SCRUB_THRESHOLD_PX, 8.0);
+
+    // Stylus (`"pen"`) and `"touch"` (anything non-`"mouse"`) use the touch-like scroll/tap state
+    // machine so vertical `pan-y` pen scrolls never jump the playhead.
+    assert!(!is_touch_like_pointer_type("mouse"));
+    assert!(!is_touch_like_pointer_type("MOUSE"));
+    assert!(is_touch_like_pointer_type("touch"));
+    assert!(is_touch_like_pointer_type("TOUCH"));
+    assert!(is_touch_like_pointer_type("pen"));
+    assert!(is_touch_like_pointer_type("PEN"));
+    assert!(is_touch_like_pointer_type(""));
+
+    // Pen vertical scroll does not seek on pointerdown and aborts cleanly on vertical drag.
+    let mut pen = WaveformPointerState::Idle;
+    let pen_is_touch = is_touch_like_pointer_type("pen");
+    assert_eq!(
+        pen.on_pointerdown(30, pen_is_touch, true, 100.0, 40.0),
+        WaveformPointerAction::None
+    );
+    assert_eq!(
+        pen.on_pointermove(30, 101.0, 52.0),
+        WaveformPointerAction::None
+    );
+    assert_eq!(pen, WaveformPointerState::Idle);
+    assert_eq!(
+        pen.on_pointerup(30, 101.0, 52.0),
+        WaveformPointerAction::None
+    );
+    // Pen clean tap (< 8 px) seeks once on pointerup.
+    assert_eq!(
+        pen.on_pointerdown(31, pen_is_touch, true, 100.0, 40.0),
+        WaveformPointerAction::None
+    );
+    assert_eq!(
+        pen.on_pointerup(31, 102.0, 41.0),
+        WaveformPointerAction::TapSeek
+    );
+
+    // Mouse: immediate click-and-drag seek with capture on pointerdown.
+    let mut mouse = WaveformPointerState::Idle;
+    assert_eq!(
+        mouse.on_pointerdown(1, false, true, 50.0, 20.0),
+        WaveformPointerAction::BeginScrubAndSeek
+    );
+    assert!(mouse.is_scrubbing());
+    assert_eq!(
+        mouse.on_pointermove(1, 80.0, 20.0),
+        WaveformPointerAction::Seek
+    );
+    // Captured pointer keeps scrubbing across pointerleave.
+    mouse.on_pointerleave(1, true);
+    assert!(mouse.is_scrubbing());
+    assert_eq!(
+        mouse.on_pointerup(1, 80.0, 20.0),
+        WaveformPointerAction::ReleaseCapture
+    );
+    assert!(!mouse.is_scrubbing());
+
+    // Uncaptured pointerleave clears active state.
+    assert_eq!(
+        mouse.on_pointerdown(2, false, true, 40.0, 10.0),
+        WaveformPointerAction::BeginScrubAndSeek
+    );
+    mouse.on_pointerleave(2, false);
+    assert!(!mouse.is_scrubbing());
+
+    // Touch clean tap (< 8 px): no seek on pointerdown, seeks once on pointerup.
+    let mut tap = WaveformPointerState::Idle;
+    assert_eq!(
+        tap.on_pointerdown(10, true, true, 100.0, 40.0),
+        WaveformPointerAction::None
+    );
+    assert!(!tap.is_scrubbing());
+    assert_eq!(
+        tap.on_pointermove(10, 104.0, 43.0),
+        WaveformPointerAction::None
+    );
+    assert!(!tap.is_scrubbing());
+    assert_eq!(
+        tap.on_pointerup(10, 104.0, 43.0),
+        WaveformPointerAction::TapSeek
+    );
+    assert_eq!(tap, WaveformPointerState::Idle);
+
+    // Touch horizontal scrub: waits until |dx| > 8.0 && |dx| >= |dy|, then captures & seeks.
+    let mut scrub = WaveformPointerState::Idle;
+    assert_eq!(
+        scrub.on_pointerdown(11, true, true, 100.0, 40.0),
+        WaveformPointerAction::None
+    );
+    // Exactly 8.0 px does not commit yet.
+    assert_eq!(
+        scrub.on_pointermove(11, 108.0, 40.0),
+        WaveformPointerAction::None
+    );
+    assert!(!scrub.is_scrubbing());
+    // Diagonal with |dx| > 8.0 and |dx| == |dy| commits to horizontal scrub.
+    assert_eq!(
+        scrub.on_pointermove(11, 91.0, 49.0),
+        WaveformPointerAction::BeginScrubAndSeek
+    );
+    assert!(scrub.is_scrubbing());
+    assert_eq!(
+        scrub.on_pointermove(11, 70.0, 50.0),
+        WaveformPointerAction::Seek
+    );
+    // Secondary touch finger is ignored while primary finger scrubs.
+    assert_eq!(
+        scrub.on_pointerdown(12, true, false, 200.0, 40.0),
+        WaveformPointerAction::None
+    );
+    assert_eq!(
+        scrub.on_pointermove(12, 220.0, 40.0),
+        WaveformPointerAction::None
+    );
+    assert_eq!(
+        scrub.on_pointerup(12, 220.0, 40.0),
+        WaveformPointerAction::None
+    );
+    assert!(scrub.is_scrubbing());
+    assert_eq!(
+        scrub.on_pointerup(11, 70.0, 50.0),
+        WaveformPointerAction::ReleaseCapture
+    );
+    assert_eq!(scrub, WaveformPointerState::Idle);
+
+    // Touch vertical scroll cancelled by browser (`pointercancel`): aborts cleanly without seeking.
+    let mut scroll_cancel = WaveformPointerState::Idle;
+    assert_eq!(
+        scroll_cancel.on_pointerdown(20, true, true, 100.0, 40.0),
+        WaveformPointerAction::None
+    );
+    assert_eq!(
+        scroll_cancel.on_pointermove(20, 102.0, 46.0),
+        WaveformPointerAction::None
+    );
+    assert_eq!(
+        scroll_cancel.on_pointercancel(20),
+        WaveformPointerAction::None
+    );
+    assert_eq!(scroll_cancel, WaveformPointerState::Idle);
+    assert_eq!(
+        scroll_cancel.on_pointerup(20, 102.0, 46.0),
+        WaveformPointerAction::None
+    );
+
+    // Touch vertical drag at scroll boundary (no `pointercancel` from browser): aborts on vertical
+    // move so lifting the finger never triggers a spurious tap seek.
+    let mut scroll_boundary = WaveformPointerState::Idle;
+    assert_eq!(
+        scroll_boundary.on_pointerdown(21, true, true, 100.0, 40.0),
+        WaveformPointerAction::None
+    );
+    assert_eq!(
+        scroll_boundary.on_pointermove(21, 102.0, 50.0),
+        WaveformPointerAction::None
+    );
+    assert_eq!(scroll_boundary, WaveformPointerState::Idle);
+    assert_eq!(
+        scroll_boundary.on_pointerup(21, 100.0, 40.0),
+        WaveformPointerAction::None
+    );
+
+    // Direct pointerup >= 8 px away without intermediate move is not a clean tap.
+    let mut flick = WaveformPointerState::Idle;
+    assert_eq!(
+        flick.on_pointerdown(22, true, true, 100.0, 40.0),
+        WaveformPointerAction::None
+    );
+    assert_eq!(
+        flick.on_pointerup(22, 100.0, 48.0),
+        WaveformPointerAction::None
+    );
+    assert_eq!(flick, WaveformPointerState::Idle);
+
+    // Pointercancel during an active scrub releases capture cleanly without seeking.
+    let mut scrub_cancel = WaveformPointerState::Idle;
+    assert_eq!(
+        scrub_cancel.on_pointerdown(23, false, true, 50.0, 20.0),
+        WaveformPointerAction::BeginScrubAndSeek
+    );
+    assert_eq!(
+        scrub_cancel.on_pointercancel(23),
+        WaveformPointerAction::ReleaseCapture
+    );
+    assert_eq!(scrub_cancel, WaveformPointerState::Idle);
+}
+
+#[test]
+fn call_compositor_1_2_3_and_4_sources_disjoint_corners_and_metadata() {
+    // Source predicates, attribute names, and display labels.
+    assert!(CallVideoSource::RemoteScreen.is_screen());
+    assert!(CallVideoSource::RemoteScreen.is_remote());
+    assert!(!CallVideoSource::RemoteScreen.is_local());
+    assert_eq!(CallVideoSource::RemoteScreen.as_attr(), "remote-screen");
+    assert_eq!(
+        CallVideoSource::RemoteScreen.display_label("Alice", false),
+        "Alice's screen"
+    );
+    assert_eq!(
+        CallVideoSource::RemoteScreen.display_label("  ", false),
+        "Shared screen"
+    );
+
+    assert!(!CallVideoSource::RemoteCamera.is_screen());
+    assert!(CallVideoSource::RemoteCamera.is_remote());
+    assert!(!CallVideoSource::RemoteCamera.is_local());
+    assert_eq!(CallVideoSource::RemoteCamera.as_attr(), "remote-camera");
+    assert_eq!(
+        CallVideoSource::RemoteCamera.display_label("Alice", false),
+        "Alice"
+    );
+    assert_eq!(
+        CallVideoSource::RemoteCamera.display_label("", false),
+        "Peer"
+    );
+
+    assert!(!CallVideoSource::LocalCamera.is_screen());
+    assert!(CallVideoSource::LocalCamera.is_local());
+    assert!(!CallVideoSource::LocalCamera.is_remote());
+    assert_eq!(CallVideoSource::LocalCamera.as_attr(), "local-camera");
+    assert_eq!(
+        CallVideoSource::LocalCamera.display_label("Alice", false),
+        "You"
+    );
+
+    assert!(CallVideoSource::LocalScreen.is_screen());
+    assert!(CallVideoSource::LocalScreen.is_local());
+    assert!(!CallVideoSource::LocalScreen.is_remote());
+    assert_eq!(CallVideoSource::LocalScreen.as_attr(), "local-screen");
+    assert_eq!(
+        CallVideoSource::LocalScreen.display_label("Alice", false),
+        "Your screen"
+    );
+    assert_eq!(
+        CallVideoSource::LocalScreen.display_label("Alice", true),
+        "Your screen · audio"
+    );
+
+    // Default preview window corners are strictly disjoint (`(50,50)`, `(50,0)`, `(0,50)`).
+    let fresh = CallCompositorState::default();
+    assert_eq!(PREVIEW_WINDOW_COUNT, 3);
+    assert_eq!(PIP_W_STEPS, 24);
+    assert_eq!(DEFAULT_PIP_W_STEP, 7);
+    assert_eq!(default_preview_corner(0), (50, 50));
+    assert_eq!(default_preview_corner(1), (50, 0));
+    assert_eq!(default_preview_corner(2), (0, 50));
+    assert_eq!(fresh.main, None);
+    assert!(!fresh.custom_focus);
+    assert_eq!(
+        (
+            fresh.previews[0].x,
+            fresh.previews[0].y,
+            fresh.previews[0].w_step,
+            fresh.previews[0].z_rank
+        ),
+        (50, 50, DEFAULT_PIP_W_STEP, 1)
+    );
+    assert_eq!(
+        (
+            fresh.previews[1].x,
+            fresh.previews[1].y,
+            fresh.previews[1].w_step,
+            fresh.previews[1].z_rank
+        ),
+        (50, 0, DEFAULT_PIP_W_STEP, 2)
+    );
+    assert_eq!(
+        (
+            fresh.previews[2].x,
+            fresh.previews[2].y,
+            fresh.previews[2].w_step,
+            fresh.previews[2].z_rank
+        ),
+        (0, 50, DEFAULT_PIP_W_STEP, 3)
+    );
+
+    // 1 source: LocalCamera only -> avatar main, bottom-right preview 0.
+    let mut one_local = CallCompositorState::default();
+    let avail_one_local = AvailableVideoSources {
+        local_camera: true,
+        ..Default::default()
+    };
+    one_local.reconcile(avail_one_local);
+    assert_eq!(one_local.main, None);
+    assert_eq!(
+        one_local.previews[0].source,
+        Some(CallVideoSource::LocalCamera)
+    );
+    assert_eq!(one_local.previews[1].source, None);
+    assert_eq!(one_local.previews[2].source, None);
+    assert_eq!(
+        one_local.stream_element_ids(),
+        StreamElementIds {
+            local_camera: Some("call-preview-video-0"),
+            ..Default::default()
+        }
+    );
+
+    // 2 sources: RemoteCamera + LocalCamera (standard 1:1 video call).
+    let mut two_cams = CallCompositorState::default();
+    two_cams.reconcile(AvailableVideoSources {
+        remote_camera: true,
+        local_camera: true,
+        ..Default::default()
+    });
+    assert_eq!(two_cams.main, Some(CallVideoSource::RemoteCamera));
+    assert_eq!(
+        two_cams.previews[0].source,
+        Some(CallVideoSource::LocalCamera)
+    );
+    assert_eq!(two_cams.previews[1].source, None);
+    assert_eq!(two_cams.previews[2].source, None);
+    assert_eq!(
+        two_cams.stream_element_ids(),
+        StreamElementIds {
+            remote_camera: Some(MAIN_VIDEO_ELEMENT_ID),
+            local_camera: Some(PREVIEW_VIDEO_ELEMENT_IDS[0]),
+            ..Default::default()
+        }
+    );
+
+    // 2 sources: LocalCamera + LocalScreen (remote audio-only) -> LocalScreen on main.
+    let mut two_local = CallCompositorState::default();
+    two_local.reconcile(AvailableVideoSources {
+        local_camera: true,
+        local_screen: true,
+        ..Default::default()
+    });
+    assert_eq!(two_local.main, Some(CallVideoSource::LocalScreen));
+    assert_eq!(
+        two_local.previews[0].source,
+        Some(CallVideoSource::LocalCamera)
+    );
+    assert_eq!(two_local.previews[1].source, None);
+    assert_eq!(two_local.previews[2].source, None);
+
+    // 3 sources: RemoteScreen + RemoteCamera + LocalCamera -> RemoteScreen main, disjoint previews.
+    let mut three_remote_dual = CallCompositorState::default();
+    three_remote_dual.reconcile(AvailableVideoSources {
+        remote_screen: true,
+        remote_camera: true,
+        local_camera: true,
+        local_screen: false,
+    });
+    assert_eq!(three_remote_dual.main, Some(CallVideoSource::RemoteScreen));
+    assert_eq!(
+        three_remote_dual.previews[0].source,
+        Some(CallVideoSource::LocalCamera)
+    );
+    assert_eq!(
+        three_remote_dual.previews[1].source,
+        Some(CallVideoSource::RemoteCamera)
+    );
+    assert_eq!(three_remote_dual.previews[2].source, None);
+
+    // 3 sources: RemoteCamera + LocalCamera + LocalScreen -> LocalScreen at bottom-left preview 2.
+    let mut three_local_dual = CallCompositorState::default();
+    three_local_dual.reconcile(AvailableVideoSources {
+        remote_screen: false,
+        remote_camera: true,
+        local_camera: true,
+        local_screen: true,
+    });
+    assert_eq!(three_local_dual.main, Some(CallVideoSource::RemoteCamera));
+    assert_eq!(
+        three_local_dual.previews[0].source,
+        Some(CallVideoSource::LocalCamera)
+    );
+    assert_eq!(three_local_dual.previews[1].source, None);
+    assert_eq!(
+        three_local_dual.previews[2].source,
+        Some(CallVideoSource::LocalScreen)
+    );
+
+    // All 4 simultaneous live sources map to Main + 3 disjoint corner previews with 0 duplicates.
+    let all_four = AvailableVideoSources {
+        remote_screen: true,
+        remote_camera: true,
+        local_camera: true,
+        local_screen: true,
+    };
+    let mut state = CallCompositorState::default();
+    state.reconcile(all_four);
+    assert_eq!(state.main, Some(CallVideoSource::RemoteScreen));
+    assert_eq!(state.previews[0].source, Some(CallVideoSource::LocalCamera));
+    assert_eq!(
+        state.previews[1].source,
+        Some(CallVideoSource::RemoteCamera)
+    );
+    assert_eq!(state.previews[2].source, Some(CallVideoSource::LocalScreen));
+    assert!(!state.is_customized(all_four));
+    assert_eq!(
+        state.stream_element_ids(),
+        StreamElementIds {
+            remote_screen: Some("call-remote-video"),
+            local_camera: Some("call-preview-video-0"),
+            remote_camera: Some("call-preview-video-1"),
+            local_screen: Some("call-preview-video-2"),
+        }
+    );
+
+    // Exhaustive invariant check across all 16 stream combinations and swaps: zero duplicates, every
+    // live source assigned a distinct element ID.
+    for remote_screen in [false, true] {
+        for remote_camera in [false, true] {
+            for local_camera in [false, true] {
+                for local_screen in [false, true] {
+                    let avail = AvailableVideoSources {
+                        remote_screen,
+                        remote_camera,
+                        local_camera,
+                        local_screen,
+                    };
+                    let expected_live = usize::from(remote_screen)
+                        + usize::from(remote_camera)
+                        + usize::from(local_camera)
+                        + usize::from(local_screen);
+                    let mut c = CallCompositorState::default();
+                    c.reconcile(avail);
+                    assert_eq!(c.main, default_main_source(avail));
+                    for slot_action in [None, Some(0), Some(1), Some(2)] {
+                        let mut variant = c.clone();
+                        if let Some(slot) = slot_action {
+                            variant.swap_with_main(slot);
+                            variant.reconcile(avail);
+                        }
+                        let placed: Vec<_> = [
+                            variant.main,
+                            variant.previews[0].source,
+                            variant.previews[1].source,
+                            variant.previews[2].source,
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .collect();
+                        assert_eq!(
+                            placed.len(),
+                            expected_live,
+                            "avail={avail:?} variant={variant:?}"
+                        );
+                        for (i, a) in placed.iter().enumerate() {
+                            assert!(avail.contains(*a));
+                            for b in &placed[i + 1..] {
+                                assert_ne!(a, b, "duplicate source {a:?} in {variant:?}");
+                            }
+                        }
+                        let ids = variant.stream_element_ids();
+                        let assigned_ids: Vec<_> = [
+                            ids.remote_camera,
+                            ids.remote_screen,
+                            ids.local_camera,
+                            ids.local_screen,
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .collect();
+                        assert_eq!(assigned_ids.len(), expected_live);
+                        for (i, a) in assigned_ids.iter().enumerate() {
+                            for b in &assigned_ids[i + 1..] {
+                                assert_ne!(a, b, "duplicate element id {a} in {ids:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Minimized PiP prefers RemoteScreen over RemoteCamera.
+    assert_eq!(
+        resolve_minimized_video_source(false, false, false, false),
+        None
+    );
+    assert_eq!(
+        resolve_minimized_video_source(true, true, false, false),
+        Some(CallVideoSource::RemoteCamera)
+    );
+    assert_eq!(
+        resolve_minimized_video_source(true, true, true, true),
+        Some(CallVideoSource::RemoteScreen)
+    );
+    assert_eq!(
+        resolve_minimized_video_source(true, false, true, false),
+        None
+    );
+
+    // Local screen-share audio pill text.
+    assert_eq!(local_share_pill_label(false, false), None);
+    assert_eq!(local_share_pill_label(false, true), None);
+    assert_eq!(local_share_pill_label(true, false), Some("Sharing screen"));
+    assert_eq!(
+        local_share_pill_label(true, true),
+        Some("Sharing screen + audio")
+    );
+}
+
+#[test]
+fn call_compositor_swap_preserves_window_geometry_and_is_customized_reset_all() {
+    let all_four = AvailableVideoSources {
+        remote_screen: true,
+        remote_camera: true,
+        local_camera: true,
+        local_screen: true,
+    };
+    let mut state = CallCompositorState::default();
+    state.reconcile(all_four);
+    assert!(!state.is_customized(all_four));
+
+    // Drag Preview 2 (`LocalScreen`) to `(14, 22)` and resize to `w_step = 18`.
+    state.resize_preview(2, 18, 14, 22);
+    assert_eq!(state.previews[2].source, Some(CallVideoSource::LocalScreen));
+    assert_eq!((state.previews[2].x, state.previews[2].y), (14, 22));
+    assert_eq!(state.previews[2].w_step, 18);
+    assert!(state.is_customized(all_four));
+
+    // Swap Preview 2 with Main: ONLY content swaps, Preview 2 stays fixed at `(14, 22)` & `w_step = 18`.
+    state.swap_with_main(2);
+    assert_eq!(state.main, Some(CallVideoSource::LocalScreen));
+    assert_eq!(
+        state.previews[2].source,
+        Some(CallVideoSource::RemoteScreen)
+    );
+    assert_eq!((state.previews[2].x, state.previews[2].y), (14, 22));
+    assert_eq!(state.previews[2].w_step, 18);
+    assert!(!state.previews[2].hidden);
+    assert_eq!(state.previews[2].z_rank, 3);
+    assert!(state.custom_focus);
+    assert!(state.is_customized(all_four));
+    assert_eq!(
+        state.stream_element_ids(),
+        StreamElementIds {
+            local_screen: Some("call-remote-video"),
+            local_camera: Some("call-preview-video-0"),
+            remote_camera: Some("call-preview-video-1"),
+            remote_screen: Some("call-preview-video-2"),
+        }
+    );
+
+    // Swap Preview 2 back: original content returns AND Preview 2 is still at `(14, 22)` & `w_step = 18`.
+    state.swap_with_main(2);
+    assert_eq!(state.main, Some(CallVideoSource::RemoteScreen));
+    assert_eq!(state.previews[2].source, Some(CallVideoSource::LocalScreen));
+    assert_eq!((state.previews[2].x, state.previews[2].y), (14, 22));
+    assert_eq!(state.previews[2].w_step, 18);
+    // Still customized because Preview 2 has custom coordinates and width!
+    assert!(state.is_customized(all_four));
+    state.reconcile(all_four);
+    assert!(!state.custom_focus);
+
+    // Customize all 3 preview window geometries & visibility, then do a 3-hop swap (0 -> 1 -> 2).
+    state.resize_preview(0, 2, 40, 38);
+    state.resize_preview(1, 20, 32, 6);
+
+    state.swap_with_main(0);
+    assert_eq!(state.main, Some(CallVideoSource::LocalCamera));
+    assert_eq!(
+        state.previews[0].source,
+        Some(CallVideoSource::RemoteScreen)
+    );
+
+    state.swap_with_main(1);
+    assert_eq!(state.main, Some(CallVideoSource::RemoteCamera));
+    assert_eq!(state.previews[1].source, Some(CallVideoSource::LocalCamera));
+
+    state.swap_with_main(2);
+    assert_eq!(state.main, Some(CallVideoSource::LocalScreen));
+    assert_eq!(
+        state.previews[2].source,
+        Some(CallVideoSource::RemoteCamera)
+    );
+    state.set_preview_hidden(1, true);
+
+    // All 3 preview window coordinates & widths remained untouched across all 3 hops.
+    assert_eq!(
+        (
+            state.previews[0].x,
+            state.previews[0].y,
+            state.previews[0].w_step
+        ),
+        (40, 38, 2)
+    );
+    assert_eq!(
+        (
+            state.previews[1].x,
+            state.previews[1].y,
+            state.previews[1].w_step,
+            state.previews[1].hidden
+        ),
+        (32, 6, 20, true)
+    );
+    assert_eq!(
+        (
+            state.previews[2].x,
+            state.previews[2].y,
+            state.previews[2].w_step
+        ),
+        (14, 22, 18)
+    );
+    assert!(state.is_customized(all_four));
+
+    // One-click `reset_all` resets focus, all positions, widths, visibility, and z-order to defaults.
+    state.reset_all(all_four);
+    assert_eq!(state.main, Some(CallVideoSource::RemoteScreen));
+    assert!(!state.custom_focus);
+    assert!(!state.is_customized(all_four));
+    assert_eq!(state.previews[0].source, Some(CallVideoSource::LocalCamera));
+    assert_eq!(
+        state.previews[1].source,
+        Some(CallVideoSource::RemoteCamera)
+    );
+    assert_eq!(state.previews[2].source, Some(CallVideoSource::LocalScreen));
+    assert_eq!(
+        (
+            state.previews[0].x,
+            state.previews[0].y,
+            state.previews[0].w_step,
+            state.previews[0].hidden,
+            state.previews[0].z_rank
+        ),
+        (50, 50, DEFAULT_PIP_W_STEP, false, 1)
+    );
+    assert_eq!(
+        (
+            state.previews[1].x,
+            state.previews[1].y,
+            state.previews[1].w_step,
+            state.previews[1].hidden,
+            state.previews[1].z_rank
+        ),
+        (50, 0, DEFAULT_PIP_W_STEP, false, 2)
+    );
+    assert_eq!(
+        (
+            state.previews[2].x,
+            state.previews[2].y,
+            state.previews[2].w_step,
+            state.previews[2].hidden,
+            state.previews[2].z_rank
+        ),
+        (0, 50, DEFAULT_PIP_W_STEP, false, 3)
+    );
+
+    // Individual `is_customized` triggers on clean default state:
+    // 1) Swap only -> true, swap same slot back -> false.
+    state.swap_with_main(0);
+    assert!(state.is_customized(all_four));
+    state.swap_with_main(0);
+    assert!(!state.is_customized(all_four));
+    // 2) Move occupied preview -> true; reset_all -> false.
+    state.move_preview(1, 25, 25);
+    assert!(state.is_customized(all_four));
+    state.reset_all(all_four);
+    assert!(!state.is_customized(all_four));
+    // 3) Resize occupied preview (keeping default corner) -> true; reset_all -> false.
+    state.resize_preview(0, 12, 50, 50);
+    assert!(state.is_customized(all_four));
+    state.reset_all(all_four);
+    assert!(!state.is_customized(all_four));
+    // 4) Hide occupied preview -> true; unhide -> false.
+    state.set_preview_hidden(2, true);
+    assert!(state.is_customized(all_four));
+    state.set_preview_hidden(2, false);
+    assert!(!state.is_customized(all_four));
+
+    // Moving even an unoccupied/vacated preview slot triggers `is_customized` so "Reset layout"
+    // stays available to restore default corners; `LocalCamera`-only swap onto empty Main also
+    // triggers `is_customized`, and `reset_all` restores the default avatar stage and corners.
+    let local_only = AvailableVideoSources {
+        local_camera: true,
+        ..Default::default()
+    };
+    let mut solo = CallCompositorState::default();
+    solo.reconcile(local_only);
+    solo.move_preview(2, 10, 10); // slot 2 is unoccupied but retains custom geometry
+    assert!(solo.is_customized(local_only));
+    solo.reset_all(local_only);
+    assert!(!solo.is_customized(local_only));
+    solo.resize_preview(0, 16, 12, 34);
+    solo.swap_with_main(0);
+    assert_eq!(solo.main, Some(CallVideoSource::LocalCamera));
+    assert_eq!(solo.previews[0].source, None);
+    assert_eq!(
+        (
+            solo.previews[0].x,
+            solo.previews[0].y,
+            solo.previews[0].w_step
+        ),
+        (12, 34, 16)
+    );
+    assert!(solo.is_customized(local_only));
+
+    solo.reset_all(local_only);
+    assert_eq!(solo.main, None);
+    assert!(!solo.custom_focus);
+    assert!(!solo.is_customized(local_only));
+    assert_eq!(solo.previews[0].source, Some(CallVideoSource::LocalCamera));
+    assert_eq!(
+        (
+            solo.previews[0].x,
+            solo.previews[0].y,
+            solo.previews[0].w_step
+        ),
+        (50, 50, DEFAULT_PIP_W_STEP)
+    );
+}
+
+#[test]
+fn call_compositor_is_customized_detects_multi_hop_permutation_and_vacated_slots() {
+    let all_four = AvailableVideoSources {
+        remote_screen: true,
+        remote_camera: true,
+        local_camera: true,
+        local_screen: true,
+    };
+    let mut state = CallCompositorState::default();
+    state.reconcile(all_four);
+    assert!(!state.is_customized(all_four));
+
+    // Z-order raise alone does NOT count as layout customization.
+    state.raise_preview(0);
+    assert!(!state.is_customized(all_four));
+
+    // Multi-hop permutation: `swap p0 -> swap p1 -> swap p0` returns `RemoteScreen` to Main
+    // while leaving `RemoteCamera` in slot 0 and `LocalCamera` in slot 1 (all coordinates and
+    // widths still at defaults). `is_customized` MUST stay true so "Reset layout" restores slots.
+    state.swap_with_main(0);
+    state.swap_with_main(1);
+    state.swap_with_main(0);
+    state.reconcile(all_four);
+    assert_eq!(state.main, Some(CallVideoSource::RemoteScreen));
+    assert_eq!(
+        state.previews[0].source,
+        Some(CallVideoSource::RemoteCamera)
+    );
+    assert_eq!(state.previews[1].source, Some(CallVideoSource::LocalCamera));
+    assert_eq!(state.previews[2].source, Some(CallVideoSource::LocalScreen));
+    assert!(state.is_customized(all_four));
+
+    state.reset_all(all_four);
+    assert!(!state.is_customized(all_four));
+    assert_eq!(state.previews[0].source, Some(CallVideoSource::LocalCamera));
+    assert_eq!(
+        state.previews[1].source,
+        Some(CallVideoSource::RemoteCamera)
+    );
+    assert_eq!(state.previews[2].source, Some(CallVideoSource::LocalScreen));
+
+    // Moving an occupied slot whose stream then stops (vacating the slot while retaining its
+    // saved custom coordinates) still reports `is_customized == true` until `reset_all`.
+    state.move_preview(2, 15, 25);
+    assert!(state.is_customized(all_four));
+    let without_local_screen = AvailableVideoSources {
+        local_screen: false,
+        ..all_four
+    };
+    state.reconcile(without_local_screen);
+    assert_eq!(state.previews[2].source, None);
+    assert_eq!((state.previews[2].x, state.previews[2].y), (15, 25));
+    assert!(state.is_customized(without_local_screen));
+
+    state.reset_all(without_local_screen);
+    assert!(!state.is_customized(without_local_screen));
+    assert_eq!((state.previews[2].x, state.previews[2].y), (0, 50));
+}
+
+#[test]
+fn call_compositor_uniform_hide_show_and_stream_detachment() {
+    let all_four = AvailableVideoSources {
+        remote_screen: true,
+        remote_camera: true,
+        local_camera: true,
+        local_screen: true,
+    };
+    let mut state = CallCompositorState::default();
+    state.reconcile(all_four);
+    state.resize_preview(0, 16, 42, 44);
+    state.resize_preview(1, 2, 36, 4);
+    state.move_preview(2, 8, 40);
+
+    // Hide all 3 preview slots uniformly; each detaches only its own video element ID and keeps
+    // its saved `(x, y, w_step, source)`.
+    state.set_preview_hidden(0, true);
+    assert!(state.previews[0].hidden);
+    assert!(!state.previews[0].is_visible());
+    assert_eq!(state.previews[0].source, Some(CallVideoSource::LocalCamera));
+    assert_eq!(
+        state.stream_element_ids(),
+        StreamElementIds {
+            remote_screen: Some("call-remote-video"),
+            local_camera: None,
+            remote_camera: Some("call-preview-video-1"),
+            local_screen: Some("call-preview-video-2"),
+        }
+    );
+
+    state.set_preview_hidden(1, true);
+    state.set_preview_hidden(2, true);
+    assert_eq!(
+        state.stream_element_ids(),
+        StreamElementIds {
+            remote_screen: Some("call-remote-video"),
+            local_camera: None,
+            remote_camera: None,
+            local_screen: None,
+        }
+    );
+
+    // Restoring each slot preserves exact `(x, y, w_step)`, raises it to top z_rank, and re-attaches.
+    state.set_preview_hidden(1, false);
+    assert!(state.previews[1].is_visible());
+    assert_eq!(
+        (
+            state.previews[1].x,
+            state.previews[1].y,
+            state.previews[1].w_step,
+            state.previews[1].z_rank
+        ),
+        (36, 4, 2, 3)
+    );
+    assert_eq!(
+        state.stream_element_ids().remote_camera,
+        Some("call-preview-video-1")
+    );
+
+    state.set_preview_hidden(2, false);
+    state.set_preview_hidden(0, false);
+    assert_eq!(
+        (
+            state.previews[0].x,
+            state.previews[0].y,
+            state.previews[0].w_step,
+            state.previews[0].z_rank
+        ),
+        (42, 44, 16, 3)
+    );
+    assert_eq!(
+        (
+            state.previews[2].x,
+            state.previews[2].y,
+            state.previews[2].w_step
+        ),
+        (8, 40, DEFAULT_PIP_W_STEP)
+    );
+    assert_eq!(
+        state.stream_element_ids(),
+        StreamElementIds {
+            remote_screen: Some("call-remote-video"),
+            local_camera: Some("call-preview-video-0"),
+            remote_camera: Some("call-preview-video-1"),
+            local_screen: Some("call-preview-video-2"),
+        }
+    );
+
+    // Hiding a preview after a swap and calling `reset_all` restores default visibility & geometry.
+    state.swap_with_main(2);
+    state.set_preview_hidden(2, true);
+    assert_eq!(
+        state.previews[2].source,
+        Some(CallVideoSource::RemoteScreen)
+    );
+    assert!(state.previews[2].hidden);
+    state.reset_all(all_four);
+    assert_eq!(state.main, Some(CallVideoSource::RemoteScreen));
+    assert_eq!(state.previews[2].source, Some(CallVideoSource::LocalScreen));
+    assert!(!state.previews[2].hidden);
+    assert_eq!(
+        (
+            state.previews[2].x,
+            state.previews[2].y,
+            state.previews[2].w_step
+        ),
+        (0, 50, DEFAULT_PIP_W_STEP)
+    );
+}
+
+#[test]
+fn call_compositor_live_stream_lifecycle_custom_focus_and_z_order() {
+    let mut state = CallCompositorState::default();
+
+    // 1. Audio-only call.
+    state.reconcile(AvailableVideoSources::default());
+    assert_eq!(state.main, None);
+    assert!(state.previews.iter().all(|p| p.source.is_none()));
+
+    // 2. Local camera ON -> Preview 0; drag and resize Preview 0.
+    let loc_cam = AvailableVideoSources {
+        local_camera: true,
+        ..Default::default()
+    };
+    state.reconcile(loc_cam);
+    assert_eq!(state.main, None);
+    assert_eq!(state.previews[0].source, Some(CallVideoSource::LocalCamera));
+    state.resize_preview(0, 15, 44, 42);
+
+    // 3. Local screen ON -> auto-promotes to Main while Preview 0 keeps `(44, 42)` & `w_step = 15`.
+    let loc_both = AvailableVideoSources {
+        local_camera: true,
+        local_screen: true,
+        ..Default::default()
+    };
+    state.reconcile(loc_both);
+    assert_eq!(state.main, Some(CallVideoSource::LocalScreen));
+    assert_eq!(state.previews[0].source, Some(CallVideoSource::LocalCamera));
+    assert_eq!(
+        (
+            state.previews[0].x,
+            state.previews[0].y,
+            state.previews[0].w_step
+        ),
+        (44, 42, 15)
+    );
+
+    // 4. Remote screen ON while `!custom_focus` -> auto-promotes to Main, displaces LocalScreen to
+    //    Preview 2, leaving Preview 0 completely untouched.
+    let with_rem_scr = AvailableVideoSources {
+        remote_screen: true,
+        local_camera: true,
+        local_screen: true,
+        ..Default::default()
+    };
+    state.reconcile(with_rem_scr);
+    assert_eq!(state.main, Some(CallVideoSource::RemoteScreen));
+    assert_eq!(state.previews[0].source, Some(CallVideoSource::LocalCamera));
+    assert_eq!(state.previews[2].source, Some(CallVideoSource::LocalScreen));
+    assert_eq!(
+        (
+            state.previews[0].x,
+            state.previews[0].y,
+            state.previews[0].w_step
+        ),
+        (44, 42, 15)
+    );
+
+    // 5. Remote screen OFF -> Main falls back to LocalScreen (vacating Preview 2 while preserving
+    //    Preview 2's saved coordinates).
+    state.move_preview(2, 6, 44);
+    state.reconcile(loc_both);
+    assert_eq!(state.main, Some(CallVideoSource::LocalScreen));
+    assert_eq!(state.previews[2].source, None);
+    assert_eq!((state.previews[2].x, state.previews[2].y), (6, 44));
+
+    // 6. User explicitly swaps LocalCamera onto Main (`custom_focus = true`), then RemoteScreen
+    //    turns ON again -> RemoteScreen MUST stay in a preview instead of hijacking Main.
+    state.swap_with_main(0);
+    assert_eq!(state.main, Some(CallVideoSource::LocalCamera));
+    assert_eq!(state.previews[0].source, Some(CallVideoSource::LocalScreen));
+    assert!(state.custom_focus);
+
+    state.reconcile(with_rem_scr);
+    assert_eq!(state.main, Some(CallVideoSource::LocalCamera));
+    assert_eq!(state.previews[0].source, Some(CallVideoSource::LocalScreen));
+    assert_eq!(
+        state.previews[1].source,
+        Some(CallVideoSource::RemoteScreen)
+    );
+    assert!(state.custom_focus);
+
+    // 7. Stream on Main (`LocalCamera`) dies while other streams remain live -> auto-recovers to
+    //    default main (`RemoteScreen`) and clears `custom_focus`.
+    let no_loc_cam = AvailableVideoSources {
+        remote_screen: true,
+        local_screen: true,
+        ..Default::default()
+    };
+    state.reconcile(no_loc_cam);
+    assert_eq!(state.main, Some(CallVideoSource::RemoteScreen));
+    assert_eq!(state.previews[0].source, Some(CallVideoSource::LocalScreen));
+    assert_eq!(state.previews[1].source, None);
+    assert!(!state.custom_focus);
+
+    // 8. Remote screen OFF, then Local screen OFF -> clean return to audio-only while keeping
+    //    previously saved preview coordinates and resetting `hidden = false`.
+    state.set_preview_hidden(0, true);
+    state.reconcile(AvailableVideoSources {
+        local_screen: true,
+        ..Default::default()
+    });
+    assert_eq!(state.main, Some(CallVideoSource::LocalScreen));
+    assert_eq!(state.previews[0].source, None);
+    assert!(!state.previews[0].hidden);
+    assert_eq!((state.previews[0].x, state.previews[0].y), (44, 42));
+
+    state.reconcile(AvailableVideoSources::default());
+    assert_eq!(state.main, None);
+    assert!(
+        state
+            .previews
+            .iter()
+            .all(|p| p.source.is_none() && !p.hidden)
+    );
+
+    // 9. `z_rank` raising preserves a strict permutation of `{1, 2, 3}` and relative order, and
+    //    `move_preview`/`resize_preview` clamp to `0..=50` / `0..=24`.
+    let mut z = CallCompositorState::default();
+    assert_eq!(
+        [
+            z.previews[0].z_rank,
+            z.previews[1].z_rank,
+            z.previews[2].z_rank
+        ],
+        [1, 2, 3]
+    );
+    z.raise_preview(0);
+    assert_eq!(
+        [
+            z.previews[0].z_rank,
+            z.previews[1].z_rank,
+            z.previews[2].z_rank
+        ],
+        [3, 1, 2]
+    );
+    z.move_preview(1, 200, 99);
+    assert_eq!((z.previews[1].x, z.previews[1].y), (50, 50));
+    assert_eq!(
+        [
+            z.previews[0].z_rank,
+            z.previews[1].z_rank,
+            z.previews[2].z_rank
+        ],
+        [2, 3, 1]
+    );
+    z.resize_preview(2, 200, 200, 200);
+    assert_eq!(
+        (z.previews[2].w_step, z.previews[2].x, z.previews[2].y),
+        (PIP_W_STEPS, PIP_GRID_STEPS, PIP_GRID_STEPS)
+    );
+    assert_eq!(
+        [
+            z.previews[0].z_rank,
+            z.previews[1].z_rank,
+            z.previews[2].z_rank
+        ],
+        [1, 2, 3]
+    );
+    // Out-of-bounds slots and empty swaps are safe no-ops.
+    let snap = z.clone();
+    z.swap_with_main(0);
+    z.swap_with_main(99);
+    z.move_preview(99, 10, 10);
+    z.resize_preview(99, 12, 10, 10);
+    z.raise_preview(99);
+    z.set_preview_hidden(99, true);
+    assert_eq!(z, snap);
+
+    // Defensive deduplication removes duplicate sources cleanly.
+    let mut dup = CallCompositorState {
+        main: Some(CallVideoSource::RemoteCamera),
+        ..Default::default()
+    };
+    dup.previews[0].source = Some(CallVideoSource::RemoteCamera);
+    dup.previews[1].source = Some(CallVideoSource::LocalCamera);
+    dup.previews[2].source = Some(CallVideoSource::LocalCamera);
+    dup.reconcile(AvailableVideoSources {
+        remote_camera: true,
+        local_camera: true,
+        ..Default::default()
+    });
+    assert_eq!(dup.main, Some(CallVideoSource::RemoteCamera));
+    assert_eq!(dup.previews[0].source, None);
+    assert_eq!(dup.previews[1].source, Some(CallVideoSource::LocalCamera));
+    assert_eq!(dup.previews[2].source, None);
+}
+
+#[test]
+fn call_compositor_mirroring_strictly_follows_local_camera() {
+    // Only `LocalCamera` mirrors, and only when front-facing (`local_video_mirrored == true`).
+    assert!(should_mirror_source(
+        Some(CallVideoSource::LocalCamera),
+        true
+    ));
+    assert!(!should_mirror_source(
+        Some(CallVideoSource::LocalCamera),
+        false
+    ));
+    assert!(!should_mirror_source(
+        Some(CallVideoSource::LocalScreen),
+        true
+    ));
+    assert!(!should_mirror_source(
+        Some(CallVideoSource::RemoteCamera),
+        true
+    ));
+    assert!(!should_mirror_source(
+        Some(CallVideoSource::RemoteScreen),
+        true
+    ));
+    assert!(!should_mirror_source(None, true));
+
+    let all_four = AvailableVideoSources {
+        remote_screen: true,
+        remote_camera: true,
+        local_camera: true,
+        local_screen: true,
+    };
+    let mut state = CallCompositorState::default();
+    state.reconcile(all_four);
+
+    let assert_mirror_only_at = |c: &CallCompositorState, expected_loc: &str| {
+        let slots = [
+            ("main", c.main),
+            ("preview-0", c.previews[0].source),
+            ("preview-1", c.previews[1].source),
+            ("preview-2", c.previews[2].source),
+        ];
+        for (name, src) in slots {
+            assert_eq!(
+                should_mirror_source(src, true),
+                name == expected_loc,
+                "expected mirroring only on {expected_loc}, checked {name} ({src:?})"
+            );
+            assert!(!should_mirror_source(src, false));
+        }
+    };
+
+    // Initially LocalCamera is in Preview 0.
+    assert_mirror_only_at(&state, "preview-0");
+    // Swap Preview 0 -> LocalCamera moves to Main.
+    state.swap_with_main(0);
+    assert_mirror_only_at(&state, "main");
+    // Swap Preview 1 -> LocalCamera moves to Preview 1.
+    state.swap_with_main(1);
+    assert_mirror_only_at(&state, "preview-1");
+    // Swap Preview 1 back to Main, then swap Preview 2 -> LocalCamera moves to Preview 2.
+    state.swap_with_main(1);
+    assert_mirror_only_at(&state, "main");
+    state.swap_with_main(2);
+    assert_mirror_only_at(&state, "preview-2");
+}
+
+#[test]
+fn pip_corner_resize_anchors_opposite_corner_preserves_aspect_and_clamps_stage() {
+    let stage = StageRect {
+        left: 0.0,
+        top: 0.0,
+        right: 1000.0,
+        bottom: 600.0,
+    };
+    let min_w = 120.0;
+    let max_w = 460.0;
+    let aspect = 16.0 / 9.0;
+
+    // 1. NW corner drag on bottom-right slot `(50, 50)`: bottom-right anchor `(1000, 600)` stays
+    //    rock-solid pinned at `(50, 50)` as width grows to ~340 px (`step = 16`).
+    let (w_nw, x_nw, y_nw) = compute_corner_resize(
+        PipResizeCorner::Nw,
+        1000.0 - 340.0,
+        600.0 - 340.0 / aspect,
+        ClientPoint {
+            x: 1000.0,
+            y: 600.0,
+        },
+        aspect,
+        stage,
+        min_w,
+        max_w,
+    );
+    assert_eq!((w_nw, x_nw, y_nw), (16, 50, 50));
+
+    // 2. SW corner drag on top-right slot `(50, 0)`: top-right anchor `(1000, 0)` stays pinned.
+    let (w_sw, x_sw, y_sw) = compute_corner_resize(
+        PipResizeCorner::Sw,
+        1000.0 - 340.0,
+        340.0 / aspect,
+        ClientPoint { x: 1000.0, y: 0.0 },
+        aspect,
+        stage,
+        min_w,
+        max_w,
+    );
+    assert_eq!((w_sw, x_sw, y_sw), (16, 50, 0));
+
+    // 3. NE corner drag on bottom-left slot `(0, 50)`: bottom-left anchor `(0, 600)` stays pinned.
+    let (w_ne, x_ne, y_ne) = compute_corner_resize(
+        PipResizeCorner::Ne,
+        340.0,
+        600.0 - 340.0 / aspect,
+        ClientPoint { x: 0.0, y: 600.0 },
+        aspect,
+        stage,
+        min_w,
+        max_w,
+    );
+    assert_eq!((w_ne, x_ne, y_ne), (16, 0, 50));
+
+    // 4. SE corner drag on a mid-stage tile anchored at `(300, 200)`: recomputed CSS top-left
+    //    stays tightly anchored to `(300, 200)` within one 2% grid step while growing & shrinking.
+    let anchor_se = ClientPoint { x: 300.0, y: 200.0 };
+    let (w_se, x_se, y_se) = compute_corner_resize(
+        PipResizeCorner::Se,
+        300.0 + 340.0,
+        200.0 + 340.0 / aspect,
+        anchor_se,
+        aspect,
+        stage,
+        min_w,
+        max_w,
+    );
+    assert_eq!(w_se, 16);
+    let snapped_w = min_w + (f64::from(w_se) / f64::from(PIP_W_STEPS)) * (max_w - min_w);
+    let snapped_h = snapped_w / aspect;
+    let resolved_left =
+        stage.left + (f64::from(x_se) / f64::from(PIP_GRID_STEPS)) * (1000.0 - snapped_w);
+    let resolved_top =
+        stage.top + (f64::from(y_se) / f64::from(PIP_GRID_STEPS)) * (600.0 - snapped_h);
+    assert!((resolved_left - 300.0).abs() <= 8.0);
+    assert!((resolved_top - 200.0).abs() <= 5.0);
+
+    // 5. Shrinking purely horizontally from `(340, 340/aspect)` shrinks smoothly (no max() stall),
+    //    and dragging past the anchor clamps cleanly to `w_step = 0`.
+    let (w_shrink_h, _, _) = compute_corner_resize(
+        PipResizeCorner::Se,
+        300.0 + 140.0,
+        200.0 + 340.0 / aspect,
+        anchor_se,
+        aspect,
+        stage,
+        min_w,
+        max_w,
+    );
+    assert!(w_shrink_h < w_se);
+    let (w_floor, _, _) = compute_corner_resize(
+        PipResizeCorner::Se,
+        100.0,
+        50.0,
+        anchor_se,
+        aspect,
+        stage,
+        min_w,
+        max_w,
+    );
+    assert_eq!(w_floor, 0);
+
+    // 6. Stage-bound clamping: height-constrained SE drag (`avail_h = 150 px`, `150 * 16/9 = 266.67`)
+    //    never rounds past available height or overflows `stage.bottom`.
+    let (w_hcap, _, y_hcap) = compute_corner_resize(
+        PipResizeCorner::Se,
+        1500.0,
+        1200.0,
+        ClientPoint { x: 100.0, y: 450.0 },
+        aspect,
+        stage,
+        min_w,
+        max_w,
+    );
+    let capped_w = min_w + (f64::from(w_hcap) / f64::from(PIP_W_STEPS)) * (max_w - min_w);
+    let capped_h = capped_w / aspect;
+    assert!(
+        capped_h <= 150.0 + 1e-6,
+        "height {capped_h} exceeded 150 px"
+    );
+    assert!(capped_w < max_w);
+    assert_eq!(y_hcap, 50);
+
+    // 7. Width-constrained NW drag (`avail_w = 240 px`) caps cleanly within `avail_w`.
+    let (w_wcap, x_wcap, _) = compute_corner_resize(
+        PipResizeCorner::Nw,
+        -200.0,
+        -200.0,
+        ClientPoint { x: 240.0, y: 500.0 },
+        aspect,
+        stage,
+        min_w,
+        max_w,
+    );
+    let capped_w2 = min_w + (f64::from(w_wcap) / f64::from(PIP_W_STEPS)) * (max_w - min_w);
+    assert!(
+        capped_w2 <= 240.0 + 1e-6,
+        "width {capped_w2} exceeded 240 px"
+    );
+    assert!(x_wcap <= 2);
+
+    // 8. Generic portrait aspect ratio (`3:4`) clamps height properly (`w / 0.75`).
+    let portrait_aspect = 0.75;
+    let (w_port, _, _) = compute_corner_resize(
+        PipResizeCorner::Nw,
+        0.0,
+        0.0,
+        ClientPoint { x: 350.0, y: 200.0 },
+        portrait_aspect,
+        StageRect {
+            left: 0.0,
+            top: 0.0,
+            right: 360.0,
+            bottom: 640.0,
+        },
+        76.0,
+        204.0,
+    );
+    let port_w = 76.0 + (f64::from(w_port) / f64::from(PIP_W_STEPS)) * (204.0 - 76.0);
+    let port_h = port_w / portrait_aspect;
+    assert!(
+        port_h <= 200.0 + 1e-6,
+        "portrait height {port_h} exceeded 200 px"
+    );
+
+    // 9. Non-finite inputs and degenerate `[min_w, max_w]` never panic or produce out-of-range steps.
+    let (w_nan, x_nan, y_nan) = compute_corner_resize(
+        PipResizeCorner::Se,
+        f64::NAN,
+        f64::INFINITY,
+        ClientPoint { x: 100.0, y: 100.0 },
+        f64::NAN,
+        stage,
+        200.0,
+        200.0,
+    );
+    assert_eq!(w_nan, 0);
+    assert!(x_nan <= PIP_GRID_STEPS);
+    assert!(y_nan <= PIP_GRID_STEPS);
+
+    // 10. `PipResizeState` pointer lifecycle: non-primary/non-left ignored, grab offset prevents
+    //     initial jump, secondary pointer ignored, `buttons == 0` / `lostpointercapture` / `reset`.
+    let mut rs = PipResizeState::Idle;
+    assert!(!rs.on_pointerdown(
+        PipResizeCorner::Nw,
+        1,
+        false,
+        0,
+        785.0,
+        480.0,
+        780.0,
+        476.25,
+        220.0,
+        123.75,
+        stage,
+        min_w,
+        max_w
+    ));
+    assert!(!rs.on_pointerdown(
+        PipResizeCorner::Nw,
+        1,
+        true,
+        2,
+        785.0,
+        480.0,
+        780.0,
+        476.25,
+        220.0,
+        123.75,
+        stage,
+        min_w,
+        max_w
+    ));
+    // Grab 5px inside NW corner (`(785, 480)` for corner `(780, 476.25)`): initial move at grab
+    // point preserves current width (`w_step = 7`) and corner `(50, 50)` without jumping!
+    assert!(rs.on_pointerdown(
+        PipResizeCorner::Nw,
+        7,
+        true,
+        0,
+        785.0,
+        480.0,
+        780.0,
+        476.25,
+        220.0,
+        123.75,
+        stage,
+        min_w,
+        max_w
+    ));
+    assert!(rs.is_resizing());
+    assert_eq!(
+        rs.active_corner_and_pointer(),
+        Some((PipResizeCorner::Nw, 7))
+    );
+    assert_eq!(
+        rs.on_pointermove(7, 1, 785.0, 480.0),
+        PipResizeAction::Resize {
+            w_step: DEFAULT_PIP_W_STEP,
+            x: 50,
+            y: 50
+        }
+    );
+    // Secondary pointer ignored while pointer 7 owns resize.
+    assert_eq!(rs.on_pointermove(8, 1, 500.0, 300.0), PipResizeAction::None);
+    assert_eq!(rs.on_pointerup(8), PipResizeAction::None);
+    // Drag up-left by 120 px along diagonal -> grows cleanly while keeping bottom-right pinned.
+    assert_eq!(
+        rs.on_pointermove(7, 1, 785.0 - 120.0, 480.0 - 120.0 / aspect),
+        PipResizeAction::Resize {
+            w_step: 16,
+            x: 50,
+            y: 50
+        }
+    );
+    // Mouse released outside viewport (`buttons == 0`) cancels immediately.
+    assert_eq!(
+        rs.on_pointermove(7, 0, 500.0, 300.0),
+        PipResizeAction::EndResize
+    );
+    assert!(!rs.is_resizing());
+
+    // `lostpointercapture` and `reset()` cleanly clear active resize.
+    assert!(rs.on_pointerdown(
+        PipResizeCorner::Se,
+        9,
+        true,
+        0,
+        300.0,
+        200.0,
+        80.0,
+        76.25,
+        220.0,
+        123.75,
+        stage,
+        min_w,
+        max_w
+    ));
+    assert_eq!(rs.on_lostpointercapture(9), PipResizeAction::EndResize);
+    assert_eq!(rs, PipResizeState::Idle);
+
+    assert!(rs.on_pointerdown(
+        PipResizeCorner::Ne,
+        10,
+        true,
+        0,
+        220.0,
+        476.25,
+        0.0,
+        476.25,
+        220.0,
+        123.75,
+        stage,
+        min_w,
+        max_w
+    ));
+    assert!(rs.reset());
+    assert!(!rs.reset());
+    assert_eq!(rs, PipResizeState::Idle);
+}
+
+#[test]
+fn pip_drag_state_quantization_and_threshold() {
+    assert_eq!(PIP_GRID_STEPS, 50);
+    assert_eq!(PIP_DRAG_THRESHOLD_PX, 8.0);
+
+    // Quantization bounds `0..=50`, clamping, midpoint, degenerate span, and non-finite guards.
+    assert_eq!(quantize_pip_step(0.0, 10.0, 110.0), 0);
+    assert_eq!(quantize_pip_step(10.0, 10.0, 110.0), 0);
+    assert_eq!(quantize_pip_step(60.0, 10.0, 110.0), 25);
+    assert_eq!(quantize_pip_step(110.0, 10.0, 110.0), 50);
+    assert_eq!(quantize_pip_step(500.0, 10.0, 110.0), 50);
+    assert_eq!(quantize_pip_step(50.0, 100.0, 100.0), 25);
+    assert_eq!(quantize_pip_step(50.0, 120.0, 80.0), 25);
+    assert_eq!(quantize_pip_step(f64::NAN, 0.0, 100.0), 50);
+
+    let bounds = PipBounds {
+        min_x: 0.0,
+        max_x: 1000.0,
+        min_y: 0.0,
+        max_y: 500.0,
+    };
+
+    // Clean click (movement <= 8 px) never enters Dragging and returns Click on pointerup.
+    let mut click = PipDragState::Idle;
+    assert_eq!(
+        click.on_pointerdown(1, true, 0, 500.0, 250.0, 500.0, 250.0, bounds),
+        PipDragAction::None
+    );
+    assert_eq!(click.active_pointer_id(), Some(1));
+    // Exactly 8.0 px horizontally stays Pending.
+    assert_eq!(
+        click.on_pointermove(1, 1, 508.0, 250.0),
+        PipDragAction::None
+    );
+    assert!(!click.is_dragging());
+    assert_eq!(click.on_pointerup(1, 505.0, 252.0), PipDragAction::Click);
+    assert_eq!(click, PipDragState::Idle);
+
+    // Drag (> 8 px) transitions to Dragging with quantized coordinates and ends cleanly.
+    let mut drag = PipDragState::Idle;
+    // Non-primary pointer and non-left mouse button are ignored.
+    assert_eq!(
+        drag.on_pointerdown(2, false, 0, 100.0, 100.0, 100.0, 100.0, bounds),
+        PipDragAction::None
+    );
+    assert_eq!(
+        drag.on_pointerdown(2, true, 2, 100.0, 100.0, 100.0, 100.0, bounds),
+        PipDragAction::None
+    );
+    assert_eq!(
+        drag.on_pointerdown(3, true, 0, 100.0, 100.0, 100.0, 100.0, bounds),
+        PipDragAction::None
+    );
+    // Move +100 px right, +150 px down -> target (200, 250) -> (10, 25).
+    assert_eq!(
+        drag.on_pointermove(3, 1, 200.0, 250.0),
+        PipDragAction::StartDrag { x: 10, y: 25 }
+    );
+    assert!(drag.is_dragging());
+    // Secondary pointer ignored while active drag runs.
+    assert_eq!(drag.on_pointermove(4, 1, 900.0, 400.0), PipDragAction::None);
+    assert_eq!(drag.on_pointerup(4, 900.0, 400.0), PipDragAction::None);
+    // Continue moving past top-right edge clamps cleanly to (50, 0).
+    assert_eq!(
+        drag.on_pointermove(3, 1, 1500.0, -50.0),
+        PipDragAction::Move { x: 50, y: 0 }
+    );
+    assert_eq!(drag.on_pointerup(3, 1500.0, -50.0), PipDragAction::EndDrag);
+    assert!(!drag.is_dragging());
+
+    // Pointercancel during active drag ends cleanly.
+    let mut cancel = PipDragState::Idle;
+    assert_eq!(
+        cancel.on_pointerdown(5, true, 0, 500.0, 250.0, 500.0, 250.0, bounds),
+        PipDragAction::None
+    );
+    assert_eq!(
+        cancel.on_pointermove(5, 1, 520.0, 250.0),
+        PipDragAction::StartDrag { x: 26, y: 25 }
+    );
+    assert_eq!(cancel.on_pointercancel(5), PipDragAction::EndDrag);
+    assert_eq!(cancel, PipDragState::Idle);
+
+    // `lostpointercapture` cancels both Pending and Dragging states cleanly.
+    let mut lost_pending = PipDragState::Idle;
+    assert_eq!(
+        lost_pending.on_pointerdown(6, true, 0, 100.0, 100.0, 100.0, 100.0, bounds),
+        PipDragAction::None
+    );
+    assert_eq!(lost_pending.on_lostpointercapture(6), PipDragAction::None);
+    assert_eq!(lost_pending, PipDragState::Idle);
+
+    let mut lost_drag = PipDragState::Idle;
+    assert_eq!(
+        lost_drag.on_pointerdown(7, true, 0, 100.0, 100.0, 100.0, 100.0, bounds),
+        PipDragAction::None
+    );
+    assert_eq!(
+        lost_drag.on_pointermove(7, 1, 140.0, 100.0),
+        PipDragAction::StartDrag { x: 7, y: 10 }
+    );
+    assert_eq!(lost_drag.on_lostpointercapture(7), PipDragAction::EndDrag);
+    assert_eq!(lost_drag, PipDragState::Idle);
+
+    // Mouse released outside viewport (`buttons == 0` on subsequent pointermove) cancels immediately
+    // from both Pending and Dragging so hovering later never sticks the PiP to the cursor.
+    let mut stuck_pending = PipDragState::Idle;
+    assert_eq!(
+        stuck_pending.on_pointerdown(8, true, 0, 100.0, 100.0, 100.0, 100.0, bounds),
+        PipDragAction::None
+    );
+    assert_eq!(
+        stuck_pending.on_pointermove(8, 0, 250.0, 250.0),
+        PipDragAction::None
+    );
+    assert_eq!(stuck_pending, PipDragState::Idle);
+
+    let mut stuck_drag = PipDragState::Idle;
+    assert_eq!(
+        stuck_drag.on_pointerdown(9, true, 0, 100.0, 100.0, 100.0, 100.0, bounds),
+        PipDragAction::None
+    );
+    assert_eq!(
+        stuck_drag.on_pointermove(9, 1, 130.0, 100.0),
+        PipDragAction::StartDrag { x: 7, y: 10 }
+    );
+    assert_eq!(
+        stuck_drag.on_pointermove(9, 0, 250.0, 250.0),
+        PipDragAction::EndDrag
+    );
+    assert_eq!(stuck_drag, PipDragState::Idle);
+
+    // Tile-hide `reset()` clears Pending (returns false) and Dragging (returns true).
+    let mut hidden_pending = PipDragState::Idle;
+    hidden_pending.on_pointerdown(10, true, 0, 100.0, 100.0, 100.0, 100.0, bounds);
+    assert!(!hidden_pending.reset());
+    assert_eq!(hidden_pending, PipDragState::Idle);
+
+    let mut hidden_drag = PipDragState::Idle;
+    hidden_drag.on_pointerdown(11, true, 0, 100.0, 100.0, 100.0, 100.0, bounds);
+    assert!(matches!(
+        hidden_drag.on_pointermove(11, 1, 140.0, 100.0),
+        PipDragAction::StartDrag { .. }
+    ));
+    assert!(hidden_drag.reset());
+    assert_eq!(hidden_drag, PipDragState::Idle);
+
+    // Resolved CSS pixel parser accepts finite non-negative px lengths and rejects uncomputed calc().
+    assert_eq!(parse_css_px("16px"), Some(16.0));
+    assert_eq!(parse_css_px(" 63.5px "), Some(63.5));
+    assert_eq!(parse_css_px("0px"), Some(0.0));
+    assert_eq!(parse_css_px("calc(16px + env(safe-area-inset-left))"), None);
+    assert_eq!(parse_css_px("-4px"), None);
+    assert_eq!(parse_css_px(""), None);
+}
+
+#[test]
+fn call_shortcuts_auto_hide_fit_and_unread_badge_helpers() {
+    // Shortcut key mapping (M/V/S/F/Space/Escape) ignores key repeats for toggles and PTT.
+    assert_eq!(
+        map_call_shortcut_key("Escape", false),
+        Some(CallShortcutAction::CloseDrawer)
+    );
+    assert_eq!(
+        map_call_shortcut_key("m", false),
+        Some(CallShortcutAction::ToggleMute)
+    );
+    assert_eq!(
+        map_call_shortcut_key("M", false),
+        Some(CallShortcutAction::ToggleMute)
+    );
+    assert_eq!(map_call_shortcut_key("m", true), None);
+    assert_eq!(
+        map_call_shortcut_key("v", false),
+        Some(CallShortcutAction::ToggleCamera)
+    );
+    assert_eq!(
+        map_call_shortcut_key("V", false),
+        Some(CallShortcutAction::ToggleCamera)
+    );
+    assert_eq!(
+        map_call_shortcut_key("s", false),
+        Some(CallShortcutAction::ToggleScreenShare)
+    );
+    assert_eq!(
+        map_call_shortcut_key("S", false),
+        Some(CallShortcutAction::ToggleScreenShare)
+    );
+    assert_eq!(
+        map_call_shortcut_key("f", false),
+        Some(CallShortcutAction::ToggleFullscreen)
+    );
+    assert_eq!(
+        map_call_shortcut_key("F", false),
+        Some(CallShortcutAction::ToggleFullscreen)
+    );
+    assert_eq!(
+        map_call_shortcut_key(" ", false),
+        Some(CallShortcutAction::PushToTalkDown)
+    );
+    assert_eq!(map_call_shortcut_key(" ", true), None);
+    assert_eq!(map_call_shortcut_key("x", false), None);
+
+    // Shortcut ignore rules: modals, modifiers, form inputs, contenteditable, and Space on buttons.
+    assert!(!should_ignore_call_shortcut(
+        "m",
+        false,
+        false,
+        false,
+        false,
+        Some("DIV"),
+        false,
+        true,
+        false
+    ));
+    assert!(should_ignore_call_shortcut(
+        "m",
+        true,
+        false,
+        false,
+        false,
+        Some("DIV"),
+        false,
+        true,
+        false
+    ));
+    assert!(should_ignore_call_shortcut(
+        "m",
+        false,
+        true,
+        false,
+        false,
+        Some("DIV"),
+        false,
+        true,
+        false
+    ));
+    assert!(should_ignore_call_shortcut(
+        "m",
+        false,
+        false,
+        true,
+        false,
+        Some("DIV"),
+        false,
+        true,
+        false
+    ));
+    assert!(should_ignore_call_shortcut(
+        "m",
+        false,
+        false,
+        false,
+        true,
+        Some("DIV"),
+        false,
+        true,
+        false
+    ));
+    for editable_tag in ["INPUT", "TEXTAREA", "SELECT", "input"] {
+        assert!(should_ignore_call_shortcut(
+            "m",
+            false,
+            false,
+            false,
+            false,
+            Some(editable_tag),
+            false,
+            true,
+            true
+        ));
+        assert!(should_ignore_call_shortcut(
+            " ",
+            false,
+            false,
+            false,
+            false,
+            Some(editable_tag),
+            false,
+            true,
+            true
+        ));
+    }
+    assert!(should_ignore_call_shortcut(
+        "v",
+        false,
+        false,
+        false,
+        false,
+        Some("DIV"),
+        true,
+        true,
+        true
+    ));
+    assert!(should_ignore_call_shortcut(
+        " ",
+        false,
+        false,
+        false,
+        false,
+        Some("DIV"),
+        true,
+        true,
+        true
+    ));
+    // Space on focused `<button>` triggers PTT ONLY when focused on `call-mute-btn` while muted
+    // (or PTT active), preventing sticky unmute on keyup; when unmuted or focused on any other
+    // call button (`call-hangup-btn`, `call-preview-hide-btn-0`, `call-preview-swap-btn-0`, etc.),
+    // normal accessible button activation is preserved.
+    assert!(is_call_mute_button_testid(Some("call-mute-btn")));
+    assert!(!should_ignore_call_shortcut(
+        " ",
+        false,
+        false,
+        false,
+        false,
+        Some("BUTTON"),
+        false,
+        is_call_mute_button_testid(Some("call-mute-btn")),
+        true
+    ));
+    assert!(should_ignore_call_shortcut(
+        " ",
+        false,
+        false,
+        false,
+        false,
+        Some("BUTTON"),
+        false,
+        is_call_mute_button_testid(Some("call-mute-btn")),
+        false
+    ));
+    for unrelated_btn in [
+        Some("call-hangup-btn"),
+        Some("call-preview-hide-btn-0"),
+        Some("call-preview-swap-btn-0"),
+        Some("call-camera-btn"),
+        Some("call-screen-share-btn"),
+        Some("call-minimize-btn"),
+        Some("call-chat-btn"),
+        Some("call-devices-btn"),
+        Some("call-rekey-btn"),
+        Some("call-fit-btn"),
+        Some("call-mini-mute-btn"),
+        None,
+    ] {
+        assert!(!is_call_mute_button_testid(unrelated_btn));
+        assert!(
+            should_ignore_call_shortcut(
+                " ",
+                false,
+                false,
+                false,
+                false,
+                Some("BUTTON"),
+                false,
+                is_call_mute_button_testid(unrelated_btn),
+                true,
+            ),
+            "Space on unrelated focused button {unrelated_btn:?} must be ignored by global PTT handler"
+        );
+    }
+    // Non-button focus still allows Space PTT when muted even though `target_is_mute_button` is false.
+    assert!(!should_ignore_call_shortcut(
+        " ",
+        false,
+        false,
+        false,
+        false,
+        Some("DIV"),
+        false,
+        false,
+        true
+    ));
+    assert!(should_ignore_call_shortcut(
+        " ",
+        false,
+        false,
+        false,
+        false,
+        Some("A"),
+        false,
+        false,
+        true
+    ));
+    assert!(should_ignore_call_shortcut(
+        " ",
+        false,
+        false,
+        false,
+        false,
+        Some("SUMMARY"),
+        false,
+        false,
+        true
+    ));
+    assert!(!should_ignore_call_shortcut(
+        "m",
+        false,
+        false,
+        false,
+        false,
+        Some("BUTTON"),
+        false,
+        false,
+        false
+    ));
+
+    // Video fit auto-default: contain for screen shares, cover for camera, override honored.
+    assert!(resolve_video_fit_contain(
+        Some(CallVideoSource::RemoteScreen),
+        None
+    ));
+    assert!(resolve_video_fit_contain(
+        Some(CallVideoSource::LocalScreen),
+        None
+    ));
+    assert!(!resolve_video_fit_contain(
+        Some(CallVideoSource::RemoteCamera),
+        None
+    ));
+    assert!(!resolve_video_fit_contain(
+        Some(CallVideoSource::LocalCamera),
+        None
+    ));
+    assert!(!resolve_video_fit_contain(None, None));
+    assert!(resolve_video_fit_contain(
+        Some(CallVideoSource::RemoteCamera),
+        Some(true)
+    ));
+    assert!(!resolve_video_fit_contain(
+        Some(CallVideoSource::RemoteScreen),
+        Some(false)
+    ));
+
+    // Auto-hide chrome eligibility gates.
+    assert!(can_auto_hide_call_chrome(
+        CallPhase::Connected,
+        true,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false
+    ));
+    assert!(!can_auto_hide_call_chrome(
+        CallPhase::Connecting,
+        true,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false
+    ));
+    assert!(!can_auto_hide_call_chrome(
+        CallPhase::Connected,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false
+    ));
+    assert!(!can_auto_hide_call_chrome(
+        CallPhase::Connected,
+        true,
+        true,
+        false,
+        false,
+        false,
+        false,
+        false
+    ));
+    assert!(!can_auto_hide_call_chrome(
+        CallPhase::Connected,
+        true,
+        false,
+        true,
+        false,
+        false,
+        false,
+        false
+    ));
+    assert!(!can_auto_hide_call_chrome(
+        CallPhase::Connected,
+        true,
+        false,
+        false,
+        true,
+        false,
+        false,
+        false
+    ));
+    assert!(!can_auto_hide_call_chrome(
+        CallPhase::Connected,
+        true,
+        false,
+        false,
+        false,
+        true,
+        false,
+        false
+    ));
+    assert!(!can_auto_hide_call_chrome(
+        CallPhase::Connected,
+        true,
+        false,
+        false,
+        false,
+        false,
+        true,
+        false
+    ));
+    assert!(!can_auto_hide_call_chrome(
+        CallPhase::Connected,
+        true,
+        false,
+        false,
+        false,
+        false,
+        false,
+        true
+    ));
+
+    // In-call chat unread badge prefers call peer unread count, falling back to total unread.
+    assert_eq!(in_call_chat_unread_count(0, 0), 0);
+    assert_eq!(in_call_chat_unread_count(3, 7), 3);
+    assert_eq!(in_call_chat_unread_count(0, 4), 4);
+}
+
+#[test]
+fn call_preview_css_keeps_uniform_16_9_aspect_ratio_across_viewports() {
+    let css = include_str!("../../style.css");
+    assert!(
+        css.contains(".call-stage-pip {") && css.contains("aspect-ratio: 16 / 9;"),
+        "base .call-stage-pip must enforce 16 / 9 aspect ratio"
+    );
+    assert!(
+        !css.contains(".call-stage-pip.is-local-camera"),
+        "source-specific .call-stage-pip.is-local-camera CSS rule would break mobile swap invariance"
+    );
+    assert!(
+        !css.contains("aspect-ratio: 3 / 4"),
+        "preview slots must never override aspect-ratio to 3 / 4 on mobile portrait"
+    );
+}
+
+#[test]
+fn sync_call_compositor_state_preserves_layout_within_call_and_resets_on_call_change() {
+    let mut state = CallCompositorState::default();
+    let mut tracked_id = None;
+    let four_streams = AvailableVideoSources {
+        remote_screen: true,
+        remote_camera: true,
+        local_camera: true,
+        local_screen: true,
+    };
+
+    // 1. New call starts -> reconciles all active sources into default slots.
+    assert!(sync_call_compositor_state(
+        &mut state,
+        &mut tracked_id,
+        Some("call-a"),
+        four_streams,
+    ));
+    assert_eq!(tracked_id.as_deref(), Some("call-a"));
+    assert_eq!(state.main, Some(CallVideoSource::RemoteScreen));
+    assert_eq!(state.previews[0].source, Some(CallVideoSource::LocalCamera));
+
+    // 2. User customizes positions, sizes, hidden flag, and main stage swap.
+    state.move_preview(0, 14, 22);
+    state.resize_preview(2, 17, 6, 31);
+    state.set_preview_hidden(1, true);
+    state.swap_with_main(0);
+    let customized = state.clone();
+
+    // 3. Same call re-sync (minimize -> expand with unchanged streams) is a no-op and keeps layout.
+    assert!(!sync_call_compositor_state(
+        &mut state,
+        &mut tracked_id,
+        Some("call-a"),
+        four_streams,
+    ));
+    assert_eq!(state, customized);
+
+    // 4. Same call re-sync after remote screen stops while minimized keeps custom slot geometry
+    //    and hidden flag while reconciling the departed source cleanly.
+    let no_remote_screen = AvailableVideoSources {
+        remote_screen: false,
+        ..four_streams
+    };
+    assert!(sync_call_compositor_state(
+        &mut state,
+        &mut tracked_id,
+        Some("call-a"),
+        no_remote_screen,
+    ));
+    assert_eq!(state.main, Some(CallVideoSource::LocalCamera));
+    assert_eq!(state.previews[0].x, 14);
+    assert_eq!(state.previews[0].y, 22);
+    assert!(state.previews[1].hidden);
+    assert_eq!(state.previews[2].w_step, 17);
+    assert_eq!(state.previews[2].x, 6);
+    assert_eq!(state.previews[2].y, 31);
+
+    // 5. Direct replacement by a different call ID (e.g. glare) resets all customizations.
+    let cam_only = AvailableVideoSources {
+        remote_screen: false,
+        remote_camera: true,
+        local_camera: true,
+        local_screen: false,
+    };
+    assert!(sync_call_compositor_state(
+        &mut state,
+        &mut tracked_id,
+        Some("call-b"),
+        cam_only,
+    ));
+    assert_eq!(tracked_id.as_deref(), Some("call-b"));
+    assert_eq!(state.main, Some(CallVideoSource::RemoteCamera));
+    assert_eq!(state.previews[0].source, Some(CallVideoSource::LocalCamera));
+    assert_eq!(state.previews[0].x, PIP_GRID_STEPS);
+    assert_eq!(state.previews[0].y, PIP_GRID_STEPS);
+    assert_eq!(state.previews[0].w_step, DEFAULT_PIP_W_STEP);
+    assert!(!state.previews[1].hidden);
+    assert_eq!(state.previews[2].w_step, DEFAULT_PIP_W_STEP);
+    assert!(!state.is_customized(cam_only));
+
+    // 6. Call ends (`None`) -> resets to clean default and clears tracked call ID.
+    assert!(sync_call_compositor_state(
+        &mut state,
+        &mut tracked_id,
+        None,
+        AvailableVideoSources::default(),
+    ));
+    assert_eq!(tracked_id, None);
+    assert_eq!(state, CallCompositorState::default());
+    assert!(!sync_call_compositor_state(
+        &mut state,
+        &mut tracked_id,
+        None,
+        AvailableVideoSources::default(),
+    ));
+}
+
+#[test]
+fn browser_pip_button_labels_and_preview_disable_pip_invariants() {
+    assert_eq!(browser_pip_label(false), "Picture-in-Picture");
+    assert_eq!(browser_pip_label(true), "Exit Picture-in-Picture");
+
+    let call_src = include_str!("call.rs");
+    // Only the 3 preview `<video>` tiles carry `disablepictureinpicture=""` (so Firefox's hover
+    // toggle never obscures Swap/Hide buttons); `#call-remote-video` and `#call-mini-video` do not.
+    assert_eq!(
+        call_src.matches("disablepictureinpicture=\"\"").count(),
+        1,
+        "disablepictureinpicture must appear strictly once (inside PreviewWindowTile)"
+    );
+    let mini_video_start = call_src
+        .find("id=\"call-mini-video\"")
+        .expect("call-mini-video video tag");
+    let mini_video_end = call_src[mini_video_start..]
+        .find("</video>")
+        .expect("call-mini-video closing tag");
+    assert!(
+        !call_src[mini_video_start..mini_video_start + mini_video_end]
+            .contains("disablepictureinpicture"),
+        "#call-mini-video must remain eligible for Picture-in-Picture"
+    );
+
+    let main_video_start = call_src
+        .find("id=\"call-remote-video\"")
+        .expect("call-remote-video video tag");
+    let main_video_end = call_src[main_video_start..]
+        .find("</video>")
+        .expect("call-remote-video closing tag");
+    assert!(
+        !call_src[main_video_start..main_video_start + main_video_end]
+            .contains("disablepictureinpicture"),
+        "#call-remote-video must remain eligible for Picture-in-Picture"
+    );
 }

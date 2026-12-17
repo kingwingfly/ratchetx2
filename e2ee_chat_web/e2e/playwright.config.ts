@@ -23,9 +23,29 @@ export default defineConfig({
   projects: [
     {
       name: 'chromium',
-      testIgnore: /bfcache\.spec\.ts/,
+      testIgnore: /(?:bfcache|calls-and-voice)\.spec\.ts/,
       use: {
         ...devices['Desktop Chrome'],
+      },
+    },
+    {
+      // Dedicated project with synthetic Chromium audio/video capture devices and granted media
+      // permissions so real two-peer Pure-PQC WebRTC calls and encrypted voice messages run
+      // deterministically without physical capture hardware or interactive permission prompts.
+      name: 'chromium-media',
+      testMatch: /calls-and-voice\.spec\.ts/,
+      use: {
+        ...devices['Desktop Chrome'],
+        viewport: { width: 1280, height: 800 },
+        colorScheme: 'dark',
+        permissions: ['microphone', 'camera'],
+        launchOptions: {
+          args: [
+            '--use-fake-ui-for-media-stream',
+            '--use-fake-device-for-media-stream',
+            '--autoplay-policy=no-user-gesture-required',
+          ],
+        },
       },
     },
     {
@@ -47,14 +67,14 @@ export default defineConfig({
       ? [
           {
             name: 'firefox',
-            testIgnore: /bfcache\.spec\.ts/,
+            testIgnore: /(?:bfcache|calls-and-voice)\.spec\.ts/,
             use: {
               ...devices['Desktop Firefox'],
             },
           },
           {
             name: 'webkit',
-            testIgnore: /bfcache\.spec\.ts/,
+            testIgnore: /(?:bfcache|calls-and-voice)\.spec\.ts/,
             use: {
               ...devices['Desktop Safari'],
             },

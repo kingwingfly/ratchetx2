@@ -2,5 +2,8 @@
 //! which drops the kinds it does not know.
 
 pub use session::protocol::content::{
-    AttachmentPointer, Contact, Content, Deleted, Events, Kind, place, stamp,
+    AttachmentPointer, CALL_ID_LENGTH, CallAnswer, CallEndReason, CallHangup, CallIce,
+    CallIceCandidate, CallMediaState, CallOffer, CallPayload, CallReject, CallRekeyAnswer,
+    CallRekeyOffer, CallRenegotiate, CallRinging, CallSignal, Contact, Content, Deleted, Events,
+    Kind, MAX_VOICE_WAVEFORM_BYTES, place, stamp,
 };

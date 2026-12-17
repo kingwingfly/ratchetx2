@@ -52,6 +52,50 @@ pub enum Icon {
     Music,
     /// A bin: delete.
     Delete,
+    /// A telephone handset: audio call.
+    Phone,
+    /// A slashed handset: hang up / decline.
+    PhoneOff,
+    /// A handset with an incoming arrow: incoming call.
+    PhoneIncoming,
+    /// A handset with a missed indicator: missed / failed call.
+    PhoneMissed,
+    /// A microphone: voice message / unmuted.
+    Mic,
+    /// A slashed microphone: muted.
+    MicOff,
+    /// A slashed camera: camera off.
+    VideoOff,
+    /// A camera frame with opposing flip arrows: switch front/rear camera.
+    SwitchCamera,
+    /// A display with an upward arrow: screen sharing.
+    ScreenShare,
+    /// A slashed display: stop screen sharing.
+    ScreenShareOff,
+    /// Inward arrow / collapse: minimize call view.
+    Minimize,
+    /// Outward arrow / expand: expand minimized call view.
+    Maximize,
+    /// A shield with a checkmark: Pure-PQC E2EE verification.
+    ShieldCheck,
+    /// Two vertical bars: pause playback.
+    Pause,
+    /// Horizontal sliders: audio/video device picker.
+    Sliders,
+    /// Nested window inside a screen: browser Picture-in-Picture.
+    Pip,
+    /// Speech bubble: jump to in-call chat.
+    Chat,
+    /// Framed inset rectangle: fit whole video frame (`object-fit: contain`).
+    FitContain,
+    /// Outward arrows inside a frame: fill video frame (`object-fit: cover`).
+    FitCover,
+    /// Slashed eye: hide self-view preview.
+    EyeOff,
+    /// Open eye: restore hidden self-view preview.
+    Eye,
+    /// Opposing horizontal arrows: swap stage video stream.
+    Swap,
     /// How far a message got, as Telegram shows it: one tick, sent, and two, read, as wide as
     /// one; three, its attachment downloaded; a clock, waiting to be sent; and a mark, that it
     /// could not be.
@@ -190,6 +234,112 @@ impl Icon {
                 "M9 13h6",
                 "M9 17h6",
             ],
+            Self::Phone => &[
+                "M22 16.92v3a2 2 0 0 1-2.18 2 19.8 19.8 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.8 19.8 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.13.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.91.34 1.85.57 2.81.7A2 2 0 0 1 22 16.92z",
+            ],
+            Self::PhoneOff => &[
+                "M10.68 13.31a16 16 0 0 0 3.41 2.6l1.27-1.27a2 2 0 0 1 2.11-.45c.91.34 1.85.57 2.81.7A2 2 0 0 1 22 16.92v3a2 2 0 0 1-2.18 2 19.8 19.8 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.8 19.8 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.13.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91",
+                "M3 3l18 18",
+            ],
+            Self::PhoneIncoming => &[
+                "M16 3v5h5",
+                "M21 3l-5 5",
+                "M22 16.92v3a2 2 0 0 1-2.18 2 19.8 19.8 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.8 19.8 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.13.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.91.34 1.85.57 2.81.7A2 2 0 0 1 22 16.92z",
+            ],
+            Self::PhoneMissed => &[
+                "M21 4l-6 6",
+                "M15 4l6 6",
+                "M22 16.92v3a2 2 0 0 1-2.18 2 19.8 19.8 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.8 19.8 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.13.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.91.34 1.85.57 2.81.7A2 2 0 0 1 22 16.92z",
+            ],
+            Self::Mic => &[
+                "M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3z",
+                "M19 11a7 7 0 0 1-14 0",
+                "M12 18v3",
+                "M8 21h8",
+            ],
+            Self::MicOff => &[
+                "M9 9v3a3 3 0 0 0 5.12 2.12",
+                "M15 9.34V6a3 3 0 0 0-5.68-1.33",
+                "M17 16.95A7 7 0 0 1 5 11",
+                "M19 11a7 7 0 0 1-.11 1.23",
+                "M12 18v3",
+                "M8 21h8",
+                "M3 3l18 18",
+            ],
+            Self::VideoOff => &[
+                "M16 10.5l5-2.5v8l-5-2.5",
+                "M10.5 7H14a2 2 0 0 1 2 2v1.5",
+                "M16 16a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2h1",
+                "M3 3l18 18",
+            ],
+            Self::SwitchCamera => &[
+                "M11 19H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h5",
+                "M13 5h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-5",
+                "M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6z",
+                "M18 22l-3-3 3-3",
+                "M6 2l3 3-3 3",
+            ],
+            Self::ScreenShare => &[
+                "M4 4h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z",
+                "M8 21h8",
+                "M12 18v3",
+                "M12 14V8",
+                "M9 11l3-3 3 3",
+            ],
+            Self::ScreenShareOff => &[
+                "M13 4h7a2 2 0 0 1 2 2v9a2 2 0 0 1-.5 1.32",
+                "M18 18H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h1",
+                "M8 21h8",
+                "M12 18v3",
+                "M3 3l18 18",
+            ],
+            Self::Minimize => &["M5 12h14", "M9 16l3 3 3-3"],
+            Self::Maximize => &["M15 4h5v5", "M9 20H4v-5", "M20 4l-6 6", "M4 20l6-6"],
+            Self::ShieldCheck => &[
+                "M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z",
+                "M9 12l2 2 4-4",
+            ],
+            Self::Pause => &["M7 5h3v14H7z", "M14 5h3v14h-3z"],
+            Self::Sliders => &[
+                "M4 7h6",
+                "M14 7h6",
+                "M10 5v4",
+                "M4 17h10",
+                "M18 17h2",
+                "M14 15v4",
+                "M4 12h2",
+                "M10 12h10",
+                "M6 10v4",
+            ],
+            Self::Pip => &[
+                "M4 5h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2z",
+                "M13 11h5a1 1 0 0 1 1 1v3a1 1 0 0 1-1 1h-5a1 1 0 0 1-1-1v-3a1 1 0 0 1 1-1z",
+            ],
+            Self::Chat => &[
+                "M21 11.5a8.5 8.5 0 0 1-8.5 8.5 8.6 8.6 0 0 1-3.8-.9L3 21l1.9-5.7A8.5 8.5 0 1 1 21 11.5z",
+            ],
+            Self::FitContain => &[
+                "M4 5h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2z",
+                "M8 9h8v6H8z",
+            ],
+            Self::FitCover => &[
+                "M4 5h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2z",
+                "M10 12H6",
+                "M8 10l-2 2 2 2",
+                "M14 12h4",
+                "M16 10l2 2-2 2",
+            ],
+            Self::EyeOff => &[
+                "M17.94 17.94A10.94 10.94 0 0 1 12 20c-6.5 0-10-8-10-8a20.5 20.5 0 0 1 5.06-6.94",
+                "M9.9 4.24A10.6 10.6 0 0 1 12 4c6.5 0 10 8 10 8a20.6 20.6 0 0 1-2.88 4.44",
+                "M14.12 14.12a3 3 0 1 1-4.24-4.24",
+                "M3 3l18 18",
+            ],
+            Self::Eye => &[
+                "M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z",
+                "M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6z",
+            ],
+            Self::Swap => &["M7 8h13", "M16 4l4 4-4 4", "M17 16H4", "M8 12l-4 4 4 4"],
         }
     }
 }

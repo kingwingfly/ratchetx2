@@ -21,6 +21,7 @@ pub(super) fn Settings() -> impl IntoView {
     let can_sign_in_here = same_server(&server_url, &origin());
 
     let busy = RwSignal::new(false);
+    let relay_busy = RwSignal::new(false);
     let installing = RwSignal::new(false);
     let rotating = RwSignal::new(false);
     let rotation_status = RwSignal::new(String::new());
@@ -30,8 +31,35 @@ pub(super) fn Settings() -> impl IntoView {
     let is_rotating = Memo::new(move |_| {
         rotating.get() || ui.me.with(|m| m.as_ref().is_some_and(|m| m.cert_rotating))
     });
-    let actions_disabled =
-        Signal::derive(move || busy.get() || installing.get() || is_rotating.get());
+    let actions_disabled = Signal::derive(move || {
+        busy.get() || relay_busy.get() || installing.get() || is_rotating.get()
+    });
+
+    let toggle_relay_only = move |event: ev::Event| {
+        let input: web_sys::HtmlInputElement = event_target(&event);
+        if actions_disabled.get_untracked() {
+            input.set_checked(ui.relay_only.get_untracked());
+            return;
+        }
+        let next = input.checked();
+        let engine = engine();
+        act_while(relay_busy, async move {
+            match engine.set_relay_only(next).await {
+                Ok(()) => {
+                    engine.ui().notify(if next {
+                        "Relay-only calls enabled: media will route strictly through TURN."
+                    } else {
+                        "Relay-only calls disabled: direct peer-to-peer connections are allowed."
+                    });
+                    Ok(())
+                }
+                Err(err) => {
+                    input.set_checked(engine.ui().relay_only.get_untracked());
+                    Err(err)
+                }
+            }
+        });
+    };
 
     let install_app = move |_| {
         if actions_disabled.get_untracked() || !ui.install_available.get_untracked() {
@@ -319,6 +347,39 @@ pub(super) fn Settings() -> impl IntoView {
                             </button>
                         </div>
                     </div>
+                </div>
+            </section>
+            <section class="settings-section">
+                <div class="settings-section-head">
+                    <h3>"Call privacy"</h3>
+                </div>
+                <div class="settings-card">
+                    <label
+                        class="switch-row"
+                        class:disabled=move || actions_disabled.get()
+                    >
+                        <span class="switch-copy">
+                            <strong>"Relay calls through TURN only (hide IP address)"</strong>
+                            <small>
+                                "Prevents peers from seeing your IP address during voice and video \
+                                 calls. Requires a configured TURN server; calls fail closed if no \
+                                 TURN relay is available."
+                            </small>
+                        </span>
+                        <span class="switch">
+                            <input
+                                type="checkbox"
+                                data-testid="relay-only-toggle"
+                                aria-label="Relay calls through TURN only (hide IP address)"
+                                prop:checked=move || ui.relay_only.get()
+                                disabled=move || actions_disabled.get()
+                                on:change=toggle_relay_only
+                            />
+                            <span class="switch-track" aria-hidden="true">
+                                <span class="switch-thumb"></span>
+                            </span>
+                        </span>
+                    </label>
                 </div>
             </section>
             <section class="settings-section">

@@ -22,6 +22,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Messages holding secret keys or tokens redact them in hand-written `Debug` impls.
         .skip_debug([
             ".content.v1.AttachmentPointer",
+            ".content.v1.CallSignal",
+            ".content.v1.CallOffer",
+            ".content.v1.CallAnswer",
+            ".content.v1.CallIceCandidate",
+            ".content.v1.CallIce",
+            ".content.v1.CallRekeyOffer",
+            ".content.v1.CallRekeyAnswer",
+            ".content.v1.CallRenegotiate",
             ".attachment.v1.StartUploadResponse",
             ".attachment.v1.PutChunkRequest",
             ".attachment.v1.DeleteAttachmentRequest",
@@ -43,6 +51,49 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .message_attribute(
             ".content.v1.Contact",
             "#[derive(::zeroize::Zeroize, ::zeroize::ZeroizeOnDrop)]",
+        )
+        .message_attribute(
+            ".content.v1.CallSignal",
+            "#[derive(::zeroize::Zeroize, ::zeroize::ZeroizeOnDrop)]",
+        )
+        .enum_attribute(
+            ".content.v1.CallSignal.payload",
+            "#[derive(::zeroize::Zeroize)]",
+        )
+        .message_attribute(
+            ".content.v1.CallOffer",
+            "#[derive(::zeroize::Zeroize, ::zeroize::ZeroizeOnDrop)]",
+        )
+        .message_attribute(
+            ".content.v1.CallAnswer",
+            "#[derive(::zeroize::Zeroize, ::zeroize::ZeroizeOnDrop)]",
+        )
+        .message_attribute(
+            ".content.v1.CallIceCandidate",
+            "#[derive(::zeroize::Zeroize, ::zeroize::ZeroizeOnDrop)]",
+        )
+        .message_attribute(
+            ".content.v1.CallIce",
+            "#[derive(::zeroize::Zeroize, ::zeroize::ZeroizeOnDrop)]",
+        )
+        .message_attribute(".content.v1.CallRinging", "#[derive(::zeroize::Zeroize)]")
+        .message_attribute(".content.v1.CallReject", "#[derive(::zeroize::Zeroize)]")
+        .message_attribute(".content.v1.CallHangup", "#[derive(::zeroize::Zeroize)]")
+        .message_attribute(
+            ".content.v1.CallRekeyOffer",
+            "#[derive(::zeroize::Zeroize, ::zeroize::ZeroizeOnDrop)]",
+        )
+        .message_attribute(
+            ".content.v1.CallRekeyAnswer",
+            "#[derive(::zeroize::Zeroize, ::zeroize::ZeroizeOnDrop)]",
+        )
+        .message_attribute(
+            ".content.v1.CallRenegotiate",
+            "#[derive(::zeroize::Zeroize, ::zeroize::ZeroizeOnDrop)]",
+        )
+        .message_attribute(
+            ".content.v1.CallMediaState",
+            "#[derive(::zeroize::Zeroize)]",
         )
         .type_attribute(".", SERDE);
     #[cfg(feature = "protox")]
