@@ -2041,4 +2041,445 @@ test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-
       await bob.ctx.close();
     }
   });
+
+  test('Auto-PiP and MediaSession mute/camera/hangup controls with privacy-safe metadata and clean teardown', async ({
+    browser,
+  }) => {
+    const pageErrors: string[] = [];
+    const cspErrors: string[] = [];
+    const alice = await createMediaPeer(browser, 'alice', pageErrors, cspErrors);
+    const bob = await createMediaPeer(browser, 'bob', pageErrors, cspErrors);
+
+    await alice.ctx.addInitScript(() => {
+      type MediaSessionSpy = {
+        handlers: Record<string, ((details?: unknown) => void) | null>;
+        micActiveHistory: boolean[];
+        camActiveHistory: boolean[];
+        lastMicActive: boolean | null;
+        lastCamActive: boolean | null;
+        pipEnterCount: number;
+        pipExitCount: number;
+        lastPipElementId: string | null;
+        trigger: (action: string) => void;
+        setVisibility: (state: DocumentVisibilityState) => void;
+        snapshot: () => {
+          metadata: { title: string; artist: string } | null;
+          playbackState: string;
+          registeredActions: Record<string, boolean>;
+          lastMicActive: boolean | null;
+          lastCamActive: boolean | null;
+          pipActive: boolean;
+          pipElementId: string | null;
+          pipEnterCount: number;
+          pipExitCount: number;
+        };
+      };
+
+      const handlers: Record<string, ((details?: unknown) => void) | null> = {};
+      const micActiveHistory: boolean[] = [];
+      const camActiveHistory: boolean[] = [];
+      let lastMicActive: boolean | null = null;
+      let lastCamActive: boolean | null = null;
+      let fakePipEl: HTMLVideoElement | null = null;
+      let pipEnterCount = 0;
+      let pipExitCount = 0;
+      let lastPipElementId: string | null = null;
+      let visState: DocumentVisibilityState = 'visible';
+
+      const ms = navigator.mediaSession as unknown as {
+        metadata: MediaMetadata | null;
+        playbackState: MediaSessionPlaybackState;
+        setActionHandler?: (action: string, fn: ((details?: unknown) => void) | null) => void;
+        setMicrophoneActive?: (active: boolean) => void;
+        setCameraActive?: (active: boolean) => void;
+      } | undefined;
+
+      let trackedMetadata: { title: string; artist: string } | null = null;
+      let trackedPlaybackState: string = 'none';
+
+      if (ms) {
+        const origSetActionHandler =
+          typeof ms.setActionHandler === 'function' ? ms.setActionHandler.bind(ms) : null;
+        ms.setActionHandler = (action: string, fn: ((details?: unknown) => void) | null) => {
+          handlers[action] = fn;
+          if (origSetActionHandler) {
+            try {
+              origSetActionHandler(action, fn);
+            } catch {
+              // Ignore browser-specific unsupported action errors while keeping spy accurate.
+            }
+          }
+        };
+
+        const origSetMic =
+          typeof ms.setMicrophoneActive === 'function' ? ms.setMicrophoneActive.bind(ms) : null;
+        ms.setMicrophoneActive = (active: boolean) => {
+          const val = Boolean(active);
+          lastMicActive = val;
+          micActiveHistory.push(val);
+          if (origSetMic) {
+            try {
+              origSetMic(val);
+            } catch {
+              // Ignore browser errors.
+            }
+          }
+        };
+
+        const origSetCam =
+          typeof ms.setCameraActive === 'function' ? ms.setCameraActive.bind(ms) : null;
+        ms.setCameraActive = (active: boolean) => {
+          const val = Boolean(active);
+          lastCamActive = val;
+          camActiveHistory.push(val);
+          if (origSetCam) {
+            try {
+              origSetCam(val);
+            } catch {
+              // Ignore browser errors.
+            }
+          }
+        };
+
+        const proto = Object.getPrototypeOf(ms) as Record<string, unknown> | null;
+        const metaDesc = proto ? Object.getOwnPropertyDescriptor(proto, 'metadata') : undefined;
+        Object.defineProperty(ms, 'metadata', {
+          configurable: true,
+          get() {
+            if (metaDesc?.get) {
+              try {
+                return metaDesc.get.call(ms);
+              } catch {
+                // Fall back to tracked metadata.
+              }
+            }
+            return trackedMetadata;
+          },
+          set(val: MediaMetadata | null) {
+            trackedMetadata = val
+              ? { title: String(val.title ?? ''), artist: String(val.artist ?? '') }
+              : null;
+            if (metaDesc?.set) {
+              try {
+                metaDesc.set.call(ms, val);
+              } catch {
+                // Ignore browser errors.
+              }
+            }
+          },
+        });
+
+        const stateDesc = proto
+          ? Object.getOwnPropertyDescriptor(proto, 'playbackState')
+          : undefined;
+        Object.defineProperty(ms, 'playbackState', {
+          configurable: true,
+          get() {
+            if (stateDesc?.get) {
+              try {
+                return stateDesc.get.call(ms);
+              } catch {
+                // Fall back to tracked state.
+              }
+            }
+            return trackedPlaybackState;
+          },
+          set(val: string) {
+            trackedPlaybackState = String(val);
+            if (stateDesc?.set) {
+              try {
+                stateDesc.set.call(ms, val);
+              } catch {
+                // Ignore browser errors.
+              }
+            }
+          },
+        });
+      }
+
+      Object.defineProperty(document, 'pictureInPictureEnabled', {
+        configurable: true,
+        get: () => true,
+      });
+      Object.defineProperty(document, 'pictureInPictureElement', {
+        configurable: true,
+        get: () => fakePipEl,
+      });
+      Object.defineProperty(document, 'visibilityState', {
+        configurable: true,
+        get: () => visState,
+      });
+      Object.defineProperty(document, 'hidden', {
+        configurable: true,
+        get: () => visState !== 'visible',
+      });
+
+      HTMLVideoElement.prototype.requestPictureInPicture = async function (
+        this: HTMLVideoElement,
+      ) {
+        if (this.disablePictureInPicture) {
+          throw new DOMException('PiP disabled', 'InvalidStateError');
+        }
+        fakePipEl = this;
+        pipEnterCount += 1;
+        lastPipElementId = this.id || null;
+        this.dispatchEvent(new Event('enterpictureinpicture'));
+        return { width: 320, height: 180 } as unknown as PictureInPictureWindow;
+      };
+
+      document.exitPictureInPicture = async () => {
+        const prev = fakePipEl;
+        fakePipEl = null;
+        pipExitCount += 1;
+        if (prev) {
+          prev.dispatchEvent(new Event('leavepictureinpicture'));
+        }
+      };
+
+      const spy: MediaSessionSpy = {
+        handlers,
+        micActiveHistory,
+        camActiveHistory,
+        lastMicActive,
+        lastCamActive,
+        pipEnterCount,
+        pipExitCount,
+        lastPipElementId,
+        trigger(action: string) {
+          const fn = handlers[action];
+          if (typeof fn !== 'function') {
+            throw new Error(`MediaSession action '${action}' is not registered`);
+          }
+          fn({});
+        },
+        setVisibility(state: DocumentVisibilityState) {
+          visState = state;
+          document.dispatchEvent(new Event('visibilitychange'));
+        },
+        snapshot() {
+          const meta = ms?.metadata
+            ? { title: String(ms.metadata.title ?? ''), artist: String(ms.metadata.artist ?? '') }
+            : trackedMetadata;
+          const playbackState = ms ? String(ms.playbackState) : trackedPlaybackState;
+          return {
+            metadata: meta,
+            playbackState,
+            registeredActions: {
+              togglemicrophone: typeof handlers.togglemicrophone === 'function',
+              togglecamera: typeof handlers.togglecamera === 'function',
+              hangup: typeof handlers.hangup === 'function',
+              enterpictureinpicture: typeof handlers.enterpictureinpicture === 'function',
+            },
+            lastMicActive,
+            lastCamActive,
+            pipActive: fakePipEl !== null,
+            pipElementId: fakePipEl ? fakePipEl.id : null,
+            pipEnterCount,
+            pipExitCount,
+          };
+        },
+      };
+
+      (window as unknown as { __e2eMediaSession?: MediaSessionSpy }).__e2eMediaSession = spy;
+    });
+
+    const readSpy = () =>
+      alice.page.evaluate(() => {
+        const w = window as unknown as {
+          __e2eMediaSession?: { snapshot: () => Record<string, unknown> };
+        };
+        return w.__e2eMediaSession!.snapshot();
+      }) as Promise<{
+        metadata: { title: string; artist: string } | null;
+        playbackState: string;
+        registeredActions: Record<string, boolean>;
+        lastMicActive: boolean | null;
+        lastCamActive: boolean | null;
+        pipActive: boolean;
+        pipElementId: string | null;
+        pipEnterCount: number;
+        pipExitCount: number;
+      }>;
+
+    try {
+      await establishChat(alice.page, bob.page, 'Alice', 'Bob');
+
+      // Start and connect a 1:1 Pure-PQC video call.
+      await alice.page.getByTestId('call-video-btn').click();
+      await expect(alice.page.getByTestId('call-overlay')).toBeVisible();
+      await expect(bob.page.getByTestId('incoming-call-card')).toBeVisible();
+      await bob.page.getByTestId('call-accept-video-btn').click();
+
+      await expect(alice.page.getByTestId('call-timer')).toBeVisible({ timeout: 30_000 });
+      await expect(bob.page.getByTestId('call-timer')).toBeVisible({ timeout: 30_000 });
+      await expectVideoFramesAdvancing(alice.page, 'call-remote-video', 'alice remote video');
+
+      // Verify `disablepictureinpicture` is set ONLY on the 3 preview `<video>` tiles and NOT on
+      // the main stage (`#call-remote-video`).
+      await expect(alice.page.getByTestId('call-remote-video')).not.toHaveAttribute(
+        'disablepictureinpicture',
+      );
+      for (const slot of [0, 1, 2]) {
+        await expect(alice.page.getByTestId(`call-preview-video-${slot}`)).toHaveAttribute(
+          'disablepictureinpicture',
+          '',
+        );
+      }
+
+      // 1. Privacy-safe MediaSession metadata, playbackState, and all 4 action handlers.
+      await expect
+        .poll(async () => {
+          const snap = await readSpy();
+          return (
+            snap.playbackState === 'playing' &&
+            snap.registeredActions.togglemicrophone &&
+            snap.registeredActions.togglecamera &&
+            snap.registeredActions.hangup &&
+            snap.registeredActions.enterpictureinpicture
+          );
+        })
+        .toBe(true);
+
+      const activeSnap = await readSpy();
+      expect(activeSnap.metadata, 'MediaSession metadata populated').not.toBeNull();
+      expect(activeSnap.metadata!.title).toContain('Encrypted call');
+      expect(activeSnap.metadata!.title).not.toContain('Alice');
+      expect(activeSnap.metadata!.title).not.toContain('Bob');
+      expect(activeSnap.metadata!.artist).toBe('Pure-PQC E2EE');
+      expect(activeSnap.metadata!.artist).not.toContain('Alice');
+      expect(activeSnap.metadata!.artist).not.toContain('Bob');
+      expect(activeSnap.playbackState).toBe('playing');
+      expect(activeSnap.lastMicActive).toBe(true);
+      expect(activeSnap.lastCamActive).toBe(true);
+
+      // 2. Triggering `togglemicrophone` toggles `call-mute-btn` and `setMicrophoneActive`.
+      const aliceMuteBtn = alice.page.getByTestId('call-mute-btn');
+      await alice.page.evaluate(() => {
+        (window as unknown as { __e2eMediaSession: { trigger: (a: string) => void } })
+          .__e2eMediaSession.trigger('togglemicrophone');
+      });
+      await expect(aliceMuteBtn).toHaveAttribute('aria-pressed', 'true');
+      await expect.poll(async () => (await readSpy()).lastMicActive).toBe(false);
+
+      await alice.page.evaluate(() => {
+        (window as unknown as { __e2eMediaSession: { trigger: (a: string) => void } })
+          .__e2eMediaSession.trigger('togglemicrophone');
+      });
+      await expect(aliceMuteBtn).toHaveAttribute('aria-pressed', 'false');
+      await expect.poll(async () => (await readSpy()).lastMicActive).toBe(true);
+
+      // 3. Triggering `togglecamera` toggles `call-camera-btn` and `setCameraActive`.
+      const aliceCamBtn = alice.page.getByTestId('call-camera-btn');
+      await alice.page.evaluate(() => {
+        (window as unknown as { __e2eMediaSession: { trigger: (a: string) => void } })
+          .__e2eMediaSession.trigger('togglecamera');
+      });
+      await expect(aliceCamBtn).toHaveAttribute('aria-pressed', 'false');
+      await expect.poll(async () => (await readSpy()).lastCamActive).toBe(false);
+
+      await alice.page.evaluate(() => {
+        (window as unknown as { __e2eMediaSession: { trigger: (a: string) => void } })
+          .__e2eMediaSession.trigger('togglecamera');
+      });
+      await expect(aliceCamBtn).toHaveAttribute('aria-pressed', 'true');
+      await expect.poll(async () => (await readSpy()).lastCamActive).toBe(true);
+
+      // 4. Triggering `enterpictureinpicture` enters Auto-PiP (`call-browser-pip-btn` gains
+      //    `.active` / `aria-pressed="true"` / `"Exit Picture-in-Picture"`), and returning via
+      //    `visibilitychange` (`visibilityState === 'visible'`) auto-exits PiP cleanly!
+      await wakeCallChrome(alice.page);
+      const alicePipBtn = alice.page.getByTestId('call-browser-pip-btn');
+      await expect(alicePipBtn).toBeVisible();
+      await expect(alicePipBtn).toHaveAttribute('aria-pressed', 'false');
+      await expect(alicePipBtn).not.toHaveClass(/\bactive\b/);
+      await expect(alicePipBtn).toHaveAttribute('aria-label', 'Picture-in-Picture');
+      await expect(alicePipBtn).toHaveAttribute('title', 'Picture-in-Picture');
+
+      await alice.page.evaluate(() => {
+        (window as unknown as { __e2eMediaSession: { trigger: (a: string) => void } })
+          .__e2eMediaSession.trigger('enterpictureinpicture');
+      });
+      await expect(alicePipBtn).toHaveClass(/\bactive\b/);
+      await expect(alicePipBtn).toHaveAttribute('aria-pressed', 'true');
+      await expect(alicePipBtn).toHaveAttribute('aria-label', 'Exit Picture-in-Picture');
+      await expect(alicePipBtn).toHaveAttribute('title', 'Exit Picture-in-Picture');
+      const autoPipSnap = await readSpy();
+      expect(autoPipSnap.pipActive).toBe(true);
+      expect(autoPipSnap.pipElementId).toBe('call-remote-video');
+
+      await alice.page.evaluate(() => {
+        (
+          window as unknown as {
+            __e2eMediaSession: { setVisibility: (s: DocumentVisibilityState) => void };
+          }
+        ).__e2eMediaSession.setVisibility('visible');
+      });
+      await expect(alicePipBtn).not.toHaveClass(/\bactive\b/);
+      await expect(alicePipBtn).toHaveAttribute('aria-pressed', 'false');
+      await expect(alicePipBtn).toHaveAttribute('aria-label', 'Picture-in-Picture');
+      await expect(alicePipBtn).toHaveAttribute('title', 'Picture-in-Picture');
+      await expect.poll(async () => (await readSpy()).pipActive).toBe(false);
+
+      // 5. Manual PiP toggle via button stays open across `visibilitychange -> visible` and exits
+      //    when clicked again.
+      await wakeCallChrome(alice.page);
+      await alicePipBtn.click();
+      await expect(alicePipBtn).toHaveClass(/\bactive\b/);
+      await expect(alicePipBtn).toHaveAttribute('aria-pressed', 'true');
+
+      await alice.page.evaluate(() => {
+        const ms = (
+          window as unknown as {
+            __e2eMediaSession: { setVisibility: (s: DocumentVisibilityState) => void };
+          }
+        ).__e2eMediaSession;
+        ms.setVisibility('hidden');
+        ms.setVisibility('visible');
+      });
+      await expect(alicePipBtn).toHaveClass(/\bactive\b/);
+      await expect(alicePipBtn).toHaveAttribute('aria-pressed', 'true');
+      expect((await readSpy()).pipActive).toBe(true);
+
+      await wakeCallChrome(alice.page);
+      await alicePipBtn.click();
+      await expect(alicePipBtn).not.toHaveClass(/\bactive\b/);
+      await expect(alicePipBtn).toHaveAttribute('aria-pressed', 'false');
+      expect((await readSpy()).pipActive).toBe(false);
+
+      // 6. Triggering `hangup` via MediaSession ends the call on both peers and clears all 4
+      //    handlers to `null`, `metadata === null`, `playbackState === 'none'`.
+      await alice.page.evaluate(() => {
+        (window as unknown as { __e2eMediaSession: { trigger: (a: string) => void } })
+          .__e2eMediaSession.trigger('hangup');
+      });
+      await expect(alice.page.getByTestId('call-overlay')).toHaveCount(0);
+      await expect(bob.page.getByTestId('call-overlay')).toHaveCount(0);
+
+      await expect
+        .poll(async () => {
+          const snap = await readSpy();
+          return (
+            snap.metadata === null &&
+            snap.playbackState === 'none' &&
+            !snap.registeredActions.togglemicrophone &&
+            !snap.registeredActions.togglecamera &&
+            !snap.registeredActions.hangup &&
+            !snap.registeredActions.enterpictureinpicture &&
+            snap.lastMicActive === false &&
+            snap.lastCamActive === false
+          );
+        })
+        .toBe(true);
+
+      const domCsp = [
+        ...(await collectDomCspViolations(alice.page, 'alice')),
+        ...(await collectDomCspViolations(bob.page, 'bob')),
+      ];
+      expect(pageErrors, 'zero pageerror events').toEqual([]);
+      expect([...cspErrors, ...domCsp], 'zero CSP violation errors').toEqual([]);
+    } finally {
+      await alice.ctx.close();
+      await bob.ctx.close();
+    }
+  });
 });

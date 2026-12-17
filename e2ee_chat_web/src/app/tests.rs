@@ -18,9 +18,9 @@ use super::{
         PIP_DRAG_THRESHOLD_PX, PIP_GRID_STEPS, PIP_W_STEPS, PREVIEW_VIDEO_ELEMENT_IDS,
         PREVIEW_WINDOW_COUNT, PipBounds, PipDragAction, PipDragState, PipResizeAction,
         PipResizeCorner, PipResizeState, StageRect, StreamElementIds, active_incoming_call_layer,
-        call_disabled_reason, call_phase_label, can_auto_hide_call_chrome, can_toggle_call_media,
-        candidate_pair_label, compute_corner_resize, default_main_source, default_preview_corner,
-        device_display_label, flip_camera_label, in_call_chat_unread_count,
+        browser_pip_label, call_disabled_reason, call_phase_label, can_auto_hide_call_chrome,
+        can_toggle_call_media, candidate_pair_label, compute_corner_resize, default_main_source,
+        default_preview_corner, device_display_label, flip_camera_label, in_call_chat_unread_count,
         is_call_mute_button_testid, is_camera_busy, is_camera_control_disabled,
         is_device_picker_disabled, is_flip_camera_disabled, is_fullscreen_supported,
         is_rekey_button_disabled, is_screen_share_disabled, local_share_pill_label,
@@ -3062,4 +3062,42 @@ fn sync_call_compositor_state_preserves_layout_within_call_and_resets_on_call_ch
         None,
         AvailableVideoSources::default(),
     ));
+}
+
+#[test]
+fn browser_pip_button_labels_and_preview_disable_pip_invariants() {
+    assert_eq!(browser_pip_label(false), "Picture-in-Picture");
+    assert_eq!(browser_pip_label(true), "Exit Picture-in-Picture");
+
+    let call_src = include_str!("call.rs");
+    // Only the 3 preview `<video>` tiles carry `disablepictureinpicture=""` (so Firefox's hover
+    // toggle never obscures Swap/Hide buttons); `#call-remote-video` and `#call-mini-video` do not.
+    assert_eq!(
+        call_src.matches("disablepictureinpicture=\"\"").count(),
+        1,
+        "disablepictureinpicture must appear strictly once (inside PreviewWindowTile)"
+    );
+    let mini_video_start = call_src
+        .find("id=\"call-mini-video\"")
+        .expect("call-mini-video video tag");
+    let mini_video_end = call_src[mini_video_start..]
+        .find("</video>")
+        .expect("call-mini-video closing tag");
+    assert!(
+        !call_src[mini_video_start..mini_video_start + mini_video_end]
+            .contains("disablepictureinpicture"),
+        "#call-mini-video must remain eligible for Picture-in-Picture"
+    );
+
+    let main_video_start = call_src
+        .find("id=\"call-remote-video\"")
+        .expect("call-remote-video video tag");
+    let main_video_end = call_src[main_video_start..]
+        .find("</video>")
+        .expect("call-remote-video closing tag");
+    assert!(
+        !call_src[main_video_start..main_video_start + main_video_end]
+            .contains("disablepictureinpicture"),
+        "#call-remote-video must remain eligible for Picture-in-Picture"
+    );
 }

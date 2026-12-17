@@ -3030,6 +3030,7 @@ mod cert_rotation_recovery_tests {
                 minimized: false,
                 screen_share_supported: false,
                 pip_supported: false,
+                pip_active: false,
                 local_video_mirrored: true,
                 camera_facing: "user".to_string(),
                 audio_playback_blocked: false,
@@ -3266,6 +3267,7 @@ mod cert_rotation_recovery_tests {
             minimized: false,
             screen_share_supported: false,
             pip_supported: false,
+            pip_active: false,
             local_video_mirrored: true,
             camera_facing: "user".to_string(),
             audio_playback_blocked: false,
@@ -3884,6 +3886,7 @@ mod cert_rotation_recovery_tests {
                 minimized: false,
                 screen_share_supported: false,
                 pip_supported: false,
+                pip_active: false,
                 local_video_mirrored: true,
                 camera_facing: "user".to_string(),
                 audio_playback_blocked: false,
@@ -4394,6 +4397,7 @@ mod cert_rotation_recovery_tests {
                 minimized: false,
                 screen_share_supported: false,
                 pip_supported: false,
+                pip_active: false,
                 local_video_mirrored: true,
                 camera_facing: "user".to_string(),
                 audio_playback_blocked: false,
@@ -5016,6 +5020,7 @@ mod cert_rotation_recovery_tests {
                 minimized: false,
                 screen_share_supported: true,
                 pip_supported: false,
+                pip_active: false,
                 local_video_mirrored: true,
                 camera_facing: "user".to_string(),
                 audio_playback_blocked: false,
@@ -7590,6 +7595,150 @@ mod cert_rotation_recovery_tests {
         assert_eq!(
             bob2.ui.notice.get_untracked().map(|(_, t)| t),
             Some("Rotated ML-KEM-1024 call keys to epoch #1.".to_string())
+        );
+    }
+
+    #[test]
+    fn media_session_actions_and_pip_state_are_guarded_by_vgen_and_seq() {
+        use crate::content::CALL_ID_LENGTH;
+        use leptos::prelude::{GetUntracked, Set};
+
+        let call_id = [0xE4; CALL_ID_LENGTH];
+        let (alice_engine, _, _, _, _, _, alice_seq, _, alice_mock, _) =
+            make_connected_call_pair(call_id);
+        let vgen = alice_engine.vault_gen();
+        let cbs = alice_engine.build_bridge_callbacks(vgen, alice_seq);
+        let stale_seq_cbs = alice_engine.build_bridge_callbacks(vgen, alice_seq + 99);
+        let stale_vgen_cbs = alice_engine.build_bridge_callbacks(vgen + 1, alice_seq);
+
+        // 1. `pip_active` projection via `on_pip_state_changed` and `toggle_call_browser_pip`.
+        assert!(!alice_engine.ui.call.get_untracked().unwrap().pip_active);
+
+        (stale_seq_cbs.on_pip_state_changed)(true);
+        (stale_vgen_cbs.on_pip_state_changed)(true);
+        assert!(
+            !alice_engine.ui.call.get_untracked().unwrap().pip_active,
+            "stale seq/vgen must never flip pip_active"
+        );
+
+        (cbs.on_pip_state_changed)(true);
+        assert!(alice_engine.ui.call.get_untracked().unwrap().pip_active);
+        (cbs.on_pip_state_changed)(false);
+        assert!(!alice_engine.ui.call.get_untracked().unwrap().pip_active);
+
+        *alice_mock.toggle_pip_result.borrow_mut() = Ok(true);
+        let entered =
+            futures::executor::block_on(alice_engine.toggle_call_browser_pip("call-remote-video"))
+                .expect("toggle_call_browser_pip enter");
+        assert!(entered);
+        assert_eq!(
+            alice_mock.toggle_pip_calls.borrow().as_slice(),
+            &["call-remote-video".to_string()]
+        );
+        assert!(alice_engine.ui.call.get_untracked().unwrap().pip_active);
+
+        *alice_mock.toggle_pip_result.borrow_mut() = Ok(false);
+        let exited =
+            futures::executor::block_on(alice_engine.toggle_call_browser_pip("call-remote-video"))
+                .expect("toggle_call_browser_pip exit");
+        assert!(!exited);
+        assert!(!alice_engine.ui.call.get_untracked().unwrap().pip_active);
+
+        // 2. `togglemicrophone` routes synchronously through `on_media_session_action`, guarded by
+        //    `(vgen, seq)`, and syncs MediaSession state.
+        (stale_seq_cbs.on_media_session_action)("togglemicrophone".to_string());
+        (stale_vgen_cbs.on_media_session_action)("togglemicrophone".to_string());
+        assert!(!alice_engine.ui.call.get_untracked().unwrap().audio_muted);
+        assert!(alice_mock.set_audio_muted_calls.borrow().is_empty());
+
+        (cbs.on_media_session_action)("togglemicrophone".to_string());
+        assert!(alice_engine.ui.call.get_untracked().unwrap().audio_muted);
+        assert_eq!(
+            alice_mock.set_audio_muted_calls.borrow().as_slice(),
+            &[true]
+        );
+        assert_eq!(
+            alice_mock.media_session_sync_calls.borrow().last().copied(),
+            Some((true, false))
+        );
+
+        (cbs.on_media_session_action)("togglemicrophone".to_string());
+        assert!(!alice_engine.ui.call.get_untracked().unwrap().audio_muted);
+        assert_eq!(
+            alice_mock.set_audio_muted_calls.borrow().as_slice(),
+            &[true, false]
+        );
+        assert_eq!(
+            alice_mock.media_session_sync_calls.borrow().last().copied(),
+            Some((false, false))
+        );
+
+        // 3. `togglecamera` via `execute_media_session_action`: succeeds, toggles off, and on
+        //    failure surfaces `ui.notify(err)` AND re-syncs MediaSession state.
+        *alice_mock.set_video_enabled_result.borrow_mut() = Ok(false);
+        futures::executor::block_on(alice_engine.execute_media_session_action(
+            vgen,
+            alice_seq + 7,
+            "togglecamera",
+        ));
+        assert!(!alice_engine.ui.call.get_untracked().unwrap().video_enabled);
+
+        futures::executor::block_on(alice_engine.execute_media_session_action(
+            vgen,
+            alice_seq,
+            "togglecamera",
+        ));
+        assert!(alice_engine.ui.call.get_untracked().unwrap().video_enabled);
+        assert_eq!(
+            alice_mock.set_video_enabled_calls.borrow().as_slice(),
+            &[true]
+        );
+
+        futures::executor::block_on(alice_engine.execute_media_session_action(
+            vgen,
+            alice_seq,
+            "togglecamera",
+        ));
+        assert!(!alice_engine.ui.call.get_untracked().unwrap().video_enabled);
+
+        alice_engine.ui.notice.set(None);
+        alice_mock.media_session_sync_calls.borrow_mut().clear();
+        *alice_mock.set_video_enabled_result.borrow_mut() =
+            Err("Camera permission denied".to_string());
+        futures::executor::block_on(alice_engine.execute_media_session_action(
+            vgen,
+            alice_seq,
+            "togglecamera",
+        ));
+        assert!(!alice_engine.ui.call.get_untracked().unwrap().video_enabled);
+        assert_eq!(
+            alice_engine.ui.notice.get_untracked().map(|(_, t)| t),
+            Some("Camera permission denied".to_string())
+        );
+        assert!(
+            !alice_mock.media_session_sync_calls.borrow().is_empty(),
+            "failed togglecamera must re-sync MediaSession state"
+        );
+        assert_eq!(
+            alice_mock.media_session_sync_calls.borrow().last().copied(),
+            Some((false, false))
+        );
+
+        // 4. `hangup` via `execute_media_session_action` ignores stale seq/vgen and ends active call.
+        futures::executor::block_on(alice_engine.execute_media_session_action(
+            vgen + 1,
+            alice_seq,
+            "hangup",
+        ));
+        assert!(alice_engine.ui.call.get_untracked().is_some());
+
+        futures::executor::block_on(
+            alice_engine.execute_media_session_action(vgen, alice_seq, "hangup"),
+        );
+        assert!(alice_engine.ui.call.get_untracked().is_none());
+        assert!(
+            futures::executor::block_on(alice_engine.toggle_call_browser_pip("call-remote-video"))
+                .is_err()
         );
     }
 }

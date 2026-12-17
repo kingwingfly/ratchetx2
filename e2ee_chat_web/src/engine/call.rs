@@ -501,6 +501,7 @@ impl<V: VaultStore> Engine<V> {
                 minimized: false,
                 screen_share_supported: caps.screen_share_supported,
                 pip_supported,
+                pip_active: false,
                 local_video_mirrored: true,
                 camera_facing: "user".to_string(),
                 audio_playback_blocked: false,
@@ -1277,6 +1278,7 @@ impl<V: VaultStore> Engine<V> {
                         .map_or(!want, |a| a.video_enabled);
                     return Ok(current);
                 }
+                self.sync_active_media_session_state(seq);
                 return Err(err);
             }
         };
@@ -1324,6 +1326,7 @@ impl<V: VaultStore> Engine<V> {
                 }
                 self.call.sync_active_ui(&self.ui);
                 let _ = bridge.set_video_enabled(false).await;
+                self.sync_active_media_session_state(seq);
                 return Err(
                     "Call is no longer connected; retry camera video once reconnected.".to_string(),
                 );
@@ -1346,6 +1349,7 @@ impl<V: VaultStore> Engine<V> {
                     }
                     self.call.sync_active_ui(&self.ui);
                     let _ = bridge.set_video_enabled(false).await;
+                    self.sync_active_media_session_state(seq);
                     return Err(err);
                 }
             };
@@ -1385,6 +1389,7 @@ impl<V: VaultStore> Engine<V> {
                     }
                     self.call.sync_active_ui(&self.ui);
                     let _ = bridge.set_video_enabled(false).await;
+                    self.sync_active_media_session_state(seq);
                     return Err(err);
                 }
             }
@@ -2269,14 +2274,76 @@ impl<V: VaultStore> Engine<V> {
         Ok(())
     }
 
-    /// Toggle browser Picture-in-Picture on `<video id=video_el_id>` during an active call,
-    /// returning `Ok(true)` when PiP entered and `Ok(false)` when PiP exited.
+    /// Toggle browser Picture-in-Picture on `<video id=video_el_id>` during an active call via
+    /// the active [`CallBridge`], returning `Ok(true)` when PiP entered and `Ok(false)` when PiP
+    /// exited.
     #[allow(dead_code)] // Consumed by Wave 2 call UI.
     pub async fn toggle_call_browser_pip(&self, video_el_id: &str) -> Result<bool, String> {
-        if self.call.inner.borrow().active.is_none() {
-            return Err("No active call.".to_string());
+        let vgen = self.vault_gen();
+        let (seq, bridge) = {
+            let state = self.call.inner.borrow();
+            let active = state
+                .active
+                .as_ref()
+                .ok_or_else(|| "No active call.".to_string())?;
+            let bridge = active
+                .bridge
+                .clone()
+                .ok_or_else(|| "Call media is still initializing.".to_string())?;
+            (active.seq, bridge)
+        };
+        let active_pip = bridge.toggle_picture_in_picture(video_el_id).await?;
+        if self.is_live(vgen) {
+            self.call.apply_pip_state(seq, active_pip, &self.ui);
         }
-        bridge::toggle_video_pip(video_el_id).await
+        Ok(active_pip)
+    }
+
+    /// Push the active call's authoritative `(audio_muted, video_enabled)` flags to
+    /// `navigator.mediaSession` (no-op if call `seq` is no longer active or has no bridge).
+    pub(super) fn sync_active_media_session_state(&self, seq: u64) {
+        let info = {
+            let state = self.call.inner.borrow();
+            state
+                .active
+                .as_ref()
+                .filter(|a| a.seq == seq)
+                .and_then(|a| {
+                    a.bridge
+                        .as_ref()
+                        .map(|b| (Rc::clone(b), a.audio_muted, a.video_enabled))
+                })
+        };
+        if let Some((bridge, audio_muted, video_enabled)) = info {
+            bridge.sync_media_session_state(audio_muted, video_enabled);
+        }
+    }
+
+    /// Execute a browser/OS `MediaSession` action (`"togglemicrophone"`, `"togglecamera"`, or
+    /// `"hangup"`) strictly guarded by `(vgen, seq)`.
+    pub(super) async fn execute_media_session_action(&self, vgen: u64, seq: u64, action: &str) {
+        if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
+            return;
+        }
+        match action {
+            "togglemicrophone" => {
+                let _ = self.toggle_call_mute();
+                self.sync_active_media_session_state(seq);
+            }
+            "togglecamera" => {
+                if let Err(err) = self.toggle_call_video().await
+                    && self.is_live(vgen)
+                    && self.call.is_active_seq(seq)
+                {
+                    self.ui.notify(err);
+                    self.sync_active_media_session_state(seq);
+                }
+            }
+            "hangup" => {
+                let _ = self.hangup_call().await;
+            }
+            _ => {}
+        }
     }
 
     #[allow(clippy::type_complexity)]
@@ -4188,25 +4255,32 @@ impl<V: VaultStore> Engine<V> {
         video_enabled: bool,
         screen_sharing: bool,
     ) {
-        let vgen = self.vault_gen();
-        let Some(engine) = self.handle.upgrade() else {
-            return;
-        };
-        spawn_local(async move {
-            if !engine.is_live(vgen) {
+        #[cfg(any(target_arch = "wasm32", not(test)))]
+        {
+            let vgen = self.vault_gen();
+            let Some(engine) = self.handle.upgrade() else {
                 return;
-            }
-            let signal = CallSignal {
-                call_id: call_id.to_vec(),
-                sent_at_ms: now(),
-                payload: Some(CallPayload::MediaState(CallMediaState {
-                    audio_muted,
-                    video_enabled,
-                    screen_sharing,
-                })),
             };
-            let _ = engine.send_in_call_signal(peer, signal).await;
-        });
+            spawn_local(async move {
+                if !engine.is_live(vgen) {
+                    return;
+                }
+                let signal = CallSignal {
+                    call_id: call_id.to_vec(),
+                    sent_at_ms: now(),
+                    payload: Some(CallPayload::MediaState(CallMediaState {
+                        audio_muted,
+                        video_enabled,
+                        screen_sharing,
+                    })),
+                };
+                let _ = engine.send_in_call_signal(peer, signal).await;
+            });
+        }
+        #[cfg(all(test, not(target_arch = "wasm32")))]
+        {
+            let _ = (peer, call_id, audio_muted, video_enabled, screen_sharing);
+        }
     }
 
     fn spawn_glare_accept(&self, vgen: u64, staged: StagedAcceptedCall) {
@@ -4713,7 +4787,7 @@ impl<V: VaultStore> Engine<V> {
         }
     }
 
-    fn build_bridge_callbacks(&self, vgen: u64, seq: u64) -> CallBridgeCallbacks {
+    pub(super) fn build_bridge_callbacks(&self, vgen: u64, seq: u64) -> CallBridgeCallbacks {
         let on_ice_candidate = {
             let weak = self.handle.clone();
             Rc::new(move |cand: Option<bridge::IceCandidateInfo>| {
@@ -5146,6 +5220,47 @@ impl<V: VaultStore> Engine<V> {
             })
         };
 
+        let on_media_session_action = {
+            let weak = self.handle.clone();
+            Rc::new(move |action: String| {
+                let Some(eng) = weak.upgrade() else {
+                    return;
+                };
+                if !eng.is_live(vgen) || !eng.call.is_active_seq(seq) {
+                    return;
+                }
+                match action.as_str() {
+                    "togglemicrophone" => {
+                        let _ = eng.toggle_call_mute();
+                        eng.sync_active_media_session_state(seq);
+                    }
+                    "togglecamera" => {
+                        spawn_local(async move {
+                            eng.execute_media_session_action(vgen, seq, "togglecamera")
+                                .await;
+                        });
+                    }
+                    "hangup" => {
+                        spawn_local(async move {
+                            eng.execute_media_session_action(vgen, seq, "hangup").await;
+                        });
+                    }
+                    _ => {}
+                }
+            })
+        };
+
+        let on_pip_state_changed = {
+            let weak = self.handle.clone();
+            Rc::new(move |active: bool| {
+                if let Some(eng) = weak.upgrade()
+                    && eng.is_live(vgen)
+                {
+                    eng.call.apply_pip_state(seq, active, &eng.ui);
+                }
+            })
+        };
+
         let on_error = {
             let weak = self.handle.clone();
             Rc::new(move |err: String| {
@@ -5176,6 +5291,8 @@ impl<V: VaultStore> Engine<V> {
             on_local_video_ended,
             on_autoplay_blocked,
             on_speaking_levels,
+            on_media_session_action,
+            on_pip_state_changed,
             on_error,
         }
     }

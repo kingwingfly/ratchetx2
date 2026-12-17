@@ -266,6 +266,15 @@ pub(super) fn flip_camera_label(camera_facing: &str, local_video_mirrored: bool)
     }
 }
 
+/// Accessible label and tooltip for the browser Picture-in-Picture button.
+pub(super) fn browser_pip_label(pip_active: bool) -> &'static str {
+    if pip_active {
+        "Exit Picture-in-Picture"
+    } else {
+        "Picture-in-Picture"
+    }
+}
+
 /// Independent video media sources that can occupy the main stage or any of the 3 preview windows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum CallVideoSource {
@@ -3131,6 +3140,7 @@ where
                 autoplay
                 playsinline
                 webkit-playsinline=""
+                disablepictureinpicture=""
                 muted
             ></video>
             {render_resize_handles(resize, Some(stage_ref), Some(slot))}
@@ -3461,6 +3471,7 @@ fn ActiveCallOverlayBody(
         ui.call
             .with(|c| c.as_ref().is_some_and(|c| c.pip_supported))
     };
+    let pip_active = move || ui.call.with(|c| c.as_ref().is_some_and(|c| c.pip_active));
     let remote_audio_muted = move || {
         ui.call
             .with(|c| c.as_ref().is_some_and(|c| c.remote_audio_muted))
@@ -4003,9 +4014,11 @@ fn ActiveCallOverlayBody(
                         <button
                             type="button"
                             class="btn icon"
+                            class:active=pip_active
                             data-testid="call-browser-pip-btn"
-                            aria-label="Picture-in-Picture"
-                            title="Picture-in-Picture"
+                            aria-pressed=move || pip_active().to_string()
+                            aria-label=move || browser_pip_label(pip_active())
+                            title=move || browser_pip_label(pip_active())
                             disabled=move || pip_busy.get()
                             on:click=move |_| {
                                 act_while(pip_busy, async move {

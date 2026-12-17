@@ -303,6 +303,12 @@ pub struct CallBridgeCallbacks {
     pub on_autoplay_blocked: Rc<dyn Fn(bool)>,
     /// Fired periodically (~150 ms) with local/remote speaking levels.
     pub on_speaking_levels: Rc<dyn Fn(SpeakingLevels)>,
+    /// Fired when OS/browser `MediaSession` dispatches a call action (`"togglemicrophone"`,
+    /// `"togglecamera"`, or `"hangup"`).
+    pub on_media_session_action: Rc<dyn Fn(String)>,
+    /// Fired when browser Picture-in-Picture enters (`true`) or exits (`false`) for a call video
+    /// element (via manual toggle, auto-PiP, `visibilitychange`, or OS PiP window close).
+    pub on_pip_state_changed: Rc<dyn Fn(bool)>,
     /// Fired on unrecoverable worker or WebRTC bridge errors.
     pub on_error: Rc<dyn Fn(String)>,
 }
@@ -322,6 +328,8 @@ impl Default for CallBridgeCallbacks {
             on_local_video_ended: Rc::new(|| {}),
             on_autoplay_blocked: Rc::new(|_| {}),
             on_speaking_levels: Rc::new(|_| {}),
+            on_media_session_action: Rc::new(|_| {}),
+            on_pip_state_changed: Rc::new(|_| {}),
             on_error: Rc::new(|_| {}),
         }
     }
@@ -472,8 +480,18 @@ const VIDEO_IDEAL_CAPS = {
   frameRate: { ideal: 30, max: 30 },
 };
 
+const CALL_MEDIA_SESSION_TITLE = 'ratchetx2 · Encrypted call';
+const CALL_MEDIA_SESSION_ARTIST = 'Pure-PQC E2EE';
+const CALL_MEDIA_SESSION_ACTIONS = [
+  'togglemicrophone',
+  'togglecamera',
+  'hangup',
+  'enterpictureinpicture',
+];
+
 let activeRingtone = null;
 let sharedAudioCtx = null;
+let activeMediaSessionController = null;
 
 function getSharedAudioContext(createIfMissing = true) {
   if (sharedAudioCtx && sharedAudioCtx.state === 'closed') {
@@ -649,6 +667,90 @@ function canSetAudioOutput() {
   );
 }
 
+function safeSetMediaSessionActionHandler(ms, action, handler) {
+  if (!ms || typeof ms.setActionHandler !== 'function') {
+    return;
+  }
+  try {
+    ms.setActionHandler(action, handler);
+  } catch {
+    // Safari and Firefox throw TypeError for unsupported WebRTC MediaSession actions.
+  }
+}
+
+function safeSetMediaSessionMetadata(ms, metadata) {
+  if (!ms) {
+    return;
+  }
+  try {
+    if (metadata === null) {
+      ms.metadata = null;
+    } else if (typeof globalThis.MediaMetadata === 'function') {
+      ms.metadata = new globalThis.MediaMetadata(metadata);
+    }
+  } catch {
+    // MediaMetadata may be unavailable or restricted in some WebViews.
+  }
+}
+
+function safeSetMediaSessionPlaybackState(ms, state) {
+  if (!ms) {
+    return;
+  }
+  try {
+    ms.playbackState = state;
+  } catch {
+    // Ignore unsupported playbackState assignment.
+  }
+}
+
+function safeSetMicrophoneActive(ms, active) {
+  if (!ms || typeof ms.setMicrophoneActive !== 'function') {
+    return;
+  }
+  try {
+    ms.setMicrophoneActive(Boolean(active));
+  } catch {
+    // Feature-detected individually for Safari/Firefox compatibility.
+  }
+}
+
+function safeSetCameraActive(ms, active) {
+  if (!ms || typeof ms.setCameraActive !== 'function') {
+    return;
+  }
+  try {
+    ms.setCameraActive(Boolean(active));
+  } catch {
+    // Feature-detected individually for Safari/Firefox compatibility.
+  }
+}
+
+function isElementHidden(el) {
+  if (!el || el.hidden) {
+    return true;
+  }
+  if (typeof el.closest === 'function') {
+    try {
+      if (el.closest('[hidden]')) {
+        return true;
+      }
+    } catch {
+      // Ignore partial DOM shim errors.
+    }
+  }
+  return false;
+}
+
+function hasLiveVideoTrack(el) {
+  const stream = el?.srcObject;
+  return Boolean(
+    stream &&
+      typeof stream.getVideoTracks === 'function' &&
+      stream.getVideoTracks().some((t) => t && t.readyState === 'live'),
+  );
+}
+
 export function js_is_pip_supported() {
   if (typeof document === 'undefined') {
     return false;
@@ -656,23 +758,31 @@ export function js_is_pip_supported() {
   if (Boolean(document.pictureInPictureEnabled)) {
     return true;
   }
-  return (
+  if (
     typeof globalThis.HTMLVideoElement !== 'undefined' &&
     Boolean(globalThis.HTMLVideoElement.prototype) &&
     typeof globalThis.HTMLVideoElement.prototype.webkitSetPresentationMode === 'function'
-  );
+  ) {
+    if (typeof document.createElement === 'function') {
+      try {
+        const probe = document.createElement('video');
+        return probe && typeof probe.webkitSupportsPresentationMode === 'function'
+          ? Boolean(probe.webkitSupportsPresentationMode('picture-in-picture'))
+          : true;
+      } catch {
+        return false;
+      }
+    }
+    return true;
+  }
+  return false;
 }
 
 function videoElementHasLiveVideo(el) {
   if (!el) {
     return false;
   }
-  const stream = el.srcObject;
-  if (
-    stream &&
-    typeof stream.getVideoTracks === 'function' &&
-    stream.getVideoTracks().some((t) => t && t.readyState === 'live')
-  ) {
+  if (hasLiveVideoTrack(el)) {
     return true;
   }
   return Number(el.readyState) >= 1 && Number(el.videoWidth) > 0;
@@ -707,6 +817,12 @@ export async function js_toggle_video_pip(videoElId) {
     if (el.webkitPresentationMode === 'picture-in-picture') {
       el.webkitSetPresentationMode('inline');
       return false;
+    }
+    if (
+      typeof el.webkitSupportsPresentationMode === 'function' &&
+      !el.webkitSupportsPresentationMode('picture-in-picture')
+    ) {
+      throw new Error('Picture-in-Picture is not supported in this browser.');
     }
     if (!videoElementHasLiveVideo(el)) {
       throw new Error('No live video stream is available for Picture-in-Picture.');
@@ -1105,6 +1221,14 @@ export class JsCallController {
     this.controlChannel = null;
     this.wakeLock = null;
     this.wakeLockRequestId = 0;
+    this.mediaSessionActive = false;
+    this.pipActive = false;
+    this.autoEnteredPip = false;
+    this.pipVideoEl = null;
+    this.boundOnEnterPip = null;
+    this.boundOnLeavePip = null;
+    this.boundOnWebkitPresentationModeChanged = null;
+    this.boundOnVisibilityChange = null;
     this.cameraOpGen = 0;
     this.cameraOpQueue = Promise.resolve();
     this.audioOpGen = 0;
@@ -1661,6 +1785,466 @@ export class JsCallController {
     }
   }
 
+  _setPipActive(active) {
+    const next = Boolean(active);
+    if (this.pipActive === next) {
+      return;
+    }
+    this.pipActive = next;
+    this._call('onPipStateChanged', next);
+  }
+
+  _getCallVideoElements(extraEl = null) {
+    const seen = new Set();
+    const els = [];
+    const addEl = (el) => {
+      if (el && !seen.has(el)) {
+        seen.add(el);
+        els.push(el);
+      }
+    };
+    addEl(extraEl);
+    addEl(this.pipVideoEl);
+    if (typeof document !== 'undefined' && typeof document.getElementById === 'function') {
+      for (const id of [
+        this.remoteCameraElementId,
+        this.remoteScreenElementId,
+        this.localCameraElementId,
+        this.localScreenElementId,
+        'call-remote-video',
+        'call-mini-video',
+      ]) {
+        if (id) {
+          addEl(document.getElementById(id));
+        }
+      }
+    }
+    return els;
+  }
+
+  _isOurVideoInPip() {
+    if (typeof document === 'undefined') {
+      return false;
+    }
+    const candidates = this._getCallVideoElements();
+    if (document.pictureInPictureElement && candidates.includes(document.pictureInPictureElement)) {
+      return true;
+    }
+    return candidates.some((el) => el.webkitPresentationMode === 'picture-in-picture');
+  }
+
+  _unbindPipElementListeners() {
+    const el = this.pipVideoEl;
+    if (el && typeof el.removeEventListener === 'function') {
+      if (this.boundOnEnterPip) {
+        el.removeEventListener('enterpictureinpicture', this.boundOnEnterPip);
+      }
+      if (this.boundOnLeavePip) {
+        el.removeEventListener('leavepictureinpicture', this.boundOnLeavePip);
+      }
+      if (this.boundOnWebkitPresentationModeChanged) {
+        el.removeEventListener(
+          'webkitpresentationmodechanged',
+          this.boundOnWebkitPresentationModeChanged,
+        );
+      }
+    }
+    this.pipVideoEl = null;
+    this.boundOnEnterPip = null;
+    this.boundOnLeavePip = null;
+    this.boundOnWebkitPresentationModeChanged = null;
+  }
+
+  _bindPipElementListeners(el) {
+    if (!el) {
+      return;
+    }
+    if (this.pipVideoEl === el && this.boundOnLeavePip) {
+      return;
+    }
+    this._unbindPipElementListeners();
+    this.pipVideoEl = el;
+    this.boundOnEnterPip = () => {
+      if (this.disposed || this.mediaStopped) {
+        return;
+      }
+      this._setPipActive(true);
+    };
+    this.boundOnLeavePip = () => {
+      if (this.disposed || this.mediaStopped) {
+        return;
+      }
+      this.autoEnteredPip = false;
+      this._setPipActive(false);
+    };
+    this.boundOnWebkitPresentationModeChanged = () => {
+      if (this.disposed || this.mediaStopped) {
+        return;
+      }
+      const inPip = el.webkitPresentationMode === 'picture-in-picture';
+      if (!inPip) {
+        this.autoEnteredPip = false;
+      }
+      this._setPipActive(inPip);
+    };
+    if (typeof el.addEventListener === 'function') {
+      el.addEventListener('enterpictureinpicture', this.boundOnEnterPip);
+      el.addEventListener('leavepictureinpicture', this.boundOnLeavePip);
+      el.addEventListener(
+        'webkitpresentationmodechanged',
+        this.boundOnWebkitPresentationModeChanged,
+      );
+    }
+  }
+
+  _unbindVisibilityListener() {
+    if (
+      this.boundOnVisibilityChange &&
+      typeof document !== 'undefined' &&
+      typeof document.removeEventListener === 'function'
+    ) {
+      document.removeEventListener('visibilitychange', this.boundOnVisibilityChange);
+    }
+    this.boundOnVisibilityChange = null;
+  }
+
+  _exitOurPip(extraEl = null) {
+    if (typeof document === 'undefined') {
+      return;
+    }
+    const candidates = this._getCallVideoElements(extraEl);
+    const activePipEl = document.pictureInPictureElement || null;
+    if (
+      activePipEl &&
+      candidates.includes(activePipEl) &&
+      typeof document.exitPictureInPicture === 'function'
+    ) {
+      try {
+        const p = document.exitPictureInPicture();
+        if (p && typeof p.then === 'function') {
+          p.then(
+            () => {
+              if (!this.disposed && !this.mediaStopped) {
+                this._setPipActive(false);
+              }
+            },
+            () => {},
+          );
+        } else if (!this.disposed && !this.mediaStopped) {
+          this._setPipActive(false);
+        }
+      } catch {
+        // Ignore PiP exit errors.
+      }
+      return;
+    }
+    for (const el of candidates) {
+      if (
+        el &&
+        el.webkitPresentationMode === 'picture-in-picture' &&
+        typeof el.webkitSetPresentationMode === 'function'
+      ) {
+        try {
+          el.webkitSetPresentationMode('inline');
+          if (!this.disposed && !this.mediaStopped) {
+            this._setPipActive(false);
+          }
+        } catch {
+          // Ignore Safari PiP exit errors.
+        }
+      }
+    }
+  }
+
+  _pickAutoPipVideoElement() {
+    if (typeof document === 'undefined' || typeof document.getElementById !== 'function') {
+      return null;
+    }
+    for (const id of ['call-remote-video', 'call-mini-video']) {
+      const el = document.getElementById(id);
+      if (
+        el &&
+        !el.disablePictureInPicture &&
+        !isElementHidden(el) &&
+        hasLiveVideoTrack(el) &&
+        Number(el.readyState) >= 1
+      ) {
+        return el;
+      }
+    }
+    return null;
+  }
+
+  async _enterAutoPictureInPicture() {
+    if (this.disposed || this.mediaStopped) {
+      return;
+    }
+    if (this._isOurVideoInPip()) {
+      return;
+    }
+    const el = this._pickAutoPipVideoElement();
+    if (!el || typeof document === 'undefined') {
+      return;
+    }
+    if (document.pictureInPictureEnabled && typeof el.requestPictureInPicture === 'function') {
+      this._bindPipElementListeners(el);
+      try {
+        await el.requestPictureInPicture();
+      } catch {
+        // Swallow NotAllowedError / InvalidStateError cleanly so auto-PiP never rejects unhandled.
+        if (!this._isOurVideoInPip()) {
+          this._unbindPipElementListeners();
+        }
+        return;
+      }
+      if (this.disposed || this.mediaStopped) {
+        if (
+          document.pictureInPictureElement === el &&
+          typeof document.exitPictureInPicture === 'function'
+        ) {
+          try {
+            document.exitPictureInPicture().catch(() => {});
+          } catch {
+            // Ignore cleanup failure.
+          }
+        }
+        return;
+      }
+      this.autoEnteredPip = true;
+      this._setPipActive(true);
+      return;
+    }
+    if (
+      typeof el.webkitSetPresentationMode === 'function' &&
+      (typeof el.webkitSupportsPresentationMode === 'function'
+        ? Boolean(el.webkitSupportsPresentationMode('picture-in-picture'))
+        : true)
+    ) {
+      this._bindPipElementListeners(el);
+      try {
+        el.webkitSetPresentationMode('picture-in-picture');
+        this.autoEnteredPip = true;
+        this._setPipActive(true);
+      } catch {
+        if (!this._isOurVideoInPip()) {
+          this._unbindPipElementListeners();
+        }
+      }
+    }
+  }
+
+  _syncMediaSessionStates() {
+    if (this.disposed || this.mediaStopped || !this.mediaSessionActive) {
+      return;
+    }
+    if (activeMediaSessionController !== this) {
+      return;
+    }
+    if (typeof navigator === 'undefined' || !navigator.mediaSession) {
+      return;
+    }
+    const ms = navigator.mediaSession;
+    safeSetMicrophoneActive(ms, !this.audioMuted);
+    safeSetCameraActive(ms, Boolean(this.videoEnabled));
+  }
+
+  syncMediaSessionState(audioMuted, videoEnabled) {
+    if (this.disposed || this.mediaStopped || !this.mediaSessionActive) {
+      return;
+    }
+    if (activeMediaSessionController !== this) {
+      return;
+    }
+    if (typeof navigator === 'undefined' || !navigator.mediaSession) {
+      return;
+    }
+    const ms = navigator.mediaSession;
+    safeSetMicrophoneActive(ms, !Boolean(audioMuted));
+    safeSetCameraActive(ms, Boolean(videoEnabled));
+  }
+
+  _activateCallMediaSession() {
+    if (this.disposed || this.mediaStopped) {
+      return;
+    }
+    activeMediaSessionController = this;
+    this.mediaSessionActive = true;
+
+    if (typeof navigator !== 'undefined' && navigator.mediaSession) {
+      const ms = navigator.mediaSession;
+      // Privacy invariant: NEVER expose peer names, AccountIds, SAS digits, or chat content to OS
+      // lock screens / MPRIS / Control Center / SMTC media daemons.
+      safeSetMediaSessionMetadata(ms, {
+        title: CALL_MEDIA_SESSION_TITLE,
+        artist: CALL_MEDIA_SESSION_ARTIST,
+      });
+      safeSetMediaSessionPlaybackState(ms, 'playing');
+
+      safeSetMediaSessionActionHandler(ms, 'togglemicrophone', () => {
+        if (!this.disposed && !this.mediaStopped && activeMediaSessionController === this) {
+          this._call('onMediaSessionAction', 'togglemicrophone');
+        }
+      });
+      safeSetMediaSessionActionHandler(ms, 'togglecamera', () => {
+        if (!this.disposed && !this.mediaStopped && activeMediaSessionController === this) {
+          this._call('onMediaSessionAction', 'togglecamera');
+        }
+      });
+      safeSetMediaSessionActionHandler(ms, 'hangup', () => {
+        if (!this.disposed && !this.mediaStopped && activeMediaSessionController === this) {
+          this._call('onMediaSessionAction', 'hangup');
+        }
+      });
+      safeSetMediaSessionActionHandler(ms, 'enterpictureinpicture', () => {
+        if (!this.disposed && !this.mediaStopped && activeMediaSessionController === this) {
+          void this._enterAutoPictureInPicture();
+        }
+      });
+      this._syncMediaSessionStates();
+    }
+
+    if (
+      !this.boundOnVisibilityChange &&
+      typeof document !== 'undefined' &&
+      typeof document.addEventListener === 'function'
+    ) {
+      this.boundOnVisibilityChange = () => {
+        if (this.disposed || this.mediaStopped) {
+          return;
+        }
+        if (document.visibilityState === 'visible' && this.autoEnteredPip) {
+          this.autoEnteredPip = false;
+          if (this._isOurVideoInPip()) {
+            this._exitOurPip();
+          } else {
+            this._setPipActive(false);
+          }
+        }
+      };
+      document.addEventListener('visibilitychange', this.boundOnVisibilityChange);
+    }
+  }
+
+  _deactivateCallMediaSession() {
+    const wasOwner = activeMediaSessionController === this;
+    const pipEl = this.pipVideoEl;
+    const hadSessionOrPip = Boolean(this.mediaSessionActive || pipEl || this.pipActive);
+
+    this._unbindVisibilityListener();
+    this._unbindPipElementListeners();
+    this.autoEnteredPip = false;
+    this._setPipActive(false);
+
+    if ((wasOwner || activeMediaSessionController === null) && hadSessionOrPip) {
+      this._exitOurPip(pipEl);
+    }
+
+    this.mediaSessionActive = false;
+    if (wasOwner) {
+      activeMediaSessionController = null;
+      if (typeof navigator !== 'undefined' && navigator.mediaSession) {
+        const ms = navigator.mediaSession;
+        for (const action of CALL_MEDIA_SESSION_ACTIONS) {
+          safeSetMediaSessionActionHandler(ms, action, null);
+        }
+        safeSetMicrophoneActive(ms, false);
+        safeSetCameraActive(ms, false);
+        safeSetMediaSessionMetadata(ms, null);
+        safeSetMediaSessionPlaybackState(ms, 'none');
+      }
+    }
+  }
+
+  async togglePictureInPicture(videoElId) {
+    if (this.disposed || this.mediaStopped) {
+      throw new Error('call bridge is disposed');
+    }
+    if (typeof document === 'undefined' || !js_is_pip_supported()) {
+      throw new Error('Picture-in-Picture is not supported in this browser.');
+    }
+    const el = videoElId ? document.getElementById(videoElId) : null;
+    if (!el) {
+      throw new Error('No active video element is available for Picture-in-Picture.');
+    }
+    if (el.disablePictureInPicture) {
+      throw new Error('Picture-in-Picture is disabled for this video element.');
+    }
+    if (document.pictureInPictureEnabled && typeof el.requestPictureInPicture === 'function') {
+      if (document.pictureInPictureElement === el) {
+        this.autoEnteredPip = false;
+        await document.exitPictureInPicture();
+        if (!this.disposed && !this.mediaStopped) {
+          this._setPipActive(false);
+        }
+        return false;
+      }
+      if (!videoElementHasLiveVideo(el)) {
+        throw new Error('No live video stream is available for Picture-in-Picture.');
+      }
+      if (document.pictureInPictureElement && typeof document.exitPictureInPicture === 'function') {
+        await document.exitPictureInPicture();
+      }
+      if (this.disposed || this.mediaStopped) {
+        throw new Error('call bridge is disposed');
+      }
+      this._bindPipElementListeners(el);
+      try {
+        await el.requestPictureInPicture();
+      } catch (err) {
+        if (!this._isOurVideoInPip()) {
+          this._unbindPipElementListeners();
+        }
+        throw err;
+      }
+      if (this.disposed || this.mediaStopped) {
+        if (
+          document.pictureInPictureElement === el &&
+          typeof document.exitPictureInPicture === 'function'
+        ) {
+          try {
+            document.exitPictureInPicture().catch(() => {});
+          } catch {
+            // Ignore cleanup failure.
+          }
+        }
+        return false;
+      }
+      this.autoEnteredPip = false;
+      this._setPipActive(true);
+      return true;
+    }
+    if (typeof el.webkitSetPresentationMode === 'function') {
+      if (el.webkitPresentationMode === 'picture-in-picture') {
+        this.autoEnteredPip = false;
+        el.webkitSetPresentationMode('inline');
+        this._setPipActive(false);
+        return false;
+      }
+      if (
+        typeof el.webkitSupportsPresentationMode === 'function' &&
+        !el.webkitSupportsPresentationMode('picture-in-picture')
+      ) {
+        throw new Error('Picture-in-Picture is not supported in this browser.');
+      }
+      if (!videoElementHasLiveVideo(el)) {
+        throw new Error('No live video stream is available for Picture-in-Picture.');
+      }
+      this._bindPipElementListeners(el);
+      try {
+        el.webkitSetPresentationMode('picture-in-picture');
+      } catch (err) {
+        if (!this._isOurVideoInPip()) {
+          this._unbindPipElementListeners();
+        }
+        throw err;
+      }
+      this.autoEnteredPip = false;
+      this._setPipActive(true);
+      return true;
+    }
+    throw new Error('Picture-in-Picture is not supported in this browser.');
+  }
+
   _handleWorkerMessage(event) {
     const msg = event?.data;
     if (!msg || typeof msg !== 'object') {
@@ -2085,6 +2669,7 @@ export class JsCallController {
       this.localCameraStream.removeTrack(track);
       this.localVideoTrack = null;
       this.videoEnabled = false;
+      this._syncMediaSessionStates();
       if (this.videoSender) {
         this.videoSender.replaceTrack(null).catch(() => {});
       }
@@ -2215,6 +2800,7 @@ export class JsCallController {
 
   _handleLostLocalCamera() {
     this.videoEnabled = false;
+    this._syncMediaSessionStates();
     if (this.videoSender) {
       this.videoSender.replaceTrack(null).catch(() => {});
     }
@@ -2535,6 +3121,7 @@ export class JsCallController {
     } else if (this.localAudioTrack) {
       this.localAudioTrack.enabled = !this.audioMuted;
     }
+    this._syncMediaSessionStates();
   }
 
   _buildScreenAudioMixer(micTrack, screenAudioTrack) {
@@ -2889,6 +3476,9 @@ export class JsCallController {
             // Best-effort preferred speaker routing; fall back silently if device was unplugged.
           }
         }
+        if (!this.disposed && !this.mediaStopped) {
+          this._activateCallMediaSession();
+        }
       } finally {
         if (prevAudioToStop) {
           stopTracks([prevAudioToStop]);
@@ -3183,6 +3773,7 @@ export class JsCallController {
           this.localVideoTrack.enabled = false;
         }
         this._syncLocalElements();
+        this._syncMediaSessionStates();
         return false;
       }
 
@@ -3213,6 +3804,7 @@ export class JsCallController {
         }
         this.videoEnabled = true;
         this._syncLocalElements();
+        this._syncMediaSessionStates();
         return added;
       }
 
@@ -3266,6 +3858,7 @@ export class JsCallController {
         this._recordCameraTrack(track, this.preferredFacingMode, this.selectedVideoDeviceId);
         committed = true;
         this._syncLocalElements();
+        this._syncMediaSessionStates();
         return added;
       } finally {
         if (prevToStop) {
@@ -4515,6 +5108,8 @@ export class JsCallController {
     this.ignoreOffer = false;
     this.pendingAudioMixer = null;
     this.pendingAudioTrack = null;
+
+    this._deactivateCallMediaSession();
     this.callbacks = {};
 
     js_stop_all_ringtones();
@@ -4594,21 +5189,6 @@ export class JsCallController {
         }
         const el = document.getElementById(id);
         if (el) {
-          try {
-            if (
-              document.pictureInPictureElement === el &&
-              typeof document.exitPictureInPicture === 'function'
-            ) {
-              document.exitPictureInPicture().catch(() => {});
-            } else if (
-              el.webkitPresentationMode === 'picture-in-picture' &&
-              typeof el.webkitSetPresentationMode === 'function'
-            ) {
-              el.webkitSetPresentationMode('inline');
-            }
-          } catch {
-            // Ignore PiP exit error on teardown.
-          }
           try {
             el.srcObject = null;
           } catch {
@@ -5436,6 +6016,12 @@ extern "C" {
     #[wasm_bindgen(method, js_name = setVideoEnabled)]
     fn set_video_enabled(this: &JsCallController, enabled: bool) -> Promise;
 
+    #[wasm_bindgen(method, js_name = togglePictureInPicture)]
+    fn toggle_picture_in_picture(this: &JsCallController, video_el_id: &str) -> Promise;
+
+    #[wasm_bindgen(method, js_name = syncMediaSessionState)]
+    fn sync_media_session_state(this: &JsCallController, audio_muted: bool, video_enabled: bool);
+
     #[wasm_bindgen(method, js_name = startScreenShare)]
     fn start_screen_share(this: &JsCallController) -> Promise;
 
@@ -5619,6 +6205,8 @@ struct ClosureBag {
     _on_local_video_ended: Closure<dyn FnMut()>,
     _on_autoplay_blocked: Closure<dyn FnMut(bool)>,
     _on_speaking_levels: Closure<dyn FnMut(f32, f32, bool, bool)>,
+    _on_media_session_action: Closure<dyn FnMut(String)>,
+    _on_pip_state_changed: Closure<dyn FnMut(bool)>,
     _on_error: Closure<dyn FnMut(String)>,
 }
 
@@ -5660,6 +6248,9 @@ pub(crate) struct TestCallBridgeMock {
     pub(crate) recover_rolled_back_video_calls: Cell<usize>,
     pub(crate) set_video_enabled_result: RefCell<Result<bool, String>>,
     pub(crate) set_video_enabled_calls: RefCell<Vec<bool>>,
+    pub(crate) toggle_pip_calls: RefCell<Vec<String>>,
+    pub(crate) toggle_pip_result: RefCell<Result<bool, String>>,
+    pub(crate) media_session_sync_calls: RefCell<Vec<(bool, bool)>>,
     pub(crate) start_screen_share_result: RefCell<Result<ScreenShareStartResult, String>>,
     pub(crate) stop_screen_share_result: RefCell<Result<(), String>>,
     pub(crate) stop_screen_share_calls: Cell<usize>,
@@ -5711,6 +6302,9 @@ impl Default for TestCallBridgeMock {
             recover_rolled_back_video_calls: Cell::new(0),
             set_video_enabled_result: RefCell::new(Ok(false)),
             set_video_enabled_calls: RefCell::new(Vec::new()),
+            toggle_pip_calls: RefCell::new(Vec::new()),
+            toggle_pip_result: RefCell::new(Ok(true)),
+            media_session_sync_calls: RefCell::new(Vec::new()),
             start_screen_share_result: RefCell::new(Ok(ScreenShareStartResult::default())),
             stop_screen_share_result: RefCell::new(Ok(())),
             stop_screen_share_calls: Cell::new(0),
@@ -5856,6 +6450,14 @@ impl CallBridge {
                     },
                 )
             };
+            let on_media_session_action = {
+                let cb = callbacks.on_media_session_action;
+                Closure::<dyn FnMut(String)>::new(move |action: String| cb(action))
+            };
+            let on_pip_state_changed = {
+                let cb = callbacks.on_pip_state_changed;
+                Closure::<dyn FnMut(bool)>::new(move |active: bool| cb(active))
+            };
             let on_error = {
                 let cb = callbacks.on_error;
                 Closure::<dyn FnMut(String)>::new(move |err: String| cb(err))
@@ -5903,6 +6505,14 @@ impl CallBridge {
                 "onSpeakingLevels",
                 on_speaking_levels.as_ref().unchecked_ref(),
             )?;
+            set_cb(
+                "onMediaSessionAction",
+                on_media_session_action.as_ref().unchecked_ref(),
+            )?;
+            set_cb(
+                "onPipStateChanged",
+                on_pip_state_changed.as_ref().unchecked_ref(),
+            )?;
             set_cb("onError", on_error.as_ref().unchecked_ref())?;
 
             let controller =
@@ -5926,6 +6536,8 @@ impl CallBridge {
                         _on_local_video_ended: on_local_video_ended,
                         _on_autoplay_blocked: on_autoplay_blocked,
                         _on_speaking_levels: on_speaking_levels,
+                        _on_media_session_action: on_media_session_action,
+                        _on_pip_state_changed: on_pip_state_changed,
                         _on_error: on_error,
                     },
                 })),
@@ -6333,6 +6945,50 @@ impl CallBridge {
             }
             let _ = enabled;
             Err("WebRTC call bridge is only available on wasm32.".to_string())
+        }
+    }
+
+    /// Toggle browser Picture-in-Picture on `<video id=video_el_id>` through this call controller
+    /// so manual toggles coordinate cleanly with Auto-PiP and `pip_active` notifications.
+    pub async fn toggle_picture_in_picture(&self, video_el_id: &str) -> Result<bool, String> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let promise = self.with_controller(|c| c.toggle_picture_in_picture(video_el_id))?;
+            let value = JsFuture::from(promise).await.map_err(js_error)?;
+            Ok(value.as_bool().unwrap_or(false))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            #[cfg(test)]
+            if let Some(ref mock) = self.test_mock {
+                mock.toggle_pip_calls
+                    .borrow_mut()
+                    .push(video_el_id.to_string());
+                return mock.toggle_pip_result.borrow().clone();
+            }
+            let _ = video_el_id;
+            Err("Picture-in-Picture is only available in a browser environment.".to_string())
+        }
+    }
+
+    /// Re-synchronize `navigator.mediaSession` microphone/camera active states with authoritative
+    /// Rust call state (e.g. after rollback or failed mid-call camera toggle).
+    pub fn sync_media_session_state(&self, audio_muted: bool, video_enabled: bool) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ =
+                self.with_controller(|c| c.sync_media_session_state(audio_muted, video_enabled));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            #[cfg(test)]
+            if let Some(ref mock) = self.test_mock {
+                mock.media_session_sync_calls
+                    .borrow_mut()
+                    .push((audio_muted, video_enabled));
+                return;
+            }
+            let _ = (audio_muted, video_enabled);
         }
     }
 
@@ -7757,6 +8413,769 @@ console.log('ALL_BRIDGE_JS_TESTS_PASSED');
         assert!(
             output.status.success() && stdout.contains("ALL_BRIDGE_JS_TESTS_PASSED"),
             "bridge.rs Node.js harness failed (status {:?})\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            stdout,
+            stderr
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn js_call_controller_mediasession_and_pip_cross_platform_harness() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        const SRC: &str = include_str!("bridge.rs");
+        const START_MARKER: &str = concat!("#[wasm_bindgen(", "inline_js = r#\"\n");
+        const END_MARKER: &str = concat!("\n\"#", ")]");
+
+        let start = SRC
+            .find(START_MARKER)
+            .expect("bridge.rs must contain inline_js start marker")
+            + START_MARKER.len();
+        let rest = &SRC[start..];
+        let end = rest
+            .find(END_MARKER)
+            .expect("bridge.rs must contain inline_js end marker");
+        let inline_js = &rest[..end];
+
+        let harness = r#"
+import assert from 'node:assert/strict';
+
+async function flushMicrotasks(rounds = 8) {
+  for (let i = 0; i < rounds; i += 1) {
+    await Promise.resolve();
+  }
+}
+
+class FakeTrack {
+  constructor(kind, id) {
+    this.kind = kind;
+    this.id = id;
+    this.label = id;
+    this.enabled = true;
+    this.readyState = 'live';
+    this.onended = null;
+    this.onmute = null;
+    this.onunmute = null;
+  }
+  getSettings() {
+    return { deviceId: `dev-${this.id}` };
+  }
+  stop() {
+    this.readyState = 'ended';
+  }
+}
+
+class FakeMediaStream {
+  constructor(tracks = []) {
+    this._tracks = [...tracks];
+  }
+  getTracks() {
+    return [...this._tracks];
+  }
+  getAudioTracks() {
+    return this._tracks.filter((t) => t.kind === 'audio');
+  }
+  getVideoTracks() {
+    return this._tracks.filter((t) => t.kind === 'video');
+  }
+  getTrackById(id) {
+    return this._tracks.find((t) => t.id === id) || null;
+  }
+  addTrack(track) {
+    if (!this._tracks.includes(track)) {
+      this._tracks.push(track);
+    }
+  }
+  removeTrack(track) {
+    this._tracks = this._tracks.filter((t) => t !== track);
+  }
+}
+
+class FakeAudioContext {
+  constructor() {
+    this.state = 'running';
+    this.sampleRate = 48000;
+    this.currentTime = 0;
+    this.destination = {};
+  }
+  resume() {
+    return Promise.resolve();
+  }
+  createBuffer() {
+    return {};
+  }
+  createBufferSource() {
+    return { buffer: null, connect() {}, start() {} };
+  }
+  createAnalyser() {
+    return { fftSize: 256, getFloatTimeDomainData() {} };
+  }
+  createMediaStreamSource() {
+    return { connect() {}, disconnect() {} };
+  }
+}
+
+class FakeWorker {
+  constructor() {
+    this.onmessage = null;
+    this.onerror = null;
+    this.onmessageerror = null;
+  }
+  postMessage() {}
+  terminate() {}
+}
+
+class FakeRTCRtpScriptTransform {
+  constructor(worker, options) {
+    this.worker = worker;
+    this.options = options;
+  }
+}
+
+class FakeSender {
+  constructor(track, kind) {
+    this.track = track || null;
+    this._kind = kind || track?.kind || 'audio';
+    this.transform = null;
+  }
+  async replaceTrack(next) {
+    this.track = next;
+  }
+  getParameters() {
+    return { codecs: [] };
+  }
+}
+
+class FakeReceiver {
+  constructor(kind) {
+    this.track = new FakeTrack(kind, `remote-${kind}`);
+    this.transform = null;
+  }
+  getParameters() {
+    return { codecs: [] };
+  }
+}
+
+class FakeTransceiver {
+  constructor(kind, sender, direction = 'sendrecv') {
+    this.mid = null;
+    this.direction = direction;
+    this.currentDirection = direction;
+    this.stopped = false;
+    this.sender = sender;
+    this.receiver = new FakeReceiver(kind);
+    this._kind = kind;
+  }
+  stop() {
+    this.stopped = true;
+  }
+}
+
+class FakeRTCPeerConnection {
+  constructor() {
+    this.signalingState = 'stable';
+    this.iceConnectionState = 'connected';
+    this.connectionState = 'connected';
+    this.localDescription = null;
+    this.remoteDescription = null;
+    this._transceivers = [];
+  }
+  getTransceivers() {
+    return this._transceivers;
+  }
+  addTrack(track) {
+    const sender = new FakeSender(track, track.kind);
+    this._transceivers.push(new FakeTransceiver(track.kind, sender, 'sendrecv'));
+    return sender;
+  }
+  addTransceiver(trackOrKind, init = {}) {
+    const isTrack = typeof trackOrKind !== 'string';
+    const kind = isTrack ? trackOrKind.kind : trackOrKind;
+    const track = isTrack ? trackOrKind : null;
+    const sender = new FakeSender(track, kind);
+    const t = new FakeTransceiver(kind, sender, init.direction || 'sendrecv');
+    this._transceivers.push(t);
+    return t;
+  }
+  removeTrack(sender) {
+    sender.track = null;
+  }
+  close() {
+    this.signalingState = 'closed';
+  }
+}
+
+FakeSender.prototype.transform = null;
+FakeReceiver.prototype.transform = null;
+globalThis.MediaStream = FakeMediaStream;
+globalThis.AudioContext = FakeAudioContext;
+globalThis.Worker = FakeWorker;
+globalThis.RTCPeerConnection = FakeRTCPeerConnection;
+globalThis.RTCRtpSender = FakeSender;
+globalThis.RTCRtpReceiver = FakeReceiver;
+globalThis.RTCRtpScriptTransform = FakeRTCRtpScriptTransform;
+if (!globalThis.crypto || !globalThis.crypto.subtle) {
+  Object.defineProperty(globalThis, 'crypto', {
+    configurable: true,
+    value: { subtle: {} },
+  });
+}
+
+class FakeEventTarget {
+  constructor() {
+    this._listeners = new Map();
+  }
+  addEventListener(type, fn) {
+    if (!this._listeners.has(type)) {
+      this._listeners.set(type, new Set());
+    }
+    this._listeners.get(type).add(fn);
+  }
+  removeEventListener(type, fn) {
+    this._listeners.get(type)?.delete(fn);
+  }
+  dispatch(type) {
+    const set = this._listeners.get(type);
+    if (!set) return;
+    for (const fn of [...set]) {
+      fn({ type, target: this });
+    }
+  }
+  listenerCount(type) {
+    return this._listeners.get(type)?.size || 0;
+  }
+}
+
+class FakeVideoElement extends FakeEventTarget {
+  constructor(id, opts = {}) {
+    super();
+    this.id = id;
+    this.hidden = Boolean(opts.hidden);
+    this.disablePictureInPicture = Boolean(opts.disablePictureInPicture);
+    this.srcObject = opts.srcObject || null;
+    this.readyState = opts.readyState ?? 2;
+    this.videoWidth = opts.videoWidth ?? 640;
+    this.playsInline = false;
+    this.muted = true;
+    this.paused = false;
+    this._parentHidden = Boolean(opts.parentHidden);
+    this._requestPipError = null;
+    this._requestPipCalls = 0;
+    this.webkitPresentationMode = 'inline';
+    this._webkitModeCalls = [];
+    this._webkitSupported = opts.webkitSupported ?? false;
+    if (opts.hasStandardPip) {
+      this.requestPictureInPicture = async () => {
+        this._requestPipCalls += 1;
+        if (this._requestPipError) {
+          throw this._requestPipError;
+        }
+        globalThis.document.pictureInPictureElement = this;
+        this.dispatch('enterpictureinpicture');
+        return { width: 320, height: 180 };
+      };
+    }
+    if (opts.hasWebkitPip) {
+      this.webkitSupportsPresentationMode = (mode) =>
+        mode === 'picture-in-picture' ? Boolean(this._webkitSupported) : true;
+      this.webkitSetPresentationMode = (mode) => {
+        this._webkitModeCalls.push(mode);
+        this.webkitPresentationMode = mode;
+        this.dispatch('webkitpresentationmodechanged');
+      };
+    }
+  }
+  closest(selector) {
+    if (selector === '[hidden]' && (this.hidden || this._parentHidden)) {
+      return this;
+    }
+    return null;
+  }
+  play() {
+    return Promise.resolve();
+  }
+}
+
+class FakeDocument extends FakeEventTarget {
+  constructor(opts = {}) {
+    super();
+    this.pictureInPictureEnabled = Boolean(opts.pictureInPictureEnabled);
+    this.pictureInPictureElement = null;
+    this.visibilityState = 'visible';
+    this._elements = new Map();
+    this._exitPipCalls = 0;
+    this._probeFactory = opts.probeFactory || null;
+    if (opts.hasExitPip !== false) {
+      this.exitPictureInPicture = async () => {
+        this._exitPipCalls += 1;
+        const prev = this.pictureInPictureElement;
+        this.pictureInPictureElement = null;
+        if (prev) {
+          prev.dispatch('leavepictureinpicture');
+        }
+      };
+    }
+  }
+  register(el) {
+    this._elements.set(el.id, el);
+  }
+  getElementById(id) {
+    return this._elements.get(id) || null;
+  }
+  createElement(tag) {
+    if (tag === 'video' && this._probeFactory) {
+      return this._probeFactory();
+    }
+    return new FakeVideoElement('probe');
+  }
+  setVisibility(state) {
+    this.visibilityState = state;
+    this.dispatch('visibilitychange');
+  }
+}
+
+let nextUserMedia = null;
+function installProfile({
+  documentObj,
+  mediaSessionObj,
+  mediaMetadataCtor,
+  htmlVideoProto,
+}) {
+  globalThis.document = documentObj;
+  globalThis.MediaMetadata = mediaMetadataCtor;
+  globalThis.HTMLVideoElement = htmlVideoProto ? { prototype: htmlVideoProto } : undefined;
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: {
+      mediaSession: mediaSessionObj,
+      mediaDevices: {
+        getUserMedia: async (constraints) => {
+          if (nextUserMedia) {
+            return await nextUserMedia(constraints);
+          }
+          const tracks = [];
+          if (constraints?.audio) tracks.push(new FakeTrack('audio', 'mic-default'));
+          if (constraints?.video) tracks.push(new FakeTrack('video', 'cam-default'));
+          return new FakeMediaStream(tracks);
+        },
+        enumerateDevices: async () => [],
+      },
+    },
+  });
+}
+
+// ===========================================================================
+// Profile 1: Chrome / Edge Desktop
+// ===========================================================================
+{
+  const handlers = new Map();
+  const micActiveLog = [];
+  const camActiveLog = [];
+  const ms = {
+    metadata: null,
+    playbackState: 'none',
+    setActionHandler(action, fn) {
+      handlers.set(action, fn);
+    },
+    setMicrophoneActive(active) {
+      micActiveLog.push(Boolean(active));
+    },
+    setCameraActive(active) {
+      camActiveLog.push(Boolean(active));
+    },
+  };
+  class FakeMediaMetadata {
+    constructor(init) {
+      this.title = init.title;
+      this.artist = init.artist;
+    }
+  }
+
+  const doc = new FakeDocument({ pictureInPictureEnabled: true });
+  const remoteVideoTrack = new FakeTrack('video', 'rem-cam-1');
+  const remoteVideoEl = new FakeVideoElement('call-remote-video', {
+    hasStandardPip: true,
+    srcObject: new FakeMediaStream([remoteVideoTrack]),
+    readyState: 2,
+  });
+  const miniVideoEl = new FakeVideoElement('call-mini-video', {
+    hasStandardPip: true,
+    srcObject: new FakeMediaStream([new FakeTrack('video', 'mini-cam-1')]),
+    readyState: 2,
+  });
+  doc.register(remoteVideoEl);
+  doc.register(miniVideoEl);
+
+  installProfile({
+    documentObj: doc,
+    mediaSessionObj: ms,
+    mediaMetadataCtor: FakeMediaMetadata,
+    htmlVideoProto: {},
+  });
+
+  assert.equal(js_is_pip_supported(), true, 'Chrome desktop supports standard PiP');
+
+  const actionsReceived = [];
+  const pipChanges = [];
+  const ctrl = new JsCallController('/worker.js', '[]', false, {
+    onMediaSessionAction: (action) => actionsReceived.push(action),
+    onPipStateChanged: (active) => pipChanges.push(active),
+  });
+  await ctrl.startLocalMedia(true, true, null, null, null);
+
+  // Privacy-safe metadata and playbackState.
+  assert.ok(ms.metadata instanceof FakeMediaMetadata);
+  assert.equal(ms.metadata.title, 'ratchetx2 · Encrypted call');
+  assert.equal(ms.metadata.artist, 'Pure-PQC E2EE');
+  assert.equal(ms.playbackState, 'playing');
+
+  // All 4 WebRTC MediaSession handlers registered.
+  for (const action of ['togglemicrophone', 'togglecamera', 'hangup', 'enterpictureinpicture']) {
+    assert.equal(typeof handlers.get(action), 'function', `Chrome registers ${action}`);
+  }
+  assert.equal(micActiveLog.at(-1), true, 'initial mic active');
+  assert.equal(camActiveLog.at(-1), true, 'initial camera active');
+
+  // Action handlers forward to Rust callback.
+  handlers.get('togglemicrophone')();
+  handlers.get('togglecamera')();
+  handlers.get('hangup')();
+  assert.deepEqual(actionsReceived, ['togglemicrophone', 'togglecamera', 'hangup']);
+
+  // Mute/unmute and camera toggles keep MediaSession indicators synced.
+  ctrl.setAudioMuted(true);
+  assert.equal(micActiveLog.at(-1), false);
+  ctrl.setAudioMuted(false);
+  assert.equal(micActiveLog.at(-1), true);
+  await ctrl.setVideoEnabled(false);
+  assert.equal(camActiveLog.at(-1), false);
+  await ctrl.setVideoEnabled(true);
+  assert.equal(camActiveLog.at(-1), true);
+  ctrl.syncMediaSessionState(true, false);
+  assert.equal(micActiveLog.at(-1), false);
+  assert.equal(camActiveLog.at(-1), false);
+  ctrl.syncMediaSessionState(false, true);
+  assert.equal(micActiveLog.at(-1), true);
+  assert.equal(camActiveLog.at(-1), true);
+
+  // Auto-PiP picks `#call-remote-video` when visible & ready, and `visibilitychange -> visible` auto-exits it.
+  handlers.get('enterpictureinpicture')();
+  await flushMicrotasks();
+  assert.equal(doc.pictureInPictureElement, remoteVideoEl);
+  assert.equal(ctrl.autoEnteredPip, true);
+  assert.equal(pipChanges.at(-1), true);
+
+  doc.setVisibility('visible');
+  await flushMicrotasks();
+  assert.equal(doc.pictureInPictureElement, null, 'visibilitychange -> visible auto-exits auto-PiP');
+  assert.equal(ctrl.autoEnteredPip, false);
+  assert.equal(pipChanges.at(-1), false);
+
+  // Auto-PiP falls back to `#call-mini-video` when `#call-remote-video` is hidden.
+  remoteVideoEl.hidden = true;
+  handlers.get('enterpictureinpicture')();
+  await flushMicrotasks();
+  assert.equal(doc.pictureInPictureElement, miniVideoEl, 'auto-PiP falls back to #call-mini-video');
+  assert.equal(ctrl.autoEnteredPip, true);
+  assert.equal(pipChanges.at(-1), true);
+
+  // Closing OS PiP window via native `leavepictureinpicture` clears `pipActive` & `autoEnteredPip`.
+  doc.pictureInPictureElement = null;
+  miniVideoEl.dispatch('leavepictureinpicture');
+  assert.equal(ctrl.autoEnteredPip, false);
+  assert.equal(pipChanges.at(-1), false);
+
+  // Auto-PiP swallows `NotAllowedError` cleanly without unhandled rejection.
+  remoteVideoEl.hidden = false;
+  remoteVideoEl._requestPipError = Object.assign(new Error('denied'), { name: 'NotAllowedError' });
+  await ctrl._enterAutoPictureInPicture();
+  assert.equal(doc.pictureInPictureElement, null);
+  assert.equal(ctrl.autoEnteredPip, false);
+  assert.equal(ctrl.pipActive, false);
+  remoteVideoEl._requestPipError = null;
+
+  // Audio-only / no metadata (`readyState === 0`) skips auto-PiP cleanly.
+  remoteVideoEl.readyState = 0;
+  miniVideoEl.hidden = true;
+  await ctrl._enterAutoPictureInPicture();
+  assert.equal(doc.pictureInPictureElement, null);
+  remoteVideoEl.readyState = 2;
+  miniVideoEl.hidden = false;
+
+  // Manual PiP toggle sets `autoEnteredPip = false` and NEVER auto-exits on `visibilitychange -> visible`!
+  const enteredManual = await ctrl.togglePictureInPicture('call-remote-video');
+  assert.equal(enteredManual, true);
+  assert.equal(ctrl.autoEnteredPip, false);
+  assert.equal(doc.pictureInPictureElement, remoteVideoEl);
+  assert.equal(pipChanges.at(-1), true);
+
+  // Triggering `enterpictureinpicture` while already in manual PiP is a no-op (keeps `autoEnteredPip = false`).
+  await ctrl._enterAutoPictureInPicture();
+  assert.equal(ctrl.autoEnteredPip, false);
+
+  doc.setVisibility('hidden');
+  doc.setVisibility('visible');
+  await flushMicrotasks();
+  assert.equal(
+    doc.pictureInPictureElement,
+    remoteVideoEl,
+    'manual PiP MUST stay open across visibilitychange -> visible',
+  );
+  assert.equal(ctrl.pipActive, true);
+
+  // Manual exit turns PiP off cleanly.
+  const exitedManual = await ctrl.togglePictureInPicture('call-remote-video');
+  assert.equal(exitedManual, false);
+  assert.equal(doc.pictureInPictureElement, null);
+  assert.equal(pipChanges.at(-1), false);
+
+  // Draining Call 1's delayed `dispose()` MUST NEVER wipe Call 2's MediaSession or PiP!
+  // Scenario A: Call 1 stops media (enters draining_bridges), Call 2 starts immediately, Call 1 disposes 300 ms later.
+  ctrl.stopMediaAndKeys();
+  assert.equal(ms.metadata, null);
+  assert.equal(ms.playbackState, 'none');
+  for (const action of ['togglemicrophone', 'togglecamera', 'hangup', 'enterpictureinpicture']) {
+    assert.equal(handlers.get(action), null, `Call 1 teardown cleared ${action}`);
+  }
+  assert.equal(micActiveLog.at(-1), false);
+  assert.equal(camActiveLog.at(-1), false);
+  assert.equal(doc.listenerCount('visibilitychange'), 0, 'visibilitychange listener cleaned up');
+
+  const call2Actions = [];
+  const ctrl2 = new JsCallController('/worker.js', '[]', false, {
+    onMediaSessionAction: (a) => call2Actions.push(a),
+  });
+  await ctrl2.startLocalMedia(true, true, null, null, null);
+  await ctrl2.togglePictureInPicture('call-remote-video');
+  assert.equal(doc.pictureInPictureElement, remoteVideoEl);
+  assert.equal(ms.playbackState, 'playing');
+
+  // Delayed Call 1 dispose while Call 2 is active.
+  ctrl.dispose();
+  assert.equal(ms.playbackState, 'playing', 'Call 1 delayed dispose must not wipe Call 2 playbackState');
+  assert.equal(ms.metadata?.title, 'ratchetx2 · Encrypted call');
+  assert.equal(typeof handlers.get('togglemicrophone'), 'function');
+  assert.equal(doc.pictureInPictureElement, remoteVideoEl, 'Call 1 delayed dispose must not exit Call 2 PiP');
+  handlers.get('togglemicrophone')();
+  assert.deepEqual(call2Actions, ['togglemicrophone']);
+
+  // Scenario B: Call 3 takes over BEFORE Call 2 disposes -> Call 2's `dispose()` must NOT wipe Call 3!
+  const call3Actions = [];
+  const ctrl3 = new JsCallController('/worker.js', '[]', false, {
+    onMediaSessionAction: (a) => call3Actions.push(a),
+  });
+  await ctrl3.startLocalMedia(true, false, null, null, null);
+  ctrl2.dispose();
+  assert.equal(ms.playbackState, 'playing', 'superseded Call 2 dispose must not wipe Call 3');
+  assert.equal(typeof handlers.get('hangup'), 'function');
+  handlers.get('hangup')();
+  assert.deepEqual(call3Actions, ['hangup']);
+
+  ctrl3.dispose();
+  assert.equal(ms.metadata, null);
+  assert.equal(ms.playbackState, 'none');
+  assert.equal(doc.listenerCount('visibilitychange'), 0);
+}
+
+// ===========================================================================
+// Profile 2: Safari (macOS / iOS) — WebRTC MediaSession actions throw TypeError,
+// webkitSetPresentationMode PiP supported
+// ===========================================================================
+{
+  const attemptedActions = [];
+  const ms = {
+    metadata: null,
+    playbackState: 'none',
+    setActionHandler(action, fn) {
+      attemptedActions.push([action, fn !== null]);
+      throw new TypeError(`Unsupported MediaSessionAction: ${action}`);
+    },
+    // Safari omits setMicrophoneActive / setCameraActive.
+  };
+  class FakeMediaMetadata {
+    constructor(init) {
+      this.title = init.title;
+      this.artist = init.artist;
+    }
+  }
+
+  const doc = new FakeDocument({
+    pictureInPictureEnabled: false,
+    hasExitPip: false,
+    probeFactory: () => new FakeVideoElement('probe', { hasWebkitPip: true, webkitSupported: true }),
+  });
+  const safariVideo = new FakeVideoElement('call-remote-video', {
+    hasWebkitPip: true,
+    webkitSupported: true,
+    srcObject: new FakeMediaStream([new FakeTrack('video', 'safari-vid')]),
+    readyState: 2,
+  });
+  doc.register(safariVideo);
+
+  installProfile({
+    documentObj: doc,
+    mediaSessionObj: ms,
+    mediaMetadataCtor: FakeMediaMetadata,
+    htmlVideoProto: { webkitSetPresentationMode() {} },
+  });
+
+  assert.equal(js_is_pip_supported(), true, 'Safari with webkitSupportsPresentationMode=true supports PiP');
+
+  const safariPipChanges = [];
+  const ctrl = new JsCallController('/worker.js', '[]', false, {
+    onPipStateChanged: (active) => safariPipChanges.push(active),
+  });
+  // Must NOT throw even though every setActionHandler throws TypeError!
+  await ctrl.startLocalMedia(true, true, null, null, null);
+  assert.equal(attemptedActions.length, 4, 'all 4 MediaSession actions attempted individually');
+  assert.equal(ms.metadata?.title, 'ratchetx2 · Encrypted call');
+  assert.equal(ms.playbackState, 'playing');
+
+  // Mute/camera toggle must not throw without setMicrophoneActive/setCameraActive.
+  ctrl.setAudioMuted(true);
+  await ctrl.setVideoEnabled(false);
+
+  // Manual Safari PiP toggle uses webkitSetPresentationMode & tracks webkitpresentationmodechanged.
+  assert.equal(await ctrl.togglePictureInPicture('call-remote-video'), true);
+  assert.equal(safariVideo.webkitPresentationMode, 'picture-in-picture');
+  assert.equal(safariPipChanges.at(-1), true);
+  assert.equal(ctrl.autoEnteredPip, false);
+
+  // Manual Safari PiP stays open on visibilitychange -> visible.
+  doc.setVisibility('visible');
+  assert.equal(safariVideo.webkitPresentationMode, 'picture-in-picture');
+
+  // OS Safari PiP close fires webkitpresentationmodechanged -> updates pip_active to false!
+  safariVideo.webkitPresentationMode = 'inline';
+  safariVideo.dispatch('webkitpresentationmodechanged');
+  assert.equal(safariPipChanges.at(-1), false);
+
+  // Auto-PiP on Safari enters via webkitSetPresentationMode and auto-exits on visibilitychange -> visible.
+  await ctrl._enterAutoPictureInPicture();
+  assert.equal(safariVideo.webkitPresentationMode, 'picture-in-picture');
+  assert.equal(ctrl.autoEnteredPip, true);
+  assert.equal(safariPipChanges.at(-1), true);
+  doc.setVisibility('visible');
+  assert.equal(safariVideo.webkitPresentationMode, 'inline');
+  assert.equal(ctrl.autoEnteredPip, false);
+  assert.equal(safariPipChanges.at(-1), false);
+
+  ctrl.dispose();
+  assert.equal(ms.metadata, null);
+  assert.equal(ms.playbackState, 'none');
+}
+
+// ===========================================================================
+// Profile 3: Firefox — WebRTC MediaSession actions throw TypeError, no PiP API
+// ===========================================================================
+{
+  const ms = {
+    metadata: null,
+    playbackState: 'none',
+    setActionHandler(action) {
+      throw new TypeError(`'${action}' is not a valid value for enumeration MediaSessionAction`);
+    },
+  };
+  const doc = new FakeDocument({ pictureInPictureEnabled: false, hasExitPip: false });
+  const ffVideo = new FakeVideoElement('call-remote-video', {
+    srcObject: new FakeMediaStream([new FakeTrack('video', 'ff-vid')]),
+    readyState: 2,
+  });
+  doc.register(ffVideo);
+
+  installProfile({
+    documentObj: doc,
+    mediaSessionObj: ms,
+    mediaMetadataCtor: undefined,
+    htmlVideoProto: {},
+  });
+
+  assert.equal(js_is_pip_supported(), false, 'Firefox reports js_is_pip_supported() === false');
+
+  const ctrl = new JsCallController('/worker.js', '[]', false, {});
+  await ctrl.startLocalMedia(true, true, null, null, null);
+  ctrl.setAudioMuted(true);
+  await ctrl.setVideoEnabled(false);
+  await ctrl._enterAutoPictureInPicture();
+  await assert.rejects(
+    () => ctrl.togglePictureInPicture('call-remote-video'),
+    /not supported/i,
+  );
+  ctrl.dispose();
+  assert.equal(ms.playbackState, 'none');
+}
+
+// ===========================================================================
+// Profile 4: iOS WebView (PiP disabled) — webkitSetPresentationMode exists on
+// prototype, but webkitSupportsPresentationMode('picture-in-picture') === false
+// ===========================================================================
+{
+  const doc = new FakeDocument({
+    pictureInPictureEnabled: false,
+    hasExitPip: false,
+    probeFactory: () => new FakeVideoElement('probe', { hasWebkitPip: true, webkitSupported: false }),
+  });
+  const webviewVideo = new FakeVideoElement('call-remote-video', {
+    hasWebkitPip: true,
+    webkitSupported: false,
+    srcObject: new FakeMediaStream([new FakeTrack('video', 'wv-vid')]),
+    readyState: 2,
+  });
+  doc.register(webviewVideo);
+
+  installProfile({
+    documentObj: doc,
+    mediaSessionObj: undefined,
+    mediaMetadataCtor: undefined,
+    htmlVideoProto: { webkitSetPresentationMode() {} },
+  });
+
+  assert.equal(
+    js_is_pip_supported(),
+    false,
+    'iOS WebView with webkitSupportsPresentationMode("picture-in-picture") === false must report false',
+  );
+
+  const ctrl = new JsCallController('/worker.js', '[]', false, {});
+  await ctrl.startLocalMedia(true, true, null, null, null);
+  await ctrl._enterAutoPictureInPicture();
+  assert.equal(webviewVideo._webkitModeCalls.length, 0);
+  await assert.rejects(
+    () => ctrl.togglePictureInPicture('call-remote-video'),
+    /not supported/i,
+  );
+  ctrl.dispose();
+}
+
+console.log('ALL_MEDIASESSION_PIP_CROSS_PLATFORM_TESTS_PASSED');
+"#;
+
+        let mut child = Command::new("node")
+            .args(["--input-type=module", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("node must be available to run MediaSession/PiP harness tests");
+        {
+            let stdin = child.stdin.as_mut().expect("child stdin");
+            stdin
+                .write_all(inline_js.as_bytes())
+                .expect("write inline_js to node");
+            stdin.write_all(b"\n").expect("write newline to node");
+            stdin
+                .write_all(harness.as_bytes())
+                .expect("write MediaSession/PiP harness to node");
+        }
+        let output = child.wait_with_output().expect("wait for node harness");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success()
+                && stdout.contains("ALL_MEDIASESSION_PIP_CROSS_PLATFORM_TESTS_PASSED"),
+            "bridge.rs MediaSession/PiP cross-platform harness failed (status {:?})\nstdout:\n{}\nstderr:\n{}",
             output.status,
             stdout,
             stderr

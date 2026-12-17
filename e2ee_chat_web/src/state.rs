@@ -395,6 +395,8 @@ pub struct ActiveCallUi {
     /// Whether this browser supports Picture-in-Picture (`document.pictureInPictureEnabled` or
     /// Safari `webkitSetPresentationMode`).
     pub pip_supported: bool,
+    /// Whether a call video element is currently in browser Picture-in-Picture (manual or auto).
+    pub pip_active: bool,
     /// Whether the local camera preview should be horizontally mirrored (`true` for front/`user`,
     /// `false` for rear/`environment`).
     pub local_video_mirrored: bool,

@@ -398,6 +398,7 @@ pub(crate) struct ActiveCallState {
     pub(crate) minimized: bool,
     pub(crate) screen_share_supported: bool,
     pub(crate) pip_supported: bool,
+    pub(crate) pip_active: bool,
     pub(crate) local_video_mirrored: bool,
     pub(crate) camera_facing: String,
     pub(crate) audio_playback_blocked: bool,
@@ -469,6 +470,7 @@ impl ActiveCallState {
             minimized: self.minimized,
             screen_share_supported: self.screen_share_supported,
             pip_supported: self.pip_supported,
+            pip_active: self.pip_active,
             local_video_mirrored: self.local_video_mirrored,
             camera_facing: self.camera_facing.clone(),
             audio_playback_blocked: self.audio_playback_blocked,
@@ -754,6 +756,7 @@ impl CallManager {
             minimized: false,
             screen_share_supported,
             pip_supported,
+            pip_active: false,
             local_video_mirrored: true,
             camera_facing: "user".to_string(),
             audio_playback_blocked: false,
@@ -1048,6 +1051,23 @@ impl CallManager {
                 return;
             }
             active.audio_playback_blocked = blocked;
+            Some(active.to_ui())
+        };
+        let _ = ui.call.try_set(snap);
+    }
+
+    /// Update `pip_active` (browser Picture-in-Picture active state) and publish `Ui` only on
+    /// change.
+    pub(crate) fn apply_pip_state(&self, seq: u64, pip_active: bool, ui: &Ui) {
+        let snap = {
+            let mut state = self.inner.borrow_mut();
+            let Some(active) = state.active.as_mut() else {
+                return;
+            };
+            if active.seq != seq || active.pip_active == pip_active {
+                return;
+            }
+            active.pip_active = pip_active;
             Some(active.to_ui())
         };
         let _ = ui.call.try_set(snap);
@@ -1586,6 +1606,7 @@ mod tests {
             minimized: false,
             screen_share_supported: false,
             pip_supported: false,
+            pip_active: false,
             local_video_mirrored: true,
             camera_facing: "user".to_string(),
             audio_playback_blocked: false,
