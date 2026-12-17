@@ -970,7 +970,8 @@ test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-
             await expect(video).not.toHaveClass(/\bscreen-share\b/);
           }
 
-          // Uniform controls on ALL 3 previews (camera AND screen): strictly Hide (body click swaps),
+          // Uniform controls on ALL 3 previews (camera AND screen): strictly Hide + sibling
+          // interactive swap hit-target (`role="button"`, `tabindex="0"`, `aria-keyshortcuts="Enter"`),
           // ZERO redundant Swap overlay buttons and ZERO S/M/L size presets!
           const controls = tile.locator('.call-pip-controls');
           await expect(controls.locator('button')).toHaveCount(1);
@@ -978,6 +979,18 @@ test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-
           await expect(tile.getByTestId(`call-preview-swap-btn-${cfg.slot}`)).toHaveCount(0);
           await expect(tile.getByTestId('call-pip-size-btn')).toHaveCount(0);
           await expect(controls.locator('button', { hasText: /^(S|M|L)$/ })).toHaveCount(0);
+
+          await expect(tile).toHaveAttribute('role', 'group');
+          await expect(tile).not.toHaveAttribute('tabindex');
+          const swapHit = tile.getByTestId(`call-preview-swap-hit-${cfg.slot}`);
+          await expect(swapHit).toBeVisible();
+          await expect(swapHit).toHaveAttribute('role', 'button');
+          await expect(swapHit).toHaveAttribute('tabindex', '0');
+          await expect(swapHit).toHaveAttribute('aria-keyshortcuts', 'Enter');
+          await expect(swapHit).toHaveAttribute(
+            'aria-label',
+            `Swap ${cfg.label} with main view`,
+          );
 
           // All 4 corner resize handles present on every preview window.
           for (const corner of ['nw', 'ne', 'sw', 'se'] as const) {
@@ -1213,6 +1226,43 @@ test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-
       expect(cam0AfterSwapBack.y).toBe(cam0Resized.y);
       expect(cam0AfterSwapBack.w).toBe(cam0Resized.w);
       expectBoxesIdentical(cam0AfterSwapBack.box, cam0Resized.box, 'preview-0 body swap-back');
+
+      // (D2) Keyboard swap via sibling `.call-pip-swap-hit` (`focus()` + `Enter`) swaps with the
+      // main stage and swaps back cleanly while preserving preview-0's position and size.
+      const swapHit0 = alicePreview0.getByTestId('call-preview-swap-hit-0');
+      await swapHit0.focus();
+      await expect(swapHit0).toBeFocused();
+      await alice.page.keyboard.press('Enter');
+      await expect(aliceRemoteVideo).toHaveAttribute('data-video-source', 'local-camera');
+      await expect(aliceRemoteVideo).toHaveClass(/\bmirrored\b/);
+      await expect(aliceRemoteVideo).toHaveClass(/\bfit-cover\b/);
+      await expect(alicePreview0).toHaveAttribute('data-video-source', 'remote-screen');
+      await expect(alice.page.getByTestId('call-preview-video-0')).not.toHaveClass(/\bmirrored\b/);
+      await expect(alice.page.getByTestId('call-preview-video-0')).toHaveClass(/\bscreen-share\b/);
+      const cam0AfterKeySwapAway = await readPreviewSnapshot(
+        alicePreview0,
+        'alice preview-0 after Enter swap-away',
+      );
+      expect(cam0AfterKeySwapAway.x).toBe(cam0Resized.x);
+      expect(cam0AfterKeySwapAway.y).toBe(cam0Resized.y);
+      expect(cam0AfterKeySwapAway.w).toBe(cam0Resized.w);
+      expectBoxesIdentical(cam0AfterKeySwapAway.box, cam0Resized.box, 'preview-0 Enter swap-away');
+
+      await expect(swapHit0).toBeFocused();
+      await alice.page.keyboard.press('Enter');
+      await expect(aliceRemoteVideo).toHaveAttribute('data-video-source', 'remote-screen');
+      await expect(aliceRemoteVideo).toHaveClass(/\bfit-contain\b/);
+      await expect(aliceRemoteVideo).not.toHaveClass(/\bmirrored\b/);
+      await expect(alicePreview0).toHaveAttribute('data-video-source', 'local-camera');
+      await expect(alice.page.getByTestId('call-preview-video-0')).toHaveClass(/\bmirrored\b/);
+      const cam0AfterKeySwapBack = await readPreviewSnapshot(
+        alicePreview0,
+        'alice preview-0 after Enter swap-back',
+      );
+      expect(cam0AfterKeySwapBack.x).toBe(cam0Resized.x);
+      expect(cam0AfterKeySwapBack.y).toBe(cam0Resized.y);
+      expect(cam0AfterKeySwapBack.w).toBe(cam0Resized.w);
+      expectBoxesIdentical(cam0AfterKeySwapBack.box, cam0Resized.box, 'preview-0 Enter swap-back');
 
       // (E) Uniform Hide/Restore Bar (hide BOTH a camera preview AND a screen preview):
       await alicePreview0.getByTestId('call-preview-hide-btn-0').click();

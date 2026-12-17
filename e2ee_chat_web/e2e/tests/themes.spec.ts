@@ -259,7 +259,10 @@ async function assertThemePickerFolded(
   await expect(toggle).toHaveAttribute('aria-controls', 'theme-picker-panel');
   await expect(toggle).not.toHaveClass(/\bopen\b/);
   await expect(toggle.locator('.theme-disclosure-action')).toHaveText('Choose theme');
-  await expect(dialog.getByTestId('theme-picker-panel')).toHaveCount(0);
+  const panel = dialog.getByTestId('theme-picker-panel');
+  await expect(panel).toBeAttached();
+  await expect(panel).toHaveAttribute('id', 'theme-picker-panel');
+  await expect(panel).toBeHidden();
   await expect(dialog.getByTestId('theme-grid')).toHaveCount(0);
 
   const swatch = toggle.locator('.theme-swatch');
@@ -304,7 +307,9 @@ async function collapseThemePicker(dialog: Locator): Promise<void> {
   await expect(toggle).toHaveAttribute('aria-expanded', 'false');
   await expect(toggle).not.toHaveClass(/\bopen\b/);
   await expect(toggle.locator('.theme-disclosure-action')).toHaveText('Choose theme');
-  await expect(dialog.getByTestId('theme-picker-panel')).toHaveCount(0);
+  const panel = dialog.getByTestId('theme-picker-panel');
+  await expect(panel).toBeAttached();
+  await expect(panel).toBeHidden();
   await expect(dialog.getByTestId('theme-grid')).toHaveCount(0);
 }
 
@@ -630,9 +635,14 @@ test.describe('multi-theme appearance switcher (#42)', () => {
       }
 
       // Switch to Fixed mode (locks onto currently resolved Liquid Glass Light without jumping).
+      await expect(dialog.locator('.theme-mode-toggle')).toHaveAttribute('role', 'group');
+      await expect(dialog.getByTestId('theme-mode-auto')).toHaveAttribute('aria-pressed', 'true');
+      await expect(dialog.getByTestId('theme-mode-fixed')).toHaveAttribute('aria-pressed', 'false');
       await dialog.getByTestId('theme-mode-fixed').click();
-      await expect(dialog.getByTestId('theme-mode-fixed')).toHaveAttribute('aria-checked', 'true');
-      await expect(dialog.getByTestId('theme-mode-auto')).toHaveAttribute('aria-checked', 'false');
+      await expect(dialog.getByTestId('theme-mode-fixed')).toHaveAttribute('aria-pressed', 'true');
+      await expect(dialog.getByTestId('theme-mode-auto')).toHaveAttribute('aria-pressed', 'false');
+      await expect(dialog.getByTestId('theme-mode-fixed')).not.toHaveAttribute('role', 'radio');
+      await expect(dialog.getByTestId('theme-mode-auto')).not.toHaveAttribute('role', 'radio');
       await expect(dialog.getByTestId('theme-active-badge')).toHaveText(
         'Fixed · Liquid Glass (Light)',
       );
@@ -670,12 +680,14 @@ test.describe('multi-theme appearance switcher (#42)', () => {
         await expect(activeCard).toHaveClass(/\bselected\b/);
         await expect(activeCard.locator('.theme-slot-badge.active')).toHaveText('Active');
 
+        const expectedStorage = `v1|fixed|${palette.slug}|liquid-glass-light|liquid-glass-dark`;
+        await expect
+          .poll(async () => (await readDomTheme(alicePage)).storage)
+          .toBe(expectedStorage);
         const state = await readDomTheme(alicePage);
         expect(state.dataTheme).toBe(palette.slug);
         expect(state.themeColor).toBe(palette.themeColor);
-        expect(state.storage).toBe(
-          `v1|fixed|${palette.slug}|liquid-glass-light|liquid-glass-dark`,
-        );
+        expect(state.storage).toBe(expectedStorage);
         expect(state.colorScheme).toBe(palette.colorScheme);
         expect(state.bodyBg).toBe(palette.bodyBg);
 
@@ -755,7 +767,9 @@ test.describe('multi-theme appearance switcher (#42)', () => {
       label: 'Liquid Glass (Light)',
     });
     await expandThemePicker(dialog);
-    await expect(dialog.getByTestId('theme-mode-auto')).toHaveAttribute('aria-checked', 'true');
+    await expect(dialog.locator('.theme-mode-toggle')).toHaveAttribute('role', 'group');
+    await expect(dialog.getByTestId('theme-mode-auto')).toHaveAttribute('aria-pressed', 'true');
+    await expect(dialog.getByTestId('theme-mode-fixed')).toHaveAttribute('aria-pressed', 'false');
 
     // Pair Atom One Light (light slot) + Pure OLED Black (dark slot).
     await dialog.getByTestId('theme-select-atom-one-light').click();
@@ -774,10 +788,14 @@ test.describe('multi-theme appearance switcher (#42)', () => {
     await expect(dialog.getByTestId('theme-mode-hint')).toHaveText(
       'Light: Atom One Light · Dark: Pure OLED Black (OS: Light)',
     );
+    const expectedAutoStorage = 'v1|auto|liquid-glass-light|atom-one-light|pure-oled-black';
+    await expect
+      .poll(async () => (await readDomTheme(page)).storage)
+      .toBe(expectedAutoStorage);
     let state = await readDomTheme(page);
     expect(state.dataTheme).toBe('atom-one-light');
     expect(state.themeColor).toBe('#fafafa');
-    expect(state.storage).toBe('v1|auto|liquid-glass-light|atom-one-light|pure-oled-black');
+    expect(state.storage).toBe(expectedAutoStorage);
 
     // Flip OS to dark -> live switches to Pure OLED Black without reload.
     await page.emulateMedia({ colorScheme: 'dark' });
@@ -856,10 +874,11 @@ test.describe('multi-theme appearance switcher (#42)', () => {
 
     const revAfterFixed = await readAnchorRevision(page);
     await dialog.getByTestId('theme-select-sakura-aqua-neko').click();
-    // Wait for the Sakura Aqua Neko Vault v4 save to commit (anchor revision increments).
+    // Wait for the Sakura Aqua Neko Vault v4 save to commit (anchor revision increments) and
+    // mirror into `localStorage` strictly after durable persistence.
     await expect.poll(() => readAnchorRevision(page)).toBeGreaterThan(revAfterFixed);
     const expectedStorage = 'v1|fixed|sakura-aqua-neko|liquid-glass-light|liquid-glass-dark';
-    expect((await readDomTheme(page)).storage).toBe(expectedStorage);
+    await expect.poll(async () => (await readDomTheme(page)).storage).toBe(expectedStorage);
     await guard.assertClean();
 
     // 1. Reload directly -> locked screen immediately paints saved theme via init.js + localStorage.
@@ -951,14 +970,15 @@ test.describe('multi-theme appearance switcher (#42)', () => {
     const revAfterFixed = await readAnchorRevision(page);
     await dialog.getByTestId('theme-select-pure-oled-black').click();
     await expect.poll(() => readAnchorRevision(page)).toBeGreaterThan(revAfterFixed);
+    const expectedResetStorage =
+      'v1|fixed|pure-oled-black|liquid-glass-light|liquid-glass-dark';
+    await expect.poll(async () => (await readDomTheme(page)).storage).toBe(expectedResetStorage);
     await dialog.getByRole('button', { name: 'Close', exact: true }).click();
     await expect(dialog).not.toHaveAttribute('open', '');
 
     await lockVault(page);
     expect((await readDomTheme(page)).dataTheme).toBe('pure-oled-black');
-    expect((await readDomTheme(page)).storage).toBe(
-      'v1|fixed|pure-oled-black|liquid-glass-light|liquid-glass-dark',
-    );
+    expect((await readDomTheme(page)).storage).toBe(expectedResetStorage);
 
     const modal = page.locator('dialog.modal');
     // 1st click arms ConfirmGuard without clearing theme mirror yet.

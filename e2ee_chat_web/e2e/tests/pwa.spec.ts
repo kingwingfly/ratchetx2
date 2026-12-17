@@ -25,6 +25,7 @@ test.describe('Chrome PWA installability, core app-shell cache, badging, and lau
     browserName,
     page,
   }) => {
+    await page.emulateMedia({ colorScheme: 'light' });
     await page.goto('/');
 
     // Wait for `media-worker.js` to register and control the page.
