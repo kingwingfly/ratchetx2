@@ -134,10 +134,7 @@ impl ResolvedTheme {
     pub const fn is_dark(self) -> bool {
         matches!(
             self,
-            Self::LiquidGlassDark
-                | Self::AtomOneDark
-                | Self::TerminalForest
-                | Self::PureOledBlack
+            Self::LiquidGlassDark | Self::AtomOneDark | Self::TerminalForest | Self::PureOledBlack
         )
     }
 

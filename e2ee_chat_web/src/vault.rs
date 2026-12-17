@@ -1165,9 +1165,10 @@ impl AppState {
     /// Read the persisted appearance theme preference, defaulting to `System Auto`
     /// (`Liquid Glass Light` / `Liquid Glass Dark`) for legacy vaults without tag 32.
     pub fn theme_preference(&self) -> crate::theme::ThemePreference {
-        self.theme
-            .as_ref()
-            .map_or_else(crate::theme::ThemePreference::default, ThemeState::to_preference)
+        self.theme.as_ref().map_or_else(
+            crate::theme::ThemePreference::default,
+            ThemeState::to_preference,
+        )
     }
 
     /// Store `pref` into tag 32 (`theme`).
@@ -4535,7 +4536,10 @@ mod tests {
         };
         let decoded_legacy = AppState::decode(legacy_state.encode_to_vec().as_slice()).unwrap();
         assert_eq!(decoded_legacy.theme, None);
-        assert_eq!(decoded_legacy.theme_preference(), ThemePreference::default());
+        assert_eq!(
+            decoded_legacy.theme_preference(),
+            ThemePreference::default()
+        );
         assert_eq!(
             decoded_legacy.theme_preference().resolve(false),
             ResolvedTheme::LiquidGlassLight
@@ -4561,8 +4565,7 @@ mod tests {
                             ..AppState::default()
                         };
                         state.set_theme_preference(pref);
-                        let decoded =
-                            AppState::decode(state.encode_to_vec().as_slice()).unwrap();
+                        let decoded = AppState::decode(state.encode_to_vec().as_slice()).unwrap();
                         assert_eq!(decoded.theme_preference(), pref);
                     }
                 }
