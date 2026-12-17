@@ -36,11 +36,13 @@ async function createMediaPeer(
   await ctx.addInitScript(() => {
     const violations: string[] = [];
     (window as unknown as { __e2eCspViolations?: string[] }).__e2eCspViolations = violations;
-    window.addEventListener('securitypolicyviolation', (event) => {
-      violations.push(
-        `${event.effectiveDirective || event.violatedDirective}: ${event.blockedURI || '(inline)'}`,
-      );
-    });
+    const record = (event: SecurityPolicyViolationEvent) => {
+      const entry = `${event.effectiveDirective || event.violatedDirective}: ${event.blockedURI || '(inline)'}`;
+      if (violations[violations.length - 1] !== entry) {
+        violations.push(entry);
+      }
+    };
+    document.addEventListener('securitypolicyviolation', record, true);
   });
   const page = await ctx.newPage();
   page.on('pageerror', (err) => pageErrors.push(`${label}: ${err.message}`));
@@ -76,16 +78,137 @@ function parseTimerSecs(raw: string): number {
   return -1;
 }
 
-async function readRemoteVideoProgress(page: Page): Promise<{
+/**
+ * Stub `navigator.mediaDevices.getDisplayMedia` on headless Linux so screen-share E2EE tests
+ * run deterministically without X11/Wayland capture while still exercising the 100% real WebRTC
+ * dual-transceiver (`STREAM_SCREEN = 3` AES-256-GCM) and Web Audio screen-audio mixer pipelines.
+ */
+async function installSyntheticDisplayMedia(ctx: BrowserContext): Promise<void> {
+  await ctx.addInitScript(() => {
+    const syntheticGetDisplayMedia = async (
+      constraints?: DisplayMediaStreamOptions,
+    ): Promise<MediaStream> => {
+      const canvas = document.createElement('canvas');
+      canvas.width = 640;
+      canvas.height = 360;
+      const ctx2d = canvas.getContext('2d');
+      let frame = 0;
+      const draw = () => {
+        if (!ctx2d) return;
+        frame += 1;
+        ctx2d.fillStyle = `hsl(${(frame * 12) % 360}, 65%, 24%)`;
+        ctx2d.fillRect(0, 0, canvas.width, canvas.height);
+        ctx2d.fillStyle = '#9ae6b5';
+        ctx2d.fillRect((frame * 14) % (canvas.width - 80), 48, 80, 80);
+        ctx2d.fillStyle = '#ffffff';
+        ctx2d.font = 'bold 28px monospace';
+        ctx2d.fillText(`SCREEN #${frame}`, 28, 220);
+      };
+      draw();
+      const timer = window.setInterval(draw, 66);
+      const stream = canvas.captureStream(15);
+      const videoTrack = stream.getVideoTracks()[0] ?? null;
+
+      let audioCtx: AudioContext | null = null;
+      let osc: OscillatorNode | null = null;
+      let audioTrack: MediaStreamTrack | null = null;
+      if (constraints && constraints.audio) {
+        try {
+          const AudioCtx =
+            window.AudioContext ||
+            (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+          if (AudioCtx) {
+            audioCtx = new AudioCtx();
+            if (audioCtx.state === 'suspended') {
+              void audioCtx.resume().catch(() => {});
+            }
+            osc = audioCtx.createOscillator();
+            osc.frequency.value = 440;
+            const gain = audioCtx.createGain();
+            gain.gain.value = 0.05;
+            const dest = audioCtx.createMediaStreamDestination();
+            osc.connect(gain);
+            gain.connect(dest);
+            osc.start();
+            audioTrack = dest.stream.getAudioTracks()[0] ?? null;
+            if (audioTrack) {
+              stream.addTrack(audioTrack);
+            }
+          }
+        } catch {
+          // Fall back cleanly to video-only display capture if AudioContext creation fails.
+        }
+      }
+
+      const cleanup = () => {
+        window.clearInterval(timer);
+        if (osc) {
+          try {
+            osc.stop();
+            osc.disconnect();
+          } catch {
+            // Ignore cleanup errors on closed audio nodes.
+          }
+          osc = null;
+        }
+        if (audioTrack) {
+          try {
+            audioTrack.stop();
+          } catch {
+            // Ignore.
+          }
+          audioTrack = null;
+        }
+        if (audioCtx) {
+          void audioCtx.close().catch(() => {});
+          audioCtx = null;
+        }
+      };
+
+      if (videoTrack) {
+        const origStop = videoTrack.stop.bind(videoTrack);
+        videoTrack.stop = () => {
+          cleanup();
+          origStop();
+        };
+        videoTrack.addEventListener('ended', cleanup, { once: true });
+      }
+
+      return stream;
+    };
+
+    if (navigator.mediaDevices) {
+      Object.defineProperty(navigator.mediaDevices, 'getDisplayMedia', {
+        configurable: true,
+        writable: true,
+        value: syntheticGetDisplayMedia,
+      });
+    }
+  });
+}
+
+async function readVideoProgress(
+  page: Page,
+  elementId = 'call-remote-video',
+): Promise<{
   ready: boolean;
+  videoWidth: number;
+  videoHeight: number;
   totalVideoFrames: number;
   hasPlaybackQuality: boolean;
   currentTime: number;
 }> {
-  return page.evaluate(() => {
-    const v = document.getElementById('call-remote-video') as HTMLVideoElement | null;
+  return page.evaluate((id) => {
+    const v = document.getElementById(id) as HTMLVideoElement | null;
     if (!v) {
-      return { ready: false, totalVideoFrames: 0, hasPlaybackQuality: false, currentTime: 0 };
+      return {
+        ready: false,
+        videoWidth: 0,
+        videoHeight: 0,
+        totalVideoFrames: 0,
+        hasPlaybackQuality: false,
+        currentTime: 0,
+      };
     }
     const ready = v.videoWidth > 0 && v.videoHeight > 0 && v.readyState >= 2;
     const quality =
@@ -94,11 +217,54 @@ async function readRemoteVideoProgress(page: Page): Promise<{
       quality && Number.isFinite(quality.totalVideoFrames) ? quality.totalVideoFrames : 0;
     return {
       ready,
+      videoWidth: v.videoWidth,
+      videoHeight: v.videoHeight,
       totalVideoFrames,
       hasPlaybackQuality: quality !== null,
       currentTime: Number.isFinite(v.currentTime) ? v.currentTime : 0,
     };
-  });
+  }, elementId);
+}
+
+async function readRemoteVideoProgress(page: Page) {
+  return readVideoProgress(page, 'call-remote-video');
+}
+
+async function wakeCallChrome(page: Page): Promise<void> {
+  const overlay = page.getByTestId('call-overlay');
+  const box = await overlay.boundingBox();
+  if (box) {
+    // Move mouse across the overlay to wake auto-hidden chrome (#5) like a real user reaching for controls.
+    await page.mouse.move(box.x + box.width * 0.5, box.y + box.height * 0.5);
+    await page.mouse.move(box.x + box.width * 0.5 + 8, box.y + box.height * 0.5 + 8);
+  }
+  await expect(overlay).not.toHaveClass(/\bchrome-hidden\b/);
+}
+
+async function expectVideoFramesAdvancing(
+  page: Page,
+  elementId: string,
+  label: string,
+): Promise<void> {
+  await expect
+    .poll(async () => (await readVideoProgress(page, elementId)).ready, {
+      message: `${label} (#${elementId}) ready with decoded video dimensions`,
+    })
+    .toBe(true);
+  const baseline = await readVideoProgress(page, elementId);
+  await expect
+    .poll(
+      async () => {
+        const cur = await readVideoProgress(page, elementId);
+        if (!cur.ready) return false;
+        if (cur.hasPlaybackQuality && baseline.hasPlaybackQuality) {
+          return cur.totalVideoFrames > baseline.totalVideoFrames;
+        }
+        return cur.currentTime > baseline.currentTime;
+      },
+      { message: `${label} (#${elementId}) decoded video frames advancing` },
+    )
+    .toBe(true);
 }
 
 /**
@@ -195,12 +361,13 @@ function buildAudioOnlyOpusWebm(): Buffer {
 }
 
 test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-media)', () => {
-  test('1:1 Pure-PQC E2EE video call over open modal, AES-256-GCM video frames, mute sync, ML-KEM-1024 rekey, minimize & chat, and call log', async ({
+  test('1:1 Pure-PQC E2EE video call over open modal, AES-256-GCM dual screen+camera, draggable PiP, shortcuts/PTT, in-call chat badge, ML-KEM-1024 rekey, and call-log callback', async ({
     browser,
   }) => {
     const pageErrors: string[] = [];
     const cspErrors: string[] = [];
     const alice = await createMediaPeer(browser, 'alice', pageErrors, cspErrors);
+    await installSyntheticDisplayMedia(alice.ctx);
     const bob = await createMediaPeer(browser, 'bob', pageErrors, cspErrors);
 
     try {
@@ -402,12 +569,240 @@ test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-
 
       await maybeCaptureScreenshot(alice.page, '02-active-video-call-stats.png');
 
-      // Minimize call -> live minimized strip + mini video PiP appear; send a text message while live.
-      await alice.page.getByTestId('call-minimize-btn').click();
+      // Close stats drawer via Escape on Alice (tests Escape shortcut) and badge toggle on Bob.
+      await alice.page.keyboard.press('Escape');
+      await expect(alice.page.getByTestId('call-stats-panel')).toHaveCount(0);
+      await bob.page.getByTestId('call-sas-badge').click();
+      await expect(bob.page.getByTestId('call-stats-panel')).toHaveCount(0);
+
+      // Simultaneous Screen Share + Camera (#1 & #6):
+      // Alice starts screen sharing while her camera stays ON, exercising dual E2EE video
+      // transceivers (`STREAM_VIDEO = 2` + `STREAM_SCREEN = 3`) and the screen-audio mixer.
+      const aliceShareBtn = alice.page.getByTestId('call-screen-share-btn');
+      const aliceCamBtn = alice.page.getByTestId('call-camera-btn');
+      const aliceLocalPip = alice.page.getByTestId('call-local-pip');
+      const aliceLocalScreenPip = alice.page.getByTestId('call-local-screen-pip');
+      const bobRemoteVideo = bob.page.getByTestId('call-remote-video');
+      const bobSecondaryPip = bob.page.getByTestId('call-remote-secondary-pip');
+
+      await expect(aliceCamBtn).toHaveAttribute('aria-pressed', 'true');
+      await aliceShareBtn.click();
+      await expect(aliceShareBtn).toHaveAttribute('aria-pressed', 'true');
+      await expect(aliceCamBtn).toHaveAttribute('aria-pressed', 'true');
+
+      // Alice sees BOTH her local camera PiP (bottom-right) AND her local screen PiP (bottom-left)
+      // at disjoint stage positions, plus the screen+audio pill.
+      await expect(alice.page.getByTestId('call-local-share-pill')).toContainText(
+        'Sharing screen + audio',
+      );
+      await expect(aliceLocalPip).toBeVisible();
+      await expect(aliceLocalScreenPip).toBeVisible();
+      await expect(aliceLocalScreenPip).toContainText('Your screen');
+      await expect(alice.page.getByTestId('call-local-screen-video')).not.toHaveClass(/\bmirrored\b/);
+      await expect
+        .poll(async () => (await readVideoProgress(alice.page, 'call-local-screen-video')).ready)
+        .toBe(true);
+      const aliceCamBox = await aliceLocalPip.boundingBox();
+      const aliceScreenBox = await aliceLocalScreenPip.boundingBox();
+      expect(aliceCamBox && aliceScreenBox, 'both Alice local PiPs have bounding boxes').toBeTruthy();
+      expect(
+        aliceScreenBox!.x + aliceScreenBox!.width,
+        'local screen PiP sits to the left of local camera PiP (non-overlapping)',
+      ).toBeLessThanOrEqual(aliceCamBox!.x + 4);
+
+      // Bob receives BOTH Alice's shared screen on main stage (auto `fit-contain`) AND Alice's
+      // camera simultaneously on `call-remote-secondary-pip` (top-right, disjoint from Bob's
+      // bottom-right self-view PiP), with both video feeds advancing.
+      await expect(bob.page.getByTestId('call-remote-share-pill')).toBeVisible();
+      await expect(bobRemoteVideo).toBeVisible();
+      await expect(bobRemoteVideo).toHaveClass(/\bfit-contain\b/);
+      await expect(bobRemoteVideo).not.toHaveClass(/\bmirrored\b/);
+      await expect(bobSecondaryPip).toBeVisible();
+      await expect(bobSecondaryPip).toContainText('Alice');
+      const bobLocalPipBox = await bob.page.getByTestId('call-local-pip').boundingBox();
+      const bobSecBox = await bobSecondaryPip.boundingBox();
+      expect(bobLocalPipBox && bobSecBox, 'both Bob stage PiPs have bounding boxes').toBeTruthy();
+      expect(
+        bobSecBox!.y + bobSecBox!.height,
+        'remote secondary PiP sits above local camera PiP (non-overlapping)',
+      ).toBeLessThanOrEqual(bobLocalPipBox!.y + 4);
+      await expectVideoFramesAdvancing(bob.page, 'call-remote-video', 'bob remote shared screen');
+      await expectVideoFramesAdvancing(
+        bob.page,
+        'call-remote-secondary-video',
+        'bob remote camera secondary PiP',
+      );
+
+      // Tap-to-swap on Bob: clicking secondary PiP swaps Alice's camera onto main stage and moves
+      // shared screen to secondary PiP; clicking Reset view restores the default stage.
+      await bobSecondaryPip.click();
+      const bobResetFocusBtn = bob.page.getByTestId('call-reset-focus-btn');
+      await expect(bobResetFocusBtn).toBeVisible();
+      await expect(bobSecondaryPip).toContainText('Shared screen');
+      await expect(bob.page.getByTestId('call-remote-secondary-video')).toHaveClass(/\bscreen-share\b/);
+      await expect(bobRemoteVideo).toHaveClass(/\bfit-cover\b/);
+      await expect
+        .poll(async () => (await readVideoProgress(bob.page, 'call-remote-video')).ready)
+        .toBe(true);
+      await expect
+        .poll(async () => (await readVideoProgress(bob.page, 'call-remote-secondary-video')).ready)
+        .toBe(true);
+
+      await bobResetFocusBtn.click();
+      await expect(bobResetFocusBtn).toHaveCount(0);
+      await expect(bobSecondaryPip).toContainText('Alice');
+      await expect(bobRemoteVideo).toHaveClass(/\bfit-contain\b/);
+
+      // Stop screen share on Alice: camera stays ON and Bob returns smoothly to Alice's camera.
+      await wakeCallChrome(alice.page);
+      await aliceShareBtn.click();
+      await expect(aliceShareBtn).toHaveAttribute('aria-pressed', 'false');
+      await expect(alice.page.getByTestId('call-local-share-pill')).toHaveCount(0);
+      await expect(aliceLocalScreenPip).toBeHidden();
+      await expect(aliceCamBtn).toHaveAttribute('aria-pressed', 'true');
+      await expect(aliceLocalPip).toBeVisible();
+
+      await expect(bob.page.getByTestId('call-remote-share-pill')).toHaveCount(0);
+      await expect(bobSecondaryPip).toBeHidden();
+      await expect(bobRemoteVideo).toBeVisible();
+      await expect(bobRemoteVideo).toHaveClass(/\bfit-cover\b/);
+      await expectVideoFramesAdvancing(
+        bob.page,
+        'call-remote-video',
+        'bob remote camera after stopping screen share',
+      );
+
+      // Strict-CSP Draggable, Resizable & Hideable Floating PiP (#2) on Alice:
+      await expect(aliceLocalPip).toHaveAttribute('data-pip-x', '50');
+      await expect(aliceLocalPip).toHaveAttribute('data-pip-y', '50');
+      await expect(aliceLocalPip).toHaveAttribute('data-pip-size', 'md');
+      await expect(aliceLocalPip).not.toHaveAttribute('style');
+
+      const pipBox = await aliceLocalPip.boundingBox();
+      expect(pipBox, 'alice local PiP has bounding box').not.toBeNull();
+      const startX = pipBox!.x + pipBox!.width / 2;
+      const startY = pipBox!.y + pipBox!.height / 2;
+      await alice.page.mouse.move(startX, startY);
+      await alice.page.mouse.down();
+      await alice.page.mouse.move(startX - 280, startY - 180, { steps: 10 });
+      await alice.page.mouse.up();
+
+      const draggedX = Number.parseInt(
+        (await aliceLocalPip.getAttribute('data-pip-x')) ?? '50',
+        10,
+      );
+      const draggedY = Number.parseInt(
+        (await aliceLocalPip.getAttribute('data-pip-y')) ?? '50',
+        10,
+      );
+      expect(draggedX, 'data-pip-x changed after dragging PiP left').toBeLessThan(50);
+      expect(draggedY, 'data-pip-y changed after dragging PiP up').toBeLessThan(50);
+      const draggedBox = await aliceLocalPip.boundingBox();
+      expect(draggedBox, 'dragged PiP still has bounding box').not.toBeNull();
+      expect(draggedBox!.x, 'rendered PiP visually moved left').toBeLessThan(pipBox!.x - 80);
+      expect(draggedBox!.y, 'rendered PiP visually moved up').toBeLessThan(pipBox!.y - 60);
+      await expect(aliceLocalPip).not.toHaveAttribute('style');
+      await expect(alice.page.getByTestId('call-reset-focus-btn')).toHaveCount(0);
+
+      // Size cycle: md -> lg -> sm -> md (verify both attribute and actual rendered width).
+      const mdWidth = draggedBox!.width;
+      const alicePipSizeBtn = aliceLocalPip.getByTestId('call-pip-size-btn');
+      await alicePipSizeBtn.click();
+      await expect(aliceLocalPip).toHaveAttribute('data-pip-size', 'lg');
+      const lgWidth = (await aliceLocalPip.boundingBox())!.width;
+      expect(lgWidth, 'lg PiP is visually wider than md').toBeGreaterThan(mdWidth + 30);
+      await alicePipSizeBtn.click();
+      await expect(aliceLocalPip).toHaveAttribute('data-pip-size', 'sm');
+      const smWidth = (await aliceLocalPip.boundingBox())!.width;
+      expect(smWidth, 'sm PiP is visually narrower than md').toBeLessThan(mdWidth - 30);
+      await alicePipSizeBtn.click();
+      await expect(aliceLocalPip).toHaveAttribute('data-pip-size', 'md');
+
+      // Hide & restore self-view preview.
+      await aliceLocalPip.getByTestId('call-pip-hide-btn').click();
+      await expect(aliceLocalPip).toBeHidden();
+      const alicePipShowBtn = alice.page.getByTestId('call-pip-show-btn');
+      await expect(alicePipShowBtn).toBeVisible();
+      await alicePipShowBtn.click();
+      await expect(aliceLocalPip).toBeVisible();
+      await expect(alicePipShowBtn).toHaveCount(0);
+
+      // Fit toggle (#4) on Alice's main video stage:
+      await wakeCallChrome(alice.page);
+      const aliceRemoteVideo = alice.page.getByTestId('call-remote-video');
+      const aliceFitBtn = alice.page.getByTestId('call-fit-btn');
+      await expect(aliceRemoteVideo).toHaveClass(/\bfit-cover\b/);
+      await expect(aliceFitBtn).toHaveAttribute('aria-pressed', 'false');
+      await aliceFitBtn.click();
+      await expect(aliceRemoteVideo).toHaveClass(/\bfit-contain\b/);
+      await expect(aliceFitBtn).toHaveAttribute('aria-pressed', 'true');
+      await aliceFitBtn.click();
+      await expect(aliceRemoteVideo).toHaveClass(/\bfit-cover\b/);
+      await expect(aliceFitBtn).toHaveAttribute('aria-pressed', 'false');
+
+      // Keyboard Shortcuts & Push-to-Talk (#7 + H1 regression):
+      // First click the Mute button directly (even if button retains/took focus), then immediately
+      // hold `Space` to prove PTT works cleanly without sticky unmute, release `Space` (re-muted),
+      // and press `m` to unmute. Then verify `m` mute -> hold `Space` -> release `Space` -> `m` unmute.
+      await aliceMuteBtn.click();
+      await expect(aliceMuteBtn).toHaveAttribute('aria-pressed', 'true');
+      await expect(bob.page.getByTestId('call-remote-muted')).toBeVisible();
+
+      await alice.page.keyboard.down(' ');
+      await expect(alice.page.getByTestId('call-ptt-badge')).toBeVisible();
+      await expect(aliceMuteBtn).toHaveAttribute('aria-pressed', 'false');
+      await expect(bob.page.getByTestId('call-remote-muted')).toHaveCount(0);
+
+      await alice.page.keyboard.up(' ');
+      await expect(alice.page.getByTestId('call-ptt-badge')).toHaveCount(0);
+      await expect(aliceMuteBtn).toHaveAttribute('aria-pressed', 'true');
+      await expect(bob.page.getByTestId('call-remote-muted')).toBeVisible();
+
+      // Unmute via `m`, then re-mute via `m` and verify PTT again from keyboard-only state.
+      await alice.page.keyboard.press('m');
+      await expect(aliceMuteBtn).toHaveAttribute('aria-pressed', 'false');
+      await expect(bob.page.getByTestId('call-remote-muted')).toHaveCount(0);
+
+      await alice.page.keyboard.press('m');
+      await expect(aliceMuteBtn).toHaveAttribute('aria-pressed', 'true');
+      await alice.page.keyboard.down(' ');
+      await expect(alice.page.getByTestId('call-ptt-badge')).toBeVisible();
+      await expect(aliceMuteBtn).toHaveAttribute('aria-pressed', 'false');
+      await alice.page.keyboard.up(' ');
+      await expect(alice.page.getByTestId('call-ptt-badge')).toHaveCount(0);
+      await expect(aliceMuteBtn).toHaveAttribute('aria-pressed', 'true');
+
+      await alice.page.keyboard.press('m');
+      await expect(aliceMuteBtn).toHaveAttribute('aria-pressed', 'false');
+      await expect(bob.page.getByTestId('call-remote-muted')).toHaveCount(0);
+
+      // In-Call Chat Badge (#8) + Minimize into Chat:
+      // Bob clicks in-call Chat button to minimize into chat and sends Alice a text message while
+      // Alice is still inside the expanded full-viewport call overlay.
+      await wakeCallChrome(bob.page);
+      await bob.page.getByTestId('call-chat-btn').click();
+      await expect(bob.page.getByTestId('call-overlay')).toHaveCount(0);
+      await expect(bob.page.getByTestId('call-minimized-bar')).toBeVisible();
+
+      const inCallFromBob = 'Unread message sent while Alice is in expanded call!';
+      await sendTextMessage(bob.page, inCallFromBob);
+
+      // Alice's in-call Chat button shows the unread badge; clicking it minimizes into chat.
+      await wakeCallChrome(alice.page);
+      const aliceChatBtn = alice.page.getByTestId('call-chat-btn');
+      await expect(aliceChatBtn).toBeVisible();
+      await expect(alice.page.getByTestId('call-chat-unread')).toBeVisible();
+      await expect(alice.page.getByTestId('call-chat-unread')).toHaveText('1');
+      await aliceChatBtn.click();
       await expect(alice.page.getByTestId('call-overlay')).toHaveCount(0);
       await expect(alice.page.getByTestId('call-minimized-bar')).toBeVisible();
       await expect(alice.page.getByTestId('call-mini-timer')).toHaveText(/^\d+:\d{2}$/);
       await expect(alice.page.getByTestId('call-mini-pip')).toBeVisible();
+      await expect(
+        alice.page.locator('.messages .bubble', { hasText: inCallFromBob }),
+      ).toBeVisible();
+      // Minimizing into the open chat reconciles read state and clears the unread badge.
+      await expect(alice.page.locator('.chat-item .badge')).toHaveCount(0);
 
       const midCallText = 'Chatting live while our Pure-PQC video call is minimized!';
       await sendTextMessage(alice.page, midCallText);
@@ -415,10 +810,12 @@ test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-
 
       await maybeCaptureScreenshot(alice.page, '03-minimized-call-chatting.png');
 
-      // Expand call back to full overlay and verify remote video remains active.
+      // Expand call back to full overlay on both peers and verify remote video remains active.
       await alice.page.getByTestId('call-expand-btn').click();
+      await bob.page.getByTestId('call-expand-btn').click();
       await expect(alice.page.getByTestId('call-minimized-bar')).toHaveCount(0);
       await expect(alice.page.getByTestId('call-overlay')).toBeVisible();
+      await expect(bob.page.getByTestId('call-overlay')).toBeVisible();
       await expect
         .poll(() =>
           alice.page.evaluate(() => {
@@ -458,16 +855,26 @@ test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-
       }
 
       // Hang up -> overlays close cleanly on both peers and compact call-log notes appear.
+      await wakeCallChrome(alice.page);
       await alice.page.getByTestId('call-hangup-btn').click();
       await expect(alice.page.getByTestId('call-overlay')).toHaveCount(0);
       await expect(bob.page.getByTestId('call-overlay')).toHaveCount(0);
 
-      await expect(alice.page.getByTestId('call-log-note').last()).toContainText(
-        /Video call · \d+:\d{2}/,
-      );
-      await expect(bob.page.getByTestId('call-log-note').last()).toContainText(
-        /Video call · \d+:\d{2}/,
-      );
+      const aliceLastCallLog = alice.page.getByTestId('call-log-note').last();
+      const bobLastCallLog = bob.page.getByTestId('call-log-note').last();
+      await expect(aliceLastCallLog).toContainText(/Video call · \d+:\d{2}/);
+      await expect(bobLastCallLog).toContainText(/Video call · \d+:\d{2}/);
+
+      // Call-Log Redial (#10): one-tap Call back button is present and enabled on both peers.
+      const aliceCallbackBtn = aliceLastCallLog.getByTestId('call-log-callback-btn');
+      const bobCallbackBtn = bobLastCallLog.getByTestId('call-log-callback-btn');
+      await expect(aliceCallbackBtn).toBeVisible();
+      await expect(aliceCallbackBtn).toBeEnabled();
+      await expect(aliceCallbackBtn).toHaveAttribute('aria-label', 'Video call back');
+      await expect(bobCallbackBtn).toBeVisible();
+      await expect(bobCallbackBtn).toBeEnabled();
+      await expect(bobCallbackBtn).toHaveAttribute('aria-label', 'Video call back');
+
       await expect(bob.page.locator('.messages .bubble', { hasText: midCallText })).toBeVisible();
 
       // Let deferred post-hangup DC flush/close callbacks and delayed teardown timers (~1 s)
@@ -547,6 +954,12 @@ test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-
       await expect(bob.page.getByTestId('call-log-note').last()).toContainText(
         'Declined voice call',
       );
+      await expect(
+        alice.page.getByTestId('call-log-note').last().getByTestId('call-log-callback-btn'),
+      ).toBeEnabled();
+      await expect(
+        alice.page.getByTestId('call-log-note').last().getByTestId('call-log-callback-btn'),
+      ).toHaveAttribute('aria-label', 'Voice call back');
 
       // 2. Fail-closed relay-only privacy toggle when no TURN server is configured.
       let aliceSettings = await openSettings(alice.page);
@@ -588,6 +1001,55 @@ test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-
       await expect(alice.page.getByTestId('voice-bubble')).toHaveCount(0);
       await expect(bob.page.getByTestId('voice-bubble')).toHaveCount(0);
 
+      // 3b. Voice Pause/Resume & Preview Before Sending (#11) + Escape Discard Shortcut (#13):
+      await alice.page.getByTestId('voice-record-btn').click();
+      const recorderBar = alice.page.getByTestId('voice-recorder-bar');
+      const recTimer = alice.page.getByTestId('voice-rec-timer');
+      const pauseBtn = alice.page.getByTestId('voice-pause-btn');
+      await expect(recorderBar).toBeVisible();
+      await expect
+        .poll(async () => parseTimerSecs((await recTimer.textContent()) ?? ''))
+        .toBeGreaterThanOrEqual(1);
+
+      // Pause recording -> paused class + "Paused" badge + timer freezes across 1.2 s.
+      await pauseBtn.click();
+      await expect(recorderBar).toHaveClass(/\bpaused\b/);
+      await expect(recorderBar).toContainText('Paused');
+      await expect(pauseBtn).toHaveAttribute('aria-label', 'Resume voice recording');
+      const pausedTimerText = ((await recTimer.textContent()) ?? '').trim();
+      const pausedTimerSecs = parseTimerSecs(pausedTimerText);
+      await alice.page.waitForTimeout(1_200);
+      expect(((await recTimer.textContent()) ?? '').trim(), 'timer stayed frozen while paused').toBe(
+        pausedTimerText,
+      );
+
+      // Resume recording -> paused state clears and timer advances strictly past paused value.
+      await pauseBtn.click();
+      await expect(recorderBar).not.toHaveClass(/\bpaused\b/);
+      await expect(pauseBtn).toHaveAttribute('aria-label', 'Pause voice recording');
+      await expect
+        .poll(async () => parseTimerSecs((await recTimer.textContent()) ?? ''))
+        .toBeGreaterThan(pausedTimerSecs);
+
+      // Stop & enter Preview -> verify preview bar, play button, and 40-bar waveform, then Escape discards.
+      await alice.page.getByTestId('voice-preview-btn').click();
+      await expect(recorderBar).toHaveCount(0);
+      const previewBar = alice.page.getByTestId('voice-preview-bar');
+      await expect(previewBar).toBeVisible();
+      await expect(previewBar.getByTestId('voice-preview-play-btn')).toBeVisible();
+      await expect(previewBar.getByTestId('voice-preview-play-btn')).toBeEnabled();
+      await expect(previewBar.getByTestId('voice-preview-waveform')).toBeVisible();
+      await expect(
+        previewBar.locator('[data-testid="voice-preview-waveform"] rect'),
+      ).toHaveCount(40);
+      await expect(previewBar.getByTestId('voice-preview-duration')).toContainText(/\d+:\d{2}/);
+
+      await alice.page.keyboard.press('Escape');
+      await expect(previewBar).toHaveCount(0);
+      await expect(alice.page.locator('.composer textarea')).toBeVisible();
+      await expect(alice.page.getByTestId('voice-bubble')).toHaveCount(0);
+      await expect(bob.page.getByTestId('voice-bubble')).toHaveCount(0);
+
       // 4. Record ~4s and Send -> encrypted voice bubble arrives on Bob (NOT a `<video>`!).
       await alice.page.getByTestId('voice-record-btn').click();
       await expect(alice.page.getByTestId('voice-recorder-bar')).toBeVisible();
@@ -620,15 +1082,15 @@ test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-
       const speedBtn = bobVoiceBubble.getByTestId('voice-speed-btn');
       await expect(speedBtn).toHaveText('1×');
 
-      const readVoiceAudioState = () =>
-        bob.page.evaluate(() => {
-          const a = document.querySelector(
-            '[data-testid="voice-bubble"] audio',
-          ) as HTMLAudioElement | null;
-          if (!a) return null;
+      const readVoiceAudioState = (bubbleIndex = 0) =>
+        bob.page.evaluate((idx) => {
+          const bubbles = document.querySelectorAll('[data-testid="voice-bubble"]');
+          const bubble = bubbles[idx] as HTMLElement | undefined;
+          const a = bubble?.querySelector('audio') as HTMLAudioElement | null;
+          if (!a || !bubble) return null;
           const fallbackDur = Number.parseFloat(
-            document
-              .querySelector('[data-testid="voice-bubble"] [data-testid="voice-waveform"]')
+            bubble
+              .querySelector('[data-testid="voice-waveform"]')
               ?.getAttribute('aria-valuemax') ?? '0',
           );
           const duration =
@@ -641,7 +1103,7 @@ test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-
             duration,
             playbackRate: a.playbackRate,
           };
-        });
+        }, bubbleIndex);
 
       await playBtn.click();
       await expect
@@ -697,6 +1159,89 @@ test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-
 
       await maybeCaptureScreenshot(bob.page, '04-call-log-and-voice-message.png');
 
+      // Pause bubble #1 cleanly before recording bubble #2 so we control exact consecutive autoplay timing.
+      const stBeforeSecond = await readVoiceAudioState(0);
+      if (stBeforeSecond && !stBeforeSecond.paused) {
+        await playBtn.click();
+        await expect(playBtn).toHaveAttribute('aria-label', 'Play voice message');
+      }
+
+      // 5b. Record a second consecutive voice note -> Preview -> Play preview briefly -> press
+      //     Enter to send (#11 & #13), then verify Bob's consecutive auto-play (#12)!
+      await alice.page.getByTestId('voice-record-btn').click();
+      await expect(recorderBar).toBeVisible();
+      await expect
+        .poll(async () => parseTimerSecs((await recTimer.textContent()) ?? ''))
+        .toBeGreaterThanOrEqual(2);
+      await alice.page.getByTestId('voice-preview-btn').click();
+      await expect(previewBar).toBeVisible();
+
+      const previewPlayBtn = previewBar.getByTestId('voice-preview-play-btn');
+      await previewPlayBtn.click();
+      await expect(previewPlayBtn).toHaveAttribute('aria-label', 'Pause voice preview');
+      await expect
+        .poll(() =>
+          alice.page.evaluate(() => {
+            const a = document.querySelector(
+              '[data-testid="voice-preview-bar"] audio',
+            ) as HTMLAudioElement | null;
+            return Boolean(a && a.readyState >= 2 && !a.paused && !a.ended && a.currentTime > 0.05);
+          }),
+        )
+        .toBe(true);
+
+      // Blur focused play button via non-interactive duration label, then press Enter to send.
+      await previewBar.getByTestId('voice-preview-duration').click();
+      await alice.page.keyboard.press('Enter');
+      await expect(previewBar).toHaveCount(0);
+      await expect(alice.page.locator('.composer textarea')).toBeVisible();
+
+      await expect(aliceVoiceBubble).toHaveCount(2);
+      await expect(bobVoiceBubble).toHaveCount(2);
+      await expect(bob.page.locator('.messages video')).toHaveCount(0);
+
+      // Auto-Play Consecutive Voice Notes (#12) on Bob:
+      // Play bubble #1 and seek near its end (~88% across waveform) so it finishes naturally and
+      // automatically starts playing consecutive bubble #2!
+      const bobBubble1 = bobVoiceBubble.nth(0);
+      const bobBubble2 = bobVoiceBubble.nth(1);
+      const bobPlay1 = bobBubble1.getByTestId('voice-play-btn');
+      const bobPlay2 = bobBubble2.getByTestId('voice-play-btn');
+      await expect(bobPlay2).toHaveAttribute('aria-label', 'Play voice message');
+
+      await bobPlay1.click();
+      await expect(bobPlay1).toHaveAttribute('aria-label', 'Pause voice message');
+      await expect
+        .poll(async () => {
+          const st = await readVoiceAudioState(0);
+          return Boolean(st && st.readyState >= 2 && !st.paused && !st.ended);
+        })
+        .toBe(true);
+
+      const wave1Box = await bobBubble1.getByTestId('voice-waveform').boundingBox();
+      expect(wave1Box, 'first voice bubble waveform has bounding box').not.toBeNull();
+      await bob.page.mouse.click(
+        wave1Box!.x + wave1Box!.width * 0.9,
+        wave1Box!.y + wave1Box!.height / 2,
+      );
+
+      // Once bubble #1 finishes, bubble #1 resets to Play and bubble #2 auto-plays!
+      await expect(bobPlay1).toHaveAttribute('aria-label', 'Play voice message');
+      await expect(bobPlay2).toHaveAttribute('aria-label', 'Pause voice message');
+      await expect
+        .poll(
+          async () => {
+            const st = await readVoiceAudioState(1);
+            return Boolean(st && st.readyState >= 2 && !st.paused && !st.ended && st.currentTime > 0.05);
+          },
+          { message: 'second consecutive voice bubble auto-played after first ended' },
+        )
+        .toBe(true);
+
+      // Stop bubble #2 cleanly before the container-sniffing attachment check.
+      await bobPlay2.click();
+      await expect(bobPlay2).toHaveAttribute('aria-label', 'Play voice message');
+
       // 6. Audio-only WebM container sniffing independent of `voice_note` metadata:
       //    Send an ordinary `.weba` file attachment carrying a minimal valid Opus-only WebM
       //    container with generic `application/octet-stream` declared MIME so ONLY chunk-0 EBML
@@ -730,9 +1275,9 @@ test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-
         await expect(webmInline).toBeAttached();
         await webmInline.scrollIntoViewIfNeeded();
 
-        // Ordinary attachment (NOT `voice_note`): voice-bubble count stays 1, inline element is
+        // Ordinary attachment (NOT `voice_note`): voice-bubble count stays 2, inline element is
         // strictly `<audio>` inside `.clip.audio`, and zero `<video>` elements appear on either peer.
-        await expect(bob.page.getByTestId('voice-bubble')).toHaveCount(1);
+        await expect(bob.page.getByTestId('voice-bubble')).toHaveCount(2);
         const webmAudio = webmInline.locator('.clip.audio audio');
         await expect(webmAudio).toHaveCount(1);
         await expect(webmInline.locator('video')).toHaveCount(0);
