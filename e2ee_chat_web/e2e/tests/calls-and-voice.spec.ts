@@ -970,11 +970,12 @@ test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-
             await expect(video).not.toHaveClass(/\bscreen-share\b/);
           }
 
-          // Uniform controls on ALL 3 previews (camera AND screen): strictly Swap + Hide, ZERO S/M/L size presets!
+          // Uniform controls on ALL 3 previews (camera AND screen): strictly Hide (body click swaps),
+          // ZERO redundant Swap overlay buttons and ZERO S/M/L size presets!
           const controls = tile.locator('.call-pip-controls');
-          await expect(controls.locator('button')).toHaveCount(2);
-          await expect(tile.getByTestId(`call-preview-swap-btn-${cfg.slot}`)).toBeVisible();
+          await expect(controls.locator('button')).toHaveCount(1);
           await expect(tile.getByTestId(`call-preview-hide-btn-${cfg.slot}`)).toBeVisible();
+          await expect(tile.getByTestId(`call-preview-swap-btn-${cfg.slot}`)).toHaveCount(0);
           await expect(tile.getByTestId('call-pip-size-btn')).toHaveCount(0);
           await expect(controls.locator('button', { hasText: /^(S|M|L)$/ })).toHaveCount(0);
 
@@ -1111,10 +1112,14 @@ test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-
       ).toBeLessThanOrEqual(14);
       await expectZeroInlineStyles(alicePreview2, 'alice preview-2 after ne resize');
 
-      // (C) Swap-Away & Swap-Back Position/Size Invariance via Swap button on screen preview (`preview-2`):
+      // (C) Swap-Away & Swap-Back Position/Size Invariance via direct body click on screen preview (`preview-2`):
       await expect(aliceRemoteVideo).toHaveAttribute('data-video-source', 'remote-screen');
       await expect(alicePreview2).toHaveAttribute('data-video-source', 'local-screen');
-      await alicePreview2.getByTestId('call-preview-swap-btn-2').click();
+      const scr2ClickPos = await mustBoundingBox(alicePreview2, 'alice preview-2 body click');
+      await alice.page.mouse.click(
+        scr2ClickPos.x + scr2ClickPos.width / 2,
+        scr2ClickPos.y + scr2ClickPos.height / 2,
+      );
       await expect(aliceRemoteVideo).toHaveAttribute('data-video-source', 'local-screen');
       await expect(aliceRemoteVideo).toHaveClass(/\bfit-contain\b/);
       await expect(aliceRemoteVideo).not.toHaveClass(/\bmirrored\b/);
@@ -1141,8 +1146,11 @@ test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-
         'alice preview-2 after swapping remote-screen in',
       );
 
-      // Swap BACK via Swap button -> original sources return, position & size STILL identical!
-      await alicePreview2.getByTestId('call-preview-swap-btn-2').click();
+      // Click preview-2 body again to swap BACK -> original sources return, position & size STILL identical!
+      await alice.page.mouse.click(
+        scr2ClickPos.x + scr2ClickPos.width / 2,
+        scr2ClickPos.y + scr2ClickPos.height / 2,
+      );
       await expect(aliceRemoteVideo).toHaveAttribute('data-video-source', 'remote-screen');
       await expect(alicePreview2).toHaveAttribute('data-video-source', 'local-screen');
       const scr2AfterSwapBack = await readPreviewSnapshot(
@@ -1238,9 +1246,14 @@ test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-
         'alice preview-2 after restore',
       );
 
-      // Also customize main stage focus (`preview-1` remote-camera -> main) so Reset layout exercises
-      // resetting custom focus, hidden previews, custom positions, AND custom widths in one click!
-      await alicePreview1.getByTestId('call-preview-swap-btn-1').click();
+      // Also customize main stage focus (`preview-1` remote-camera -> main via direct body click)
+      // so Reset layout exercises resetting custom focus, hidden previews, custom positions, AND
+      // custom widths in one click!
+      const cam1ClickPos = await mustBoundingBox(alicePreview1, 'alice preview-1 body click');
+      await alice.page.mouse.click(
+        cam1ClickPos.x + cam1ClickPos.width / 2,
+        cam1ClickPos.y + cam1ClickPos.height / 2,
+      );
       await expect(aliceRemoteVideo).toHaveAttribute('data-video-source', 'remote-camera');
       await expect(alicePreview1).toHaveAttribute('data-video-source', 'remote-screen');
       await expect(aliceResetLayoutBtn).toBeVisible();

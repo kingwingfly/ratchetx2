@@ -2723,7 +2723,7 @@ fn call_shortcuts_auto_hide_fit_and_unread_badge_helpers() {
     ));
     // Space on focused `<button>` triggers PTT ONLY when focused on `call-mute-btn` while muted
     // (or PTT active), preventing sticky unmute on keyup; when unmuted or focused on any other
-    // call button (`call-hangup-btn`, `call-preview-hide-btn-0`, `call-preview-swap-btn-0`, etc.),
+    // call button (`call-hangup-btn`, `call-preview-hide-btn-0`, `call-reset-layout-btn`, etc.),
     // normal accessible button activation is preserved.
     assert!(is_call_mute_button_testid(Some("call-mute-btn")));
     assert!(!should_ignore_call_shortcut(
@@ -2751,7 +2751,7 @@ fn call_shortcuts_auto_hide_fit_and_unread_badge_helpers() {
     for unrelated_btn in [
         Some("call-hangup-btn"),
         Some("call-preview-hide-btn-0"),
-        Some("call-preview-swap-btn-0"),
+        Some("call-reset-layout-btn"),
         Some("call-camera-btn"),
         Some("call-screen-share-btn"),
         Some("call-minimize-btn"),
@@ -3071,7 +3071,20 @@ fn browser_pip_button_labels_and_preview_disable_pip_invariants() {
 
     let call_src = include_str!("call.rs");
     // Only the 3 preview `<video>` tiles carry `disablepictureinpicture=""` (so Firefox's hover
-    // toggle never obscures Swap/Hide buttons); `#call-remote-video` and `#call-mini-video` do not.
+    // toggle never obscures the Hide preview button); `#call-remote-video` and `#call-mini-video`
+    // do not. Also guard that the redundant Swap overlay button stays removed from previews.
+    assert!(
+        !call_src.contains("call-preview-swap-btn-"),
+        "PreviewWindowTile must not render redundant swap overlay button"
+    );
+    assert!(
+        !call_src.contains("call-pip-swap-btn"),
+        "PreviewWindowTile must not render redundant swap overlay button class"
+    );
+    assert!(
+        call_src.contains("call-preview-hide-btn-"),
+        "PreviewWindowTile must retain the Hide preview button"
+    );
     assert_eq!(
         call_src.matches("disablepictureinpicture=\"\"").count(),
         1,
