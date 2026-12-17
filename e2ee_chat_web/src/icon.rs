@@ -82,6 +82,20 @@ pub enum Icon {
     Pause,
     /// Horizontal sliders: audio/video device picker.
     Sliders,
+    /// Nested window inside a screen: browser Picture-in-Picture.
+    Pip,
+    /// Speech bubble: jump to in-call chat.
+    Chat,
+    /// Framed inset rectangle: fit whole video frame (`object-fit: contain`).
+    FitContain,
+    /// Outward arrows inside a frame: fill video frame (`object-fit: cover`).
+    FitCover,
+    /// Slashed eye: hide self-view preview.
+    EyeOff,
+    /// Open eye: restore hidden self-view preview.
+    Eye,
+    /// Opposing horizontal arrows: swap stage video stream.
+    Swap,
     /// How far a message got, as Telegram shows it: one tick, sent, and two, read, as wide as
     /// one; three, its attachment downloaded; a clock, waiting to be sent; and a mark, that it
     /// could not be.
@@ -297,6 +311,35 @@ impl Icon {
                 "M10 12h10",
                 "M6 10v4",
             ],
+            Self::Pip => &[
+                "M4 5h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2z",
+                "M13 11h5a1 1 0 0 1 1 1v3a1 1 0 0 1-1 1h-5a1 1 0 0 1-1-1v-3a1 1 0 0 1 1-1z",
+            ],
+            Self::Chat => &[
+                "M21 11.5a8.5 8.5 0 0 1-8.5 8.5 8.6 8.6 0 0 1-3.8-.9L3 21l1.9-5.7A8.5 8.5 0 1 1 21 11.5z",
+            ],
+            Self::FitContain => &[
+                "M4 5h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2z",
+                "M8 9h8v6H8z",
+            ],
+            Self::FitCover => &[
+                "M4 5h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2z",
+                "M10 12H6",
+                "M8 10l-2 2 2 2",
+                "M14 12h4",
+                "M16 10l2 2-2 2",
+            ],
+            Self::EyeOff => &[
+                "M17.94 17.94A10.94 10.94 0 0 1 12 20c-6.5 0-10-8-10-8a20.5 20.5 0 0 1 5.06-6.94",
+                "M9.9 4.24A10.6 10.6 0 0 1 12 4c6.5 0 10 8 10 8a20.6 20.6 0 0 1-2.88 4.44",
+                "M14.12 14.12a3 3 0 1 1-4.24-4.24",
+                "M3 3l18 18",
+            ],
+            Self::Eye => &[
+                "M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z",
+                "M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6z",
+            ],
+            Self::Swap => &["M7 8h13", "M16 4l4 4-4 4", "M17 16H4", "M8 12l-4 4 4 4"],
         }
     }
 }

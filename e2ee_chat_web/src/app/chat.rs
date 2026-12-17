@@ -111,11 +111,11 @@ pub(super) fn ChatPane(peer: AccountId) -> impl IntoView {
     let sec_busy = RwSignal::new(false);
     let call_starting = RwSignal::new(false);
     let call_caps = StoredValue::new(crate::call::bridge::check_capabilities());
-    let call_disabled = move || {
+    let call_disabled = Memo::new(move |_| {
         let has_call = ui.call.with(Option::is_some) || ui.incoming_call.with(Option::is_some);
         let current = contact();
         call_caps.with_value(|caps| call_disabled_reason(current.as_ref(), has_call, caps))
-    };
+    });
     view! {
         <section class="pane">
             <header class="pane-head">
@@ -146,10 +146,10 @@ pub(super) fn ChatPane(peer: AccountId) -> impl IntoView {
                     class="btn icon"
                     data-testid="call-audio-btn"
                     title=move || {
-                        call_disabled().unwrap_or_else(|| "Voice call".to_string())
+                        call_disabled.get().unwrap_or_else(|| "Voice call".to_string())
                     }
                     aria-label="Voice call"
-                    disabled=move || call_disabled().is_some() || call_starting.get()
+                    disabled=move || call_disabled.get().is_some() || call_starting.get()
                     on:click=move |_| {
                         act_while(call_starting, async move {
                             engine().start_call(peer, false).await
@@ -163,10 +163,10 @@ pub(super) fn ChatPane(peer: AccountId) -> impl IntoView {
                     class="btn icon"
                     data-testid="call-video-btn"
                     title=move || {
-                        call_disabled().unwrap_or_else(|| "Video call".to_string())
+                        call_disabled.get().unwrap_or_else(|| "Video call".to_string())
                     }
                     aria-label="Video call"
-                    disabled=move || call_disabled().is_some() || call_starting.get()
+                    disabled=move || call_disabled.get().is_some() || call_starting.get()
                     on:click=move |_| {
                         act_while(call_starting, async move {
                             engine().start_call(peer, true).await
@@ -307,6 +307,8 @@ pub(super) fn ChatPane(peer: AccountId) -> impl IntoView {
                 greeting_unsent=Signal::derive(greeting_unsent)
                 greeting_uncertain=Signal::derive(greeting_uncertain)
                 awaiting_acceptance=Signal::derive(awaiting_acceptance)
+                call_disabled=Signal::from(call_disabled)
+                call_starting
             />
             <Uploads peer />
             <Composer
@@ -365,6 +367,8 @@ fn Messages(
     greeting_unsent: Signal<bool>,
     greeting_uncertain: Signal<bool>,
     awaiting_acceptance: Signal<bool>,
+    call_disabled: Signal<Option<String>>,
+    call_starting: RwSignal<bool>,
 ) -> impl IntoView {
     let ui = ui();
     let list = NodeRef::<html::Div>::new();
@@ -487,6 +491,8 @@ fn Messages(
                         greeting_unsent,
                         greeting_uncertain,
                         awaiting_acceptance,
+                        call_disabled,
+                        call_starting,
                     )
                 }
             />
@@ -498,6 +504,7 @@ fn Messages(
 /// The notes name the peer by `label`, which changes once a request is accepted.
 /// Delivery ticks and held-attachment pointer upgrades update via per-row reactive signals in O(1)
 /// without rescanning `ui.messages` or remounting active `<InlineMedia>` players.
+#[allow(clippy::too_many_arguments)]
 fn message_item(
     chat_peer: AccountId,
     message: MessageRow,
@@ -505,6 +512,8 @@ fn message_item(
     greeting_unsent: Signal<bool>,
     greeting_uncertain: Signal<bool>,
     awaiting_acceptance: Signal<bool>,
+    call_disabled: Signal<Option<String>>,
+    call_starting: RwSignal<bool>,
 ) -> AnyView {
     let ui = ui();
     let index = message.index;
@@ -600,6 +609,13 @@ fn message_item(
                 CallLogOutcome::Missed | CallLogOutcome::Declined | CallLogOutcome::Failed
             );
             let summary = log.summary();
+            let is_video = log.video;
+            let callback_glyph = if is_video { Icon::Video } else { Icon::Phone };
+            let default_title = if is_video {
+                "Video call back"
+            } else {
+                "Voice call back"
+            };
             return view! {
                 <div
                     class="note call-log-note"
@@ -611,6 +627,26 @@ fn message_item(
                     <span class="call-log-summary">{summary}</span>
                     <span class="call-log-sep" aria-hidden="true">"·"</span>
                     <span class="call-log-time">{time}</span>
+                    <button
+                        type="button"
+                        class="btn quiet small call-log-callback"
+                        data-testid="call-log-callback-btn"
+                        aria-label=default_title
+                        title=move || {
+                            call_disabled
+                                .get()
+                                .unwrap_or_else(|| default_title.to_string())
+                        }
+                        disabled=move || call_disabled.get().is_some() || call_starting.get()
+                        on:click=move |_| {
+                            act_while(call_starting, async move {
+                                engine().start_call(chat_peer, is_video).await
+                            });
+                        }
+                    >
+                        {icon(callback_glyph)}
+                        <span>"Call back"</span>
+                    </button>
                 </div>
             }
             .into_any();

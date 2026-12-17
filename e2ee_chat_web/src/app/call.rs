@@ -10,6 +10,7 @@ use crate::{
     call::bridge::{CallCapabilities, MediaDeviceInfo, MediaDeviceKind},
     icon::{Icon, icon},
     state::{CallPhase, ContactView, Dialog, Phase, Ui, format_duration_secs},
+    util::{Timeout, monotonic_now_ms},
 };
 
 use super::{
@@ -243,16 +244,17 @@ pub(super) fn is_rekey_button_disabled(
 
 /// Whether the dedicated one-tap Flip Camera control should be shown in `.call-dock`.
 ///
-/// Shown whenever the local camera is active (not screen sharing) AND either the browser reports
-/// at least two video inputs or the device is touch-first (so phones/iOS Safari always get a
-/// one-tap front/rear flip button even before full multi-camera enumeration completes).
+/// Shown whenever the local camera is active (including while simultaneously screen sharing, since
+/// camera and screen share run on independent streams) AND either the browser reports at least two
+/// video inputs or the device is touch-first (so phones/iOS Safari always get a one-tap front/rear
+/// flip button even before full multi-camera enumeration completes).
 pub(super) fn should_show_flip_camera(
     video_enabled: bool,
-    screen_sharing: bool,
+    _screen_sharing: bool,
     video_input_count: usize,
     touch_device: bool,
 ) -> bool {
-    video_enabled && !screen_sharing && (video_input_count >= 2 || touch_device)
+    video_enabled && (video_input_count >= 2 || touch_device)
 }
 
 /// Accessible label and tooltip for the Flip Camera button based on the current facing mode.
@@ -264,10 +266,762 @@ pub(super) fn flip_camera_label(camera_facing: &str, local_video_mirrored: bool)
     }
 }
 
-/// Whether the local preview `<video>` should be horizontally mirrored (front camera only; never
-/// mirrored for rear `environment` camera or screen share).
-pub(super) fn should_mirror_local_video(screen_sharing: bool, local_video_mirrored: bool) -> bool {
-    !screen_sharing && local_video_mirrored
+/// Which independent video stream occupies a call stage or floating PiP slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CallVideoSlot {
+    RemoteCamera,
+    RemoteScreen,
+    LocalCamera,
+    LocalScreen,
+}
+
+/// Active media flags and optional user-selected focus used to compute [`CallVideoLayout`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) struct CallVideoInputs {
+    pub has_remote_video: bool,
+    pub remote_video_enabled: bool,
+    pub has_remote_screen: bool,
+    pub remote_screen_sharing: bool,
+    pub local_video_enabled: bool,
+    pub local_screen_sharing: bool,
+    pub focused_slot: Option<CallVideoSlot>,
+}
+
+/// Deterministic assignment of live call video streams across the main stage and floating PiP
+/// tiles. Every [`CallVideoSlot`] appears in at most one field so `Engine::attach_call_streams`
+/// always receives a disjoint element mapping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) struct CallVideoLayout {
+    /// Stream shown on `#call-remote-video` (main stage), or `None` for the avatar stage.
+    pub main: Option<CallVideoSlot>,
+    /// Stream shown on `#call-remote-secondary-video` (`.call-remote-secondary-pip`).
+    pub remote_secondary: Option<CallVideoSlot>,
+    /// Stream shown on `#call-local-video` (`.call-local-pip`).
+    pub local_pip: Option<CallVideoSlot>,
+    /// Stream shown on `#call-local-screen-video` (`.call-local-screen-pip`).
+    pub local_screen_pip: Option<CallVideoSlot>,
+    /// Non-default stream currently pinned to main stage by the user (`None` when using default
+    /// layout or after a focused stream stops).
+    pub effective_focus: Option<CallVideoSlot>,
+}
+
+impl CallVideoLayout {
+    /// Return the DOM `<video>` element ID assigned to `slot`, or `None` when not displayed.
+    pub(super) fn element_for(self, slot: CallVideoSlot) -> Option<&'static str> {
+        if self.main == Some(slot) {
+            Some("call-remote-video")
+        } else if self.remote_secondary == Some(slot) {
+            Some("call-remote-secondary-video")
+        } else if self.local_pip == Some(slot) {
+            Some("call-local-video")
+        } else if self.local_screen_pip == Some(slot) {
+            Some("call-local-screen-video")
+        } else {
+            None
+        }
+    }
+}
+
+/// Compute the deterministic main-stage and floating PiP video layout for simultaneous remote
+/// camera, remote screen, local camera, and local screen streams.
+pub(super) fn resolve_call_video_layout(inputs: CallVideoInputs) -> CallVideoLayout {
+    let rem_scr = inputs.has_remote_screen && inputs.remote_screen_sharing;
+    let rem_cam = inputs.has_remote_video && inputs.remote_video_enabled;
+    let loc_cam = inputs.local_video_enabled;
+    let loc_scr = inputs.local_screen_sharing;
+
+    let is_live = |slot: CallVideoSlot| match slot {
+        CallVideoSlot::RemoteScreen => rem_scr,
+        CallVideoSlot::RemoteCamera => rem_cam,
+        CallVideoSlot::LocalCamera => loc_cam,
+        CallVideoSlot::LocalScreen => loc_scr,
+    };
+
+    let default_main = if rem_scr {
+        Some(CallVideoSlot::RemoteScreen)
+    } else if rem_cam {
+        Some(CallVideoSlot::RemoteCamera)
+    } else if loc_scr {
+        Some(CallVideoSlot::LocalScreen)
+    } else {
+        None
+    };
+
+    let (main, effective_focus) = match inputs.focused_slot {
+        Some(slot) if is_live(slot) => {
+            let focus = (Some(slot) != default_main).then_some(slot);
+            (Some(slot), focus)
+        }
+        _ => (default_main, None),
+    };
+
+    let remote_secondary = if rem_scr && main != Some(CallVideoSlot::RemoteScreen) {
+        Some(CallVideoSlot::RemoteScreen)
+    } else if rem_cam && main != Some(CallVideoSlot::RemoteCamera) {
+        Some(CallVideoSlot::RemoteCamera)
+    } else {
+        None
+    };
+
+    let local_pip = if loc_cam && main != Some(CallVideoSlot::LocalCamera) {
+        Some(CallVideoSlot::LocalCamera)
+    } else if !loc_cam && loc_scr && main != Some(CallVideoSlot::LocalScreen) {
+        Some(CallVideoSlot::LocalScreen)
+    } else {
+        None
+    };
+
+    let local_screen_pip = if loc_cam && loc_scr && main != Some(CallVideoSlot::LocalScreen) {
+        Some(CallVideoSlot::LocalScreen)
+    } else {
+        None
+    };
+
+    CallVideoLayout {
+        main,
+        remote_secondary,
+        local_pip,
+        local_screen_pip,
+        effective_focus,
+    }
+}
+
+/// Choose which remote stream renders inside the minimized PiP (`#call-mini-video`), preferring
+/// live remote screen share over remote camera.
+pub(super) fn resolve_minimized_video_slot(
+    has_remote_video: bool,
+    remote_video_enabled: bool,
+    has_remote_screen: bool,
+    remote_screen_sharing: bool,
+) -> Option<CallVideoSlot> {
+    if has_remote_screen && remote_screen_sharing {
+        Some(CallVideoSlot::RemoteScreen)
+    } else if has_remote_video && remote_video_enabled {
+        Some(CallVideoSlot::RemoteCamera)
+    } else {
+        None
+    }
+}
+
+/// Mirroring invariant: ONLY whichever `<video>` currently displays [`CallVideoSlot::LocalCamera`]
+/// gets horizontally mirrored (and only when `local_video_mirrored` is true for front camera).
+/// Never mirror `RemoteCamera`, `RemoteScreen`, or `LocalScreen`.
+pub(super) fn should_mirror_slot(slot: Option<CallVideoSlot>, local_video_mirrored: bool) -> bool {
+    slot == Some(CallVideoSlot::LocalCamera) && local_video_mirrored
+}
+
+/// Top-bar pill text for local screen sharing (distinguishing screen+audio vs screen-only).
+pub(super) fn local_share_pill_label(
+    screen_sharing: bool,
+    screen_audio_sharing: bool,
+) -> Option<&'static str> {
+    if !screen_sharing {
+        None
+    } else if screen_audio_sharing {
+        Some("Sharing screen + audio")
+    } else {
+        Some("Sharing screen")
+    }
+}
+
+/// Whether the main stage `<video>` should use `object-fit: contain` (showing the full uncropped
+/// frame) rather than `object-fit: cover`. Defaults to `contain` for screen shares and `cover` for
+/// camera feeds while honoring any explicit user toggle override.
+pub(super) fn resolve_video_fit_contain(
+    main_slot: Option<CallVideoSlot>,
+    fit_override: Option<bool>,
+) -> bool {
+    if let Some(contain) = fit_override {
+        return contain;
+    }
+    matches!(
+        main_slot,
+        Some(CallVideoSlot::RemoteScreen | CallVideoSlot::LocalScreen)
+    )
+}
+
+/// Quantization resolution (`0..=50`, 2% steps) for strict-CSP `data-pip-x`/`data-pip-y` positioning.
+pub(super) const PIP_GRID_STEPS: u8 = 50;
+
+/// Pointer movement threshold in CSS pixels before a floating PiP press becomes a drag rather
+/// than a tap/click.
+pub(super) const PIP_DRAG_THRESHOLD_PX: f64 = 8.0;
+
+/// Quantize `value` within `[min, max]` into an integer strict-CSP CSS grid step in `0..=50`.
+pub(super) fn quantize_pip_step(value: f64, min: f64, max: f64) -> u8 {
+    if !value.is_finite() || !min.is_finite() || !max.is_finite() {
+        return PIP_GRID_STEPS;
+    }
+    let span = max - min;
+    if span <= 0.0 {
+        return PIP_GRID_STEPS / 2;
+    }
+    let ratio = ((value - min) / span).clamp(0.0, 1.0);
+    (ratio * f64::from(PIP_GRID_STEPS)).round() as u8
+}
+
+/// Discrete floating PiP size preset mapped via static CSS `[data-pip-size="sm|md|lg"]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum PipSize {
+    Sm,
+    #[default]
+    Md,
+    Lg,
+}
+
+impl PipSize {
+    pub(super) const fn as_attr(self) -> &'static str {
+        match self {
+            Self::Sm => "sm",
+            Self::Md => "md",
+            Self::Lg => "lg",
+        }
+    }
+
+    pub(super) const fn badge_text(self) -> &'static str {
+        match self {
+            Self::Sm => "S",
+            Self::Md => "M",
+            Self::Lg => "L",
+        }
+    }
+
+    /// Cycle `md -> lg -> sm -> md`.
+    pub(super) const fn next(self) -> Self {
+        match self {
+            Self::Md => Self::Lg,
+            Self::Lg => Self::Sm,
+            Self::Sm => Self::Md,
+        }
+    }
+
+    pub(super) const fn next_label(self) -> &'static str {
+        match self {
+            Self::Md => "Larger preview",
+            Self::Lg => "Smaller preview",
+            Self::Sm => "Medium preview",
+        }
+    }
+}
+
+/// Valid travel range in client coordinates for a draggable floating PiP's top-left corner.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct PipBounds {
+    pub min_x: f64,
+    pub max_x: f64,
+    pub min_y: f64,
+    pub max_y: f64,
+}
+
+/// Pure pointer gesture state machine distinguishing clean clicks (`<= 8 px`) from smooth
+/// quantized PiP drags (`> 8 px`) with zero inline styles.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum PipDragState {
+    Idle,
+    Pending {
+        pointer_id: i32,
+        start_client_x: f64,
+        start_client_y: f64,
+        start_el_left: f64,
+        start_el_top: f64,
+        bounds: PipBounds,
+    },
+    Dragging {
+        pointer_id: i32,
+        start_client_x: f64,
+        start_client_y: f64,
+        start_el_left: f64,
+        start_el_top: f64,
+        bounds: PipBounds,
+    },
+}
+
+/// Side effect returned by a [`PipDragState`] transition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PipDragAction {
+    None,
+    StartDrag { x: u8, y: u8 },
+    Move { x: u8, y: u8 },
+    EndDrag,
+    Click,
+}
+
+impl PipDragState {
+    #[cfg(test)]
+    pub(super) fn is_dragging(self) -> bool {
+        matches!(self, Self::Dragging { .. })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn on_pointerdown(
+        &mut self,
+        pointer_id: i32,
+        is_primary: bool,
+        button: i16,
+        client_x: f64,
+        client_y: f64,
+        el_left: f64,
+        el_top: f64,
+        bounds: PipBounds,
+    ) -> PipDragAction {
+        if !matches!(*self, Self::Idle) || !is_primary || button != 0 {
+            return PipDragAction::None;
+        }
+        *self = Self::Pending {
+            pointer_id,
+            start_client_x: client_x,
+            start_client_y: client_y,
+            start_el_left: el_left,
+            start_el_top: el_top,
+            bounds,
+        };
+        PipDragAction::None
+    }
+
+    pub(super) fn on_pointermove(
+        &mut self,
+        pointer_id: i32,
+        client_x: f64,
+        client_y: f64,
+    ) -> PipDragAction {
+        match *self {
+            Self::Idle => PipDragAction::None,
+            Self::Pending {
+                pointer_id: active,
+                start_client_x,
+                start_client_y,
+                start_el_left,
+                start_el_top,
+                bounds,
+            } => {
+                if active != pointer_id {
+                    return PipDragAction::None;
+                }
+                let dx = client_x - start_client_x;
+                let dy = client_y - start_client_y;
+                if dx * dx + dy * dy > PIP_DRAG_THRESHOLD_PX * PIP_DRAG_THRESHOLD_PX {
+                    *self = Self::Dragging {
+                        pointer_id: active,
+                        start_client_x,
+                        start_client_y,
+                        start_el_left,
+                        start_el_top,
+                        bounds,
+                    };
+                    let x = quantize_pip_step(start_el_left + dx, bounds.min_x, bounds.max_x);
+                    let y = quantize_pip_step(start_el_top + dy, bounds.min_y, bounds.max_y);
+                    PipDragAction::StartDrag { x, y }
+                } else {
+                    PipDragAction::None
+                }
+            }
+            Self::Dragging {
+                pointer_id: active,
+                start_client_x,
+                start_client_y,
+                start_el_left,
+                start_el_top,
+                bounds,
+            } => {
+                if active != pointer_id {
+                    return PipDragAction::None;
+                }
+                let dx = client_x - start_client_x;
+                let dy = client_y - start_client_y;
+                let x = quantize_pip_step(start_el_left + dx, bounds.min_x, bounds.max_x);
+                let y = quantize_pip_step(start_el_top + dy, bounds.min_y, bounds.max_y);
+                PipDragAction::Move { x, y }
+            }
+        }
+    }
+
+    pub(super) fn on_pointerup(
+        &mut self,
+        pointer_id: i32,
+        client_x: f64,
+        client_y: f64,
+    ) -> PipDragAction {
+        match *self {
+            Self::Idle => PipDragAction::None,
+            Self::Pending {
+                pointer_id: active,
+                start_client_x,
+                start_client_y,
+                ..
+            } => {
+                if active != pointer_id {
+                    return PipDragAction::None;
+                }
+                *self = Self::Idle;
+                let dx = client_x - start_client_x;
+                let dy = client_y - start_client_y;
+                if dx * dx + dy * dy <= PIP_DRAG_THRESHOLD_PX * PIP_DRAG_THRESHOLD_PX {
+                    PipDragAction::Click
+                } else {
+                    PipDragAction::None
+                }
+            }
+            Self::Dragging {
+                pointer_id: active, ..
+            } => {
+                if active != pointer_id {
+                    return PipDragAction::None;
+                }
+                *self = Self::Idle;
+                PipDragAction::EndDrag
+            }
+        }
+    }
+
+    pub(super) fn on_pointercancel(&mut self, pointer_id: i32) -> PipDragAction {
+        match *self {
+            Self::Idle => PipDragAction::None,
+            Self::Pending {
+                pointer_id: active, ..
+            } => {
+                if active != pointer_id {
+                    return PipDragAction::None;
+                }
+                *self = Self::Idle;
+                PipDragAction::None
+            }
+            Self::Dragging {
+                pointer_id: active, ..
+            } => {
+                if active != pointer_id {
+                    return PipDragAction::None;
+                }
+                *self = Self::Idle;
+                PipDragAction::EndDrag
+            }
+        }
+    }
+}
+
+/// Inactivity delay (ms) before active-call topbar and dock fade away during live video.
+pub(super) const CALL_CHROME_AUTO_HIDE_MS: i32 = 4_000;
+
+/// Minimum interval (ms) between timer resets on continuous pointer movement when chrome is
+/// already visible.
+const CHROME_MOVE_THROTTLE_MS: u64 = 250;
+
+/// Whether the expanded active call overlay may auto-hide its topbar and dock after inactivity.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn can_auto_hide_call_chrome(
+    phase: CallPhase,
+    has_main_video: bool,
+    stats_open: bool,
+    devices_open: bool,
+    has_call_error: bool,
+    audio_playback_blocked: bool,
+    is_dragging: bool,
+    ptt_active: bool,
+) -> bool {
+    phase == CallPhase::Connected
+        && has_main_video
+        && !stats_open
+        && !devices_open
+        && !has_call_error
+        && !audio_playback_blocked
+        && !is_dragging
+        && !ptt_active
+}
+
+/// Actions triggered by in-call keyboard shortcuts inside [`ActiveCallOverlay`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CallShortcutAction {
+    CloseDrawer,
+    ToggleMute,
+    ToggleCamera,
+    ToggleScreenShare,
+    ToggleFullscreen,
+    PushToTalkDown,
+}
+
+/// Whether an in-call keyboard shortcut must be ignored (modal dialog open, modifier keys held,
+/// or focus inside an editable / interactive form control).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn should_ignore_call_shortcut(
+    key: &str,
+    dialog_open: bool,
+    ctrl_key: bool,
+    meta_key: bool,
+    alt_key: bool,
+    target_tag: Option<&str>,
+    target_content_editable: bool,
+) -> bool {
+    if dialog_open || ctrl_key || meta_key || alt_key || target_content_editable {
+        return true;
+    }
+    let tag = target_tag.unwrap_or_default();
+    if tag.eq_ignore_ascii_case("INPUT")
+        || tag.eq_ignore_ascii_case("TEXTAREA")
+        || tag.eq_ignore_ascii_case("SELECT")
+    {
+        return true;
+    }
+    if key == " "
+        && (tag.eq_ignore_ascii_case("BUTTON")
+            || tag.eq_ignore_ascii_case("A")
+            || tag.eq_ignore_ascii_case("SUMMARY"))
+    {
+        return true;
+    }
+    false
+}
+
+/// Map a keyboard event's `key` and `repeat` flag to an in-call shortcut action.
+pub(super) fn map_call_shortcut_key(key: &str, repeat: bool) -> Option<CallShortcutAction> {
+    match key {
+        "Escape" => Some(CallShortcutAction::CloseDrawer),
+        "m" | "M" if !repeat => Some(CallShortcutAction::ToggleMute),
+        "v" | "V" if !repeat => Some(CallShortcutAction::ToggleCamera),
+        "s" | "S" if !repeat => Some(CallShortcutAction::ToggleScreenShare),
+        "f" | "F" if !repeat => Some(CallShortcutAction::ToggleFullscreen),
+        " " if !repeat => Some(CallShortcutAction::PushToTalkDown),
+        _ => None,
+    }
+}
+
+/// Unread badge count for the in-call Chat button: prioritizes the active call peer's unread
+/// messages, falling back to total unread messages across all chats when the peer has none.
+pub(super) fn in_call_chat_unread_count(peer_unread: u32, total_unread: u32) -> u32 {
+    if peer_unread > 0 {
+        peer_unread
+    } else {
+        total_unread
+    }
+}
+
+fn viewport_size() -> (f64, f64) {
+    let win = window();
+    let w = win
+        .inner_width()
+        .ok()
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(1280.0);
+    let h = win
+        .inner_height()
+        .ok()
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(800.0);
+    (w, h)
+}
+
+fn stage_pip_bounds(stage: &web_sys::Element, tile: &web_sys::Element) -> (f64, f64, PipBounds) {
+    let stage_rect = stage.get_bounding_client_rect();
+    let tile_rect = tile.get_bounding_client_rect();
+    let (vw, vh) = viewport_size();
+    let (pad_l, pad_r, pad_t, pad_b) = if vh <= 500.0 && vw > vh {
+        (12.0, 12.0, 8.0, 10.0)
+    } else if vw <= 720.0 {
+        (10.0, 10.0, 10.0, 10.0)
+    } else {
+        (16.0, 16.0, 16.0, 16.0)
+    };
+    let bounds = PipBounds {
+        min_x: stage_rect.left() + pad_l,
+        max_x: stage_rect.right() - pad_r - tile_rect.width(),
+        min_y: stage_rect.top() + pad_t,
+        max_y: stage_rect.bottom() - pad_b - tile_rect.height(),
+    };
+    (tile_rect.left(), tile_rect.top(), bounds)
+}
+
+fn viewport_pip_bounds(tile: &web_sys::Element) -> (f64, f64, PipBounds) {
+    let tile_rect = tile.get_bounding_client_rect();
+    let (vw, vh) = viewport_size();
+    let (pad_l, pad_r, pad_t, pad_b) = if vw <= 720.0 {
+        (12.0, 12.0, 58.0, 88.0)
+    } else {
+        (16.0, 16.0, 64.0, 78.0)
+    };
+    let bounds = PipBounds {
+        min_x: pad_l,
+        max_x: vw - pad_r - tile_rect.width(),
+        min_y: pad_t,
+        max_y: vh - pad_b - tile_rect.height(),
+    };
+    (tile_rect.left(), tile_rect.top(), bounds)
+}
+
+fn event_target_shortcut_info(event: &ev::KeyboardEvent) -> (Option<String>, bool) {
+    let Some(target) = event.target() else {
+        return (None, false);
+    };
+    let Ok(el) = target.dyn_into::<web_sys::Element>() else {
+        return (None, false);
+    };
+    let tag = el.tag_name();
+    let editable = el
+        .dyn_ref::<web_sys::HtmlElement>()
+        .is_some_and(|html| html.is_content_editable())
+        || el
+            .closest("[contenteditable=\"\"], [contenteditable=\"true\"], [contenteditable=\"plaintext-only\"]")
+            .ok()
+            .flatten()
+            .is_some();
+    (Some(tag), editable)
+}
+
+/// Reusable strict-CSP draggable PiP state bound to `data-pip-x`/`data-pip-y` attributes.
+#[derive(Clone, Copy)]
+struct PipDragBinding {
+    tile_ref: NodeRef<html::Div>,
+    x: RwSignal<u8>,
+    y: RwSignal<u8>,
+    dragging: RwSignal<bool>,
+    state: StoredValue<PipDragState>,
+    suppress_click: StoredValue<bool>,
+    shared_drags: Option<RwSignal<u8>>,
+}
+
+impl PipDragBinding {
+    fn new(default_x: u8, default_y: u8, shared_drags: Option<RwSignal<u8>>) -> Self {
+        Self {
+            tile_ref: NodeRef::new(),
+            x: RwSignal::new(default_x),
+            y: RwSignal::new(default_y),
+            dragging: RwSignal::new(false),
+            state: StoredValue::new(PipDragState::Idle),
+            suppress_click: StoredValue::new(false),
+            shared_drags,
+        }
+    }
+
+    fn reset_position(self, default_x: u8, default_y: u8) {
+        if self.dragging.try_get_untracked() == Some(true) {
+            self.set_dragging(false);
+        }
+        let _ = self.state.try_set_value(PipDragState::Idle);
+        let _ = self.suppress_click.try_set_value(false);
+        let _ = self.x.try_set(default_x);
+        let _ = self.y.try_set(default_y);
+    }
+
+    fn set_dragging(self, active: bool) {
+        let prev = self.dragging.try_get_untracked().unwrap_or(false);
+        if prev == active {
+            return;
+        }
+        let _ = self.dragging.try_set(active);
+        if let Some(shared) = self.shared_drags {
+            let _ = shared.try_update(|count| {
+                if active {
+                    *count = count.saturating_add(1);
+                } else {
+                    *count = count.saturating_sub(1);
+                }
+            });
+        }
+    }
+
+    fn handle_pointerdown(self, event: ev::PointerEvent, stage_ref: Option<NodeRef<html::Div>>) {
+        let Some(tile) = self.tile_ref.try_get_untracked().flatten() else {
+            return;
+        };
+        let (el_left, el_top, bounds) = match stage_ref {
+            Some(stage_node) => {
+                let Some(stage) = stage_node.try_get_untracked().flatten() else {
+                    return;
+                };
+                stage_pip_bounds(&stage, &tile)
+            }
+            None => viewport_pip_bounds(&tile),
+        };
+        let _ = self.suppress_click.try_set_value(false);
+        let _ = self.state.try_update_value(|state| {
+            state.on_pointerdown(
+                event.pointer_id(),
+                event.is_primary(),
+                event.button(),
+                f64::from(event.client_x()),
+                f64::from(event.client_y()),
+                el_left,
+                el_top,
+                bounds,
+            )
+        });
+    }
+
+    fn handle_pointermove(self, event: ev::PointerEvent) {
+        let pointer_id = event.pointer_id();
+        let action = self
+            .state
+            .try_update_value(|state| {
+                state.on_pointermove(
+                    pointer_id,
+                    f64::from(event.client_x()),
+                    f64::from(event.client_y()),
+                )
+            })
+            .unwrap_or(PipDragAction::None);
+        match action {
+            PipDragAction::StartDrag { x, y } => {
+                event.prevent_default();
+                let _ = self.suppress_click.try_set_value(true);
+                self.set_dragging(true);
+                if let Some(tile) = self.tile_ref.try_get_untracked().flatten() {
+                    let _ = tile.set_pointer_capture(pointer_id);
+                }
+                let _ = self.x.try_set(x);
+                let _ = self.y.try_set(y);
+            }
+            PipDragAction::Move { x, y } => {
+                event.prevent_default();
+                let _ = self.x.try_set(x);
+                let _ = self.y.try_set(y);
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_pointerup(self, event: ev::PointerEvent) {
+        let pointer_id = event.pointer_id();
+        let action = self
+            .state
+            .try_update_value(|state| {
+                state.on_pointerup(
+                    pointer_id,
+                    f64::from(event.client_x()),
+                    f64::from(event.client_y()),
+                )
+            })
+            .unwrap_or(PipDragAction::None);
+        if action == PipDragAction::EndDrag {
+            self.set_dragging(false);
+            if let Some(tile) = self.tile_ref.try_get_untracked().flatten()
+                && tile.has_pointer_capture(pointer_id)
+            {
+                let _ = tile.release_pointer_capture(pointer_id);
+            }
+        }
+    }
+
+    fn handle_pointercancel(self, event: ev::PointerEvent) {
+        let pointer_id = event.pointer_id();
+        let action = self
+            .state
+            .try_update_value(|state| state.on_pointercancel(pointer_id))
+            .unwrap_or(PipDragAction::None);
+        if action == PipDragAction::EndDrag {
+            self.set_dragging(false);
+            if let Some(tile) = self.tile_ref.try_get_untracked().flatten()
+                && tile.has_pointer_capture(pointer_id)
+            {
+                let _ = tile.release_pointer_capture(pointer_id);
+            }
+        }
+    }
+
+    /// Consume click suppression after a completed drag (`true` = was a drag, skip click action).
+    fn consume_suppressed_click(self) -> bool {
+        let was_drag = self.suppress_click.try_get_value().unwrap_or(false);
+        let _ = self.suppress_click.try_set_value(false);
+        was_drag
+    }
 }
 
 /// Whether the Speaker `<select>` picker should render inside `.call-devices-panel`.
@@ -394,9 +1148,9 @@ fn dismiss_unlocked_modals(ui: Ui) {
 }
 
 /// Persistent remote audio sink mounted at root level whenever a call is active so audio never
-/// drops across minimize/expand or chat navigation transitions, plus the memoized media-binding
-/// `Effect` keeping `<video>` and `<audio>` elements attached to `CallBridge` without 1-second
-/// stats/speaking churn.
+/// drops across minimize/expand or chat navigation transitions, plus the minimized-mode media
+/// attachment `Effect` for `#call-remote-audio` and `#call-mini-video`. When expanded,
+/// [`ActiveCallOverlayBody`] owns multi-stream attachment so the two effects never fight.
 #[component]
 pub(super) fn CallMediaSink() -> impl IntoView {
     let ui = ui();
@@ -410,10 +1164,9 @@ pub(super) fn CallMediaSink() -> impl IntoView {
                 (
                     c.call_id_hex.clone(),
                     c.minimized,
-                    c.video_enabled,
-                    c.screen_sharing,
                     c.has_remote_video,
                     c.remote_video_enabled,
+                    c.has_remote_screen,
                     c.remote_screen_sharing,
                 )
             })
@@ -427,37 +1180,44 @@ pub(super) fn CallMediaSink() -> impl IntoView {
         let Some((
             _call_id,
             minimized,
-            video_enabled,
-            screen_sharing,
             has_remote_video,
             remote_video_enabled,
+            has_remote_screen,
             remote_screen_sharing,
         )) = current
         else {
             return;
         };
-        let show_remote = has_remote_video && (remote_video_enabled || remote_screen_sharing);
+        if !minimized {
+            return;
+        }
+        let mini_slot = resolve_minimized_video_slot(
+            has_remote_video,
+            remote_video_enabled,
+            has_remote_screen,
+            remote_screen_sharing,
+        );
+        let rem_cam_el =
+            (mini_slot == Some(CallVideoSlot::RemoteCamera)).then_some("call-mini-video");
+        let rem_scr_el =
+            (mini_slot == Some(CallVideoSlot::RemoteScreen)).then_some("call-mini-video");
         let attach = move || {
-            let eng = engine();
-            if minimized {
-                let _ = eng.attach_call_local_video("");
-                let mini_video = show_remote.then_some("call-mini-video");
-                let _ = eng.attach_call_remote_media(mini_video, Some("call-remote-audio"));
-            } else {
-                let local_id = if video_enabled || screen_sharing {
-                    "call-local-video"
-                } else {
-                    ""
-                };
-                let _ = eng.attach_call_local_video(local_id);
-                let _ = eng
-                    .attach_call_remote_media(Some("call-remote-video"), Some("call-remote-audio"));
-            }
+            let _ = engine().attach_call_streams(
+                rem_cam_el,
+                rem_scr_el,
+                None,
+                None,
+                Some("call-remote-audio"),
+            );
         };
         attach();
         request_animation_frame(move || {
             if attach_gen.try_get_value() == Some(req_gen)
                 && ui.phase.try_get_untracked() == Some(Phase::Unlocked)
+                && ui
+                    .call
+                    .try_with_untracked(|c| c.as_ref().is_some_and(|c| c.minimized))
+                    == Some(true)
             {
                 attach();
             }
@@ -679,6 +1439,8 @@ pub(super) fn MinimizedCallBar() -> impl IntoView {
 fn MinimizedCallBarBody() -> impl IntoView {
     let ui = ui();
     let hangup_busy = RwSignal::new(false);
+    let mini_pip = PipDragBinding::new(PIP_GRID_STEPS, PIP_GRID_STEPS, None);
+    let mini_pip_size = RwSignal::new(PipSize::Md);
 
     let peer_label = move || {
         ui.call
@@ -699,13 +1461,19 @@ fn MinimizedCallBarBody() -> impl IntoView {
         })
     };
     let audio_muted = move || ui.call.with(|c| c.as_ref().is_some_and(|c| c.audio_muted));
-    let show_mini_video = move || {
+    let mini_video_slot = move || {
         ui.call.with(|c| {
-            c.as_ref().is_some_and(|c| {
-                c.has_remote_video && (c.remote_video_enabled || c.remote_screen_sharing)
+            c.as_ref().and_then(|c| {
+                resolve_minimized_video_slot(
+                    c.has_remote_video,
+                    c.remote_video_enabled,
+                    c.has_remote_screen,
+                    c.remote_screen_sharing,
+                )
             })
         })
     };
+    let show_mini_video = move || mini_video_slot().is_some();
 
     view! {
         <div
@@ -792,31 +1560,63 @@ fn MinimizedCallBarBody() -> impl IntoView {
             </div>
         </div>
         <div
-            class="call-mini-pip"
+            class="call-mini-pip call-pip-draggable"
+            class:dragging=move || mini_pip.dragging.get()
+            node_ref=mini_pip.tile_ref
+            attr:data-pip-x=move || mini_pip.x.get().to_string()
+            attr:data-pip-y=move || mini_pip.y.get().to_string()
+            attr:data-pip-size=move || mini_pip_size.get().as_attr()
             hidden=move || !show_mini_video()
             data-testid="call-mini-pip"
-            on:click=move |_| engine().set_call_minimized(false)
+            title="Click to expand · Drag to move"
+            on:pointerdown=move |ev: ev::PointerEvent| mini_pip.handle_pointerdown(ev, None)
+            on:pointermove=move |ev: ev::PointerEvent| mini_pip.handle_pointermove(ev)
+            on:pointerup=move |ev: ev::PointerEvent| mini_pip.handle_pointerup(ev)
+            on:pointercancel=move |ev: ev::PointerEvent| mini_pip.handle_pointercancel(ev)
+            on:click=move |_| {
+                if !mini_pip.consume_suppressed_click() {
+                    engine().set_call_minimized(false);
+                }
+            }
         >
             <video
                 id="call-mini-video"
                 class="call-mini-video"
+                class:screen-share=move || mini_video_slot() == Some(CallVideoSlot::RemoteScreen)
                 autoplay
                 playsinline
                 webkit-playsinline=""
                 muted
             ></video>
-            <button
-                type="button"
-                class="call-mini-pip-expand"
-                aria-label="Expand video call"
-                title="Expand call"
-                on:click=move |ev: ev::MouseEvent| {
-                    ev.stop_propagation();
-                    engine().set_call_minimized(false);
-                }
-            >
-                {icon(Icon::Maximize)}
-            </button>
+            <div class="call-pip-controls">
+                <button
+                    type="button"
+                    class="call-pip-btn call-pip-size-btn"
+                    data-testid="call-pip-size-btn"
+                    aria-label=move || mini_pip_size.get().next_label()
+                    title=move || mini_pip_size.get().next_label()
+                    on:pointerdown=move |ev: ev::PointerEvent| ev.stop_propagation()
+                    on:click=move |ev: ev::MouseEvent| {
+                        ev.stop_propagation();
+                        mini_pip_size.update(|size| *size = size.next());
+                    }
+                >
+                    <span>{move || mini_pip_size.get().badge_text()}</span>
+                </button>
+                <button
+                    type="button"
+                    class="call-pip-btn call-mini-pip-expand"
+                    aria-label="Expand video call"
+                    title="Expand call"
+                    on:pointerdown=move |ev: ev::PointerEvent| ev.stop_propagation()
+                    on:click=move |ev: ev::MouseEvent| {
+                        ev.stop_propagation();
+                        engine().set_call_minimized(false);
+                    }
+                >
+                    {icon(Icon::Maximize)}
+                </button>
+            </div>
         </div>
     }
 }
@@ -844,6 +1644,7 @@ pub(super) fn ActiveCallOverlay() -> impl IntoView {
 fn ActiveCallOverlayBody() -> impl IntoView {
     let ui = ui();
     let overlay_ref = NodeRef::<html::Section>::new();
+    let stage_ref = NodeRef::<html::Div>::new();
     let stats_open = RwSignal::new(false);
     let devices_open = RwSignal::new(false);
     let is_fullscreen = RwSignal::new(false);
@@ -853,69 +1654,56 @@ fn ActiveCallOverlayBody() -> impl IntoView {
     let share_busy = RwSignal::new(false);
     let hangup_busy = RwSignal::new(false);
     let device_busy = RwSignal::new(false);
+    let pip_busy = RwSignal::new(false);
+    let focused_slot = RwSignal::new(None::<CallVideoSlot>);
+    let local_pip_size = RwSignal::new(PipSize::Md);
+    let local_pip_hidden = RwSignal::new(false);
+    let video_fit_override = RwSignal::new(None::<bool>);
+    let chrome_hidden = RwSignal::new(false);
+    let ptt_active = RwSignal::new(false);
+    let active_drags = RwSignal::new(0u8);
+    let is_dragging = move || active_drags.get() > 0;
+
+    let local_pip_drag = PipDragBinding::new(PIP_GRID_STEPS, PIP_GRID_STEPS, Some(active_drags));
+    let remote_secondary_drag = PipDragBinding::new(PIP_GRID_STEPS, 0, Some(active_drags));
+    let local_screen_drag = PipDragBinding::new(0, PIP_GRID_STEPS, Some(active_drags));
+
+    let alive = StoredValue::new(true);
+    let attach_gen = StoredValue::new(0u64);
+    let chrome_timer = StoredValue::new_local(None::<Timeout>);
+    let last_chrome_reset_ms = StoredValue::new(0u64);
+    let chrome_revealed_on_pointerdown = StoredValue::new(false);
+
     let camera_busy = move || is_camera_busy(video_busy.get(), flip_busy.get(), device_busy.get());
     let fullscreen_supported = StoredValue::new(document_fullscreen_enabled(&document()));
     let touch_device = StoredValue::new(is_touch_device());
 
-    // Reset sub-panels if a different call takes over.
+    // Reset sub-panels, focus overrides, and PiP positions if a different call takes over.
     Effect::new(move |prev_id: Option<Option<String>>| {
         let cur_id = ui.call.with(|c| c.as_ref().map(|c| c.call_id_hex.clone()));
         if prev_id.as_ref().is_some_and(|prev| *prev != cur_id) {
             stats_open.set(false);
             devices_open.set(false);
+            focused_slot.set(None);
+            local_pip_hidden.set(false);
+            video_fit_override.set(None);
+            chrome_hidden.set(false);
+            local_pip_drag.reset_position(PIP_GRID_STEPS, PIP_GRID_STEPS);
+            remote_secondary_drag.reset_position(PIP_GRID_STEPS, 0);
+            local_screen_drag.reset_position(0, PIP_GRID_STEPS);
         }
         cur_id
     });
 
-    // Track browser fullscreen transitions (standard + Safari <16.4 prefixed events).
-    let sync_fullscreen = move || {
-        let active = overlay_ref
-            .try_get_untracked()
-            .flatten()
-            .is_some_and(|el| overlay_in_fullscreen(&el));
-        let _ = is_fullscreen.try_set(active);
-    };
-    let fs_listener = window_event_listener_untyped("fullscreenchange", move |_| {
-        sync_fullscreen();
-    });
-    let webkit_fs_listener = window_event_listener_untyped("webkitfullscreenchange", move |_| {
-        sync_fullscreen();
-    });
-
-    // Escape closes inline stats or device picker drawers without ending the call.
-    let key_listener = window_event_listener(ev::keydown, move |event: ev::KeyboardEvent| {
-        if event.key() != "Escape" || ui.dialog.with_untracked(Option::is_some) {
-            return;
-        }
-        if stats_open.get_untracked() {
-            event.prevent_default();
-            stats_open.set(false);
-        } else if devices_open.get_untracked() {
-            event.prevent_default();
-            devices_open.set(false);
-        }
-    });
-
-    on_cleanup(move || {
-        fs_listener.remove();
-        webkit_fs_listener.remove();
-        key_listener.remove();
-        if let Some(el) = overlay_ref.try_get_untracked().flatten()
-            && overlay_in_fullscreen(&el)
-        {
-            exit_fullscreen_any(&document());
-        }
-    });
-
-    let toggle_fullscreen = move |_| {
-        let Some(el) = overlay_ref.get_untracked() else {
+    let toggle_fullscreen_action = move || {
+        let Some(el) = overlay_ref.try_get_untracked().flatten() else {
             return;
         };
         let doc = document();
         if overlay_in_fullscreen(&el) {
             exit_fullscreen_any(&doc);
-        } else if is_fullscreen.get_untracked() {
-            is_fullscreen.set(false);
+        } else if is_fullscreen.try_get_untracked() == Some(true) {
+            let _ = is_fullscreen.try_set(false);
         } else if document_fullscreen_enabled(&doc) {
             match request_fullscreen_promise(&el) {
                 Ok(Some(promise)) => {
@@ -929,20 +1717,39 @@ fn ActiveCallOverlayBody() -> impl IntoView {
                     });
                 }
                 Ok(None) => {
-                    is_fullscreen.set(overlay_in_fullscreen(&el));
+                    let _ = is_fullscreen.try_set(overlay_in_fullscreen(&el));
                 }
-                Err(_) => is_fullscreen.set(false),
+                Err(_) => {
+                    let _ = is_fullscreen.try_set(false);
+                }
             }
         }
     };
 
-    let minimize_call = move |_| {
-        if let Some(el) = overlay_ref.get_untracked()
+    let toggle_fullscreen = move |_| toggle_fullscreen_action();
+
+    let exit_fullscreen_if_active = move || {
+        if let Some(el) = overlay_ref.try_get_untracked().flatten()
             && overlay_in_fullscreen(&el)
         {
             exit_fullscreen_any(&document());
         }
+    };
+
+    let minimize_call = move |_| {
+        exit_fullscreen_if_active();
         engine().set_call_minimized(true);
+    };
+
+    let open_call_chat = move |_| {
+        exit_fullscreen_if_active();
+        let peer = ui.call.with_untracked(|c| c.as_ref().map(|c| c.peer));
+        engine().set_call_minimized(true);
+        if let Some(peer) = peer
+            && ui.open.get_untracked() != Some(peer)
+        {
+            history::navigate(Some(peer));
+        }
     };
 
     let peer_label = move || {
@@ -983,9 +1790,17 @@ fn ActiveCallOverlayBody() -> impl IntoView {
         ui.call
             .with(|c| c.as_ref().is_some_and(|c| c.screen_sharing))
     };
+    let screen_audio_sharing = move || {
+        ui.call
+            .with(|c| c.as_ref().is_some_and(|c| c.screen_audio_sharing))
+    };
     let screen_share_supported = move || {
         ui.call
             .with(|c| c.as_ref().is_some_and(|c| c.screen_share_supported))
+    };
+    let pip_supported = move || {
+        ui.call
+            .with(|c| c.as_ref().is_some_and(|c| c.pip_supported))
     };
     let remote_audio_muted = move || {
         ui.call
@@ -1003,14 +1818,6 @@ fn ActiveCallOverlayBody() -> impl IntoView {
         ui.call
             .with(|c| c.as_ref().is_some_and(|c| c.remote_speaking))
     };
-    let show_remote_video = move || {
-        ui.call.with(|c| {
-            c.as_ref().is_some_and(|c| {
-                c.has_remote_video && (c.remote_video_enabled || c.remote_screen_sharing)
-            })
-        })
-    };
-    let show_local_video = move || video_enabled() || screen_sharing();
     let local_video_mirrored = move || {
         ui.call
             .with(|c| c.as_ref().is_some_and(|c| c.local_video_mirrored))
@@ -1032,6 +1839,321 @@ fn ActiveCallOverlayBody() -> impl IntoView {
     });
     let relay_used = move || ui.call.with(|c| c.as_ref().is_some_and(|c| c.relay_used));
     let call_error = move || ui.call.with(|c| c.as_ref().and_then(|c| c.error.clone()));
+
+    let layout_key = Memo::new(move |_| {
+        let focus = focused_slot.get();
+        ui.call.with(|c| {
+            c.as_ref().map(|c| {
+                (
+                    c.call_id_hex.clone(),
+                    CallVideoInputs {
+                        has_remote_video: c.has_remote_video,
+                        remote_video_enabled: c.remote_video_enabled,
+                        has_remote_screen: c.has_remote_screen,
+                        remote_screen_sharing: c.remote_screen_sharing,
+                        local_video_enabled: c.video_enabled,
+                        local_screen_sharing: c.screen_sharing,
+                        focused_slot: focus,
+                    },
+                )
+            })
+        })
+    });
+
+    let layout_memo = Memo::new(move |_| {
+        layout_key
+            .with(|k| {
+                k.as_ref()
+                    .map(|(_, inputs)| resolve_call_video_layout(*inputs))
+            })
+            .unwrap_or_default()
+    });
+    let show_main_video = move || layout_memo.get().main.is_some();
+    let main_fit_contain =
+        move || resolve_video_fit_contain(layout_memo.get().main, video_fit_override.get());
+    let has_any_local_video = move || video_enabled() || screen_sharing();
+
+    // Expanded multi-stream attachment: binds all four independent video streams + remote audio
+    // without 1-second timer/stats churn, and auto-clears stale user focus if a stream stops.
+    Effect::new(move || {
+        let current = layout_key.get();
+        let req_gen = attach_gen.with_value(|g| g.wrapping_add(1).max(1));
+        attach_gen.set_value(req_gen);
+        let Some((_call_id, inputs)) = current else {
+            return;
+        };
+        let layout = resolve_call_video_layout(inputs);
+        if inputs.focused_slot.is_some() && layout.effective_focus.is_none() {
+            let _ = focused_slot.try_set(None);
+        }
+        let rem_cam_el = layout.element_for(CallVideoSlot::RemoteCamera);
+        let rem_scr_el = layout.element_for(CallVideoSlot::RemoteScreen);
+        let loc_cam_el = layout.element_for(CallVideoSlot::LocalCamera);
+        let loc_scr_el = layout.element_for(CallVideoSlot::LocalScreen);
+        let attach = move || {
+            let _ = engine().attach_call_streams(
+                rem_cam_el,
+                rem_scr_el,
+                loc_cam_el,
+                loc_scr_el,
+                Some("call-remote-audio"),
+            );
+        };
+        attach();
+        request_animation_frame(move || {
+            if alive.try_get_value() == Some(true)
+                && attach_gen.try_get_value() == Some(req_gen)
+                && ui.phase.try_get_untracked() == Some(Phase::Unlocked)
+                && ui
+                    .call
+                    .try_with_untracked(|c| c.as_ref().is_some_and(|c| !c.minimized))
+                    == Some(true)
+            {
+                attach();
+            }
+        });
+    });
+
+    // Auto-hide call chrome after 4 seconds of inactivity during live video calls.
+    let auto_hide_eligible = Memo::new(move |_| {
+        can_auto_hide_call_chrome(
+            phase(),
+            show_main_video(),
+            stats_open.get(),
+            devices_open.get(),
+            call_error().is_some(),
+            audio_playback_blocked(),
+            is_dragging(),
+            ptt_active.get(),
+        )
+    });
+
+    let reset_chrome_timer = move |force: bool| {
+        let was_hidden = chrome_hidden.try_get_untracked() == Some(true);
+        if was_hidden {
+            let _ = chrome_hidden.try_set(false);
+        }
+        let eligible = auto_hide_eligible.try_get_untracked() == Some(true);
+        if !eligible {
+            let _ = chrome_timer.try_set_value(None);
+            return;
+        }
+        let now_ms = monotonic_now_ms();
+        let last_ms = last_chrome_reset_ms.try_get_value().unwrap_or(0);
+        if !force
+            && !was_hidden
+            && chrome_timer.try_with_value(Option::is_some) == Some(true)
+            && now_ms.saturating_sub(last_ms) < CHROME_MOVE_THROTTLE_MS
+        {
+            return;
+        }
+        let _ = last_chrome_reset_ms.try_set_value(now_ms);
+        let timer = Timeout::new(CALL_CHROME_AUTO_HIDE_MS, move || {
+            if alive.try_get_value() == Some(true)
+                && auto_hide_eligible.try_get_untracked() == Some(true)
+            {
+                let _ = chrome_hidden.try_set(true);
+            }
+        });
+        let _ = chrome_timer.try_set_value(Some(timer));
+    };
+
+    Effect::new(move || {
+        if auto_hide_eligible.get() {
+            reset_chrome_timer(true);
+        } else {
+            let _ = chrome_hidden.try_set(false);
+            let _ = chrome_timer.try_set_value(None);
+        }
+    });
+
+    let focus_tile_slot = move |slot: CallVideoSlot| {
+        let default_main = ui.call.with_untracked(|c| {
+            c.as_ref().and_then(|c| {
+                resolve_call_video_layout(CallVideoInputs {
+                    has_remote_video: c.has_remote_video,
+                    remote_video_enabled: c.remote_video_enabled,
+                    has_remote_screen: c.has_remote_screen,
+                    remote_screen_sharing: c.remote_screen_sharing,
+                    local_video_enabled: c.video_enabled,
+                    local_screen_sharing: c.screen_sharing,
+                    focused_slot: None,
+                })
+                .main
+            })
+        });
+        if Some(slot) == default_main {
+            focused_slot.set(None);
+        } else {
+            focused_slot.set(Some(slot));
+        }
+        reset_chrome_timer(true);
+    };
+
+    let release_ptt = move || {
+        if ptt_active.try_get_untracked() == Some(true) {
+            let _ = ptt_active.try_set(false);
+            let currently_muted = ui
+                .call
+                .try_with_untracked(|c| c.as_ref().is_some_and(|c| c.audio_muted))
+                .unwrap_or(true);
+            if !currently_muted {
+                let _ = engine().toggle_call_mute();
+            }
+        }
+    };
+
+    // Track browser fullscreen transitions (standard + Safari <16.4 prefixed events).
+    let sync_fullscreen = move || {
+        let active = overlay_ref
+            .try_get_untracked()
+            .flatten()
+            .is_some_and(|el| overlay_in_fullscreen(&el));
+        let _ = is_fullscreen.try_set(active);
+    };
+    let fs_listener = window_event_listener_untyped("fullscreenchange", move |_| {
+        sync_fullscreen();
+    });
+    let webkit_fs_listener = window_event_listener_untyped("webkitfullscreenchange", move |_| {
+        sync_fullscreen();
+    });
+
+    // In-call keyboard shortcuts (Escape, M, V, S, F, and hold Space for push-to-talk).
+    let keydown_listener = window_event_listener(ev::keydown, move |event: ev::KeyboardEvent| {
+        let key = event.key();
+        let dialog_open = ui.dialog.with_untracked(Option::is_some);
+        if key == " " && ptt_active.try_get_untracked() == Some(true) {
+            event.prevent_default();
+            return;
+        }
+        let (target_tag, target_editable) = event_target_shortcut_info(&event);
+        if should_ignore_call_shortcut(
+            &key,
+            dialog_open,
+            event.ctrl_key(),
+            event.meta_key(),
+            event.alt_key(),
+            target_tag.as_deref(),
+            target_editable,
+        ) {
+            return;
+        }
+        reset_chrome_timer(true);
+        let Some(action) = map_call_shortcut_key(&key, event.repeat()) else {
+            return;
+        };
+        match action {
+            CallShortcutAction::CloseDrawer => {
+                if stats_open.get_untracked() {
+                    event.prevent_default();
+                    stats_open.set(false);
+                } else if devices_open.get_untracked() {
+                    event.prevent_default();
+                    devices_open.set(false);
+                }
+            }
+            CallShortcutAction::ToggleMute => {
+                event.prevent_default();
+                if let Err(err) = engine().toggle_call_mute() {
+                    ui.notify(err);
+                }
+            }
+            CallShortcutAction::ToggleCamera => {
+                let (cur_phase, cur_video, cur_media_ready) = ui.call.with_untracked(|c| {
+                    c.as_ref().map_or((CallPhase::Ended, false, false), |c| {
+                        (c.phase, c.video_enabled, c.media_ready)
+                    })
+                });
+                if !is_camera_control_disabled(
+                    cur_phase,
+                    cur_video,
+                    cur_media_ready,
+                    video_busy.get_untracked(),
+                    flip_busy.get_untracked(),
+                    device_busy.get_untracked(),
+                ) {
+                    event.prevent_default();
+                    act_while(video_busy, async move {
+                        engine().toggle_call_video().await.map(|_| ())
+                    });
+                }
+            }
+            CallShortcutAction::ToggleScreenShare => {
+                let (cur_phase, cur_media_ready, cur_supported) = ui.call.with_untracked(|c| {
+                    c.as_ref().map_or((CallPhase::Ended, false, false), |c| {
+                        (c.phase, c.media_ready, c.screen_share_supported)
+                    })
+                });
+                if cur_supported
+                    && !is_screen_share_disabled(
+                        cur_phase,
+                        cur_media_ready,
+                        share_busy.get_untracked(),
+                    )
+                {
+                    event.prevent_default();
+                    act_while(share_busy, async move {
+                        engine().toggle_screen_share().await.map(|_| ())
+                    });
+                }
+            }
+            CallShortcutAction::ToggleFullscreen => {
+                if fullscreen_supported.get_value() {
+                    event.prevent_default();
+                    toggle_fullscreen_action();
+                }
+            }
+            CallShortcutAction::PushToTalkDown => {
+                let is_muted = ui
+                    .call
+                    .with_untracked(|c| c.as_ref().is_some_and(|c| c.audio_muted));
+                if is_muted {
+                    event.prevent_default();
+                    ptt_active.set(true);
+                    if let Err(err) = engine().toggle_call_mute() {
+                        ptt_active.set(false);
+                        ui.notify(err);
+                    }
+                }
+            }
+        }
+    });
+
+    let keyup_listener = window_event_listener(ev::keyup, move |event: ev::KeyboardEvent| {
+        if event.key() == " " {
+            release_ptt();
+        }
+    });
+
+    let blur_listener = window_event_listener(ev::blur, move |_| {
+        release_ptt();
+    });
+
+    on_cleanup(move || {
+        let _ = alive.try_set_value(false);
+        let _ = chrome_timer.try_set_value(None);
+        release_ptt();
+        fs_listener.remove();
+        webkit_fs_listener.remove();
+        keydown_listener.remove();
+        keyup_listener.remove();
+        blur_listener.remove();
+        exit_fullscreen_if_active();
+    });
+
+    let chat_unread = Memo::new(move |_| {
+        let call_peer = ui.call.with(|c| c.as_ref().map(|c| c.peer));
+        ui.contacts.with(|contacts| {
+            let peer_unread = call_peer
+                .and_then(|peer| contacts.iter().find(|c| c.peer == peer))
+                .map_or(0, |c| c.unread);
+            let total_unread = contacts
+                .iter()
+                .fold(0u32, |acc, c| acc.saturating_add(c.unread));
+            in_call_chat_unread_count(peer_unread, total_unread)
+        })
+    });
+
     // Memoized so 1-second timer/stats updates never remount open `<select>` device dropdowns.
     let devices_memo = Memo::new(move |_| {
         ui.call
@@ -1050,7 +2172,14 @@ fn ActiveCallOverlayBody() -> impl IntoView {
             touch_device.get_value(),
         )
     };
-    let dismiss_drawers = move |_| {
+    let on_stage_click = move |_| {
+        if chrome_revealed_on_pointerdown.try_get_value() == Some(true)
+            || chrome_hidden.try_get_untracked() == Some(true)
+        {
+            let _ = chrome_revealed_on_pointerdown.try_set_value(false);
+            reset_chrome_timer(true);
+            return;
+        }
         if stats_open.get_untracked() {
             stats_open.set(false);
         }
@@ -1088,10 +2217,18 @@ fn ActiveCallOverlayBody() -> impl IntoView {
         <section
             class="call-overlay"
             class:fullscreen=move || is_fullscreen.get()
+            class:chrome-hidden=move || chrome_hidden.get()
             node_ref=overlay_ref
             role="region"
             aria-label="Active call"
             data-testid="call-overlay"
+            on:pointermove=move |_| reset_chrome_timer(false)
+            on:pointerdown=move |_| {
+                let was_hidden = chrome_hidden.try_get_untracked() == Some(true);
+                let _ = chrome_revealed_on_pointerdown.try_set_value(was_hidden);
+                reset_chrome_timer(true);
+            }
+            on:focusin=move |_| reset_chrome_timer(true)
         >
             <header class="call-topbar">
                 <div class="call-topbar-peer">
@@ -1125,8 +2262,29 @@ fn ActiveCallOverlayBody() -> impl IntoView {
                                     "TURN relay"
                                 </span>
                             </Show>
+                            {move || {
+                                local_share_pill_label(screen_sharing(), screen_audio_sharing())
+                                    .map(|text| {
+                                        view! {
+                                            <span
+                                                class="call-pill sharing"
+                                                data-testid="call-local-share-pill"
+                                            >
+                                                {text}
+                                            </span>
+                                        }
+                                    })
+                            }}
                             <Show when=remote_screen_sharing>
-                                <span class="call-pill">"Sharing screen"</span>
+                                <span class="call-pill" data-testid="call-remote-share-pill">
+                                    {move || {
+                                        if screen_sharing() {
+                                            "Peer sharing screen"
+                                        } else {
+                                            "Sharing screen"
+                                        }
+                                    }}
+                                </span>
                             </Show>
                         </div>
                     </div>
@@ -1162,6 +2320,63 @@ fn ActiveCallOverlayBody() -> impl IntoView {
                 </button>
 
                 <div class="call-topbar-actions">
+                    <Show when=show_main_video>
+                        <button
+                            type="button"
+                            class="btn icon"
+                            data-testid="call-fit-btn"
+                            aria-pressed=move || main_fit_contain().to_string()
+                            aria-label=move || {
+                                if main_fit_contain() {
+                                    "Fill frame"
+                                } else {
+                                    "Fit whole frame"
+                                }
+                            }
+                            title=move || {
+                                if main_fit_contain() {
+                                    "Fill frame"
+                                } else {
+                                    "Fit whole frame"
+                                }
+                            }
+                            on:click=move |_| {
+                                let cur = resolve_video_fit_contain(
+                                    layout_memo.get_untracked().main,
+                                    video_fit_override.get_untracked(),
+                                );
+                                video_fit_override.set(Some(!cur));
+                            }
+                        >
+                            {move || {
+                                icon(if main_fit_contain() {
+                                    Icon::FitCover
+                                } else {
+                                    Icon::FitContain
+                                })
+                            }}
+                        </button>
+                    </Show>
+                    <Show when=move || pip_supported() && show_main_video()>
+                        <button
+                            type="button"
+                            class="btn icon"
+                            data-testid="call-browser-pip-btn"
+                            aria-label="Picture-in-Picture"
+                            title="Picture-in-Picture"
+                            disabled=move || pip_busy.get()
+                            on:click=move |_| {
+                                act_while(pip_busy, async move {
+                                    engine()
+                                        .toggle_call_browser_pip("call-remote-video")
+                                        .await
+                                        .map(|_| ())
+                                });
+                            }
+                        >
+                            {icon(Icon::Pip)}
+                        </button>
+                    </Show>
                     <button
                         type="button"
                         class="btn icon"
@@ -1186,9 +2401,9 @@ fn ActiveCallOverlayBody() -> impl IntoView {
                             }
                             title=move || {
                                 if is_fullscreen.get() {
-                                    "Exit fullscreen"
+                                    "Exit fullscreen (F)"
                                 } else {
-                                    "Fullscreen"
+                                    "Fullscreen (F)"
                                 }
                             }
                             on:click=toggle_fullscreen
@@ -1205,7 +2420,7 @@ fn ActiveCallOverlayBody() -> impl IntoView {
                 </div>
             </header>
 
-            <div class="call-stage" on:click=dismiss_drawers>
+            <div class="call-stage" node_ref=stage_ref on:click=on_stage_click>
                 <div class="call-stage-banners">
                     {move || {
                         call_error().map(|err| {
@@ -1235,21 +2450,36 @@ fn ActiveCallOverlayBody() -> impl IntoView {
                             <span>"Audio paused — tap to unmute"</span>
                         </button>
                     </Show>
+                    <Show when=move || ptt_active.get()>
+                        <div class="call-ptt-badge" data-testid="call-ptt-badge" role="status">
+                            {icon(Icon::Mic)}
+                            <span>"Push-to-talk"</span>
+                        </div>
+                    </Show>
                 </div>
 
                 <video
                     id="call-remote-video"
                     class="call-remote-video"
-                    class:screen-share=remote_screen_sharing
-                    hidden=move || !show_remote_video()
+                    class:fit-contain=main_fit_contain
+                    class:fit-cover=move || !main_fit_contain()
+                    class:mirrored=move || {
+                        should_mirror_slot(layout_memo.get().main, local_video_mirrored())
+                    }
+                    hidden=move || !show_main_video()
                     autoplay
                     playsinline
                     webkit-playsinline=""
                     muted
                     data-testid="call-remote-video"
+                    on:dblclick=move |_| {
+                        if fullscreen_supported.get_value() {
+                            toggle_fullscreen_action();
+                        }
+                    }
                 ></video>
 
-                <Show when=move || !show_remote_video()>
+                <Show when=move || !show_main_video()>
                     <div class="call-avatar-stage" data-testid="call-remote-avatar">
                         <div class="call-avatar-ring" class:speaking=remote_speaking>
                             <span class="avatar call-avatar-lg">{peer_letters}</span>
@@ -1278,24 +2508,138 @@ fn ActiveCallOverlayBody() -> impl IntoView {
                     </div>
                 </Show>
 
-                <Show when=move || show_remote_video() && remote_audio_muted()>
+                <Show when=move || show_main_video() && remote_audio_muted()>
                     <div class="call-remote-muted-badge" data-testid="call-remote-muted">
                         {icon(Icon::MicOff)}
                         <span>"Peer muted"</span>
                     </div>
                 </Show>
 
+                <Show when=move || layout_memo.get().effective_focus.is_some()>
+                    <button
+                        type="button"
+                        class="call-reset-focus-btn"
+                        data-testid="call-reset-focus-btn"
+                        aria-label="Reset video layout"
+                        title="Return to default stage view"
+                        on:click=move |ev: ev::MouseEvent| {
+                            ev.stop_propagation();
+                            focused_slot.set(None);
+                            reset_chrome_timer(true);
+                        }
+                    >
+                        {icon(Icon::Swap)}
+                        <span>"Reset view"</span>
+                    </button>
+                </Show>
+
                 <div
-                    class="call-local-pip"
+                    class="call-stage-pip call-remote-secondary-pip call-pip-draggable"
+                    class:speaking=move || {
+                        layout_memo.get().remote_secondary == Some(CallVideoSlot::RemoteCamera)
+                            && remote_speaking()
+                    }
+                    class:dragging=move || remote_secondary_drag.dragging.get()
+                    node_ref=remote_secondary_drag.tile_ref
+                    attr:data-pip-x=move || remote_secondary_drag.x.get().to_string()
+                    attr:data-pip-y=move || remote_secondary_drag.y.get().to_string()
+                    hidden=move || layout_memo.get().remote_secondary.is_none()
+                    data-testid="call-remote-secondary-pip"
+                    title="Click to swap to main stage · Drag to move"
+                    on:pointerdown=move |ev: ev::PointerEvent| {
+                        remote_secondary_drag.handle_pointerdown(ev, Some(stage_ref));
+                    }
+                    on:pointermove=move |ev: ev::PointerEvent| {
+                        remote_secondary_drag.handle_pointermove(ev);
+                    }
+                    on:pointerup=move |ev: ev::PointerEvent| {
+                        remote_secondary_drag.handle_pointerup(ev);
+                    }
+                    on:pointercancel=move |ev: ev::PointerEvent| {
+                        remote_secondary_drag.handle_pointercancel(ev);
+                    }
+                    on:click=move |ev: ev::MouseEvent| {
+                        ev.stop_propagation();
+                        if !remote_secondary_drag.consume_suppressed_click()
+                            && let Some(slot) = layout_memo.get_untracked().remote_secondary
+                        {
+                            focus_tile_slot(slot);
+                        }
+                    }
+                >
+                    <video
+                        id="call-remote-secondary-video"
+                        class="call-pip-video"
+                        class:screen-share=move || {
+                            layout_memo.get().remote_secondary == Some(CallVideoSlot::RemoteScreen)
+                        }
+                        autoplay
+                        playsinline
+                        webkit-playsinline=""
+                        muted
+                        data-testid="call-remote-secondary-video"
+                    ></video>
+                    <span class="call-pip-swap-hint" aria-hidden="true">
+                        {icon(Icon::Swap)}
+                    </span>
+                    <div class="call-local-pip-tag">
+                        <Show when=remote_audio_muted>
+                            {icon(Icon::MicOff)}
+                        </Show>
+                        <span>
+                            {move || {
+                                if layout_memo.get().remote_secondary
+                                    == Some(CallVideoSlot::RemoteScreen)
+                                {
+                                    "Shared screen".to_string()
+                                } else {
+                                    peer_label()
+                                }
+                            }}
+                        </span>
+                    </div>
+                </div>
+
+                <div
+                    class="call-stage-pip call-local-pip call-pip-draggable"
                     class:speaking=local_speaking
-                    hidden=move || !show_local_video()
+                    class:dragging=move || local_pip_drag.dragging.get()
+                    node_ref=local_pip_drag.tile_ref
+                    attr:data-pip-x=move || local_pip_drag.x.get().to_string()
+                    attr:data-pip-y=move || local_pip_drag.y.get().to_string()
+                    attr:data-pip-size=move || local_pip_size.get().as_attr()
+                    hidden=move || layout_memo.get().local_pip.is_none() || local_pip_hidden.get()
                     data-testid="call-local-pip"
+                    title="Click to swap to main stage · Drag to move"
+                    on:pointerdown=move |ev: ev::PointerEvent| {
+                        local_pip_drag.handle_pointerdown(ev, Some(stage_ref));
+                    }
+                    on:pointermove=move |ev: ev::PointerEvent| {
+                        local_pip_drag.handle_pointermove(ev);
+                    }
+                    on:pointerup=move |ev: ev::PointerEvent| {
+                        local_pip_drag.handle_pointerup(ev);
+                    }
+                    on:pointercancel=move |ev: ev::PointerEvent| {
+                        local_pip_drag.handle_pointercancel(ev);
+                    }
+                    on:click=move |ev: ev::MouseEvent| {
+                        ev.stop_propagation();
+                        if !local_pip_drag.consume_suppressed_click()
+                            && let Some(slot) = layout_memo.get_untracked().local_pip
+                        {
+                            focus_tile_slot(slot);
+                        }
+                    }
                 >
                     <video
                         id="call-local-video"
-                        class="call-local-video"
+                        class="call-local-video call-pip-video"
                         class:mirrored=move || {
-                            should_mirror_local_video(screen_sharing(), local_video_mirrored())
+                            should_mirror_slot(layout_memo.get().local_pip, local_video_mirrored())
+                        }
+                        class:screen-share=move || {
+                            layout_memo.get().local_pip == Some(CallVideoSlot::LocalScreen)
                         }
                         autoplay
                         playsinline
@@ -1303,17 +2647,117 @@ fn ActiveCallOverlayBody() -> impl IntoView {
                         muted
                         data-testid="call-local-video"
                     ></video>
+                    <div class="call-pip-controls">
+                        <button
+                            type="button"
+                            class="call-pip-btn call-pip-size-btn"
+                            data-testid="call-pip-size-btn"
+                            aria-label=move || local_pip_size.get().next_label()
+                            title=move || local_pip_size.get().next_label()
+                            on:pointerdown=move |ev: ev::PointerEvent| ev.stop_propagation()
+                            on:click=move |ev: ev::MouseEvent| {
+                                ev.stop_propagation();
+                                local_pip_size.update(|size| *size = size.next());
+                            }
+                        >
+                            <span>{move || local_pip_size.get().badge_text()}</span>
+                        </button>
+                        <button
+                            type="button"
+                            class="call-pip-btn call-pip-hide-btn"
+                            data-testid="call-pip-hide-btn"
+                            aria-label="Hide self-view preview"
+                            title="Hide preview"
+                            on:pointerdown=move |ev: ev::PointerEvent| ev.stop_propagation()
+                            on:click=move |ev: ev::MouseEvent| {
+                                ev.stop_propagation();
+                                local_pip_hidden.set(true);
+                            }
+                        >
+                            {icon(Icon::EyeOff)}
+                        </button>
+                    </div>
                     <div class="call-local-pip-tag">
                         <Show when=audio_muted>
                             {icon(Icon::MicOff)}
                         </Show>
                         <span>
-                            {move || if screen_sharing() { "Screen" } else { "You" }}
+                            {move || {
+                                if layout_memo.get().local_pip == Some(CallVideoSlot::LocalScreen) {
+                                    "Screen"
+                                } else {
+                                    "You"
+                                }
+                            }}
                         </span>
                     </div>
                 </div>
 
-                <Show when=move || !show_local_video() && (local_speaking() || audio_muted())>
+                <Show when=move || local_pip_hidden.get() && layout_memo.get().local_pip.is_some()>
+                    <button
+                        type="button"
+                        class="call-pip-show-btn"
+                        data-testid="call-pip-show-btn"
+                        aria-label="Show self-view preview"
+                        title="Show preview"
+                        on:click=move |ev: ev::MouseEvent| {
+                            ev.stop_propagation();
+                            local_pip_hidden.set(false);
+                        }
+                    >
+                        {icon(Icon::Eye)}
+                        <span>"Show preview"</span>
+                    </button>
+                </Show>
+
+                <div
+                    class="call-stage-pip call-local-screen-pip call-pip-draggable"
+                    class:dragging=move || local_screen_drag.dragging.get()
+                    node_ref=local_screen_drag.tile_ref
+                    attr:data-pip-x=move || local_screen_drag.x.get().to_string()
+                    attr:data-pip-y=move || local_screen_drag.y.get().to_string()
+                    hidden=move || layout_memo.get().local_screen_pip.is_none()
+                    data-testid="call-local-screen-pip"
+                    title="Click to swap to main stage · Drag to move"
+                    on:pointerdown=move |ev: ev::PointerEvent| {
+                        local_screen_drag.handle_pointerdown(ev, Some(stage_ref));
+                    }
+                    on:pointermove=move |ev: ev::PointerEvent| {
+                        local_screen_drag.handle_pointermove(ev);
+                    }
+                    on:pointerup=move |ev: ev::PointerEvent| {
+                        local_screen_drag.handle_pointerup(ev);
+                    }
+                    on:pointercancel=move |ev: ev::PointerEvent| {
+                        local_screen_drag.handle_pointercancel(ev);
+                    }
+                    on:click=move |ev: ev::MouseEvent| {
+                        ev.stop_propagation();
+                        if !local_screen_drag.consume_suppressed_click()
+                            && let Some(slot) = layout_memo.get_untracked().local_screen_pip
+                        {
+                            focus_tile_slot(slot);
+                        }
+                    }
+                >
+                    <video
+                        id="call-local-screen-video"
+                        class="call-pip-video screen-share"
+                        autoplay
+                        playsinline
+                        webkit-playsinline=""
+                        muted
+                        data-testid="call-local-screen-video"
+                    ></video>
+                    <span class="call-pip-swap-hint" aria-hidden="true">
+                        {icon(Icon::Swap)}
+                    </span>
+                    <div class="call-local-pip-tag">
+                        <span>"Your screen"</span>
+                    </div>
+                </div>
+
+                <Show when=move || !has_any_local_video() && (local_speaking() || audio_muted())>
                     <div
                         class="call-local-status-pill"
                         class:speaking=local_speaking
@@ -1709,9 +3153,9 @@ fn ActiveCallOverlayBody() -> impl IntoView {
                         }
                         title=move || {
                             if audio_muted() {
-                                "Unmute microphone"
+                                "Unmute microphone (M) · Hold Space to talk"
                             } else {
-                                "Mute microphone"
+                                "Mute microphone (M)"
                             }
                         }
                         on:click=move |_| {
@@ -1738,9 +3182,9 @@ fn ActiveCallOverlayBody() -> impl IntoView {
                         }
                         title=move || {
                             if video_enabled() {
-                                "Turn camera off"
+                                "Turn camera off (V)"
                             } else {
-                                "Turn camera on"
+                                "Turn camera on (V)"
                             }
                         }
                         disabled=move || {
@@ -1808,9 +3252,9 @@ fn ActiveCallOverlayBody() -> impl IntoView {
                             }
                             title=move || {
                                 if screen_sharing() {
-                                    "Stop screen sharing"
+                                    "Stop screen sharing (S)"
                                 } else {
-                                    "Share screen"
+                                    "Share screen (S)"
                                 }
                             }
                             disabled=move || {
@@ -1831,6 +3275,36 @@ fn ActiveCallOverlayBody() -> impl IntoView {
                             }}
                         </button>
                     </Show>
+
+                    <button
+                        type="button"
+                        class="btn icon call-ctrl call-chat-btn"
+                        data-testid="call-chat-btn"
+                        aria-label=move || {
+                            let count = chat_unread.get();
+                            if count > 0 {
+                                format!("Open chat ({count} unread)")
+                            } else {
+                                "Open chat".to_string()
+                            }
+                        }
+                        title="Open chat"
+                        on:click=open_call_chat
+                    >
+                        {icon(Icon::Chat)}
+                        <Show when=move || chat_unread.get() != 0>
+                            <span class="call-chat-unread" data-testid="call-chat-unread">
+                                {move || {
+                                    let count = chat_unread.get();
+                                    if count > 99 {
+                                        "99+".to_string()
+                                    } else {
+                                        count.to_string()
+                                    }
+                                }}
+                            </span>
+                        </Show>
+                    </button>
 
                     <button
                         type="button"

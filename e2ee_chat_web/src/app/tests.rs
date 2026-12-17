@@ -13,11 +13,16 @@ use crate::{
 
 use super::{
     call::{
-        IncomingCallLayer, active_incoming_call_layer, call_disabled_reason, call_phase_label,
-        can_toggle_call_media, candidate_pair_label, device_display_label, flip_camera_label,
-        is_camera_busy, is_camera_control_disabled, is_device_picker_disabled,
-        is_flip_camera_disabled, is_fullscreen_supported, is_rekey_button_disabled,
-        is_screen_share_disabled, resolved_device_selection, should_mirror_local_video,
+        CallShortcutAction, CallVideoInputs, CallVideoSlot, IncomingCallLayer,
+        PIP_DRAG_THRESHOLD_PX, PIP_GRID_STEPS, PipBounds, PipDragAction, PipDragState, PipSize,
+        active_incoming_call_layer, call_disabled_reason, call_phase_label,
+        can_auto_hide_call_chrome, can_toggle_call_media, candidate_pair_label,
+        device_display_label, flip_camera_label, in_call_chat_unread_count, is_camera_busy,
+        is_camera_control_disabled, is_device_picker_disabled, is_flip_camera_disabled,
+        is_fullscreen_supported, is_rekey_button_disabled, is_screen_share_disabled,
+        local_share_pill_label, map_call_shortcut_key, quantize_pip_step,
+        resolve_call_video_layout, resolve_minimized_video_slot, resolve_video_fit_contain,
+        resolved_device_selection, should_ignore_call_shortcut, should_mirror_slot,
         should_show_flip_camera, should_show_speaker_picker,
     },
     chat::{security_badge_parts, upload_percent},
@@ -740,10 +745,13 @@ fn voice_helpers_handle_speeds_non_finite_durations_and_waveforms() {
 
 #[test]
 fn call_flip_camera_visibility_mirroring_and_capability_gating() {
-    // Flip camera requires active local video (not screen sharing) plus either >=2 cameras or a
-    // touch device (iOS Safari may not enumerate multiple cameras before permission).
+    // Flip camera requires active local video (including while simultaneously screen sharing)
+    // plus either >=2 cameras or a touch device (iOS Safari may not enumerate multiple cameras
+    // before permission).
     assert!(!should_show_flip_camera(false, false, 2, true));
-    assert!(!should_show_flip_camera(true, true, 2, true));
+    assert!(!should_show_flip_camera(false, true, 2, true));
+    assert!(should_show_flip_camera(true, true, 2, true));
+    assert!(should_show_flip_camera(true, true, 2, false));
     assert!(!should_show_flip_camera(true, false, 0, false));
     assert!(!should_show_flip_camera(true, false, 1, false));
     assert!(should_show_flip_camera(true, false, 2, false));
@@ -762,11 +770,13 @@ fn call_flip_camera_visibility_mirroring_and_capability_gating() {
     );
     assert_eq!(flip_camera_label("", false), "Switch to front camera");
 
-    // Local preview mirrors only front camera, never rear camera or screen share.
-    assert!(should_mirror_local_video(false, true));
-    assert!(!should_mirror_local_video(false, false));
-    assert!(!should_mirror_local_video(true, true));
-    assert!(!should_mirror_local_video(true, false));
+    // Mirroring invariant: ONLY LocalCamera with local_video_mirrored == true gets mirrored.
+    assert!(should_mirror_slot(Some(CallVideoSlot::LocalCamera), true));
+    assert!(!should_mirror_slot(Some(CallVideoSlot::LocalCamera), false));
+    assert!(!should_mirror_slot(Some(CallVideoSlot::LocalScreen), true));
+    assert!(!should_mirror_slot(Some(CallVideoSlot::RemoteCamera), true));
+    assert!(!should_mirror_slot(Some(CallVideoSlot::RemoteScreen), true));
+    assert!(!should_mirror_slot(None, true));
 
     // Speaker selector is hidden whenever setSinkId is unsupported or no outputs exist.
     assert!(!should_show_speaker_picker(false, 2));
@@ -1141,4 +1151,582 @@ fn voice_waveform_pointer_state_separates_mouse_scrub_touch_scroll_and_clean_tap
         WaveformPointerAction::ReleaseCapture
     );
     assert_eq!(scrub_cancel, WaveformPointerState::Idle);
+}
+
+#[test]
+fn call_video_layout_routes_dual_streams_swaps_and_enforces_disjointness() {
+    // 1. Remote camera + local camera (standard 1:1 video call).
+    let cam_only = resolve_call_video_layout(CallVideoInputs {
+        has_remote_video: true,
+        remote_video_enabled: true,
+        local_video_enabled: true,
+        ..Default::default()
+    });
+    assert_eq!(cam_only.main, Some(CallVideoSlot::RemoteCamera));
+    assert_eq!(cam_only.remote_secondary, None);
+    assert_eq!(cam_only.local_pip, Some(CallVideoSlot::LocalCamera));
+    assert_eq!(cam_only.local_screen_pip, None);
+    assert_eq!(cam_only.effective_focus, None);
+    assert_eq!(
+        cam_only.element_for(CallVideoSlot::RemoteCamera),
+        Some("call-remote-video")
+    );
+    assert_eq!(
+        cam_only.element_for(CallVideoSlot::LocalCamera),
+        Some("call-local-video")
+    );
+
+    // 2. Remote screen + remote camera simultaneous: screen defaults to main, camera to secondary.
+    let dual_remote = resolve_call_video_layout(CallVideoInputs {
+        has_remote_video: true,
+        remote_video_enabled: true,
+        has_remote_screen: true,
+        remote_screen_sharing: true,
+        local_video_enabled: true,
+        ..Default::default()
+    });
+    assert_eq!(dual_remote.main, Some(CallVideoSlot::RemoteScreen));
+    assert_eq!(
+        dual_remote.remote_secondary,
+        Some(CallVideoSlot::RemoteCamera)
+    );
+    assert_eq!(dual_remote.local_pip, Some(CallVideoSlot::LocalCamera));
+    assert_eq!(dual_remote.local_screen_pip, None);
+    assert_eq!(
+        dual_remote.element_for(CallVideoSlot::RemoteScreen),
+        Some("call-remote-video")
+    );
+    assert_eq!(
+        dual_remote.element_for(CallVideoSlot::RemoteCamera),
+        Some("call-remote-secondary-video")
+    );
+
+    // 3. User tap-to-swap puts RemoteCamera on main and moves RemoteScreen to secondary tile.
+    let swapped_remote = resolve_call_video_layout(CallVideoInputs {
+        has_remote_video: true,
+        remote_video_enabled: true,
+        has_remote_screen: true,
+        remote_screen_sharing: true,
+        local_video_enabled: true,
+        focused_slot: Some(CallVideoSlot::RemoteCamera),
+        ..Default::default()
+    });
+    assert_eq!(swapped_remote.main, Some(CallVideoSlot::RemoteCamera));
+    assert_eq!(
+        swapped_remote.remote_secondary,
+        Some(CallVideoSlot::RemoteScreen)
+    );
+    assert_eq!(
+        swapped_remote.effective_focus,
+        Some(CallVideoSlot::RemoteCamera)
+    );
+
+    // 4. User tap-to-swap puts LocalCamera on main (mirrored) and moves RemoteCamera to secondary.
+    let swapped_local = resolve_call_video_layout(CallVideoInputs {
+        has_remote_video: true,
+        remote_video_enabled: true,
+        local_video_enabled: true,
+        focused_slot: Some(CallVideoSlot::LocalCamera),
+        ..Default::default()
+    });
+    assert_eq!(swapped_local.main, Some(CallVideoSlot::LocalCamera));
+    assert_eq!(
+        swapped_local.remote_secondary,
+        Some(CallVideoSlot::RemoteCamera)
+    );
+    assert_eq!(swapped_local.local_pip, None);
+    assert!(should_mirror_slot(swapped_local.main, true));
+    assert!(!should_mirror_slot(swapped_local.remote_secondary, true));
+
+    // 5. Auto fallback when swapped stream stops: focused LocalCamera turned off -> RemoteCamera.
+    let fallback = resolve_call_video_layout(CallVideoInputs {
+        has_remote_video: true,
+        remote_video_enabled: true,
+        local_video_enabled: false,
+        focused_slot: Some(CallVideoSlot::LocalCamera),
+        ..Default::default()
+    });
+    assert_eq!(fallback.main, Some(CallVideoSlot::RemoteCamera));
+    assert_eq!(fallback.remote_secondary, None);
+    assert_eq!(fallback.effective_focus, None);
+
+    // 6. Local camera + local screen simultaneous (with remote camera): sharer sees both own tiles.
+    let local_dual = resolve_call_video_layout(CallVideoInputs {
+        has_remote_video: true,
+        remote_video_enabled: true,
+        local_video_enabled: true,
+        local_screen_sharing: true,
+        ..Default::default()
+    });
+    assert_eq!(local_dual.main, Some(CallVideoSlot::RemoteCamera));
+    assert_eq!(local_dual.local_pip, Some(CallVideoSlot::LocalCamera));
+    assert_eq!(
+        local_dual.local_screen_pip,
+        Some(CallVideoSlot::LocalScreen)
+    );
+    assert!(should_mirror_slot(local_dual.local_pip, true));
+    assert!(!should_mirror_slot(local_dual.local_screen_pip, true));
+
+    // 7. Local camera + local screen when remote has NO video: LocalScreen takes main stage.
+    let local_screen_main = resolve_call_video_layout(CallVideoInputs {
+        local_video_enabled: true,
+        local_screen_sharing: true,
+        ..Default::default()
+    });
+    assert_eq!(local_screen_main.main, Some(CallVideoSlot::LocalScreen));
+    assert_eq!(
+        local_screen_main.local_pip,
+        Some(CallVideoSlot::LocalCamera)
+    );
+    assert_eq!(local_screen_main.local_screen_pip, None);
+
+    // 8. Local screen only (camera off) with remote video: LocalScreen uses local_pip slot.
+    let local_screen_pip_only = resolve_call_video_layout(CallVideoInputs {
+        has_remote_video: true,
+        remote_video_enabled: true,
+        local_video_enabled: false,
+        local_screen_sharing: true,
+        ..Default::default()
+    });
+    assert_eq!(
+        local_screen_pip_only.local_pip,
+        Some(CallVideoSlot::LocalScreen)
+    );
+    assert_eq!(local_screen_pip_only.local_screen_pip, None);
+    assert!(!should_mirror_slot(local_screen_pip_only.local_pip, true));
+
+    // 9. All 4 streams simultaneously map to 4 distinct DOM `<video>` elements.
+    let all_four = resolve_call_video_layout(CallVideoInputs {
+        has_remote_video: true,
+        remote_video_enabled: true,
+        has_remote_screen: true,
+        remote_screen_sharing: true,
+        local_video_enabled: true,
+        local_screen_sharing: true,
+        focused_slot: None,
+    });
+    assert_eq!(
+        all_four.element_for(CallVideoSlot::RemoteScreen),
+        Some("call-remote-video")
+    );
+    assert_eq!(
+        all_four.element_for(CallVideoSlot::RemoteCamera),
+        Some("call-remote-secondary-video")
+    );
+    assert_eq!(
+        all_four.element_for(CallVideoSlot::LocalCamera),
+        Some("call-local-video")
+    );
+    assert_eq!(
+        all_four.element_for(CallVideoSlot::LocalScreen),
+        Some("call-local-screen-video")
+    );
+
+    // 10. Exhaustive disjointness invariant across all 80 stream + focus combinations.
+    for rem_cam in [false, true] {
+        for rem_scr in [false, true] {
+            for loc_cam in [false, true] {
+                for loc_scr in [false, true] {
+                    for focus in [
+                        None,
+                        Some(CallVideoSlot::RemoteCamera),
+                        Some(CallVideoSlot::RemoteScreen),
+                        Some(CallVideoSlot::LocalCamera),
+                        Some(CallVideoSlot::LocalScreen),
+                    ] {
+                        let l = resolve_call_video_layout(CallVideoInputs {
+                            has_remote_video: rem_cam,
+                            remote_video_enabled: rem_cam,
+                            has_remote_screen: rem_scr,
+                            remote_screen_sharing: rem_scr,
+                            local_video_enabled: loc_cam,
+                            local_screen_sharing: loc_scr,
+                            focused_slot: focus,
+                        });
+                        let slots: Vec<_> =
+                            [l.main, l.remote_secondary, l.local_pip, l.local_screen_pip]
+                                .into_iter()
+                                .flatten()
+                                .collect();
+                        for (i, a) in slots.iter().enumerate() {
+                            for b in &slots[i + 1..] {
+                                assert_ne!(a, b, "duplicate slot {a:?} in {l:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Minimized PiP prefers RemoteScreen over RemoteCamera.
+    assert_eq!(
+        resolve_minimized_video_slot(false, false, false, false),
+        None
+    );
+    assert_eq!(
+        resolve_minimized_video_slot(true, true, false, false),
+        Some(CallVideoSlot::RemoteCamera)
+    );
+    assert_eq!(
+        resolve_minimized_video_slot(true, true, true, true),
+        Some(CallVideoSlot::RemoteScreen)
+    );
+    assert_eq!(resolve_minimized_video_slot(true, false, true, false), None);
+
+    // Local screen-share audio pill text.
+    assert_eq!(local_share_pill_label(false, false), None);
+    assert_eq!(local_share_pill_label(false, true), None);
+    assert_eq!(local_share_pill_label(true, false), Some("Sharing screen"));
+    assert_eq!(
+        local_share_pill_label(true, true),
+        Some("Sharing screen + audio")
+    );
+}
+
+#[test]
+fn pip_drag_state_quantization_threshold_and_size_cycling() {
+    assert_eq!(PIP_GRID_STEPS, 50);
+    assert_eq!(PIP_DRAG_THRESHOLD_PX, 8.0);
+
+    // Quantization bounds `0..=50`, clamping, midpoint, degenerate span, and non-finite guards.
+    assert_eq!(quantize_pip_step(0.0, 10.0, 110.0), 0);
+    assert_eq!(quantize_pip_step(10.0, 10.0, 110.0), 0);
+    assert_eq!(quantize_pip_step(60.0, 10.0, 110.0), 25);
+    assert_eq!(quantize_pip_step(110.0, 10.0, 110.0), 50);
+    assert_eq!(quantize_pip_step(500.0, 10.0, 110.0), 50);
+    assert_eq!(quantize_pip_step(50.0, 100.0, 100.0), 25);
+    assert_eq!(quantize_pip_step(50.0, 120.0, 80.0), 25);
+    assert_eq!(quantize_pip_step(f64::NAN, 0.0, 100.0), 50);
+
+    // Size cycling: md -> lg -> sm -> md.
+    assert_eq!(PipSize::default(), PipSize::Md);
+    assert_eq!(PipSize::Md.as_attr(), "md");
+    assert_eq!(PipSize::Md.next(), PipSize::Lg);
+    assert_eq!(PipSize::Lg.as_attr(), "lg");
+    assert_eq!(PipSize::Lg.next(), PipSize::Sm);
+    assert_eq!(PipSize::Sm.as_attr(), "sm");
+    assert_eq!(PipSize::Sm.next(), PipSize::Md);
+
+    let bounds = PipBounds {
+        min_x: 0.0,
+        max_x: 1000.0,
+        min_y: 0.0,
+        max_y: 500.0,
+    };
+
+    // Clean click (movement <= 8 px) never enters Dragging and returns Click on pointerup.
+    let mut click = PipDragState::Idle;
+    assert_eq!(
+        click.on_pointerdown(1, true, 0, 500.0, 250.0, 500.0, 250.0, bounds),
+        PipDragAction::None
+    );
+    // Exactly 8.0 px horizontally stays Pending.
+    assert_eq!(click.on_pointermove(1, 508.0, 250.0), PipDragAction::None);
+    assert!(!click.is_dragging());
+    assert_eq!(click.on_pointerup(1, 505.0, 252.0), PipDragAction::Click);
+    assert_eq!(click, PipDragState::Idle);
+
+    // Drag (> 8 px) transitions to Dragging with quantized coordinates and ends cleanly.
+    let mut drag = PipDragState::Idle;
+    // Non-primary pointer and non-left mouse button are ignored.
+    assert_eq!(
+        drag.on_pointerdown(2, false, 0, 100.0, 100.0, 100.0, 100.0, bounds),
+        PipDragAction::None
+    );
+    assert_eq!(
+        drag.on_pointerdown(2, true, 2, 100.0, 100.0, 100.0, 100.0, bounds),
+        PipDragAction::None
+    );
+    assert_eq!(
+        drag.on_pointerdown(3, true, 0, 100.0, 100.0, 100.0, 100.0, bounds),
+        PipDragAction::None
+    );
+    // Move +100 px right, +150 px down -> target (200, 250) -> (10, 25).
+    assert_eq!(
+        drag.on_pointermove(3, 200.0, 250.0),
+        PipDragAction::StartDrag { x: 10, y: 25 }
+    );
+    assert!(drag.is_dragging());
+    // Secondary pointer ignored while active drag runs.
+    assert_eq!(drag.on_pointermove(4, 900.0, 400.0), PipDragAction::None);
+    assert_eq!(drag.on_pointerup(4, 900.0, 400.0), PipDragAction::None);
+    // Continue moving past top-right edge clamps cleanly to (50, 0).
+    assert_eq!(
+        drag.on_pointermove(3, 1500.0, -50.0),
+        PipDragAction::Move { x: 50, y: 0 }
+    );
+    assert_eq!(drag.on_pointerup(3, 1500.0, -50.0), PipDragAction::EndDrag);
+    assert!(!drag.is_dragging());
+
+    // Pointercancel during active drag ends cleanly.
+    let mut cancel = PipDragState::Idle;
+    assert_eq!(
+        cancel.on_pointerdown(5, true, 0, 500.0, 250.0, 500.0, 250.0, bounds),
+        PipDragAction::None
+    );
+    assert_eq!(
+        cancel.on_pointermove(5, 520.0, 250.0),
+        PipDragAction::StartDrag { x: 26, y: 25 }
+    );
+    assert_eq!(cancel.on_pointercancel(5), PipDragAction::EndDrag);
+    assert_eq!(cancel, PipDragState::Idle);
+}
+
+#[test]
+fn call_shortcuts_auto_hide_fit_and_unread_badge_helpers() {
+    // Shortcut key mapping (M/V/S/F/Space/Escape) ignores key repeats for toggles and PTT.
+    assert_eq!(
+        map_call_shortcut_key("Escape", false),
+        Some(CallShortcutAction::CloseDrawer)
+    );
+    assert_eq!(
+        map_call_shortcut_key("m", false),
+        Some(CallShortcutAction::ToggleMute)
+    );
+    assert_eq!(
+        map_call_shortcut_key("M", false),
+        Some(CallShortcutAction::ToggleMute)
+    );
+    assert_eq!(map_call_shortcut_key("m", true), None);
+    assert_eq!(
+        map_call_shortcut_key("v", false),
+        Some(CallShortcutAction::ToggleCamera)
+    );
+    assert_eq!(
+        map_call_shortcut_key("V", false),
+        Some(CallShortcutAction::ToggleCamera)
+    );
+    assert_eq!(
+        map_call_shortcut_key("s", false),
+        Some(CallShortcutAction::ToggleScreenShare)
+    );
+    assert_eq!(
+        map_call_shortcut_key("S", false),
+        Some(CallShortcutAction::ToggleScreenShare)
+    );
+    assert_eq!(
+        map_call_shortcut_key("f", false),
+        Some(CallShortcutAction::ToggleFullscreen)
+    );
+    assert_eq!(
+        map_call_shortcut_key("F", false),
+        Some(CallShortcutAction::ToggleFullscreen)
+    );
+    assert_eq!(
+        map_call_shortcut_key(" ", false),
+        Some(CallShortcutAction::PushToTalkDown)
+    );
+    assert_eq!(map_call_shortcut_key(" ", true), None);
+    assert_eq!(map_call_shortcut_key("x", false), None);
+
+    // Shortcut ignore rules: modals, modifiers, form inputs, contenteditable, and Space on buttons.
+    assert!(!should_ignore_call_shortcut(
+        "m",
+        false,
+        false,
+        false,
+        false,
+        Some("DIV"),
+        false
+    ));
+    assert!(should_ignore_call_shortcut(
+        "m",
+        true,
+        false,
+        false,
+        false,
+        Some("DIV"),
+        false
+    ));
+    assert!(should_ignore_call_shortcut(
+        "m",
+        false,
+        true,
+        false,
+        false,
+        Some("DIV"),
+        false
+    ));
+    assert!(should_ignore_call_shortcut(
+        "m",
+        false,
+        false,
+        true,
+        false,
+        Some("DIV"),
+        false
+    ));
+    assert!(should_ignore_call_shortcut(
+        "m",
+        false,
+        false,
+        false,
+        true,
+        Some("DIV"),
+        false
+    ));
+    for editable_tag in ["INPUT", "TEXTAREA", "SELECT", "input"] {
+        assert!(should_ignore_call_shortcut(
+            "m",
+            false,
+            false,
+            false,
+            false,
+            Some(editable_tag),
+            false
+        ));
+    }
+    assert!(should_ignore_call_shortcut(
+        "v",
+        false,
+        false,
+        false,
+        false,
+        Some("DIV"),
+        true
+    ));
+    // Space is ignored on focused buttons/links so normal activation works, while M/F still work.
+    assert!(should_ignore_call_shortcut(
+        " ",
+        false,
+        false,
+        false,
+        false,
+        Some("BUTTON"),
+        false
+    ));
+    assert!(!should_ignore_call_shortcut(
+        "m",
+        false,
+        false,
+        false,
+        false,
+        Some("BUTTON"),
+        false
+    ));
+
+    // Video fit auto-default: contain for screen shares, cover for camera, override honored.
+    assert!(resolve_video_fit_contain(
+        Some(CallVideoSlot::RemoteScreen),
+        None
+    ));
+    assert!(resolve_video_fit_contain(
+        Some(CallVideoSlot::LocalScreen),
+        None
+    ));
+    assert!(!resolve_video_fit_contain(
+        Some(CallVideoSlot::RemoteCamera),
+        None
+    ));
+    assert!(!resolve_video_fit_contain(
+        Some(CallVideoSlot::LocalCamera),
+        None
+    ));
+    assert!(!resolve_video_fit_contain(None, None));
+    assert!(resolve_video_fit_contain(
+        Some(CallVideoSlot::RemoteCamera),
+        Some(true)
+    ));
+    assert!(!resolve_video_fit_contain(
+        Some(CallVideoSlot::RemoteScreen),
+        Some(false)
+    ));
+
+    // Auto-hide chrome eligibility gates.
+    assert!(can_auto_hide_call_chrome(
+        CallPhase::Connected,
+        true,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false
+    ));
+    assert!(!can_auto_hide_call_chrome(
+        CallPhase::Connecting,
+        true,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false
+    ));
+    assert!(!can_auto_hide_call_chrome(
+        CallPhase::Connected,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false
+    ));
+    assert!(!can_auto_hide_call_chrome(
+        CallPhase::Connected,
+        true,
+        true,
+        false,
+        false,
+        false,
+        false,
+        false
+    ));
+    assert!(!can_auto_hide_call_chrome(
+        CallPhase::Connected,
+        true,
+        false,
+        true,
+        false,
+        false,
+        false,
+        false
+    ));
+    assert!(!can_auto_hide_call_chrome(
+        CallPhase::Connected,
+        true,
+        false,
+        false,
+        true,
+        false,
+        false,
+        false
+    ));
+    assert!(!can_auto_hide_call_chrome(
+        CallPhase::Connected,
+        true,
+        false,
+        false,
+        false,
+        true,
+        false,
+        false
+    ));
+    assert!(!can_auto_hide_call_chrome(
+        CallPhase::Connected,
+        true,
+        false,
+        false,
+        false,
+        false,
+        true,
+        false
+    ));
+    assert!(!can_auto_hide_call_chrome(
+        CallPhase::Connected,
+        true,
+        false,
+        false,
+        false,
+        false,
+        false,
+        true
+    ));
+
+    // In-call chat unread badge prefers call peer unread count, falling back to total unread.
+    assert_eq!(in_call_chat_unread_count(0, 0), 0);
+    assert_eq!(in_call_chat_unread_count(3, 7), 3);
+    assert_eq!(in_call_chat_unread_count(0, 4), 4);
 }
