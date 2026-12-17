@@ -5,6 +5,7 @@ import {
   test,
   type Browser,
   type BrowserContext,
+  type Locator,
   type Page,
   type Response,
 } from '@playwright/test';
@@ -83,108 +84,115 @@ function parseTimerSecs(raw: string): number {
  * run deterministically without X11/Wayland capture while still exercising the 100% real WebRTC
  * dual-transceiver (`STREAM_SCREEN = 3` AES-256-GCM) and Web Audio screen-audio mixer pipelines.
  */
-async function installSyntheticDisplayMedia(ctx: BrowserContext): Promise<void> {
-  await ctx.addInitScript(() => {
-    const syntheticGetDisplayMedia = async (
-      constraints?: DisplayMediaStreamOptions,
-    ): Promise<MediaStream> => {
-      const canvas = document.createElement('canvas');
-      canvas.width = 640;
-      canvas.height = 360;
-      const ctx2d = canvas.getContext('2d');
-      let frame = 0;
-      const draw = () => {
-        if (!ctx2d) return;
-        frame += 1;
-        ctx2d.fillStyle = `hsl(${(frame * 12) % 360}, 65%, 24%)`;
-        ctx2d.fillRect(0, 0, canvas.width, canvas.height);
-        ctx2d.fillStyle = '#9ae6b5';
-        ctx2d.fillRect((frame * 14) % (canvas.width - 80), 48, 80, 80);
-        ctx2d.fillStyle = '#ffffff';
-        ctx2d.font = 'bold 28px monospace';
-        ctx2d.fillText(`SCREEN #${frame}`, 28, 220);
-      };
-      draw();
-      const timer = window.setInterval(draw, 66);
-      const stream = canvas.captureStream(15);
-      const videoTrack = stream.getVideoTracks()[0] ?? null;
-
-      let audioCtx: AudioContext | null = null;
-      let osc: OscillatorNode | null = null;
-      let audioTrack: MediaStreamTrack | null = null;
-      if (constraints && constraints.audio) {
-        try {
-          const AudioCtx =
-            window.AudioContext ||
-            (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-          if (AudioCtx) {
-            audioCtx = new AudioCtx();
-            if (audioCtx.state === 'suspended') {
-              void audioCtx.resume().catch(() => {});
-            }
-            osc = audioCtx.createOscillator();
-            osc.frequency.value = 440;
-            const gain = audioCtx.createGain();
-            gain.gain.value = 0.05;
-            const dest = audioCtx.createMediaStreamDestination();
-            osc.connect(gain);
-            gain.connect(dest);
-            osc.start();
-            audioTrack = dest.stream.getAudioTracks()[0] ?? null;
-            if (audioTrack) {
-              stream.addTrack(audioTrack);
-            }
-          }
-        } catch {
-          // Fall back cleanly to video-only display capture if AudioContext creation fails.
-        }
-      }
-
-      const cleanup = () => {
-        window.clearInterval(timer);
-        if (osc) {
-          try {
-            osc.stop();
-            osc.disconnect();
-          } catch {
-            // Ignore cleanup errors on closed audio nodes.
-          }
-          osc = null;
-        }
-        if (audioTrack) {
-          try {
-            audioTrack.stop();
-          } catch {
-            // Ignore.
-          }
-          audioTrack = null;
-        }
-        if (audioCtx) {
-          void audioCtx.close().catch(() => {});
-          audioCtx = null;
-        }
-      };
-
-      if (videoTrack) {
-        const origStop = videoTrack.stop.bind(videoTrack);
-        videoTrack.stop = () => {
-          cleanup();
-          origStop();
+async function installSyntheticDisplayMedia(
+  ctx: BrowserContext,
+  screenLabel = 'SCREEN',
+  hueOffset = 0,
+): Promise<void> {
+  await ctx.addInitScript(
+    ({ label, hueStart }: { label: string; hueStart: number }) => {
+      const syntheticGetDisplayMedia = async (
+        constraints?: DisplayMediaStreamOptions,
+      ): Promise<MediaStream> => {
+        const canvas = document.createElement('canvas');
+        canvas.width = 640;
+        canvas.height = 360;
+        const ctx2d = canvas.getContext('2d');
+        let frame = 0;
+        const draw = () => {
+          if (!ctx2d) return;
+          frame += 1;
+          ctx2d.fillStyle = `hsl(${(hueStart + frame * 12) % 360}, 65%, 24%)`;
+          ctx2d.fillRect(0, 0, canvas.width, canvas.height);
+          ctx2d.fillStyle = '#9ae6b5';
+          ctx2d.fillRect((frame * 14) % (canvas.width - 80), 48, 80, 80);
+          ctx2d.fillStyle = '#ffffff';
+          ctx2d.font = 'bold 28px monospace';
+          ctx2d.fillText(`${label} #${frame}`, 28, 220);
         };
-        videoTrack.addEventListener('ended', cleanup, { once: true });
+        draw();
+        const timer = window.setInterval(draw, 66);
+        const stream = canvas.captureStream(15);
+        const videoTrack = stream.getVideoTracks()[0] ?? null;
+
+        let audioCtx: AudioContext | null = null;
+        let osc: OscillatorNode | null = null;
+        let audioTrack: MediaStreamTrack | null = null;
+        if (constraints && constraints.audio) {
+          try {
+            const AudioCtx =
+              window.AudioContext ||
+              (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+            if (AudioCtx) {
+              audioCtx = new AudioCtx();
+              if (audioCtx.state === 'suspended') {
+                void audioCtx.resume().catch(() => {});
+              }
+              osc = audioCtx.createOscillator();
+              osc.frequency.value = hueStart === 0 ? 440 : 554;
+              const gain = audioCtx.createGain();
+              gain.gain.value = 0.05;
+              const dest = audioCtx.createMediaStreamDestination();
+              osc.connect(gain);
+              gain.connect(dest);
+              osc.start();
+              audioTrack = dest.stream.getAudioTracks()[0] ?? null;
+              if (audioTrack) {
+                stream.addTrack(audioTrack);
+              }
+            }
+          } catch {
+            // Fall back cleanly to video-only display capture if AudioContext creation fails.
+          }
+        }
+
+        const cleanup = () => {
+          window.clearInterval(timer);
+          if (osc) {
+            try {
+              osc.stop();
+              osc.disconnect();
+            } catch {
+              // Ignore cleanup errors on closed audio nodes.
+            }
+            osc = null;
+          }
+          if (audioTrack) {
+            try {
+              audioTrack.stop();
+            } catch {
+              // Ignore.
+            }
+            audioTrack = null;
+          }
+          if (audioCtx) {
+            void audioCtx.close().catch(() => {});
+            audioCtx = null;
+          }
+        };
+
+        if (videoTrack) {
+          const origStop = videoTrack.stop.bind(videoTrack);
+          videoTrack.stop = () => {
+            cleanup();
+            origStop();
+          };
+          videoTrack.addEventListener('ended', cleanup, { once: true });
+        }
+
+        return stream;
+      };
+
+      if (navigator.mediaDevices) {
+        Object.defineProperty(navigator.mediaDevices, 'getDisplayMedia', {
+          configurable: true,
+          writable: true,
+          value: syntheticGetDisplayMedia,
+        });
       }
-
-      return stream;
-    };
-
-    if (navigator.mediaDevices) {
-      Object.defineProperty(navigator.mediaDevices, 'getDisplayMedia', {
-        configurable: true,
-        writable: true,
-        value: syntheticGetDisplayMedia,
-      });
-    }
-  });
+    },
+    { label: screenLabel, hueStart: hueOffset },
+  );
 }
 
 async function readVideoProgress(
@@ -265,6 +273,110 @@ async function expectVideoFramesAdvancing(
       { message: `${label} (#${elementId}) decoded video frames advancing` },
     )
     .toBe(true);
+}
+
+type RectBox = { x: number; y: number; width: number; height: number };
+
+async function mustBoundingBox(locator: Locator, label: string): Promise<RectBox> {
+  const box = await locator.boundingBox();
+  expect(box, `${label} has bounding box`).not.toBeNull();
+  return box!;
+}
+
+function expectBoxesNonOverlapping(items: Array<{ label: string; box: RectBox }>): void {
+  for (let i = 0; i < items.length; i += 1) {
+    for (let j = i + 1; j < items.length; j += 1) {
+      const a = items[i];
+      const b = items[j];
+      const disjoint =
+        a.box.x + a.box.width <= b.box.x + 2 ||
+        b.box.x + b.box.width <= a.box.x + 2 ||
+        a.box.y + a.box.height <= b.box.y + 2 ||
+        b.box.y + b.box.height <= a.box.y + 2;
+      expect(
+        disjoint,
+        `${a.label} (${JSON.stringify(a.box)}) and ${b.label} (${JSON.stringify(b.box)}) must not overlap`,
+      ).toBe(true);
+    }
+  }
+}
+
+function expectBoxesIdentical(actual: RectBox, expected: RectBox, label: string): void {
+  expect(Math.abs(actual.x - expected.x), `${label} x unchanged`).toBeLessThanOrEqual(0.5);
+  expect(Math.abs(actual.y - expected.y), `${label} y unchanged`).toBeLessThanOrEqual(0.5);
+  expect(Math.abs(actual.width - expected.width), `${label} width unchanged`).toBeLessThanOrEqual(
+    0.5,
+  );
+  expect(Math.abs(actual.height - expected.height), `${label} height unchanged`).toBeLessThanOrEqual(
+    0.5,
+  );
+}
+
+async function readPreviewSnapshot(
+  tile: Locator,
+  label: string,
+): Promise<{
+  source: string;
+  x: string;
+  y: string;
+  w: string;
+  box: RectBox;
+}> {
+  const [source, x, y, w, box] = await Promise.all([
+    tile.getAttribute('data-video-source'),
+    tile.getAttribute('data-pip-x'),
+    tile.getAttribute('data-pip-y'),
+    tile.getAttribute('data-pip-w'),
+    mustBoundingBox(tile, label),
+  ]);
+  return {
+    source: source ?? '',
+    x: x ?? '',
+    y: y ?? '',
+    w: w ?? '',
+    box,
+  };
+}
+
+async function dragElementBy(
+  page: Page,
+  tile: Locator,
+  dx: number,
+  dy: number,
+  label: string,
+): Promise<void> {
+  const box = await mustBoundingBox(tile, label);
+  const startX = box.x + box.width / 2;
+  const startY = box.y + box.height / 2;
+  await page.mouse.move(startX, startY);
+  await page.mouse.down();
+  await page.mouse.move(startX + dx, startY + dy, { steps: 10 });
+  await page.mouse.up();
+}
+
+async function dragCornerHandleBy(
+  page: Page,
+  handle: Locator,
+  corner: 'nw' | 'ne' | 'sw' | 'se',
+  dx: number,
+  dy: number,
+  label: string,
+): Promise<void> {
+  const box = await mustBoundingBox(handle, label);
+  const startX = corner === 'nw' || corner === 'sw' ? box.x + 4 : box.x + box.width - 4;
+  const startY = corner === 'nw' || corner === 'ne' ? box.y + 4 : box.y + box.height - 4;
+  await page.mouse.move(startX, startY);
+  await page.mouse.down();
+  await page.mouse.move(startX + dx, startY + dy, { steps: 10 });
+  await page.mouse.up();
+}
+
+async function expectZeroInlineStyles(locator: Locator, label: string): Promise<void> {
+  await expect(locator, `${label} has zero inline style attribute`).not.toHaveAttribute('style');
+  await expect(
+    locator.locator('[style]'),
+    `${label} descendants have zero inline style attributes`,
+  ).toHaveCount(0);
 }
 
 /**
@@ -361,14 +473,15 @@ function buildAudioOnlyOpusWebm(): Buffer {
 }
 
 test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-media)', () => {
-  test('1:1 Pure-PQC E2EE video call over open modal, AES-256-GCM dual screen+camera, draggable PiP, shortcuts/PTT, in-call chat badge, ML-KEM-1024 rekey, and call-log callback', async ({
+  test('1:1 Pure-PQC E2EE video call over open modal, 4-stream unified call compositor (both peers camera+screen), corner drag-resize & swap invariance, multi-hide/reset, shortcuts/PTT, in-call chat badge, ML-KEM-1024 rekey, and call-log callback', async ({
     browser,
   }) => {
     const pageErrors: string[] = [];
     const cspErrors: string[] = [];
     const alice = await createMediaPeer(browser, 'alice', pageErrors, cspErrors);
-    await installSyntheticDisplayMedia(alice.ctx);
+    await installSyntheticDisplayMedia(alice.ctx, 'ALICE SCREEN', 0);
     const bob = await createMediaPeer(browser, 'bob', pageErrors, cspErrors);
+    await installSyntheticDisplayMedia(bob.ctx, 'BOB SCREEN', 180);
 
     try {
       await establishChat(alice.page, bob.page, 'Alice', 'Bob');
@@ -575,161 +688,471 @@ test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-
       await bob.page.getByTestId('call-sas-badge').click();
       await expect(bob.page.getByTestId('call-stats-panel')).toHaveCount(0);
 
-      // Simultaneous Screen Share + Camera (#1 & #6):
-      // Alice starts screen sharing while her camera stays ON, exercising dual E2EE video
-      // transceivers (`STREAM_VIDEO = 2` + `STREAM_SCREEN = 3`) and the screen-audio mixer.
+      // Unified 1-Main + 3-Preview Call Window Compositor with ALL 4 simultaneous video streams:
+      // BOTH Alice AND Bob keep camera ON AND start screen sharing simultaneously, exercising
+      // dual E2EE video transceivers (`STREAM_VIDEO = 2` + `STREAM_SCREEN = 3`) and the screen-audio
+      // mixer in both directions (`remote-screen`, `remote-camera`, `local-camera`, `local-screen`).
       const aliceShareBtn = alice.page.getByTestId('call-screen-share-btn');
       const aliceCamBtn = alice.page.getByTestId('call-camera-btn');
-      const aliceLocalPip = alice.page.getByTestId('call-local-pip');
-      const aliceLocalScreenPip = alice.page.getByTestId('call-local-screen-pip');
+      const bobShareBtn = bob.page.getByTestId('call-screen-share-btn');
+      const bobCamBtn = bob.page.getByTestId('call-camera-btn');
+      const aliceRemoteVideo = alice.page.getByTestId('call-remote-video');
       const bobRemoteVideo = bob.page.getByTestId('call-remote-video');
-      const bobSecondaryPip = bob.page.getByTestId('call-remote-secondary-pip');
 
+      const alicePreview0 = alice.page.getByTestId('call-preview-0');
+      const alicePreview1 = alice.page.getByTestId('call-preview-1');
+      const alicePreview2 = alice.page.getByTestId('call-preview-2');
+      const bobPreview0 = bob.page.getByTestId('call-preview-0');
+      const bobPreview1 = bob.page.getByTestId('call-preview-1');
+      const bobPreview2 = bob.page.getByTestId('call-preview-2');
+
+      // Step 1: Alice starts screen sharing while her camera stays ON.
+      await wakeCallChrome(alice.page);
       await expect(aliceCamBtn).toHaveAttribute('aria-pressed', 'true');
       await aliceShareBtn.click();
       await expect(aliceShareBtn).toHaveAttribute('aria-pressed', 'true');
       await expect(aliceCamBtn).toHaveAttribute('aria-pressed', 'true');
-
-      // Alice sees BOTH her local camera PiP (bottom-right) AND her local screen PiP (bottom-left)
-      // at disjoint stage positions, plus the screen+audio pill.
       await expect(alice.page.getByTestId('call-local-share-pill')).toContainText(
         'Sharing screen + audio',
       );
-      await expect(aliceLocalPip).toBeVisible();
-      await expect(aliceLocalScreenPip).toBeVisible();
-      await expect(aliceLocalScreenPip).toContainText('Your screen');
-      await expect(alice.page.getByTestId('call-local-screen-video')).not.toHaveClass(/\bmirrored\b/);
-      await expect
-        .poll(async () => (await readVideoProgress(alice.page, 'call-local-screen-video')).ready)
-        .toBe(true);
-      const aliceCamBox = await aliceLocalPip.boundingBox();
-      const aliceScreenBox = await aliceLocalScreenPip.boundingBox();
-      expect(aliceCamBox && aliceScreenBox, 'both Alice local PiPs have bounding boxes').toBeTruthy();
-      expect(
-        aliceScreenBox!.x + aliceScreenBox!.width,
-        'local screen PiP sits to the left of local camera PiP (non-overlapping)',
-      ).toBeLessThanOrEqual(aliceCamBox!.x + 4);
+      await expect(alicePreview0).toBeVisible();
+      await expect(alicePreview2).toBeVisible();
+      await expect(alicePreview2).toHaveAttribute('data-video-source', 'local-screen');
+      await expect(alicePreview2).toContainText('Your screen · audio');
 
-      // Bob receives BOTH Alice's shared screen on main stage (auto `fit-contain`) AND Alice's
-      // camera simultaneously on `call-remote-secondary-pip` (top-right, disjoint from Bob's
-      // bottom-right self-view PiP), with both video feeds advancing.
+      // Wait for Alice's screen stream to arrive cleanly on Bob before Bob starts his screen share
+      // so the second SDP renegotiation runs from a settled state.
       await expect(bob.page.getByTestId('call-remote-share-pill')).toBeVisible();
-      await expect(bobRemoteVideo).toBeVisible();
-      await expect(bobRemoteVideo).toHaveClass(/\bfit-contain\b/);
-      await expect(bobRemoteVideo).not.toHaveClass(/\bmirrored\b/);
-      await expect(bobSecondaryPip).toBeVisible();
-      await expect(bobSecondaryPip).toContainText('Alice');
-      const bobLocalPipBox = await bob.page.getByTestId('call-local-pip').boundingBox();
-      const bobSecBox = await bobSecondaryPip.boundingBox();
-      expect(bobLocalPipBox && bobSecBox, 'both Bob stage PiPs have bounding boxes').toBeTruthy();
-      expect(
-        bobSecBox!.y + bobSecBox!.height,
-        'remote secondary PiP sits above local camera PiP (non-overlapping)',
-      ).toBeLessThanOrEqual(bobLocalPipBox!.y + 4);
-      await expectVideoFramesAdvancing(bob.page, 'call-remote-video', 'bob remote shared screen');
-      await expectVideoFramesAdvancing(
-        bob.page,
-        'call-remote-secondary-video',
-        'bob remote camera secondary PiP',
+      await expect(bobRemoteVideo).toHaveAttribute('data-video-source', 'remote-screen');
+      await expect(bobPreview1).toBeVisible();
+      await expect(bobPreview1).toHaveAttribute('data-video-source', 'remote-camera');
+
+      // Step 2: Bob ALSO starts screen sharing while his camera stays ON -> 4 live video sources
+      // on BOTH Alice and Bob simultaneously!
+      await wakeCallChrome(bob.page);
+      await expect(bobCamBtn).toHaveAttribute('aria-pressed', 'true');
+      await bobShareBtn.click();
+      await expect(bobShareBtn).toHaveAttribute('aria-pressed', 'true');
+      await expect(bobCamBtn).toHaveAttribute('aria-pressed', 'true');
+      await expect(bob.page.getByTestId('call-local-share-pill')).toContainText(
+        'Sharing screen + audio',
       );
 
-      // Tap-to-swap on Bob: clicking secondary PiP swaps Alice's camera onto main stage and moves
-      // shared screen to secondary PiP; clicking Reset view restores the default stage.
-      await bobSecondaryPip.click();
-      const bobResetFocusBtn = bob.page.getByTestId('call-reset-focus-btn');
-      await expect(bobResetFocusBtn).toBeVisible();
-      await expect(bobSecondaryPip).toContainText('Shared screen');
-      await expect(bob.page.getByTestId('call-remote-secondary-video')).toHaveClass(/\bscreen-share\b/);
-      await expect(bobRemoteVideo).toHaveClass(/\bfit-cover\b/);
-      await expect
-        .poll(async () => (await readVideoProgress(bob.page, 'call-remote-video')).ready)
-        .toBe(true);
-      await expect
-        .poll(async () => (await readVideoProgress(bob.page, 'call-remote-secondary-video')).ready)
-        .toBe(true);
+      // Verify 4-stream unified compositor on BOTH Alice and Bob simultaneously.
+      for (const [peerName, p, remoteName] of [
+        ['alice', alice.page, 'Bob'],
+        ['bob', bob.page, 'Alice'],
+      ] as const) {
+        const mainVideo = p.getByTestId('call-remote-video');
+        await expect(p.getByTestId('call-local-share-pill')).toContainText(
+          'Sharing screen + audio',
+        );
+        await expect(p.getByTestId('call-remote-share-pill')).toContainText('Peer sharing screen');
+        await expect(mainVideo).toBeVisible();
+        await expect(mainVideo).toHaveAttribute('data-video-source', 'remote-screen');
+        await expect(mainVideo).toHaveClass(/\bfit-contain\b/);
+        await expect(mainVideo).not.toHaveClass(/\bmirrored\b/);
+        await expectZeroInlineStyles(mainVideo, `${peerName} main stage video`);
+        await expectVideoFramesAdvancing(p, 'call-remote-video', `${peerName} main remote-screen`);
 
-      await bobResetFocusBtn.click();
-      await expect(bobResetFocusBtn).toHaveCount(0);
-      await expect(bobSecondaryPip).toContainText('Alice');
-      await expect(bobRemoteVideo).toHaveClass(/\bfit-contain\b/);
+        // Default layout has zero customizations yet -> Reset layout button absent.
+        await expect(p.getByTestId('call-reset-layout-btn')).toHaveCount(0);
 
-      // Stop screen share on Alice: camera stays ON and Bob returns smoothly to Alice's camera.
+        const expectedSlots = [
+          {
+            slot: 0,
+            source: 'local-camera',
+            x: '50',
+            y: '50',
+            label: 'You',
+            mirrored: true,
+            isScreen: false,
+          },
+          {
+            slot: 1,
+            source: 'remote-camera',
+            x: '50',
+            y: '0',
+            label: remoteName,
+            mirrored: false,
+            isScreen: false,
+          },
+          {
+            slot: 2,
+            source: 'local-screen',
+            x: '0',
+            y: '50',
+            label: 'Your screen · audio',
+            mirrored: false,
+            isScreen: true,
+          },
+        ] as const;
+
+        const previewBoxes: Array<{ label: string; box: RectBox }> = [];
+        for (const cfg of expectedSlots) {
+          const tile = p.getByTestId(`call-preview-${cfg.slot}`);
+          const video = p.getByTestId(`call-preview-video-${cfg.slot}`);
+          await expect(tile, `${peerName} preview-${cfg.slot} visible`).toBeVisible();
+          await expect(tile).toHaveAttribute('data-video-source', cfg.source);
+          await expect(tile).toHaveAttribute('data-pip-x', cfg.x);
+          await expect(tile).toHaveAttribute('data-pip-y', cfg.y);
+          await expect(tile).toHaveAttribute('data-pip-w', '7');
+          await expect(tile).toContainText(cfg.label);
+          await expectZeroInlineStyles(tile, `${peerName} preview-${cfg.slot}`);
+
+          if (cfg.mirrored) {
+            await expect(video).toHaveClass(/\bmirrored\b/);
+          } else {
+            await expect(video).not.toHaveClass(/\bmirrored\b/);
+          }
+          if (cfg.isScreen) {
+            await expect(video).toHaveClass(/\bscreen-share\b/);
+          } else {
+            await expect(video).not.toHaveClass(/\bscreen-share\b/);
+          }
+
+          // Uniform controls on ALL 3 previews (camera AND screen): strictly Swap + Hide, ZERO S/M/L size presets!
+          const controls = tile.locator('.call-pip-controls');
+          await expect(controls.locator('button')).toHaveCount(2);
+          await expect(tile.getByTestId(`call-preview-swap-btn-${cfg.slot}`)).toBeVisible();
+          await expect(tile.getByTestId(`call-preview-hide-btn-${cfg.slot}`)).toBeVisible();
+          await expect(tile.getByTestId('call-pip-size-btn')).toHaveCount(0);
+          await expect(controls.locator('button', { hasText: /^(S|M|L)$/ })).toHaveCount(0);
+
+          // All 4 corner resize handles present on every preview window.
+          for (const corner of ['nw', 'ne', 'sw', 'se'] as const) {
+            await expect(
+              tile.getByTestId(`call-preview-resize-${corner}-${cfg.slot}`),
+            ).toBeAttached();
+          }
+
+          previewBoxes.push({
+            label: `${peerName} preview-${cfg.slot} (${cfg.source})`,
+            box: await mustBoundingBox(tile, `${peerName} preview-${cfg.slot}`),
+          });
+          await expectVideoFramesAdvancing(
+            p,
+            `call-preview-video-${cfg.slot}`,
+            `${peerName} preview-${cfg.slot} (${cfg.source})`,
+          );
+        }
+
+        expectBoxesNonOverlapping(previewBoxes);
+      }
+
+      await maybeCaptureScreenshot(alice.page, '02b-four-stream-compositor.png');
+
+      // Corner drag-to-resize + Position/Size Invariance Across Swap-Away & Swap-Back on Alice:
+      // Test BOTH a camera preview (`call-preview-0`: `local-camera`) AND a screen preview
+      // (`call-preview-2`: `local-screen`)!
+      const aliceResetLayoutBtn = alice.page.getByTestId('call-reset-layout-btn');
+
+      // (A) Camera preview (`call-preview-0` starting at bottom-right `(50, 50)`, `w=7`):
+      // 1. Drag to a new position -> assert `data-pip-x`/`data-pip-y` and visual box moved.
+      const cam0InitialBox = await mustBoundingBox(alicePreview0, 'alice preview-0 initial');
+      await dragElementBy(alice.page, alicePreview0, -180, -130, 'alice preview-0 drag');
+      const cam0DraggedX = Number.parseInt(
+        (await alicePreview0.getAttribute('data-pip-x')) ?? '50',
+        10,
+      );
+      const cam0DraggedY = Number.parseInt(
+        (await alicePreview0.getAttribute('data-pip-y')) ?? '50',
+        10,
+      );
+      expect(cam0DraggedX, 'preview-0 data-pip-x moved left').toBeLessThan(50);
+      expect(cam0DraggedY, 'preview-0 data-pip-y moved up').toBeLessThan(50);
+      const cam0DraggedBox = await mustBoundingBox(alicePreview0, 'alice preview-0 dragged');
+      expect(cam0DraggedBox.x, 'preview-0 visually moved left').toBeLessThan(cam0InitialBox.x - 80);
+      expect(cam0DraggedBox.y, 'preview-0 visually moved up').toBeLessThan(cam0InitialBox.y - 60);
+      await expectZeroInlineStyles(alicePreview0, 'alice preview-0 after drag');
+      await expect(aliceResetLayoutBtn).toBeVisible();
+
+      // 2. Corner drag-to-resize via top-left handle (`nw-0`) -> grows up-left while opposite
+      //    bottom-right corner stays anchored and aspect ratio stays ~16:9!
+      const cam0AnchorRight = cam0DraggedBox.x + cam0DraggedBox.width;
+      const cam0AnchorBottom = cam0DraggedBox.y + cam0DraggedBox.height;
+      await dragCornerHandleBy(
+        alice.page,
+        alicePreview0.getByTestId('call-preview-resize-nw-0'),
+        'nw',
+        -120,
+        -68,
+        'alice preview-0 nw resize',
+      );
+      const cam0Resized = await readPreviewSnapshot(alicePreview0, 'alice preview-0 resized');
+      expect(Number.parseInt(cam0Resized.w, 10), 'preview-0 data-pip-w grew').toBeGreaterThan(7);
+      expect(
+        cam0Resized.box.width,
+        'preview-0 rendered width grew meaningfully',
+      ).toBeGreaterThan(cam0DraggedBox.width + 50);
+      expect(
+        Math.abs(cam0Resized.box.width / cam0Resized.box.height - 16 / 9),
+        'preview-0 preserved ~16:9 aspect ratio during resize',
+      ).toBeLessThan(0.1);
+      expect(
+        Math.abs(cam0Resized.box.x + cam0Resized.box.width - cam0AnchorRight),
+        'preview-0 opposite right edge stayed anchored within 1 grid step',
+      ).toBeLessThanOrEqual(14);
+      expect(
+        Math.abs(cam0Resized.box.y + cam0Resized.box.height - cam0AnchorBottom),
+        'preview-0 opposite bottom edge stayed anchored within 1 grid step',
+      ).toBeLessThanOrEqual(14);
+      await expectZeroInlineStyles(alicePreview0, 'alice preview-0 after nw resize');
+
+      // (B) Screen preview (`call-preview-2` starting at bottom-left `(0, 50)`, `w=7`):
+      // 1. Drag right & up -> assert `data-pip-x`/`data-pip-y` and visual box moved.
+      const scr2InitialBox = await mustBoundingBox(alicePreview2, 'alice preview-2 initial');
+      await dragElementBy(alice.page, alicePreview2, 140, -140, 'alice preview-2 drag');
+      const scr2DraggedX = Number.parseInt(
+        (await alicePreview2.getAttribute('data-pip-x')) ?? '0',
+        10,
+      );
+      const scr2DraggedY = Number.parseInt(
+        (await alicePreview2.getAttribute('data-pip-y')) ?? '50',
+        10,
+      );
+      expect(scr2DraggedX, 'preview-2 data-pip-x moved right').toBeGreaterThan(0);
+      expect(scr2DraggedY, 'preview-2 data-pip-y moved up').toBeLessThan(50);
+      const scr2DraggedBox = await mustBoundingBox(alicePreview2, 'alice preview-2 dragged');
+      expect(scr2DraggedBox.x, 'preview-2 visually moved right').toBeGreaterThan(
+        scr2InitialBox.x + 60,
+      );
+      expect(scr2DraggedBox.y, 'preview-2 visually moved up').toBeLessThan(scr2InitialBox.y - 60);
+      await expectZeroInlineStyles(alicePreview2, 'alice preview-2 after drag');
+
+      // 2. Corner drag-to-resize via top-right handle (`ne-2`) -> grows up-right while opposite
+      //    bottom-left corner stays anchored and aspect ratio stays ~16:9!
+      const scr2AnchorLeft = scr2DraggedBox.x;
+      const scr2AnchorBottom = scr2DraggedBox.y + scr2DraggedBox.height;
+      await dragCornerHandleBy(
+        alice.page,
+        alicePreview2.getByTestId('call-preview-resize-ne-2'),
+        'ne',
+        130,
+        -75,
+        'alice preview-2 ne resize',
+      );
+      const scr2Resized = await readPreviewSnapshot(alicePreview2, 'alice preview-2 resized');
+      expect(Number.parseInt(scr2Resized.w, 10), 'preview-2 data-pip-w grew').toBeGreaterThan(7);
+      expect(
+        scr2Resized.box.width,
+        'preview-2 rendered width grew meaningfully',
+      ).toBeGreaterThan(scr2DraggedBox.width + 50);
+      expect(
+        Math.abs(scr2Resized.box.width / scr2Resized.box.height - 16 / 9),
+        'preview-2 preserved ~16:9 aspect ratio during resize',
+      ).toBeLessThan(0.1);
+      expect(
+        Math.abs(scr2Resized.box.x - scr2AnchorLeft),
+        'preview-2 opposite left edge stayed anchored within 1 grid step',
+      ).toBeLessThanOrEqual(14);
+      expect(
+        Math.abs(scr2Resized.box.y + scr2Resized.box.height - scr2AnchorBottom),
+        'preview-2 opposite bottom edge stayed anchored within 1 grid step',
+      ).toBeLessThanOrEqual(14);
+      await expectZeroInlineStyles(alicePreview2, 'alice preview-2 after ne resize');
+
+      // (C) Swap-Away & Swap-Back Position/Size Invariance via Swap button on screen preview (`preview-2`):
+      await expect(aliceRemoteVideo).toHaveAttribute('data-video-source', 'remote-screen');
+      await expect(alicePreview2).toHaveAttribute('data-video-source', 'local-screen');
+      await alicePreview2.getByTestId('call-preview-swap-btn-2').click();
+      await expect(aliceRemoteVideo).toHaveAttribute('data-video-source', 'local-screen');
+      await expect(aliceRemoteVideo).toHaveClass(/\bfit-contain\b/);
+      await expect(aliceRemoteVideo).not.toHaveClass(/\bmirrored\b/);
+      await expect(alicePreview2).toHaveAttribute('data-video-source', 'remote-screen');
+      await expect(alice.page.getByTestId('call-preview-video-2')).toHaveClass(/\bscreen-share\b/);
+      await expect(alice.page.getByTestId('call-preview-video-2')).not.toHaveClass(/\bmirrored\b/);
+
+      const scr2AfterSwapAway = await readPreviewSnapshot(
+        alicePreview2,
+        'alice preview-2 after swap-away',
+      );
+      expect(scr2AfterSwapAway.x).toBe(scr2Resized.x);
+      expect(scr2AfterSwapAway.y).toBe(scr2Resized.y);
+      expect(scr2AfterSwapAway.w).toBe(scr2Resized.w);
+      expectBoxesIdentical(scr2AfterSwapAway.box, scr2Resized.box, 'preview-2 swap-away');
+      await expectVideoFramesAdvancing(
+        alice.page,
+        'call-remote-video',
+        'alice main stage after swapping local-screen in',
+      );
+      await expectVideoFramesAdvancing(
+        alice.page,
+        'call-preview-video-2',
+        'alice preview-2 after swapping remote-screen in',
+      );
+
+      // Swap BACK via Swap button -> original sources return, position & size STILL identical!
+      await alicePreview2.getByTestId('call-preview-swap-btn-2').click();
+      await expect(aliceRemoteVideo).toHaveAttribute('data-video-source', 'remote-screen');
+      await expect(alicePreview2).toHaveAttribute('data-video-source', 'local-screen');
+      const scr2AfterSwapBack = await readPreviewSnapshot(
+        alicePreview2,
+        'alice preview-2 after swap-back',
+      );
+      expect(scr2AfterSwapBack.x).toBe(scr2Resized.x);
+      expect(scr2AfterSwapBack.y).toBe(scr2Resized.y);
+      expect(scr2AfterSwapBack.w).toBe(scr2Resized.w);
+      expectBoxesIdentical(scr2AfterSwapBack.box, scr2Resized.box, 'preview-2 swap-back');
+
+      // (D) Swap-Away & Swap-Back Position/Size Invariance via DIRECT BODY CLICK on camera preview (`preview-0`):
+      await expect(alicePreview0).toHaveAttribute('data-video-source', 'local-camera');
+      const cam0ClickPos = await mustBoundingBox(alicePreview0, 'alice preview-0 body click');
+      await alice.page.mouse.click(
+        cam0ClickPos.x + cam0ClickPos.width / 2,
+        cam0ClickPos.y + cam0ClickPos.height / 2,
+      );
+      await expect(aliceRemoteVideo).toHaveAttribute('data-video-source', 'local-camera');
+      await expect(aliceRemoteVideo).toHaveClass(/\bmirrored\b/);
+      await expect(aliceRemoteVideo).toHaveClass(/\bfit-cover\b/);
+      await expect(alicePreview0).toHaveAttribute('data-video-source', 'remote-screen');
+      await expect(alice.page.getByTestId('call-preview-video-0')).not.toHaveClass(/\bmirrored\b/);
+      await expect(alice.page.getByTestId('call-preview-video-0')).toHaveClass(/\bscreen-share\b/);
+
+      const cam0AfterSwapAway = await readPreviewSnapshot(
+        alicePreview0,
+        'alice preview-0 after body swap-away',
+      );
+      expect(cam0AfterSwapAway.x).toBe(cam0Resized.x);
+      expect(cam0AfterSwapAway.y).toBe(cam0Resized.y);
+      expect(cam0AfterSwapAway.w).toBe(cam0Resized.w);
+      expectBoxesIdentical(cam0AfterSwapAway.box, cam0Resized.box, 'preview-0 body swap-away');
+      await expectVideoFramesAdvancing(
+        alice.page,
+        'call-remote-video',
+        'alice main stage showing local-camera',
+      );
+      await expectVideoFramesAdvancing(
+        alice.page,
+        'call-preview-video-0',
+        'alice preview-0 showing remote-screen',
+      );
+
+      // Click preview-0 body again to swap BACK -> original sources return, position & size STILL identical!
+      await alice.page.mouse.click(
+        cam0ClickPos.x + cam0ClickPos.width / 2,
+        cam0ClickPos.y + cam0ClickPos.height / 2,
+      );
+      await expect(aliceRemoteVideo).toHaveAttribute('data-video-source', 'remote-screen');
+      await expect(aliceRemoteVideo).toHaveClass(/\bfit-contain\b/);
+      await expect(aliceRemoteVideo).not.toHaveClass(/\bmirrored\b/);
+      await expect(alicePreview0).toHaveAttribute('data-video-source', 'local-camera');
+      await expect(alice.page.getByTestId('call-preview-video-0')).toHaveClass(/\bmirrored\b/);
+      const cam0AfterSwapBack = await readPreviewSnapshot(
+        alicePreview0,
+        'alice preview-0 after body swap-back',
+      );
+      expect(cam0AfterSwapBack.x).toBe(cam0Resized.x);
+      expect(cam0AfterSwapBack.y).toBe(cam0Resized.y);
+      expect(cam0AfterSwapBack.w).toBe(cam0Resized.w);
+      expectBoxesIdentical(cam0AfterSwapBack.box, cam0Resized.box, 'preview-0 body swap-back');
+
+      // (E) Uniform Hide/Restore Bar (hide BOTH a camera preview AND a screen preview):
+      await alicePreview0.getByTestId('call-preview-hide-btn-0').click();
+      await expect(alicePreview0).toBeHidden();
+      await alicePreview2.getByTestId('call-preview-hide-btn-2').click();
+      await expect(alicePreview2).toBeHidden();
+
+      const hiddenPipsBar = alice.page.getByTestId('call-hidden-pips-bar');
+      const restoreBtn0 = alice.page.getByTestId('call-preview-show-btn-0');
+      const restoreBtn2 = alice.page.getByTestId('call-preview-show-btn-2');
+      await expect(hiddenPipsBar).toBeVisible();
+      await expect(restoreBtn0).toBeVisible();
+      await expect(restoreBtn0).toContainText('Show You');
+      await expect(restoreBtn2).toBeVisible();
+      await expect(restoreBtn2).toContainText('Show Your screen · audio');
+
+      // Restore screen preview (`preview-2`) -> reappears at its exact preserved `(x, y, w)` and box!
+      await restoreBtn2.click();
+      await expect(restoreBtn2).toHaveCount(0);
+      await expect(restoreBtn0).toBeVisible();
+      await expect(alicePreview2).toBeVisible();
+      const scr2Restored = await readPreviewSnapshot(alicePreview2, 'alice preview-2 restored');
+      expect(scr2Restored.source).toBe('local-screen');
+      expect(scr2Restored.x).toBe(scr2Resized.x);
+      expect(scr2Restored.y).toBe(scr2Resized.y);
+      expect(scr2Restored.w).toBe(scr2Resized.w);
+      expectBoxesIdentical(scr2Restored.box, scr2Resized.box, 'preview-2 restored');
+      await expectVideoFramesAdvancing(
+        alice.page,
+        'call-preview-video-2',
+        'alice preview-2 after restore',
+      );
+
+      // Also customize main stage focus (`preview-1` remote-camera -> main) so Reset layout exercises
+      // resetting custom focus, hidden previews, custom positions, AND custom widths in one click!
+      await alicePreview1.getByTestId('call-preview-swap-btn-1').click();
+      await expect(aliceRemoteVideo).toHaveAttribute('data-video-source', 'remote-camera');
+      await expect(alicePreview1).toHaveAttribute('data-video-source', 'remote-screen');
+      await expect(aliceResetLayoutBtn).toBeVisible();
+      await expect(aliceResetLayoutBtn).toContainText('Reset layout');
+
+      // (F) One-Click Reset Layout -> restores all 3 positions/widths/visibility + default main stage!
+      await aliceResetLayoutBtn.click();
+      await expect(aliceResetLayoutBtn).toHaveCount(0);
+      await expect(hiddenPipsBar).toHaveCount(0);
+      await expect(aliceRemoteVideo).toHaveAttribute('data-video-source', 'remote-screen');
+      await expect(aliceRemoteVideo).toHaveClass(/\bfit-contain\b/);
+
+      await expect(alicePreview0).toBeVisible();
+      await expect(alicePreview0).toHaveAttribute('data-video-source', 'local-camera');
+      await expect(alicePreview0).toHaveAttribute('data-pip-x', '50');
+      await expect(alicePreview0).toHaveAttribute('data-pip-y', '50');
+      await expect(alicePreview0).toHaveAttribute('data-pip-w', '7');
+
+      await expect(alicePreview1).toBeVisible();
+      await expect(alicePreview1).toHaveAttribute('data-video-source', 'remote-camera');
+      await expect(alicePreview1).toHaveAttribute('data-pip-x', '50');
+      await expect(alicePreview1).toHaveAttribute('data-pip-y', '0');
+      await expect(alicePreview1).toHaveAttribute('data-pip-w', '7');
+
+      await expect(alicePreview2).toBeVisible();
+      await expect(alicePreview2).toHaveAttribute('data-video-source', 'local-screen');
+      await expect(alicePreview2).toHaveAttribute('data-pip-x', '0');
+      await expect(alicePreview2).toHaveAttribute('data-pip-y', '50');
+      await expect(alicePreview2).toHaveAttribute('data-pip-w', '7');
+
+      // Stop screen sharing on BOTH peers cleanly -> cameras stay ON and both return to 1-Main + 1-Preview!
+      await wakeCallChrome(bob.page);
+      await bobShareBtn.click();
+      await expect(bobShareBtn).toHaveAttribute('aria-pressed', 'false');
+      await expect(bob.page.getByTestId('call-local-share-pill')).toHaveCount(0);
+      await expect(bobPreview2).toBeHidden();
+      await expect(bobCamBtn).toHaveAttribute('aria-pressed', 'true');
+      await expect(bobPreview0).toBeVisible();
+
+      await expect(alice.page.getByTestId('call-remote-share-pill')).toHaveCount(0);
+      await expect(alicePreview1).toBeHidden();
+      await expect(aliceRemoteVideo).toHaveAttribute('data-video-source', 'remote-camera');
+      await expect(aliceRemoteVideo).toHaveClass(/\bfit-cover\b/);
+
       await wakeCallChrome(alice.page);
       await aliceShareBtn.click();
       await expect(aliceShareBtn).toHaveAttribute('aria-pressed', 'false');
       await expect(alice.page.getByTestId('call-local-share-pill')).toHaveCount(0);
-      await expect(aliceLocalScreenPip).toBeHidden();
+      await expect(alicePreview2).toBeHidden();
       await expect(aliceCamBtn).toHaveAttribute('aria-pressed', 'true');
-      await expect(aliceLocalPip).toBeVisible();
+      await expect(alicePreview0).toBeVisible();
+      await expect(aliceResetLayoutBtn).toHaveCount(0);
 
       await expect(bob.page.getByTestId('call-remote-share-pill')).toHaveCount(0);
-      await expect(bobSecondaryPip).toBeHidden();
+      await expect(bobPreview1).toBeHidden();
       await expect(bobRemoteVideo).toBeVisible();
+      await expect(bobRemoteVideo).toHaveAttribute('data-video-source', 'remote-camera');
       await expect(bobRemoteVideo).toHaveClass(/\bfit-cover\b/);
       await expectVideoFramesAdvancing(
         bob.page,
         'call-remote-video',
         'bob remote camera after stopping screen share',
       );
-
-      // Strict-CSP Draggable, Resizable & Hideable Floating PiP (#2) on Alice:
-      await expect(aliceLocalPip).toHaveAttribute('data-pip-x', '50');
-      await expect(aliceLocalPip).toHaveAttribute('data-pip-y', '50');
-      await expect(aliceLocalPip).toHaveAttribute('data-pip-size', 'md');
-      await expect(aliceLocalPip).not.toHaveAttribute('style');
-
-      const pipBox = await aliceLocalPip.boundingBox();
-      expect(pipBox, 'alice local PiP has bounding box').not.toBeNull();
-      const startX = pipBox!.x + pipBox!.width / 2;
-      const startY = pipBox!.y + pipBox!.height / 2;
-      await alice.page.mouse.move(startX, startY);
-      await alice.page.mouse.down();
-      await alice.page.mouse.move(startX - 280, startY - 180, { steps: 10 });
-      await alice.page.mouse.up();
-
-      const draggedX = Number.parseInt(
-        (await aliceLocalPip.getAttribute('data-pip-x')) ?? '50',
-        10,
+      await expectVideoFramesAdvancing(
+        alice.page,
+        'call-remote-video',
+        'alice remote camera after stopping screen share',
       );
-      const draggedY = Number.parseInt(
-        (await aliceLocalPip.getAttribute('data-pip-y')) ?? '50',
-        10,
-      );
-      expect(draggedX, 'data-pip-x changed after dragging PiP left').toBeLessThan(50);
-      expect(draggedY, 'data-pip-y changed after dragging PiP up').toBeLessThan(50);
-      const draggedBox = await aliceLocalPip.boundingBox();
-      expect(draggedBox, 'dragged PiP still has bounding box').not.toBeNull();
-      expect(draggedBox!.x, 'rendered PiP visually moved left').toBeLessThan(pipBox!.x - 80);
-      expect(draggedBox!.y, 'rendered PiP visually moved up').toBeLessThan(pipBox!.y - 60);
-      await expect(aliceLocalPip).not.toHaveAttribute('style');
-      await expect(alice.page.getByTestId('call-reset-focus-btn')).toHaveCount(0);
-
-      // Size cycle: md -> lg -> sm -> md (verify both attribute and actual rendered width).
-      const mdWidth = draggedBox!.width;
-      const alicePipSizeBtn = aliceLocalPip.getByTestId('call-pip-size-btn');
-      await alicePipSizeBtn.click();
-      await expect(aliceLocalPip).toHaveAttribute('data-pip-size', 'lg');
-      const lgWidth = (await aliceLocalPip.boundingBox())!.width;
-      expect(lgWidth, 'lg PiP is visually wider than md').toBeGreaterThan(mdWidth + 30);
-      await alicePipSizeBtn.click();
-      await expect(aliceLocalPip).toHaveAttribute('data-pip-size', 'sm');
-      const smWidth = (await aliceLocalPip.boundingBox())!.width;
-      expect(smWidth, 'sm PiP is visually narrower than md').toBeLessThan(mdWidth - 30);
-      await alicePipSizeBtn.click();
-      await expect(aliceLocalPip).toHaveAttribute('data-pip-size', 'md');
-
-      // Hide & restore self-view preview.
-      await aliceLocalPip.getByTestId('call-pip-hide-btn').click();
-      await expect(aliceLocalPip).toBeHidden();
-      const alicePipShowBtn = alice.page.getByTestId('call-pip-show-btn');
-      await expect(alicePipShowBtn).toBeVisible();
-      await alicePipShowBtn.click();
-      await expect(aliceLocalPip).toBeVisible();
-      await expect(alicePipShowBtn).toHaveCount(0);
 
       // Fit toggle (#4) on Alice's main video stage:
       await wakeCallChrome(alice.page);
-      const aliceRemoteVideo = alice.page.getByTestId('call-remote-video');
       const aliceFitBtn = alice.page.getByTestId('call-fit-btn');
       await expect(aliceRemoteVideo).toHaveClass(/\bfit-cover\b/);
       await expect(aliceFitBtn).toHaveAttribute('aria-pressed', 'false');
@@ -797,7 +1220,12 @@ test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-
       await expect(alice.page.getByTestId('call-overlay')).toHaveCount(0);
       await expect(alice.page.getByTestId('call-minimized-bar')).toBeVisible();
       await expect(alice.page.getByTestId('call-mini-timer')).toHaveText(/^\d+:\d{2}$/);
-      await expect(alice.page.getByTestId('call-mini-pip')).toBeVisible();
+      const aliceMiniPip = alice.page.getByTestId('call-mini-pip');
+      await expect(aliceMiniPip).toBeVisible();
+      await expect(aliceMiniPip).toHaveAttribute('data-pip-x', '50');
+      await expect(aliceMiniPip).toHaveAttribute('data-pip-y', '50');
+      await expect(aliceMiniPip).toHaveAttribute('data-pip-w', '7');
+      await expectZeroInlineStyles(aliceMiniPip, 'alice mini PiP initial');
       await expect(
         alice.page.locator('.messages .bubble', { hasText: inCallFromBob }),
       ).toBeVisible();
@@ -807,6 +1235,64 @@ test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-
       const midCallText = 'Chatting live while our Pure-PQC video call is minimized!';
       await sendTextMessage(alice.page, midCallText);
       await expect(alice.page.getByTestId('call-minimized-bar')).toBeVisible();
+
+      // Minimized floating preview is draggable and corner-resizable (`nw`) with zero inline styles!
+      const miniInitialBox = await mustBoundingBox(aliceMiniPip, 'alice mini PiP initial');
+      await dragElementBy(alice.page, aliceMiniPip, -180, -160, 'alice mini PiP drag');
+      await expect(alice.page.getByTestId('call-overlay')).toHaveCount(0);
+      await expect(alice.page.getByTestId('call-minimized-bar')).toBeVisible();
+      const miniDraggedX = Number.parseInt(
+        (await aliceMiniPip.getAttribute('data-pip-x')) ?? '50',
+        10,
+      );
+      const miniDraggedY = Number.parseInt(
+        (await aliceMiniPip.getAttribute('data-pip-y')) ?? '50',
+        10,
+      );
+      expect(miniDraggedX, 'mini PiP data-pip-x moved left').toBeLessThan(50);
+      expect(miniDraggedY, 'mini PiP data-pip-y moved up').toBeLessThan(50);
+      const miniDraggedBox = await mustBoundingBox(aliceMiniPip, 'alice mini PiP dragged');
+      expect(miniDraggedBox.x, 'mini PiP visually moved left').toBeLessThan(
+        miniInitialBox.x - 80,
+      );
+      expect(miniDraggedBox.y, 'mini PiP visually moved up').toBeLessThan(miniInitialBox.y - 60);
+      await expectZeroInlineStyles(aliceMiniPip, 'alice mini PiP after drag');
+
+      const miniAnchorRight = miniDraggedBox.x + miniDraggedBox.width;
+      const miniAnchorBottom = miniDraggedBox.y + miniDraggedBox.height;
+      await dragCornerHandleBy(
+        alice.page,
+        aliceMiniPip.getByTestId('call-mini-pip-resize-nw'),
+        'nw',
+        -100,
+        -56,
+        'alice mini PiP nw resize',
+      );
+      await expect(alice.page.getByTestId('call-overlay')).toHaveCount(0);
+      await expect(alice.page.getByTestId('call-minimized-bar')).toBeVisible();
+      const miniResizedW = Number.parseInt(
+        (await aliceMiniPip.getAttribute('data-pip-w')) ?? '7',
+        10,
+      );
+      expect(miniResizedW, 'mini PiP data-pip-w grew after nw corner drag').toBeGreaterThan(7);
+      const miniResizedBox = await mustBoundingBox(aliceMiniPip, 'alice mini PiP resized');
+      expect(
+        miniResizedBox.width,
+        'mini PiP rendered width grew meaningfully',
+      ).toBeGreaterThan(miniDraggedBox.width + 40);
+      expect(
+        Math.abs(miniResizedBox.width / miniResizedBox.height - 16 / 9),
+        'mini PiP preserved ~16:9 aspect ratio during resize',
+      ).toBeLessThan(0.1);
+      expect(
+        Math.abs(miniResizedBox.x + miniResizedBox.width - miniAnchorRight),
+        'mini PiP opposite right edge stayed anchored within 1 grid step',
+      ).toBeLessThanOrEqual(16);
+      expect(
+        Math.abs(miniResizedBox.y + miniResizedBox.height - miniAnchorBottom),
+        'mini PiP opposite bottom edge stayed anchored within 1 grid step',
+      ).toBeLessThanOrEqual(16);
+      await expectZeroInlineStyles(aliceMiniPip, 'alice mini PiP after nw resize');
 
       await maybeCaptureScreenshot(alice.page, '03-minimized-call-chatting.png');
 
