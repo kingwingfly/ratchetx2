@@ -91,7 +91,7 @@ html[data-theme="liquid-glass-light"] {
   --theater-accent-glow: rgba(96, 165, 250, 0.4);
 
   /* Calls, toasts & dropzone */
-  --call-stage-bg: radial-gradient(circle at 50% 24%, rgba(168, 208, 255, 0.45) 0%, rgba(226, 236, 250, 0.84) 55%, #e8eff8 100%);
+  --call-stage-bg: radial-gradient(circle at 50% 24%, #d2e4fb 0%, #e4edf9 55%, #e8eff8 100%) #eef3f9;
   --call-chrome-bg: rgba(255, 255, 255, 0.76);
   --call-panel-bg: rgba(248, 251, 255, 0.94);
   --call-ptt-bg: rgba(225, 238, 255, 0.94);
@@ -182,7 +182,7 @@ html[data-theme="liquid-glass-light"] {
     --warn-line: #84652c;
     --warn-bg: rgba(51, 39, 17, 0.82);
 
-    --call-stage-bg: radial-gradient(circle at 50% 28%, rgba(36, 62, 102, 0.72) 0%, #0c121c 74%);
+    --call-stage-bg: radial-gradient(circle at 50% 28%, #1c304e 0%, #0c121c 74%) #0c121c;
     --call-chrome-bg: rgba(17, 25, 39, 0.78);
     --call-panel-bg: rgba(15, 23, 36, 0.94);
     --call-ptt-bg: rgba(24, 48, 78, 0.92);
@@ -272,7 +272,7 @@ html[data-theme="liquid-glass-dark"] {
   --warn-line: #84652c;
   --warn-bg: rgba(51, 39, 17, 0.82);
 
-  --call-stage-bg: radial-gradient(circle at 50% 28%, rgba(36, 62, 102, 0.72) 0%, #0c121c 74%);
+  --call-stage-bg: radial-gradient(circle at 50% 28%, #1c304e 0%, #0c121c 74%) #0c121c;
   --call-chrome-bg: rgba(17, 25, 39, 0.78);
   --call-panel-bg: rgba(15, 23, 36, 0.94);
   --call-ptt-bg: rgba(24, 48, 78, 0.92);
@@ -2170,6 +2170,7 @@ html[data-theme="sakura-aqua-neko"] .chat-item { border-radius: 12px; }
     --danger-bg: #fee2e2;
     --danger-hover-bg: #fecaca;
     --warn-bg: #fef3c7;
+    --call-stage-bg: #eef3f9;
     --call-chrome-bg: #f6f9fd;
     --call-panel-bg: #f6f9fd;
     --call-ptt-bg: #dceaff;
@@ -2198,6 +2199,7 @@ html[data-theme="sakura-aqua-neko"] .chat-item { border-radius: 12px; }
       --danger-bg: #3b161e;
       --danger-hover-bg: #511c27;
       --warn-bg: #332711;
+      --call-stage-bg: #0c121c;
       --call-chrome-bg: #111927;
       --call-panel-bg: #111927;
       --call-ptt-bg: #1b3252;
@@ -2226,6 +2228,7 @@ html[data-theme="sakura-aqua-neko"] .chat-item { border-radius: 12px; }
     --danger-bg: #3b161e;
     --danger-hover-bg: #511c27;
     --warn-bg: #332711;
+    --call-stage-bg: #0c121c;
     --call-chrome-bg: #111927;
     --call-panel-bg: #111927;
     --call-ptt-bg: #1b3252;
