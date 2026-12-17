@@ -214,6 +214,15 @@ async function assertZeroInlineStylesInAppearance(dialog: Locator): Promise<void
     if (document.documentElement.hasAttribute('style')) {
       offenders.push('html');
     }
+    const header = el.querySelector('.settings-header');
+    if (header) {
+      if (header.hasAttribute('style')) {
+        offenders.push('settings-header');
+      }
+      for (const node of header.querySelectorAll('[style]')) {
+        offenders.push(`settings-header:${node.tagName.toLowerCase()}.${node.className}`);
+      }
+    }
     const section = el.querySelector('[data-testid="appearance-section"]');
     if (section) {
       if (section.hasAttribute('style')) {
@@ -225,9 +234,167 @@ async function assertZeroInlineStylesInAppearance(dialog: Locator): Promise<void
     }
     return offenders;
   });
-  expect(inlineCount, 'Expected zero inline style attributes on <html> or appearance-section').toEqual(
-    [],
+  expect(
+    inlineCount,
+    'Expected zero inline style attributes on <html>, settings-header, or appearance-section',
+  ).toEqual([]);
+}
+
+interface CloseButtonBox {
+  x: number;
+  y: number;
+  right: number;
+  bottom: number;
+  width: number;
+  height: number;
+}
+
+async function assertThemePickerFolded(
+  dialog: Locator,
+  expected?: { swatch?: string; label?: string; hint?: string },
+): Promise<void> {
+  const toggle = dialog.getByTestId('theme-picker-toggle');
+  await expect(toggle).toBeVisible();
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  await expect(toggle).toHaveAttribute('aria-controls', 'theme-picker-panel');
+  await expect(toggle).not.toHaveClass(/\bopen\b/);
+  await expect(toggle.locator('.theme-disclosure-action')).toHaveText('Choose theme');
+  await expect(dialog.getByTestId('theme-picker-panel')).toHaveCount(0);
+  await expect(dialog.getByTestId('theme-grid')).toHaveCount(0);
+
+  const swatch = toggle.locator('.theme-swatch');
+  await expect(swatch).toBeVisible();
+  if (expected?.swatch !== undefined) {
+    await expect(swatch).toHaveAttribute('data-swatch', expected.swatch);
+  } else {
+    await expect(swatch).toHaveAttribute('data-swatch', /.+/);
+  }
+
+  const label = toggle.locator('.theme-disclosure-copy strong');
+  const hint = toggle.locator('.theme-disclosure-copy small');
+  await expect(label).toBeVisible();
+  await expect(hint).toBeVisible();
+  if (expected?.label !== undefined) {
+    await expect(label).toHaveText(expected.label);
+  }
+  if (expected?.hint !== undefined) {
+    await expect(hint).toHaveText(expected.hint);
+  }
+}
+
+async function expandThemePicker(dialog: Locator): Promise<void> {
+  const toggle = dialog.getByTestId('theme-picker-toggle');
+  await expect(toggle).toBeVisible();
+  if ((await toggle.getAttribute('aria-expanded')) !== 'true') {
+    await toggle.click();
+  }
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+  await expect(toggle).toHaveClass(/\bopen\b/);
+  await expect(toggle.locator('.theme-disclosure-action')).toHaveText('Hide themes');
+  await expect(dialog.getByTestId('theme-picker-panel')).toBeVisible();
+  await expect(dialog.getByTestId('theme-grid')).toBeVisible();
+}
+
+async function collapseThemePicker(dialog: Locator): Promise<void> {
+  const toggle = dialog.getByTestId('theme-picker-toggle');
+  await expect(toggle).toBeVisible();
+  if ((await toggle.getAttribute('aria-expanded')) !== 'false') {
+    await toggle.click();
+  }
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  await expect(toggle).not.toHaveClass(/\bopen\b/);
+  await expect(toggle.locator('.theme-disclosure-action')).toHaveText('Choose theme');
+  await expect(dialog.getByTestId('theme-picker-panel')).toHaveCount(0);
+  await expect(dialog.getByTestId('theme-grid')).toHaveCount(0);
+}
+
+async function assertPinnedHeaderCloseButton(
+  dialog: Locator,
+  viewport: { width: number; height: number },
+  contextLabel: string,
+): Promise<CloseButtonBox> {
+  const closeButtons = dialog.getByRole('button', { name: 'Close', exact: true });
+  await expect(closeButtons, `${contextLabel}: strictly one Close button in Settings`).toHaveCount(1);
+  await expect(closeButtons).toHaveAttribute('data-testid', 'settings-close');
+
+  const closeBtn = dialog.locator('.settings-header [data-testid="settings-close"]');
+  await expect(closeBtn, `${contextLabel}: Close button visible inside settings-header`).toBeVisible();
+  await expect(closeBtn, `${contextLabel}: Close button enabled`).toBeEnabled();
+  await expect(closeBtn).toHaveAttribute('aria-label', 'Close');
+
+  const geom = await dialog.evaluate((el) => {
+    const header = el.querySelector<HTMLElement>('.settings-header');
+    const title = header?.querySelector<HTMLElement>('h2');
+    const btn = header?.querySelector<HTMLElement>('[data-testid="settings-close"]');
+    if (!header || !title || !btn) {
+      throw new Error('Missing .settings-header, heading, or settings-close button');
+    }
+    const dialogRect = el.getBoundingClientRect();
+    const headerRect = header.getBoundingClientRect();
+    const titleRect = title.getBoundingClientRect();
+    const btnRect = btn.getBoundingClientRect();
+    const centerX = btnRect.left + btnRect.width / 2;
+    const centerY = btnRect.top + btnRect.height / 2;
+    const hit = document.elementFromPoint(centerX, centerY);
+    const hitInsideClose = Boolean(hit && (hit === btn || btn.contains(hit)));
+    return {
+      dialog: {
+        x: dialogRect.left,
+        y: dialogRect.top,
+        right: dialogRect.right,
+        width: dialogRect.width,
+      },
+      header: {
+        y: headerRect.top,
+        bottom: headerRect.bottom,
+      },
+      title: {
+        right: titleRect.right,
+      },
+      close: {
+        x: btnRect.left,
+        y: btnRect.top,
+        right: btnRect.right,
+        bottom: btnRect.bottom,
+        width: btnRect.width,
+        height: btnRect.height,
+      },
+      hitInsideClose,
+    };
+  });
+
+  expect(geom.close.width, `${contextLabel}: Close button width`).toBeGreaterThan(20);
+  expect(geom.close.height, `${contextLabel}: Close button height`).toBeGreaterThan(20);
+  expect(geom.close.x, `${contextLabel}: Close button within viewport left`).toBeGreaterThanOrEqual(0);
+  expect(geom.close.y, `${contextLabel}: Close button within viewport top`).toBeGreaterThanOrEqual(0);
+  expect(geom.close.right, `${contextLabel}: Close button within viewport right`).toBeLessThanOrEqual(
+    viewport.width + 1,
   );
+  expect(geom.close.bottom, `${contextLabel}: Close button within viewport bottom`).toBeLessThanOrEqual(
+    viewport.height + 1,
+  );
+  expect(geom.close.x, `${contextLabel}: Close button to the right of Settings heading`).toBeGreaterThan(
+    geom.title.right,
+  );
+  expect(geom.close.x, `${contextLabel}: Close button in upper-right quadrant`).toBeGreaterThanOrEqual(
+    geom.dialog.x + geom.dialog.width * 0.7,
+  );
+  expect(
+    geom.dialog.right - geom.close.right,
+    `${contextLabel}: Close button near right edge of dialog`,
+  ).toBeLessThanOrEqual(32);
+  expect(geom.close.y, `${contextLabel}: Close button inside header top`).toBeGreaterThanOrEqual(
+    geom.header.y - 1,
+  );
+  expect(geom.close.bottom, `${contextLabel}: Close button inside header bottom`).toBeLessThanOrEqual(
+    geom.header.bottom + 1,
+  );
+  expect(geom.close.y - geom.dialog.y, `${contextLabel}: Close button near dialog top`).toBeLessThanOrEqual(
+    32,
+  );
+  expect(geom.hitInsideClose, `${contextLabel}: Close button unoccluded and clickable`).toBe(true);
+
+  return geom.close;
 }
 
 function parseRgba(css: string): [number, number, number, number] {
@@ -321,6 +488,92 @@ test.describe('multi-theme appearance switcher (#42)', () => {
     await guard.assertClean();
   });
 
+  test('opens Settings with folded theme picker, toggles expand/collapse, resets folded on reopen, and pins Close button in upper-right header', async ({
+    browser,
+  }) => {
+    const viewport = { width: 1280, height: 800 };
+    const ctx = await browser.newContext({ viewport, colorScheme: 'light' });
+    const page = await ctx.newPage();
+
+    try {
+      const guard = await attachStrictGuards(page);
+      await createVault(page, 'AliceFolded', TEST_PASSPHRASE, { signIn: false });
+
+      const dialog = await openSettings(page);
+      await expect(dialog).toHaveClass(/\bsettings\b/);
+
+      // 1. Folded by default with active swatch, summary copy, and pinned upper-right Close button.
+      await assertThemePickerFolded(dialog, {
+        swatch: 'liquid-glass-light',
+        label: 'Liquid Glass (Light)',
+        hint: 'Light: Liquid Glass (Light) · Dark: Liquid Glass (Dark) (OS: Light)',
+      });
+      await expect(dialog.getByTestId('theme-active-badge')).toHaveText(
+        'System · Liquid Glass (Light)',
+      );
+      await assertPinnedHeaderCloseButton(dialog, viewport, 'desktop folded');
+      await assertZeroInlineStylesInAppearance(dialog);
+
+      // 2. Live OS color-scheme flip updates the folded swatch and summary without expanding.
+      await page.emulateMedia({ colorScheme: 'dark' });
+      await assertThemePickerFolded(dialog, {
+        swatch: 'liquid-glass-dark',
+        label: 'Liquid Glass (Dark)',
+        hint: 'Light: Liquid Glass (Light) · Dark: Liquid Glass (Dark) (OS: Dark)',
+      });
+      await page.emulateMedia({ colorScheme: 'light' });
+      await assertThemePickerFolded(dialog, {
+        swatch: 'liquid-glass-light',
+        label: 'Liquid Glass (Light)',
+        hint: 'Light: Liquid Glass (Light) · Dark: Liquid Glass (Dark) (OS: Light)',
+      });
+
+      // 3. Clicking the toggle expands the panel + 6-card grid and updates action copy to "Hide themes".
+      await expandThemePicker(dialog);
+      await dialog.getByTestId('theme-mode-fixed').click();
+      await dialog.getByTestId('theme-select-sakura-aqua-neko').click();
+      await expect(dialog.getByTestId('theme-picker-toggle').locator('.theme-swatch')).toHaveAttribute(
+        'data-swatch',
+        'sakura-aqua-neko',
+      );
+      await expect(
+        dialog.getByTestId('theme-picker-toggle').locator('.theme-disclosure-copy strong'),
+      ).toHaveText('Sakura Aqua Neko');
+      await expect(
+        dialog.getByTestId('theme-picker-toggle').locator('.theme-disclosure-copy small'),
+      ).toHaveText('Always uses Sakura Aqua Neko regardless of OS appearance.');
+
+      // 4. Clicking the toggle again collapses the picker back to "Choose theme" with updated summary.
+      await collapseThemePicker(dialog);
+      await assertThemePickerFolded(dialog, {
+        swatch: 'sakura-aqua-neko',
+        label: 'Sakura Aqua Neko',
+        hint: 'Always uses Sakura Aqua Neko regardless of OS appearance.',
+      });
+
+      // 5. Expanding, closing via the pinned header Close button, and reopening starts folded again.
+      await expandThemePicker(dialog);
+      await dialog.getByTestId('settings-close').click();
+      await expect(dialog).not.toHaveAttribute('open', '');
+
+      const reopened = await openSettings(page);
+      await assertThemePickerFolded(reopened, {
+        swatch: 'sakura-aqua-neko',
+        label: 'Sakura Aqua Neko',
+        hint: 'Always uses Sakura Aqua Neko regardless of OS appearance.',
+      });
+      await assertPinnedHeaderCloseButton(reopened, viewport, 'desktop reopened');
+
+      // 6. Pinned Close button closes immediately without scrolling.
+      await reopened.getByTestId('settings-close').click();
+      await expect(reopened).not.toHaveAttribute('open', '');
+
+      await guard.assertClean();
+    } finally {
+      await ctx.close();
+    }
+  });
+
   test('switches through all 6 theme cards / 7 palettes in Fixed mode with expected styles, badges, wallpaper, and zero CSP/inline-style violations', async ({
     browser,
   }) => {
@@ -348,15 +601,22 @@ test.describe('multi-theme appearance switcher (#42)', () => {
       const dialog = await openSettings(alicePage);
       await expect(dialog).toHaveClass(/\bsettings\b/);
 
-      // Appearance section must be the first section at the top of Settings.
+      // Appearance section must be the first section at the top of Settings body.
       const firstSectionTestId = await dialog
-        .locator('form.settings-form > section.settings-section')
+        .locator('form.settings-form > .settings-body > section.settings-section')
         .first()
         .getAttribute('data-testid');
       expect(firstSectionTestId).toBe('appearance-section');
 
       // Existing Settings switch-row count must remain 1 (call privacy toggle compatibility).
       await expect(dialog.locator('label.switch-row')).toHaveCount(1);
+
+      // Theme picker starts folded by default; expand it before inspecting and cycling cards.
+      await assertThemePickerFolded(dialog, {
+        swatch: 'liquid-glass-light',
+        label: 'Liquid Glass (Light)',
+      });
+      await expandThemePicker(dialog);
 
       // Verify all 6 theme thumbnail cards appear in canonical order.
       const cardIds = await dialog
@@ -398,6 +658,13 @@ test.describe('multi-theme appearance switcher (#42)', () => {
         await expect(dialog.getByTestId('theme-mode-hint')).toHaveText(
           `Always uses ${palette.label} regardless of OS appearance.`,
         );
+        await expect(dialog.getByTestId('theme-picker-toggle').locator('.theme-swatch')).toHaveAttribute(
+          'data-swatch',
+          palette.slug,
+        );
+        await expect(
+          dialog.getByTestId('theme-picker-toggle').locator('.theme-disclosure-copy strong'),
+        ).toHaveText(palette.label);
 
         const activeCard = dialog.getByTestId(`theme-card-${palette.cardId}`);
         await expect(activeCard).toHaveClass(/\bselected\b/);
@@ -483,6 +750,11 @@ test.describe('multi-theme appearance switcher (#42)', () => {
     await createVault(page, 'AliceAuto', TEST_PASSPHRASE, { signIn: false });
 
     const dialog = await openSettings(page);
+    await assertThemePickerFolded(dialog, {
+      swatch: 'liquid-glass-light',
+      label: 'Liquid Glass (Light)',
+    });
+    await expandThemePicker(dialog);
     await expect(dialog.getByTestId('theme-mode-auto')).toHaveAttribute('aria-checked', 'true');
 
     // Pair Atom One Light (light slot) + Pure OLED Black (dark slot).
@@ -576,6 +848,8 @@ test.describe('multi-theme appearance switcher (#42)', () => {
     await createVault(page, 'AlicePersist', TEST_PASSPHRASE, { signIn: false });
 
     const dialog = await openSettings(page);
+    await assertThemePickerFolded(dialog);
+    await expandThemePicker(dialog);
     const revBefore = await readAnchorRevision(page);
     await dialog.getByTestId('theme-mode-fixed').click();
     await expect.poll(() => readAnchorRevision(page)).toBeGreaterThan(revBefore);
@@ -668,6 +942,8 @@ test.describe('multi-theme appearance switcher (#42)', () => {
     await createVault(page, 'AliceReset', TEST_PASSPHRASE, { signIn: false });
 
     const dialog = await openSettings(page);
+    await assertThemePickerFolded(dialog);
+    await expandThemePicker(dialog);
     const revBefore = await readAnchorRevision(page);
     await dialog.getByTestId('theme-mode-fixed').click();
     await expect.poll(() => readAnchorRevision(page)).toBeGreaterThan(revBefore);
@@ -676,6 +952,7 @@ test.describe('multi-theme appearance switcher (#42)', () => {
     await dialog.getByTestId('theme-select-pure-oled-black').click();
     await expect.poll(() => readAnchorRevision(page)).toBeGreaterThan(revAfterFixed);
     await dialog.getByRole('button', { name: 'Close', exact: true }).click();
+    await expect(dialog).not.toHaveAttribute('open', '');
 
     await lockVault(page);
     expect((await readDomTheme(page)).dataTheme).toBe('pure-oled-black');
@@ -710,7 +987,7 @@ test.describe('multi-theme appearance switcher (#42)', () => {
     await guard.assertClean();
   });
 
-  test('renders 3-column desktop (1280x800) and 2-column mobile (390x844) Settings grids with zero horizontal overflow', async ({
+  test('renders 3-column desktop (1280x800) and 2-column mobile (390x844) Settings grids with pinned Close button on scroll and zero horizontal overflow', async ({
     browser,
   }) => {
     const viewports = [
@@ -730,11 +1007,27 @@ test.describe('multi-theme appearance switcher (#42)', () => {
         await createVault(page, `User-${vp.label}`, TEST_PASSPHRASE, { signIn: false });
         const dialog = await openSettings(page);
 
+        // Starts folded with pinned upper-right Close button immediately accessible.
+        await assertThemePickerFolded(dialog, {
+          swatch: 'liquid-glass-light',
+          label: 'Liquid Glass (Light)',
+        });
+        await assertPinnedHeaderCloseButton(dialog, vp, `${vp.label} folded`);
+
+        await expandThemePicker(dialog);
+        const closeBeforeScroll = await assertPinnedHeaderCloseButton(
+          dialog,
+          vp,
+          `${vp.label} expanded top`,
+        );
+
         const metrics = await dialog.evaluate((el) => {
           const grid = el.querySelector<HTMLElement>('[data-testid="theme-grid"]');
           const section = el.querySelector<HTMLElement>('[data-testid="appearance-section"]');
           const form = el.querySelector<HTMLElement>('form.settings-form');
-          if (!grid || !section || !form) {
+          const header = el.querySelector<HTMLElement>('.settings-header');
+          const body = el.querySelector<HTMLElement>('.settings-body');
+          if (!grid || !section || !form || !header || !body) {
             throw new Error('Missing expected Settings appearance elements');
           }
           const gridCols = getComputedStyle(grid)
@@ -768,6 +1061,8 @@ test.describe('multi-theme appearance switcher (#42)', () => {
             viewportWidth: window.innerWidth,
             modalOverflowX: el.scrollWidth - el.clientWidth,
             formOverflowX: form.scrollWidth - form.clientWidth,
+            headerOverflowX: header.scrollWidth - header.clientWidth,
+            bodyOverflowX: body.scrollWidth - body.clientWidth,
             sectionOverflowX: section.scrollWidth - section.clientWidth,
             docOverflowX: document.documentElement.scrollWidth - document.documentElement.clientWidth,
             cardRects,
@@ -782,6 +1077,8 @@ test.describe('multi-theme appearance switcher (#42)', () => {
         );
         expect(metrics.modalOverflowX, `${vp.label} modal horizontal overflow`).toBeLessThanOrEqual(1);
         expect(metrics.formOverflowX, `${vp.label} form horizontal overflow`).toBeLessThanOrEqual(1);
+        expect(metrics.headerOverflowX, `${vp.label} header horizontal overflow`).toBeLessThanOrEqual(1);
+        expect(metrics.bodyOverflowX, `${vp.label} body horizontal overflow`).toBeLessThanOrEqual(1);
         expect(metrics.sectionOverflowX, `${vp.label} appearance section overflow`).toBeLessThanOrEqual(1);
         expect(metrics.docOverflowX, `${vp.label} document horizontal overflow`).toBeLessThanOrEqual(1);
         expect(metrics.chipsInsideCard, `${vp.label} Liquid Glass chips fit inside card`).toBe(true);
@@ -801,6 +1098,58 @@ test.describe('multi-theme appearance switcher (#42)', () => {
         await expect(page.locator('html')).toHaveAttribute('data-theme', 'sakura-aqua-neko');
 
         await assertZeroInlineStylesInAppearance(dialog);
+
+        // Scroll `.settings-body` to the bottom with the picker expanded and verify `[data-testid="settings-close"]`
+        // remains pinned at the top-right inside the viewport and closes Settings without scrolling back up.
+        const scrollState = await dialog.evaluate((el) => {
+          const body = el.querySelector<HTMLElement>('.settings-body');
+          if (!body) throw new Error('Missing .settings-body');
+          body.scrollTop = body.scrollHeight;
+          return {
+            dialogScrollTop: el.scrollTop,
+            scrollTop: body.scrollTop,
+            clientHeight: body.clientHeight,
+            scrollHeight: body.scrollHeight,
+          };
+        });
+        expect(
+          scrollState.scrollHeight,
+          `${vp.label} expanded settings-body must overflow vertically to exercise scrolling`,
+        ).toBeGreaterThan(scrollState.clientHeight);
+        expect(scrollState.scrollTop, `${vp.label} settings-body scrolled down`).toBeGreaterThan(0);
+        expect(
+          scrollState.scrollTop + scrollState.clientHeight,
+          `${vp.label} settings-body reached bottom`,
+        ).toBeGreaterThanOrEqual(scrollState.scrollHeight - 2);
+        expect(scrollState.dialogScrollTop, `${vp.label} outer dialog did not scroll`).toBe(0);
+
+        const closeAfterScroll = await assertPinnedHeaderCloseButton(
+          dialog,
+          vp,
+          `${vp.label} expanded bottom`,
+        );
+        expect(
+          Math.abs(closeAfterScroll.y - closeBeforeScroll.y),
+          `${vp.label} Close button y position unchanged when scrolled to bottom`,
+        ).toBeLessThanOrEqual(1);
+        expect(
+          Math.abs(closeAfterScroll.x - closeBeforeScroll.x),
+          `${vp.label} Close button x position unchanged when scrolled to bottom`,
+        ).toBeLessThanOrEqual(1);
+
+        // Close Settings directly from the scrolled state without scrolling back up.
+        await dialog.getByTestId('settings-close').click();
+        await expect(dialog).not.toHaveAttribute('open', '');
+
+        // Reopening Settings starts folded again on this viewport too.
+        const reopened = await openSettings(page);
+        await assertThemePickerFolded(reopened, {
+          swatch: 'sakura-aqua-neko',
+          label: 'Sakura Aqua Neko',
+        });
+        await reopened.getByTestId('settings-close').click();
+        await expect(reopened).not.toHaveAttribute('open', '');
+
         await guard.assertClean();
       } finally {
         await ctx.close();
