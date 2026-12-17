@@ -249,13 +249,28 @@ h1, h2, h3 { margin: 0; font-weight: 550; color: var(--text-bright); }
 /* As tall as a line of the text box. */
 .composer .btn.icon { width: 40px; height: 40px; }
 
-/* Voice message recorder bar and inline waveform bubble player. */
-.composer.voice-recorder-bar { align-items: center; }
-.voice-rec-status { flex: 1; min-width: 0; height: 40px; padding: 0 12px; display: flex; align-items: center; gap: 10px; border: 1px solid var(--danger-line); border-radius: 10px; background: var(--sunken); }
+/* Voice message recorder bar, preview bar, and inline waveform bubble player. */
+.composer.voice-recorder-bar, .composer.voice-preview-bar { align-items: center; }
+.voice-rec-status { flex: 1; min-width: 0; height: 40px; padding: 0 12px; display: flex; align-items: center; gap: 10px; overflow: hidden; border: 1px solid var(--danger-line); border-radius: 10px; background: var(--sunken); }
+.voice-recorder-bar.paused .voice-rec-status { border-color: var(--warn-line); }
 .voice-rec-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--danger); box-shadow: 0 0 10px #ffb6a966; }
+.voice-recorder-bar.paused .voice-rec-dot { background: var(--warn); box-shadow: none; }
+@media (prefers-reduced-motion: no-preference) {
+  .voice-recorder-bar:not(.paused) .voice-rec-dot { animation: voice-rec-pulse 1.4s ease-in-out infinite; }
+}
+@keyframes voice-rec-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .45; } }
 .voice-rec-timer { flex: none; min-width: 44px; font-family: var(--mono); font-size: 13px; font-variant-numeric: tabular-nums; color: var(--text-bright); }
+.voice-rec-paused-label { flex: none; padding: 1px 6px; border: 1px solid var(--warn-line); border-radius: 999px; background: var(--warn-bg); color: var(--warn); font-size: 11px; font-weight: 550; line-height: 1.4; }
+.voice-pause-btn.paused { border-color: var(--warn-line); background: var(--warn-bg); color: var(--warn); }
 .voice-live-wave { flex: 1; min-width: 60px; height: 28px; display: block; }
 .voice-live-bar { fill: var(--accent); }
+.voice-recorder-bar.paused .voice-live-bar { fill: var(--muted); }
+.voice-preview-player { flex: 1; min-width: 0; min-height: 40px; padding: 2px 12px 2px 4px; display: flex; align-items: center; gap: 10px; border: 1px solid var(--accent-line); border-radius: 10px; background: var(--sunken); }
+.composer .btn.icon.voice-preview-play-btn { width: 34px; height: 34px; border-radius: 50%; flex: none; }
+.voice-preview-player .voice-waveform { flex: 1; min-width: 64px; min-height: 36px; padding: 2px 0; }
+.voice-preview-player .voice-wave-svg { height: 28px; }
+.voice-preview-time { flex: none; font-family: var(--mono); font-size: 12px; font-variant-numeric: tabular-nums; color: var(--muted); white-space: nowrap; }
+.voice-preview-time.error { color: var(--warn); white-space: normal; line-height: 1.3; }
 .voice-bubble { width: min(312px, 74vw); padding: 10px 12px; display: flex; align-items: center; gap: 10px; border: 1px solid var(--line); border-radius: 14px 14px 14px 4px; background: var(--raised); }
 .message.me .voice-bubble { border-color: var(--accent-line); border-radius: 14px 14px 4px 14px; background: var(--raised-strong); }
 .voice-audio-el { display: none; }
@@ -816,7 +831,13 @@ pre.code.diff-virtual { --diff-line-height: 22px; position: relative; padding: 2
   .message { max-width: 88%; }
   .composer { padding: 10px calc(10px + env(safe-area-inset-right)) calc(10px + env(safe-area-inset-bottom)) calc(10px + env(safe-area-inset-left)); gap: 6px; }
   .composer .btn.icon { width: 44px; height: 44px; }
-  .voice-rec-status { height: 44px; padding: 0 10px; gap: 8px; }
+  .voice-rec-status { height: 44px; padding: 0 8px; gap: 6px; }
+  .voice-rec-timer { min-width: 36px; font-size: 12px; }
+  .voice-rec-paused-label { padding: 0 5px; font-size: 10px; }
+  .voice-live-wave { min-width: 24px; }
+  .voice-preview-player { min-height: 44px; padding: 2px 10px 2px 4px; gap: 8px; }
+  .composer .btn.icon.voice-preview-play-btn { width: 38px; height: 38px; }
+  .voice-preview-time { font-size: 11px; }
   .voice-bubble { width: min(280px, 78vw); }
   .incoming-call-popover { top: calc(10px + env(safe-area-inset-top)); right: calc(12px + env(safe-area-inset-right)); left: calc(12px + env(safe-area-inset-left)); width: auto; }
   .call-mini-bar { padding: 8px calc(12px + env(safe-area-inset-right)) 8px calc(12px + env(safe-area-inset-left)); gap: 6px 10px; }

@@ -1,6 +1,7 @@
-//! Voice-message UI components: live scrolling SVG waveform meter for recording and inline
-//! scrubbable encrypted voice-message player (`VoiceMessageBubble`) with single-active-player
-//! coordination and playback speed control.
+//! Voice-message UI components: live scrolling SVG waveform meter for recording, inline preview
+//! player before sending (`VoicePreviewPlayer`), and inline scrubbable encrypted voice-message
+//! player (`VoiceMessageBubble`) with single-active-player coordination, consecutive autoplay, and
+//! playback speed control.
 
 use leptos::{ev, html, prelude::*, task::spawn_local};
 use wasm_bindgen::JsValue;
@@ -9,13 +10,14 @@ use wasm_bindgen_futures::JsFuture;
 use crate::{
     icon::{Icon, icon},
     preview,
-    state::{RemoteFile, Ui, format_duration_secs},
+    state::{Body, MessageRow, RemoteFile, Ui, format_duration_secs},
     util::hex,
+    voice::{VOICE_WAVEFORM_BARS, downsample_waveform},
 };
 
 use super::{
     engine,
-    media::{blob_url, release, stop_media, stop_media_on_cleanup},
+    media::{blob_url, register_blob_url, release, stop_media, stop_media_on_cleanup},
     ui,
 };
 
@@ -395,6 +397,100 @@ pub(super) fn can_seek_audio_ready_state(ready_state: u16) -> bool {
     ready_state >= 1
 }
 
+/// Action triggered by a global keyboard shortcut while recording or previewing a voice message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum VoiceShortcutAction {
+    None,
+    Cancel,
+    Send,
+}
+
+/// Resolve a global `keydown` event while the composer voice recorder or preview bar is active.
+///
+/// Active only when `phase_active` (`Recording`, `Paused`, or `Preview`), no modal/viewer dialog
+/// is open, no call overlay is expanded, and no `Ctrl`/`Meta`/`Alt` modifiers are held:
+/// - `Escape` -> [`VoiceShortcutAction::Cancel`] (cancels recording or discards preview)
+/// - `Enter` (without `Shift`) -> [`VoiceShortcutAction::Send`] (sends recording or preview)
+#[allow(clippy::too_many_arguments)]
+pub(super) fn voice_recording_shortcut_action(
+    phase_active: bool,
+    dialog_open: bool,
+    call_expanded: bool,
+    key: &str,
+    shift: bool,
+    ctrl: bool,
+    meta: bool,
+    alt: bool,
+) -> VoiceShortcutAction {
+    if !phase_active || dialog_open || call_expanded || ctrl || meta || alt {
+        return VoiceShortcutAction::None;
+    }
+    match key {
+        "Escape" => VoiceShortcutAction::Cancel,
+        "Enter" if !shift => VoiceShortcutAction::Send,
+        _ => VoiceShortcutAction::None,
+    }
+}
+
+/// Stable single-active-player and autoplay coordination key for a chat voice message bubble.
+pub(super) fn voice_player_key(remote: &RemoteFile) -> String {
+    format!("{}:{}", hex(remote.peer.as_bytes()), remote.index)
+}
+
+fn row_voice_info(row: &MessageRow) -> Option<(String, bool)> {
+    let inspect = |body: &Body| match body {
+        Body::Remote(remote) if remote.is_voice_note() => {
+            let playable = !remote.gone && !remote.pointer.id.is_empty();
+            Some((voice_player_key(remote), playable))
+        }
+        _ => None,
+    };
+    if let Some(signal) = row.remote_body_signal
+        && let Some(info) = signal.try_with_untracked(inspect)
+    {
+        return info;
+    }
+    inspect(&row.body)
+}
+
+/// Find the player key of the immediately following playable voice message in `messages`, or
+/// `None` if `current_key` is unknown, is the last message, or the immediately next row is not
+/// an uploaded, non-gone voice note.
+pub(super) fn next_consecutive_voice_key(
+    messages: &[MessageRow],
+    current_key: &str,
+) -> Option<String> {
+    let pos = messages
+        .iter()
+        .position(|row| row_voice_info(row).is_some_and(|(key, _)| key == current_key))?;
+    let next = messages.get(pos + 1)?;
+    let (next_key, playable) = row_voice_info(next)?;
+    playable.then_some(next_key)
+}
+
+/// Normalize recorded waveform peaks into a fixed [`VOICE_WAVEFORM_BARS`] (40-bar) slice for
+/// preview playback, falling back to a clean low-amplitude track when `peaks` is empty.
+pub(super) fn preview_waveform_peaks(peaks: &[u8]) -> Vec<u8> {
+    if peaks.is_empty() {
+        vec![44; VOICE_WAVEFORM_BARS]
+    } else if peaks.len() == VOICE_WAVEFORM_BARS {
+        peaks.to_vec()
+    } else {
+        downsample_waveform(peaks, VOICE_WAVEFORM_BARS)
+    }
+}
+
+/// Create a tracked `blob:` object URL directly from a recorded `web_sys::File` so preview
+/// playback avoids copying audio bytes and `release()` / `pagehide` always revokes it.
+pub(super) fn file_blob_url(file: &web_sys::File) -> Option<String> {
+    if crate::glue::lock_released() || super::is_shutting_down() {
+        return None;
+    }
+    let url = web_sys::Url::create_object_url_with_blob(file).ok()?;
+    register_blob_url(&url);
+    Some(url)
+}
+
 /// User-facing status text when `audio.play()` rejects (`None` for benign `AbortError` when
 /// switching or pausing playback).
 pub(super) fn voice_play_rejection_message(err_name: &str) -> Option<&'static str> {
@@ -414,10 +510,20 @@ fn js_error_name(err: &JsValue) -> String {
         .unwrap_or_default()
 }
 
+fn clear_active_voice_if_self(ui: Ui, player_key: &str) {
+    if ui
+        .active_voice_id
+        .try_with_untracked(|cur| cur.as_deref() == Some(player_key))
+        == Some(true)
+    {
+        let _ = ui.active_voice_id.try_set(None);
+    }
+}
+
 fn play_audio_element(
     audio: &web_sys::HtmlAudioElement,
     playing: RwSignal<bool>,
-    loading: RwSignal<bool>,
+    loading: Option<RwSignal<bool>>,
     error_msg: RwSignal<Option<String>>,
     ui: Ui,
     msg_id: String,
@@ -427,16 +533,13 @@ fn play_audio_element(
             spawn_local(async move {
                 if let Err(err) = JsFuture::from(promise).await {
                     let _ = playing.try_set(false);
-                    let _ = loading.try_set(false);
+                    if let Some(loading) = loading {
+                        let _ = loading.try_set(false);
+                    }
                     let err_name = js_error_name(&err);
                     if let Some(message) = voice_play_rejection_message(&err_name) {
-                        if ui
-                            .active_voice_id
-                            .try_with_untracked(|cur| cur.as_deref() == Some(msg_id.as_str()))
-                            == Some(true)
-                        {
-                            let _ = ui.active_voice_id.try_set(None);
-                        }
+                        clear_active_voice_if_self(ui, &msg_id);
+                        let _ = ui.voice_autoplay_next.try_set(None);
                         let _ = error_msg.try_set(Some(message.to_string()));
                     }
                 }
@@ -444,9 +547,13 @@ fn play_audio_element(
         }
         Err(err) => {
             let _ = playing.try_set(false);
-            let _ = loading.try_set(false);
+            if let Some(loading) = loading {
+                let _ = loading.try_set(false);
+            }
             let err_name = js_error_name(&err);
             if let Some(message) = voice_play_rejection_message(&err_name) {
+                clear_active_voice_if_self(ui, &msg_id);
+                let _ = ui.voice_autoplay_next.try_set(None);
                 let _ = error_msg.try_set(Some(message.to_string()));
             }
         }
@@ -486,7 +593,7 @@ async fn decrypt_voice_blob_url(
 #[component]
 pub(super) fn VoiceMessageBubble(remote: RemoteFile) -> impl IntoView {
     let ui = ui();
-    let msg_id = format!("{}:{}", hex(remote.peer.as_bytes()), remote.index);
+    let msg_id = voice_player_key(&remote);
     let waiting_upload = remote.pointer.id.is_empty();
     let duration_ms = remote.duration_ms();
     let bars = StoredValue::new(waveform_bar_rects(remote.waveform(), 200.0, 32.0));
@@ -517,6 +624,10 @@ pub(super) fn VoiceMessageBubble(remote: RemoteFile) -> impl IntoView {
     };
     let call_active =
         move || ui.call.with(Option::is_some) || ui.incoming_call.with(Option::is_some);
+    let call_active_untracked = move || {
+        ui.call.try_with_untracked(Option::is_some) == Some(true)
+            || ui.incoming_call.try_with_untracked(Option::is_some) == Some(true)
+    };
 
     // Single-active-player & call-start coordination: pause whenever another voice message starts
     // or an outgoing/incoming call begins.
@@ -543,12 +654,19 @@ pub(super) fn VoiceMessageBubble(remote: RemoteFile) -> impl IntoView {
             if let Some(Some(url)) = src_url.try_update(Option::take) {
                 release(&url);
             }
-            if ui
+            let was_active = ui
                 .active_voice_id
+                .try_with_untracked(|cur| cur.as_deref() == Some(msg_id.as_str()))
+                == Some(true);
+            if was_active {
+                let _ = ui.active_voice_id.try_set(None);
+                let _ = ui.voice_autoplay_next.try_set(None);
+            } else if ui
+                .voice_autoplay_next
                 .try_with_untracked(|cur| cur.as_deref() == Some(msg_id.as_str()))
                 == Some(true)
             {
-                let _ = ui.active_voice_id.try_set(None);
+                let _ = ui.voice_autoplay_next.try_set(None);
             }
         });
     }
@@ -577,58 +695,64 @@ pub(super) fn VoiceMessageBubble(remote: RemoteFile) -> impl IntoView {
                         .active_voice_id
                         .try_with_untracked(|cur| cur.as_deref() == Some(msg_id.as_str()))
                         == Some(true)
-                    && ui.call.try_with_untracked(Option::is_none) == Some(true)
-                    && ui.incoming_call.try_with_untracked(Option::is_none) == Some(true);
+                    && !call_active_untracked();
                 if should_play {
-                    play_audio_element(&audio, playing, loading, error_msg, ui, msg_id.clone());
+                    play_audio_element(
+                        &audio,
+                        playing,
+                        Some(loading),
+                        error_msg,
+                        ui,
+                        msg_id.clone(),
+                    );
                 }
             }
         }
     };
 
-    let toggle_play = {
+    let start_play = {
         let msg_id = msg_id.clone();
         let apply_src = apply_src.clone();
-        move || {
-            if waiting_upload {
+        move |from_autoplay: bool| {
+            if waiting_upload || here.try_get_value().is_none() {
                 return;
             }
-            if ui.call.with_untracked(Option::is_some)
-                || ui.incoming_call.with_untracked(Option::is_some)
-            {
-                ui.notify("Voice message playback is paused during a call.");
-                return;
-            }
-            if playing.get_untracked() {
-                if let Some(audio) = audio_ref.try_get_untracked().flatten() {
-                    let _ = audio.pause();
+            if call_active_untracked() {
+                if !from_autoplay {
+                    ui.notify("Voice message playback is paused during a call.");
                 }
-                if ui
-                    .active_voice_id
-                    .with_untracked(|cur| cur.as_deref() == Some(msg_id.as_str()))
-                {
-                    ui.active_voice_id.set(None);
-                }
-                playing.set(false);
                 return;
             }
-            ui.active_voice_id.set(Some(msg_id.clone()));
-            error_msg.set(None);
+            if playing.try_get_untracked() == Some(true) {
+                return;
+            }
+            let _ = ui.active_voice_id.try_set(Some(msg_id.clone()));
+            let _ = error_msg.try_set(None);
 
-            if src_url.with_untracked(Option::is_some) {
+            if src_url.try_with_untracked(Option::is_some) == Some(true) {
                 if let Some(audio) = audio_ref.try_get_untracked().flatten() {
-                    audio.set_playback_rate(speed.get_untracked());
-                    if can_seek_audio_ready_state(audio.ready_state())
-                        && let Some(seek_t) = pending_seek.try_update(Option::take).flatten()
-                    {
-                        audio.set_current_time(seek_t);
+                    audio.set_playback_rate(speed.try_get_untracked().unwrap_or(1.0));
+                    if can_seek_audio_ready_state(audio.ready_state()) {
+                        if let Some(seek_t) = pending_seek.try_update(Option::take).flatten() {
+                            audio.set_current_time(seek_t);
+                        } else if from_autoplay && audio.ended() {
+                            audio.set_current_time(0.0);
+                            let _ = current_secs.try_set(0.0);
+                        }
                     }
-                    play_audio_element(&audio, playing, loading, error_msg, ui, msg_id.clone());
+                    play_audio_element(
+                        &audio,
+                        playing,
+                        Some(loading),
+                        error_msg,
+                        ui,
+                        msg_id.clone(),
+                    );
                 }
                 return;
             }
 
-            if loading.get_untracked() {
+            if loading.try_get_untracked() == Some(true) {
                 return;
             }
             // Synchronously prime `<audio>` inside the tap gesture before `spawn_local` awaits
@@ -636,9 +760,13 @@ pub(super) fn VoiceMessageBubble(remote: RemoteFile) -> impl IntoView {
             if let Some(audio) = audio_ref.try_get_untracked().flatten() {
                 audio.load();
             }
-            loading.set(true);
-            let remote = remote_stored.get_value();
+            let _ = loading.try_set(true);
+            let Some(remote) = remote_stored.try_get_value() else {
+                let _ = loading.try_set(false);
+                return;
+            };
             let apply_src = apply_src.clone();
+            let msg_id = msg_id.clone();
             spawn_local(async move {
                 // Prefer Service Worker streaming (/media/<token>); fall back to full encrypted
                 // download + tracked blob: URL when SW streaming is unavailable.
@@ -656,13 +784,54 @@ pub(super) fn VoiceMessageBubble(remote: RemoteFile) -> impl IntoView {
                     Ok(Some(url)) => apply_src(url, true),
                     Ok(None) => {
                         let _ = loading.try_set(false);
+                        clear_active_voice_if_self(ui, &msg_id);
                     }
                     Err(err) => {
                         let _ = loading.try_set(false);
+                        clear_active_voice_if_self(ui, &msg_id);
+                        let _ = ui.voice_autoplay_next.try_set(None);
                         let _ = error_msg.try_set(Some(err));
                     }
                 }
             });
+        }
+    };
+
+    // Sequential autoplay: when the immediately preceding voice note ends and sets
+    // `ui.voice_autoplay_next` to this bubble's key, clear the queue and start playback.
+    {
+        let msg_id = msg_id.clone();
+        let start_play = start_play.clone();
+        Effect::new(move || {
+            let queued = ui.voice_autoplay_next.get();
+            if queued.as_deref() == Some(msg_id.as_str()) {
+                let _ = ui.voice_autoplay_next.try_set(None);
+                start_play(true);
+            }
+        });
+    }
+
+    let toggle_play = {
+        let msg_id = msg_id.clone();
+        let start_play = start_play.clone();
+        move || {
+            if waiting_upload {
+                return;
+            }
+            let _ = ui.voice_autoplay_next.try_set(None);
+            if call_active_untracked() {
+                ui.notify("Voice message playback is paused during a call.");
+                return;
+            }
+            if playing.get_untracked() {
+                if let Some(audio) = audio_ref.try_get_untracked().flatten() {
+                    let _ = audio.pause();
+                }
+                clear_active_voice_if_self(ui, &msg_id);
+                playing.set(false);
+                return;
+            }
+            start_play(false);
         }
     };
 
@@ -836,6 +1005,7 @@ pub(super) fn VoiceMessageBubble(remote: RemoteFile) -> impl IntoView {
 
     let on_audio_error = {
         let apply_src = apply_src.clone();
+        let msg_id = msg_id.clone();
         move |_| {
             if here.try_get_value().is_none() {
                 return;
@@ -856,23 +1026,31 @@ pub(super) fn VoiceMessageBubble(remote: RemoteFile) -> impl IntoView {
                 let _ = loading.try_set(true);
                 let Some(remote) = remote_stored.try_get_value() else {
                     let _ = loading.try_set(false);
+                    clear_active_voice_if_self(ui, &msg_id);
+                    let _ = ui.voice_autoplay_next.try_set(None);
                     return;
                 };
                 let apply_src = apply_src.clone();
+                let msg_id = msg_id.clone();
                 spawn_local(async move {
                     match decrypt_voice_blob_url(&remote, here).await {
                         Ok(Some(url)) => apply_src(url, true),
                         Ok(None) => {
                             let _ = loading.try_set(false);
+                            clear_active_voice_if_self(ui, &msg_id);
                         }
                         Err(err) => {
                             let _ = loading.try_set(false);
+                            clear_active_voice_if_self(ui, &msg_id);
+                            let _ = ui.voice_autoplay_next.try_set(None);
                             let _ = error_msg.try_set(Some(err));
                         }
                     }
                 });
             } else {
                 let _ = loading.try_set(false);
+                clear_active_voice_if_self(ui, &msg_id);
+                let _ = ui.voice_autoplay_next.try_set(None);
                 let _ = error_msg.try_set(Some("Could not play voice message.".to_string()));
             }
         }
@@ -948,6 +1126,9 @@ pub(super) fn VoiceMessageBubble(remote: RemoteFile) -> impl IntoView {
     let on_ended = {
         let msg_id = msg_id.clone();
         move |_| {
+            if here.try_get_value().is_none() {
+                return;
+            }
             let _ = playing.try_set(false);
             let _ = current_secs.try_set(0.0);
             if let Some(audio) = audio_ref.try_get_untracked().flatten()
@@ -955,12 +1136,21 @@ pub(super) fn VoiceMessageBubble(remote: RemoteFile) -> impl IntoView {
             {
                 audio.set_current_time(0.0);
             }
-            if ui
+            let was_active = ui
                 .active_voice_id
                 .try_with_untracked(|cur| cur.as_deref() == Some(msg_id.as_str()))
-                == Some(true)
-            {
+                == Some(true);
+            if was_active {
                 let _ = ui.active_voice_id.try_set(None);
+            }
+            if was_active && !call_active_untracked() {
+                let next_key = ui
+                    .messages
+                    .try_with_untracked(|rows| next_consecutive_voice_key(rows, &msg_id))
+                    .flatten();
+                if let Some(next_key) = next_key {
+                    let _ = ui.voice_autoplay_next.try_set(Some(next_key));
+                }
             }
         }
     };
@@ -1125,5 +1315,754 @@ pub(super) fn VoiceMessageBubble(remote: RemoteFile) -> impl IntoView {
                 </div>
             </div>
         </div>
+    }
+}
+
+/// Inline scrubbable preview player shown inside the composer before sending a recorded voice
+/// message. Coordinates with `ui.active_voice_id` so playing the preview pauses any chat voice
+/// note, and relies on its parent (`Composer`) to own and revoke `blob_url` via `release()`.
+#[component]
+pub(super) fn VoicePreviewPlayer(
+    blob_url: String,
+    duration_ms: u32,
+    waveform: Vec<u8>,
+    player_id: String,
+) -> impl IntoView {
+    let ui = ui();
+    let peaks = preview_waveform_peaks(&waveform);
+    let bars = StoredValue::new(waveform_bar_rects(&peaks, 200.0, 28.0));
+
+    let audio_ref = NodeRef::<html::Audio>::new();
+    let wave_ref = NodeRef::<html::Div>::new();
+    let playing = RwSignal::new(false);
+    let error_msg = RwSignal::new(None::<String>);
+    let measured_duration = RwSignal::new(f64::NAN);
+    let current_secs = RwSignal::new(0.0f64);
+    let pending_seek = RwSignal::new(None::<f64>);
+    let pointer_state = StoredValue::new(WaveformPointerState::Idle);
+    let here = StoredValue::new(());
+
+    let total_secs = move || effective_voice_duration_secs(measured_duration.get(), duration_ms);
+    let progress = move || {
+        let dur = total_secs();
+        if dur > 0.0 {
+            (current_secs.get() / dur).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    };
+    let call_active =
+        move || ui.call.with(Option::is_some) || ui.incoming_call.with(Option::is_some);
+    let call_active_untracked = move || {
+        ui.call.try_with_untracked(Option::is_some) == Some(true)
+            || ui.incoming_call.try_with_untracked(Option::is_some) == Some(true)
+    };
+
+    // Pause preview whenever another voice message starts or an active/incoming call begins.
+    {
+        let player_id = player_id.clone();
+        Effect::new(move || {
+            let active_id = ui.active_voice_id.get();
+            let in_call = call_active();
+            if in_call || active_id.as_deref() != Some(player_id.as_str()) {
+                if let Some(audio) = audio_ref.try_get_untracked().flatten()
+                    && !audio.paused()
+                {
+                    let _ = audio.pause();
+                }
+                let _ = playing.try_set(false);
+            }
+        });
+    }
+
+    stop_media_on_cleanup(audio_ref);
+    {
+        let player_id = player_id.clone();
+        on_cleanup(move || {
+            clear_active_voice_if_self(ui, &player_id);
+        });
+    }
+
+    let toggle_play = {
+        let player_id = player_id.clone();
+        move || {
+            if here.try_get_value().is_none() {
+                return;
+            }
+            let _ = ui.voice_autoplay_next.try_set(None);
+            if call_active_untracked() {
+                ui.notify("Voice message playback is paused during a call.");
+                return;
+            }
+            if playing.get_untracked() {
+                if let Some(audio) = audio_ref.try_get_untracked().flatten() {
+                    let _ = audio.pause();
+                }
+                clear_active_voice_if_self(ui, &player_id);
+                let _ = playing.try_set(false);
+                return;
+            }
+            let _ = ui.active_voice_id.try_set(Some(player_id.clone()));
+            let _ = error_msg.try_set(None);
+            if let Some(audio) = audio_ref.try_get_untracked().flatten() {
+                if can_seek_audio_ready_state(audio.ready_state())
+                    && let Some(seek_t) = pending_seek.try_update(Option::take).flatten()
+                {
+                    audio.set_current_time(seek_t);
+                }
+                play_audio_element(&audio, playing, None, error_msg, ui, player_id.clone());
+            }
+        }
+    };
+
+    let seek_to_secs = move |target_secs: f64| {
+        let dur = effective_voice_duration_secs(
+            measured_duration.try_get_untracked().unwrap_or(f64::NAN),
+            duration_ms,
+        );
+        let clamped = if dur > 0.0 {
+            target_secs.clamp(0.0, dur)
+        } else {
+            0.0
+        };
+        let _ = current_secs.try_set(clamped);
+        let applied = audio_ref
+            .try_get_untracked()
+            .flatten()
+            .is_some_and(|audio| {
+                if can_seek_audio_ready_state(audio.ready_state()) {
+                    audio.set_current_time(clamped);
+                    true
+                } else {
+                    false
+                }
+            });
+        if applied {
+            let _ = pending_seek.try_set(None);
+        } else {
+            let _ = pending_seek.try_set(Some(clamped));
+        }
+    };
+
+    let seek_by_client_x = move |client_x: f64| {
+        let Some(wave) = wave_ref.try_get_untracked().flatten() else {
+            return;
+        };
+        let rect = wave.get_bounding_client_rect();
+        if rect.width() <= 0.0 {
+            return;
+        }
+        let ratio = ((client_x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+        let dur = effective_voice_duration_secs(
+            measured_duration.try_get_untracked().unwrap_or(f64::NAN),
+            duration_ms,
+        );
+        if dur > 0.0 {
+            seek_to_secs(ratio * dur);
+        }
+    };
+
+    let on_pointerdown = move |event: ev::PointerEvent| {
+        if event.button() != 0 {
+            return;
+        }
+        let pointer_id = event.pointer_id();
+        let is_touch = is_touch_like_pointer_type(&event.pointer_type());
+        let is_primary = event.is_primary();
+        let x = f64::from(event.client_x());
+        let y = f64::from(event.client_y());
+        let action = pointer_state
+            .try_update_value(|state| state.on_pointerdown(pointer_id, is_touch, is_primary, x, y))
+            .unwrap_or(WaveformPointerAction::None);
+        if action == WaveformPointerAction::BeginScrubAndSeek {
+            event.prevent_default();
+            if let Some(wave) = wave_ref.try_get_untracked().flatten() {
+                let _ = wave.set_pointer_capture(pointer_id);
+            }
+            seek_by_client_x(x);
+        }
+    };
+
+    let on_pointermove = move |event: ev::PointerEvent| {
+        let pointer_id = event.pointer_id();
+        let x = f64::from(event.client_x());
+        let y = f64::from(event.client_y());
+        let action = pointer_state
+            .try_update_value(|state| state.on_pointermove(pointer_id, x, y))
+            .unwrap_or(WaveformPointerAction::None);
+        match action {
+            WaveformPointerAction::BeginScrubAndSeek => {
+                event.prevent_default();
+                if let Some(wave) = wave_ref.try_get_untracked().flatten() {
+                    let _ = wave.set_pointer_capture(pointer_id);
+                }
+                seek_by_client_x(x);
+            }
+            WaveformPointerAction::Seek => {
+                event.prevent_default();
+                seek_by_client_x(x);
+            }
+            _ => {}
+        }
+    };
+
+    let on_pointerup = move |event: ev::PointerEvent| {
+        let pointer_id = event.pointer_id();
+        let x = f64::from(event.client_x());
+        let y = f64::from(event.client_y());
+        let action = pointer_state
+            .try_update_value(|state| state.on_pointerup(pointer_id, x, y))
+            .unwrap_or(WaveformPointerAction::None);
+        match action {
+            WaveformPointerAction::TapSeek => seek_by_client_x(x),
+            WaveformPointerAction::ReleaseCapture => {
+                if let Some(wave) = wave_ref.try_get_untracked().flatten()
+                    && wave.has_pointer_capture(pointer_id)
+                {
+                    let _ = wave.release_pointer_capture(pointer_id);
+                }
+            }
+            _ => {}
+        }
+    };
+
+    let on_pointercancel = move |event: ev::PointerEvent| {
+        let pointer_id = event.pointer_id();
+        let action = pointer_state
+            .try_update_value(|state| state.on_pointercancel(pointer_id))
+            .unwrap_or(WaveformPointerAction::None);
+        if action == WaveformPointerAction::ReleaseCapture
+            && let Some(wave) = wave_ref.try_get_untracked().flatten()
+            && wave.has_pointer_capture(pointer_id)
+        {
+            let _ = wave.release_pointer_capture(pointer_id);
+        }
+    };
+
+    let on_pointerleave = move |event: ev::PointerEvent| {
+        let pointer_id = event.pointer_id();
+        let captured = wave_ref
+            .try_get_untracked()
+            .flatten()
+            .is_some_and(|wave| wave.has_pointer_capture(pointer_id));
+        let _ = pointer_state.try_update_value(|state| state.on_pointerleave(pointer_id, captured));
+    };
+
+    let on_keydown = {
+        let toggle_play = toggle_play.clone();
+        move |event: ev::KeyboardEvent| {
+            let dur = effective_voice_duration_secs(
+                measured_duration.try_get_untracked().unwrap_or(f64::NAN),
+                duration_ms,
+            );
+            let cur = current_secs.try_get_untracked().unwrap_or(0.0);
+            match event.key().as_str() {
+                "ArrowLeft" | "ArrowDown" => {
+                    event.prevent_default();
+                    seek_to_secs(cur - 5.0);
+                }
+                "ArrowRight" | "ArrowUp" => {
+                    event.prevent_default();
+                    seek_to_secs(cur + 5.0);
+                }
+                "Home" => {
+                    event.prevent_default();
+                    seek_to_secs(0.0);
+                }
+                "End" => {
+                    event.prevent_default();
+                    seek_to_secs(dur);
+                }
+                " " => {
+                    event.prevent_default();
+                    event.stop_propagation();
+                    toggle_play();
+                }
+                _ => {}
+            }
+        }
+    };
+
+    let on_loadedmetadata = move |_| {
+        if here.try_get_value().is_none() {
+            return;
+        }
+        if let Some(audio) = audio_ref.try_get_untracked().flatten() {
+            let dur = audio.duration();
+            if dur.is_finite() && dur > 0.0 {
+                let _ = measured_duration.try_set(dur);
+            }
+            if can_seek_audio_ready_state(audio.ready_state())
+                && let Some(seek_t) = pending_seek.try_update(Option::take).flatten()
+            {
+                audio.set_current_time(seek_t);
+            }
+        }
+    };
+
+    let on_durationchange = move |_| {
+        if here.try_get_value().is_none() {
+            return;
+        }
+        if let Some(audio) = audio_ref.try_get_untracked().flatten() {
+            let dur = audio.duration();
+            if dur.is_finite() && dur > 0.0 {
+                let _ = measured_duration.try_set(dur);
+            }
+        }
+    };
+
+    let on_timeupdate = move |_| {
+        if here.try_get_value().is_none()
+            || pointer_state.try_with_value(WaveformPointerState::is_scrubbing) == Some(true)
+        {
+            return;
+        }
+        if let Some(audio) = audio_ref.try_get_untracked().flatten() {
+            let t = audio.current_time();
+            if t.is_finite() && t >= 0.0 {
+                let _ = current_secs.try_set(t);
+            }
+        }
+    };
+
+    let on_play = {
+        let player_id = player_id.clone();
+        move |_| {
+            if here.try_get_value().is_none() {
+                return;
+            }
+            let _ = playing.try_set(true);
+            let _ = error_msg.try_set(None);
+            let _ = ui.voice_autoplay_next.try_set(None);
+            if ui
+                .active_voice_id
+                .try_with_untracked(|cur| cur.as_deref() != Some(player_id.as_str()))
+                == Some(true)
+            {
+                let _ = ui.active_voice_id.try_set(Some(player_id.clone()));
+            }
+        }
+    };
+
+    let on_pause = move |_| {
+        let _ = playing.try_set(false);
+    };
+
+    let on_ended = {
+        let player_id = player_id.clone();
+        move |_| {
+            if here.try_get_value().is_none() {
+                return;
+            }
+            let _ = playing.try_set(false);
+            let _ = current_secs.try_set(0.0);
+            if let Some(audio) = audio_ref.try_get_untracked().flatten()
+                && can_seek_audio_ready_state(audio.ready_state())
+            {
+                audio.set_current_time(0.0);
+            }
+            clear_active_voice_if_self(ui, &player_id);
+        }
+    };
+
+    let on_audio_error = {
+        let player_id = player_id.clone();
+        move |_| {
+            if here.try_get_value().is_none() {
+                return;
+            }
+            if let Some(audio) = audio_ref.try_get_untracked().flatten() {
+                stop_media(&audio);
+            }
+            let _ = playing.try_set(false);
+            clear_active_voice_if_self(ui, &player_id);
+            let _ = error_msg.try_set(Some("Could not preview voice message.".to_string()));
+        }
+    };
+
+    view! {
+        <div
+            class="voice-preview-player"
+            class:playing=move || playing.get()
+        >
+            <audio
+                node_ref=audio_ref
+                class="voice-audio-el"
+                src=blob_url
+                preload="metadata"
+                on:loadedmetadata=on_loadedmetadata
+                on:durationchange=on_durationchange
+                on:timeupdate=on_timeupdate
+                on:play=on_play
+                on:pause=on_pause
+                on:ended=on_ended
+                on:error=on_audio_error
+            ></audio>
+
+            <button
+                type="button"
+                class="btn icon primary voice-preview-play-btn"
+                data-testid="voice-preview-play-btn"
+                disabled=call_active
+                aria-label=move || {
+                    if playing.get() {
+                        "Pause voice preview"
+                    } else {
+                        "Play voice preview"
+                    }
+                }
+                title=move || {
+                    if call_active() {
+                        "Unavailable during an active call"
+                    } else if playing.get() {
+                        "Pause preview"
+                    } else {
+                        "Play preview"
+                    }
+                }
+                on:click=move |_| toggle_play()
+            >
+                {move || {
+                    if playing.get() {
+                        icon(Icon::Pause).into_any()
+                    } else {
+                        icon(Icon::Resume).into_any()
+                    }
+                }}
+            </button>
+
+            <div
+                class="voice-waveform"
+                node_ref=wave_ref
+                role="slider"
+                tabindex="0"
+                data-testid="voice-preview-waveform"
+                aria-label="Voice message preview playback position"
+                aria-valuemin="0"
+                aria-valuemax=move || format!("{}", total_secs().round() as u64)
+                aria-valuenow=move || format!("{}", current_secs.get().floor() as u64)
+                aria-valuetext=move || {
+                    voice_time_label(current_secs.get(), total_secs(), true)
+                }
+                on:pointerdown=on_pointerdown
+                on:pointermove=on_pointermove
+                on:pointerup=on_pointerup
+                on:pointercancel=on_pointercancel
+                on:pointerleave=on_pointerleave
+                on:keydown=on_keydown
+            >
+                <svg
+                    class="voice-wave-svg"
+                    viewBox="0 0 200 28"
+                    preserveAspectRatio="none"
+                    aria-hidden="true"
+                >
+                    {bars.with_value(|rects| {
+                        rects
+                            .iter()
+                            .map(|bar| {
+                                let center = bar.center_ratio;
+                                view! {
+                                    <rect
+                                        class="voice-bar"
+                                        class:played=move || {
+                                            let pct = progress();
+                                            pct > 0.0 && center <= pct
+                                        }
+                                        x=format!("{:.2}", bar.x)
+                                        y=format!("{:.2}", bar.y)
+                                        width=format!("{:.2}", bar.width)
+                                        height=format!("{:.2}", bar.height)
+                                        rx="1.5"
+                                    />
+                                }
+                            })
+                            .collect_view()
+                    })}
+                </svg>
+            </div>
+
+            <span
+                class="voice-preview-time"
+                class:error=move || error_msg.with(Option::is_some)
+                data-testid="voice-preview-duration"
+            >
+                {move || {
+                    if let Some(err) = error_msg.get() {
+                        err
+                    } else {
+                        voice_time_label(current_secs.get(), total_secs(), true)
+                    }
+                }}
+            </span>
+        </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pq_identity::AccountId;
+
+    use super::*;
+    use crate::{
+        content::AttachmentPointer,
+        state::{Delivery, MessageView},
+    };
+
+    fn make_remote_row(
+        peer: AccountId,
+        index: u64,
+        voice_note: bool,
+        gone: bool,
+        uploaded: bool,
+    ) -> MessageRow {
+        let pointer = AttachmentPointer {
+            id: if uploaded { vec![0xAA; 16] } else { Vec::new() },
+            key: vec![0xBB; 32],
+            name: if voice_note {
+                "voice.m4a".into()
+            } else {
+                "clip.ogg".into()
+            },
+            size: 1024,
+            mime: "audio/mp4".into(),
+            expires: 0,
+            voice_note,
+            duration_ms: if voice_note { 5_000 } else { 0 },
+            waveform: if voice_note {
+                vec![120; 40]
+            } else {
+                Vec::new()
+            },
+        };
+        MessageRow {
+            index,
+            place: index + 1,
+            outgoing: false,
+            at: 1_000 + index,
+            body: Body::Remote(RemoteFile {
+                peer,
+                index,
+                pointer,
+                clock: index + 1,
+                gone,
+            }),
+            delivery: Delivery::Received,
+            delivery_signal: None,
+            remote_body_signal: None,
+        }
+    }
+
+    fn make_text_row(index: u64, text: &str) -> MessageRow {
+        MessageRow {
+            index,
+            place: index + 1,
+            outgoing: false,
+            at: 1_000 + index,
+            body: Body::Text(text.to_string()),
+            delivery: Delivery::Received,
+            delivery_signal: None,
+            remote_body_signal: None,
+        }
+    }
+
+    #[test]
+    fn next_consecutive_voice_key_advances_chain_and_stops_at_breaks() {
+        let peer = AccountId::from_bytes([0x42; 32]);
+        let key_for = |idx: u64| format!("{}:{idx}", hex(peer.as_bytes()));
+
+        // Consecutive playable voice notes advance cleanly; last message returns None.
+        let chain = vec![
+            make_remote_row(peer, 1, true, false, true),
+            make_remote_row(peer, 2, true, false, true),
+            make_remote_row(peer, 3, true, false, true),
+        ];
+        assert_eq!(
+            next_consecutive_voice_key(&chain, &key_for(1)),
+            Some(key_for(2))
+        );
+        assert_eq!(
+            next_consecutive_voice_key(&chain, &key_for(2)),
+            Some(key_for(3))
+        );
+        assert_eq!(next_consecutive_voice_key(&chain, &key_for(3)), None);
+        assert_eq!(next_consecutive_voice_key(&chain, "unknown:99"), None);
+        assert_eq!(next_consecutive_voice_key(&[], &key_for(1)), None);
+
+        // A non-voice text message between voice notes breaks the chain.
+        let text_break = vec![
+            make_remote_row(peer, 1, true, false, true),
+            make_text_row(2, "interruption"),
+            make_remote_row(peer, 3, true, false, true),
+        ];
+        assert_eq!(next_consecutive_voice_key(&text_break, &key_for(1)), None);
+
+        // A non-voice remote attachment (`voice_note == false`) breaks the chain.
+        let file_break = vec![
+            make_remote_row(peer, 1, true, false, true),
+            make_remote_row(peer, 2, false, false, true),
+            make_remote_row(peer, 3, true, false, true),
+        ];
+        assert_eq!(next_consecutive_voice_key(&file_break, &key_for(1)), None);
+
+        // A deleted/gone voice note breaks the chain.
+        let gone_break = vec![
+            make_remote_row(peer, 1, true, false, true),
+            make_remote_row(peer, 2, true, true, true),
+            make_remote_row(peer, 3, true, false, true),
+        ];
+        assert_eq!(next_consecutive_voice_key(&gone_break, &key_for(1)), None);
+
+        // A voice note still waiting to upload (`pointer.id` empty) breaks the chain.
+        let waiting_break = vec![
+            make_remote_row(peer, 1, true, false, true),
+            make_remote_row(peer, 2, true, false, false),
+            make_remote_row(peer, 3, true, false, true),
+        ];
+        assert_eq!(
+            next_consecutive_voice_key(&waiting_break, &key_for(1)),
+            None
+        );
+    }
+
+    #[test]
+    fn next_consecutive_voice_key_respects_live_remote_body_signal_updates() {
+        let owner = Owner::new();
+        owner.with(|| {
+            let peer = AccountId::from_bytes([0x19; 32]);
+            let key_for = |idx: u64| format!("{}:{idx}", hex(peer.as_bytes()));
+            let row1 = MessageRow::from_view(MessageView {
+                index: 1,
+                place: 2,
+                outgoing: false,
+                at: 100,
+                body: make_remote_row(peer, 1, true, false, true).body,
+                delivery: Delivery::Received,
+            });
+            // Row 2 starts waiting for upload (`pointer.id` empty).
+            let row2 = MessageRow::from_view(MessageView {
+                index: 2,
+                place: 3,
+                outgoing: true,
+                at: 200,
+                body: make_remote_row(peer, 2, true, false, false).body,
+                delivery: Delivery::Pending,
+            });
+            let rows = vec![row1, row2.clone()];
+            assert_eq!(next_consecutive_voice_key(&rows, &key_for(1)), None);
+
+            // Live signal promotes row 2 once upload allocates an attachment ID.
+            row2.remote_body_signal
+                .expect("remote signal")
+                .set(make_remote_row(peer, 2, true, false, true).body);
+            assert_eq!(
+                next_consecutive_voice_key(&rows, &key_for(1)),
+                Some(key_for(2))
+            );
+
+            // Live signal marks row 2 gone -> breaks autoplay immediately.
+            row2.remote_body_signal
+                .expect("remote signal")
+                .set(make_remote_row(peer, 2, true, true, true).body);
+            assert_eq!(next_consecutive_voice_key(&rows, &key_for(1)), None);
+        });
+    }
+
+    #[test]
+    fn voice_recording_shortcut_action_guards_phase_overlays_and_modifiers() {
+        // Active recording / paused / preview: Escape cancels, bare Enter sends.
+        assert_eq!(
+            voice_recording_shortcut_action(
+                true, false, false, "Escape", false, false, false, false
+            ),
+            VoiceShortcutAction::Cancel
+        );
+        assert_eq!(
+            voice_recording_shortcut_action(
+                true, false, false, "Enter", false, false, false, false
+            ),
+            VoiceShortcutAction::Send
+        );
+        // Shift+Enter is ignored.
+        assert_eq!(
+            voice_recording_shortcut_action(true, false, false, "Enter", true, false, false, false),
+            VoiceShortcutAction::None
+        );
+        // Ctrl / Meta / Alt modifiers are always ignored.
+        for (ctrl, meta, alt) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            assert_eq!(
+                voice_recording_shortcut_action(
+                    true, false, false, "Escape", false, ctrl, meta, alt
+                ),
+                VoiceShortcutAction::None
+            );
+            assert_eq!(
+                voice_recording_shortcut_action(
+                    true, false, false, "Enter", false, ctrl, meta, alt
+                ),
+                VoiceShortcutAction::None
+            );
+        }
+        // Modal/viewer open or expanded call overlay suppresses shortcuts.
+        assert_eq!(
+            voice_recording_shortcut_action(
+                true, true, false, "Escape", false, false, false, false
+            ),
+            VoiceShortcutAction::None
+        );
+        assert_eq!(
+            voice_recording_shortcut_action(true, true, false, "Enter", false, false, false, false),
+            VoiceShortcutAction::None
+        );
+        assert_eq!(
+            voice_recording_shortcut_action(
+                true, false, true, "Escape", false, false, false, false
+            ),
+            VoiceShortcutAction::None
+        );
+        assert_eq!(
+            voice_recording_shortcut_action(true, false, true, "Enter", false, false, false, false),
+            VoiceShortcutAction::None
+        );
+        // Idle / inactive phase ignores all keys.
+        assert_eq!(
+            voice_recording_shortcut_action(
+                false, false, false, "Escape", false, false, false, false
+            ),
+            VoiceShortcutAction::None
+        );
+        assert_eq!(
+            voice_recording_shortcut_action(
+                false, false, false, "Enter", false, false, false, false
+            ),
+            VoiceShortcutAction::None
+        );
+        // Unrelated keys return None.
+        for key in [" ", "a", "Tab", "ArrowLeft"] {
+            assert_eq!(
+                voice_recording_shortcut_action(
+                    true, false, false, key, false, false, false, false
+                ),
+                VoiceShortcutAction::None
+            );
+        }
+    }
+
+    #[test]
+    fn preview_waveform_peaks_normalizes_to_forty_bars() {
+        let empty = preview_waveform_peaks(&[]);
+        assert_eq!(empty.len(), VOICE_WAVEFORM_BARS);
+        assert!(empty.iter().all(|&v| v == 44));
+
+        let exact: Vec<u8> = (0..VOICE_WAVEFORM_BARS as u8).collect();
+        assert_eq!(preview_waveform_peaks(&exact), exact);
+
+        let short = preview_waveform_peaks(&[10, 200, 50]);
+        assert_eq!(short.len(), VOICE_WAVEFORM_BARS);
     }
 }
