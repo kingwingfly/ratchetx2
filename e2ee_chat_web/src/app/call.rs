@@ -720,6 +720,49 @@ impl CallCompositorState {
     }
 }
 
+/// Synchronize a call-scoped [`CallCompositorState`] against the active `call_id` and live
+/// [`AvailableVideoSources`].
+///
+/// - When `cur_call_id` differs from `*tracked_call_id` (new call, glare replacement, or call
+///   ended -> `None`), resets `*tracked_call_id` and replaces `*state` with a fresh compositor
+///   reconciled against `cur_avail` (or default empty state when `cur_call_id` is `None`).
+/// - When `cur_call_id` matches `*tracked_call_id` (`Some(same_id)`), preserves every user layout
+///   customization (`x`, `y`, `w_step`, `hidden`, swapped `main` / `previews`) across minimize ->
+///   expand transitions and reconciles only stream availability changes.
+///
+/// Returns `true` when `*state` changed.
+pub(super) fn sync_call_compositor_state(
+    state: &mut CallCompositorState,
+    tracked_call_id: &mut Option<String>,
+    cur_call_id: Option<&str>,
+    cur_avail: AvailableVideoSources,
+) -> bool {
+    if tracked_call_id.as_deref() != cur_call_id {
+        *tracked_call_id = cur_call_id.map(str::to_owned);
+        let mut fresh = CallCompositorState::default();
+        if cur_call_id.is_some() {
+            fresh.reconcile(cur_avail);
+        }
+        if *state != fresh {
+            *state = fresh;
+            true
+        } else {
+            false
+        }
+    } else if cur_call_id.is_some() {
+        let mut next = state.clone();
+        next.reconcile(cur_avail);
+        if next != *state {
+            *state = next;
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+}
+
 /// Choose which remote stream renders inside the minimized PiP (`#call-mini-video`), preferring
 /// live remote screen share over remote camera.
 pub(super) fn resolve_minimized_video_source(
@@ -1402,12 +1445,20 @@ pub(super) enum CallShortcutAction {
     PushToTalkDown,
 }
 
+/// Whether a button's `data-testid` identifies the in-call Mute button eligible for focused-button
+/// Space push-to-talk while muted.
+pub(super) fn is_call_mute_button_testid(testid: Option<&str>) -> bool {
+    testid == Some("call-mute-btn")
+}
+
 /// Whether an in-call keyboard shortcut must be ignored (modal dialog open, modifier keys held,
 /// or focus inside an editable / interactive form control).
 ///
-/// Space is exempted on focused `<button>` targets EXCEPT inside `.call-overlay` while muted (or
-/// actively holding push-to-talk), so clicking Mute and then holding Space triggers push-to-talk
-/// instead of activating the focused dock button on `keyup`.
+/// Space is exempted on focused `<button>` targets EXCEPT strictly for the Mute button
+/// (`data-testid="call-mute-btn"`) while muted (or actively holding push-to-talk), so clicking or
+/// focusing Mute and holding Space triggers push-to-talk instead of activating Mute on `keyup`,
+/// while Space on all other call buttons (Hang Up, Hide Preview, Swap, Camera, Screen Share,
+/// Minimize, etc.) preserves standard accessible button activation.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn should_ignore_call_shortcut(
     key: &str,
@@ -1417,7 +1468,7 @@ pub(super) fn should_ignore_call_shortcut(
     alt_key: bool,
     target_tag: Option<&str>,
     target_content_editable: bool,
-    target_in_call_overlay: bool,
+    target_is_mute_button: bool,
     audio_muted_or_ptt: bool,
 ) -> bool {
     if dialog_open || ctrl_key || meta_key || alt_key || target_content_editable {
@@ -1434,7 +1485,7 @@ pub(super) fn should_ignore_call_shortcut(
         if tag.eq_ignore_ascii_case("A") || tag.eq_ignore_ascii_case("SUMMARY") {
             return true;
         }
-        if tag.eq_ignore_ascii_case("BUTTON") && !(target_in_call_overlay && audio_muted_or_ptt) {
+        if tag.eq_ignore_ascii_case("BUTTON") && !(target_is_mute_button && audio_muted_or_ptt) {
             return true;
         }
     }
@@ -1630,8 +1681,20 @@ fn event_target_shortcut_info(event: &ev::KeyboardEvent) -> (Option<String>, boo
             .ok()
             .flatten()
             .is_some();
-    let in_overlay = el.closest(".call-overlay").ok().flatten().is_some();
-    (Some(tag), editable, in_overlay)
+    let closest_btn = el.closest("button").ok().flatten();
+    let effective_tag = if closest_btn.is_some()
+        && !tag.eq_ignore_ascii_case("INPUT")
+        && !tag.eq_ignore_ascii_case("TEXTAREA")
+        && !tag.eq_ignore_ascii_case("SELECT")
+    {
+        "BUTTON".to_string()
+    } else {
+        tag
+    };
+    let is_mute_button = closest_btn
+        .as_ref()
+        .is_some_and(|btn| is_call_mute_button_testid(btn.get_attribute("data-testid").as_deref()));
+    (Some(effective_tag), editable, is_mute_button)
 }
 
 fn blur_clicked_button(event: &ev::MouseEvent) {
@@ -2994,9 +3057,6 @@ where
                         .is_some_and(CallVideoSource::is_screen)
                 })
             }
-            class:is-local-camera=move || {
-                compositor.with(|c| c.previews[slot].source == Some(CallVideoSource::LocalCamera))
-            }
             class:speaking=move || {
                 compositor.with(|c| match c.previews[slot].source {
                     Some(CallVideoSource::LocalCamera) => local_speaking(),
@@ -3134,9 +3194,57 @@ where
 
 /// Full-viewport non-modal active call overlay (`z-index: 80`), visible whenever a call is active
 /// and not minimized.
+///
+/// Owns the per-call [`CallCompositorState`] so custom preview positions, sizes, hidden flags, and
+/// swapped main stage persist across minimize -> expand cycles within the same call, resetting
+/// only when `ui.call` transitions to a different `call_id` or `None` (call ended / vault locked).
 #[component]
 pub(super) fn ActiveCallOverlay() -> impl IntoView {
     let ui = ui();
+    let compositor = RwSignal::new(CallCompositorState::default());
+    let compositor_call_id = StoredValue::new(None::<String>);
+
+    let call_media_key = Memo::new(move |_| {
+        if ui.phase.get() != Phase::Unlocked {
+            return None;
+        }
+        ui.call.with(|c| {
+            c.as_ref().map(|c| {
+                (
+                    c.call_id_hex.clone(),
+                    AvailableVideoSources::from_call_flags(
+                        c.has_remote_video,
+                        c.remote_video_enabled,
+                        c.has_remote_screen,
+                        c.remote_screen_sharing,
+                        c.video_enabled,
+                        c.screen_sharing,
+                    ),
+                )
+            })
+        })
+    });
+
+    // Reset compositor state ONLY when `ui.call` transitions to a different `call_id` or `None`,
+    // and reconcile active streams whenever media availability changes — including while minimized
+    // — so expanding back preserves every user layout adjustment within the same call.
+    Effect::new(move || {
+        let current = call_media_key.get();
+        let cur_id = current.as_ref().map(|(id, _)| id.as_str());
+        let cur_avail = current
+            .as_ref()
+            .map_or_else(AvailableVideoSources::default, |(_, avail)| *avail);
+        let mut next_state = compositor.get_untracked();
+        let changed = compositor_call_id
+            .try_update_value(|tracked| {
+                sync_call_compositor_state(&mut next_state, tracked, cur_id, cur_avail)
+            })
+            .unwrap_or(false);
+        if changed {
+            compositor.set(next_state);
+        }
+    });
+
     let is_expanded = move || {
         ui.phase.get() == Phase::Unlocked
             && ui
@@ -3146,13 +3254,21 @@ pub(super) fn ActiveCallOverlay() -> impl IntoView {
 
     view! {
         <Show when=is_expanded>
-            <ActiveCallOverlayBody />
+            <ActiveCallOverlayBody
+                compositor=compositor
+                compositor_call_id=compositor_call_id
+                call_media_key=call_media_key
+            />
         </Show>
     }
 }
 
 #[component]
-fn ActiveCallOverlayBody() -> impl IntoView {
+fn ActiveCallOverlayBody(
+    compositor: RwSignal<CallCompositorState>,
+    compositor_call_id: StoredValue<Option<String>>,
+    call_media_key: Memo<Option<(String, AvailableVideoSources)>>,
+) -> impl IntoView {
     let ui = ui();
     let overlay_ref = NodeRef::<html::Section>::new();
     let stage_ref = NodeRef::<html::Div>::new();
@@ -3172,23 +3288,19 @@ fn ActiveCallOverlayBody() -> impl IntoView {
     let active_drags = RwSignal::new(0u8);
     let is_dragging = move || active_drags.get() > 0;
 
-    let initial_avail = ui.call.with_untracked(|c| {
-        c.as_ref()
-            .map(|c| {
-                AvailableVideoSources::from_call_flags(
-                    c.has_remote_video,
-                    c.remote_video_enabled,
-                    c.has_remote_screen,
-                    c.remote_screen_sharing,
-                    c.video_enabled,
-                    c.screen_sharing,
-                )
-            })
-            .unwrap_or_default()
+    // Synchronize the call-scoped compositor immediately on mount before rendering the stage DOM
+    // (`<Show>` mounts children before user `Effect`s run): preserves committed layout across
+    // minimize -> expand within the same call, and reconciles immediately for a brand-new call.
+    let initial_media = call_media_key.get_untracked();
+    let initial_id = initial_media.as_ref().map(|(id, _)| id.as_str());
+    let initial_avail = initial_media
+        .as_ref()
+        .map_or_else(AvailableVideoSources::default, |(_, avail)| *avail);
+    compositor.update_untracked(|state| {
+        compositor_call_id.update_value(|tracked| {
+            let _ = sync_call_compositor_state(state, tracked, initial_id, initial_avail);
+        });
     });
-    let mut initial_compositor = CallCompositorState::default();
-    initial_compositor.reconcile(initial_avail);
-    let compositor = RwSignal::new(initial_compositor);
 
     let preview_tile_refs = [
         NodeRef::<html::Div>::new(),
@@ -3216,23 +3328,6 @@ fn ActiveCallOverlayBody() -> impl IntoView {
     let fullscreen_supported = StoredValue::new(document_fullscreen_enabled(&document()));
     let touch_device = StoredValue::new(is_touch_device());
 
-    let call_media_key = Memo::new(move |_| {
-        ui.call.with(|c| {
-            c.as_ref().map(|c| {
-                (
-                    c.call_id_hex.clone(),
-                    AvailableVideoSources::from_call_flags(
-                        c.has_remote_video,
-                        c.remote_video_enabled,
-                        c.has_remote_screen,
-                        c.remote_screen_sharing,
-                        c.video_enabled,
-                        c.screen_sharing,
-                    ),
-                )
-            })
-        })
-    });
     let avail_memo = Memo::new(move |_| {
         call_media_key.with(|k| {
             k.as_ref()
@@ -3240,12 +3335,10 @@ fn ActiveCallOverlayBody() -> impl IntoView {
         })
     });
 
-    // Reset sub-panels and compositor state when a different call takes over, and reconcile
-    // active streams into the 1-main + 3-preview compositor whenever media availability changes.
+    // Reset overlay-local ephemeral UI state when a different call takes over while expanded
+    // (compositor state itself is owned and reconciled by `ActiveCallOverlay`).
     Effect::new(move |prev_id: Option<Option<String>>| {
-        let current = call_media_key.get();
-        let cur_id = current.as_ref().map(|(id, _)| id.clone());
-        let cur_avail = current.map_or_else(AvailableVideoSources::default, |(_, avail)| avail);
+        let cur_id = call_media_key.with(|k| k.as_ref().map(|(id, _)| id.clone()));
         if prev_id.as_ref().is_some_and(|prev| *prev != cur_id) {
             stats_open.set(false);
             devices_open.set(false);
@@ -3256,16 +3349,6 @@ fn ActiveCallOverlayBody() -> impl IntoView {
             }
             for resize in preview_resizes {
                 resize.cancel_active_resize();
-            }
-            let mut fresh = CallCompositorState::default();
-            fresh.reconcile(cur_avail);
-            compositor.set(fresh);
-        } else {
-            let prev_state = compositor.get_untracked();
-            let mut next_state = prev_state.clone();
-            next_state.reconcile(cur_avail);
-            if next_state != prev_state {
-                compositor.set(next_state);
             }
         }
         cur_id
@@ -3571,7 +3654,8 @@ fn ActiveCallOverlayBody() -> impl IntoView {
             event.prevent_default();
             return;
         }
-        let (target_tag, target_editable, target_in_overlay) = event_target_shortcut_info(&event);
+        let (target_tag, target_editable, target_is_mute_button) =
+            event_target_shortcut_info(&event);
         let audio_muted_or_ptt = ptt_active.try_get_untracked() == Some(true)
             || ui
                 .call
@@ -3584,7 +3668,7 @@ fn ActiveCallOverlayBody() -> impl IntoView {
             event.alt_key(),
             target_tag.as_deref(),
             target_editable,
-            target_in_overlay,
+            target_is_mute_button,
             audio_muted_or_ptt,
         ) {
             return;
@@ -3684,6 +3768,12 @@ fn ActiveCallOverlayBody() -> impl IntoView {
     on_cleanup(move || {
         let _ = alive.try_set_value(false);
         let _ = chrome_timer.try_set_value(None);
+        for drag in preview_drags {
+            drag.cancel_active_drag();
+        }
+        for resize in preview_resizes {
+            resize.cancel_active_resize();
+        }
         release_ptt();
         fs_listener.remove();
         webkit_fs_listener.remove();

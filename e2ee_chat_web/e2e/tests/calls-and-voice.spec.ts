@@ -44,6 +44,43 @@ async function createMediaPeer(
       }
     };
     document.addEventListener('securitypolicyviolation', record, true);
+
+    // Track live RTCPeerConnection instances in the test harness (zero production hooks)
+    // so E2E can inspect per-kind audio/video WebRTC RTP stats across ML-KEM-1024 rekeys.
+    const pcs: RTCPeerConnection[] = [];
+    (window as unknown as { __e2ePcs?: RTCPeerConnection[] }).__e2ePcs = pcs;
+    const OrigPC = window.RTCPeerConnection;
+    if (typeof OrigPC === 'function') {
+      const pruneClosed = () => {
+        for (let i = pcs.length - 1; i >= 0; i -= 1) {
+          if (pcs[i].signalingState === 'closed' || pcs[i].connectionState === 'closed') {
+            pcs.splice(i, 1);
+          }
+        }
+      };
+      const WrappedPC = new Proxy(OrigPC, {
+        construct(target, args) {
+          pruneClosed();
+          const pc = Reflect.construct(target, args) as RTCPeerConnection;
+          pcs.push(pc);
+          const origClose = pc.close.bind(pc);
+          pc.close = () => {
+            try {
+              origClose();
+            } finally {
+              pruneClosed();
+            }
+          };
+          pc.addEventListener('connectionstatechange', () => {
+            if (pc.connectionState === 'closed' || pc.signalingState === 'closed') {
+              pruneClosed();
+            }
+          });
+          return pc;
+        },
+      });
+      window.RTCPeerConnection = WrappedPC;
+    }
   });
   const page = await ctx.newPage();
   page.on('pageerror', (err) => pageErrors.push(`${label}: ${err.message}`));
@@ -236,6 +273,75 @@ async function readVideoProgress(
 
 async function readRemoteVideoProgress(page: Page) {
   return readVideoProgress(page, 'call-remote-video');
+}
+
+type AudioRtpStats = {
+  pcCount: number;
+  inboundPackets: number;
+  inboundBytes: number;
+  outboundPackets: number;
+  outboundBytes: number;
+  decodedSamples: number;
+};
+
+async function readAudioRtpStats(page: Page): Promise<AudioRtpStats> {
+  return page.evaluate(async () => {
+    const rawPcs = (window as unknown as { __e2ePcs?: RTCPeerConnection[] }).__e2ePcs ?? [];
+    const activePcs = rawPcs.filter(
+      (pc) => pc.signalingState !== 'closed' && pc.connectionState !== 'closed',
+    );
+    let inboundPackets = 0;
+    let inboundBytes = 0;
+    let outboundPackets = 0;
+    let outboundBytes = 0;
+    let decodedSamples = 0;
+    for (const pc of activePcs) {
+      let stats: RTCStatsReport;
+      try {
+        stats = await pc.getStats();
+      } catch {
+        continue;
+      }
+      stats.forEach((entry: Record<string, unknown>) => {
+        const kind = entry.kind ?? entry.mediaType;
+        if (kind !== 'audio') return;
+        if (entry.type === 'inbound-rtp') {
+          if (typeof entry.packetsReceived === 'number' && Number.isFinite(entry.packetsReceived)) {
+            inboundPackets += entry.packetsReceived;
+          }
+          if (typeof entry.bytesReceived === 'number' && Number.isFinite(entry.bytesReceived)) {
+            inboundBytes += entry.bytesReceived;
+          }
+          if (
+            typeof entry.totalSamplesReceived === 'number' &&
+            Number.isFinite(entry.totalSamplesReceived)
+          ) {
+            const concealed =
+              typeof entry.concealedSamples === 'number' &&
+              Number.isFinite(entry.concealedSamples)
+                ? entry.concealedSamples
+                : 0;
+            decodedSamples += Math.max(0, entry.totalSamplesReceived - concealed);
+          }
+        } else if (entry.type === 'outbound-rtp') {
+          if (typeof entry.packetsSent === 'number' && Number.isFinite(entry.packetsSent)) {
+            outboundPackets += entry.packetsSent;
+          }
+          if (typeof entry.bytesSent === 'number' && Number.isFinite(entry.bytesSent)) {
+            outboundBytes += entry.bytesSent;
+          }
+        }
+      });
+    }
+    return {
+      pcCount: activePcs.length,
+      inboundPackets,
+      inboundBytes,
+      outboundPackets,
+      outboundBytes,
+      decodedSamples,
+    };
+  });
 }
 
 async function wakeCallChrome(page: Page): Promise<void> {
@@ -499,8 +605,9 @@ test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-
       await expect(alice.page.getByTestId('call-video-btn')).toBeEnabled();
       await alice.page.getByTestId('call-video-btn').click();
       await expect(alice.page.getByTestId('call-overlay')).toBeVisible();
-      // Pre-connect media controls that renegotiate SDP stay disabled until Connected.
-      await expect(alice.page.getByTestId('call-camera-btn')).toBeDisabled();
+      // Screen sharing requires SDP renegotiation and stays disabled pre-connect (while turning
+      // an already-enabled camera OFF on an outgoing video call is intentionally allowed as soon
+      // as initial local media is ready).
       await expect(alice.page.getByTestId('call-screen-share-btn')).toBeDisabled();
 
       // Bob receives strictly one incoming call popover cleanly above the open Settings modal.
@@ -636,17 +743,43 @@ test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-
         .poll(() => readIntTestId(bob.page, 'call-stat-decrypted'))
         .toBeGreaterThan(bobDecAtEpoch1);
 
-      // Capture fresh post-rekey baselines (both E2EE counters and decoded remote video frames)
-      // strictly AFTER Epoch #1 has settled, then verify both peers' counters and remote `<video>`
-      // decoded frame counts continue advancing on Epoch #1.
+      // Capture fresh post-rekey baselines (aggregate E2EE counters, decoded remote video frames,
+      // AND audio-specific WebRTC RTP stats) strictly AFTER Epoch #1 has settled, then verify both
+      // peers' counters, remote `<video>` frames, and bidirectional audio RTP continue advancing.
       const aliceEncPostRekey = await readIntTestId(alice.page, 'call-stat-encrypted');
       const aliceDecPostRekey = await readIntTestId(alice.page, 'call-stat-decrypted');
       const bobEncPostRekey = await readIntTestId(bob.page, 'call-stat-encrypted');
       const bobDecPostRekey = await readIntTestId(bob.page, 'call-stat-decrypted');
       const aliceVideoPostRekey = await readRemoteVideoProgress(alice.page);
       const bobVideoPostRekey = await readRemoteVideoProgress(bob.page);
+      const aliceAudioPostRekey = await readAudioRtpStats(alice.page);
+      const bobAudioPostRekey = await readAudioRtpStats(bob.page);
       expect(aliceVideoPostRekey.ready, 'alice remote video ready after Epoch #1').toBe(true);
       expect(bobVideoPostRekey.ready, 'bob remote video ready after Epoch #1').toBe(true);
+      expect(
+        aliceAudioPostRekey.pcCount,
+        'alice active RTCPeerConnection tracked after Epoch #1',
+      ).toBeGreaterThanOrEqual(1);
+      expect(
+        bobAudioPostRekey.pcCount,
+        'bob active RTCPeerConnection tracked after Epoch #1',
+      ).toBeGreaterThanOrEqual(1);
+      expect(
+        aliceAudioPostRekey.outboundPackets,
+        'alice outbound audio RTP active before post-rekey check',
+      ).toBeGreaterThan(0);
+      expect(
+        aliceAudioPostRekey.inboundPackets,
+        'alice inbound audio RTP active before post-rekey check',
+      ).toBeGreaterThan(0);
+      expect(
+        bobAudioPostRekey.outboundPackets,
+        'bob outbound audio RTP active before post-rekey check',
+      ).toBeGreaterThan(0);
+      expect(
+        bobAudioPostRekey.inboundPackets,
+        'bob inbound audio RTP active before post-rekey check',
+      ).toBeGreaterThan(0);
 
       await expect
         .poll(() => readIntTestId(alice.page, 'call-stat-encrypted'))
@@ -676,6 +809,32 @@ test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-
               return cur.currentTime > baseline.currentTime;
             },
             { message: `${name} remote video decoded new frames after Epoch #1 rekey` },
+          )
+          .toBe(true);
+      }
+
+      for (const [name, p, baseline] of [
+        ['alice', alice.page, aliceAudioPostRekey],
+        ['bob', bob.page, bobAudioPostRekey],
+      ] as const) {
+        await expect
+          .poll(
+            async () => {
+              const cur = await readAudioRtpStats(p);
+              if (cur.pcCount < 1) return false;
+              const rtpAdvancing =
+                cur.outboundPackets > baseline.outboundPackets &&
+                cur.inboundPackets > baseline.inboundPackets &&
+                cur.inboundBytes > baseline.inboundBytes;
+              if (!rtpAdvancing) return false;
+              if (baseline.decodedSamples > 0) {
+                return cur.decodedSamples > baseline.decodedSamples;
+              }
+              return true;
+            },
+            {
+              message: `${name} bidirectional audio RTP (outbound packetsSent & inbound packetsReceived/bytesReceived) advancing after Epoch #1 rekey`,
+            },
           )
           .toBe(true);
       }
@@ -1188,6 +1347,11 @@ test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-
 
       await alice.page.keyboard.press('m');
       await expect(aliceMuteBtn).toHaveAttribute('aria-pressed', 'true');
+      // Space on explicitly focused Mute button triggers PTT (no sticky unmute on keyup), while
+      // Space on any OTHER focused call button (e.g. Fit toggle) preserves normal button activation
+      // without unmuting the microphone.
+      await wakeCallChrome(alice.page);
+      await aliceMuteBtn.focus();
       await alice.page.keyboard.down(' ');
       await expect(alice.page.getByTestId('call-ptt-badge')).toBeVisible();
       await expect(aliceMuteBtn).toHaveAttribute('aria-pressed', 'false');
@@ -1195,9 +1359,47 @@ test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-
       await expect(alice.page.getByTestId('call-ptt-badge')).toHaveCount(0);
       await expect(aliceMuteBtn).toHaveAttribute('aria-pressed', 'true');
 
+      await wakeCallChrome(alice.page);
+      await aliceFitBtn.focus();
+      await alice.page.keyboard.press(' ');
+      await expect(alice.page.getByTestId('call-ptt-badge')).toHaveCount(0);
+      await expect(aliceMuteBtn).toHaveAttribute('aria-pressed', 'true');
+      await expect(aliceFitBtn).toHaveAttribute('aria-pressed', 'true');
+      await alice.page.keyboard.press(' ');
+      await expect(aliceFitBtn).toHaveAttribute('aria-pressed', 'false');
+      await expect(aliceMuteBtn).toHaveAttribute('aria-pressed', 'true');
+
       await alice.page.keyboard.press('m');
       await expect(aliceMuteBtn).toHaveAttribute('aria-pressed', 'false');
       await expect(bob.page.getByTestId('call-remote-muted')).toHaveCount(0);
+
+      // Customize Alice's preview-0 position & size BEFORE minimizing into chat so we prove
+      // `CallCompositorState` persists across minimize -> expand within the same call!
+      await wakeCallChrome(alice.page);
+      await dragElementBy(alice.page, alicePreview0, -160, -120, 'alice preview-0 pre-minimize drag');
+      await dragCornerHandleBy(
+        alice.page,
+        alicePreview0.getByTestId('call-preview-resize-nw-0'),
+        'nw',
+        -90,
+        -50,
+        'alice preview-0 pre-minimize nw resize',
+      );
+      const preMinPreview0 = await readPreviewSnapshot(
+        alicePreview0,
+        'alice preview-0 before minimize',
+      );
+      expect(Number.parseInt(preMinPreview0.x, 10), 'pre-minimize preview-0 x moved left').toBeLessThan(
+        50,
+      );
+      expect(Number.parseInt(preMinPreview0.y, 10), 'pre-minimize preview-0 y moved up').toBeLessThan(
+        50,
+      );
+      expect(
+        Number.parseInt(preMinPreview0.w, 10),
+        'pre-minimize preview-0 w grew',
+      ).toBeGreaterThan(7);
+      await expect(aliceResetLayoutBtn).toBeVisible();
 
       // In-Call Chat Badge (#8) + Minimize into Chat:
       // Bob clicks in-call Chat button to minimize into chat and sends Alice a text message while
@@ -1311,6 +1513,25 @@ test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-
         )
         .toBe(true);
 
+      // Verify `CallCompositorState` persisted across minimize -> expand within the same call:
+      // preview-0 retains its exact custom `data-pip-x`, `data-pip-y`, `data-pip-w`, and box.
+      await expect(alicePreview0).toBeVisible();
+      await expect(alicePreview0).toHaveAttribute('data-video-source', preMinPreview0.source);
+      await expect(alicePreview0).toHaveAttribute('data-pip-x', preMinPreview0.x);
+      await expect(alicePreview0).toHaveAttribute('data-pip-y', preMinPreview0.y);
+      await expect(alicePreview0).toHaveAttribute('data-pip-w', preMinPreview0.w);
+      const postExpandPreview0 = await readPreviewSnapshot(
+        alicePreview0,
+        'alice preview-0 after minimize -> expand',
+      );
+      expectBoxesIdentical(
+        postExpandPreview0.box,
+        preMinPreview0.box,
+        'preview-0 layout preserved across minimize -> expand',
+      );
+      await expect(aliceResetLayoutBtn).toBeVisible();
+      await expectZeroInlineStyles(alicePreview0, 'alice preview-0 after minimize -> expand');
+
       // Observe any toast emitted during or after normal connected-call hangup on both peers.
       for (const p of [alice.page, bob.page]) {
         await p.evaluate(() => {
@@ -1422,12 +1643,19 @@ test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-
       // 1. Audio call decline -> clean teardown and declined call-log note on both peers.
       await alice.page.getByTestId('call-audio-btn').click();
       await expect(alice.page.getByTestId('call-overlay')).toBeVisible();
+      // On an outgoing audio call (`video_enabled == false`), BOTH turning camera ON and starting
+      // screen share require SDP renegotiation and must remain disabled pre-connect.
+      await expect(alice.page.getByTestId('call-camera-btn')).toBeDisabled();
+      await expect(alice.page.getByTestId('call-screen-share-btn')).toBeDisabled();
 
       const incomingCard = bob.page.getByTestId('incoming-call-card');
       await expect(incomingCard).toBeVisible();
       await expect(incomingCard).toContainText('Incoming voice call');
       await expect(bob.page.getByTestId('call-accept-audio-btn')).toBeVisible();
       await expect(bob.page.getByTestId('call-accept-video-btn')).toHaveCount(0);
+      // Confirm still disabled once offer is delivered & local audio media is ready while ringing.
+      await expect(alice.page.getByTestId('call-camera-btn')).toBeDisabled();
+      await expect(alice.page.getByTestId('call-screen-share-btn')).toBeDisabled();
 
       await bob.page.getByTestId('call-decline-btn').click();
       await expect(incomingCard).toHaveCount(0);

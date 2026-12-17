@@ -20,13 +20,14 @@ use super::{
         PipResizeCorner, PipResizeState, StageRect, StreamElementIds, active_incoming_call_layer,
         call_disabled_reason, call_phase_label, can_auto_hide_call_chrome, can_toggle_call_media,
         candidate_pair_label, compute_corner_resize, default_main_source, default_preview_corner,
-        device_display_label, flip_camera_label, in_call_chat_unread_count, is_camera_busy,
-        is_camera_control_disabled, is_device_picker_disabled, is_flip_camera_disabled,
-        is_fullscreen_supported, is_rekey_button_disabled, is_screen_share_disabled,
-        local_share_pill_label, map_call_shortcut_key, parse_css_px, quantize_pip_step,
-        resolve_minimized_video_source, resolve_video_fit_contain, resolved_device_selection,
-        should_ignore_call_shortcut, should_mirror_source, should_show_flip_camera,
-        should_show_speaker_picker,
+        device_display_label, flip_camera_label, in_call_chat_unread_count,
+        is_call_mute_button_testid, is_camera_busy, is_camera_control_disabled,
+        is_device_picker_disabled, is_flip_camera_disabled, is_fullscreen_supported,
+        is_rekey_button_disabled, is_screen_share_disabled, local_share_pill_label,
+        map_call_shortcut_key, parse_css_px, quantize_pip_step, resolve_minimized_video_source,
+        resolve_video_fit_contain, resolved_device_selection, should_ignore_call_shortcut,
+        should_mirror_source, should_show_flip_camera, should_show_speaker_picker,
+        sync_call_compositor_state,
     },
     chat::{security_badge_parts, upload_percent},
     common::{
@@ -2255,7 +2256,7 @@ fn pip_corner_resize_anchors_opposite_corner_preserves_aspect_and_clamps_stage()
     );
     assert!(x_wcap <= 2);
 
-    // 8. Portrait aspect ratio (`3:4` mobile local camera) clamps height properly (`w / 0.75`).
+    // 8. Generic portrait aspect ratio (`3:4`) clamps height properly (`w / 0.75`).
     let portrait_aspect = 0.75;
     let (w_port, _, _) = compute_corner_resize(
         PipResizeCorner::Nw,
@@ -2720,9 +2721,11 @@ fn call_shortcuts_auto_hide_fit_and_unread_badge_helpers() {
         true,
         true
     ));
-    // Space on focused `<button>` inside `.call-overlay` triggers PTT when muted (or PTT active),
-    // preventing sticky unmute / accidental hangup on keyup; when unmuted or outside `.call-overlay`,
-    // normal button activation is preserved.
+    // Space on focused `<button>` triggers PTT ONLY when focused on `call-mute-btn` while muted
+    // (or PTT active), preventing sticky unmute on keyup; when unmuted or focused on any other
+    // call button (`call-hangup-btn`, `call-preview-hide-btn-0`, `call-preview-swap-btn-0`, etc.),
+    // normal accessible button activation is preserved.
+    assert!(is_call_mute_button_testid(Some("call-mute-btn")));
     assert!(!should_ignore_call_shortcut(
         " ",
         false,
@@ -2731,7 +2734,7 @@ fn call_shortcuts_auto_hide_fit_and_unread_badge_helpers() {
         false,
         Some("BUTTON"),
         false,
-        true,
+        is_call_mute_button_testid(Some("call-mute-btn")),
         true
     ));
     assert!(should_ignore_call_shortcut(
@@ -2742,16 +2745,47 @@ fn call_shortcuts_auto_hide_fit_and_unread_badge_helpers() {
         false,
         Some("BUTTON"),
         false,
-        true,
+        is_call_mute_button_testid(Some("call-mute-btn")),
         false
     ));
-    assert!(should_ignore_call_shortcut(
+    for unrelated_btn in [
+        Some("call-hangup-btn"),
+        Some("call-preview-hide-btn-0"),
+        Some("call-preview-swap-btn-0"),
+        Some("call-camera-btn"),
+        Some("call-screen-share-btn"),
+        Some("call-minimize-btn"),
+        Some("call-chat-btn"),
+        Some("call-devices-btn"),
+        Some("call-rekey-btn"),
+        Some("call-fit-btn"),
+        Some("call-mini-mute-btn"),
+        None,
+    ] {
+        assert!(!is_call_mute_button_testid(unrelated_btn));
+        assert!(
+            should_ignore_call_shortcut(
+                " ",
+                false,
+                false,
+                false,
+                false,
+                Some("BUTTON"),
+                false,
+                is_call_mute_button_testid(unrelated_btn),
+                true,
+            ),
+            "Space on unrelated focused button {unrelated_btn:?} must be ignored by global PTT handler"
+        );
+    }
+    // Non-button focus still allows Space PTT when muted even though `target_is_mute_button` is false.
+    assert!(!should_ignore_call_shortcut(
         " ",
         false,
         false,
         false,
         false,
-        Some("BUTTON"),
+        Some("DIV"),
         false,
         false,
         true
@@ -2764,7 +2798,7 @@ fn call_shortcuts_auto_hide_fit_and_unread_badge_helpers() {
         false,
         Some("A"),
         false,
-        true,
+        false,
         true
     ));
     assert!(should_ignore_call_shortcut(
@@ -2775,7 +2809,7 @@ fn call_shortcuts_auto_hide_fit_and_unread_badge_helpers() {
         false,
         Some("SUMMARY"),
         false,
-        true,
+        false,
         true
     ));
     assert!(!should_ignore_call_shortcut(
@@ -2786,7 +2820,7 @@ fn call_shortcuts_auto_hide_fit_and_unread_badge_helpers() {
         false,
         Some("BUTTON"),
         false,
-        true,
+        false,
         false
     ));
 
@@ -2913,4 +2947,119 @@ fn call_shortcuts_auto_hide_fit_and_unread_badge_helpers() {
     assert_eq!(in_call_chat_unread_count(0, 0), 0);
     assert_eq!(in_call_chat_unread_count(3, 7), 3);
     assert_eq!(in_call_chat_unread_count(0, 4), 4);
+}
+
+#[test]
+fn call_preview_css_keeps_uniform_16_9_aspect_ratio_across_viewports() {
+    let css = include_str!("../../style.css");
+    assert!(
+        css.contains(".call-stage-pip {") && css.contains("aspect-ratio: 16 / 9;"),
+        "base .call-stage-pip must enforce 16 / 9 aspect ratio"
+    );
+    assert!(
+        !css.contains(".call-stage-pip.is-local-camera"),
+        "source-specific .call-stage-pip.is-local-camera CSS rule would break mobile swap invariance"
+    );
+    assert!(
+        !css.contains("aspect-ratio: 3 / 4"),
+        "preview slots must never override aspect-ratio to 3 / 4 on mobile portrait"
+    );
+}
+
+#[test]
+fn sync_call_compositor_state_preserves_layout_within_call_and_resets_on_call_change() {
+    let mut state = CallCompositorState::default();
+    let mut tracked_id = None;
+    let four_streams = AvailableVideoSources {
+        remote_screen: true,
+        remote_camera: true,
+        local_camera: true,
+        local_screen: true,
+    };
+
+    // 1. New call starts -> reconciles all active sources into default slots.
+    assert!(sync_call_compositor_state(
+        &mut state,
+        &mut tracked_id,
+        Some("call-a"),
+        four_streams,
+    ));
+    assert_eq!(tracked_id.as_deref(), Some("call-a"));
+    assert_eq!(state.main, Some(CallVideoSource::RemoteScreen));
+    assert_eq!(state.previews[0].source, Some(CallVideoSource::LocalCamera));
+
+    // 2. User customizes positions, sizes, hidden flag, and main stage swap.
+    state.move_preview(0, 14, 22);
+    state.resize_preview(2, 17, 6, 31);
+    state.set_preview_hidden(1, true);
+    state.swap_with_main(0);
+    let customized = state.clone();
+
+    // 3. Same call re-sync (minimize -> expand with unchanged streams) is a no-op and keeps layout.
+    assert!(!sync_call_compositor_state(
+        &mut state,
+        &mut tracked_id,
+        Some("call-a"),
+        four_streams,
+    ));
+    assert_eq!(state, customized);
+
+    // 4. Same call re-sync after remote screen stops while minimized keeps custom slot geometry
+    //    and hidden flag while reconciling the departed source cleanly.
+    let no_remote_screen = AvailableVideoSources {
+        remote_screen: false,
+        ..four_streams
+    };
+    assert!(sync_call_compositor_state(
+        &mut state,
+        &mut tracked_id,
+        Some("call-a"),
+        no_remote_screen,
+    ));
+    assert_eq!(state.main, Some(CallVideoSource::LocalCamera));
+    assert_eq!(state.previews[0].x, 14);
+    assert_eq!(state.previews[0].y, 22);
+    assert!(state.previews[1].hidden);
+    assert_eq!(state.previews[2].w_step, 17);
+    assert_eq!(state.previews[2].x, 6);
+    assert_eq!(state.previews[2].y, 31);
+
+    // 5. Direct replacement by a different call ID (e.g. glare) resets all customizations.
+    let cam_only = AvailableVideoSources {
+        remote_screen: false,
+        remote_camera: true,
+        local_camera: true,
+        local_screen: false,
+    };
+    assert!(sync_call_compositor_state(
+        &mut state,
+        &mut tracked_id,
+        Some("call-b"),
+        cam_only,
+    ));
+    assert_eq!(tracked_id.as_deref(), Some("call-b"));
+    assert_eq!(state.main, Some(CallVideoSource::RemoteCamera));
+    assert_eq!(state.previews[0].source, Some(CallVideoSource::LocalCamera));
+    assert_eq!(state.previews[0].x, PIP_GRID_STEPS);
+    assert_eq!(state.previews[0].y, PIP_GRID_STEPS);
+    assert_eq!(state.previews[0].w_step, DEFAULT_PIP_W_STEP);
+    assert!(!state.previews[1].hidden);
+    assert_eq!(state.previews[2].w_step, DEFAULT_PIP_W_STEP);
+    assert!(!state.is_customized(cam_only));
+
+    // 6. Call ends (`None`) -> resets to clean default and clears tracked call ID.
+    assert!(sync_call_compositor_state(
+        &mut state,
+        &mut tracked_id,
+        None,
+        AvailableVideoSources::default(),
+    ));
+    assert_eq!(tracked_id, None);
+    assert_eq!(state, CallCompositorState::default());
+    assert!(!sync_call_compositor_state(
+        &mut state,
+        &mut tracked_id,
+        None,
+        AvailableVideoSources::default(),
+    ));
 }
