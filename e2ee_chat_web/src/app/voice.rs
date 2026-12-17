@@ -407,28 +407,52 @@ pub(super) enum VoiceShortcutAction {
 
 /// Resolve a global `keydown` event while the composer voice recorder or preview bar is active.
 ///
-/// Active only when `phase_active` (`Recording`, `Paused`, or `Preview`), no modal/viewer dialog
-/// is open, no call overlay is expanded, and no `Ctrl`/`Meta`/`Alt` modifiers are held:
-/// - `Escape` -> [`VoiceShortcutAction::Cancel`] (cancels recording or discards preview)
-/// - `Enter` (without `Shift`) -> [`VoiceShortcutAction::Send`] (sends recording or preview)
+/// Active only when no modal/viewer dialog is open, no call overlay is expanded, the event was not
+/// already handled (`default_prevented`), and no `Ctrl`/`Meta`/`Alt` modifiers are held:
+/// - `Escape` (when `can_cancel`, including `Starting`/`Stopping`/`Finishing`) ->
+///   [`VoiceShortcutAction::Cancel`]
+/// - `Enter` (when `can_send`, without `Shift`, non-`repeat`, and not targeting an interactive
+///   control such as a focused button, link, input, or slider) -> [`VoiceShortcutAction::Send`]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn voice_recording_shortcut_action(
-    phase_active: bool,
+    can_cancel: bool,
+    can_send: bool,
     dialog_open: bool,
     call_expanded: bool,
+    default_prevented: bool,
+    interactive_target: bool,
     key: &str,
+    repeat: bool,
     shift: bool,
     ctrl: bool,
     meta: bool,
     alt: bool,
 ) -> VoiceShortcutAction {
-    if !phase_active || dialog_open || call_expanded || ctrl || meta || alt {
+    if default_prevented || dialog_open || call_expanded || ctrl || meta || alt {
         return VoiceShortcutAction::None;
     }
     match key {
-        "Escape" => VoiceShortcutAction::Cancel,
-        "Enter" if !shift => VoiceShortcutAction::Send,
+        "Escape" if can_cancel => VoiceShortcutAction::Cancel,
+        "Enter" if can_send && !shift && !repeat && !interactive_target => {
+            VoiceShortcutAction::Send
+        }
         _ => VoiceShortcutAction::None,
+    }
+}
+
+/// Whether playing a chat voice message bubble must be blocked (during an active/incoming call or
+/// while actively recording an unpaused voice note), returning a user-facing notice when blocked.
+pub(super) fn should_block_voice_playback(
+    call_active: bool,
+    voice_recording: bool,
+    voice_paused: bool,
+) -> Option<&'static str> {
+    if call_active {
+        Some("Voice message playback is paused during a call.")
+    } else if voice_recording && !voice_paused {
+        Some("Pause or finish recording before playing voice messages.")
+    } else {
+        None
     }
 }
 
@@ -695,7 +719,12 @@ pub(super) fn VoiceMessageBubble(remote: RemoteFile) -> impl IntoView {
                         .active_voice_id
                         .try_with_untracked(|cur| cur.as_deref() == Some(msg_id.as_str()))
                         == Some(true)
-                    && !call_active_untracked();
+                    && should_block_voice_playback(
+                        call_active_untracked(),
+                        crate::voice::is_recording(),
+                        crate::voice::is_paused(),
+                    )
+                    .is_none();
                 if should_play {
                     play_audio_element(
                         &audio,
@@ -717,9 +746,13 @@ pub(super) fn VoiceMessageBubble(remote: RemoteFile) -> impl IntoView {
             if waiting_upload || here.try_get_value().is_none() {
                 return;
             }
-            if call_active_untracked() {
+            if let Some(reason) = should_block_voice_playback(
+                call_active_untracked(),
+                crate::voice::is_recording(),
+                crate::voice::is_paused(),
+            ) {
                 if !from_autoplay {
-                    ui.notify("Voice message playback is paused during a call.");
+                    ui.notify(reason);
                 }
                 return;
             }
@@ -1143,7 +1176,14 @@ pub(super) fn VoiceMessageBubble(remote: RemoteFile) -> impl IntoView {
             if was_active {
                 let _ = ui.active_voice_id.try_set(None);
             }
-            if was_active && !call_active_untracked() {
+            if was_active
+                && should_block_voice_playback(
+                    call_active_untracked(),
+                    crate::voice::is_recording(),
+                    crate::voice::is_paused(),
+                )
+                .is_none()
+            {
                 let next_key = ui
                     .messages
                     .try_with_untracked(|rows| next_consecutive_voice_key(rows, &msg_id))
@@ -1970,23 +2010,74 @@ mod tests {
     }
 
     #[test]
-    fn voice_recording_shortcut_action_guards_phase_overlays_and_modifiers() {
-        // Active recording / paused / preview: Escape cancels, bare Enter sends.
+    fn voice_recording_shortcut_action_guards_phase_overlays_targets_and_modifiers() {
+        // Active recording / paused / preview: Escape cancels, bare Enter sends on non-interactive target.
         assert_eq!(
             voice_recording_shortcut_action(
-                true, false, false, "Escape", false, false, false, false
+                true, true, false, false, false, false, "Escape", false, false, false, false, false
             ),
             VoiceShortcutAction::Cancel
         );
         assert_eq!(
             voice_recording_shortcut_action(
-                true, false, false, "Enter", false, false, false, false
+                true, true, false, false, false, false, "Enter", false, false, false, false, false
             ),
             VoiceShortcutAction::Send
         );
+        // Stopping / Finishing phases (`can_cancel = true`, `can_send = false`): Escape cancels, Enter ignored.
+        assert_eq!(
+            voice_recording_shortcut_action(
+                true, false, false, false, false, false, "Escape", false, false, false, false,
+                false
+            ),
+            VoiceShortcutAction::Cancel
+        );
+        assert_eq!(
+            voice_recording_shortcut_action(
+                true, false, false, false, false, false, "Enter", false, false, false, false, false
+            ),
+            VoiceShortcutAction::None
+        );
+        // Focused interactive controls (buttons, links, sliders, inputs) block Enter-to-send so
+        // pressing Enter activates the focused Discard/Pause/Preview/Play control instead, while
+        // Escape still cancels cleanly.
+        assert_eq!(
+            voice_recording_shortcut_action(
+                true, true, false, false, false, true, "Enter", false, false, false, false, false
+            ),
+            VoiceShortcutAction::None
+        );
+        assert_eq!(
+            voice_recording_shortcut_action(
+                true, true, false, false, false, true, "Escape", false, false, false, false, false
+            ),
+            VoiceShortcutAction::Cancel
+        );
+        // Repeated Enter keydown (e.g. holding Enter on the mic button) is ignored for Send.
+        assert_eq!(
+            voice_recording_shortcut_action(
+                true, true, false, false, false, false, "Enter", true, false, false, false, false
+            ),
+            VoiceShortcutAction::None
+        );
+        // Already-handled (`default_prevented`) events are ignored for both Enter and Escape.
+        assert_eq!(
+            voice_recording_shortcut_action(
+                true, true, false, false, true, false, "Enter", false, false, false, false, false
+            ),
+            VoiceShortcutAction::None
+        );
+        assert_eq!(
+            voice_recording_shortcut_action(
+                true, true, false, false, true, false, "Escape", false, false, false, false, false
+            ),
+            VoiceShortcutAction::None
+        );
         // Shift+Enter is ignored.
         assert_eq!(
-            voice_recording_shortcut_action(true, false, false, "Enter", true, false, false, false),
+            voice_recording_shortcut_action(
+                true, true, false, false, false, false, "Enter", false, true, false, false, false
+            ),
             VoiceShortcutAction::None
         );
         // Ctrl / Meta / Alt modifiers are always ignored.
@@ -1997,13 +2088,13 @@ mod tests {
         ] {
             assert_eq!(
                 voice_recording_shortcut_action(
-                    true, false, false, "Escape", false, ctrl, meta, alt
+                    true, true, false, false, false, false, "Escape", false, false, ctrl, meta, alt
                 ),
                 VoiceShortcutAction::None
             );
             assert_eq!(
                 voice_recording_shortcut_action(
-                    true, false, false, "Enter", false, ctrl, meta, alt
+                    true, true, false, false, false, false, "Enter", false, false, ctrl, meta, alt
                 ),
                 VoiceShortcutAction::None
             );
@@ -2011,34 +2102,40 @@ mod tests {
         // Modal/viewer open or expanded call overlay suppresses shortcuts.
         assert_eq!(
             voice_recording_shortcut_action(
-                true, true, false, "Escape", false, false, false, false
+                true, true, true, false, false, false, "Escape", false, false, false, false, false
             ),
-            VoiceShortcutAction::None
-        );
-        assert_eq!(
-            voice_recording_shortcut_action(true, true, false, "Enter", false, false, false, false),
             VoiceShortcutAction::None
         );
         assert_eq!(
             voice_recording_shortcut_action(
-                true, false, true, "Escape", false, false, false, false
+                true, true, true, false, false, false, "Enter", false, false, false, false, false
             ),
             VoiceShortcutAction::None
         );
         assert_eq!(
-            voice_recording_shortcut_action(true, false, true, "Enter", false, false, false, false),
+            voice_recording_shortcut_action(
+                true, true, false, true, false, false, "Escape", false, false, false, false, false
+            ),
+            VoiceShortcutAction::None
+        );
+        assert_eq!(
+            voice_recording_shortcut_action(
+                true, true, false, true, false, false, "Enter", false, false, false, false, false
+            ),
             VoiceShortcutAction::None
         );
         // Idle / inactive phase ignores all keys.
         assert_eq!(
             voice_recording_shortcut_action(
-                false, false, false, "Escape", false, false, false, false
+                false, false, false, false, false, false, "Escape", false, false, false, false,
+                false
             ),
             VoiceShortcutAction::None
         );
         assert_eq!(
             voice_recording_shortcut_action(
-                false, false, false, "Enter", false, false, false, false
+                false, false, false, false, false, false, "Enter", false, false, false, false,
+                false
             ),
             VoiceShortcutAction::None
         );
@@ -2046,11 +2143,29 @@ mod tests {
         for key in [" ", "a", "Tab", "ArrowLeft"] {
             assert_eq!(
                 voice_recording_shortcut_action(
-                    true, false, false, key, false, false, false, false
+                    true, true, false, false, false, false, key, false, false, false, false, false
                 ),
                 VoiceShortcutAction::None
             );
         }
+    }
+
+    #[test]
+    fn voice_playback_blocked_during_calls_and_live_recording_but_allowed_when_paused() {
+        assert_eq!(should_block_voice_playback(false, false, false), None);
+        assert_eq!(should_block_voice_playback(false, true, true), None);
+        assert_eq!(
+            should_block_voice_playback(false, true, false),
+            Some("Pause or finish recording before playing voice messages.")
+        );
+        assert_eq!(
+            should_block_voice_playback(true, false, false),
+            Some("Voice message playback is paused during a call.")
+        );
+        assert_eq!(
+            should_block_voice_playback(true, true, false),
+            Some("Voice message playback is paused during a call.")
+        );
     }
 
     #[test]

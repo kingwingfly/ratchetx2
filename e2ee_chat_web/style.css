@@ -690,7 +690,11 @@ pre.code.diff-virtual { --diff-line-height: 22px; position: relative; padding: 2
 .call-mini-ctrl.off { border-color: var(--danger-line); background: var(--danger-bg); color: var(--danger); }
 .call-pip-draggable { touch-action: none; user-select: none; -webkit-user-select: none; cursor: grab; }
 .call-pip-draggable.dragging { cursor: grabbing; transition: none; border-color: var(--accent); box-shadow: 0 18px 48px #000c, 0 0 0 2px #9ae6b544; }
-.call-mini-pip { position: fixed; --pip-x: 1; --pip-y: 1; --pip-pad-l: calc(16px + env(safe-area-inset-left)); --pip-pad-r: calc(16px + env(safe-area-inset-right)); --pip-pad-t: calc(64px + env(safe-area-inset-top)); --pip-pad-b: calc(78px + env(safe-area-inset-bottom)); left: calc(var(--pip-pad-l) + var(--pip-x) * (100% - var(--pip-pad-l) - var(--pip-pad-r))); top: calc(var(--pip-pad-t) + var(--pip-y) * (100% - var(--pip-pad-t) - var(--pip-pad-b))); transform: translate(calc(var(--pip-x) * -100%), calc(var(--pip-y) * -100%)); z-index: 75; width: 192px; aspect-ratio: 16 / 9; border: 1px solid var(--accent-line); border-radius: 12px; overflow: hidden; background: var(--sunken); box-shadow: 0 12px 36px #000a; }
+@property --pip-pad-l { syntax: "<length>"; inherits: false; initial-value: 0px; }
+@property --pip-pad-r { syntax: "<length>"; inherits: false; initial-value: 0px; }
+@property --pip-pad-t { syntax: "<length>"; inherits: false; initial-value: 0px; }
+@property --pip-pad-b { syntax: "<length>"; inherits: false; initial-value: 0px; }
+.call-mini-pip { position: fixed; --pip-x: 1; --pip-y: 1; --pip-pad-l: calc(16px + env(safe-area-inset-left, 0px)); --pip-pad-r: calc(16px + env(safe-area-inset-right, 0px)); --pip-pad-t: calc(64px + env(safe-area-inset-top, 0px)); --pip-pad-b: calc(78px + env(safe-area-inset-bottom, 0px)); left: calc(var(--pip-pad-l) + var(--pip-x) * (100% - var(--pip-pad-l) - var(--pip-pad-r))); top: calc(var(--pip-pad-t) + var(--pip-y) * (100% - var(--pip-pad-t) - var(--pip-pad-b))); transform: translate(calc(var(--pip-x) * -100%), calc(var(--pip-y) * -100%)); z-index: 75; width: 192px; aspect-ratio: 16 / 9; border: 1px solid var(--accent-line); border-radius: 12px; overflow: hidden; background: var(--sunken); box-shadow: 0 12px 36px #000a; }
 .call-mini-pip.dragging { z-index: 78; }
 .call-mini-pip[data-pip-size="sm"] { width: 144px; }
 .call-mini-pip[data-pip-size="md"] { width: 192px; }
@@ -731,8 +735,8 @@ pre.code.diff-virtual { --diff-line-height: 22px; position: relative; padding: 2
 
 .call-overlay.chrome-hidden .call-topbar,
 .call-overlay.chrome-hidden .call-dock-wrap { opacity: 0; pointer-events: none; }
-.call-overlay.chrome-hidden .call-topbar:focus-within,
-.call-overlay.chrome-hidden .call-dock-wrap:focus-within { opacity: 1; pointer-events: auto; }
+.call-overlay.chrome-hidden .call-topbar:has(:focus-visible),
+.call-overlay.chrome-hidden .call-dock-wrap:has(:focus-visible) { opacity: 1; pointer-events: auto; }
 
 .call-stats-drawer { position: absolute; top: 10px; left: 50%; transform: translateX(-50%); z-index: 84; width: min(440px, calc(100% - 20px)); max-height: calc(100% - 20px); overflow-y: auto; overscroll-behavior: contain; padding: 14px 16px; border: 1px solid var(--accent-line); border-radius: 12px; background: #101714f7; box-shadow: 0 18px 64px #000c; display: flex; flex-direction: column; gap: 12px; }
 .call-panel-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
@@ -781,7 +785,7 @@ pre.code.diff-virtual { --diff-line-height: 22px; position: relative; padding: 2
 .call-reset-focus-btn:active { background: var(--raised-strong); border-color: var(--accent); }
 .call-reset-focus-btn .glyph { flex: none; width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
 
-.call-stage-pip { position: absolute; --pip-x: 1; --pip-y: 1; --pip-pad-l: calc(16px + env(safe-area-inset-left)); --pip-pad-r: calc(16px + env(safe-area-inset-right)); --pip-pad-t: 16px; --pip-pad-b: 16px; left: calc(var(--pip-pad-l) + var(--pip-x) * (100% - var(--pip-pad-l) - var(--pip-pad-r))); top: calc(var(--pip-pad-t) + var(--pip-y) * (100% - var(--pip-pad-t) - var(--pip-pad-b))); transform: translate(calc(var(--pip-x) * -100%), calc(var(--pip-y) * -100%)); z-index: 82; width: min(220px, 32vw); aspect-ratio: 16 / 9; border: 2px solid var(--line-strong); border-radius: 12px; overflow: hidden; background: var(--sunken); box-shadow: 0 12px 36px #000a; transition: border-color .18s ease, box-shadow .18s ease; }
+.call-stage-pip { position: absolute; --pip-x: 1; --pip-y: 1; --pip-pad-l: calc(16px + env(safe-area-inset-left, 0px)); --pip-pad-r: calc(16px + env(safe-area-inset-right, 0px)); --pip-pad-t: 16px; --pip-pad-b: 16px; left: calc(var(--pip-pad-l) + var(--pip-x) * (100% - var(--pip-pad-l) - var(--pip-pad-r))); top: calc(var(--pip-pad-t) + var(--pip-y) * (100% - var(--pip-pad-t) - var(--pip-pad-b))); transform: translate(calc(var(--pip-x) * -100%), calc(var(--pip-y) * -100%)); z-index: 82; width: min(220px, 32vw); aspect-ratio: 16 / 9; border: 2px solid var(--line-strong); border-radius: 12px; overflow: hidden; background: var(--sunken); box-shadow: 0 12px 36px #000a; transition: border-color .18s ease, box-shadow .18s ease; }
 .call-stage-pip.dragging { z-index: 85; }
 .call-stage-pip.speaking { border-color: var(--accent); box-shadow: 0 0 0 3px #9ae6b530, 0 12px 36px #000a; }
 .call-stage-pip[data-pip-size="sm"] { width: min(156px, 24vw); }
@@ -996,7 +1000,7 @@ pre.code.diff-virtual { --diff-line-height: 22px; position: relative; padding: 2
   .incoming-call-popover { top: calc(10px + env(safe-area-inset-top)); right: calc(12px + env(safe-area-inset-right)); left: calc(12px + env(safe-area-inset-left)); width: auto; }
   .call-mini-bar { padding: 8px calc(12px + env(safe-area-inset-right)) 8px calc(12px + env(safe-area-inset-left)); gap: 6px 10px; }
   .call-mini-sas { display: none; }
-  .call-mini-pip { --pip-pad-l: calc(12px + env(safe-area-inset-left)); --pip-pad-r: calc(12px + env(safe-area-inset-right)); --pip-pad-t: calc(58px + env(safe-area-inset-top)); --pip-pad-b: calc(88px + env(safe-area-inset-bottom)); width: 128px; }
+  .call-mini-pip { --pip-pad-l: calc(12px + env(safe-area-inset-left, 0px)); --pip-pad-r: calc(12px + env(safe-area-inset-right, 0px)); --pip-pad-t: calc(58px + env(safe-area-inset-top, 0px)); --pip-pad-b: calc(88px + env(safe-area-inset-bottom, 0px)); width: 128px; }
   .call-mini-pip[data-pip-size="sm"] { width: 100px; }
   .call-mini-pip[data-pip-size="md"] { width: 128px; }
   .call-mini-pip[data-pip-size="lg"] { width: 184px; }
@@ -1005,7 +1009,7 @@ pre.code.diff-virtual { --diff-line-height: 22px; position: relative; padding: 2
   .call-topbar-actions .btn.icon { width: 40px; height: 40px; }
   .call-sas-btn { order: 3; width: 100%; min-height: 40px; justify-content: center; }
   .call-stage { padding: 10px calc(10px + env(safe-area-inset-right)) 10px calc(10px + env(safe-area-inset-left)); }
-  .call-stage-pip { --pip-pad-l: calc(10px + env(safe-area-inset-left)); --pip-pad-r: calc(10px + env(safe-area-inset-right)); --pip-pad-t: 10px; --pip-pad-b: 10px; width: 112px; }
+  .call-stage-pip { --pip-pad-l: calc(10px + env(safe-area-inset-left, 0px)); --pip-pad-r: calc(10px + env(safe-area-inset-right, 0px)); --pip-pad-t: 10px; --pip-pad-b: 10px; width: 112px; }
   .call-stage-pip.call-local-pip { aspect-ratio: 3 / 4; }
   .call-stage-pip[data-pip-size="sm"] { width: 88px; }
   .call-stage-pip[data-pip-size="md"] { width: 112px; }
@@ -1043,7 +1047,7 @@ pre.code.diff-virtual { --diff-line-height: 22px; position: relative; padding: 2
   .call-avatar-ring { padding: 5px; }
   .avatar.call-avatar-lg { width: 64px; height: 64px; font-size: 22px; }
   .call-avatar-name { font-size: 16px; }
-  .call-stage-pip { --pip-pad-l: calc(12px + env(safe-area-inset-left)); --pip-pad-r: calc(12px + env(safe-area-inset-right)); --pip-pad-t: 8px; --pip-pad-b: 10px; width: 128px; }
+  .call-stage-pip { --pip-pad-l: calc(12px + env(safe-area-inset-left, 0px)); --pip-pad-r: calc(12px + env(safe-area-inset-right, 0px)); --pip-pad-t: 8px; --pip-pad-b: 10px; width: 128px; }
   .call-stage-pip.call-local-pip { aspect-ratio: 16 / 9; }
   .call-stage-pip[data-pip-size="sm"] { width: 96px; }
   .call-stage-pip[data-pip-size="md"] { width: 128px; }

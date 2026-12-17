@@ -6799,4 +6799,143 @@ mod cert_rotation_recovery_tests {
             CallPayload::Renegotiate(CallRenegotiate::default()),
         );
     }
+
+    #[test]
+    fn incoming_message_during_expanded_call_stays_unread_until_minimized_or_ended() {
+        use bytes::Bytes;
+        use leptos::prelude::GetUntracked;
+        use prost::Message as _;
+        use session::protocol::mailbox_v3::{
+            AckMessagesV3Response, EnvelopeV3, FetchSignedV3Response, PushV3Request, PushV3Response,
+        };
+
+        let call_id = [0xE5; crate::content::CALL_ID_LENGTH];
+        let (alice_engine, bob_engine, _, _, alice_id, bob_id, _, _, _, _) =
+            make_connected_call_pair(call_id);
+
+        let alice_inbound_hash = futures::executor::block_on(async {
+            let guard = alice_engine.lock_inner().await;
+            guard.as_ref().unwrap().contacts[0]
+                .session
+                .active_inbound_token_hash()
+                .expect("alice inbound token hash")
+        });
+
+        // Open Bob's chat behind Alice's expanded full-viewport call overlay (`minimized == false`).
+        assert!(!alice_engine.ui.call.get_untracked().unwrap().minimized);
+        futures::executor::block_on(alice_engine.open(Some(bob_id)));
+        assert_eq!(alice_engine.ui.open.get_untracked(), Some(bob_id));
+        assert!(
+            !alice_engine.is_open_chat_visible(),
+            "expanded call overlay obscures the open chat behind it"
+        );
+
+        let mailbox_queue: Rc<RefCell<Vec<(u64, PushV3Request)>>> =
+            Rc::new(RefCell::new(Vec::new()));
+        let push_count = Rc::new(Cell::new(0u64));
+        let queue_cb = Rc::clone(&mailbox_queue);
+        let push_count_cb = Rc::clone(&push_count);
+        let _mock = mock_fetch(move |_server, path, body| {
+            match ProcedureV3::from_path(path).expect("known v3 path") {
+                ProcedureV3::PushV3 => {
+                    let req = PushV3Request::decode(body.as_slice()).unwrap();
+                    let seq = push_count_cb.get() + 1;
+                    push_count_cb.set(seq);
+                    queue_cb.borrow_mut().push((seq, req));
+                    Ok((200, PushV3Response { sequence: seq }.encode_to_vec()))
+                }
+                ProcedureV3::FetchSignedV3 => {
+                    let items: Vec<EnvelopeV3> = queue_cb
+                        .borrow_mut()
+                        .drain(..)
+                        .map(|(sequence, mut req)| EnvelopeV3 {
+                            sequence,
+                            token_hash: Bytes::from(alice_inbound_hash.to_vec()),
+                            message: req.message.take(),
+                            ..Default::default()
+                        })
+                        .collect();
+                    Ok((
+                        200,
+                        FetchSignedV3Response {
+                            messages: items,
+                            has_more: false,
+                        }
+                        .encode_to_vec(),
+                    ))
+                }
+                ProcedureV3::AckMessagesV3 => {
+                    Ok((200, AckMessagesV3Response { deleted: 1 }.encode_to_vec()))
+                }
+                other => panic!("unexpected RPC in expanded-call unread test: {other:?}"),
+            }
+        });
+
+        let alice_unread = || {
+            let ui_unread = alice_engine
+                .ui
+                .contacts
+                .get_untracked()
+                .into_iter()
+                .find(|c| c.peer == bob_id)
+                .map(|c| c.unread)
+                .unwrap_or(0);
+            let vault_unread = futures::executor::block_on(async {
+                let guard = alice_engine.lock_inner().await;
+                guard.as_ref().unwrap().contacts[0].state.unread
+            });
+            (ui_unread, vault_unread)
+        };
+
+        // 1. Bob sends a message while Alice is in the expanded call overlay -> stays unread on
+        //    Alice (driving the in-call Chat badge) and does NOT prematurely send a read receipt.
+        futures::executor::block_on(bob_engine.send(alice_id, Kind::Text("hey in call".into())))
+            .unwrap();
+        let updated = futures::executor::block_on(alice_engine.receive_mailbox()).unwrap();
+        assert_eq!(updated, vec![bob_id]);
+        assert_eq!(alice_unread(), (1, 1));
+        let unseen_len = futures::executor::block_on(async {
+            let guard = alice_engine.lock_inner().await;
+            guard.as_ref().unwrap().contacts[0].state.unseen.len()
+        });
+        assert_eq!(
+            unseen_len, 1,
+            "read receipt must remain deferred while call is expanded"
+        );
+
+        // Passive `mark_read` while call is still expanded must NOT clear unread.
+        futures::executor::block_on(alice_engine.mark_read(bob_id));
+        assert_eq!(alice_unread(), (1, 1));
+
+        // 2. Minimizing the call reveals the open chat, schedules `mark_read(bob_id)`, and
+        //    running `mark_read` clears unread to 0 and sends the read receipt.
+        alice_engine.set_call_minimized(true);
+        assert!(alice_engine.is_open_chat_visible());
+        assert_eq!(alice_engine.scheduled_mark_read_peer.take(), Some(bob_id));
+        futures::executor::block_on(alice_engine.mark_read(bob_id));
+        assert_eq!(alice_unread(), (0, 0));
+        let unseen_after_min = futures::executor::block_on(async {
+            let guard = alice_engine.lock_inner().await;
+            guard.as_ref().unwrap().contacts[0].state.unseen.len()
+        });
+        assert_eq!(unseen_after_min, 0);
+
+        // 3. Re-expand the call, receive another message (unread -> 1), then hang up: ending the
+        //    call reveals the open chat and schedules `mark_read(bob_id)` to clear unread to 0.
+        alice_engine.set_call_minimized(false);
+        assert!(!alice_engine.is_open_chat_visible());
+        mailbox_queue.borrow_mut().clear();
+        futures::executor::block_on(bob_engine.send(alice_id, Kind::Text("second msg".into())))
+            .unwrap();
+        let updated2 = futures::executor::block_on(alice_engine.receive_mailbox()).unwrap();
+        assert_eq!(updated2, vec![bob_id]);
+        assert_eq!(alice_unread(), (1, 1));
+
+        futures::executor::block_on(alice_engine.hangup_call()).unwrap();
+        assert!(alice_engine.ui.call.get_untracked().is_none());
+        assert!(alice_engine.is_open_chat_visible());
+        assert_eq!(alice_engine.scheduled_mark_read_peer.take(), Some(bob_id));
+        futures::executor::block_on(alice_engine.mark_read(bob_id));
+        assert_eq!(alice_unread(), (0, 0));
+    }
 }

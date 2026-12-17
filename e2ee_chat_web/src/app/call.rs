@@ -552,6 +552,23 @@ impl PipDragState {
         matches!(self, Self::Dragging { .. })
     }
 
+    pub(super) fn active_pointer_id(self) -> Option<i32> {
+        match self {
+            Self::Idle => None,
+            Self::Pending { pointer_id, .. } | Self::Dragging { pointer_id, .. } => {
+                Some(pointer_id)
+            }
+        }
+    }
+
+    /// Force-reset any pending or active drag back to [`Self::Idle`] (e.g. when a PiP tile
+    /// becomes hidden mid-drag). Returns `true` if a drag was actively in progress.
+    pub(super) fn reset(&mut self) -> bool {
+        let was_dragging = matches!(*self, Self::Dragging { .. });
+        *self = Self::Idle;
+        was_dragging
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn on_pointerdown(
         &mut self,
@@ -581,9 +598,13 @@ impl PipDragState {
     pub(super) fn on_pointermove(
         &mut self,
         pointer_id: i32,
+        buttons: u16,
         client_x: f64,
         client_y: f64,
     ) -> PipDragAction {
+        if buttons == 0 {
+            return self.on_pointercancel(pointer_id);
+        }
         match *self {
             Self::Idle => PipDragAction::None,
             Self::Pending {
@@ -696,6 +717,11 @@ impl PipDragState {
             }
         }
     }
+
+    #[cfg(test)]
+    pub(super) fn on_lostpointercapture(&mut self, pointer_id: i32) -> PipDragAction {
+        self.on_pointercancel(pointer_id)
+    }
 }
 
 /// Inactivity delay (ms) before active-call topbar and dock fade away during live video.
@@ -740,6 +766,10 @@ pub(super) enum CallShortcutAction {
 
 /// Whether an in-call keyboard shortcut must be ignored (modal dialog open, modifier keys held,
 /// or focus inside an editable / interactive form control).
+///
+/// Space is exempted on focused `<button>` targets EXCEPT inside `.call-overlay` while muted (or
+/// actively holding push-to-talk), so clicking Mute and then holding Space triggers push-to-talk
+/// instead of activating the focused dock button on `keyup`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn should_ignore_call_shortcut(
     key: &str,
@@ -749,6 +779,8 @@ pub(super) fn should_ignore_call_shortcut(
     alt_key: bool,
     target_tag: Option<&str>,
     target_content_editable: bool,
+    target_in_call_overlay: bool,
+    audio_muted_or_ptt: bool,
 ) -> bool {
     if dialog_open || ctrl_key || meta_key || alt_key || target_content_editable {
         return true;
@@ -760,12 +792,13 @@ pub(super) fn should_ignore_call_shortcut(
     {
         return true;
     }
-    if key == " "
-        && (tag.eq_ignore_ascii_case("BUTTON")
-            || tag.eq_ignore_ascii_case("A")
-            || tag.eq_ignore_ascii_case("SUMMARY"))
-    {
-        return true;
+    if key == " " {
+        if tag.eq_ignore_ascii_case("A") || tag.eq_ignore_ascii_case("SUMMARY") {
+            return true;
+        }
+        if tag.eq_ignore_ascii_case("BUTTON") && !(target_in_call_overlay && audio_muted_or_ptt) {
+            return true;
+        }
     }
     false
 }
@@ -810,17 +843,58 @@ fn viewport_size() -> (f64, f64) {
     (w, h)
 }
 
+/// Parse a resolved CSS pixel length (e.g. `"16px"`, `"63.5px"`) from `getComputedStyle`.
+pub(super) fn parse_css_px(raw: &str) -> Option<f64> {
+    let num = raw.trim().strip_suffix("px")?.trim();
+    let value = num.parse::<f64>().ok()?;
+    (value.is_finite() && value >= 0.0).then_some(value)
+}
+
+fn read_computed_pip_pads(
+    tile: &web_sys::Element,
+    stage: Option<&web_sys::Element>,
+    fallback: (f64, f64, f64, f64),
+) -> (f64, f64, f64, f64) {
+    let win = window();
+    let tile_style = win.get_computed_style(tile).ok().flatten();
+    let stage_style = stage.and_then(|el| win.get_computed_style(el).ok().flatten());
+    let resolve = |var_name: &str, stage_prop: &str, default: f64| -> f64 {
+        if let Some(val) = tile_style
+            .as_ref()
+            .and_then(|s| s.get_property_value(var_name).ok())
+            .and_then(|v| parse_css_px(&v))
+        {
+            return val;
+        }
+        if let Some(val) = stage_style
+            .as_ref()
+            .and_then(|s| s.get_property_value(stage_prop).ok())
+            .and_then(|v| parse_css_px(&v))
+        {
+            return val;
+        }
+        default
+    };
+    (
+        resolve("--pip-pad-l", "padding-left", fallback.0),
+        resolve("--pip-pad-r", "padding-right", fallback.1),
+        resolve("--pip-pad-t", "padding-top", fallback.2),
+        resolve("--pip-pad-b", "padding-bottom", fallback.3),
+    )
+}
+
 fn stage_pip_bounds(stage: &web_sys::Element, tile: &web_sys::Element) -> (f64, f64, PipBounds) {
     let stage_rect = stage.get_bounding_client_rect();
     let tile_rect = tile.get_bounding_client_rect();
     let (vw, vh) = viewport_size();
-    let (pad_l, pad_r, pad_t, pad_b) = if vh <= 500.0 && vw > vh {
+    let fallback = if vh <= 500.0 && vw > vh {
         (12.0, 12.0, 8.0, 10.0)
     } else if vw <= 720.0 {
         (10.0, 10.0, 10.0, 10.0)
     } else {
         (16.0, 16.0, 16.0, 16.0)
     };
+    let (pad_l, pad_r, pad_t, pad_b) = read_computed_pip_pads(tile, Some(stage), fallback);
     let bounds = PipBounds {
         min_x: stage_rect.left() + pad_l,
         max_x: stage_rect.right() - pad_r - tile_rect.width(),
@@ -833,11 +907,12 @@ fn stage_pip_bounds(stage: &web_sys::Element, tile: &web_sys::Element) -> (f64, 
 fn viewport_pip_bounds(tile: &web_sys::Element) -> (f64, f64, PipBounds) {
     let tile_rect = tile.get_bounding_client_rect();
     let (vw, vh) = viewport_size();
-    let (pad_l, pad_r, pad_t, pad_b) = if vw <= 720.0 {
+    let fallback = if vw <= 720.0 {
         (12.0, 12.0, 58.0, 88.0)
     } else {
         (16.0, 16.0, 64.0, 78.0)
     };
+    let (pad_l, pad_r, pad_t, pad_b) = read_computed_pip_pads(tile, None, fallback);
     let bounds = PipBounds {
         min_x: pad_l,
         max_x: vw - pad_r - tile_rect.width(),
@@ -847,12 +922,12 @@ fn viewport_pip_bounds(tile: &web_sys::Element) -> (f64, f64, PipBounds) {
     (tile_rect.left(), tile_rect.top(), bounds)
 }
 
-fn event_target_shortcut_info(event: &ev::KeyboardEvent) -> (Option<String>, bool) {
+fn event_target_shortcut_info(event: &ev::KeyboardEvent) -> (Option<String>, bool, bool) {
     let Some(target) = event.target() else {
-        return (None, false);
+        return (None, false, false);
     };
     let Ok(el) = target.dyn_into::<web_sys::Element>() else {
-        return (None, false);
+        return (None, false, false);
     };
     let tag = el.tag_name();
     let editable = el
@@ -863,7 +938,19 @@ fn event_target_shortcut_info(event: &ev::KeyboardEvent) -> (Option<String>, boo
             .ok()
             .flatten()
             .is_some();
-    (Some(tag), editable)
+    let in_overlay = el.closest(".call-overlay").ok().flatten().is_some();
+    (Some(tag), editable, in_overlay)
+}
+
+fn blur_clicked_button(event: &ev::MouseEvent) {
+    if event.detail() > 0
+        && let Some(target) = event.target()
+        && let Ok(el) = target.dyn_into::<web_sys::Element>()
+        && let Ok(Some(btn)) = el.closest("button")
+        && let Ok(html_btn) = btn.dyn_into::<web_sys::HtmlElement>()
+    {
+        let _ = html_btn.blur();
+    }
 }
 
 /// Reusable strict-CSP draggable PiP state bound to `data-pip-x`/`data-pip-y` attributes.
@@ -891,12 +978,32 @@ impl PipDragBinding {
         }
     }
 
-    fn reset_position(self, default_x: u8, default_y: u8) {
-        if self.dragging.try_get_untracked() == Some(true) {
-            self.set_dragging(false);
+    fn release_capture(self, pointer_id: i32) {
+        if let Some(tile) = self.tile_ref.try_get_untracked().flatten()
+            && tile.has_pointer_capture(pointer_id)
+        {
+            let _ = tile.release_pointer_capture(pointer_id);
         }
-        let _ = self.state.try_set_value(PipDragState::Idle);
+    }
+
+    fn cancel_active_drag(self) {
+        let active_pid = self
+            .state
+            .try_update_value(|state| {
+                let pid = state.active_pointer_id();
+                state.reset();
+                pid
+            })
+            .flatten();
+        if let Some(pid) = active_pid {
+            self.release_capture(pid);
+        }
+        self.set_dragging(false);
         let _ = self.suppress_click.try_set_value(false);
+    }
+
+    fn reset_position(self, default_x: u8, default_y: u8) {
+        self.cancel_active_drag();
         let _ = self.x.try_set(default_x);
         let _ = self.y.try_set(default_y);
     }
@@ -931,39 +1038,53 @@ impl PipDragBinding {
             }
             None => viewport_pip_bounds(&tile),
         };
+        let pointer_id = event.pointer_id();
         let _ = self.suppress_click.try_set_value(false);
-        let _ = self.state.try_update_value(|state| {
-            state.on_pointerdown(
-                event.pointer_id(),
-                event.is_primary(),
-                event.button(),
-                f64::from(event.client_x()),
-                f64::from(event.client_y()),
-                el_left,
-                el_top,
-                bounds,
-            )
-        });
+        let captured = self
+            .state
+            .try_update_value(|state| {
+                state.on_pointerdown(
+                    pointer_id,
+                    event.is_primary(),
+                    event.button(),
+                    f64::from(event.client_x()),
+                    f64::from(event.client_y()),
+                    el_left,
+                    el_top,
+                    bounds,
+                );
+                state.active_pointer_id() == Some(pointer_id)
+            })
+            .unwrap_or(false);
+        if captured {
+            let _ = tile.set_pointer_capture(pointer_id);
+        }
     }
 
     fn handle_pointermove(self, event: ev::PointerEvent) {
         let pointer_id = event.pointer_id();
-        let action = self
+        let buttons = event.buttons();
+        let (action, was_active) = self
             .state
             .try_update_value(|state| {
-                state.on_pointermove(
+                let was_active = state.active_pointer_id() == Some(pointer_id);
+                let action = state.on_pointermove(
                     pointer_id,
+                    buttons,
                     f64::from(event.client_x()),
                     f64::from(event.client_y()),
-                )
+                );
+                (action, was_active)
             })
-            .unwrap_or(PipDragAction::None);
+            .unwrap_or((PipDragAction::None, false));
         match action {
             PipDragAction::StartDrag { x, y } => {
                 event.prevent_default();
                 let _ = self.suppress_click.try_set_value(true);
                 self.set_dragging(true);
-                if let Some(tile) = self.tile_ref.try_get_untracked().flatten() {
+                if let Some(tile) = self.tile_ref.try_get_untracked().flatten()
+                    && !tile.has_pointer_capture(pointer_id)
+                {
                     let _ = tile.set_pointer_capture(pointer_id);
                 }
                 let _ = self.x.try_set(x);
@@ -974,45 +1095,54 @@ impl PipDragBinding {
                 let _ = self.x.try_set(x);
                 let _ = self.y.try_set(y);
             }
+            PipDragAction::EndDrag => {
+                self.set_dragging(false);
+                self.release_capture(pointer_id);
+            }
+            PipDragAction::None if was_active && buttons == 0 => {
+                self.release_capture(pointer_id);
+            }
             _ => {}
         }
     }
 
     fn handle_pointerup(self, event: ev::PointerEvent) {
         let pointer_id = event.pointer_id();
-        let action = self
+        let (action, was_active) = self
             .state
             .try_update_value(|state| {
-                state.on_pointerup(
+                let was_active = state.active_pointer_id() == Some(pointer_id);
+                let action = state.on_pointerup(
                     pointer_id,
                     f64::from(event.client_x()),
                     f64::from(event.client_y()),
-                )
+                );
+                (action, was_active)
             })
-            .unwrap_or(PipDragAction::None);
+            .unwrap_or((PipDragAction::None, false));
         if action == PipDragAction::EndDrag {
             self.set_dragging(false);
-            if let Some(tile) = self.tile_ref.try_get_untracked().flatten()
-                && tile.has_pointer_capture(pointer_id)
-            {
-                let _ = tile.release_pointer_capture(pointer_id);
-            }
+        }
+        if was_active {
+            self.release_capture(pointer_id);
         }
     }
 
     fn handle_pointercancel(self, event: ev::PointerEvent) {
         let pointer_id = event.pointer_id();
-        let action = self
+        let (action, was_active) = self
             .state
-            .try_update_value(|state| state.on_pointercancel(pointer_id))
-            .unwrap_or(PipDragAction::None);
+            .try_update_value(|state| {
+                let was_active = state.active_pointer_id() == Some(pointer_id);
+                let action = state.on_pointercancel(pointer_id);
+                (action, was_active)
+            })
+            .unwrap_or((PipDragAction::None, false));
         if action == PipDragAction::EndDrag {
             self.set_dragging(false);
-            if let Some(tile) = self.tile_ref.try_get_untracked().flatten()
-                && tile.has_pointer_capture(pointer_id)
-            {
-                let _ = tile.release_pointer_capture(pointer_id);
-            }
+        }
+        if was_active {
+            self.release_capture(pointer_id);
         }
     }
 
@@ -1475,6 +1605,12 @@ fn MinimizedCallBarBody() -> impl IntoView {
     };
     let show_mini_video = move || mini_video_slot().is_some();
 
+    Effect::new(move || {
+        if !show_mini_video() {
+            mini_pip.cancel_active_drag();
+        }
+    });
+
     view! {
         <div
             class="call-mini-bar"
@@ -1573,6 +1709,7 @@ fn MinimizedCallBarBody() -> impl IntoView {
             on:pointermove=move |ev: ev::PointerEvent| mini_pip.handle_pointermove(ev)
             on:pointerup=move |ev: ev::PointerEvent| mini_pip.handle_pointerup(ev)
             on:pointercancel=move |ev: ev::PointerEvent| mini_pip.handle_pointercancel(ev)
+            on:lostpointercapture=move |ev: ev::PointerEvent| mini_pip.handle_pointercancel(ev)
             on:click=move |_| {
                 if !mini_pip.consume_suppressed_click() {
                     engine().set_call_minimized(false);
@@ -1914,6 +2051,22 @@ fn ActiveCallOverlayBody() -> impl IntoView {
         });
     });
 
+    // Clear any active PiP drag immediately when its tile becomes hidden (e.g. peer stops screen
+    // share or user hides self-view mid-drag) so `active_drags` never permanently disables chrome
+    // auto-hide or leaves a tile stuck on hover when it reappears.
+    Effect::new(move || {
+        let layout = layout_memo.get();
+        if layout.remote_secondary.is_none() {
+            remote_secondary_drag.cancel_active_drag();
+        }
+        if layout.local_pip.is_none() || local_pip_hidden.get() {
+            local_pip_drag.cancel_active_drag();
+        }
+        if layout.local_screen_pip.is_none() {
+            local_screen_drag.cancel_active_drag();
+        }
+    });
+
     // Auto-hide call chrome after 4 seconds of inactivity during live video calls.
     let auto_hide_eligible = Memo::new(move |_| {
         can_auto_hide_call_chrome(
@@ -2026,7 +2179,11 @@ fn ActiveCallOverlayBody() -> impl IntoView {
             event.prevent_default();
             return;
         }
-        let (target_tag, target_editable) = event_target_shortcut_info(&event);
+        let (target_tag, target_editable, target_in_overlay) = event_target_shortcut_info(&event);
+        let audio_muted_or_ptt = ptt_active.try_get_untracked() == Some(true)
+            || ui
+                .call
+                .with_untracked(|c| c.as_ref().is_some_and(|c| c.audio_muted));
         if should_ignore_call_shortcut(
             &key,
             dialog_open,
@@ -2035,6 +2192,8 @@ fn ActiveCallOverlayBody() -> impl IntoView {
             event.alt_key(),
             target_tag.as_deref(),
             target_editable,
+            target_in_overlay,
+            audio_muted_or_ptt,
         ) {
             return;
         }
@@ -2120,7 +2279,8 @@ fn ActiveCallOverlayBody() -> impl IntoView {
     });
 
     let keyup_listener = window_event_listener(ev::keyup, move |event: ev::KeyboardEvent| {
-        if event.key() == " " {
+        if event.key() == " " && ptt_active.try_get_untracked() == Some(true) {
+            event.prevent_default();
             release_ptt();
         }
     });
@@ -2230,7 +2390,7 @@ fn ActiveCallOverlayBody() -> impl IntoView {
             }
             on:focusin=move |_| reset_chrome_timer(true)
         >
-            <header class="call-topbar">
+            <header class="call-topbar" on:click=move |ev: ev::MouseEvent| blur_clicked_button(&ev)>
                 <div class="call-topbar-peer">
                     <span class="avatar call-topbar-avatar">{peer_letters}</span>
                     <div class="call-peer-meta">
@@ -2558,6 +2718,9 @@ fn ActiveCallOverlayBody() -> impl IntoView {
                     on:pointercancel=move |ev: ev::PointerEvent| {
                         remote_secondary_drag.handle_pointercancel(ev);
                     }
+                    on:lostpointercapture=move |ev: ev::PointerEvent| {
+                        remote_secondary_drag.handle_pointercancel(ev);
+                    }
                     on:click=move |ev: ev::MouseEvent| {
                         ev.stop_propagation();
                         if !remote_secondary_drag.consume_suppressed_click()
@@ -2621,6 +2784,9 @@ fn ActiveCallOverlayBody() -> impl IntoView {
                         local_pip_drag.handle_pointerup(ev);
                     }
                     on:pointercancel=move |ev: ev::PointerEvent| {
+                        local_pip_drag.handle_pointercancel(ev);
+                    }
+                    on:lostpointercapture=move |ev: ev::PointerEvent| {
                         local_pip_drag.handle_pointercancel(ev);
                     }
                     on:click=move |ev: ev::MouseEvent| {
@@ -2729,6 +2895,9 @@ fn ActiveCallOverlayBody() -> impl IntoView {
                         local_screen_drag.handle_pointerup(ev);
                     }
                     on:pointercancel=move |ev: ev::PointerEvent| {
+                        local_screen_drag.handle_pointercancel(ev);
+                    }
+                    on:lostpointercapture=move |ev: ev::PointerEvent| {
                         local_screen_drag.handle_pointercancel(ev);
                     }
                     on:click=move |ev: ev::MouseEvent| {
@@ -3137,7 +3306,12 @@ fn ActiveCallOverlayBody() -> impl IntoView {
             </div>
 
             <footer class="call-dock-wrap">
-                <div class="call-dock" role="toolbar" aria-label="Call controls">
+                <div
+                    class="call-dock"
+                    role="toolbar"
+                    aria-label="Call controls"
+                    on:click=move |ev: ev::MouseEvent| blur_clicked_button(&ev)
+                >
                     <button
                         type="button"
                         class="btn icon call-ctrl"

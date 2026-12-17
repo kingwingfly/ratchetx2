@@ -664,7 +664,7 @@ impl<V: VaultStore> Engine<V> {
         .await;
 
         if let Err(err) = setup_res {
-            let Some(torn) = self.call.take_active(Some(seq), &self.ui) else {
+            let Some(torn) = self.take_active_call(Some(seq), false) else {
                 // The call was already hung up or ended remotely while setup awaited a bridge
                 // promise; exit quietly without popping a stale disposed-bridge error toast.
                 return Ok(());
@@ -1010,7 +1010,7 @@ impl<V: VaultStore> Engine<V> {
         .await;
 
         if let Err(err) = setup_res {
-            let Some(torn) = self.call.take_active(Some(seq), &self.ui) else {
+            let Some(torn) = self.take_active_call(Some(seq), false) else {
                 // Call was already ended locally or remotely while setup awaited media/SDP; do not
                 // send a spurious `CallReject(Failed)` or surface a disposed-bridge error toast.
                 return Ok(());
@@ -1537,6 +1537,26 @@ impl<V: VaultStore> Engine<V> {
             }
         }
         self.call.sync_active_ui(&self.ui);
+        if minimized {
+            self.schedule_mark_open_chat_read();
+        }
+    }
+
+    fn take_active_call(
+        &self,
+        expected_seq: Option<u64>,
+        defer_bridge_dispose: bool,
+    ) -> Option<TornDownCall> {
+        let torn = if defer_bridge_dispose {
+            self.call
+                .take_active_with_options(expected_seq, true, &self.ui)
+        } else {
+            self.call.take_active(expected_seq, &self.ui)
+        };
+        if torn.is_some() {
+            self.schedule_mark_open_chat_read();
+        }
+        torn
     }
 
     /// Enumerate available microphones, cameras, and speakers and update `ui.call.devices`.
@@ -2745,7 +2765,7 @@ impl<V: VaultStore> Engine<V> {
                             )
                         })
                 };
-                let _ = self.call.take_active(Some(old_seq), &self.ui);
+                let _ = self.take_active_call(Some(old_seq), false);
                 let incoming = IncomingCallState {
                     seq: 0,
                     call_id,
@@ -3688,7 +3708,7 @@ impl<V: VaultStore> Engine<V> {
         let Some(seq) = matching_seq else {
             return;
         };
-        let Some(torn) = self.call.take_active(Some(seq), &self.ui) else {
+        let Some(torn) = self.take_active_call(Some(seq), false) else {
             return;
         };
         if !self.is_live(vgen) {
@@ -3760,9 +3780,7 @@ impl<V: VaultStore> Engine<V> {
         }?;
         let (peer, hangup, dc_sent) = prepared;
 
-        let torn = self
-            .call
-            .take_active_with_options(Some(seq), dc_sent, &self.ui)?;
+        let torn = self.take_active_call(Some(seq), dc_sent)?;
 
         if dc_sent {
             if let Some(bridge) = torn.bridge.clone() {
@@ -4614,7 +4632,7 @@ impl<V: VaultStore> Engine<V> {
                     }
                     ConnectionState::Closed => {
                         spawn_local(async move {
-                            if let Some(torn) = engine.call.take_active(Some(seq), &engine.ui)
+                            if let Some(torn) = engine.take_active_call(Some(seq), false)
                                 && engine.is_live(vgen)
                             {
                                 let outcome = if torn.was_connected {

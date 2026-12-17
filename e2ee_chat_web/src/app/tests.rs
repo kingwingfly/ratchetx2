@@ -20,7 +20,7 @@ use super::{
         device_display_label, flip_camera_label, in_call_chat_unread_count, is_camera_busy,
         is_camera_control_disabled, is_device_picker_disabled, is_flip_camera_disabled,
         is_fullscreen_supported, is_rekey_button_disabled, is_screen_share_disabled,
-        local_share_pill_label, map_call_shortcut_key, quantize_pip_step,
+        local_share_pill_label, map_call_shortcut_key, parse_css_px, quantize_pip_step,
         resolve_call_video_layout, resolve_minimized_video_slot, resolve_video_fit_contain,
         resolved_device_selection, should_ignore_call_shortcut, should_mirror_slot,
         should_show_flip_camera, should_show_speaker_picker,
@@ -1421,8 +1421,12 @@ fn pip_drag_state_quantization_threshold_and_size_cycling() {
         click.on_pointerdown(1, true, 0, 500.0, 250.0, 500.0, 250.0, bounds),
         PipDragAction::None
     );
+    assert_eq!(click.active_pointer_id(), Some(1));
     // Exactly 8.0 px horizontally stays Pending.
-    assert_eq!(click.on_pointermove(1, 508.0, 250.0), PipDragAction::None);
+    assert_eq!(
+        click.on_pointermove(1, 1, 508.0, 250.0),
+        PipDragAction::None
+    );
     assert!(!click.is_dragging());
     assert_eq!(click.on_pointerup(1, 505.0, 252.0), PipDragAction::Click);
     assert_eq!(click, PipDragState::Idle);
@@ -1444,16 +1448,16 @@ fn pip_drag_state_quantization_threshold_and_size_cycling() {
     );
     // Move +100 px right, +150 px down -> target (200, 250) -> (10, 25).
     assert_eq!(
-        drag.on_pointermove(3, 200.0, 250.0),
+        drag.on_pointermove(3, 1, 200.0, 250.0),
         PipDragAction::StartDrag { x: 10, y: 25 }
     );
     assert!(drag.is_dragging());
     // Secondary pointer ignored while active drag runs.
-    assert_eq!(drag.on_pointermove(4, 900.0, 400.0), PipDragAction::None);
+    assert_eq!(drag.on_pointermove(4, 1, 900.0, 400.0), PipDragAction::None);
     assert_eq!(drag.on_pointerup(4, 900.0, 400.0), PipDragAction::None);
     // Continue moving past top-right edge clamps cleanly to (50, 0).
     assert_eq!(
-        drag.on_pointermove(3, 1500.0, -50.0),
+        drag.on_pointermove(3, 1, 1500.0, -50.0),
         PipDragAction::Move { x: 50, y: 0 }
     );
     assert_eq!(drag.on_pointerup(3, 1500.0, -50.0), PipDragAction::EndDrag);
@@ -1466,11 +1470,83 @@ fn pip_drag_state_quantization_threshold_and_size_cycling() {
         PipDragAction::None
     );
     assert_eq!(
-        cancel.on_pointermove(5, 520.0, 250.0),
+        cancel.on_pointermove(5, 1, 520.0, 250.0),
         PipDragAction::StartDrag { x: 26, y: 25 }
     );
     assert_eq!(cancel.on_pointercancel(5), PipDragAction::EndDrag);
     assert_eq!(cancel, PipDragState::Idle);
+
+    // `lostpointercapture` cancels both Pending and Dragging states cleanly.
+    let mut lost_pending = PipDragState::Idle;
+    assert_eq!(
+        lost_pending.on_pointerdown(6, true, 0, 100.0, 100.0, 100.0, 100.0, bounds),
+        PipDragAction::None
+    );
+    assert_eq!(lost_pending.on_lostpointercapture(6), PipDragAction::None);
+    assert_eq!(lost_pending, PipDragState::Idle);
+
+    let mut lost_drag = PipDragState::Idle;
+    assert_eq!(
+        lost_drag.on_pointerdown(7, true, 0, 100.0, 100.0, 100.0, 100.0, bounds),
+        PipDragAction::None
+    );
+    assert_eq!(
+        lost_drag.on_pointermove(7, 1, 140.0, 100.0),
+        PipDragAction::StartDrag { x: 7, y: 10 }
+    );
+    assert_eq!(lost_drag.on_lostpointercapture(7), PipDragAction::EndDrag);
+    assert_eq!(lost_drag, PipDragState::Idle);
+
+    // Mouse released outside viewport (`buttons == 0` on subsequent pointermove) cancels immediately
+    // from both Pending and Dragging so hovering later never sticks the PiP to the cursor.
+    let mut stuck_pending = PipDragState::Idle;
+    assert_eq!(
+        stuck_pending.on_pointerdown(8, true, 0, 100.0, 100.0, 100.0, 100.0, bounds),
+        PipDragAction::None
+    );
+    assert_eq!(
+        stuck_pending.on_pointermove(8, 0, 250.0, 250.0),
+        PipDragAction::None
+    );
+    assert_eq!(stuck_pending, PipDragState::Idle);
+
+    let mut stuck_drag = PipDragState::Idle;
+    assert_eq!(
+        stuck_drag.on_pointerdown(9, true, 0, 100.0, 100.0, 100.0, 100.0, bounds),
+        PipDragAction::None
+    );
+    assert_eq!(
+        stuck_drag.on_pointermove(9, 1, 130.0, 100.0),
+        PipDragAction::StartDrag { x: 7, y: 10 }
+    );
+    assert_eq!(
+        stuck_drag.on_pointermove(9, 0, 250.0, 250.0),
+        PipDragAction::EndDrag
+    );
+    assert_eq!(stuck_drag, PipDragState::Idle);
+
+    // Tile-hide `reset()` clears Pending (returns false) and Dragging (returns true).
+    let mut hidden_pending = PipDragState::Idle;
+    hidden_pending.on_pointerdown(10, true, 0, 100.0, 100.0, 100.0, 100.0, bounds);
+    assert!(!hidden_pending.reset());
+    assert_eq!(hidden_pending, PipDragState::Idle);
+
+    let mut hidden_drag = PipDragState::Idle;
+    hidden_drag.on_pointerdown(11, true, 0, 100.0, 100.0, 100.0, 100.0, bounds);
+    assert!(matches!(
+        hidden_drag.on_pointermove(11, 1, 140.0, 100.0),
+        PipDragAction::StartDrag { .. }
+    ));
+    assert!(hidden_drag.reset());
+    assert_eq!(hidden_drag, PipDragState::Idle);
+
+    // Resolved CSS pixel parser accepts finite non-negative px lengths and rejects uncomputed calc().
+    assert_eq!(parse_css_px("16px"), Some(16.0));
+    assert_eq!(parse_css_px(" 63.5px "), Some(63.5));
+    assert_eq!(parse_css_px("0px"), Some(0.0));
+    assert_eq!(parse_css_px("calc(16px + env(safe-area-inset-left))"), None);
+    assert_eq!(parse_css_px("-4px"), None);
+    assert_eq!(parse_css_px(""), None);
 }
 
 #[test]
@@ -1528,6 +1604,8 @@ fn call_shortcuts_auto_hide_fit_and_unread_badge_helpers() {
         false,
         false,
         Some("DIV"),
+        false,
+        true,
         false
     ));
     assert!(should_ignore_call_shortcut(
@@ -1537,6 +1615,8 @@ fn call_shortcuts_auto_hide_fit_and_unread_badge_helpers() {
         false,
         false,
         Some("DIV"),
+        false,
+        true,
         false
     ));
     assert!(should_ignore_call_shortcut(
@@ -1546,6 +1626,8 @@ fn call_shortcuts_auto_hide_fit_and_unread_badge_helpers() {
         false,
         false,
         Some("DIV"),
+        false,
+        true,
         false
     ));
     assert!(should_ignore_call_shortcut(
@@ -1555,6 +1637,8 @@ fn call_shortcuts_auto_hide_fit_and_unread_badge_helpers() {
         true,
         false,
         Some("DIV"),
+        false,
+        true,
         false
     ));
     assert!(should_ignore_call_shortcut(
@@ -1564,6 +1648,8 @@ fn call_shortcuts_auto_hide_fit_and_unread_badge_helpers() {
         false,
         true,
         Some("DIV"),
+        false,
+        true,
         false
     ));
     for editable_tag in ["INPUT", "TEXTAREA", "SELECT", "input"] {
@@ -1574,7 +1660,20 @@ fn call_shortcuts_auto_hide_fit_and_unread_badge_helpers() {
             false,
             false,
             Some(editable_tag),
-            false
+            false,
+            true,
+            true
+        ));
+        assert!(should_ignore_call_shortcut(
+            " ",
+            false,
+            false,
+            false,
+            false,
+            Some(editable_tag),
+            false,
+            true,
+            true
         ));
     }
     assert!(should_ignore_call_shortcut(
@@ -1584,9 +1683,35 @@ fn call_shortcuts_auto_hide_fit_and_unread_badge_helpers() {
         false,
         false,
         Some("DIV"),
+        true,
+        true,
         true
     ));
-    // Space is ignored on focused buttons/links so normal activation works, while M/F still work.
+    assert!(should_ignore_call_shortcut(
+        " ",
+        false,
+        false,
+        false,
+        false,
+        Some("DIV"),
+        true,
+        true,
+        true
+    ));
+    // Space on focused `<button>` inside `.call-overlay` triggers PTT when muted (or PTT active),
+    // preventing sticky unmute / accidental hangup on keyup; when unmuted or outside `.call-overlay`,
+    // normal button activation is preserved.
+    assert!(!should_ignore_call_shortcut(
+        " ",
+        false,
+        false,
+        false,
+        false,
+        Some("BUTTON"),
+        false,
+        true,
+        true
+    ));
     assert!(should_ignore_call_shortcut(
         " ",
         false,
@@ -1594,7 +1719,42 @@ fn call_shortcuts_auto_hide_fit_and_unread_badge_helpers() {
         false,
         false,
         Some("BUTTON"),
+        false,
+        true,
         false
+    ));
+    assert!(should_ignore_call_shortcut(
+        " ",
+        false,
+        false,
+        false,
+        false,
+        Some("BUTTON"),
+        false,
+        false,
+        true
+    ));
+    assert!(should_ignore_call_shortcut(
+        " ",
+        false,
+        false,
+        false,
+        false,
+        Some("A"),
+        false,
+        true,
+        true
+    ));
+    assert!(should_ignore_call_shortcut(
+        " ",
+        false,
+        false,
+        false,
+        false,
+        Some("SUMMARY"),
+        false,
+        true,
+        true
     ));
     assert!(!should_ignore_call_shortcut(
         "m",
@@ -1603,6 +1763,8 @@ fn call_shortcuts_auto_hide_fit_and_unread_badge_helpers() {
         false,
         false,
         Some("BUTTON"),
+        false,
+        true,
         false
     ));
 

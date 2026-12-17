@@ -403,24 +403,29 @@ pub(super) fn Composer(
         }
     });
 
-    // Global Escape (cancel/discard) and bare Enter (send) shortcuts while recording, paused, or
-    // previewing a voice message.
+    // Global Escape (cancel/discard) and bare Enter (send) shortcuts while recording, paused,
+    // stopping/finishing, or previewing a voice message.
     let rec_key_listener = window_event_listener(ev::keydown, move |event: ev::KeyboardEvent| {
-        if event.is_composing() {
+        if event.is_composing() || event.default_prevented() {
             return;
         }
-        let typing = event
+        let interactive_target = event
             .target()
-            .and_then(|target| target.dyn_into::<web_sys::HtmlElement>().ok())
+            .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
             .is_some_and(|el| {
-                el.is_content_editable()
-                    || matches!(el.tag_name().as_str(), "INPUT" | "TEXTAREA" | "SELECT")
+                el.dyn_ref::<web_sys::HtmlElement>()
+                    .is_some_and(|html| html.is_content_editable())
+                    || el
+                        .closest(
+                            "button, a, input, textarea, select, [contenteditable=\"\"], [contenteditable=\"true\"], [contenteditable=\"plaintext-only\"], [role=\"button\"], [role=\"slider\"], [role=\"menuitem\"]",
+                        )
+                        .ok()
+                        .flatten()
+                        .is_some()
             });
-        if typing {
-            return;
-        }
         let phase = rec_phase.try_get_untracked().unwrap_or(RecorderPhase::Idle);
-        let phase_active = matches!(
+        let can_cancel = phase != RecorderPhase::Idle;
+        let can_send = matches!(
             phase,
             RecorderPhase::Recording | RecorderPhase::Paused | RecorderPhase::Preview
         );
@@ -445,10 +450,14 @@ pub(super) fn Composer(
             .try_with_untracked(|c| c.as_ref().is_some_and(|c| !c.minimized))
             .unwrap_or(false);
         match voice_recording_shortcut_action(
-            phase_active,
+            can_cancel,
+            can_send,
             dialog_open,
             call_expanded,
+            event.default_prevented(),
+            interactive_target,
             &event.key(),
+            event.repeat(),
             event.shift_key(),
             event.ctrl_key(),
             event.meta_key(),
@@ -623,7 +632,6 @@ pub(super) fn Composer(
                         data-testid="voice-cancel-btn"
                         title="Cancel recording (Esc)"
                         aria-label="Cancel voice recording"
-                        disabled=move || rec_phase.get() == RecorderPhase::Finishing
                         on:click=move |_| cancel_recording()
                     >
                         {icon(Icon::Delete)}

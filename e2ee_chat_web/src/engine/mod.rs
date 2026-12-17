@@ -233,6 +233,8 @@ pub struct Engine<V = Vault> {
     open_chat: OpenChatState,
     /// Active/ringing 1:1 Pure-PQC WebRTC call runtime state and incoming signaling queue.
     call: Rc<CallManager>,
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) scheduled_mark_read_peer: Cell<Option<AccountId>>,
 }
 
 /// Loaded history page returned by [`Engine::load_history_window`] together with its read-tracking
@@ -559,6 +561,8 @@ impl<V: VaultStore> Engine<V> {
             startup: StartupFlow::default(),
             open_chat: OpenChatState::default(),
             call: Rc::new(CallManager::default()),
+            #[cfg(all(test, not(target_arch = "wasm32")))]
+            scheduled_mark_read_peer: Cell::new(None),
         });
         // Register synchronous `pagehide` teardown BEFORE releasing the exclusive Web Lock.
         let weak = engine.handle.clone();
@@ -1827,6 +1831,43 @@ impl<V: VaultStore> Engine<V> {
         self.open_chat.record_displayed_entries(peer, entries);
     }
 
+    /// Whether the currently open chat pane is visible to the user (browser tab visible AND not
+    /// obscured by the full-viewport expanded [`ActiveCallOverlay`]).
+    pub(super) fn is_open_chat_visible(&self) -> bool {
+        if !is_page_visible() {
+            return false;
+        }
+        self.ui
+            .call
+            .try_with_untracked(|c| c.as_ref().is_some_and(|c| !c.minimized))
+            != Some(true)
+    }
+
+    /// Reconcile unread messages for the currently open chat when a full-viewport call overlay is
+    /// minimized or torn down and reveals the chat behind it.
+    pub(super) fn schedule_mark_open_chat_read(&self) {
+        if !self.is_open_chat_visible() {
+            return;
+        }
+        let Some(open_peer) = self.ui.open.try_get_untracked().flatten() else {
+            return;
+        };
+        let vgen = self.vault_gen();
+        if !self.is_live(vgen) {
+            return;
+        }
+        #[cfg(any(target_arch = "wasm32", not(test)))]
+        if let Some(engine) = self.handle.upgrade() {
+            spawn_local(async move {
+                if engine.is_live(vgen) {
+                    engine.mark_read(open_peer).await;
+                }
+            });
+        }
+        #[cfg(all(test, not(target_arch = "wasm32")))]
+        self.scheduled_mark_read_peer.set(Some(open_peer));
+    }
+
     /// Acknowledge newly appended displayed entries immediately when visible and unquarantined, or
     /// retain them in `displayed_history` so `mark_read` / quarantine clearance reconciles them.
     async fn acknowledge_appended_displayed(
@@ -1838,7 +1879,8 @@ impl<V: VaultStore> Engine<V> {
         if self.ui.open.get_untracked() != Some(*peer) || entries.is_empty() {
             return;
         }
-        let can_ack_now = is_page_visible() && inner.contacts.iter().any(|c| c.peer == *peer);
+        let can_ack_now =
+            self.is_open_chat_visible() && inner.contacts.iter().any(|c| c.peer == *peer);
         if can_ack_now {
             if inner
                 .contact(peer)
@@ -1859,7 +1901,7 @@ impl<V: VaultStore> Engine<V> {
         inner: &mut Inner<impl VaultStore>,
         peer: &AccountId,
     ) -> bool {
-        if self.ui.open.get_untracked() != Some(*peer) || !is_page_visible() {
+        if self.ui.open.get_untracked() != Some(*peer) || !self.is_open_chat_visible() {
             return false;
         }
         let Some(contact) = inner.contact(peer) else {
@@ -2182,7 +2224,7 @@ impl<V: VaultStore> Engine<V> {
         if !self.is_live(vgen) || self.ui.open.get_untracked() != Some(*peer) {
             return false;
         }
-        if !force_reload && !is_page_visible() {
+        if !force_reload && !self.is_open_chat_visible() {
             return false;
         }
         let needs_reload = force_reload
@@ -2201,7 +2243,9 @@ impl<V: VaultStore> Engine<V> {
                 return false;
             }
         }
-        if !self.is_live(vgen) || self.ui.open.get_untracked() != Some(*peer) || !is_page_visible()
+        if !self.is_live(vgen)
+            || self.ui.open.get_untracked() != Some(*peer)
+            || !self.is_open_chat_visible()
         {
             return false;
         }
@@ -2223,9 +2267,12 @@ impl<V: VaultStore> Engine<V> {
     pub async fn mark_read(&self, peer: AccountId) {
         let vgen = self.vault_gen();
         let mut guard = self.lock_inner().await;
-        // Re-check after acquiring the mutex: `close_chat` or `pagehide` can clear `ui.open` (or
-        // the tab can hide again) while a prior `receive` held `inner`.
-        if !self.is_live(vgen) || self.ui.open.get_untracked() != Some(peer) || !is_page_visible() {
+        // Re-check after acquiring the mutex: `close_chat`, `pagehide`, or an expanded call
+        // overlay can hide the open chat while a prior `receive` held `inner`.
+        if !self.is_live(vgen)
+            || self.ui.open.get_untracked() != Some(peer)
+            || !self.is_open_chat_visible()
+        {
             return;
         }
         let Some(inner) = guard.as_mut() else {
@@ -2569,6 +2616,7 @@ impl<V: VaultStore> Engine<V> {
                 self.queue.clear_approval_backoff(&peer);
                 self.queue.prune_peer_flush_lock(&peer);
                 self.call.teardown_peer(&peer, &self.ui);
+                self.schedule_mark_open_chat_read();
                 self.queue.notify_all_outbox_indices_for_peer(&peer);
                 self.uploads.clear_peer(&peer);
                 self.reconcile_waiting_sign_in_latch(inner);

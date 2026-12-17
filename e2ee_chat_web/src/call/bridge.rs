@@ -948,6 +948,27 @@ function isVideoTransceiver(transceiver) {
   return Boolean(transceiver && !transceiver.stopped && getTransceiverMediaKind(transceiver) === 'video');
 }
 
+function parseVideoMidsFromSdp(sdp) {
+  if (typeof sdp !== 'string' || sdp.length === 0) {
+    return [];
+  }
+  const mids = [];
+  let currentKind = '';
+  for (const rawLine of sdp.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line.startsWith('m=')) {
+      const spaceIdx = line.indexOf(' ');
+      currentKind = (spaceIdx > 2 ? line.slice(2, spaceIdx) : line.slice(2)).toLowerCase();
+    } else if (currentKind === 'video' && line.startsWith('a=mid:')) {
+      const mid = line.slice(6).trim();
+      if (mid.length > 0) {
+        mids.push(mid);
+      }
+    }
+  }
+  return mids;
+}
+
 function replaceSingleStreamTrack(stream, track) {
   if (!stream) {
     return;
@@ -1041,6 +1062,7 @@ export class JsCallController {
     this.transformedSenders = new WeakSet();
     this.transformedReceivers = new WeakSet();
     this.pendingRemoteCandidates = [];
+    this.pendingRemoteSdp = null;
     this.lastCodecHints = new Map();
 
     this.localAudioTrack = null;
@@ -1176,9 +1198,9 @@ export class JsCallController {
       let mediaKind = track.kind;
       let isScreen = false;
       if (track.kind === 'video') {
-        const slot = this._videoSlotForTransceiver(transceiver);
-        isScreen = slot === 1;
-        mediaKind = isScreen ? 'screen' : 'video';
+        const slotKind = this._videoSlotKind(transceiver);
+        mediaKind = slotKind || 'video';
+        isScreen = mediaKind === 'screen';
       }
       if (
         event.receiver &&
@@ -1305,13 +1327,77 @@ export class JsCallController {
     return this.pc.getTransceivers().filter((t) => isVideoTransceiver(t));
   }
 
-  _videoSlotForTransceiver(transceiver) {
-    if (!transceiver) {
-      return 0;
+  _getAuthoritativeSdp() {
+    if (!this.pc) {
+      return '';
     }
-    const videos = this._getVideoTransceivers();
-    const idx = videos.indexOf(transceiver);
-    return idx >= 0 ? idx : 0;
+    if (this.pendingRemoteSdp) {
+      return this.pendingRemoteSdp;
+    }
+    if (this.pc.signalingState === 'have-local-offer') {
+      return this.pc.localDescription?.sdp || this.pc.remoteDescription?.sdp || '';
+    }
+    return this.pc.remoteDescription?.sdp || this.pc.localDescription?.sdp || '';
+  }
+
+  _getAssociatedVideoTransceivers() {
+    const all = this._getVideoTransceivers();
+    const associated = all.filter((t) => t.mid !== null && t.mid !== undefined);
+    if (associated.length <= 1) {
+      return associated;
+    }
+    const sdpMids = parseVideoMidsFromSdp(this._getAuthoritativeSdp());
+    if (sdpMids.length === 0) {
+      return associated;
+    }
+    const midRank = new Map();
+    for (let i = 0; i < sdpMids.length; i += 1) {
+      if (!midRank.has(sdpMids[i])) {
+        midRank.set(sdpMids[i], i);
+      }
+    }
+    return associated
+      .map((t, order) => ({
+        t,
+        order,
+        rank: midRank.has(String(t.mid)) ? midRank.get(String(t.mid)) : Number.MAX_SAFE_INTEGER,
+      }))
+      .sort((a, b) => (a.rank !== b.rank ? a.rank - b.rank : a.order - b.order))
+      .map((entry) => entry.t);
+  }
+
+  _getVideoTransceiverForSlot(slotIndex) {
+    const associated = this._getAssociatedVideoTransceivers();
+    if (slotIndex < associated.length) {
+      return associated[slotIndex];
+    }
+    const unassociated = this._getVideoTransceivers().filter(
+      (t) => t.mid === null || t.mid === undefined,
+    );
+    const ordered = [...associated, ...unassociated];
+    return ordered[slotIndex] || null;
+  }
+
+  _videoSlotIndex(transceiver) {
+    if (!transceiver || !isVideoTransceiver(transceiver)) {
+      return -1;
+    }
+    const associated = this._getAssociatedVideoTransceivers();
+    if (associated.length > 0) {
+      if (transceiver.mid !== null && transceiver.mid !== undefined) {
+        return associated.indexOf(transceiver);
+      }
+      return -1;
+    }
+    return this._getVideoTransceivers().indexOf(transceiver);
+  }
+
+  _videoSlotKind(transceiver) {
+    const slot = this._videoSlotIndex(transceiver);
+    if (slot < 0) {
+      return null;
+    }
+    return slot === 0 ? 'video' : 'screen';
   }
 
   _wireControlChannel(channel) {
@@ -1436,7 +1522,6 @@ export class JsCallController {
     if (!this.pc) {
       return;
     }
-    let videoIndex = 0;
     for (const transceiver of this.pc.getTransceivers()) {
       if (transceiver.stopped) {
         continue;
@@ -1448,8 +1533,10 @@ export class JsCallController {
           this._attachReceiverTransform(receiver, 'audio');
         }
       } else if (rawKind === 'video') {
-        const mediaKind = videoIndex === 0 ? 'video' : 'screen';
-        videoIndex += 1;
+        const mediaKind = this._videoSlotKind(transceiver);
+        if (!mediaKind) {
+          continue;
+        }
         if (receiver) {
           this._attachReceiverTransform(receiver, mediaKind);
         }
@@ -1483,7 +1570,6 @@ export class JsCallController {
     if (this.disposed || !this.pc || !this.worker) {
       return;
     }
-    let videoIndex = 0;
     for (const transceiver of this.pc.getTransceivers()) {
       if (transceiver.stopped) {
         continue;
@@ -1492,7 +1578,13 @@ export class JsCallController {
       if (rawKind !== 'audio' && rawKind !== 'video') {
         continue;
       }
-      const hintKind = rawKind === 'video' ? (videoIndex++ === 0 ? 'video' : 'screen') : 'audio';
+      let hintKind = 'audio';
+      if (rawKind === 'video') {
+        hintKind = this._videoSlotKind(transceiver);
+        if (!hintKind) {
+          continue;
+        }
+      }
       try {
         if (transceiver.sender && typeof transceiver.sender.getParameters === 'function') {
           const sendMime = pickPrimaryCodecMime(transceiver.sender.getParameters(), rawKind);
@@ -1810,18 +1902,25 @@ export class JsCallController {
     ) {
       return;
     }
-    if (this.appliedSinkByElement.get(el) === this.selectedAudioOutputDeviceId) {
+    const desiredSink = this.selectedAudioOutputDeviceId;
+    if (this.appliedSinkByElement.get(el) === desiredSink) {
       return;
     }
-    this.appliedSinkByElement.set(el, this.selectedAudioOutputDeviceId);
+    this.appliedSinkByElement.set(el, desiredSink);
     try {
-      const p = el.setSinkId(this.selectedAudioOutputDeviceId);
+      const p = el.setSinkId(desiredSink);
       if (p && typeof p.catch === 'function') {
         p.catch(() => {
+          if (this.appliedSinkByElement.get(el) === desiredSink) {
+            this.appliedSinkByElement.delete(el);
+          }
           // Best-effort preferred speaker routing; ignore unplugged/unavailable device errors.
         });
       }
     } catch {
+      if (this.appliedSinkByElement.get(el) === desiredSink) {
+        this.appliedSinkByElement.delete(el);
+      }
       // Best-effort preferred speaker routing.
     }
   }
@@ -2266,7 +2365,7 @@ export class JsCallController {
     if (this.disposed || this.mediaStopped || !this.pc || !this.worker) {
       throw new Error('call bridge is disposed');
     }
-    const existing = this._getVideoTransceivers()[0] || null;
+    const existing = this._getVideoTransceiverForSlot(0);
     if (existing) {
       this._attachSenderTransform(existing.sender, 'video');
       if (existing.receiver) {
@@ -2299,8 +2398,14 @@ export class JsCallController {
     if (this.disposed || this.mediaStopped || !this.pc || !this.worker) {
       throw new Error('call bridge is disposed');
     }
-    // Permanent Slot 0 invariant: camera video ALWAYS lives on video transceiver index 0.
-    const slot0 = this._getVideoTransceivers()[0] || null;
+    // Permanent Slot 0 invariant: camera video ALWAYS lives on associated video Slot 0.
+    let slot0 = this._getVideoTransceiverForSlot(0);
+    if (!slot0 && this.videoSender) {
+      slot0 =
+        this.pc
+          .getTransceivers()
+          .find((t) => !t.stopped && t.sender === this.videoSender) || null;
+    }
     if (slot0) {
       const sender = slot0.sender;
       const prevDir = slot0.direction;
@@ -2322,26 +2427,31 @@ export class JsCallController {
       return curDir !== 'sendrecv' && curDir !== 'sendonly';
     }
 
+    // Use `pc.addTrack` (not `addTransceiver`) for a brand-new Slot 0 camera sender so per
+    // JSEP section 5.10 a callee calling `startLocalMedia` before `setRemoteDescription(offer)`
+    // reuses this transceiver bidirectionally instead of creating a duplicate video m-line.
     replaceSingleStreamTrack(this.localCameraStream, track);
-    const transceiver = this.pc.addTransceiver(track, {
-      direction: 'sendrecv',
-      streams: [this.localCameraStream],
-    });
+    const sender = this.pc.addTrack(track, this.localStream);
     try {
-      this._attachSenderTransform(transceiver.sender, 'video');
-      if (transceiver.receiver) {
+      this._attachSenderTransform(sender, 'video');
+      const transceiver = this.pc
+        .getTransceivers()
+        .find((t) => !t.stopped && t.sender === sender);
+      if (transceiver?.receiver) {
         this._attachReceiverTransform(transceiver.receiver, 'video');
       }
-      preferVp8CodecOnTransceiver(transceiver);
+      if (transceiver) {
+        preferVp8CodecOnTransceiver(transceiver);
+      }
     } catch (err) {
       try {
-        this.pc.removeTrack(transceiver.sender);
+        this.pc.removeTrack(sender);
       } catch {
         // Ignore rollback failure.
       }
       throw err;
     }
-    this.videoSender = transceiver.sender;
+    this.videoSender = sender;
     this._syncCodecHints();
     return true;
   }
@@ -2353,7 +2463,7 @@ export class JsCallController {
     // Permanent Slot 0 -> Slot 1 invariant: ensure Slot 0 (camera) exists BEFORE Slot 1 (screen).
     this._ensureCameraTransceiver();
 
-    const slot1 = this._getVideoTransceivers()[1] || null;
+    const slot1 = this._getVideoTransceiverForSlot(1);
     if (slot1) {
       const sender = slot1.sender;
       const prevDir = slot1.direction;
@@ -2576,9 +2686,6 @@ export class JsCallController {
     }
     if (videoDeviceId) {
       this.selectedVideoDeviceId = videoDeviceId;
-    }
-    if (audioOutputDeviceId && canSetAudioOutput()) {
-      this.selectedAudioOutputDeviceId = audioOutputDeviceId;
     }
     if (!audio && !video) {
       return;
@@ -2811,17 +2918,56 @@ export class JsCallController {
     }
   }
 
+  async _cleanupOrphanedVideoTransceivers(restrictToSet = null) {
+    if (this.disposed || this.mediaStopped || !this.pc || this.pc.signalingState !== 'stable') {
+      return;
+    }
+    const orphans = this._getVideoTransceivers().filter(
+      (t) =>
+        (t.mid === null || t.mid === undefined) && (!restrictToSet || restrictToSet.has(t)),
+    );
+    for (const t of orphans) {
+      if (t.sender) {
+        if (this.videoSender === t.sender) {
+          this.videoSender = null;
+        }
+        if (this.screenSender === t.sender) {
+          this.screenSender = null;
+        }
+        try {
+          await t.sender.replaceTrack(null);
+        } catch {
+          // Ignore if sender or peer connection already closed.
+        }
+      }
+      try {
+        if (typeof t.stop === 'function' && !t.stopped) {
+          t.stop();
+        }
+      } catch {
+        // Ignore if transceiver cannot be stopped.
+      }
+    }
+  }
+
   async handleOfferAndCreateAnswer(sdp, polite = false) {
     if (this.disposed || this.mediaStopped || !this.pc) {
       throw new Error('call bridge is disposed');
     }
+    let preRollbackVideoTransceivers = null;
     if (polite && this.pc.signalingState === 'have-local-offer') {
+      preRollbackVideoTransceivers = new Set(this._getVideoTransceivers());
       await this.pc.setLocalDescription({ type: 'rollback' });
       if (this.disposed || this.mediaStopped || !this.pc) {
         throw new Error('call bridge is disposed');
       }
     }
-    await this.pc.setRemoteDescription({ type: 'offer', sdp });
+    this.pendingRemoteSdp = sdp;
+    try {
+      await this.pc.setRemoteDescription({ type: 'offer', sdp });
+    } finally {
+      this.pendingRemoteSdp = null;
+    }
     if (this.disposed || this.mediaStopped || !this.pc) {
       throw new Error('call bridge is disposed');
     }
@@ -2836,6 +2982,9 @@ export class JsCallController {
       throw new Error('call bridge is disposed');
     }
     await this.pc.setLocalDescription(answer);
+    if (preRollbackVideoTransceivers) {
+      await this._cleanupOrphanedVideoTransceivers(preRollbackVideoTransceivers);
+    }
     this._syncCodecHints();
     return this.pc.localDescription?.sdp || answer.sdp || '';
   }
@@ -2844,7 +2993,12 @@ export class JsCallController {
     if (this.disposed || this.mediaStopped || !this.pc) {
       throw new Error('call bridge is disposed');
     }
-    await this.pc.setRemoteDescription({ type: 'answer', sdp });
+    this.pendingRemoteSdp = sdp;
+    try {
+      await this.pc.setRemoteDescription({ type: 'answer', sdp });
+    } finally {
+      this.pendingRemoteSdp = null;
+    }
     if (this.disposed || this.mediaStopped || !this.pc) {
       throw new Error('call bridge is disposed');
     }
@@ -3041,19 +3195,40 @@ export class JsCallController {
     // so optional tab/system audio mixing works cleanly across browsers.
     js_unlock_audio_context();
 
-    let stream;
-    try {
-      stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
-    } catch (err) {
+    const shouldFallbackDisplayMedia = (err) => {
       const name = err?.name;
-      if (
+      return (
         name === 'TypeError' ||
         name === 'OverconstrainedError' ||
         name === 'NotSupportedError'
-      ) {
-        stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
-      } else {
-        throw err;
+      );
+    };
+    const displayMediaAttempts = [
+      {
+        video: true,
+        audio: {
+          suppressLocalAudioPlayback: true,
+          echoCancellation: true,
+          restrictOwnAudio: true,
+        },
+        selfBrowserSurface: 'exclude',
+      },
+      {
+        video: true,
+        audio: true,
+        selfBrowserSurface: 'exclude',
+      },
+      { video: true, audio: false },
+    ];
+    let stream;
+    for (let i = 0; i < displayMediaAttempts.length; i += 1) {
+      try {
+        stream = await navigator.mediaDevices.getDisplayMedia(displayMediaAttempts[i]);
+        break;
+      } catch (err) {
+        if (!shouldFallbackDisplayMedia(err) || i + 1 >= displayMediaAttempts.length) {
+          throw err;
+        }
       }
     }
 
@@ -3182,12 +3357,13 @@ export class JsCallController {
       let newMixer = null;
       let prevMixerToDispose = null;
       try {
+        const screenAudioAtStart = this.screenAudioTrack;
         const hasLiveScreenAudio = Boolean(
-          this.screenAudioTrack && this.screenAudioTrack.readyState === 'live',
+          screenAudioAtStart && screenAudioAtStart.readyState === 'live',
         );
         if (hasLiveScreenAudio) {
           track.enabled = true;
-          newMixer = this._buildScreenAudioMixer(track, this.screenAudioTrack);
+          newMixer = this._buildScreenAudioMixer(track, screenAudioAtStart);
           if (newMixer) {
             await this._attachOrReplaceAudioTrack(newMixer.mixedTrack);
           } else {
@@ -3207,8 +3383,60 @@ export class JsCallController {
           );
         }
         if (newMixer) {
-          prevMixerToDispose = this.screenAudioMixer;
-          this.screenAudioMixer = newMixer;
+          const stillLiveSameScreenAudio = Boolean(
+            this.screenAudioTrack &&
+              this.screenAudioTrack === screenAudioAtStart &&
+              this.screenAudioTrack.readyState === 'live',
+          );
+          if (stillLiveSameScreenAudio) {
+            prevMixerToDispose = this.screenAudioMixer;
+            this.screenAudioMixer = newMixer;
+          } else {
+            const staleMixer = newMixer;
+            newMixer = null;
+            this._disposeMixerNodes(staleMixer);
+            if (this.screenAudioTrack && this.screenAudioTrack.readyState === 'live') {
+              track.enabled = true;
+              const rebuilt = this._buildScreenAudioMixer(track, this.screenAudioTrack);
+              if (rebuilt) {
+                newMixer = rebuilt;
+                await this._attachOrReplaceAudioTrack(newMixer.mixedTrack);
+                if (this.disposed || this.mediaStopped || opGen !== this.audioOpGen) {
+                  throw new Error(
+                    this.disposed || this.mediaStopped
+                      ? 'call bridge was disposed while switching microphone'
+                      : 'microphone switch superseded',
+                  );
+                }
+                if (this.screenAudioTrack && this.screenAudioTrack.readyState === 'live') {
+                  prevMixerToDispose = this.screenAudioMixer;
+                  this.screenAudioMixer = newMixer;
+                } else {
+                  const staleRebuilt = newMixer;
+                  newMixer = null;
+                  this._disposeMixerNodes(staleRebuilt);
+                  await this._teardownScreenAudioMixer(false);
+                  track.enabled = !this.audioMuted;
+                  await this._attachOrReplaceAudioTrack(track);
+                }
+              } else {
+                await this._teardownScreenAudioMixer(false);
+                track.enabled = !this.audioMuted;
+                await this._attachOrReplaceAudioTrack(track);
+              }
+            } else {
+              await this._teardownScreenAudioMixer(false);
+              track.enabled = !this.audioMuted;
+              await this._attachOrReplaceAudioTrack(track);
+            }
+            if (this.disposed || this.mediaStopped || opGen !== this.audioOpGen) {
+              throw new Error(
+                this.disposed || this.mediaStopped
+                  ? 'call bridge was disposed while switching microphone'
+                  : 'microphone switch superseded',
+              );
+            }
+          }
         }
         const prev = this.localAudioTrack;
         this.localAudioTrack = track;
@@ -3742,6 +3970,12 @@ export class JsCallController {
     if (this.disposed || this.mediaStopped || !this.pc || this.pc.signalingState !== 'stable') {
       return false;
     }
+    // Detach and stop any unassociated (`mid === null`) ghost video transceivers left behind by
+    // polite rollback so they can never shift slot indices or swallow future sends.
+    await this._cleanupOrphanedVideoTransceivers();
+    if (this.disposed || this.mediaStopped || !this.pc || this.pc.signalingState !== 'stable') {
+      return false;
+    }
     const wantCamera = Boolean(
       this.videoEnabled && this.localVideoTrack && this.localVideoTrack.readyState === 'live',
     );
@@ -3751,9 +3985,9 @@ export class JsCallController {
     }
     let needsReneg = false;
 
-    // Recover Slot 0 (camera) first so Slot 0 always precedes Slot 1.
+    // Recover associated Slot 0 (camera) first so Slot 0 always precedes Slot 1.
     if (wantCamera) {
-      const t0 = this._getVideoTransceivers()[0] || null;
+      const t0 = this._getAssociatedVideoTransceivers()[0] || null;
       const sending =
         t0 &&
         (t0.currentDirection === 'sendrecv' || t0.currentDirection === 'sendonly') &&
@@ -3774,9 +4008,9 @@ export class JsCallController {
       }
     }
 
-    // Recover Slot 1 (screen share).
+    // Recover associated Slot 1 (screen share).
     if (wantScreen) {
-      const t1 = this._getVideoTransceivers()[1] || null;
+      const t1 = this._getAssociatedVideoTransceivers()[1] || null;
       const sending =
         t1 &&
         (t1.currentDirection === 'sendrecv' || t1.currentDirection === 'sendonly') &&
@@ -3900,19 +4134,69 @@ export class JsCallController {
     if (this.disposed || typeof document === 'undefined') {
       return;
     }
+    if (!canSetAudioOutput()) {
+      throw new Error('Selecting audio output device is not supported in this browser.');
+    }
     const target = deviceId || '';
-    this.selectedAudioOutputDeviceId = target || null;
-    const ids = [
+    const seen = new Set();
+    const elements = [];
+    for (const id of [
       this.remoteAudioElementId,
       this.remoteCameraElementId,
       this.remoteScreenElementId,
-    ].filter(Boolean);
-    for (const id of ids) {
+    ]) {
+      if (!id || seen.has(id)) {
+        continue;
+      }
+      seen.add(id);
       const el = document.getElementById(id);
       if (el && typeof el.setSinkId === 'function') {
+        elements.push(el);
+      }
+    }
+    if (elements.length === 0) {
+      if (
+        target &&
+        typeof navigator !== 'undefined' &&
+        navigator.mediaDevices &&
+        typeof navigator.mediaDevices.enumerateDevices === 'function'
+      ) {
+        let outputs = null;
+        try {
+          const devices = await navigator.mediaDevices.enumerateDevices();
+          outputs = devices.filter((d) => d.kind === 'audiooutput');
+        } catch {
+          outputs = null;
+        }
+        if (outputs && outputs.length > 0 && !outputs.some((d) => d.deviceId === target)) {
+          throw new Error('Requested audio output device is not available.');
+        }
+      }
+      if (!this.disposed) {
+        this.selectedAudioOutputDeviceId = target || null;
+      }
+      return;
+    }
+    let succeeded = 0;
+    let firstError = null;
+    for (const el of elements) {
+      try {
         await el.setSinkId(target);
         this.appliedSinkByElement.set(el, target || null);
+        succeeded += 1;
+      } catch (err) {
+        if (!firstError) {
+          firstError = err;
+        }
       }
+    }
+    if (this.disposed) {
+      return;
+    }
+    if (succeeded > 0) {
+      this.selectedAudioOutputDeviceId = target || null;
+    } else if (firstError) {
+      throw firstError;
     }
   }
 
@@ -4268,6 +4552,7 @@ export class JsCallController {
 // wasm-bindgen emits strictly one inline0.js file for APP_SHELL_ASSETS).
 // ---------------------------------------------------------------------------
 const VOICE_MAX_DURATION_MS = 600000;
+const VOICE_FINALIZE_TIMEOUT_MS = 3000;
 const VOICE_WAVEFORM_BARS = 40;
 const VOICE_TICK_MS = 100;
 const VOICE_MIME_CANDIDATES = [
@@ -4360,10 +4645,24 @@ function buildVoiceFilename(ext) {
   return `voice-${stamp}.${ext}`;
 }
 
+function voiceMonotonicNow() {
+  if (
+    typeof globalThis.performance !== 'undefined' &&
+    typeof globalThis.performance.now === 'function'
+  ) {
+    return globalThis.performance.now();
+  }
+  return Date.now();
+}
+
 function releaseVoiceResources(rec) {
   if (rec.timer !== null) {
     clearInterval(rec.timer);
     rec.timer = null;
+  }
+  if (rec.stopWatchdog !== null) {
+    clearTimeout(rec.stopWatchdog);
+    rec.stopWatchdog = null;
   }
   if (rec.source) {
     try {
@@ -4424,10 +4723,10 @@ export function js_voice_pause() {
   } catch {
     return false;
   }
-  if (rec.segmentStartedAt > 0) {
-    rec.accumulatedMs += Math.max(0, Date.now() - rec.segmentStartedAt);
+  if (rec.segmentStartedAt !== null) {
+    rec.accumulatedMs += Math.max(0, voiceMonotonicNow() - rec.segmentStartedAt);
   }
-  rec.segmentStartedAt = 0;
+  rec.segmentStartedAt = null;
   rec.paused = true;
   return true;
 }
@@ -4452,14 +4751,16 @@ export function js_voice_resume() {
   } catch {
     return false;
   }
-  rec.segmentStartedAt = Date.now();
+  rec.segmentStartedAt = voiceMonotonicNow();
   rec.paused = false;
   return true;
 }
 
 function computeVoiceElapsedMs(rec) {
   const activeSegment =
-    rec.paused || rec.segmentStartedAt <= 0 ? 0 : Math.max(0, Date.now() - rec.segmentStartedAt);
+    rec.paused || rec.segmentStartedAt === null
+      ? 0
+      : Math.max(0, voiceMonotonicNow() - rec.segmentStartedAt);
   return Math.min(VOICE_MAX_DURATION_MS, Math.max(0, Math.round(rec.accumulatedMs + activeSegment)));
 }
 
@@ -4471,7 +4772,11 @@ export function js_voice_cancel_active() {
   activeVoiceRec = null;
   rec.cancelled = true;
   rec.paused = false;
-  rec.segmentStartedAt = 0;
+  rec.segmentStartedAt = null;
+  if (rec.stopWatchdog !== null) {
+    clearTimeout(rec.stopWatchdog);
+    rec.stopWatchdog = null;
+  }
   if (rec.recorder) {
     rec.recorder.ondataavailable = null;
     rec.recorder.onstop = null;
@@ -4513,19 +4818,43 @@ function finalizeVoiceRecording(rec) {
       VOICE_MAX_DURATION_MS,
       Math.max(1, computeVoiceElapsedMs(rec)),
     );
+    const wasPaused = Boolean(rec.paused);
     rec.accumulatedMs = finalDurationMs;
-    rec.segmentStartedAt = 0;
-    rec.paused = false;
+    rec.segmentStartedAt = null;
+    rec.paused = wasPaused;
 
-    const finish = () => {
-      if (rec.cancelled) {
+    let finished = false;
+    const finish = (timedOut = false) => {
+      if (finished || rec.cancelled) {
         return;
       }
+      finished = true;
+      if (rec.stopWatchdog !== null) {
+        clearTimeout(rec.stopWatchdog);
+        rec.stopWatchdog = null;
+      }
       const durationMs = finalDurationMs;
+      const activeRecorder = rec.recorder;
       const observedMime =
-        (rec.recorder && typeof rec.recorder.mimeType === 'string' && rec.recorder.mimeType) ||
+        (activeRecorder &&
+          typeof activeRecorder.mimeType === 'string' &&
+          activeRecorder.mimeType) ||
         rec.actualMime ||
         '';
+      if (activeRecorder) {
+        activeRecorder.ondataavailable = null;
+        activeRecorder.onstop = null;
+        activeRecorder.onerror = null;
+        if (timedOut) {
+          try {
+            if (activeRecorder.state !== 'inactive') {
+              activeRecorder.stop();
+            }
+          } catch {
+            // Ignore stalled recorder stop error.
+          }
+        }
+      }
       const resolved = resolveVoiceMimeAndExt(observedMime, rec.format);
       const mime = resolved.cleanMime;
       const filename = buildVoiceFilename(resolved.ext);
@@ -4535,13 +4864,19 @@ function finalizeVoiceRecording(rec) {
       rec.samples.length = 0;
       releaseVoiceResources(rec);
       rec.recorder = null;
+      if ((timedOut || blob.size === 0) && activeVoiceRec === rec) {
+        activeVoiceRec = null;
+      }
       if (blob.size === 0) {
-        if (activeVoiceRec === rec) {
-          activeVoiceRec = null;
-        }
         rec.resolveStop = null;
         rec.rejectStop = null;
-        reject(new Error('Recorded voice message was empty.'));
+        reject(
+          new Error(
+            timedOut
+              ? 'Voice recording timed out while finishing.'
+              : 'Recorded voice message was empty.',
+          ),
+        );
         return;
       }
       const file = new File([blob], filename, { type: mime });
@@ -4559,17 +4894,38 @@ function finalizeVoiceRecording(rec) {
     }
     const recorder = rec.recorder;
     if (!recorder || recorder.state === 'inactive') {
-      finish();
+      finish(false);
       return;
     }
     recorder.onstop = () => {
-      finish();
+      finish(false);
     };
+    rec.stopWatchdog = setTimeout(() => {
+      rec.stopWatchdog = null;
+      finish(true);
+    }, VOICE_FINALIZE_TIMEOUT_MS);
     try {
-      // Valid in both `'recording'` and `'paused'` MediaRecorder states.
+      if (recorder.state === 'paused') {
+        // Flush buffered audio and work around WebKit's stop-from-paused quirk where `onstop` or
+        // final `dataavailable` can stall; `rec.paused` and `finalDurationMs` stay frozen.
+        if (typeof recorder.requestData === 'function') {
+          try {
+            recorder.requestData();
+          } catch {
+            // Ignore unsupported requestData in paused state.
+          }
+        }
+        if (typeof recorder.resume === 'function') {
+          try {
+            recorder.resume();
+          } catch {
+            // Fall through to direct stop().
+          }
+        }
+      }
       recorder.stop();
     } catch {
-      finish();
+      finish(false);
     }
   });
   return rec.stopPromise;
@@ -4597,7 +4953,7 @@ export async function js_voice_start(onTick, onMaxReached, onError) {
     cancelled: false,
     paused: false,
     accumulatedMs: 0,
-    segmentStartedAt: 0,
+    segmentStartedAt: null,
     stream: null,
     audioCtx: null,
     source: null,
@@ -4607,6 +4963,7 @@ export async function js_voice_start(onTick, onMaxReached, onError) {
     chunks: [],
     samples: [],
     timer: null,
+    stopWatchdog: null,
     stopPromise: null,
     resolveStop: null,
     rejectStop: null,
@@ -4705,7 +5062,7 @@ export async function js_voice_start(onTick, onMaxReached, onError) {
 
     rec.paused = false;
     rec.accumulatedMs = 0;
-    rec.segmentStartedAt = Date.now();
+    rec.segmentStartedAt = voiceMonotonicNow();
     // Omit timeslice to avoid Safari fMP4 fragmentation (data emits cleanly on `recorder.stop()`).
     recorder.start();
     if (!rec.actualMime && typeof recorder.mimeType === 'string' && recorder.mimeType.trim()) {
