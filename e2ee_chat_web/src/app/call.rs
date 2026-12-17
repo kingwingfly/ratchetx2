@@ -1699,9 +1699,9 @@ fn MinimizedCallBarBody() -> impl IntoView {
             class="call-mini-pip call-pip-draggable"
             class:dragging=move || mini_pip.dragging.get()
             node_ref=mini_pip.tile_ref
-            attr:data-pip-x=move || mini_pip.x.get().to_string()
-            attr:data-pip-y=move || mini_pip.y.get().to_string()
-            attr:data-pip-size=move || mini_pip_size.get().as_attr()
+            data-pip-x=move || mini_pip.x.get().to_string()
+            data-pip-y=move || mini_pip.y.get().to_string()
+            data-pip-size=move || mini_pip_size.get().as_attr()
             hidden=move || !show_mini_video()
             data-testid="call-mini-pip"
             title="Click to expand · Drag to move"
@@ -2701,8 +2701,8 @@ fn ActiveCallOverlayBody() -> impl IntoView {
                     }
                     class:dragging=move || remote_secondary_drag.dragging.get()
                     node_ref=remote_secondary_drag.tile_ref
-                    attr:data-pip-x=move || remote_secondary_drag.x.get().to_string()
-                    attr:data-pip-y=move || remote_secondary_drag.y.get().to_string()
+                    data-pip-x=move || remote_secondary_drag.x.get().to_string()
+                    data-pip-y=move || remote_secondary_drag.y.get().to_string()
                     hidden=move || layout_memo.get().remote_secondary.is_none()
                     data-testid="call-remote-secondary-pip"
                     title="Click to swap to main stage · Drag to move"
@@ -2768,9 +2768,9 @@ fn ActiveCallOverlayBody() -> impl IntoView {
                     class:speaking=local_speaking
                     class:dragging=move || local_pip_drag.dragging.get()
                     node_ref=local_pip_drag.tile_ref
-                    attr:data-pip-x=move || local_pip_drag.x.get().to_string()
-                    attr:data-pip-y=move || local_pip_drag.y.get().to_string()
-                    attr:data-pip-size=move || local_pip_size.get().as_attr()
+                    data-pip-x=move || local_pip_drag.x.get().to_string()
+                    data-pip-y=move || local_pip_drag.y.get().to_string()
+                    data-pip-size=move || local_pip_size.get().as_attr()
                     hidden=move || layout_memo.get().local_pip.is_none() || local_pip_hidden.get()
                     data-testid="call-local-pip"
                     title="Click to swap to main stage · Drag to move"
@@ -2880,8 +2880,8 @@ fn ActiveCallOverlayBody() -> impl IntoView {
                     class="call-stage-pip call-local-screen-pip call-pip-draggable"
                     class:dragging=move || local_screen_drag.dragging.get()
                     node_ref=local_screen_drag.tile_ref
-                    attr:data-pip-x=move || local_screen_drag.x.get().to_string()
-                    attr:data-pip-y=move || local_screen_drag.y.get().to_string()
+                    data-pip-x=move || local_screen_drag.x.get().to_string()
+                    data-pip-y=move || local_screen_drag.y.get().to_string()
                     hidden=move || layout_memo.get().local_screen_pip.is_none()
                     data-testid="call-local-screen-pip"
                     title="Click to swap to main stage · Drag to move"
