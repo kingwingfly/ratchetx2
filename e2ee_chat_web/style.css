@@ -792,7 +792,7 @@ button, input, textarea, select { font: inherit; color: inherit; }
 :root { scrollbar-color: var(--line-strong) transparent; }
 * { scrollbar-width: thin; }
 @media (hover: hover) {
-  :where(.chats, .messages, .welcome, .activity, .share-list, .viewer-content, .diff-viewport, .markdown pre, .slides .enhanced, .composer textarea):hover { scrollbar-color: var(--accent-line) transparent; }
+  :where(.chats, .messages, .welcome, .activity, .share-list, .settings-body, .viewer-content, .diff-viewport, .markdown pre, .slides .enhanced, .composer textarea):hover { scrollbar-color: var(--accent-line) transparent; }
 }
 @supports not (scrollbar-color: auto) {
   ::-webkit-scrollbar { width: 10px; height: 10px; }
@@ -805,7 +805,7 @@ button, input, textarea, select { font: inherit; color: inherit; }
 [hidden] { display: none !important; }
 h1, h2, h3 { margin: 0; font-weight: 550; color: var(--text-bright); }
 
-.btn, .chat-item, .file-card, .file-row, .share-option, .segment, .theme-mode-btn, .theme-card-trigger, .theme-chip, .call-mini-info, .call-mini-pip, .call-preview-window, .call-pip-btn, .call-pip-resize, .call-pip-show-btn, .call-reset-focus-btn, .call-sas-btn, .call-resume-audio-banner, .voice-waveform { -webkit-tap-highlight-color: transparent; }
+.btn, .chat-item, .file-card, .file-row, .share-option, .segment, .theme-disclosure-toggle, .theme-mode-btn, .theme-card-trigger, .theme-chip, .call-mini-info, .call-mini-pip, .call-preview-window, .call-pip-btn, .call-pip-resize, .call-pip-show-btn, .call-reset-focus-btn, .call-sas-btn, .call-resume-audio-banner, .voice-waveform { -webkit-tap-highlight-color: transparent; }
 .btn { display: inline-flex; align-items: center; gap: 6px; padding: 7px 14px; border: 1px solid var(--line); border-radius: 8px; background: transparent; cursor: pointer; white-space: nowrap; }
 @media (hover: hover) {
   .btn:hover:not(:disabled) { background: var(--raised-strong); border-color: var(--accent-line); }
@@ -1072,6 +1072,7 @@ dialog { padding: 0; border: 1px solid var(--line-strong); border-radius: 14px; 
 dialog::backdrop { background: var(--backdrop-bg, rgba(15, 23, 42, 0.45)); backdrop-filter: blur(var(--backdrop-blur, 6px)) saturate(var(--backdrop-saturate, 100%)); -webkit-backdrop-filter: blur(var(--backdrop-blur, 6px)) saturate(var(--backdrop-saturate, 100%)); }
 .modal { width: 460px; max-width: calc(100vw - 24px); }
 .modal.settings { width: 620px; }
+dialog.modal.settings[open] { display: flex; flex-direction: column; max-height: min(86dvh, calc(100dvh - 32px)); overflow: hidden; }
 .modal form, .modal > div:not(.toast):not(.incoming-call-popover) { padding: 28px; display: flex; flex-direction: column; gap: 6px; }
 .modal h2 { font-size: 20px; margin-bottom: 4px; }
 .modal p { margin: 0 0 8px; color: var(--muted); font-size: 13px; line-height: 1.65; }
@@ -1079,14 +1080,54 @@ dialog::backdrop { background: var(--backdrop-bg, rgba(15, 23, 42, 0.45)); backd
 .modal input:not([type="checkbox"]), .modal select { width: 100%; padding: 10px 12px; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--sunken); color: var(--text-bright); }
 .modal input:not([type="checkbox"]):focus, .modal select:focus { outline: none; border-color: var(--accent-line); }
 .modal select:disabled { opacity: .55; cursor: default; }
-/* Settings modal, Appearance theme picker, custom toggle switches, and segmented controls. */
-.modal form.settings-form { gap: 16px; }
+/* Settings modal, pinned header, Appearance disclosure & theme picker, custom toggle switches, and segmented controls. */
+.modal.settings form.settings-form { flex: 1 1 auto; min-height: 0; padding: 0; gap: 0; display: flex; flex-direction: column; overflow: hidden; }
+.settings-header { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 18px 20px 14px 28px; border-bottom: 1px solid var(--line); background: var(--modal-bg); }
+.settings-header h2 { margin: 0; min-width: 0; }
+.btn.icon.quiet.settings-close { color: var(--muted); transition: background .15s ease, border-color .15s ease, color .15s ease; }
+@media (hover: hover) {
+  .btn.icon.quiet.settings-close:hover:not(:disabled) { color: var(--text-bright); background: var(--raised-strong); border-color: var(--accent-line); }
+}
+.btn.icon.quiet.settings-close:not(:disabled):active { color: var(--text-bright); background: var(--raised-strong); border-color: var(--accent-line); }
+.settings-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior-y: contain; padding: 20px 28px 24px; display: flex; flex-direction: column; gap: 16px; }
+.settings-body > * { flex: none; }
 .settings-section { display: flex; flex-direction: column; gap: 8px; }
 .settings-section-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
 .settings-section-head h3 { font-size: 12px; font-weight: 550; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); }
 .settings-card { border: 1px solid var(--line); border-radius: 12px; background: var(--surface); box-shadow: var(--glass-inner-shadow), var(--shadow-sm); backdrop-filter: var(--glass-blur); -webkit-backdrop-filter: var(--glass-blur); display: flex; flex-direction: column; }
 
-/* Appearance section: Auto/Fixed mode bar & 6 pure-CSS thumbnail preview cards. */
+/* Appearance section: folded disclosure row with pure-CSS swatch, plus expandable picker panel. */
+.theme-disclosure-toggle { width: 100%; margin: 0; padding: 12px 14px; border: 0; border-radius: 11px; background: transparent; color: inherit; display: flex; align-items: center; gap: 12px; text-align: left; cursor: pointer; transition: background .15s ease, color .15s ease; }
+@media (hover: hover) {
+  .theme-disclosure-toggle:hover { background: var(--raised); }
+}
+.theme-disclosure-toggle:active { background: var(--raised); }
+.theme-disclosure-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.theme-disclosure-toggle.open,
+.theme-disclosure-toggle[aria-expanded="true"] { border-radius: 11px 11px 0 0; }
+.theme-swatch { position: relative; flex: none; width: 32px; height: 32px; border: 1px solid var(--sw-border, var(--line-strong)); border-radius: 8px; background: var(--sw-bg, var(--raised)); box-shadow: var(--glass-inner-shadow), var(--shadow-sm); overflow: hidden; }
+.theme-swatch::before { content: ""; position: absolute; inset: 0; background: var(--sw-panel, transparent); clip-path: polygon(0 0, 62% 0, 38% 100%, 0 100%); }
+.theme-swatch::after { content: ""; position: absolute; right: 5px; bottom: 5px; width: 9px; height: 9px; border-radius: 50%; background: var(--sw-accent, var(--accent-fill)); box-shadow: 0 0 0 1.5px var(--sw-ring, rgba(255, 255, 255, 0.8)); }
+.theme-swatch[data-swatch="liquid-glass-light"] { --sw-bg: radial-gradient(circle at 20% 20%, rgba(120, 180, 255, 0.52), transparent 65%), #eef3f9; --sw-panel: rgba(255, 255, 255, 0.84); --sw-accent: #0a66e6; --sw-border: rgba(19, 38, 68, 0.22); --sw-ring: rgba(255, 255, 255, 0.92); }
+.theme-swatch[data-swatch="liquid-glass-dark"] { --sw-bg: radial-gradient(circle at 78% 24%, rgba(56, 130, 246, 0.44), transparent 62%), #0c121c; --sw-panel: rgba(27, 39, 59, 0.88); --sw-accent: #60a5fa; --sw-border: rgba(186, 214, 255, 0.28); --sw-ring: rgba(12, 18, 28, 0.88); }
+.theme-swatch[data-swatch="atom-one-light"] { --sw-bg: #fafafa; --sw-panel: #e4ecfb; --sw-accent: #2f68e0; --sw-border: #c5c8d0; --sw-ring: #ffffff; }
+.theme-swatch[data-swatch="atom-one-dark"] { --sw-bg: #282c34; --sw-panel: #21252b; --sw-accent: #61afef; --sw-border: #4b5363; --sw-ring: #21252b; }
+.theme-swatch[data-swatch="sakura-aqua-neko"] { --sw-bg: #fff4f7; --sw-panel: #d8f4fb; --sw-accent: #c82863; --sw-border: #e3a8be; --sw-ring: #ffffff; }
+.theme-swatch[data-swatch="terminal-forest"] { --sw-bg: #0b0f0e; --sw-panel: #18271e; --sw-accent: #9ae6b5; --sw-border: #3d5345; --sw-ring: #0b0f0e; }
+.theme-swatch[data-swatch="pure-oled-black"] { --sw-bg: #000000; --sw-panel: #141821; --sw-accent: #38bdf8; --sw-border: #383844; --sw-ring: #000000; }
+.theme-disclosure-copy { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.theme-disclosure-copy strong { color: var(--text-bright); font-size: 13px; font-weight: 550; line-height: 1.35; overflow-wrap: break-word; }
+.theme-disclosure-copy small { color: var(--muted); font-size: 12px; line-height: 1.4; overflow-wrap: break-word; }
+.theme-disclosure-action { flex: none; display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 550; color: var(--accent); white-space: nowrap; }
+.theme-disclosure-action::after { content: ""; flex: none; width: 6px; height: 6px; border-right: 1.75px solid currentColor; border-bottom: 1.75px solid currentColor; transform: rotate(45deg) translate(-1px, -1px); transition: transform .16s ease; }
+.theme-disclosure-toggle.open .theme-disclosure-action::after,
+.theme-disclosure-toggle[aria-expanded="true"] .theme-disclosure-action::after { transform: rotate(-135deg) translate(-1px, -1px); }
+@media (prefers-reduced-motion: reduce) {
+  .theme-disclosure-action::after { transition: none; }
+}
+.theme-picker-panel { border-top: 1px solid var(--line); display: flex; flex-direction: column; }
+
+/* Auto/Fixed mode bar & 6 pure-CSS thumbnail preview cards. */
 .theme-mode-bar { padding: 12px 14px; border-bottom: 1px solid var(--line); display: flex; flex-direction: column; gap: 8px; }
 .theme-mode-toggle { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 3px; padding: 3px; border: 1px solid var(--line); border-radius: 10px; background: var(--sunken); }
 .theme-mode-btn { padding: 6px 12px; border: 1px solid transparent; border-radius: 7px; background: transparent; color: var(--muted); font-size: 12px; font-weight: 550; line-height: 1.35; cursor: pointer; transition: background .15s ease, border-color .15s ease, color .15s ease, box-shadow .15s ease; }
@@ -2112,7 +2153,10 @@ html[data-theme="sakura-aqua-neko"] .chat-item { border-radius: 12px; }
   .toast { right: calc(12px + env(safe-area-inset-right)); left: calc(12px + env(safe-area-inset-left)); bottom: calc(16px + env(safe-area-inset-bottom)); max-width: none; }
 }
 @media (max-width: 600px) {
-  .modal.settings form { padding: 20px; }
+  dialog.modal.settings[open] { max-height: calc(100dvh - 24px); }
+  .settings-header { padding: 14px 14px 12px 20px; }
+  .settings-body { padding: 16px 20px 20px; }
+  .theme-disclosure-toggle { padding: 12px; gap: 10px; }
   .theme-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; padding: 10px 12px 12px; }
 }
 @media (max-width: 480px) {
