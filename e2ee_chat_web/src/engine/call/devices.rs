@@ -87,7 +87,23 @@ impl<V: VaultStore> Engine<V> {
                 (active.seq, active.coord.device_enum_req_id)
             })
         };
-        let devices = bridge::enumerate_devices().await?;
+        let devices = match bridge::enumerate_devices().await {
+            Ok(devices) => devices,
+            Err(err) => {
+                if !self.is_live(vgen) {
+                    return Ok(Vec::new());
+                }
+                if let Some((expected_seq, req_id)) = target {
+                    let still_current = self.call.inner.borrow().active.as_ref().is_some_and(|a| {
+                        a.seq == expected_seq && a.coord.device_enum_req_id == req_id
+                    });
+                    if !still_current {
+                        return Ok(Vec::new());
+                    }
+                }
+                return Err(err);
+            }
+        };
         if !self.is_live(vgen) {
             return Err("locked".into());
         }
@@ -171,6 +187,60 @@ impl<V: VaultStore> Engine<V> {
         }
     }
 
+    /// Persist preferred device selections off the critical hardware-switch path on wasm32 so
+    /// slow IndexedDB writes never pin hardware operation locks open (`P2` diff review #5), while
+    /// executing synchronously in host unit tests.
+    pub(super) fn spawn_persist_preferred_device(
+        &self,
+        vgen: u64,
+        audio_in: Option<String>,
+        video_in: Option<String>,
+        audio_out: Option<String>,
+    ) {
+        #[cfg(any(target_arch = "wasm32", not(test)))]
+        {
+            if let Some(engine) = self.handle.upgrade() {
+                spawn_local(async move {
+                    engine
+                        .persist_preferred_device(
+                            vgen,
+                            audio_in.as_deref(),
+                            video_in.as_deref(),
+                            audio_out.as_deref(),
+                        )
+                        .await;
+                });
+            }
+        }
+        #[cfg(all(test, not(target_arch = "wasm32")))]
+        {
+            let _ = (vgen, audio_in, video_in, audio_out);
+        }
+    }
+
+    async fn persist_preferred_device_for_switch(
+        &self,
+        vgen: u64,
+        audio_in: Option<String>,
+        video_in: Option<String>,
+        audio_out: Option<String>,
+    ) {
+        #[cfg(any(target_arch = "wasm32", not(test)))]
+        {
+            self.spawn_persist_preferred_device(vgen, audio_in, video_in, audio_out);
+        }
+        #[cfg(all(test, not(target_arch = "wasm32")))]
+        {
+            self.persist_preferred_device(
+                vgen,
+                audio_in.as_deref(),
+                video_in.as_deref(),
+                audio_out.as_deref(),
+            )
+            .await;
+        }
+    }
+
     /// Switch the active microphone during a call and best-effort persist it to Vault v4.
     #[allow(dead_code)] // Consumed by Phase 2b call UI.
     pub async fn switch_call_audio_input(&self, device_id: String) -> Result<(), String> {
@@ -192,7 +262,7 @@ impl<V: VaultStore> Engine<V> {
         }
         self.call.sync_active_ui(&self.ui);
         if !device_id.is_empty() {
-            self.persist_preferred_device(vgen, Some(&device_id), None, None)
+            self.persist_preferred_device_for_switch(vgen, Some(device_id), None, None)
                 .await;
         }
         Ok(())
@@ -216,7 +286,7 @@ impl<V: VaultStore> Engine<V> {
         self.call
             .apply_camera_info(seq, &info, Some(device_id.clone()), &self.ui);
         if !device_id.is_empty() {
-            self.persist_preferred_device(vgen, None, Some(&device_id), None)
+            self.persist_preferred_device_for_switch(vgen, None, Some(device_id), None)
                 .await;
         }
         Ok(())
@@ -271,7 +341,9 @@ impl<V: VaultStore> Engine<V> {
         }
         let mirrored = info.mirrored;
         self.call.apply_camera_info(seq, &info, None, &self.ui);
-        let _ = self.refresh_call_devices().await;
+        // Refresh device inventory asynchronously off the hardware lock path so a slow
+        // `enumerateDevices()` never pins Camera Off disabled after flip completes (`P2` #5).
+        self.spawn_refresh_call_devices_for_seq(vgen, seq);
         Ok(mirrored)
     }
 
@@ -290,14 +362,15 @@ impl<V: VaultStore> Engine<V> {
         if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
             return Ok(());
         }
+        let confirmed_out = bridge.selected_audio_output_device_id();
         if let Some(active) = self.call.inner.borrow_mut().active.as_mut()
             && active.seq == seq
         {
-            active.selected_audio_out = Some(device_id.clone());
+            active.selected_audio_out = confirmed_out.clone();
         }
         self.call.sync_active_ui(&self.ui);
-        if !device_id.is_empty() {
-            self.persist_preferred_device(vgen, None, None, Some(&device_id))
+        if let Some(confirmed) = confirmed_out.filter(|id| !id.is_empty()) {
+            self.persist_preferred_device_for_switch(vgen, None, None, Some(confirmed))
                 .await;
         }
         Ok(())

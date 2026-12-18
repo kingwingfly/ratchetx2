@@ -270,6 +270,9 @@ pub struct CallBridgeCallbacks {
     /// Fired when browser Picture-in-Picture enters (`true`) or exits (`false`) for a call video
     /// element (via manual toggle, auto-PiP, `visibilitychange`, or OS PiP window close).
     pub on_pip_state_changed: Rc<dyn Fn(bool)>,
+    /// Fired when deferred preferred speaker routing (`setSinkId`) succeeds on the audible call
+    /// audio element after initial mount (`P1.3`).
+    pub on_audio_output_confirmed: Rc<dyn Fn(String)>,
     /// Fired on unrecoverable worker or WebRTC bridge errors.
     pub on_error: Rc<dyn Fn(String)>,
 }
@@ -292,6 +295,7 @@ impl Default for CallBridgeCallbacks {
             on_speaking_levels: Rc::new(|_| {}),
             on_media_session_action: Rc::new(|_| {}),
             on_pip_state_changed: Rc::new(|_| {}),
+            on_audio_output_confirmed: Rc::new(|_| {}),
             on_error: Rc::new(|_| {}),
         }
     }

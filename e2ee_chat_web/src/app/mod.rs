@@ -149,7 +149,13 @@ pub fn App() -> impl IntoView {
     // Back on the page, sync now, recover any paused/backgrounded call media & Wake Lock, and
     // reconcile visible unread entries for the open chat if unobscured (`P2 #4`, `P3 #20`).
     let visibility_listener = window_event_listener(ev::visibilitychange, move |_| {
-        if !document().hidden() && ui.phase.get_untracked() == Phase::Unlocked {
+        if document().hidden() {
+            if let Some(engine) = try_engine() {
+                engine.release_push_to_talk();
+            }
+            return;
+        }
+        if ui.phase.get_untracked() == Phase::Unlocked {
             let engine = engine();
             engine.wake();
             engine.handle_foreground_return();
@@ -180,8 +186,16 @@ pub fn App() -> impl IntoView {
     // Entering a chat pushes a browser history entry so Back gestures return to the chat list.
     history::install(ui);
 
+    // Isolate obscured `.app` content from keyboard/pointer interaction while an expanded active
+    // call overlay is covering the viewport (`P1.5`), keeping sibling `<CallMediaSink />`,
+    // `<ActiveCallOverlay />`, `<VaultDialog />`, `<Viewer />`, and `<IncomingCallPopover />` live.
+    let call_expanded = Memo::new(move |_| {
+        ui.phase.get() == Phase::Unlocked
+            && ui.call.with(|c| c.as_ref().is_some_and(|c| !c.minimized))
+    });
+
     view! {
-        <div class="app">
+        <div class="app" inert=move || call_expanded.get()>
             <TopBar />
             <MinimizedCallBar />
             <UpdateRequiredBanner />

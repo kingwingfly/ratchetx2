@@ -171,6 +171,7 @@ impl<V: VaultStore> Engine<V> {
             ui_changed: true, ..
         } = action
         {
+            self.release_push_to_talk();
             self.call.sync_active_ui(&self.ui);
         }
         action
@@ -313,9 +314,31 @@ impl<V: VaultStore> Engine<V> {
         else {
             return;
         };
-        // 1-second elapsed timer + WebRTC/E2EE stats refresh loop. Hold only `Weak<Engine<V>>`
-        // across `race_cancel(&cancel, sleep(...))` so ending a call wakes and drops the task
-        // immediately without retaining a strong `Engine` reference (`P3-3`).
+        // 1-second monotonic elapsed duration clock (`P2.5`), decoupled from WebRTC/worker
+        // `getStats()` polling so slow, failing, or stalled telemetry never freezes the timer.
+        let clock_weak = self.handle.clone();
+        let clock_cancel = cancel.clone();
+        spawn_local(async move {
+            loop {
+                if race_cancel(&clock_cancel, sleep(CALL_STATS_INTERVAL_MS))
+                    .await
+                    .is_none()
+                {
+                    return;
+                }
+                let Some(engine) = clock_weak.upgrade() else {
+                    return;
+                };
+                if !engine.is_live(vgen) || !engine.call.is_active_seq(seq) {
+                    return;
+                }
+                engine.call.refresh_elapsed_secs(seq, &engine.ui);
+            }
+        });
+
+        // Bounded-timeout, single-flight WebRTC/E2EE stats refresh loop (`P2.5`). Holds only
+        // `Weak<Engine<V>>` across awaits so ending a call drops the task immediately (`P3-3`).
+        const CALL_STATS_TIMEOUT_MS: i32 = 4_000;
         let stats_weak = self.handle.clone();
         let stats_cancel = cancel.clone();
         spawn_local(async move {
@@ -334,13 +357,47 @@ impl<V: VaultStore> Engine<V> {
                         .filter(|a| a.seq == seq)
                         .and_then(|a| a.bridge.clone())
                 };
-                if let Some(bridge) = bridge
-                    && let Some(Ok(stats)) = race_cancel(&stats_cancel, bridge.get_stats()).await
-                    && let Some(engine) = stats_weak.upgrade()
-                    && engine.is_live(vgen)
-                    && engine.call.is_active_seq(seq)
-                {
-                    engine.call.apply_stats(seq, stats, &engine.ui);
+                if let Some(bridge) = bridge {
+                    // Single-flight bounded-timeout stats poll: if `get_stats()` exceeds 4s, mark
+                    // telemetry stale immediately AND keep awaiting the same single request until
+                    // it settles or the call cancels so stalled JS promises never accumulate (`P2` #6).
+                    let stats_fut = Box::pin(bridge.get_stats());
+                    let timeout_fut = Box::pin(sleep(CALL_STATS_TIMEOUT_MS));
+                    let first_race = race_cancel(
+                        &stats_cancel,
+                        futures_util::future::select(stats_fut, timeout_fut),
+                    )
+                    .await;
+                    let Some(first_outcome) = first_race else {
+                        return;
+                    };
+                    let settled = match first_outcome {
+                        futures_util::future::Either::Left((res, _)) => Some(res.ok()),
+                        futures_util::future::Either::Right(((), pending_stats_fut)) => {
+                            if let Some(engine) = stats_weak.upgrade()
+                                && engine.is_live(vgen)
+                                && engine.call.is_active_seq(seq)
+                            {
+                                engine.call.mark_stats_stale(seq, &engine.ui);
+                            }
+                            let Some(late_res) =
+                                race_cancel(&stats_cancel, pending_stats_fut).await
+                            else {
+                                return;
+                            };
+                            Some(late_res.ok())
+                        }
+                    };
+                    if let Some(maybe_stats) = settled
+                        && let Some(engine) = stats_weak.upgrade()
+                        && engine.is_live(vgen)
+                        && engine.call.is_active_seq(seq)
+                    {
+                        match maybe_stats {
+                            Some(stats) => engine.call.apply_stats(seq, stats, &engine.ui),
+                            None => engine.call.mark_stats_stale(seq, &engine.ui),
+                        }
+                    }
                 }
                 if race_cancel(&stats_cancel, sleep(CALL_STATS_INTERVAL_MS))
                     .await

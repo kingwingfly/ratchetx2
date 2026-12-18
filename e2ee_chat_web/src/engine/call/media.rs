@@ -4,6 +4,7 @@ use super::*;
 
 impl<V: VaultStore> Engine<V> {
     /// Toggle local microphone mute during an active call, returning the new `audio_muted` state.
+    /// Explicit mute changes always cancel any active push-to-talk hold (`P1.1`).
     #[allow(dead_code)] // Consumed by Phase 2b call UI.
     pub fn toggle_call_mute(&self) -> Result<bool, String> {
         let (bridge, new_muted, peer, call_id, video_enabled, screen_sharing) = {
@@ -29,13 +30,104 @@ impl<V: VaultStore> Engine<V> {
         bridge.set_audio_muted(new_muted)?;
         {
             let mut state = self.call.inner.borrow_mut();
-            if let Some(active) = state.active.as_mut() {
+            if let Some(active) = state.active.as_mut()
+                && active.call_id == call_id
+            {
                 active.audio_muted = new_muted;
+                active.coord.ptt_active = false;
+                active.coord.ptt_restore_muted = false;
             }
         }
         self.call.sync_active_ui(&self.ui);
         self.spawn_media_state_signal(peer, call_id, new_muted, video_enabled, screen_sharing);
         Ok(new_muted)
+    }
+
+    /// Begin a push-to-talk transmission while muted during a `Connected` call with ready media
+    /// (`P1.1`). Preserves persistent muted intent in `coord.ptt_restore_muted` so glare,
+    /// minimization, tab hiding, reconnection, or bridge unavailability never leave the microphone
+    /// unmuted. Returns `Ok(true)` if PTT activated, `Ok(false)` if ineligible or already active.
+    pub fn start_push_to_talk(&self) -> Result<bool, String> {
+        let (bridge, peer, call_id, video_enabled, screen_sharing) = {
+            let mut state = self.call.inner.borrow_mut();
+            let Some(active) = state.active.as_mut() else {
+                return Ok(false);
+            };
+            if active.phase != CallPhase::Connected
+                || !active.media_ready
+                || !active.audio_muted
+                || active.coord.ptt_active
+            {
+                return Ok(false);
+            }
+            let Some(bridge) = active.bridge.clone() else {
+                return Ok(false);
+            };
+            active.coord.ptt_active = true;
+            active.coord.ptt_restore_muted = true;
+            (
+                bridge,
+                active.peer,
+                active.call_id,
+                active.video_enabled,
+                active.screen_sharing,
+            )
+        };
+        if let Err(err) = bridge.set_audio_muted(false) {
+            let mut state = self.call.inner.borrow_mut();
+            if let Some(active) = state.active.as_mut()
+                && active.call_id == call_id
+            {
+                active.coord.ptt_active = false;
+                active.coord.ptt_restore_muted = false;
+            }
+            return Err(err);
+        }
+        {
+            let mut state = self.call.inner.borrow_mut();
+            if let Some(active) = state.active.as_mut()
+                && active.call_id == call_id
+            {
+                active.audio_muted = false;
+            }
+        }
+        self.call.sync_active_ui(&self.ui);
+        self.spawn_media_state_signal(peer, call_id, false, video_enabled, screen_sharing);
+        Ok(true)
+    }
+
+    /// Idempotently release an active push-to-talk hold and restore the muted microphone state
+    /// (`P1.1`), retaining `audio_muted = true` even if the bridge is temporarily unavailable.
+    pub fn release_push_to_talk(&self) {
+        let restore = {
+            let mut state = self.call.inner.borrow_mut();
+            let Some(active) = state.active.as_mut() else {
+                return;
+            };
+            if !active.coord.ptt_active && !active.coord.ptt_restore_muted {
+                return;
+            }
+            active.coord.ptt_active = false;
+            active.coord.ptt_restore_muted = false;
+            let was_unmuted = !active.audio_muted;
+            active.audio_muted = true;
+            (
+                active.bridge.clone(),
+                was_unmuted,
+                active.peer,
+                active.call_id,
+                active.video_enabled,
+                active.screen_sharing,
+            )
+        };
+        let (bridge, was_unmuted, peer, call_id, video_enabled, screen_sharing) = restore;
+        if let Some(bridge) = bridge {
+            let _ = bridge.set_audio_muted(true);
+        }
+        self.call.sync_active_ui(&self.ui);
+        if was_unmuted {
+            self.spawn_media_state_signal(peer, call_id, true, video_enabled, screen_sharing);
+        }
     }
 
     /// Toggle local camera video during an active call, renegotiating SDP via `CallRenegotiate`
@@ -812,6 +904,9 @@ impl<V: VaultStore> Engine<V> {
     /// Minimize or expand the active call view (allowing chat navigation during a call).
     #[allow(dead_code)] // Consumed by Phase 2b call UI.
     pub fn set_call_minimized(&self, minimized: bool) {
+        if minimized {
+            self.release_push_to_talk();
+        }
         let (changed, bridge) = {
             let mut state = self.call.inner.borrow_mut();
             let Some(active) = state.active.as_mut() else {
@@ -998,6 +1093,18 @@ impl<V: VaultStore> Engine<V> {
                 local_screen_el,
                 remote_audio_el,
             )?;
+            let confirmed_out = bridge.selected_audio_output_device_id();
+            let mut changed_out = false;
+            if let Some(active) = self.call.inner.borrow_mut().active.as_mut()
+                && active.can_set_audio_output
+                && active.selected_audio_out != confirmed_out
+            {
+                active.selected_audio_out = confirmed_out;
+                changed_out = true;
+            }
+            if changed_out {
+                self.call.sync_active_ui(&self.ui);
+            }
         }
         Ok(())
     }

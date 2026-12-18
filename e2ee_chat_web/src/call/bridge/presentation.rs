@@ -185,8 +185,12 @@ impl CallBridge {
         {
             #[cfg(test)]
             if let Some(ref mock) = self.test_mock {
-                let _ = device_id;
-                return mock.set_audio_output_device_result.borrow().clone();
+                let res = mock.set_audio_output_device_result.borrow().clone();
+                if res.is_ok() {
+                    *mock.confirmed_audio_output_device_id.borrow_mut() =
+                        (!device_id.is_empty()).then(|| device_id.to_string());
+                }
+                return res;
             }
             let _ = device_id;
             Err("WebRTC call bridge is only available on wasm32.".to_string())

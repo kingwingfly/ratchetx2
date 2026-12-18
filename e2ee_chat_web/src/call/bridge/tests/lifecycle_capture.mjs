@@ -1216,6 +1216,108 @@ installEnv(doc);
   ctrl.dispose();
 }
 
+// ===========================================================================
+// Round 6b P1.3 + Diff Review #3: setAudioOutputDevice stays pending when
+// #call-remote-audio is not mounted yet, gates playback behind pending sink
+// routing, and fires onAudioOutputConfirmed once setSinkId succeeds.
+// ===========================================================================
+{
+  const pendingDoc = new FakeDocument();
+  installEnv(pendingDoc);
+
+  const confirmedEvents = [];
+  const ctrl = new JsCallController('/worker.js', '[]', false, {
+    onAudioOutputConfirmed: (id) => confirmedEvents.push(id),
+  });
+  await ctrl.setAudioOutputDevice('spk-usb-pending');
+  assert.equal(
+    ctrl.selectedAudioOutputDeviceId,
+    null,
+    'P1.3: speaker must remain unconfirmed when no audible element was present',
+  );
+  assert.equal(ctrl.getSelectedAudioOutputDeviceId(), '');
+  assert.deepEqual(confirmedEvents, []);
+
+  // Attach remote audio track and a gated setSinkId to prove playback waits for sink routing!
+  const sinkGate = deferred();
+  const audEl = new FakeMediaElement('call-remote-audio');
+  const events = [];
+  const origSetSink = audEl.setSinkId.bind(audEl);
+  audEl.setSinkId = async (id) => {
+    events.push(`setSinkId:start:${id}`);
+    await sinkGate.promise;
+    await origSetSink(id);
+    events.push(`setSinkId:done:${id}`);
+  };
+  audEl.play = () => {
+    events.push(`play:${audEl._sinkId}`);
+    return Promise.resolve();
+  };
+  pendingDoc.register(audEl);
+  ctrl.remoteAudioStream = new FakeMediaStream([new FakeTrack('audio', 'rem-aud-p13')]);
+  ctrl.attachMediaStreams(null, null, null, null, 'call-remote-audio');
+  await flushMicrotasks(5);
+  assert.deepEqual(
+    events,
+    ['setSinkId:start:spk-usb-pending'],
+    'Diff Review #3: play() must wait until pending initial setSinkId() finishes',
+  );
+
+  sinkGate.resolve();
+  await ctrl.sinkOpQueue;
+  await flushMicrotasks(10);
+  assert.equal(audEl._sinkId, 'spk-usb-pending', 'P1.3: pending speaker applied on mount');
+  assert.equal(
+    ctrl.selectedAudioOutputDeviceId,
+    'spk-usb-pending',
+    'P1.3: speaker confirmed once setSinkId succeeded on audible element',
+  );
+  assert.equal(ctrl.getSelectedAudioOutputDeviceId(), 'spk-usb-pending');
+  assert.deepEqual(confirmedEvents, ['spk-usb-pending']);
+  assert.deepEqual(events, [
+    'setSinkId:start:spk-usb-pending',
+    'setSinkId:done:spk-usb-pending',
+    'play:spk-usb-pending',
+  ]);
+  ctrl.dispose();
+}
+
+// ===========================================================================
+// Round 6b Diff Review #1 (P1 privacy): Unexpected microphone disconnect forces
+// bridge `audioMuted = true` so a replacement microphone via switchAudioDevice
+// starts muted and NEVER transmits while the UI reports muted.
+// ===========================================================================
+{
+  const ctrl = new JsCallController('/worker.js', '[]', false, {});
+  const mic1 = new FakeTrack('audio', 'mic-disconnect-1');
+  nextUserMedia = async () => new FakeMediaStream([mic1]);
+  await ctrl.startLocalMedia(true, false, null, null, null);
+  assert.equal(ctrl.audioMuted, false);
+  assert.equal(mic1.enabled, true);
+
+  // Unexpected OS disconnect while unmuted (fires track.onended):
+  mic1.fireEnded();
+  await ctrl.audioSenderOpQueue;
+  await flushMicrotasks(10);
+  assert.equal(
+    ctrl.audioMuted,
+    true,
+    'P1 privacy: unexpected mic disconnect must align bridge audioMuted = true',
+  );
+
+  // User selects a replacement microphone while still muted -> replacement MUST stay muted!
+  const mic2 = new FakeTrack('audio', 'mic-replacement-2');
+  nextUserMedia = async () => new FakeMediaStream([mic2]);
+  await ctrl.switchAudioDevice('mic-replacement-2');
+  assert.equal(ctrl.localAudioTrack, mic2);
+  assert.equal(
+    mic2.enabled,
+    false,
+    'P1 privacy: replacement microphone after disconnect must inherit muted state',
+  );
+  ctrl.dispose();
+}
+
 await flushMicrotasks(20);
 
 console.log('ALL_LIFECYCLE_CAPTURE_TESTS_PASSED');

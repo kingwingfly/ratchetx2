@@ -129,6 +129,8 @@ impl<V: VaultStore> Engine<V> {
         let Some((seq, role, phase, offer_sent, cancel, bridge)) = active_info else {
             return;
         };
+        // Immediately snap call duration up to date upon foreground return (`P2.5`).
+        self.call.refresh_elapsed_secs(seq, &self.ui);
         let needs_ice_restart = bridge.on_foreground_return();
         if !offer_sent || (!needs_ice_restart && phase != CallPhase::Reconnecting) {
             return;
@@ -151,6 +153,7 @@ impl<V: VaultStore> Engine<V> {
                 }
             };
             if changed {
+                self.release_push_to_talk();
                 self.call.sync_active_ui(&self.ui);
             }
         }

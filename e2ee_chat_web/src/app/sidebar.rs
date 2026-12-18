@@ -283,14 +283,14 @@ fn ChatItem(peer: AccountId) -> impl IntoView {
             (at > 0).then(|| clock(at))
         })
     });
-    let ringing = move || {
+    let ringing = Memo::new(move |_| {
         ui.incoming_call
             .with(|inc| inc.as_ref().is_some_and(|c| c.peer == peer))
-    };
-    let in_call = move || {
+    });
+    let in_call = Memo::new(move |_| {
         ui.call
             .with(|call| call.as_ref().is_some_and(|c| c.peer == peer))
-    };
+    });
     view! {
         <button
             class="chat-item"
@@ -298,8 +298,8 @@ fn ChatItem(peer: AccountId) -> impl IntoView {
             class:request=move || meta.with(|m| m.as_ref().is_some_and(|m| m.request_accent))
             class:warn=move || meta.with(|m| m.as_ref().is_some_and(|m| m.warn))
             class:downgrade=move || meta.with(|m| m.as_ref().is_some_and(|m| m.downgrade))
-            class:ringing=ringing
-            class:in-call=in_call
+            class:ringing=move || ringing.get()
+            class:in-call=move || in_call.get()
             class:active=move || ui.open.get() == Some(peer)
             aria-current=move || (ui.open.get() == Some(peer)).then_some("true")
             on:click=move |_| history::navigate(Some(peer))
@@ -312,7 +312,7 @@ fn ChatItem(peer: AccountId) -> impl IntoView {
                     title=move || meta.with(|m| m.as_ref().map(|m| subtitle_tooltip(&m.subtitle)))
                 >
                     {move || {
-                        if ringing() {
+                        if ringing.get() {
                             return Some(
                                 view! {
                                     <span class="chat-kind-badge call-ringing-badge">
@@ -354,7 +354,7 @@ fn ChatItem(peer: AccountId) -> impl IntoView {
                 </span>
             </span>
             {move || {
-                if ringing() {
+                if ringing.get() {
                     view! {
                         <span
                             class="chat-call-indicator ringing"
@@ -365,7 +365,7 @@ fn ChatItem(peer: AccountId) -> impl IntoView {
                         </span>
                     }
                     .into_any()
-                } else if in_call() {
+                } else if in_call.get() {
                     view! {
                         <span
                             class="chat-call-indicator active"

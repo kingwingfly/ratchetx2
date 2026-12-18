@@ -235,6 +235,12 @@ pub(crate) struct CallCoordinatorState {
     pub(crate) local_offer_ufrag: Option<String>,
     /// Monotonic request ID gating `refresh_call_devices` results (`P3-4`).
     pub(crate) device_enum_req_id: u64,
+    /// Authoritative push-to-talk state owned by the call engine (`P1.1`).
+    pub(crate) ptt_active: bool,
+    /// Preserved muted intent to restore on PTT release, glare replacement, minimize, or reconnect.
+    pub(crate) ptt_restore_muted: bool,
+    /// Whether the most recent WebRTC/E2EE stats request failed or timed out (`P2.5`).
+    pub(crate) stats_stale: bool,
 }
 
 impl CallCoordinatorState {
@@ -665,6 +671,7 @@ impl ActiveCallState {
             rekey_in_flight: self.rekey_in_flight,
             media_ready: self.media_ready,
             audio_muted: self.audio_muted,
+            ptt_active: self.coord.ptt_active,
             video_enabled: self.video_enabled,
             screen_sharing: self.screen_sharing,
             screen_share_starting: self.coord.screen_share_starting,
@@ -682,6 +689,7 @@ impl ActiveCallState {
             e2ee_encrypted_frames: self.e2ee_encrypted_frames,
             e2ee_decrypted_frames: self.e2ee_decrypted_frames,
             e2ee_dropped_frames: self.e2ee_dropped_frames,
+            stats_stale: self.coord.stats_stale,
             minimized: self.minimized,
             screen_share_supported: self.screen_share_supported,
             pip_supported: self.pip_supported,
@@ -737,6 +745,12 @@ impl ActiveCallState {
         self.offer_sent = state.is_acknowledged();
     }
 
+    /// Effective persistent microphone mute preference (`true` if muted OR temporarily unmuted
+    /// solely for an active push-to-talk hold so glare/reconnection never leaks an unmuted mic).
+    pub(crate) fn effective_desired_audio_muted(&self) -> bool {
+        self.audio_muted || self.coord.ptt_restore_muted
+    }
+
     /// Unified generation-aware cleanup for ICE restart flags, watchdog, and the matching
     /// negotiation ownership token (`P2 #7`).
     pub(crate) fn clear_ice_restart_state(&mut self) {
@@ -778,11 +792,15 @@ impl ActiveCallState {
         Ok(())
     }
 
-    pub(crate) fn current_elapsed_secs(&self) -> u64 {
+    pub(crate) fn elapsed_secs_at(&self, now_monotonic_ms: u64) -> u64 {
         match self.connected_monotonic_ms {
-            Some(since) => monotonic_now_ms().saturating_sub(since) / 1_000,
+            Some(since) => now_monotonic_ms.saturating_sub(since) / 1_000,
             None => self.elapsed_secs,
         }
+    }
+
+    pub(crate) fn current_elapsed_secs(&self) -> u64 {
+        self.elapsed_secs_at(monotonic_now_ms())
     }
 }
 
@@ -1601,6 +1619,72 @@ impl CallManager {
         let _ = ui.incoming_call.try_set(snap);
     }
 
+    /// Advance `elapsed_secs` from `now_monotonic_ms` independently of telemetry RPCs so stalled
+    /// or failing `getStats()` calls never freeze the displayed call duration (`P2.5`).
+    pub(crate) fn refresh_elapsed_secs_at(&self, seq: u64, now_monotonic_ms: u64, ui: &Ui) {
+        let snap = {
+            let mut state = self.inner.borrow_mut();
+            let Some(active) = state.active.as_mut() else {
+                return;
+            };
+            if active.seq != seq {
+                return;
+            }
+            let next_elapsed = active.elapsed_secs_at(now_monotonic_ms);
+            if next_elapsed == active.elapsed_secs {
+                return;
+            }
+            active.elapsed_secs = next_elapsed;
+            Some(active.to_ui())
+        };
+        let _ = ui.call.try_set(snap);
+    }
+
+    pub(crate) fn refresh_elapsed_secs(&self, seq: u64, ui: &Ui) {
+        self.refresh_elapsed_secs_at(seq, monotonic_now_ms(), ui);
+    }
+
+    /// Update confirmed audio output selection when deferred `setSinkId()` succeeds (`P1.3`).
+    pub(crate) fn apply_audio_output_confirmed(
+        &self,
+        seq: u64,
+        device_id: Option<String>,
+        ui: &Ui,
+    ) -> bool {
+        let snap = {
+            let mut state = self.inner.borrow_mut();
+            let Some(active) = state.active.as_mut() else {
+                return false;
+            };
+            if active.seq != seq || !active.can_set_audio_output {
+                return false;
+            }
+            if active.selected_audio_out == device_id {
+                return false;
+            }
+            active.selected_audio_out = device_id;
+            Some(active.to_ui())
+        };
+        let _ = ui.call.try_set(snap);
+        true
+    }
+
+    /// Mark live call telemetry as stale when a periodic stats poll fails or times out (`P2.5`).
+    pub(crate) fn mark_stats_stale(&self, seq: u64, ui: &Ui) {
+        let snap = {
+            let mut state = self.inner.borrow_mut();
+            let Some(active) = state.active.as_mut() else {
+                return;
+            };
+            if active.seq != seq || active.coord.stats_stale {
+                return;
+            }
+            active.coord.stats_stale = true;
+            Some(active.to_ui())
+        };
+        let _ = ui.call.try_set(snap);
+    }
+
     /// Update active call stats snapshot and elapsed seconds without holding borrows across UI writes.
     pub(crate) fn apply_stats(&self, seq: u64, stats: CallStats, ui: &Ui) {
         let snap = {
@@ -1612,6 +1696,7 @@ impl CallManager {
                 return;
             }
             active.elapsed_secs = active.current_elapsed_secs();
+            active.coord.stats_stale = false;
             let pair = stats.candidate_pair_type.unwrap_or_default();
             active.relay_used = pair.contains("relay");
             active.candidate_pair_type = pair;
@@ -1761,8 +1846,11 @@ impl CallManager {
             if active.seq != seq {
                 return None;
             }
-            let changed = !active.audio_muted;
+            let changed = !active.audio_muted || active.coord.ptt_active;
             active.audio_muted = true;
+            active.coord.ptt_active = false;
+            active.coord.ptt_restore_muted = false;
+            active.selected_audio_in = None;
             active.local_speaking = false;
             let info = (
                 active.peer,

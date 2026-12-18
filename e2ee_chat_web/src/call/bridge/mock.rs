@@ -48,6 +48,7 @@ pub(crate) struct TestCallBridgeMock {
     pub(crate) switch_audio_device_result: RefCell<Result<(), String>>,
     pub(crate) switch_video_device_result: RefCell<Result<(), String>>,
     pub(crate) set_audio_output_device_result: RefCell<Result<(), String>>,
+    pub(crate) confirmed_audio_output_device_id: RefCell<Option<String>>,
     pub(crate) flip_camera_result: RefCell<Result<CameraInfo, String>>,
     pub(crate) attached_media_streams: RefCell<
         Vec<(
@@ -103,6 +104,7 @@ impl Default for TestCallBridgeMock {
             switch_audio_device_result: RefCell::new(Ok(())),
             switch_video_device_result: RefCell::new(Ok(())),
             set_audio_output_device_result: RefCell::new(Ok(())),
+            confirmed_audio_output_device_id: RefCell::new(None),
             flip_camera_result: RefCell::new(Ok(CameraInfo::default())),
             attached_media_streams: RefCell::new(Vec::new()),
             control_frames_sent: RefCell::new(Vec::new()),

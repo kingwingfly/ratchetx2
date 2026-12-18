@@ -171,6 +171,7 @@ impl<V: VaultStore> Engine<V> {
                             }
                         };
                         if let Some(role) = restart_role {
+                            engine.release_push_to_talk();
                             engine.call.sync_active_ui(&engine.ui);
                             engine.schedule_disconnect_ice_restart(vgen, seq, role);
                         }
@@ -257,6 +258,7 @@ impl<V: VaultStore> Engine<V> {
                             }
                         };
                         if let Some(role) = restart_role {
+                            engine.release_push_to_talk();
                             engine.call.sync_active_ui(&engine.ui);
                             engine.schedule_disconnect_ice_restart(vgen, seq, role);
                         }
@@ -407,6 +409,17 @@ impl<V: VaultStore> Engine<V> {
                 if let Some((peer, call_id, video_enabled, screen_sharing)) =
                     engine.call.apply_local_audio_ended(seq, &engine.ui)
                 {
+                    if let Some(bridge) = engine
+                        .call
+                        .inner
+                        .borrow()
+                        .active
+                        .as_ref()
+                        .filter(|a| a.seq == seq)
+                        .and_then(|a| a.bridge.clone())
+                    {
+                        let _ = bridge.set_audio_muted(true);
+                    }
                     engine.sync_active_media_session_state(seq);
                     engine.spawn_media_state_signal(
                         peer,
@@ -509,6 +522,26 @@ impl<V: VaultStore> Engine<V> {
             })
         };
 
+        let on_audio_output_confirmed = {
+            let weak = self.handle.clone();
+            Rc::new(move |device_id: String| {
+                let Some(eng) = weak.upgrade() else {
+                    return;
+                };
+                if !eng.is_live(vgen) || !eng.call.is_active_seq(seq) {
+                    return;
+                }
+                let normalized = (!device_id.is_empty()).then_some(device_id);
+                if eng
+                    .call
+                    .apply_audio_output_confirmed(seq, normalized.clone(), &eng.ui)
+                    && let Some(confirmed) = normalized
+                {
+                    eng.spawn_persist_preferred_device(vgen, None, None, Some(confirmed));
+                }
+            })
+        };
+
         let on_error = {
             let weak = self.handle.clone();
             Rc::new(move |err: String| {
@@ -542,6 +575,7 @@ impl<V: VaultStore> Engine<V> {
             on_speaking_levels,
             on_media_session_action,
             on_pip_state_changed,
+            on_audio_output_confirmed,
             on_error,
         }
     }

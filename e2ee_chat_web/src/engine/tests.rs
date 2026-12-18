@@ -8817,6 +8817,202 @@ mod cert_rotation_recovery_tests {
     }
 
     #[test]
+    fn round6b_call_ptt_glare_speaker_and_telemetry_invariants() {
+        use leptos::prelude::GetUntracked;
+        let call_id = [0x6B; crate::content::CALL_ID_LENGTH];
+        let (
+            alice_engine,
+            _bob_engine,
+            _alice_vault,
+            _bob_vault,
+            _alice_id,
+            _bob_id,
+            _,
+            _,
+            alice_mock,
+            _,
+        ) = make_connected_call_pair(call_id);
+
+        // 1. P1.1: Engine-owned Push-to-Talk preserves underlying muted intent across glare,
+        //    minimize, and release even if the bridge is detached.
+        alice_engine.toggle_call_mute().unwrap();
+        assert!(alice_engine.ui.call.get_untracked().unwrap().audio_muted);
+        assert!(!alice_engine.ui.call.get_untracked().unwrap().ptt_active);
+
+        alice_engine.start_push_to_talk().unwrap();
+        let after_ptt = alice_engine.ui.call.get_untracked().unwrap();
+        assert!(after_ptt.ptt_active);
+        assert!(!after_ptt.audio_muted);
+        assert!(
+            alice_engine
+                .call
+                .inner
+                .borrow()
+                .active
+                .as_ref()
+                .unwrap()
+                .effective_desired_audio_muted()
+        );
+
+        // Minimizing releases PTT and restores muted state cleanly.
+        alice_engine.set_call_minimized(true);
+        let after_min = alice_engine.ui.call.get_untracked().unwrap();
+        assert!(!after_min.ptt_active);
+        assert!(after_min.audio_muted);
+
+        // Expand again, start PTT, detach bridge, and verify `release_push_to_talk` still
+        // restores muted intent cleanly.
+        alice_engine.set_call_minimized(false);
+        alice_engine.start_push_to_talk().unwrap();
+        let saved_bridge = alice_engine
+            .call
+            .inner
+            .borrow_mut()
+            .active
+            .as_mut()
+            .unwrap()
+            .bridge
+            .take();
+        alice_engine.release_push_to_talk();
+        let after_detached_release = alice_engine.ui.call.get_untracked().unwrap();
+        assert!(!after_detached_release.ptt_active);
+        assert!(after_detached_release.audio_muted);
+        alice_engine
+            .call
+            .inner
+            .borrow_mut()
+            .active
+            .as_mut()
+            .unwrap()
+            .bridge = saved_bridge;
+
+        // 2. P1.3: Speaker switch mirrors confirmed bridge output selection; when output updates
+        //    on subsequent stream attachment, UI stays in sync.
+        alice_engine
+            .call
+            .inner
+            .borrow_mut()
+            .active
+            .as_mut()
+            .unwrap()
+            .can_set_audio_output = true;
+        *alice_mock.confirmed_audio_output_device_id.borrow_mut() = None;
+        futures::executor::block_on(alice_engine.switch_call_audio_output("spk-usb".into()))
+            .unwrap();
+        assert_eq!(
+            alice_engine
+                .ui
+                .call
+                .get_untracked()
+                .unwrap()
+                .selected_audio_out,
+            Some("spk-usb".to_string())
+        );
+        *alice_mock.confirmed_audio_output_device_id.borrow_mut() = Some("spk-dac".into());
+        alice_engine
+            .attach_call_streams(None, None, None, None, Some("call-remote-audio"))
+            .unwrap();
+        assert_eq!(
+            alice_engine
+                .ui
+                .call
+                .get_untracked()
+                .unwrap()
+                .selected_audio_out,
+            Some("spk-dac".to_string())
+        );
+
+        // 3. P2.5 + Diff Review #14: Deterministic elapsed-time calculation advances independently
+        //    of getStats and process uptime, and stale stats toggles cleanly.
+        let seq = {
+            let mut mgr = alice_engine.call.inner.borrow_mut();
+            let active = mgr.active.as_mut().unwrap();
+            active.elapsed_secs = 0;
+            active.connected_monotonic_ms = Some(1_000);
+            active.seq
+        };
+        alice_engine
+            .call
+            .refresh_elapsed_secs_at(seq, 6_500, &alice_engine.ui);
+        assert_eq!(
+            alice_engine.ui.call.get_untracked().unwrap().elapsed_secs,
+            5,
+            "refresh_elapsed_secs_at must compute exact duration deterministically"
+        );
+        alice_engine.call.mark_stats_stale(seq, &alice_engine.ui);
+        assert!(alice_engine.ui.call.get_untracked().unwrap().stats_stale);
+        alice_engine.call.apply_stats(
+            seq,
+            crate::call::bridge::CallStats {
+                round_trip_time_ms: Some(42.0),
+                ..Default::default()
+            },
+            &alice_engine.ui,
+        );
+        let final_ui = alice_engine.ui.call.get_untracked().unwrap();
+        assert!(!final_ui.stats_stale);
+        assert_eq!(final_ui.rtt_ms, Some(42));
+
+        // 4. Diff Review #3: Deferred audio-output confirmation updates active call UI and rejects
+        //    stale call sequences.
+        assert!(!alice_engine.call.apply_audio_output_confirmed(
+            seq.wrapping_add(1),
+            Some("spk-stale".into()),
+            &alice_engine.ui,
+        ));
+        assert!(alice_engine.call.apply_audio_output_confirmed(
+            seq,
+            Some("spk-confirmed".into()),
+            &alice_engine.ui,
+        ));
+        assert_eq!(
+            alice_engine
+                .ui
+                .call
+                .get_untracked()
+                .unwrap()
+                .selected_audio_out,
+            Some("spk-confirmed".to_string())
+        );
+
+        // 5. Diff Review #1 (P1 privacy): Unexpected local mic disconnect during active PTT clears
+        //    PTT ownership, clears disconnected `selected_audio_in`, and forces muted state.
+        alice_engine
+            .call
+            .inner
+            .borrow_mut()
+            .active
+            .as_mut()
+            .unwrap()
+            .selected_audio_in = Some("mic-usb-1".into());
+        assert!(alice_engine.ui.call.get_untracked().unwrap().audio_muted);
+        alice_engine.start_push_to_talk().unwrap();
+        assert!(alice_engine.ui.call.get_untracked().unwrap().ptt_active);
+        let disconnect_info = alice_engine
+            .call
+            .apply_local_audio_ended(seq, &alice_engine.ui);
+        assert!(
+            disconnect_info.is_some(),
+            "disconnect during active PTT must trigger muted peer media-state update"
+        );
+        let after_disconnect = alice_engine.ui.call.get_untracked().unwrap();
+        assert!(after_disconnect.audio_muted);
+        assert!(!after_disconnect.ptt_active);
+        assert_eq!(after_disconnect.selected_audio_in, None);
+        assert!(
+            !alice_engine
+                .call
+                .inner
+                .borrow()
+                .active
+                .as_ref()
+                .unwrap()
+                .coord
+                .ptt_restore_muted
+        );
+    }
+
+    #[test]
     fn incoming_message_during_expanded_call_stays_unread_until_minimized_or_ended() {
         use bytes::Bytes;
         use leptos::prelude::GetUntracked;
@@ -10812,7 +11008,7 @@ mod theme_tests {
                 });
 
                 // Construct a real Bob crossed initial with the exact desired handshake_id ordering.
-                let (bob_wire, bob_session_id) = (0..64)
+                let (bob_wire, bob_session_id) = (0..1024)
                     .find_map(|attempt| {
                         let claimed = futures::executor::block_on(session::claim_peer_bundle_v3(
                             &ConnectClient::new(MockPost(alice_claim_resp.clone())),

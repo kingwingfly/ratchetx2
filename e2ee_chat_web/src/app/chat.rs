@@ -1082,8 +1082,10 @@ fn message_item(
                 >
                     {icon(glyph)}
                     <span class="call-log-summary">{summary}</span>
-                    <span class="call-log-sep" aria-hidden="true">"·"</span>
-                    <span class="call-log-time">{time}</span>
+                    <span class="call-log-meta">
+                        <span class="call-log-sep" aria-hidden="true">"·"</span>
+                        <span class="call-log-time">{time}</span>
+                    </span>
                     <button
                         type="button"
                         class="btn quiet small call-log-callback"

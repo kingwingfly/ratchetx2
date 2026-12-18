@@ -13,22 +13,26 @@ use crate::{
 
 use super::{
     call::{
-        AvailableVideoSources, CallCompositorState, CallShortcutAction, CallVideoSource,
-        ClientPoint, DEFAULT_PIP_W_STEP, IncomingCallLayer, MAIN_VIDEO_ELEMENT_ID,
-        PIP_DRAG_THRESHOLD_PX, PIP_GRID_STEPS, PIP_W_STEPS, PREVIEW_VIDEO_ELEMENT_IDS,
-        PREVIEW_WINDOW_COUNT, PipBounds, PipDragAction, PipDragState, PipResizeAction,
-        PipResizeCorner, PipResizeState, StageRect, StreamElementIds, active_incoming_call_layer,
-        browser_pip_label, call_disabled_reason, call_phase_label, can_auto_hide_call_chrome,
-        can_toggle_call_media, candidate_pair_label, compute_corner_resize, default_main_source,
-        default_preview_corner, device_display_label, flip_camera_label, in_call_chat_unread_count,
+        AvailableVideoSources, CALL_CHROME_AUTO_HIDE_MS, CallCompositorState, CallShortcutAction,
+        CallVideoSource, ClientPoint, DEFAULT_PIP_W_STEP, IncomingCallLayer, MAIN_VIDEO_ELEMENT_ID,
+        MiniPipGeometry, PIP_DRAG_THRESHOLD_PX, PIP_GRID_STEPS, PIP_W_STEPS,
+        PREVIEW_VIDEO_ELEMENT_IDS, PREVIEW_WINDOW_COUNT, PipBounds, PipDragAction, PipDragState,
+        PipResizeAction, PipResizeCorner, PipResizeState, RESIZE_STEP_TOLERANCE_PX,
+        ScreenShareUiState, StageRect, StreamElementIds, active_incoming_call_layer,
+        active_selected_device_id, browser_pip_label, call_disabled_reason, call_phase_label,
+        can_auto_hide_call_chrome, can_toggle_call_media, candidate_pair_label,
+        compute_corner_resize, connection_quality_label, default_main_source,
+        default_preview_corner, device_display_label, device_trigger_display_label,
+        effective_pip_width_bounds, flip_camera_label, in_call_chat_unread_count,
         is_call_mute_button_testid, is_camera_busy, is_camera_control_disabled,
         is_device_picker_disabled, is_flip_camera_disabled, is_fullscreen_supported,
         is_rekey_button_disabled, is_screen_share_disabled, local_share_pill_label,
         map_call_shortcut_key, next_device_option_index, next_escape_panel_state, parse_css_px,
-        quantize_pip_step, resolve_minimized_video_source, resolve_video_fit_contain,
-        resolved_device_display_label, resolved_device_selection, should_ignore_call_shortcut,
-        should_mirror_source, should_show_flip_camera, should_show_speaker_picker,
-        sync_call_compositor_state,
+        quantize_pip_step, reconcile_highlighted_device_id, resolve_minimized_video_source,
+        resolve_video_fit_contain, resolved_device_display_label, resolved_device_selection,
+        should_dispatch_device_switch, should_ignore_call_shortcut,
+        should_ignore_call_shortcut_event, should_mirror_source, should_show_flip_camera,
+        should_show_speaker_picker, sync_call_compositor_state,
     },
     chat::{security_badge_parts, upload_percent},
     common::{
@@ -3494,4 +3498,229 @@ fn round6a_confirm_policy_draft_recovery_composer_listbox_and_visibility_contrac
         super::chat::format_incoming_batch_announcement("Alice", &[&m1, &m2]),
         Some("2 new messages from Alice. Latest: Alice: are you there?".into())
     );
+}
+
+#[test]
+fn round6b_call_ui_invariants() {
+    // 1. Unified screen-share presentation state (`P1.4`).
+    assert_eq!(
+        ScreenShareUiState::from_flags(false, false, false),
+        ScreenShareUiState::Inactive
+    );
+    assert!(!ScreenShareUiState::Inactive.is_active_or_starting());
+    assert_eq!(ScreenShareUiState::Inactive.pill_label(), None);
+    assert_eq!(
+        ScreenShareUiState::Inactive.dock_aria_label(),
+        "Share screen"
+    );
+    assert_eq!(ScreenShareUiState::Inactive.dock_icon(), Icon::ScreenShare);
+
+    let starting = ScreenShareUiState::from_flags(false, true, false);
+    assert_eq!(starting, ScreenShareUiState::Starting);
+    assert!(starting.is_active_or_starting());
+    assert_eq!(starting.pill_label(), Some("Starting screen share…"));
+    assert_eq!(starting.dock_aria_label(), "Stop screen sharing");
+    assert_eq!(starting.dock_icon(), Icon::ScreenShareOff);
+
+    let sharing = ScreenShareUiState::from_flags(true, false, false);
+    assert_eq!(sharing, ScreenShareUiState::Sharing);
+    assert_eq!(sharing.pill_label(), Some("Sharing screen"));
+    assert_eq!(
+        ScreenShareUiState::from_flags(true, false, true).pill_label(),
+        Some("Sharing screen + audio")
+    );
+
+    // 2. Height-aware PiP width bounds in compact landscape (`600 x 256`, `P2.1`) and
+    //    sub-pixel edge tolerance (`RESIZE_STEP_TOLERANCE_PX`, `P2.4`).
+    const { assert!(RESIZE_STEP_TOLERANCE_PX > 0.0 && RESIZE_STEP_TOLERANCE_PX < 2.0) };
+    let landscape_stage = StageRect {
+        left: 12.0,
+        top: 8.0,
+        right: 588.0,
+        bottom: 246.0,
+    };
+    let (eff_min, eff_max) = effective_pip_width_bounds(landscape_stage, 16.0 / 9.0, 88.0, 460.0);
+    assert!(eff_min >= 88.0);
+    assert!(
+        eff_max <= (238.0 * 16.0 / 9.0) + 1e-6,
+        "landscape height must cap max preview width: got {eff_max}"
+    );
+    let edge_stage = StageRect {
+        left: 0.0,
+        top: 0.0,
+        right: 260.0 - 0.02,
+        bottom: 200.0,
+    };
+    let (w_step, _, _) = compute_corner_resize(
+        PipResizeCorner::Se,
+        260.0,
+        260.0 * 9.0 / 16.0,
+        ClientPoint { x: 0.0, y: 0.0 },
+        16.0 / 9.0,
+        edge_stage,
+        120.0,
+        260.0,
+    );
+    assert_eq!(
+        w_step, PIP_W_STEPS,
+        "sub-pixel rounding noise must not drop max width step"
+    );
+
+    // 3. Primary-button-bit `(buttons & 1) == 0` cancels drag & resize even if right button (`2`) is held (`P2.2`).
+    let mut drag = PipDragState::Idle;
+    drag.on_pointerdown(
+        1,
+        true,
+        0,
+        100.0,
+        100.0,
+        50.0,
+        50.0,
+        PipBounds {
+            min_x: 0.0,
+            max_x: 500.0,
+            min_y: 0.0,
+            max_y: 500.0,
+        },
+    );
+    assert!(matches!(
+        drag.on_pointermove(1, 1, 130.0, 100.0),
+        PipDragAction::StartDrag { .. }
+    ));
+    assert_eq!(
+        drag.on_pointermove(1, 2, 150.0, 100.0),
+        PipDragAction::EndDrag
+    );
+
+    let mut resize = PipResizeState::Idle;
+    assert!(resize.on_pointerdown(
+        PipResizeCorner::Se,
+        2,
+        true,
+        0,
+        200.0,
+        112.5,
+        0.0,
+        0.0,
+        200.0,
+        112.5,
+        StageRect {
+            left: 0.0,
+            top: 0.0,
+            right: 800.0,
+            bottom: 600.0,
+        },
+        120.0,
+        460.0,
+    ));
+    assert_eq!(
+        resize.on_pointermove(2, 2, 240.0, 135.0),
+        PipResizeAction::EndResize
+    );
+
+    // 4. Event-level shortcut guard (`default_prevented`, IME `is_composing`, non-repeating Escape, `P1.5`, `P2.10`).
+    assert!(should_ignore_call_shortcut_event(
+        "m", false, true, false, false, false, false, None, false, false, false
+    ));
+    assert!(should_ignore_call_shortcut_event(
+        "m", false, false, true, false, false, false, None, false, false, false
+    ));
+    assert!(should_ignore_call_shortcut_event(
+        "m", true, false, false, false, false, false, None, false, false, false
+    ));
+    assert!(!should_ignore_call_shortcut_event(
+        "m", false, false, false, false, false, false, None, false, false, false
+    ));
+    assert_eq!(map_call_shortcut_key("Escape", true), None);
+    assert_eq!(
+        map_call_shortcut_key("Escape", false),
+        Some(CallShortcutAction::CloseDrawer)
+    );
+
+    // 5. Atomic MiniPipGeometry & keyboard nudge/resize on compositor slots (`P2.11`, `P3`).
+    let mini = MiniPipGeometry::default();
+    assert_eq!(mini.x, PIP_GRID_STEPS);
+    assert_eq!(mini.y, PIP_GRID_STEPS);
+    assert_eq!(mini.w_step, DEFAULT_PIP_W_STEP);
+    let nudged = mini.nudge(-4, -6).step_width(3);
+    assert_eq!(nudged.x, PIP_GRID_STEPS - 4);
+    assert_eq!(nudged.y, PIP_GRID_STEPS - 6);
+    assert_eq!(nudged.w_step, DEFAULT_PIP_W_STEP + 3);
+    assert_eq!(nudged.nudge(-200, 200).x, 0);
+    assert_eq!(nudged.nudge(-200, 200).y, PIP_GRID_STEPS);
+    assert_eq!(nudged.step_width(100).w_step, PIP_W_STEPS);
+
+    let avail = AvailableVideoSources::from_call_flags(true, true, false, false, true, false);
+    let def = CallCompositorState::default_for(avail);
+    let mut comp = def.clone();
+    assert!(!comp.is_customized_against(&def));
+    comp.nudge_preview(0, -4, 0);
+    assert!(comp.is_customized_against(&def));
+    comp.step_preview_width(0, 4);
+    assert_eq!(comp.previews[0].w_step, DEFAULT_PIP_W_STEP + 4);
+
+    // 6. Device combobox highlight reconciliation & confirmed-selection dispatch (`P1.3`, `P2.8`).
+    let dev_a = MediaDeviceInfo {
+        device_id: "spk-a".into(),
+        kind: MediaDeviceKind::AudioOutput,
+        label: "Built-in".into(),
+    };
+    let dev_b = MediaDeviceInfo {
+        device_id: "spk-b".into(),
+        kind: MediaDeviceKind::AudioOutput,
+        label: "USB DAC".into(),
+    };
+    assert_eq!(
+        reconcile_highlighted_device_id(&[dev_a.clone(), dev_b.clone()], Some("spk-b"), "spk-a"),
+        Some("spk-b".into())
+    );
+    // Unplug spk-b -> falls back to selected (spk-a).
+    assert_eq!(
+        reconcile_highlighted_device_id(std::slice::from_ref(&dev_a), Some("spk-b"), "spk-a"),
+        Some("spk-a".into())
+    );
+    // Unconfirmed backend selection (`None`) MUST still dispatch when user picks first option
+    // AND speaker picker (`require_confirmed = true`) must display "System default" without
+    // falsely marking the first device as selected (`P1.3`, Diff Review #7)!
+    assert!(should_dispatch_device_switch(None, "spk-a"));
+    assert!(!should_dispatch_device_switch(Some("spk-a"), "spk-a"));
+    assert!(should_dispatch_device_switch(Some("spk-b"), "spk-a"));
+    assert_eq!(
+        active_selected_device_id(&[dev_a.clone(), dev_b.clone()], None, true),
+        None
+    );
+    assert_eq!(
+        device_trigger_display_label(&[dev_a.clone(), dev_b.clone()], None, true),
+        "System default"
+    );
+    assert_eq!(
+        active_selected_device_id(&[dev_a.clone(), dev_b.clone()], Some("spk-b"), true),
+        Some("spk-b".into())
+    );
+    assert_eq!(
+        device_trigger_display_label(&[dev_a.clone(), dev_b.clone()], Some("spk-b"), true),
+        "USB DAC"
+    );
+    assert_eq!(
+        active_selected_device_id(&[dev_a, dev_b], None, false),
+        Some("spk-a".into())
+    );
+
+    // 7. Connection quality telemetry tiers & stale-stats indicator (`P2.5`, `P3`).
+    assert_eq!(
+        connection_quality_label(Some(42), false),
+        ("Excellent", "good")
+    );
+    assert_eq!(connection_quality_label(Some(140), false), ("Good", "good"));
+    assert_eq!(connection_quality_label(Some(280), false), ("Fair", "fair"));
+    assert_eq!(connection_quality_label(Some(500), false), ("Poor", "poor"));
+    assert_eq!(
+        connection_quality_label(None, false),
+        ("Measuring…", "neutral")
+    );
+    assert_eq!(
+        connection_quality_label(Some(35), true),
+        ("Telemetry delayed", "stale")
+    );
+    assert_eq!(CALL_CHROME_AUTO_HIDE_MS, 4_000);
 }

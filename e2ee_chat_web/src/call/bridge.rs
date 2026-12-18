@@ -849,6 +849,7 @@ export class JsCallController {
     this.selectedAudioOutputDeviceId = null;
     this.desiredAudioOutputDeviceId = null;
     this.confirmedAudioOutputDeviceId = null;
+    this.pendingAudioOutputDeviceId = null;
     this.sinkOpGen = 0;
     this.appliedSinkByElement = new WeakMap();
     this.currentCameraInfo = { facingMode: 'user', deviceId: null, mirrored: true };
@@ -2541,40 +2542,57 @@ export class JsCallController {
     return next;
   }
 
-  _maybeApplyPreferredAudioSink(el) {
+  _maybeApplyPreferredAudioSink(el, isAudible = false) {
     if (!el || !canSetAudioOutput() || typeof el.setSinkId !== 'function') {
-      return;
+      return Promise.resolve();
     }
-    // P2 #6: Serialize opportunistic sink refreshes with explicit `setAudioOutputDevice()` calls
-    // and read the latest `confirmedAudioOutputDeviceId` inside the queue so a DOM refresh can
-    // never silently revert the audible element back to a previous speaker (`A -> B -> A`).
-    void this._enqueueSinkOp(async () => {
+    // P2 #6 + P1.3: Serialize opportunistic sink refreshes with explicit `setAudioOutputDevice()`
+    // calls. Read `pendingAudioOutputDeviceId` (unconfirmed preference awaiting `#call-remote-audio`
+    // mount) or `confirmedAudioOutputDeviceId` inside the queue, confirm pending routing only
+    // after `setSinkId()` succeeds on the audible element, and notify Rust via callback.
+    return this._enqueueSinkOp(async () => {
       if (this.disposed || this.mediaStopped) {
         return;
       }
-      const desiredSink = this.confirmedAudioOutputDeviceId;
+      const hasPending =
+        this.pendingAudioOutputDeviceId !== null && this.pendingAudioOutputDeviceId !== undefined;
+      const desiredSink = hasPending
+        ? this.pendingAudioOutputDeviceId
+        : this.confirmedAudioOutputDeviceId;
       if (desiredSink === null || desiredSink === undefined) {
         return;
       }
       if (this.appliedSinkByElement.get(el) === desiredSink) {
+        if (isAudible && hasPending) {
+          this.confirmedAudioOutputDeviceId = desiredSink;
+          this.selectedAudioOutputDeviceId = desiredSink || null;
+          this.pendingAudioOutputDeviceId = null;
+          this._call('onAudioOutputConfirmed', this.selectedAudioOutputDeviceId || '');
+        }
         return;
       }
       const opGen = this.sinkOpGen;
       try {
         await this._raceDisposed(el.setSinkId(desiredSink), 'applyPreferredAudioSink');
-        if (
-          !this.disposed &&
-          !this.mediaStopped &&
-          opGen === this.sinkOpGen &&
-          this.confirmedAudioOutputDeviceId === desiredSink
-        ) {
-          this.appliedSinkByElement.set(el, desiredSink);
+        if (!this.disposed && !this.mediaStopped && opGen === this.sinkOpGen) {
+          const stillDesired = hasPending
+            ? this.pendingAudioOutputDeviceId === desiredSink
+            : this.confirmedAudioOutputDeviceId === desiredSink;
+          if (stillDesired) {
+            this.appliedSinkByElement.set(el, desiredSink);
+            if (isAudible && hasPending) {
+              this.confirmedAudioOutputDeviceId = desiredSink;
+              this.selectedAudioOutputDeviceId = desiredSink || null;
+              this.pendingAudioOutputDeviceId = null;
+              this._call('onAudioOutputConfirmed', this.selectedAudioOutputDeviceId || '');
+            }
+          }
         }
       } catch {
         if (this.appliedSinkByElement.get(el) === desiredSink) {
           this.appliedSinkByElement.delete(el);
         }
-        // Best-effort preferred speaker routing; ignore unplugged/unavailable device errors.
+        // Best-effort preferred speaker routing; leave pending unconfirmed if unavailable.
       }
     });
   }
@@ -2590,7 +2608,7 @@ export class JsCallController {
     el.playsInline = true;
     el.muted = muted;
     if (applySink) {
-      this._maybeApplyPreferredAudioSink(el);
+      this._maybeApplyPreferredAudioSink(el, !muted);
     }
     const srcChanged = el.srcObject !== stream;
     if (srcChanged) {
@@ -2709,37 +2727,54 @@ export class JsCallController {
     if (this.remoteAudioElementId) {
       const audioEl = document.getElementById(this.remoteAudioElementId);
       if (audioEl) {
-        this._maybeApplyPreferredAudioSink(audioEl);
+        const hasPendingSink =
+          this.pendingAudioOutputDeviceId !== null &&
+          this.pendingAudioOutputDeviceId !== undefined &&
+          canSetAudioOutput() &&
+          typeof audioEl.setSinkId === 'function';
+        const sinkReady = this._maybeApplyPreferredAudioSink(audioEl, true);
         const audioSrcChanged = audioEl.srcObject !== this.remoteAudioStream;
         if (audioSrcChanged) {
           audioEl.srcObject = this.remoteAudioStream;
         }
-        if (
+        const shouldPlay =
           this.remoteAudioStream &&
           typeof audioEl.play === 'function' &&
-          (forcePlay || audioSrcChanged || (!this.autoplayBlocked && audioEl.paused))
-        ) {
-          const playRes = audioEl.play();
-          if (playRes && typeof playRes.then === 'function') {
-            playRes.then(
-              () => {
-                if (!this.disposed && !this.mediaStopped && this.autoplayBlocked) {
-                  this.autoplayBlocked = false;
-                  this._call('onAutoplayBlocked', false);
-                }
-              },
-              (err) => {
-                if (
-                  !this.disposed &&
-                  !this.mediaStopped &&
-                  err?.name === 'NotAllowedError' &&
-                  (forcePlay || !this.autoplayBlocked)
-                ) {
-                  this.autoplayBlocked = true;
-                  this._call('onAutoplayBlocked', true);
-                }
-              },
-            );
+          (forcePlay || audioSrcChanged || (!this.autoplayBlocked && audioEl.paused));
+        if (shouldPlay) {
+          const startPlayback = () => {
+            if (this.disposed || this.mediaStopped || audioEl.srcObject !== this.remoteAudioStream) {
+              return;
+            }
+            const playRes = audioEl.play();
+            if (playRes && typeof playRes.then === 'function') {
+              playRes.then(
+                () => {
+                  if (!this.disposed && !this.mediaStopped && this.autoplayBlocked) {
+                    this.autoplayBlocked = false;
+                    this._call('onAutoplayBlocked', false);
+                  }
+                },
+                (err) => {
+                  if (
+                    !this.disposed &&
+                    !this.mediaStopped &&
+                    err?.name === 'NotAllowedError' &&
+                    (forcePlay || !this.autoplayBlocked)
+                  ) {
+                    this.autoplayBlocked = true;
+                    this._call('onAutoplayBlocked', true);
+                  }
+                },
+              );
+            }
+          };
+          if (hasPendingSink) {
+            // Gate audible playback behind pending initial `setSinkId()` routing so remote audio
+            // never leaks out of the wrong default speaker before confirmation finishes.
+            void sinkReady.finally(startPlayback);
+          } else {
+            startPlayback();
           }
         }
       }
@@ -2766,6 +2801,13 @@ export class JsCallController {
       void this._enqueueAudioSenderOp(async () => {
         if (this.disposed || this.mediaStopped || this.localAudioTrack !== track) {
           return;
+        }
+        // P1 privacy invariant: align bridge mute state with Rust's forced-mute on unexpected
+        // microphone disconnect so any subsequent `switchAudioDevice()` inherits `audioMuted = true`
+        // and never transmits while the UI reports muted.
+        this.audioMuted = true;
+        if (this.screenAudioMixer) {
+          this.screenAudioMixer.setMicMuted(true);
         }
         this.localStream.removeTrack(track);
         this.localAudioTrack = null;
@@ -5795,9 +5837,11 @@ export class JsCallController {
             throw new Error('Requested audio output device is not available.');
           }
         }
+        // P1.3: Do not mark a speaker selection confirmed until an audible element actually
+        // accepts `setSinkId()`; retain it as pending so `_maybeApplyPreferredAudioSink` applies
+        // and confirms it as soon as `#call-remote-audio` mounts.
         if (!this.disposed && !this.mediaStopped && opGen === this.sinkOpGen) {
-          this.confirmedAudioOutputDeviceId = target;
-          this.selectedAudioOutputDeviceId = target || null;
+          this.pendingAudioOutputDeviceId = target;
         }
         return;
       }
@@ -5814,6 +5858,7 @@ export class JsCallController {
       // elements are still updating.
       this.confirmedAudioOutputDeviceId = target;
       this.selectedAudioOutputDeviceId = target || null;
+      this.pendingAudioOutputDeviceId = null;
 
       for (const el of auxiliaryElements) {
         try {

@@ -275,6 +275,10 @@ impl CallBridge {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
+            #[cfg(test)]
+            if let Some(ref mock) = self.test_mock {
+                return mock.confirmed_audio_output_device_id.borrow().clone();
+            }
             None
         }
     }

@@ -545,6 +545,8 @@ pub struct ActiveCallUi {
     /// `true` once initial local microphone/camera acquisition (`start_local_media`) has completed.
     pub media_ready: bool,
     pub audio_muted: bool,
+    /// `true` while push-to-talk temporarily unmuted a muted microphone (`P1.1`).
+    pub ptt_active: bool,
     pub video_enabled: bool,
     pub screen_sharing: bool,
     /// `true` while `start_screen_share()` is actively capturing/setting up so the Stop control
@@ -566,6 +568,9 @@ pub struct ActiveCallUi {
     pub e2ee_encrypted_frames: u64,
     pub e2ee_decrypted_frames: u64,
     pub e2ee_dropped_frames: u64,
+    /// `true` when the latest periodic telemetry poll failed or timed out while elapsed duration
+    /// continues advancing independently (`P2.5`).
+    pub stats_stale: bool,
     pub minimized: bool,
     pub screen_share_supported: bool,
     /// Whether this browser supports Picture-in-Picture (`document.pictureInPictureEnabled` or

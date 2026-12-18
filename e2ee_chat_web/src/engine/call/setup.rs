@@ -1123,7 +1123,7 @@ impl<V: VaultStore> Engine<V> {
                         }
                         GlareResolution::RemoteWinsInitiator => OfferAction::GlareRemoteWins {
                             want_video: active.video_enabled,
-                            initial_audio_muted: active.audio_muted,
+                            initial_audio_muted: active.effective_desired_audio_muted(),
                             old_seq: active.seq,
                         },
                     }
