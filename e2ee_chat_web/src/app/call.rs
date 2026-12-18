@@ -48,8 +48,8 @@ pub(super) fn active_incoming_call_layer(
     }
 }
 
-/// Resolve the `<select>` value for a device list: returns `selected` when it matches one of
-/// `devices`, otherwise defaults to the first device's `device_id` so dropdowns never open blank.
+/// Resolve the active device ID for a device picker: returns `selected` when it matches one of
+/// `devices`, otherwise defaults to the first device's `device_id` so pickers never show blank.
 pub(super) fn resolved_device_selection(
     devices: &[MediaDeviceInfo],
     selected: Option<&str>,
@@ -64,6 +64,51 @@ pub(super) fn resolved_device_selection(
         .first()
         .map(|d| d.device_id.clone())
         .unwrap_or_default()
+}
+
+/// Resolve the visible display label for the currently selected device in `devices`.
+pub(super) fn resolved_device_display_label(
+    devices: &[MediaDeviceInfo],
+    selected: Option<&str>,
+) -> String {
+    let resolved_id = resolved_device_selection(devices, selected);
+    devices
+        .iter()
+        .enumerate()
+        .find(|(_, d)| d.device_id == resolved_id)
+        .or_else(|| devices.first().map(|d| (0, d)))
+        .map(|(i, d)| device_display_label(d.kind, &d.label, i))
+        .unwrap_or_default()
+}
+
+/// Step keyboard focus across `count` options in a custom device listbox, wrapping cleanly.
+pub(super) fn next_device_option_index(
+    current: usize,
+    count: usize,
+    delta: isize,
+) -> Option<usize> {
+    if count == 0 {
+        return None;
+    }
+    let cur = (current % count) as isize;
+    let next = (cur + delta).rem_euclid(count as isize);
+    Some(next as usize)
+}
+
+/// Layer `Escape` dismissal across the stats drawer, an expanded device dropdown, and the
+/// devices panel itself so `Escape` collapses an open device list before closing the panel.
+pub(super) fn next_escape_panel_state(
+    stats_open: bool,
+    devices_open: bool,
+    open_picker: Option<MediaDeviceKind>,
+) -> (bool, bool, Option<MediaDeviceKind>) {
+    if stats_open {
+        (false, devices_open, open_picker)
+    } else if devices_open && open_picker.is_some() {
+        (false, true, None)
+    } else {
+        (false, false, None)
+    }
 }
 
 /// Return a human-readable tooltip explaining why calling `contact` is currently unavailable,
@@ -227,7 +272,7 @@ pub(super) fn is_screen_share_disabled(
     !can_toggle_call_media(phase) || !media_ready || share_busy
 }
 
-/// Whether an audio/video device `<select>` picker must be disabled (locked until initial
+/// Whether an audio/video device picker must be disabled (locked until initial
 /// `start_local_media` resolves so device switches cannot race with initial track setup).
 pub(super) fn is_device_picker_disabled(media_ready: bool, busy: bool) -> bool {
     !media_ready || busy
@@ -3312,6 +3357,7 @@ fn ActiveCallOverlayBody(
     let stage_ref = NodeRef::<html::Div>::new();
     let stats_open = RwSignal::new(false);
     let devices_open = RwSignal::new(false);
+    let open_picker = RwSignal::new(None::<MediaDeviceKind>);
     let is_fullscreen = RwSignal::new(false);
     let rekey_busy = RwSignal::new(false);
     let video_busy = RwSignal::new(false);
@@ -3380,6 +3426,7 @@ fn ActiveCallOverlayBody(
         if prev_id.as_ref().is_some_and(|prev| *prev != cur_id) {
             stats_open.set(false);
             devices_open.set(false);
+            open_picker.set(None);
             video_fit_override.set(None);
             chrome_hidden.set(false);
             for drag in preview_drags {
@@ -3712,18 +3759,26 @@ fn ActiveCallOverlayBody(
         ) {
             return;
         }
+        // Keep single-letter call shortcuts from firing while navigating an expanded device list.
+        if open_picker.get_untracked().is_some() && key != "Escape" {
+            return;
+        }
         reset_chrome_timer(true);
         let Some(action) = map_call_shortcut_key(&key, event.repeat()) else {
             return;
         };
         match action {
             CallShortcutAction::CloseDrawer => {
-                if stats_open.get_untracked() {
+                let cur_stats = stats_open.get_untracked();
+                let cur_devices = devices_open.get_untracked();
+                let cur_picker = open_picker.get_untracked();
+                let (next_stats, next_devices, next_picker) =
+                    next_escape_panel_state(cur_stats, cur_devices, cur_picker);
+                if (next_stats, next_devices, next_picker) != (cur_stats, cur_devices, cur_picker) {
                     event.prevent_default();
-                    stats_open.set(false);
-                } else if devices_open.get_untracked() {
-                    event.prevent_default();
-                    devices_open.set(false);
+                    stats_open.set(next_stats);
+                    devices_open.set(next_devices);
+                    open_picker.set(next_picker);
                 }
             }
             CallShortcutAction::ToggleMute => {
@@ -3835,10 +3890,24 @@ fn ActiveCallOverlayBody(
         })
     });
 
-    // Memoized so 1-second timer/stats updates never remount open `<select>` device dropdowns.
+    // Memoized so 1-second timer/stats updates never remount open device pickers.
     let devices_memo = Memo::new(move |_| {
         ui.call
             .with(|c| c.as_ref().map(|c| c.devices.clone()).unwrap_or_default())
+    });
+    Effect::new(move |_| {
+        let all_devices = devices_memo.get();
+        let can_pick_speaker = can_set_audio_output.get();
+        if let Some(kind) = open_picker.get_untracked() {
+            let count = devices_of_kind(&all_devices, kind).len();
+            let valid = match kind {
+                MediaDeviceKind::AudioOutput => should_show_speaker_picker(can_pick_speaker, count),
+                MediaDeviceKind::AudioInput | MediaDeviceKind::VideoInput => count > 0,
+            };
+            if !valid {
+                open_picker.set(None);
+            }
+        }
     });
     let show_flip_camera = move || {
         let cam_count = devices_memo.with(|devs| {
@@ -3866,6 +3935,7 @@ fn ActiveCallOverlayBody(
         }
         if devices_open.get_untracked() {
             devices_open.set(false);
+            open_picker.set(None);
         }
     };
     let sel_mic = Memo::new(move |_| {
@@ -3884,6 +3954,7 @@ fn ActiveCallOverlayBody(
     let toggle_devices = move |_| {
         let next = !devices_open.get_untracked();
         devices_open.set(next);
+        open_picker.set(None);
         if next {
             stats_open.set(false);
             spawn_local(async move {
@@ -3984,6 +4055,7 @@ fn ActiveCallOverlayBody(
                         stats_open.set(next);
                         if next {
                             devices_open.set(false);
+                            open_picker.set(None);
                         }
                     }
                 >
@@ -4455,7 +4527,10 @@ fn ActiveCallOverlayBody(
                         role="region"
                         aria-label="Audio and video devices"
                         data-testid="call-devices-panel"
-                        on:click=move |ev: ev::MouseEvent| ev.stop_propagation()
+                        on:click=move |ev: ev::MouseEvent| {
+                            ev.stop_propagation();
+                            open_picker.set(None);
+                        }
                     >
                         <div class="call-panel-head">
                             <div class="call-panel-title">
@@ -4466,7 +4541,10 @@ fn ActiveCallOverlayBody(
                                 type="button"
                                 class="btn icon small quiet"
                                 aria-label="Close device picker"
-                                on:click=move |_| devices_open.set(false)
+                                on:click=move |_| {
+                                    devices_open.set(false);
+                                    open_picker.set(None);
+                                }
                             >
                                 {icon(Icon::Close)}
                             </button>
@@ -4494,179 +4572,81 @@ fn ActiveCallOverlayBody(
                             view! {
                                 <div class="call-devices-fields">
                                     {(!mics.is_empty()).then(|| {
-                                        let mics_for_val = mics.clone();
-                                        let mics_for_err = mics.clone();
-                                        view! {
-                                            <label class="call-device-field">
-                                                <span>"Microphone"</span>
-                                                <select
-                                                    data-testid="call-select-mic"
-                                                    disabled=move || {
-                                                        is_device_picker_disabled(
-                                                            media_ready(),
-                                                            device_busy.get(),
-                                                        )
-                                                    }
-                                                    prop:value=move || {
-                                                        resolved_device_selection(
-                                                            &mics_for_val,
-                                                            sel_mic.get().as_deref(),
-                                                        )
-                                                    }
-                                                    on:change=move |event| {
-                                                        let select: web_sys::HtmlSelectElement =
-                                                            event_target(&event);
-                                                        let id = select.value();
-                                                        let prev = resolved_device_selection(
-                                                            &mics_for_err,
-                                                            sel_mic
-                                                                .try_get_untracked()
-                                                                .flatten()
-                                                                .as_deref(),
-                                                        );
-                                                        act_while(device_busy, async move {
-                                                            let res = engine()
-                                                                .switch_call_audio_input(id)
-                                                                .await;
-                                                            if res.is_err() {
-                                                                select.set_value(&prev);
-                                                            }
-                                                            res
-                                                        });
-                                                    }
-                                                >
-                                                    {mics
-                                                        .into_iter()
-                                                        .enumerate()
-                                                        .map(|(i, d)| {
-                                                            let text = device_display_label(
-                                                                d.kind, &d.label, i,
-                                                            );
-                                                            view! {
-                                                                <option value=d.device_id>{text}</option>
-                                                            }
-                                                        })
-                                                        .collect_view()}
-                                                </select>
-                                            </label>
-                                        }
+                                        render_device_picker(
+                                            MediaDeviceKind::AudioInput,
+                                            "Microphone",
+                                            Icon::Mic,
+                                            "call-select-mic",
+                                            "call-select-mic-menu",
+                                            "call-device-listbox-mic",
+                                            "call-device-label-mic",
+                                            mics,
+                                            sel_mic,
+                                            move || {
+                                                is_device_picker_disabled(
+                                                    media_ready(),
+                                                    device_busy.get(),
+                                                )
+                                            },
+                                            open_picker,
+                                            move |id| {
+                                                act_while(device_busy, async move {
+                                                    engine().switch_call_audio_input(id).await
+                                                });
+                                            },
+                                        )
                                     })}
                                     {(!cams.is_empty()).then(|| {
-                                        let cams_for_val = cams.clone();
-                                        let cams_for_err = cams.clone();
-                                        view! {
-                                            <label class="call-device-field">
-                                                <span>"Camera"</span>
-                                                <select
-                                                    data-testid="call-select-cam"
-                                                    disabled=move || {
-                                                        is_device_picker_disabled(
-                                                            media_ready(),
-                                                            camera_busy(),
-                                                        )
-                                                    }
-                                                    prop:value=move || {
-                                                        resolved_device_selection(
-                                                            &cams_for_val,
-                                                            sel_cam.get().as_deref(),
-                                                        )
-                                                    }
-                                                    on:change=move |event| {
-                                                        let select: web_sys::HtmlSelectElement =
-                                                            event_target(&event);
-                                                        let id = select.value();
-                                                        let prev = resolved_device_selection(
-                                                            &cams_for_err,
-                                                            sel_cam
-                                                                .try_get_untracked()
-                                                                .flatten()
-                                                                .as_deref(),
-                                                        );
-                                                        act_while(device_busy, async move {
-                                                            let res = engine()
-                                                                .switch_call_video_input(id)
-                                                                .await;
-                                                            if res.is_err() {
-                                                                select.set_value(&prev);
-                                                            }
-                                                            res
-                                                        });
-                                                    }
-                                                >
-                                                    {cams
-                                                        .into_iter()
-                                                        .enumerate()
-                                                        .map(|(i, d)| {
-                                                            let text = device_display_label(
-                                                                d.kind, &d.label, i,
-                                                            );
-                                                            view! {
-                                                                <option value=d.device_id>{text}</option>
-                                                            }
-                                                        })
-                                                        .collect_view()}
-                                                </select>
-                                            </label>
-                                        }
+                                        render_device_picker(
+                                            MediaDeviceKind::VideoInput,
+                                            "Camera",
+                                            Icon::Video,
+                                            "call-select-cam",
+                                            "call-select-cam-menu",
+                                            "call-device-listbox-cam",
+                                            "call-device-label-cam",
+                                            cams,
+                                            sel_cam,
+                                            move || {
+                                                is_device_picker_disabled(
+                                                    media_ready(),
+                                                    camera_busy(),
+                                                )
+                                            },
+                                            open_picker,
+                                            move |id| {
+                                                act_while(device_busy, async move {
+                                                    engine().switch_call_video_input(id).await
+                                                });
+                                            },
+                                        )
                                     })}
-                                    {should_show_speaker_picker(can_pick_speaker, speakers.len()).then(|| {
-                                        let spk_for_val = speakers.clone();
-                                        let spk_for_err = speakers.clone();
-                                        view! {
-                                            <label class="call-device-field">
-                                                <span>"Speaker"</span>
-                                                <select
-                                                    data-testid="call-select-speaker"
-                                                    disabled=move || {
-                                                        is_device_picker_disabled(
-                                                            media_ready(),
-                                                            device_busy.get(),
-                                                        )
-                                                    }
-                                                    prop:value=move || {
-                                                        resolved_device_selection(
-                                                            &spk_for_val,
-                                                            sel_spk.get().as_deref(),
-                                                        )
-                                                    }
-                                                    on:change=move |event| {
-                                                        let select: web_sys::HtmlSelectElement =
-                                                            event_target(&event);
-                                                        let id = select.value();
-                                                        let prev = resolved_device_selection(
-                                                            &spk_for_err,
-                                                            sel_spk
-                                                                .try_get_untracked()
-                                                                .flatten()
-                                                                .as_deref(),
-                                                        );
-                                                        act_while(device_busy, async move {
-                                                            let res = engine()
-                                                                .switch_call_audio_output(id)
-                                                                .await;
-                                                            if res.is_err() {
-                                                                select.set_value(&prev);
-                                                            }
-                                                            res
-                                                        });
-                                                    }
-                                                >
-                                                    {speakers
-                                                        .into_iter()
-                                                        .enumerate()
-                                                        .map(|(i, d)| {
-                                                            let text = device_display_label(
-                                                                d.kind, &d.label, i,
-                                                            );
-                                                            view! {
-                                                                <option value=d.device_id>{text}</option>
-                                                            }
-                                                        })
-                                                        .collect_view()}
-                                                </select>
-                                            </label>
-                                        }
-                                    })}
+                                    {should_show_speaker_picker(can_pick_speaker, speakers.len())
+                                        .then(|| {
+                                            render_device_picker(
+                                                MediaDeviceKind::AudioOutput,
+                                                "Speaker",
+                                                Icon::Speaker,
+                                                "call-select-speaker",
+                                                "call-select-speaker-menu",
+                                                "call-device-listbox-speaker",
+                                                "call-device-label-speaker",
+                                                speakers,
+                                                sel_spk,
+                                                move || {
+                                                    is_device_picker_disabled(
+                                                        media_ready(),
+                                                        device_busy.get(),
+                                                    )
+                                                },
+                                                open_picker,
+                                                move |id| {
+                                                    act_while(device_busy, async move {
+                                                        engine().switch_call_audio_output(id).await
+                                                    });
+                                                },
+                                            )
+                                        })}
                                 </div>
                             }
                             .into_any()
@@ -4881,5 +4861,239 @@ fn ActiveCallOverlayBody(
                 </div>
             </footer>
         </section>
+    }
+}
+
+fn focus_button_ref(btn_ref: NodeRef<html::Button>) {
+    if let Some(btn) = btn_ref.try_get_untracked().flatten() {
+        let _ = btn.focus();
+    }
+}
+
+fn focus_device_option(menu_ref: NodeRef<html::Div>, index: usize) {
+    let Some(menu) = menu_ref.try_get_untracked().flatten() else {
+        return;
+    };
+    let Ok(nodes) = menu.query_selector_all("button[role='option']") else {
+        return;
+    };
+    let Some(node) = nodes.item(index as u32) else {
+        return;
+    };
+    if let Ok(btn) = node.dyn_into::<web_sys::HtmlElement>() {
+        let _ = btn.focus();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_device_picker(
+    kind: MediaDeviceKind,
+    label: &'static str,
+    field_icon: Icon,
+    testid: &'static str,
+    menu_testid: &'static str,
+    listbox_id: &'static str,
+    label_id: &'static str,
+    devices: Vec<MediaDeviceInfo>,
+    selected: Memo<Option<String>>,
+    disabled: impl Fn() -> bool + Copy + Send + Sync + 'static,
+    open_picker: RwSignal<Option<MediaDeviceKind>>,
+    on_select: impl Fn(String) + Copy + Send + Sync + 'static,
+) -> impl IntoView {
+    let trigger_ref = NodeRef::<html::Button>::new();
+    let menu_ref = NodeRef::<html::Div>::new();
+    let is_open = move || open_picker.get() == Some(kind) && !disabled();
+    let option_count = devices.len();
+    let devices_stored = StoredValue::new(devices);
+    let selected_id = Memo::new(move |_| {
+        devices_stored.with_value(|list| resolved_device_selection(list, selected.get().as_deref()))
+    });
+    let selected_label = Memo::new(move |_| {
+        devices_stored
+            .with_value(|list| resolved_device_display_label(list, selected.get().as_deref()))
+    });
+
+    view! {
+        <div
+            class="call-device-field"
+            class:open=is_open
+            on:click=move |ev: ev::MouseEvent| ev.stop_propagation()
+        >
+            <span
+                id=label_id
+                class="call-device-label"
+                on:click=move |_| {
+                    if !disabled() {
+                        let next = (open_picker.get_untracked() != Some(kind)).then_some(kind);
+                        open_picker.set(next);
+                        focus_button_ref(trigger_ref);
+                    }
+                }
+            >
+                {icon(field_icon)}
+                <span>{label}</span>
+            </span>
+            <div class="call-device-picker">
+                <button
+                    node_ref=trigger_ref
+                    type="button"
+                    class="call-device-trigger"
+                    class:open=is_open
+                    data-testid=testid
+                    role="combobox"
+                    aria-haspopup="listbox"
+                    aria-expanded=move || is_open().to_string()
+                    aria-controls=listbox_id
+                    aria-labelledby=label_id
+                    title=move || selected_label.get()
+                    disabled=disabled
+                    on:click=move |_| {
+                        if disabled() {
+                            return;
+                        }
+                        let next = (open_picker.get_untracked() != Some(kind)).then_some(kind);
+                        open_picker.set(next);
+                    }
+                    on:keydown=move |ev: ev::KeyboardEvent| {
+                        let key = ev.key();
+                        match key.as_str() {
+                            "ArrowDown" | "ArrowUp" => {
+                                if disabled() || option_count == 0 {
+                                    return;
+                                }
+                                ev.prevent_default();
+                                ev.stop_propagation();
+                                let cur_id = selected_id.get_untracked();
+                                let cur_idx = devices_stored
+                                    .with_value(|list| {
+                                        list.iter().position(|d| d.device_id == cur_id)
+                                    })
+                                    .unwrap_or_else(|| {
+                                        if key == "ArrowUp" {
+                                            option_count.saturating_sub(1)
+                                        } else {
+                                            0
+                                        }
+                                    });
+                                open_picker.set(Some(kind));
+                                request_animation_frame(move || {
+                                    focus_device_option(menu_ref, cur_idx);
+                                });
+                            }
+                            "Escape" if open_picker.get_untracked() == Some(kind) => {
+                                ev.prevent_default();
+                                ev.stop_propagation();
+                                open_picker.set(None);
+                            }
+                            _ => {}
+                        }
+                    }
+                >
+                    <span class="call-device-trigger-label">
+                        {move || selected_label.get()}
+                    </span>
+                    <span class="call-device-chevron" aria-hidden="true">
+                        {icon(Icon::Down)}
+                    </span>
+                </button>
+                <Show when=is_open>
+                    <div
+                        node_ref=menu_ref
+                        id=listbox_id
+                        class="call-device-menu"
+                        role="listbox"
+                        aria-labelledby=label_id
+                        data-testid=menu_testid
+                    >
+                        {devices_stored.with_value(|list| {
+                            list.iter()
+                                .enumerate()
+                                .map(|(idx, dev)| {
+                                    let text = device_display_label(dev.kind, &dev.label, idx);
+                                    let dev_id_attr = dev.device_id.clone();
+                                    let dev_id = StoredValue::new(dev.device_id.clone());
+                                    let is_selected = move || {
+                                        selected_id.with(|cur| dev_id.with_value(|id| cur == id))
+                                    };
+                                    view! {
+                                        <button
+                                            type="button"
+                                            class="call-device-option"
+                                            class:selected=is_selected
+                                            role="option"
+                                            aria-selected=move || is_selected().to_string()
+                                            data-device-id=dev_id_attr
+                                            disabled=disabled
+                                            on:click=move |_| {
+                                                open_picker.set(None);
+                                                focus_button_ref(trigger_ref);
+                                                let next_id = dev_id.get_value();
+                                                if selected_id.get_untracked() != next_id {
+                                                    on_select(next_id);
+                                                }
+                                            }
+                                            on:keydown=move |ev: ev::KeyboardEvent| {
+                                                match ev.key().as_str() {
+                                                    "ArrowDown" => {
+                                                        ev.prevent_default();
+                                                        ev.stop_propagation();
+                                                        if let Some(next) = next_device_option_index(
+                                                            idx,
+                                                            option_count,
+                                                            1,
+                                                        ) {
+                                                            focus_device_option(menu_ref, next);
+                                                        }
+                                                    }
+                                                    "ArrowUp" => {
+                                                        ev.prevent_default();
+                                                        ev.stop_propagation();
+                                                        if let Some(next) = next_device_option_index(
+                                                            idx,
+                                                            option_count,
+                                                            -1,
+                                                        ) {
+                                                            focus_device_option(menu_ref, next);
+                                                        }
+                                                    }
+                                                    "Home" => {
+                                                        ev.prevent_default();
+                                                        ev.stop_propagation();
+                                                        focus_device_option(menu_ref, 0);
+                                                    }
+                                                    "End" => {
+                                                        ev.prevent_default();
+                                                        ev.stop_propagation();
+                                                        focus_device_option(
+                                                            menu_ref,
+                                                            option_count.saturating_sub(1),
+                                                        );
+                                                    }
+                                                    "Escape" => {
+                                                        ev.prevent_default();
+                                                        ev.stop_propagation();
+                                                        open_picker.set(None);
+                                                        focus_button_ref(trigger_ref);
+                                                    }
+                                                    "Tab" => {
+                                                        open_picker.set(None);
+                                                    }
+                                                    _ => {}
+                                                }
+                                            }
+                                        >
+                                            <span class="call-device-option-label">{text}</span>
+                                            <span class="call-device-check" aria-hidden="true">
+                                                {icon(Icon::Tick)}
+                                            </span>
+                                        </button>
+                                    }
+                                })
+                                .collect_view()
+                        })}
+                    </div>
+                </Show>
+            </div>
+        </div>
     }
 }

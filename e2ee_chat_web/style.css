@@ -813,7 +813,7 @@ button, input, textarea, select { font: inherit; color: inherit; }
 [hidden] { display: none !important; }
 h1, h2, h3 { margin: 0; font-weight: 550; color: var(--text-bright); }
 
-.btn, .chat-item, .file-card, .file-row, .share-option, .segment, .theme-disclosure-toggle, .theme-mode-btn, .theme-card-trigger, .theme-chip, .call-mini-info, .call-mini-pip, .call-preview-window, .call-pip-btn, .call-pip-resize, .call-pip-show-btn, .call-reset-focus-btn, .call-sas-btn, .call-resume-audio-banner, .voice-waveform { -webkit-tap-highlight-color: transparent; }
+.btn, .chat-item, .file-card, .file-row, .share-option, .segment, .theme-disclosure-toggle, .theme-mode-btn, .theme-card-trigger, .theme-chip, .call-mini-info, .call-mini-pip, .call-preview-window, .call-pip-btn, .call-pip-resize, .call-pip-show-btn, .call-reset-focus-btn, .call-sas-btn, .call-resume-audio-banner, .call-device-trigger, .call-device-option, .voice-waveform { -webkit-tap-highlight-color: transparent; }
 .btn { display: inline-flex; align-items: center; gap: 6px; padding: 7px 14px; border: 1px solid var(--line); border-radius: 8px; background: transparent; cursor: pointer; white-space: nowrap; }
 @media (hover: hover) {
   .btn:hover:not(:disabled) { background: var(--raised-strong); border-color: var(--accent-line); }
@@ -2076,11 +2076,45 @@ html[data-theme="pure-oled-black"] .call-overlay:has(.call-remote-video:not([hid
 [data-pip-w="23"] { --pip-w-t: .958333; }
 [data-pip-w="24"] { --pip-w-t: 1; }
 
-.call-devices-panel { position: absolute; bottom: 10px; left: 50%; transform: translateX(-50%); z-index: 88; width: min(360px, calc(100% - 20px)); max-height: calc(100% - 20px); overflow-y: auto; overscroll-behavior: contain; padding: 14px 16px; border: 1px solid var(--line-strong); border-radius: 12px; background: var(--call-panel-bg); box-shadow: var(--glass-inner-shadow), var(--shadow-lg); backdrop-filter: var(--glass-blur); -webkit-backdrop-filter: var(--glass-blur); display: flex; flex-direction: column; gap: 10px; }
-.call-devices-fields { display: flex; flex-direction: column; gap: 10px; }
-.call-device-field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
-.call-device-field select { width: 100%; padding: 8px 10px; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--sunken); color: var(--text-bright); }
-.call-device-field select:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.call-devices-panel { position: absolute; bottom: 10px; left: 50%; transform: translateX(-50%); z-index: 88; width: min(368px, calc(100% - 20px)); max-height: calc(100% - 20px); overflow-y: auto; overscroll-behavior: contain; padding: 14px 16px 16px; border: 1px solid var(--line-strong); border-radius: 14px; background: var(--call-panel-bg); box-shadow: var(--glass-inner-shadow), var(--shadow-lg); backdrop-filter: var(--glass-blur); -webkit-backdrop-filter: var(--glass-blur); display: flex; flex-direction: column; gap: 12px; }
+.call-devices-fields { display: flex; flex-direction: column; gap: 12px; }
+.call-device-field { display: flex; flex-direction: column; gap: 6px; }
+.call-device-label { display: inline-flex; align-items: center; gap: 6px; padding-left: 2px; font-size: 12px; font-weight: 550; letter-spacing: .01em; color: var(--muted); cursor: pointer; user-select: none; transition: color .15s ease; }
+.call-device-label .glyph { flex: none; width: 13px; height: 13px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; opacity: .88; }
+.call-device-field.open .call-device-label { color: var(--accent); }
+.call-device-picker { position: relative; display: flex; flex-direction: column; }
+.call-device-trigger { width: 100%; min-height: 40px; padding: 9px 14px; border: 1px solid var(--line-strong); border-radius: 10px; background: var(--sunken); color: var(--text-bright); font: inherit; font-size: 13px; line-height: 1.35; display: flex; align-items: center; justify-content: space-between; gap: 10px; text-align: left; cursor: pointer; transition: background .15s ease, border-color .15s ease, box-shadow .15s ease, opacity .15s ease; }
+@media (hover: hover) {
+  .call-device-trigger:hover:not(:disabled) { background: var(--raised); border-color: var(--accent-line); }
+  .call-device-trigger:hover:not(:disabled) .call-device-chevron { color: var(--text-bright); }
+}
+.call-device-trigger:focus-visible { outline: none; border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-glow-soft); }
+.call-device-trigger.open,
+.call-device-trigger[aria-expanded="true"] { background: var(--raised); border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-glow-soft); }
+.call-device-trigger:disabled { opacity: .55; cursor: not-allowed; }
+.call-device-trigger-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.call-device-chevron { flex: none; width: 16px; height: 16px; display: inline-flex; align-items: center; justify-content: center; color: var(--muted); transition: transform .18s ease, color .15s ease; }
+.call-device-chevron .glyph { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 2.1; stroke-linecap: round; stroke-linejoin: round; }
+.call-device-trigger.open .call-device-chevron,
+.call-device-trigger[aria-expanded="true"] .call-device-chevron { transform: rotate(180deg); color: var(--accent); }
+.call-device-menu { margin-top: 6px; padding: 4px; border: 1px solid var(--accent-line); border-radius: 10px; background: var(--sunken); box-shadow: var(--glass-inner-shadow), var(--shadow-md); max-height: 192px; overflow-y: auto; overscroll-behavior: contain; display: flex; flex-direction: column; gap: 2px; }
+.call-device-option { width: 100%; min-height: 36px; padding: 8px 9px; border: 1px solid transparent; border-radius: 7px; background: transparent; color: var(--text); font: inherit; font-size: 13px; line-height: 1.35; display: flex; align-items: center; justify-content: space-between; gap: 10px; text-align: left; cursor: pointer; transition: background .12s ease, color .12s ease, border-color .12s ease; }
+@media (hover: hover) {
+  .call-device-option:hover:not(:disabled) { background: var(--raised); color: var(--text-bright); }
+}
+.call-device-option:active:not(:disabled) { background: var(--raised-hover); color: var(--text-bright); }
+.call-device-option:focus-visible { outline: none; background: var(--raised); border-color: var(--accent); color: var(--text-bright); }
+.call-device-option.selected,
+.call-device-option[aria-selected="true"] { background: var(--raised-strong); border-color: var(--accent-line); color: var(--text-bright); font-weight: 550; }
+@media (hover: hover) {
+  .call-device-option.selected:hover:not(:disabled),
+  .call-device-option[aria-selected="true"]:hover:not(:disabled) { background: var(--raised-hover); border-color: var(--accent); }
+}
+.call-device-option-label { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.call-device-check { flex: none; width: 16px; height: 16px; display: inline-flex; align-items: center; justify-content: center; color: var(--accent); opacity: 0; transition: opacity .12s ease; }
+.call-device-check .glyph { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 2.3; stroke-linecap: round; stroke-linejoin: round; }
+.call-device-option.selected .call-device-check,
+.call-device-option[aria-selected="true"] .call-device-check { opacity: 1; }
 .call-devices-empty { margin: 4px 0 0; font-size: 12px; color: var(--muted); }
 
 .call-dock-wrap { flex: none; display: flex; justify-content: center; padding: 12px calc(16px + env(safe-area-inset-right)) calc(20px + env(safe-area-inset-bottom)) calc(16px + env(safe-area-inset-left)); transition: opacity .22s ease; }
@@ -2101,9 +2135,11 @@ html[data-theme="pure-oled-black"] .call-overlay:has(.call-remote-video:not([hid
 @media (prefers-reduced-motion: no-preference) {
   .call-live-dot, .voice-rec-dot, .chat-call-indicator.ringing { animation: call-pulse 1.4s ease-in-out infinite; }
   .incoming-call-avatar-wrap { animation: ring-glow 1.6s ease-in-out infinite; }
+  .call-device-menu { animation: call-device-menu-in .15s cubic-bezier(.2, .8, .2, 1); }
 }
 @keyframes call-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
 @keyframes ring-glow { 0%, 100% { box-shadow: 0 0 0 0 var(--accent-glow); } 50% { box-shadow: 0 0 0 8px transparent; } }
+@keyframes call-device-menu-in { from { opacity: 0; transform: translateY(-4px); } to { opacity: 1; transform: none; } }
 
 /* Notices and dropping files. */
 .toast { position: fixed; right: calc(20px + env(safe-area-inset-right)); bottom: calc(20px + env(safe-area-inset-bottom)); z-index: 100; max-width: min(520px, calc(100vw - 40px)); padding: 12px 16px; border: 1px solid var(--accent-line); border-radius: 12px; background: var(--toast-bg); color: var(--text-bright); box-shadow: var(--glass-inner-shadow), var(--shadow-md); backdrop-filter: var(--glass-blur); -webkit-backdrop-filter: var(--glass-blur); font-size: 13px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; opacity: 0; transform: translateY(6px); pointer-events: none; transition: opacity .15s, transform .15s; }
@@ -2117,6 +2153,9 @@ html[data-theme="sakura-aqua-neko"] .contact-card,
 html[data-theme="sakura-aqua-neko"] .clip,
 html[data-theme="sakura-aqua-neko"] .thumb { border-radius: 16px; }
 html[data-theme="sakura-aqua-neko"] .chat-item { border-radius: 12px; }
+html[data-theme="sakura-aqua-neko"] .call-device-trigger,
+html[data-theme="sakura-aqua-neko"] .call-device-menu { border-radius: 12px; }
+html[data-theme="sakura-aqua-neko"] .call-device-option { border-radius: 9px; }
 
 /* Prevent iOS Safari focus auto-zoom (<16px inputs) and raise touch targets on coarse pointers. */
 @media (hover: none) and (pointer: coarse), (max-width: 720px) {
@@ -2124,10 +2163,11 @@ html[data-theme="sakura-aqua-neko"] .chat-item { border-radius: 12px; }
   textarea,
   select,
   .composer textarea,
-  .call-device-field select,
   .modal input:not([type="checkbox"]),
   .modal select,
   .search input { font-size: 16px; }
+  .call-device-trigger,
+  .call-device-option { min-height: 44px; font-size: 14px; }
   .btn.icon.voice-play-btn { width: 44px; height: 44px; }
   .call-panel-head .btn.icon.small { width: 40px; height: 40px; }
   .call-mini-actions .btn.icon.small { width: 38px; height: 38px; }

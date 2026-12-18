@@ -24,8 +24,9 @@ use super::{
         is_call_mute_button_testid, is_camera_busy, is_camera_control_disabled,
         is_device_picker_disabled, is_flip_camera_disabled, is_fullscreen_supported,
         is_rekey_button_disabled, is_screen_share_disabled, local_share_pill_label,
-        map_call_shortcut_key, parse_css_px, quantize_pip_step, resolve_minimized_video_source,
-        resolve_video_fit_contain, resolved_device_selection, should_ignore_call_shortcut,
+        map_call_shortcut_key, next_device_option_index, next_escape_panel_state, parse_css_px,
+        quantize_pip_step, resolve_minimized_video_source, resolve_video_fit_contain,
+        resolved_device_display_label, resolved_device_selection, should_ignore_call_shortcut,
         should_mirror_source, should_show_flip_camera, should_show_speaker_picker,
         sync_call_compositor_state,
     },
@@ -708,6 +709,47 @@ fn call_ui_labels_format_phases_devices_and_ice_types() {
     assert_eq!(resolved_device_selection(&mics, Some("")), "mic-1");
     assert_eq!(resolved_device_selection(&mics, Some("missing")), "mic-1");
     assert_eq!(resolved_device_selection(&mics, Some("mic-2")), "mic-2");
+
+    assert_eq!(resolved_device_display_label(&[], None), "");
+    assert_eq!(resolved_device_display_label(&mics, None), "Built-in");
+    assert_eq!(resolved_device_display_label(&mics, Some("mic-2")), "USB");
+    assert_eq!(
+        resolved_device_display_label(&mics, Some("missing")),
+        "Built-in"
+    );
+    let unlabeled = vec![MediaDeviceInfo {
+        device_id: "spk-0".to_string(),
+        kind: MediaDeviceKind::AudioOutput,
+        label: "  ".to_string(),
+    }];
+    assert_eq!(
+        resolved_device_display_label(&unlabeled, Some("spk-0")),
+        "Speaker 1"
+    );
+
+    assert_eq!(next_device_option_index(0, 0, 1), None);
+    assert_eq!(next_device_option_index(0, 3, 1), Some(1));
+    assert_eq!(next_device_option_index(2, 3, 1), Some(0));
+    assert_eq!(next_device_option_index(0, 3, -1), Some(2));
+    assert_eq!(next_device_option_index(1, 1, -1), Some(0));
+
+    // Escape closes stats drawer first, then an open device dropdown, then the devices panel.
+    assert_eq!(
+        next_escape_panel_state(true, true, Some(MediaDeviceKind::AudioInput)),
+        (false, true, Some(MediaDeviceKind::AudioInput))
+    );
+    assert_eq!(
+        next_escape_panel_state(false, true, Some(MediaDeviceKind::AudioInput)),
+        (false, true, None)
+    );
+    assert_eq!(
+        next_escape_panel_state(false, true, None),
+        (false, false, None)
+    );
+    assert_eq!(
+        next_escape_panel_state(false, false, None),
+        (false, false, None)
+    );
 }
 
 #[test]
