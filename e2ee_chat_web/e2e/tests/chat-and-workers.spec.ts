@@ -105,7 +105,7 @@ test.describe('chat handshake, encrypted exchange, and compiled preview workers'
       expect(assetMeta.workerCacheControl).toBe('public, max-age=31536000, immutable');
       expect(assetMeta.workerNosniff).toBe('nosniff');
 
-      // 1. Bidirectional encrypted text exchange over live wrangler dev DO + WS.
+      // 1. Bidirectional encrypted text exchange over live cf dev DO + WS.
       const aliceMsg = 'Hello Bob over real PQ ratchet!';
       await sendTextMessage(alicePage, aliceMsg);
       await expect(bobPage.locator('.messages .bubble', { hasText: aliceMsg })).toBeVisible();

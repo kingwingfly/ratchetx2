@@ -45,7 +45,7 @@ fi
 # 3. Build local Worker (`worker-build --dev`) and web client (`trunk build`).
 cd "$REPO_ROOT/e2ee_chat_worker"
 run worker-build --dev
-if [ ! -x node_modules/.bin/wrangler ]; then
+if [ ! -x node_modules/.bin/cf ]; then
     run npm ci
 fi
 
@@ -55,7 +55,7 @@ if [ "${E2E_RELEASE_BUILD:-0}" = "1" ]; then
 else
     # Size-optimized, symbol-stripped dev build keeps all WASM workers (including
     # `preview_diagram_bg.wasm`, which is 29 MiB with `debuginfo` vs 17 MiB with `symbols`)
-    # comfortably under Cloudflare Workers' 25 MiB static-asset cap for `wrangler dev --assets`
+    # comfortably under Cloudflare Workers' 25 MiB static-asset cap for `cf dev -- --assets`
     # without paying full `lto = "fat"` release link times.
     run env \
         CARGO_PROFILE_DEV_OPT_LEVEL="${CARGO_PROFILE_DEV_OPT_LEVEL:-z}" \
@@ -1055,7 +1055,7 @@ EOF
 
 run verify_web_bundle "$REPO_ROOT/e2ee_chat_web/dist"
 
-# 4. Run Playwright suite against local `wrangler dev`.
+# 4. Run Playwright suite against local `cf dev`.
 cd "$REPO_ROOT/e2ee_chat_web/e2e"
 if [ ! -x node_modules/.bin/playwright ]; then
     run npm ci

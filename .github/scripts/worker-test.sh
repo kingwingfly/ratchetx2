@@ -32,7 +32,8 @@ fi
 
 # 2. Tier 2 real `workerd` integration & storage conformance suite.
 run worker-build --dev --features conformance
-if [ ! -x node_modules/.bin/vitest ]; then
+if [ ! -x node_modules/.bin/vitest ] || [ ! -x node_modules/.bin/cf ]; then
     run npm ci
 fi
+export CF_SEND_TELEMETRY="${CF_SEND_TELEMETRY:-false}"
 run npm run test:workerd

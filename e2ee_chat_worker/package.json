@@ -5,13 +5,19 @@
   "type": "module",
   "description": "The E2EE chat server and web client on Cloudflare Workers",
   "scripts": {
-    "dev": "wrangler dev",
-    "deploy": "wrangler deploy",
+    "build": "cf build",
+    "dev": "cf dev",
+    "deploy": "cf deploy",
     "test:workerd": "vitest run"
   },
   "devDependencies": {
-    "@cloudflare/vitest-plugin": "^1.9.2",
+    "@cloudflare/vitest-plugin": "^1.13.0",
+    "cf": "^1.1.0",
     "vitest": "^4.1.12",
-    "wrangler": "^4.168.0"
+    "wrangler": "^4.176.0"
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true,
+    "workerd@1.20261216.1": true
   }
 }

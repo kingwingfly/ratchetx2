@@ -90,7 +90,7 @@ export async function createVault(
 }
 
 /**
- * Ensure the browser has signed in to the test server (`wrangler.test.toml` `PASSWORD`).
+ * Ensure the browser has signed in to the test server (`cloudflare.config.ts` `test` mode `PASSWORD`).
  * Waits for the auto-opened `SignInDialog` triggered by post-create `PublishV3`.
  */
 export async function ensureSignedIn(
