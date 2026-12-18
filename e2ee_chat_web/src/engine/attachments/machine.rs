@@ -11,7 +11,6 @@ use crate::vault::{
     PendingAttachmentDelete, PendingUpload, UPLOAD_PHASE_UPLOADING, UPLOAD_PHASE_WAITING,
 };
 use pq_identity::AccountId;
-use session::attachment;
 
 /// Relationship between an active upload attempt and its `Outgoing` outbox row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -59,19 +58,13 @@ impl AttemptState {
     /// Construct the pure state representation from a persisted [`PendingUpload`] and its current
     /// outbox dispatch status. Returns `None` if the persisted record violates structural invariants.
     pub(super) fn from_pending(pending: &PendingUpload, outbox: OutboxLink) -> Option<Self> {
-        let total_chunks = u32::try_from(attachment::chunk_count(pending.size)).ok()?;
-        if total_chunks == 0 {
-            return None;
-        }
+        let total_chunks = pending.validate().ok()?;
         match pending.phase {
             UPLOAD_PHASE_WAITING => Some(Self::WaitingSignIn {
                 history_index: pending.history_index,
                 total_chunks,
             }),
             UPLOAD_PHASE_UPLOADING => {
-                if pending.uploaded > pending.encrypted || pending.encrypted > total_chunks {
-                    return None;
-                }
                 if pending.uploaded == total_chunks {
                     return Some(Self::Completed);
                 }

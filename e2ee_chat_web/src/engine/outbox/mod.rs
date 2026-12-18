@@ -61,7 +61,7 @@ pub(in crate::engine) fn validate_inline_kind_size(
 /// Classification of an outbox row's relationship to a candidate [`PendingUpload`]
 /// (`B3-P1-1`, `DR2-P1-1`, `DR2-P1-2`, `DR2-P1-3`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum UploadOwnership {
+pub(in crate::engine) enum UploadOwnership {
     /// Strict owner (`pending.history_index == outgoing.history_index` and matching metadata):
     /// both readiness checks and destructive cleanup are authorized (when no sibling shares it).
     Owned,
@@ -77,23 +77,23 @@ pub(super) enum UploadOwnership {
 
 impl UploadOwnership {
     /// Whether this row may associate with `pending` for read-only upload readiness checks.
-    pub(super) fn is_associated(self) -> bool {
+    pub(in crate::engine) fn is_associated(self) -> bool {
         matches!(self, Self::Owned | Self::RelocatedResend)
     }
 }
 
 /// Result of centralized destructive upload/relay cleanup authorization (`DR2-P1-1`, `DR2-P1-3`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct AuthorizedUploadCleanup {
+pub(in crate::engine) struct AuthorizedUploadCleanup {
     /// Authorized `attempt_id` that may be deleted/aborted for this outbox row.
-    pub(super) attempt_id: Option<[u8; 16]>,
+    pub(in crate::engine) attempt_id: Option<[u8; 16]>,
     /// Whether relay-level cleanup (both `PendingAttachmentDelete` and `abort_relay_id` / preview
     /// cache eviction for `relay_id`) is authorized for this outbox row.
-    pub(super) allow_relay_cleanup: bool,
+    pub(in crate::engine) allow_relay_cleanup: bool,
 }
 
 /// Classify `pending` relative to `outgoing` at `(conv_gen, attempt_id, relay_id)`.
-pub(super) fn classify_pending_upload_for_outbox(
+pub(in crate::engine) fn classify_pending_upload_for_outbox(
     pending: &PendingUpload,
     conv_gen: u64,
     outgoing: &Outgoing,
@@ -101,8 +101,13 @@ pub(super) fn classify_pending_upload_for_outbox(
     relay_id: Option<[u8; 16]>,
     sibling_owns_attempt_or_relay: bool,
 ) -> UploadOwnership {
-    if pending.attempt_id.as_slice() != attempt_id.as_slice()
+    if outgoing.non_attachment
+        || outgoing.awaits_upload != pending.is_waiting()
+        || pending.attempt_id.as_slice() != attempt_id.as_slice()
         || pending.conversation_gen != conv_gen
+        || (!outgoing.awaits_upload
+            && pending.relay_id.len() == 16
+            && relay_id.is_none_or(|rid| pending.relay_id.as_slice() != rid.as_slice()))
         || !relay_id.is_none_or(|rid| {
             pending.relay_id.is_empty() || pending.relay_id.as_slice() == rid.as_slice()
         })
@@ -160,7 +165,7 @@ impl<V: VaultStore> Inner<V> {
     /// - On `Err(())` (corrupt `PendingUpload`), requires an authenticated tracked checkpoint to
     ///   corroborate ownership before authorizing destructive deletion/abort.
     #[allow(clippy::too_many_arguments)]
-    pub(super) async fn authorize_outbox_upload_cleanup(
+    pub(in crate::engine) async fn authorize_outbox_upload_cleanup(
         &self,
         peer: &AccountId,
         conv_gen: u64,
@@ -170,6 +175,12 @@ impl<V: VaultStore> Inner<V> {
         candidate_rid: Option<[u8; 16]>,
         pending_lookup: Result<Option<&PendingUpload>, ()>,
     ) -> Result<AuthorizedUploadCleanup, String> {
+        if outgoing.non_attachment {
+            return Ok(AuthorizedUploadCleanup {
+                attempt_id: None,
+                allow_relay_cleanup: false,
+            });
+        }
         let sibling_owns_attempt = candidate_aid.is_some_and(|aid| {
             surviving_outbox
                 .iter()
@@ -229,10 +240,12 @@ impl<V: VaultStore> Inner<V> {
                     // Corrupt `PendingUpload` record: require an authenticated tracked checkpoint
                     // to corroborate ownership before authorizing deletion or worker abort.
                     if let Some(cp) = cp_for_aid {
-                        if cp.history_index == outgoing.history_index
-                            && candidate_rid.is_none_or(|rid| {
-                                cp.relay_id.is_empty() || cp.relay_id.as_slice() == rid.as_slice()
-                            })
+                        if cp.is_waiting() != outgoing.awaits_upload {
+                            None
+                        } else if cp.history_index == outgoing.history_index
+                            && (outgoing.awaits_upload
+                                || candidate_rid
+                                    .is_some_and(|rid| cp.relay_id.as_slice() == rid.as_slice()))
                         {
                             Some(aid)
                         } else if !outgoing.awaits_upload
@@ -253,10 +266,12 @@ impl<V: VaultStore> Inner<V> {
                 }
                 Ok(None) => {
                     if let Some(cp) = cp_for_aid {
-                        if cp.history_index == outgoing.history_index
-                            && candidate_rid.is_none_or(|rid| {
-                                cp.relay_id.is_empty() || cp.relay_id.as_slice() == rid.as_slice()
-                            })
+                        if cp.is_waiting() != outgoing.awaits_upload {
+                            None
+                        } else if cp.history_index == outgoing.history_index
+                            && (outgoing.awaits_upload
+                                || candidate_rid
+                                    .is_some_and(|rid| cp.relay_id.as_slice() == rid.as_slice()))
                         {
                             Some(aid)
                         } else {

@@ -81,13 +81,47 @@ impl<V: VaultStore> Engine<V> {
             && !outgoing.non_attachment
             && !stayed_delivered
         {
-            let attempt_opt = dropped_attempt_id
+            let conv_gen = inner
+                .contacts
+                .iter()
+                .find(|c| c.peer == *peer)
+                .map_or(0, |c| c.state.conversation_gen);
+            let surviving_outbox: Vec<Outgoing> = inner
+                .contacts
+                .iter()
+                .find(|c| c.peer == *peer)
+                .map(|c| c.state.outbox.clone())
+                .unwrap_or_default();
+            let candidate_aid = dropped_attempt_id
                 .or_else(|| <[u8; 16]>::try_from(outgoing.upload_attempt_id.as_slice()).ok());
-            let relay_opt = if !outgoing.protects_completed_blob() {
+            let candidate_rid = if !outgoing.protects_completed_blob() {
                 <[u8; 16]>::try_from(dropped_att_id).ok()
             } else {
                 None
             };
+            let cleanup_auth = inner
+                .authorize_outbox_upload_cleanup(
+                    peer,
+                    conv_gen,
+                    outgoing,
+                    &surviving_outbox,
+                    candidate_aid,
+                    candidate_rid,
+                    Ok(None),
+                )
+                .await
+                .unwrap_or(crate::engine::outbox::AuthorizedUploadCleanup {
+                    attempt_id: None,
+                    allow_relay_cleanup: false,
+                });
+            if !self.is_live(vgen) {
+                return Ok(false);
+            }
+            let attempt_opt = cleanup_auth.attempt_id;
+            let relay_opt = cleanup_auth
+                .allow_relay_cleanup
+                .then_some(candidate_rid)
+                .flatten();
             if let Some(aid) = attempt_opt {
                 let saved_pending = inner.state.pending_attachment_deletes.clone();
                 match self

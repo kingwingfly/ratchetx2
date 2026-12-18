@@ -961,7 +961,7 @@ impl<V: VaultStore> Engine<V> {
         file: web_sys::File,
         voice: Option<VoiceNoteMeta>,
     ) -> Result<(), String> {
-        let name = file.name();
+        let name = crate::util::sanitize_filename(&file.name());
         let bytes = file.size() as u64;
         if bytes > MAX_FILE_SIZE as u64 {
             return Err(format!(
@@ -998,7 +998,7 @@ impl<V: VaultStore> Engine<V> {
             return Err(VoiceSendError {
                 message: format!(
                     "{} is {}; files go up to {}.",
-                    file.name(),
+                    crate::util::sanitize_filename(&file.name()),
                     size_u64(bytes),
                     size_u64(MAX_FILE_SIZE as u64)
                 ),
@@ -3141,6 +3141,15 @@ pub(crate) trait VaultStore: 'static {
         &self,
         peer: Option<&AccountId>,
     ) -> Vec<crate::vault::UploadCheckpoint>;
+    fn tracked_upload_checkpoint(
+        &self,
+        peer: &AccountId,
+        attempt_id: &[u8; 16],
+    ) -> Option<crate::vault::UploadCheckpoint> {
+        self.tracked_upload_checkpoints(Some(peer))
+            .into_iter()
+            .find(|cp| cp.attempt_id.as_slice() == attempt_id.as_slice())
+    }
     fn history_upper_bound(&self, peer: &AccountId) -> Option<u64> {
         let _ = peer;
         None
@@ -3269,6 +3278,13 @@ impl VaultStore for Vault {
         peer: Option<&AccountId>,
     ) -> Vec<crate::vault::UploadCheckpoint> {
         Vault::tracked_upload_checkpoints(self, peer)
+    }
+    fn tracked_upload_checkpoint(
+        &self,
+        peer: &AccountId,
+        attempt_id: &[u8; 16],
+    ) -> Option<crate::vault::UploadCheckpoint> {
+        Vault::tracked_upload_checkpoint(self, peer, attempt_id)
     }
     fn history_upper_bound(&self, peer: &AccountId) -> Option<u64> {
         Some(Vault::history_upper_bound(self, peer))

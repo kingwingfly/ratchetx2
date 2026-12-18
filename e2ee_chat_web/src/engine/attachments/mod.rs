@@ -148,20 +148,20 @@ impl ChunkSource {
     pub(super) async fn read_all(&self) -> Result<Zeroizing<Vec<u8>>, ReadAllError> {
         match self {
             Self::File(file) => {
+                let safe_name = crate::util::sanitize_filename(&file.name());
                 let buffer = JsFuture::from(file.array_buffer())
                     .await
                     .map_err(|_| ReadAllError::Unreadable)?;
                 let arr = js_sys::Uint8Array::new(&buffer);
                 let len = usize::try_from(arr.length()).map_err(|_| {
                     arr.fill(0, 0, arr.length());
-                    ReadAllError::TooLarge(format!("{} is too large for this device", file.name()))
+                    ReadAllError::TooLarge(format!("{safe_name} is too large for this device"))
                 })?;
                 let mut bytes = Zeroizing::new(Vec::new());
                 if bytes.try_reserve_exact(len).is_err() {
                     arr.fill(0, 0, arr.length());
                     return Err(ReadAllError::TooLarge(format!(
-                        "{} is too large for this device",
-                        file.name()
+                        "{safe_name} is too large for this device"
                     )));
                 }
                 bytes.resize(len, 0);
@@ -171,9 +171,10 @@ impl ChunkSource {
             }
             #[cfg(all(test, not(target_arch = "wasm32")))]
             Self::Bytes { name, data, .. } => {
+                let safe_name = crate::util::sanitize_filename(name);
                 let mut bytes = Zeroizing::new(Vec::new());
                 bytes.try_reserve_exact(data.len()).map_err(|_| {
-                    ReadAllError::TooLarge(format!("{name} is too large for this device"))
+                    ReadAllError::TooLarge(format!("{safe_name} is too large for this device"))
                 })?;
                 bytes.extend_from_slice(data);
                 Ok(bytes)
@@ -182,6 +183,7 @@ impl ChunkSource {
             Self::GatedBytes {
                 name, data, gate, ..
             } => {
+                let safe_name = crate::util::sanitize_filename(name);
                 let pending = gate.borrow_mut().take();
                 if let Some((entered_tx, release_rx)) = pending {
                     let _ = entered_tx.send(());
@@ -189,7 +191,7 @@ impl ChunkSource {
                 }
                 let mut bytes = Zeroizing::new(Vec::new());
                 bytes.try_reserve_exact(data.len()).map_err(|_| {
-                    ReadAllError::TooLarge(format!("{name} is too large for this device"))
+                    ReadAllError::TooLarge(format!("{safe_name} is too large for this device"))
                 })?;
                 bytes.extend_from_slice(data);
                 Ok(bytes)
@@ -233,21 +235,32 @@ pub(super) struct ResumeVerifier {
     digests: HashMap<u32, [u8; 32]>,
 }
 
+impl Drop for VerifiedResume {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        for digest in self.digests.values_mut() {
+            digest.zeroize();
+        }
+    }
+}
+
+impl Drop for ResumeVerifier {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        for digest in self.digests.values_mut() {
+            digest.zeroize();
+        }
+    }
+}
+
 impl ResumeVerifier {
     pub(super) fn new(pending: &PendingUpload, file_size: u64) -> Result<Self, String> {
-        let other = || format!("that is not {}, or it changed", pending.name);
+        let safe_name = crate::util::sanitize_filename(&pending.name);
+        let other = || format!("that is not {safe_name}, or it changed");
+        let corrupt = || format!("the upload of {safe_name} is corrupt");
+        let chunks = pending.validate().map_err(|_| corrupt())?;
         if file_size != pending.size {
             return Err(other());
-        }
-        let chunks = u32::try_from(attachment::chunk_count(pending.size)).map_err(|_| other())?;
-        if pending.uploaded > pending.encrypted || pending.encrypted > chunks {
-            return Err(format!("the upload of {} is corrupt", pending.name));
-        }
-        if pending.encrypted > pending.uploaded
-            && !pending.sealed_chunk_hash.is_empty()
-            && pending.sealed_chunk_hash.len() != 32
-        {
-            return Err(format!("the upload of {} is corrupt", pending.name));
         }
         Ok(Self {
             uploaded: pending.uploaded,
@@ -257,7 +270,7 @@ impl ResumeVerifier {
             chunks,
             expected_prefix_hash: Zeroizing::new(pending.prefix_hash.clone()),
             expected_sealed_chunk_hash: Zeroizing::new(pending.sealed_chunk_hash.clone()),
-            name: pending.name.clone(),
+            name: safe_name,
             hasher: Sha256::new(),
             verified_chunks: HashMap::new(),
             digests: HashMap::new(),
@@ -290,7 +303,7 @@ impl ResumeVerifier {
         Ok(())
     }
 
-    pub(super) fn finish(self) -> Result<VerifiedResume, String> {
+    pub(super) fn finish(mut self) -> Result<VerifiedResume, String> {
         let other = || format!("that is not {}, or it changed", self.name);
         if self.next_index != self.encrypted {
             return Err(other());
@@ -299,9 +312,9 @@ impl ResumeVerifier {
             return Err(other());
         }
         Ok(VerifiedResume {
-            hasher: self.hasher,
-            verified_chunks: self.verified_chunks,
-            digests: self.digests,
+            hasher: self.hasher.clone(),
+            verified_chunks: std::mem::take(&mut self.verified_chunks),
+            digests: std::mem::take(&mut self.digests),
         })
     }
 }
@@ -347,30 +360,32 @@ pub(super) async fn read_chunk(
         ChunkSource::File(file) => read_file_slice(file, start, end).await,
         #[cfg(all(test, not(target_arch = "wasm32")))]
         ChunkSource::Bytes { name, data, .. } => {
+            let safe_name = crate::util::sanitize_filename(name);
             let start = usize::try_from(start)
-                .map_err(|_| format!("cannot read {name}: offset overflow"))?;
-            let end =
-                usize::try_from(end).map_err(|_| format!("cannot read {name}: offset overflow"))?;
+                .map_err(|_| format!("cannot read {safe_name}: offset overflow"))?;
+            let end = usize::try_from(end)
+                .map_err(|_| format!("cannot read {safe_name}: offset overflow"))?;
             data.get(start..end)
                 .map(|slice| Zeroizing::new(slice.to_vec()))
-                .ok_or_else(|| format!("cannot read {name}: slice out of bounds"))
+                .ok_or_else(|| format!("cannot read {safe_name}: slice out of bounds"))
         }
         #[cfg(all(test, not(target_arch = "wasm32")))]
         ChunkSource::GatedBytes {
             name, data, gate, ..
         } => {
+            let safe_name = crate::util::sanitize_filename(name);
             let pending = gate.borrow_mut().take();
             if let Some((entered_tx, release_rx)) = pending {
                 let _ = entered_tx.send(());
                 let _ = release_rx.await;
             }
             let start = usize::try_from(start)
-                .map_err(|_| format!("cannot read {name}: offset overflow"))?;
-            let end =
-                usize::try_from(end).map_err(|_| format!("cannot read {name}: offset overflow"))?;
+                .map_err(|_| format!("cannot read {safe_name}: offset overflow"))?;
+            let end = usize::try_from(end)
+                .map_err(|_| format!("cannot read {safe_name}: offset overflow"))?;
             data.get(start..end)
                 .map(|slice| Zeroizing::new(slice.to_vec()))
-                .ok_or_else(|| format!("cannot read {name}: slice out of bounds"))
+                .ok_or_else(|| format!("cannot read {safe_name}: slice out of bounds"))
         }
     }
 }
@@ -381,9 +396,13 @@ pub(super) async fn verify_resume_source(
     file: &ChunkSource,
     aborted: &dyn Fn() -> bool,
 ) -> Result<Option<VerifiedResume>, String> {
+    let safe_name = crate::util::sanitize_filename(&pending.name);
+    if pending.validate().is_err() {
+        return Err(format!("the upload of {safe_name} is corrupt"));
+    }
     if pending.encrypted == 0 {
         if file.size() != pending.size {
-            return Err(format!("that is not {}, or it changed", pending.name));
+            return Err(format!("that is not {safe_name}, or it changed"));
         }
         return Ok(Some(VerifiedResume::fresh()));
     }
@@ -421,8 +440,9 @@ pub(super) fn upload_of_with_digests(
     pending: &PendingUpload,
     digests: HashMap<u32, [u8; 32]>,
 ) -> Result<Upload, String> {
-    let corrupt = || format!("the upload of {} is corrupt", pending.name);
-    let chunks = u32::try_from(attachment::chunk_count(pending.size)).map_err(|_| corrupt())?;
+    let safe_name = crate::util::sanitize_filename(&pending.name);
+    let corrupt = || format!("the upload of {safe_name} is corrupt");
+    let chunks = pending.validate().map_err(|_| corrupt())?;
     let relay_id: [u8; 16] = pending
         .relay_id
         .as_slice()
@@ -448,7 +468,8 @@ async fn read_file_slice(
     start: u64,
     end: u64,
 ) -> Result<Zeroizing<Vec<u8>>, String> {
-    let failed = |e| format!("cannot read {}: {}", file.name(), js_error(e));
+    let safe_name = crate::util::sanitize_filename(&file.name());
+    let failed = |e| format!("cannot read {safe_name}: {}", js_error(e));
     let part = file
         .slice_with_f64_and_f64(start as f64, end as f64)
         .map_err(failed)?;

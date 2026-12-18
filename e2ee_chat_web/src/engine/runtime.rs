@@ -52,8 +52,58 @@ struct ActiveAttempt {
     interrupt_waiters: Rc<RefCell<Vec<oneshot::Sender<()>>>>,
 }
 
-/// Borrowed relay credentials from a staged in-memory allocation (`(relay_id, key, token, expires)`).
-pub(super) type StagedAllocationInfo = ([u8; 16], Vec<u8>, Vec<u8>, u64);
+/// Guarded relay credentials from a staged in-memory allocation (`P2-20`), zeroized on drop.
+#[derive(zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
+pub(super) struct StagedAllocationInfo {
+    #[zeroize(skip)]
+    pub(super) relay_id: [u8; 16],
+    pub(super) key: Vec<u8>,
+    pub(super) token: Vec<u8>,
+    #[zeroize(skip)]
+    pub(super) expires: u64,
+}
+
+/// Maximum concurrent attachment transfer workers holding chunk buffers (`P2-23`), keeping FIFO
+/// placeholder persistence independent of transfer permits.
+pub(super) const MAX_CONCURRENT_UPLOAD_TRANSFERS: usize = 3;
+
+/// RAII concurrency permit bounding simultaneous in-flight upload chunk transfers (`P2-23`),
+/// using direct reserved-permit handoff through FIFO waiter channels (`#10`) so cancelling or
+/// dropping an awakened waiter before repoll can NEVER lose a wakeup or starve queued transfers.
+pub(super) struct UploadTransferPermit {
+    in_use: Rc<Cell<usize>>,
+    waiters: Rc<RefCell<VecDeque<oneshot::Sender<UploadTransferPermit>>>>,
+    released: bool,
+}
+
+impl Drop for UploadTransferPermit {
+    fn drop(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        loop {
+            let next = self.waiters.borrow_mut().pop_front();
+            let Some(tx) = next else {
+                self.in_use.set(self.in_use.get().saturating_sub(1));
+                return;
+            };
+            let transferred = UploadTransferPermit {
+                in_use: Rc::clone(&self.in_use),
+                waiters: Rc::clone(&self.waiters),
+                released: false,
+            };
+            match tx.send(transferred) {
+                Ok(()) => return,
+                Err(mut returned) => {
+                    // Receiver was already cancelled/dropped before receiving the permit; disarm
+                    // `returned`'s Drop and immediately hand off to the next live waiter!
+                    returned.released = true;
+                }
+            }
+        }
+    }
+}
 
 /// Waiters notified when `(peer, history_index)` leaves `outbox`.
 type OutboxIndexWaiters = HashMap<(AccountId, u64), Vec<oneshot::Sender<()>>>;
@@ -187,6 +237,12 @@ pub(super) struct UploadRegistry {
     /// Active `Uploading` attempts paused specifically on `SignInRequired` that still hold a local
     /// file in `upload_files` and should auto-resume after sign-in (`attempt_id -> peer`).
     paused_for_sign_in: RefCell<HashMap<[u8; 16], AccountId>>,
+    /// Active `Uploading` attempts deferred for automatic retry (e.g. server `Retry-After` or
+    /// exhausted stale-auth retries) independently of sign-in holds (`#12`).
+    deferred_retry_uploads: RefCell<HashMap<[u8; 16], AccountId>>,
+    /// Waiting attempts whose history index is occupied by a conflicting readable entry (`#16`),
+    /// quarantined from repeated automatic `StartUpload` + compensate loops.
+    quarantined_uploads: RefCell<HashSet<[u8; 16]>>,
     /// Whether `restore_uploads_from_vault` needs to run (or retry after a transient IDB error).
     restore_needed: Cell<bool>,
     /// Whether `WaitingSignIn` / `paused_for_sign_in` uploads are latched waiting for sign-in.
@@ -205,6 +261,11 @@ pub(super) struct UploadRegistry {
     /// Number of in-flight `StartUpload` / pre-commit allocations currently holding a reserved
     /// cleanup slot via [`AllocationSlotGuard`] (`R7-10`).
     in_flight_allocations: Rc<Cell<usize>>,
+    /// Active concurrent transfer workers holding an [`UploadTransferPermit`] (`P2-23`).
+    transfer_permits_in_use: Rc<Cell<usize>>,
+    /// FIFO waiters blocked on [`UploadRegistry::acquire_transfer_permit`], each receiving an
+    /// already-reserved [`UploadTransferPermit`] directly on handoff (`#10`).
+    transfer_permit_waiters: Rc<RefCell<VecDeque<oneshot::Sender<UploadTransferPermit>>>>,
 }
 
 impl UploadRegistry {
@@ -431,6 +492,11 @@ impl UploadRegistry {
         self.start_waiting_retry_after_until_ms.get()
     }
 
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) fn clear_start_waiting_retry_after_for_test(&self) {
+        self.start_waiting_retry_after_until_ms.set(0);
+    }
+
     pub(super) fn record_start_waiting_retry_after(&self, retry_after_ms: u64) {
         let bounded = retry_after_ms.min(MAX_RETRY_AFTER_MS);
         let target = monotonic_now_ms().saturating_add(bounded);
@@ -558,6 +624,46 @@ impl UploadRegistry {
             .collect()
     }
 
+    pub(super) fn mark_deferred_retry(&self, attempt_id: [u8; 16], peer: AccountId) {
+        self.deferred_retry_uploads
+            .borrow_mut()
+            .insert(attempt_id, peer);
+    }
+
+    pub(super) fn clear_deferred_retry(&self, attempt_id: &[u8; 16]) {
+        self.deferred_retry_uploads.borrow_mut().remove(attempt_id);
+    }
+
+    pub(super) fn is_deferred_retry(&self, attempt_id: &[u8; 16]) -> bool {
+        self.deferred_retry_uploads
+            .borrow()
+            .contains_key(attempt_id)
+    }
+
+    pub(super) fn has_any_deferred_retry(&self) -> bool {
+        !self.deferred_retry_uploads.borrow().is_empty()
+    }
+
+    pub(super) fn deferred_retry_entries(&self) -> Vec<([u8; 16], AccountId)> {
+        self.deferred_retry_uploads
+            .borrow()
+            .iter()
+            .map(|(aid, peer)| (*aid, *peer))
+            .collect()
+    }
+
+    pub(super) fn mark_quarantined(&self, attempt_id: [u8; 16]) {
+        self.quarantined_uploads.borrow_mut().insert(attempt_id);
+    }
+
+    pub(super) fn clear_quarantined(&self, attempt_id: &[u8; 16]) {
+        self.quarantined_uploads.borrow_mut().remove(attempt_id);
+    }
+
+    pub(super) fn is_quarantined(&self, attempt_id: &[u8; 16]) -> bool {
+        self.quarantined_uploads.borrow().contains(attempt_id)
+    }
+
     pub(super) fn restore_needed(&self) -> bool {
         self.restore_needed.get()
     }
@@ -675,15 +781,71 @@ impl UploadRegistry {
             .borrow()
             .values()
             .filter(|(p, _)| p == peer)
-            .map(|(_, u)| {
-                (
-                    *u.id(),
-                    u.key().to_vec(),
-                    u.token().to_vec(),
-                    u.expires().unwrap_or_default(),
-                )
+            .map(|(_, u)| StagedAllocationInfo {
+                relay_id: *u.id(),
+                key: u.key().to_vec(),
+                token: u.token().to_vec(),
+                expires: u.expires().unwrap_or_default(),
             })
             .collect()
+    }
+
+    /// Acquire a bounded transfer permit (`P2-23`, `#10`) with strict FIFO handoff:
+    /// - Direct acquisition succeeds ONLY when `in_use < MAX_CONCURRENT_UPLOAD_TRANSFERS` AND no
+    ///   live waiter is already queued ahead of us (pruning closed waiters first).
+    /// - Queued waiters receive a reserved [`UploadTransferPermit`] directly via their `oneshot`
+    ///   channel; if cancelled right after receiving a permit, dropping that permit automatically
+    ///   transfers it to the next live queued waiter with zero lost wakeups.
+    pub(super) async fn acquire_transfer_permit(
+        &self,
+        active_guard: &ActiveAttemptGuard,
+    ) -> Option<UploadTransferPermit> {
+        if active_guard.is_cancelled() {
+            return None;
+        }
+        {
+            let mut waiters = self.transfer_permit_waiters.borrow_mut();
+            while waiters.front().is_some_and(|tx| tx.is_canceled()) {
+                waiters.pop_front();
+            }
+            let current = self.transfer_permits_in_use.get();
+            if waiters.is_empty() && current < MAX_CONCURRENT_UPLOAD_TRANSFERS {
+                self.transfer_permits_in_use.set(current + 1);
+                return Some(UploadTransferPermit {
+                    in_use: Rc::clone(&self.transfer_permits_in_use),
+                    waiters: Rc::clone(&self.transfer_permit_waiters),
+                    released: false,
+                });
+            }
+        }
+        let (tx, mut rx) = oneshot::channel();
+        self.transfer_permit_waiters.borrow_mut().push_back(tx);
+        if active_guard.is_cancelled() {
+            // Drop any permit already handed off before we observed cancellation so it transfers
+            // immediately to the next queued waiter.
+            rx.close();
+            let _ = rx.try_recv();
+            return None;
+        }
+        let cancel_fut = std::pin::pin!(active_guard.cancelled());
+        match select(cancel_fut, &mut rx).await {
+            Either::Left(_) => {
+                rx.close();
+                if let Ok(Some(permit)) = rx.try_recv() {
+                    drop(permit);
+                }
+                None
+            }
+            Either::Right((Ok(permit), _)) => {
+                if active_guard.is_cancelled() {
+                    drop(permit);
+                    None
+                } else {
+                    Some(permit)
+                }
+            }
+            Either::Right((Err(_), _)) => None,
+        }
     }
 
     pub(super) fn in_flight_allocations(&self) -> usize {
@@ -709,6 +871,9 @@ impl UploadRegistry {
             .borrow_mut()
             .retain(|(p, _, _, _)| p != peer);
         self.paused_for_sign_in
+            .borrow_mut()
+            .retain(|_, p| p != peer);
+        self.deferred_retry_uploads
             .borrow_mut()
             .retain(|_, p| p != peer);
         self.pending_terminations
@@ -741,6 +906,8 @@ impl UploadRegistry {
         self.start_waiting_backoff_until_ms.set(0);
         self.start_waiting_retry_after_until_ms.set(0);
         self.paused_for_sign_in.borrow_mut().clear();
+        self.deferred_retry_uploads.borrow_mut().clear();
+        self.quarantined_uploads.borrow_mut().clear();
         self.pending_terminations.borrow_mut().clear();
         self.cancelling_attempts.borrow_mut().clear();
         self.staged_allocations.borrow_mut().clear();
@@ -748,6 +915,7 @@ impl UploadRegistry {
         self.waiting_uploads_wait_sign_in.set(false);
         self.start_waiting_needed.set(false);
         self.start_waiting_running.set(false);
+        self.transfer_permit_waiters.borrow_mut().clear();
     }
 
     #[cfg(all(test, not(target_arch = "wasm32")))]

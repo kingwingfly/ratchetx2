@@ -667,6 +667,17 @@ impl CallLogView {
     }
 }
 
+/// Why an upload card is paused, replacing brittle substring checks on user-facing messages (`P3-2`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum UploadPauseReason {
+    /// Waiting for server sign-in on this page's origin.
+    SignIn,
+    /// Waiting for the user to re-pick the local file after reload or file mismatch.
+    PickFile,
+    /// Paused due to a transient network, storage, capacity, or rate-limit condition.
+    Error,
+}
+
 /// An upload of an attachment to `peer`, as shown in their chat.
 /// Keyed by immutable client `attempt_id` across both `WaitingSignIn` and `Uploading` phases.
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -676,8 +687,10 @@ pub struct UploadView {
     pub conversation_gen: u64,
     /// History entry index owned by this upload.
     pub history_index: u64,
-    /// `true` while waiting for server sign-in before `StartUpload` allocates a relay blob.
-    pub waiting_sign_in: bool,
+    /// `true` while durable phase is `UPLOAD_PHASE_WAITING` (awaiting `StartUpload` allocation).
+    pub awaiting_allocation: bool,
+    /// Explicit pause reason when `state` is [`UploadState::Paused`].
+    pub pause_reason: Option<UploadPauseReason>,
     pub name: String,
     /// Bytes of the file the server has, or that are on their way, of `size`.
     pub done: u64,
@@ -691,7 +704,8 @@ impl fmt::Debug for UploadView {
             .field("peer", &short(&self.peer))
             .field("conversation_gen", &self.conversation_gen)
             .field("history_index", &self.history_index)
-            .field("waiting_sign_in", &self.waiting_sign_in)
+            .field("awaiting_allocation", &self.awaiting_allocation)
+            .field("pause_reason", &self.pause_reason)
             .field("done", &self.done)
             .field("size", &self.size)
             .field("state", &self.state)

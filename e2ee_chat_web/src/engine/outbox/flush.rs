@@ -1100,9 +1100,7 @@ impl<V: VaultStore> Engine<V> {
                                     }
                                 }
                                 let valid = pending.phase == UPLOAD_PHASE_UPLOADING
-                                    && pending.relay_id.len() == 16
-                                    && pending.key.len() == session::attachment::KEY_LENGTH
-                                    && !pending.token.is_empty();
+                                    && pending.validate().is_ok();
                                 if !valid {
                                     match self
                                         .settle_dead_undispatched_outbox_head(
@@ -1623,12 +1621,8 @@ impl<V: VaultStore> Engine<V> {
                                         || self.uploads.is_cancelling(&aid)
                                         || inner
                                             .vault
-                                            .tracked_upload_checkpoints(Some(peer))
-                                            .iter()
-                                            .any(|cp| {
-                                                cp.attempt_id.as_slice() == aid.as_slice()
-                                                    && cp.encrypted > cp.uploaded
-                                            })
+                                            .tracked_upload_checkpoint(peer, &aid)
+                                            .is_some_and(|cp| cp.encrypted > cp.uploaded)
                                 })
                                 || (first_dispatch_needs_file
                                     && first_dispatch_attempt_id.is_some_and(|aid| {

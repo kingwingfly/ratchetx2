@@ -1930,6 +1930,82 @@ impl PendingUpload {
         self.relay_id.as_slice().try_into().ok()
     }
 
+    /// Zeroize any previous `prefix_hash` bytes before replacing the buffer (`P3-11`).
+    pub fn replace_prefix_hash(&mut self, next: Vec<u8>) {
+        self.prefix_hash.zeroize();
+        self.prefix_hash = next;
+    }
+
+    /// Zeroize any previous `sealed_chunk_hash` bytes before replacing the buffer (`P3-11`).
+    pub fn replace_sealed_chunk_hash(&mut self, next: Vec<u8>) {
+        self.sealed_chunk_hash.zeroize();
+        self.sealed_chunk_hash = next;
+    }
+
+    /// Zeroize and release `sealed_chunk_hash` once the sealed chunk is acknowledged (`P3-11`).
+    pub fn clear_sealed_chunk_hash(&mut self) {
+        self.sealed_chunk_hash.zeroize();
+        self.sealed_chunk_hash.clear();
+    }
+
+    /// Validate all structural & semantic invariants of a persisted [`PendingUpload`] (`P2-8`),
+    /// returning the validated non-zero `total_chunks` count on success.
+    pub fn validate(&self) -> std::result::Result<u32, &'static str> {
+        if self.attempt_id.len() != 16 {
+            return Err("invalid attempt_id length");
+        }
+        if self.size > crate::engine::MAX_FILE_SIZE as u64 {
+            return Err("upload size exceeds maximum");
+        }
+        let total_chunks = u32::try_from(session::attachment::chunk_count(self.size))
+            .ok()
+            .filter(|&c| c > 0)
+            .ok_or("invalid chunk count")?;
+        match self.phase {
+            UPLOAD_PHASE_WAITING => {
+                if !self.relay_id.is_empty()
+                    || !self.key.is_empty()
+                    || !self.token.is_empty()
+                    || self.uploaded != 0
+                    || self.encrypted != 0
+                    || !self.prefix_hash.is_empty()
+                    || !self.sealed_chunk_hash.is_empty()
+                {
+                    return Err("waiting upload contains unexpected uploading fields");
+                }
+                Ok(total_chunks)
+            }
+            UPLOAD_PHASE_UPLOADING => {
+                if self.relay_id.len() != 16
+                    || self.key.len() != session::attachment::KEY_LENGTH
+                    || self.token.len() != 16
+                {
+                    return Err("uploading record has invalid relay credentials");
+                }
+                if self.uploaded > self.encrypted || self.encrypted > total_chunks {
+                    return Err("upload watermarks out of bounds");
+                }
+                if self.encrypted.saturating_sub(self.uploaded) > 1 {
+                    return Err("upload has more than one unacknowledged encrypted chunk");
+                }
+                if !self.prefix_hash.is_empty() && self.prefix_hash.len() != 32 {
+                    return Err("invalid prefix_hash length");
+                }
+                if self.encrypted > 0 && self.prefix_hash.len() != 32 {
+                    return Err("missing prefix_hash for encrypted chunks");
+                }
+                if !self.sealed_chunk_hash.is_empty() && self.sealed_chunk_hash.len() != 32 {
+                    return Err("invalid sealed_chunk_hash length");
+                }
+                if self.encrypted == self.uploaded && !self.sealed_chunk_hash.is_empty() {
+                    return Err("stale sealed_chunk_hash without pending encrypted chunk");
+                }
+                Ok(total_chunks)
+            }
+            _ => Err("unsupported upload phase"),
+        }
+    }
+
     fn clear_secrets(&mut self) {
         self.token.zeroize();
         self.key.zeroize();
@@ -4398,6 +4474,18 @@ impl Vault {
             .filter(|((p, _), _)| peer.is_none_or(|wanted| wanted == p))
             .map(|(_, cp)| cp.clone())
             .collect()
+    }
+
+    /// O(log N) point lookup for a single tracked upload checkpoint by `(peer, attempt_id)`.
+    pub fn tracked_upload_checkpoint(
+        &self,
+        peer: &AccountId,
+        attempt_id: &[u8; 16],
+    ) -> Option<UploadCheckpoint> {
+        self.upload_checkpoints
+            .borrow()
+            .get(&(*peer, *attempt_id))
+            .cloned()
     }
 
     /// Authenticated exclusive upper bound on history indices stored for `peer` inside

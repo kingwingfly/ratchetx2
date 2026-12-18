@@ -107,23 +107,22 @@ impl<V: VaultStore> Engine<V> {
             return Ok(());
         }
         if pointer.id.is_empty() {
+            let safe_name = crate::util::sanitize_filename(&pointer.name);
             let waiting_card = self.ui.uploads.with_untracked(|uploads| {
                 uploads
                     .iter()
-                    .find(|u| u.peer == peer && u.waiting_sign_in && u.history_index == index)
-                    .map(|u| u.state.clone())
+                    .find(|u| u.peer == peer && u.awaiting_allocation && u.history_index == index)
+                    .map(|u| (u.state.clone(), u.pause_reason))
             });
             match waiting_card {
-                Some(UploadState::Paused(reason))
-                    if !reason.contains("sign in") && !reason.contains("sign-in") =>
-                {
-                    return Err(format!("{} cannot be opened yet: {reason}.", pointer.name));
+                Some((UploadState::Paused(_), Some(crate::state::UploadPauseReason::SignIn))) => {
+                    return Err(format!("{safe_name} goes once you sign in to the server."));
+                }
+                Some((UploadState::Paused(reason), _)) => {
+                    return Err(format!("{safe_name} cannot be opened yet: {reason}."));
                 }
                 Some(_) => {
-                    return Err(format!(
-                        "{} goes once you sign in to the server.",
-                        pointer.name
-                    ));
+                    return Err(format!("{safe_name} is still uploading."));
                 }
                 None => {
                     let still_awaited = {
@@ -139,12 +138,9 @@ impl<V: VaultStore> Engine<V> {
                         })
                     };
                     if still_awaited {
-                        return Err(format!(
-                            "{} goes once you sign in to the server.",
-                            pointer.name
-                        ));
+                        return Err(format!("{safe_name} is waiting to upload."));
                     }
-                    return Err(format!("{} was never uploaded.", pointer.name));
+                    return Err(format!("{safe_name} was never uploaded."));
                 }
             }
         }

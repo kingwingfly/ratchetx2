@@ -697,16 +697,12 @@ fn message_item(
                         .iter()
                         .find(|u| {
                             u.peer == chat_peer
-                                && u.waiting_sign_in
+                                && u.awaiting_allocation
                                 && u.history_index == index
                                 && generation.is_none_or(|g| u.conversation_gen == g)
                         })
                         .is_some_and(|u| {
-                            matches!(
-                                &u.state,
-                                UploadState::Paused(reason)
-                                    if !reason.contains("sign in") && !reason.contains("sign-in")
-                            )
+                            u.pause_reason != Some(crate::state::UploadPauseReason::SignIn)
                         })
                 });
                 if waits_file {

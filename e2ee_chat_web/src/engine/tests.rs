@@ -269,6 +269,7 @@ struct MemoryVault {
     outbox: RefCell<HashMap<(AccountId, u64), OutgoingRecord>>,
     chunks: RefCell<ChunkMap>,
     uploads: RefCell<HashMap<(AccountId, Vec<u8>), PendingUpload>>,
+    corrupt_uploads: RefCell<HashMap<(AccountId, Vec<u8>), crate::vault::UploadCheckpoint>>,
     fail_save: Cell<bool>,
     fail_save_calls: RefCell<std::collections::VecDeque<bool>>,
     fail_outgoing_read: Cell<bool>,
@@ -482,6 +483,9 @@ impl VaultStore for MemoryVault {
                 self.uploads
                     .borrow_mut()
                     .remove(&(peer, attempt_id.to_vec()));
+                self.corrupt_uploads
+                    .borrow_mut()
+                    .remove(&(peer, attempt_id.to_vec()));
             }
         }
         self.save_count.set(self.save_count.get() + 1);
@@ -496,6 +500,9 @@ impl VaultStore for MemoryVault {
         self.uploads
             .borrow_mut()
             .remove(&(*peer, attempt_id.to_vec()));
+        self.corrupt_uploads
+            .borrow_mut()
+            .remove(&(*peer, attempt_id.to_vec()));
         Ok(())
     }
 
@@ -504,6 +511,15 @@ impl VaultStore for MemoryVault {
         peer: &AccountId,
         attempt_id: &[u8],
     ) -> crate::vault::Result<Option<PendingUpload>> {
+        if self
+            .corrupt_uploads
+            .borrow()
+            .contains_key(&(*peer, attempt_id.to_vec()))
+        {
+            return Err(crate::vault::Error::Corrupt(
+                "injected corrupt pending upload".into(),
+            ));
+        }
         Ok(self
             .uploads
             .borrow()
@@ -528,7 +544,8 @@ impl VaultStore for MemoryVault {
         &self,
         peer: Option<&AccountId>,
     ) -> Vec<crate::vault::UploadCheckpoint> {
-        self.uploads
+        let mut out: Vec<_> = self
+            .uploads
             .borrow()
             .iter()
             .filter(|((p, _), _)| peer.is_none_or(|t| t == p))
@@ -545,7 +562,13 @@ impl VaultStore for MemoryVault {
                 conversation_gen: upload.conversation_gen,
                 ..Default::default()
             })
-            .collect()
+            .collect();
+        for ((p, _), cp) in self.corrupt_uploads.borrow().iter() {
+            if peer.is_none_or(|t| t == p) {
+                out.push(cp.clone());
+            }
+        }
+        out
     }
 
     fn history_upper_bound(&self, peer: &AccountId) -> Option<u64> {
@@ -13465,7 +13488,7 @@ mod round5b2_tests {
             let ptr = AttachmentPointer {
                 id: relay_id.to_vec(),
                 key: key.to_vec(),
-                size: 2048,
+                size: (session::attachment::CHUNK_SIZE as u64) * 2,
                 name: "relocated.bin".into(),
                 mime: "application/octet-stream".into(),
                 expires: now_ms + 3_600_000,
@@ -13489,9 +13512,9 @@ mod round5b2_tests {
                     key: key.to_vec(),
                     name: "relocated.bin".into(),
                     mime: "application/octet-stream".into(),
-                    size: 2048,
-                    uploaded: 1024,
-                    encrypted: 1024,
+                    size: (session::attachment::CHUNK_SIZE as u64) * 2,
+                    uploaded: 1,
+                    encrypted: 1,
                     prefix_hash: vec![0u8; 32],
                     history_index: 0,
                     expires: now_ms + 3_600_000,
@@ -13804,7 +13827,7 @@ mod round5b2_tests {
                     mime: "application/octet-stream".into(),
                     size: 4096,
                     uploaded: 0,
-                    encrypted: 1024,
+                    encrypted: 1,
                     prefix_hash: vec![0u8; 32],
                     history_index: 0,
                     expires: now_ms + 3_600_000,
@@ -14267,6 +14290,1549 @@ mod round5b2_tests {
             assert!(
                 engine.queue.waits_for_sign_in(&bob_peer),
                 "DR2-P2-5: retired session eligible for ReclaimRetired must retain sign-in wait"
+            );
+        });
+    }
+}
+
+/// Regression tests for Round 5c-1 attachment upload hardening (`P1-1`, `P1-2`, `P2-1`, `P2-2`,
+/// `P2-3`, `P2-4`, `P2-5`, `P2-8`, `P2-10`, `P2-23`, and all Round 5c-1 diff-review fixes).
+#[cfg(not(target_arch = "wasm32"))]
+mod round5c1_tests {
+    use super::*;
+    use crate::content::{AttachmentPointer, Content, Kind};
+    use crate::engine::Contact;
+    use crate::engine::attachments::ChunkSource;
+    use crate::engine::attachments::machine::AttemptEvent;
+    use crate::engine::runtime::MAX_CONCURRENT_UPLOAD_TRANSFERS;
+    use crate::state::{Delivery, UploadState};
+    use crate::transport::mock_fetch;
+    use crate::vault::{
+        AppState, ContactState, DeferredRecord, HistoryEntry, Outgoing, OutgoingRecord,
+        PendingUpload, UPLOAD_PHASE_UPLOADING, UPLOAD_PHASE_WAITING,
+    };
+    use leptos::prelude::GetUntracked;
+    use prost::Message;
+    use session::protocol;
+    use sha2::{Digest, Sha256};
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    #[test]
+    fn c1_p1_1_cancel_held_cross_referenced_row_preserves_sibling_upload() {
+        let owner = leptos::prelude::Owner::new();
+        owner.with(|| {
+            let now_ms = crate::util::now();
+            let (alice, bob, alice_session, _, _) = v3_handshake_pair(now_ms);
+            let alice_sk = fixture_alice_root();
+            let bob_peer = bob.account_id();
+
+            let sibling_attempt = [0x61; 16];
+            let sibling_relay = [0x62; 16];
+            let sibling_key = [0x63; 32];
+            let sibling_token = [0x64; 16];
+
+            let vault = Rc::new(MemoryVault::default());
+            vault.uploads.borrow_mut().insert(
+                (bob_peer, sibling_attempt.to_vec()),
+                PendingUpload {
+                    attempt_id: sibling_attempt.to_vec(),
+                    relay_id: sibling_relay.to_vec(),
+                    token: sibling_token.to_vec(),
+                    key: sibling_key.to_vec(),
+                    name: "sibling.bin".into(),
+                    mime: "application/octet-stream".into(),
+                    size: 16,
+                    uploaded: 0,
+                    encrypted: 0,
+                    prefix_hash: Sha256::digest([]).to_vec(),
+                    history_index: 1,
+                    expires: now_ms + 3_600_000,
+                    phase: UPLOAD_PHASE_UPLOADING,
+                    sealed_chunk_hash: Vec::new(),
+                    conversation_gen: 1,
+                    voice_note: false,
+                    duration_ms: 0,
+                    waveform: Vec::new(),
+                },
+            );
+            let sibling_kind = Kind::Attachment(AttachmentPointer {
+                id: sibling_relay.to_vec(),
+                key: sibling_key.to_vec(),
+                size: 16,
+                name: "sibling.bin".into(),
+                mime: "application/octet-stream".into(),
+                expires: now_ms + 3_600_000,
+                voice_note: false,
+                duration_ms: 0,
+                waveform: Vec::new(),
+            });
+            let sibling_digest = crate::vault::content_kind_digest_of(&sibling_kind);
+            let sibling_entry = HistoryEntry {
+                outgoing: true,
+                at: now_ms,
+                content: Some(Content {
+                    clock: 0,
+                    kind: Some(sibling_kind.clone()),
+                    events: None,
+                    call_signal: None,
+                }),
+                delivery: Delivery::Pending.into(),
+                ..HistoryEntry::default()
+            };
+            vault
+                .entries
+                .borrow_mut()
+                .insert((bob_peer, 1), sibling_entry);
+            vault.outbox.borrow_mut().insert(
+                (bob_peer, 1),
+                OutgoingRecord::unsealed(sibling_kind.to_bytes()),
+            );
+
+            // Corrupt held row 0 cross-references row 1's `attempt_id` and `relay_id`!
+            let inner = Inner::new(
+                Rc::clone(&vault),
+                TEST_SERVER.into(),
+                TEST_AUDIENCE.into(),
+                AppState {
+                    name: "Alice".into(),
+                    server: TEST_SERVER.into(),
+                    published_at: now_ms,
+                    ..Default::default()
+                },
+                alice,
+                vec![Contact {
+                    peer: bob_peer,
+                    root_pk: bob.root_pk(),
+                    session: alice_session,
+                    state: ContactState {
+                        peer: bob_peer.as_bytes().to_vec(),
+                        root_pk: bob.root_pk().as_bytes().to_vec(),
+                        name: "Bob".into(),
+                        conversation_gen: 1,
+                        history_len: 2,
+                        outbox: vec![
+                            Outgoing {
+                                history_index: 0,
+                                sealed: false,
+                                clock: 0,
+                                awaits_upload: false,
+                                content_digest: vec![0xEE; 32],
+                                dispatched: false,
+                                attachment_id: sibling_relay.to_vec(),
+                                non_attachment: false,
+                                attachment_expires: Some(now_ms + 3_600_000),
+                                upload_attempt_id: sibling_attempt.to_vec(),
+                                previously_announced: false,
+                                resend_after_delete: false,
+                                prior_place: 0,
+                                blob_may_be_announced: false,
+                            },
+                            Outgoing {
+                                history_index: 1,
+                                sealed: false,
+                                clock: 0,
+                                awaits_upload: false,
+                                content_digest: sibling_digest,
+                                dispatched: false,
+                                attachment_id: sibling_relay.to_vec(),
+                                non_attachment: false,
+                                attachment_expires: Some(now_ms + 3_600_000),
+                                upload_attempt_id: sibling_attempt.to_vec(),
+                                previously_announced: false,
+                                resend_after_delete: false,
+                                prior_place: 0,
+                                blob_may_be_announced: false,
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                    deferred_carried: 0,
+                }],
+                DeferredRecord::default(),
+            );
+            let engine = Engine::with_inner(Ui::new(), inner, &alice_sk);
+            let sibling_worker = engine
+                .uploads
+                .try_begin_active(sibling_attempt, bob_peer, 1, Some(sibling_relay))
+                .expect("register live sibling worker");
+            let _mock = mock_fetch(|_server, path, _body| {
+                // `flush_background` after cancel_held may inspect row 1 (still uploading, 0 RPCs).
+                panic!("P1-1: sibling upload is still uploading; no RPC expected ({path})");
+            });
+
+            futures::executor::block_on(engine.cancel_held(bob_peer, 0, 1))
+                .expect("cancel_held on corrupt held row 0 must succeed");
+
+            assert!(
+                !sibling_worker.is_cancelled() && !sibling_worker.is_aborted(),
+                "P1-1: cancelling corrupt held row 0 must NOT interrupt live sibling worker"
+            );
+            assert!(
+                vault
+                    .uploads
+                    .borrow()
+                    .contains_key(&(bob_peer, sibling_attempt.to_vec())),
+                "P1-1: live sibling PendingUpload must survive"
+            );
+            assert!(
+                !vault.entries.borrow().get(&(bob_peer, 1)).unwrap().gone,
+                "P1-1: live sibling HistoryEntry must not be marked gone"
+            );
+            assert!(
+                vault.outbox.borrow().contains_key(&(bob_peer, 1)),
+                "P1-1: live sibling OutgoingRecord must survive"
+            );
+            let guard = futures::executor::block_on(engine.lock_inner());
+            let inner = guard.as_ref().unwrap();
+            assert!(
+                inner.state.pending_attachment_deletes.is_empty(),
+                "P1-1: must NOT stage relay delete for live sibling blob"
+            );
+            let bob_c = inner.contacts.iter().find(|c| c.peer == bob_peer).unwrap();
+            assert!(
+                !bob_c.is_attachment_deleted(&sibling_relay),
+                "P1-1: must NOT mark live sibling relay_id deleted"
+            );
+            assert_eq!(bob_c.state.outbox.len(), 1);
+            assert_eq!(bob_c.state.outbox[0].history_index, 1);
+        });
+    }
+
+    #[test]
+    fn c1_p1_2_promotion_and_termination_never_overwrite_unrelated_history() {
+        let owner = leptos::prelude::Owner::new();
+        owner.with(|| {
+            let now_ms = crate::util::now();
+            let (alice, bob, alice_session, _, _) = v3_handshake_pair(now_ms);
+            let alice_sk = fixture_alice_root();
+            let bob_peer = bob.account_id();
+
+            let attempt_id = [0x71; 16];
+            let relay_id = [0x72; 16];
+            let upload_token = [0x73; 16];
+
+            let vault = Rc::new(MemoryVault::default());
+            vault.uploads.borrow_mut().insert(
+                (bob_peer, attempt_id.to_vec()),
+                PendingUpload {
+                    attempt_id: attempt_id.to_vec(),
+                    relay_id: Vec::new(),
+                    token: Vec::new(),
+                    key: Vec::new(),
+                    name: "doc.txt".into(),
+                    mime: "text/plain".into(),
+                    size: 5,
+                    uploaded: 0,
+                    encrypted: 0,
+                    prefix_hash: Vec::new(),
+                    history_index: 0,
+                    expires: 0,
+                    phase: UPLOAD_PHASE_WAITING,
+                    sealed_chunk_hash: Vec::new(),
+                    conversation_gen: 1,
+                    voice_note: false,
+                    duration_ms: 0,
+                    waveform: Vec::new(),
+                },
+            );
+            // Unrelated readable incoming text message occupies index 0!
+            let unrelated_entry = HistoryEntry {
+                outgoing: false,
+                at: now_ms,
+                content: Some(Content {
+                    clock: 7,
+                    kind: Some(Kind::Text("do not overwrite me".into())),
+                    events: None,
+                    call_signal: None,
+                }),
+                delivery: Delivery::Received.into(),
+                ..HistoryEntry::default()
+            };
+            vault
+                .entries
+                .borrow_mut()
+                .insert((bob_peer, 0), unrelated_entry);
+
+            let inner = Inner::new(
+                Rc::clone(&vault),
+                TEST_SERVER.into(),
+                TEST_AUDIENCE.into(),
+                AppState {
+                    name: "Alice".into(),
+                    server: TEST_SERVER.into(),
+                    published_at: now_ms,
+                    ..Default::default()
+                },
+                alice,
+                vec![Contact {
+                    peer: bob_peer,
+                    root_pk: bob.root_pk(),
+                    session: alice_session,
+                    state: ContactState {
+                        peer: bob_peer.as_bytes().to_vec(),
+                        root_pk: bob.root_pk().as_bytes().to_vec(),
+                        name: "Bob".into(),
+                        conversation_gen: 1,
+                        history_len: 1,
+                        outbox: vec![Outgoing {
+                            history_index: 0,
+                            sealed: false,
+                            clock: 0,
+                            awaits_upload: true,
+                            content_digest: Vec::new(),
+                            dispatched: false,
+                            attachment_id: Vec::new(),
+                            non_attachment: false,
+                            attachment_expires: None,
+                            upload_attempt_id: attempt_id.to_vec(),
+                            previously_announced: false,
+                            resend_after_delete: false,
+                            prior_place: 0,
+                            blob_may_be_announced: false,
+                        }],
+                        ..Default::default()
+                    },
+                    deferred_carried: 0,
+                }],
+                DeferredRecord::default(),
+            );
+            let engine = Engine::with_inner(Ui::new(), inner, &alice_sk);
+            engine.uploads.insert_upload_file(
+                attempt_id,
+                bob_peer,
+                ChunkSource::from_bytes("doc.txt", "text/plain", b"hello".to_vec()),
+            );
+
+            let start_calls = Rc::new(Cell::new(0usize));
+            let start_cb = Rc::clone(&start_calls);
+            let _mock = mock_fetch(move |_server, path, _body| {
+                if path.ends_with("StartUpload") {
+                    start_cb.set(start_cb.get() + 1);
+                    let resp = protocol::attachment::StartUploadResponse {
+                        id: relay_id.to_vec().into(),
+                        upload_token: upload_token.to_vec().into(),
+                        expires: now_ms + 3_600_000,
+                    };
+                    Ok((200, resp.encode_to_vec()))
+                } else if path.ends_with("DeleteAttachment") {
+                    Ok((200, Vec::new()))
+                } else {
+                    panic!("unexpected RPC: {path}");
+                }
+            });
+
+            // Part A (`P1-2` & `#16`): Preflight detects conflict BEFORE calling `StartUpload`
+            // (0 RPCs!), quarantines the attempt, and preserves unrelated readable history entry 0!
+            let vgen = engine.vault_gen();
+            let err = futures::executor::block_on(
+                engine.promote_and_run_waiting(vgen, bob_peer, attempt_id, false),
+            )
+            .expect_err("P1-2: promotion must reject overwriting unrelated history entry");
+            assert!(err.contains("no longer matches"));
+            assert_eq!(
+                start_calls.get(),
+                0,
+                "#16: ownership conflict must be rejected BEFORE calling StartUpload"
+            );
+            assert!(
+                engine.uploads.is_quarantined(&attempt_id),
+                "#16: conflicting waiting upload must be quarantined from automatic retry loops"
+            );
+            // Running restore + scheduler pass MUST NOT trigger repeated `StartUpload` calls!
+            futures::executor::block_on(engine.restore_uploads_from_vault());
+            let progressed = futures::executor::block_on(engine.start_waiting_uploads());
+            assert!(!progressed);
+            assert_eq!(
+                start_calls.get(),
+                0,
+                "#16: restore + scheduler must not repeatedly allocate for a quarantined conflict"
+            );
+            let preserved = vault.entries.borrow().get(&(bob_peer, 0)).unwrap().clone();
+            assert!(!preserved.outgoing);
+            assert!(!preserved.gone);
+            assert_eq!(
+                preserved.content.as_ref().and_then(|c| c.kind.as_ref()),
+                Some(&Kind::Text("do not overwrite me".into()))
+            );
+
+            // Part B: Terminating that conflicting checkpoint MUST NOT mark unrelated entry 0 gone!
+            futures::executor::block_on(engine.apply_attempt_termination(
+                vgen,
+                bob_peer,
+                attempt_id,
+                AttemptEvent::UserCancel,
+            ))
+            .expect("termination succeeds");
+            let still_preserved = vault.entries.borrow().get(&(bob_peer, 0)).unwrap().clone();
+            assert!(
+                !still_preserved.gone,
+                "P1-2: termination must NOT mark unrelated readable entry gone"
+            );
+            assert_eq!(still_preserved.delivery(), Delivery::Received);
+            assert_eq!(
+                still_preserved
+                    .content
+                    .as_ref()
+                    .and_then(|c| c.kind.as_ref()),
+                Some(&Kind::Text("do not overwrite me".into()))
+            );
+        });
+    }
+
+    #[test]
+    fn c1_p2_1_permanent_start_upload_refusal_fences_waiting_restart() {
+        let owner = leptos::prelude::Owner::new();
+        owner.with(|| {
+            let now_ms = crate::util::now();
+            let (alice, bob, alice_session, _, _) = v3_handshake_pair(now_ms);
+            let alice_sk = fixture_alice_root();
+            let bob_peer = bob.account_id();
+
+            let attempt_id = [0x81; 16];
+            let vault = Rc::new(MemoryVault::default());
+            vault.uploads.borrow_mut().insert(
+                (bob_peer, attempt_id.to_vec()),
+                PendingUpload {
+                    attempt_id: attempt_id.to_vec(),
+                    relay_id: Vec::new(),
+                    token: Vec::new(),
+                    key: Vec::new(),
+                    name: "refused.bin".into(),
+                    mime: "application/octet-stream".into(),
+                    size: 10,
+                    uploaded: 0,
+                    encrypted: 0,
+                    prefix_hash: Vec::new(),
+                    history_index: 0,
+                    expires: 0,
+                    phase: UPLOAD_PHASE_WAITING,
+                    sealed_chunk_hash: Vec::new(),
+                    conversation_gen: 1,
+                    voice_note: false,
+                    duration_ms: 0,
+                    waveform: Vec::new(),
+                },
+            );
+            let inner = Inner::new(
+                Rc::clone(&vault),
+                TEST_SERVER.into(),
+                TEST_AUDIENCE.into(),
+                AppState {
+                    name: "Alice".into(),
+                    server: TEST_SERVER.into(),
+                    published_at: now_ms,
+                    ..Default::default()
+                },
+                alice,
+                vec![Contact {
+                    peer: bob_peer,
+                    root_pk: bob.root_pk(),
+                    session: alice_session,
+                    state: ContactState {
+                        peer: bob_peer.as_bytes().to_vec(),
+                        root_pk: bob.root_pk().as_bytes().to_vec(),
+                        name: "Bob".into(),
+                        conversation_gen: 1,
+                        history_len: 1,
+                        outbox: vec![Outgoing {
+                            history_index: 0,
+                            sealed: false,
+                            clock: 0,
+                            awaits_upload: true,
+                            content_digest: Vec::new(),
+                            dispatched: false,
+                            attachment_id: Vec::new(),
+                            non_attachment: false,
+                            attachment_expires: None,
+                            upload_attempt_id: attempt_id.to_vec(),
+                            previously_announced: false,
+                            resend_after_delete: false,
+                            prior_place: 0,
+                            blob_may_be_announced: false,
+                        }],
+                        ..Default::default()
+                    },
+                    deferred_carried: 0,
+                }],
+                DeferredRecord::default(),
+            );
+            let engine = Engine::with_inner(Ui::new(), inner, &alice_sk);
+            engine.uploads.insert_upload_file(
+                attempt_id,
+                bob_peer,
+                ChunkSource::from_bytes("refused.bin", "application/octet-stream", vec![1; 10]),
+            );
+
+            let start_calls = Rc::new(Cell::new(0usize));
+            let start_cb = Rc::clone(&start_calls);
+            let _mock = mock_fetch(move |_server, path, _body| {
+                if path.ends_with("StartUpload") {
+                    start_cb.set(start_cb.get() + 1);
+                    Ok((
+                        400,
+                        br#"{"code":"invalid_argument","message":"rejected"}"#.to_vec(),
+                    ))
+                } else {
+                    panic!("unexpected RPC: {path}");
+                }
+            });
+
+            // Hold `peer_flush_lock` while promotion receives permanent `StartUpload` refusal so
+            // `promote_and_run_waiting` drops `active_guard` and suspends waiting on R1!
+            let peer_lock = engine.queue.peer_flush_lock(&bob_peer);
+            let peer_guard = futures::executor::block_on(peer_lock.lock());
+            let vgen = engine.vault_gen();
+            let mut promote_fut =
+                Box::pin(engine.promote_and_run_waiting(vgen, bob_peer, attempt_id, false));
+            let waker = futures::task::noop_waker();
+            let mut cx = std::task::Context::from_waker(&waker);
+            assert!(
+                promote_fut.as_mut().poll(&mut cx).is_pending(),
+                "promotion must suspend waiting on peer_flush_lock for termination"
+            );
+            assert_eq!(start_calls.get(), 1);
+            assert!(
+                engine.uploads.has_pending_termination(&attempt_id),
+                "P2-1: pending termination must be recorded BEFORE dropping active_guard"
+            );
+
+            // Concurrent `start_waiting_uploads` MUST NOT re-select or re-allocate the attempt!
+            let progressed = futures::executor::block_on(engine.start_waiting_uploads());
+            assert!(!progressed);
+            assert_eq!(
+                start_calls.get(),
+                1,
+                "P2-1: start_waiting_uploads must not issue a second StartUpload while fenced"
+            );
+
+            drop(peer_guard);
+            let _ = futures::executor::block_on(promote_fut);
+            assert!(
+                !vault
+                    .uploads
+                    .borrow()
+                    .contains_key(&(bob_peer, attempt_id.to_vec())),
+                "terminated waiting upload must be deleted once peer_flush_lock releases"
+            );
+        });
+    }
+
+    #[test]
+    fn c1_p2_2_relay_expiry_enforced_before_resume_and_put() {
+        let owner = leptos::prelude::Owner::new();
+        owner.with(|| {
+            let now_ms = crate::util::now();
+            let (alice, bob, alice_session, _, _) = v3_handshake_pair(now_ms);
+            let alice_sk = fixture_alice_root();
+            let bob_peer = bob.account_id();
+
+            let attempt_id = [0x91; 16];
+            let relay_id = [0x92; 16];
+            let key = [0x93; 32];
+            let token = [0x94; 16];
+
+            let vault = Rc::new(MemoryVault::default());
+            vault.uploads.borrow_mut().insert(
+                (bob_peer, attempt_id.to_vec()),
+                PendingUpload {
+                    attempt_id: attempt_id.to_vec(),
+                    relay_id: relay_id.to_vec(),
+                    token: token.to_vec(),
+                    key: key.to_vec(),
+                    name: "expired.bin".into(),
+                    mime: "application/octet-stream".into(),
+                    size: 12,
+                    uploaded: 0,
+                    encrypted: 0,
+                    prefix_hash: Sha256::digest([]).to_vec(),
+                    history_index: 0,
+                    expires: now_ms.saturating_sub(5_000),
+                    phase: UPLOAD_PHASE_UPLOADING,
+                    sealed_chunk_hash: Vec::new(),
+                    conversation_gen: 1,
+                    voice_note: false,
+                    duration_ms: 0,
+                    waveform: Vec::new(),
+                },
+            );
+            let inner = Inner::new(
+                Rc::clone(&vault),
+                TEST_SERVER.into(),
+                TEST_AUDIENCE.into(),
+                AppState {
+                    name: "Alice".into(),
+                    server: TEST_SERVER.into(),
+                    published_at: now_ms,
+                    ..Default::default()
+                },
+                alice,
+                vec![Contact {
+                    peer: bob_peer,
+                    root_pk: bob.root_pk(),
+                    session: alice_session,
+                    state: ContactState {
+                        peer: bob_peer.as_bytes().to_vec(),
+                        root_pk: bob.root_pk().as_bytes().to_vec(),
+                        name: "Bob".into(),
+                        conversation_gen: 1,
+                        history_len: 1,
+                        outbox: vec![Outgoing {
+                            history_index: 0,
+                            sealed: false,
+                            clock: 0,
+                            awaits_upload: false,
+                            content_digest: Vec::new(),
+                            dispatched: false,
+                            attachment_id: relay_id.to_vec(),
+                            non_attachment: false,
+                            attachment_expires: Some(now_ms.saturating_sub(5_000)),
+                            upload_attempt_id: attempt_id.to_vec(),
+                            previously_announced: false,
+                            resend_after_delete: false,
+                            prior_place: 0,
+                            blob_may_be_announced: false,
+                        }],
+                        ..Default::default()
+                    },
+                    deferred_carried: 0,
+                }],
+                DeferredRecord::default(),
+            );
+            let engine = Engine::with_inner(Ui::new(), inner, &alice_sk);
+            let _mock = mock_fetch(|_server, path, _body| {
+                panic!("P2-2: expired upload must never issue RPC ({path})")
+            });
+
+            let err = futures::executor::block_on(engine.resume_upload_attempt_inner(
+                attempt_id,
+                Some(ChunkSource::from_bytes(
+                    "expired.bin",
+                    "application/octet-stream",
+                    vec![7; 12],
+                )),
+                false,
+            ))
+            .expect_err("P2-2: resuming expired upload must fail and settle locally");
+            assert!(err.contains("expired"));
+            assert!(
+                !vault
+                    .uploads
+                    .borrow()
+                    .contains_key(&(bob_peer, attempt_id.to_vec())),
+                "P2-2: expired upload must be retired cleanly on resume"
+            );
+        });
+    }
+
+    #[test]
+    fn c1_p2_4_manual_resume_respects_server_retry_after_deadline() {
+        let owner = leptos::prelude::Owner::new();
+        owner.with(|| {
+            let now_ms = crate::util::now();
+            let (alice, bob, alice_session, _, _) = v3_handshake_pair(now_ms);
+            let alice_sk = fixture_alice_root();
+            let bob_peer = bob.account_id();
+
+            let attempt_id = [0xA1; 16];
+            let relay_id = [0xA2; 16];
+            let vault = Rc::new(MemoryVault::default());
+            vault.uploads.borrow_mut().insert(
+                (bob_peer, attempt_id.to_vec()),
+                PendingUpload {
+                    attempt_id: attempt_id.to_vec(),
+                    relay_id: relay_id.to_vec(),
+                    token: vec![0xA3; 16],
+                    key: vec![0xA4; 32],
+                    name: "rate.bin".into(),
+                    mime: "application/octet-stream".into(),
+                    size: 10,
+                    uploaded: 0,
+                    encrypted: 0,
+                    prefix_hash: Sha256::digest([]).to_vec(),
+                    history_index: 0,
+                    expires: now_ms + 3_600_000,
+                    phase: UPLOAD_PHASE_UPLOADING,
+                    sealed_chunk_hash: Vec::new(),
+                    conversation_gen: 1,
+                    voice_note: false,
+                    duration_ms: 0,
+                    waveform: Vec::new(),
+                },
+            );
+            let inner = Inner::new(
+                Rc::clone(&vault),
+                TEST_SERVER.into(),
+                TEST_AUDIENCE.into(),
+                AppState {
+                    name: "Alice".into(),
+                    server: TEST_SERVER.into(),
+                    published_at: now_ms,
+                    ..Default::default()
+                },
+                alice,
+                vec![Contact {
+                    peer: bob_peer,
+                    root_pk: bob.root_pk(),
+                    session: alice_session,
+                    state: ContactState {
+                        peer: bob_peer.as_bytes().to_vec(),
+                        root_pk: bob.root_pk().as_bytes().to_vec(),
+                        name: "Bob".into(),
+                        conversation_gen: 1,
+                        history_len: 1,
+                        ..Default::default()
+                    },
+                    deferred_carried: 0,
+                }],
+                DeferredRecord::default(),
+            );
+            let engine = Engine::with_inner(Ui::new(), inner, &alice_sk);
+            engine.uploads.record_start_waiting_retry_after(60_000);
+            let _mock = mock_fetch(|_server, path, _body| {
+                panic!("P2-4: manual resume during Retry-After must issue ZERO RPCs ({path})")
+            });
+
+            let res = futures::executor::block_on(engine.resume_upload_attempt_inner(
+                attempt_id,
+                Some(ChunkSource::from_bytes(
+                    "rate.bin",
+                    "application/octet-stream",
+                    vec![9; 10],
+                )),
+                false,
+            ));
+            assert!(
+                res.is_err(),
+                "P2-4: manual resume must defer while server Retry-After is active"
+            );
+            assert!(engine.uploads.start_waiting_needed());
+            assert!(
+                engine.uploads.is_deferred_retry(&attempt_id),
+                "#12: deferred uploading attempt must be tracked so scheduler resumes it"
+            );
+
+            // Once Retry-After passes, `start_waiting_uploads()` MUST resume the deferred upload!
+            drop(_mock);
+            engine.uploads.clear_start_waiting_retry_after_for_test();
+            let put_calls = Rc::new(Cell::new(0usize));
+            let put_cb = Rc::clone(&put_calls);
+            let _mock_put = mock_fetch(move |_server, path, _body| {
+                if path.ends_with("PutChunk") {
+                    put_cb.set(put_cb.get() + 1);
+                    Ok((200, Vec::new()))
+                } else {
+                    panic!("unexpected RPC after Retry-After expiry: {path}");
+                }
+            });
+            let progressed = futures::executor::block_on(engine.start_waiting_uploads());
+            assert!(
+                progressed && put_calls.get() == 1,
+                "#12: start_waiting_uploads must resume deferred uploading attempt once Retry-After expires"
+            );
+            assert!(
+                !vault.uploads.borrow().contains_key(&(bob_peer, attempt_id.to_vec())),
+                "#12: completed deferred upload must be retired"
+            );
+        });
+    }
+
+    #[test]
+    fn c1_p2_5_cross_origin_put_sign_in_required_settles_permanently() {
+        let owner = leptos::prelude::Owner::new();
+        owner.with(|| {
+            let now_ms = crate::util::now();
+            let (alice, bob, alice_session, _, _) = v3_handshake_pair(now_ms);
+            let alice_sk = fixture_alice_root();
+            let bob_peer = bob.account_id();
+
+            let attempt_id = [0xB1; 16];
+            let relay_id = [0xB2; 16];
+            let key = [0xB3; 32];
+            let token = [0xB4; 16];
+
+            let att_kind = Kind::Attachment(AttachmentPointer {
+                id: relay_id.to_vec(),
+                key: key.to_vec(),
+                size: 16,
+                name: "cross.bin".into(),
+                mime: "application/octet-stream".into(),
+                expires: now_ms + 3_600_000,
+                voice_note: false,
+                duration_ms: 0,
+                waveform: Vec::new(),
+            });
+            let att_digest = crate::vault::content_kind_digest_of(&att_kind);
+            let vault = Rc::new(MemoryVault::default());
+            vault.entries.borrow_mut().insert(
+                (bob_peer, 0),
+                HistoryEntry {
+                    outgoing: true,
+                    at: now_ms,
+                    content: Some(Content {
+                        clock: 0,
+                        kind: Some(att_kind.clone()),
+                        events: None,
+                        call_signal: None,
+                    }),
+                    delivery: Delivery::Pending.into(),
+                    ..HistoryEntry::default()
+                },
+            );
+            vault
+                .outbox
+                .borrow_mut()
+                .insert((bob_peer, 0), OutgoingRecord::unsealed(att_kind.to_bytes()));
+            vault.uploads.borrow_mut().insert(
+                (bob_peer, attempt_id.to_vec()),
+                PendingUpload {
+                    attempt_id: attempt_id.to_vec(),
+                    relay_id: relay_id.to_vec(),
+                    token: token.to_vec(),
+                    key: key.to_vec(),
+                    name: "cross.bin".into(),
+                    mime: "application/octet-stream".into(),
+                    size: 16,
+                    uploaded: 0,
+                    encrypted: 0,
+                    prefix_hash: Sha256::digest([]).to_vec(),
+                    history_index: 0,
+                    expires: now_ms + 3_600_000,
+                    phase: UPLOAD_PHASE_UPLOADING,
+                    sealed_chunk_hash: Vec::new(),
+                    conversation_gen: 1,
+                    voice_note: false,
+                    duration_ms: 0,
+                    waveform: Vec::new(),
+                },
+            );
+            let inner = Inner::new(
+                Rc::clone(&vault),
+                "https://other-relay.example".into(),
+                TEST_AUDIENCE.into(),
+                AppState {
+                    name: "Alice".into(),
+                    server: "https://other-relay.example".into(),
+                    published_at: now_ms,
+                    ..Default::default()
+                },
+                alice,
+                vec![Contact {
+                    peer: bob_peer,
+                    root_pk: bob.root_pk(),
+                    session: alice_session,
+                    state: ContactState {
+                        peer: bob_peer.as_bytes().to_vec(),
+                        root_pk: bob.root_pk().as_bytes().to_vec(),
+                        name: "Bob".into(),
+                        conversation_gen: 1,
+                        history_len: 1,
+                        outbox: vec![Outgoing {
+                            history_index: 0,
+                            sealed: false,
+                            clock: 0,
+                            awaits_upload: false,
+                            content_digest: att_digest,
+                            dispatched: false,
+                            attachment_id: relay_id.to_vec(),
+                            non_attachment: false,
+                            attachment_expires: Some(now_ms + 3_600_000),
+                            upload_attempt_id: attempt_id.to_vec(),
+                            previously_announced: false,
+                            resend_after_delete: false,
+                            prior_place: 0,
+                            blob_may_be_announced: false,
+                        }],
+                        ..Default::default()
+                    },
+                    deferred_carried: 0,
+                }],
+                DeferredRecord::default(),
+            );
+            let engine = Engine::with_inner(Ui::new(), inner, &alice_sk);
+            let put_calls = Rc::new(Cell::new(0usize));
+            let put_cb = Rc::clone(&put_calls);
+            let _mock = mock_fetch(move |_server, path, _body| {
+                if path.ends_with("PutChunk") {
+                    put_cb.set(put_cb.get() + 1);
+                    Ok((
+                        403,
+                        br#"{"code":"permission_denied","message":"sign in required"}"#.to_vec(),
+                    ))
+                } else if path.ends_with("DeleteAttachment") {
+                    Ok((200, Vec::new()))
+                } else if path.ends_with("PushV3") {
+                    let resp = protocol::mailbox_v3::PushV3Response { sequence: 1 };
+                    Ok((200, resp.encode_to_vec()))
+                } else {
+                    panic!("unexpected RPC: {path}");
+                }
+            });
+
+            // `origin()` on host is "", so `https://other-relay.example` is cross-origin!
+            let err = futures::executor::block_on(engine.resume_upload_attempt_inner(
+                attempt_id,
+                Some(ChunkSource::from_bytes(
+                    "cross.bin",
+                    "application/octet-stream",
+                    vec![0x55; 16],
+                )),
+                false,
+            ))
+            .expect_err("P2-5: cross-origin PUT SignInRequired must return Err");
+            assert_eq!(put_calls.get(), 1, "PutChunk must have been invoked once");
+            assert!(err.contains("signed in"));
+            assert!(
+                !vault
+                    .uploads
+                    .borrow()
+                    .contains_key(&(bob_peer, attempt_id.to_vec())),
+                "P2-5: cross-origin PUT SignInRequired must settle and remove PendingUpload"
+            );
+            let guard = futures::executor::block_on(engine.lock_inner());
+            let bob_c = guard
+                .as_ref()
+                .unwrap()
+                .contacts
+                .iter()
+                .find(|c| c.peer == bob_peer)
+                .unwrap();
+            assert!(
+                bob_c.state.outbox.is_empty(),
+                "P2-5: undispatched outbox row must be cleared so trailing FIFO advances"
+            );
+        });
+    }
+
+    #[test]
+    fn c1_p2_8_malformed_pending_upload_not_completed_and_card_paused() {
+        let owner = leptos::prelude::Owner::new();
+        owner.with(|| {
+            let now_ms = crate::util::now();
+            let (alice, bob, alice_session, _, _) = v3_handshake_pair(now_ms);
+            let alice_sk = fixture_alice_root();
+            let bob_peer = bob.account_id();
+
+            // 1. Validate rejects oversized, out-of-bounds watermarks, multi-chunk gap, and bad token.
+            let base = PendingUpload {
+                attempt_id: vec![0xC1; 16],
+                relay_id: vec![0xC2; 16],
+                token: vec![0xC3; 16],
+                key: vec![0xC4; 32],
+                name: "bad.bin".into(),
+                mime: "application/octet-stream".into(),
+                size: 100,
+                uploaded: 0,
+                encrypted: 0,
+                prefix_hash: Sha256::digest([]).to_vec(),
+                history_index: 0,
+                expires: now_ms + 3_600_000,
+                phase: UPLOAD_PHASE_UPLOADING,
+                sealed_chunk_hash: Vec::new(),
+                conversation_gen: 1,
+                voice_note: false,
+                duration_ms: 0,
+                waveform: Vec::new(),
+            };
+            assert!(base.validate().is_ok());
+            let mut oversized = base.clone();
+            oversized.size = (crate::engine::MAX_FILE_SIZE as u64) + 1;
+            assert!(oversized.validate().is_err());
+            let mut bad_gap = base.clone();
+            bad_gap.size = (session::attachment::CHUNK_SIZE as u64) * 3;
+            bad_gap.encrypted = 2;
+            bad_gap.uploaded = 0;
+            assert!(bad_gap.validate().is_err());
+            let mut bad_token = base.clone();
+            bad_token.token = vec![0xC3; 8];
+            assert!(bad_token.validate().is_err());
+
+            // 2. Resuming a checkpoint with a malformed token MUST pause the card (never leave Checking).
+            let attempt_id = [0xC1; 16];
+            let vault = Rc::new(MemoryVault::default());
+            vault
+                .uploads
+                .borrow_mut()
+                .insert((bob_peer, attempt_id.to_vec()), bad_token.clone());
+            let inner = Inner::new(
+                Rc::clone(&vault),
+                TEST_SERVER.into(),
+                TEST_AUDIENCE.into(),
+                AppState {
+                    name: "Alice".into(),
+                    server: TEST_SERVER.into(),
+                    published_at: now_ms,
+                    ..Default::default()
+                },
+                alice,
+                vec![Contact {
+                    peer: bob_peer,
+                    root_pk: bob.root_pk(),
+                    session: alice_session,
+                    state: ContactState {
+                        peer: bob_peer.as_bytes().to_vec(),
+                        root_pk: bob.root_pk().as_bytes().to_vec(),
+                        name: "Bob".into(),
+                        conversation_gen: 1,
+                        history_len: 1,
+                        ..Default::default()
+                    },
+                    deferred_carried: 0,
+                }],
+                DeferredRecord::default(),
+            );
+            let engine = Engine::with_inner(Ui::new(), inner, &alice_sk);
+            let _ = futures::executor::block_on(engine.resume_upload_attempt_inner(
+                attempt_id,
+                Some(ChunkSource::from_bytes(
+                    "bad.bin",
+                    "application/octet-stream",
+                    vec![1; 100],
+                )),
+                false,
+            ))
+            .expect_err("malformed token must fail resume");
+            let uploads_ui = engine.ui.uploads.get_untracked();
+            assert!(
+                uploads_ui
+                    .iter()
+                    .find(|u| u.attempt_id == attempt_id)
+                    .is_some_and(|u| matches!(u.state, UploadState::Paused(_))),
+                "P2-3/P2-8: malformed upload resume must show Paused card, never stuck Checking"
+            );
+
+            // 3. `restore_uploads_from_vault` MUST route malformed upload through corrupt recovery
+            //    (staging delete using the valid 32B key) instead of treating it as completed!
+            let _mock = mock_fetch(|_server, path, _body| {
+                if path.ends_with("DeleteAttachment") {
+                    // Fail transiently so the staged row remains observable in pending_attachment_deletes!
+                    Ok((
+                        503,
+                        br#"{"code":"unavailable","message":"offline"}"#.to_vec(),
+                    ))
+                } else {
+                    panic!("unexpected RPC: {path}");
+                }
+            });
+            futures::executor::block_on(engine.restore_uploads_from_vault());
+            let guard = futures::executor::block_on(engine.lock_inner());
+            let inner = guard.as_ref().unwrap();
+            assert!(
+                inner
+                    .state
+                    .pending_attachment_deletes
+                    .iter()
+                    .any(|d| d.id == vec![0xC2; 16] && d.key == vec![0xC4; 32]),
+                "P2-8/P2-10: restore must recover valid key and stage relay delete for malformed upload"
+            );
+        });
+    }
+
+    #[test]
+    fn c1_p2_10_termination_and_restore_recover_key_from_unsealed_outgoing() {
+        let owner = leptos::prelude::Owner::new();
+        owner.with(|| {
+            let now_ms = crate::util::now();
+            let (alice, bob, alice_session, _, _) = v3_handshake_pair(now_ms);
+            let alice_sk = fixture_alice_root();
+            let bob_peer = bob.account_id();
+
+            let attempt_id = [0xD1; 16];
+            let relay_id = [0xD2; 16];
+            let ptr_key = [0xD3; 32];
+            let expires = now_ms + 3_600_000;
+            let ptr_kind = Kind::Attachment(AttachmentPointer {
+                id: relay_id.to_vec(),
+                key: ptr_key.to_vec(),
+                size: 42,
+                name: "recover.bin".into(),
+                mime: "application/octet-stream".into(),
+                expires,
+                voice_note: false,
+                duration_ms: 0,
+                waveform: Vec::new(),
+            });
+            let digest = crate::vault::content_kind_digest_of(&ptr_kind);
+
+            // Both PendingUpload AND HistoryEntry are corrupt/missing, ONLY unsealed OutgoingRecord
+            // retains the valid 32-byte attachment key!
+            let vault = Rc::new(MemoryVault::default());
+            vault.corrupt_uploads.borrow_mut().insert(
+                (bob_peer, attempt_id.to_vec()),
+                crate::vault::UploadCheckpoint {
+                    peer: bob_peer.as_bytes().to_vec(),
+                    attempt_id: attempt_id.to_vec(),
+                    relay_id: relay_id.to_vec(),
+                    history_index: 0,
+                    conversation_gen: 1,
+                    phase: UPLOAD_PHASE_UPLOADING,
+                    uploaded: 0,
+                    encrypted: 0,
+                    revision: 1,
+                    prefix_hash: Vec::new(),
+                    sealed_chunk_hash: Vec::new(),
+                },
+            );
+            vault.outbox.borrow_mut().insert(
+                (bob_peer, 0),
+                OutgoingRecord::unsealed(ptr_kind.to_bytes()),
+            );
+
+            let inner = Inner::new(
+                Rc::clone(&vault),
+                TEST_SERVER.into(),
+                TEST_AUDIENCE.into(),
+                AppState {
+                    name: "Alice".into(),
+                    server: TEST_SERVER.into(),
+                    published_at: now_ms,
+                    ..Default::default()
+                },
+                alice,
+                vec![Contact {
+                    peer: bob_peer,
+                    root_pk: bob.root_pk(),
+                    session: alice_session,
+                    state: ContactState {
+                        peer: bob_peer.as_bytes().to_vec(),
+                        root_pk: bob.root_pk().as_bytes().to_vec(),
+                        name: "Bob".into(),
+                        conversation_gen: 1,
+                        history_len: 1,
+                        outbox: vec![Outgoing {
+                            history_index: 0,
+                            sealed: false,
+                            clock: 0,
+                            awaits_upload: false,
+                            content_digest: digest,
+                            dispatched: false,
+                            attachment_id: relay_id.to_vec(),
+                            non_attachment: false,
+                            attachment_expires: Some(expires),
+                            upload_attempt_id: attempt_id.to_vec(),
+                            previously_announced: false,
+                            resend_after_delete: false,
+                            prior_place: 0,
+                            blob_may_be_announced: false,
+                        }],
+                        ..Default::default()
+                    },
+                    deferred_carried: 0,
+                }],
+                DeferredRecord::default(),
+            );
+            let engine = Engine::with_inner(Ui::new(), inner, &alice_sk);
+            let _mock = mock_fetch(|_server, path, _body| {
+                if path.ends_with("DeleteAttachment") {
+                    Ok((
+                        503,
+                        br#"{"code":"unavailable","message":"offline"}"#.to_vec(),
+                    ))
+                } else {
+                    panic!("unexpected RPC: {path}");
+                }
+            });
+
+            let vgen = engine.vault_gen();
+            futures::executor::block_on(engine.apply_attempt_termination(
+                vgen,
+                bob_peer,
+                attempt_id,
+                AttemptEvent::UserCancel,
+            ))
+            .expect("termination with corrupt PendingUpload must succeed");
+            let guard = futures::executor::block_on(engine.lock_inner());
+            let inner = guard.as_ref().unwrap();
+            assert!(
+                inner
+                    .state
+                    .pending_attachment_deletes
+                    .iter()
+                    .any(|d| d.id == relay_id.to_vec() && d.key == ptr_key.to_vec()),
+                "P2-10: termination must recover ptr.key from unsealed OutgoingRecord before deleting it"
+            );
+        });
+    }
+
+    #[test]
+    fn c1_p2_23_transfer_permit_bounds_concurrent_uploads_and_yields_on_cancel() {
+        let owner = leptos::prelude::Owner::new();
+        owner.with(|| {
+            let now_ms = crate::util::now();
+            let (alice, bob, alice_session, _, _) = v3_handshake_pair(now_ms);
+            let alice_sk = fixture_alice_root();
+            let bob_peer = bob.account_id();
+
+            let engine = Engine::with_inner(
+                Ui::new(),
+                Inner::new(
+                    Rc::new(MemoryVault::default()),
+                    TEST_SERVER.into(),
+                    TEST_AUDIENCE.into(),
+                    AppState {
+                        name: "Alice".into(),
+                        server: TEST_SERVER.into(),
+                        published_at: now_ms,
+                        ..Default::default()
+                    },
+                    alice,
+                    vec![Contact {
+                        peer: bob_peer,
+                        root_pk: bob.root_pk(),
+                        session: alice_session,
+                        state: ContactState {
+                            peer: bob_peer.as_bytes().to_vec(),
+                            root_pk: bob.root_pk().as_bytes().to_vec(),
+                            name: "Bob".into(),
+                            conversation_gen: 1,
+                            ..Default::default()
+                        },
+                        deferred_carried: 0,
+                    }],
+                    DeferredRecord::default(),
+                ),
+                &alice_sk,
+            );
+
+            let mut guards = Vec::new();
+            let mut permits = Vec::new();
+            for i in 0..MAX_CONCURRENT_UPLOAD_TRANSFERS {
+                let aid = [0xE0 + i as u8; 16];
+                let g = engine
+                    .uploads
+                    .try_begin_active(aid, bob_peer, 1, None)
+                    .unwrap();
+                let p = futures::executor::block_on(engine.uploads.acquire_transfer_permit(&g))
+                    .expect("within concurrency bound");
+                guards.push(g);
+                permits.push(p);
+            }
+
+            // Next worker must wait while all permits are held!
+            let waiter_aid = [0xEF; 16];
+            let waiter_guard = engine
+                .uploads
+                .try_begin_active(waiter_aid, bob_peer, 1, None)
+                .unwrap();
+            let mut waiter_fut = Box::pin(engine.uploads.acquire_transfer_permit(&waiter_guard));
+            let waker = futures::task::noop_waker();
+            let mut cx = std::task::Context::from_waker(&waker);
+            assert!(
+                waiter_fut.as_mut().poll(&mut cx).is_pending(),
+                "P2-23: transfer permit must block beyond MAX_CONCURRENT_UPLOAD_TRANSFERS"
+            );
+
+            // Cancelling the waiting attempt resolves cleanly with `None`!
+            engine.uploads.latch_cancel(waiter_aid);
+            assert!(
+                futures::executor::block_on(waiter_fut).is_none(),
+                "P2-23: cancelled waiter must yield None immediately"
+            );
+            engine.uploads.clear_cancelling(&waiter_aid);
+
+            // `#10` Permit handoff: queue waiter2 AND waiter3, drop one permit so waiter2 gets
+            // handed the permit in its oneshot channel, then cancel waiter2 BEFORE polling it;
+            // waiter3 MUST receive the permit cleanly without starving!
+            let waiter2_aid = [0xEE; 16];
+            let waiter2_guard = engine
+                .uploads
+                .try_begin_active(waiter2_aid, bob_peer, 1, None)
+                .unwrap();
+            let mut waiter2_fut = Box::pin(engine.uploads.acquire_transfer_permit(&waiter2_guard));
+            assert!(waiter2_fut.as_mut().poll(&mut cx).is_pending());
+
+            let waiter3_aid = [0xED; 16];
+            let waiter3_guard = engine
+                .uploads
+                .try_begin_active(waiter3_aid, bob_peer, 1, None)
+                .unwrap();
+            let mut waiter3_fut = Box::pin(engine.uploads.acquire_transfer_permit(&waiter3_guard));
+            assert!(waiter3_fut.as_mut().poll(&mut cx).is_pending());
+
+            // Release 1 permit -> transferred into waiter2's channel; now cancel waiter2 BEFORE poll!
+            permits.pop();
+            engine.uploads.latch_cancel(waiter2_aid);
+            assert!(
+                futures::executor::block_on(waiter2_fut).is_none(),
+                "#10: cancelled waiter2 must drop handed-off permit and return None"
+            );
+            assert!(
+                futures::executor::block_on(waiter3_fut).is_some(),
+                "#10: dropping waiter2's handed-off permit must wake waiter3 without losing capacity"
+            );
+            drop(guards);
+        });
+    }
+
+    #[test]
+    fn c1_dr_ownership_restore_relocated_and_completed_edges() {
+        let owner = leptos::prelude::Owner::new();
+        owner.with(|| {
+            let now_ms = crate::util::now();
+            let (alice, bob, alice_session, _, _) = v3_handshake_pair(now_ms);
+            let alice_sk = fixture_alice_root();
+            let bob_peer = bob.account_id();
+
+            // Part A (#4): Held text row carrying stale `upload_attempt_id` of a live attachment
+            // at the same index must cancel ONLY the text row without touching the attachment!
+            let att_aid = [0xF1; 16];
+            let att_rid = [0xF2; 16];
+            let att_key = [0xF3; 32];
+            let att_token = [0xF4; 16];
+            let vault = Rc::new(MemoryVault::default());
+            vault.uploads.borrow_mut().insert(
+                (bob_peer, att_aid.to_vec()),
+                PendingUpload {
+                    attempt_id: att_aid.to_vec(),
+                    relay_id: att_rid.to_vec(),
+                    token: att_token.to_vec(),
+                    key: att_key.to_vec(),
+                    name: "live.bin".into(),
+                    mime: "application/octet-stream".into(),
+                    size: 16,
+                    uploaded: 0,
+                    encrypted: 0,
+                    prefix_hash: Sha256::digest([]).to_vec(),
+                    history_index: 0,
+                    expires: now_ms + 3_600_000,
+                    phase: UPLOAD_PHASE_UPLOADING,
+                    sealed_chunk_hash: Vec::new(),
+                    conversation_gen: 1,
+                    voice_note: false,
+                    duration_ms: 0,
+                    waveform: Vec::new(),
+                },
+            );
+            // Part B (#2): Corrupt checkpoint sharing `att_rid` with intact upload `att_aid`!
+            let corrupt_aid = [0xF5; 16];
+            vault.corrupt_uploads.borrow_mut().insert(
+                (bob_peer, corrupt_aid.to_vec()),
+                crate::vault::UploadCheckpoint {
+                    peer: bob_peer.as_bytes().to_vec(),
+                    attempt_id: corrupt_aid.to_vec(),
+                    relay_id: att_rid.to_vec(),
+                    history_index: 2,
+                    conversation_gen: 1,
+                    phase: UPLOAD_PHASE_UPLOADING,
+                    uploaded: 0,
+                    encrypted: 0,
+                    revision: 1,
+                    prefix_hash: Vec::new(),
+                    sealed_chunk_hash: Vec::new(),
+                },
+            );
+            // Part C (#20): Already-completed uploading checkpoint (`uploaded == total_chunks == 1`)!
+            let done_aid = [0xF6; 16];
+            let done_rid = [0xF7; 16];
+            vault.uploads.borrow_mut().insert(
+                (bob_peer, done_aid.to_vec()),
+                PendingUpload {
+                    attempt_id: done_aid.to_vec(),
+                    relay_id: done_rid.to_vec(),
+                    token: vec![0xF8; 16],
+                    key: vec![0xF9; 32],
+                    name: "done.bin".into(),
+                    mime: "application/octet-stream".into(),
+                    size: 16,
+                    uploaded: 1,
+                    encrypted: 1,
+                    prefix_hash: Sha256::digest([0u8; 16]).to_vec(),
+                    history_index: 3,
+                    expires: now_ms + 3_600_000,
+                    phase: UPLOAD_PHASE_UPLOADING,
+                    sealed_chunk_hash: Vec::new(),
+                    conversation_gen: 1,
+                    voice_note: false,
+                    duration_ms: 0,
+                    waveform: Vec::new(),
+                },
+            );
+
+            let legacy_kind = Kind::Attachment(AttachmentPointer {
+                id: att_rid.to_vec(),
+                key: att_key.to_vec(),
+                size: 16,
+                name: "live.bin".into(),
+                mime: "application/octet-stream".into(),
+                expires: now_ms + 3_600_000,
+                voice_note: false,
+                duration_ms: 0,
+                waveform: Vec::new(),
+            });
+            let legacy_digest = crate::vault::content_kind_digest_of(&legacy_kind);
+            vault.entries.borrow_mut().insert(
+                (bob_peer, 1),
+                HistoryEntry {
+                    outgoing: true,
+                    at: now_ms,
+                    content: Some(Content {
+                        clock: 0,
+                        kind: Some(legacy_kind.clone()),
+                        events: None,
+                        call_signal: None,
+                    }),
+                    delivery: Delivery::Pending.into(),
+                    ..HistoryEntry::default()
+                },
+            );
+            vault.outbox.borrow_mut().insert(
+                (bob_peer, 1),
+                OutgoingRecord::unsealed(legacy_kind.to_bytes()),
+            );
+
+            let inner = Inner::new(
+                Rc::clone(&vault),
+                TEST_SERVER.into(),
+                TEST_AUDIENCE.into(),
+                AppState {
+                    name: "Alice".into(),
+                    server: TEST_SERVER.into(),
+                    published_at: now_ms,
+                    ..Default::default()
+                },
+                alice,
+                vec![Contact {
+                    peer: bob_peer,
+                    root_pk: bob.root_pk(),
+                    session: alice_session,
+                    state: ContactState {
+                        peer: bob_peer.as_bytes().to_vec(),
+                        root_pk: bob.root_pk().as_bytes().to_vec(),
+                        name: "Bob".into(),
+                        conversation_gen: 1,
+                        history_len: 6,
+                        outbox: vec![
+                            // Text row at index 0 with stale `upload_attempt_id = att_aid`!
+                            Outgoing {
+                                history_index: 0,
+                                sealed: false,
+                                clock: 0,
+                                awaits_upload: false,
+                                content_digest: vec![0x11; 32],
+                                dispatched: false,
+                                attachment_id: Vec::new(),
+                                non_attachment: true,
+                                attachment_expires: None,
+                                upload_attempt_id: att_aid.to_vec(),
+                                previously_announced: false,
+                                resend_after_delete: false,
+                                prior_place: 0,
+                                blob_may_be_announced: false,
+                            },
+                            // Live legacy sibling row with EMPTY `upload_attempt_id` referencing `att_rid` (#1)!
+                            Outgoing {
+                                history_index: 1,
+                                sealed: false,
+                                clock: 0,
+                                awaits_upload: false,
+                                content_digest: legacy_digest,
+                                dispatched: false,
+                                attachment_id: att_rid.to_vec(),
+                                non_attachment: false,
+                                attachment_expires: Some(now_ms + 3_600_000),
+                                upload_attempt_id: Vec::new(),
+                                previously_announced: false,
+                                resend_after_delete: false,
+                                prior_place: 0,
+                                blob_may_be_announced: false,
+                            },
+                            // Corrupt checkpoint's undispatched row at index 2 sharing `att_rid` (#2)!
+                            Outgoing {
+                                history_index: 2,
+                                sealed: false,
+                                clock: 0,
+                                awaits_upload: false,
+                                content_digest: vec![0x33; 32],
+                                dispatched: false,
+                                attachment_id: att_rid.to_vec(),
+                                non_attachment: false,
+                                attachment_expires: Some(now_ms + 3_600_000),
+                                upload_attempt_id: corrupt_aid.to_vec(),
+                                previously_announced: false,
+                                resend_after_delete: false,
+                                prior_place: 0,
+                                blob_may_be_announced: false,
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                    deferred_carried: 0,
+                }],
+                DeferredRecord::default(),
+            );
+            let engine = Engine::with_inner(Ui::new(), inner, &alice_sk);
+            let live_worker = engine
+                .uploads
+                .try_begin_active(att_aid, bob_peer, 1, Some(att_rid))
+                .expect("live attachment worker");
+
+            // 1. `#4`: `cancel_held` on text row 0 must NOT interrupt or retire `att_aid`!
+            let _mock_none = mock_fetch(|_server, path, _body| {
+                if path.ends_with("PushV3") {
+                    // Keep legacy row 1 queued in outbox when post-cancel `flush_background` runs.
+                    Ok((
+                        503,
+                        br#"{"code":"unavailable","message":"offline"}"#.to_vec(),
+                    ))
+                } else {
+                    panic!("unexpected RPC during held text cancel & restore: {path}");
+                }
+            });
+            futures::executor::block_on(engine.cancel_held(bob_peer, 0, 1))
+                .expect("cancel_held text row succeeds");
+            assert!(
+                !live_worker.is_cancelled() && !live_worker.is_aborted(),
+                "#4: cancelling held text row with stale attempt_id must NOT interrupt live attachment"
+            );
+            assert!(vault.uploads.borrow().contains_key(&(bob_peer, att_aid.to_vec())));
+
+            // 2. `#20`: Resuming already-completed checkpoint `done_aid` retires it cleanly!
+            futures::executor::block_on(engine.resume_upload_attempt_inner(done_aid, None, false))
+                .expect("#20: resuming already-completed upload retires cleanly");
+            assert!(
+                !vault.uploads.borrow().contains_key(&(bob_peer, done_aid.to_vec())),
+                "#20: completed checkpoint must be removed on resume"
+            );
+
+            // 3. `#2`: Restore cleans up `corrupt_aid` WITHOUT staging relay delete for `att_rid`!
+            futures::executor::block_on(engine.restore_uploads_from_vault());
+            assert!(
+                !vault.corrupt_uploads.borrow().contains_key(&(bob_peer, corrupt_aid.to_vec())),
+                "#2: corrupt checkpoint must be retired by restore"
+            );
+            let guard = futures::executor::block_on(engine.lock_inner());
+            let inner = guard.as_ref().unwrap();
+            assert!(
+                inner.state.pending_attachment_deletes.is_empty(),
+                "#2: restore must NOT stage relay delete while intact sibling owns att_rid"
+            );
+            drop(guard);
+
+            // 4. `#1`: Terminating `att_aid` while legacy empty-attempt-ID row 1 still references
+            //    `att_rid` MUST NOT stage relay delete or mark `att_rid` deleted!
+            drop(live_worker);
+            let vgen = engine.vault_gen();
+            futures::executor::block_on(engine.apply_attempt_termination(
+                vgen,
+                bob_peer,
+                att_aid,
+                AttemptEvent::UserCancel,
+            ))
+            .expect("terminating att_aid succeeds");
+            let guard = futures::executor::block_on(engine.lock_inner());
+            let inner = guard.as_ref().unwrap();
+            assert!(
+                inner.state.pending_attachment_deletes.is_empty(),
+                "#1: legacy empty-attempt-ID sibling must suppress relay delete on termination"
+            );
+            assert!(
+                !inner
+                    .contacts
+                    .iter()
+                    .find(|c| c.peer == bob_peer)
+                    .unwrap()
+                    .is_attachment_deleted(&att_rid),
+                "#1: legacy empty-attempt-ID sibling must suppress contact deleted_attachments marker"
             );
         });
     }

@@ -1586,27 +1586,28 @@ impl<V: VaultStore> Engine<V> {
 
         // 4. Also stage peerless deletes for any in-memory `staged_allocations` held for this peer
         //    from a transient post-`StartUpload` collision check (`R7-9`), unless colliding/expired.
-        for (relay_id, key, upload_token, expires) in self.uploads.staged_allocations_for_peer(peer)
-        {
-            if expires > 0 && expires <= server_now {
+        for mut staged in self.uploads.staged_allocations_for_peer(peer) {
+            if staged.expires > 0 && staged.expires <= server_now {
                 continue;
             }
-            let collides = self.uploads.is_delete_in_flight(&relay_id)
-                || inner.has_relay_upload_id_collision(&relay_id).await?;
+            let collides = self.uploads.is_delete_in_flight(&staged.relay_id)
+                || inner
+                    .has_relay_upload_id_collision(&staged.relay_id)
+                    .await?;
             if collides {
                 continue;
             }
             if !enqueue_pending_delete(
                 staged_deletes,
                 PendingAttachmentDelete {
-                    id: relay_id.to_vec(),
-                    key,
+                    id: staged.relay_id.to_vec(),
+                    key: std::mem::take(&mut staged.key),
                     peer: Vec::new(),
                     conversation_gen: 0,
                     history_index: None,
-                    upload_token,
+                    upload_token: std::mem::take(&mut staged.token),
                     only_if_incomplete: false,
-                    expires,
+                    expires: staged.expires,
                 },
                 server_now,
                 HARD_MAX_PENDING_ATTACHMENT_DELETES,
