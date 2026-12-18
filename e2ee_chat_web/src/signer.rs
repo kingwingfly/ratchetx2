@@ -35,17 +35,11 @@ use pq_identity::{ROOT_PUBLIC_KEY_LENGTH, ROOT_SIGNATURE_LENGTH};
 use zeroize::Zeroizing;
 
 #[cfg(target_arch = "wasm32")]
-use futures_channel::oneshot;
-#[cfg(target_arch = "wasm32")]
 use js_sys::{Array, Uint8Array};
 #[cfg(target_arch = "wasm32")]
-use wasm_bindgen::{JsCast, JsValue, closure::Closure};
-#[cfg(target_arch = "wasm32")]
-use web_sys::{Event, MessageEvent};
+use wasm_bindgen::JsValue;
 
 use crate::kdf_worker::{KdfCancelToken, heavy_worker_lock, lock_heavy_worker_cancellable};
-#[cfg(target_arch = "wasm32")]
-use crate::util::js_error;
 
 /// Worker manifest key injected by `scripts/post_build.sh` for `e2ee_chat_signer`'s `slh_signer`.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
@@ -306,7 +300,8 @@ pub(crate) async fn slh_sign_cert_async(
 mod wasm_impl {
     use super::*;
 
-    use e2ee_chat_signer::wire::{Frame, exact_view, wipe_frame};
+    use crate::kdf_worker::ephemeral::{EphemeralWorkerConfig, run_ephemeral_crypto_worker};
+    use e2ee_chat_signer::wire::{Frame, exact_view};
 
     fn next_req_id() -> u32 {
         NEXT_REQ_ID.with(|cell| {
@@ -340,12 +335,6 @@ mod wasm_impl {
         crate::workers::resolve_worker_script(SIGNER_WORKER_KEY).map_err(SignerError::Worker)
     }
 
-    thread_local! {
-        // A transferred reply can already be queued on the main thread when a worker terminates.
-        static SCRUB_LATE: Closure<dyn FnMut(MessageEvent)> =
-            Closure::new(|event: MessageEvent| wipe_frame(&event.data()));
-    }
-
     pub(super) fn parse_reply<T>(
         data: JsValue,
         expected_id: u32,
@@ -372,198 +361,42 @@ mod wasm_impl {
         })
     }
 
-    struct WorkerCleanup<T> {
-        worker: web_sys::Worker,
-        active_id: u64,
-        timer_handle: Cell<Option<i32>>,
-        ready: Cell<bool>,
-        posted: Cell<bool>,
-        terminated: Cell<bool>,
-        ready_tx: RefCell<Option<oneshot::Sender<()>>>,
-        result_tx: RefCell<Option<oneshot::Sender<Result<T, SignerError>>>>,
-    }
-
-    impl<T> WorkerCleanup<T> {
-        fn is_terminated(&self) -> bool {
-            self.terminated.get()
-        }
-
-        fn mark_ready(&self) {
-            if self.terminated.get() {
-                return;
-            }
-            self.ready.set(true);
-            if let Some(tx) = self.ready_tx.borrow_mut().take() {
-                let _ = tx.send(());
-            }
-        }
-
-        /// Unconditionally detach handlers, clear timeout, unregister from `ACTIVE_SIGNER`,
-        /// terminate the worker, and settle the waiter.
-        fn finish(&self, outcome: Result<T, SignerError>) {
-            if !self.terminated.replace(true) {
-                if let Some(handle) = self.timer_handle.take()
-                    && let Some(window) = web_sys::window()
-                {
-                    window.clear_timeout_with_handle(handle);
-                }
-                ACTIVE_SIGNER.with(|map| {
-                    map.borrow_mut().remove(&self.active_id);
-                });
-                SCRUB_LATE.with(|scrub| {
-                    self.worker
-                        .set_onmessage(Some(scrub.as_ref().unchecked_ref()));
-                    self.worker
-                        .set_onmessageerror(Some(scrub.as_ref().unchecked_ref()));
-                });
-                self.worker.set_onerror(None);
-                self.worker.terminate();
-            }
-            let _ = self.ready_tx.borrow_mut().take();
-            if let Some(tx) = self.result_tx.borrow_mut().take() {
-                let _ = tx.send(outcome);
-            }
-        }
-    }
-
     async fn run_ephemeral<T: 'static>(
         cancel: Option<&KdfCancelToken>,
         build_request: impl FnOnce(u32) -> Result<(Array, Option<Array>), SignerError>,
         parse_success: impl Fn(&Array) -> Result<T, SignerError> + 'static,
     ) -> Result<T, SignerError> {
         let script = resolve_signer_script()?;
-        if cancel.is_some_and(KdfCancelToken::is_cancelled) || crate::glue::lock_released() {
-            return Err(SignerError::Cancelled);
-        }
-        let worker = web_sys::Worker::new(&script).map_err(|e| SignerError::Worker(js_error(e)))?;
-        let req_id = next_req_id();
-        let active_id = next_active_id();
-        let (ready_tx, ready_rx) = oneshot::channel::<()>();
-        let (result_tx, result_rx) = oneshot::channel::<Result<T, SignerError>>();
-
-        let cleanup = Rc::new(WorkerCleanup {
-            worker: worker.clone(),
-            active_id,
-            timer_handle: Cell::new(None),
-            ready: Cell::new(false),
-            posted: Cell::new(false),
-            terminated: Cell::new(false),
-            ready_tx: RefCell::new(Some(ready_tx)),
-            result_tx: RefCell::new(Some(result_tx)),
-        });
-
-        let _drop_guard = scopeguard::guard(cleanup.clone(), |c| {
-            c.finish(Err(SignerError::Cancelled));
-        });
-
-        {
-            let c = cleanup.clone();
-            ACTIVE_SIGNER.with(|map| {
-                map.borrow_mut().insert(
-                    active_id,
-                    Box::new(move || c.finish(Err(SignerError::Cancelled))),
-                );
-            });
-        }
-        if let Some(token) = cancel {
-            let c = cleanup.clone();
-            token.register_on_cancel(move || c.finish(Err(SignerError::Cancelled)));
-        }
-        if cleanup.is_terminated() || crate::glue::lock_released() {
-            cleanup.finish(Err(SignerError::Cancelled));
-            return result_rx.await.unwrap_or(Err(SignerError::Cancelled));
-        }
-
-        let on_timeout = {
-            let c = cleanup.clone();
-            Closure::<dyn FnMut()>::new(move || {
-                c.timer_handle.set(None);
-                c.finish(Err(SignerError::Timeout));
-            })
-        };
-        let handle = web_sys::window()
-            .ok_or(SignerError::Cancelled)?
-            .set_timeout_with_callback_and_timeout_and_arguments_0(
-                on_timeout.as_ref().unchecked_ref(),
-                timeout_ms(),
-            )
-            .map_err(|e| SignerError::Worker(js_error(e)))?;
-        cleanup.timer_handle.set(Some(handle));
-
-        let on_message = {
-            let c = cleanup.clone();
-            Closure::<dyn FnMut(MessageEvent)>::new(move |event: MessageEvent| {
-                let data = event.data();
-                if c.is_terminated() {
-                    wipe_frame(&data);
-                    return;
-                }
-                if data.as_string().as_deref() == Some("ready") {
-                    c.mark_ready();
-                    return;
-                }
-                if let Some(result) = parse_reply(data, req_id, c.posted.get(), &parse_success) {
-                    c.finish(result);
-                }
-            })
-        };
-
-        let on_message_error = {
-            let c = cleanup.clone();
-            Closure::<dyn FnMut(MessageEvent)>::new(move |event: MessageEvent| {
-                wipe_frame(&event.data());
-                c.finish(Err(SignerError::Worker(
-                    "root signer reply could not be decoded".to_string(),
-                )));
-            })
-        };
-
-        let on_error = {
-            let c = cleanup.clone();
-            Closure::<dyn FnMut(Event)>::new(move |event: Event| {
-                event.prevent_default();
-                let reason = if !c.ready.get() && is_online() {
-                    DEPLOY_SKEW_NOTICE
-                } else {
-                    "root signer worker failed"
-                };
-                c.finish(Err(SignerError::Worker(reason.to_string())));
-            })
-        };
-
-        worker.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
-        worker.set_onmessageerror(Some(on_message_error.as_ref().unchecked_ref()));
-        worker.set_onerror(Some(on_error.as_ref().unchecked_ref()));
-
-        // Wait for the worker's `"ready"` handshake before copying secret key bytes into JS buffers.
-        if ready_rx.await.is_err()
-            || cancel.is_some_and(KdfCancelToken::is_cancelled)
-            || cleanup.is_terminated()
-            || crate::glue::lock_released()
-        {
-            cleanup.finish(Err(SignerError::Cancelled));
-            return result_rx.await.unwrap_or(Err(SignerError::Cancelled));
-        }
-
-        let (msg, transfer) = build_request(req_id)?;
-        cleanup.posted.set(true);
-        let send_res = match &transfer {
-            Some(list) => worker.post_message_with_transfer(&msg, list),
-            None => worker.post_message(&msg),
-        };
-        if let Err(err) = send_res {
-            wipe_frame(msg.as_ref());
-            cleanup.finish(Err(SignerError::Worker(js_error(err))));
-            return result_rx.await.unwrap_or(Err(SignerError::Cancelled));
-        }
-
-        let outcome = result_rx.await.unwrap_or(Err(SignerError::Cancelled));
-        cleanup.finish(Err(SignerError::Cancelled));
-        drop(on_message);
-        drop(on_message_error);
-        drop(on_error);
-        drop(on_timeout);
-        outcome
+        run_ephemeral_crypto_worker(
+            EphemeralWorkerConfig {
+                script,
+                req_id: next_req_id(),
+                timeout_ms: timeout_ms(),
+                is_online: is_online(),
+                deploy_skew_notice: DEPLOY_SKEW_NOTICE,
+                worker_failed_msg: "root signer worker failed",
+                decode_error_msg: "root signer reply could not be decoded",
+                cancelled_err: || SignerError::Cancelled,
+                timeout_err: || SignerError::Timeout,
+                worker_err: SignerError::Worker,
+            },
+            cancel,
+            |cb| {
+                let id = next_active_id();
+                ACTIVE_SIGNER.with(|map| {
+                    map.borrow_mut().insert(id, cb);
+                });
+                id
+            },
+            |id| {
+                ACTIVE_SIGNER.with(|map| {
+                    map.borrow_mut().remove(&id);
+                });
+            },
+            build_request,
+            move |data, expected_id, posted| parse_reply(data, expected_id, posted, &parse_success),
+        )
+        .await
     }
 
     fn public_key(slot: JsValue) -> Result<RootPublicKey, SignerError> {
@@ -578,7 +411,7 @@ mod wasm_impl {
         root: RootHandle,
         cancel: Option<&KdfCancelToken>,
     ) -> Result<RootPublicKey, SignerError> {
-        run_ephemeral(
+        let (sk, pk) = run_ephemeral(
             cancel,
             |id| {
                 Ok((
@@ -595,11 +428,12 @@ mod wasm_impl {
                 exact_view(arr.get(2), sk.len())
                     .map_err(SignerError::Worker)?
                     .copy_to(sk.as_mut_slice());
-                root.stage(SecretBytes::new(sk))?;
-                Ok(pk)
+                Ok((SecretBytes::new(sk), pk))
             },
         )
-        .await
+        .await?;
+        root.stage(sk)?;
+        Ok(pk)
     }
 
     pub(super) async fn validate_in_worker(

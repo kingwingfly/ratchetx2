@@ -150,6 +150,11 @@ thread_local! {
     static ACTIVE_MEDIA_PORTS: RefCell<HashMap<u64, MediaPortEntry>> =
         RefCell::new(HashMap::new());
     static NEXT_MEDIA_PORT_ID: Cell<u64> = const { Cell::new(0) };
+    /// Active IndexedDB write transaction abort hooks invoked synchronously during teardown
+    /// BEFORE the Web Lock is released so in-flight writes abort cleanly while still abortable.
+    static ACTIVE_WRITE_TXS: RefCell<HashMap<u64, Box<dyn FnOnce()>>> =
+        RefCell::new(HashMap::new());
+    static NEXT_WRITE_TX_ID: Cell<u64> = const { Cell::new(0) };
     /// Captured Chrome `BeforeInstallPromptEvent`, held until the user opts in via Settings or the
     /// app is installed.
     static DEFERRED_INSTALL_PROMPT: RefCell<Option<JsValue>> = const { RefCell::new(None) };
@@ -200,17 +205,62 @@ pub fn close_all_media_ports() {
     }
 }
 
-/// Synchronously revoke lock ownership, bump the monotonic lock generation, close all media ports,
-/// invoke the registered `pagehide` teardown callback (e.g. `Engine::teardown_on_pagehide`), and
-/// release the exclusive Web Lock. Shared by both the browser `pagehide` listener and manual vault
-/// Lock so `lock_released()` is `true` BEFORE `teardown_on_pagehide()` scrubs `Ui` signals.
-/// Idempotent.
+/// RAII registration for an in-flight IndexedDB write transaction so [`teardown_and_release_lock`]
+/// can attempt synchronous `abort()` before releasing the exclusive Web Lock.
+pub(crate) struct ActiveWriteTxGuard {
+    id: u64,
+}
+
+impl Drop for ActiveWriteTxGuard {
+    fn drop(&mut self) {
+        ACTIVE_WRITE_TXS.with(|map| {
+            map.borrow_mut().remove(&self.id);
+        });
+    }
+}
+
+/// Register a synchronous abort callback for an active IndexedDB write transaction.
+///
+/// If lock ownership has already been revoked, invokes `abort` immediately and returns an inert
+/// guard.
+pub(crate) fn register_active_write_tx(abort: impl FnOnce() + 'static) -> ActiveWriteTxGuard {
+    if !owns_lock() || lock_released() {
+        abort();
+        return ActiveWriteTxGuard { id: 0 };
+    }
+    let id = NEXT_WRITE_TX_ID.with(|cell| {
+        let next = cell.get().wrapping_add(1).max(1);
+        cell.set(next);
+        next
+    });
+    ACTIVE_WRITE_TXS.with(|map| {
+        map.borrow_mut().insert(id, Box::new(abort));
+    });
+    ActiveWriteTxGuard { id }
+}
+
+/// Synchronously invoke all registered active write-transaction abort hooks.
+pub(crate) fn abort_active_write_txs() {
+    let callbacks: Vec<_> =
+        ACTIVE_WRITE_TXS.with(|map| map.borrow_mut().drain().map(|(_, cb)| cb).collect());
+    for cb in callbacks {
+        cb();
+    }
+}
+
+/// Synchronously revoke lock ownership, bump the monotonic lock generation, abort in-flight
+/// IndexedDB write transactions, close all media ports, invoke the registered `pagehide` teardown
+/// callback (e.g. `Engine::teardown_on_pagehide`), and release the exclusive Web Lock. Shared by
+/// both the browser `pagehide` listener and manual vault Lock so `lock_released()` is `true`
+/// BEFORE `teardown_on_pagehide()` scrubs `Ui` signals. Idempotent.
 pub fn teardown_and_release_lock() {
     // 1. Revoke lock ownership and bump monotonic generation FIRST so no in-flight IDB
     //    operation, reactive history Effect, or async continuation can act after this point.
     LOCK_RELEASED.with(|released| released.set(true));
     LOCK_HELD.with(|held| held.set(false));
     bump_lock_generation();
+    // 1b. Synchronously abort any in-flight IndexedDB write transactions while still abortable.
+    abort_active_write_txs();
     // 2. Close all active service-worker media ports synchronously.
     close_all_media_ports();
     // 3. Run synchronous Engine teardown (cancel KDF, close WS, revoke blob URLs,

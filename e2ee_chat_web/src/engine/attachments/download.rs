@@ -17,6 +17,17 @@ use session::attachment;
 use std::sync::Arc;
 use zeroize::Zeroizing;
 
+/// Outcome of persisting an encrypted attachment chunk into the local IndexedDB cache.
+#[derive(Debug)]
+pub(in crate::engine) enum KeepChunkOutcome {
+    /// Chunk was written into IndexedDB.
+    Kept,
+    /// Contact generation changed or attachment was deleted; caller should abort the fetch.
+    SkippedStaleOrDeleted,
+    /// Local storage quota was exhausted; caller may still use the already-decrypted chunk.
+    QuotaExceeded(String),
+}
+
 /// Error fetching an attachment chunk, preserving HTTP 404 (`NotFound`) and the pinned
 /// conversation generation so callers only mark the attachment gone in the same conversation.
 #[derive(Debug)]
@@ -775,7 +786,8 @@ impl<V: VaultStore> Engine<V> {
         if !fetching
             .unfinished
             .is_some_and(|uploaded| index >= uploaded)
-            && !self
+        {
+            match self
                 .keep_chunk_for_gen(
                     &fetching.peer,
                     &fetching.id,
@@ -785,8 +797,16 @@ impl<V: VaultStore> Engine<V> {
                 )
                 .await
                 .map_err(FetchError::Other)?
-        {
-            return Ok(None);
+            {
+                KeepChunkOutcome::Kept => {}
+                KeepChunkOutcome::SkippedStaleOrDeleted => return Ok(None),
+                KeepChunkOutcome::QuotaExceeded(reason) => {
+                    self.ui.log(format!(
+                        "Storage quota exceeded while caching chunk {index} of {} ({reason}); continuing playback without local cache.",
+                        fetching.name
+                    ));
+                }
+            }
         }
         Ok(Some((plaintext, true)))
     }
@@ -845,6 +865,9 @@ impl<V: VaultStore> Engine<V> {
 
     /// Persist encrypted chunk `index` locally for `(peer, id)` strictly if `peer` still owns
     /// `expected_gen` and `id` is not deleted/pending unconditional deletion.
+    ///
+    /// Classifies browser storage quota exhaustion separately so cache-only callers can proceed
+    /// with already-decrypted bytes instead of failing playback/open.
     pub(in crate::engine) async fn keep_chunk_for_gen(
         &self,
         peer: &AccountId,
@@ -852,13 +875,13 @@ impl<V: VaultStore> Engine<V> {
         index: u32,
         chunk: &[u8],
         expected_gen: Option<u64>,
-    ) -> Result<bool, String> {
+    ) -> Result<KeepChunkOutcome, String> {
         let guard = self.lock_inner().await;
         let inner = guard.as_ref().ok_or("locked")?;
         let Some(contact) = inner.contacts.iter().find(|c| {
             c.peer == *peer && expected_gen.is_none_or(|want| c.state.conversation_gen == want)
         }) else {
-            return Ok(false);
+            return Ok(KeepChunkOutcome::SkippedStaleOrDeleted);
         };
         if contact.is_attachment_deleted(id)
             || inner
@@ -867,14 +890,15 @@ impl<V: VaultStore> Engine<V> {
                 .iter()
                 .any(|d| d.id.as_slice() == id && !d.only_if_incomplete)
         {
-            return Ok(false);
+            return Ok(KeepChunkOutcome::SkippedStaleOrDeleted);
         }
-        inner
-            .vault
-            .put_chunk(peer, id, index, chunk)
-            .await
-            .map_err(|e| describe(&e))?;
-        Ok(true)
+        match inner.vault.put_chunk(peer, id, index, chunk).await {
+            Ok(()) => Ok(KeepChunkOutcome::Kept),
+            Err(crate::vault::Error::QuotaExceeded(reason)) => {
+                Ok(KeepChunkOutcome::QuotaExceeded(reason))
+            }
+            Err(e) => Err(describe(&e)),
+        }
     }
 
     async fn kept_chunk(
@@ -893,11 +917,13 @@ impl<V: VaultStore> Engine<V> {
         {
             return Ok(None);
         }
-        inner
-            .vault
-            .chunk(peer, id, index)
-            .await
-            .map_err(|e| describe(&e))
+        match inner.vault.chunk(peer, id, index).await {
+            Ok(chunk) => Ok(chunk),
+            // Treat a malformed/corrupt cached chunk as a cache miss so the download path fetches,
+            // authenticates, and overwrites it cleanly from the relay.
+            Err(crate::vault::Error::Corrupt(_)) => Ok(None),
+            Err(e) => Err(describe(&e)),
+        }
     }
 
     /// The files of the chat with `peer`, newest first, for the chat's file browser.
@@ -927,22 +953,12 @@ impl<V: VaultStore> Engine<V> {
             if end == 0 {
                 break;
             }
-            let start = end.saturating_sub(HISTORY_SHOWN);
-            let page = match inner.vault.history(&peer, end, HISTORY_SHOWN).await {
-                Ok(page) => page,
-                Err(crate::vault::Error::Corrupt(_)) => {
-                    let mut recovered = Vec::new();
-                    for idx in start..end {
-                        match inner.vault.entry(&peer, idx).await {
-                            Ok(Some(entry)) => recovered.push((idx, entry)),
-                            Ok(None) | Err(crate::vault::Error::Corrupt(_)) => {}
-                            Err(e) => return Err(describe(&e)),
-                        }
-                    }
-                    recovered
-                }
-                Err(e) => return Err(describe(&e)),
-            };
+            let page = inner
+                .vault
+                .history_for_recovery(&peer, end, HISTORY_SHOWN)
+                .await
+                .map_err(|e| describe(&e))?
+                .entries;
             for (index, entry) in page.into_iter().rev() {
                 let sort = entry.sort();
                 let gone = entry.gone;

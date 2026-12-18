@@ -30,8 +30,8 @@ use crate::transport::{Connect, Fetch};
 use crate::util::{describe, root_pk_from_invite, root_pk_to_url, short, size_u64, sleep};
 use crate::vault::{
     AppState, CarriedDeferredTimestamp, ContactState, DeferredEnvelope, DeferredInitial,
-    DeferredRecord, HistoryEntry, OutgoingRecord, PendingRevoke, PendingUpload, UploadMutation,
-    Vault, VaultPresence,
+    DeferredRecord, GuardedAppState, HistoryEntry, HistoryRecoveryPage, LoadedUpload,
+    OutgoingRecord, PendingRevoke, PendingUpload, UploadMutation, Vault, VaultPresence,
 };
 use crate::{glue, transport};
 use attachments::{ChunkSource, upload::VoiceNoteMeta};
@@ -1396,20 +1396,21 @@ impl Engine<Vault> {
         )
         .map_err(|e| VaultOpenError::Failed(describe(&e)))?;
 
-        let mut state = AppState {
+        let mut state = GuardedAppState::new(AppState {
             client: Some(client.state().into()),
             server,
             name: checked,
             next_conversation_gen: 1,
             ..AppState::default()
-        };
-        let vault_res = Vault::create(passphrase.as_bytes(), &mut state, &root, &cancel).await;
-        state.zeroize_secrets();
-        let vault = vault_res.map_err(|e| match e {
-            crate::vault::Error::Cancelled => VaultOpenError::Cancelled,
-            other => VaultOpenError::Failed(describe(&other)),
-        })?;
+        });
+        let vault = Vault::create(passphrase.as_bytes(), &mut state, &root, &cancel)
+            .await
+            .map_err(|e| match e {
+                crate::vault::Error::Cancelled => VaultOpenError::Cancelled,
+                other => VaultOpenError::Failed(describe(&other)),
+            })?;
         drop(passphrase);
+        state.client.take();
         if !self.is_live(vgen) {
             return Err(VaultOpenError::Cancelled);
         }
@@ -1421,10 +1422,6 @@ impl Engine<Vault> {
             self.ui.phase.set(Phase::Locked);
             return Err(VaultOpenError::Cancelled);
         }
-        let state = AppState {
-            client: None,
-            ..state
-        };
         if !self
             .unlocked(
                 vgen,
@@ -1432,7 +1429,7 @@ impl Engine<Vault> {
                     Rc::new(vault),
                     address,
                     audience,
-                    state,
+                    state.into_inner(),
                     client,
                     vec![],
                     DeferredRecord::default(),
@@ -1470,7 +1467,7 @@ impl Engine<Vault> {
                     crate::vault::Error::Cancelled => VaultOpenError::Cancelled,
                     other => VaultOpenError::Failed(describe(&other)),
                 })?;
-        let mut state = scopeguard::guard(state, |mut state| state.zeroize_secrets());
+        let mut state = GuardedAppState::new(state);
         drop(passphrase);
         if !self.is_live(vgen) || cancel.is_cancelled() {
             return Err(VaultOpenError::Cancelled);
@@ -1526,7 +1523,7 @@ impl Engine<Vault> {
             Rc::new(vault),
             address,
             audience,
-            scopeguard::ScopeGuard::into_inner(state),
+            state.into_inner(),
             client,
             contacts,
             deferred,
@@ -1624,6 +1621,22 @@ impl Engine<Vault> {
             self.abort_cancelled_unlock(vgen).await;
             return false;
         }
+        let ui_for_anchor = self.ui;
+        inner.vault.set_anchor_status_hook(move |degraded, detail| {
+            if degraded {
+                let suffix = detail.map(|d| format!(" ({d})")).unwrap_or_default();
+                let msg = format!(
+                    "Warning: rollback-anchor protection is degraded{suffix}; vault data was saved, but localStorage could not record the new anchor."
+                );
+                ui_for_anchor.log(msg.clone());
+                ui_for_anchor.notify(msg);
+            } else {
+                ui_for_anchor.log(
+                    "Rollback-anchor protection recovered after updating browser localStorage.",
+                );
+            }
+        });
+        let anchor_degraded = inner.vault.is_anchor_degraded();
         {
             let mut slot = self.lock_inner().await;
             if !self.is_live(vgen) || slot.is_some() {
@@ -1636,6 +1649,11 @@ impl Engine<Vault> {
                 return false;
             }
             *slot = Some(inner);
+        }
+        if anchor_degraded {
+            let msg = "Warning: browser localStorage rejected the rollback anchor; rollback protection is degraded until storage frees up.";
+            self.ui.log(msg);
+            self.ui.notify(msg);
         }
         if let Some(dialog) = invitation() {
             // Proactively check `/auth` (bounded by a short timeout so offline unlock never hangs)
@@ -2073,22 +2091,17 @@ impl<V: VaultStore> Engine<V> {
             return LoadedHistory::Missing;
         }
         let loaded_start = before.saturating_sub(limit);
-        let history = match inner.vault.history(peer, before, limit).await {
-            Ok(page) => Ok(page),
-            Err(crate::vault::Error::Corrupt(reason)) => {
-                self.ui.log(format!(
-                    "History page [{loaded_start}..{before}) for {} contained a corrupt record ({reason}); recovering intact messages.",
-                    short(peer)
-                ));
-                let mut recovered = Vec::new();
-                for idx in loaded_start..before {
-                    match inner.vault.entry(peer, idx).await {
-                        Ok(Some(entry)) => recovered.push((idx, entry)),
-                        Ok(None) | Err(crate::vault::Error::Corrupt(_)) => {}
-                        Err(e) => return LoadedHistory::Failed(describe(&e)),
-                    }
+        let history = match inner.vault.history_for_recovery(peer, before, limit).await {
+            Ok(page) => {
+                if let Some(reason) = page.first_corrupt_reason {
+                    self.ui.log(format!(
+                        "History page [{loaded_start}..{before}) for {} contained {} corrupt record(s) ({reason}); recovered {} intact message(s).",
+                        short(peer),
+                        page.corrupt_indices.len(),
+                        page.entries.len(),
+                    ));
                 }
-                Ok(recovered)
+                Ok(page.entries)
             }
             Err(e) => Err(e),
         };
@@ -2633,9 +2646,7 @@ impl<V: VaultStore> Engine<V> {
                     return Err("locked".into());
                 }
 
-                state
-                    .contacts
-                    .retain(|contact| contact.peer.as_slice() != peer.as_bytes());
+                state.remove_contact(&peer);
                 state.farewells.extend(farewell);
                 let deferred = inner.deferred_record_without_peer(&peer);
                 if let Err(e) = inner.forget_peer(&peer, state, deferred).await {
@@ -2731,6 +2742,39 @@ pub(crate) trait VaultStore: 'static {
         history_len: u64,
         limit: u64,
     ) -> crate::vault::Result<Vec<(u64, HistoryEntry)>>;
+    async fn history_for_recovery(
+        &self,
+        peer: &AccountId,
+        history_len: u64,
+        limit: u64,
+    ) -> crate::vault::Result<HistoryRecoveryPage> {
+        match self.history(peer, history_len, limit).await {
+            Ok(entries) => Ok(HistoryRecoveryPage {
+                entries,
+                corrupt_indices: Vec::new(),
+                first_corrupt_reason: None,
+            }),
+            Err(crate::vault::Error::Corrupt(reason)) => {
+                let start = history_len.saturating_sub(limit);
+                let mut entries = Vec::new();
+                let mut corrupt_indices = Vec::new();
+                for idx in start..history_len {
+                    match self.entry(peer, idx).await {
+                        Ok(Some(entry)) => entries.push((idx, entry)),
+                        Ok(None) => {}
+                        Err(crate::vault::Error::Corrupt(_)) => corrupt_indices.push(idx),
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(HistoryRecoveryPage {
+                    entries,
+                    corrupt_indices,
+                    first_corrupt_reason: Some(reason),
+                })
+            }
+            Err(e) => Err(e),
+        }
+    }
     async fn file(&self, peer: &AccountId, index: u64) -> crate::vault::Result<Vec<u8>>;
     async fn outgoing(&self, peer: &AccountId, index: u64) -> crate::vault::Result<OutgoingRecord>;
     async fn put_chunk(
@@ -2771,6 +2815,25 @@ pub(crate) trait VaultStore: 'static {
         &self,
         peer: Option<&AccountId>,
     ) -> crate::vault::Result<Vec<(AccountId, PendingUpload)>>;
+    async fn load_uploads_for_checkpoints(
+        &self,
+        peer: Option<&AccountId>,
+    ) -> crate::vault::Result<Vec<(AccountId, crate::vault::UploadCheckpoint, LoadedUpload)>> {
+        let checkpoints = self.tracked_upload_checkpoints(peer);
+        let mut out = Vec::with_capacity(checkpoints.len());
+        for cp in checkpoints {
+            let Ok(p) = AccountId::from_slice(cp.peer.as_slice()) else {
+                continue;
+            };
+            let outcome = match self.upload(&p, &cp.attempt_id).await {
+                Ok(Some(upload)) => LoadedUpload::Intact(Box::new(upload)),
+                Ok(None) | Err(crate::vault::Error::Corrupt(_)) => LoadedUpload::MissingOrCorrupt,
+                Err(e) => return Err(e),
+            };
+            out.push((p, cp, outcome));
+        }
+        Ok(out)
+    }
     fn tracked_upload_checkpoints(
         &self,
         peer: Option<&AccountId>,
@@ -2821,6 +2884,14 @@ impl VaultStore for Vault {
         limit: u64,
     ) -> crate::vault::Result<Vec<(u64, HistoryEntry)>> {
         Vault::history(self, peer, history_len, limit).await
+    }
+    async fn history_for_recovery(
+        &self,
+        peer: &AccountId,
+        history_len: u64,
+        limit: u64,
+    ) -> crate::vault::Result<HistoryRecoveryPage> {
+        Vault::history_for_recovery(self, peer, history_len, limit).await
     }
     async fn file(&self, peer: &AccountId, index: u64) -> crate::vault::Result<Vec<u8>> {
         Vault::file(self, peer, index).await
@@ -2884,6 +2955,12 @@ impl VaultStore for Vault {
     ) -> crate::vault::Result<Vec<(AccountId, PendingUpload)>> {
         Vault::uploads(self, peer).await
     }
+    async fn load_uploads_for_checkpoints(
+        &self,
+        peer: Option<&AccountId>,
+    ) -> crate::vault::Result<Vec<(AccountId, crate::vault::UploadCheckpoint, LoadedUpload)>> {
+        Vault::load_uploads_for_checkpoints(self, peer).await
+    }
     fn tracked_upload_checkpoints(
         &self,
         peer: Option<&AccountId>,
@@ -2914,7 +2991,7 @@ impl<V: VaultStore> Inner<V> {
         entries: &[(AccountId, u64, HistoryEntry)],
         outgoing: &[(AccountId, u64, Option<OutgoingRecord>)],
     ) -> crate::vault::Result<()> {
-        let state = self.app_state();
+        let mut state = self.app_state();
         let deferred = self.deferred_record();
         if !crate::glue::owns_lock() || crate::glue::lock_generation() != self.lock_generation {
             return Err(crate::vault::Error::Storage(
@@ -2931,7 +3008,7 @@ impl<V: VaultStore> Inner<V> {
             )
             .await?;
         self.record_persisted_attachment_ids(entries, outgoing, None);
-        self.finish_state_save(state.pending_inbox_acks);
+        self.finish_state_save(std::mem::take(&mut state.pending_inbox_acks));
         self.saved_late
             .extend(self.unsaved.drain(..).map(|(peer, _, _)| peer));
         self.unsaved_outbox.clear();
@@ -2943,7 +3020,7 @@ impl<V: VaultStore> Inner<V> {
     pub(super) async fn forget_peer(
         &mut self,
         peer: &AccountId,
-        state: AppState,
+        mut state: GuardedAppState,
         deferred: DeferredRecord,
     ) -> crate::vault::Result<()> {
         if !crate::glue::owns_lock() || crate::glue::lock_generation() != self.lock_generation {
@@ -2975,9 +3052,10 @@ impl<V: VaultStore> Inner<V> {
             .max(forgotten_gen.saturating_add(1))
             .max(1);
         self.state.next_session_seq = state.next_session_seq;
-        self.state.farewells = state.farewells;
-        self.state.pending_revokes = state.pending_revokes;
-        self.state.pending_attachment_deletes = state.pending_attachment_deletes;
+        self.state.farewells = std::mem::take(&mut state.farewells);
+        self.state.pending_revokes = std::mem::take(&mut state.pending_revokes);
+        self.state.pending_attachment_deletes =
+            std::mem::take(&mut state.pending_attachment_deletes);
         self.in_flight_push.remove(peer);
         self.contacts.retain(|contact| contact.peer != *peer);
         self.deferred_initials = deferred.entries;
@@ -2987,7 +3065,7 @@ impl<V: VaultStore> Inner<V> {
         if let Some(index) = self.history_attachment_ids.as_mut() {
             index.remove_peer(peer);
         }
-        self.finish_state_save(state.pending_inbox_acks);
+        self.finish_state_save(std::mem::take(&mut state.pending_inbox_acks));
         self.saved_late.extend(
             self.unsaved
                 .drain(..)
@@ -3079,9 +3157,7 @@ impl<V: VaultStore> Inner<V> {
                     .map(|c| c.state.fallback_farewells.clone())
                     .unwrap_or_default();
                 let mut state = self.app_state();
-                state
-                    .contacts
-                    .retain(|c| c.peer.as_slice() != peer.as_bytes());
+                state.remove_contact(&peer);
                 if let Some((slot, min_ver)) = staged_revoke {
                     if let Some(existing) = state
                         .pending_revokes
@@ -3303,15 +3379,15 @@ impl<V: VaultStore> Inner<V> {
             .clamp(1, session::protocol::MAX_SAFE_INTEGER)
     }
 
-    /// What the vault keeps in `STATE`.
-    fn app_state(&self) -> AppState {
-        let mut state = AppState {
+    /// What the vault keeps in `STATE`, guarded so temporary snapshots wipe secrets on drop.
+    fn app_state(&self) -> GuardedAppState {
+        let mut state = GuardedAppState::new(AppState {
             client: Some(self.client.state().into()),
             contacts: stored_contacts(&self.contacts),
             opk_fallback_probe_pending: self.opk_fallback_probe_pending,
             opk_fallback_probe_cooldown_until: self.opk_fallback_probe_cooldown_until,
             ..self.state.clone()
-        };
+        });
         for &id in &self.deferred_acks_after_save {
             handshake::stage_inbox_ack(&mut state.pending_inbox_acks, id);
         }
@@ -3406,7 +3482,7 @@ impl<V: VaultStore> Inner<V> {
     /// Commit a prospective snapshot and all its rows in the same revision.
     async fn save_snapshot(
         &mut self,
-        state: AppState,
+        mut state: GuardedAppState,
         deferred: &DeferredRecord,
         entries: &[(AccountId, u64, HistoryEntry)],
         outgoing: &[(AccountId, u64, Option<OutgoingRecord>)],
@@ -3425,7 +3501,7 @@ impl<V: VaultStore> Inner<V> {
             )
             .await?;
         self.record_persisted_attachment_ids(entries, outgoing, None);
-        self.finish_state_save(state.pending_inbox_acks);
+        self.finish_state_save(std::mem::take(&mut state.pending_inbox_acks));
         self.saved_late
             .extend(self.unsaved.drain(..).map(|(peer, _, _)| peer));
         self.unsaved_outbox.clear();
@@ -3511,40 +3587,20 @@ impl<V: VaultStore> Inner<V> {
                 let mut end = self.history_scan_bound(&peer);
                 while end > 0 {
                     let start = end.saturating_sub(HISTORY_SHOWN);
-                    match self.vault.history(&peer, end, HISTORY_SHOWN).await {
-                        Ok(page) => {
-                            for (idx, entry) in page {
-                                let guard = crate::vault::ZeroizingHistoryEntry::new(entry);
-                                if let Some(Kind::Attachment(ptr)) = guard
-                                    .as_ref()
-                                    .and_then(|e| e.content.as_ref())
-                                    .and_then(|c| c.kind.as_ref())
-                                    && let Ok(id) = <[u8; 16]>::try_from(ptr.id.as_slice())
-                                {
-                                    ids.entry(id).or_default().insert(idx);
-                                }
-                            }
+                    let page = self
+                        .vault
+                        .history_for_recovery(&peer, end, HISTORY_SHOWN)
+                        .await?;
+                    for (idx, entry) in page.entries {
+                        let guard = crate::vault::ZeroizingHistoryEntry::new(entry);
+                        if let Some(Kind::Attachment(ptr)) = guard
+                            .as_ref()
+                            .and_then(|e| e.content.as_ref())
+                            .and_then(|c| c.kind.as_ref())
+                            && let Ok(id) = <[u8; 16]>::try_from(ptr.id.as_slice())
+                        {
+                            ids.entry(id).or_default().insert(idx);
                         }
-                        Err(crate::vault::Error::Corrupt(_)) => {
-                            for idx in (start..end).rev() {
-                                match self.vault.entry(&peer, idx).await {
-                                    Ok(Some(entry)) => {
-                                        let guard = crate::vault::ZeroizingHistoryEntry::new(entry);
-                                        if let Some(Kind::Attachment(ptr)) = guard
-                                            .as_ref()
-                                            .and_then(|e| e.content.as_ref())
-                                            .and_then(|c| c.kind.as_ref())
-                                            && let Ok(id) = <[u8; 16]>::try_from(ptr.id.as_slice())
-                                        {
-                                            ids.entry(id).or_default().insert(idx);
-                                        }
-                                    }
-                                    Ok(None) | Err(crate::vault::Error::Corrupt(_)) => {}
-                                    Err(e) => return Err(e),
-                                }
-                            }
-                        }
-                        Err(e) => return Err(e),
                     }
                     end = start;
                 }

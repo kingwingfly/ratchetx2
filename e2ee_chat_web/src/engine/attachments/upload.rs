@@ -23,7 +23,7 @@ use crate::state::{Delivery, Step, UploadState, UploadView};
 use crate::transport::Fetch;
 use crate::util::{describe, now, sleep};
 use crate::vault::{
-    HistoryEntry, Outgoing, OutgoingRecord, PendingAttachmentDelete, PendingUpload,
+    HistoryEntry, LoadedUpload, Outgoing, OutgoingRecord, PendingAttachmentDelete, PendingUpload,
     UPLOAD_PHASE_UPLOADING, UPLOAD_PHASE_WAITING, UploadMutation, content_kind_digest_of,
 };
 use leptos::prelude::*;
@@ -3433,16 +3433,19 @@ impl<V: VaultStore> Engine<V> {
             let Some(inner) = guard.as_mut() else {
                 return;
             };
-            let checkpoints = inner.vault.tracked_upload_checkpoints(None);
+            let loaded_uploads = match inner.vault.load_uploads_for_checkpoints(None).await {
+                Ok(list) => list,
+                Err(_) => {
+                    had_transient_err = true;
+                    Vec::new()
+                }
+            };
             let server_now = inner.client.clock().now();
 
-            for cp in checkpoints {
+            for (peer, cp, outcome) in loaded_uploads {
                 if !self.is_live(vgen) {
                     return;
                 }
-                let Ok(peer) = AccountId::from_slice(cp.peer.as_slice()) else {
-                    continue;
-                };
                 let Ok(attempt_id) = <[u8; 16]>::try_from(cp.attempt_id.as_slice()) else {
                     continue;
                 };
@@ -3459,13 +3462,9 @@ impl<V: VaultStore> Engine<V> {
                     .iter()
                     .find(|c| c.peer == peer)
                     .map(|c| c.state.conversation_gen);
-                let loaded = match inner.vault.upload(&peer, &attempt_id).await {
-                    Ok(v) => v,
-                    Err(crate::vault::Error::Corrupt(_)) => None,
-                    Err(_) => {
-                        had_transient_err = true;
-                        continue;
-                    }
+                let loaded = match outcome {
+                    LoadedUpload::Intact(v) => Some(*v),
+                    LoadedUpload::MissingOrCorrupt => None,
                 };
 
                 // Orphan or stale conversation generation: retire and stage peerless cleanup.

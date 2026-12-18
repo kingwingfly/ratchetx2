@@ -6,7 +6,7 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     rc::Rc,
 };
 
@@ -20,7 +20,7 @@ use e2ee_chat_preview::{
         encode_request_frame,
     },
 };
-use futures_util::lock::Mutex;
+use futures_channel::oneshot;
 use js_sys::{Function, Promise};
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
@@ -166,6 +166,76 @@ impl Drop for PendingGuard {
     }
 }
 
+/// Strict FIFO serializer ensuring queued preview calls execute in exact arrival order and
+/// cancellation of queued waiters never stalls subsequent callers.
+#[derive(Default)]
+struct FifoQueue {
+    active: Cell<bool>,
+    waiters: RefCell<VecDeque<oneshot::Sender<()>>>,
+}
+
+struct FifoPermit {
+    queue: Rc<FifoQueue>,
+}
+
+impl Drop for FifoPermit {
+    fn drop(&mut self) {
+        self.queue.release();
+    }
+}
+
+impl FifoQueue {
+    fn release(&self) {
+        let mut waiters = self.waiters.borrow_mut();
+        while let Some(tx) = waiters.pop_front() {
+            if tx.send(()).is_ok() {
+                return;
+            }
+        }
+        self.active.set(false);
+    }
+
+    async fn acquire(self: &Rc<Self>) -> FifoPermit {
+        if !self.active.get() {
+            self.active.set(true);
+            return FifoPermit {
+                queue: Rc::clone(self),
+            };
+        }
+        let (tx, rx) = oneshot::channel();
+        self.waiters.borrow_mut().push_back(tx);
+
+        struct WaiterGuard {
+            queue: Rc<FifoQueue>,
+            rx: Option<oneshot::Receiver<()>>,
+            acquired: bool,
+        }
+        impl Drop for WaiterGuard {
+            fn drop(&mut self) {
+                if !self.acquired
+                    && let Some(mut rx) = self.rx.take()
+                {
+                    rx.close();
+                    if rx.try_recv() == Ok(Some(())) {
+                        self.queue.release();
+                    }
+                }
+            }
+        }
+
+        let mut guard = WaiterGuard {
+            queue: Rc::clone(self),
+            rx: Some(rx),
+            acquired: false,
+        };
+        let _ = guard.rx.as_mut().expect("rx active").await;
+        guard.acquired = true;
+        FifoPermit {
+            queue: Rc::clone(self),
+        }
+    }
+}
+
 /// A worker, started.
 struct Running {
     worker: web_sys::Worker,
@@ -173,8 +243,8 @@ struct Running {
     start: u32,
     /// Resolved once it listens: what it is sent before goes unheard.
     ready: Promise,
-    /// Client-side FIFO serializer so queued calls wait without arming premature timeouts.
-    queue: Rc<Mutex<()>>,
+    /// Strict client-side FIFO serializer so queued calls wait without arming premature timeouts.
+    queue: Rc<FifoQueue>,
     calls: Rc<Calls>,
     // Its event listeners, detached on stop or automatically on drop.
     listeners: RefCell<Option<[EventListener; 3]>>,
@@ -188,6 +258,9 @@ struct Calls {
     next: Cell<u32>,
     ready: Cell<bool>,
     stopped: RefCell<Option<String>>,
+    /// Startup watchdog owned by the worker instance rather than any individual caller so
+    /// dropping the last caller mid-startup still terminates a wedged worker.
+    ready_timeout: RefCell<Option<TimeoutGuard>>,
 }
 
 impl Calls {
@@ -221,6 +294,7 @@ impl Calls {
     }
 
     fn fail_all(&self, reason: &str) {
+        self.ready_timeout.borrow_mut().take();
         {
             let mut stopped = self.stopped.borrow_mut();
             if stopped.is_none() {
@@ -260,6 +334,7 @@ fn running(kind: Worker) -> Result<Rc<Running>, String> {
             match WorkerEvent::decode(event.data()) {
                 Ok(WorkerEvent::Ready) => {
                     calls.ready.set(true);
+                    calls.ready_timeout.borrow_mut().take();
                     calls.settle(READY_ID, true, &JsValue::UNDEFINED);
                 }
                 Ok(WorkerEvent::Reply { id, result }) if id != READY_ID => match result {
@@ -303,11 +378,17 @@ fn running(kind: Worker) -> Result<Rc<Running>, String> {
         starts.set(next);
         next
     });
+    *calls.ready_timeout.borrow_mut() = Some(TimeoutGuard::arm(
+        kind,
+        &calls,
+        READY_ID,
+        "the preview took too long to start",
+    ));
     let running = Rc::new(Running {
         worker,
         start,
         ready,
-        queue: Rc::new(Mutex::new(())),
+        queue: Rc::new(FifoQueue::default()),
         calls,
         listeners: RefCell::new(Some([on_message, on_message_error, on_error])),
     });
@@ -357,11 +438,21 @@ fn failure(error: JsValue) -> String {
     error.as_string().unwrap_or_else(|| js_error(error))
 }
 
-/// Send a typed [`RpcCall`] to its worker, queueing FIFO client-side so only the active
-/// head-of-line call arms a timeout guard.
+/// Send a typed [`RpcCall`] to its worker, queueing strictly FIFO client-side so only the active
+/// head-of-line call arms a timeout guard. Once posted to the worker, a lightweight supervisor
+/// retains queue ownership and timeout supervision until the worker replies or is terminated so a
+/// dropped caller never leaves subsequent calls racing behind abandoned work.
 async fn call_typed<'a, C: RpcCall<'a>>(
     start: Option<u32>,
     call: C,
+) -> Result<(C::Reply, u32), String> {
+    call_typed_with_cleanup(start, call, None).await
+}
+
+async fn call_typed_with_cleanup<'a, C: RpcCall<'a>>(
+    start: Option<u32>,
+    call: C,
+    on_abandoned_ok: Option<fn(u32, JsValue)>,
 ) -> Result<(C::Reply, u32), String> {
     let kind = call.worker();
     let running = match start {
@@ -372,28 +463,13 @@ async fn call_typed<'a, C: RpcCall<'a>>(
             .ok_or("the preview restarted: open the file again")?,
         None => running(kind)?,
     };
-    let _turn = running.queue.lock().await;
+    let turn = running.queue.acquire().await;
     if let Some(reason) = running.calls.stopped.borrow().clone() {
         return Err(reason);
     }
-    {
-        let _ready_timeout = running
-            .calls
-            .pending
-            .borrow()
-            .contains_key(&READY_ID)
-            .then(|| {
-                TimeoutGuard::arm(
-                    kind,
-                    &running.calls,
-                    READY_ID,
-                    "the preview took too long to start",
-                )
-            });
-        JsFuture::from(running.ready.clone())
-            .await
-            .map_err(failure)?;
-    }
+    JsFuture::from(running.ready.clone())
+        .await
+        .map_err(failure)?;
     if let Some(reason) = running.calls.stopped.borrow().clone() {
         return Err(reason);
     }
@@ -406,7 +482,7 @@ async fn call_typed<'a, C: RpcCall<'a>>(
         return Err("the preview restarted: open the file again".to_string());
     }
     let (id, answer) = running.calls.add();
-    let _pending_guard = PendingGuard {
+    let pending_guard = PendingGuard {
         calls: running.calls.clone(),
         id,
     };
@@ -420,12 +496,56 @@ async fn call_typed<'a, C: RpcCall<'a>>(
     if let Err(e) = sent {
         running.calls.settle(id, false, &e);
     }
-    // Stuck, if it takes that long: whatever it is doing, it would not finish.
-    let _call_timeout = TimeoutGuard::arm(kind, &running.calls, id, "the preview took too long");
-    let answer = JsFuture::from(answer).await.map_err(failure);
-    drop(_call_timeout);
-    drop(_pending_guard);
-    let reply = C::decode_reply(answer?)?;
+    /// Owning guard for a reply sent through the supervisor oneshot: invokes `on_abandoned_ok`
+    /// whether the receiver dropped BEFORE `send()` or AFTER `send()` before consuming the value.
+    struct GuardedReply {
+        value: Option<JsValue>,
+        start: u32,
+        on_abandoned_ok: Option<fn(u32, JsValue)>,
+    }
+
+    impl GuardedReply {
+        fn take(mut self) -> JsValue {
+            self.value.take().expect("GuardedReply already consumed")
+        }
+    }
+
+    impl Drop for GuardedReply {
+        fn drop(&mut self) {
+            if let Some(val) = self.value.take()
+                && let Some(cleanup) = self.on_abandoned_ok
+            {
+                cleanup(self.start, val);
+            }
+        }
+    }
+
+    // Keep queue ownership, pending cleanup, and timeout supervision alive even if the caller's
+    // future is dropped while the worker is still computing.
+    let (result_tx, result_rx) = oneshot::channel::<Result<GuardedReply, String>>();
+    let running_sup = running.clone();
+    spawn_local(async move {
+        let _turn = turn;
+        let _pending_guard = pending_guard;
+        // Stuck, if it takes that long: whatever it is doing, it would not finish.
+        let _call_timeout =
+            TimeoutGuard::arm(kind, &running_sup.calls, id, "the preview took too long");
+        let outcome = JsFuture::from(answer).await.map_err(failure);
+        drop(_call_timeout);
+        drop(_pending_guard);
+        drop(_turn);
+        let guarded = outcome.map(|val| GuardedReply {
+            value: Some(val),
+            start: running_sup.start,
+            on_abandoned_ok,
+        });
+        let _ = result_tx.send(guarded);
+    });
+    let answer = result_rx
+        .await
+        .map_err(|_| "preview call supervisor cancelled".to_string())??
+        .take();
+    let reply = C::decode_reply(answer)?;
     Ok((reply, running.start))
 }
 
@@ -498,7 +618,16 @@ pub struct Pdf {
 
 /// Open the PDF `data`: the document, and its pages' sizes, in points.
 pub async fn open_pdf(data: &[u8]) -> Result<(Pdf, Vec<(f64, f64)>), String> {
-    let (opened, start) = call_typed(None, PdfOpenCall(data)).await?;
+    fn close_abandoned_pdf(start: u32, raw: JsValue) {
+        if let Ok(opened) = PdfOpenCall::decode_reply(raw) {
+            close_pdf(Pdf {
+                start,
+                id: opened.doc_id,
+            });
+        }
+    }
+    let (opened, start) =
+        call_typed_with_cleanup(None, PdfOpenCall(data), Some(close_abandoned_pdf)).await?;
     Ok((
         Pdf {
             start,
@@ -538,6 +667,58 @@ pub fn close_pdf(pdf: Pdf) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fifo_queue_preserves_strict_order_across_arrivals_and_cancellations() {
+        use std::{
+            future::Future,
+            pin::Pin,
+            task::{Context, Poll, Waker},
+        };
+
+        let queue = Rc::new(FifoQueue::default());
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        let mut p1 = Box::pin(queue.acquire());
+        let permit1 = match Pin::new(&mut p1).poll(&mut cx) {
+            Poll::Ready(p) => p,
+            Poll::Pending => panic!("first acquire should succeed immediately"),
+        };
+
+        let mut p2 = Box::pin(queue.acquire());
+        let mut p3 = Box::pin(queue.acquire());
+        let mut p4 = Box::pin(queue.acquire());
+        assert!(Pin::new(&mut p2).poll(&mut cx).is_pending());
+        assert!(Pin::new(&mut p3).poll(&mut cx).is_pending());
+        assert!(Pin::new(&mut p4).poll(&mut cx).is_pending());
+
+        // Drop middle waiter p3 while queued.
+        drop(p3);
+
+        // Release permit1 -> p2 MUST acquire, NOT a freshly arriving p5!
+        drop(permit1);
+        let mut p5 = Box::pin(queue.acquire());
+        assert!(
+            Pin::new(&mut p5).poll(&mut cx).is_pending(),
+            "new arrival must not jump ahead of FIFO waiter p2"
+        );
+        let permit2 = match Pin::new(&mut p2).poll(&mut cx) {
+            Poll::Ready(p) => p,
+            Poll::Pending => panic!("p2 must acquire next"),
+        };
+
+        // Release permit2 -> p4 receives token, then drop p4 BEFORE polling it!
+        // WaiterGuard::drop must immediately hand off to p5 without deadlock.
+        drop(permit2);
+        drop(p4);
+        let permit5 = match Pin::new(&mut p5).poll(&mut cx) {
+            Poll::Ready(p) => p,
+            Poll::Pending => panic!("p5 must inherit permit immediately when woken p4 drops"),
+        };
+        drop(permit5);
+        assert!(!queue.active.get());
+    }
 
     #[test]
     fn call_and_start_ids_wrap_without_reusing_zero() {

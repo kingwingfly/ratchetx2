@@ -89,7 +89,22 @@ pub struct KdfCancelToken {
 
 struct CancelInner {
     cancelled: Cell<bool>,
-    on_cancel: RefCell<Vec<Box<dyn FnOnce()>>>,
+    next_id: Cell<u64>,
+    on_cancel: RefCell<HashMap<u64, Box<dyn FnOnce()>>>,
+}
+
+/// RAII registration handle removing a callback from [`KdfCancelToken`] when dropped so completed
+/// operations never accumulate stale closures or strong worker handles on reused tokens.
+pub(crate) struct CancelRegistration {
+    inner: Option<(Rc<CancelInner>, u64)>,
+}
+
+impl Drop for CancelRegistration {
+    fn drop(&mut self) {
+        if let Some((inner, id)) = self.inner.take() {
+            inner.on_cancel.borrow_mut().remove(&id);
+        }
+    }
 }
 
 impl Default for KdfCancelToken {
@@ -103,7 +118,8 @@ impl KdfCancelToken {
         Self {
             inner: Rc::new(CancelInner {
                 cancelled: Cell::new(false),
-                on_cancel: RefCell::new(Vec::new()),
+                next_id: Cell::new(0),
+                on_cancel: RefCell::new(HashMap::new()),
             }),
         }
     }
@@ -113,7 +129,13 @@ impl KdfCancelToken {
         if self.inner.cancelled.replace(true) {
             return;
         }
-        let callbacks: Vec<_> = self.inner.on_cancel.borrow_mut().drain(..).collect();
+        let callbacks: Vec<_> = self
+            .inner
+            .on_cancel
+            .borrow_mut()
+            .drain()
+            .map(|(_, cb)| cb)
+            .collect();
         for cb in callbacks {
             cb();
         }
@@ -129,13 +151,29 @@ impl KdfCancelToken {
         Rc::ptr_eq(&self.inner, &other.inner)
     }
 
-    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-    pub(crate) fn register_on_cancel(&self, callback: impl FnOnce() + 'static) {
+    #[must_use]
+    pub(crate) fn register_on_cancel(
+        &self,
+        callback: impl FnOnce() + 'static,
+    ) -> CancelRegistration {
         if self.is_cancelled() {
             callback();
-        } else {
-            self.inner.on_cancel.borrow_mut().push(Box::new(callback));
+            return CancelRegistration { inner: None };
         }
+        let id = self.inner.next_id.get().wrapping_add(1).max(1);
+        self.inner.next_id.set(id);
+        self.inner
+            .on_cancel
+            .borrow_mut()
+            .insert(id, Box::new(callback));
+        CancelRegistration {
+            inner: Some((Rc::clone(&self.inner), id)),
+        }
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn pending_callback_count(&self) -> usize {
+        self.inner.on_cancel.borrow().len()
     }
 }
 
@@ -165,20 +203,32 @@ pub(crate) fn heavy_worker_lock() -> Rc<Mutex<()>> {
 /// Acquire a guard on `lock`, racing against `cancel` (if provided) and a `pagehide`/global
 /// cancellation hook registered via `register_global` so cancelled callers never block behind an
 /// unrelated in-flight heavy worker.
+///
+/// Latches cancellation in a shared flag and polls cancellation before mutex acquisition so
+/// global or per-request cancellation always wins a same-poll race against mutex release.
 pub(crate) async fn lock_heavy_worker_cancellable<'a>(
     lock: &'a Mutex<()>,
     cancel: Option<&KdfCancelToken>,
     register_global: impl FnOnce(Box<dyn FnOnce()>) -> u64,
     unregister_global: impl FnOnce(u64),
 ) -> Option<MutexGuard<'a, ()>> {
-    if cancel.is_some_and(KdfCancelToken::is_cancelled) {
+    let start_gen = crate::glue::lock_generation();
+    let invalidated = || {
+        cancel.is_some_and(KdfCancelToken::is_cancelled)
+            || crate::glue::lock_released()
+            || crate::glue::lock_generation() != start_gen
+    };
+    if invalidated() {
         return None;
     }
+    let cancelled_flag = Rc::new(Cell::new(false));
     let (cancel_tx, cancel_rx) = futures_channel::oneshot::channel::<()>();
     let cancel_tx = Rc::new(RefCell::new(Some(cancel_tx)));
     let wake_cancel = {
         let tx = cancel_tx.clone();
+        let flag = cancelled_flag.clone();
         move || {
+            flag.set(true);
             if let Some(tx) = tx.borrow_mut().take() {
                 let _ = tx.send(());
             }
@@ -186,24 +236,23 @@ pub(crate) async fn lock_heavy_worker_cancellable<'a>(
     };
     let global_id = register_global(Box::new(wake_cancel.clone()));
     let _unregister = scopeguard::guard(global_id, unregister_global);
-    if let Some(token) = cancel {
-        token.register_on_cancel(wake_cancel);
-    }
-    if cancel.is_some_and(KdfCancelToken::is_cancelled) {
+    let _cancel_reg = cancel.map(|token| token.register_on_cancel(wake_cancel));
+    if cancelled_flag.get() || invalidated() {
         return None;
     }
     let lock_fut = lock.lock();
     futures_util::pin_mut!(lock_fut);
-    match select(lock_fut, cancel_rx).await {
-        Either::Left((guard, _)) => {
-            if cancel.is_some_and(KdfCancelToken::is_cancelled) {
+    // Poll `cancel_rx` FIRST so cancellation always takes priority when both are ready.
+    match select(cancel_rx, lock_fut).await {
+        Either::Left(_) => None,
+        Either::Right((guard, _)) => {
+            if cancelled_flag.get() || invalidated() {
                 drop(guard);
                 None
             } else {
                 Some(guard)
             }
         }
-        Either::Right(_) => None,
     }
 }
 
@@ -287,7 +336,7 @@ pub async fn derive_kek_async(
         iterations,
         parallelism,
     )?;
-    if cancel.is_cancelled() {
+    if cancel.is_cancelled() || crate::glue::lock_released() {
         return Err(KdfError::Cancelled);
     }
 
@@ -312,7 +361,7 @@ pub async fn derive_kek_async(
     else {
         return Err(KdfError::Cancelled);
     };
-    if cancel.is_cancelled() {
+    if cancel.is_cancelled() || crate::glue::lock_released() {
         return Err(KdfError::Cancelled);
     }
 
@@ -366,8 +415,253 @@ pub async fn derive_kek_async(
 }
 
 #[cfg(target_arch = "wasm32")]
+pub(crate) mod ephemeral {
+    use super::*;
+
+    use e2ee_chat_signer::wire::wipe_frame;
+
+    thread_local! {
+        // A transferred reply can already be queued on the main thread when a worker terminates.
+        static SCRUB_LATE: Closure<dyn FnMut(MessageEvent)> =
+            Closure::new(|event: MessageEvent| wipe_frame(&event.data()));
+    }
+
+    pub(crate) struct EphemeralWorkerConfig<E> {
+        pub script: String,
+        pub req_id: u32,
+        pub timeout_ms: i32,
+        pub is_online: bool,
+        pub deploy_skew_notice: &'static str,
+        pub worker_failed_msg: &'static str,
+        pub decode_error_msg: &'static str,
+        pub cancelled_err: fn() -> E,
+        pub timeout_err: fn() -> E,
+        pub worker_err: fn(String) -> E,
+    }
+
+    struct WorkerCleanup<T, E> {
+        worker: web_sys::Worker,
+        unregister: RefCell<Option<Box<dyn FnOnce()>>>,
+        timer_handle: Cell<Option<i32>>,
+        ready: Cell<bool>,
+        posted: Cell<bool>,
+        terminated: Cell<bool>,
+        ready_tx: RefCell<Option<oneshot::Sender<()>>>,
+        result_tx: RefCell<Option<oneshot::Sender<Result<T, E>>>>,
+    }
+
+    impl<T, E> WorkerCleanup<T, E> {
+        fn is_terminated(&self) -> bool {
+            self.terminated.get()
+        }
+
+        fn mark_ready(&self) {
+            if self.terminated.get() {
+                return;
+            }
+            self.ready.set(true);
+            if let Some(tx) = self.ready_tx.borrow_mut().take() {
+                let _ = tx.send(());
+            }
+        }
+
+        /// Unconditionally install the late-reply scrubber, clear the timeout, unregister the
+        /// global cancellation hook, terminate the worker, and settle the waiter.
+        fn finish(&self, outcome: Result<T, E>) {
+            if !self.terminated.replace(true) {
+                if let Some(handle) = self.timer_handle.take()
+                    && let Some(window) = web_sys::window()
+                {
+                    window.clear_timeout_with_handle(handle);
+                }
+                if let Some(unregister) = self.unregister.borrow_mut().take() {
+                    unregister();
+                }
+                SCRUB_LATE.with(|scrub| {
+                    self.worker
+                        .set_onmessage(Some(scrub.as_ref().unchecked_ref()));
+                    self.worker
+                        .set_onmessageerror(Some(scrub.as_ref().unchecked_ref()));
+                });
+                self.worker.set_onerror(None);
+                self.worker.terminate();
+            }
+            let _ = self.ready_tx.borrow_mut().take();
+            if let Some(tx) = self.result_tx.borrow_mut().take() {
+                let _ = tx.send(outcome);
+            }
+        }
+    }
+
+    /// Run one request-reply cycle on a freshly spawned ephemeral dedicated Web Worker.
+    ///
+    /// Enforces `starting -> ready -> posted -> finished`, lifecycle `lock_generation()` checks,
+    /// fallible `setTimeout` arming, per-token + global cancellation with RAII deregistration,
+    /// late-reply scrubbing, and unconditional `worker.terminate()` on all exit paths.
+    pub(crate) async fn run_ephemeral_crypto_worker<T: 'static, E: 'static>(
+        cfg: EphemeralWorkerConfig<E>,
+        cancel: Option<&KdfCancelToken>,
+        register_global: impl FnOnce(Box<dyn FnOnce()>) -> u64,
+        unregister_global: impl FnOnce(u64) + 'static,
+        build_request: impl FnOnce(u32) -> Result<(Array, Option<Array>), E>,
+        parse_reply: impl Fn(JsValue, u32, bool) -> Option<Result<T, E>> + 'static,
+    ) -> Result<T, E> {
+        let start_gen = crate::glue::lock_generation();
+        let invalidated = || {
+            cancel.is_some_and(KdfCancelToken::is_cancelled)
+                || crate::glue::lock_released()
+                || crate::glue::lock_generation() != start_gen
+        };
+        if invalidated() {
+            return Err((cfg.cancelled_err)());
+        }
+        let worker =
+            web_sys::Worker::new(&cfg.script).map_err(|e| (cfg.worker_err)(js_error(e)))?;
+        let (ready_tx, ready_rx) = oneshot::channel::<()>();
+        let (result_tx, result_rx) = oneshot::channel::<Result<T, E>>();
+
+        let cleanup = Rc::new(WorkerCleanup {
+            worker: worker.clone(),
+            unregister: RefCell::new(None),
+            timer_handle: Cell::new(None),
+            ready: Cell::new(false),
+            posted: Cell::new(false),
+            terminated: Cell::new(false),
+            ready_tx: RefCell::new(Some(ready_tx)),
+            result_tx: RefCell::new(Some(result_tx)),
+        });
+
+        let cancelled_err = cfg.cancelled_err;
+        let _drop_guard = scopeguard::guard(cleanup.clone(), move |c| {
+            c.finish(Err(cancelled_err()));
+        });
+
+        let active_id = {
+            let c = cleanup.clone();
+            register_global(Box::new(move || c.finish(Err(cancelled_err()))))
+        };
+        *cleanup.unregister.borrow_mut() = Some(Box::new(move || unregister_global(active_id)));
+
+        let _cancel_reg = cancel.map(|token| {
+            let c = cleanup.clone();
+            token.register_on_cancel(move || c.finish(Err(cancelled_err())))
+        });
+        if cleanup.is_terminated() || invalidated() {
+            cleanup.finish(Err(cancelled_err()));
+            return result_rx.await.unwrap_or_else(|_| Err(cancelled_err()));
+        }
+
+        let timeout_err = cfg.timeout_err;
+        let on_timeout = {
+            let c = cleanup.clone();
+            Closure::<dyn FnMut()>::new(move || {
+                c.timer_handle.set(None);
+                c.finish(Err(timeout_err()));
+            })
+        };
+        let handle = web_sys::window()
+            .ok_or_else(cancelled_err)?
+            .set_timeout_with_callback_and_timeout_and_arguments_0(
+                on_timeout.as_ref().unchecked_ref(),
+                cfg.timeout_ms,
+            )
+            .map_err(|e| (cfg.worker_err)(js_error(e)))?;
+        cleanup.timer_handle.set(Some(handle));
+
+        let req_id = cfg.req_id;
+        let cancel_for_msg = cancel.cloned();
+        let on_message = {
+            let c = cleanup.clone();
+            Closure::<dyn FnMut(MessageEvent)>::new(move |event: MessageEvent| {
+                let data = event.data();
+                if c.is_terminated()
+                    || cancel_for_msg
+                        .as_ref()
+                        .is_some_and(KdfCancelToken::is_cancelled)
+                    || crate::glue::lock_released()
+                    || crate::glue::lock_generation() != start_gen
+                {
+                    wipe_frame(&data);
+                    c.finish(Err(cancelled_err()));
+                    return;
+                }
+                if data.as_string().as_deref() == Some("ready") {
+                    c.mark_ready();
+                    return;
+                }
+                if let Some(result) = parse_reply(data, req_id, c.posted.get()) {
+                    c.finish(result);
+                }
+            })
+        };
+
+        let worker_err = cfg.worker_err;
+        let decode_error_msg = cfg.decode_error_msg;
+        let on_message_error = {
+            let c = cleanup.clone();
+            Closure::<dyn FnMut(MessageEvent)>::new(move |event: MessageEvent| {
+                wipe_frame(&event.data());
+                c.finish(Err(worker_err(decode_error_msg.to_string())));
+            })
+        };
+
+        let is_online = cfg.is_online;
+        let deploy_skew_notice = cfg.deploy_skew_notice;
+        let worker_failed_msg = cfg.worker_failed_msg;
+        let on_error = {
+            let c = cleanup.clone();
+            Closure::<dyn FnMut(Event)>::new(move |event: Event| {
+                event.prevent_default();
+                let reason = if !c.ready.get() && is_online {
+                    deploy_skew_notice
+                } else {
+                    worker_failed_msg
+                };
+                c.finish(Err(worker_err(reason.to_string())));
+            })
+        };
+
+        worker.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
+        worker.set_onmessageerror(Some(on_message_error.as_ref().unchecked_ref()));
+        worker.set_onerror(Some(on_error.as_ref().unchecked_ref()));
+
+        // Wait for the worker's `"ready"` handshake before copying secret material into JS buffers.
+        if ready_rx.await.is_err() || cleanup.is_terminated() || invalidated() {
+            cleanup.finish(Err(cancelled_err()));
+            return result_rx.await.unwrap_or_else(|_| Err(cancelled_err()));
+        }
+
+        let (msg, transfer) = build_request(req_id)?;
+        cleanup.posted.set(true);
+        let send_res = match &transfer {
+            Some(list) => worker.post_message_with_transfer(&msg, list),
+            None => worker.post_message(&msg),
+        };
+        if let Err(err) = send_res {
+            wipe_frame(msg.as_ref());
+            cleanup.finish(Err(worker_err(js_error(err))));
+            return result_rx.await.unwrap_or_else(|_| Err(cancelled_err()));
+        }
+
+        let outcome = result_rx.await.unwrap_or_else(|_| Err(cancelled_err()));
+        // Ensure closures stay alive until after `cleanup.finish` has detached all handlers.
+        cleanup.finish(Err(cancelled_err()));
+        drop(on_message);
+        drop(on_message_error);
+        drop(on_error);
+        drop(on_timeout);
+        if invalidated() {
+            return Err(cancelled_err());
+        }
+        outcome
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
 mod wasm_impl {
     use super::*;
+
+    use e2ee_chat_signer::wire::{Frame, exact_view};
 
     fn next_req_id() -> u32 {
         NEXT_REQ_ID.with(|cell| {
@@ -401,56 +695,52 @@ mod wasm_impl {
         crate::workers::resolve_worker_script(KDF_WORKER_KEY).map_err(KdfError::Worker)
     }
 
-    type KdfResultSender = oneshot::Sender<Result<Zeroizing<[u8; 32]>, KdfError>>;
-
-    struct WorkerCleanup {
-        worker: web_sys::Worker,
-        active_id: u64,
-        timer_handle: Cell<Option<i32>>,
-        ready: Cell<bool>,
-        terminated: Cell<bool>,
-        ready_tx: RefCell<Option<oneshot::Sender<()>>>,
-        result_tx: RefCell<Option<KdfResultSender>>,
-    }
-
-    impl WorkerCleanup {
-        fn is_terminated(&self) -> bool {
-            self.terminated.get()
-        }
-
-        fn mark_ready(&self) {
-            if self.terminated.get() {
-                return;
+    fn parse_kdf_reply(
+        data: JsValue,
+        expected_id: u32,
+        posted: bool,
+    ) -> Option<Result<Zeroizing<[u8; 32]>, KdfError>> {
+        // `Frame` unconditionally scrubs every JS buffer in the reply on `Drop`, including
+        // malformed, mismatched-ID, premature, and error replies.
+        let frame = match Frame::parse(data) {
+            Ok(frame) => frame,
+            Err(_) => {
+                return Some(Err(KdfError::Worker(
+                    "malformed reply from key derivation worker".to_string(),
+                )));
             }
-            self.ready.set(true);
-            if let Some(tx) = self.ready_tx.borrow_mut().take() {
-                let _ = tx.send(());
-            }
+        };
+        if frame.slots.length() != 3 {
+            return Some(Err(KdfError::Worker(
+                "malformed reply from key derivation worker".to_string(),
+            )));
         }
-
-        /// Unconditionally detach handlers, clear timeout, unregister from `ACTIVE_KDF`,
-        /// terminate the worker (reclaiming 64 MiB WASM linear memory), and settle the waiter.
-        fn finish(&self, outcome: Result<Zeroizing<[u8; 32]>, KdfError>) {
-            if !self.terminated.replace(true) {
-                if let Some(handle) = self.timer_handle.take()
-                    && let Some(window) = web_sys::window()
-                {
-                    window.clear_timeout_with_handle(handle);
+        if frame.id != expected_id {
+            return None;
+        }
+        Some(match frame.slots.get(1).as_bool() {
+            Some(true) if posted => match exact_view(frame.slots.get(2), 32) {
+                Ok(out) => {
+                    let mut kek = Zeroizing::new([0u8; 32]);
+                    out.copy_to(kek.as_mut_slice());
+                    Ok(kek)
                 }
-                ACTIVE_KDF.with(|map| {
-                    map.borrow_mut().remove(&self.active_id);
-                });
-                self.worker.set_onmessage(None);
-                self.worker.set_onmessageerror(None);
-                self.worker.set_onerror(None);
-                self.worker.terminate();
+                Err(_) => Err(KdfError::Worker(
+                    "key derivation worker returned invalid key buffer".to_string(),
+                )),
+            },
+            Some(false) => {
+                let msg = frame
+                    .slots
+                    .get(2)
+                    .as_string()
+                    .unwrap_or_else(|| "key derivation failed".to_string());
+                Err(KdfError::Worker(msg))
             }
-            // Drop any pending ready sender so `ready_rx.await` wakes up immediately.
-            let _ = self.ready_tx.borrow_mut().take();
-            if let Some(tx) = self.result_tx.borrow_mut().take() {
-                let _ = tx.send(outcome);
-            }
-        }
+            _ => Err(KdfError::Worker(
+                "malformed reply from key derivation worker".to_string(),
+            )),
+        })
     }
 
     pub(super) async fn derive_in_worker(
@@ -462,183 +752,48 @@ mod wasm_impl {
         cancel: &KdfCancelToken,
     ) -> Result<Zeroizing<[u8; 32]>, KdfError> {
         let script = resolve_kdf_script()?;
-        if cancel.is_cancelled() {
-            return Err(KdfError::Cancelled);
-        }
-        let worker = web_sys::Worker::new(&script).map_err(|e| KdfError::Worker(js_error(e)))?;
-        let req_id = next_req_id();
-        let active_id = next_active_id();
-        let (ready_tx, ready_rx) = oneshot::channel::<()>();
-        let (result_tx, result_rx) = oneshot::channel::<Result<Zeroizing<[u8; 32]>, KdfError>>();
-
-        let cleanup = Rc::new(WorkerCleanup {
-            worker: worker.clone(),
-            active_id,
-            timer_handle: Cell::new(None),
-            ready: Cell::new(false),
-            terminated: Cell::new(false),
-            ready_tx: RefCell::new(Some(ready_tx)),
-            result_tx: RefCell::new(Some(result_tx)),
-        });
-
-        // Unconditional Drop guard: even if this future is dropped mid-await, the worker is
-        // terminated immediately and its linear memory reclaimed.
-        let _drop_guard = scopeguard::guard(cleanup.clone(), |c| {
-            c.finish(Err(KdfError::Cancelled));
-        });
-
-        // Register synchronous cancellation hooks for both `pagehide` (`cancel_active`) and the
-        // per-request `KdfCancelToken`.
-        {
-            let c = cleanup.clone();
-            ACTIVE_KDF.with(|map| {
-                map.borrow_mut().insert(
-                    active_id,
-                    Box::new(move || c.finish(Err(KdfError::Cancelled))),
-                );
-            });
-        }
-        {
-            let c = cleanup.clone();
-            cancel.register_on_cancel(move || c.finish(Err(KdfError::Cancelled)));
-        }
-        if cleanup.is_terminated() {
-            return result_rx.await.unwrap_or(Err(KdfError::Cancelled));
-        }
-
-        // Closures live in this async stack frame and are never dropped from inside themselves.
-        let on_timeout = {
-            let c = cleanup.clone();
-            Closure::<dyn FnMut()>::new(move || {
-                c.timer_handle.set(None);
-                c.finish(Err(KdfError::Timeout));
-            })
-        };
-        if let Some(window) = web_sys::window()
-            && let Ok(handle) = window.set_timeout_with_callback_and_timeout_and_arguments_0(
-                on_timeout.as_ref().unchecked_ref(),
-                timeout_ms(),
-            )
-        {
-            cleanup.timer_handle.set(Some(handle));
-        }
-
-        let on_message = {
-            let c = cleanup.clone();
-            Closure::<dyn FnMut(MessageEvent)>::new(move |event: MessageEvent| {
-                if c.is_terminated() {
-                    return;
-                }
-                let data = event.data();
-                if data.as_string().as_deref() == Some("ready") {
-                    c.mark_ready();
-                    return;
-                }
-                let Ok(arr) = data.dyn_into::<Array>() else {
-                    c.finish(Err(KdfError::Worker(
-                        "malformed reply from key derivation worker".to_string(),
-                    )));
-                    return;
-                };
-                if arr.length() != 3 {
-                    c.finish(Err(KdfError::Worker(
-                        "malformed reply from key derivation worker".to_string(),
-                    )));
-                    return;
-                }
-                let reply_id = arr.get(0).as_f64();
-                if reply_id != Some(f64::from(req_id)) {
-                    return;
-                }
-                match arr.get(1).as_bool() {
-                    Some(true) => match arr.get(2).dyn_into::<Uint8Array>() {
-                        Ok(out) if out.length() == 32 => {
-                            let mut kek = Zeroizing::new([0u8; 32]);
-                            out.copy_to(kek.as_mut_slice());
-                            out.fill(0, 0, out.length());
-                            c.finish(Ok(kek));
-                        }
-                        Ok(out) => {
-                            out.fill(0, 0, out.length());
-                            c.finish(Err(KdfError::Worker(
-                                "key derivation worker returned wrong key length".to_string(),
-                            )));
-                        }
-                        Err(_) => c.finish(Err(KdfError::Worker(
-                            "key derivation worker returned invalid key buffer".to_string(),
-                        ))),
-                    },
-                    Some(false) => {
-                        let msg = arr
-                            .get(2)
-                            .as_string()
-                            .unwrap_or_else(|| "key derivation failed".to_string());
-                        c.finish(Err(KdfError::Worker(msg)));
-                    }
-                    None => c.finish(Err(KdfError::Worker(
-                        "malformed status from key derivation worker".to_string(),
-                    ))),
-                }
-            })
-        };
-
-        let on_message_error = {
-            let c = cleanup.clone();
-            Closure::<dyn FnMut(MessageEvent)>::new(move |_event: MessageEvent| {
-                c.finish(Err(KdfError::Worker(
-                    "key derivation reply could not be decoded".to_string(),
-                )));
-            })
-        };
-
-        let on_error = {
-            let c = cleanup.clone();
-            Closure::<dyn FnMut(Event)>::new(move |event: Event| {
-                event.prevent_default();
-                let reason = if !c.ready.get() && is_online() {
-                    DEPLOY_SKEW_NOTICE
-                } else {
-                    "key derivation worker failed"
-                };
-                c.finish(Err(KdfError::Worker(reason.to_string())));
-            })
-        };
-
-        worker.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
-        worker.set_onmessageerror(Some(on_message_error.as_ref().unchecked_ref()));
-        worker.set_onerror(Some(on_error.as_ref().unchecked_ref()));
-
-        // Wait for the worker's `"ready"` handshake before copying passphrase into JS buffers.
-        if ready_rx.await.is_err() || cancel.is_cancelled() || cleanup.is_terminated() {
-            return result_rx.await.unwrap_or(Err(KdfError::Cancelled));
-        }
-
-        let pass_u8 = Uint8Array::from(passphrase);
-        let salt_u8 = Uint8Array::from(salt);
-        let msg = Array::new_with_length(6);
-        msg.set(0, JsValue::from(req_id));
-        msg.set(1, pass_u8.clone().into());
-        msg.set(2, salt_u8.clone().into());
-        msg.set(3, JsValue::from(memory_kib));
-        msg.set(4, JsValue::from(iterations));
-        msg.set(5, JsValue::from(parallelism));
-        let transfer = Array::of2(&pass_u8.buffer(), &salt_u8.buffer());
-
-        if let Err(err) = worker.post_message_with_transfer(&msg, &transfer) {
-            pass_u8.fill(0, 0, pass_u8.length());
-            salt_u8.fill(0, 0, salt_u8.length());
-            cleanup.finish(Err(KdfError::Worker(js_error(err))));
-            return result_rx.await.unwrap_or(Err(KdfError::Cancelled));
-        }
-
-        let outcome = result_rx.await.unwrap_or(Err(KdfError::Cancelled));
-        // Ensure closures stay alive until after `cleanup.finish` has detached all handlers.
-        cleanup.finish(Err(KdfError::Cancelled));
-        drop(on_message);
-        drop(on_message_error);
-        drop(on_error);
-        drop(on_timeout);
-        outcome
+        ephemeral::run_ephemeral_crypto_worker(
+            ephemeral::EphemeralWorkerConfig {
+                script,
+                req_id: next_req_id(),
+                timeout_ms: timeout_ms(),
+                is_online: is_online(),
+                deploy_skew_notice: DEPLOY_SKEW_NOTICE,
+                worker_failed_msg: "key derivation worker failed",
+                decode_error_msg: "key derivation reply could not be decoded",
+                cancelled_err: || KdfError::Cancelled,
+                timeout_err: || KdfError::Timeout,
+                worker_err: KdfError::Worker,
+            },
+            Some(cancel),
+            |cb| {
+                let id = next_active_id();
+                ACTIVE_KDF.with(|map| {
+                    map.borrow_mut().insert(id, cb);
+                });
+                id
+            },
+            |id| {
+                ACTIVE_KDF.with(|map| {
+                    map.borrow_mut().remove(&id);
+                });
+            },
+            |req_id| {
+                let pass_u8 = Uint8Array::from(passphrase);
+                let salt_u8 = Uint8Array::from(salt);
+                let msg = Array::new_with_length(6);
+                msg.set(0, JsValue::from(req_id));
+                msg.set(1, pass_u8.clone().into());
+                msg.set(2, salt_u8.clone().into());
+                msg.set(3, JsValue::from(memory_kib));
+                msg.set(4, JsValue::from(iterations));
+                msg.set(5, JsValue::from(parallelism));
+                let transfer = Array::of2(&pass_u8.buffer(), &salt_u8.buffer());
+                Ok((msg, Some(transfer)))
+            },
+            parse_kdf_reply,
+        )
+        .await
     }
 }
 
@@ -791,18 +946,85 @@ mod tests {
         let token = KdfCancelToken::new();
         let hits = Rc::new(Cell::new(0u32));
         let h1 = hits.clone();
-        token.register_on_cancel(move || h1.set(h1.get() + 1));
+        let _reg1 = token.register_on_cancel(move || h1.set(h1.get() + 1));
+        assert_eq!(token.pending_callback_count(), 1);
         assert!(!token.is_cancelled());
         token.cancel();
         assert!(token.is_cancelled());
         assert_eq!(hits.get(), 1);
+        assert_eq!(token.pending_callback_count(), 0);
         // Second cancel is idempotent.
         token.cancel();
         assert_eq!(hits.get(), 1);
-        // Registering after cancel fires immediately.
+        // Registering after cancel fires immediately without accumulating callbacks.
         let h2 = hits.clone();
-        token.register_on_cancel(move || h2.set(h2.get() + 1));
+        let _reg2 = token.register_on_cancel(move || h2.set(h2.get() + 1));
         assert_eq!(hits.get(), 2);
+        assert_eq!(token.pending_callback_count(), 0);
+    }
+
+    #[test]
+    fn cancel_registration_drop_deregisters_without_retaining_callback() {
+        let token = KdfCancelToken::new();
+        let hits = Rc::new(Cell::new(0u32));
+        let retained = Rc::new(());
+        let retained_clone = retained.clone();
+        let h = hits.clone();
+        let reg = token.register_on_cancel(move || {
+            let _keep = retained_clone;
+            h.set(h.get() + 1);
+        });
+        assert_eq!(token.pending_callback_count(), 1);
+        assert_eq!(Rc::strong_count(&retained), 2);
+        drop(reg);
+        assert_eq!(token.pending_callback_count(), 0);
+        assert_eq!(Rc::strong_count(&retained), 1);
+        token.cancel();
+        assert_eq!(hits.get(), 0);
+    }
+
+    #[test]
+    fn global_cancel_wins_same_poll_race_against_mutex_release() {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+
+        type CancelHookSlot = Rc<RefCell<Option<Box<dyn FnOnce()>>>>;
+        let lock = Mutex::new(());
+        let first_guard = futures::executor::block_on(lock.lock());
+        let registered: CancelHookSlot = Rc::new(RefCell::new(None));
+        let reg_in = registered.clone();
+        let reg_out = registered.clone();
+
+        let fut = lock_heavy_worker_cancellable(
+            &lock,
+            None,
+            move |cb| {
+                *reg_in.borrow_mut() = Some(cb);
+                1
+            },
+            move |_| {
+                reg_out.borrow_mut().take();
+            },
+        );
+        let mut fut = Box::pin(fut);
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        // First poll registers the global cancel callback and parks waiting for the mutex.
+        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+        assert!(registered.borrow().is_some());
+
+        // Release the mutex AND fire the global cancel hook before the next poll:
+        // cancellation MUST win over acquiring the now-free mutex.
+        drop(first_guard);
+        let cancel_cb = registered.borrow_mut().take().expect("registered callback");
+        cancel_cb();
+
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(None) => {}
+            Poll::Ready(Some(_)) => panic!("mutex acquisition wrongly beat global cancellation"),
+            Poll::Pending => panic!("cancelled lock waiter remained pending"),
+        }
     }
 }
 

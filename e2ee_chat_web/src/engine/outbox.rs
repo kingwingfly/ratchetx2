@@ -3590,7 +3590,7 @@ impl<V: VaultStore> Engine<V> {
                                                     cp.conversation_gen == conv_gen
                                                         && cp.relay_id.as_slice() == rid.as_slice()
                                                 })
-                                                .map(|cp| cp.attempt_id)
+                                                .map(|mut cp| std::mem::take(&mut cp.attempt_id))
                                                 .unwrap_or_default()
                                         } else {
                                             Vec::new()
@@ -7122,7 +7122,7 @@ impl<V: VaultStore> Inner<V> {
                                 cp.conversation_gen == cg
                                     && cp.relay_id.as_slice() == rid.as_slice()
                             })
-                            .map(|cp| cp.attempt_id)
+                            .map(|mut cp| std::mem::take(&mut cp.attempt_id))
                             .unwrap_or_default()
                     } else {
                         Vec::new()

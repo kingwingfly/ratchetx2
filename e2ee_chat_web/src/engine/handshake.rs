@@ -2904,9 +2904,7 @@ impl<V: VaultStore> Engine<V> {
                 return;
             }
             let mut state = inner.app_state();
-            state
-                .contacts
-                .retain(|contact| contact.peer.as_slice() != peer.as_bytes().as_slice());
+            state.remove_contact(peer);
             if let Some((peer_slot_id, min_grant_version)) = staged_revoke {
                 if let Some(existing) = state
                     .pending_revokes
