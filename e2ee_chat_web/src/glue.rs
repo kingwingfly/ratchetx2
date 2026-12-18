@@ -112,7 +112,7 @@ const LOCK_RELOAD_GRACE_MS: i32 = 250;
 /// Handler callback for media range requests forwarded from `media-worker.js`.
 type MediaHandler = Rc<dyn Fn(MediaRequest)>;
 /// Tracked service-worker media reply port and its shared abort flag.
-type MediaPortEntry = (Rc<Cell<bool>>, MessagePort);
+type MediaPortEntry = (crate::util::CancelSignal, MessagePort);
 /// Callback notified when browser PWA installability changes.
 type InstallAvailableCallback = Rc<dyn Fn(bool)>;
 /// Callback notified with a PWA `window.launchQueue` target URL.
@@ -198,7 +198,7 @@ pub fn close_all_media_ports() {
     MEDIA_HANDLER.with(|handler| *handler.borrow_mut() = None);
     let ports: Vec<_> = ACTIVE_MEDIA_PORTS.with(|map| map.borrow_mut().drain().collect());
     for (_, (aborted, port)) in ports {
-        aborted.set(true);
+        aborted.cancel();
         post_aborted(&port);
         port.set_onmessage(None);
         port.close();
@@ -827,7 +827,7 @@ pub struct MediaRequest {
     pub token: String,
     pub range: MediaRange,
     reply: MessagePort,
-    aborted: Rc<Cell<bool>>,
+    aborted: crate::util::CancelSignal,
     replied: bool,
     _on_abort: Option<Closure<dyn FnMut(MessageEvent)>>,
 }
@@ -839,11 +839,17 @@ pub type MediaReply<'a> = Result<(u64, u64, &'a str, &'a [u8]), MediaError>;
 impl MediaRequest {
     /// Whether the service worker signalled that the underlying fetch request was aborted.
     pub fn is_aborted(&self) -> bool {
-        self.aborted.get()
+        self.aborted.is_cancelled()
+    }
+
+    /// Cooperative cancellation signal fired immediately when the service worker aborts this
+    /// range request or `pagehide` closes active media ports (`P2-16`).
+    pub fn cancel_signal(&self) -> crate::util::CancelSignal {
+        self.aborted.clone()
     }
 
     pub fn reply(mut self, reply: MediaReply<'_>) {
-        if self.aborted.get() {
+        if self.aborted.is_cancelled() {
             return;
         }
         let message: MediaReplyMsg = Object::new().unchecked_into();
@@ -889,7 +895,7 @@ impl Drop for MediaRequest {
         ACTIVE_MEDIA_PORTS.with(|map| {
             map.borrow_mut().remove(&self.id);
         });
-        if !self.replied && !self.aborted.get() {
+        if !self.replied && !self.aborted.is_cancelled() {
             post_aborted(&self.reply);
         }
         self.reply.set_onmessage(None);
@@ -962,7 +968,7 @@ pub fn serve_media(answer: impl Fn(MediaRequest) + 'static) {
         } else {
             MediaRange::Invalid
         };
-        let aborted = Rc::new(Cell::new(false));
+        let aborted = crate::util::CancelSignal::default();
         let on_abort = {
             let aborted = aborted.clone();
             Closure::<dyn FnMut(MessageEvent)>::new(move |msg: MessageEvent| {
@@ -974,7 +980,7 @@ pub fn serve_media(answer: impl Fn(MediaRequest) + 'static) {
                         .and_then(|v| v.as_bool())
                         == Some(true)
                 {
-                    aborted.set(true);
+                    aborted.cancel();
                 }
             })
         };

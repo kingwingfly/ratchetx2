@@ -8,19 +8,82 @@ use super::copy_zeroizing_array;
 use super::machine::{
     AttemptEvent, HARD_MAX_PENDING_ATTACHMENT_DELETES, MAX_PENDING_ATTACHMENT_DELETES, OutboxLink,
     RelayDeleteOutcome, SettledPeerTarget, apply_relay_delete_outcome, detach_peer_pending_deletes,
-    enqueue_pending_delete, transition_attempt,
+    enqueue_pending_delete, enqueue_pending_delete_canonical, prune_expired_pending_deletes,
+    transition_attempt,
 };
 use crate::content::{AttachmentPointer, Kind};
 use crate::engine::{Engine, Inner, VaultStore};
 use crate::state::Delivery;
 use crate::transport::Fetch;
-use crate::util::describe;
-use crate::vault::{HistoryEntry, OutgoingRecord, PendingAttachmentDelete, UploadMutation};
+use crate::util::{describe, monotonic_now_ms, sanitize_filename};
+use crate::vault::{
+    HistoryEntry, OutgoingRecord, PendingAttachmentDelete, UploadMutation, ZeroizingHistoryEntry,
+};
 use leptos::prelude::*;
 use pq_identity::AccountId;
 use session::ErrorKind;
 use session::attachment::{self, Upload};
+use std::collections::{HashMap, HashSet};
 use zeroize::Zeroizing;
+
+/// Verify that `entry` owns `relay_id` (and optionally matches `expected_key`) before an explicit
+/// delete or upload retirement mutates `entry.delivery` / `entry.gone` (`P1-2`).
+fn entry_owns_attachment(
+    entry: &HistoryEntry,
+    relay_id: &[u8; 16],
+    expected_key: Option<&[u8; attachment::KEY_LENGTH]>,
+) -> bool {
+    let Some(Kind::Attachment(ptr)) = entry.content.as_ref().and_then(|c| c.kind.as_ref()) else {
+        return false;
+    };
+    if ptr.id.as_slice() != relay_id.as_slice() {
+        return false;
+    }
+    expected_key.is_none_or(|k| ptr.key.is_empty() || ptr.key.as_slice() == k.as_slice())
+}
+
+/// Zeroize all secrets inside a vector of pending history updates before discarding it (`P2-22`).
+fn zeroize_history_updates(updates: &mut Vec<(AccountId, u64, HistoryEntry)>) {
+    for (_, _, entry) in updates.drain(..) {
+        let mut entry = entry;
+        entry.zeroize_secrets();
+    }
+}
+
+/// Move as many staged-in-RAM peerless delete rows as fit from
+/// `inner.pending_unsaved_peerless_deletes` into `inner.state.pending_attachment_deletes` before a
+/// vault save (`P2-12`). Returns `Some((saved_pending, saved_unsaved))` when at least one row was
+/// promoted so the caller can roll both vectors back cleanly if `save()` fails.
+pub(in crate::engine) fn promote_unsaved_peerless_deletes_locked<V: VaultStore>(
+    inner: &mut Inner<V>,
+) -> Option<(Vec<PendingAttachmentDelete>, Vec<PendingAttachmentDelete>)> {
+    if inner.pending_unsaved_peerless_deletes.is_empty() {
+        return None;
+    }
+    let saved_pending = inner.state.pending_attachment_deletes.clone();
+    let saved_unsaved = inner.pending_unsaved_peerless_deletes.clone();
+    let prune_now = inner.trusted_server_now_for_prune();
+    let mut still_unsaved = Vec::new();
+    let mut promoted_any = false;
+    for row in std::mem::take(&mut inner.pending_unsaved_peerless_deletes) {
+        if enqueue_pending_delete(
+            &mut inner.state.pending_attachment_deletes,
+            row.clone(),
+            prune_now,
+            HARD_MAX_PENDING_ATTACHMENT_DELETES,
+        ) {
+            promoted_any = true;
+        } else {
+            still_unsaved.push(row);
+        }
+    }
+    inner.pending_unsaved_peerless_deletes = still_unsaved;
+    if promoted_any {
+        Some((saved_pending, saved_unsaved))
+    } else {
+        None
+    }
+}
 
 /// Outcome of committing a non-transient relay delete response to local vault state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,11 +98,13 @@ enum DeleteSettleOutcome {
 /// Execute ONE [`PendingAttachmentDelete`] row against the relay strictly outside `Engine::inner`.
 ///
 /// Tries `upload_token` first (when present), falling back to `delete_token(key)` on permanent
-/// `Protocol` refusal. Returns `(outcome, optional_error_message, optional_retry_after_ms)`.
+/// `Protocol` refusal. Enforces `retry_after_until()` immediately before EACH relay RPC (including
+/// credential fallback, `DR-P2-8`). Returns `(outcome, optional_error_message, optional_retry_after_ms)`.
 pub(super) async fn execute_relay_delete(
     server: &str,
     row: &PendingAttachmentDelete,
     is_live: impl Fn() -> bool,
+    retry_after_until: impl Fn() -> u64,
 ) -> (RelayDeleteOutcome, Option<String>, Option<u64>) {
     if !is_live() {
         return (
@@ -55,6 +120,18 @@ pub(super) async fn execute_relay_delete(
             None,
         );
     };
+    let rate_limit_err = |until_ms: u64,
+                          now_ms: u64|
+     -> (RelayDeleteOutcome, Option<String>, Option<u64>) {
+        let wait_secs = until_ms.saturating_sub(now_ms).div_ceil(1000).max(1);
+        (
+            RelayDeleteOutcome::DeferredRateLimit,
+            Some(format!(
+                "the server asked to wait {wait_secs}s before deleting attachments; deletion is queued and will retry automatically"
+            )),
+            None,
+        )
+    };
     let client = Fetch::client_without_refused_hook(server);
     let mut last_protocol_err: Option<String> = None;
 
@@ -67,6 +144,11 @@ pub(super) async fn execute_relay_delete(
                 None,
             );
         }
+        let now_ms = monotonic_now_ms();
+        let until_ms = retry_after_until();
+        if now_ms < until_ms {
+            return rate_limit_err(until_ms, now_ms);
+        }
         let upload = Upload::resume(relay_id, token, Zeroizing::new([0u8; 32]), 1);
         let res = if row.only_if_incomplete {
             upload.cancel_if_incomplete(&client).await
@@ -78,6 +160,13 @@ pub(super) async fn execute_relay_delete(
             Ok(false) => return (RelayDeleteOutcome::PreservedComplete, None, None),
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 return (RelayDeleteOutcome::Deleted, None, None);
+            }
+            Err(e) if e.is_server_refusal() && e.kind() == ErrorKind::Unimplemented => {
+                return (
+                    RelayDeleteOutcome::Unsupported,
+                    Some("this server does not support deleting attachments".into()),
+                    None,
+                );
             }
             Err(e) if e.is_server_refusal() && e.kind() == ErrorKind::Protocol => {
                 last_protocol_err = Some(describe(&e));
@@ -101,6 +190,12 @@ pub(super) async fn execute_relay_delete(
                 None,
             );
         }
+        // DR-P2-8: Recheck server-imposed `Retry-After` right before credential fallback too.
+        let now_ms = monotonic_now_ms();
+        let until_ms = retry_after_until();
+        if now_ms < until_ms {
+            return rate_limit_err(until_ms, now_ms);
+        }
         let res = if row.only_if_incomplete {
             attachment::delete_if_incomplete(&client, &relay_id, &key).await
         } else {
@@ -113,6 +208,13 @@ pub(super) async fn execute_relay_delete(
             Ok(false) => return (RelayDeleteOutcome::PreservedComplete, None, None),
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 return (RelayDeleteOutcome::Deleted, None, None);
+            }
+            Err(e) if e.is_server_refusal() && e.kind() == ErrorKind::Unimplemented => {
+                return (
+                    RelayDeleteOutcome::Unsupported,
+                    Some("this server does not support deleting attachments".into()),
+                    None,
+                );
             }
             Err(e) if e.is_server_refusal() && e.kind() == ErrorKind::Protocol => {
                 last_protocol_err = Some(describe(&e));
@@ -158,7 +260,8 @@ impl<V: VaultStore> Engine<V> {
         pointer: &AttachmentPointer,
     ) -> Result<(), String> {
         let vgen = self.vault_gen();
-        let not_there = || format!("{} is not on the server", pointer.name);
+        let safe_name = sanitize_filename(&pointer.name);
+        let not_there = || format!("{safe_name} is not on the server");
         let relay_id: [u8; 16] = pointer.id.as_slice().try_into().map_err(|_| not_there())?;
         let key = copy_zeroizing_array::<{ attachment::KEY_LENGTH }>(&pointer.key)
             .ok_or_else(not_there)?;
@@ -180,7 +283,7 @@ impl<V: VaultStore> Engine<V> {
                 Err("locked".into())
             } else if let Some(inner) = guard.as_mut() {
                 let server = inner.server.clone();
-                let server_now = inner.client.clock().now();
+                let prune_now = inner.trusted_server_now_for_prune();
                 let Some(conv_gen) = inner
                     .contacts
                     .iter()
@@ -218,11 +321,12 @@ impl<V: VaultStore> Engine<V> {
                             && cp.conversation_gen == conv_gen
                             && cp.relay_id.as_slice() == relay_id.as_slice()
                     });
-                let mut upload_token = Vec::new();
+                let mut upload_token = Zeroizing::new(Vec::new());
                 let mut upload_mutation = UploadMutation::None;
                 let mut cancelled_attempt_id: Option<[u8; 16]> = None;
                 let mut history_updates: Vec<(AccountId, u64, HistoryEntry)> = Vec::new();
                 let mut outbox_updates: Vec<(AccountId, u64, Option<OutgoingRecord>)> = Vec::new();
+                let mut removed_outbox_indices: Vec<u64> = Vec::new();
                 let saved_outbox = inner.contact(&peer).map(|c| c.state.outbox.clone());
                 let saved_deleted = inner
                     .contact(&peer)
@@ -236,7 +340,7 @@ impl<V: VaultStore> Engine<V> {
                     let matches_upload = match inner.vault.upload(&peer, &attempt_id).await {
                         Ok(Some(pending)) => {
                             if pending.key.as_slice() == key.as_slice() {
-                                upload_token = pending.token.clone();
+                                upload_token = Zeroizing::new(pending.token.clone());
                                 true
                             } else {
                                 false
@@ -264,47 +368,81 @@ impl<V: VaultStore> Engine<V> {
                                 contact.state.outbox.iter().position(|o| {
                                     o.history_index == cp.history_index
                                         && !o.dispatched
+                                        && !o.non_attachment
                                         && o.attachment_id.as_slice() == relay_id.as_slice()
+                                        && (o.upload_attempt_id.is_empty()
+                                            || o.upload_attempt_id.as_slice()
+                                                == attempt_id.as_slice())
                                 })
                             })
                         };
                         if let Some(pos) = outbox_pos {
                             match inner.vault.entry(&peer, cp.history_index).await {
                                 Ok(entry_opt) => {
-                                    let removed =
-                                        inner.contact(&peer).unwrap().state.outbox.remove(pos);
-                                    outbox_updates.push((peer, removed.history_index, None));
-                                    if let Some(mut entry) = entry_opt {
-                                        if entry.delivery() == Delivery::Pending {
-                                            if removed.previously_announced {
-                                                entry.set_delivery(Delivery::Sent);
-                                                if entry.place == 0 && removed.prior_place > 0 {
-                                                    entry.place = removed.prior_place;
+                                    let (removed, has_remaining_at_idx) = {
+                                        let contact = inner.contact(&peer).unwrap();
+                                        let removed = contact.state.outbox.remove(pos);
+                                        let has_remaining = contact
+                                            .state
+                                            .outbox
+                                            .iter()
+                                            .any(|o| o.history_index == removed.history_index);
+                                        (removed, has_remaining)
+                                    };
+                                    removed_outbox_indices.push(removed.history_index);
+                                    // P2-9: Preserve `OutgoingRecord` if a surviving sibling row
+                                    // still occupies `removed.history_index`.
+                                    if !has_remaining_at_idx {
+                                        outbox_updates.push((peer, removed.history_index, None));
+                                    }
+                                    // P1-2 & P2-22: Guard read entry and mutate history ONLY when
+                                    // the entry actually owns this attachment pointer.
+                                    if let Some(entry) = entry_opt {
+                                        let mut entry_guard = ZeroizingHistoryEntry::new(entry);
+                                        if entry_guard.as_ref().is_some_and(|e| {
+                                            entry_owns_attachment(e, &relay_id, Some(&key))
+                                        }) {
+                                            let mut owned_entry = entry_guard.take().unwrap();
+                                            // DR-P2-2: Only update delivery status for the retired
+                                            // local undispatched upload during staging; defer
+                                            // `entry.gone = true` until relay deletion or absence
+                                            // is actually confirmed in `settle_deleted_targets_locked`.
+                                            if owned_entry.delivery() == Delivery::Pending {
+                                                if removed.previously_announced {
+                                                    owned_entry.set_delivery(Delivery::Sent);
+                                                    if owned_entry.place == 0
+                                                        && removed.prior_place > 0
+                                                    {
+                                                        owned_entry.place = removed.prior_place;
+                                                    }
+                                                } else {
+                                                    owned_entry.set_delivery(Delivery::Failed);
                                                 }
-                                            } else {
-                                                entry.set_delivery(Delivery::Failed);
+                                                history_updates.push((
+                                                    peer,
+                                                    removed.history_index,
+                                                    owned_entry,
+                                                ));
                                             }
                                         }
-                                        entry.gone = true;
-                                        history_updates.push((peer, removed.history_index, entry));
                                     }
                                 }
                                 Err(crate::vault::Error::Corrupt(_)) => {
-                                    let removed =
-                                        inner.contact(&peer).unwrap().state.outbox.remove(pos);
-                                    outbox_updates.push((peer, removed.history_index, None));
-                                }
-                                Err(e) => pre_err = Some(describe(&e)),
-                            }
-                        } else if cp.history_index != index {
-                            match inner.vault.entry(&peer, cp.history_index).await {
-                                Ok(Some(mut entry)) => {
-                                    if !entry.gone {
-                                        entry.gone = true;
-                                        history_updates.push((peer, cp.history_index, entry));
+                                    let (removed, has_remaining_at_idx) = {
+                                        let contact = inner.contact(&peer).unwrap();
+                                        let removed = contact.state.outbox.remove(pos);
+                                        let has_remaining = contact
+                                            .state
+                                            .outbox
+                                            .iter()
+                                            .any(|o| o.history_index == removed.history_index);
+                                        (removed, has_remaining)
+                                    };
+                                    removed_outbox_indices.push(removed.history_index);
+                                    if !has_remaining_at_idx {
+                                        outbox_updates.push((peer, removed.history_index, None));
                                     }
                                 }
-                                Ok(None) | Err(crate::vault::Error::Corrupt(_)) => {}
                                 Err(e) => pre_err = Some(describe(&e)),
                             }
                         }
@@ -312,6 +450,7 @@ impl<V: VaultStore> Engine<V> {
                 }
 
                 if let Some(err) = pre_err {
+                    zeroize_history_updates(&mut history_updates);
                     Err(err)
                 } else {
                     let row = PendingAttachmentDelete {
@@ -320,16 +459,19 @@ impl<V: VaultStore> Engine<V> {
                         peer: peer.as_bytes().to_vec(),
                         conversation_gen: conv_gen,
                         history_index: Some(index),
-                        upload_token,
+                        upload_token: std::mem::take(&mut *upload_token),
                         only_if_incomplete: false,
                         expires: pointer.expires,
                     };
-                    if !enqueue_pending_delete(
+                    // DR-P3-2: Capture the canonical post-merge row stored in the queue so
+                    // execution and exact-row refusal retirement operate on the exact queued row.
+                    let Some(canonical_row) = enqueue_pending_delete_canonical(
                         &mut inner.state.pending_attachment_deletes,
-                        row.clone(),
-                        server_now,
+                        row,
+                        prune_now,
                         MAX_PENDING_ATTACHMENT_DELETES,
-                    ) {
+                    ) else {
+                        zeroize_history_updates(&mut history_updates);
                         if let Some(saved) = saved_outbox
                             && let Some(c) = inner.contact(&peer)
                         {
@@ -341,68 +483,60 @@ impl<V: VaultStore> Engine<V> {
                             c.state.deleted_attachments = saved;
                         }
                         inner.state.pending_attachment_deletes = saved_pending;
-                        Err(
+                        return Err(
                             "too many pending attachment deletions; reconnect to sync and retry."
                                 .into(),
-                        )
-                    } else {
-                        let commit_res = inner
-                            .commit_upload_tx(upload_mutation, &history_updates, &outbox_updates)
-                            .await;
-                        if let Err(e) = commit_res {
-                            if let Some(saved) = saved_outbox
-                                && let Some(c) = inner.contact(&peer)
-                            {
-                                c.state.outbox = saved;
-                            }
-                            if let Some(saved) = saved_deleted
-                                && let Some(c) = inner.contact(&peer)
-                            {
-                                c.state.deleted_attachments = saved;
-                            }
-                            inner.state.pending_attachment_deletes = saved_pending;
-                            Err(describe(&e))
-                        } else if !self.is_live(vgen) {
-                            Err("locked".into())
-                        } else {
-                            if let Some(attempt_id) = cancelled_attempt_id {
-                                self.uploads.abort_attempt(&attempt_id);
-                                self.uploads.clear_pending_termination(&attempt_id);
-                                self.uploads.remove_upload_file(&attempt_id);
-                                self.uploads.clear_paused_for_sign_in(&attempt_id);
-                                self.reconcile_waiting_sign_in_latch(inner);
-                                self.remove_upload_view(&attempt_id);
-                                self.uploads
-                                    .remove_preview_files_for_relay_id(&peer, &relay_id);
-                                self.media.remove_attachment_chunks(&peer, &relay_id);
-                            }
-                            for (_, removed_idx, rec) in &outbox_updates {
-                                self.ui.held.update(|held| {
-                                    held.remove(&(peer, *removed_idx));
-                                });
-                                if rec.is_none() {
-                                    self.queue.notify_outbox_index_settled(&peer, *removed_idx);
-                                }
-                            }
-                            if !history_updates.is_empty() {
-                                for (_, idx, entry) in &history_updates {
-                                    if entry.gone {
-                                        self.ui.gone.update(|gone| {
-                                            gone.insert((peer, *idx));
-                                        });
-                                    }
-                                }
-                                let ui_changes: Vec<(u64, HistoryEntry)> = history_updates
-                                    .iter()
-                                    .map(|(_, idx, e)| (*idx, e.clone()))
-                                    .collect();
-                                self.show_changes(inner, &peer, &ui_changes);
-                                self.ui.files_revision.update(|v| {
-                                    *v = v.wrapping_add(1);
-                                });
-                            }
-                            Ok((server, row, !outbox_updates.is_empty()))
+                        );
+                    };
+                    let commit_res = inner
+                        .commit_upload_tx(upload_mutation, &history_updates, &outbox_updates)
+                        .await;
+                    if let Err(e) = commit_res {
+                        zeroize_history_updates(&mut history_updates);
+                        if let Some(saved) = saved_outbox
+                            && let Some(c) = inner.contact(&peer)
+                        {
+                            c.state.outbox = saved;
                         }
+                        if let Some(saved) = saved_deleted
+                            && let Some(c) = inner.contact(&peer)
+                        {
+                            c.state.deleted_attachments = saved;
+                        }
+                        inner.state.pending_attachment_deletes = saved_pending;
+                        Err(describe(&e))
+                    } else if !self.is_live(vgen) {
+                        zeroize_history_updates(&mut history_updates);
+                        Err("locked".into())
+                    } else {
+                        if let Some(attempt_id) = cancelled_attempt_id {
+                            self.uploads.abort_attempt(&attempt_id);
+                            self.uploads.clear_pending_termination(&attempt_id);
+                            self.uploads.remove_upload_file(&attempt_id);
+                            self.uploads.clear_paused_for_sign_in(&attempt_id);
+                            self.reconcile_waiting_sign_in_latch(inner);
+                            self.remove_upload_view(&attempt_id);
+                            self.uploads
+                                .remove_preview_files_for_relay_id(&peer, &relay_id);
+                            self.media.remove_attachment_chunks(&peer, &relay_id);
+                        }
+                        for removed_idx in &removed_outbox_indices {
+                            self.on_outbox_index_settled(inner, &peer, *removed_idx);
+                        }
+                        if !history_updates.is_empty() {
+                            let ui_changes: Vec<(u64, HistoryEntry)> = history_updates
+                                .drain(..)
+                                .map(|(_, idx, e)| (idx, e))
+                                .collect();
+                            self.show_changes(inner, &peer, &ui_changes);
+                            for (_, mut entry) in ui_changes {
+                                entry.zeroize_secrets();
+                            }
+                            self.ui.files_revision.update(|v| {
+                                *v = v.wrapping_add(1);
+                            });
+                        }
+                        Ok((server, canonical_row, !removed_outbox_indices.is_empty()))
                     }
                 }
             } else {
@@ -421,18 +555,47 @@ impl<V: VaultStore> Engine<V> {
             }
         };
 
-        let (outcome, err_msg, retry_after_ms) =
-            execute_relay_delete(&server, &staged_row, || self.is_live(vgen)).await;
+        // P2-4 & DR-P2-8: `execute_relay_delete` enforces `delete_drain_retry_after_until_ms()`
+        // immediately before EVERY relay RPC (including credential fallback).
+        let (outcome, err_msg, retry_after_ms) = execute_relay_delete(
+            &server,
+            &staged_row,
+            || self.is_live(vgen),
+            || self.uploads.delete_drain_retry_after_until_ms(),
+        )
+        .await;
         if !self.is_live(vgen) {
             return Err("locked".into());
+        }
+        if outcome == RelayDeleteOutcome::DeferredRateLimit {
+            self.uploads.mark_delete_drain_dirty();
+            drop(_del_guard);
+            if staged_removed_outbox && self.is_live(vgen) {
+                self.queue.clear_peer_sign_in_wait(&peer);
+                #[cfg(target_arch = "wasm32")]
+                self.schedule_peer_flush(vgen, peer);
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let _ = self.flush_background(&peer).await;
+                }
+            }
+            if self.is_live(vgen) {
+                self.wake();
+            }
+            return Err(err_msg.unwrap_or_else(|| {
+                "the server asked to wait before deleting attachments; deletion is queued and will retry automatically"
+                    .into()
+            }));
         }
         if outcome == RelayDeleteOutcome::TransientError {
             self.uploads
                 .record_delete_drain_transient_failure(retry_after_ms);
         }
+        let settle_outcome = self
+            .apply_delete_outcome_locked(vgen, &staged_row, outcome)
+            .await;
         let settled_removed_outbox = matches!(
-            self.apply_delete_outcome_locked(vgen, &staged_row, outcome)
-                .await,
+            settle_outcome,
             DeleteSettleOutcome::Settled {
                 removed_outbox: true,
                 ..
@@ -453,10 +616,31 @@ impl<V: VaultStore> Engine<V> {
             }
         }
 
+        // P2-14: Separate remote disposition from local persistence failure so the UI never
+        // reports full settlement when local history/state commit failed (durable row stays queued
+        // for automatic reconciliation).
         match outcome {
-            RelayDeleteOutcome::Deleted => Ok(()),
-            RelayDeleteOutcome::PreservedComplete => Ok(()),
-            RelayDeleteOutcome::PermanentRefusal | RelayDeleteOutcome::TransientError => {
+            RelayDeleteOutcome::Deleted | RelayDeleteOutcome::PreservedComplete => {
+                match settle_outcome {
+                    DeleteSettleOutcome::Settled { .. } => Ok(()),
+                    DeleteSettleOutcome::StorageFailed => {
+                        if self.is_live(vgen) {
+                            self.uploads.mark_delete_drain_dirty();
+                            self.wake();
+                        }
+                        Err(
+                            "deleted from the server, but local history could not be updated yet; \
+                             it will finish syncing automatically"
+                                .into(),
+                        )
+                    }
+                }
+            }
+            RelayDeleteOutcome::Unsupported => Err(err_msg
+                .unwrap_or_else(|| "this server does not support deleting attachments".into())),
+            RelayDeleteOutcome::PermanentRefusal
+            | RelayDeleteOutcome::TransientError
+            | RelayDeleteOutcome::DeferredRateLimit => {
                 Err(err_msg.unwrap_or_else(|| "could not delete attachment from server".into()))
             }
         }
@@ -523,35 +707,67 @@ impl<V: VaultStore> Engine<V> {
         if !self.is_live(vgen) {
             return;
         }
-        let mut transient_tried: std::collections::HashSet<PendingAttachmentDelete> =
-            std::collections::HashSet::new();
+        let mut transient_tried: HashSet<PendingAttachmentDelete> = HashSet::new();
         let mut any_progress = false;
         let mut any_transient = false;
         let mut max_retry_after_ms: Option<u64> = None;
+        let mut logged_unsupported = false;
         loop {
             let start_epoch = self.uploads.delete_drain_kick_epoch();
             self.uploads.clear_delete_drain_dirty();
-            let (server, mut rows) = {
-                let guard = self.lock_inner().await;
+            let (server, mut rows, has_unsaved_peerless) = {
+                let mut guard = self.lock_inner().await;
                 if !self.is_live(vgen) {
                     return;
                 }
-                let Some(inner) = guard.as_ref() else {
+                let Some(inner) = guard.as_mut() else {
                     return;
                 };
+                // P2-13 & DR-P2-3: Prune elapsed expiries during normal drain maintenance ONLY
+                // when we have a recent, drift-bounded server HTTP `Date` observation.
+                let trusted_server_now = inner.trusted_server_now_for_prune();
+                if !inner.state.pending_attachment_deletes.is_empty() && trusted_server_now > 0 {
+                    let saved = inner.state.pending_attachment_deletes.clone();
+                    let pruned = prune_expired_pending_deletes(
+                        &mut inner.state.pending_attachment_deletes,
+                        trusted_server_now,
+                    );
+                    if pruned > 0 {
+                        if inner.save(&[]).await.is_ok() {
+                            any_progress = true;
+                        } else {
+                            inner.state.pending_attachment_deletes = saved;
+                        }
+                        if !self.is_live(vgen) {
+                            return;
+                        }
+                    }
+                }
                 if inner.state.pending_attachment_deletes.is_empty() {
                     self.uploads.reset_delete_drain_backoff();
+                    // DR-P2-4: Only wake sync for unsaved peerless deletes when promotion backoff
+                    // has elapsed so repeated storage failures never tight-loop `sync()`.
+                    if !inner.pending_unsaved_peerless_deletes.is_empty()
+                        && monotonic_now_ms() >= self.uploads.peerless_promote_backoff_until_ms()
+                    {
+                        self.wake();
+                    }
                     return;
                 }
                 (
                     inner.server.clone(),
                     inner.state.pending_attachment_deletes.clone(),
+                    !inner.pending_unsaved_peerless_deletes.is_empty(),
                 )
             };
 
             // Run unconditional deletes BEFORE conditional deletes so unconditional dominates.
             rows.sort_by_key(|r| r.only_if_incomplete);
 
+            // P3-14: Track relay IDs settled during this pass to skip dominated rows in O(1)
+            // without locking `Engine::inner` or re-scanning the queue.
+            let mut settled_deleted_ids: HashSet<[u8; 16]> = HashSet::new();
+            let mut preserved_complete_ids: HashSet<[u8; 16]> = HashSet::new();
             let mut ran_any = false;
             for row in rows {
                 if !self.is_live(vgen) {
@@ -585,7 +801,12 @@ impl<V: VaultStore> Engine<V> {
                     }
                     continue;
                 };
-                // Skip if another row for `relay_id` already settled it earlier in this pass.
+                if settled_deleted_ids.contains(&relay_id)
+                    || (row.only_if_incomplete && preserved_complete_ids.contains(&relay_id))
+                {
+                    continue;
+                }
+                // Skip if another concurrent path already settled this exact row.
                 let still_present = {
                     let guard = self.lock_inner().await;
                     if !self.is_live(vgen) {
@@ -598,19 +819,35 @@ impl<V: VaultStore> Engine<V> {
                 if !still_present {
                     continue;
                 }
+                // P2-4 & DR-P2-8: Check server-imposed `Retry-After` AFTER `lock_inner()` and
+                // again inside `execute_relay_delete` immediately before each RPC (including
+                // credential fallback).
+                if monotonic_now_ms() < self.uploads.delete_drain_retry_after_until_ms() {
+                    self.uploads.mark_delete_drain_dirty();
+                    break;
+                }
                 if !self.uploads.try_begin_delete(relay_id) {
                     self.uploads.mark_delete_drain_dirty();
                     continue;
                 }
-                ran_any = true;
                 let _del_guard = scopeguard::guard(relay_id, |id| {
                     self.uploads.end_delete(&id);
                 });
-                let (outcome, _, retry_after_ms) =
-                    execute_relay_delete(&server, &row, || self.is_live(vgen)).await;
+                let (outcome, err_msg, retry_after_ms) = execute_relay_delete(
+                    &server,
+                    &row,
+                    || self.is_live(vgen),
+                    || self.uploads.delete_drain_retry_after_until_ms(),
+                )
+                .await;
                 if !self.is_live(vgen) {
                     return;
                 }
+                if outcome == RelayDeleteOutcome::DeferredRateLimit {
+                    self.uploads.mark_delete_drain_dirty();
+                    break;
+                }
+                ran_any = true;
                 if outcome == RelayDeleteOutcome::TransientError {
                     any_transient = true;
                     if let Some(ms) = retry_after_ms {
@@ -625,12 +862,28 @@ impl<V: VaultStore> Engine<V> {
                         break;
                     }
                 } else {
+                    if outcome == RelayDeleteOutcome::Unsupported && !logged_unsupported {
+                        logged_unsupported = true;
+                        self.ui.log(err_msg.unwrap_or_else(|| {
+                            "relay reported attachment deletion is unsupported; retiring queued delete"
+                                .into()
+                        }));
+                    }
                     match self.apply_delete_outcome_locked(vgen, &row, outcome).await {
                         DeleteSettleOutcome::Settled {
                             removed_outbox,
                             unblocked_outbox,
                         } => {
                             any_progress = true;
+                            match outcome {
+                                RelayDeleteOutcome::Deleted => {
+                                    settled_deleted_ids.insert(relay_id);
+                                }
+                                RelayDeleteOutcome::PreservedComplete => {
+                                    preserved_complete_ids.insert(relay_id);
+                                }
+                                _ => {}
+                            }
                             if (removed_outbox || unblocked_outbox) && self.is_live(vgen) {
                                 self.wake();
                             }
@@ -642,10 +895,26 @@ impl<V: VaultStore> Engine<V> {
                     }
                 }
             }
+            if any_progress
+                && has_unsaved_peerless
+                && self.is_live(vgen)
+                && monotonic_now_ms() >= self.uploads.peerless_promote_backoff_until_ms()
+            {
+                let has_capacity = {
+                    let guard = self.lock_inner().await;
+                    guard.as_ref().is_some_and(|inner| {
+                        inner.state.pending_attachment_deletes.len()
+                            < HARD_MAX_PENDING_ATTACHMENT_DELETES
+                    })
+                };
+                if has_capacity {
+                    // Freed queue slots can now admit overflow peerless delete rows in `sync()`.
+                    self.wake();
+                }
+            }
             let externally_kicked = self.uploads.delete_drain_kick_epoch() != start_epoch;
             if !self.is_live(vgen)
-                || crate::util::monotonic_now_ms()
-                    < self.uploads.delete_drain_retry_after_until_ms()
+                || monotonic_now_ms() < self.uploads.delete_drain_retry_after_until_ms()
                 || (!externally_kicked && (!ran_any || !self.uploads.delete_drain_dirty()))
             {
                 break;
@@ -678,7 +947,10 @@ impl<V: VaultStore> Engine<V> {
         executed_row: &PendingAttachmentDelete,
         outcome: RelayDeleteOutcome,
     ) -> DeleteSettleOutcome {
-        if outcome == RelayDeleteOutcome::TransientError {
+        if matches!(
+            outcome,
+            RelayDeleteOutcome::TransientError | RelayDeleteOutcome::DeferredRateLimit
+        ) {
             return DeleteSettleOutcome::StorageFailed;
         }
         if outcome == RelayDeleteOutcome::Deleted
@@ -754,14 +1026,16 @@ impl<V: VaultStore> Engine<V> {
         targets: &[SettledPeerTarget],
         saved_pending: Vec<PendingAttachmentDelete>,
     ) -> DeleteSettleOutcome {
-        let mut saved_contacts_deleted: Vec<(AccountId, Vec<crate::vault::DeletedAttachment>)> =
-            Vec::new();
-        let mut saved_contacts_outbox: Vec<(AccountId, Vec<crate::vault::Outgoing>)> = Vec::new();
+        let mut saved_contacts_deleted: HashMap<AccountId, Vec<crate::vault::DeletedAttachment>> =
+            HashMap::new();
+        let mut saved_contacts_outbox: HashMap<AccountId, Vec<crate::vault::Outgoing>> =
+            HashMap::new();
         let mut history_updates: Vec<(AccountId, u64, HistoryEntry)> = Vec::new();
         let mut outbox_updates: Vec<(AccountId, u64, Option<OutgoingRecord>)> = Vec::new();
-        let mut removed_outbox_meta: Vec<(AccountId, u64, bool, u64)> = Vec::new();
-        let mut ui_gone_pairs: Vec<(AccountId, u64)> = Vec::new();
-        let mut affected_live_peers: Vec<AccountId> = Vec::new();
+        let mut removed_outbox_meta: HashMap<(AccountId, u64), (bool, u64)> = HashMap::new();
+        let mut removed_outbox_pairs: Vec<(AccountId, u64)> = Vec::new();
+        let mut ui_gone_pairs: HashSet<(AccountId, u64)> = HashSet::new();
+        let mut affected_live_peers: HashSet<AccountId> = HashSet::new();
         let server_now = inner.client.clock().now();
         let mut combined_expires = row_expires;
 
@@ -779,23 +1053,20 @@ impl<V: VaultStore> Engine<V> {
             }) else {
                 continue;
             };
-            if !affected_live_peers.contains(&target.peer) {
-                affected_live_peers.push(target.peer);
-            }
-            if !saved_contacts_deleted
-                .iter()
-                .any(|(p, _)| *p == target.peer)
-            {
-                saved_contacts_deleted
-                    .push((target.peer, contact.state.deleted_attachments.clone()));
-                saved_contacts_outbox.push((target.peer, contact.state.outbox.clone()));
-            }
+            affected_live_peers.insert(target.peer);
+            saved_contacts_deleted
+                .entry(target.peer)
+                .or_insert_with(|| contact.state.deleted_attachments.clone());
+            saved_contacts_outbox
+                .entry(target.peer)
+                .or_insert_with(|| contact.state.outbox.clone());
             contact.record_deleted_attachment(&relay_id, target.expires, server_now);
             if let Some(idx) = target.history_index
                 && !relayed_in_flight
                 && let Some(pos) = contact.state.outbox.iter().position(|o| {
                     o.history_index == idx
                         && !o.dispatched
+                        && !o.non_attachment
                         && o.attachment_id.as_slice() == relay_id.as_slice()
                 })
             {
@@ -804,15 +1075,13 @@ impl<V: VaultStore> Engine<V> {
                 if !has_remaining {
                     outbox_updates.push((target.peer, idx, None));
                 }
-                removed_outbox_meta.push((
-                    target.peer,
-                    idx,
-                    removed.previously_announced,
-                    removed.prior_place,
-                ));
-                if !ui_gone_pairs.contains(&(target.peer, idx)) {
-                    ui_gone_pairs.push((target.peer, idx));
-                }
+                removed_outbox_pairs.push((target.peer, idx));
+                removed_outbox_meta.insert(
+                    (target.peer, idx),
+                    (removed.previously_announced, removed.prior_place),
+                );
+                // DR-P2-9: Do NOT insert into `ui_gone_pairs` here before verifying history
+                // ownership; a different attachment sharing `idx` must not appear deleted!
             }
         }
 
@@ -836,7 +1105,9 @@ impl<V: VaultStore> Engine<V> {
                 return DeleteSettleOutcome::StorageFailed;
             }
         };
-        let matching_cp_peers: Vec<(AccountId, u64)> = inner
+        let history_ref_peers: HashSet<AccountId> =
+            history_ref_entries.iter().map(|(p, _)| *p).collect();
+        let matching_cp_peers: HashSet<(AccountId, u64)> = inner
             .vault
             .tracked_upload_checkpoints(None)
             .into_iter()
@@ -849,30 +1120,24 @@ impl<V: VaultStore> Engine<V> {
             .collect();
         let mut sibling_checkpoint_matched = false;
         for contact in &mut inner.contacts {
-            let has_cp = matching_cp_peers
-                .iter()
-                .any(|(p, g)| *p == contact.peer && *g == contact.state.conversation_gen);
-            let has_outbox_ref = contact
-                .state
-                .outbox
-                .iter()
-                .any(|o| o.attachment_id.as_slice() == relay_id.as_slice());
-            let has_history_ref = history_ref_entries.iter().any(|(p, _)| *p == contact.peer);
+            let has_cp =
+                matching_cp_peers.contains(&(contact.peer, contact.state.conversation_gen));
+            let has_outbox_ref =
+                contact.state.outbox.iter().any(|o| {
+                    !o.non_attachment && o.attachment_id.as_slice() == relay_id.as_slice()
+                });
+            let has_history_ref = history_ref_peers.contains(&contact.peer);
             if has_cp {
                 sibling_checkpoint_matched = true;
             }
             if has_outbox_ref || has_cp || has_history_ref {
-                if !affected_live_peers.contains(&contact.peer) {
-                    affected_live_peers.push(contact.peer);
-                }
-                if !saved_contacts_deleted
-                    .iter()
-                    .any(|(p, _)| *p == contact.peer)
-                {
-                    saved_contacts_deleted
-                        .push((contact.peer, contact.state.deleted_attachments.clone()));
-                    saved_contacts_outbox.push((contact.peer, contact.state.outbox.clone()));
-                }
+                affected_live_peers.insert(contact.peer);
+                saved_contacts_deleted
+                    .entry(contact.peer)
+                    .or_insert_with(|| contact.state.deleted_attachments.clone());
+                saved_contacts_outbox
+                    .entry(contact.peer)
+                    .or_insert_with(|| contact.state.outbox.clone());
                 let mut sibling_exp = if has_history_ref && !has_outbox_ref {
                     // Preserve an unbounded tombstone when matched via history alone so a shorter
                     // expiry from another chat's delete row cannot prematurely expire it.
@@ -881,7 +1146,7 @@ impl<V: VaultStore> Engine<V> {
                     combined_expires
                 };
                 for o in &contact.state.outbox {
-                    if o.attachment_id.as_slice() == relay_id.as_slice() {
+                    if !o.non_attachment && o.attachment_id.as_slice() == relay_id.as_slice() {
                         sibling_exp = crate::engine::contact::combine_expiry(
                             sibling_exp,
                             o.attachment_expires.unwrap_or(0),
@@ -892,77 +1157,74 @@ impl<V: VaultStore> Engine<V> {
             }
         }
 
-        // Collect all live `(peer, history_index)` targets — both explicit delete targets AND
-        // history-indexed sibling rows (so peerless confirmed deletions also persist `gone = true`
-        // on live sibling chats and survive future tombstone eviction).
+        // P3-14: Collect all live `(peer, history_index)` targets via O(1) set deduplication.
+        let live_peer_gens: HashMap<AccountId, u64> = inner
+            .contacts
+            .iter()
+            .map(|c| (c.peer, c.state.conversation_gen))
+            .collect();
+        let mut history_targets_set: HashSet<(AccountId, u64)> = HashSet::new();
         let mut history_targets: Vec<(AccountId, u64)> = Vec::new();
         for target in targets {
             let Some(idx) = target.history_index else {
                 continue;
             };
-            let matches_live = inner.contacts.iter().any(|c| {
-                c.peer == target.peer && c.state.conversation_gen == target.conversation_gen
-            });
-            if matches_live && !history_targets.contains(&(target.peer, idx)) {
+            if live_peer_gens.get(&target.peer) == Some(&target.conversation_gen)
+                && history_targets_set.insert((target.peer, idx))
+            {
                 history_targets.push((target.peer, idx));
             }
         }
         for (peer, indices) in &history_ref_entries {
-            if !inner.contacts.iter().any(|c| c.peer == *peer) {
+            if !live_peer_gens.contains_key(peer) {
                 continue;
             }
             for &idx in indices {
-                if !history_targets.contains(&(*peer, idx)) {
+                if history_targets_set.insert((*peer, idx)) {
                     history_targets.push((*peer, idx));
                 }
             }
         }
 
-        // Read & mark matching HistoryEntries `gone = true` (verifying `id_matches` before adding
-        // index-keyed entries to `ui_gone_pairs`).
+        // Read & mark matching HistoryEntries `gone = true` (guarding reads with
+        // `ZeroizingHistoryEntry` and verifying `entry_owns_attachment` before updating).
         for (target_peer, idx) in history_targets {
             match inner.vault.entry(&target_peer, idx).await {
-                Ok(Some(mut entry)) => {
-                    let id_matches = matches!(
-                        entry
-                            .content
-                            .as_ref()
-                            .and_then(|c| c.kind.as_ref()),
-                        Some(Kind::Attachment(ptr)) if ptr.id.as_slice() == relay_id.as_slice()
-                    );
+                Ok(Some(entry)) => {
+                    let mut entry_guard = ZeroizingHistoryEntry::new(entry);
+                    let id_matches = entry_guard
+                        .as_ref()
+                        .is_some_and(|e| entry_owns_attachment(e, &relay_id, None));
                     if id_matches {
-                        if !ui_gone_pairs.contains(&(target_peer, idx)) {
-                            ui_gone_pairs.push((target_peer, idx));
-                        }
-                        let removed_meta = removed_outbox_meta
-                            .iter()
-                            .find(|(p, i, _, _)| *p == target_peer && *i == idx)
-                            .copied();
+                        ui_gone_pairs.insert((target_peer, idx));
+                        let removed_meta = removed_outbox_meta.get(&(target_peer, idx)).copied();
+                        let entry_ref = entry_guard.as_mut().unwrap();
                         let mut changed = false;
-                        if !entry.gone {
-                            entry.gone = true;
+                        if !entry_ref.gone {
+                            entry_ref.gone = true;
                             changed = true;
                         }
-                        if let Some((_, _, was_previously_announced, prior_place)) = removed_meta
-                            && entry.delivery() == Delivery::Pending
+                        if let Some((was_previously_announced, prior_place)) = removed_meta
+                            && entry_ref.delivery() == Delivery::Pending
                         {
                             if was_previously_announced {
-                                entry.set_delivery(Delivery::Sent);
-                                if entry.place == 0 && prior_place > 0 {
-                                    entry.place = prior_place;
+                                entry_ref.set_delivery(Delivery::Sent);
+                                if entry_ref.place == 0 && prior_place > 0 {
+                                    entry_ref.place = prior_place;
                                 }
                             } else {
-                                entry.set_delivery(Delivery::Failed);
+                                entry_ref.set_delivery(Delivery::Failed);
                             }
                             changed = true;
                         }
                         if changed {
-                            history_updates.push((target_peer, idx, entry));
+                            history_updates.push((target_peer, idx, entry_guard.take().unwrap()));
                         }
                     }
                 }
                 Ok(None) | Err(crate::vault::Error::Corrupt(_)) => {}
                 Err(_) => {
+                    zeroize_history_updates(&mut history_updates);
                     inner.state.pending_attachment_deletes = saved_pending;
                     for (p, del) in saved_contacts_deleted {
                         if let Some(c) = inner.contact(&p) {
@@ -984,6 +1246,7 @@ impl<V: VaultStore> Engine<V> {
             .await
             .is_err()
         {
+            zeroize_history_updates(&mut history_updates);
             inner.state.pending_attachment_deletes = saved_pending;
             for (p, del) in saved_contacts_deleted {
                 if let Some(c) = inner.contact(&p) {
@@ -998,6 +1261,7 @@ impl<V: VaultStore> Engine<V> {
             return DeleteSettleOutcome::StorageFailed;
         }
         if !self.is_live(vgen) {
+            zeroize_history_updates(&mut history_updates);
             return DeleteSettleOutcome::StorageFailed;
         }
         for peer in &affected_live_peers {
@@ -1005,38 +1269,50 @@ impl<V: VaultStore> Engine<V> {
                 .remove_preview_files_for_relay_id(peer, &relay_id);
             self.media.remove_attachment_chunks(peer, &relay_id);
         }
-        for (peer, idx) in &ui_gone_pairs {
+        if !ui_gone_pairs.is_empty() {
             self.ui.gone.update(|gone| {
-                gone.insert((*peer, *idx));
+                for &(peer, idx) in &ui_gone_pairs {
+                    gone.insert((peer, idx));
+                }
             });
-            self.ui.held.update(|held| {
-                held.remove(&(*peer, *idx));
-            });
-        }
-        for (peer, idx, rec) in &outbox_updates {
-            if rec.is_none() {
-                self.queue.notify_outbox_index_settled(peer, *idx);
+            for &(peer, idx) in &ui_gone_pairs {
+                let has_outbox = inner.contacts.iter().any(|c| {
+                    c.peer == peer && c.state.outbox.iter().any(|o| o.history_index == idx)
+                });
+                if !has_outbox {
+                    self.release_if_unheld(inner, &peer, idx);
+                }
             }
+        }
+        for &(peer, idx) in &removed_outbox_pairs {
+            self.on_outbox_index_settled(inner, &peer, idx);
         }
         if sibling_checkpoint_matched {
             self.uploads.abort_relay_id(&relay_id);
             self.uploads.set_restore_needed(true);
             self.wake();
         }
-        for (peer, _, _) in &outbox_updates {
-            self.queue.clear_peer_sign_in_wait(peer);
+        // P3-14: Batch UI history updates per peer and zeroize temporary copies afterward.
+        let had_history_updates = !history_updates.is_empty();
+        if had_history_updates {
+            let mut by_peer: HashMap<AccountId, Vec<(u64, HistoryEntry)>> = HashMap::new();
+            for (peer, idx, entry) in history_updates.drain(..) {
+                by_peer.entry(peer).or_default().push((idx, entry));
+            }
+            for (peer, mut changes) in by_peer {
+                self.show_changes(inner, &peer, &changes);
+                for (_, mut entry) in changes.drain(..) {
+                    entry.zeroize_secrets();
+                }
+            }
         }
-        // Push per-row UI updates for any displayed chat.
-        for (peer, idx, entry) in &history_updates {
-            self.show_changes(inner, peer, &[(*idx, entry.clone())]);
-        }
-        if !history_updates.is_empty() || !affected_live_peers.is_empty() {
+        if had_history_updates || !affected_live_peers.is_empty() {
             self.ui.files_revision.update(|v| {
                 *v = v.wrapping_add(1);
             });
         }
         DeleteSettleOutcome::Settled {
-            removed_outbox: !outbox_updates.is_empty(),
+            removed_outbox: !removed_outbox_pairs.is_empty(),
             unblocked_outbox: false,
         }
     }
@@ -1045,10 +1321,11 @@ impl<V: VaultStore> Engine<V> {
     /// (because the contact/attempt vanished while `StartUpload` was in flight or IDB save failed).
     /// NEVER called on relay-ID collision or vault teardown (`!is_live(vgen)`).
     ///
-    /// Persists the peerless [`PendingAttachmentDelete`] row FIRST before dispatching the network
-    /// delete via [`Self::kick_pending_deletes`], so a reload during a slow `DeleteAttachment` RPC
-    /// never loses cleanup credentials and `wasm32` callers never block an active upload guard on
-    /// network cleanup.
+    /// P2-12: Persists the peerless [`PendingAttachmentDelete`] row FIRST before dispatching the
+    /// network delete via [`Self::kick_pending_deletes`]. If staging fails transiently or the hard
+    /// cap is full and direct deletion fails transiently, the row is kept in
+    /// `inner.pending_unsaved_peerless_deletes` (OUTSIDE `state.pending_attachment_deletes`) so
+    /// `drain_pending_deletes` never drains uncommitted rows AND credentials are never discarded.
     pub(in crate::engine) async fn cancel_allocated_upload_or_stage_peerless(
         &self,
         vgen: u64,
@@ -1059,16 +1336,16 @@ impl<V: VaultStore> Engine<V> {
             return;
         }
         let relay_id = *upload.id();
-        let token = upload.token().to_vec();
-        let key = upload.key().to_vec();
+        let mut token = Zeroizing::new(upload.token().to_vec());
+        let mut key = Zeroizing::new(upload.key().to_vec());
         let expires = upload.expires().unwrap_or_default();
         let row = PendingAttachmentDelete {
             id: relay_id.to_vec(),
-            key,
+            key: std::mem::take(&mut *key),
             peer: Vec::new(),
             conversation_gen: 0,
             history_index: None,
-            upload_token: token,
+            upload_token: std::mem::take(&mut *token),
             only_if_incomplete: false,
             expires,
         };
@@ -1083,20 +1360,30 @@ impl<V: VaultStore> Engine<V> {
                 return;
             }
             if let Some(inner) = guard.as_mut() {
-                let server_now = inner.client.clock().now();
+                let prune_now = inner.trusted_server_now_for_prune();
+                let saved_pending = inner.state.pending_attachment_deletes.clone();
                 if enqueue_pending_delete(
                     &mut inner.state.pending_attachment_deletes,
                     row.clone(),
-                    server_now,
+                    prune_now,
                     HARD_MAX_PENDING_ATTACHMENT_DELETES,
                 ) {
-                    // Only dispatch `DeleteAttachment` once the peerless row is durably persisted
-                    // to IndexedDB; if `save_state()` fails transiently, keep the row in memory
-                    // (`inner.unsaved_state = true`) and wake `sync()` -> `recover_local_changes()`
-                    // to commit it first before draining deletes.
-                    if inner.save_state().await.is_ok() {
+                    // Use `inner.save(&[])` (not `save_state()`) so a failed staging attempt rolls
+                    // back cleanly without leaving `inner.unsaved_state = true` blocking unrelated
+                    // inbox acknowledgments (`DR-P2-4`).
+                    if inner.save(&[]).await.is_ok() {
                         StageOutcome::Committed
                     } else {
+                        // P2-12: Roll back the uncommitted row from `pending_attachment_deletes`
+                        // and keep it in `pending_unsaved_peerless_deletes` until durable staging
+                        // succeeds in `recover_local_changes()`.
+                        inner.state.pending_attachment_deletes = saved_pending;
+                        let _ = enqueue_pending_delete(
+                            &mut inner.pending_unsaved_peerless_deletes,
+                            row.clone(),
+                            prune_now,
+                            usize::MAX,
+                        );
                         StageOutcome::PendingSave
                     }
                 } else {
@@ -1111,9 +1398,84 @@ impl<V: VaultStore> Engine<V> {
         }
         match stage {
             StageOutcome::Committed => self.kick_pending_deletes(true).await,
-            StageOutcome::PendingSave => self.wake(),
+            StageOutcome::PendingSave => {
+                self.uploads.record_peerless_promote_failure();
+            }
             StageOutcome::QueueFull => {
-                let _ = execute_relay_delete(server, &row, || self.is_live(vgen)).await;
+                // P2-4 & P2-12: Respect an active server-imposed `Retry-After` deadline, and if
+                // direct deletion is skipped or fails transiently, retain the credentials in
+                // `pending_unsaved_peerless_deletes` for retry once queue slots free up!
+                let (outcome, _, retry_after_ms) = execute_relay_delete(
+                    server,
+                    &row,
+                    || self.is_live(vgen),
+                    || self.uploads.delete_drain_retry_after_until_ms(),
+                )
+                .await;
+                if !self.is_live(vgen) {
+                    return;
+                }
+                let retain_for_retry = match outcome {
+                    RelayDeleteOutcome::DeferredRateLimit => {
+                        self.uploads.mark_delete_drain_dirty();
+                        true
+                    }
+                    RelayDeleteOutcome::TransientError => {
+                        self.uploads
+                            .record_delete_drain_transient_failure(retry_after_ms);
+                        true
+                    }
+                    RelayDeleteOutcome::Deleted
+                    | RelayDeleteOutcome::PreservedComplete
+                    | RelayDeleteOutcome::PermanentRefusal
+                    | RelayDeleteOutcome::Unsupported => false,
+                };
+                if retain_for_retry && self.is_live(vgen) {
+                    let mut guard = self.lock_inner().await;
+                    if self.is_live(vgen)
+                        && let Some(inner) = guard.as_mut()
+                    {
+                        let prune_now = inner.trusted_server_now_for_prune();
+                        let _ = enqueue_pending_delete(
+                            &mut inner.pending_unsaved_peerless_deletes,
+                            row,
+                            prune_now,
+                            usize::MAX,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Persist a download/stream-observed HTTP 404 (`NotFound`) gone mark, retaining a retryable
+    /// in-memory reconciliation record if local storage fails transiently (`P2-14`, `P2-6`).
+    pub(in crate::engine) async fn note_gone_or_defer(
+        &self,
+        vgen: u64,
+        peer: AccountId,
+        index_hint: Option<u64>,
+        relay_id: [u8; 16],
+        expected_gen: Option<u64>,
+    ) {
+        if !self.is_live(vgen) {
+            return;
+        }
+        let key = (peer, index_hint, relay_id, expected_gen);
+        match self
+            .note_gone_by_id_for_gen(&peer, index_hint, &relay_id, expected_gen)
+            .await
+        {
+            Ok(()) => {
+                if self.is_live(vgen) {
+                    self.media.clear_pending_gone_mark(&key);
+                }
+            }
+            Err(_) => {
+                if self.is_live(vgen) {
+                    self.media.record_pending_gone_mark(key);
+                    self.wake();
+                }
             }
         }
     }
@@ -1149,16 +1511,20 @@ impl<V: VaultStore> Engine<V> {
         let mut expires = 0u64;
         if let Some(idx) = index_hint {
             match inner.vault.entry(peer, idx).await {
-                Ok(Some(mut entry)) => {
-                    if let Some(Kind::Attachment(ptr)) =
-                        entry.content.as_ref().and_then(|c| c.kind.as_ref())
+                Ok(Some(entry)) => {
+                    let mut entry_guard = ZeroizingHistoryEntry::new(entry);
+                    if let Some(Kind::Attachment(ptr)) = entry_guard
+                        .as_ref()
+                        .and_then(|e| e.content.as_ref())
+                        .and_then(|c| c.kind.as_ref())
                         && ptr.id.as_slice() == relay_id.as_slice()
                     {
                         expires = ptr.expires;
                         verified_gone_indices.push(idx);
-                        if !entry.gone {
-                            entry.gone = true;
-                            history_updates.push((*peer, idx, entry));
+                        if !entry_guard.as_ref().unwrap().gone {
+                            let mut owned_entry = entry_guard.take().unwrap();
+                            owned_entry.gone = true;
+                            history_updates.push((*peer, idx, owned_entry));
                         }
                     }
                 }
@@ -1197,11 +1563,18 @@ impl<V: VaultStore> Engine<V> {
             } else {
                 inner.contact(peer).and_then(|contact| {
                     contact.state.outbox.iter().position(|o| {
+                        // DR-P2-9: Require compatible attachment AND attempt identities so a
+                        // cross-referenced attempt ID cannot remove a row owning a different
+                        // nonempty `attachment_id`.
                         o.history_index == cp.history_index
                             && !o.dispatched
                             && !o.non_attachment
-                            && (o.attachment_id.as_slice() == relay_id.as_slice()
-                                || o.upload_attempt_id.as_slice() == attempt_id.as_slice())
+                            && !o.awaits_upload
+                            && ((o.attachment_id.as_slice() == relay_id.as_slice()
+                                && (o.upload_attempt_id.is_empty()
+                                    || o.upload_attempt_id.as_slice() == attempt_id.as_slice()))
+                                || (o.attachment_id.is_empty()
+                                    && o.upload_attempt_id.as_slice() == attempt_id.as_slice()))
                     })
                 })
             };
@@ -1213,9 +1586,12 @@ impl<V: VaultStore> Engine<V> {
                     None
                 } else {
                     match inner.vault.entry(peer, cp.history_index).await {
-                        Ok(e) => e,
+                        Ok(e) => e.map(ZeroizingHistoryEntry::new),
                         Err(crate::vault::Error::Corrupt(_)) => None,
-                        Err(e) => return Err(describe(&e)),
+                        Err(e) => {
+                            zeroize_history_updates(&mut history_updates);
+                            return Err(describe(&e));
+                        }
                     }
                 };
                 let (removed, has_remaining_at_idx) = {
@@ -1228,8 +1604,8 @@ impl<V: VaultStore> Engine<V> {
                         .any(|o| o.history_index == removed.history_index);
                     (removed, has_remaining)
                 };
+                removed_outbox_indices.push(removed.history_index);
                 if !has_remaining_at_idx {
-                    removed_outbox_indices.push(removed.history_index);
                     outbox_updates.push((*peer, removed.history_index, None));
                 }
                 let apply_removed = |e: &mut HistoryEntry| {
@@ -1249,14 +1625,14 @@ impl<V: VaultStore> Engine<V> {
                     .find(|(p, i, _)| p == peer && *i == removed.history_index)
                 {
                     apply_removed(e);
-                } else if let Some(mut entry) = loaded_opt
-                    && matches!(
-                        entry.content.as_ref().and_then(|c| c.kind.as_ref()),
-                        Some(Kind::Attachment(ptr)) if ptr.id.as_slice() == relay_id.as_slice()
-                    )
+                } else if let Some(mut entry_guard) = loaded_opt
+                    && entry_guard
+                        .as_ref()
+                        .is_some_and(|e| entry_owns_attachment(e, relay_id, None))
                 {
                     // R9-15: Only mark `entry.gone = true` when the history entry at
                     // `cp.history_index` actually owns `relay_id`.
+                    let mut entry = entry_guard.take().unwrap();
                     apply_removed(&mut entry);
                     entry.gone = true;
                     if !verified_gone_indices.contains(&removed.history_index) {
@@ -1274,6 +1650,7 @@ impl<V: VaultStore> Engine<V> {
             .commit_upload_tx(upload_mutation, &history_updates, &outbox_updates)
             .await;
         if let Err(e) = commit_res {
+            zeroize_history_updates(&mut history_updates);
             if let Some(contact) = inner.contact(peer) {
                 contact.state.deleted_attachments = saved_deleted;
                 if let Some(saved_ob) = saved_outbox {
@@ -1283,6 +1660,7 @@ impl<V: VaultStore> Engine<V> {
             return Err(describe(&e));
         }
         if !self.is_live(vgen) {
+            zeroize_history_updates(&mut history_updates);
             return Ok(());
         }
         if let Some(attempt_id) = cancelled_attempt {
@@ -1312,27 +1690,27 @@ impl<V: VaultStore> Engine<V> {
                 }
             }
         }
+        // P3-6: Consolidate outbox-settlement notification and held/sign-in reconciliation once
+        // per removed index via `on_outbox_index_settled`.
         for &idx in &removed_outbox_indices {
-            self.release_if_unheld(inner, peer, idx);
-        }
-        for (p, idx, rec) in &outbox_updates {
-            if rec.is_none() {
-                self.queue.notify_outbox_index_settled(p, *idx);
-            }
+            self.on_outbox_index_settled(inner, peer, idx);
         }
         if !history_updates.is_empty() {
-            for (_, idx, entry) in &history_updates {
-                if entry.gone {
-                    self.ui.gone.update(|gone| {
+            self.ui.gone.update(|gone| {
+                for (_, idx, entry) in &history_updates {
+                    if entry.gone {
                         gone.insert((*peer, *idx));
-                    });
+                    }
                 }
-            }
+            });
             let ui_changes: Vec<(u64, HistoryEntry)> = history_updates
-                .iter()
-                .map(|(_, idx, e)| (*idx, e.clone()))
+                .drain(..)
+                .map(|(_, idx, e)| (idx, e))
                 .collect();
             self.show_changes(inner, peer, &ui_changes);
+            for (_, mut entry) in ui_changes {
+                entry.zeroize_secrets();
+            }
         }
         // R8-14: Always bump `files_revision` after committing a durable deletion tombstone so open
         // `Dialog::Files` refreshes even when the target index was corrupt/mismatched and only
@@ -1341,12 +1719,6 @@ impl<V: VaultStore> Engine<V> {
             *v = v.wrapping_add(1);
         });
         if !removed_outbox_indices.is_empty() {
-            for (p, idx, rec) in &outbox_updates {
-                if rec.is_none() {
-                    self.queue.notify_outbox_index_settled(p, *idx);
-                }
-            }
-            self.queue.clear_peer_sign_in_wait(peer);
             self.wake();
         }
         Ok(())
@@ -1366,8 +1738,39 @@ impl<V: VaultStore> Engine<V> {
         staged_deletes: &mut Vec<PendingAttachmentDelete>,
     ) -> Result<(), String> {
         let server_now = inner.client.clock().now();
+        let prune_now = inner.trusted_server_now_for_prune();
         // 1. Detach any existing peer-scoped rows in `staged_deletes`.
         detach_peer_pending_deletes(staged_deletes, peer);
+
+        // P3-14: Precompute protected/announced relay IDs, undispatched outbox matches, and active
+        // deleted tombstones ONCE in O(M + D) instead of scanning `outbox` inside nested loops.
+        let relayed_in_flight_idx = inner
+            .in_flight_push
+            .get(peer)
+            .filter(|f| f.relayed)
+            .map(|f| f.history_index);
+        let mut protected_relay_ids: HashSet<&[u8]> = HashSet::new();
+        let mut undispatched_index_and_id: HashSet<(u64, &[u8])> = HashSet::new();
+        for o in outbox {
+            if o.non_attachment || o.attachment_id.is_empty() {
+                continue;
+            }
+            if o.dispatched
+                || o.protects_completed_blob()
+                || relayed_in_flight_idx == Some(o.history_index)
+            {
+                protected_relay_ids.insert(o.attachment_id.as_slice());
+            } else {
+                undispatched_index_and_id.insert((o.history_index, o.attachment_id.as_slice()));
+            }
+        }
+        let active_deleted_ids: HashSet<&[u8]> = deleted_attachments
+            .iter()
+            .filter(|d| d.expires == 0 || d.expires > server_now)
+            .map(|d| d.id.as_slice())
+            .collect();
+        // P2-22 & P3-14: Cache `HistoryEntry` reads per index guarded by `ZeroizingHistoryEntry`.
+        let mut cached_history: HashMap<u64, Option<ZeroizingHistoryEntry>> = HashMap::new();
 
         // 2. Inspect every tracked upload checkpoint for `peer` via `transition_attempt(..., ChatDeleted)`.
         let checkpoints = inner.vault.tracked_upload_checkpoints(Some(peer));
@@ -1375,21 +1778,22 @@ impl<V: VaultStore> Engine<V> {
             if !cp.is_uploading() {
                 continue;
             }
-            let any_dispatched_or_relayed = outbox.iter().any(|o| {
-                o.attachment_id == cp.relay_id
-                    && (o.dispatched
-                        || o.protects_completed_blob()
-                        || inner
-                            .in_flight_push
-                            .get(peer)
-                            .is_some_and(|f| f.history_index == o.history_index && f.relayed))
-            });
-            let history_entry_opt = match inner.vault.entry(peer, cp.history_index).await {
-                Ok(v) => v,
-                Err(crate::vault::Error::Corrupt(_)) => None,
-                Err(e) => return Err(describe(&e)),
-            };
-            let already_sent_in_history = history_entry_opt.as_ref().is_some_and(|entry| {
+            let any_dispatched_or_relayed = protected_relay_ids.contains(cp.relay_id.as_slice());
+            if let std::collections::hash_map::Entry::Vacant(slot) =
+                cached_history.entry(cp.history_index)
+            {
+                let loaded = match inner.vault.entry(peer, cp.history_index).await {
+                    Ok(v) => v.map(ZeroizingHistoryEntry::new),
+                    Err(crate::vault::Error::Corrupt(_)) => None,
+                    Err(e) => return Err(describe(&e)),
+                };
+                slot.insert(loaded);
+            }
+            let history_entry_ref = cached_history
+                .get(&cp.history_index)
+                .and_then(|opt| opt.as_ref())
+                .and_then(ZeroizingHistoryEntry::as_ref);
+            let already_sent_in_history = history_entry_ref.is_some_and(|entry| {
                 entry.outgoing
                     && !entry.gone
                     && matches!(
@@ -1400,17 +1804,13 @@ impl<V: VaultStore> Engine<V> {
             let outbox_link = if live_conv_gen == Some(cp.conversation_gen)
                 && !any_dispatched_or_relayed
                 && !already_sent_in_history
-                && outbox.iter().any(|o| {
-                    o.history_index == cp.history_index
-                        && !o.dispatched
-                        && !o.protects_completed_blob()
-                        && o.attachment_id == cp.relay_id
-                }) {
+                && undispatched_index_and_id.contains(&(cp.history_index, cp.relay_id.as_slice()))
+            {
                 OutboxLink::Undispatched
             } else {
                 OutboxLink::DispatchedOrSent
             };
-            let (relay_id, key, upload_token, expires, only_if_incomplete) =
+            let (relay_id, mut key, mut upload_token, expires, only_if_incomplete) =
                 match inner.vault.upload(peer, &cp.attempt_id).await {
                     Ok(Some(pending)) => {
                         let only_if_incomplete =
@@ -1431,28 +1831,28 @@ impl<V: VaultStore> Engine<V> {
                                 .unwrap_or(outbox_link == OutboxLink::DispatchedOrSent);
                         (
                             pending.relay_id.clone(),
-                            pending.key.clone(),
-                            pending.token.clone(),
+                            Zeroizing::new(pending.key.clone()),
+                            Zeroizing::new(pending.token.clone()),
                             pending.expires,
                             only_if_incomplete,
                         )
                     }
                     Ok(None) | Err(crate::vault::Error::Corrupt(_)) => {
                         // Corrupt PendingUpload: harvest `(relay_id, key, expires)` from intact HistoryEntry if possible.
-                        let mut harvested_key = Vec::new();
+                        let mut harvested_key = Zeroizing::new(Vec::new());
                         let mut harvested_expires = 0u64;
-                        if let Some(entry) = history_entry_opt.as_ref()
+                        if let Some(entry) = history_entry_ref
                             && let Some(Kind::Attachment(ptr)) =
                                 entry.content.as_ref().and_then(|c| c.kind.as_ref())
                             && ptr.id == cp.relay_id
                         {
-                            harvested_key = ptr.key.clone();
+                            harvested_key = Zeroizing::new(ptr.key.clone());
                             harvested_expires = ptr.expires;
                         }
                         (
                             cp.relay_id.clone(),
                             harvested_key,
-                            Vec::new(),
+                            Zeroizing::new(Vec::new()),
                             harvested_expires,
                             outbox_link == OutboxLink::DispatchedOrSent,
                         )
@@ -1466,15 +1866,15 @@ impl<V: VaultStore> Engine<V> {
                     staged_deletes,
                     PendingAttachmentDelete {
                         id: relay_id,
-                        key,
+                        key: std::mem::take(&mut *key),
                         peer: Vec::new(),
                         conversation_gen: 0,
                         history_index: None,
-                        upload_token,
+                        upload_token: std::mem::take(&mut *upload_token),
                         only_if_incomplete,
                         expires,
                     },
-                    server_now,
+                    prune_now,
                     HARD_MAX_PENDING_ATTACHMENT_DELETES,
                 )
             {
@@ -1498,59 +1898,59 @@ impl<V: VaultStore> Engine<V> {
             {
                 continue;
             }
-            let any_dispatched_or_relayed = outbox.iter().any(|other| {
-                other.attachment_id == o.attachment_id
-                    && (other.dispatched
-                        || other.protects_completed_blob()
-                        || inner
-                            .in_flight_push
-                            .get(peer)
-                            .is_some_and(|f| f.history_index == other.history_index && f.relayed))
-            });
-            if any_dispatched_or_relayed {
+            if protected_relay_ids.contains(o.attachment_id.as_slice()) {
                 continue;
             }
-            if deleted_attachments
-                .iter()
-                .any(|d| d.id == o.attachment_id && (d.expires == 0 || d.expires > server_now))
-            {
+            if active_deleted_ids.contains(o.attachment_id.as_slice()) {
                 continue;
             }
-            let mut key = Vec::new();
+            let mut key = Zeroizing::new(Vec::new());
             let mut expires = o.attachment_expires.unwrap_or(0);
-            match inner.vault.entry(peer, o.history_index).await {
-                Ok(Some(entry)) => {
-                    if entry.outgoing
-                        && !entry.gone
-                        && matches!(
-                            entry.delivery(),
-                            Delivery::Sent | Delivery::Read | Delivery::Downloaded
-                        )
-                    {
-                        // Requeued resend of an already-sent completed attachment: preserve the
-                        // completed relay blob for the recipient rather than deleting it!
-                        continue;
-                    }
-                    if let Some(Kind::Attachment(ptr)) =
-                        entry.content.as_ref().and_then(|c| c.kind.as_ref())
-                        && ptr.id == o.attachment_id
-                    {
-                        key = ptr.key.clone();
-                        if ptr.expires > 0 {
-                            expires = ptr.expires;
-                        }
+            if let std::collections::hash_map::Entry::Vacant(slot) =
+                cached_history.entry(o.history_index)
+            {
+                let loaded = match inner.vault.entry(peer, o.history_index).await {
+                    Ok(v) => v.map(ZeroizingHistoryEntry::new),
+                    Err(crate::vault::Error::Corrupt(_)) => None,
+                    Err(e) => return Err(describe(&e)),
+                };
+                slot.insert(loaded);
+            }
+            if let Some(entry) = cached_history
+                .get(&o.history_index)
+                .and_then(|opt| opt.as_ref())
+                .and_then(ZeroizingHistoryEntry::as_ref)
+            {
+                if entry.outgoing
+                    && !entry.gone
+                    && matches!(
+                        entry.delivery(),
+                        Delivery::Sent | Delivery::Read | Delivery::Downloaded
+                    )
+                {
+                    // Requeued resend of an already-sent completed attachment: preserve the
+                    // completed relay blob for the recipient rather than deleting it!
+                    continue;
+                }
+                if let Some(Kind::Attachment(ptr)) =
+                    entry.content.as_ref().and_then(|c| c.kind.as_ref())
+                    && ptr.id == o.attachment_id
+                {
+                    key = Zeroizing::new(ptr.key.clone());
+                    if ptr.expires > 0 {
+                        expires = ptr.expires;
                     }
                 }
-                Ok(None) | Err(crate::vault::Error::Corrupt(_)) => {}
-                Err(e) => return Err(describe(&e)),
             }
             if key.len() != 32 && !o.sealed {
                 match inner.vault.outgoing(peer, o.history_index).await {
                     Ok(rec) => {
-                        if let Some(Kind::Attachment(ptr)) = Kind::from_bytes(&rec.content)
+                        let parsed = crate::vault::ZeroizingKind::from_bytes(&rec.content);
+                        if let Some(Kind::Attachment(ptr)) =
+                            parsed.as_ref().and_then(|k| k.as_ref())
                             && ptr.id == o.attachment_id
                         {
-                            key = ptr.key.clone();
+                            key = Zeroizing::new(ptr.key.clone());
                             if ptr.expires > 0 {
                                 expires = ptr.expires;
                             }
@@ -1566,7 +1966,7 @@ impl<V: VaultStore> Engine<V> {
                     staged_deletes,
                     PendingAttachmentDelete {
                         id: o.attachment_id.clone(),
-                        key,
+                        key: std::mem::take(&mut *key),
                         peer: Vec::new(),
                         conversation_gen: 0,
                         history_index: None,
@@ -1574,7 +1974,7 @@ impl<V: VaultStore> Engine<V> {
                         only_if_incomplete: false,
                         expires,
                     },
-                    server_now,
+                    prune_now,
                     HARD_MAX_PENDING_ATTACHMENT_DELETES,
                 )
             {
@@ -1609,7 +2009,7 @@ impl<V: VaultStore> Engine<V> {
                     only_if_incomplete: false,
                     expires: staged.expires,
                 },
-                server_now,
+                prune_now,
                 HARD_MAX_PENDING_ATTACHMENT_DELETES,
             ) {
                 return Err(

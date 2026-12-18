@@ -57,6 +57,12 @@ fn engine() -> Rc<Engine> {
     })
 }
 
+/// Panic-free accessor for cleanup hooks that may also run in unit tests without a mounted app
+/// (`DR-P2-5`).
+pub(super) fn try_engine() -> Option<Rc<Engine>> {
+    ENGINE.with(|cell| cell.get().cloned())
+}
+
 fn ui() -> Ui {
     engine().ui()
 }

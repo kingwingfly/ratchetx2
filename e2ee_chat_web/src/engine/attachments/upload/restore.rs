@@ -143,6 +143,7 @@ impl<V: VaultStore> Engine<V> {
                         && (pending.key.len() == 32 || pending.token.len() == 16)
                         && !(pending.expires > 0 && pending.expires <= server_now)
                     {
+                        let prune_now = inner.trusted_server_now_for_prune();
                         if !enqueue_pending_delete(
                             &mut inner.state.pending_attachment_deletes,
                             PendingAttachmentDelete {
@@ -155,7 +156,7 @@ impl<V: VaultStore> Engine<V> {
                                 only_if_incomplete: true,
                                 expires: pending.expires,
                             },
-                            server_now,
+                            prune_now,
                             HARD_MAX_PENDING_ATTACHMENT_DELETES,
                         ) {
                             inner.state.pending_attachment_deletes = saved_pending;
@@ -391,6 +392,7 @@ impl<V: VaultStore> Engine<V> {
                                 .any(|o| o.history_index == cp.history_index)
                         });
                     if can_stage_delete {
+                        let prune_now = inner.trusted_server_now_for_prune();
                         if !enqueue_pending_delete(
                             &mut inner.state.pending_attachment_deletes,
                             PendingAttachmentDelete {
@@ -404,7 +406,7 @@ impl<V: VaultStore> Engine<V> {
                                 only_if_incomplete: !removed_undispatched_fresh,
                                 expires: creds.expires,
                             },
-                            server_now,
+                            prune_now,
                             HARD_MAX_PENDING_ATTACHMENT_DELETES,
                         ) {
                             if let Some(ob) = saved_outbox
@@ -940,6 +942,7 @@ impl<V: VaultStore> Engine<V> {
                         && pending.relay_id.len() == 16
                         && (pending.key.len() == 32 || pending.token.len() == 16)
                     {
+                        let prune_now = inner.trusted_server_now_for_prune();
                         if !enqueue_pending_delete(
                             &mut inner.state.pending_attachment_deletes,
                             PendingAttachmentDelete {
@@ -953,7 +956,7 @@ impl<V: VaultStore> Engine<V> {
                                 only_if_incomplete: !entry_is_gone && !removed_undispatched_fresh,
                                 expires: pending.expires,
                             },
-                            server_now,
+                            prune_now,
                             HARD_MAX_PENDING_ATTACHMENT_DELETES,
                         ) {
                             if let Some(ob) = saved_outbox

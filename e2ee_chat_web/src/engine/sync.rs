@@ -1350,8 +1350,38 @@ impl<V: VaultStore> Engine<V> {
         if !self.is_live(vgen) {
             return false;
         }
-        for (dl_peer, dl_index, dl_clock, dl_conv_gen, verify_fetching, allow_fallback) in
-            self.media.pending_download_receipts()
+        // P2-14: Retry any download/stream-observed `NotFound` gone marks whose local vault
+        // commit failed transiently.
+        for (gone_peer, gone_index, gone_id, gone_gen) in self.media.pending_gone_marks() {
+            if !self.is_live(vgen) {
+                return false;
+            }
+            match self
+                .note_gone_by_id_for_gen(&gone_peer, gone_index, &gone_id, gone_gen)
+                .await
+            {
+                Ok(()) => {
+                    if self.is_live(vgen) {
+                        self.media
+                            .clear_pending_gone_mark(&(gone_peer, gone_index, gone_id, gone_gen));
+                        active = true;
+                    }
+                }
+                Err(e) => {
+                    failure.get_or_insert(e);
+                }
+            }
+        }
+        for (
+            dl_peer,
+            dl_index,
+            dl_clock,
+            dl_conv_gen,
+            verify_fetching,
+            allow_fallback,
+            expected_id,
+            expected_key_hash,
+        ) in self.media.pending_download_receipts()
         {
             if !self.is_live(vgen) {
                 return false;
@@ -1360,12 +1390,14 @@ impl<V: VaultStore> Engine<V> {
                 match self.all_kept(vgen, &fetching).await {
                     super::streaming::AllKept::Complete => {}
                     super::streaming::AllKept::Incomplete => {
-                        self.media.clear_pending_download_receipt(
-                            &dl_peer,
-                            dl_index,
-                            dl_clock,
-                            dl_conv_gen,
-                        );
+                        if self.is_live(vgen) {
+                            self.media.clear_pending_download_receipt(
+                                &dl_peer,
+                                dl_index,
+                                dl_clock,
+                                dl_conv_gen,
+                            );
+                        }
                         continue;
                     }
                     super::streaming::AllKept::TransientError => {
@@ -1380,12 +1412,14 @@ impl<V: VaultStore> Engine<V> {
                 }
             }
             match self
-                .queue_downloaded_for_gen(
+                .queue_downloaded_for_gen_with_identity(
                     dl_peer,
                     dl_index,
                     dl_clock,
                     Some(dl_conv_gen),
                     allow_fallback,
+                    expected_id,
+                    expected_key_hash,
                 )
                 .await
             {
@@ -1713,8 +1747,33 @@ impl<V: VaultStore> Engine<V> {
             let Some(inner) = guard.as_mut() else {
                 return Ok(false);
             };
-            if inner.needs_save() {
-                inner.save(&[]).await.map_err(|e| describe(&e))?;
+            let needs_state_save = inner.needs_save();
+            // DR-P2-4: Keep peerless delete staging independent from `inner.needs_save()` so a
+            // full delete queue never blocks `ack_pending_inbox_v3()`, and gate standalone
+            // promotion retries by capacity + bounded backoff.
+            let should_try_promote_peerless = !inner.pending_unsaved_peerless_deletes.is_empty()
+                && (needs_state_save
+                    || (inner.state.pending_attachment_deletes.len()
+                        < super::attachments::machine::HARD_MAX_PENDING_ATTACHMENT_DELETES
+                        && crate::util::monotonic_now_ms()
+                            >= self.uploads.peerless_promote_backoff_until_ms()));
+            let promoted_snapshot = if should_try_promote_peerless {
+                super::attachments::delete::promote_unsaved_peerless_deletes_locked(inner)
+            } else {
+                None
+            };
+            if needs_state_save || promoted_snapshot.is_some() {
+                if let Err(e) = inner.save(&[]).await {
+                    if let Some((saved_pending, saved_unsaved)) = promoted_snapshot {
+                        inner.state.pending_attachment_deletes = saved_pending;
+                        inner.pending_unsaved_peerless_deletes = saved_unsaved;
+                        self.uploads.record_peerless_promote_failure();
+                    }
+                    return Err(describe(&e));
+                }
+                if promoted_snapshot.is_some() {
+                    self.uploads.reset_peerless_promote_backoff();
+                }
             }
             if !self.is_live(vgen) {
                 return Ok(false);

@@ -750,6 +750,33 @@ pub async fn sleep(_millis: i32) {
     YieldOnce(false).await;
 }
 
+/// Sleep until [`monotonic_now_ms`] reaches `deadline_ms` (cancels cleanly when dropped).
+///
+/// On `wasm32`, loops `sleep` until `monotonic_now_ms() >= deadline_ms` so early browser timer
+/// wakeups or durations beyond `i32::MAX` never fire prematurely. On non-`wasm32` hosts, returns
+/// immediately once `deadline_ms` has passed and otherwise stays pending so deterministic host
+/// tests using `sleep()` yields do not spuriously time out async mocks.
+#[cfg(target_arch = "wasm32")]
+pub async fn sleep_until(deadline_ms: u64) {
+    loop {
+        let now = monotonic_now_ms();
+        if now >= deadline_ms {
+            return;
+        }
+        let rem = deadline_ms.saturating_sub(now).min(i32::MAX as u64) as i32;
+        sleep(rem).await;
+    }
+}
+
+/// Host counterpart to [`sleep_until`] for native unit tests.
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn sleep_until(deadline_ms: u64) {
+    if monotonic_now_ms() >= deadline_ms {
+        return;
+    }
+    std::future::pending::<()>().await;
+}
+
 /// A JavaScript error as text.
 pub fn js_error(error: wasm_bindgen::JsValue) -> String {
     match error.dyn_ref::<js_sys::Error>() {

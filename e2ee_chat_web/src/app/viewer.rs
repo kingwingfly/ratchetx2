@@ -86,9 +86,19 @@ pub(super) fn Viewer() -> impl IntoView {
         })
     });
     // The streamed attachments being downloaded whole, keyed by `(peer, id)` -> generation token
-    // so closing the viewer or switching streams cancels in-flight downloads cleanly.
+    // (with matching cooperative `CancelSignal`s in `download_cancels`) so closing the viewer or
+    // switching streams cancels in-flight downloads immediately (`P2-16`).
     let downloading = RwSignal::new(HashMap::<(AccountId, Vec<u8>), u64>::new());
+    let download_cancels = StoredValue::new_local(HashMap::<u64, crate::util::CancelSignal>::new());
     let next_download_id = StoredValue::new(0u64);
+    let cancel_all_whole_downloads = move || {
+        let _ = download_cancels.try_update_value(|map| {
+            for (_, sig) in map.drain() {
+                sig.cancel();
+            }
+        });
+        let _ = downloading.try_update(HashMap::clear);
+    };
     let fetching_whole = move || {
         ui.streaming.with(|streamed| {
             streamed.as_ref().is_some_and(|streamed| {
@@ -112,7 +122,7 @@ pub(super) fn Viewer() -> impl IntoView {
             document().exit_fullscreen();
         }
         slides_full.set(false);
-        downloading.update(HashMap::clear);
+        cancel_all_whole_downloads();
         ui.viewer.set(None);
         ui.opening.set(None);
         ui.streaming.set(None);
@@ -135,6 +145,7 @@ pub(super) fn Viewer() -> impl IntoView {
         if let Some(Some(played)) = played
             && playing.as_ref() != Some(&played)
         {
+            cancel_all_whole_downloads();
             release(&played);
         }
         playing
@@ -255,11 +266,17 @@ pub(super) fn Viewer() -> impl IntoView {
                             disabled=fetching_whole
                             on:click=move |_| {
                                 if let Some(attachment) = ui.viewer.get_untracked() {
-                                    download(&attachment, download_anchor);
+                                    if !download(&attachment, download_anchor) {
+                                        let display_name = sanitize_filename(&attachment.name);
+                                        ui.notify(format!(
+                                            "Could not save {display_name}; please try again."
+                                        ));
+                                    }
                                 } else if let Some(streamed) = ui.streaming.get_untracked() {
                                     download_whole(
                                         streamed.remote,
                                         downloading,
+                                        download_cancels,
                                         next_download_id,
                                         download_anchor,
                                     );
@@ -336,9 +353,10 @@ fn StreamedView(streamed: Streamed) -> impl IntoView {
                 let token = begin_preview_request();
                 act(async move {
                     engine()
-                        .open_attachment(
+                        .open_attachment_for_gen(
                             token,
                             remote.peer,
+                            remote.conversation_gen,
                             remote.index,
                             remote.pointer,
                             remote.clock,
@@ -375,6 +393,7 @@ fn StreamedView(streamed: Streamed) -> impl IntoView {
 fn download_whole(
     remote: RemoteFile,
     downloading: RwSignal<HashMap<(AccountId, Vec<u8>), u64>>,
+    download_cancels: StoredValue<HashMap<u64, crate::util::CancelSignal>, LocalStorage>,
     next_download_id: StoredValue<u64>,
     download_anchor: NodeRef<html::A>,
 ) {
@@ -384,6 +403,10 @@ fn download_whole(
     }
     let dl_id = next_download_id.get_value().wrapping_add(1).max(1);
     next_download_id.set_value(dl_id);
+    let cancel = crate::util::CancelSignal::default();
+    download_cancels.update_value(|map| {
+        map.insert(dl_id, cancel.clone());
+    });
     downloading.update(|downloading| {
         downloading.insert(key.clone(), dl_id);
     });
@@ -393,39 +416,52 @@ fn download_whole(
         ui.notify(format!("Downloading {display_name}…"));
         let peer = remote.peer;
         let id = remote.pointer.id.clone();
+        let conv_gen = remote.conversation_gen;
         let still_active = {
             let key = key.clone();
+            let cancel = cancel.clone();
             move || {
-                downloading
-                    .try_with_untracked(|map| map.get(&key) == Some(&dl_id))
-                    .unwrap_or(false)
+                !cancel.is_cancelled()
+                    && downloading
+                        .try_with_untracked(|map| map.get(&key) == Some(&dl_id))
+                        .unwrap_or(false)
                     && ui
                         .contacts
                         .with_untracked(|contacts| contacts.iter().any(|c| c.peer == peer))
                     && ui.streaming.with_untracked(|streamed| {
                         streamed.as_ref().is_some_and(|streamed| {
-                            streamed.remote.peer == peer && streamed.remote.pointer.id == id
+                            streamed.remote.peer == peer
+                                && streamed.remote.conversation_gen == conv_gen
+                                && streamed.remote.pointer.id == id
                         })
                     })
             }
         };
         let fetched = engine()
-            .media(
+            .media_for_gen(
                 remote.peer,
+                remote.conversation_gen,
                 remote.index,
                 remote.pointer,
                 remote.clock,
                 &still_active,
+                Some(&cancel),
             )
             .await;
         let should_save = still_active();
+        let _ = download_cancels.try_update_value(|map| {
+            map.remove(&dl_id);
+        });
         let _ = downloading.try_update(|downloading| {
             if downloading.get(&key) == Some(&dl_id) {
                 downloading.remove(&key);
             }
         });
-        if should_save && let Some(attachment) = fetched? {
-            download(&attachment, download_anchor);
+        if should_save
+            && let Some(attachment) = fetched?
+            && !download(&attachment, download_anchor)
+        {
+            ui.notify(format!("Could not save {display_name}; please try again."));
         }
         Ok(())
     });
@@ -1577,13 +1613,15 @@ fn DiffView(
 
 /// Save `attachment` as a file. Its blob is typeless, so the browser saves it rather than
 /// opening it in this origin, and its filename is sanitized against BiDi/path spoofing.
-fn download(attachment: &Attachment, download_anchor: NodeRef<html::A>) {
-    let _ = download_blob(
+/// Returns `false` if saving could not start so callers surface a retryable notice (`P3-8`).
+#[must_use]
+fn download(attachment: &Attachment, download_anchor: NodeRef<html::A>) -> bool {
+    download_blob(
         &attachment.data,
         "application/octet-stream",
         &attachment.name,
         download_anchor,
-    );
+    )
 }
 
 #[cfg(test)]

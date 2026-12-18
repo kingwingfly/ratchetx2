@@ -299,9 +299,13 @@ pub(crate) fn attachment_key_hash(key: &[u8]) -> [u8; 32] {
 }
 
 /// Cache key binding a stream chunk to its exact
-/// `(peer, conversation_gen, outgoing, attachment_id, key_hash, size, chunk_index)`
-/// (`R35-P2-6`, `R36-P2-9`, `R37-P3-2`).
-pub(crate) type ChunkOf = (AccountId, u64, bool, [u8; 16], [u8; 32], u64, u32);
+/// `(peer, conversation_gen, outgoing, source_rev, attachment_id, key_hash, size, chunk_index)`
+/// (`R35-P2-6`, `R36-P2-9`, `R37-P3-2`, `P2-17`).
+///
+/// `source_rev` is `0` for server/vault-authenticated chunks and the monotonic local preview
+/// revision for sender-local file chunks so replacing a resume source file never collides with
+/// previously cached unsealed suffix chunks.
+pub(crate) type ChunkOf = (AccountId, u64, bool, u64, [u8; 16], [u8; 32], u64, u32);
 
 /// Shared decrypted stream chunk buffer, zeroized on drop when the last reference clears.
 pub type DecryptedChunk = Rc<Zeroizing<Vec<u8>>>;
@@ -446,6 +450,11 @@ pub(super) struct Inner<V = Vault> {
     /// Resumable paged builder for [`Self::history_attachment_ids`], releasing `Engine::inner`
     /// between history pages while reconciling concurrent commits and deletions.
     history_attachment_ids_builder: Option<HistoryAttachmentIdBuilder>,
+    /// Peerless relay-delete rows awaiting durable staging into `state.pending_attachment_deletes`
+    /// after a transient storage error or hard-cap saturation (`P2-12`). Kept outside
+    /// `state.pending_attachment_deletes` so `drain_pending_deletes` never drains uncommitted
+    /// rows before their staging transaction commits.
+    pub(super) pending_unsaved_peerless_deletes: Vec<crate::vault::PendingAttachmentDelete>,
 }
 
 /// One bounded lock-free work unit for building [`Inner::history_attachment_ids`].
@@ -502,6 +511,9 @@ struct HistoryAttachmentIdBuilder {
     active_chunks: usize,
     /// `(peer, conversation_gen, is_preserved)` identities deleted while the scan was in progress.
     invalidated_peers: HashSet<(AccountId, u64, bool)>,
+    /// Slots updated by committed vault writes while the incremental scan was in progress (`P3-5`),
+    /// preventing older in-flight scan pages from overwriting newer post-commit deltas.
+    committed_slots: HashSet<(AccountId, u64, AttachmentIdSource)>,
 }
 
 fn attachment_id_from_history_entry(entry: &HistoryEntry) -> Option<[u8; 16]> {
@@ -522,28 +534,79 @@ fn attachment_id_from_outgoing_record(rec: &OutgoingRecord) -> Option<[u8; 16]> 
     <[u8; 16]>::try_from(ptr.id.as_slice()).ok()
 }
 
-/// Companion per-peer and global-refcount index of persisted attachment IDs (`R70-P3-2`) so
-/// collision probes are `O(1)` regardless of contact count while `forget_peer` removes exactly the
-/// deleted peer's references.
+/// Record store contributing an attachment-ID reference at `(peer, index)` (`P3-5`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum AttachmentIdSource {
+    History,
+    Outgoing,
+}
+
+type PeerAttachmentSlots = HashMap<[u8; 16], HashSet<(u64, AttachmentIdSource)>>;
+
+/// Companion per-peer, reverse-slot, and global-refcount index of persisted attachment IDs
+/// (`R70-P3-2`, `P3-5`) so collision probes are `O(1)` regardless of contact count while record
+/// replacements, outgoing removals, and `forget_peer` apply exact removal/replacement deltas.
 #[derive(Default)]
 pub(super) struct HistoryAttachmentIdIndex {
-    by_peer: HashMap<AccountId, HashMap<[u8; 16], HashSet<u64>>>,
+    by_peer: HashMap<AccountId, PeerAttachmentSlots>,
+    by_slot: HashMap<(AccountId, u64, AttachmentIdSource), [u8; 16]>,
     counts: HashMap<[u8; 16], usize>,
 }
 
 impl HistoryAttachmentIdIndex {
-    fn insert(&mut self, peer: AccountId, id: [u8; 16], history_index: u64) {
-        let peer_map = self.by_peer.entry(peer).or_default();
-        let inserted_id = !peer_map.contains_key(&id);
-        peer_map.entry(id).or_default().insert(history_index);
-        if inserted_id {
-            *self.counts.entry(id).or_insert(0) += 1;
+    fn set_slot(
+        &mut self,
+        peer: AccountId,
+        index: u64,
+        source: AttachmentIdSource,
+        new_id: Option<[u8; 16]>,
+    ) {
+        let slot = (peer, index, source);
+        if let Some(&old_id) = self.by_slot.get(&slot) {
+            if Some(old_id) == new_id {
+                return;
+            }
+            self.by_slot.remove(&slot);
+            if let Some(peer_map) = self.by_peer.get_mut(&peer) {
+                let mut remove_id = false;
+                if let Some(slots) = peer_map.get_mut(&old_id) {
+                    slots.remove(&(index, source));
+                    remove_id = slots.is_empty();
+                }
+                if remove_id {
+                    peer_map.remove(&old_id);
+                    if let std::collections::hash_map::Entry::Occupied(mut entry) =
+                        self.counts.entry(old_id)
+                    {
+                        let count = entry.get_mut();
+                        *count = count.saturating_sub(1);
+                        if *count == 0 {
+                            entry.remove();
+                        }
+                    }
+                }
+                if peer_map.is_empty() {
+                    self.by_peer.remove(&peer);
+                }
+            }
+        }
+        if let Some(id) = new_id {
+            self.by_slot.insert(slot, id);
+            let peer_map = self.by_peer.entry(peer).or_default();
+            let inserted_id = !peer_map.contains_key(&id);
+            peer_map.entry(id).or_default().insert((index, source));
+            if inserted_id {
+                *self.counts.entry(id).or_insert(0) += 1;
+            }
         }
     }
 
     fn remove_peer(&mut self, peer: &AccountId) {
         if let Some(ids) = self.by_peer.remove(peer) {
-            for (id, _) in ids {
+            for (id, slots) in ids {
+                for (index, source) in slots {
+                    self.by_slot.remove(&(*peer, index, source));
+                }
                 if let std::collections::hash_map::Entry::Occupied(mut entry) =
                     self.counts.entry(id)
                 {
@@ -568,9 +631,10 @@ impl HistoryAttachmentIdIndex {
         self.by_peer
             .iter()
             .filter_map(|(peer, ids)| {
-                ids.get(id).map(|indices| {
-                    let mut list: Vec<u64> = indices.iter().copied().collect();
+                ids.get(id).map(|slots| {
+                    let mut list: Vec<u64> = slots.iter().map(|&(idx, _)| idx).collect();
                     list.sort_unstable();
+                    list.dedup();
                     (*peer, list)
                 })
             })
@@ -2803,6 +2867,7 @@ impl<V: VaultStore> Engine<V> {
     /// Purge in-flight queued sends and viewer attachment opening state for a deleted `peer`.
     pub(super) fn purge_peer_transient_state(&self, peer: &AccountId) {
         self.queue.purge_peer_sending(peer);
+        self.media.cancel_peer_openings(peer);
         if self
             .ui
             .opening
@@ -2810,6 +2875,11 @@ impl<V: VaultStore> Engine<V> {
         {
             self.ui.opening.set(None);
         }
+    }
+
+    /// Cancel all in-flight viewer attachment downloads immediately (`P2-16`).
+    pub fn cancel_open_downloads(&self) {
+        self.media.cancel_all_openings();
     }
 
     /// Delete the chat with `peer` (host tests only; production UI callers must pin
@@ -3021,6 +3091,10 @@ impl<V: VaultStore> Engine<V> {
 /// `(AccountId, u64, ...)` record keys so underlying storage schemes (v2 string keys, v3 opaque
 /// HMAC keys, or native `MemoryVault`) require zero engine signature changes.
 pub(crate) trait VaultStore: 'static {
+    /// Whether this vault handle was invalidated by an interrupted write and requires reload.
+    fn is_invalidated(&self) -> bool {
+        false
+    }
     async fn entry(
         &self,
         peer: &AccountId,
@@ -3165,6 +3239,9 @@ pub(crate) trait VaultStore: 'static {
 }
 
 impl VaultStore for Vault {
+    fn is_invalidated(&self) -> bool {
+        Vault::is_invalidated(self)
+    }
     async fn entry(
         &self,
         peer: &AccountId,
@@ -3395,6 +3472,7 @@ impl<V: VaultStore> Inner<V> {
         if let Some(builder) = self.history_attachment_ids_builder.as_mut() {
             builder.index.remove_peer(peer);
             builder.pending.retain(|unit| unit.peer() != *peer);
+            builder.committed_slots.retain(|(p, _, _)| p != peer);
             builder
                 .invalidated_peers
                 .insert((*peer, forgotten_gen, false));
@@ -3467,6 +3545,7 @@ impl<V: VaultStore> Inner<V> {
             in_flight_push: HashMap::new(),
             history_attachment_ids: None,
             history_attachment_ids_builder: None,
+            pending_unsaved_peerless_deletes: Vec::new(),
         }
     }
 
@@ -3636,6 +3715,7 @@ impl<V: VaultStore> Inner<V> {
             .state
             .pending_attachment_deletes
             .iter()
+            .chain(self.pending_unsaved_peerless_deletes.iter())
             .any(|d| d.id.as_slice() == relay_id.as_slice())
         {
             return Ok(true);
@@ -3784,6 +3864,19 @@ impl<V: VaultStore> Inner<V> {
         self.contacts_dirty_late |= std::mem::take(&mut self.unsaved_state);
     }
 
+    /// Trustworthy server timestamp (ms since Unix epoch) for destructive expiry pruning of
+    /// pending relay-delete credentials (`DR-P2-3`). Returns `0` (preserving all rows) whenever
+    /// no recent server `Date` sample exists or the observed clock drift exceeds trusted bounds.
+    pub(super) fn trusted_server_now_for_prune(&self) -> u64 {
+        if !crate::transport::has_recent_server_clock_sample(&self.server) {
+            return 0;
+        }
+        self.client
+            .clock()
+            .trusted_clock_pair()
+            .map_or(0, |(_, server_now)| server_now)
+    }
+
     fn needs_save(&self) -> bool {
         self.unsaved_state
             || !self.deferred_acks_after_save.is_empty()
@@ -3821,6 +3914,23 @@ impl<V: VaultStore> Inner<V> {
             .await
     }
 
+    /// Whether `err` represents a recoverable local cache failure (browser quota exhaustion or a
+    /// transient storage I/O error while the vault handle and tab lock remain valid), as opposed
+    /// to a fatal vault lifecycle or integrity error (`Conflict`, invalidated handle, lost lock,
+    /// or state corruption).
+    pub(super) fn is_recoverable_cache_error(&self, err: &crate::vault::Error) -> bool {
+        if self.vault.is_invalidated()
+            || !crate::glue::owns_lock()
+            || crate::glue::lock_generation() != self.lock_generation
+        {
+            return false;
+        }
+        matches!(
+            err,
+            crate::vault::Error::QuotaExceeded(_) | crate::vault::Error::Storage(_)
+        )
+    }
+
     /// Commit a prospective snapshot and all its rows in the same revision.
     async fn save_snapshot(
         &mut self,
@@ -3852,36 +3962,42 @@ impl<V: VaultStore> Inner<V> {
 
     /// Incrementally update `history_attachment_ids` (or any active incremental scan builder)
     /// after a committed vault transaction writes `self.unsaved` + `entries` and
-    /// `self.unsaved_outbox` + `outgoing` (`R69-P1-2`, `R69-P2-9`).
+    /// `self.unsaved_outbox` + `outgoing` (`R69-P1-2`, `R69-P2-9`, `P3-5`), applying exact
+    /// replacement and removal deltas via reverse slot mappings.
     fn record_persisted_attachment_ids(
         &mut self,
         entries: &[(AccountId, u64, HistoryEntry)],
         outgoing: &[(AccountId, u64, Option<OutgoingRecord>)],
         skip_peer: Option<&AccountId>,
     ) {
-        let target = if let Some(index) = self.history_attachment_ids.as_mut() {
-            index
-        } else if let Some(builder) = self.history_attachment_ids_builder.as_mut() {
-            &mut builder.index
-        } else {
-            return;
-        };
+        let (target, mut committed_slots) =
+            if let Some(index) = self.history_attachment_ids.as_mut() {
+                (index, None)
+            } else if let Some(builder) = self.history_attachment_ids_builder.as_mut() {
+                (&mut builder.index, Some(&mut builder.committed_slots))
+            } else {
+                return;
+            };
         for (peer, idx, entry) in self.unsaved.iter().chain(entries.iter()) {
             if skip_peer.is_some_and(|sp| sp == peer) {
                 continue;
             }
-            if let Some(id) = attachment_id_from_history_entry(entry) {
-                target.insert(*peer, id, *idx);
+            let new_id = attachment_id_from_history_entry(entry);
+            target.set_slot(*peer, *idx, AttachmentIdSource::History, new_id);
+            if let Some(slots) = committed_slots.as_deref_mut() {
+                slots.insert((*peer, *idx, AttachmentIdSource::History));
             }
         }
         for (peer, idx, rec_opt) in self.unsaved_outbox.iter().chain(outgoing.iter()) {
             if skip_peer.is_some_and(|sp| sp == peer) {
                 continue;
             }
-            if let Some(rec) = rec_opt
-                && let Some(id) = attachment_id_from_outgoing_record(rec)
-            {
-                target.insert(*peer, id, *idx);
+            let new_id = rec_opt
+                .as_ref()
+                .and_then(attachment_id_from_outgoing_record);
+            target.set_slot(*peer, *idx, AttachmentIdSource::Outgoing, new_id);
+            if let Some(slots) = committed_slots.as_deref_mut() {
+                slots.insert((*peer, *idx, AttachmentIdSource::Outgoing));
             }
         }
     }
@@ -4031,7 +4147,12 @@ impl<V: VaultStore> Inner<V> {
                                 if let Some(id) =
                                     guard.as_ref().and_then(attachment_id_from_history_entry)
                                 {
-                                    index.insert(peer, id, idx);
+                                    index.set_slot(
+                                        peer,
+                                        idx,
+                                        AttachmentIdSource::History,
+                                        Some(id),
+                                    );
                                 }
                             }
                             end = slice_start;
@@ -4042,7 +4163,12 @@ impl<V: VaultStore> Inner<V> {
                             match self.vault.outgoing(&peer, idx).await {
                                 Ok(rec) => {
                                     if let Some(id) = attachment_id_from_outgoing_record(&rec) {
-                                        index.insert(peer, id, idx);
+                                        index.set_slot(
+                                            peer,
+                                            idx,
+                                            AttachmentIdSource::Outgoing,
+                                            Some(id),
+                                        );
                                     }
                                 }
                                 Err(crate::vault::Error::Corrupt(_)) => {}
@@ -4175,6 +4301,7 @@ impl<V: VaultStore> Engine<V> {
                         pending,
                         active_chunks: 0,
                         invalidated_peers: HashSet::new(),
+                        committed_slots: HashSet::new(),
                     });
                 }
                 let builder = inner
@@ -4319,6 +4446,10 @@ impl<V: VaultStore> Engine<V> {
             let still_same_contact = inner.scan_unit_contact_still_valid(&unit);
             let inv_key = unit.invalidation_key();
             let peer = unit.peer();
+            let source = match &unit {
+                AttachmentIndexScanUnit::HistoryPage { .. } => AttachmentIdSource::History,
+                AttachmentIndexScanUnit::LegacyOutboxBatch { .. } => AttachmentIdSource::Outgoing,
+            };
             match scan_res {
                 Ok(found) => {
                     if let Some(builder) = inner.history_attachment_ids_builder.as_mut()
@@ -4327,7 +4458,9 @@ impl<V: VaultStore> Engine<V> {
                         builder.active_chunks = builder.active_chunks.saturating_sub(1);
                         if still_same_contact && !builder.invalidated_peers.contains(&inv_key) {
                             for (idx, id) in found {
-                                builder.index.insert(peer, id, idx);
+                                if !builder.committed_slots.contains(&(peer, idx, source)) {
+                                    builder.index.set_slot(peer, idx, source, Some(id));
+                                }
                             }
                         }
                         if builder.pending.is_empty() && builder.active_chunks == 0 {

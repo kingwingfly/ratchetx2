@@ -201,9 +201,14 @@ pub(super) struct UploadRegistry {
     /// immutable `attempt_id` together with owning `peer`.
     upload_files: RefCell<HashMap<[u8; 16], (AccountId, ChunkSource)>>,
     /// Decoupled sender preview cache for reading/streaming our own outgoing attachments without
-    /// re-downloading chunks from the relay. Bounded by [`MAX_PREVIEW_FILES`] via LRU order;
-    /// evicting a preview handle NEVER touches `upload_files` or `paused_for_sign_in`.
-    preview_files: RefCell<HashMap<PreviewFileKey, ChunkSource>>,
+    /// re-downloading chunks from the relay. Stores `(source_rev, ChunkSource)` so replacing a
+    /// resume file bumps the revision and never serves stale cached suffix chunks (`P2-17`).
+    /// Bounded by [`MAX_PREVIEW_FILES`] via LRU order; evicting a preview handle NEVER touches
+    /// `upload_files` or `paused_for_sign_in`.
+    preview_files: RefCell<HashMap<PreviewFileKey, (u64, ChunkSource)>>,
+    /// Monotonic local preview source revision generator (strictly `>= 1`; `0` is reserved for
+    /// server/vault-authenticated chunks in `ChunkOf`).
+    next_preview_rev: Cell<u64>,
     /// Oldest-to-newest access order for [`Self::preview_files`].
     preview_files_lru: RefCell<VecDeque<PreviewFileKey>>,
     /// Single-flight guard for in-flight `DeleteAttachment` RPCs, keyed by `relay_id`.
@@ -223,6 +228,11 @@ pub(super) struct UploadRegistry {
     /// Monotonic ms timestamp for server-imposed `Retry-After` on relay deletes; preserved across
     /// local backoff resets, sibling successes, and immediate/dirty kicks.
     delete_drain_retry_after_until_ms: Cell<u64>,
+    /// Consecutive transient save failures when promoting `pending_unsaved_peerless_deletes`
+    /// (`DR-P2-4`), driving bounded backoff so repeated storage failures never tight-loop `sync()`.
+    peerless_promote_failures: Cell<u32>,
+    /// Monotonic ms timestamp until the next peerless-delete staging promotion attempt.
+    peerless_promote_backoff_until_ms: Cell<u64>,
     /// Consecutive transient-failure passes of waiting-upload promotion (drives backoff).
     start_waiting_failures: Cell<u32>,
     /// Monotonic ms timestamp for local resettable exponential backoff of waiting-upload promotion.
@@ -385,14 +395,16 @@ impl UploadRegistry {
         }
     }
 
-    pub(super) fn insert_preview_file(&self, key: PreviewFileKey, file: ChunkSource) {
+    pub(super) fn insert_preview_file(&self, key: PreviewFileKey, file: ChunkSource) -> u64 {
+        let rev = self.next_preview_rev.get().wrapping_add(1).max(1);
+        self.next_preview_rev.set(rev);
         let mut map = self.preview_files.borrow_mut();
         let mut order = self.preview_files_lru.borrow_mut();
         if let Some(pos) = order.iter().position(|existing| existing == &key) {
             order.remove(pos);
         }
         order.push_back(key);
-        map.insert(key, file);
+        map.insert(key, (rev, file));
         while map.len() > MAX_PREVIEW_FILES {
             if let Some(oldest) = order.pop_front() {
                 map.remove(&oldest);
@@ -400,9 +412,13 @@ impl UploadRegistry {
                 break;
             }
         }
+        rev
     }
 
-    pub(super) fn get_preview_file(&self, key: &PreviewFileKey) -> Option<ChunkSource> {
+    pub(super) fn get_preview_file_with_rev(
+        &self,
+        key: &PreviewFileKey,
+    ) -> Option<(u64, ChunkSource)> {
         let found = self.preview_files.borrow().get(key).cloned()?;
         let mut order = self.preview_files_lru.borrow_mut();
         if let Some(pos) = order.iter().position(|existing| existing == key) {
@@ -410,6 +426,13 @@ impl UploadRegistry {
         }
         order.push_back(*key);
         Some(found)
+    }
+
+    pub(super) fn preview_file_rev(&self, key: &PreviewFileKey) -> u64 {
+        self.preview_files
+            .borrow()
+            .get(key)
+            .map_or(0, |(rev, _)| *rev)
     }
 
     pub(super) fn remove_preview_file_if_same(
@@ -420,7 +443,7 @@ impl UploadRegistry {
         let mut map = self.preview_files.borrow_mut();
         if map
             .get(key)
-            .is_some_and(|existing| existing.is_same_handle(file))
+            .is_some_and(|(_, existing)| existing.is_same_handle(file))
         {
             map.remove(key);
             self.preview_files_lru
@@ -543,6 +566,29 @@ impl UploadRegistry {
     pub(super) fn reset_delete_drain_backoff(&self) {
         self.delete_drain_failures.set(0);
         self.delete_drain_backoff_until_ms.set(0);
+    }
+
+    pub(super) fn peerless_promote_backoff_until_ms(&self) -> u64 {
+        self.peerless_promote_backoff_until_ms.get()
+    }
+
+    pub(super) fn reset_peerless_promote_backoff(&self) {
+        self.peerless_promote_failures.set(0);
+        self.peerless_promote_backoff_until_ms.set(0);
+    }
+
+    pub(super) fn record_peerless_promote_failure(&self) {
+        let failures = self
+            .peerless_promote_failures
+            .get()
+            .saturating_add(1)
+            .min(5);
+        self.peerless_promote_failures.set(failures);
+        let local_ms = (2_000u64 << (failures - 1)).min(30_000);
+        let delay_ms = jittered_delay_ms(local_ms, 1_000, MAX_RETRY_AFTER_MS);
+        let target = monotonic_now_ms().saturating_add(delay_ms);
+        self.peerless_promote_backoff_until_ms
+            .set(self.peerless_promote_backoff_until_ms.get().max(target));
     }
 
     pub(super) fn record_delete_drain_transient_failure(&self, retry_after_ms: Option<u64>) {
@@ -902,6 +948,8 @@ impl UploadRegistry {
         self.delete_drain_failures.set(0);
         self.delete_drain_backoff_until_ms.set(0);
         self.delete_drain_retry_after_until_ms.set(0);
+        self.peerless_promote_failures.set(0);
+        self.peerless_promote_backoff_until_ms.set(0);
         self.start_waiting_failures.set(0);
         self.start_waiting_backoff_until_ms.set(0);
         self.start_waiting_retry_after_until_ms.set(0);
@@ -943,15 +991,31 @@ type ValidatedAttachmentSize = (AccountId, u64, [u8; 16], [u8; 32], u64);
 /// Key identifying a deferred peer attachment download receipt `(peer, index, clock, conv_gen)`.
 type PendingDownloadReceiptKey = (AccountId, u64, u64, u64);
 
-/// Stored retry metadata for a deferred peer attachment download receipt (`R37-P3-3`, `R38-P3-3`).
+/// Stored retry metadata for a deferred peer attachment download receipt (`R37-P3-3`, `R38-P3-3`,
+/// `P2-15`).
 #[derive(Clone)]
 struct PendingDownloadReceiptValue {
     verify_fetching: Option<Rc<Fetching>>,
     allow_missing_row_fallback: bool,
+    expected_id: Option<[u8; 16]>,
+    expected_key_hash: Option<[u8; 32]>,
 }
 
 /// Snapshot entry for retrying a deferred download receipt in `Engine::sync()`.
-pub(super) type PendingDownloadReceipt = (AccountId, u64, u64, u64, Option<Rc<Fetching>>, bool);
+pub(super) type PendingDownloadReceipt = (
+    AccountId,
+    u64,
+    u64,
+    u64,
+    Option<Rc<Fetching>>,
+    bool,
+    Option<[u8; 16]>,
+    Option<[u8; 32]>,
+);
+
+/// Deferred local `note_gone_by_id_for_gen` reconciliation key `(peer, index_hint, relay_id,
+/// expected_gen)` retained after a transient storage error on download/stream HTTP 404 (`P2-14`).
+pub(super) type PendingGoneMark = (AccountId, Option<u64>, [u8; 16], Option<u64>);
 
 /// Active service-worker media streams, bounded LRU plaintext chunk cache (zeroized on eviction or
 /// drop), and single-flight chunk download waiters.
@@ -959,11 +1023,13 @@ pub(super) type PendingDownloadReceipt = (AccountId, u64, u64, u64, Option<Rc<Fe
 pub(super) struct MediaStreams {
     /// Attachments playing as they are fetched, keyed by their `/media/<token>` URL token.
     streams: RefCell<HashMap<String, Stream>>,
-    /// Recently decrypted stream chunks, keyed by `(peer, conversation_gen, outgoing, id,
-    /// key_hash, size, index)`, oldest first; shared only across streams with matching peer,
-    /// conversation incarnation, direction (isolating local outgoing `ChunkSource` previews from
-    /// incoming streams), attachment ID, key, and validated declared size; zeroized on drop
-    /// (`R35-P2-6`, `R36-P2-9`, `R37-P3-2`).
+    /// Cancellation signals for active viewer attachment opens, keyed by preview `token` (`P2-16`).
+    viewer_open_cancels: RefCell<HashMap<u64, (AccountId, crate::util::CancelSignal)>>,
+    /// Recently decrypted stream chunks, keyed by `(peer, conversation_gen, outgoing, source_rev,
+    /// id, key_hash, size, index)`, oldest first; shared only across streams with matching peer,
+    /// conversation incarnation, direction, local preview source revision (isolating replaced
+    /// resume files from earlier cached suffix chunks), attachment ID, key, and validated declared
+    /// size; zeroized on drop (`R35-P2-6`, `R36-P2-9`, `R37-P3-2`, `P2-17`).
     decrypted: RefCell<VecDeque<(ChunkOf, DecryptedChunk)>>,
     /// Chunks currently being fetched by a stream, with waiters notified once loading finishes.
     loading: RefCell<HashMap<ChunkOf, Vec<oneshot::Sender<()>>>>,
@@ -971,10 +1037,19 @@ pub(super) struct MediaStreams {
     /// against `(peer, conversation_gen, id, key_hash, size)` (`R35-P2-6`, `R36-P2-7`,
     /// `R36-P2-9`), avoiding repeated full-chunk decryption on every range request.
     validated_complete_sizes: RefCell<HashSet<ValidatedAttachmentSize>>,
+    /// Single-flight waiters for full-file `all_kept` verification (`P3-15`).
+    verifying_complete:
+        RefCell<HashMap<ValidatedAttachmentSize, Vec<oneshot::Sender<super::streaming::AllKept>>>>,
+    /// Peer download receipts already confirmed persisted in history or queued, avoiding repeated
+    /// IndexedDB entry reads during warm-cache playback (`P3-15`).
+    receipts_notified: RefCell<HashSet<PendingDownloadReceiptKey>>,
     /// Peer download receipts whose persistence or `all_kept` verification failed transiently,
     /// keyed by `(peer, index, clock, conv_gen)` (`R35-P3-3`, `R37-P3-3`, `R38-P3-3`).
     pending_download_receipts:
         RefCell<HashMap<PendingDownloadReceiptKey, PendingDownloadReceiptValue>>,
+    /// Download/stream `NotFound` gone marks awaiting local persistence retry after a transient
+    /// storage failure (`P2-14`).
+    pending_gone_marks: RefCell<HashSet<PendingGoneMark>>,
 }
 
 impl MediaStreams {
@@ -983,11 +1058,61 @@ impl MediaStreams {
     }
 
     pub(super) fn remove_stream(&self, token: &str) {
-        self.streams.borrow_mut().remove(token);
+        if let Some(stream) = self.streams.borrow_mut().remove(token) {
+            stream.cancel.cancel();
+        }
     }
 
     pub(super) fn contains_stream(&self, token: &str) -> bool {
         self.streams.borrow().contains_key(token)
+    }
+
+    pub(super) fn stream_cancel(&self, token: &str) -> Option<crate::util::CancelSignal> {
+        self.streams
+            .borrow()
+            .get(token)
+            .map(|stream| stream.cancel.clone())
+    }
+
+    /// Register a cancellation signal for viewer open `token` (superseding and cancelling any
+    /// previous viewer open signal immediately, `P2-16`).
+    pub(super) fn register_viewer_open(
+        &self,
+        token: u64,
+        peer: AccountId,
+    ) -> crate::util::CancelSignal {
+        let mut map = self.viewer_open_cancels.borrow_mut();
+        for (&existing_token, (_, sig)) in map.iter() {
+            if existing_token != token {
+                sig.cancel();
+            }
+        }
+        map.retain(|&existing_token, _| existing_token == token);
+        let signal = crate::util::CancelSignal::default();
+        map.insert(token, (peer, signal.clone()));
+        signal
+    }
+
+    pub(super) fn finish_viewer_open(&self, token: u64) {
+        self.viewer_open_cancels.borrow_mut().remove(&token);
+    }
+
+    pub(super) fn cancel_peer_openings(&self, peer: &AccountId) {
+        let mut map = self.viewer_open_cancels.borrow_mut();
+        map.retain(|_, (p, sig)| {
+            if p == peer {
+                sig.cancel();
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    pub(super) fn cancel_all_openings(&self) {
+        for (_, (_, sig)) in self.viewer_open_cancels.borrow_mut().drain() {
+            sig.cancel();
+        }
     }
 
     pub(super) fn stream_size(&self, token: &str) -> Option<u64> {
@@ -1089,6 +1214,78 @@ impl MediaStreams {
             .insert((peer, conv_gen, id, key_hash, size));
     }
 
+    /// Claim single-flight ownership for full-file `all_kept` verification of `key` (`P3-15`), or
+    /// attach a waiter receiving the verifier's [`super::streaming::AllKept`] result.
+    pub(super) fn begin_or_wait_complete_verify(
+        &self,
+        key: ValidatedAttachmentSize,
+    ) -> Option<oneshot::Receiver<super::streaming::AllKept>> {
+        match self.verifying_complete.borrow_mut().entry(key) {
+            hash_map::Entry::Occupied(mut waiters) => {
+                let (tx, rx) = oneshot::channel();
+                waiters.get_mut().push(tx);
+                Some(rx)
+            }
+            hash_map::Entry::Vacant(vacant) => {
+                vacant.insert(Vec::new());
+                None
+            }
+        }
+    }
+
+    /// Finish single-flight `all_kept` verification of `key`, broadcasting `result` (when `Some`)
+    /// or dropping waiter senders (when `None`, e.g. cancelled/dropped owner) so waiters retry.
+    pub(super) fn finish_complete_verify(
+        &self,
+        key: &ValidatedAttachmentSize,
+        result: Option<super::streaming::AllKept>,
+    ) {
+        if let Some(waiters) = self.verifying_complete.borrow_mut().remove(key)
+            && let Some(outcome) = result
+        {
+            for tx in waiters {
+                let _ = tx.send(outcome);
+            }
+        }
+    }
+
+    pub(super) fn is_download_receipt_notified(
+        &self,
+        peer: &AccountId,
+        index: u64,
+        clock: u64,
+        conv_gen: u64,
+    ) -> bool {
+        self.receipts_notified
+            .borrow()
+            .contains(&(*peer, index, clock, conv_gen))
+    }
+
+    pub(super) fn mark_download_receipt_notified(
+        &self,
+        peer: AccountId,
+        index: u64,
+        clock: u64,
+        conv_gen: u64,
+    ) {
+        self.receipts_notified
+            .borrow_mut()
+            .insert((peer, index, clock, conv_gen));
+    }
+
+    pub(super) fn record_pending_gone_mark(&self, mark: PendingGoneMark) {
+        self.pending_gone_marks.borrow_mut().insert(mark);
+    }
+
+    pub(super) fn clear_pending_gone_mark(&self, mark: &PendingGoneMark) {
+        self.pending_gone_marks.borrow_mut().remove(mark);
+    }
+
+    pub(super) fn pending_gone_marks(&self) -> Vec<PendingGoneMark> {
+        self.pending_gone_marks.borrow().iter().copied().collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn record_pending_download_receipt(
         &self,
         peer: AccountId,
@@ -1096,17 +1293,22 @@ impl MediaStreams {
         clock: u64,
         conv_gen: u64,
         allow_missing_row_fallback: bool,
+        expected_id: Option<[u8; 16]>,
+        expected_key_hash: Option<[u8; 32]>,
     ) {
         let mut map = self.pending_download_receipts.borrow_mut();
-        let allow = allow_missing_row_fallback
-            || map
-                .get(&(peer, index, clock, conv_gen))
-                .is_some_and(|v| v.allow_missing_row_fallback);
+        let existing = map.get(&(peer, index, clock, conv_gen));
+        let allow =
+            allow_missing_row_fallback || existing.is_some_and(|v| v.allow_missing_row_fallback);
+        let id = expected_id.or_else(|| existing.and_then(|v| v.expected_id));
+        let key_hash = expected_key_hash.or_else(|| existing.and_then(|v| v.expected_key_hash));
         map.insert(
             (peer, index, clock, conv_gen),
             PendingDownloadReceiptValue {
                 verify_fetching: None,
                 allow_missing_row_fallback: allow,
+                expected_id: id,
+                expected_key_hash: key_hash,
             },
         );
     }
@@ -1120,14 +1322,24 @@ impl MediaStreams {
         fetching: Rc<Fetching>,
         allow_missing_row_fallback: bool,
     ) {
+        let expected_id = Some(fetching.id);
+        let expected_key_hash = Some(fetching.key_hash);
         let mut map = self.pending_download_receipts.borrow_mut();
         map.entry((peer, index, clock, conv_gen))
             .and_modify(|existing| {
                 existing.allow_missing_row_fallback |= allow_missing_row_fallback;
+                if existing.expected_id.is_none() {
+                    existing.expected_id = expected_id;
+                }
+                if existing.expected_key_hash.is_none() {
+                    existing.expected_key_hash = expected_key_hash;
+                }
             })
             .or_insert(PendingDownloadReceiptValue {
                 verify_fetching: Some(fetching),
                 allow_missing_row_fallback,
+                expected_id,
+                expected_key_hash,
             });
     }
 
@@ -1156,6 +1368,8 @@ impl MediaStreams {
                     conv_gen,
                     val.verify_fetching.clone(),
                     val.allow_missing_row_fallback,
+                    val.expected_id,
+                    val.expected_key_hash,
                 )
             })
             .collect()
@@ -1173,36 +1387,79 @@ impl MediaStreams {
             .remove(&(*peer, index, clock, conv_gen));
     }
 
+    /// Evict locally sourced outgoing preview chunks for `(peer, conv_gen, id, key_hash)` when the
+    /// resume source file is replaced so unsealed suffix chunks from the older file can never be
+    /// served (`P2-17`).
+    pub(super) fn invalidate_outgoing_preview_chunks(
+        &self,
+        peer: &AccountId,
+        conv_gen: u64,
+        id: &[u8; 16],
+        key_hash: &[u8; 32],
+    ) {
+        self.decrypted
+            .borrow_mut()
+            .retain(|((p, g, outgoing, source_rev, i, kh, _, _), _)| {
+                !(p == peer
+                    && *g == conv_gen
+                    && *outgoing
+                    && *source_rev != 0
+                    && i == id
+                    && kh == key_hash)
+            });
+    }
+
     pub(super) fn remove_attachment_chunks(&self, peer: &AccountId, id: &[u8; 16]) {
         self.decrypted
             .borrow_mut()
-            .retain(|((p, _, _, i, _, _, _), _)| !(p == peer && i == id));
+            .retain(|((p, _, _, _, i, _, _, _), _)| !(p == peer && i == id));
         self.validated_complete_sizes
             .borrow_mut()
             .retain(|(p, _, i, _, _)| !(p == peer && i == id));
     }
 
     pub(super) fn remove_peer(&self, peer: &AccountId) {
+        self.cancel_peer_openings(peer);
         self.decrypted
             .borrow_mut()
-            .retain(|((p, _, _, _, _, _, _), _)| p != peer);
+            .retain(|((p, _, _, _, _, _, _, _), _)| p != peer);
         self.validated_complete_sizes
             .borrow_mut()
             .retain(|(p, _, _, _, _)| p != peer);
+        self.verifying_complete
+            .borrow_mut()
+            .retain(|(p, _, _, _, _), _| p != peer);
+        self.receipts_notified
+            .borrow_mut()
+            .retain(|(p, _, _, _)| p != peer);
         self.pending_download_receipts
             .borrow_mut()
             .retain(|(p, _, _, _), _| p != peer);
-        self.streams
+        self.pending_gone_marks
             .borrow_mut()
-            .retain(|_, stream| stream.fetching.peer != *peer);
+            .retain(|(p, _, _, _)| p != peer);
+        self.streams.borrow_mut().retain(|_, stream| {
+            if stream.fetching.peer == *peer {
+                stream.cancel.cancel();
+                false
+            } else {
+                true
+            }
+        });
     }
 
     pub(super) fn clear_on_teardown(&self) {
-        self.streams.borrow_mut().clear();
+        self.cancel_all_openings();
+        for (_, stream) in self.streams.borrow_mut().drain() {
+            stream.cancel.cancel();
+        }
         self.decrypted.borrow_mut().clear();
         self.loading.borrow_mut().clear();
         self.validated_complete_sizes.borrow_mut().clear();
+        self.verifying_complete.borrow_mut().clear();
+        self.receipts_notified.borrow_mut().clear();
         self.pending_download_receipts.borrow_mut().clear();
+        self.pending_gone_marks.borrow_mut().clear();
     }
 
     #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -1226,7 +1483,7 @@ impl MediaStreams {
         self.decrypted
             .borrow()
             .iter()
-            .map(|((p, _, _, _, _, _, _), _)| *p)
+            .map(|((p, _, _, _, _, _, _, _), _)| *p)
             .collect()
     }
 
@@ -2815,7 +3072,10 @@ mod tests {
         reg.insert_preview_file((peer_a, 1, relay_a, hash), file_a.clone());
         assert!(reg.has_upload_file(&attempt_a));
         assert!(reg.get_upload_file(&attempt_a).is_some());
-        assert!(reg.get_preview_file(&(peer_a, 1, relay_a, hash)).is_some());
+        assert!(
+            reg.get_preview_file_with_rev(&(peer_a, 1, relay_a, hash))
+                .is_some()
+        );
 
         // Single-flight ActiveAttemptGuard + cooperative abort flag.
         {
@@ -2873,34 +3133,43 @@ mod tests {
         // Fill LRU cache up to CHUNKS_DECRYPTED_KEPT, touch index 0 so index 1 becomes oldest.
         for idx in 0..CHUNKS_DECRYPTED_KEPT as u32 {
             media.cache_decrypted(
-                (peer, 1, false, id, hash, 1024, idx),
+                (peer, 1, false, 0, id, hash, 1024, idx),
                 Rc::new(Zeroizing::new(vec![idx as u8])),
             );
         }
         assert_eq!(
             media
-                .get_decrypted(&(peer, 1, false, id, hash, 1024, 0))
+                .get_decrypted(&(peer, 1, false, 0, id, hash, 1024, 0))
                 .map(|c| c.as_slice().to_vec()),
             Some(vec![0])
         );
         // Inserting one more chunk evicts index 1 (not index 0, which was promoted to MRU).
         media.cache_decrypted(
-            (peer, 1, false, id, hash, 1024, CHUNKS_DECRYPTED_KEPT as u32),
+            (
+                peer,
+                1,
+                false,
+                0,
+                id,
+                hash,
+                1024,
+                CHUNKS_DECRYPTED_KEPT as u32,
+            ),
             Rc::new(Zeroizing::new(vec![99])),
         );
         assert!(
             media
-                .get_decrypted(&(peer, 1, false, id, hash, 1024, 0))
+                .get_decrypted(&(peer, 1, false, 0, id, hash, 1024, 0))
                 .is_some()
         );
         assert!(
             media
-                .get_decrypted(&(peer, 1, false, id, hash, 1024, 1))
+                .get_decrypted(&(peer, 1, false, 0, id, hash, 1024, 1))
                 .is_none()
         );
 
         // Single-flight loading: first caller owns load, second waits and wakes on finish_loading.
-        let key = (peer, 1, false, id, hash, 1024, 7);
+        let key = (peer, 1, false, 0, id, hash, 1024, 7);
         assert!(media.begin_or_wait_loading(key).is_none());
         let mut waiter = media
             .begin_or_wait_loading(key)
@@ -2913,13 +3182,13 @@ mod tests {
         );
 
         // Teardown clears cache and wakes any inflight waiters.
-        let key2 = (peer, 1, false, id, hash, 1024, 8);
+        let key2 = (peer, 1, false, 0, id, hash, 1024, 8);
         assert!(media.begin_or_wait_loading(key2).is_none());
         let mut waiter2 = media.begin_or_wait_loading(key2).expect("waiter");
         media.clear_on_teardown();
         assert!(
             media
-                .get_decrypted(&(peer, 1, false, id, hash, 1024, 0))
+                .get_decrypted(&(peer, 1, false, 0, id, hash, 1024, 0))
                 .is_none()
         );
         assert!(waiter2.try_recv().is_err());

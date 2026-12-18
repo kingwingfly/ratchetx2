@@ -1177,7 +1177,7 @@ impl<V: VaultStore> Inner<V> {
                         only_if_incomplete: false,
                         expires: ptr.expires,
                     },
-                    server_now,
+                    self.trusted_server_now_for_prune(),
                     HARD_MAX_PENDING_ATTACHMENT_DELETES,
                 ) {
                     return Err(
@@ -1205,7 +1205,7 @@ impl<V: VaultStore> Inner<V> {
                         only_if_incomplete,
                         expires,
                     },
-                    server_now,
+                    self.trusted_server_now_for_prune(),
                     HARD_MAX_PENDING_ATTACHMENT_DELETES,
                 ) {
                     return Err(

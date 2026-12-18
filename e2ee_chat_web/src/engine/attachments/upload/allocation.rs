@@ -19,15 +19,15 @@ impl<V: VaultStore> Engine<V> {
         inner: &mut Inner<V>,
         already_staged: bool,
     ) -> Result<crate::engine::runtime::AllocationSlotGuard, UploadPrepError> {
-        let server_now = inner.client.clock().now();
-        // R8-11: Count EVERY active (non-expired) row in `pending_attachment_deletes` rather than
-        // collapsing by relay ID, since `enqueue_pending_delete` retains distinct rows per
-        // `(id, peer, conversation_gen, history_index)` / credentials and enforces `queue.len() < limit`.
+        let prune_now = inner.trusted_server_now_for_prune();
+        // R8-11 + Round 5c-2 Fix 3: Count EVERY active row in `pending_attachment_deletes` (only
+        // discounting expired rows when we have a recent trusted server-time observation matching
+        // `enqueue_pending_delete`'s pruning condition).
         let mut active_delete_rows = 0usize;
         let mut covered_delete_keys: std::collections::HashSet<(Vec<u8>, u64, u64, [u8; 16])> =
             std::collections::HashSet::new();
         for d in &inner.state.pending_attachment_deletes {
-            if d.expires > 0 && d.expires <= server_now {
+            if prune_now > 0 && d.expires > 0 && d.expires <= prune_now {
                 continue;
             }
             active_delete_rows = active_delete_rows.saturating_add(1);
@@ -127,6 +127,7 @@ impl<V: VaultStore> Engine<V> {
         }
         if !collides {
             let server_now = inner.client.clock().now();
+            let prune_now = inner.trusted_server_now_for_prune();
             let staged_exp = staged.expires().unwrap_or_default();
             if !(staged_exp > 0 && staged_exp <= server_now) {
                 if !enqueue_pending_delete(
@@ -141,7 +142,7 @@ impl<V: VaultStore> Engine<V> {
                         only_if_incomplete: false,
                         expires: staged_exp,
                     },
-                    server_now,
+                    prune_now,
                     HARD_MAX_PENDING_ATTACHMENT_DELETES,
                 ) {
                     if self.is_live(vgen) {

@@ -42,9 +42,14 @@ pub(super) fn begin_preview_request() -> u64 {
     })
 }
 
-/// Invalidate any pending asynchronous viewer opens (local file reads or stream setups).
+/// Invalidate any pending asynchronous viewer opens (local file reads, stream setups, or
+/// in-flight attachment chunk downloads) (`DR-P2-5`).
 pub(crate) fn cancel_pending_previews() {
     let _ = begin_preview_request();
+    if let Some(eng) = super::try_engine() {
+        eng.cancel_open_downloads();
+        eng.ui().opening.set(None);
+    }
 }
 
 /// Record a newly minted `blob:` object URL for synchronous revocation on `pagehide`.
@@ -101,7 +106,13 @@ fn open_attachment(remote: RemoteFile) {
         let sort = preview::sort(&remote.pointer.name, &remote.pointer.mime, &[]);
         if matches!(sort, Sort::Video | Sort::Audio)
             && let Some(url) = engine
-                .stream(remote.peer, remote.index, &remote.pointer, remote.clock)
+                .stream_for_gen(
+                    remote.peer,
+                    remote.conversation_gen,
+                    remote.index,
+                    &remote.pointer,
+                    remote.clock,
+                )
                 .await
         {
             if !is_preview_current(token, remote.peer) {
@@ -118,9 +129,10 @@ fn open_attachment(remote: RemoteFile) {
             return;
         }
         if let Err(e) = engine
-            .open_attachment(
+            .open_attachment_for_gen(
                 token,
                 remote.peer,
+                remote.conversation_gen,
                 remote.index,
                 remote.pointer,
                 remote.clock,
@@ -244,12 +256,14 @@ impl Source {
             },
             Self::Remote(remote) => {
                 engine()
-                    .media(
+                    .media_for_gen(
                         remote.peer,
+                        remote.conversation_gen,
                         remote.index,
                         remote.pointer.clone(),
                         remote.clock,
                         shows,
+                        None,
                     )
                     .await
             }
@@ -378,7 +392,13 @@ pub(super) fn InlineMedia(source: Source, sort: Sort) -> impl IntoView {
                 if let Source::Remote(remote) = &source
                     && sort != Sort::Image
                     && let Some(url) = engine()
-                        .stream(remote.peer, remote.index, &remote.pointer, remote.clock)
+                        .stream_for_gen(
+                            remote.peer,
+                            remote.conversation_gen,
+                            remote.index,
+                            &remote.pointer,
+                            remote.clock,
+                        )
                         .await
                 {
                     play(
@@ -598,7 +618,13 @@ pub(super) fn MediaThumb(source: Option<Source>, sort: Sort) -> impl IntoView {
                 if let Source::Remote(remote) = &source
                     && sort != Sort::Image
                     && let Some(url) = engine()
-                        .stream(remote.peer, remote.index, &remote.pointer, remote.clock)
+                        .stream_for_gen(
+                            remote.peer,
+                            remote.conversation_gen,
+                            remote.index,
+                            &remote.pointer,
+                            remote.clock,
+                        )
                         .await
                 {
                     if here.try_get_value().is_none() {
@@ -745,12 +771,19 @@ pub(super) fn blob_url(data: &[u8], mime: &str) -> Option<String> {
     if crate::glue::lock_released() || super::is_shutting_down() {
         return None;
     }
-    let parts = js_sys::Array::of1(&Uint8Array::from(data));
+    let view = Uint8Array::from(data);
+    let parts = js_sys::Array::of1(&view);
     let options = BlobPropertyBag::new();
     options.set_type(mime);
-    let url = Blob::new_with_u8_array_sequence_and_options(&parts, &options)
-        .and_then(|blob| Url::create_object_url_with_blob(&blob))
-        .ok()?;
+    let created = Blob::new_with_u8_array_sequence_and_options(&parts, &options)
+        .and_then(|blob| Url::create_object_url_with_blob(&blob));
+    // P3-10: Zero-fill the temporary browser-side Uint8Array after Blob construction on both
+    // success and error paths.
+    let len = view.length();
+    if len > 0 {
+        view.fill(0, 0, len);
+    }
+    let url = created.ok()?;
     register_blob_url(&url);
     Some(url)
 }
@@ -778,6 +811,7 @@ mod tests {
     fn inline_media_skips_remote_attachments_marked_gone() {
         let base = RemoteFile {
             peer: AccountId::from_bytes([1; 32]),
+            conversation_gen: 1,
             index: 0,
             pointer: AttachmentPointer {
                 id: vec![2; 16],

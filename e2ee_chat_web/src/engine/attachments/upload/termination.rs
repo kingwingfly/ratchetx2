@@ -641,10 +641,11 @@ impl<V: VaultStore> Engine<V> {
                         only_if_incomplete,
                         expires: creds.expires,
                     };
+                    let prune_now = inner.trusted_server_now_for_prune();
                     if !enqueue_pending_delete(
                         &mut inner.state.pending_attachment_deletes,
                         row,
-                        server_now,
+                        prune_now,
                         HARD_MAX_PENDING_ATTACHMENT_DELETES,
                     ) {
                         if let Some(saved) = saved_outbox

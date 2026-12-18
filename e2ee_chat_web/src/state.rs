@@ -742,6 +742,9 @@ impl fmt::Debug for UploadState {
 #[derive(Clone, PartialEq)]
 pub struct RemoteFile {
     pub peer: AccountId,
+    /// Monotonic conversation incarnation owning this message so delayed opens/streams/receipts
+    /// never rebind to a recreated conversation with the same peer (`P2-15`).
+    pub conversation_gen: u64,
     /// Its entry in the history.
     pub index: u64,
     pub pointer: AttachmentPointer,
@@ -756,6 +759,7 @@ impl fmt::Debug for RemoteFile {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RemoteFile")
             .field("peer", &short(&self.peer))
+            .field("conversation_gen", &self.conversation_gen)
             .field("index", &self.index)
             .field("size", &self.pointer.size)
             .field("mime", &self.pointer.mime)
@@ -2279,6 +2283,7 @@ mod tests {
 
         let remote = RemoteFile {
             peer: AccountId::from_bytes([0x55; 32]),
+            conversation_gen: 1,
             index: 7,
             pointer: AttachmentPointer {
                 id: vec![0xAA; 16],
@@ -2475,6 +2480,7 @@ mod tests {
             url: "/media/deadbeef0123456789abcdef01234567".into(),
             remote: RemoteFile {
                 peer: AccountId::from_bytes([1; 32]),
+                conversation_gen: 1,
                 index: 1,
                 pointer: AttachmentPointer::default(),
                 clock: 1,

@@ -654,7 +654,8 @@ impl<V: VaultStore> Engine<V> {
                         ptr_expires,
                         server_now,
                     );
-                    if ptr_key.len() == 32 && !(ptr_expires > 0 && ptr_expires <= server_now) {
+                    let prune_now = inner.trusted_server_now_for_prune();
+                    if ptr_key.len() == 32 && !(prune_now > 0 && ptr_expires > 0 && ptr_expires <= prune_now) {
                         if !enqueue_pending_delete(
                             &mut inner.state.pending_attachment_deletes,
                             PendingAttachmentDelete {
@@ -667,7 +668,7 @@ impl<V: VaultStore> Engine<V> {
                                 only_if_incomplete: false,
                                 expires: ptr_expires,
                             },
-                            server_now,
+                            prune_now,
                             HARD_MAX_PENDING_ATTACHMENT_DELETES,
                         ) {
                             if let Some(c) = inner.contact(&peer) {

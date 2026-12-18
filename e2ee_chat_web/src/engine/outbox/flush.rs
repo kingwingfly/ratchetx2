@@ -987,8 +987,11 @@ impl<V: VaultStore> Engine<V> {
                                             break;
                                         }
                                     };
+                                    let prune_now = inner.trusted_server_now_for_prune();
                                     if let Some((ptr_id, mut ptr_key, ptr_expires)) = ptr_opt
-                                        && !(ptr_expires > 0 && ptr_expires <= server_now)
+                                        && !(prune_now > 0
+                                            && ptr_expires > 0
+                                            && ptr_expires <= prune_now)
                                     {
                                         let saved_pending =
                                             inner.state.pending_attachment_deletes.clone();
@@ -1004,7 +1007,7 @@ impl<V: VaultStore> Engine<V> {
                                                 only_if_incomplete: true,
                                                 expires: ptr_expires,
                                             },
-                                            server_now,
+                                            prune_now,
                                             crate::engine::attachments::machine::HARD_MAX_PENDING_ATTACHMENT_DELETES,
                                         ) {
                                             inner.state.pending_attachment_deletes = saved_pending;

@@ -3353,6 +3353,12 @@ impl Vault {
         Ok(VaultPresence::Compatible)
     }
 
+    /// Whether this vault handle was permanently invalidated after an interrupted write
+    /// transaction (`CheckedWrite::drop`), requiring a page reload (`DR-P2-10`).
+    pub fn is_invalidated(&self) -> bool {
+        self.invalidated.get()
+    }
+
     fn ensure_lock_owned(&self) -> Result<()> {
         if self.invalidated.get() {
             return Err(Error::Storage(

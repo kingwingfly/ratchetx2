@@ -449,6 +449,7 @@ impl<V: VaultStore> Engine<V> {
                     && let Some(rid) = relay_id
                     && (key.len() == session::attachment::KEY_LENGTH || !upload_token.is_empty())
                 {
+                    let prune_now = inner.trusted_server_now_for_prune();
                     if !enqueue_pending_delete(
                         &mut inner.state.pending_attachment_deletes,
                         PendingAttachmentDelete {
@@ -461,7 +462,7 @@ impl<V: VaultStore> Engine<V> {
                             only_if_incomplete: outgoing.protects_completed_blob(),
                             expires,
                         },
-                        server_now,
+                        prune_now,
                         HARD_MAX_PENDING_ATTACHMENT_DELETES,
                     ) {
                         inner.state.pending_attachment_deletes = saved_deletes;
@@ -1167,6 +1168,7 @@ impl<V: VaultStore> Engine<V> {
             if !(expires > 0 && expires <= server_now)
                 && (key.len() == session::attachment::KEY_LENGTH || !upload_token.is_empty())
             {
+                let prune_now = inner.trusted_server_now_for_prune();
                 if !enqueue_pending_delete(
                     &mut inner.state.pending_attachment_deletes,
                     PendingAttachmentDelete {
@@ -1179,7 +1181,7 @@ impl<V: VaultStore> Engine<V> {
                         only_if_incomplete: live_blob_may_be_announced,
                         expires,
                     },
-                    server_now,
+                    prune_now,
                     HARD_MAX_PENDING_ATTACHMENT_DELETES,
                 ) {
                     if let Some(prev) = saved_pending_deletes {

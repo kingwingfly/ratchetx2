@@ -897,6 +897,7 @@ impl Contact {
                             || (pointer.expires > 0 && pointer.expires <= server_now);
                         Body::Remote(RemoteFile {
                             peer: self.peer,
+                            conversation_gen: self.state.conversation_gen,
                             index,
                             pointer,
                             clock,

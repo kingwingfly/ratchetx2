@@ -28,8 +28,9 @@ use wasm_bindgen::{JsCast, closure::Closure};
 #[cfg(any(target_arch = "wasm32", not(test)))]
 use web_sys::{ProgressEvent, XmlHttpRequest, XmlHttpRequestResponseType, XmlHttpRequestUpload};
 
+use crate::util::monotonic_now_ms;
 #[cfg(any(target_arch = "wasm32", not(test)))]
-use crate::util::{js_error, monotonic_now_ms, now, sleep};
+use crate::util::{js_error, now, sleep};
 
 /// The handshake and mailbox client of a server.
 pub type Connect = ConnectClient<Fetch>;
@@ -176,6 +177,10 @@ fn check_response_size(len: u64) -> protocol::Result<()> {
     Ok(())
 }
 
+/// Maximum age (10 minutes) for a server HTTP `Date` observation to remain trusted for
+/// destructive expiry pruning of pending relay delete credentials (`DR-P2-3`).
+const MAX_EXPIRY_PRUNE_SAMPLE_AGE_MS: u64 = 10 * 60 * 1000;
+
 /// The clock of `server`, as its responses tell it, which signs the requests whose time it
 /// checks: this device's may be off.
 pub fn clock(server: &str) -> ServerClock {
@@ -185,6 +190,41 @@ pub fn clock(server: &str) -> ServerClock {
             .or_default()
             .clone()
     })
+}
+
+/// Whether `server` has a sufficiently recent server HTTP `Date` observation to authorize
+/// destructive expiry pruning of pending delete credentials (`DR-P2-3`).
+pub fn has_recent_server_clock_sample(server: &str) -> bool {
+    let key = server.trim_end_matches('/');
+    let now_mono = monotonic_now_ms();
+    CLOCK_SAMPLES.with_borrow(|samples| {
+        samples.get(key).is_some_and(|tracker| {
+            tracker.has_sample
+                && now_mono.saturating_sub(tracker.last_accepted_mono_ms)
+                    <= MAX_EXPIRY_PRUNE_SAMPLE_AGE_MS
+        })
+    })
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn record_test_clock_sample(server: &str) {
+    let key = server.trim_end_matches('/').to_string();
+    let seq = NEXT_REQUEST_SEQ.get().wrapping_add(1).max(1);
+    NEXT_REQUEST_SEQ.set(seq);
+    CLOCK_SAMPLES.with_borrow_mut(|samples| {
+        samples
+            .entry(key)
+            .or_default()
+            .record(seq, monotonic_now_ms());
+    });
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn clear_test_clock_sample(server: &str) {
+    let key = server.trim_end_matches('/');
+    CLOCK_SAMPLES.with_borrow_mut(|samples| {
+        samples.remove(key);
+    });
 }
 
 /// Record a header-time `Date` observation for `server` if it is neither excessively delayed nor
@@ -605,10 +645,17 @@ impl LocalPost for Fetch {
                         )
                     })?;
             check_response_size(u64::from(body.byte_length()))?;
-            let body = Uint8Array::new(&body).to_vec();
+            let view = Uint8Array::new(&body);
+            let bytes = view.to_vec();
+            // P3-10: Scrub the temporary browser-side ArrayBuffer immediately after copying
+            // (responses may contain attachment upload tokens or signed payloads).
+            let len = view.length();
+            if len > 0 {
+                view.fill(0, 0, len);
+            }
             Ok(PostResponse {
                 status,
-                body,
+                body: bytes,
                 content_type: ObservedHeader::Observed(content_type),
                 retry_after_ms,
                 transport_tag: started_auth_epoch,

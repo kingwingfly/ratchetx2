@@ -697,6 +697,7 @@ mod tests {
             sort,
             body: Body::Remote(RemoteFile {
                 peer,
+                conversation_gen: 1,
                 index,
                 pointer,
                 clock: index,

@@ -13,7 +13,7 @@ pub(super) mod download;
 pub(super) mod machine;
 pub(super) mod upload;
 
-pub(super) use download::{FetchError, Fetching, Waiter};
+pub(super) use download::{ChunkOutcome, FetchError, Fetching, Waiter, run_cancellable2};
 
 use crate::content::AttachmentPointer;
 use crate::util::js_error;
@@ -149,7 +149,7 @@ impl ChunkSource {
         match self {
             Self::File(file) => {
                 let safe_name = crate::util::sanitize_filename(&file.name());
-                let buffer = JsFuture::from(file.array_buffer())
+                let buffer = await_array_buffer_with_cancel_wipe(file.array_buffer())
                     .await
                     .map_err(|_| ReadAllError::Unreadable)?;
                 let arr = js_sys::Uint8Array::new(&buffer);
@@ -462,6 +462,37 @@ pub(super) fn upload_of_with_digests(
     ))
 }
 
+/// Await a browser `Blob.arrayBuffer()` promise while guaranteeing that if the Rust future is
+/// dropped early (e.g. cooperative cancellation), any plaintext `ArrayBuffer` the promise
+/// eventually resolves to is still zero-filled immediately before being discarded (`P3-4`).
+async fn await_array_buffer_with_cancel_wipe(
+    promise: js_sys::Promise,
+) -> Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wasm_bindgen::JsCast;
+
+        let (tx, rx) = futures_channel::oneshot::channel::<
+            Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue>,
+        >();
+        wasm_bindgen_futures::spawn_local(async move {
+            let res = JsFuture::from(promise).await;
+            if let Err(Ok(value)) = tx.send(res)
+                && value.is_instance_of::<js_sys::ArrayBuffer>()
+            {
+                let arr = js_sys::Uint8Array::new(&value);
+                arr.fill(0, 0, arr.length());
+            }
+        });
+        rx.await
+            .unwrap_or_else(|_| Err(wasm_bindgen::JsValue::from_str("file read cancelled")))
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        JsFuture::from(promise).await
+    }
+}
+
 /// Read `file[start..end]` into `Zeroizing<Vec<u8>>` and immediately wipe the JS `ArrayBuffer`.
 async fn read_file_slice(
     file: &web_sys::File,
@@ -473,7 +504,9 @@ async fn read_file_slice(
     let part = file
         .slice_with_f64_and_f64(start as f64, end as f64)
         .map_err(failed)?;
-    let buffer = JsFuture::from(part.array_buffer()).await.map_err(failed)?;
+    let buffer = await_array_buffer_with_cancel_wipe(part.array_buffer())
+        .await
+        .map_err(failed)?;
     let arr = js_sys::Uint8Array::new(&buffer);
     let bytes = Zeroizing::new(arr.to_vec());
     arr.fill(0, 0, arr.length());

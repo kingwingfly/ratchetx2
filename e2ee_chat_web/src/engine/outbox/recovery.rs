@@ -720,6 +720,7 @@ impl<V: VaultStore> Inner<V> {
                                 |p| p.expires,
                             )
                         });
+                        let prune_now = inner.trusted_server_now_for_prune();
                         if !(expires > 0 && expires <= server_now)
                             && (key.len() == session::attachment::KEY_LENGTH
                                 || !upload_token.is_empty())
@@ -735,7 +736,7 @@ impl<V: VaultStore> Inner<V> {
                                     only_if_incomplete: was_blob_may_be_announced,
                                     expires,
                                 },
-                                server_now,
+                                prune_now,
                                 HARD_MAX_PENDING_ATTACHMENT_DELETES,
                             )
                         {
@@ -1047,6 +1048,7 @@ impl<V: VaultStore> Inner<V> {
                     .collect();
                 let saved_deletes = inner.state.pending_attachment_deletes.clone();
                 let mut did_stage = false;
+                let prune_now = inner.trusted_server_now_for_prune();
                 for del in deletes_to_stage {
                     if let Ok(rid) = <[u8; 16]>::try_from(del.id.as_slice())
                         && deleted_ids.contains(&rid)
@@ -1056,7 +1058,7 @@ impl<V: VaultStore> Inner<V> {
                     if !enqueue_pending_delete(
                         &mut inner.state.pending_attachment_deletes,
                         del,
-                        server_now,
+                        prune_now,
                         HARD_MAX_PENDING_ATTACHMENT_DELETES,
                     ) {
                         inner.state.pending_attachment_deletes = saved_deletes;

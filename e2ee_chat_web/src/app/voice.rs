@@ -567,12 +567,14 @@ async fn decrypt_voice_blob_url(
 ) -> Result<Option<String>, String> {
     let shows = move || here.try_get_value().is_some();
     let Some(attachment) = engine()
-        .media(
+        .media_for_gen(
             remote.peer,
+            remote.conversation_gen,
             remote.index,
             remote.pointer.clone(),
             remote.clock,
             &shows,
+            None,
         )
         .await?
     else {
@@ -781,7 +783,13 @@ pub(super) fn VoiceMessageBubble(remote: RemoteFile) -> impl IntoView {
                 // Prefer Service Worker streaming (/media/<token>); fall back to full encrypted
                 // download + tracked blob: URL when SW streaming is unavailable.
                 if let Some(url) = engine()
-                    .stream(remote.peer, remote.index, &remote.pointer, remote.clock)
+                    .stream_for_gen(
+                        remote.peer,
+                        remote.conversation_gen,
+                        remote.index,
+                        &remote.pointer,
+                        remote.clock,
+                    )
                     .await
                 {
                     apply_src(url, true);
@@ -1860,6 +1868,7 @@ mod tests {
             at: 1_000 + index,
             body: std::sync::Arc::new(Body::Remote(RemoteFile {
                 peer,
+                conversation_gen: 1,
                 index,
                 pointer,
                 clock: index + 1,

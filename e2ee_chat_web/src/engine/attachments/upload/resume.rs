@@ -333,12 +333,17 @@ impl<V: VaultStore> Engine<V> {
                 return Err(e);
             }
         };
+        let key_hash = attachment_key_hash(upload.key());
         self.uploads
             .insert_upload_file(attempt_id, peer, source.clone());
-        self.uploads.insert_preview_file(
-            (peer, conv_gen, relay_id, attachment_key_hash(upload.key())),
-            source.clone(),
-        );
+        let _ = self
+            .uploads
+            .insert_preview_file((peer, conv_gen, relay_id, key_hash), source.clone());
+        // P2-17: Replacing the resume source file bumps its preview revision AND invalidates any
+        // previously cached outgoing local preview chunks so stale unsealed suffix bytes from the
+        // old file can never be served.
+        self.media
+            .invalidate_outgoing_preview_chunks(&peer, conv_gen, &relay_id, &key_hash);
         self.uploads.clear_paused_for_sign_in(&attempt_id);
         self.uploads.clear_deferred_retry(&attempt_id);
         self.show_upload_view(peer, &pending, UploadState::Running);
