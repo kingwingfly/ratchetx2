@@ -741,6 +741,15 @@ impl<M> Session<M> {
         MAX_INLINE_MESSAGE_SIZE.checked_sub(header_len.saturating_add(PARTY_AEAD_OVERHEAD))
     }
 
+    /// Encoded byte length of the active session's carried `initial_message`, or `0` if none.
+    #[must_use]
+    pub fn carried_initial_len(&self) -> usize {
+        self.state
+            .active
+            .as_ref()
+            .map_or(0, |active| active.initial_message.len())
+    }
+
     /// Build a wire [`SendInitialV3Request`] for the active session's carried `initial_message`,
     /// if any (used to retry an unconfirmed initial greeting).
     #[must_use]

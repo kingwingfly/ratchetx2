@@ -2088,17 +2088,15 @@ impl OutgoingRecord {
         }
     }
 
-    /// Reconstruct a [`Sealed`] payload if this record has a valid message and 32-byte `write_token`.
+    /// Reconstruct and structurally validate a [`Sealed`] payload via
+    /// [`Sealed::from_persisted_parts`] (checking non-empty header/ciphertext, push limits,
+    /// 32-byte `write_token`, and decodability of any `carried_initial`, `B3-P2-5`).
     pub fn to_sealed(&self) -> Option<Sealed> {
         let message = self.message.clone()?;
         let write_token: [u8; 32] = self.write_token.as_slice().try_into().ok()?;
         let initial_message = (!self.carried_initial.is_empty())
             .then(|| Bytes::copy_from_slice(&self.carried_initial));
-        Some(Sealed {
-            message,
-            write_token: Zeroizing::new(write_token),
-            initial_message,
-        })
+        Sealed::from_persisted_parts(message, Zeroizing::new(write_token), initial_message).ok()
     }
 
     /// Build a wire [`PushV3Request`] for `recipient` if this record holds a valid sealed message

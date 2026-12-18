@@ -27,7 +27,7 @@ use crate::state::{
     SignInSuccessAction, Ui, UnavailableReason, merge_ordered_rows, order, order_rows,
 };
 use crate::transport::{Connect, Fetch};
-use crate::util::{describe, root_pk_from_invite, root_pk_to_url, short, size_u64, sleep};
+use crate::util::{describe, now, root_pk_from_invite, root_pk_to_url, short, size_u64, sleep};
 use crate::vault::{
     AppState, CarriedDeferredTimestamp, ContactState, DeferredEnvelope, DeferredInitial,
     DeferredRecord, GuardedAppState, HistoryEntry, HistoryRecoveryPage, LoadedUpload,
@@ -4396,6 +4396,54 @@ impl<V: VaultStore> Engine<V> {
         });
         if !still_waiting {
             self.release(peer, index);
+        }
+    }
+
+    /// Centralized post-commit settlement after an outbox row at `(peer, index)` leaves `outbox`
+    /// (`B3-P2-8`): wakes any `flush_through_index` waiter, releases `ui.held` unless a waiting
+    /// upload placeholder still occupies `index`, and clears a stale per-peer `waits_for_sign_in`
+    /// latch when no pushable outbox/event/greeting work remains for `peer`.
+    pub(super) fn on_outbox_index_settled(
+        &self,
+        inner: &Inner<impl VaultStore>,
+        peer: &AccountId,
+        index: u64,
+    ) {
+        let still_in_outbox = inner
+            .contacts
+            .iter()
+            .any(|c| c.peer == *peer && c.state.outbox.iter().any(|o| o.history_index == index));
+        if !still_in_outbox {
+            self.queue.notify_outbox_index_settled(peer, index);
+        }
+        self.release_if_unheld(inner, peer, index);
+        self.reconcile_peer_sign_in_wait(inner, peer);
+    }
+
+    /// Clear `queue.waits_for_sign_in(peer)` if `peer` no longer has any non-waiting outbox rows,
+    /// pending events/sealed_events, or unconfirmed greeting retry work that could be waiting on
+    /// server sign-in (`B3-P2-8`).
+    pub(super) fn reconcile_peer_sign_in_wait(
+        &self,
+        inner: &Inner<impl VaultStore>,
+        peer: &AccountId,
+    ) {
+        if !self.queue.waits_for_sign_in(peer) {
+            return;
+        }
+        let now_ms = now();
+        let still_has_work = inner
+            .contacts
+            .iter()
+            .find(|c| c.peer == *peer)
+            .is_some_and(|c| {
+                c.state.outbox.iter().any(|o| !o.awaits_upload)
+                    || c.state.sealed_events.is_some()
+                    || c.state.events.as_ref().is_some_and(|e| !e.is_empty())
+                    || sync::contact_has_eligible_greeting_work(c, now_ms)
+            });
+        if !still_has_work {
+            self.queue.clear_peer_sign_in_wait(peer);
         }
     }
 

@@ -1997,6 +1997,41 @@ pub(super) fn uncertain_greeting_reclaim_eligible(state: &ContactState, now_ms: 
         && now_ms.saturating_sub(state.greeting_sent_at) <= GREETING_AUTO_RECLAIM_WINDOW_MS
 }
 
+/// Shared post-RPC predicate governing whether `SendInitialV3`'s `StaleVersion` refusal may retire
+/// an unreceived session and clear matching `dispatched` markers (`B3-P2-3`).
+pub(super) fn greeting_stale_version_reclaim_allowed(
+    state: &ContactState,
+    promoted_from_unsent: bool,
+    was_confirmed_probe: bool,
+    now_ms: u64,
+) -> bool {
+    promoted_from_unsent
+        || (was_confirmed_probe && confirmed_greeting_probe_eligible(state, now_ms))
+        || (!was_confirmed_probe && uncertain_greeting_reclaim_eligible(state, now_ms))
+}
+
+/// Shared predicate for whether `contact` has durable greeting retry, retirement reclamation, or
+/// confirmed-greeting probe work eligible at `now_ms`, independent of temporary scheduling backoff
+/// (`DR2-P2-5`). Used by both `greeting_retry_candidates` and `Engine::reconcile_peer_sign_in_wait`.
+pub(super) fn contact_has_eligible_greeting_work(c: &Contact, now_ms: u64) -> bool {
+    !c.state.provisional
+        && !c.state.request
+        && !c.session.is_known_by_peer()
+        && !c.session.has_pending_active_grant()
+        && ((c.state.greeting_delivery != GREETING_DELIVERY_CONFIRMED
+            && ((!c.session.needs_new_session()
+                && (c.state.greeting_delivery == GREETING_DELIVERY_UNSENT
+                    || uncertain_greeting_reclaim_eligible(&c.state, now_ms))
+                && c.session.pending_initial_request().is_some())
+                || (c.session.needs_new_session()
+                    && c.state.security_alert == SECURITY_ALERT_NONE)))
+            || (c.state.greeting_delivery == GREETING_DELIVERY_CONFIRMED
+                && c.state.outbox.is_empty()
+                && !c.session.needs_new_session()
+                && confirmed_greeting_probe_eligible(&c.state, now_ms)
+                && c.session.pending_initial_request().is_some()))
+}
+
 /// Verified peer manifest summary returned by [`Engine::probe_confirmed_greeting_spk_rotated`].
 pub(super) struct SpkRotationProbe {
     pub(super) rotated: bool,
@@ -2048,24 +2083,7 @@ impl<V: VaultStore> Engine<V> {
         inner
             .contacts
             .iter()
-            .filter(|c| {
-                !c.state.provisional
-                    && !c.state.request
-                    && !c.session.is_known_by_peer()
-                    && !c.session.has_pending_active_grant()
-                    && ((c.state.greeting_delivery != GREETING_DELIVERY_CONFIRMED
-                        && ((!c.session.needs_new_session()
-                            && (c.state.greeting_delivery == GREETING_DELIVERY_UNSENT
-                                || uncertain_greeting_reclaim_eligible(&c.state, now_ms))
-                            && c.session.pending_initial_request().is_some())
-                            || (c.session.needs_new_session()
-                                && c.state.security_alert == SECURITY_ALERT_NONE)))
-                        || (c.state.greeting_delivery == GREETING_DELIVERY_CONFIRMED
-                            && c.state.outbox.is_empty()
-                            && !c.session.needs_new_session()
-                            && confirmed_greeting_probe_eligible(&c.state, now_ms)
-                            && c.session.pending_initial_request().is_some()))
-            })
+            .filter(|c| contact_has_eligible_greeting_work(c, now_ms))
             .map(|c| c.peer)
             .collect()
     }
@@ -2459,11 +2477,12 @@ impl<V: VaultStore> Engine<V> {
                             && matches_session =>
                     {
                         let allow_reclaim = inner.contact(&peer).is_some_and(|c| {
-                            promoted_from_unsent
-                                || (was_confirmed_probe
-                                    && confirmed_greeting_probe_eligible(&c.state, now()))
-                                || (!was_confirmed_probe
-                                    && uncertain_greeting_reclaim_eligible(&c.state, now()))
+                            greeting_stale_version_reclaim_allowed(
+                                &c.state,
+                                promoted_from_unsent,
+                                was_confirmed_probe,
+                                now(),
+                            )
                         });
                         if allow_reclaim {
                             match inner
@@ -3292,7 +3311,7 @@ impl<V: VaultStore> Engine<V> {
                         peers_with_committed_carried.extend(peers_with_staged_carried);
                         for (p, idx, rec) in &all_outbox_updates {
                             if rec.is_none() {
-                                self.queue.notify_outbox_index_settled(p, *idx);
+                                self.on_outbox_index_settled(inner, p, *idx);
                             }
                         }
 
@@ -4159,7 +4178,7 @@ impl<V: VaultStore> Engine<V> {
         }
         for (p, idx, rec) in &all_outbox_updates {
             if rec.is_none() {
-                self.queue.notify_outbox_index_settled(p, *idx);
+                self.on_outbox_index_settled(inner, p, *idx);
             }
         }
 

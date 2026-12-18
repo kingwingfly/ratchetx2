@@ -931,10 +931,20 @@ impl Contact {
 
 /// Forget, of `events`, what `told` told the peer already.
 pub(super) fn forget_told(events: &mut Events, told: &Events) {
-    events.read.retain(|clock| !told.read.contains(clock));
-    events
-        .downloaded
-        .retain(|clock| !told.downloaded.contains(clock));
+    if told.read.len() > 8 {
+        let sent: HashSet<u64> = told.read.iter().copied().collect();
+        events.read.retain(|clock| !sent.contains(clock));
+    } else if !told.read.is_empty() {
+        events.read.retain(|clock| !told.read.contains(clock));
+    }
+    if told.downloaded.len() > 8 {
+        let sent: HashSet<u64> = told.downloaded.iter().copied().collect();
+        events.downloaded.retain(|clock| !sent.contains(clock));
+    } else if !told.downloaded.is_empty() {
+        events
+            .downloaded
+            .retain(|clock| !told.downloaded.contains(clock));
+    }
     if told.accepted {
         events.accepted = false;
     }

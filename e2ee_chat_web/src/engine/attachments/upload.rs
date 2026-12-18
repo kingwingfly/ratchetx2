@@ -17,7 +17,7 @@ use crate::content::{AttachmentPointer, Content, Kind};
 use crate::engine::runtime::ActiveAttemptGuard;
 use crate::engine::{
     Engine, Inner, NOT_SIGNED_IN_HERE, RETRY_MAX, RETRY_MIN, STALLED, VaultStore, WAITS_SIGN_IN,
-    attachment_key_hash, origin, same_server,
+    attachment_key_hash, origin, records, same_server,
 };
 use crate::state::{Delivery, Step, UploadState, UploadView};
 use crate::transport::{Fetch, MAX_RETRY_AFTER_MS};
@@ -336,6 +336,26 @@ impl<V: VaultStore> Engine<V> {
             if contact.state.provisional {
                 return Err("chat is still starting; please wait.".into());
             }
+            let (voice_note, duration_ms, waveform) = match voice.as_ref() {
+                Some(meta) => (true, meta.duration_ms, meta.waveform.clone()),
+                None => (false, 0, Vec::new()),
+            };
+            let preview_kind = Kind::Attachment(AttachmentPointer {
+                id: Vec::new(),
+                key: Vec::new(),
+                size: file.size(),
+                name: file.name(),
+                mime: file.mime(),
+                expires: 0,
+                voice_note,
+                duration_ms,
+                waveform,
+            });
+            super::super::outbox::validate_inline_kind_size(
+                &contact.session,
+                &preview_kind,
+                super::super::outbox::ATTACHMENT_PLACEHOLDER_PROMOTE_OVERHEAD,
+            )?;
             (inner.server.clone(), contact.state.conversation_gen)
         };
 
@@ -523,138 +543,156 @@ impl<V: VaultStore> Engine<V> {
                                     duration_ms,
                                     waveform: waveform.clone(),
                                 };
-                                let kind = Kind::Attachment(pointer);
-                                let content_digest = content_kind_digest_of(&kind);
-                                let content_bytes = kind.to_bytes();
-                                let at = now();
-                                let entry = HistoryEntry {
-                                    outgoing: true,
-                                    at,
-                                    content: Some(Content {
-                                        clock: 0,
-                                        kind: Some(kind),
-                                        events: None,
-                                        call_signal: None,
-                                    }),
-                                    delivery: Delivery::Pending.into(),
-                                    place: 0,
-                                    ..HistoryEntry::default()
-                                };
-                                let contact = inner.contact(&peer).expect("checked valid_contact");
-                                let saved_history_len = contact.state.history_len;
-                                let saved_acked_ranges = contact.state.acked_ranges.clone();
-                                let saved_last_activity = contact.state.last_activity;
-                                let saved_last_message = contact.state.last_message.clone();
-                                let saved_outbox = contact.state.outbox.clone();
-                                let next_idx = contact.next_history_index();
-                                match next_idx {
-                                    Err(e) => Err(CommitNewUploadErr::Storage(e.to_string())),
-                                    Ok(index) => {
-                                        contact.mark_non_unread_index_acked(index);
-                                        contact.state.last_activity = at;
-                                        contact.record_last_message(&entry);
-                                        contact.state.outbox.push(Outgoing {
-                                            history_index: index,
-                                            sealed: false,
+                                let mut kind =
+                                    crate::vault::ZeroizingKind::new(Kind::Attachment(pointer));
+                                if let Some(err) = inner.contact(&peer).and_then(|c| {
+                                    kind.as_ref().and_then(|k| {
+                                        super::super::outbox::validate_inline_kind_size(
+                                            &c.session, k, 0,
+                                        )
+                                        .err()
+                                    })
+                                }) {
+                                    drop(kind);
+                                    Err(CommitNewUploadErr::Storage(err))
+                                } else {
+                                    let kind = kind.take().expect("kind present");
+                                    let content_digest = content_kind_digest_of(&kind);
+                                    let content_bytes = kind.to_bytes();
+                                    let at = now();
+                                    let entry = HistoryEntry {
+                                        outgoing: true,
+                                        at,
+                                        content: Some(Content {
                                             clock: 0,
-                                            awaits_upload: false,
-                                            content_digest,
-                                            dispatched: false,
-                                            attachment_id: upload.id().to_vec(),
-                                            non_attachment: false,
-                                            attachment_expires: Some(
-                                                upload.expires().unwrap_or_default(),
-                                            ),
-                                            upload_attempt_id: attempt_id.to_vec(),
-                                            previously_announced: false,
-                                            resend_after_delete: false,
-                                            prior_place: 0,
-                                            blob_may_be_announced: false,
-                                        });
-                                        let pending = PendingUpload {
-                                            attempt_id: attempt_id.to_vec(),
-                                            relay_id: upload.id().to_vec(),
-                                            token: upload.token().to_vec(),
-                                            key: upload.key().to_vec(),
-                                            name: file.name(),
-                                            mime: file.mime(),
-                                            size,
-                                            uploaded: 0,
-                                            encrypted: 0,
-                                            prefix_hash: Sha256::digest([]).to_vec(),
-                                            history_index: index,
-                                            expires: upload.expires().unwrap_or_default(),
-                                            phase: UPLOAD_PHASE_UPLOADING,
-                                            sealed_chunk_hash: Vec::new(),
-                                            conversation_gen: conv_gen,
-                                            voice_note,
-                                            duration_ms,
-                                            waveform,
-                                        };
-                                        let entries = [(peer, index, entry.clone())];
-                                        let outgoing_recs = [(
-                                            peer,
-                                            index,
-                                            Some(OutgoingRecord::unsealed(content_bytes)),
-                                        )];
-                                        match inner
-                                            .commit_upload_tx(
-                                                UploadMutation::Upsert {
-                                                    peer,
-                                                    upload: &pending,
-                                                },
-                                                &entries,
-                                                &outgoing_recs,
-                                            )
-                                            .await
-                                        {
-                                            Ok(()) => {
-                                                if self.is_live(vgen) {
-                                                    self.uploads.insert_upload_file(
-                                                        attempt_id,
+                                            kind: Some(kind),
+                                            events: None,
+                                            call_signal: None,
+                                        }),
+                                        delivery: Delivery::Pending.into(),
+                                        place: 0,
+                                        ..HistoryEntry::default()
+                                    };
+                                    let contact =
+                                        inner.contact(&peer).expect("checked valid_contact");
+                                    let saved_history_len = contact.state.history_len;
+                                    let saved_acked_ranges = contact.state.acked_ranges.clone();
+                                    let saved_last_activity = contact.state.last_activity;
+                                    let saved_last_message = contact.state.last_message.clone();
+                                    let saved_outbox = contact.state.outbox.clone();
+                                    let next_idx = contact.next_history_index();
+                                    match next_idx {
+                                        Err(e) => Err(CommitNewUploadErr::Storage(e.to_string())),
+                                        Ok(index) => {
+                                            contact.mark_non_unread_index_acked(index);
+                                            contact.state.last_activity = at;
+                                            contact.record_last_message(&entry);
+                                            contact.state.outbox.push(Outgoing {
+                                                history_index: index,
+                                                sealed: false,
+                                                clock: 0,
+                                                awaits_upload: false,
+                                                content_digest,
+                                                dispatched: false,
+                                                attachment_id: upload.id().to_vec(),
+                                                non_attachment: false,
+                                                attachment_expires: Some(
+                                                    upload.expires().unwrap_or_default(),
+                                                ),
+                                                upload_attempt_id: attempt_id.to_vec(),
+                                                previously_announced: false,
+                                                resend_after_delete: false,
+                                                prior_place: 0,
+                                                blob_may_be_announced: false,
+                                            });
+                                            let pending = PendingUpload {
+                                                attempt_id: attempt_id.to_vec(),
+                                                relay_id: upload.id().to_vec(),
+                                                token: upload.token().to_vec(),
+                                                key: upload.key().to_vec(),
+                                                name: file.name(),
+                                                mime: file.mime(),
+                                                size,
+                                                uploaded: 0,
+                                                encrypted: 0,
+                                                prefix_hash: Sha256::digest([]).to_vec(),
+                                                history_index: index,
+                                                expires: upload.expires().unwrap_or_default(),
+                                                phase: UPLOAD_PHASE_UPLOADING,
+                                                sealed_chunk_hash: Vec::new(),
+                                                conversation_gen: conv_gen,
+                                                voice_note,
+                                                duration_ms,
+                                                waveform,
+                                            };
+                                            let entries = [(peer, index, entry.clone())];
+                                            let outgoing_recs = [(
+                                                peer,
+                                                index,
+                                                Some(OutgoingRecord::unsealed(content_bytes)),
+                                            )];
+                                            match inner
+                                                .commit_upload_tx(
+                                                    UploadMutation::Upsert {
                                                         peer,
-                                                        file.clone(),
-                                                    );
-                                                    self.uploads.insert_preview_file(
-                                                        (
+                                                        upload: &pending,
+                                                    },
+                                                    &entries,
+                                                    &outgoing_recs,
+                                                )
+                                                .await
+                                            {
+                                                Ok(()) => {
+                                                    if self.is_live(vgen) {
+                                                        self.uploads.insert_upload_file(
+                                                            attempt_id,
                                                             peer,
-                                                            conv_gen,
-                                                            *upload.id(),
-                                                            attachment_key_hash(upload.key()),
-                                                        ),
-                                                        file.clone(),
-                                                    );
-                                                    let server_now = inner.client.clock().now();
-                                                    let view = inner.contact(&peer).map(|c| {
-                                                        c.message_at(index, entry, server_now)
-                                                    });
-                                                    if let Some(view) = view {
-                                                        self.show_new(inner, &peer, vec![view]);
+                                                            file.clone(),
+                                                        );
+                                                        self.uploads.insert_preview_file(
+                                                            (
+                                                                peer,
+                                                                conv_gen,
+                                                                *upload.id(),
+                                                                attachment_key_hash(upload.key()),
+                                                            ),
+                                                            file.clone(),
+                                                        );
+                                                        let server_now = inner.client.clock().now();
+                                                        let view = inner.contact(&peer).map(|c| {
+                                                            c.message_at(index, entry, server_now)
+                                                        });
+                                                        if let Some(view) = view {
+                                                            self.show_new(inner, &peer, vec![view]);
+                                                        }
+                                                        self.refresh_contacts(inner);
+                                                        self.ui.files_revision.update(|v| {
+                                                            *v = v.wrapping_add(1);
+                                                        });
+                                                        self.show_upload_view(
+                                                            peer,
+                                                            &pending,
+                                                            UploadState::Running,
+                                                        );
+                                                        Ok(pending)
+                                                    } else {
+                                                        Err(CommitNewUploadErr::Locked)
                                                     }
-                                                    self.refresh_contacts(inner);
-                                                    self.ui.files_revision.update(|v| {
-                                                        *v = v.wrapping_add(1);
-                                                    });
-                                                    self.show_upload_view(
-                                                        peer,
-                                                        &pending,
-                                                        UploadState::Running,
-                                                    );
-                                                    Ok(pending)
-                                                } else {
-                                                    Err(CommitNewUploadErr::Locked)
                                                 }
-                                            }
-                                            Err(e) => {
-                                                if let Some(contact) = inner.contact(&peer) {
-                                                    contact.state.history_len = saved_history_len;
-                                                    contact.state.acked_ranges = saved_acked_ranges;
-                                                    contact.state.last_activity =
-                                                        saved_last_activity;
-                                                    contact.state.last_message = saved_last_message;
-                                                    contact.state.outbox = saved_outbox;
+                                                Err(e) => {
+                                                    if let Some(contact) = inner.contact(&peer) {
+                                                        contact.state.history_len =
+                                                            saved_history_len;
+                                                        contact.state.acked_ranges =
+                                                            saved_acked_ranges;
+                                                        contact.state.last_activity =
+                                                            saved_last_activity;
+                                                        contact.state.last_message =
+                                                            saved_last_message;
+                                                        contact.state.outbox = saved_outbox;
+                                                    }
+                                                    Err(CommitNewUploadErr::Storage(describe(&e)))
                                                 }
-                                                Err(CommitNewUploadErr::Storage(describe(&e)))
                                             }
                                         }
                                     }
@@ -765,6 +803,14 @@ impl<V: VaultStore> Engine<V> {
             waveform: waveform.clone(),
         };
         let kind = Kind::Attachment(placeholder_ptr);
+        {
+            let contact = inner.contact(&peer).expect("checked valid_contact");
+            super::super::outbox::validate_inline_kind_size(
+                &contact.session,
+                &kind,
+                super::super::outbox::ATTACHMENT_PLACEHOLDER_PROMOTE_OVERHEAD,
+            )?;
+        }
         let content_digest = content_kind_digest_of(&kind);
         let content_bytes = kind.to_bytes();
         let at = now();
@@ -1204,6 +1250,136 @@ impl<V: VaultStore> Engine<V> {
         .await
     }
 
+    /// Atomically settle an owned `UPLOAD_PHASE_WAITING` placeholder whose metadata permanently
+    /// exceeds the active session's inline envelope limit (`DR2-P2-2`), unblocking trailing FIFO
+    /// messages cleanly.
+    async fn settle_oversized_waiting_placeholder(
+        &self,
+        vgen: u64,
+        inner: &mut Inner<V>,
+        peer: AccountId,
+        attempt_id: &[u8; 16],
+        pending: &PendingUpload,
+    ) {
+        let idx = pending.history_index;
+        let conv_gen = pending.conversation_gen;
+        let Some(row) = inner
+            .contacts
+            .iter()
+            .find(|c| c.peer == peer && c.state.conversation_gen == conv_gen)
+            .and_then(|c| {
+                c.state.outbox.iter().find(|o| {
+                    o.history_index == idx
+                        && o.awaits_upload
+                        && !o.dispatched
+                        && (o.upload_attempt_id.is_empty()
+                            || o.upload_attempt_id.as_slice() == attempt_id.as_slice())
+                })
+            })
+            .cloned()
+        else {
+            return;
+        };
+        let mut entry_opt = match inner.vault.entry(&peer, idx).await {
+            _ if !self.is_live(vgen) => return,
+            Ok(e) => e.map(crate::vault::ZeroizingHistoryEntry::new),
+            Err(crate::vault::Error::Corrupt(_)) => None,
+            Err(_) => return,
+        };
+        let entry_matches = match entry_opt.as_ref().and_then(|g| g.as_ref()) {
+            Some(entry) => inner
+                .entry_matches_outbox_item(
+                    &peer,
+                    idx,
+                    entry,
+                    &row.attachment_id,
+                    true,
+                    false,
+                    &row.content_digest,
+                    false,
+                )
+                .await
+                .unwrap_or(false),
+            None => false,
+        };
+        if !self.is_live(vgen) {
+            return;
+        }
+        let mut persisted = scopeguard::guard(Vec::<(u64, HistoryEntry)>::new(), |mut entries| {
+            for (_, e) in &mut entries {
+                e.zeroize_secrets();
+            }
+        });
+        if entry_matches && let Some(mut entry) = entry_opt.as_mut().and_then(|g| g.take()) {
+            if !matches!(
+                entry.delivery(),
+                Delivery::Sent | Delivery::Read | Delivery::Downloaded
+            ) {
+                entry.set_delivery(Delivery::Failed);
+            }
+            entry.gone = true;
+            persisted.push((idx, entry));
+        }
+        let committed = inner
+            .with_contact_tx(&peer, async |inner| {
+                let contact = inner
+                    .contact(&peer)
+                    .ok_or_else(|| "no such chat".to_string())?;
+                if contact.state.conversation_gen != conv_gen {
+                    return Err("chat replaced".to_string());
+                }
+                if let Some(pos) = contact.state.outbox.iter().position(|o| {
+                    o.history_index == idx
+                        && o.awaits_upload
+                        && !o.dispatched
+                        && (o.upload_attempt_id.is_empty()
+                            || o.upload_attempt_id.as_slice() == attempt_id.as_slice())
+                }) {
+                    contact.state.outbox.remove(pos);
+                }
+                let has_remaining_at_idx =
+                    contact.state.outbox.iter().any(|o| o.history_index == idx);
+                let outbox_deletes: Vec<(AccountId, u64, Option<OutgoingRecord>)> =
+                    if has_remaining_at_idx {
+                        Vec::new()
+                    } else {
+                        vec![(peer, idx, None)]
+                    };
+                let recs = scopeguard::guard(records(&peer, &persisted), |mut v| {
+                    for (_, _, e) in &mut v {
+                        e.zeroize_secrets();
+                    }
+                });
+                inner
+                    .commit_upload_tx(
+                        UploadMutation::Delete {
+                            peer,
+                            attempt_id: *attempt_id,
+                        },
+                        &recs,
+                        &outbox_deletes,
+                    )
+                    .await
+                    .map_err(|e| describe(&e))
+            })
+            .await
+            .is_ok();
+        if !committed || !self.is_live(vgen) {
+            return;
+        }
+        self.cleanup_aborted_upload_ram(inner, &peer, Some(*attempt_id), None);
+        self.on_outbox_index_settled(inner, &peer, idx);
+        if !persisted.is_empty() {
+            self.ui.gone.update(|gone| {
+                gone.insert((peer, idx));
+            });
+            self.ui.files_revision.update(|v| {
+                *v = v.wrapping_add(1);
+            });
+            self.show_changes(inner, &peer, &persisted);
+        }
+    }
+
     /// Promote a `UPLOAD_PHASE_WAITING` upload in-place under its immutable `attempt_id` to
     /// `UPLOAD_PHASE_UPLOADING`, then flush & upload all chunks.
     pub(in crate::engine) async fn promote_and_run_waiting(
@@ -1272,6 +1448,43 @@ impl<V: VaultStore> Engine<V> {
             });
             if !valid_contact {
                 return Err("no such chat".into());
+            }
+            let preview_kind = Kind::Attachment(AttachmentPointer {
+                id: Vec::new(),
+                key: Vec::new(),
+                size: pending.size,
+                name: pending.name.clone(),
+                mime: pending.mime.clone(),
+                expires: 0,
+                voice_note: pending.voice_note,
+                duration_ms: pending.duration_ms,
+                waveform: pending.waveform.clone(),
+            });
+            if let Some(err) = inner
+                .contacts
+                .iter()
+                .find(|c| c.peer == peer && c.state.conversation_gen == pending.conversation_gen)
+                .and_then(|c| {
+                    super::super::outbox::validate_inline_kind_size(
+                        &c.session,
+                        &preview_kind,
+                        super::super::outbox::ATTACHMENT_PLACEHOLDER_PROMOTE_OVERHEAD,
+                    )
+                    .err()
+                })
+            {
+                self.settle_oversized_waiting_placeholder(vgen, inner, peer, &attempt_id, &pending)
+                    .await;
+                drop(guard);
+                if self.is_live(vgen) {
+                    #[cfg(target_arch = "wasm32")]
+                    self.schedule_peer_flush(vgen, peer);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        let _ = self.flush_background(&peer).await;
+                    }
+                }
+                return Err(err);
             }
             let Some(file) = self.uploads.get_upload_file(&attempt_id) else {
                 self.show_upload_view(peer, &pending, UploadState::Paused(RESUME_PICK_FILE.into()));
@@ -1653,7 +1866,55 @@ impl<V: VaultStore> Engine<V> {
                                         duration_ms: current_pending.duration_ms,
                                         waveform: current_pending.waveform.clone(),
                                     };
-                                    let kind = Kind::Attachment(pointer);
+                                    let mut kind =
+                                        crate::vault::ZeroizingKind::new(Kind::Attachment(pointer));
+                                    if let Some(err) = inner
+                                        .contacts
+                                        .iter()
+                                        .find(|c| {
+                                            c.peer == peer && c.state.conversation_gen == conv_gen
+                                        })
+                                        .and_then(|c| {
+                                            kind.as_ref().and_then(|k| {
+                                                super::super::outbox::validate_inline_kind_size(
+                                                    &c.session, k, 0,
+                                                )
+                                                .err()
+                                            })
+                                        })
+                                    {
+                                        // Zeroize temporary attachment key BEFORE any `.await`
+                                        // compensation (`DR2-P3-1`), atomically settle the owned
+                                        // waiting placeholder so the FIFO advances (`DR2-P2-2`),
+                                        // then cancel the fresh relay allocation.
+                                        drop(kind);
+                                        self.settle_oversized_waiting_placeholder(
+                                            vgen,
+                                            inner,
+                                            peer,
+                                            &attempt_id,
+                                            &current_pending,
+                                        )
+                                        .await;
+                                        return {
+                                            drop(guard);
+                                            self.cancel_allocated_upload_or_stage_peerless(
+                                                vgen, &server, upload,
+                                            )
+                                            .await;
+                                            drop(alloc_slot);
+                                            if self.is_live(vgen) {
+                                                #[cfg(target_arch = "wasm32")]
+                                                self.schedule_peer_flush(vgen, peer);
+                                                #[cfg(not(target_arch = "wasm32"))]
+                                                {
+                                                    let _ = self.flush_background(&peer).await;
+                                                }
+                                            }
+                                            Err(err)
+                                        };
+                                    }
+                                    let kind = kind.take().expect("kind present");
                                     let content_digest = content_kind_digest_of(&kind);
                                     let content_bytes = kind.to_bytes();
 
