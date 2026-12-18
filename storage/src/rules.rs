@@ -403,6 +403,28 @@ pub fn refill(
     live_batches: usize,
     live: &BTreeSet<[u8; 64]>,
 ) -> std::result::Result<ValidatedBatch, RefillV3Status> {
+    refill_with_live_count(
+        record,
+        base,
+        generation,
+        spk_ek,
+        live_batches,
+        live.len(),
+        live,
+    )
+}
+
+/// Variant of [`refill`] for backends that count live OPK leaves separately from indexed
+/// candidate-fingerprint collision lookups so refill avoids loading every live leaf fingerprint.
+pub fn refill_with_live_count(
+    record: RefillPrekeysV3Record,
+    base: &crate::owner::OwnerBase,
+    generation: u64,
+    spk_ek: &[u8],
+    live_batches: usize,
+    live_leaf_count: usize,
+    live_collisions: &BTreeSet<[u8; 64]>,
+) -> std::result::Result<ValidatedBatch, RefillV3Status> {
     if record.cert_seq != base.cert_seq {
         return Err(RefillV3Status::StaleCertSeq);
     }
@@ -419,12 +441,12 @@ pub fn refill(
         return Err(RefillV3Status::InvalidBatch);
     }
     if live_batches >= MAX_LIVE_BATCHES
-        || live.len().saturating_add(record.batch.leaves.len())
+        || live_leaf_count.saturating_add(record.batch.leaves.len())
             > record.max_live_opks.min(MAX_LIVE_LEAVES)
     {
         return Err(RefillV3Status::LimitExceeded);
     }
-    batch_plan(record.batch, spk_ek, live)
+    batch_plan(record.batch, spk_ek, live_collisions)
 }
 
 /// The rolling claim window for a currently live peer.

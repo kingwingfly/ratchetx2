@@ -1,4 +1,4 @@
-//! Rows returned by canonical `SCHEMA_V7` identity SQLite queries.
+//! Rows returned by canonical `SCHEMA_V8` identity SQLite queries.
 
 use pq_identity::{
     AccountId, DelegationCert, MERKLE_HASH_LENGTH, OpPublicKey, OpSignature, RootPublicKey,
@@ -10,9 +10,8 @@ use storage::{
     StoredInitialMessageV3, StoredMessageV3, StoredSpkV3,
 };
 use worker::{Error, Result};
-use zeroize::Zeroize;
 
-use crate::objects::sql::Blob;
+use crate::objects::sql::{Blob, SecretBlob};
 
 pub(super) fn fixed_blob<const N: usize>(blob: Blob, name: &str) -> Result<[u8; N]> {
     blob.into_vec()
@@ -62,31 +61,19 @@ pub(super) struct IdentityCertRow {
     pub(super) cert_body_digest: Blob,
     pub(super) cert_blob: Blob,
     pub(super) revoked_before_seq: u64,
-    pub(super) notify_key: Blob,
+    pub(super) notify_key: SecretBlob,
     pub(super) notify_key_gen: u64,
     pub(super) max_batch_id: u64,
-}
-
-impl Drop for IdentityCertRow {
-    fn drop(&mut self) {
-        self.notify_key.0.zeroize();
-    }
 }
 
 impl TryFrom<IdentityCertRow> for IdentityCertRecord {
     type Error = Error;
 
-    fn try_from(mut row: IdentityCertRow) -> Result<Self> {
-        let root_pk = RootPublicKey::from_bytes(fixed_blob(
-            std::mem::replace(&mut row.root_pk, Blob(Vec::new())),
-            "root_pk",
-        )?);
+    fn try_from(row: IdentityCertRow) -> Result<Self> {
+        let root_pk = RootPublicKey::from_bytes(fixed_blob(row.root_pk, "root_pk")?);
         let op_pk = OpPublicKey::from_slice(&row.op_pk)
             .map_err(|_| Error::RustError("corrupt stored op_pk length".into()))?;
-        let cert_body_digest = fixed_blob(
-            std::mem::replace(&mut row.cert_body_digest, Blob(Vec::new())),
-            "cert_body_digest",
-        )?;
+        let cert_body_digest = fixed_blob(row.cert_body_digest, "cert_body_digest")?;
         let cert = decode_cert_blob(&row.cert_blob)?;
         let mut notify_key = [0u8; storage::NOTIFY_KEY_LENGTH];
         if row.notify_key.len() != storage::NOTIFY_KEY_LENGTH {
@@ -111,14 +98,8 @@ impl TryFrom<IdentityCertRow> for IdentityCertRecord {
 
 #[derive(Deserialize)]
 pub(super) struct NotifyAuthRow {
-    pub(super) notify_key: Blob,
+    pub(super) notify_key: SecretBlob,
     pub(super) notify_key_gen: u64,
-}
-
-impl Drop for NotifyAuthRow {
-    fn drop(&mut self) {
-        self.notify_key.0.zeroize();
-    }
 }
 
 impl TryFrom<NotifyAuthRow> for NotifyAuthRecord {
@@ -138,10 +119,30 @@ impl TryFrom<NotifyAuthRow> for NotifyAuthRecord {
 }
 
 #[derive(Deserialize)]
+pub(super) struct NotifyKeyGenRow {
+    pub(super) notify_key_gen: u64,
+}
+
+#[derive(Deserialize)]
 pub(super) struct CertHeaderRow {
     pub(super) cert_seq: u64,
     pub(super) revoked_before_seq: u64,
     pub(super) cert_blob: Blob,
+    #[allow(dead_code)]
+    pub(super) max_batch_id: u64,
+}
+
+#[derive(Deserialize)]
+pub(super) struct CertManifestHeaderRow {
+    pub(super) cert_seq: u64,
+    pub(super) revoked_before_seq: u64,
+    pub(super) cert_blob: Option<Blob>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct CertMetaRow {
+    pub(super) cert_seq: u64,
+    pub(super) revoked_before_seq: u64,
     pub(super) max_batch_id: u64,
 }
 
@@ -277,7 +278,8 @@ pub(super) fn decode_receipt(blob: &[u8]) -> Result<storage::owner::MutationRece
     storage::owner::MutationReceipt::decode(blob).map_err(|e| Error::RustError(e.to_string()))
 }
 #[derive(Deserialize)]
-pub(super) struct LeafIndexRow {
+pub(super) struct BatchLeafIndexRow {
+    pub(super) batch_id: u64,
     pub(super) leaf_index: u32,
 }
 #[derive(Deserialize)]
@@ -360,18 +362,31 @@ pub(super) struct AckedInitialRow {
 }
 
 #[derive(Deserialize)]
-pub(super) struct ExpiresAtRow {
+pub(super) struct EvictedAckRow {
+    pub(super) sender_account_id: Blob,
+    pub(super) handshake_id: Blob,
     pub(super) expires_at: u64,
 }
 
 #[derive(Deserialize)]
-pub(super) struct EvictedUntilRow {
-    pub(super) acked_initial_evicted_until: u64,
+pub(super) struct EvictedBucketRow {
+    pub(super) bucket_id: u64,
+    pub(super) expires_at: u64,
+    pub(super) insertions: u64,
+    pub(super) saturated: u64,
+    pub(super) bits: Blob,
+}
+
+#[derive(Deserialize)]
+pub(super) struct RevokedFloorRow {
+    pub(super) floor: u64,
+    pub(super) captured_target: Option<u64>,
 }
 
 #[derive(Deserialize)]
 pub(super) struct RecipientStatsRow {
     pub(super) last_sequence: u64,
+    pub(super) message_count: u64,
     pub(super) total_bytes: u64,
     pub(super) authorized_peer_count: u64,
 }

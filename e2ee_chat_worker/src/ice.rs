@@ -8,24 +8,32 @@
 //! - Every TURN/STUN variable and secret is optional so local development, E2E tests, and
 //!   STUN-only deployments work without extra secrets.
 //! - Resolution order:
-//!   1. Cloudflare Realtime TURN (`TURN_KEY_ID` + `TURN_API_TOKEN`)
+//!   1. Cloudflare Realtime TURN (`TURN_KEY_ID` + `TURN_API_TOKEN`), bounded by an application-level
+//!      timeout; if Cloudflare fails (or returns no usable TURN relay entries) and self-hosted
+//!      coturn (`TURN_SECRET` + `TURN_URLS`) is also configured, falls back to coturn, otherwise
+//!      fails closed with HTTP `502` on upstream error.
 //!   2. Self-hosted coturn time-limited HMAC-SHA1 credentials (`TURN_SECRET` + `TURN_URLS`)
 //!   3. Optional `STUN_URLS` (`stun:` / `stuns:`) included alongside TURN or standalone
 //!   4. Empty `iceServers` with `relayAvailable: false` when unconfigured.
 
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::{
+    fmt,
+    net::{Ipv4Addr, Ipv6Addr},
+    pin::pin,
+    time::Duration,
+};
 
 use base64::{Engine as _, prelude::BASE64_STANDARD};
-use futures_util::{Stream, StreamExt};
+use futures_util::future::{Either, select};
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::JsValue;
 use worker::{
-    Date, Env, Fetch, Headers, Method, Request, RequestInit, Response, ResponseBody, Result,
+    Date, Delay, Env, Fetch, Headers, Method, Request, RequestInit, Response, ResponseBody, Result,
     console_error,
 };
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use crate::auth;
+use crate::{BodyReadError, auth};
 
 /// Rate-limiter binding gating `POST /ice` (`20 / 60s`).
 pub(crate) const ICE_RATE_LIMITER: &str = "ICE_RATE_LIMITER";
@@ -33,6 +41,10 @@ pub(crate) const ICE_RATE_LIMITER: &str = "ICE_RATE_LIMITER";
 pub(crate) const MAX_ICE_BODY_BYTES: usize = 1024;
 /// Maximum accepted upstream Cloudflare Realtime TURN JSON response size (64 KiB).
 const MAX_UPSTREAM_RESPONSE_BYTES: usize = 64 << 10;
+/// Maximum final serialized `/ice` JSON response size (64 KiB).
+const MAX_ICE_RESPONSE_BYTES: usize = 64 << 10;
+/// Application-level deadline covering upstream Cloudflare TURN fetch + body consumption (10 s).
+const CLOUDFLARE_TURN_TIMEOUT_MS: u64 = 10_000;
 /// Fixed slab size used when coalescing multi-chunk upstream TURN responses into `Zeroizing` memory.
 const UPSTREAM_SLAB_BYTES: usize = 4 << 10;
 /// Maximum accepted length of a single STUN/TURN URI.
@@ -54,7 +66,9 @@ const CLOUDFLARE_TURN_API_PREFIX: &str = "https://rtc.live.cloudflare.com/v1/tur
 const CLOUDFLARE_TURN_API_SUFFIX: &str = "/credentials/generate-ice-servers";
 
 /// Normalized WebRTC `RTCIceServer` entry serialized by `POST /ice`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Redacts `username` and `credential` in [`fmt::Debug`] and zeroizes both on drop.
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct IceServer {
     pub urls: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -63,13 +77,44 @@ pub(crate) struct IceServer {
     pub credential: Option<String>,
 }
 
-/// JSON response payload of `POST /ice`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+impl Drop for IceServer {
+    fn drop(&mut self) {
+        if let Some(ref mut user) = self.username {
+            user.zeroize();
+        }
+        if let Some(ref mut cred) = self.credential {
+            cred.zeroize();
+        }
+    }
+}
+
+impl fmt::Debug for IceServer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IceServer")
+            .field("urls", &self.urls)
+            .field("has_username", &self.username.is_some())
+            .field("has_credential", &self.credential.is_some())
+            .finish()
+    }
+}
+
+/// JSON response payload of `POST /ice` (redacts credentials in [`fmt::Debug`]).
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct IceResponse {
     pub ice_servers: Vec<IceServer>,
     pub relay_available: bool,
     pub ttl: u64,
+}
+
+impl fmt::Debug for IceResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IceResponse")
+            .field("ice_servers", &self.ice_servers)
+            .field("relay_available", &self.relay_available)
+            .field("ttl", &self.ttl)
+            .finish()
+    }
 }
 
 #[derive(Serialize)]
@@ -99,11 +144,47 @@ struct RawIceServer {
     credential: Option<String>,
 }
 
+impl Drop for RawIceServer {
+    fn drop(&mut self) {
+        if let Some(ref mut user) = self.username {
+            user.zeroize();
+        }
+        if let Some(ref mut cred) = self.credential {
+            cred.zeroize();
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum RawUrlsField {
     One(String),
     Many(Vec<String>),
+}
+
+fn mint_configured_coturn(
+    turn_secret: Zeroizing<String>,
+    turn_urls_raw: &str,
+    ttl: u64,
+) -> std::result::Result<Option<IceServer>, &'static str> {
+    let turn_urls = parse_ice_urls(turn_urls_raw, &["turn", "turns"]);
+    if turn_urls.is_empty() {
+        return Ok(None);
+    }
+    let mut nonce = Zeroizing::new([0u8; 16]);
+    if getrandom::fill(&mut *nonce).is_err() {
+        return Err("random number generator unavailable");
+    }
+    let now_secs = Date::now().as_millis() / 1000;
+    let (username, credential) =
+        mint_coturn_credentials(turn_secret.as_bytes(), now_secs, ttl, &nonce);
+    drop(turn_secret);
+    drop(nonce);
+    Ok(Some(IceServer {
+        urls: turn_urls,
+        username: Some(username),
+        credential: Some(credential),
+    }))
 }
 
 /// Answer `POST /ice`: same-origin, cookie-authenticated, rate-limited, zero-knowledge ICE
@@ -115,7 +196,7 @@ pub async fn handle(mut request: Request, env: &Env) -> Result<Response> {
         return with_no_cache(Response::error("method not allowed", 405)?.with_headers(headers));
     }
 
-    if !auth::same_origin(&request)? {
+    if !auth::same_origin(&request, env)? {
         return with_no_cache(Response::error("not from this server's page", 403)?);
     }
 
@@ -131,11 +212,19 @@ pub async fn handle(mut request: Request, env: &Env) -> Result<Response> {
     }
 
     // Drain/enforce body cap; contents are intentionally ignored (zero-knowledge).
-    let Some(_body) = crate::read_body(&mut request, MAX_ICE_BODY_BYTES).await? else {
-        return with_no_cache(Response::error("request body too large", 413)?);
-    };
+    match crate::read_body(&mut request, MAX_ICE_BODY_BYTES).await {
+        Ok(_body) => {}
+        Err(BodyReadError::TooLarge) => {
+            return with_no_cache(Response::error("request body too large", 413)?);
+        }
+        Err(BodyReadError::InvalidContentLength | BodyReadError::Incomplete) => {
+            return with_no_cache(Response::error("malformed request body", 400)?);
+        }
+        Err(BodyReadError::Transport(err)) => return Err(err),
+    }
 
     let ttl = parse_ttl_seconds(read_var(env, "TURN_TTL_SECONDS").as_deref());
+    let mut response_ttl = ttl;
     let stun_urls = read_var(env, "STUN_URLS")
         .map(|raw| parse_ice_urls(&raw, &["stun", "stuns"]))
         .unwrap_or_default();
@@ -155,53 +244,94 @@ pub async fn handle(mut request: Request, env: &Env) -> Result<Response> {
     let cf_api_token = read_trimmed_secret(env, "TURN_API_TOKEN");
 
     if let (Some(key_id), Some(api_token)) = (cf_key_id, cf_api_token) {
-        match fetch_cloudflare_turn(&key_id, api_token, ttl).await {
+        let started_ms = Date::now().as_millis();
+        match fetch_cloudflare_turn_with_deadline(&key_id, api_token, ttl).await {
             Ok(servers) => {
-                if servers_have_relay(&servers) {
-                    relay_available = true;
-                }
+                let elapsed_secs = Date::now().as_millis().saturating_sub(started_ms) / 1000;
+                response_ttl = ttl.saturating_sub(elapsed_secs).max(1);
+                let has_relay = servers_have_relay(&servers);
                 ice_servers.extend(servers);
+                if has_relay {
+                    relay_available = true;
+                } else if let (Some(turn_secret), Some(turn_urls_raw)) = (
+                    auth::secret_or_var(env, "TURN_SECRET"),
+                    read_var(env, "TURN_URLS"),
+                ) {
+                    // Cloudflare returned STUN-only (e.g., stripped unusable TURN entries), while
+                    // self-hosted coturn is explicitly configured: mint coturn relay credentials so
+                    // relay-only clients still receive a working relay.
+                    match mint_configured_coturn(turn_secret, &turn_urls_raw, ttl) {
+                        Ok(Some(server)) => {
+                            ice_servers.push(server);
+                            relay_available = true;
+                            response_ttl = ttl;
+                        }
+                        Ok(None) => {}
+                        Err(msg) => return with_no_cache(Response::error(msg, 500)?),
+                    }
+                }
             }
             Err(reason) => {
                 console_error!("Cloudflare Realtime TURN fetch failed: {reason}");
-                return with_no_cache(Response::error(
-                    "TURN credential provider unavailable",
-                    502,
-                )?);
+                // Optional resilience fallback to explicitly configured coturn; otherwise fail
+                // closed with 502 so relay-only clients know TURN is unavailable.
+                if let (Some(turn_secret), Some(turn_urls_raw)) = (
+                    auth::secret_or_var(env, "TURN_SECRET"),
+                    read_var(env, "TURN_URLS"),
+                ) {
+                    match mint_configured_coturn(turn_secret, &turn_urls_raw, ttl) {
+                        Ok(Some(server)) => {
+                            ice_servers.push(server);
+                            relay_available = true;
+                        }
+                        Ok(None) => {
+                            return with_no_cache(Response::error(
+                                "TURN credential provider unavailable",
+                                502,
+                            )?);
+                        }
+                        Err(msg) => return with_no_cache(Response::error(msg, 500)?),
+                    }
+                } else {
+                    return with_no_cache(Response::error(
+                        "TURN credential provider unavailable",
+                        502,
+                    )?);
+                }
             }
         }
     } else if let (Some(turn_secret), Some(turn_urls_raw)) = (
-        read_raw_secret(env, "TURN_SECRET"),
+        auth::secret_or_var(env, "TURN_SECRET"),
         read_var(env, "TURN_URLS"),
     ) {
-        let turn_urls = parse_ice_urls(&turn_urls_raw, &["turn", "turns"]);
-        if !turn_urls.is_empty() {
-            let mut nonce = [0u8; 16];
-            if getrandom::fill(&mut nonce).is_err() {
-                return with_no_cache(Response::error("random number generator unavailable", 500)?);
+        match mint_configured_coturn(turn_secret, &turn_urls_raw, ttl) {
+            Ok(Some(server)) => {
+                ice_servers.push(server);
+                relay_available = true;
             }
-            let now_secs = Date::now().as_millis() / 1000;
-            let (username, credential) =
-                mint_coturn_credentials(turn_secret.as_bytes(), now_secs, ttl, &nonce);
-            drop(turn_secret);
-            ice_servers.push(IceServer {
-                urls: turn_urls,
-                username: Some(username),
-                credential: Some(credential),
-            });
-            relay_available = true;
+            Ok(None) => {}
+            Err(msg) => return with_no_cache(Response::error(msg, 500)?),
         }
     }
 
     let payload = IceResponse {
         ice_servers,
         relay_available,
-        ttl,
+        ttl: response_ttl,
     };
-    let body = serde_json::to_string(&payload)?;
-    let headers = Headers::new();
-    headers.set("content-type", "application/json")?;
-    with_no_cache(Response::ok(body)?.with_headers(headers))
+    let mut body = Zeroizing::new(Vec::with_capacity(512));
+    serde_json::to_writer(&mut *body, &payload)?;
+    drop(payload);
+    if body.len() > MAX_ICE_RESPONSE_BYTES {
+        drop(body);
+        console_error!("serialized /ice response exceeded safety cap");
+        return with_no_cache(Response::error(
+            "TURN credential provider unavailable",
+            502,
+        )?);
+    }
+    let resp = crate::zeroized_bytes_response(200, "application/json", body)?;
+    with_no_cache(resp)
 }
 
 fn with_no_cache(mut response: Response) -> Result<Response> {
@@ -220,22 +350,11 @@ fn read_var(env: &Env, name: &str) -> Option<String> {
 }
 
 fn read_trimmed_secret(env: &Env, name: &str) -> Option<Zeroizing<String>> {
-    env.secret(name)
-        .ok()
-        .or_else(|| env.var(name).ok())
-        .map(|v| {
-            let raw = Zeroizing::new(v.to_string());
-            Zeroizing::new(raw.trim().to_owned())
-        })
-        .filter(|s| !s.is_empty())
-}
-
-fn read_raw_secret(env: &Env, name: &str) -> Option<Zeroizing<String>> {
-    env.secret(name)
-        .ok()
-        .or_else(|| env.var(name).ok())
-        .map(|v| Zeroizing::new(v.to_string()))
-        .filter(|s| !s.is_empty())
+    let raw = auth::secret_or_var(env, name)?;
+    if raw.trim().is_empty() {
+        return None;
+    }
+    Some(raw)
 }
 
 /// Parses `TURN_TTL_SECONDS`, defaulting to [`DEFAULT_TURN_TTL_SECONDS`] (3600) and clamping to
@@ -255,116 +374,81 @@ fn is_valid_turn_key_id(key_id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
-fn upstream_content_length_exceeds(header: Option<&str>, limit: usize) -> bool {
+fn is_compressed_content_encoding(header: Option<&str>) -> bool {
     header
-        .and_then(|raw| raw.trim().parse::<u64>().ok())
-        .is_some_and(|len| len > limit as u64)
-}
-
-fn push_into_slabs(
-    slabs: &mut Vec<Zeroizing<Vec<u8>>>,
-    chunk: Zeroizing<Vec<u8>>,
-    slab_cap: usize,
-) {
-    let mut rem = chunk.as_slice();
-    if let Some(last) = slabs.last_mut() {
-        let spare = last.capacity().saturating_sub(last.len());
-        if spare > 0 {
-            let take = spare.min(rem.len());
-            last.extend_from_slice(&rem[..take]);
-            rem = &rem[take..];
-        }
-    }
-    while !rem.is_empty() {
-        let mut slab = Zeroizing::new(Vec::with_capacity(slab_cap));
-        let take = slab_cap.min(rem.len());
-        slab.extend_from_slice(&rem[..take]);
-        slabs.push(slab);
-        rem = &rem[take..];
-    }
-    drop(chunk);
-}
-
-async fn read_bounded_stream<S, E>(
-    stream: S,
-    limit: usize,
-) -> std::result::Result<Zeroizing<Vec<u8>>, &'static str>
-where
-    S: Stream<Item = std::result::Result<Vec<u8>, E>>,
-{
-    let mut stream = std::pin::pin!(stream);
-    let slab_cap = UPSTREAM_SLAB_BYTES.min(limit).max(1);
-    let mut first_chunk: Option<Zeroizing<Vec<u8>>> = None;
-    let mut slabs: Vec<Zeroizing<Vec<u8>>> = Vec::new();
-    let mut total_len = 0usize;
-    while let Some(chunk_res) = stream.next().await {
-        let chunk = Zeroizing::new(chunk_res.map_err(|_| "failed reading upstream TURN response")?);
-        let Some(next_len) = total_len.checked_add(chunk.len()) else {
-            return Err("upstream TURN response exceeded size cap");
-        };
-        if next_len > limit {
-            return Err("upstream TURN response exceeded size cap");
-        }
-        total_len = next_len;
-        if chunk.is_empty() {
-            continue;
-        }
-        if slabs.is_empty() && first_chunk.is_none() {
-            first_chunk = Some(chunk);
-            continue;
-        }
-        if let Some(first) = first_chunk.take() {
-            push_into_slabs(&mut slabs, first, slab_cap);
-        }
-        push_into_slabs(&mut slabs, chunk, slab_cap);
-    }
-    if total_len == 0 {
-        return Ok(Zeroizing::new(Vec::new()));
-    }
-    if let Some(only) = first_chunk {
-        return Ok(only);
-    }
-    if slabs.len() == 1 && slabs[0].capacity() <= total_len.saturating_mul(2) {
-        return Ok(slabs.pop().expect("single slab"));
-    }
-    let mut body = Zeroizing::new(Vec::with_capacity(total_len));
-    for slab in slabs.drain(..) {
-        body.extend_from_slice(&slab);
-        drop(slab);
-    }
-    Ok(body)
+        .map(str::trim)
+        .is_some_and(|enc| !enc.is_empty() && !enc.eq_ignore_ascii_case("identity"))
 }
 
 async fn read_bounded_response(
-    mut response: Response,
+    response: Response,
     limit: usize,
 ) -> std::result::Result<Zeroizing<Vec<u8>>, &'static str> {
-    let content_length = response
+    let content_encoding = response
         .headers()
-        .get("content-length")
+        .get("content-encoding")
         .map_err(|_| "failed reading upstream TURN headers")?;
-    if upstream_content_length_exceeds(content_length.as_deref(), limit) {
-        return Err("upstream TURN response exceeded size cap");
-    }
-    match response.body() {
-        ResponseBody::Empty => Ok(Zeroizing::new(Vec::new())),
-        ResponseBody::Body(_) => {
-            let (_init, body) = response.into_parts();
-            let ResponseBody::Body(bytes) = body else {
-                unreachable!("matched ResponseBody::Body");
-            };
+    // `workerd` transparently decompresses responses with a non-identity `Content-Encoding` while
+    // leaving the original compressed `Content-Length` header intact; skip exact length matching
+    // in that case while still enforcing `limit` on every decoded byte read.
+    let expected_len = if is_compressed_content_encoding(content_encoding.as_deref()) {
+        None
+    } else {
+        let content_length = response
+            .headers()
+            .get("content-length")
+            .map_err(|_| "failed reading upstream TURN headers")?;
+        match crate::parse_strict_content_length(content_length.as_deref()) {
+            Ok(Some(len)) if len > limit as u64 => {
+                return Err("upstream TURN response exceeded size cap");
+            }
+            Ok(len) => len,
+            Err(()) => return Err("malformed upstream TURN content-length"),
+        }
+    };
+    let (_init, body) = response.into_parts();
+    match body {
+        ResponseBody::Empty => {
+            if expected_len.is_some_and(|n| n > 0) {
+                return Err("upstream TURN response truncated");
+            }
+            Ok(Zeroizing::new(Vec::new()))
+        }
+        ResponseBody::Body(bytes) => {
             let bytes = Zeroizing::new(bytes);
             if bytes.len() > limit {
                 return Err("upstream TURN response exceeded size cap");
             }
+            if expected_len.is_some_and(|n| bytes.len() as u64 != n) {
+                return Err("upstream TURN response truncated");
+            }
             Ok(bytes)
         }
-        ResponseBody::Stream(_) => {
-            let stream = response
-                .stream()
-                .map_err(|_| "failed reading upstream TURN response")?;
-            read_bounded_stream(stream, limit).await
+        ResponseBody::Stream(stream) => {
+            crate::read_bounded_readable_stream(stream, limit, UPSTREAM_SLAB_BYTES, expected_len)
+                .await
+                .map_err(|err| match err {
+                    BodyReadError::TooLarge => "upstream TURN response exceeded size cap",
+                    BodyReadError::Incomplete => "upstream TURN response truncated",
+                    BodyReadError::InvalidContentLength => "malformed upstream TURN content-length",
+                    BodyReadError::Transport(_) => "failed reading upstream TURN response",
+                })
         }
+    }
+}
+
+async fn fetch_cloudflare_turn_with_deadline(
+    key_id: &str,
+    api_token: Zeroizing<String>,
+    ttl: u64,
+) -> std::result::Result<Vec<IceServer>, &'static str> {
+    let fetch_fut = pin!(fetch_cloudflare_turn(key_id, api_token, ttl));
+    let timeout_fut = pin!(Delay::from(Duration::from_millis(
+        CLOUDFLARE_TURN_TIMEOUT_MS
+    )));
+    match select(fetch_fut, timeout_fut).await {
+        Either::Left((result, _)) => result,
+        Either::Right(((), _)) => Err("upstream TURN request timed out"),
     }
 }
 
@@ -378,7 +462,7 @@ async fn fetch_cloudflare_turn(
     }
     let url = format!("{CLOUDFLARE_TURN_API_PREFIX}{key_id}{CLOUDFLARE_TURN_API_SUFFIX}");
     let headers = Headers::new();
-    let bearer = Zeroizing::new(format!("Bearer {}", api_token.as_str()));
+    let bearer = Zeroizing::new(format!("Bearer {}", api_token.trim()));
     headers
         .set("authorization", bearer.as_str())
         .map_err(|_| "failed to set authorization header")?;
@@ -410,8 +494,14 @@ async fn fetch_cloudflare_turn(
     normalize_cloudflare_turn_response(&bytes)
 }
 
+fn is_turn_url(url: &str) -> bool {
+    url.starts_with("turn:") || url.starts_with("turns:")
+}
+
 /// Normalizes a Cloudflare Realtime TURN JSON response (accepting both single-object and array
-/// `iceServers`, and single-string or array `urls` per entry), validating every URI scheme.
+/// `iceServers`, and single-string or array `urls` per entry), validating every URI scheme and
+/// requiring non-empty `username` AND `credential` for any retained `turn:`/`turns:` URL per
+/// WebRTC `setConfiguration` requirements.
 pub(crate) fn normalize_cloudflare_turn_response(
     bytes: &[u8],
 ) -> std::result::Result<Vec<IceServer>, &'static str> {
@@ -425,11 +515,12 @@ pub(crate) fn normalize_cloudflare_turn_response(
         return Err("upstream TURN response returned too many server entries");
     }
     let mut normalized = Vec::with_capacity(raw_list.len());
-    for entry in raw_list {
-        let candidate_urls = match entry.urls {
-            RawUrlsField::One(u) => vec![u],
-            RawUrlsField::Many(list) => list,
-        };
+    for mut entry in raw_list {
+        let candidate_urls =
+            match std::mem::replace(&mut entry.urls, RawUrlsField::Many(Vec::new())) {
+                RawUrlsField::One(u) => vec![u],
+                RawUrlsField::Many(list) => list,
+            };
         let mut valid_urls = Vec::new();
         for url in candidate_urls {
             if valid_urls.len() >= MAX_CONFIGURED_ICE_URLS {
@@ -444,19 +535,34 @@ pub(crate) fn normalize_cloudflare_turn_response(
         if valid_urls.is_empty() {
             continue;
         }
-        let username = entry
-            .username
-            .map(|u| u.trim().to_owned())
-            .filter(|u| !u.is_empty());
-        let credential = entry
-            .credential
-            .map(|c| c.trim().to_owned())
-            .filter(|c| !c.is_empty());
-        normalized.push(IceServer {
-            urls: valid_urls,
-            username,
-            credential,
-        });
+        // Move opaque credentials into `Zeroizing` guards without silently rewriting them via
+        // `trim().to_owned()`; partial or whitespace-only credentials are wiped on drop.
+        let mut username = entry.username.take().map(Zeroizing::new);
+        let mut credential = entry.credential.take().map(Zeroizing::new);
+        let has_complete_creds = username.as_deref().is_some_and(|u| !u.trim().is_empty())
+            && credential.as_deref().is_some_and(|c| !c.trim().is_empty());
+
+        if !has_complete_creds {
+            drop(username);
+            drop(credential);
+            // TURN URLs without complete credentials fail WebRTC peer-connection configuration;
+            // retain only independent STUN URLs (without partial credentials).
+            valid_urls.retain(|u| !is_turn_url(u));
+            if valid_urls.is_empty() {
+                continue;
+            }
+            normalized.push(IceServer {
+                urls: valid_urls,
+                username: None,
+                credential: None,
+            });
+        } else {
+            normalized.push(IceServer {
+                urls: valid_urls,
+                username: username.take().map(|mut z| std::mem::take(&mut *z)),
+                credential: credential.take().map(|mut z| std::mem::take(&mut *z)),
+            });
+        }
     }
     if normalized.is_empty() {
         return Err("upstream TURN response contained no valid ICE servers");
@@ -466,10 +572,9 @@ pub(crate) fn normalize_cloudflare_turn_response(
 
 fn servers_have_relay(servers: &[IceServer]) -> bool {
     servers.iter().any(|server| {
-        server
-            .urls
-            .iter()
-            .any(|u| u.starts_with("turn:") || u.starts_with("turns:"))
+        server.username.is_some()
+            && server.credential.is_some()
+            && server.urls.iter().any(|u| is_turn_url(u))
     })
 }
 
@@ -975,6 +1080,40 @@ mod tests {
         );
         assert!(servers_have_relay(&normalized_arr));
 
+        // TURN URLs without complete credentials are stripped; valid independent STUN URLs stay.
+        let uncred_mixed = br#"{
+            "iceServers": {
+                "urls": [
+                    "stun:stun.cloudflare.com:3478",
+                    "turn:turn.cloudflare.com:3478?transport=udp"
+                ],
+                "username": "cf-user-only"
+            }
+        }"#;
+        let stun_only = normalize_cloudflare_turn_response(uncred_mixed).unwrap();
+        assert_eq!(
+            stun_only,
+            vec![IceServer {
+                urls: vec!["stun:stun.cloudflare.com:3478".into()],
+                username: None,
+                credential: None,
+            }]
+        );
+        assert!(!servers_have_relay(&stun_only));
+
+        // TURN-only entry without credentials is rejected entirely (never claims relayAvailable).
+        assert!(
+            normalize_cloudflare_turn_response(
+                br#"{"iceServers":{"urls":["turn:turn.cloudflare.com:3478"]}}"#
+            )
+            .is_err()
+        );
+
+        // Redacted Debug never prints TURN username or credential.
+        let debug_out = format!("{normalized_obj:?}");
+        assert!(!debug_out.contains("cf-user-1"));
+        assert!(!debug_out.contains("cf-cred-1"));
+
         // Rejects empty / all-invalid responses
         assert!(normalize_cloudflare_turn_response(br#"{"iceServers":[]}"#).is_err());
         assert!(
@@ -1059,43 +1198,45 @@ mod tests {
             }
         }
 
-        assert!(!upstream_content_length_exceeds(
-            None,
-            MAX_UPSTREAM_RESPONSE_BYTES
-        ));
-        assert!(!upstream_content_length_exceeds(
-            Some("0"),
-            MAX_UPSTREAM_RESPONSE_BYTES
-        ));
-        assert!(!upstream_content_length_exceeds(
-            Some("65536"),
-            MAX_UPSTREAM_RESPONSE_BYTES
-        ));
-        assert!(!upstream_content_length_exceeds(
-            Some("not-a-number"),
-            MAX_UPSTREAM_RESPONSE_BYTES
-        ));
-        assert!(upstream_content_length_exceeds(
-            Some("65537"),
-            MAX_UPSTREAM_RESPONSE_BYTES
-        ));
-        assert!(upstream_content_length_exceeds(
-            Some(" 1048576 "),
-            MAX_UPSTREAM_RESPONSE_BYTES
-        ));
+        assert_eq!(crate::parse_strict_content_length(None), Ok(None));
+        assert!(!is_compressed_content_encoding(None));
+        assert!(!is_compressed_content_encoding(Some("")));
+        assert!(!is_compressed_content_encoding(Some("identity")));
+        assert!(!is_compressed_content_encoding(Some(" IDENTITY ")));
+        assert!(is_compressed_content_encoding(Some("gzip")));
+        assert!(is_compressed_content_encoding(Some("br")));
+        assert!(is_compressed_content_encoding(Some("gzip, br")));
+
+        assert_eq!(crate::parse_strict_content_length(Some("0")), Ok(Some(0)));
+        assert_eq!(
+            crate::parse_strict_content_length(Some("65536")),
+            Ok(Some(65536))
+        );
+        assert_eq!(
+            crate::parse_strict_content_length(Some("not-a-number")),
+            Err(())
+        );
+        assert_eq!(
+            crate::parse_strict_content_length(Some(" 1048576 ")),
+            Ok(Some(1_048_576))
+        );
 
         block_on_ready(async {
-            let empty = read_bounded_stream(
-                stream::iter(Vec::<std::result::Result<Vec<u8>, ()>>::new()),
+            let empty = crate::read_bounded_stream(
+                stream::iter(Vec::<std::result::Result<Vec<u8>, &'static str>>::new()),
                 MAX_UPSTREAM_RESPONSE_BYTES,
+                UPSTREAM_SLAB_BYTES,
+                None,
             )
             .await
             .unwrap();
             assert!(empty.is_empty());
 
-            let single = read_bounded_stream(
-                stream::iter([Ok::<_, ()>(b"{\"iceServers\":[]}".to_vec())]),
+            let single = crate::read_bounded_stream(
+                stream::iter([Ok::<_, &'static str>(b"{\"iceServers\":[]}".to_vec())]),
                 MAX_UPSTREAM_RESPONSE_BYTES,
+                UPSTREAM_SLAB_BYTES,
+                Some(17),
             )
             .await
             .unwrap();
@@ -1103,36 +1244,52 @@ mod tests {
 
             // Exact 64 KiB split across multiple chunks succeeds.
             let half = vec![b'a'; MAX_UPSTREAM_RESPONSE_BYTES / 2];
-            let exact = read_bounded_stream(
-                stream::iter([Ok::<_, ()>(half.clone()), Ok(half)]),
+            let exact = crate::read_bounded_stream(
+                stream::iter([Ok::<_, &'static str>(half.clone()), Ok(half)]),
                 MAX_UPSTREAM_RESPONSE_BYTES,
+                UPSTREAM_SLAB_BYTES,
+                Some(MAX_UPSTREAM_RESPONSE_BYTES as u64),
             )
             .await
             .unwrap();
             assert_eq!(exact.len(), MAX_UPSTREAM_RESPONSE_BYTES);
 
+            // Truncated stream (shorter than Content-Length) returns Incomplete.
+            let truncated = crate::read_bounded_stream(
+                stream::iter([Ok::<_, &'static str>(b"{\"ice".to_vec())]),
+                MAX_UPSTREAM_RESPONSE_BYTES,
+                UPSTREAM_SLAB_BYTES,
+                Some(17),
+            )
+            .await;
+            assert!(matches!(truncated, Err(BodyReadError::Incomplete)));
+
             // Exceeding 64 KiB by 1 byte aborts BEFORE polling any subsequent stream items.
-            let over = read_bounded_stream(
+            let over = crate::read_bounded_stream(
                 stream::iter([
                     Ok::<_, &'static str>(vec![b'x'; MAX_UPSTREAM_RESPONSE_BYTES]),
                     Ok(vec![b'y']),
                     Err("must not be polled after overflow"),
                 ]),
                 MAX_UPSTREAM_RESPONSE_BYTES,
+                UPSTREAM_SLAB_BYTES,
+                None,
             )
             .await;
-            assert_eq!(over, Err("upstream TURN response exceeded size cap"));
+            assert!(matches!(over, Err(BodyReadError::TooLarge)));
 
             // Underlying stream error propagates cleanly.
-            let err = read_bounded_stream(
+            let err = crate::read_bounded_stream(
                 stream::iter([
                     Ok::<_, &'static str>(b"partial".to_vec()),
                     Err("io failure"),
                 ]),
                 MAX_UPSTREAM_RESPONSE_BYTES,
+                UPSTREAM_SLAB_BYTES,
+                None,
             )
             .await;
-            assert_eq!(err, Err("failed reading upstream TURN response"));
+            assert!(matches!(err, Err(BodyReadError::Transport("io failure"))));
         });
     }
 }

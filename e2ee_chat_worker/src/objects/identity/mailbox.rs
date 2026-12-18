@@ -6,10 +6,10 @@ use std::collections::HashMap;
 
 use storage::{
     Error as StorageError, ErrorKind as StorageErrorKind, MAILBOX_DEDUP_TTL_MS,
-    MAX_AUTHORIZED_PEERS, MAX_CLOCK_SKEW_MS, MAX_GRANTS_PER_PEER, MAX_INITIAL_MESSAGE_SIZE,
-    MAX_QUEUE_BYTES, MAX_QUEUE_MESSAGES, MAX_RECIPIENT_BYTES, MAX_SAFE_INTEGER, MailboxPageV3,
-    REVOCATION_TOMBSTONE_TTL_MS, RegisterWriteTokenV3Record, Result as StorageResult,
-    RevokeWriteTokenV3Record, StoredMessageV3, WriteTokenHash,
+    MAX_AUTHORIZED_PEERS, MAX_CLOCK_SKEW_MS, MAX_GRANTS_PER_PEER, MAX_QUEUE_BYTES,
+    MAX_QUEUE_MESSAGES, MAX_RECIPIENT_BYTES, MAX_RECIPIENT_MESSAGES, MAX_SAFE_INTEGER,
+    MIN_FETCH_BYTES, MailboxPageV3, REVOCATION_TOMBSTONE_TTL_MS, RegisterWriteTokenV3Record,
+    Result as StorageResult, RevokeWriteTokenV3Record, StoredMessageV3, WriteTokenHash,
 };
 use subtle::ConstantTimeEq;
 use worker::Result as WorkerResult;
@@ -24,12 +24,14 @@ pub(super) const MAX_DEDUP_TOMBSTONES_PER_TOKEN: u64 = 4096;
 struct MailboxQuotaSnapshot {
     peer_message_count: u64,
     peer_bytes: u64,
+    recipient_message_count: u64,
     recipient_bytes: u64,
 }
 
 fn within_mailbox_quotas(snapshot: MailboxQuotaSnapshot, incoming_bytes: u64) -> bool {
     snapshot.peer_message_count < MAX_QUEUE_MESSAGES as u64
         && snapshot.peer_bytes.saturating_add(incoming_bytes) <= MAX_QUEUE_BYTES
+        && snapshot.recipient_message_count < MAX_RECIPIENT_MESSAGES as u64
         && snapshot.recipient_bytes.saturating_add(incoming_bytes) <= MAX_RECIPIENT_BYTES
 }
 
@@ -50,12 +52,22 @@ pub(super) fn check_positive_safe_int(value: u64) -> StorageResult<()> {
 /// Decrements `peer_grants.{message_count, total_bytes}` and `recipient_stats.{message_count,
 /// total_bytes}` after rows are deleted from `mailbox_v3` (by prefix ACK or retention expiry),
 /// preserving `recipient_stats.last_sequence` monotonically.
+///
+/// Returns `(deleted_count, earliest_revoked_tombstone_at)` where the optional deadline is set if
+/// deleting these messages emptied a revoked peer grant that now becomes eligible for tombstone
+/// pruning once `REVOCATION_TOMBSTONE_TTL_MS` elapses.
 pub(super) fn apply_deleted_usage<S: SqlExec>(
     sql: &S,
     deleted: Vec<DeletedPeerBytesRow>,
-) -> WorkerResult<u64> {
+) -> WorkerResult<(u64, Option<u64>)> {
+    #[derive(serde::Deserialize)]
+    struct PeerAfterDeleteRow {
+        message_count: u64,
+        revoked_at: u64,
+    }
+
     if deleted.is_empty() {
-        return Ok(0);
+        return Ok((0, None));
     }
     let total_count = deleted.len() as u64;
     let mut total_bytes = 0u64;
@@ -66,14 +78,34 @@ pub(super) fn apply_deleted_usage<S: SqlExec>(
         entry.0 = entry.0.saturating_add(1);
         entry.1 = entry.1.saturating_add(row.bytes);
     }
+    let mut earliest_revoked_prune: Option<u64> = None;
     for (peer_slot_id, (count, bytes)) in by_peer {
-        sql.exec(
+        let updated: Option<PeerAfterDeleteRow> = sql.query_opt(
             "UPDATE peer_grants \
              SET message_count = max(0, message_count - ?), \
                  total_bytes = max(0, total_bytes - ?) \
-             WHERE peer_slot_id = ?",
+             WHERE peer_slot_id = ? \
+             RETURNING message_count, revoked_at",
             params![count, bytes, peer_slot_id.as_slice()]?,
         )?;
+        if let Some(peer) = updated
+            && peer.message_count == 0
+            && peer.revoked_at > 0
+        {
+            let live_tokens: CountRow = sql.query_one(
+                "SELECT count(*) AS count FROM write_tokens WHERE peer_slot_id = ?",
+                params![peer_slot_id.as_slice()]?,
+            )?;
+            if live_tokens.count == 0 {
+                let prune_at = peer
+                    .revoked_at
+                    .saturating_add(REVOCATION_TOMBSTONE_TTL_MS)
+                    .saturating_add(1)
+                    .min(MAX_SAFE_INTEGER);
+                earliest_revoked_prune =
+                    Some(earliest_revoked_prune.map_or(prune_at, |cur| cur.min(prune_at)));
+            }
+        }
     }
     sql.exec(
         "UPDATE recipient_stats \
@@ -82,7 +114,7 @@ pub(super) fn apply_deleted_usage<S: SqlExec>(
          WHERE only = 0",
         params![total_count, total_bytes]?,
     )?;
-    Ok(total_count)
+    Ok((total_count, earliest_revoked_prune))
 }
 
 /// Prunes empty revoked `peer_grants` tombstones once
@@ -104,7 +136,10 @@ pub(super) fn prune_expired_peer_grants_sql<S: SqlExec>(sql: &S, now_ms: u64) ->
     )
 }
 
-fn ack_messages_sql<S: SqlExec>(sql: &S, up_to_sequence: u64) -> WorkerResult<Option<u64>> {
+fn ack_messages_sql<S: SqlExec>(
+    sql: &S,
+    up_to_sequence: u64,
+) -> WorkerResult<Option<(u64, Option<u64>)>> {
     if up_to_sequence == 0 || up_to_sequence > MAX_SAFE_INTEGER {
         return Ok(None);
     }
@@ -121,8 +156,8 @@ fn ack_messages_sql<S: SqlExec>(sql: &S, up_to_sequence: u64) -> WorkerResult<Op
         "DELETE FROM mailbox_v3 WHERE sequence <= ? RETURNING peer_slot_id, bytes",
         params![up_to_sequence]?,
     )?;
-    let count = apply_deleted_usage(sql, deleted)?;
-    Ok(Some(count))
+    let usage = apply_deleted_usage(sql, deleted)?;
+    Ok(Some(usage))
 }
 
 impl<S: SqlExec> IdentityStore<'_, S> {
@@ -169,11 +204,7 @@ impl<S: SqlExec> IdentityStore<'_, S> {
         now_ms: u64,
     ) -> StorageResult<(u64, bool)> {
         check_positive_safe_int(now_ms)?;
-        if let Some(init) = carried_initial
-            && init.len() > MAX_INITIAL_MESSAGE_SIZE
-        {
-            return Err(StorageErrorKind::InvalidArgument.into());
-        }
+        storage::rules::validate_mailbox_push_payload(header, content, carried_initial)?;
         if !self.has_tables().map_err(sql_err)? {
             return Err(StorageErrorKind::WriteTokenRejected.into());
         }
@@ -229,12 +260,13 @@ impl<S: SqlExec> IdentityStore<'_, S> {
                     .saturating_add(carried_initial.map_or(0, |m| m.len() as u64));
                 let stats = sql
                     .query_opt::<RecipientStatsRow>(
-                        "SELECT last_sequence, total_bytes, authorized_peer_count \
+                        "SELECT last_sequence, message_count, total_bytes, authorized_peer_count \
                          FROM recipient_stats WHERE only = 0",
                         vec![],
                     )?
                     .unwrap_or(RecipientStatsRow {
                         last_sequence: 0,
+                        message_count: 0,
                         total_bytes: 0,
                         authorized_peer_count: 0,
                     });
@@ -242,6 +274,7 @@ impl<S: SqlExec> IdentityStore<'_, S> {
                 let quota = MailboxQuotaSnapshot {
                     peer_message_count: peer.message_count,
                     peer_bytes: peer.total_bytes,
+                    recipient_message_count: stats.message_count,
                     recipient_bytes: stats.total_bytes,
                 };
                 if !within_mailbox_quotas(quota, incoming_bytes) {
@@ -312,6 +345,7 @@ impl<S: SqlExec> IdentityStore<'_, S> {
     /// Reads unexpired unified mailbox messages strictly after `after_sequence`, optionally
     /// atomically executing a piggybacked monotonic prefix ACK (`sequence <= ack_up_to_sequence`)
     /// first. Never allocates DO tables for unknown accounts.
+    #[cfg(test)]
     pub(super) fn fetch_signed_v3(
         &self,
         after_sequence: u64,
@@ -320,105 +354,157 @@ impl<S: SqlExec> IdentityStore<'_, S> {
         ack_up_to_sequence: u64,
         now_ms: u64,
     ) -> StorageResult<MailboxPageV3> {
+        self.fetch_signed_v3_with_alarm(after_sequence, limit, max_size, ack_up_to_sequence, now_ms)
+            .map(|(page, _)| page)
+    }
+
+    /// Reads unexpired unified mailbox messages strictly after `after_sequence`, returning the page
+    /// plus an optional revoked-peer tombstone expiry deadline if a piggybacked ACK emptied a
+    /// revoked peer slot.
+    pub(super) fn fetch_signed_v3_with_alarm(
+        &self,
+        after_sequence: u64,
+        limit: u32,
+        max_size: u64,
+        ack_up_to_sequence: u64,
+        now_ms: u64,
+    ) -> StorageResult<(MailboxPageV3, Option<u64>)> {
         check_safe_int(after_sequence)?;
         check_safe_int(ack_up_to_sequence)?;
+        if max_size < MIN_FETCH_BYTES as u64 {
+            return Err(StorageErrorKind::InvalidArgument.into());
+        }
         let _ = checked_integer(after_sequence).map_err(sql_err)?;
         let _ = checked_integer(ack_up_to_sequence).map_err(sql_err)?;
         if !self.has_tables().map_err(sql_err)? {
             if ack_up_to_sequence > 0 {
                 return Err(StorageErrorKind::InvalidArgument.into());
             }
-            return Ok(MailboxPageV3::default());
+            return Ok((MailboxPageV3::default(), None));
         }
 
         let cutoff = now_ms.saturating_sub(self.retention_ms);
         self.sql
-            .transaction_sync_result(|sql| -> WorkerResult<StorageResult<MailboxPageV3>> {
-                if ack_up_to_sequence > 0 && ack_messages_sql(sql, ack_up_to_sequence)?.is_none() {
-                    return Ok(Err(StorageErrorKind::InvalidArgument.into()));
-                }
-
-                if limit == 0 {
-                    let any_more = sql
-                        .query_opt::<SequenceRow>(
-                            "SELECT sequence FROM mailbox_v3 \
-                             WHERE sequence > ? AND created_at >= ? \
-                             ORDER BY sequence LIMIT 1",
-                            params![after_sequence, cutoff]?,
-                        )?
-                        .is_some();
-                    return Ok(Ok(MailboxPageV3 {
-                        messages: vec![],
-                        has_more: any_more,
-                    }));
-                }
-
-                // Step 1: lightweight metadata query (limit + 1 so `has_more` is exact).
-                let query_limit = u64::from(limit).saturating_add(1);
-                let metas: Vec<MessageMetaRow> = sql.query(
-                    "SELECT sequence, bytes FROM mailbox_v3 \
-                     WHERE sequence > ? AND created_at >= ? \
-                     ORDER BY sequence LIMIT ?",
-                    params![after_sequence, cutoff, query_limit]?,
-                )?;
-                if metas.is_empty() {
-                    return Ok(Ok(MailboxPageV3::default()));
-                }
-
-                let mut total_bytes = 0u64;
-                let mut cutoff_sequence = metas[0].sequence;
-                let mut has_more = false;
-                for (taken, meta) in metas.iter().enumerate() {
-                    if taken >= limit as usize {
-                        has_more = true;
-                        break;
+            .transaction_sync_result(
+                |sql| -> WorkerResult<StorageResult<(MailboxPageV3, Option<u64>)>> {
+                    let mut revoked_tombstone_at = None;
+                    if ack_up_to_sequence > 0 {
+                        let Some((_, tombstone_at)) = ack_messages_sql(sql, ack_up_to_sequence)?
+                        else {
+                            return Ok(Err(StorageErrorKind::InvalidArgument.into()));
+                        };
+                        revoked_tombstone_at = tombstone_at;
                     }
-                    let next_bytes = total_bytes.saturating_add(meta.bytes);
-                    if taken > 0 && next_bytes > max_size {
-                        has_more = true;
-                        break;
-                    }
-                    total_bytes = next_bytes;
-                    cutoff_sequence = meta.sequence;
-                }
 
-                // Step 2: materialize ONLY the exact rows within `limit` and `max_size`.
-                let rows: Vec<MailboxRow> = sql.query(
-                    "SELECT created_at, sequence, token_hash, header, content, carried_initial \
-                     FROM mailbox_v3 \
-                     WHERE sequence > ? AND sequence <= ? AND created_at >= ? \
-                     ORDER BY sequence",
-                    params![after_sequence, cutoff_sequence, cutoff]?,
-                )?;
-                let messages = match rows
-                    .into_iter()
-                    .map(StoredMessageV3::try_from)
-                    .collect::<WorkerResult<Vec<_>>>()
-                {
-                    Ok(messages) => messages,
-                    Err(e) => {
-                        return Ok(Err(StorageError::new(
-                            StorageErrorKind::Corrupt,
-                            e.to_string(),
+                    if limit == 0 {
+                        let any_more = sql
+                            .query_opt::<SequenceRow>(
+                                "SELECT sequence FROM mailbox_v3 \
+                                 WHERE sequence > ? AND created_at >= ? \
+                                 ORDER BY sequence LIMIT 1",
+                                params![after_sequence, cutoff]?,
+                            )?
+                            .is_some();
+                        return Ok(Ok((
+                            MailboxPageV3 {
+                                messages: vec![],
+                                has_more: any_more,
+                            },
+                            revoked_tombstone_at,
                         )));
                     }
-                };
-                Ok(Ok(MailboxPageV3 { messages, has_more }))
-            })
+
+                    // Step 1: lightweight metadata query (limit + 1 so `has_more` is exact).
+                    let query_limit = u64::from(limit).saturating_add(1);
+                    let metas: Vec<MessageMetaRow> = sql.query(
+                        "SELECT sequence, bytes FROM mailbox_v3 \
+                         WHERE sequence > ? AND created_at >= ? \
+                         ORDER BY sequence LIMIT ?",
+                        params![after_sequence, cutoff, query_limit]?,
+                    )?;
+                    if metas.is_empty() {
+                        return Ok(Ok((MailboxPageV3::default(), revoked_tombstone_at)));
+                    }
+
+                    let mut total_bytes = 0u64;
+                    let mut cutoff_sequence: Option<u64> = None;
+                    let mut has_more = false;
+                    for (taken, meta) in metas.iter().enumerate() {
+                        if taken >= limit as usize {
+                            has_more = true;
+                            break;
+                        }
+                        let next_bytes = total_bytes.saturating_add(meta.bytes);
+                        if next_bytes > max_size {
+                            has_more = true;
+                            break;
+                        }
+                        total_bytes = next_bytes;
+                        cutoff_sequence = Some(meta.sequence);
+                    }
+
+                    let Some(cutoff_sequence) = cutoff_sequence else {
+                        return Ok(Ok((
+                            MailboxPageV3 {
+                                messages: Vec::new(),
+                                has_more,
+                            },
+                            revoked_tombstone_at,
+                        )));
+                    };
+
+                    // Step 2: materialize ONLY the exact rows within `limit` and `max_size`.
+                    let rows: Vec<MailboxRow> = sql.query(
+                        "SELECT created_at, sequence, token_hash, header, content, carried_initial \
+                         FROM mailbox_v3 \
+                         WHERE sequence > ? AND sequence <= ? AND created_at >= ? \
+                         ORDER BY sequence",
+                        params![after_sequence, cutoff_sequence, cutoff]?,
+                    )?;
+                    let messages = match rows
+                        .into_iter()
+                        .map(StoredMessageV3::try_from)
+                        .collect::<WorkerResult<Vec<_>>>()
+                    {
+                        Ok(messages) => messages,
+                        Err(e) => {
+                            return Ok(Err(StorageError::new(
+                                StorageErrorKind::Corrupt,
+                                e.to_string(),
+                            )));
+                        }
+                    };
+                    Ok(Ok((
+                        MailboxPageV3 { messages, has_more },
+                        revoked_tombstone_at,
+                    )))
+                },
+            )
             .map_err(sql_err)?
     }
 
     /// Explicitly deletes all messages with `sequence <= up_to_sequence`, preserving
     /// `recipient_stats.last_sequence` monotonically.
+    #[cfg(test)]
     pub(super) fn ack_messages_v3(&self, up_to_sequence: u64) -> StorageResult<u64> {
+        self.ack_messages_v3_with_alarm(up_to_sequence)
+            .map(|(deleted, _)| deleted)
+    }
+
+    /// Explicitly deletes all messages with `sequence <= up_to_sequence`, returning `(deleted,
+    /// earliest_revoked_tombstone_at)` if any revoked peer slot just emptied.
+    pub(super) fn ack_messages_v3_with_alarm(
+        &self,
+        up_to_sequence: u64,
+    ) -> StorageResult<(u64, Option<u64>)> {
         check_positive_safe_int(up_to_sequence)?;
         if !self.has_tables().map_err(sql_err)? {
             return Err(StorageErrorKind::InvalidArgument.into());
         }
         self.sql
-            .transaction_sync_result(|sql| -> WorkerResult<StorageResult<u64>> {
+            .transaction_sync_result(|sql| -> WorkerResult<StorageResult<(u64, Option<u64>)>> {
                 match ack_messages_sql(sql, up_to_sequence)? {
-                    Some(deleted) => Ok(Ok(deleted)),
+                    Some(usage) => Ok(Ok(usage)),
                     None => Ok(Err(StorageErrorKind::InvalidArgument.into())),
                 }
             })
@@ -525,7 +611,7 @@ impl<S: SqlExec> IdentityStore<'_, S> {
                 if live_tokens.count == 0 {
                     let authorized = sql
                         .query_opt::<RecipientStatsRow>(
-                            "SELECT last_sequence, total_bytes, authorized_peer_count \
+                            "SELECT last_sequence, message_count, total_bytes, authorized_peer_count \
                              FROM recipient_stats WHERE only = 0",
                             vec![],
                         )?
@@ -647,40 +733,80 @@ impl<S: SqlExec> IdentityStore<'_, S> {
                 let slot = record.peer_slot_id.as_slice();
                 let old_slot: CountRow = sql.query_one(
                     "SELECT coalesce(max(floor), 0) AS count FROM revoked_token_floors \
-                     WHERE peer_slot_id = ? AND token_hash = x''", params![slot]?,
+                     WHERE peer_slot_id = ? AND token_hash = x''",
+                    params![slot]?,
                 )?;
-                let (old_target, deleted_version) = if let Some(hash) = &record.token_hash {
-                    let deleted: Option<CountRow> = sql.query_opt(
-                        "SELECT grant_version AS count FROM write_tokens WHERE peer_slot_id = ? AND token_hash = ?",
-                        params![slot, hash.as_slice()]?,
-                    )?;
-                    let prior: Option<CountRow> = sql.query_opt(
-                        "SELECT floor AS count FROM revoked_token_floors WHERE peer_slot_id = ? AND token_hash = ?",
-                        params![slot, hash.as_slice()]?,
-                    )?;
-                    (prior.map_or(0, |r| r.count), deleted.map(|r| r.count))
-                } else {
-                    (0, None)
-                };
-                let (slot_floor, target_floor) = match storage::rules::revoke_floors(
-                    record, old_slot.count, old_target, deleted_version,
+                let (old_target, prior_captured, deleted_version) =
+                    if let Some(hash) = &record.token_hash {
+                        let deleted: Option<CountRow> = sql.query_opt(
+                            "SELECT grant_version AS count FROM write_tokens \
+                             WHERE peer_slot_id = ? AND token_hash = ?",
+                            params![slot, hash.as_slice()]?,
+                        )?;
+                        let prior: Option<RevokedFloorRow> = sql.query_opt(
+                            "SELECT floor, captured_target FROM revoked_token_floors \
+                             WHERE peer_slot_id = ? AND token_hash = ?",
+                            params![slot, hash.as_slice()]?,
+                        )?;
+                        let (prior_floor, prior_cap) = match prior {
+                            Some(row) => (row.floor, row.captured_target),
+                            None => (0, None),
+                        };
+                        (prior_floor, prior_cap, deleted.map(|r| r.count))
+                    } else {
+                        (0, None, None)
+                    };
+                let plan = match storage::rules::revoke_floors_with_capture(
+                    record,
+                    old_slot.count,
+                    old_target,
+                    prior_captured,
+                    deleted_version,
                 ) {
-                    Ok(floors) => floors,
+                    Ok(plan) => plan,
                     Err(err) => return Ok(Err(err)),
                 };
-                let upsert = "INSERT INTO revoked_token_floors(peer_slot_id, token_hash, floor) VALUES (?, ?, ?) \
-                              ON CONFLICT(peer_slot_id, token_hash) DO UPDATE SET floor = excluded.floor";
-                sql.exec(upsert, params![slot, &[] as &[u8], slot_floor]?)?;
+                let slot_floor = plan.slot_floor;
+                let target_floor = plan.target_floor;
                 sql.exec(
-                    "DELETE FROM revoked_token_floors WHERE peer_slot_id = ? AND token_hash != x'' AND floor <= ?",
+                    "INSERT INTO revoked_token_floors(peer_slot_id, token_hash, floor, captured_target) \
+                     VALUES (?, x'', ?, NULL) \
+                     ON CONFLICT(peer_slot_id, token_hash) DO UPDATE SET floor = excluded.floor",
                     params![slot, slot_floor]?,
                 )?;
-                if let Some((hash, floor)) = record.token_hash.as_ref().zip(target_floor) {
-                    sql.exec(upsert, params![slot, hash.as_slice(), floor]?)?;
+                // Compact only enforcement-only hash rows (`captured_target IS NULL`) subsumed by
+                // `slot_floor`; capture-bearing rows stay intact so retries after wildcard
+                // compaction never recapture a newer grant.
+                sql.exec(
+                    "DELETE FROM revoked_token_floors \
+                     WHERE peer_slot_id = ? AND token_hash != x'' AND floor <= ? \
+                       AND captured_target IS NULL",
+                    params![slot, slot_floor]?,
+                )?;
+                if let Some(hash) = record.token_hash.as_ref()
+                    && (target_floor.is_some() || plan.captured_target.is_some())
+                {
+                    let stored_floor = target_floor
+                        .or(plan.captured_target)
+                        .expect("either target_floor or captured_target is Some");
+                    sql.exec(
+                        "INSERT INTO revoked_token_floors(peer_slot_id, token_hash, floor, captured_target) \
+                         VALUES (?, ?, ?, ?) \
+                         ON CONFLICT(peer_slot_id, token_hash) DO UPDATE SET \
+                           floor = max(revoked_token_floors.floor, excluded.floor), \
+                           captured_target = COALESCE(excluded.captured_target, revoked_token_floors.captured_target)",
+                        params![slot, hash.as_slice(), stored_floor, plan.captured_target]?,
+                    )?;
                 }
                 let deleted: Vec<TokenHashRow> = sql.query(
                     "DELETE FROM write_tokens WHERE peer_slot_id = ? AND (grant_version <= ? OR (token_hash = ? AND grant_version <= ?)) \
-                     RETURNING token_hash", params![slot, slot_floor, record.token_hash.as_ref().map(|h| h.as_slice()), target_floor]?,
+                     RETURNING token_hash",
+                    params![
+                        slot,
+                        slot_floor,
+                        record.token_hash.as_ref().map(|h| h.as_slice()),
+                        target_floor
+                    ]?,
                 )?;
                 let revoked = deleted.len() as u32;
 
@@ -808,12 +934,11 @@ fn record_tombstone<S: SqlExec>(
             count = count.saturating_sub(pruned);
             if count >= MAX_DEDUP_TOMBSTONES_PER_TOKEN {
                 let to_evict = count - MAX_DEDUP_TOMBSTONES_PER_TOKEN + 1;
+                // Evict lowest sequence first via `dedup_by_token_sequence` (matching MemoryStore).
                 sql.exec(
                     "DELETE FROM dedup WHERE token_hash = ? AND client_message_id IN ( \
-                        SELECT d.client_message_id FROM dedup d WHERE d.token_hash = ? \
-                        ORDER BY CASE WHEN EXISTS (SELECT 1 FROM mailbox_v3 m \
-                            WHERE m.sequence = d.sequence) THEN 1 ELSE 0 END ASC, \
-                            d.created_at ASC, d.sequence ASC LIMIT ?)",
+                        SELECT client_message_id FROM dedup WHERE token_hash = ? \
+                        ORDER BY sequence ASC LIMIT ?)",
                     params![token_hash.as_slice(), token_hash.as_slice(), to_evict]?,
                 )?;
                 let evicted = sql
@@ -855,6 +980,7 @@ mod tests {
         let base = MailboxQuotaSnapshot {
             peer_message_count: 0,
             peer_bytes: 0,
+            recipient_message_count: 0,
             recipient_bytes: 0,
         };
         assert!(within_mailbox_quotas(base, 1024));
@@ -868,6 +994,20 @@ mod tests {
         assert!(!within_mailbox_quotas(
             MailboxQuotaSnapshot {
                 peer_bytes: MAX_QUEUE_BYTES,
+                ..base
+            },
+            1
+        ));
+        assert!(!within_mailbox_quotas(
+            MailboxQuotaSnapshot {
+                recipient_message_count: MAX_RECIPIENT_MESSAGES as u64,
+                ..base
+            },
+            1
+        ));
+        assert!(within_mailbox_quotas(
+            MailboxQuotaSnapshot {
+                recipient_message_count: (MAX_RECIPIENT_MESSAGES - 1) as u64,
                 ..base
             },
             1
@@ -1016,7 +1156,7 @@ mod tests {
                 .unwrap();
 
             // Oversized carried_initial (> 24 KiB) rejected before mutation.
-            let oversized = vec![0xEE; MAX_INITIAL_MESSAGE_SIZE + 1];
+            let oversized = vec![0xEE; storage::MAX_INITIAL_MESSAGE_SIZE + 1];
             assert_eq!(
                 store
                     .push_v3(&tok(1), b"hdr", b"body", Some(&oversized), None, now)
@@ -1275,6 +1415,354 @@ mod tests {
                 assert!(store.has_write_token(&tok(i)).unwrap());
             }
             assert!(!store.has_write_token(&tok(99)).unwrap());
+        }
+
+        #[test]
+        fn fetch_signed_v3_rejects_below_min_budget_before_ack_and_never_exceeds_first_message_budget()
+         {
+            let env = TestIdentity::new(100_000);
+            let now = 900_000;
+            let bob = publish_bob(&env, now);
+            let store = env.store();
+
+            store
+                .register_write_token_v3(
+                    &RegisterWriteTokenV3Record {
+                        recipient: bob,
+                        peer_slot_id: slot(1),
+                        token_hash: tok(1),
+                        grant_version: 1,
+                        pin_active: true,
+                        timestamp: now,
+                    },
+                    now,
+                )
+                .unwrap();
+            let (seq1, _) = store
+                .push_v3(
+                    &tok(1),
+                    b"header-1",
+                    b"body-payload-0123456789",
+                    None,
+                    None,
+                    now,
+                )
+                .unwrap();
+            assert_eq!(seq1, 1);
+
+            // max_size < MIN_FETCH_BYTES rejected BEFORE piggybacked ACK runs.
+            for bad in [0u64, 1] {
+                assert_eq!(
+                    store
+                        .fetch_signed_v3(0, 10, bad, 1, now)
+                        .unwrap_err()
+                        .kind(),
+                    StorageErrorKind::InvalidArgument
+                );
+            }
+            assert_eq!(stats(&env).message_count, 1);
+
+            // Budget >= MIN_FETCH_BYTES smaller than first message returns empty page with has_more=true.
+            let page = store.fetch_signed_v3(0, 10, 2, 0, now).unwrap();
+            assert!(page.messages.is_empty());
+            assert!(page.has_more);
+        }
+
+        #[test]
+        fn push_v3_enforces_header_inline_and_recipient_message_count_caps() {
+            let env = TestIdentity::new(100_000);
+            let now = 950_000;
+            let bob = publish_bob(&env, now);
+            let store = env.store();
+
+            store
+                .register_write_token_v3(
+                    &RegisterWriteTokenV3Record {
+                        recipient: bob,
+                        peer_slot_id: slot(1),
+                        token_hash: tok(1),
+                        grant_version: 1,
+                        pin_active: true,
+                        timestamp: now,
+                    },
+                    now,
+                )
+                .unwrap();
+
+            // Oversized header (> 8 KiB) rejected even when header + content < 64 KiB.
+            let huge_header = vec![0xAA; storage::MAX_HEADER_SIZE + 1];
+            assert_eq!(
+                store
+                    .push_v3(&tok(1), &huge_header, b"x", None, None, now)
+                    .unwrap_err()
+                    .kind(),
+                StorageErrorKind::InvalidArgument
+            );
+            // Oversized inline message (header + content > 64 KiB) rejected.
+            let huge_content = vec![0xBB; storage::MAX_INLINE_MESSAGE_SIZE];
+            assert_eq!(
+                store
+                    .push_v3(&tok(1), b"h", &huge_content, None, None, now)
+                    .unwrap_err()
+                    .kind(),
+                StorageErrorKind::InvalidArgument
+            );
+
+            // Recipient-wide message count cap (`MAX_RECIPIENT_MESSAGES = 16_384`).
+            let cid = [0x99; 16];
+            let (seq1, inserted) = store
+                .push_v3(&tok(1), b"h", b"c", None, Some(&cid), now)
+                .unwrap();
+            assert_eq!((seq1, inserted), (1, true));
+            env.sql
+                .exec(
+                    "UPDATE recipient_stats SET message_count = ? WHERE only = 0",
+                    params![MAX_RECIPIENT_MESSAGES as u64].unwrap(),
+                )
+                .unwrap();
+            // New message rejected as MailboxFull without advancing sequence.
+            assert_eq!(
+                store
+                    .push_v3(&tok(1), b"h", b"c", None, None, now + 1)
+                    .unwrap_err()
+                    .kind(),
+                StorageErrorKind::MailboxFull
+            );
+            assert_eq!(stats(&env).last_sequence, 1);
+            // Duplicate retry still succeeds at capacity!
+            assert_eq!(
+                store
+                    .push_v3(&tok(1), b"h", b"c", None, Some(&cid), now + 2)
+                    .unwrap(),
+                (1, false)
+            );
+            // ACK frees capacity.
+            assert_eq!(store.ack_messages_v3(1).unwrap(), 1);
+            assert_eq!(
+                store
+                    .push_v3(&tok(1), b"h", b"c", None, None, now + 3)
+                    .unwrap(),
+                (2, true)
+            );
+        }
+
+        #[test]
+        fn targeted_revocation_capture_survives_wildcard_compaction_versioned_first_and_cold_restart()
+         {
+            let env = TestIdentity::new(100_000);
+            let now = 1_000_000;
+            let bob = publish_bob(&env, now);
+            let store = env.store();
+
+            // 1. Unversioned capture followed by wildcard compaction + cold restart.
+            store
+                .register_write_token_v3(
+                    &RegisterWriteTokenV3Record {
+                        recipient: bob,
+                        peer_slot_id: slot(1),
+                        token_hash: tok(1),
+                        grant_version: 5,
+                        pin_active: true,
+                        timestamp: now,
+                    },
+                    now,
+                )
+                .unwrap();
+            assert_eq!(
+                store
+                    .revoke_write_token_v3(
+                        &RevokeWriteTokenV3Record {
+                            recipient: bob,
+                            peer_slot_id: slot(1),
+                            token_hash: Some(tok(1)),
+                            min_grant_version: 3,
+                            target_through_version: None,
+                        },
+                        now + 1,
+                    )
+                    .unwrap(),
+                1
+            );
+            // Wildcard raises slot floor to 5 (compacts enforcement-only rows, retains capture).
+            assert_eq!(
+                store
+                    .revoke_write_token_v3(
+                        &RevokeWriteTokenV3Record {
+                            recipient: bob,
+                            peer_slot_id: slot(1),
+                            token_hash: None,
+                            min_grant_version: 5,
+                            target_through_version: None,
+                        },
+                        now + 2,
+                    )
+                    .unwrap(),
+                0
+            );
+            // Register v6 and simulate cold DO restart before retrying the original unversioned revoke.
+            store
+                .register_write_token_v3(
+                    &RegisterWriteTokenV3Record {
+                        recipient: bob,
+                        peer_slot_id: slot(1),
+                        token_hash: tok(1),
+                        grant_version: 6,
+                        pin_active: true,
+                        timestamp: now + 3,
+                    },
+                    now + 3,
+                )
+                .unwrap();
+            let cold_cache = crate::objects::identity::SchemaCache::default();
+            let cold = env.store_with_cache(&cold_cache);
+            assert_eq!(
+                cold.revoke_write_token_v3(
+                    &RevokeWriteTokenV3Record {
+                        recipient: bob,
+                        peer_slot_id: slot(1),
+                        token_hash: Some(tok(1)),
+                        min_grant_version: 3,
+                        target_through_version: None,
+                    },
+                    now + 4,
+                )
+                .unwrap(),
+                0
+            );
+            assert!(cold.has_write_token(&tok(1)).unwrap());
+
+            // 2. Versioned-first revocation must NOT prevent a subsequent first unversioned capture.
+            cold.register_write_token_v3(
+                &RegisterWriteTokenV3Record {
+                    recipient: bob,
+                    peer_slot_id: slot(2),
+                    token_hash: tok(2),
+                    grant_version: 5,
+                    pin_active: true,
+                    timestamp: now + 5,
+                },
+                now + 5,
+            )
+            .unwrap();
+            assert_eq!(
+                cold.revoke_write_token_v3(
+                    &RevokeWriteTokenV3Record {
+                        recipient: bob,
+                        peer_slot_id: slot(2),
+                        token_hash: Some(tok(2)),
+                        min_grant_version: 3,
+                        target_through_version: Some(5),
+                    },
+                    now + 6,
+                )
+                .unwrap(),
+                1
+            );
+            cold.register_write_token_v3(
+                &RegisterWriteTokenV3Record {
+                    recipient: bob,
+                    peer_slot_id: slot(2),
+                    token_hash: tok(2),
+                    grant_version: 6,
+                    pin_active: true,
+                    timestamp: now + 7,
+                },
+                now + 7,
+            )
+            .unwrap();
+            // First unversioned revoke captures v6.
+            assert_eq!(
+                cold.revoke_write_token_v3(
+                    &RevokeWriteTokenV3Record {
+                        recipient: bob,
+                        peer_slot_id: slot(2),
+                        token_hash: Some(tok(2)),
+                        min_grant_version: 3,
+                        target_through_version: None,
+                    },
+                    now + 8,
+                )
+                .unwrap(),
+                1
+            );
+            // Register v7 and retry unversioned revoke -> v7 MUST survive.
+            cold.register_write_token_v3(
+                &RegisterWriteTokenV3Record {
+                    recipient: bob,
+                    peer_slot_id: slot(2),
+                    token_hash: tok(2),
+                    grant_version: 7,
+                    pin_active: true,
+                    timestamp: now + 9,
+                },
+                now + 9,
+            )
+            .unwrap();
+            assert_eq!(
+                cold.revoke_write_token_v3(
+                    &RevokeWriteTokenV3Record {
+                        recipient: bob,
+                        peer_slot_id: slot(2),
+                        token_hash: Some(tok(2)),
+                        min_grant_version: 3,
+                        target_through_version: None,
+                    },
+                    now + 10,
+                )
+                .unwrap(),
+                0
+            );
+            assert!(cold.has_write_token(&tok(2)).unwrap());
+        }
+
+        #[test]
+        fn ack_messages_v3_reports_revoked_peer_tombstone_deadline_when_emptied() {
+            let env = TestIdentity::new(100_000);
+            let now = 1_100_000;
+            let bob = publish_bob(&env, now);
+            let store = env.store();
+
+            store
+                .register_write_token_v3(
+                    &RegisterWriteTokenV3Record {
+                        recipient: bob,
+                        peer_slot_id: slot(1),
+                        token_hash: tok(1),
+                        grant_version: 1,
+                        pin_active: true,
+                        timestamp: now,
+                    },
+                    now,
+                )
+                .unwrap();
+            let (seq1, _) = store.push_v3(&tok(1), b"h", b"b", None, None, now).unwrap();
+            assert_eq!(seq1, 1);
+
+            let revoke_at = now + 50;
+            assert_eq!(
+                store
+                    .revoke_write_token_v3(
+                        &RevokeWriteTokenV3Record {
+                            recipient: bob,
+                            peer_slot_id: slot(1),
+                            token_hash: None,
+                            min_grant_version: 2,
+                            target_through_version: None,
+                        },
+                        revoke_at,
+                    )
+                    .unwrap(),
+                1
+            );
+
+            // ACKing the final queued message empties the revoked peer grant and returns its
+            // exact tombstone prune deadline.
+            let (deleted, tombstone_at) = store.ack_messages_v3_with_alarm(1).unwrap();
+            assert_eq!(deleted, 1);
+            assert_eq!(
+                tombstone_at,
+                Some(revoke_at + REVOCATION_TOMBSTONE_TTL_MS + 1)
+            );
         }
     }
 }

@@ -21,7 +21,7 @@ use std::{cell::Cell, sync::Arc};
 use pq_identity::{AccountId, SUPERSEDED_CERT_RETENTION_MS};
 use protocol::{
     Clock,
-    auth::MemoryCertVerifyCache,
+    auth::{AccountGate, MemoryCertVerifyCache},
     connect::{self, ProcedureV3},
     handshake_v3::HandshakeV3Server,
     mailbox_v3::{MailboxV3Limits, MailboxV3Server},
@@ -98,9 +98,10 @@ impl<'a, S: SqlExec> IdentityStore<'a, S> {
         }
     }
 
-    /// Expires inline mailbox messages (`mailbox_v3`), inbox initial messages (`inbox_v3`), and
-    /// ACKed-initial tombstones (`acked_initial_v3`) atomically while updating O(1) `peer_grants`
-    /// and `recipient_stats` counters (preserving `last_sequence`).
+    /// Expires inline mailbox messages (`mailbox_v3`), inbox initial messages (`inbox_v3`),
+    /// ACKed-initial tombstones (`acked_initial_v3`), and evicted-tombstone Bloom buckets
+    /// (`evicted_initial_buckets_v3`) atomically while updating O(1) `peer_grants` and
+    /// `recipient_stats` counters (preserving `last_sequence`).
     fn expire_messages_and_initials(&self, now_ms: u64) -> Result<()> {
         let before = now_ms.saturating_sub(self.retention_ms);
         self.sql.transaction_sync(|sql| {
@@ -116,11 +117,15 @@ impl<'a, S: SqlExec> IdentityStore<'a, S> {
             sql.exec(
                 "DELETE FROM acked_initial_v3 WHERE expires_at <= ?",
                 params![now_ms]?,
+            )?;
+            sql.exec(
+                "DELETE FROM evicted_initial_buckets_v3 WHERE expires_at <= ?",
+                params![now_ms]?,
             )
         })
     }
 
-    /// Computes the earliest upcoming expiry across all indexed `SCHEMA_V7` tables and live
+    /// Computes the earliest upcoming expiry across all indexed `SCHEMA_V8` tables and live
     /// WebSockets.
     fn compute_earliest_deadline(&self, socket_at: Option<u64>) -> Result<Option<u64>> {
         if !self.has_tables()? {
@@ -144,6 +149,14 @@ impl<'a, S: SqlExec> IdentityStore<'a, S> {
             .sql
             .query_opt::<OldestRow>(
                 "SELECT min(expires_at) AS oldest FROM acked_initial_v3",
+                vec![],
+            )?
+            .and_then(|row| row.oldest);
+
+        let evicted_buckets_at = self
+            .sql
+            .query_opt::<OldestRow>(
+                "SELECT min(expires_at) AS oldest FROM evicted_initial_buckets_v3",
                 vec![],
             )?
             .and_then(|row| row.oldest);
@@ -188,6 +201,7 @@ impl<'a, S: SqlExec> IdentityStore<'a, S> {
             message_at,
             initial_at,
             acked_initial_at,
+            evicted_buckets_at,
             superseded_at,
             dedup_at,
             revoke_tombstone_at,
@@ -205,8 +219,8 @@ impl<'a, S: SqlExec> IdentityStore<'a, S> {
 pub(super) enum AlarmUpdate {
     /// Pull the alarm earlier to `at` if no earlier alarm is already scheduled.
     PullEarlier(u64),
-    /// Recompute the next earliest deadline across all tables and open sockets.
-    Recompute,
+    /// Recompute the next earliest deadline across all tables and surviving open sockets.
+    Recompute { socket_at: Option<u64> },
 }
 
 fn resolve_alarm_update(
@@ -218,7 +232,7 @@ fn resolve_alarm_update(
         AlarmUpdate::PullEarlier(at) => existing
             .is_none_or(|cur| i128::from(at) < i128::from(cur))
             .then_some(at),
-        AlarmUpdate::Recompute => recomputed_earliest,
+        AlarmUpdate::Recompute { .. } => recomputed_earliest,
     }
 }
 
@@ -228,6 +242,7 @@ pub struct IdentityV3 {
     env: Env,
     cache: SchemaCache,
     cert_cache: Arc<MemoryCertVerifyCache>,
+    account_gate: AccountGate,
 }
 
 impl DurableObject for IdentityV3 {
@@ -241,6 +256,7 @@ impl DurableObject for IdentityV3 {
             env,
             cache: SchemaCache::default(),
             cert_cache: Arc::new(MemoryCertVerifyCache::new(DO_CERT_CACHE_CAPACITY)),
+            account_gate: AccountGate::default(),
         }
     }
 
@@ -264,6 +280,8 @@ impl DurableObject for IdentityV3 {
             let retry_at = Date::now().as_millis().saturating_add(RETRY_ALARM);
             if let Err(arm_err) = self.update_alarm(AlarmUpdate::PullEarlier(retry_at)).await {
                 console_error!("cannot re-arm identity alarm after error: {arm_err}");
+                // Propagate the failure so Cloudflare's automatic alarm retry fallback fires.
+                return Err(e);
             }
         }
         Response::empty()
@@ -468,21 +486,19 @@ impl LocalMailboxStoreV3 for DoStore<'_> {
         ack_up_to_sequence: u64,
     ) -> StorageResult<MailboxPageV3> {
         self.check_account(recipient)?;
+        if max_size < storage::MIN_FETCH_BYTES {
+            return Err(StorageErrorKind::InvalidArgument.into());
+        }
         let capped = max_size.min(self.max_fetch_bytes) as u64;
-        let now_ms = Date::now().as_millis();
         self.do_obj
-            .with_store(|store| {
-                Ok(
-                    store.fetch_signed_v3(
-                        after_sequence,
-                        limit,
-                        capped,
-                        ack_up_to_sequence,
-                        now_ms,
-                    ),
-                )
-            })
-            .map_err(sql_err)?
+            .exec_fetch_signed_v3(
+                after_sequence,
+                limit,
+                capped,
+                ack_up_to_sequence,
+                Date::now().as_millis(),
+            )
+            .await
     }
 
     async fn ack_messages_v3(
@@ -491,9 +507,7 @@ impl LocalMailboxStoreV3 for DoStore<'_> {
         up_to_sequence: u64,
     ) -> StorageResult<u64> {
         self.check_account(recipient)?;
-        self.do_obj
-            .with_store(|store| Ok(store.ack_messages_v3(up_to_sequence)))
-            .map_err(sql_err)?
+        self.do_obj.exec_ack_messages_v3(up_to_sequence).await
     }
 
     async fn register_write_token_v3(
@@ -567,7 +581,11 @@ impl IdentityV3 {
     /// Purely local synchronous SQLite + WebSocket cleanup (zero R2 calls).
     async fn run_alarm(&self) -> Result<()> {
         let now = Date::now().as_millis();
-        self.prune_sockets(now);
+        let current_notify_gen = match self.with_store(|store| store.current_notify_key_gen())? {
+            Some(generation) => ws::NotifyGenState::Active(generation),
+            None => ws::NotifyGenState::UnknownAccount,
+        };
+        let socket_at = self.prune_sockets(now, current_notify_gen);
 
         self.with_store(|store| {
             if store.has_tables()? {
@@ -580,7 +598,8 @@ impl IdentityV3 {
             Ok(())
         })?;
 
-        self.update_alarm(AlarmUpdate::Recompute).await
+        self.update_alarm(AlarmUpdate::Recompute { socket_at })
+            .await
     }
 
     async fn exec_publish_v3(
@@ -599,17 +618,29 @@ impl IdentityV3 {
             })
             .await?;
         if let PublishV3Status::Stored(receipt) = &status {
-            self.evict_old_notify_gen(receipt.notify_key_gen);
+            // Reconcile against the current durable generation (never downgrading if an older
+            // receipt was replayed idempotently).
+            let current_gen = match self.current_notify_key_gen_state() {
+                ws::NotifyGenState::Active(generation) => generation.max(receipt.notify_key_gen),
+                ws::NotifyGenState::UnknownAccount | ws::NotifyGenState::StorageError => {
+                    receipt.notify_key_gen
+                }
+            };
+            self.evict_old_notify_gen(current_gen);
         }
         Ok(status)
     }
 
     async fn exec_store_initial_v3(
         &self,
-        message: StoredInitialMessageV3,
+        mut message: StoredInitialMessageV3,
         limit: u64,
         now_ms: u64,
     ) -> StorageResult<InitialDispositionV3> {
+        // Match `MemoryStore` error precedence: validate timestamp & initial-message structure
+        // before checking account existence.
+        mailbox::check_positive_safe_int(now_ms)?;
+        message.byte_len = message.validate_and_resolve_byte_len()?;
         if !self
             .with_store(|store| store.has_identity_cert())
             .map_err(sql_err)?
@@ -629,18 +660,27 @@ impl IdentityV3 {
     }
 
     async fn exec_ack_initial_messages_v3(&self, ids: &[u64], now_ms: u64) -> StorageResult<u64> {
-        let deleted = self
-            .with_store(|store| Ok(store.ack_initial_messages_v3(ids, now_ms)))
-            .map_err(sql_err)??;
-        if deleted > 0 {
-            let prune_at = now_ms
-                .saturating_add(ACKED_INITIAL_TOMBSTONE_TTL_MS)
-                .min(MAX_SAFE_INTEGER);
-            if let Err(e) = self.update_alarm(AlarmUpdate::PullEarlier(prune_at)).await {
-                console_error!("cannot schedule acked_initial_v3 prune alarm: {e}");
-            }
+        mailbox::check_positive_safe_int(now_ms)?;
+        for &id in ids {
+            mailbox::check_safe_int(id)?;
         }
-        Ok(deleted)
+        if ids.is_empty()
+            || !self
+                .with_store(|store| store.has_tables())
+                .map_err(sql_err)?
+        {
+            return Ok(0);
+        }
+        // Arm the tombstone cleanup alarm BEFORE committing `acked_initial_v3` rows so a transient
+        // alarm error fails cleanly instead of creating unexpiring tombstones.
+        let prune_at = now_ms
+            .saturating_add(ACKED_INITIAL_TOMBSTONE_TTL_MS)
+            .min(MAX_SAFE_INTEGER);
+        self.update_alarm(AlarmUpdate::PullEarlier(prune_at))
+            .await
+            .map_err(sql_err)?;
+        self.with_store(|store| Ok(store.ack_initial_messages_v3(ids, now_ms)))
+            .map_err(sql_err)?
     }
 
     async fn exec_push_v3(
@@ -652,6 +692,10 @@ impl IdentityV3 {
         client_message_id: Option<&[u8; 16]>,
         now_ms: u64,
     ) -> StorageResult<u64> {
+        // Match `MemoryStore` error precedence: validate timestamp and payload bounds before
+        // checking write-token existence.
+        mailbox::check_positive_safe_int(now_ms)?;
+        storage::rules::validate_mailbox_push_payload(header, content, carried_initial)?;
         if !self
             .with_store(|store| store.has_write_token(token_hash))
             .map_err(sql_err)?
@@ -679,22 +723,76 @@ impl IdentityV3 {
         Ok(sequence)
     }
 
+    async fn exec_fetch_signed_v3(
+        &self,
+        after_sequence: u64,
+        limit: u32,
+        max_size: u64,
+        ack_up_to_sequence: u64,
+        now_ms: u64,
+    ) -> StorageResult<MailboxPageV3> {
+        let (page, revoked_tombstone_at) = self
+            .with_store(|store| {
+                Ok(store.fetch_signed_v3_with_alarm(
+                    after_sequence,
+                    limit,
+                    max_size,
+                    ack_up_to_sequence,
+                    now_ms,
+                ))
+            })
+            .map_err(sql_err)??;
+        if let Some(prune_at) = revoked_tombstone_at
+            && let Err(e) = self.update_alarm(AlarmUpdate::PullEarlier(prune_at)).await
+        {
+            console_error!("cannot schedule revoked peer_grants prune alarm after fetch ACK: {e}");
+        }
+        Ok(page)
+    }
+
+    async fn exec_ack_messages_v3(&self, up_to_sequence: u64) -> StorageResult<u64> {
+        let (deleted, revoked_tombstone_at) = self
+            .with_store(|store| Ok(store.ack_messages_v3_with_alarm(up_to_sequence)))
+            .map_err(sql_err)??;
+        if let Some(prune_at) = revoked_tombstone_at
+            && let Err(e) = self.update_alarm(AlarmUpdate::PullEarlier(prune_at)).await
+        {
+            console_error!("cannot schedule revoked peer_grants prune alarm after ACK: {e}");
+        }
+        Ok(deleted)
+    }
+
     async fn exec_revoke_write_token_v3(
         &self,
         record: &RevokeWriteTokenV3Record,
         now_ms: u64,
     ) -> StorageResult<u32> {
-        let revoked = self
-            .with_store(|store| Ok(store.revoke_write_token_v3(record, now_ms)))
-            .map_err(sql_err)??;
+        // Match `MemoryStore` error precedence: validate `now_ms` and `min_grant_version`, then
+        // check account existence, then validate optional `target_through_version`.
+        mailbox::check_positive_safe_int(now_ms)?;
+        mailbox::check_positive_safe_int(record.min_grant_version)?;
+        if !self
+            .with_store(|store| store.has_identity_cert())
+            .map_err(sql_err)?
+        {
+            return Err(StorageErrorKind::NotFound.into());
+        }
+        if record.token_hash.is_none() && record.target_through_version.is_some() {
+            return Err(StorageErrorKind::InvalidArgument.into());
+        }
+        if let Some(target) = record.target_through_version {
+            mailbox::check_positive_safe_int(target)?;
+        }
+        // Arm the revocation-tombstone cleanup alarm BEFORE committing the revocation.
         let prune_at = now_ms
             .saturating_add(REVOCATION_TOMBSTONE_TTL_MS)
             .saturating_add(1)
             .min(MAX_SAFE_INTEGER);
-        if let Err(e) = self.update_alarm(AlarmUpdate::PullEarlier(prune_at)).await {
-            console_error!("cannot schedule peer_grants tombstone prune alarm: {e}");
-        }
-        Ok(revoked)
+        self.update_alarm(AlarmUpdate::PullEarlier(prune_at))
+            .await
+            .map_err(sql_err)?;
+        self.with_store(|store| Ok(store.revoke_write_token_v3(record, now_ms)))
+            .map_err(sql_err)?
     }
 
     #[cfg_attr(not(any(test, feature = "conformance")), allow(dead_code))]
@@ -749,11 +847,13 @@ impl IdentityV3 {
             .server_id(server_id.clone())
             .clock(clock.clone())
             .cert_cache(self.cert_cache.clone())
+            .gate(self.account_gate.clone())
             .build();
         let mailbox = MailboxV3Server::builder(mb_store)
             .server_id(server_id)
             .clock(clock)
             .limits(limits)
+            .gate(self.account_gate.clone())
             .build();
 
         let response = connect::handle_v3(
@@ -857,19 +957,19 @@ impl IdentityV3 {
             }
             #[cfg(any(test, feature = "conformance"))]
             IdentityCall::FetchSignedV3(req) => answer_rpc::<rpc::FetchSignedV3>(Ok(self
-                .with_store(|store| {
-                    Ok(store.fetch_signed_v3(
-                        req.after_sequence,
-                        req.limit,
-                        req.max_size,
-                        req.ack_up_to_sequence,
-                        Date::now().as_millis(),
-                    ))
-                })?
+                .exec_fetch_signed_v3(
+                    req.after_sequence,
+                    req.limit,
+                    req.max_size,
+                    req.ack_up_to_sequence,
+                    Date::now().as_millis(),
+                )
+                .await
                 .map_err(|e| e.kind().into()))),
             #[cfg(any(test, feature = "conformance"))]
             IdentityCall::AckMessagesV3(req) => answer_rpc::<rpc::AckMessagesV3>(Ok(self
-                .with_store(|store| Ok(store.ack_messages_v3(req.up_to_sequence)))?
+                .exec_ack_messages_v3(req.up_to_sequence)
+                .await
                 .map_err(|e| e.kind().into()))),
             #[cfg(any(test, feature = "conformance"))]
             IdentityCall::RegisterWriteTokenV3(req) => {
@@ -942,8 +1042,7 @@ impl IdentityV3 {
                 }
                 Ok(())
             }
-            AlarmUpdate::Recompute => {
-                let socket_at = self.next_socket_deadline();
+            AlarmUpdate::Recompute { socket_at } => {
                 let earliest =
                     self.with_store(|store| store.compute_earliest_deadline(socket_at))?;
                 if let Some(target) = resolve_alarm_update(update, None, earliest) {
@@ -1011,11 +1110,19 @@ mod tests {
     #[test]
     fn alarm_update_recompute_uses_earliest_computed_deadline() {
         assert_eq!(
-            resolve_alarm_update(AlarmUpdate::Recompute, Some(1_000), Some(20_000)),
+            resolve_alarm_update(
+                AlarmUpdate::Recompute { socket_at: None },
+                Some(1_000),
+                Some(20_000)
+            ),
             Some(20_000)
         );
         assert_eq!(
-            resolve_alarm_update(AlarmUpdate::Recompute, Some(1_000), None),
+            resolve_alarm_update(
+                AlarmUpdate::Recompute { socket_at: None },
+                Some(1_000),
+                None
+            ),
             None
         );
     }

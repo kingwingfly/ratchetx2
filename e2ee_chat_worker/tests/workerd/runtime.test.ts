@@ -287,6 +287,20 @@ describe("workerd Pure-PQC v3 runtime", () => {
       state.storage.getAlarm(),
     );
     expect(scheduledAlarm).not.toBeNull();
+    // An early alarm delivery before `created_at + FILE_RETENTION_DAYS` MUST preserve the live
+    // attachment and reschedule the alarm rather than prematurely deleting active chunks.
+    expect(await runDurableObjectAlarm(attStub)).toBe(true);
+    expect(await env.BUCKET.get(key0)).not.toBeNull();
+    expect(await env.BUCKET.get(key1)).not.toBeNull();
+    const rescheduledAlarm = await runInDurableObject(attStub, (_inst, state) =>
+      state.storage.getAlarm(),
+    );
+    expect(rescheduledAlarm).not.toBeNull();
+
+    // Once `created_at` has aged past retention, firing the alarm deletes all R2 chunks and the row.
+    await runInDurableObject(attStub, (_inst, state) => {
+      state.storage.sql.exec("UPDATE attachment SET created_at = 0 WHERE only = 0");
+    });
     expect(await runDurableObjectAlarm(attStub)).toBe(true);
 
     expect(await env.BUCKET.get(key0)).toBeNull();
@@ -1101,7 +1115,7 @@ describe("workerd Pure-PQC v3 runtime", () => {
       );
       return { schemaVersion, totalBytes, peerABytes, threw, rolledBack };
     });
-    expect(inspection.schemaVersion).toBe(7);
+    expect(inspection.schemaVersion).toBe(8);
     expect(inspection.threw).toBe(true);
     expect(inspection.rolledBack).toBe(0);
     // Carried initial bytes (> 7 KiB) MUST be charged against both peer A and recipient totals!

@@ -134,9 +134,19 @@ impl Trace {
             .into_iter()
             .map(|r| r.claimed_at)
             .collect();
+        // Compare active enforcement floors (matching `MemoryStore::transition_snapshot`),
+        // excluding capture-only rows retained below or equal to the slot floor for retry safety.
         for f in sql
             .query::<FloorRow>(
-                "SELECT * FROM revoked_token_floors ORDER BY peer_slot_id,token_hash",
+                "SELECT peer_slot_id, token_hash, floor FROM revoked_token_floors \
+                 WHERE token_hash = x'' \
+                    OR floor > coalesce( \
+                         (SELECT s.floor FROM revoked_token_floors s \
+                          WHERE s.peer_slot_id = revoked_token_floors.peer_slot_id \
+                            AND s.token_hash = x''), \
+                         0 \
+                       ) \
+                 ORDER BY peer_slot_id, token_hash",
                 vec![],
             )
             .unwrap()

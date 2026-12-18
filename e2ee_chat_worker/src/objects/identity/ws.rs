@@ -48,6 +48,12 @@ pub const HEADER_SESSION_EXPIRES: &str = "x-e2ee-session-expires";
 pub(super) const PING: &str = "ping";
 pub(super) const PONG: &str = "pong";
 /// How long, in milliseconds, a socket may go without a ping: its client pings every minute.
+///
+/// Stale-ping cleanup is intentionally opportunistic (enforced whenever the DO wakes for a
+/// message, notification fan-out, upgrade, or scheduled expiry alarm) rather than scheduling a
+/// 3-minute alarm so idle hibernated WebSockets answered by `set_websocket_auto_response("ping",
+/// "pong")` never incur periodic wakeup charges. Cookie expiry (`session_expires + 1`) IS
+/// explicitly alarm-scheduled.
 const STALE: f64 = 3.0 * 60_000.0;
 /// Maximum concurrent authenticated WebSocket connections per `IdentityV3` DO.
 const MAX_WEBSOCKETS: usize = 16;
@@ -159,6 +165,20 @@ impl<S: SqlExec> IdentityStore<'_, S> {
             .map_err(|e| StorageError::new(StorageErrorKind::Corrupt, e.to_string()))
     }
 
+    /// Returns the active `notify_key_gen` without allocating SQLite tables for unknown accounts.
+    pub(super) fn current_notify_key_gen(&self) -> worker::Result<Option<u64>> {
+        if !self.has_tables()? {
+            return Ok(None);
+        }
+        Ok(self
+            .sql
+            .query_opt::<NotifyKeyGenRow>(
+                "SELECT notify_key_gen FROM identity_cert WHERE only = 0",
+                vec![],
+            )?
+            .map(|row| row.notify_key_gen))
+    }
+
     /// Removes strictly expired replay keys (`expires_at < now_ms`).
     pub(super) fn prune_ws_replay(&self, now_ms: u64) -> worker::Result<()> {
         self.sql.exec(
@@ -203,12 +223,14 @@ impl<S: SqlExec> IdentityStore<'_, S> {
             .map_err(sql_err)?
     }
 
-    /// Atomically validates timestamp skew, prunes expired entries (`expires_at < now_ms`), checks
-    /// replay & 256-entry capacity (without evicting live entries), and records `(replay_key,
-    /// min(timestamp + skew_ms, MAX_SAFE_INTEGER))`.
-    pub(super) fn check_and_record_ws_nonce(
+    /// Atomically validates timestamp skew, optionally confirms `identity_cert.notify_key_gen`
+    /// still matches `expected_notify_key_gen`, prunes expired entries (`expires_at < now_ms`),
+    /// checks replay & 256-entry capacity (without evicting live entries), and records
+    /// `(replay_key, min(timestamp + skew_ms, MAX_SAFE_INTEGER))`.
+    pub(super) fn check_and_record_ws_nonce_for_gen(
         &self,
         replay_key: &WsReplayKey,
+        expected_notify_key_gen: Option<u64>,
         timestamp: u64,
         skew_ms: u64,
         now_ms: u64,
@@ -226,7 +248,16 @@ impl<S: SqlExec> IdentityStore<'_, S> {
         }
         self.sql
             .transaction_sync_result(|sql| -> worker::Result<StorageResult<WsNonceOutcome>> {
-                if !Self::has_identity_cert_sql(sql)? {
+                let Some(gen_row) = sql.query_opt::<NotifyKeyGenRow>(
+                    "SELECT notify_key_gen FROM identity_cert WHERE only = 0",
+                    vec![],
+                )?
+                else {
+                    return Ok(Ok(WsNonceOutcome::UnknownAccount));
+                };
+                if expected_notify_key_gen
+                    .is_some_and(|expected| gen_row.notify_key_gen != expected)
+                {
                     return Ok(Ok(WsNonceOutcome::UnknownAccount));
                 }
                 if now_ms.abs_diff(timestamp) > skew_ms {
@@ -249,24 +280,101 @@ impl<S: SqlExec> IdentityStore<'_, S> {
             })
             .map_err(sql_err)?
     }
+
+    /// Conformance wrapper recording a replay nonce without a generation guard.
+    #[cfg_attr(not(any(test, feature = "conformance")), allow(dead_code))]
+    pub(super) fn check_and_record_ws_nonce(
+        &self,
+        replay_key: &WsReplayKey,
+        timestamp: u64,
+        skew_ms: u64,
+        now_ms: u64,
+    ) -> StorageResult<WsNonceOutcome> {
+        self.check_and_record_ws_nonce_for_gen(replay_key, None, timestamp, skew_ms, now_ms)
+    }
+}
+
+/// Resolved durable `notify_key_gen` lookup state for WebSocket validation.
+///
+/// Distinguishes a live generation, a missing account row, and a transient SQL storage error so
+/// notification fan-out and incoming message handling always fail closed instead of silently
+/// bypassing generation enforcement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum NotifyGenState {
+    Active(u64),
+    UnknownAccount,
+    StorageError,
 }
 
 impl IdentityV3 {
-    /// Iterates live, unexpired sockets while closing any socket that is missing state or past its
-    /// sign-in cookie expiry.
-    fn sockets(&self, now_ms: u64) -> impl Iterator<Item = (WebSocket, WsAttachment)> {
+    pub(super) fn current_notify_key_gen_state(&self) -> NotifyGenState {
+        match self.with_store(|store| store.current_notify_key_gen()) {
+            Ok(Some(generation)) => NotifyGenState::Active(generation),
+            Ok(None) => NotifyGenState::UnknownAccount,
+            Err(err) => {
+                worker::console_error!("failed reading notify_key_gen: {err}");
+                NotifyGenState::StorageError
+            }
+        }
+    }
+
+    /// Validates a hibernated or live socket's attachment, `gen:<n>` hibernation tag consistency,
+    /// live `notify_key_gen` freshness, and sign-in cookie expiry, closing any invalid/obsolete
+    /// socket immediately.
+    fn validate_socket(
+        &self,
+        socket: &WebSocket,
+        now_ms: u64,
+        current_notify_gen: NotifyGenState,
+    ) -> Option<WsAttachment> {
+        let Some(att) = read_ws_attachment(socket) else {
+            reject(socket, WsClose::new(1008, "missing state"));
+            return None;
+        };
+        let expected_tag = format!("gen:{}", att.notify_key_gen);
+        let tags = self.state.get_tags(socket);
+        if !tags.iter().any(|tag| tag == &expected_tag) {
+            reject(socket, WsClose::new(1008, "state mismatch"));
+            return None;
+        }
+        match current_notify_gen {
+            NotifyGenState::Active(current_gen) => {
+                if att.is_old_notify_gen(current_gen) {
+                    let rotated = Notification::notify_key_rotated(current_gen).encode_to_vec();
+                    let _ = socket.send_with_bytes(&rotated);
+                    reject(socket, WsClose::new(1008, "notify key rotated"));
+                    return None;
+                }
+            }
+            NotifyGenState::UnknownAccount => {
+                reject(socket, WsClose::new(1008, "unknown account"));
+                return None;
+            }
+            NotifyGenState::StorageError => {
+                // Fail closed: never treat a socket as authorized when generation state cannot be
+                // verified against durable storage.
+                return None;
+            }
+        }
+        if let Some(close) = att.close_if_expired(now_ms) {
+            reject(socket, close);
+            return None;
+        }
+        Some(att)
+    }
+
+    /// Iterates live, unexpired, tag-consistent sockets while closing any invalid, rotated, or
+    /// expired socket.
+    fn sockets(
+        &self,
+        now_ms: u64,
+        current_notify_gen: NotifyGenState,
+    ) -> impl Iterator<Item = (WebSocket, WsAttachment)> {
         self.state
             .get_websockets()
             .into_iter()
             .filter_map(move |socket| {
-                let Some(att) = read_ws_attachment(&socket) else {
-                    reject(&socket, WsClose::new(1008, "missing state"));
-                    return None;
-                };
-                if let Some(close) = att.close_if_expired(now_ms) {
-                    reject(&socket, close);
-                    return None;
-                }
+                let att = self.validate_socket(&socket, now_ms, current_notify_gen)?;
                 Some((socket, att))
             })
     }
@@ -277,7 +385,17 @@ impl IdentityV3 {
         let rotated = Notification::notify_key_rotated(new_notify_key_gen).encode_to_vec();
         for socket in self.state.get_websockets() {
             match read_ws_attachment(&socket) {
-                Some(att) if !att.is_old_notify_gen(new_notify_key_gen) => {}
+                Some(att) if !att.is_old_notify_gen(new_notify_key_gen) => {
+                    let expected_tag = format!("gen:{}", att.notify_key_gen);
+                    if !self
+                        .state
+                        .get_tags(&socket)
+                        .iter()
+                        .any(|t| t == &expected_tag)
+                    {
+                        reject(&socket, WsClose::new(1008, "state mismatch"));
+                    }
+                }
                 Some(_) => {
                     let _ = socket.send_with_bytes(&rotated);
                     reject(&socket, WsClose::new(1008, "notify key rotated"));
@@ -289,23 +407,27 @@ impl IdentityV3 {
         }
     }
 
-    /// Prunes cookie-expired sockets and stale sockets that stopped sending pings.
-    pub(super) fn prune_sockets(&self, now_ms: u64) {
+    /// Prunes invalid, rotated, cookie-expired, and stale sockets in one pass, returning the
+    /// earliest remaining cookie-expiry deadline across ONLY surviving open sockets (avoiding
+    /// `getWebSockets()` re-enumeration of freshly `CLOSING` sockets).
+    pub(super) fn prune_sockets(
+        &self,
+        now_ms: u64,
+        current_notify_gen: NotifyGenState,
+    ) -> Option<u64> {
         let now_f64 = now_ms as f64;
-        for (socket, att) in self.sockets(now_ms) {
+        let mut earliest_deadline: Option<u64> = None;
+        for (socket, att) in self.sockets(now_ms, current_notify_gen) {
             if now_f64 - self.last_seen(&socket, &att) > STALE {
                 reject(&socket, WsClose::new(1001, "no pings"));
+                continue;
+            }
+            if let Some(deadline) = att.next_deadline() {
+                earliest_deadline =
+                    Some(earliest_deadline.map_or(deadline, |cur| cur.min(deadline)));
             }
         }
-    }
-
-    /// Earliest alarm deadline across currently open cookie-bounded WebSockets.
-    pub(super) fn next_socket_deadline(&self) -> Option<u64> {
-        self.state
-            .get_websockets()
-            .into_iter()
-            .filter_map(|socket| read_ws_attachment(&socket)?.next_deadline())
-            .min()
+        earliest_deadline
     }
 
     pub(super) async fn handle_websocket_message(
@@ -314,12 +436,14 @@ impl IdentityV3 {
         message: WebSocketIncomingMessage,
     ) -> Result<()> {
         let now_ms = Date::now().as_millis();
-        let Some(attachment) = read_ws_attachment(&socket) else {
-            reject(&socket, WsClose::new(1008, "missing state"));
-            return Ok(());
+        let current_notify_gen = match self.with_store(|store| store.current_notify_key_gen())? {
+            Some(generation) => NotifyGenState::Active(generation),
+            None => NotifyGenState::UnknownAccount,
         };
-        if let Some(close) = attachment.close_if_expired(now_ms) {
-            reject(&socket, close);
+        if self
+            .validate_socket(&socket, now_ms, current_notify_gen)
+            .is_none()
+        {
             return Ok(());
         }
         if !matches!(&message, WebSocketIncomingMessage::String(text) if text == PING) {
@@ -480,13 +604,19 @@ impl IdentityV3 {
         self.update_alarm(AlarmUpdate::PullEarlier(alarm_target))
             .await?;
 
-        // Re-check and commit `ws_replay` atomically.
+        // Resample the clock immediately after awaiting alarm setup and re-verify session expiry
+        // and `notify_key_gen` synchronously inside the nonce-commit transaction.
+        let commit_now_ms = Date::now().as_millis();
+        if session_expires.is_some_and(|exp| commit_now_ms >= exp) {
+            return Response::error("session expired", 403);
+        }
         match self.with_store(|store| {
-            Ok(store.check_and_record_ws_nonce(
+            Ok(store.check_and_record_ws_nonce_for_gen(
                 &replay_key,
+                Some(notify_key_gen),
                 subscription.timestamp,
                 MAX_CLOCK_SKEW,
-                now_ms,
+                commit_now_ms,
             ))
         })? {
             Ok(WsNonceOutcome::Accepted) => {}
@@ -508,7 +638,7 @@ impl IdentityV3 {
         }
 
         let attachment = WsAttachment {
-            opened_at: now_ms as f64,
+            opened_at: commit_now_ms as f64,
             session_expires,
             notify_key_gen,
         };
@@ -520,24 +650,30 @@ impl IdentityV3 {
             reject(&pair.server, WsClose::new(1011, "state error"));
             return Err(e);
         }
-        self.prune_and_cap_authenticated(now_ms, MAX_WEBSOCKETS, Some(&pair.server));
+        self.prune_and_cap_authenticated(
+            commit_now_ms,
+            NotifyGenState::Active(notify_key_gen),
+            MAX_WEBSOCKETS,
+            Some(&pair.server),
+        );
 
         let headers = Headers::new();
         headers.set("sec-websocket-protocol", selected_protocol)?;
         Ok(Response::from_websocket(pair.client)?.with_headers(headers))
     }
 
-    /// Prunes stale sockets and sockets missing state, then caps authenticated sockets at
+    /// Prunes invalid, rotated, stale, and expired sockets, then caps authenticated sockets at
     /// `keep_max` by closing the oldest sockets (never closing `preserve`, if supplied).
     fn prune_and_cap_authenticated(
         &self,
         now_ms: u64,
+        current_notify_gen: NotifyGenState,
         keep_max: usize,
         preserve: Option<&WebSocket>,
     ) {
         let now_f64 = now_ms as f64;
         let mut authenticated: Vec<(f64, WebSocket)> = Vec::new();
-        for (socket, att) in self.sockets(now_ms) {
+        for (socket, att) in self.sockets(now_ms, current_notify_gen) {
             if preserve.is_some_and(|p| p.as_ref() == socket.as_ref()) {
                 continue;
             }
@@ -562,13 +698,18 @@ impl IdentityV3 {
         }
     }
 
-    /// Tell every authenticated subscriber of `notification`, failing closed on missing state and
-    /// pruning stale or session-expired sockets.
+    /// Tell every authenticated subscriber of `notification`, failing closed on missing or
+    /// mismatched state and pruning rotated, stale, or session-expired sockets.
     pub(super) fn notify(&self, notification: &Notification) {
+        let current_notify_gen = self.current_notify_key_gen_state();
+        if matches!(current_notify_gen, NotifyGenState::StorageError) {
+            // Fail closed: skip notification fan-out when generation state cannot be verified.
+            return;
+        }
         let notification = notification.encode_to_vec();
         let now_ms = Date::now().as_millis();
         let now_f64 = now_ms as f64;
-        for (socket, att) in self.sockets(now_ms) {
+        for (socket, att) in self.sockets(now_ms, current_notify_gen) {
             if now_f64 - self.last_seen(&socket, &att) > STALE {
                 reject(&socket, WsClose::new(1001, "no pings"));
                 continue;
@@ -799,6 +940,30 @@ mod tests {
                     .unwrap(),
                 WsNonceOutcome::Accepted
             );
+
+            // Stale `expected_notify_key_gen` is rejected synchronously without inserting a row.
+            let stale_key =
+                ws_replay_key(&bob, "relay.example", 2, after_expiry, &[0xEE; 16]).unwrap();
+            assert_eq!(
+                store
+                    .check_and_record_ws_nonce_for_gen(
+                        &stale_key,
+                        Some(2),
+                        after_expiry,
+                        MAX_CLOCK_SKEW,
+                        after_expiry
+                    )
+                    .unwrap(),
+                WsNonceOutcome::UnknownAccount
+            );
+            let stored: CountRow = env
+                .sql
+                .query_one(
+                    "SELECT count(*) AS count FROM ws_replay WHERE replay_key = ?",
+                    params![stale_key.as_slice()].unwrap(),
+                )
+                .unwrap();
+            assert_eq!(stored.count, 0);
         }
     }
 }

@@ -1,11 +1,12 @@
 //! Lightweight SQLite binding, parameter, and query helpers for Durable Object storage.
 
-use std::ops::Deref;
+use std::{fmt, ops::Deref};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use storage::MAX_SAFE_INTEGER;
 use wasm_bindgen::{JsCast, JsValue, prelude::wasm_bindgen};
 use worker::{Error, Result, SqlStorage, SqlStorageValue, State};
+use zeroize::Zeroize;
 
 /// A BLOB column wrapper that deserializes via `serde_bytes`, removing per-field
 /// `#[serde(with = "serde_bytes")]` attributes across SQLite row types.
@@ -33,6 +34,41 @@ impl Deref for Blob {
     }
 }
 
+/// Sensitive BLOB column wrapper (e.g. `notify_key`) that wipes its Rust backing buffer on drop
+/// and redacts contents in [`fmt::Debug`].
+///
+/// Note: Cloudflare's JS SQLite cursor materializes JS `ArrayBuffer` values before copying into
+/// Rust linear memory; JavaScript heap copies are outside Rust's deterministic zeroization reach.
+#[derive(Deserialize)]
+#[serde(transparent)]
+pub(super) struct SecretBlob(#[serde(with = "serde_bytes")] Vec<u8>);
+
+impl Deref for SecretBlob {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl AsRef<[u8]> for SecretBlob {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for SecretBlob {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl fmt::Debug for SecretBlob {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "<redacted: {} bytes>", self.0.len())
+    }
+}
+
 /// Bind an integer, rejecting any value above [`MAX_SAFE_INTEGER`] (`2^53 - 1`) instead of
 /// silently clamping it.
 pub(super) fn checked_integer(value: u64) -> Result<SqlStorageValue> {
@@ -43,6 +79,11 @@ pub(super) fn checked_integer(value: u64) -> Result<SqlStorageValue> {
 }
 
 /// Converts a Rust parameter into a checked [`SqlStorageValue`].
+///
+/// Note: `worker::SqlStorageValue::Blob(Vec<u8>)` is owned by the `worker` crate and converted to
+/// a JS `Uint8Array` before the temporary `Vec<u8>` is dropped inside `worker` without zeroizing;
+/// sensitive blobs read back from SQLite should still use [`SecretBlob`] so Rust-side copies are
+/// zeroized on drop.
 pub(super) trait ToSql {
     fn to_sql(self) -> Result<SqlStorageValue>;
 }
@@ -156,13 +197,27 @@ pub(crate) trait SqlExec {
         &self,
         statement: &str,
         bindings: Vec<SqlStorageValue>,
-    ) -> Result<T>;
+    ) -> Result<T> {
+        let mut rows = self.query::<T>(statement, bindings)?;
+        match rows.len() {
+            1 => Ok(rows.pop().expect("len checked")),
+            0 => Err(Error::RustError("expected 1 row, got 0".into())),
+            n => Err(Error::RustError(format!("expected 1 row, got {n}"))),
+        }
+    }
 
     fn query_opt<T: DeserializeOwned>(
         &self,
         statement: &str,
         bindings: Vec<SqlStorageValue>,
-    ) -> Result<Option<T>>;
+    ) -> Result<Option<T>> {
+        let mut rows = self.query::<T>(statement, bindings)?;
+        match rows.len() {
+            0 => Ok(None),
+            1 => Ok(rows.pop()),
+            n => Err(Error::RustError(format!("expected at most 1 row, got {n}"))),
+        }
+    }
 
     /// Executes `f` atomically inside one synchronous SQLite transaction, rolling back every
     /// statement when `f` panics, returns `Err(worker::Error)`, or returns `Ok(Err(_))`.
@@ -220,23 +275,6 @@ impl SqlExec for WorkerSql<'_> {
     ) -> Result<Vec<T>> {
         let bindings = (!bindings.is_empty()).then_some(bindings);
         self.1.exec(statement, bindings)?.to_array()
-    }
-
-    fn query_one<T: DeserializeOwned>(
-        &self,
-        statement: &str,
-        bindings: Vec<SqlStorageValue>,
-    ) -> Result<T> {
-        let bindings = (!bindings.is_empty()).then_some(bindings);
-        self.1.exec(statement, bindings)?.one()
-    }
-
-    fn query_opt<T: DeserializeOwned>(
-        &self,
-        statement: &str,
-        bindings: Vec<SqlStorageValue>,
-    ) -> Result<Option<T>> {
-        Ok(self.query::<T>(statement, bindings)?.into_iter().next())
     }
 
     fn transaction_sync_result<T, E>(
@@ -364,27 +402,6 @@ mod native_test {
             Ok(out)
         }
 
-        fn query_one<T: DeserializeOwned>(
-            &self,
-            statement: &str,
-            bindings: Vec<SqlStorageValue>,
-        ) -> Result<T> {
-            let mut rows = self.query::<T>(statement, bindings)?;
-            match rows.len() {
-                1 => Ok(rows.pop().expect("len checked")),
-                0 => Err(Error::RustError("expected 1 row, got 0".into())),
-                n => Err(Error::RustError(format!("expected 1 row, got {n}"))),
-            }
-        }
-
-        fn query_opt<T: DeserializeOwned>(
-            &self,
-            statement: &str,
-            bindings: Vec<SqlStorageValue>,
-        ) -> Result<Option<T>> {
-            Ok(self.query::<T>(statement, bindings)?.into_iter().next())
-        }
-
         fn transaction_sync_result<T, E>(
             &self,
             f: impl FnOnce(&Self) -> Result<std::result::Result<T, E>>,
@@ -446,19 +463,27 @@ mod native_test {
                     }
                 }
                 Ok(Err(domain_err)) => {
-                    let _ = self.conn.borrow().execute_batch(&format!(
+                    let rollback = self.conn.borrow().execute_batch(&format!(
                         "ROLLBACK TO SAVEPOINT {sp}; RELEASE SAVEPOINT {sp};"
                     ));
                     guard.armed = false;
                     self.savepoint_depth.set(prev_depth);
+                    if let Err(rb_err) = rollback {
+                        return Err(sqlite_err(rb_err));
+                    }
                     Ok(Err(domain_err))
                 }
                 Err(err) => {
-                    let _ = self.conn.borrow().execute_batch(&format!(
+                    let rollback = self.conn.borrow().execute_batch(&format!(
                         "ROLLBACK TO SAVEPOINT {sp}; RELEASE SAVEPOINT {sp};"
                     ));
                     guard.armed = false;
                     self.savepoint_depth.set(prev_depth);
+                    if let Err(rb_err) = rollback {
+                        return Err(Error::RustError(format!(
+                            "{err}; rollback also failed: {rb_err}"
+                        )));
+                    }
                     Err(err)
                 }
             }
@@ -1105,6 +1130,41 @@ mod tests {
                     .count,
                 3
             );
+        }
+
+        #[test]
+        fn query_opt_enforces_at_most_one_row_and_secret_blob_redacts_debug() {
+            #[derive(Deserialize)]
+            struct IdRow {
+                #[allow(dead_code)]
+                id: u64,
+            }
+
+            let sql = TestSql::in_memory();
+            sql.exec_batch("CREATE TABLE items (id INTEGER PRIMARY KEY);")
+                .unwrap();
+            assert!(
+                sql.query_opt::<IdRow>("SELECT id FROM items", vec![])
+                    .unwrap()
+                    .is_none()
+            );
+            sql.exec("INSERT INTO items VALUES (1)", vec![]).unwrap();
+            assert!(
+                sql.query_opt::<IdRow>("SELECT id FROM items", vec![])
+                    .unwrap()
+                    .is_some()
+            );
+            sql.exec("INSERT INTO items VALUES (2)", vec![]).unwrap();
+            let err = sql
+                .query_opt::<IdRow>("SELECT id FROM items", vec![])
+                .err()
+                .expect("query_opt must reject multiple rows");
+            assert!(err.to_string().contains("expected at most 1 row, got 2"));
+
+            let secret = super::SecretBlob(b"super-secret-notify-key".to_vec());
+            let dbg = format!("{secret:?}");
+            assert!(!dbg.contains("super-secret"));
+            assert!(dbg.contains("redacted"));
         }
     }
 }

@@ -1,12 +1,15 @@
 //! The Durable Objects that keep the server's state: an [`IdentityV3`] per 32-byte `account_id`,
-//! and an [`AttachmentV2`] per attachment, each with its own SQLite database. Each call the Worker
-//! makes to one, encoded with postcard, is served whole before the next, so that it is atomic, as
-//! the storage traits require; and as each identity's data is its own object's, the server grows
-//! with its users rather than through one database.
+//! and an [`AttachmentV2`] per attachment, each with its own SQLite database. Synchronous SQLite
+//! transactions inside an object execute atomically without interleaving, whereas async operations
+//! (such as R2 bucket awaits in [`AttachmentV2`]) can interleave with incoming requests and rely
+//! on explicit state transitions (`deleting`, `ON CONFLICT DO NOTHING`) for consistency. Each
+//! identity's data lives in its own object so the server scales horizontally across accounts.
 
 mod attachment;
 mod identity;
 pub(super) mod sql;
+
+use std::fmt;
 
 use protocol::connect::{self, ProcedureV3};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -126,13 +129,72 @@ impl From<ConnectV3Method> for ProcedureV3 {
     }
 }
 
+/// Typed Durable Object RPC error distinguishing transient transport/HTTP failures from corrupt
+/// or schema-mismatched internal replies.
+#[derive(Debug)]
+pub enum RpcError {
+    Transport(Error),
+    MalformedReply(String),
+}
+
+impl From<RpcError> for Error {
+    fn from(err: RpcError) -> Self {
+        match err {
+            RpcError::Transport(e) => e,
+            RpcError::MalformedReply(msg) => Error::RustError(msg),
+        }
+    }
+}
+
 /// Serialized Connect HTTP reply returned by [`IdentityV3`] for a verified v3 RPC.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// [`fmt::Debug`] redacts `body` bytes (printing only `body_len`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnectReply {
     pub status: u16,
     pub is_json: bool,
     #[serde(with = "serde_bytes")]
     pub body: Vec<u8>,
+}
+
+impl fmt::Debug for ConnectReply {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConnectReply")
+            .field("status", &self.status)
+            .field("is_json", &self.is_json)
+            .field("body_len", &self.body.len())
+            .finish()
+    }
+}
+
+impl Drop for ConnectReply {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.body);
+    }
+}
+
+/// Typed reply of [`rpc::AddAttachment`] distinguishing metadata validation failure from duplicate
+/// ID rejection.
+///
+/// Discriminant order (`0 = AlreadyExists`, `1 = Added`) is intentionally wire-compatible with
+/// legacy `bool` (`false = 0`, `true = 1`) during mixed-version rolling Durable Object deploys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AddAttachmentReply {
+    AlreadyExists,
+    Added,
+    InvalidArgument,
+}
+
+/// Typed reply of [`rpc::NoteChunk`] distinguishing missing/deleted attachments from out-of-range
+/// chunk indices.
+///
+/// Discriminant order (`0 = NotFound`, `1 = Recorded`) is intentionally wire-compatible with
+/// legacy `bool` (`false = 0`, `true = 1`) during mixed-version rolling Durable Object deploys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NoteChunkReply {
+    NotFound,
+    Recorded,
+    InvalidIndex,
 }
 
 impl From<connect::Response> for ConnectReply {
@@ -146,7 +208,7 @@ impl From<connect::Response> for ConnectReply {
 }
 
 impl From<ConnectReply> for connect::Response {
-    fn from(reply: ConnectReply) -> Self {
+    fn from(mut reply: ConnectReply) -> Self {
         Self {
             status: reply.status,
             content_type: if reply.is_json {
@@ -154,7 +216,7 @@ impl From<ConnectReply> for connect::Response {
             } else {
                 connect::CONTENT_TYPE
             },
-            body: reply.body,
+            body: std::mem::take(&mut reply.body),
         }
     }
 }
@@ -231,6 +293,8 @@ pub type StorageReply<T> = std::result::Result<T, StorageErrorCode>;
 
 /// Typed request payloads for [`IdentityCall`] and [`AttachmentCall`].
 pub mod rpc {
+    use std::fmt;
+
     use serde::{Deserialize, Serialize};
     use storage::StoredAttachment;
     #[cfg(any(test, feature = "conformance"))]
@@ -244,7 +308,8 @@ pub mod rpc {
     use worker::{Error, Result};
 
     use super::{
-        AttachmentCall, AttachmentRpc, ConnectReply, ConnectV3Method, IdentityCall, RpcCall,
+        AddAttachmentReply, AttachmentCall, AttachmentRpc, ConnectReply, ConnectV3Method,
+        IdentityCall, NoteChunkReply, RpcCall,
     };
     #[cfg(any(test, feature = "conformance"))]
     use super::{IdentityRpc, StorageReply};
@@ -284,13 +349,23 @@ pub mod rpc {
 
     /// Production Connect v3 call executed (including all SLH-DSA / ML-DSA verification) inside
     /// the target account's [`IdentityV3`] Durable Object.
-    #[derive(Debug, Serialize, Deserialize)]
+    #[derive(Serialize, Deserialize)]
     pub struct ConnectV3 {
         pub method: ConnectV3Method,
         pub server_id: protocol::NormalizedAudience,
         pub account_id: [u8; 32],
         #[serde(with = "serde_bytes")]
         pub body: Vec<u8>,
+    }
+
+    impl fmt::Debug for ConnectV3 {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("ConnectV3")
+                .field("method", &self.method)
+                .field("server_id", &self.server_id)
+                .field("body_len", &self.body.len())
+                .finish_non_exhaustive()
+        }
     }
 
     impl Drop for ConnectV3 {
@@ -302,10 +377,18 @@ pub mod rpc {
     impl_identity_rpc!(ConnectV3 => ConnectV3, Reply = ConnectReply);
 
     #[cfg(any(test, feature = "conformance"))]
-    #[derive(Debug, Serialize, Deserialize)]
+    #[derive(Serialize, Deserialize)]
     pub struct PublishV3 {
         pub record: Box<PublishV3Record>,
         pub now_ms: u64,
+    }
+    #[cfg(any(test, feature = "conformance"))]
+    impl fmt::Debug for PublishV3 {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("PublishV3")
+                .field("now_ms", &self.now_ms)
+                .finish_non_exhaustive()
+        }
     }
     #[cfg(any(test, feature = "conformance"))]
     impl_identity_rpc!(PublishV3 => PublishV3, Reply = StorageReply<PublishV3Status>);
@@ -496,7 +579,7 @@ pub mod rpc {
     pub struct AddAttachment {
         pub attachment: StoredAttachment,
     }
-    impl_attachment_rpc!(AddAttachment => Add, Reply = bool);
+    impl_attachment_rpc!(AddAttachment => Add, Reply = AddAttachmentReply);
 
     #[derive(Debug, Serialize, Deserialize)]
     pub struct GetAttachment;
@@ -506,7 +589,7 @@ pub mod rpc {
     pub struct NoteChunk {
         pub index: u32,
     }
-    impl_attachment_rpc!(NoteChunk => Note, Reply = bool);
+    impl_attachment_rpc!(NoteChunk => Note, Reply = NoteChunkReply);
 
     #[derive(Debug, Serialize, Deserialize)]
     pub struct DeleteAttachment;
@@ -577,34 +660,55 @@ pub enum AttachmentCall {
     DeleteIfIncomplete(rpc::DeleteAttachmentIfIncomplete),
 }
 
-/// Make typed `call` of the object `stub`, and decode its statically paired reply type.
-pub async fn call<R: RpcCall>(stub: &Stub, call: R) -> Result<R::Reply> {
-    let body = protocol::Zeroizing::new(call.encode()?);
+/// Decodes a postcard payload strictly, rejecting any unexpected trailing bytes.
+fn decode_exact<T: DeserializeOwned>(bytes: &[u8]) -> std::result::Result<T, String> {
+    let (value, trailing) = postcard::take_from_bytes(bytes).map_err(|e| e.to_string())?;
+    if !trailing.is_empty() {
+        return Err(format!(
+            "unexpected {} trailing bytes in postcard payload",
+            trailing.len()
+        ));
+    }
+    Ok(value)
+}
+
+/// Make typed `call` of the object `stub`, preserving the distinction between transient
+/// transport/HTTP errors and corrupt/schema-mismatched internal replies.
+pub async fn call_rpc<R: RpcCall>(stub: &Stub, call: R) -> std::result::Result<R::Reply, RpcError> {
+    let body = protocol::Zeroizing::new(call.encode().map_err(RpcError::Transport)?);
     let request = Request::new_with_init(
         "https://object/call",
         RequestInit::new()
             .with_method(Method::Post)
             .with_body(Some(Uint8Array::from(body.as_slice()).into())),
-    )?;
+    )
+    .map_err(RpcError::Transport)?;
     drop(body);
-    let mut response = stub.fetch_with_request(request).await?;
-    let answer = response.bytes().await?;
+    let mut response = stub
+        .fetch_with_request(request)
+        .await
+        .map_err(RpcError::Transport)?;
+    let answer = protocol::Zeroizing::new(response.bytes().await.map_err(RpcError::Transport)?);
     let status = response.status_code();
     if status != 200 {
         let detail = String::from_utf8_lossy(&answer);
-        console_error!("durable object RPC returned HTTP {status}: {detail}");
-        return Err(Error::RustError("durable object call failed".into()));
+        let cutoff = detail.floor_char_boundary(detail.len().min(256));
+        let detail_trimmed = &detail[..cutoff];
+        console_error!("durable object RPC returned HTTP {status}: {detail_trimmed}");
+        return Err(RpcError::Transport(Error::RustError(
+            "durable object call failed".into(),
+        )));
     }
-    postcard::from_bytes(&answer).map_err(|e| {
+    decode_exact(&answer).map_err(|e| {
         console_error!("failed to decode durable object RPC reply: {e}");
-        Error::RustError("invalid durable object reply".into())
+        RpcError::MalformedReply("invalid durable object reply".into())
     })
 }
 
 /// The call that `request`, to an object, carries.
 async fn decode<T: DeserializeOwned>(request: &mut Request) -> Result<T> {
     let body = protocol::Zeroizing::new(request.bytes().await?);
-    postcard::from_bytes(&body).map_err(|e| {
+    decode_exact(&body).map_err(|e| {
         console_error!("failed to decode durable object RPC request: {e}");
         Error::RustError("invalid internal request".into())
     })
@@ -618,9 +722,11 @@ fn answer_rpc<R: RpcCall>(value: Result<R::Reply>) -> Result<Response> {
 
 fn answer<T: Serialize>(answer: Result<T>) -> Result<Response> {
     match answer.and_then(|answer| {
-        postcard::to_allocvec(&answer).map_err(|e| Error::RustError(e.to_string()))
+        postcard::to_allocvec(&answer)
+            .map(protocol::Zeroizing::new)
+            .map_err(|e| Error::RustError(e.to_string()))
     }) {
-        Ok(body) => Response::from_bytes(body),
+        Ok(body) => crate::zeroized_bytes_response(200, "application/octet-stream", body),
         Err(e) => {
             console_error!("durable object handler failed: {e}");
             Response::error("internal storage error", 500)
@@ -699,5 +805,44 @@ mod tests {
         assert_eq!(rpc::NoteChunk { index: 0 }.encode().unwrap()[0], 2);
         assert_eq!(rpc::DeleteAttachment.encode().unwrap(), vec![3]);
         assert_eq!(rpc::DeleteAttachmentIfIncomplete.encode().unwrap(), vec![4]);
+
+        // Mixed-version rolling-deploy compatibility: `AddAttachmentReply` and `NoteChunkReply`
+        // preserve legacy `bool` postcard wire bytes (`false = [0]`, `true = [1]`).
+        assert_eq!(
+            postcard::to_allocvec(&AddAttachmentReply::AlreadyExists).unwrap(),
+            postcard::to_allocvec(&false).unwrap()
+        );
+        assert_eq!(
+            postcard::to_allocvec(&AddAttachmentReply::Added).unwrap(),
+            postcard::to_allocvec(&true).unwrap()
+        );
+        assert_eq!(
+            postcard::to_allocvec(&NoteChunkReply::NotFound).unwrap(),
+            postcard::to_allocvec(&false).unwrap()
+        );
+        assert_eq!(
+            postcard::to_allocvec(&NoteChunkReply::Recorded).unwrap(),
+            postcard::to_allocvec(&true).unwrap()
+        );
+
+        // Strict postcard decode rejects trailing garbage bytes.
+        let mut with_trailing = encoded.clone();
+        with_trailing.push(0xAA);
+        assert!(decode_exact::<IdentityCall>(&with_trailing).is_err());
+
+        // Redacted Debug never prints raw RPC request/reply bodies.
+        let req = rpc::ConnectV3 {
+            method: ConnectV3Method::PublishV3,
+            server_id: protocol::NormalizedAudience::parse("relay.example").unwrap(),
+            account_id: [0x11; 32],
+            body: b"SECRET_BODY_BYTES".to_vec(),
+        };
+        assert!(!format!("{req:?}").contains("SECRET_BODY"));
+        let rep = ConnectReply {
+            status: 200,
+            is_json: false,
+            body: b"SECRET_REPLY_TOKEN".to_vec(),
+        };
+        assert!(!format!("{rep:?}").contains("SECRET_REPLY"));
     }
 }
