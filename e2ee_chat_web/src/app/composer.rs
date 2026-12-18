@@ -413,11 +413,13 @@ pub(super) fn Composer(
                 let _ =
                     rec_bars.try_update(|bars| push_live_level(bars, level, LIVE_WAVEFORM_BARS));
             };
-            let on_max_reached = move || {
+            let on_max_reached = move |unexpected: bool| {
                 if rec_gen.try_get_value() == Some(my_gen) {
-                    ui.notify(
-                        "Maximum voice recording length reached. Preview or send when ready.",
-                    );
+                    if !unexpected {
+                        ui.notify(
+                            "Maximum voice recording length reached. Preview or send when ready.",
+                        );
+                    }
                     stop_for_preview();
                 }
             };

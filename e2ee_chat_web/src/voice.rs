@@ -190,7 +190,7 @@ impl RecordedVoice {
 #[cfg(target_arch = "wasm32")]
 struct RecorderClosures {
     _on_tick: Closure<dyn FnMut(u32, u8)>,
-    _on_max_reached: Closure<dyn FnMut()>,
+    _on_max_reached: Closure<dyn FnMut(bool)>,
     _on_error: Closure<dyn FnMut(String)>,
 }
 
@@ -289,13 +289,15 @@ pub fn is_paused() -> bool {
 ///
 /// - `on_tick(elapsed_ms, level)` fires ~10 times per second with elapsed milliseconds
 ///   (`0..=MAX_VOICE_DURATION_MS`) and quantized live level (`0..=255`).
-/// - `on_max_reached()` fires once when the 600-second recording cap is reached (recording stops
-///   automatically and remains collectable via [`stop_and_collect`]).
+/// - `on_max_reached(unexpected)` fires once when the 600-second / size cap is reached
+///   (`unexpected == false`) or when the browser stops `MediaRecorder` unexpectedly after
+///   capturing partial audio (`unexpected == true`); recording stops automatically and remains
+///   collectable via [`stop_and_collect`].
 /// - `on_error(message)` fires if `MediaRecorder` encounters a fatal error mid-recording.
 #[allow(dead_code)]
 pub async fn start_recording(
     on_tick: impl Fn(u32, u8) + 'static,
-    on_max_reached: impl Fn() + 'static,
+    on_max_reached: impl Fn(bool) + 'static,
     on_error: impl Fn(String) + 'static,
 ) -> Result<(), String> {
     #[cfg(target_arch = "wasm32")]
@@ -313,8 +315,8 @@ pub async fn start_recording(
         let on_tick_cb = Closure::<dyn FnMut(u32, u8)>::new(move |elapsed_ms: u32, level: u8| {
             on_tick(elapsed_ms, level);
         });
-        let on_max_cb = Closure::<dyn FnMut()>::new(move || {
-            on_max_reached();
+        let on_max_cb = Closure::<dyn FnMut(bool)>::new(move |unexpected: bool| {
+            on_max_reached(unexpected);
         });
         let on_err_cb = Closure::<dyn FnMut(String)>::new(move |msg: String| {
             if NEXT_RECORDING_GEN.with(|slot| should_clear_closures_for_gen(slot.get(), rec_gen)) {
@@ -381,10 +383,22 @@ pub async fn stop_and_collect() -> Result<RecordedVoice, String> {
         let fallback_mime = Reflect::get(&value, &JsValue::from_str("fallbackMime"))
             .map_err(js_error)?
             .as_string()
-            .unwrap_or_else(|| "audio/mp4".to_string());
+            .unwrap_or_default();
+        if observed_mime
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
+            && fallback_mime.trim().is_empty()
+        {
+            return Err(
+                "Browser did not report the recorded voice audio format; cannot safely package it."
+                    .to_string(),
+            );
+        }
         let (mime, ext) = normalize_voice_mime(observed_mime.as_deref(), &fallback_mime);
         let filename = build_voice_filename(&ext);
-        let file = js_voice_make_file(&blob, &filename, &mime);
+        let file = js_voice_make_file(&blob, &filename, &mime).map_err(js_error)?;
 
         let duration_ms = Reflect::get(&value, &JsValue::from_str("durationMs"))
             .map_err(js_error)?

@@ -1945,6 +1945,7 @@ node "$TMP_SNIPPET_TOOLS" rewrite-index \
 # work offline when launched from the PWA app-shell cache.
 CORE_SNIPPET_URLS=""
 CORE_SNIPPET_COUNT=0
+E2EE_CHAT_WEB_SNIPPET_COUNT=0
 if [ -d "$ASSETS/snippets" ]; then
     for snippet_dir in "$ASSETS/snippets"/*; do
         [ -e "$snippet_dir" ] || continue
@@ -1960,6 +1961,12 @@ if [ -d "$ASSETS/snippets" ]; then
         ) > "$TMP_SNIPPET_FILES"
         while IFS= read -r snippet_rel; do
             [ -n "$snippet_rel" ] || continue
+            case "$snippet_dir_name" in
+                e2ee_chat_web-*)
+                    E2EE_CHAT_WEB_SNIPPET_COUNT=$((E2EE_CHAT_WEB_SNIPPET_COUNT + 1))
+                    [ "$snippet_rel" = "inline0.js" ] || fail "expected strictly inline0.js inside $snippet_dir_name (keep a single #[wasm_bindgen(inline_js = ...)] in call/bridge.rs), found $snippet_rel"
+                    ;;
+            esac
             snippet_url="${PUBLIC_URL}assets/snippets/${snippet_dir_name}/${snippet_rel}"
             CORE_SNIPPET_URLS="${CORE_SNIPPET_URLS}
 ${snippet_url}"
@@ -1967,6 +1974,7 @@ ${snippet_url}"
         done < "$TMP_SNIPPET_FILES"
     done
 fi
+[ "$E2EE_CHAT_WEB_SNIPPET_COUNT" -eq 1 ] || fail "expected strictly 1 e2ee_chat_web-*/inline0.js snippet under $ASSETS/snippets, found $E2EE_CHAT_WEB_SNIPPET_COUNT"
 
 APP_SHELL_LIST="$(printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n' \
     "$MAIN_CSS_URL" \

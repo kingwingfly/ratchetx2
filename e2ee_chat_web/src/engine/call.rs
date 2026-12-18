@@ -537,6 +537,7 @@ impl<V: VaultStore> Engine<V> {
                 disconnect_timeout: None,
                 pending_remote_ice: Vec::new(),
                 pending_remote_ice_end_of_candidates: false,
+                pending_remote_ice_eoc_ufrag: None,
                 ice_restart_in_flight: false,
                 ice_restart_offer_sent: false,
                 ice_restart_gen: 0,
@@ -1037,7 +1038,14 @@ impl<V: VaultStore> Engine<V> {
                 return Ok(());
             }
 
-            let (buffered_remote_ice, buffered_remote_eoc, gathered_local_ice, final_audio_muted, final_video_enabled) = {
+            let (
+                buffered_remote_ice,
+                buffered_remote_eoc,
+                buffered_remote_eoc_ufrag,
+                gathered_local_ice,
+                final_audio_muted,
+                final_video_enabled,
+            ) = {
                 let mut state = self.call.inner.borrow_mut();
                 let Some(active) = state.active.as_mut().filter(|a| a.seq == seq) else {
                     return Ok(());
@@ -1047,6 +1055,7 @@ impl<V: VaultStore> Engine<V> {
                 (
                     std::mem::take(&mut active.pending_remote_ice),
                     std::mem::take(&mut active.pending_remote_ice_end_of_candidates),
+                    std::mem::take(&mut active.pending_remote_ice_eoc_ufrag),
                     active.ice_batcher.drain_ready(),
                     active.audio_muted,
                     active.video_enabled,
@@ -1069,11 +1078,23 @@ impl<V: VaultStore> Engine<V> {
             for cand in buffered_remote_ice {
                 let mid = (!cand.sdp_mid.is_empty()).then_some(cand.sdp_mid.as_str());
                 let _ = bridge
-                    .add_ice_candidate(&cand.candidate, mid, cand.sdp_mline_index)
+                    .add_ice_candidate_with_ufrag(
+                        &cand.candidate,
+                        mid,
+                        cand.sdp_mline_index,
+                        cand.username_fragment.as_deref(),
+                    )
                     .await;
             }
             if buffered_remote_eoc && self.is_live(vgen) && self.call.is_active_seq(seq) {
-                let _ = bridge.add_ice_candidate("", None, None).await;
+                let _ = bridge
+                    .add_ice_candidate_with_ufrag(
+                        "",
+                        None,
+                        None,
+                        buffered_remote_eoc_ufrag.as_deref(),
+                    )
+                    .await;
             }
             self.spawn_ice_batches(vgen, seq, peer, call_id, gathered_local_ice);
             Ok(())
@@ -1341,8 +1362,14 @@ impl<V: VaultStore> Engine<V> {
                     "Call is no longer connected; retry camera video once reconnected.".to_string(),
                 );
             }
-            let sdp = match bridge.create_offer(false, false).await {
-                Ok(sdp) => sdp,
+            let sdp = match bridge.create_offer_checked(false, false).await {
+                Ok(bridge::OfferOutcome::Created(sdp)) => sdp,
+                Ok(bridge::OfferOutcome::Superseded) => {
+                    // P2 #5: Polite glare preempted our local offer; keep desired camera video
+                    // enabled so the winning remote negotiation + polite rollback recovery
+                    // preserves and negotiates our video cleanly.
+                    return Ok(want);
+                }
                 Err(err) => {
                     if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
                         return Ok(want);
@@ -1560,8 +1587,14 @@ impl<V: VaultStore> Engine<V> {
                         .to_string(),
                 );
             }
-            let sdp = match bridge.create_offer(false, false).await {
-                Ok(sdp) => sdp,
+            let sdp = match bridge.create_offer_checked(false, false).await {
+                Ok(bridge::OfferOutcome::Created(sdp)) => sdp,
+                Ok(bridge::OfferOutcome::Superseded) => {
+                    // P2 #5: Polite glare preempted our local offer; keep local screen capture
+                    // live so the winning remote negotiation + polite rollback recovery preserves
+                    // and negotiates our screen share cleanly.
+                    return Ok(true);
+                }
                 Err(err) => {
                     if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
                         return Ok(true);
@@ -2111,8 +2144,30 @@ impl<V: VaultStore> Engine<V> {
             return;
         }
 
-        let sdp = match bridge.create_offer(true, false).await {
-            Ok(sdp) => sdp,
+        let sdp = match bridge.create_offer_checked(true, false).await {
+            Ok(bridge::OfferOutcome::Created(sdp)) => sdp,
+            Ok(bridge::OfferOutcome::Superseded) => {
+                if self.is_live(vgen)
+                    && let Some(active) = self.call.inner.borrow_mut().active.as_mut().filter(|a| {
+                        a.seq == seq && a.ice_restart_in_flight && a.ice_restart_gen == restart_gen
+                    })
+                {
+                    if allow_supersede_offer {
+                        active.ice_restart_timeout =
+                            Some(self.make_ice_restart_timeout_with_delay(
+                                vgen,
+                                seq,
+                                restart_gen,
+                                CALL_ICE_RESTART_PUSH_RETRY_MS,
+                            ));
+                    } else {
+                        active.ice_restart_in_flight = false;
+                        active.ice_restart_offer_sent = false;
+                        active.ice_restart_timeout = None;
+                    }
+                }
+                return;
+            }
             Err(err) => {
                 if self.is_live(vgen)
                     && let Some(active) = self.call.inner.borrow_mut().active.as_mut().filter(|a| {
@@ -3045,6 +3100,7 @@ impl<V: VaultStore> Engine<V> {
                     received_at_ms: now(),
                     pending_ice: Vec::new(),
                     pending_ice_end_of_candidates: false,
+                    pending_ice_eoc_ufrag: None,
                     ring_timeout: None,
                 };
                 let staged = {
@@ -3116,6 +3172,7 @@ impl<V: VaultStore> Engine<V> {
                     received_at_ms: now(),
                     pending_ice: Vec::new(),
                     pending_ice_end_of_candidates: false,
+                    pending_ice_eoc_ufrag: None,
                     ring_timeout: Some(timeout),
                 });
                 Some(seq)
@@ -3234,7 +3291,7 @@ impl<V: VaultStore> Engine<V> {
             return;
         }
 
-        let (buffered_ice, buffered_eoc) = {
+        let (buffered_ice, buffered_eoc, buffered_eoc_ufrag) = {
             let mut state = self.call.inner.borrow_mut();
             state
                 .active
@@ -3244,6 +3301,7 @@ impl<V: VaultStore> Engine<V> {
                     (
                         std::mem::take(&mut a.pending_remote_ice),
                         std::mem::take(&mut a.pending_remote_ice_end_of_candidates),
+                        std::mem::take(&mut a.pending_remote_ice_eoc_ufrag),
                     )
                 })
                 .unwrap_or_default()
@@ -3251,11 +3309,18 @@ impl<V: VaultStore> Engine<V> {
         for cand in buffered_ice {
             let mid = (!cand.sdp_mid.is_empty()).then_some(cand.sdp_mid.as_str());
             let _ = bridge
-                .add_ice_candidate(&cand.candidate, mid, cand.sdp_mline_index)
+                .add_ice_candidate_with_ufrag(
+                    &cand.candidate,
+                    mid,
+                    cand.sdp_mline_index,
+                    cand.username_fragment.as_deref(),
+                )
                 .await;
         }
         if buffered_eoc && self.is_live(vgen) && self.call.is_active_seq(seq) {
-            let _ = bridge.add_ice_candidate("", None, None).await;
+            let _ = bridge
+                .add_ice_candidate_with_ufrag("", None, None, buffered_eoc_ufrag.as_deref())
+                .await;
         }
     }
 
@@ -3268,6 +3333,17 @@ impl<V: VaultStore> Engine<V> {
     ) {
         let candidates = std::mem::take(&mut ice.candidates);
         let end_of_candidates = ice.end_of_candidates;
+        let eoc_ufrag = ice
+            .username_fragment
+            .take()
+            .filter(|u| !u.is_empty())
+            .or_else(|| {
+                candidates
+                    .iter()
+                    .rev()
+                    .find_map(|c| c.username_fragment.as_deref().filter(|u| !u.is_empty()))
+                    .map(str::to_string)
+            });
         if candidates.is_empty() && !end_of_candidates {
             return;
         }
@@ -3283,6 +3359,9 @@ impl<V: VaultStore> Engine<V> {
                     .extend(candidates.into_iter().take(room));
                 if end_of_candidates {
                     incoming.pending_ice_end_of_candidates = true;
+                    if eoc_ufrag.is_some() {
+                        incoming.pending_ice_eoc_ufrag = eoc_ufrag;
+                    }
                 }
                 return;
             }
@@ -3301,6 +3380,9 @@ impl<V: VaultStore> Engine<V> {
                     .extend(candidates.into_iter().take(room));
                 if end_of_candidates {
                     active.pending_remote_ice_end_of_candidates = true;
+                    if eoc_ufrag.is_some() {
+                        active.pending_remote_ice_eoc_ufrag = eoc_ufrag;
+                    }
                 }
                 return;
             }
@@ -3311,11 +3393,18 @@ impl<V: VaultStore> Engine<V> {
             }
             let mid = (!cand.sdp_mid.is_empty()).then_some(cand.sdp_mid.as_str());
             let _ = bridge
-                .add_ice_candidate(&cand.candidate, mid, cand.sdp_mline_index)
+                .add_ice_candidate_with_ufrag(
+                    &cand.candidate,
+                    mid,
+                    cand.sdp_mline_index,
+                    cand.username_fragment.as_deref(),
+                )
                 .await;
         }
         if end_of_candidates && self.is_live(vgen) {
-            let _ = bridge.add_ice_candidate("", None, None).await;
+            let _ = bridge
+                .add_ice_candidate_with_ufrag("", None, None, eoc_ufrag.as_deref())
+                .await;
         }
     }
 
@@ -3522,8 +3611,8 @@ impl<V: VaultStore> Engine<V> {
                                 if let Some((f_phase, f_video, f_screen)) = followup_state
                                     && (f_video || f_screen)
                                 {
-                                    match bridge.create_offer(false, false).await {
-                                        Ok(sdp)
+                                    match bridge.create_offer_checked(false, false).await {
+                                        Ok(bridge::OfferOutcome::Created(sdp))
                                             if self.is_live(vgen)
                                                 && self.call.is_active_seq(seq) =>
                                         {
@@ -4375,12 +4464,30 @@ impl<V: VaultStore> Engine<V> {
             if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
                 return;
             }
+            let batch_ufrag = if end_of_candidates {
+                candidates
+                    .iter()
+                    .rev()
+                    .find_map(|c| c.username_fragment.clone())
+                    .or_else(|| {
+                        self.call
+                            .inner
+                            .borrow()
+                            .active
+                            .as_ref()
+                            .filter(|a| a.seq == seq)
+                            .and_then(|a| a.ice_batcher.last_ufrag().map(str::to_string))
+                    })
+            } else {
+                None
+            };
             let signal = CallSignal {
                 call_id: call_id.to_vec(),
                 sent_at_ms: now(),
                 payload: Some(CallPayload::Ice(CallIce {
                     candidates,
                     end_of_candidates,
+                    username_fragment: batch_ufrag,
                 })),
             };
             if let Err(err) = self.push_call_signal_inner(peer, signal, false, None).await {
@@ -4845,6 +4952,7 @@ impl<V: VaultStore> Engine<V> {
                                 candidate: info.candidate,
                                 sdp_mid: info.sdp_mid.unwrap_or_default(),
                                 sdp_mline_index: info.sdp_mline_index,
+                                username_fragment: info.username_fragment,
                             };
                             if !active.offer_sent {
                                 // Keep buffered without draining until Offer/Answer has been sent
@@ -5212,6 +5320,33 @@ impl<V: VaultStore> Engine<V> {
             })
         };
 
+        let on_local_audio_ended = {
+            let weak = self.handle.clone();
+            Rc::new(move || {
+                let Some(engine) = weak.upgrade() else {
+                    return;
+                };
+                if !engine.is_live(vgen) || !engine.call.is_active_seq(seq) {
+                    return;
+                }
+                if let Some((peer, call_id, video_enabled, screen_sharing)) =
+                    engine.call.apply_local_audio_ended(seq, &engine.ui)
+                {
+                    engine.sync_active_media_session_state(seq);
+                    engine.spawn_media_state_signal(
+                        peer,
+                        call_id,
+                        true,
+                        video_enabled,
+                        screen_sharing,
+                    );
+                }
+                engine
+                    .ui
+                    .notify("Microphone was disconnected; select another microphone to unmute.");
+            })
+        };
+
         let on_local_video_ended = {
             let weak = self.handle.clone();
             Rc::new(move || {
@@ -5325,6 +5460,7 @@ impl<V: VaultStore> Engine<V> {
             on_control_message,
             on_screen_share_ended,
             on_screen_audio_ended,
+            on_local_audio_ended,
             on_local_video_ended,
             on_autoplay_blocked,
             on_speaking_levels,

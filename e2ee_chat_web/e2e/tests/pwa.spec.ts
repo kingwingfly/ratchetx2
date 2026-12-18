@@ -166,6 +166,13 @@ test.describe('Chrome PWA installability, core app-shell cache, badging, and lau
       const snippetEntries = cacheInfo.entries.filter((p) =>
         /^\/assets\/snippets\/[^/]+-[0-9a-f]{16}\/.+\.js$/.test(p),
       );
+      const appSnippets = snippetEntries.filter((p) =>
+        /^\/assets\/snippets\/e2ee_chat_web-[0-9a-f]{16}\/.+\.js$/.test(p),
+      );
+      expect(appSnippets).toHaveLength(1);
+      expect(appSnippets[0]).toMatch(
+        /^\/assets\/snippets\/e2ee_chat_web-[0-9a-f]{16}\/inline0\.js$/,
+      );
       expect(cacheInfo.entries).toHaveLength(18 + snippetEntries.length);
       expect(cacheInfo.entries).toContain('/');
       expect(cacheInfo.entries).toContain('/manifest.webmanifest');

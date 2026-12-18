@@ -3262,6 +3262,7 @@ mod cert_rotation_recovery_tests {
                 disconnect_timeout: None,
                 pending_remote_ice: Vec::new(),
                 pending_remote_ice_end_of_candidates: false,
+                pending_remote_ice_eoc_ufrag: None,
                 ice_restart_in_flight: false,
                 ice_restart_offer_sent: false,
                 ice_restart_gen: 0,
@@ -3499,6 +3500,7 @@ mod cert_rotation_recovery_tests {
             disconnect_timeout: None,
             pending_remote_ice: Vec::new(),
             pending_remote_ice_end_of_candidates: false,
+            pending_remote_ice_eoc_ufrag: None,
             ice_restart_in_flight: false,
             ice_restart_offer_sent: false,
             ice_restart_gen: 0,
@@ -3780,6 +3782,7 @@ mod cert_rotation_recovery_tests {
                 received_at_ms: now_ms,
                 pending_ice: Vec::new(),
                 pending_ice_end_of_candidates: false,
+                pending_ice_eoc_ufrag: None,
                 ring_timeout: None,
             });
         }
@@ -3998,6 +4001,7 @@ mod cert_rotation_recovery_tests {
                 received_at_ms: now_ms,
                 pending_ice: Vec::new(),
                 pending_ice_end_of_candidates: false,
+                pending_ice_eoc_ufrag: None,
                 ring_timeout: None,
             });
         }
@@ -4008,6 +4012,7 @@ mod cert_rotation_recovery_tests {
             payload: Some(CallPayload::Ice(CallIce {
                 candidates: Vec::new(),
                 end_of_candidates: false,
+                username_fragment: None,
             })),
         };
         futures::executor::block_on(engine.handle_call_signal(
@@ -4032,6 +4037,7 @@ mod cert_rotation_recovery_tests {
             payload: Some(CallPayload::Ice(CallIce {
                 candidates: Vec::new(),
                 end_of_candidates: true,
+                username_fragment: None,
             })),
         };
         futures::executor::block_on(engine.handle_call_signal(
@@ -4128,6 +4134,7 @@ mod cert_rotation_recovery_tests {
                 disconnect_timeout: None,
                 pending_remote_ice: Vec::new(),
                 pending_remote_ice_end_of_candidates: false,
+                pending_remote_ice_eoc_ufrag: None,
                 ice_restart_in_flight: false,
                 ice_restart_offer_sent: false,
                 ice_restart_gen: 0,
@@ -4201,8 +4208,10 @@ mod cert_rotation_recovery_tests {
                     candidate: "candidate:1 1 UDP 2122252543 127.0.0.1 50000 typ host".into(),
                     sdp_mid: "0".into(),
                     sdp_mline_index: Some(0),
+                    username_fragment: None,
                 }],
                 end_of_candidates: false,
+                username_fragment: None,
             })),
         };
         let active_eoc = CallSignal {
@@ -4211,6 +4220,7 @@ mod cert_rotation_recovery_tests {
             payload: Some(CallPayload::Ice(CallIce {
                 candidates: Vec::new(),
                 end_of_candidates: true,
+                username_fragment: None,
             })),
         };
         futures::executor::block_on(engine.handle_call_signal(
@@ -4652,6 +4662,7 @@ mod cert_rotation_recovery_tests {
                 disconnect_timeout: None,
                 pending_remote_ice: Vec::new(),
                 pending_remote_ice_end_of_candidates: false,
+                pending_remote_ice_eoc_ufrag: None,
                 ice_restart_in_flight: false,
                 ice_restart_offer_sent: false,
                 ice_restart_gen: 0,
@@ -5275,6 +5286,7 @@ mod cert_rotation_recovery_tests {
                 disconnect_timeout: None,
                 pending_remote_ice: Vec::new(),
                 pending_remote_ice_end_of_candidates: false,
+                pending_remote_ice_eoc_ufrag: None,
                 ice_restart_in_flight: false,
                 ice_restart_offer_sent: false,
                 ice_restart_gen: 0,
@@ -5739,6 +5751,7 @@ mod cert_rotation_recovery_tests {
                 received_at_ms: crate::util::now(),
                 pending_ice: Vec::new(),
                 pending_ice_end_of_candidates: false,
+                pending_ice_eoc_ufrag: None,
                 ring_timeout: None,
             });
         };
@@ -5971,8 +5984,10 @@ mod cert_rotation_recovery_tests {
                     candidate: "candidate:1 1 UDP 2122252543 127.0.0.1 60000 typ host".into(),
                     sdp_mid: "0".into(),
                     sdp_mline_index: Some(0),
+                    username_fragment: None,
                 }],
                 end_of_candidates: true,
+                username_fragment: None,
             })),
         };
         let competing_offer = CallSignal {
@@ -6194,6 +6209,7 @@ mod cert_rotation_recovery_tests {
             ),
             sdp_mid: "0".into(),
             sdp_mline_index: Some(0),
+            username_fragment: None,
         };
         let batches = vec![
             (vec![cand(1)], false),
@@ -6217,6 +6233,133 @@ mod cert_rotation_recovery_tests {
             2,
             "remaining batches after batch #1 failure must succeed"
         );
+    }
+
+    #[test]
+    fn round5d1_ice_ufrag_superseded_glare_media_and_local_audio_ended() {
+        use crate::call::bridge::ScreenShareStartResult;
+        use crate::content::{CALL_ID_LENGTH, CallIce, CallIceCandidate, CallPayload, CallSignal};
+
+        let call_id = [0x96; CALL_ID_LENGTH];
+        let (
+            alice_engine,
+            bob_engine,
+            _,
+            _,
+            alice_id,
+            _bob_id,
+            _alice_seq,
+            bob_seq,
+            _alice_mock,
+            bob_mock,
+        ) = make_connected_call_pair(call_id);
+
+        // 1. P2 #4: Inbound CallIce propagates `username_fragment` on both candidates AND EOC into
+        //    `bridge.add_ice_candidate_with_ufrag`.
+        let ice_sig = CallSignal {
+            call_id: call_id.to_vec(),
+            sent_at_ms: crate::util::now(),
+            payload: Some(CallPayload::Ice(CallIce {
+                candidates: vec![CallIceCandidate {
+                    candidate: "candidate:1 1 UDP 2122252543 127.0.0.1 55555 typ host".into(),
+                    sdp_mid: "0".into(),
+                    sdp_mline_index: Some(0),
+                    username_fragment: Some("ufrag-live-1".into()),
+                }],
+                end_of_candidates: true,
+                username_fragment: Some("ufrag-live-1".into()),
+            })),
+        };
+        futures::executor::block_on(bob_engine.handle_call_signal(
+            bob_engine.vault_gen(),
+            alice_id,
+            ice_sig,
+        ));
+        {
+            let added = bob_mock.added_ice_candidates.borrow();
+            assert_eq!(added.len(), 2, "candidate + EOC forwarded to bridge");
+            assert_eq!(added[0].3.as_deref(), Some("ufrag-live-1"));
+            assert_eq!(added[1].0, "");
+            assert_eq!(added[1].3.as_deref(), Some("ufrag-live-1"));
+        }
+
+        // 2. P2 #5: When `create_offer_checked` returns `OfferOutcome::Superseded` (empty sentinel)
+        //    during polite glare while enabling camera video or screen share, the engine MUST keep
+        //    desired media active rather than tearing it down!
+        *bob_mock.set_video_enabled_result.borrow_mut() = Ok(true);
+        *bob_mock.offer_result.borrow_mut() = Ok(String::new()); // Superseded sentinel!
+        let video_res = futures::executor::block_on(bob_engine.toggle_call_video());
+        assert_eq!(
+            video_res,
+            Ok(true),
+            "P2 #5: superseded video offer must succeed without disabling camera"
+        );
+        assert!(
+            bob_engine
+                .call
+                .inner
+                .borrow()
+                .active
+                .as_ref()
+                .unwrap()
+                .video_enabled,
+            "P2 #5: video_enabled must stay true after polite glare supersession"
+        );
+        assert_eq!(
+            bob_mock.set_video_enabled_calls.borrow().as_slice(),
+            &[true],
+            "P2 #5: must NOT call set_video_enabled(false) on superseded offer"
+        );
+
+        *bob_mock.start_screen_share_result.borrow_mut() = Ok(ScreenShareStartResult {
+            needs_reneg: true,
+            has_audio: true,
+        });
+        let screen_res = futures::executor::block_on(bob_engine.toggle_screen_share());
+        assert_eq!(
+            screen_res,
+            Ok(true),
+            "P2 #5: superseded screen-share offer must succeed without stopping screen share"
+        );
+        assert!(
+            bob_engine
+                .call
+                .inner
+                .borrow()
+                .active
+                .as_ref()
+                .unwrap()
+                .screen_sharing,
+            "P2 #5: screen_sharing must stay true after polite glare supersession"
+        );
+        assert_eq!(
+            bob_mock.stop_screen_share_calls.get(),
+            0,
+            "P2 #5: must NOT call stop_screen_share() on superseded offer"
+        );
+
+        // 3. P2 #7: `apply_local_audio_ended` marks the active call muted in UI state and returns
+        //    peer media-state context once.
+        let ended_info = bob_engine
+            .call
+            .apply_local_audio_ended(bob_seq, &bob_engine.ui);
+        assert!(ended_info.is_some());
+        assert!(
+            bob_engine
+                .ui
+                .call
+                .get_untracked()
+                .expect("active call ui")
+                .audio_muted
+        );
+        assert!(
+            bob_engine
+                .call
+                .apply_local_audio_ended(bob_seq, &bob_engine.ui)
+                .is_none(),
+            "already-muted mic loss does not emit duplicate state transition"
+        );
+        drop(alice_engine);
     }
 
     #[test]

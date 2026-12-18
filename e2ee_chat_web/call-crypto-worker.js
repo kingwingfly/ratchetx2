@@ -57,7 +57,18 @@ const REPLAY_MASK = (1n << BigInt(REPLAY_WINDOW)) - 1n;
 /** Incremented by `clearKeys` so an in-flight `importKey` or `encrypt` can never use cleared keys. */
 let clearGeneration = 0;
 
-/** Highest installed key epoch in the current call (`-1` when no keys are installed). */
+/**
+ * Set when `clearKeys({ shutdown: true })` signals final call teardown so expected pipeline abort
+ * errors during `pc.close()` stay silent while standalone `clearKeys()` + newer-epoch reinstall
+ * keeps reporting real transform failures (`P2.2`).
+ */
+let workerShuttingDown = false;
+
+/**
+ * Highest installed key epoch across this worker's lifetime (`-1` before first install).
+ * Never reset on `clearKeys()` so a reused worker can never reinstall an old epoch and repeat
+ * AES-256-GCM nonces (`P2.2`, RFC 5116 §3.1).
+ */
 let highestEpoch = -1;
 
 /** Serializes `setKeys` calls so concurrent `importKey` awaits cannot race. */
@@ -110,6 +121,14 @@ const stats = {
  * @type {Map<string, string>}
  */
 const codecHints = new Map();
+
+/**
+ * Negotiated RTP payload-type -> MIME mappings keyed by `"<operation>:<mediaKind>:<pt>"` or
+ * `"<mediaKind>:<pt>"` so multi-codec video/screen streams resolve the exact active codec from
+ * `frame.getMetadata?.()?.payloadType` even when `frame.mimeType` is absent (`P3.6`).
+ * @type {Map<string, string>}
+ */
+const payloadTypeCodecs = new Map();
 
 /**
  * Active inbound video/screen `RTCRtpScriptTransformer` instances for PLI keyframe requests on
@@ -769,6 +788,21 @@ function frameCodecMime(frame) {
   return '';
 }
 
+function framePayloadType(frame) {
+  if (!frame || typeof frame.getMetadata !== 'function') {
+    return null;
+  }
+  try {
+    const meta = frame.getMetadata();
+    if (meta && Number.isInteger(meta.payloadType) && meta.payloadType >= 0) {
+      return meta.payloadType;
+    }
+  } catch {
+    // Metadata lookup is best-effort.
+  }
+  return null;
+}
+
 function normalizeCodecHint(mimeType) {
   return typeof mimeType === 'string' ? mimeType.trim() : '';
 }
@@ -783,7 +817,7 @@ function normalizeHintOperation(op) {
   return '';
 }
 
-function setCodecHint(mediaKind, mimeType, operation = '') {
+function setCodecHint(mediaKind, mimeType, operation = '', payloadTypes = null) {
   if (mediaKind !== 'audio' && !isVideoKind(mediaKind)) {
     return;
   }
@@ -795,6 +829,21 @@ function setCodecHint(mediaKind, mimeType, operation = '') {
   } else {
     codecHints.delete(key);
   }
+  if (payloadTypes && typeof payloadTypes === 'object') {
+    const prefix = `${key}:`;
+    for (const existing of Array.from(payloadTypeCodecs.keys())) {
+      if (existing.startsWith(prefix)) {
+        payloadTypeCodecs.delete(existing);
+      }
+    }
+    for (const [ptKey, ptMime] of Object.entries(payloadTypes)) {
+      const pt = Number(ptKey);
+      const norm = normalizeCodecHint(ptMime);
+      if (Number.isInteger(pt) && pt >= 0 && norm) {
+        payloadTypeCodecs.set(`${prefix}${pt}`, norm);
+      }
+    }
+  }
 }
 
 function resolveCodecMime(frame, operation, mediaKind, pipeCodecMime = '') {
@@ -803,6 +852,31 @@ function resolveCodecMime(frame, operation, mediaKind, pipeCodecMime = '') {
     return fromFrame;
   }
   const op = normalizeHintOperation(operation);
+  const pt = framePayloadType(frame);
+  if (pt !== null) {
+    if (op) {
+      const byDirectedPt = payloadTypeCodecs.get(`${op}:${mediaKind}:${pt}`);
+      if (byDirectedPt) {
+        return byDirectedPt;
+      }
+    }
+    const bySharedPt = payloadTypeCodecs.get(`${mediaKind}:${pt}`);
+    if (bySharedPt) {
+      return bySharedPt;
+    }
+    if (mediaKind === 'screen') {
+      if (op) {
+        const byVideoDirectedPt = payloadTypeCodecs.get(`${op}:video:${pt}`);
+        if (byVideoDirectedPt) {
+          return byVideoDirectedPt;
+        }
+      }
+      const byVideoSharedPt = payloadTypeCodecs.get(`video:${pt}`);
+      if (byVideoSharedPt) {
+        return byVideoSharedPt;
+      }
+    }
+  }
   if (op) {
     const directed = codecHints.get(`${op}:${mediaKind}`);
     if (directed) {
@@ -1219,15 +1293,17 @@ function attachTransformPipe(
       requestVideoKeyFrames({ force: true, receiver: transformer });
     }
   }
-  const clearGen = clearGeneration;
   const transform = createFrameTransform(operation, mediaKind, codecMime, transformer);
+  let errored = false;
   readable
     .pipeThrough(transform)
     .pipeTo(writable)
     .catch((err) => {
-      // Expected teardown during `clearKeys`/hangup is silent; report unexpected pipeline errors
-      // while the call is still active so the bridge can recover or fail closed instead of hanging.
-      if (clearGen === clearGeneration) {
+      errored = true;
+      // Expected teardown during final call shutdown (`clearKeys({ shutdown: true })`) is silent;
+      // standalone key clearing followed by reinstalling a newer epoch keeps reporting real pipe
+      // failures so pre-existing pipes cannot fail silently (`P2.2`).
+      if (!workerShuttingDown) {
         self.postMessage({
           type: 'transformError',
           transformId,
@@ -1242,6 +1318,16 @@ function attachTransformPipe(
       if (trackVideoReceiver) {
         activeVideoReceivers.delete(transformer);
         receiversAwaitingKeyframe.delete(transformer);
+      }
+      // Emit a terminal completion event on clean pipe closure so the bridge can release strong
+      // `transformOwners` and `intentionallyStoppedTransforms` entries (`P2.3`).
+      if (!errored && transformId !== null && !workerShuttingDown) {
+        self.postMessage({
+          type: 'transformClosed',
+          transformId,
+          operation,
+          mediaKind,
+        });
       }
     });
 }
@@ -1438,25 +1524,67 @@ function enqueueSetKeys(msg) {
 }
 
 function handleActivateSendEpoch(msg, clearGen) {
-  let activated = false;
-  if (clearGen === clearGeneration && stagedSendState) {
-    const requestedEpoch = msg.epoch;
-    if (
-      requestedEpoch === undefined ||
+  const requestId = msg.requestId ?? null;
+  if (clearGen !== clearGeneration || workerShuttingDown) {
+    self.postMessage({
+      type: 'keysError',
+      requestId,
+      error: 'keys cleared before send epoch activation',
+    });
+    return;
+  }
+  const requestedEpoch = msg.epoch;
+  if (
+    requestedEpoch !== undefined &&
+    requestedEpoch !== null &&
+    (!Number.isInteger(requestedEpoch) || requestedEpoch < 0 || requestedEpoch > MAX_COUNTER)
+  ) {
+    self.postMessage({
+      type: 'keysError',
+      requestId,
+      error: `invalid send activation epoch ${String(requestedEpoch)}`,
+    });
+    return;
+  }
+  if (
+    stagedSendState &&
+    (requestedEpoch === undefined ||
       requestedEpoch === null ||
-      (Number.isInteger(requestedEpoch) && stagedSendState.epoch === requestedEpoch)
-    ) {
-      promoteStagedSendState();
-      activated = true;
-    }
+      stagedSendState.epoch === requestedEpoch)
+  ) {
+    promoteStagedSendState();
+    self.postMessage({
+      type: 'sendEpochActivated',
+      requestId,
+      epoch: sendState ? sendState.epoch : null,
+      activated: true,
+      alreadyActive: false,
+      activeSendEpoch: sendState ? sendState.epoch : null,
+      stagedSendEpoch: stagedSendState ? stagedSendState.epoch : null,
+    });
+    return;
+  }
+  if (
+    sendState &&
+    (requestedEpoch === undefined ||
+      requestedEpoch === null ||
+      sendState.epoch === requestedEpoch)
+  ) {
+    self.postMessage({
+      type: 'sendEpochActivated',
+      requestId,
+      epoch: sendState.epoch,
+      activated: false,
+      alreadyActive: true,
+      activeSendEpoch: sendState.epoch,
+      stagedSendEpoch: stagedSendState ? stagedSendState.epoch : null,
+    });
+    return;
   }
   self.postMessage({
-    type: 'sendEpochActivated',
-    requestId: msg.requestId ?? null,
-    epoch: sendState ? sendState.epoch : null,
-    activated,
-    activeSendEpoch: sendState ? sendState.epoch : null,
-    stagedSendEpoch: stagedSendState ? stagedSendState.epoch : null,
+    type: 'keysError',
+    requestId,
+    error: `send epoch ${requestedEpoch ?? 'unspecified'} is not staged or active`,
   });
 }
 
@@ -1465,19 +1593,24 @@ function enqueueActivateSendEpoch(msg) {
   setKeysQueue = setKeysQueue
     .then(() => handleActivateSendEpoch(msg, clearGen))
     .catch(() => {
-      // Activation errors are not expected; keep queue healthy.
+      // Activation errors are reported inside `handleActivateSendEpoch`; keep queue healthy.
     });
 }
 
 function handleClearKeys(msg) {
   clearGeneration += 1;
-  highestEpoch = -1;
+  if (msg && msg.shutdown === true) {
+    workerShuttingDown = true;
+    codecHints.clear();
+    payloadTypeCodecs.clear();
+  }
+  // P2.2: Never reset `highestEpoch` on `clearKeys()` so a reused worker can never reinstall a
+  // previously used epoch and repeat AES-256-GCM nonces.
   receiversAwaitingKeyframe.clear();
   for (const rx of activeVideoReceivers) {
     receiversAwaitingKeyframe.add(rx);
     lastKeyFrameRequestByReceiver.delete(rx);
   }
-  codecHints.clear();
   if (stagedSendState) {
     zeroBytes(stagedSendState.baseIv);
     stagedSendState = null;
@@ -1493,6 +1626,7 @@ function handleClearKeys(msg) {
   self.postMessage({
     type: 'keysCleared',
     requestId: msg?.requestId ?? null,
+    clearGeneration,
   });
 }
 
@@ -1528,7 +1662,12 @@ self.onmessage = (event) => {
       handleClearKeys(msg);
       break;
     case 'setCodecHint':
-      setCodecHint(msg.mediaKind, msg.mimeType ?? msg.codecMime, msg.operation ?? msg.direction);
+      setCodecHint(
+        msg.mediaKind,
+        msg.mimeType ?? msg.codecMime,
+        msg.operation ?? msg.direction,
+        msg.payloadTypes ?? null,
+      );
       if (msg.requestId !== undefined && msg.requestId !== null) {
         self.postMessage({
           type: 'codecHintSet',

@@ -1,0 +1,1221 @@
+import assert from 'node:assert/strict';
+
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+async function flushMicrotasks(rounds = 12) {
+  for (let i = 0; i < rounds; i += 1) {
+    await Promise.resolve();
+  }
+}
+
+class FakeTrack {
+  constructor(kind, id, deviceId = null, facingMode = null) {
+    this.kind = kind;
+    this.id = id;
+    this.label = id;
+    this.enabled = true;
+    this.readyState = 'live';
+    this._deviceId = deviceId;
+    this._facingMode = facingMode;
+    this.onended = null;
+    this.onmute = null;
+    this.onunmute = null;
+  }
+  getSettings() {
+    const s = {};
+    if (this._deviceId) s.deviceId = this._deviceId;
+    if (this._facingMode) s.facingMode = this._facingMode;
+    return s;
+  }
+  stop() {
+    this.readyState = 'ended';
+  }
+  fireEnded() {
+    this.readyState = 'ended';
+    if (typeof this.onended === 'function') {
+      this.onended();
+    }
+  }
+}
+
+class FakeMediaStream {
+  constructor(tracks = []) {
+    this._tracks = [...tracks];
+  }
+  getTracks() {
+    return [...this._tracks];
+  }
+  getAudioTracks() {
+    return this._tracks.filter((t) => t.kind === 'audio');
+  }
+  getVideoTracks() {
+    return this._tracks.filter((t) => t.kind === 'video');
+  }
+  getTrackById(id) {
+    return this._tracks.find((t) => t.id === id) || null;
+  }
+  addTrack(track) {
+    if (!this._tracks.includes(track)) {
+      this._tracks.push(track);
+    }
+  }
+  removeTrack(track) {
+    this._tracks = this._tracks.filter((t) => t !== track);
+  }
+}
+
+let mixedCounter = 0;
+let audioCtxStateOverride = 'running';
+let audioCtxResumeReject = false;
+let audioCtxStaySuspended = false;
+let activeOscillators = [];
+
+class FakeAudioContext {
+  constructor() {
+    this.state = audioCtxStateOverride;
+    this.sampleRate = 48000;
+    this.currentTime = 0;
+    this.destination = {};
+  }
+  resume() {
+    if (audioCtxResumeReject) {
+      return Promise.reject(new Error('AudioContext resume blocked'));
+    }
+    if (!audioCtxStaySuspended) {
+      this.state = 'running';
+    }
+    return Promise.resolve();
+  }
+  createBuffer() {
+    return {};
+  }
+  createBufferSource() {
+    return { buffer: null, connect() {}, start() {} };
+  }
+  createOscillator() {
+    const osc = {
+      type: 'sine',
+      frequency: { value: 440 },
+      stopped: false,
+      disconnected: false,
+      connect() {},
+      start() {},
+      stop() {
+        this.stopped = true;
+      },
+      disconnect() {
+        this.disconnected = true;
+      },
+    };
+    activeOscillators.push(osc);
+    return osc;
+  }
+  createAnalyser() {
+    return {
+      fftSize: 256,
+      getFloatTimeDomainData() {},
+    };
+  }
+  createMediaStreamSource(stream) {
+    return {
+      stream,
+      track: stream.getAudioTracks()[0] || null,
+      disconnected: false,
+      connect() {},
+      disconnect() {
+        this.disconnected = true;
+      },
+    };
+  }
+  createGain() {
+    return {
+      gain: {
+        value: 1,
+        setValueAtTime() {},
+        exponentialRampToValueAtTime() {},
+      },
+      disconnected: false,
+      connect() {},
+      disconnect() {
+        this.disconnected = true;
+      },
+    };
+  }
+  createMediaStreamDestination() {
+    mixedCounter += 1;
+    const mixedTrack = new FakeTrack('audio', `mixed-${mixedCounter}`);
+    return {
+      stream: new FakeMediaStream([mixedTrack]),
+    };
+  }
+}
+
+class FakeWorker {
+  constructor() {
+    this.onmessage = null;
+    this.onerror = null;
+    this.onmessageerror = null;
+    this.messages = [];
+  }
+  postMessage(msg) {
+    this.messages.push(msg);
+    if (msg && msg.requestId !== undefined) {
+      queueMicrotask(() => {
+        if (msg.type === 'setKeys') {
+          this.onmessage?.({
+            data: {
+              type: 'keysInstalled',
+              requestId: msg.requestId,
+              epoch: msg.epoch,
+              sendActivated: !Boolean(msg.deferSendActivation),
+            },
+          });
+        } else if (msg.type === 'activateSendEpoch') {
+          this.onmessage?.({
+            data: {
+              type: 'sendEpochActivated',
+              requestId: msg.requestId,
+              epoch: msg.epoch,
+              activated: true,
+            },
+          });
+        } else if (msg.type === 'clearKeys') {
+          this.onmessage?.({
+            data: { type: 'keysCleared', requestId: msg.requestId },
+          });
+        } else if (msg.type === 'getStats') {
+          this.onmessage?.({
+            data: {
+              type: 'stats',
+              requestId: msg.requestId,
+              encrypted: 0,
+              decrypted: 0,
+              dropped: 0,
+              activeSendEpoch: null,
+            },
+          });
+        }
+      });
+    }
+  }
+  terminate() {}
+}
+
+let transformCtorShouldThrow = false;
+class FakeRTCRtpScriptTransform {
+  constructor(worker, options) {
+    if (transformCtorShouldThrow) {
+      throw new Error('forced transform construction failure');
+    }
+    this.worker = worker;
+    this.options = options;
+  }
+}
+
+class FakeSender {
+  constructor(track, kind, pc) {
+    this.track = track || null;
+    this._kind = kind || track?.kind || 'audio';
+    this.transform = null;
+    this._pc = pc;
+  }
+  async replaceTrack(nextTrack) {
+    if (this._pc._replaceTrackHook) {
+      await this._pc._replaceTrackHook(this, nextTrack);
+    }
+    this.track = nextTrack;
+  }
+  getParameters() {
+    return { codecs: [] };
+  }
+}
+
+class FakeReceiver {
+  constructor(kind) {
+    this.track = new FakeTrack(kind, `remote-${kind}`);
+    this.transform = null;
+  }
+  getParameters() {
+    return { codecs: [] };
+  }
+}
+
+class FakeTransceiver {
+  constructor(kind, sender, direction = 'sendrecv', createdByAddTrack = false) {
+    this.mid = null;
+    this.direction = direction;
+    this.currentDirection = null;
+    this.stopped = undefined; // Test standard-only `direction === 'stopped'` when needed
+    this.sender = sender;
+    this.receiver = new FakeReceiver(kind);
+    this._kind = kind;
+    this._createdByAddTrack = createdByAddTrack;
+  }
+  stop() {
+    this.direction = 'stopped';
+    this.currentDirection = 'stopped';
+  }
+}
+
+class FakeRTCPeerConnection {
+  constructor() {
+    this.signalingState = 'stable';
+    this.iceConnectionState = 'connected';
+    this.connectionState = 'connected';
+    this.localDescription = null;
+    this.remoteDescription = null;
+    this._transceivers = [];
+    this._nextMid = 0;
+    this._replaceTrackHook = null;
+    this._createOfferHook = null;
+    this._createAnswerHook = null;
+    this._setLocalHook = null;
+    this._setRemoteHook = null;
+    this._addIceHook = null;
+    this._addedIce = [];
+    this._pendingLocalMids = new Set();
+    this._setLocalCalls = 0;
+    this._rollbackCalls = 0;
+    this._opQueue = Promise.resolve();
+  }
+  getTransceivers() {
+    return this._transceivers;
+  }
+  addTrack(track) {
+    const sender = new FakeSender(track, track.kind, this);
+    const t = new FakeTransceiver(track.kind, sender, 'sendrecv', true);
+    this._transceivers.push(t);
+    return sender;
+  }
+  addTransceiver(trackOrKind, init = {}) {
+    const isTrack = typeof trackOrKind !== 'string';
+    const kind = isTrack ? trackOrKind.kind : trackOrKind;
+    const track = isTrack ? trackOrKind : null;
+    const sender = new FakeSender(track, kind, this);
+    const t = new FakeTransceiver(kind, sender, init.direction || 'sendrecv', false);
+    this._transceivers.push(t);
+    return t;
+  }
+  removeTrack(sender) {
+    sender.track = null;
+  }
+  createDataChannel(label) {
+    return { label, readyState: 'open', send() {}, close() {} };
+  }
+  _buildSdp(ufrag = 'locufrag') {
+    const lines = ['v=0', `a=ice-ufrag:${ufrag}`];
+    for (const t of this._transceivers) {
+      if (t.stopped === true || t.direction === 'stopped' || t.currentDirection === 'stopped') continue;
+      if (t.mid === null) {
+        t.mid = String(this._nextMid++);
+        this._pendingLocalMids.add(t.mid);
+      }
+      lines.push(`m=${t._kind} 9 UDP/TLS/RTP/SAVPF 96`);
+      lines.push(`a=mid:${t.mid}`);
+    }
+    return lines.join('\r\n') + '\r\n';
+  }
+  async createOffer() {
+    if (this._createOfferHook) {
+      await this._createOfferHook();
+    }
+    return { type: 'offer', sdp: this._buildSdp('locufrag') };
+  }
+  _serializeOp(fn) {
+    const next = this._opQueue.then(fn, fn);
+    this._opQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+  async createAnswer() {
+    return await this._serializeOp(async () => {
+      if (this._createAnswerHook) {
+        await this._createAnswerHook();
+      }
+      if (this.signalingState !== 'have-remote-offer') {
+        throw new Error(`InvalidStateError: createAnswer in ${this.signalingState}`);
+      }
+      return { type: 'answer', sdp: this._buildSdp('ansufrag') };
+    });
+  }
+  async setLocalDescription(desc) {
+    return await this._serializeOp(async () => {
+      if (this._setLocalHook) {
+        await this._setLocalHook(desc);
+      }
+      this._setLocalCalls += 1;
+      if (desc.type === 'rollback') {
+        this._rollbackCalls += 1;
+        this._pendingLocalMids.clear();
+        this.localDescription = null;
+        this.signalingState = 'stable';
+        return;
+      }
+      this.localDescription = desc;
+      if (desc.type === 'offer') {
+        this.signalingState = 'have-local-offer';
+      } else if (desc.type === 'answer') {
+        this.signalingState = 'stable';
+      }
+    });
+  }
+  async setRemoteDescription(desc) {
+    return await this._serializeOp(async () => {
+      if (this._setRemoteHook) {
+        await this._setRemoteHook(desc);
+      }
+      this.remoteDescription = desc;
+      if (desc.type === 'offer') {
+        this.signalingState = 'have-remote-offer';
+      } else if (desc.type === 'answer') {
+        this.signalingState = 'stable';
+      }
+    });
+  }
+  async addIceCandidate(init) {
+    if (this._addIceHook) {
+      await this._addIceHook(init);
+    }
+    this._addedIce.push(init);
+  }
+  close() {
+    this.signalingState = 'closed';
+  }
+}
+
+class FakeEventTarget {
+  constructor() {
+    this._listeners = new Map();
+  }
+  addEventListener(type, fn) {
+    if (!this._listeners.has(type)) this._listeners.set(type, new Set());
+    this._listeners.get(type).add(fn);
+  }
+  removeEventListener(type, fn) {
+    this._listeners.get(type)?.delete(fn);
+  }
+  dispatch(type) {
+    const set = this._listeners.get(type);
+    if (!set) return;
+    for (const fn of [...set]) fn({ type, target: this });
+  }
+}
+
+class FakeMediaElement extends FakeEventTarget {
+  constructor(id, opts = {}) {
+    super();
+    this.id = id;
+    this.isConnected = opts.isConnected ?? true;
+    this.hidden = false;
+    this.srcObject = null;
+    this.muted = Boolean(opts.muted);
+    this.paused = false;
+    this.readyState = 2;
+    this.videoWidth = 640;
+    this._sinkErr = opts.sinkErr || null;
+    this._sinkId = '';
+    this._sinkCalls = [];
+    this._requestPipGate = null;
+    if (opts.hasStandardPip) {
+      this.requestPictureInPicture = async () => {
+        if (this._requestPipGate) {
+          const g = this._requestPipGate;
+          this._requestPipGate = null;
+          await g;
+        }
+        globalThis.document.pictureInPictureElement = this;
+        this.dispatch('enterpictureinpicture');
+        return { width: 320, height: 180 };
+      };
+    }
+  }
+  closest() {
+    return null;
+  }
+  play() {
+    this.paused = false;
+    return Promise.resolve();
+  }
+  async setSinkId(id) {
+    this._sinkCalls.push(id);
+    if (this._sinkErr) {
+      throw this._sinkErr;
+    }
+    this._sinkId = id;
+  }
+}
+
+class FakeDocument extends FakeEventTarget {
+  constructor() {
+    super();
+    this.pictureInPictureEnabled = true;
+    this.pictureInPictureElement = null;
+    this.visibilityState = 'visible';
+    this._elements = new Map();
+    this._exitPipCalls = 0;
+    this.exitPictureInPicture = async () => {
+      this._exitPipCalls += 1;
+      const prev = this.pictureInPictureElement;
+      this.pictureInPictureElement = null;
+      if (prev) prev.dispatch('leavepictureinpicture');
+    };
+  }
+  register(el) {
+    el.isConnected = true;
+    this._elements.set(el.id, el);
+  }
+  unregister(id) {
+    const el = this._elements.get(id);
+    if (el) {
+      el.isConnected = false;
+      this._elements.delete(id);
+    }
+  }
+  getElementById(id) {
+    return this._elements.get(id) || null;
+  }
+}
+
+FakeSender.prototype.transform = null;
+FakeReceiver.prototype.transform = null;
+globalThis.MediaStream = FakeMediaStream;
+globalThis.AudioContext = FakeAudioContext;
+globalThis.Worker = FakeWorker;
+globalThis.RTCPeerConnection = FakeRTCPeerConnection;
+globalThis.RTCRtpSender = FakeSender;
+globalThis.RTCRtpReceiver = FakeReceiver;
+globalThis.RTCRtpScriptTransform = FakeRTCRtpScriptTransform;
+globalThis.HTMLMediaElement = { prototype: { setSinkId() {} } };
+globalThis.HTMLVideoElement = { prototype: {} };
+if (!globalThis.crypto || !globalThis.crypto.subtle) {
+  Object.defineProperty(globalThis, 'crypto', {
+    configurable: true,
+    value: { subtle: {} },
+  });
+}
+
+let nextUserMedia = null;
+let nextDisplayMedia = null;
+let getUserMediaCalls = 0;
+let wakeLockRequests = 0;
+let wakeLockSentinels = [];
+let mediaSessionObj = null;
+
+function installEnv(doc) {
+  globalThis.document = doc;
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: {
+      mediaSession: mediaSessionObj,
+      wakeLock: {
+        request: async () => {
+          wakeLockRequests += 1;
+          const s = {
+            released: false,
+            onrelease: null,
+            async release() {
+              this.released = true;
+              if (typeof this.onrelease === 'function') this.onrelease();
+            },
+          };
+          wakeLockSentinels.push(s);
+          return s;
+        },
+      },
+      mediaDevices: {
+        getUserMedia: async (constraints) => {
+          getUserMediaCalls += 1;
+          if (!nextUserMedia) throw new Error('unexpected getUserMedia');
+          return await nextUserMedia(constraints);
+        },
+        getDisplayMedia: async () => {
+          if (!nextDisplayMedia) throw new Error('unexpected getDisplayMedia');
+          return await nextDisplayMedia();
+        },
+        enumerateDevices: async () => [],
+      },
+    },
+  });
+}
+
+const doc = new FakeDocument();
+installEnv(doc);
+
+// ===========================================================================
+// P1.1 + P1.5: stopMediaAndKeys() synchronously stops pending mic/camera/screen
+// tracks & pending mixers AND immediately rejects unsettled WebRTC promises
+// ===========================================================================
+{
+  const ctrl = new JsCallController('/worker.js', '[]', false, {});
+  const mic1 = new FakeTrack('audio', 'mic-p11', 'dev-mic-1');
+  nextUserMedia = async () => new FakeMediaStream([mic1]);
+  await ctrl.startLocalMedia(true, false, 'dev-mic-1', null, null);
+
+  // Start a switchAudioDevice that hangs inside replaceTrack(mic2)
+  const mic2 = new FakeTrack('audio', 'mic-p11-2', 'dev-mic-2');
+  nextUserMedia = async () => new FakeMediaStream([mic2]);
+  const neverSettles = deferred();
+  ctrl.pc._replaceTrackHook = () => neverSettles.promise;
+  const switchPromise = ctrl.switchAudioDevice('dev-mic-2');
+  await flushMicrotasks();
+
+  // Start an unsettled setRemoteDescription() call too (P1.5)
+  const srdNeverSettles = deferred();
+  ctrl.pc._setRemoteHook = () => srdNeverSettles.promise;
+  const srdPromise = ctrl.handleOfferAndCreateAnswer('v=0\r\na=ice-ufrag:rem1\r\n', true);
+  await flushMicrotasks();
+
+  // Synchronously stop media & keys BEFORE either promise resolves!
+  ctrl.stopMediaAndKeys();
+  assert.equal(mic1.readyState, 'ended', 'P1.1: committed mic stopped synchronously');
+  assert.equal(mic2.readyState, 'ended', 'P1.1: pending replacement mic stopped synchronously');
+
+  // Both hung promises MUST reject immediately without resolving neverSettles/srdNeverSettles
+  await assert.rejects(switchPromise, /disposed|stopped/i);
+  await assert.rejects(srdPromise, /disposed|stopped/i);
+  ctrl.dispose();
+}
+
+// ===========================================================================
+// P1.2: Mute pressed during superseded mic rollback keeps restored raw mic muted
+// ===========================================================================
+{
+  const ctrl = new JsCallController('/worker.js', '[]', false, {});
+  const mic1 = new FakeTrack('audio', 'mic-p12-1', 'dev-mic-1');
+  nextUserMedia = async () => new FakeMediaStream([mic1]);
+  await ctrl.startLocalMedia(true, false, 'dev-mic-1', null, null);
+
+  const mic2 = new FakeTrack('audio', 'mic-p12-2', 'dev-mic-2');
+  const mic3 = new FakeTrack('audio', 'mic-p12-3', 'dev-mic-3');
+  let callIdx = 0;
+  nextUserMedia = async () => {
+    callIdx += 1;
+    return new FakeMediaStream([callIdx === 1 ? mic2 : mic3]);
+  };
+
+  const mic2Gate = deferred();
+  let rollbackObservedEnabled = null;
+  ctrl.pc._replaceTrackHook = async (sender, track) => {
+    if (track === mic2) {
+      await mic2Gate.promise;
+    } else if (track === mic1) {
+      rollbackObservedEnabled = mic1.enabled;
+    }
+  };
+
+  const p2 = ctrl.switchAudioDevice('dev-mic-2');
+  await flushMicrotasks();
+  // Supersede with mic3 while mic2 is mid-replaceTrack AND mute audio!
+  const p3 = ctrl.switchAudioDevice('dev-mic-3');
+  ctrl.setAudioMuted(true);
+  assert.equal(mic1.enabled, false, 'P1.2: live mic1 muted immediately');
+  assert.equal(mic2.enabled, false, 'P1.2: pending mic2 muted immediately');
+
+  mic2Gate.resolve();
+  await assert.rejects(p2, /superseded/i);
+  await p3;
+  assert.equal(ctrl.localAudioTrack, mic3);
+  assert.equal(mic3.enabled, false, 'P1.2: final committed mic3 stays muted');
+  assert.equal(mic2.readyState, 'ended');
+  if (rollbackObservedEnabled !== null) {
+    assert.equal(rollbackObservedEnabled, false, 'P1.2: restored mic1 never enabled while muted');
+  }
+  ctrl.dispose();
+}
+
+// ===========================================================================
+// P1.3 + P3.14: stopScreenShare synchronously stops display audio while mic
+// replaceTrack hangs; ended screen track rejected; mixer rebuild failure emits
+// onScreenAudioEnded once
+// ===========================================================================
+{
+  const screenAudioEndedEvents = [];
+  const ctrl = new JsCallController('/worker.js', '[]', false, {
+    onScreenAudioEnded: () => screenAudioEndedEvents.push(1),
+  });
+  const mic1 = new FakeTrack('audio', 'mic-p13', 'dev-mic-1');
+  nextUserMedia = async () => new FakeMediaStream([mic1]);
+  await ctrl.startLocalMedia(true, false, 'dev-mic-1', null, null);
+
+  // Ended display video track must be rejected during startScreenShare
+  const deadScrVid = new FakeTrack('video', 'dead-scr');
+  deadScrVid.stop();
+  nextDisplayMedia = async () => new FakeMediaStream([deadScrVid]);
+  await assert.rejects(() => ctrl.startScreenShare(), /ended/i);
+
+  // Start real screen share with audio
+  const scrVid = new FakeTrack('video', 'live-scr-vid');
+  const scrAud = new FakeTrack('audio', 'live-scr-aud');
+  nextDisplayMedia = async () => new FakeMediaStream([scrVid, scrAud]);
+  const res = await ctrl.startScreenShare();
+  assert.equal(res.hasAudio, true);
+
+  // Hang a mic switch inside replaceTrack, then call stopScreenShare()
+  const mic2 = new FakeTrack('audio', 'mic-p13-2', 'dev-mic-2');
+  nextUserMedia = async () => new FakeMediaStream([mic2]);
+  const hangGate = deferred();
+  ctrl.pc._replaceTrackHook = async (sender, track) => {
+    if (track && track.id.startsWith('mixed-')) {
+      await hangGate.promise;
+    }
+  };
+  const switchP = ctrl.switchAudioDevice('dev-mic-2');
+  await flushMicrotasks();
+
+  const stopP = ctrl.stopScreenShare();
+  // Synchronously BEFORE hangGate resolves, display video & audio tracks must already be stopped!
+  assert.equal(scrVid.readyState, 'ended', 'P1.3: display video stopped synchronously');
+  assert.equal(scrAud.readyState, 'ended', 'P1.3: display audio stopped synchronously');
+
+  hangGate.resolve();
+  await Promise.all([switchP, stopP]);
+  assert.equal(ctrl.screenAudioMixer, null);
+  assert.equal(ctrl.audioSender.track, mic2);
+
+  // P3.14: When AudioContext stays suspended during switchAudioDevice while screen audio is live,
+  // mixer rebuild fails -> raw mic restored AND onScreenAudioEnded emitted once.
+  const scrVid2 = new FakeTrack('video', 'live-scr-vid-2');
+  const scrAud2 = new FakeTrack('audio', 'live-scr-aud-2');
+  nextDisplayMedia = async () => new FakeMediaStream([scrVid2, scrAud2]);
+  ctrl.pc._replaceTrackHook = null;
+  const res2 = await ctrl.startScreenShare();
+  assert.equal(res2.hasAudio, true);
+
+  // Force shared AudioContext into suspended state that refuses resume
+  const sharedCtx = getSharedAudioContext(false);
+  sharedCtx.state = 'suspended';
+  audioCtxStaySuspended = true;
+  audioCtxResumeReject = true;
+  const mic3 = new FakeTrack('audio', 'mic-p314', 'dev-mic-3');
+  nextUserMedia = async () => new FakeMediaStream([mic3]);
+  await ctrl.switchAudioDevice('dev-mic-3');
+  assert.equal(ctrl.audioSender.track, mic3, 'P3.14: falls back to raw mic3 when mixer rebuild fails');
+  assert.equal(ctrl.screenAudioTrack, null, 'P3.14: screen audio cleared after mixer rebuild failure');
+  assert.equal(screenAudioEndedEvents.length, 1, 'P3.14: onScreenAudioEnded emitted once');
+
+  audioCtxStaySuspended = false;
+  audioCtxResumeReject = false;
+  sharedCtx.state = 'running';
+  ctrl.dispose();
+}
+
+// ===========================================================================
+// P1.4: Fail-closed pc.ontrack stops untransformed remote track, does not
+// attach it to remoteStream, emits fatal onError once, and blocks SDP handlers
+// ===========================================================================
+{
+  const errors = [];
+  const remoteStates = [];
+  const ctrl = new JsCallController('/worker.js', '[]', false, {
+    onError: (msg) => errors.push(msg),
+    onRemoteTrack: (a, v, s) => remoteStates.push({ a, v, s }),
+  });
+
+  transformCtorShouldThrow = true;
+  const incomingTrack = new FakeTrack('audio', 'unencrypted-remote-audio');
+  const fakeRx = new FakeReceiver('audio');
+  fakeRx.track = incomingTrack;
+  ctrl.pc.ontrack({
+    track: incomingTrack,
+    receiver: fakeRx,
+    transceiver: { mid: '0', receiver: fakeRx },
+    streams: [new FakeMediaStream([incomingTrack])],
+  });
+  transformCtorShouldThrow = false;
+
+  assert.equal(incomingTrack.readyState, 'ended', 'P1.4: untransformed remote track stopped immediately');
+  assert.equal(ctrl.remoteStream.getTracks().length, 0, 'P1.4: untransformed track never added to remoteStream');
+  assert.equal(errors.length, 1, 'P1.4: fatal media encryption error emitted once');
+  assert.equal(ctrl.mediaEncryptionFailed, true);
+
+  // Second failure must not spam duplicate onError
+  ctrl._failMediaEncryption('duplicate failure');
+  assert.equal(errors.length, 1, 'P1.4: _failMediaEncryption is idempotent');
+
+  // SDP handlers fail closed once mediaEncryptionFailed is set
+  await assert.rejects(() => ctrl.createOffer(false, false), /encryption/i);
+  await assert.rejects(() => ctrl.handleOfferAndCreateAnswer('v=0\r\n', true), /encryption/i);
+  await assert.rejects(() => ctrl.handleAnswer('v=0\r\n'), /encryption/i);
+  ctrl.dispose();
+}
+
+// ===========================================================================
+// P2.4 + P2.6: Polite glare preempts suspended createOffer() via negotiationGen
+// AND standard-only `direction === 'stopped'` transceiver is skipped
+// ===========================================================================
+{
+  const ctrl = new JsCallController('/worker.js', '[]', false, {});
+  const mic1 = new FakeTrack('audio', 'mic-p24');
+  nextUserMedia = async () => new FakeMediaStream([mic1]);
+  await ctrl.startLocalMedia(true, false, null, null, null);
+
+  // Add a standard-only stopped video transceiver (`stopped === undefined`, `direction === 'stopped'`)
+  const stoppedT = ctrl.pc.addTransceiver('video', { direction: 'stopped' });
+  stoppedT.stopped = undefined;
+  stoppedT.currentDirection = 'stopped';
+
+  // Camera enable must skip the stopped transceiver and allocate/use a fresh usable one
+  const cam1 = new FakeTrack('video', 'cam-p26', 'dev-cam-1', 'user');
+  nextUserMedia = async () => new FakeMediaStream([cam1]);
+  await ctrl.setVideoEnabled(true);
+  assert.notEqual(ctrl.videoSender, stoppedT.sender, 'P2.6: stopped transceiver must not be reused');
+
+  // Polite glare while createOffer() is suspended:
+  const offerGate = deferred();
+  ctrl.pc._createOfferHook = () => offerGate.promise;
+  const staleOfferPromise = ctrl.createOffer(false, false);
+  await flushMicrotasks();
+  assert.equal(ctrl.makingOffer, true);
+
+  // Remote offer arrives while polite peer is suspended inside createOffer()!
+  const answer = await ctrl.handleOfferAndCreateAnswer('v=0\r\na=ice-ufrag:peer24\r\n', true);
+  assert.ok(answer.length > 0, 'P2.4: polite peer answers incoming offer immediately');
+  assert.equal(ctrl.pc.signalingState, 'stable');
+  const setLocalCallsAfterAnswer = ctrl.pc._setLocalCalls;
+
+  // Now the old createOffer() finally resolves -> returns empty superseded sentinel and NEVER calls setLocalDescription!
+  offerGate.resolve();
+  assert.equal(
+    await staleOfferPromise,
+    '',
+    'P2.4 + P2 #5: superseded createOffer returns empty sentinel',
+  );
+  assert.equal(
+    ctrl.pc._setLocalCalls,
+    setLocalCallsAfterAnswer,
+    'P2.4: superseded createOffer must never install stale local offer',
+  );
+
+  // P1 #1: Polite remote offer arriving while `setLocalDescription(offer)` is ALREADY pending on
+  // a serialized RTCPeerConnection MUST NOT suffer a stale rollback into `have-remote-offer`!
+  ctrl.pc._createOfferHook = null;
+  const sldGate = deferred();
+  ctrl.pc._setLocalHook = async (desc) => {
+    if (desc.type === 'offer') {
+      await sldGate.promise;
+    }
+  };
+  const localOffer2 = ctrl.createOffer(false, false);
+  await flushMicrotasks();
+  assert.equal(ctrl.pc.signalingState, 'stable', 'setLocalDescription(offer) still suspended');
+
+  // Polite remote offer arrives while local `setLocalDescription(offer)` is suspended!
+  const remoteAnswer2Promise = ctrl.handleOfferAndCreateAnswer(
+    'v=0\r\na=ice-ufrag:peer24b\r\n',
+    true,
+  );
+  await flushMicrotasks();
+
+  // Release suspended local `setLocalDescription(offer)` -> local offer returns '' WITHOUT
+  // rolling back on its own; winning polite remote offer owns rollback exclusively and answers!
+  sldGate.resolve();
+  ctrl.pc._setLocalHook = null;
+  const [supersededResult, winningAnswer] = await Promise.all([
+    localOffer2,
+    remoteAnswer2Promise,
+  ]);
+  assert.equal(supersededResult, '', 'P1 #1: superseded local offer returns empty sentinel');
+  assert.ok(winningAnswer.length > 0, 'P1 #1: winning polite offer answered cleanly');
+  assert.equal(ctrl.pc._rollbackCalls, 1, 'P1 #1: strictly ONE rollback owned by winning polite offer');
+  assert.equal(ctrl.pc.signalingState, 'stable', 'P1 #1: connection settles cleanly in stable');
+  ctrl.dispose();
+}
+
+// ===========================================================================
+// P2.7: Serialized ICE queue, separate pendingRemoteEoc never evicted by 128
+// candidates, and ignored-offer ufrag drops late candidates even with existing
+// remoteDescription
+// ===========================================================================
+{
+  const ctrl = new JsCallController('/worker.js', '[]', false, {});
+  const mic1 = new FakeTrack('audio', 'mic-p27');
+  nextUserMedia = async () => new FakeMediaStream([mic1]);
+  await ctrl.startLocalMedia(true, false, null, null, null);
+
+  // Queue 130 remote candidates + EOC BEFORE remoteDescription is set
+  const adds = [];
+  for (let i = 0; i < 130; i += 1) {
+    adds.push(ctrl.addIceCandidate(`candidate:${i}`, '0', 0, 'goodufrag'));
+  }
+  adds.push(ctrl.addIceCandidate('', null, null, null)); // EOC
+  await Promise.all(adds);
+  assert.equal(ctrl.pendingRemoteCandidates.length, 128, 'P2.7: bounded to 128 candidates');
+  assert.equal(ctrl.pendingRemoteEoc, true, 'P2.7: EOC stored separately and never evicted');
+
+  // Apply remote offer with ufrag 'goodufrag' -> drains 128 candidates + EOC null
+  await ctrl.handleOfferAndCreateAnswer('v=0\r\na=ice-ufrag:goodufrag\r\n', true);
+  assert.equal(ctrl.pc._addedIce.length, 129, 'P2.7: drained 128 candidates plus EOC');
+  assert.equal(ctrl.pc._addedIce[128], null, 'P2.7: EOC delivered after all buffered candidates');
+  assert.equal(ctrl.pendingRemoteEoc, false);
+
+  // Impolite glare ignores remote offer with ufrag 'badufrag'; subsequent candidates with
+  // usernameFragment 'badufrag' (OR inline `ufrag badufrag` from older peers!) must be dropped
+  // even though remoteDescription is already set, while valid candidates matching
+  // `acceptedRemoteUfrag` ('goodufrag') MUST still pass through (`P2 #4`)!
+  await ctrl.createOffer(false, false);
+  const ignored = await ctrl.handleOfferAndCreateAnswer('v=0\r\na=ice-ufrag:badufrag\r\n', false);
+  assert.equal(ignored, '');
+  const beforeCount = ctrl.pc._addedIce.length;
+  await ctrl.addIceCandidate('candidate:ignored', '0', 0, 'badufrag');
+  await ctrl.addIceCandidate('candidate:1 1 udp 1 127.0.0.1 9 typ host ufrag badufrag', '0', 0, null);
+  assert.equal(
+    ctrl.pc._addedIce.length,
+    beforeCount,
+    'P2.7 + P2 #4: ignored ufrag candidates (explicit and inline) dropped',
+  );
+  await ctrl.addIceCandidate('candidate:1 1 udp 1 127.0.0.1 9 typ host ufrag goodufrag', '0', 0, null);
+  assert.equal(
+    ctrl.pc._addedIce.length,
+    beforeCount + 1,
+    'P2 #4: valid candidate matching acceptedRemoteUfrag is NOT dropped during ignored glare',
+  );
+  ctrl.dispose();
+}
+
+// ===========================================================================
+// P2.9: Suspended AudioContext preserves raw mic on startScreenShare with audio
+// ===========================================================================
+{
+  const sharedCtx = getSharedAudioContext(true);
+  sharedCtx.state = 'suspended';
+  audioCtxStaySuspended = true;
+  audioCtxResumeReject = true;
+
+  const ctrl = new JsCallController('/worker.js', '[]', false, {});
+  const mic1 = new FakeTrack('audio', 'mic-p29');
+  nextUserMedia = async () => new FakeMediaStream([mic1]);
+  await ctrl.startLocalMedia(true, false, null, null, null);
+
+  const scrVid = new FakeTrack('video', 'scr-p29-vid');
+  const scrAud = new FakeTrack('audio', 'scr-p29-aud');
+  nextDisplayMedia = async () => new FakeMediaStream([scrVid, scrAud]);
+  const res = await ctrl.startScreenShare();
+  assert.equal(res.hasAudio, false, 'P2.9: suspended AudioContext must not claim screen audio active');
+  assert.equal(ctrl.screenAudioMixer, null);
+  assert.equal(ctrl.audioSender.track, mic1, 'P2.9: raw mic preserved when AudioContext cannot run');
+  assert.equal(scrAud.readyState, 'ended', 'P2.9: unused screen audio track stopped');
+
+  audioCtxStaySuspended = false;
+  audioCtxResumeReject = false;
+  sharedCtx.state = 'running';
+  ctrl.dispose();
+}
+
+// ===========================================================================
+// P2.10 + P3.13: Audible element setSinkId failure not masked by muted video,
+// and legacy attachRemoteMedia(videoId, null) combines live video + remote audio
+// ===========================================================================
+{
+  const testDoc = new FakeDocument();
+  const remoteAudEl = new FakeMediaElement('call-remote-audio', {
+    sinkErr: new Error('NotFoundError: speaker unplugged'),
+  });
+  const remoteVidEl = new FakeMediaElement('call-remote-video', { muted: true });
+  testDoc.register(remoteAudEl);
+  testDoc.register(remoteVidEl);
+  installEnv(testDoc);
+
+  const ctrl = new JsCallController('/worker.js', '[]', false, {});
+  ctrl.attachMediaStreams('call-remote-video', null, null, null, 'call-remote-audio');
+
+  await assert.rejects(
+    () => ctrl.setAudioOutputDevice('spk-dead'),
+    /unplugged/i,
+    'P2.10: muted video accepting setSinkId must NOT mask audible element failure',
+  );
+  assert.notEqual(ctrl.selectedAudioOutputDeviceId, 'spk-dead', 'P2.10: failed sink not cached');
+
+  // P3.13: Legacy attachRemoteMedia(videoId, null) constructs combined stream with remote audio
+  const remAudio = new FakeTrack('audio', 'rem-aud-p313');
+  const remVideo = new FakeTrack('video', 'rem-vid-p313');
+  ctrl.remoteStream.addTrack(remAudio);
+  ctrl.remoteCameraTrack = remVideo;
+  ctrl.remoteCameraStream = new FakeMediaStream([remVideo]);
+  ctrl.attachRemoteMedia('call-remote-video', null);
+  assert.equal(remoteVidEl.muted, false, 'P3.13: legacy video element must be unmuted');
+  assert.ok(remoteVidEl.srcObject, 'P3.13: legacy video element has combined MediaStream');
+  assert.equal(
+    remoteVidEl.srcObject.getAudioTracks().length,
+    1,
+    'P3.13: combined stream includes live remote audio track',
+  );
+  assert.equal(
+    remoteVidEl.srcObject.getVideoTracks().length,
+    1,
+    'P3.13: combined stream includes live remote video track',
+  );
+  ctrl.dispose();
+}
+
+// ===========================================================================
+// P2.15 + P3.1 + P3.2 + P3.3 + P3.4 + P3-1:
+// - Detached pending PiP exits cleanly on resolution
+// - MediaSession rejected promises cause zero unhandledRejections
+// - Released Wake Lock sentinel is reacquired on visibilitychange
+// - Committed mic track.onended cleans up localAudioTrack
+// - Camera-off switchVideoDevice does NOT invoke getUserMedia
+// - Draining old bridge disposal leaves new call's ringtone alive
+// ===========================================================================
+{
+  const testDoc = new FakeDocument();
+  const pipVid = new FakeMediaElement('call-remote-video', { hasStandardPip: true });
+  testDoc.register(pipVid);
+
+  mediaSessionObj = {
+    metadata: null,
+    playbackState: 'none',
+    setActionHandler() {},
+    setMicrophoneActive() {
+      return Promise.reject(new Error('NotAllowedError: async mic state rejected'));
+    },
+    setCameraActive() {
+      return Promise.reject(new Error('NotAllowedError: async cam state rejected'));
+    },
+  };
+  wakeLockRequests = 0;
+  wakeLockSentinels = [];
+  installEnv(testDoc);
+
+  const ctrl = new JsCallController('/worker.js', '[]', false, {});
+  await flushMicrotasks();
+  assert.equal(wakeLockRequests, 1, 'P3.2: initial Wake Lock acquired');
+
+  // Simulate OS silently releasing sentinel (released === true without onrelease clearing ref)
+  wakeLockSentinels[0].released = true;
+  ctrl.onForegroundReturn();
+  await flushMicrotasks();
+  assert.equal(wakeLockRequests, 2, 'P3.2: released Wake Lock sentinel reacquired on foreground return');
+
+  const mic1 = new FakeTrack('audio', 'mic-p33', 'dev-mic-1');
+  nextUserMedia = async () => new FakeMediaStream([mic1]);
+  await ctrl.startLocalMedia(true, false, 'dev-mic-1', null, null);
+  wakeLockSentinels[1].released = true;
+  testDoc.visibilityState = 'visible';
+  testDoc.dispatch('visibilitychange');
+  await flushMicrotasks();
+  assert.equal(wakeLockRequests, 3, 'P3.2: released Wake Lock sentinel also reacquired on visibilitychange');
+  ctrl.setAudioMuted(true); // triggers rejected MediaSession setMicrophoneActive promise (P3.1)
+  await flushMicrotasks();
+
+  // P3.4: switchVideoDevice while camera is OFF must NOT call getUserMedia
+  const gumBefore = getUserMediaCalls;
+  await ctrl.switchVideoDevice('dev-cam-preferred');
+  assert.equal(getUserMediaCalls, gumBefore, 'P3.4: camera-off switchVideoDevice defers getUserMedia');
+  assert.equal(ctrl.selectedVideoDeviceId, 'dev-cam-preferred');
+
+  // P3.3 + P2 #7: Committed mic firing onended detaches localAudioTrack cleanly, notifies
+  // onLocalAudioEnded, and updates MediaSession microphoneActive to false!
+  let localAudioEndedCount = 0;
+  ctrl.callbacks.onLocalAudioEnded = () => {
+    localAudioEndedCount += 1;
+  };
+  mic1.fireEnded();
+  await ctrl.audioOpQueue;
+  await flushMicrotasks();
+  assert.equal(ctrl.localAudioTrack, null, 'P3.3: committed mic onended clears localAudioTrack');
+  assert.equal(localAudioEndedCount, 1, 'P2 #7: onLocalAudioEnded callback invoked');
+
+  // P2.15: Unmounting element while manual requestPictureInPicture is pending exits PiP on settle
+  const pipGate = deferred();
+  pipVid._requestPipGate = pipGate.promise;
+  const pipPromise = ctrl.togglePictureInPicture('call-remote-video');
+  await flushMicrotasks();
+  testDoc.unregister('call-remote-video'); // detach before requestPictureInPicture settles
+  pipGate.resolve();
+  const pipEntered = await pipPromise;
+  await flushMicrotasks();
+  assert.equal(pipEntered, false, 'P2.15: detached pending PiP returns false');
+  assert.equal(testDoc.pictureInPictureElement, null, 'P2.15: detached pending PiP immediately exited');
+  assert.ok(testDoc._exitPipCalls >= 1);
+
+  // P3-1: Ringtone ownership across overlapping calls
+  activeOscillators = [];
+  const call1 = ctrl;
+  const call2 = new JsCallController('/worker.js', '[]', false, {});
+  call1.playRingtone(true);
+  const call1Token = call1.ringtoneToken;
+  assert.ok(call1Token > 0);
+  call2.playRingtone(false);
+  const call2Token = call2.ringtoneToken;
+  assert.notEqual(call2Token, call1Token);
+  const call2OscCountBefore = activeOscillators.length;
+  // Disposing call1 MUST NOT silence call2's ringtone!
+  call1.dispose();
+  assert.ok(activeRingtone && activeRingtone.token === call2Token, 'P3-1: call1 dispose preserves call2 ringtone');
+  assert.equal(activeOscillators.length, call2OscCountBefore);
+  call2.dispose();
+  assert.equal(activeRingtone, null, 'P3-1: call2 dispose stops its own ringtone');
+}
+
+// ===========================================================================
+// P2 #2: Ending previous mic during switchAudioDevice MUST NOT detach new mic
+// ===========================================================================
+{
+  const ctrl = new JsCallController('/worker.js', '[]', false, {});
+  const mic1 = new FakeTrack('audio', 'mic-p22-1', 'dev-mic-1');
+  nextUserMedia = async () => new FakeMediaStream([mic1]);
+  await ctrl.startLocalMedia(true, false, 'dev-mic-1', null, null);
+
+  const mic2 = new FakeTrack('audio', 'mic-p22-2', 'dev-mic-2');
+  nextUserMedia = async () => new FakeMediaStream([mic2]);
+  const switchGate = deferred();
+  ctrl.pc._replaceTrackHook = async (_sender, track) => {
+    if (track === mic2) {
+      await switchGate.promise;
+    }
+  };
+  const switchP = ctrl.switchAudioDevice('dev-mic-2');
+  await flushMicrotasks();
+  // Old mic dies while replacement mic2 is awaiting replaceTrack!
+  mic1.fireEnded();
+  switchGate.resolve();
+  await switchP;
+  await ctrl.audioOpQueue;
+  await flushMicrotasks();
+  assert.equal(ctrl.localAudioTrack, mic2, 'P2 #2: new mic2 stays committed');
+  assert.equal(ctrl.audioSender.track, mic2, 'P2 #2: old mic onended must NOT replaceTrack(null) over mic2');
+  ctrl.dispose();
+}
+
+// ===========================================================================
+// P2 #3: Single-camera flipCamera fallback registers pendingTracks & checks live
+// ===========================================================================
+{
+  const ctrl = new JsCallController('/worker.js', '[]', false, {});
+  const mic = new FakeTrack('audio', 'mic-p23', 'dev-mic');
+  const cam1 = new FakeTrack('video', 'cam-p23-1', 'only-cam', 'user');
+  nextUserMedia = async (c) => {
+    const tracks = [];
+    if (c?.audio) tracks.push(mic);
+    if (c?.video) tracks.push(cam1);
+    return new FakeMediaStream(tracks);
+  };
+  await ctrl.startLocalMedia(true, true, 'dev-mic', 'only-cam', null);
+
+  // Opposite-facing fails with OverconstrainedError; single-camera fallback returns same deviceId.
+  const camFallback = new FakeTrack('video', 'cam-p23-fb', 'only-cam', 'user');
+  nextUserMedia = async (c) => {
+    if (c?.video?.facingMode?.exact === 'environment') {
+      throw Object.assign(new Error('Overconstrained'), { name: 'OverconstrainedError' });
+    }
+    return new FakeMediaStream([camFallback]);
+  };
+  const fbGate = deferred();
+  ctrl.pc._replaceTrackHook = async (_sender, track) => {
+    if (track === camFallback) {
+      await fbGate.promise;
+    }
+  };
+  const flipP = ctrl.flipCamera();
+  await flushMicrotasks();
+  // Synchronous stopMediaAndKeys MUST stop pending single-camera fallback track immediately!
+  ctrl.stopMediaAndKeys();
+  assert.equal(
+    camFallback.readyState,
+    'ended',
+    'P2 #3: single-camera flip fallback track stopped synchronously on stopMediaAndKeys()',
+  );
+  fbGate.resolve();
+  await assert.rejects(flipP, /disposed|stopped/i);
+  ctrl.dispose();
+
+  // Case B: single-camera fallback track ends during replaceTrack -> never committed!
+  const ctrl2 = new JsCallController('/worker.js', '[]', false, {});
+  const micB = new FakeTrack('audio', 'mic-p23b', 'dev-mic');
+  const camB1 = new FakeTrack('video', 'cam-p23b-1', 'only-cam', 'user');
+  nextUserMedia = async (c) => {
+    const tracks = [];
+    if (c?.audio) tracks.push(micB);
+    if (c?.video) tracks.push(camB1);
+    return new FakeMediaStream(tracks);
+  };
+  await ctrl2.startLocalMedia(true, true, 'dev-mic', 'only-cam', null);
+  const camBFallback = new FakeTrack('video', 'cam-p23b-fb', 'only-cam', 'user');
+  nextUserMedia = async (c) => {
+    if (c?.video?.facingMode?.exact === 'environment') {
+      throw Object.assign(new Error('Overconstrained'), { name: 'OverconstrainedError' });
+    }
+    return new FakeMediaStream([camBFallback]);
+  };
+  ctrl2.pc._replaceTrackHook = async (_sender, track) => {
+    if (track === camBFallback) {
+      camBFallback.stop(); // dies mid-replace!
+    }
+  };
+  await assert.rejects(() => ctrl2.flipCamera(), /ended during flip/i);
+  assert.notEqual(ctrl2.localVideoTrack, camBFallback, 'P2 #3: ended fallback track never committed');
+  ctrl2.dispose();
+}
+
+// ===========================================================================
+// P2 #6: Media-element refresh during setAudioOutputDevice cannot revert A->B->A
+// ===========================================================================
+{
+  const sinkDoc = new FakeDocument();
+  const audEl = new FakeMediaElement('call-remote-audio');
+  const vidEl = new FakeMediaElement('call-remote-video', { muted: true });
+  const auxGate = deferred();
+  const origVidSetSink = vidEl.setSinkId.bind(vidEl);
+  vidEl.setSinkId = async (id) => {
+    if (id === 'spk-B') {
+      await auxGate.promise;
+    }
+    return await origVidSetSink(id);
+  };
+  sinkDoc.register(audEl);
+  sinkDoc.register(vidEl);
+  installEnv(sinkDoc);
+
+  const ctrl = new JsCallController('/worker.js', '[]', false, {});
+  ctrl.attachMediaStreams('call-remote-video', null, null, null, 'call-remote-audio');
+  await ctrl.setAudioOutputDevice('spk-A');
+  assert.equal(audEl._sinkId, 'spk-A');
+
+  const switchToB = ctrl.setAudioOutputDevice('spk-B');
+  await flushMicrotasks();
+  assert.equal(audEl._sinkId, 'spk-B', 'audible element updated to B');
+
+  // Trigger a DOM refresh while auxiliary muted video is still awaiting setSinkId('spk-B')!
+  ctrl._syncRemoteElements();
+  auxGate.resolve();
+  await switchToB;
+  await ctrl.sinkOpQueue;
+  await flushMicrotasks();
+  assert.equal(audEl._sinkId, 'spk-B', 'P2 #6: audible element stays on B (never reverted to A)');
+  assert.deepEqual(audEl._sinkCalls, ['spk-A', 'spk-B'], 'P2 #6: no stale A write after B');
+  ctrl.dispose();
+}
+
+// ===========================================================================
+// P2 #7: startLocalMedia fails closed if requested audio or video track is ended
+// ===========================================================================
+{
+  const ctrl = new JsCallController('/worker.js', '[]', false, {});
+  const deadMic = new FakeTrack('audio', 'dead-mic-p27');
+  const liveCam = new FakeTrack('video', 'live-cam-p27');
+  deadMic.stop();
+  nextUserMedia = async () => new FakeMediaStream([deadMic, liveCam]);
+  await assert.rejects(
+    () => ctrl.startLocalMedia(true, true, null, null, null),
+    /ended/i,
+    'P2 #7: startLocalMedia must reject when requested microphone track is already ended',
+  );
+  assert.equal(ctrl.localAudioTrack, null);
+  assert.equal(ctrl.localVideoTrack, null);
+  assert.equal(liveCam.readyState, 'ended', 'P2 #7: companion video track unwound on startup failure');
+  ctrl.dispose();
+}
+
+await flushMicrotasks(20);
+
+console.log('ALL_LIFECYCLE_CAPTURE_TESTS_PASSED');

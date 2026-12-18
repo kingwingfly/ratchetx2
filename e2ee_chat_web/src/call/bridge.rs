@@ -1,472 +1,48 @@
 //! Thin Rust/WASM bridge over browser WebRTC, MediaDevices, WebRTC Encoded Transform
 //! (`call-crypto-worker.js`), and Web Audio ringtone/speaking-level APIs.
 //!
-//! Uses `#[wasm_bindgen(inline_js = ...)]` on `wasm32` so the controller bundles directly into the
-//! content-hashed main JS asset under strict CSP (`script-src 'self' 'wasm-unsafe-eval'`,
-//! `worker-src 'self'`) without enabling `--cfg=web_sys_unstable_apis`.
+//! Uses strictly ONE `#[wasm_bindgen(inline_js = ...)]` block on `wasm32` so `wasm-bindgen`
+//! emits a single `inline0.js` snippet bundled into the content-hashed main JS asset under strict
+//! CSP (`script-src 'self' 'wasm-unsafe-eval'`, `worker-src 'self'`) without enabling
+//! `--cfg=web_sys_unstable_apis`.
 
 // Phase 2 integrates this bridge into the call engine and Leptos UI.
 #![allow(dead_code)]
 
+mod browser;
+#[cfg(target_arch = "wasm32")]
+mod callbacks;
+mod crypto;
+mod lifecycle;
+mod media;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod mock;
+mod presentation;
+mod signaling;
+mod stats;
+mod types;
+mod wire;
+
+#[cfg(test)]
+mod tests;
+
+pub use browser::*;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use mock::TestCallBridgeMock;
+pub use types::*;
+
+#[cfg(target_arch = "wasm32")]
+use std::cell::{Cell, RefCell};
+#[cfg(all(test, not(target_arch = "wasm32")))]
 use std::rc::Rc;
 
-#[cfg(any(target_arch = "wasm32", test))]
-use std::cell::{Cell, RefCell};
-
 #[cfg(target_arch = "wasm32")]
-use js_sys::{Function, Object, Promise, Reflect, Uint8Array};
+use js_sys::{Function, Promise};
 #[cfg(target_arch = "wasm32")]
-use wasm_bindgen::{JsCast, JsValue, closure::Closure, prelude::wasm_bindgen};
-#[cfg(target_arch = "wasm32")]
-use wasm_bindgen_futures::{JsFuture, spawn_local};
-
-#[cfg(target_arch = "wasm32")]
-use crate::{util::js_error, workers::resolve_worker_script};
+use wasm_bindgen::{JsValue, prelude::wasm_bindgen};
 
 /// Worker manifest key injected by `scripts/post_build.sh` for `call-crypto-worker.js`.
 pub const CALL_CRYPTO_WORKER_KEY: &str = "call-crypto";
-
-/// Which WebRTC Encoded Transform mechanism this browser exposes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TransformMode {
-    /// Standard `RTCRtpScriptTransform` (Safari, Firefox, Chromium 118+).
-    ScriptTransform,
-    /// Legacy Chromium `RTCRtpSender.prototype.createEncodedStreams()`.
-    LegacyEncodedStreams,
-    /// Browser lacks WebRTC Encoded Transform support (calls must fail closed).
-    Unsupported,
-}
-
-impl TransformMode {
-    fn from_wire(value: &str) -> Self {
-        match value {
-            "script_transform" => Self::ScriptTransform,
-            "legacy_encoded_streams" => Self::LegacyEncodedStreams,
-            _ => Self::Unsupported,
-        }
-    }
-}
-
-/// Feature detection result for E2EE WebRTC calling in this browser.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CallCapabilities {
-    /// `true` only when WebRTC, `getUserMedia`, Web Workers, `SubtleCrypto`, and a supported
-    /// Encoded Transform API are all present (strictly fail-closed).
-    pub supported: bool,
-    pub transform_mode: TransformMode,
-    pub screen_share_supported: bool,
-    /// `true` when `HTMLMediaElement.prototype.setSinkId` is available for audio output routing.
-    pub can_set_audio_output: bool,
-    /// Plain-English explanation when `supported == false`.
-    pub reason: Option<String>,
-}
-
-/// Active local camera metadata returned after camera acquisition, switching, or flipping.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CameraInfo {
-    /// Active facing direction (`"user"` for front/selfie camera, `"environment"` for rear camera).
-    pub facing_mode: String,
-    /// Active `videoinput` device ID when reported by `MediaStreamTrack.getSettings()`.
-    pub device_id: Option<String>,
-    /// Whether the local preview should be horizontally mirrored (`facing_mode != "environment"`).
-    pub mirrored: bool,
-}
-
-impl Default for CameraInfo {
-    fn default() -> Self {
-        Self {
-            facing_mode: "user".to_string(),
-            device_id: None,
-            mirrored: true,
-        }
-    }
-}
-
-/// Infer `(facing_mode, mirrored)` from `MediaStreamTrack.getSettings().facingMode`, device
-/// `label` heuristics (`back|rear|environment` vs `front|user|facetime`), and `fallback_facing`.
-pub fn infer_camera_facing(
-    settings_facing: Option<&str>,
-    label: &str,
-    fallback_facing: &str,
-) -> (String, bool) {
-    if let Some(raw) = settings_facing.map(str::trim) {
-        if raw.eq_ignore_ascii_case("environment") {
-            return ("environment".to_string(), false);
-        }
-        if raw.eq_ignore_ascii_case("user") {
-            return ("user".to_string(), true);
-        }
-    }
-    let lower = label.to_ascii_lowercase();
-    let has_word = |words: &[&str]| {
-        lower
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|token| words.contains(&token))
-    };
-    if has_word(&["back", "rear", "environment"]) {
-        return ("environment".to_string(), false);
-    }
-    if has_word(&["front", "user", "facetime"]) {
-        return ("user".to_string(), true);
-    }
-    if fallback_facing.eq_ignore_ascii_case("environment") {
-        ("environment".to_string(), false)
-    } else {
-        ("user".to_string(), true)
-    }
-}
-
-fn parse_camera_info_json(json: &str) -> Result<CameraInfo, String> {
-    let val = serde_json::from_str::<serde_json::Value>(json)
-        .map_err(|e| format!("invalid camera info payload: {e}"))?;
-    let facing_raw = val
-        .get("facingMode")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("user");
-    let facing_mode = if facing_raw.eq_ignore_ascii_case("environment") {
-        "environment".to_string()
-    } else {
-        "user".to_string()
-    };
-    let device_id = val
-        .get("deviceId")
-        .and_then(serde_json::Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let mirrored = val
-        .get("mirrored")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(facing_mode != "environment");
-    Ok(CameraInfo {
-        facing_mode,
-        device_id,
-        mirrored,
-    })
-}
-
-/// Trickle ICE candidate emitted by `RTCPeerConnection.onicecandidate`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IceCandidateInfo {
-    pub candidate: String,
-    pub sdp_mid: Option<String>,
-    pub sdp_mline_index: Option<u32>,
-}
-
-/// Normalized `RTCPeerConnection.connectionState`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConnectionState {
-    New,
-    Connecting,
-    Connected,
-    Disconnected,
-    Failed,
-    Closed,
-}
-
-impl ConnectionState {
-    fn from_wire(value: &str) -> Self {
-        match value {
-            "new" => Self::New,
-            "connecting" => Self::Connecting,
-            "connected" => Self::Connected,
-            "disconnected" => Self::Disconnected,
-            "failed" => Self::Failed,
-            "closed" => Self::Closed,
-            _ => Self::New,
-        }
-    }
-}
-
-/// Normalized `RTCPeerConnection.iceConnectionState`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IceConnectionState {
-    New,
-    Checking,
-    Connected,
-    Completed,
-    Disconnected,
-    Failed,
-    Closed,
-}
-
-impl IceConnectionState {
-    fn from_wire(value: &str) -> Self {
-        match value {
-            "new" => Self::New,
-            "checking" => Self::Checking,
-            "connected" => Self::Connected,
-            "completed" => Self::Completed,
-            "disconnected" => Self::Disconnected,
-            "failed" => Self::Failed,
-            "closed" => Self::Closed,
-            _ => Self::New,
-        }
-    }
-}
-
-/// Active remote media tracks currently attached to the peer connection.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct RemoteMediaState {
-    pub has_audio: bool,
-    pub has_video: bool,
-    pub has_screen: bool,
-}
-
-/// Result returned by [`CallBridge::start_screen_share`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ScreenShareStartResult {
-    /// `true` when Slot 1 screen transceiver was newly added or changed direction and requires SDP
-    /// renegotiation.
-    pub needs_reneg: bool,
-    /// `true` when tab/system audio was captured alongside screen video and mixed into outbound audio.
-    pub has_audio: bool,
-}
-
-/// Kind of selectable media device.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MediaDeviceKind {
-    AudioInput,
-    VideoInput,
-    AudioOutput,
-}
-
-impl MediaDeviceKind {
-    fn from_wire(value: &str) -> Option<Self> {
-        match value {
-            "audioinput" => Some(Self::AudioInput),
-            "videoinput" => Some(Self::VideoInput),
-            "audiooutput" => Some(Self::AudioOutput),
-            _ => None,
-        }
-    }
-}
-
-/// Enumerated microphone, camera, or speaker device.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MediaDeviceInfo {
-    pub device_id: String,
-    pub kind: MediaDeviceKind,
-    pub label: String,
-}
-
-/// Periodic local and remote audio RMS speaking levels (0.0..=1.0).
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct SpeakingLevels {
-    pub local_level: f32,
-    pub remote_level: f32,
-    pub local_speaking: bool,
-    pub remote_speaking: bool,
-}
-
-/// Combined E2EE transform worker counters and WebRTC transport telemetry.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct CallStats {
-    pub encrypted_frames: u64,
-    pub decrypted_frames: u64,
-    pub dropped_frames: u64,
-    pub active_send_epoch: Option<u32>,
-    pub audio_bytes_sent: u64,
-    pub audio_bytes_received: u64,
-    pub video_bytes_sent: u64,
-    pub video_bytes_received: u64,
-    pub video_frames_decoded: u64,
-    pub video_frames_encoded: u64,
-    pub round_trip_time_ms: Option<f64>,
-    pub candidate_pair_type: Option<String>,
-}
-
-/// Event callbacks delivered from [`CallBridge`] to the Rust call state machine.
-#[derive(Clone)]
-pub struct CallBridgeCallbacks {
-    /// Fired for each gathered ICE candidate (`Some`), and with `None` when ICE gathering completes.
-    pub on_ice_candidate: Rc<dyn Fn(Option<IceCandidateInfo>)>,
-    /// Fired whenever `RTCPeerConnection.connectionState` changes.
-    pub on_connection_state: Rc<dyn Fn(ConnectionState)>,
-    /// Fired whenever `RTCPeerConnection.iceConnectionState` changes.
-    pub on_ice_connection_state: Rc<dyn Fn(IceConnectionState)>,
-    /// Fired when remote audio/video track availability changes.
-    pub on_remote_track: Rc<dyn Fn(RemoteMediaState)>,
-    /// Fired when the ordered `"e2ee-call-ctrl"` `RTCDataChannel` opens.
-    pub on_control_open: Rc<dyn Fn()>,
-    /// Fired when the `"e2ee-call-ctrl"` `RTCDataChannel` closes.
-    pub on_control_close: Rc<dyn Fn()>,
-    /// Fired with raw encrypted binary frames received over `"e2ee-call-ctrl"`.
-    pub on_control_message: Rc<dyn Fn(Vec<u8>)>,
-    /// Fired when the browser stops an active screen share (e.g. native "Stop sharing" button).
-    pub on_screen_share_ended: Rc<dyn Fn()>,
-    /// Fired when a captured tab/system screen audio track ends independently of screen video.
-    pub on_screen_audio_ended: Rc<dyn Fn()>,
-    /// Fired when the OS unexpectedly terminates the local camera track (e.g. mobile backgrounding).
-    pub on_local_video_ended: Rc<dyn Fn()>,
-    /// Fired when Safari/iOS blocks remote audio playback (`true` on `NotAllowedError`) or resumes
-    /// playback (`false`).
-    pub on_autoplay_blocked: Rc<dyn Fn(bool)>,
-    /// Fired periodically (~150 ms) with local/remote speaking levels.
-    pub on_speaking_levels: Rc<dyn Fn(SpeakingLevels)>,
-    /// Fired when OS/browser `MediaSession` dispatches a call action (`"togglemicrophone"`,
-    /// `"togglecamera"`, or `"hangup"`).
-    pub on_media_session_action: Rc<dyn Fn(String)>,
-    /// Fired when browser Picture-in-Picture enters (`true`) or exits (`false`) for a call video
-    /// element (via manual toggle, auto-PiP, `visibilitychange`, or OS PiP window close).
-    pub on_pip_state_changed: Rc<dyn Fn(bool)>,
-    /// Fired on unrecoverable worker or WebRTC bridge errors.
-    pub on_error: Rc<dyn Fn(String)>,
-}
-
-impl Default for CallBridgeCallbacks {
-    fn default() -> Self {
-        Self {
-            on_ice_candidate: Rc::new(|_| {}),
-            on_connection_state: Rc::new(|_| {}),
-            on_ice_connection_state: Rc::new(|_| {}),
-            on_remote_track: Rc::new(|_| {}),
-            on_control_open: Rc::new(|| {}),
-            on_control_close: Rc::new(|| {}),
-            on_control_message: Rc::new(|_| {}),
-            on_screen_share_ended: Rc::new(|| {}),
-            on_screen_audio_ended: Rc::new(|| {}),
-            on_local_video_ended: Rc::new(|| {}),
-            on_autoplay_blocked: Rc::new(|_| {}),
-            on_speaking_levels: Rc::new(|_| {}),
-            on_media_session_action: Rc::new(|_| {}),
-            on_pip_state_changed: Rc::new(|_| {}),
-            on_error: Rc::new(|_| {}),
-        }
-    }
-}
-
-fn parse_capabilities_json(json: &str) -> CallCapabilities {
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(json) else {
-        return CallCapabilities {
-            supported: false,
-            transform_mode: TransformMode::Unsupported,
-            screen_share_supported: false,
-            can_set_audio_output: false,
-            reason: Some("Could not inspect browser WebRTC capabilities.".to_string()),
-        };
-    };
-    let transform_mode = val
-        .get("transformMode")
-        .and_then(serde_json::Value::as_str)
-        .map(TransformMode::from_wire)
-        .unwrap_or(TransformMode::Unsupported);
-    let supported = val
-        .get("supported")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false)
-        && transform_mode != TransformMode::Unsupported;
-    let screen_share_supported = val
-        .get("screenShareSupported")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    let can_set_audio_output = val
-        .get("canSetAudioOutput")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    let reason = val
-        .get("reason")
-        .and_then(serde_json::Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    CallCapabilities {
-        supported,
-        transform_mode,
-        screen_share_supported,
-        can_set_audio_output,
-        reason,
-    }
-}
-
-fn parse_ice_candidate_json(json: &str) -> Option<IceCandidateInfo> {
-    let val = serde_json::from_str::<serde_json::Value>(json).ok()?;
-    let candidate = val.get("candidate")?.as_str()?.to_string();
-    if candidate.is_empty() {
-        return None;
-    }
-    let sdp_mid = val
-        .get("sdpMid")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_string);
-    let sdp_mline_index = val
-        .get("sdpMLineIndex")
-        .and_then(serde_json::Value::as_u64)
-        .and_then(|v| u32::try_from(v).ok());
-    Some(IceCandidateInfo {
-        candidate,
-        sdp_mid,
-        sdp_mline_index,
-    })
-}
-
-fn parse_devices_json(json: &str) -> Result<Vec<MediaDeviceInfo>, String> {
-    let val = serde_json::from_str::<serde_json::Value>(json)
-        .map_err(|e| format!("invalid media devices payload: {e}"))?;
-    let arr = val
-        .as_array()
-        .ok_or_else(|| "media devices payload is not an array".to_string())?;
-    let mut devices = Vec::with_capacity(arr.len());
-    for item in arr {
-        let Some(kind_str) = item.get("kind").and_then(serde_json::Value::as_str) else {
-            continue;
-        };
-        let Some(kind) = MediaDeviceKind::from_wire(kind_str) else {
-            continue;
-        };
-        let device_id = item
-            .get("deviceId")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        let label = item
-            .get("label")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        devices.push(MediaDeviceInfo {
-            device_id,
-            kind,
-            label,
-        });
-    }
-    Ok(devices)
-}
-
-fn parse_stats_json(json: &str) -> Result<CallStats, String> {
-    let val = serde_json::from_str::<serde_json::Value>(json)
-        .map_err(|e| format!("invalid call stats payload: {e}"))?;
-    let u64_field = |key: &str| {
-        val.get(key)
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0)
-    };
-    let active_send_epoch = val
-        .get("activeSendEpoch")
-        .and_then(serde_json::Value::as_u64)
-        .and_then(|v| u32::try_from(v).ok());
-    let round_trip_time_ms = val
-        .get("roundTripTimeMs")
-        .and_then(serde_json::Value::as_f64)
-        .filter(|v| v.is_finite() && *v >= 0.0);
-    let candidate_pair_type = val
-        .get("candidatePairType")
-        .and_then(serde_json::Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    Ok(CallStats {
-        encrypted_frames: u64_field("encryptedFrames"),
-        decrypted_frames: u64_field("decryptedFrames"),
-        dropped_frames: u64_field("droppedFrames"),
-        active_send_epoch,
-        audio_bytes_sent: u64_field("audioBytesSent"),
-        audio_bytes_received: u64_field("audioBytesReceived"),
-        video_bytes_sent: u64_field("videoBytesSent"),
-        video_bytes_received: u64_field("videoBytesReceived"),
-        video_frames_decoded: u64_field("videoFramesDecoded"),
-        video_frames_encoded: u64_field("videoFramesEncoded"),
-        round_trip_time_ms,
-        candidate_pair_type,
-    })
-}
 
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen(inline_js = r#"
@@ -492,6 +68,7 @@ const CALL_MEDIA_SESSION_ACTIONS = [
 ];
 
 let activeRingtone = null;
+let nextRingtoneToken = 1;
 let sharedAudioCtx = null;
 let activeMediaSessionController = null;
 
@@ -548,6 +125,16 @@ export function js_unlock_audio_context() {
 export function js_resume_audio_context() {
   const ctx = getSharedAudioContext(false);
   resumeAudioContextIfNeeded(ctx);
+}
+
+function stopRingtoneOwnedBy(token) {
+  if (!activeRingtone || token === null || token === undefined) {
+    return;
+  }
+  if (activeRingtone.token !== token) {
+    return;
+  }
+  js_stop_all_ringtones();
 }
 
 export function js_stop_all_ringtones() {
@@ -632,10 +219,12 @@ export function js_play_ringtone(incoming) {
   js_stop_all_ringtones();
   const ctx = getSharedAudioContext(true);
   if (!ctx) {
-    return;
+    return 0;
   }
   resumeAudioContextIfNeeded(ctx);
+  const token = nextRingtoneToken++;
   const state = {
+    token,
     ctx,
     timer: null,
     timeouts: new Set(),
@@ -659,6 +248,7 @@ export function js_play_ringtone(incoming) {
 
   playCycle();
   state.timer = setInterval(playCycle, incoming ? 2800 : 3800);
+  return token;
 }
 
 function canSetAudioOutput() {
@@ -711,7 +301,10 @@ function safeSetMicrophoneActive(ms, active) {
     return;
   }
   try {
-    ms.setMicrophoneActive(Boolean(active));
+    const res = ms.setMicrophoneActive(Boolean(active));
+    if (res && typeof res.catch === 'function') {
+      res.catch(() => {});
+    }
   } catch {
     // Feature-detected individually for Safari/Firefox compatibility.
   }
@@ -722,7 +315,10 @@ function safeSetCameraActive(ms, active) {
     return;
   }
   try {
-    ms.setCameraActive(Boolean(active));
+    const res = ms.setCameraActive(Boolean(active));
+    if (res && typeof res.catch === 'function') {
+      res.catch(() => {});
+    }
   } catch {
     // Feature-detected individually for Safari/Firefox compatibility.
   }
@@ -984,6 +580,17 @@ function preferVp8CodecOnTransceiver(transceiver) {
   }
 }
 
+function isAuxCodecMime(lower) {
+  return (
+    lower === 'video/rtx' ||
+    lower === 'video/red' ||
+    lower === 'video/ulpfec' ||
+    lower === 'video/flexfec-03' ||
+    lower === 'audio/cn' ||
+    lower === 'audio/telephone-event'
+  );
+}
+
 function pickPrimaryCodecMime(params, kind) {
   const codecs = params?.codecs;
   if (!Array.isArray(codecs) || codecs.length === 0) {
@@ -993,22 +600,38 @@ function pickPrimaryCodecMime(params, kind) {
   for (const codec of codecs) {
     const mime = typeof codec?.mimeType === 'string' ? codec.mimeType.trim() : '';
     const lower = mime.toLowerCase();
-    if (!lower.startsWith(prefix)) {
-      continue;
-    }
-    if (
-      lower === 'video/rtx' ||
-      lower === 'video/red' ||
-      lower === 'video/ulpfec' ||
-      lower === 'video/flexfec-03' ||
-      lower === 'audio/cn' ||
-      lower === 'audio/telephone-event'
-    ) {
+    if (!lower.startsWith(prefix) || isAuxCodecMime(lower)) {
       continue;
     }
     return mime;
   }
   return typeof codecs[0]?.mimeType === 'string' ? codecs[0].mimeType.trim() : '';
+}
+
+function extractPayloadTypeCodecMap(params, kind) {
+  const codecs = params?.codecs;
+  if (!Array.isArray(codecs) || codecs.length === 0) {
+    return null;
+  }
+  const prefix = `${kind}/`;
+  const map = {};
+  let count = 0;
+  for (const codec of codecs) {
+    const mime = typeof codec?.mimeType === 'string' ? codec.mimeType.trim() : '';
+    const lower = mime.toLowerCase();
+    const pt = codec?.payloadType;
+    if (
+      !lower.startsWith(prefix) ||
+      isAuxCodecMime(lower) ||
+      !Number.isInteger(pt) ||
+      pt < 0
+    ) {
+      continue;
+    }
+    map[pt] = mime;
+    count += 1;
+  }
+  return count > 0 ? map : null;
 }
 
 function isOverconstrainedError(err) {
@@ -1025,8 +648,45 @@ function getTransceiverMediaKind(transceiver) {
   );
 }
 
-function isVideoTransceiver(transceiver) {
-  return Boolean(transceiver && !transceiver.stopped && getTransceiverMediaKind(transceiver) === 'video');
+function isUsableTransceiver(transceiver, retiredSet = null) {
+  return Boolean(
+    transceiver &&
+      (!retiredSet || !retiredSet.has(transceiver)) &&
+      transceiver.stopped !== true &&
+      transceiver.direction !== 'stopped' &&
+      transceiver.currentDirection !== 'stopped',
+  );
+}
+
+function isVideoTransceiver(transceiver, retiredSet = null) {
+  return Boolean(
+    isUsableTransceiver(transceiver, retiredSet) &&
+      getTransceiverMediaKind(transceiver) === 'video',
+  );
+}
+
+function extractIceUfragFromSdp(sdp) {
+  if (typeof sdp !== 'string' || sdp.length === 0) {
+    return null;
+  }
+  for (const rawLine of sdp.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line.startsWith('a=ice-ufrag:')) {
+      const val = line.slice(12).trim();
+      if (val.length > 0) {
+        return val;
+      }
+    }
+  }
+  return null;
+}
+
+function extractIceUfragFromCandidate(candidate) {
+  if (typeof candidate !== 'string' || candidate.length === 0) {
+    return null;
+  }
+  const match = /(?:^|\s)ufrag\s+([^\s]+)/i.exec(candidate);
+  return match && match[1] ? match[1] : null;
 }
 
 function parseVideoMidsFromSdp(sdp) {
@@ -1136,10 +796,14 @@ export class JsCallController {
 
     this.disposed = false;
     this.mediaStopped = false;
+    this.mediaEncryptionFailed = false;
     this.transformMode = caps.transformMode;
     this.callbacks = callbacks || {};
+    this.callbackErrors = 0;
+    this.ringtoneToken = null;
     this.nextReqId = 1;
     this.nextTransformId = 1;
+    this.keyClearGen = 0;
     this.pendingWorkerReqs = new Map();
     this.transformedSenders = new WeakSet();
     this.transformedReceivers = new WeakSet();
@@ -1147,10 +811,24 @@ export class JsCallController {
     this.receiverTransformIds = new WeakMap();
     this.transformOwners = new Map();
     this.intentionallyStoppedTransforms = new Set();
+    this.retiredTransceivers = new WeakSet();
+    this.pendingTracks = new Set();
+    this.pendingScreenTracks = new Set();
+    this.pendingMixers = new Set();
+    this.liveMicTracks = new Set();
+    this._disposeRejectors = new Set();
     this.pendingRemoteCandidates = [];
+    this.pendingRemoteEoc = false;
+    this.pendingRemoteEocUfrag = null;
+    this.acceptedRemoteUfrag = null;
+    this.ignoredRemoteUfrags = new Set();
     this.pendingRemoteSdp = null;
     this.makingOffer = false;
     this.ignoreOffer = false;
+    this.negotiationGen = 0;
+    this.sdpOpQueue = Promise.resolve();
+    this.iceOpQueue = Promise.resolve();
+    this.sinkOpQueue = Promise.resolve();
     this.lastCodecHints = new Map();
 
     this.localAudioTrack = null;
@@ -1169,6 +847,9 @@ export class JsCallController {
     this.selectedAudioDeviceId = null;
     this.selectedVideoDeviceId = null;
     this.selectedAudioOutputDeviceId = null;
+    this.desiredAudioOutputDeviceId = null;
+    this.confirmedAudioOutputDeviceId = null;
+    this.sinkOpGen = 0;
     this.appliedSinkByElement = new WeakMap();
     this.currentCameraInfo = { facingMode: 'user', deviceId: null, mirrored: true };
     this.localStream = new MediaStream();
@@ -1180,6 +861,7 @@ export class JsCallController {
     this.remoteCameraStream = null;
     this.remoteScreenStream = null;
     this.remoteAudioStream = null;
+    this.remoteLegacyCombinedStream = null;
     this.lastRemoteAudioTrackIds = '';
     this.autoplayBlocked = false;
     this.legacySingleElementMode = false;
@@ -1193,6 +875,7 @@ export class JsCallController {
     this.wakeLockRequestId = 0;
     this.mediaSessionActive = false;
     this.pipActive = false;
+    this.pipOpGen = 0;
     this.autoEnteredPip = false;
     this.pendingAutoPip = false;
     this.pipRequestPending = false;
@@ -1256,17 +939,24 @@ export class JsCallController {
         this._call('onIceCandidate', '');
         return;
       }
-      this._call(
-        'onIceCandidate',
-        JSON.stringify({
-          candidate: event.candidate.candidate,
-          sdpMid: event.candidate.sdpMid ?? null,
-          sdpMLineIndex:
-            typeof event.candidate.sdpMLineIndex === 'number'
-              ? event.candidate.sdpMLineIndex
-              : null,
-        }),
-      );
+      const payload = {
+        candidate: event.candidate.candidate,
+        sdpMid: event.candidate.sdpMid ?? null,
+        sdpMLineIndex:
+          typeof event.candidate.sdpMLineIndex === 'number'
+            ? event.candidate.sdpMLineIndex
+            : null,
+      };
+      const candidateUfrag =
+        (typeof event.candidate.usernameFragment === 'string' &&
+          event.candidate.usernameFragment.length > 0 &&
+          event.candidate.usernameFragment) ||
+        extractIceUfragFromCandidate(event.candidate.candidate) ||
+        extractIceUfragFromSdp(this.pc?.localDescription?.sdp);
+      if (candidateUfrag) {
+        payload.usernameFragment = candidateUfrag;
+      }
+      this._call('onIceCandidate', JSON.stringify(payload));
     };
 
     this.pc.onconnectionstatechange = () => {
@@ -1284,7 +974,7 @@ export class JsCallController {
     };
 
     this.pc.ontrack = (event) => {
-      if (this.disposed) {
+      if (this.disposed || this.mediaStopped || this.mediaEncryptionFailed) {
         return;
       }
       const track = event.track;
@@ -1294,7 +984,9 @@ export class JsCallController {
       const transceiver =
         event.transceiver ||
         (event.receiver && this.pc
-          ? this.pc.getTransceivers().find((t) => !t.stopped && t.receiver === event.receiver)
+          ? this.pc
+              .getTransceivers()
+              .find((t) => isUsableTransceiver(t, this.retiredTransceivers) && t.receiver === event.receiver)
           : null);
       let mediaKind = track.kind;
       let isScreen = false;
@@ -1307,7 +999,15 @@ export class JsCallController {
         event.receiver &&
         (mediaKind === 'audio' || mediaKind === 'video' || mediaKind === 'screen')
       ) {
-        this._attachReceiverTransform(event.receiver, mediaKind);
+        try {
+          this._attachReceiverTransform(event.receiver, mediaKind);
+        } catch (err) {
+          stopTracks([track]);
+          const reason =
+            err instanceof Error ? err.message : String(err || 'receiver transform attach failed');
+          this._failMediaEncryption(`Call encryption receiver setup failed (${mediaKind}): ${reason}`);
+          return;
+        }
       }
       if (track.kind === 'video' && transceiver) {
         preferVp8CodecOnTransceiver(transceiver);
@@ -1401,6 +1101,7 @@ export class JsCallController {
       try {
         fn(...args);
       } catch {
+        this.callbackErrors += 1;
         // Never let callback errors crash browser event dispatch.
       }
     }
@@ -1408,6 +1109,111 @@ export class JsCallController {
 
   _emitError(message) {
     this._call('onError', String(message));
+  }
+
+  _failMediaEncryption(message) {
+    if (this.mediaEncryptionFailed) {
+      return;
+    }
+    this.mediaEncryptionFailed = true;
+    this._emitError(message || 'Call encryption transform setup failed.');
+  }
+
+  _registerPendingTrack(track, isScreen = false) {
+    if (!track) {
+      return;
+    }
+    this.pendingTracks.add(track);
+    if (isScreen) {
+      this.pendingScreenTracks.add(track);
+    }
+  }
+
+  _unregisterPendingTrack(track) {
+    if (!track) {
+      return;
+    }
+    this.pendingTracks.delete(track);
+    this.pendingScreenTracks.delete(track);
+  }
+
+  _registerPendingMixer(mixer) {
+    if (mixer) {
+      this.pendingMixers.add(mixer);
+    }
+  }
+
+  _unregisterPendingMixer(mixer) {
+    if (mixer) {
+      this.pendingMixers.delete(mixer);
+    }
+  }
+
+  _cancelPendingOps(reason = 'call bridge is disposed') {
+    if (this._disposeRejectors.size === 0) {
+      return;
+    }
+    const err = new Error(reason);
+    const rejectors = Array.from(this._disposeRejectors);
+    this._disposeRejectors.clear();
+    for (const rej of rejectors) {
+      try {
+        rej(err);
+      } catch {
+        // Ignore rejector errors.
+      }
+    }
+  }
+
+  _raceDisposed(promise, label = 'operation') {
+    if (this.disposed || this.mediaStopped) {
+      if (promise && typeof promise.catch === 'function') {
+        promise.catch(() => {});
+      }
+      return Promise.reject(new Error(`call bridge is disposed (${label})`));
+    }
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const onDispose = (err) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        reject(err);
+      };
+      this._disposeRejectors.add(onDispose);
+      Promise.resolve(promise).then(
+        (val) => {
+          this._disposeRejectors.delete(onDispose);
+          if (!settled) {
+            settled = true;
+            resolve(val);
+          }
+        },
+        (err) => {
+          this._disposeRejectors.delete(onDispose);
+          if (!settled) {
+            settled = true;
+            reject(err);
+          }
+        },
+      );
+    });
+  }
+
+  playRingtone(incoming) {
+    if (this.disposed || this.mediaStopped) {
+      return;
+    }
+    this.ringtoneToken = js_play_ringtone(Boolean(incoming));
+  }
+
+  stopRingtone() {
+    if (this.ringtoneToken !== null) {
+      const token = this.ringtoneToken;
+      this.ringtoneToken = null;
+      stopRingtoneOwnedBy(token);
+    }
   }
 
   _emitRemoteMediaState() {
@@ -1425,7 +1231,7 @@ export class JsCallController {
     if (!this.pc || typeof this.pc.getTransceivers !== 'function') {
       return [];
     }
-    return this.pc.getTransceivers().filter((t) => isVideoTransceiver(t));
+    return this.pc.getTransceivers().filter((t) => isVideoTransceiver(t, this.retiredTransceivers));
   }
 
   _getAuthoritativeSdp() {
@@ -1480,7 +1286,7 @@ export class JsCallController {
   }
 
   _videoSlotIndex(transceiver) {
-    if (!transceiver || !isVideoTransceiver(transceiver)) {
+    if (!transceiver || !isVideoTransceiver(transceiver, this.retiredTransceivers)) {
       return -1;
     }
     const associated = this._getAssociatedVideoTransceivers();
@@ -1558,36 +1364,42 @@ export class JsCallController {
       return;
     }
     const transformId = this.nextTransformId++;
-    if (this.transformMode === 'script_transform') {
-      sender.transform = new RTCRtpScriptTransform(this.worker, {
-        operation: 'encrypt',
-        mediaKind,
-        transformId,
-      });
-      this.transformedSenders.add(sender);
-      this.senderTransformIds.set(sender, transformId);
-      this.transformOwners.set(transformId, { kind: 'sender', owner: sender });
-      return;
-    }
-    if (this.transformMode === 'legacy_encoded_streams') {
-      const streams = sender.createEncodedStreams();
-      this.worker.postMessage(
-        {
-          type: 'legacyTransform',
+    try {
+      if (this.transformMode === 'script_transform') {
+        sender.transform = new RTCRtpScriptTransform(this.worker, {
           operation: 'encrypt',
           mediaKind,
           transformId,
-          readable: streams.readable,
-          writable: streams.writable,
-        },
-        [streams.readable, streams.writable],
-      );
-      this.transformedSenders.add(sender);
-      this.senderTransformIds.set(sender, transformId);
-      this.transformOwners.set(transformId, { kind: 'sender', owner: sender });
-      return;
+        });
+        this.transformedSenders.add(sender);
+        this.senderTransformIds.set(sender, transformId);
+        this.transformOwners.set(transformId, { kind: 'sender', owner: sender });
+        return;
+      }
+      if (this.transformMode === 'legacy_encoded_streams') {
+        const streams = sender.createEncodedStreams();
+        this.worker.postMessage(
+          {
+            type: 'legacyTransform',
+            operation: 'encrypt',
+            mediaKind,
+            transformId,
+            readable: streams.readable,
+            writable: streams.writable,
+          },
+          [streams.readable, streams.writable],
+        );
+        this.transformedSenders.add(sender);
+        this.senderTransformIds.set(sender, transformId);
+        this.transformOwners.set(transformId, { kind: 'sender', owner: sender });
+        return;
+      }
+      throw new Error('No supported WebRTC Encoded Transform API available.');
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err || 'sender transform failed');
+      this._failMediaEncryption(`Call encryption sender setup failed (${mediaKind}): ${reason}`);
+      throw err;
     }
-    throw new Error('No supported WebRTC Encoded Transform API available.');
   }
 
   _attachReceiverTransform(receiver, mediaKind) {
@@ -1601,36 +1413,42 @@ export class JsCallController {
       return;
     }
     const transformId = this.nextTransformId++;
-    if (this.transformMode === 'script_transform') {
-      receiver.transform = new RTCRtpScriptTransform(this.worker, {
-        operation: 'decrypt',
-        mediaKind,
-        transformId,
-      });
-      this.transformedReceivers.add(receiver);
-      this.receiverTransformIds.set(receiver, transformId);
-      this.transformOwners.set(transformId, { kind: 'receiver', owner: receiver });
-      return;
-    }
-    if (this.transformMode === 'legacy_encoded_streams') {
-      const streams = receiver.createEncodedStreams();
-      this.worker.postMessage(
-        {
-          type: 'legacyTransform',
+    try {
+      if (this.transformMode === 'script_transform') {
+        receiver.transform = new RTCRtpScriptTransform(this.worker, {
           operation: 'decrypt',
           mediaKind,
           transformId,
-          readable: streams.readable,
-          writable: streams.writable,
-        },
-        [streams.readable, streams.writable],
-      );
-      this.transformedReceivers.add(receiver);
-      this.receiverTransformIds.set(receiver, transformId);
-      this.transformOwners.set(transformId, { kind: 'receiver', owner: receiver });
-      return;
+        });
+        this.transformedReceivers.add(receiver);
+        this.receiverTransformIds.set(receiver, transformId);
+        this.transformOwners.set(transformId, { kind: 'receiver', owner: receiver });
+        return;
+      }
+      if (this.transformMode === 'legacy_encoded_streams') {
+        const streams = receiver.createEncodedStreams();
+        this.worker.postMessage(
+          {
+            type: 'legacyTransform',
+            operation: 'decrypt',
+            mediaKind,
+            transformId,
+            readable: streams.readable,
+            writable: streams.writable,
+          },
+          [streams.readable, streams.writable],
+        );
+        this.transformedReceivers.add(receiver);
+        this.receiverTransformIds.set(receiver, transformId);
+        this.transformOwners.set(transformId, { kind: 'receiver', owner: receiver });
+        return;
+      }
+      throw new Error('No supported WebRTC Encoded Transform API available.');
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err || 'receiver transform failed');
+      this._failMediaEncryption(`Call encryption receiver setup failed (${mediaKind}): ${reason}`);
+      throw err;
     }
-    throw new Error('No supported WebRTC Encoded Transform API available.');
   }
 
   _attachAllCurrentReceiverTransforms() {
@@ -1638,7 +1456,7 @@ export class JsCallController {
       return;
     }
     for (const transceiver of this.pc.getTransceivers()) {
-      if (transceiver.stopped) {
+      if (!isUsableTransceiver(transceiver, this.retiredTransceivers)) {
         continue;
       }
       const receiver = transceiver.receiver;
@@ -1660,21 +1478,23 @@ export class JsCallController {
     }
   }
 
-  _postCodecHint(operation, mediaKind, mimeType) {
-    if (this.disposed || !this.worker || !mimeType) {
+  _postCodecHint(operation, mediaKind, mimeType, payloadTypes = null) {
+    if (this.disposed || !this.worker || (!mimeType && !payloadTypes)) {
       return;
     }
     const key = `${operation}:${mediaKind}`;
-    if (this.lastCodecHints.get(key) === mimeType) {
+    const fingerprint = `${mimeType || ''}|${payloadTypes ? JSON.stringify(payloadTypes) : ''}`;
+    if (this.lastCodecHints.get(key) === fingerprint) {
       return;
     }
-    this.lastCodecHints.set(key, mimeType);
+    this.lastCodecHints.set(key, fingerprint);
     try {
       this.worker.postMessage({
         type: 'setCodecHint',
         operation,
         mediaKind,
-        mimeType,
+        mimeType: mimeType || '',
+        payloadTypes,
       });
     } catch {
       // Worker already terminated.
@@ -1686,7 +1506,7 @@ export class JsCallController {
       return;
     }
     for (const transceiver of this.pc.getTransceivers()) {
-      if (transceiver.stopped) {
+      if (!isUsableTransceiver(transceiver, this.retiredTransceivers)) {
         continue;
       }
       const rawKind = getTransceiverMediaKind(transceiver);
@@ -1702,9 +1522,11 @@ export class JsCallController {
       }
       try {
         if (transceiver.sender && typeof transceiver.sender.getParameters === 'function') {
-          const sendMime = pickPrimaryCodecMime(transceiver.sender.getParameters(), rawKind);
-          if (sendMime) {
-            this._postCodecHint('encrypt', hintKind, sendMime);
+          const sendParams = transceiver.sender.getParameters();
+          const sendMime = pickPrimaryCodecMime(sendParams, rawKind);
+          const sendPts = extractPayloadTypeCodecMap(sendParams, rawKind);
+          if (sendMime || sendPts) {
+            this._postCodecHint('encrypt', hintKind, sendMime, sendPts);
           }
         }
       } catch {
@@ -1712,9 +1534,11 @@ export class JsCallController {
       }
       try {
         if (transceiver.receiver && typeof transceiver.receiver.getParameters === 'function') {
-          const recvMime = pickPrimaryCodecMime(transceiver.receiver.getParameters(), rawKind);
-          if (recvMime) {
-            this._postCodecHint('decrypt', hintKind, recvMime);
+          const recvParams = transceiver.receiver.getParameters();
+          const recvMime = pickPrimaryCodecMime(recvParams, rawKind);
+          const recvPts = extractPayloadTypeCodecMap(recvParams, rawKind);
+          if (recvMime || recvPts) {
+            this._postCodecHint('decrypt', hintKind, recvMime, recvPts);
           }
         }
       } catch {
@@ -1724,6 +1548,9 @@ export class JsCallController {
   }
 
   _acquireWakeLock() {
+    if (this.wakeLock && this.wakeLock.released === true) {
+      this.wakeLock = null;
+    }
     if (
       this.disposed ||
       this.mediaStopped ||
@@ -1741,8 +1568,13 @@ export class JsCallController {
     navigator.wakeLock
       .request('screen')
       .then((sentinel) => {
-        if (this.disposed || this.mediaStopped || reqId !== this.wakeLockRequestId) {
-          sentinel.release().catch(() => {});
+        if (
+          this.disposed ||
+          this.mediaStopped ||
+          reqId !== this.wakeLockRequestId ||
+          sentinel?.released === true
+        ) {
+          sentinel?.release?.().catch(() => {});
           return;
         }
         this.wakeLock = sentinel;
@@ -1882,6 +1714,12 @@ export class JsCallController {
       }
       const inPip = el.webkitPresentationMode === 'picture-in-picture';
       if (inPip) {
+        if (el.isConnected === false || this.pipVideoEl !== el) {
+          this.pendingAutoPip = false;
+          this.autoEnteredPip = false;
+          void this._exitOurPip(el);
+          return;
+        }
         const isAuto = this.pendingAutoPip;
         this.pendingAutoPip = false;
         if (
@@ -1979,6 +1817,7 @@ export class JsCallController {
     const trackedEl = activePipEl || this.pipVideoEl;
     if (!trackedEl) {
       if (this.pipActive) {
+        this.pipOpGen += 1;
         this.autoEnteredPip = false;
         this.pendingAutoPip = false;
         this._setPipActive(false);
@@ -1996,6 +1835,9 @@ export class JsCallController {
     if (!isDetached && !isUnmounting && !isUnused) {
       return;
     }
+    // P2.15: Invalidate any pending PiP entry targeting the detaching/unmounting element so a
+    // late-resolving `requestPictureInPicture()` immediately exits instead of stranding PiP.
+    this.pipOpGen += 1;
     if (activePipEl) {
       void this._exitOurPip(activePipEl);
     } else {
@@ -2037,6 +1879,7 @@ export class JsCallController {
       return;
     }
     if (document.pictureInPictureEnabled && typeof el.requestPictureInPicture === 'function') {
+      const myPipGen = ++this.pipOpGen;
       this.pendingAutoPip = true;
       this._bindPipElementListeners(el);
       try {
@@ -2044,14 +1887,25 @@ export class JsCallController {
       } catch {
         // Swallow NotAllowedError / InvalidStateError cleanly so auto-PiP never rejects unhandled.
         this.pendingAutoPip = false;
-        if (!this._isOurVideoInPip()) {
+        if (myPipGen === this.pipOpGen && !this._isOurVideoInPip()) {
           this._unbindPipElementListeners();
         }
         return;
       }
       const wasPendingAuto = this.pendingAutoPip;
       this.pendingAutoPip = false;
-      if (this.disposed || this.mediaStopped) {
+      const elStillConnected =
+        el.isConnected !== false &&
+        (!el.id ||
+          typeof document.getElementById !== 'function' ||
+          document.getElementById(el.id) === el);
+      const staleOrDetached =
+        this.disposed ||
+        this.mediaStopped ||
+        myPipGen !== this.pipOpGen ||
+        !elStillConnected ||
+        this.pipVideoEl !== el;
+      if (staleOrDetached) {
         if (
           (activeMediaSessionController === this || activeMediaSessionController === null) &&
           document.pictureInPictureElement === el &&
@@ -2063,6 +1917,12 @@ export class JsCallController {
             // Ignore cleanup failure.
           }
         }
+        if (!this.disposed && !this.mediaStopped && !this._isOurVideoInPip()) {
+          if (this.pipVideoEl === el) {
+            this._unbindPipElementListeners();
+          }
+          this._setPipActive(false);
+        }
         return;
       }
       if (this.pipRequestPending || !wasPendingAuto) {
@@ -2070,6 +1930,10 @@ export class JsCallController {
       }
       if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
         await this._exitOurPip(el);
+        return;
+      }
+      if (document.pictureInPictureElement !== el) {
+        this._setPipActive(this._isOurVideoInPip());
         return;
       }
       this.autoEnteredPip = true;
@@ -2106,7 +1970,8 @@ export class JsCallController {
       return;
     }
     const ms = navigator.mediaSession;
-    safeSetMicrophoneActive(ms, !this.audioMuted);
+    const hasLiveMic = Boolean(this.localAudioTrack && this.localAudioTrack.readyState === 'live');
+    safeSetMicrophoneActive(ms, hasLiveMic && !this.audioMuted);
     safeSetCameraActive(ms, Boolean(this.videoEnabled));
   }
 
@@ -2121,7 +1986,8 @@ export class JsCallController {
       return;
     }
     const ms = navigator.mediaSession;
-    safeSetMicrophoneActive(ms, !Boolean(audioMuted));
+    const hasLiveMic = Boolean(this.localAudioTrack && this.localAudioTrack.readyState === 'live');
+    safeSetMicrophoneActive(ms, hasLiveMic && !Boolean(audioMuted));
     safeSetCameraActive(ms, Boolean(videoEnabled));
   }
 
@@ -2183,12 +2049,15 @@ export class JsCallController {
         if (this.disposed || this.mediaStopped) {
           return;
         }
-        if (document.visibilityState === 'visible' && this.autoEnteredPip) {
-          this.autoEnteredPip = false;
-          if (this._isOurVideoInPip()) {
-            void this._exitOurPip();
-          } else {
-            this._setPipActive(false);
+        if (document.visibilityState === 'visible') {
+          this._acquireWakeLock();
+          if (this.autoEnteredPip) {
+            this.autoEnteredPip = false;
+            if (this._isOurVideoInPip()) {
+              void this._exitOurPip();
+            } else {
+              this._setPipActive(false);
+            }
           }
         }
       };
@@ -2197,6 +2066,7 @@ export class JsCallController {
   }
 
   _deactivateCallMediaSession() {
+    this.pipOpGen += 1;
     const wasOwner = activeMediaSessionController === this;
     const pipEl = this.pipVideoEl;
     const hadSessionOrPip = Boolean(this.mediaSessionActive || pipEl || this.pipActive);
@@ -2265,17 +2135,29 @@ export class JsCallController {
         if (this.disposed || this.mediaStopped) {
           throw new Error('call bridge is disposed');
         }
+        const myPipGen = ++this.pipOpGen;
         this.pendingAutoPip = false;
         this._bindPipElementListeners(el);
         try {
           await el.requestPictureInPicture();
         } catch (err) {
-          if (!this._isOurVideoInPip()) {
+          if (myPipGen === this.pipOpGen && !this._isOurVideoInPip()) {
             this._unbindPipElementListeners();
           }
           throw err;
         }
-        if (this.disposed || this.mediaStopped) {
+        const elStillConnected =
+          el.isConnected !== false &&
+          (!el.id ||
+            typeof document.getElementById !== 'function' ||
+            document.getElementById(el.id) === el);
+        if (
+          this.disposed ||
+          this.mediaStopped ||
+          myPipGen !== this.pipOpGen ||
+          !elStillConnected ||
+          this.pipVideoEl !== el
+        ) {
           if (
             (activeMediaSessionController === this || activeMediaSessionController === null) &&
             document.pictureInPictureElement === el &&
@@ -2287,7 +2169,18 @@ export class JsCallController {
               // Ignore cleanup failure.
             }
           }
+          if (!this.disposed && !this.mediaStopped) {
+            if (this.pipVideoEl === el) {
+              this._unbindPipElementListeners();
+            }
+            this._setPipActive(this._isOurVideoInPip());
+          }
           return false;
+        }
+        if (document.pictureInPictureElement !== el) {
+          const activeNow = this._isOurVideoInPip();
+          this._setPipActive(activeNow);
+          return activeNow;
         }
         this.autoEnteredPip = false;
         this._setPipActive(true);
@@ -2327,6 +2220,24 @@ export class JsCallController {
     if (!msg || typeof msg !== 'object') {
       return;
     }
+    if (msg.type === 'transformClosed') {
+      const tid = msg.transformId;
+      if (tid != null) {
+        const entry = this.transformOwners.get(tid);
+        this.transformOwners.delete(tid);
+        this.intentionallyStoppedTransforms.delete(tid);
+        if (entry) {
+          if (entry.kind === 'sender') {
+            this.transformedSenders.delete(entry.owner);
+            this.senderTransformIds.delete(entry.owner);
+          } else if (entry.kind === 'receiver') {
+            this.transformedReceivers.delete(entry.owner);
+            this.receiverTransformIds.delete(entry.owner);
+          }
+        }
+      }
+      return;
+    }
     if (msg.type === 'transformError') {
       const tid = msg.transformId;
       const entry = tid != null ? this.transformOwners.get(tid) : null;
@@ -2357,34 +2268,44 @@ export class JsCallController {
       this.pendingWorkerReqs.delete(reqId);
       clearTimeout(pending.timer);
       if (msg.type === 'keysError') {
-        pending.reject(new Error(msg.error || 'worker key installation failed'));
+        pending.reject(new Error(msg.error || 'worker key operation failed'));
+      } else if (pending.validate && !pending.validate(msg)) {
+        pending.reject(
+          new Error(
+            `unexpected worker response type '${String(msg.type)}' for request ${pending.kind || 'rpc'}`,
+          ),
+        );
       } else {
         pending.resolve(msg);
       }
     }
   }
 
-  _rejectPendingWorkerReqs(reason) {
+  _rejectPendingWorkerReqs(reason, filterKind = null) {
     const err = new Error(reason);
-    for (const pending of this.pendingWorkerReqs.values()) {
+    for (const [reqId, pending] of Array.from(this.pendingWorkerReqs.entries())) {
+      if (filterKind && !filterKind.has(pending.kind)) {
+        continue;
+      }
+      this.pendingWorkerReqs.delete(reqId);
       clearTimeout(pending.timer);
       pending.reject(err);
     }
-    this.pendingWorkerReqs.clear();
   }
 
-  _workerRequest(message, transfer = []) {
+  _workerRequest(message, transfer = [], validate = null) {
     if (this.disposed || !this.worker) {
       return Promise.reject(new Error('call bridge is disposed'));
     }
     const requestId = this.nextReqId++;
+    const kind = message?.type || 'rpc';
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         if (this.pendingWorkerReqs.delete(requestId)) {
-          reject(new Error('call crypto worker request timed out'));
+          reject(new Error(`call crypto worker request '${kind}' timed out`));
         }
       }, WORKER_RPC_TIMEOUT_MS);
-      this.pendingWorkerReqs.set(requestId, { resolve, reject, timer });
+      this.pendingWorkerReqs.set(requestId, { resolve, reject, timer, kind, validate });
       try {
         this.worker.postMessage({ ...message, requestId }, transfer);
       } catch (err) {
@@ -2399,39 +2320,49 @@ export class JsCallController {
     if (this.disposed || !this.worker) {
       return Promise.reject(new Error('call bridge is disposed'));
     }
-    const sk = new Uint8Array(32);
-    sk.set(sendKey);
-    const si = new Uint8Array(12);
-    si.set(sendIv);
-    const rk = new Uint8Array(32);
-    rk.set(recvKey);
-    const ri = new Uint8Array(12);
-    ri.set(recvIv);
+    const normalizedEpoch = epoch >>> 0;
+    const deferSend = Boolean(deferSendActivation);
+    let sk = null;
+    let si = null;
+    let rk = null;
+    let ri = null;
     const zeroUntransferred = () => {
-      if (sk.byteLength > 0) sk.fill(0);
-      if (si.byteLength > 0) si.fill(0);
-      if (rk.byteLength > 0) rk.fill(0);
-      if (ri.byteLength > 0) ri.fill(0);
+      if (sk && sk.byteLength > 0) sk.fill(0);
+      if (si && si.byteLength > 0) si.fill(0);
+      if (rk && rk.byteLength > 0) rk.fill(0);
+      if (ri && ri.byteLength > 0) ri.fill(0);
     };
     let req;
     try {
+      sk = new Uint8Array(32);
+      sk.set(sendKey);
+      si = new Uint8Array(12);
+      si.set(sendIv);
+      rk = new Uint8Array(32);
+      rk.set(recvKey);
+      ri = new Uint8Array(12);
+      ri.set(recvIv);
       req = this._workerRequest(
         {
           type: 'setKeys',
-          epoch: epoch >>> 0,
+          epoch: normalizedEpoch,
           sendKey: sk,
           sendIv: si,
           recvKey: rk,
           recvIv: ri,
-          deferSendActivation: Boolean(deferSendActivation),
+          deferSendActivation: deferSend,
         },
         [sk.buffer, si.buffer, rk.buffer, ri.buffer],
+        (msg) =>
+          msg.type === 'keysInstalled' &&
+          msg.epoch === normalizedEpoch &&
+          msg.sendActivated === !deferSend,
       );
     } catch (err) {
-      zeroUntransferred();
       return Promise.reject(err);
+    } finally {
+      zeroUntransferred();
     }
-    zeroUntransferred();
     return req.then(() => undefined);
   }
 
@@ -2439,26 +2370,43 @@ export class JsCallController {
     if (this.disposed || this.mediaStopped || !this.worker) {
       return;
     }
-    try {
-      this.worker.postMessage({
+    const normalizedEpoch = epoch >>> 0;
+    const clearGen = this.keyClearGen;
+    this._workerRequest(
+      {
         type: 'activateSendEpoch',
-        epoch: epoch >>> 0,
-      });
-    } catch {
-      // Worker already terminated.
-    }
+        epoch: normalizedEpoch,
+      },
+      [],
+      (msg) => msg.type === 'sendEpochActivated' && msg.epoch === normalizedEpoch,
+    ).catch((err) => {
+      // P3 #9: Standalone `clearKeys()` intentionally cancels prior in-flight activations; do not
+      // convert that expected cancellation into a fatal call error.
+      if (!this.disposed && !this.mediaStopped && clearGen === this.keyClearGen) {
+        this._emitError(
+          `Call send key activation failed for epoch ${normalizedEpoch}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    });
   }
 
   clearKeys() {
+    this.keyClearGen += 1;
     this.lastCodecHints.clear();
+    this._rejectPendingWorkerReqs(
+      'call keys cleared before completion',
+      new Set(['setKeys', 'activateSendEpoch']),
+    );
     if (this.disposed || !this.worker) {
       return;
     }
-    try {
-      this.worker.postMessage({ type: 'clearKeys' });
-    } catch {
-      // Worker already terminated.
-    }
+    this._workerRequest(
+      { type: 'clearKeys', shutdown: false },
+      [],
+      (msg) => msg.type === 'keysCleared',
+    ).catch(() => {
+      // Standalone key clear failure is best-effort if worker terminates concurrently.
+    });
   }
 
   _ensureAnalyserContext() {
@@ -2583,36 +2531,52 @@ export class JsCallController {
     }
   }
 
+  _enqueueSinkOp(fn) {
+    const run = async () => await fn();
+    const next = this.sinkOpQueue.then(run, run);
+    this.sinkOpQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
   _maybeApplyPreferredAudioSink(el) {
-    if (
-      !el ||
-      !this.selectedAudioOutputDeviceId ||
-      !canSetAudioOutput() ||
-      typeof el.setSinkId !== 'function'
-    ) {
+    if (!el || !canSetAudioOutput() || typeof el.setSinkId !== 'function') {
       return;
     }
-    const desiredSink = this.selectedAudioOutputDeviceId;
-    if (this.appliedSinkByElement.get(el) === desiredSink) {
-      return;
-    }
-    this.appliedSinkByElement.set(el, desiredSink);
-    try {
-      const p = el.setSinkId(desiredSink);
-      if (p && typeof p.catch === 'function') {
-        p.catch(() => {
-          if (this.appliedSinkByElement.get(el) === desiredSink) {
-            this.appliedSinkByElement.delete(el);
-          }
-          // Best-effort preferred speaker routing; ignore unplugged/unavailable device errors.
-        });
+    // P2 #6: Serialize opportunistic sink refreshes with explicit `setAudioOutputDevice()` calls
+    // and read the latest `confirmedAudioOutputDeviceId` inside the queue so a DOM refresh can
+    // never silently revert the audible element back to a previous speaker (`A -> B -> A`).
+    void this._enqueueSinkOp(async () => {
+      if (this.disposed || this.mediaStopped) {
+        return;
       }
-    } catch {
+      const desiredSink = this.confirmedAudioOutputDeviceId;
+      if (desiredSink === null || desiredSink === undefined) {
+        return;
+      }
       if (this.appliedSinkByElement.get(el) === desiredSink) {
-        this.appliedSinkByElement.delete(el);
+        return;
       }
-      // Best-effort preferred speaker routing.
-    }
+      const opGen = this.sinkOpGen;
+      try {
+        await this._raceDisposed(el.setSinkId(desiredSink), 'applyPreferredAudioSink');
+        if (
+          !this.disposed &&
+          !this.mediaStopped &&
+          opGen === this.sinkOpGen &&
+          this.confirmedAudioOutputDeviceId === desiredSink
+        ) {
+          this.appliedSinkByElement.set(el, desiredSink);
+        }
+      } catch {
+        if (this.appliedSinkByElement.get(el) === desiredSink) {
+          this.appliedSinkByElement.delete(el);
+        }
+        // Best-effort preferred speaker routing; ignore unplugged/unavailable device errors.
+      }
+    });
   }
 
   _syncVideoElement(elementId, stream, { muted = true, forcePlay = false, applySink = false } = {}) {
@@ -2703,6 +2667,35 @@ export class JsCallController {
     }
 
     const muteRemoteVideo = Boolean(this.remoteAudioElementId);
+    if (!muteRemoteVideo && this.remoteCameraElementId && audioTracks.length > 0) {
+      // P3.13: Legacy video-only attachment (`attachRemoteMedia(videoId, null)`) has no dedicated
+      // audio sink; combine active remote video and live remote audio tracks so playback has audio.
+      const combinedTracks = [];
+      if (remCamStream && typeof remCamStream.getVideoTracks === 'function') {
+        for (const vt of remCamStream.getVideoTracks()) {
+          if (vt && vt.readyState === 'live') {
+            combinedTracks.push(vt);
+          }
+        }
+      }
+      for (const at of audioTracks) {
+        combinedTracks.push(at);
+      }
+      const existingTracks =
+        this.remoteLegacyCombinedStream &&
+        typeof this.remoteLegacyCombinedStream.getTracks === 'function'
+          ? this.remoteLegacyCombinedStream.getTracks()
+          : [];
+      const sameCombined =
+        existingTracks.length === combinedTracks.length &&
+        combinedTracks.every((t, idx) => existingTracks[idx] === t);
+      if (!sameCombined) {
+        this.remoteLegacyCombinedStream = new MediaStream(combinedTracks);
+      }
+      remCamStream = this.remoteLegacyCombinedStream;
+    } else {
+      this.remoteLegacyCombinedStream = null;
+    }
     this._syncVideoElement(this.remoteCameraElementId, remCamStream, {
       muted: muteRemoteVideo,
       forcePlay,
@@ -2756,6 +2749,49 @@ export class JsCallController {
   _syncMediaElements(forcePlay = false) {
     this._syncLocalElements(forcePlay);
     this._syncRemoteElements(forcePlay);
+  }
+
+  _wireLocalAudioTrackLifecycle(track) {
+    if (!track) {
+      return;
+    }
+    track.onended = () => {
+      this.liveMicTracks.delete(track);
+      if (this.disposed || this.mediaStopped || this.localAudioTrack !== track) {
+        return;
+      }
+      // P2 #2: Serialize sender detachment through `_enqueueAudioSenderOp` and recheck track &
+      // sender ownership inside the queue so an old mic ending during `switchAudioDevice()` can
+      // never overwrite the replacement track with `replaceTrack(null)`.
+      void this._enqueueAudioSenderOp(async () => {
+        if (this.disposed || this.mediaStopped || this.localAudioTrack !== track) {
+          return;
+        }
+        this.localStream.removeTrack(track);
+        this.localAudioTrack = null;
+        if (this.localAnalyserSource) {
+          try {
+            this.localAnalyserSource.disconnect();
+          } catch {
+            // Ignore disconnect error.
+          }
+          this.localAnalyserSource = null;
+          this.localAnalyser = null;
+          this.localAnalyserBuf = null;
+        }
+        if (!this.screenAudioMixer && this.audioSender && this.audioSender.track === track) {
+          try {
+            await this._raceDisposed(this.audioSender.replaceTrack(null), 'detachEndedMic');
+          } catch {
+            // Ignore sender failure on closed peer connection.
+          }
+        }
+        if (!this.disposed && !this.mediaStopped) {
+          this._syncMediaSessionStates();
+          this._call('onLocalAudioEnded');
+        }
+      });
+    };
   }
 
   _wireLocalVideoTrackLifecycle(track) {
@@ -2927,8 +2963,12 @@ export class JsCallController {
       if (unused.length > 0) {
         stopTracks(unused);
       }
+      if (track) {
+        this._registerPendingTrack(track);
+      }
       if (
         !track ||
+        track.readyState !== 'live' ||
         this.disposed ||
         this.mediaStopped ||
         !this.pc ||
@@ -2938,9 +2978,16 @@ export class JsCallController {
       }
       track.enabled = wasVideoEnabled;
       await this._attachOrReplaceCameraTrack(track);
-      if (this.disposed || this.mediaStopped || !this.pc || opGen !== this.cameraOpGen) {
+      if (
+        track.readyState !== 'live' ||
+        this.disposed ||
+        this.mediaStopped ||
+        !this.pc ||
+        opGen !== this.cameraOpGen
+      ) {
         return false;
       }
+      this._unregisterPendingTrack(track);
       const prev = this.localVideoTrack;
       this.localVideoTrack = track;
       if (prev && prev !== track) {
@@ -2963,6 +3010,9 @@ export class JsCallController {
       }
       return false;
     } finally {
+      if (track) {
+        this._unregisterPendingTrack(track);
+      }
       if (prevToStop) {
         stopTracks([prevToStop]);
       }
@@ -2987,13 +3037,13 @@ export class JsCallController {
     if (this.audioSender) {
       const existingTransceiver = this.pc
         .getTransceivers()
-        .find((t) => !t.stopped && t.sender === this.audioSender);
+        .find((t) => isUsableTransceiver(t, this.retiredTransceivers) && t.sender === this.audioSender);
       if (existingTransceiver) {
         this._attachSenderTransform(this.audioSender, 'audio');
         if (existingTransceiver.receiver) {
           this._attachReceiverTransform(existingTransceiver.receiver, 'audio');
         }
-        await this.audioSender.replaceTrack(track);
+        await this._raceDisposed(this.audioSender.replaceTrack(track), 'replaceAudioTrack');
         if (this.disposed || this.mediaStopped) {
           throw new Error('call bridge was disposed while replacing audio track');
         }
@@ -3013,7 +3063,7 @@ export class JsCallController {
     }
 
     const reusable = this.pc.getTransceivers().find((t) => {
-      if (t.stopped || !t.sender) {
+      if (!isUsableTransceiver(t, this.retiredTransceivers) || !t.sender) {
         return false;
       }
       return getTransceiverMediaKind(t) === 'audio' && !t.sender.track;
@@ -3026,7 +3076,7 @@ export class JsCallController {
       if (reusable.receiver) {
         this._attachReceiverTransform(reusable.receiver, 'audio');
       }
-      await sender.replaceTrack(track);
+      await this._raceDisposed(sender.replaceTrack(track), 'attachAudioTrack');
       if (this.disposed || this.mediaStopped) {
         throw new Error('call bridge was disposed while attaching audio track');
       }
@@ -3041,7 +3091,9 @@ export class JsCallController {
     const sender = this.pc.addTrack(track, this.localStream);
     try {
       this._attachSenderTransform(sender, 'audio');
-      const transceiver = this.pc.getTransceivers().find((t) => !t.stopped && t.sender === sender);
+      const transceiver = this.pc
+        .getTransceivers()
+        .find((t) => isUsableTransceiver(t, this.retiredTransceivers) && t.sender === sender);
       if (transceiver?.receiver) {
         this._attachReceiverTransform(transceiver.receiver, 'audio');
       }
@@ -3100,7 +3152,8 @@ export class JsCallController {
       slot0 =
         this.pc
           .getTransceivers()
-          .find((t) => !t.stopped && t.sender === this.videoSender) || null;
+          .find((t) => isUsableTransceiver(t, this.retiredTransceivers) && t.sender === this.videoSender) ||
+        null;
     }
     if (slot0) {
       const sender = slot0.sender;
@@ -3111,7 +3164,7 @@ export class JsCallController {
         this._attachReceiverTransform(slot0.receiver, 'video');
       }
       preferVp8CodecOnTransceiver(slot0);
-      await sender.replaceTrack(track);
+      await this._raceDisposed(sender.replaceTrack(track), 'replaceCameraTrack');
       if (this.disposed || this.mediaStopped) {
         throw new Error('call bridge was disposed while replacing camera track');
       }
@@ -3132,7 +3185,7 @@ export class JsCallController {
       this._attachSenderTransform(sender, 'video');
       const transceiver = this.pc
         .getTransceivers()
-        .find((t) => !t.stopped && t.sender === sender);
+        .find((t) => isUsableTransceiver(t, this.retiredTransceivers) && t.sender === sender);
       if (transceiver?.receiver) {
         this._attachReceiverTransform(transceiver.receiver, 'video');
       }
@@ -3169,7 +3222,7 @@ export class JsCallController {
         this._attachReceiverTransform(slot1.receiver, 'screen');
       }
       preferVp8CodecOnTransceiver(slot1);
-      await sender.replaceTrack(track);
+      await this._raceDisposed(sender.replaceTrack(track), 'replaceScreenTrack');
       if (this.disposed || this.mediaStopped) {
         throw new Error('call bridge was disposed while replacing screen track');
       }
@@ -3209,8 +3262,28 @@ export class JsCallController {
     if (this.pendingAudioMixer?.micGain) {
       this.pendingAudioMixer.micGain.gain.value = this.audioMuted ? 0 : 1;
     }
+    for (const pendingMixer of this.pendingMixers) {
+      if (pendingMixer?.micGain) {
+        pendingMixer.micGain.gain.value = this.audioMuted ? 0 : 1;
+      }
+    }
     if (this.pendingAudioTrack) {
       this.pendingAudioTrack.enabled = !this.audioMuted;
+    }
+    for (const rawMic of this.liveMicTracks) {
+      if (!rawMic || rawMic.readyState !== 'live') {
+        this.liveMicTracks.delete(rawMic);
+        continue;
+      }
+      if (this.screenAudioMixer && rawMic === this.localAudioTrack) {
+        // When the mixer owns outbound audio, mute is enforced via `screenAudioMixer.micGain`.
+        rawMic.enabled = true;
+      } else if (this.pendingAudioMixer && rawMic === this.pendingAudioMixer.micTrack) {
+        // Keep raw track gated by mute until the mixer is committed on the sender.
+        rawMic.enabled = !this.audioMuted;
+      } else {
+        rawMic.enabled = !this.audioMuted;
+      }
     }
     if (this.screenAudioMixer) {
       if (this.screenAudioMixer.micGain) {
@@ -3225,12 +3298,46 @@ export class JsCallController {
     this._syncMediaSessionStates();
   }
 
+  async _ensureRunningAudioContext(ctx, timeoutMs = 1500) {
+    if (!ctx || ctx.state === 'closed') {
+      return false;
+    }
+    if (ctx.state === 'running') {
+      return true;
+    }
+    if (ctx.state === 'suspended' || ctx.state === 'interrupted') {
+      let timer = null;
+      try {
+        const resumePromise = ctx.resume();
+        if (resumePromise && typeof resumePromise.then === 'function') {
+          await Promise.race([
+            this._raceDisposed(resumePromise, 'audioContextResume'),
+            new Promise((resolve) => {
+              timer = setTimeout(resolve, timeoutMs);
+            }),
+          ]);
+        }
+      } catch {
+        return false;
+      } finally {
+        if (timer !== null) {
+          clearTimeout(timer);
+        }
+      }
+    }
+    return !this.disposed && !this.mediaStopped && ctx.state === 'running';
+  }
+
   _buildScreenAudioMixer(micTrack, screenAudioTrack) {
     const ctx = getSharedAudioContext(true);
-    if (!ctx || typeof ctx.createMediaStreamDestination !== 'function') {
+    if (
+      !ctx ||
+      ctx.state !== 'running' ||
+      !this.audioSender ||
+      typeof ctx.createMediaStreamDestination !== 'function'
+    ) {
       return null;
     }
-    resumeAudioContextIfNeeded(ctx);
     let micSource = null;
     let micGain = null;
     let screenSource = null;
@@ -3260,6 +3367,8 @@ export class JsCallController {
       }
       return {
         ctx,
+        micTrack: micTrack || null,
+        screenAudioTrack,
         micSource,
         micGain,
         screenSource,
@@ -3288,6 +3397,9 @@ export class JsCallController {
       } catch {
         // Ignore.
       }
+      if (mixDest?.stream && typeof mixDest.stream.getTracks === 'function') {
+        stopTracks(mixDest.stream.getTracks());
+      }
       return null;
     }
   }
@@ -3295,6 +3407,21 @@ export class JsCallController {
   _disposeMixerNodes(mixer) {
     if (!mixer) {
       return;
+    }
+    this._unregisterPendingMixer(mixer);
+    if (mixer.micGain?.gain) {
+      try {
+        mixer.micGain.gain.value = 0;
+      } catch {
+        // Ignore.
+      }
+    }
+    if (mixer.screenGain?.gain) {
+      try {
+        mixer.screenGain.gain.value = 0;
+      } catch {
+        // Ignore.
+      }
     }
     try {
       mixer.micSource?.disconnect();
@@ -3317,6 +3444,9 @@ export class JsCallController {
       // Ignore.
     }
     stopTracks([mixer.mixedTrack]);
+    if (mixer.mixDest?.stream && typeof mixer.mixDest.stream.getTracks === 'function') {
+      stopTracks(mixer.mixDest.stream.getTracks());
+    }
   }
 
   async _restoreRawAudioSenderUnlocked() {
@@ -3326,8 +3456,11 @@ export class JsCallController {
         this.localAudioTrack && this.localAudioTrack.readyState === 'live'
           ? this.localAudioTrack
           : null;
+      if (fallback) {
+        fallback.enabled = !this.audioMuted;
+      }
       try {
-        await this.audioSender.replaceTrack(fallback);
+        await this._raceDisposed(this.audioSender.replaceTrack(fallback), 'restoreRawAudio');
       } catch {
         // Ignore if peer connection closed concurrently.
       }
@@ -3341,15 +3474,28 @@ export class JsCallController {
     if (!screenAudioTrack) {
       return false;
     }
+    this._registerPendingTrack(screenAudioTrack, true);
     return await this._enqueueAudioSenderOp(async () => {
       const isValid = () =>
         !this.disposed &&
         !this.mediaStopped &&
         this.screenTrack === expectedScreenTrack &&
+        expectedScreenTrack?.readyState === 'live' &&
         expectedOpGen === this.screenShareOpGen &&
-        screenAudioTrack.readyState === 'live';
+        screenAudioTrack.readyState === 'live' &&
+        Boolean(this.audioSender);
 
       if (!isValid()) {
+        this._unregisterPendingTrack(screenAudioTrack);
+        stopTracks([screenAudioTrack]);
+        await this._teardownScreenAudioMixerUnlocked(true);
+        return false;
+      }
+
+      const ctx = getSharedAudioContext(true);
+      const running = await this._ensureRunningAudioContext(ctx);
+      if (!running || !isValid()) {
+        this._unregisterPendingTrack(screenAudioTrack);
         stopTracks([screenAudioTrack]);
         await this._teardownScreenAudioMixerUnlocked(true);
         return false;
@@ -3357,6 +3503,7 @@ export class JsCallController {
 
       const mixer = this._buildScreenAudioMixer(this.localAudioTrack, screenAudioTrack);
       if (!mixer) {
+        this._unregisterPendingTrack(screenAudioTrack);
         stopTracks([screenAudioTrack]);
         await this._teardownScreenAudioMixerUnlocked(true);
         return false;
@@ -3365,17 +3512,23 @@ export class JsCallController {
       let committed = false;
       let replacedSender = false;
       this.pendingAudioMixer = mixer;
+      this._registerPendingMixer(mixer);
+      this._registerPendingTrack(mixer.mixedTrack, true);
       try {
-        if (this.audioSender) {
-          await this.audioSender.replaceTrack(mixer.mixedTrack);
-          replacedSender = true;
-        }
+        await this._raceDisposed(
+          this.audioSender.replaceTrack(mixer.mixedTrack),
+          'attachScreenAudioMixer',
+        );
+        replacedSender = true;
         if (!isValid()) {
           throw new Error('screen share superseded while attaching screen audio mix');
         }
         const prevMixer = this.screenAudioMixer;
         const prevAudio = this.screenAudioTrack;
         this.pendingAudioMixer = null;
+        this._unregisterPendingMixer(mixer);
+        this._unregisterPendingTrack(mixer.mixedTrack);
+        this._unregisterPendingTrack(screenAudioTrack);
         this.screenAudioMixer = mixer;
         this.screenAudioTrack = screenAudioTrack;
         committed = true;
@@ -3397,6 +3550,9 @@ export class JsCallController {
         if (this.pendingAudioMixer === mixer) {
           this.pendingAudioMixer = null;
         }
+        this._unregisterPendingMixer(mixer);
+        this._unregisterPendingTrack(mixer.mixedTrack);
+        this._unregisterPendingTrack(screenAudioTrack);
         if (!committed) {
           this._disposeMixerNodes(mixer);
           stopTracks([screenAudioTrack]);
@@ -3506,12 +3662,29 @@ export class JsCallController {
         stopTracks([newAudio, newVideo]);
         throw new Error('call bridge was disposed while acquiring media');
       }
+      if (newAudio) {
+        this._registerPendingTrack(newAudio);
+        this.liveMicTracks.add(newAudio);
+      }
+      if (newVideo) {
+        this._registerPendingTrack(newVideo);
+      }
 
       let audioCommitted = false;
       let videoCommitted = false;
+      let startedOk = false;
       let prevAudioToStop = null;
       let prevVideoToStop = null;
       try {
+        // P2 #7: Fail closed when a requested capture track is missing or already ended instead
+        // of resolving `startLocalMedia()` successfully with dead media.
+        if (audio && (!newAudio || newAudio.readyState !== 'live')) {
+          throw new Error('Microphone track ended before call media could start.');
+        }
+        if (video && (!newVideo || newVideo.readyState !== 'live')) {
+          throw new Error('Camera track ended before call media could start.');
+        }
+
         if (newAudio && audioOpGen === this.audioOpGen) {
           newAudio.enabled = !this.audioMuted;
           this.pendingAudioTrack = newAudio;
@@ -3525,23 +3698,32 @@ export class JsCallController {
           if (this.disposed || this.mediaStopped) {
             throw new Error('call bridge was disposed while attaching audio');
           }
-          if (audioOpGen === this.audioOpGen) {
-            const prev = this.localAudioTrack;
-            this.localAudioTrack = newAudio;
-            const actualAudioId =
-              typeof newAudio.getSettings === 'function' ? newAudio.getSettings()?.deviceId : null;
-            this.selectedAudioDeviceId = actualAudioId || audioDeviceId || null;
-            if (prev && prev !== newAudio) {
-              this.localStream.removeTrack(prev);
-              prevAudioToStop = prev;
-            }
-            if (!this.localStream.getTrackById(newAudio.id)) {
-              this.localStream.addTrack(newAudio);
-            }
-            audioCommitted = true;
-            this._applyAudioMuteState();
-            this._setupLocalAnalyser();
+          if (audioOpGen !== this.audioOpGen) {
+            throw new Error('microphone startup superseded');
           }
+          if (newAudio.readyState !== 'live') {
+            throw new Error('Microphone track ended while starting call.');
+          }
+          this._unregisterPendingTrack(newAudio);
+          const prev = this.localAudioTrack;
+          this.localAudioTrack = newAudio;
+          const actualAudioId =
+            typeof newAudio.getSettings === 'function' ? newAudio.getSettings()?.deviceId : null;
+          this.selectedAudioDeviceId = actualAudioId || audioDeviceId || null;
+          if (prev && prev !== newAudio) {
+            this.localStream.removeTrack(prev);
+            this.liveMicTracks.delete(prev);
+            prevAudioToStop = prev;
+          }
+          if (!this.localStream.getTrackById(newAudio.id)) {
+            this.localStream.addTrack(newAudio);
+          }
+          this._wireLocalAudioTrackLifecycle(newAudio);
+          audioCommitted = true;
+          this._applyAudioMuteState();
+          this._setupLocalAnalyser();
+        } else if (audio) {
+          throw new Error('microphone startup superseded');
         }
 
         if (newVideo && videoOpGen === this.cameraOpGen) {
@@ -3550,24 +3732,31 @@ export class JsCallController {
           if (this.disposed || this.mediaStopped) {
             throw new Error('call bridge was disposed while attaching video');
           }
-          if (videoOpGen === this.cameraOpGen) {
-            const prev = this.localVideoTrack;
-            this.localVideoTrack = newVideo;
-            this.videoEnabled = true;
-            if (prev && prev !== newVideo) {
-              this.localStream.removeTrack(prev);
-              this.localCameraStream.removeTrack(prev);
-              prevVideoToStop = prev;
-            }
-            if (!this.localStream.getTrackById(newVideo.id)) {
-              this.localStream.addTrack(newVideo);
-            }
-            replaceSingleStreamTrack(this.localCameraStream, newVideo);
-            this._wireLocalVideoTrackLifecycle(newVideo);
-            this._recordCameraTrack(newVideo, this.preferredFacingMode, targetVideoDevice);
-            videoCommitted = true;
-            this._syncLocalElements();
+          if (videoOpGen !== this.cameraOpGen) {
+            throw new Error('camera startup superseded');
           }
+          if (newVideo.readyState !== 'live') {
+            throw new Error('Camera track ended while starting call.');
+          }
+          this._unregisterPendingTrack(newVideo);
+          const prev = this.localVideoTrack;
+          this.localVideoTrack = newVideo;
+          this.videoEnabled = true;
+          if (prev && prev !== newVideo) {
+            this.localStream.removeTrack(prev);
+            this.localCameraStream.removeTrack(prev);
+            prevVideoToStop = prev;
+          }
+          if (!this.localStream.getTrackById(newVideo.id)) {
+            this.localStream.addTrack(newVideo);
+          }
+          replaceSingleStreamTrack(this.localCameraStream, newVideo);
+          this._wireLocalVideoTrackLifecycle(newVideo);
+          this._recordCameraTrack(newVideo, this.preferredFacingMode, targetVideoDevice);
+          videoCommitted = true;
+          this._syncLocalElements();
+        } else if (video) {
+          throw new Error('camera startup superseded');
         }
 
         if (audioOutputDeviceId && canSetAudioOutput() && !this.disposed && !this.mediaStopped) {
@@ -3577,10 +3766,18 @@ export class JsCallController {
             // Best-effort preferred speaker routing; fall back silently if device was unplugged.
           }
         }
-        if (!this.disposed && !this.mediaStopped) {
-          this._activateCallMediaSession();
+        if (this.disposed || this.mediaStopped) {
+          throw new Error('call bridge was disposed while starting local media');
         }
+        startedOk = true;
+        this._activateCallMediaSession();
       } finally {
+        if (newAudio) {
+          this._unregisterPendingTrack(newAudio);
+        }
+        if (newVideo) {
+          this._unregisterPendingTrack(newVideo);
+        }
         if (prevAudioToStop) {
           stopTracks([prevAudioToStop]);
         }
@@ -3589,22 +3786,46 @@ export class JsCallController {
         }
         if (
           newAudio &&
-          (!audioCommitted || this.disposed || this.mediaStopped || audioOpGen !== this.audioOpGen)
+          (!startedOk ||
+            !audioCommitted ||
+            this.disposed ||
+            this.mediaStopped ||
+            audioOpGen !== this.audioOpGen)
         ) {
+          this.liveMicTracks.delete(newAudio);
           if (this.localAudioTrack === newAudio) {
             this.localStream.removeTrack(newAudio);
             this.localAudioTrack = null;
+          }
+          if (!this.disposed && !this.mediaStopped && this.audioSender?.track === newAudio) {
+            try {
+              await this._raceDisposed(this.audioSender.replaceTrack(null), 'unwindStartupAudio');
+            } catch {
+              // Ignore unwind failure on closed peer connection.
+            }
           }
           stopTracks([newAudio]);
         }
         if (
           newVideo &&
-          (!videoCommitted || this.disposed || this.mediaStopped || videoOpGen !== this.cameraOpGen)
+          (!startedOk ||
+            !videoCommitted ||
+            this.disposed ||
+            this.mediaStopped ||
+            videoOpGen !== this.cameraOpGen)
         ) {
           if (this.localVideoTrack === newVideo) {
             this.localStream.removeTrack(newVideo);
             this.localCameraStream.removeTrack(newVideo);
             this.localVideoTrack = null;
+            this.videoEnabled = false;
+          }
+          if (!this.disposed && !this.mediaStopped && this.videoSender?.track === newVideo) {
+            try {
+              await this._raceDisposed(this.videoSender.replaceTrack(null), 'unwindStartupVideo');
+            } catch {
+              // Ignore unwind failure on closed peer connection.
+            }
           }
           stopTracks([newVideo]);
         }
@@ -3646,13 +3867,27 @@ export class JsCallController {
     this.pc.setConfiguration(pcConfig);
   }
 
+  _enqueueSdpOp(fn) {
+    const run = async () => await fn();
+    const next = this.sdpOpQueue.then(run, run);
+    this.sdpOpQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
   async createOffer(iceRestart, createControlChannel = false) {
     if (this.disposed || this.mediaStopped || !this.pc) {
       throw new Error('call bridge is disposed');
     }
+    if (this.mediaEncryptionFailed) {
+      throw new Error('call encryption transform failed');
+    }
     if (!iceRestart && this.pc.signalingState && this.pc.signalingState !== 'stable') {
       throw new Error(`cannot create offer in signaling state ${this.pc.signalingState}`);
     }
+    const myGen = ++this.negotiationGen;
     this.makingOffer = true;
     try {
       if (createControlChannel && !this.controlChannel) {
@@ -3660,19 +3895,60 @@ export class JsCallController {
         this._wireControlChannel(channel);
       }
       for (const transceiver of this.pc.getTransceivers()) {
-        if (isVideoTransceiver(transceiver)) {
+        if (isVideoTransceiver(transceiver, this.retiredTransceivers)) {
           preferVp8CodecOnTransceiver(transceiver);
         }
       }
-      const offer = await this.pc.createOffer(iceRestart ? { iceRestart: true } : undefined);
+      const offer = await this._raceDisposed(
+        this.pc.createOffer(iceRestart ? { iceRestart: true } : undefined),
+        'createOffer',
+      );
       if (this.disposed || this.mediaStopped || !this.pc) {
         throw new Error('call bridge is disposed');
       }
-      await this.pc.setLocalDescription(offer);
-      this._syncCodecHints();
-      return this.pc.localDescription?.sdp || offer.sdp || '';
+      // P2.4 & P2 #5: If a polite remote offer arrived and preempted us while `createOffer()` was
+      // pending, return the explicit empty superseded sentinel instead of installing stale SDP or
+      // forcing the caller to tear down local video/screen capture.
+      if (myGen !== this.negotiationGen) {
+        return '';
+      }
+      // P1 #1: Serialize SDP state mutations (`setLocalDescription`, `setRemoteDescription`,
+      // rollback, `createAnswer`) through `_enqueueSdpOp` so the winning polite negotiation has
+      // exclusive ownership of rollback and a superseded continuation can NEVER issue a stale
+      // rollback into `have-remote-offer`.
+      return await this._enqueueSdpOp(async () => {
+        if (this.disposed || this.mediaStopped || !this.pc) {
+          throw new Error('call bridge is disposed');
+        }
+        if (this.mediaEncryptionFailed) {
+          throw new Error('call encryption transform failed');
+        }
+        if (myGen !== this.negotiationGen) {
+          return '';
+        }
+        if (
+          this.pc.signalingState &&
+          this.pc.signalingState !== 'stable' &&
+          !(iceRestart && this.pc.signalingState === 'have-local-offer')
+        ) {
+          throw new Error(`cannot install local offer in signaling state ${this.pc.signalingState}`);
+        }
+        await this._raceDisposed(this.pc.setLocalDescription(offer), 'setLocalDescription');
+        if (this.disposed || this.mediaStopped || !this.pc) {
+          throw new Error('call bridge is disposed');
+        }
+        if (myGen !== this.negotiationGen) {
+          // Do NOT roll back here: the winning polite `handleOfferAndCreateAnswer` (or explicit
+          // `rollbackLocalOffer`) queued strictly behind us in `sdpOpQueue` owns rollback.
+          return '';
+        }
+        this._syncCodecHints();
+        return this.pc.localDescription?.sdp || offer.sdp || '';
+      });
     } finally {
-      this.makingOffer = false;
+      if (myGen === this.negotiationGen) {
+        this.makingOffer = false;
+      }
     }
   }
 
@@ -3680,33 +3956,85 @@ export class JsCallController {
     if (this.disposed || this.mediaStopped || !this.pc) {
       return;
     }
+    this.negotiationGen += 1;
+    this.makingOffer = false;
     this.ignoreOffer = false;
-    if (this.pc.signalingState === 'have-local-offer') {
-      const preRollbackVideoTransceivers = new Set(this._getVideoTransceivers());
-      await this.pc.setLocalDescription({ type: 'rollback' });
+    await this._enqueueSdpOp(async () => {
       if (this.disposed || this.mediaStopped || !this.pc) {
         return;
       }
-      await this._cleanupOrphanedVideoTransceivers(preRollbackVideoTransceivers);
-      this._syncCodecHints();
-    }
+      if (this.pc.signalingState === 'have-local-offer') {
+        const preRollbackVideoTransceivers = new Set(this._getVideoTransceivers());
+        await this._raceDisposed(this.pc.setLocalDescription({ type: 'rollback' }), 'rollback');
+        if (this.disposed || this.mediaStopped || !this.pc) {
+          return;
+        }
+        await this._cleanupOrphanedVideoTransceivers(preRollbackVideoTransceivers);
+        this._syncCodecHints();
+      }
+    });
   }
 
-  async _flushPendingRemoteCandidates() {
+  _enqueueIceOp(fn) {
+    const run = async () => await fn();
+    const next = this.iceOpQueue.then(run, run);
+    this.iceOpQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
+  async _flushPendingRemoteCandidatesUnlocked() {
     if (this.disposed || this.mediaStopped || !this.pc || !this.pc.remoteDescription) {
       return;
     }
-    const queued = this.pendingRemoteCandidates.splice(0);
-    for (const init of queued) {
-      if (this.disposed || this.mediaStopped || !this.pc) {
+    while (this.pendingRemoteCandidates.length > 0) {
+      if (this.disposed || this.mediaStopped || !this.pc || !this.pc.remoteDescription) {
         return;
       }
+      const init = this.pendingRemoteCandidates.shift();
+      const ufrag = init?.usernameFragment || extractIceUfragFromCandidate(init?.candidate);
+      if (
+        ufrag &&
+        ufrag !== this.acceptedRemoteUfrag &&
+        this.ignoredRemoteUfrags.has(ufrag)
+      ) {
+        continue;
+      }
       try {
-        await this.pc.addIceCandidate(init);
+        await this._raceDisposed(this.pc.addIceCandidate(init), 'flushIceCandidate');
       } catch {
         // Ignore stale ICE candidates from earlier generation/restart.
       }
     }
+    if (
+      this.pendingRemoteEoc &&
+      !this.disposed &&
+      !this.mediaStopped &&
+      this.pc &&
+      this.pc.remoteDescription
+    ) {
+      const eocUfrag = this.pendingRemoteEocUfrag;
+      this.pendingRemoteEoc = false;
+      this.pendingRemoteEocUfrag = null;
+      if (
+        eocUfrag &&
+        eocUfrag !== this.acceptedRemoteUfrag &&
+        this.ignoredRemoteUfrags.has(eocUfrag)
+      ) {
+        return;
+      }
+      try {
+        await this._raceDisposed(this.pc.addIceCandidate(null), 'flushIceEoc');
+      } catch {
+        // Ignore stale EOC on closed/restarted generation.
+      }
+    }
+  }
+
+  async _flushPendingRemoteCandidates() {
+    return await this._enqueueIceOp(() => this._flushPendingRemoteCandidatesUnlocked());
   }
 
   async _cleanupOrphanedVideoTransceivers(restrictToSet = null) {
@@ -3718,6 +4046,7 @@ export class JsCallController {
         (t.mid === null || t.mid === undefined) && (!restrictToSet || restrictToSet.has(t)),
     );
     for (const t of orphans) {
+      this.retiredTransceivers.add(t);
       if (t.sender) {
         if (this.videoSender === t.sender) {
           this.videoSender = null;
@@ -3726,21 +4055,31 @@ export class JsCallController {
           this.screenSender = null;
         }
         try {
-          await t.sender.replaceTrack(null);
+          await this._raceDisposed(t.sender.replaceTrack(null), 'cleanupOrphanTrack');
         } catch {
           // Ignore if sender or peer connection already closed.
         }
       }
+      const senderTid = t.sender ? this.senderTransformIds.get(t.sender) : null;
+      if (senderTid != null) {
+        this.intentionallyStoppedTransforms.add(senderTid);
+        this.transformOwners.delete(senderTid);
+        this.transformedSenders.delete(t.sender);
+        this.senderTransformIds.delete(t.sender);
+      }
+      const receiverTid = t.receiver ? this.receiverTransformIds.get(t.receiver) : null;
+      if (receiverTid != null) {
+        this.intentionallyStoppedTransforms.add(receiverTid);
+        this.transformOwners.delete(receiverTid);
+        this.transformedReceivers.delete(t.receiver);
+        this.receiverTransformIds.delete(t.receiver);
+      }
+      while (this.intentionallyStoppedTransforms.size > 64) {
+        const oldest = this.intentionallyStoppedTransforms.values().next().value;
+        this.intentionallyStoppedTransforms.delete(oldest);
+      }
       try {
-        if (typeof t.stop === 'function' && !t.stopped) {
-          const senderTid = t.sender ? this.senderTransformIds.get(t.sender) : null;
-          if (senderTid != null) {
-            this.intentionallyStoppedTransforms.add(senderTid);
-          }
-          const receiverTid = t.receiver ? this.receiverTransformIds.get(t.receiver) : null;
-          if (receiverTid != null) {
-            this.intentionallyStoppedTransforms.add(receiverTid);
-          }
+        if (typeof t.stop === 'function' && t.stopped !== true && t.direction !== 'stopped') {
           t.stop();
         }
       } catch {
@@ -3753,72 +4092,137 @@ export class JsCallController {
     if (this.disposed || this.mediaStopped || !this.pc) {
       throw new Error('call bridge is disposed');
     }
+    if (this.mediaEncryptionFailed) {
+      throw new Error('call encryption transform failed');
+    }
     const offerCollision =
       this.makingOffer || (Boolean(this.pc.signalingState) && this.pc.signalingState !== 'stable');
     this.ignoreOffer = !polite && offerCollision;
     if (this.ignoreOffer) {
+      const ignoredUfrag = extractIceUfragFromSdp(sdp);
+      if (ignoredUfrag && ignoredUfrag !== this.acceptedRemoteUfrag) {
+        this.ignoredRemoteUfrags.add(ignoredUfrag);
+        while (this.ignoredRemoteUfrags.size > 16) {
+          const oldest = this.ignoredRemoteUfrags.values().next().value;
+          this.ignoredRemoteUfrags.delete(oldest);
+        }
+      }
       return '';
     }
-    let preRollbackVideoTransceivers = null;
-    if (polite && offerCollision) {
-      preRollbackVideoTransceivers = new Set(this._getVideoTransceivers());
-      if (this.pc.signalingState === 'have-local-offer') {
-        await this.pc.setLocalDescription({ type: 'rollback' });
-        if (this.disposed || this.mediaStopped || !this.pc) {
+    // P2.4 & P1 #1: Immediately bump `negotiationGen` and clear `makingOffer` so any suspended
+    // `createOffer()` aborts cleanly; then run SDP mutation inside `_enqueueSdpOp` so any
+    // in-flight `setLocalDescription(offer)` completes first and WE have exclusive rollback control.
+    const myGen = ++this.negotiationGen;
+    this.makingOffer = false;
+    const acceptedUfrag = extractIceUfragFromSdp(sdp);
+    if (acceptedUfrag) {
+      this.ignoredRemoteUfrags.delete(acceptedUfrag);
+    }
+    return await this._enqueueSdpOp(async () => {
+      if (this.disposed || this.mediaStopped || !this.pc) {
+        throw new Error('call bridge is disposed');
+      }
+      if (this.mediaEncryptionFailed) {
+        throw new Error('call encryption transform failed');
+      }
+      let preRollbackVideoTransceivers = null;
+      if (polite && this.pc.signalingState === 'have-local-offer') {
+        preRollbackVideoTransceivers = new Set(this._getVideoTransceivers());
+        await this._raceDisposed(this.pc.setLocalDescription({ type: 'rollback' }), 'politeRollback');
+        if (this.disposed || this.mediaStopped || !this.pc || myGen !== this.negotiationGen) {
           throw new Error('call bridge is disposed');
         }
       }
-    }
-    this.pendingRemoteSdp = sdp;
-    try {
-      await this.pc.setRemoteDescription({ type: 'offer', sdp });
-    } finally {
-      this.pendingRemoteSdp = null;
-    }
-    if (this.disposed || this.mediaStopped || !this.pc) {
-      throw new Error('call bridge is disposed');
-    }
-    this._attachAllCurrentReceiverTransforms();
-    this._syncCodecHints();
-    await this._flushPendingRemoteCandidates();
-    if (this.disposed || this.mediaStopped || !this.pc) {
-      throw new Error('call bridge is disposed');
-    }
-    const answer = await this.pc.createAnswer();
-    if (this.disposed || this.mediaStopped || !this.pc) {
-      throw new Error('call bridge is disposed');
-    }
-    await this.pc.setLocalDescription(answer);
-    if (preRollbackVideoTransceivers) {
-      await this._cleanupOrphanedVideoTransceivers(preRollbackVideoTransceivers);
-    }
-    this._syncCodecHints();
-    return this.pc.localDescription?.sdp || answer.sdp || '';
+      this.pendingRemoteSdp = sdp;
+      try {
+        await this._raceDisposed(
+          this.pc.setRemoteDescription({ type: 'offer', sdp }),
+          'setRemoteOffer',
+        );
+      } finally {
+        this.pendingRemoteSdp = null;
+      }
+      if (this.disposed || this.mediaStopped || !this.pc) {
+        throw new Error('call bridge is disposed');
+      }
+      if (this.mediaEncryptionFailed) {
+        throw new Error('call encryption receiver transform setup failed');
+      }
+      if (acceptedUfrag) {
+        this.acceptedRemoteUfrag = acceptedUfrag;
+        this.ignoredRemoteUfrags.delete(acceptedUfrag);
+      }
+      this._attachAllCurrentReceiverTransforms();
+      this._syncCodecHints();
+      await this._flushPendingRemoteCandidates();
+      if (this.disposed || this.mediaStopped || !this.pc) {
+        throw new Error('call bridge is disposed');
+      }
+      const answer = await this._raceDisposed(this.pc.createAnswer(), 'createAnswer');
+      if (this.disposed || this.mediaStopped || !this.pc) {
+        throw new Error('call bridge is disposed');
+      }
+      await this._raceDisposed(this.pc.setLocalDescription(answer), 'setLocalAnswer');
+      if (preRollbackVideoTransceivers) {
+        await this._cleanupOrphanedVideoTransceivers(preRollbackVideoTransceivers);
+      }
+      this._syncCodecHints();
+      return this.pc.localDescription?.sdp || answer.sdp || '';
+    });
   }
 
   async handleAnswer(sdp) {
     if (this.disposed || this.mediaStopped || !this.pc) {
       throw new Error('call bridge is disposed');
     }
+    if (this.mediaEncryptionFailed) {
+      throw new Error('call encryption transform failed');
+    }
     this.ignoreOffer = false;
-    this.pendingRemoteSdp = sdp;
-    try {
-      await this.pc.setRemoteDescription({ type: 'answer', sdp });
-    } finally {
-      this.pendingRemoteSdp = null;
+    const answerUfrag = extractIceUfragFromSdp(sdp);
+    if (answerUfrag) {
+      this.ignoredRemoteUfrags.delete(answerUfrag);
     }
-    if (this.disposed || this.mediaStopped || !this.pc) {
-      throw new Error('call bridge is disposed');
-    }
-    this._attachAllCurrentReceiverTransforms();
-    this._syncCodecHints();
-    await this._flushPendingRemoteCandidates();
+    await this._enqueueSdpOp(async () => {
+      if (this.disposed || this.mediaStopped || !this.pc) {
+        throw new Error('call bridge is disposed');
+      }
+      if (this.mediaEncryptionFailed) {
+        throw new Error('call encryption transform failed');
+      }
+      this.pendingRemoteSdp = sdp;
+      try {
+        await this._raceDisposed(
+          this.pc.setRemoteDescription({ type: 'answer', sdp }),
+          'setRemoteAnswer',
+        );
+      } finally {
+        this.pendingRemoteSdp = null;
+      }
+      if (this.disposed || this.mediaStopped || !this.pc) {
+        throw new Error('call bridge is disposed');
+      }
+      if (this.mediaEncryptionFailed) {
+        throw new Error('call encryption receiver transform setup failed');
+      }
+      if (answerUfrag) {
+        this.acceptedRemoteUfrag = answerUfrag;
+        this.ignoredRemoteUfrags.delete(answerUfrag);
+      }
+      this._attachAllCurrentReceiverTransforms();
+      this._syncCodecHints();
+      await this._flushPendingRemoteCandidates();
+    });
   }
 
-  async addIceCandidate(candidate, sdpMid, sdpMLineIndex) {
-    if (this.disposed || !this.pc) {
+  async addIceCandidate(candidate, sdpMid, sdpMLineIndex, usernameFragment = null) {
+    if (this.disposed || this.mediaStopped || !this.pc) {
       return;
     }
+    const normUfrag =
+      (typeof usernameFragment === 'string' && usernameFragment.length > 0
+        ? usernameFragment
+        : null) || extractIceUfragFromCandidate(candidate);
     // Empty candidate string signals end-of-candidates (`pc.addIceCandidate(null)`).
     const init = !candidate
       ? null
@@ -3826,23 +4230,51 @@ export class JsCallController {
           candidate,
           sdpMid: sdpMid ?? null,
           sdpMLineIndex: sdpMLineIndex ?? null,
+          ...(normUfrag ? { usernameFragment: normUfrag } : {}),
         };
-    if (!this.pc.remoteDescription) {
-      if (this.ignoreOffer) {
+    return await this._enqueueIceOp(async () => {
+      if (this.disposed || this.mediaStopped || !this.pc) {
         return;
       }
-      if (this.pendingRemoteCandidates.length < MAX_PENDING_CANDIDATES) {
-        this.pendingRemoteCandidates.push(init);
+      const matchesAccepted = Boolean(
+        normUfrag && this.acceptedRemoteUfrag && normUfrag === this.acceptedRemoteUfrag,
+      );
+      if (normUfrag && !matchesAccepted && this.ignoredRemoteUfrags.has(normUfrag)) {
+        return;
       }
-      return;
-    }
-    try {
-      await this.pc.addIceCandidate(init);
-    } catch (err) {
-      if (init !== null && !this.ignoreOffer) {
-        throw err;
+      if (this.ignoreOffer && !matchesAccepted) {
+        // P2.7 & P2 #4: During an impolite-ignored colliding offer, drop untagged or foreign-ufrag
+        // candidates/EOC while STILL allowing valid candidates belonging to `acceptedRemoteUfrag`!
+        return;
       }
-    }
+      if (!this.pc.remoteDescription) {
+        if (this.ignoreOffer) {
+          return;
+        }
+        if (init === null) {
+          // Preserve EOC separately from candidate buffer capacity so 128 buffered candidates
+          // can never evict EOC (`P2-5` / `P2.7`).
+          this.pendingRemoteEoc = true;
+          this.pendingRemoteEocUfrag = normUfrag;
+        } else if (this.pendingRemoteCandidates.length < MAX_PENDING_CANDIDATES) {
+          this.pendingRemoteCandidates.push(init);
+        }
+        return;
+      }
+      if (this.pendingRemoteCandidates.length > 0 || this.pendingRemoteEoc) {
+        await this._flushPendingRemoteCandidatesUnlocked();
+        if (this.disposed || this.mediaStopped || !this.pc) {
+          return;
+        }
+      }
+      try {
+        await this._raceDisposed(this.pc.addIceCandidate(init), 'addIceCandidate');
+      } catch (err) {
+        if (init !== null && !this.ignoreOffer) {
+          throw err;
+        }
+      }
+    });
   }
 
   sendControlBytes(bytes) {
@@ -3938,19 +4370,31 @@ export class JsCallController {
       if (!track) {
         throw new Error('no camera track returned');
       }
+      this._registerPendingTrack(track);
       let committed = false;
       let prevToStop = null;
       let added = false;
       try {
+        if (track.readyState !== 'live') {
+          throw new Error('camera track ended before activation');
+        }
         track.enabled = true;
         added = await this._attachOrReplaceCameraTrack(track);
-        if (this.disposed || this.mediaStopped || opGen !== this.cameraOpGen) {
+        if (
+          this.disposed ||
+          this.mediaStopped ||
+          opGen !== this.cameraOpGen ||
+          track.readyState !== 'live'
+        ) {
           throw new Error(
             this.disposed || this.mediaStopped
               ? 'call bridge was disposed while enabling video'
-              : 'camera operation superseded',
+              : opGen !== this.cameraOpGen
+                ? 'camera operation superseded'
+                : 'camera track ended while enabling video',
           );
         }
+        this._unregisterPendingTrack(track);
         const prev = this.localVideoTrack;
         this.localVideoTrack = track;
         this.videoEnabled = true;
@@ -3970,6 +4414,7 @@ export class JsCallController {
         this._syncMediaSessionStates();
         return added;
       } finally {
+        this._unregisterPendingTrack(track);
         if (prevToStop) {
           stopTracks([prevToStop]);
         }
@@ -4052,16 +4497,40 @@ export class JsCallController {
           : 'screen share superseded',
       );
     }
-    if (!track) {
-      stopTracks([screenAudioTrack]);
-      throw new Error('no display track returned');
+    if (!track || track.readyState !== 'live') {
+      stopTracks([track, screenAudioTrack]);
+      throw new Error(!track ? 'no display track returned' : 'display track ended before starting');
     }
+    this._registerPendingTrack(track, true);
+    if (screenAudioTrack) {
+      this._registerPendingTrack(screenAudioTrack, true);
+    }
+    let trackEndedDuringSetup = false;
+    track.onended = () => {
+      trackEndedDuringSetup = true;
+      if (this.disposed || this.mediaStopped) {
+        return;
+      }
+      if (this.screenTrack === track) {
+        void this.stopScreenShare().finally(() => {
+          this._call('onScreenShareEnded');
+        });
+      } else {
+        stopTracks([screenAudioTrack]);
+      }
+    };
     let committed = false;
     let prevScreen = null;
     let screenAudioClaimed = false;
     try {
       const needsReneg = await this._attachOrReplaceScreenTrack(track);
-      if (this.disposed || this.mediaStopped || opGen !== this.screenShareOpGen) {
+      if (
+        this.disposed ||
+        this.mediaStopped ||
+        opGen !== this.screenShareOpGen ||
+        trackEndedDuringSetup ||
+        track.readyState !== 'live'
+      ) {
         if (
           !this.disposed &&
           !this.mediaStopped &&
@@ -4069,7 +4538,7 @@ export class JsCallController {
           this.screenSender.track === track
         ) {
           try {
-            await this.screenSender.replaceTrack(null);
+            await this._raceDisposed(this.screenSender.replaceTrack(null), 'revertScreenTrack');
           } catch {
             // Ignore cleanup failure on closed peer connection.
           }
@@ -4077,26 +4546,26 @@ export class JsCallController {
         throw new Error(
           this.disposed || this.mediaStopped
             ? 'call bridge was disposed while starting screen share'
-            : 'screen share superseded',
+            : opGen !== this.screenShareOpGen
+              ? 'screen share superseded'
+              : 'screen share ended before starting',
         );
       }
+      this._unregisterPendingTrack(track);
       prevScreen = this.screenTrack;
       this.screenTrack = track;
       replaceSingleStreamTrack(this.localScreenStream, track);
-      track.onended = () => {
-        if (this.disposed || this.mediaStopped || this.screenTrack !== track) {
-          return;
-        }
-        void this.stopScreenShare().finally(() => {
-          this._call('onScreenShareEnded');
-        });
-      };
 
       let hasAudio = false;
-      if (screenAudioTrack) {
+      if (screenAudioTrack && screenAudioTrack.readyState === 'live') {
         screenAudioClaimed = true;
         hasAudio = await this._setupScreenAudioMixer(screenAudioTrack, track, opGen);
       } else {
+        if (screenAudioTrack) {
+          this._unregisterPendingTrack(screenAudioTrack);
+          stopTracks([screenAudioTrack]);
+          screenAudioClaimed = true;
+        }
         await this._teardownScreenAudioMixer(true);
       }
 
@@ -4104,12 +4573,26 @@ export class JsCallController {
         this.disposed ||
         this.mediaStopped ||
         this.screenTrack !== track ||
-        opGen !== this.screenShareOpGen
+        opGen !== this.screenShareOpGen ||
+        trackEndedDuringSetup ||
+        track.readyState !== 'live'
       ) {
+        if (!this.disposed && !this.mediaStopped) {
+          if (this.screenSender && this.screenSender.track === track) {
+            try {
+              await this._raceDisposed(this.screenSender.replaceTrack(null), 'revertEndedScreen');
+            } catch {
+              // Ignore.
+            }
+          }
+          await this._teardownScreenAudioMixer(true);
+        }
         throw new Error(
           this.disposed || this.mediaStopped
             ? 'call bridge was disposed while starting screen share'
-            : 'screen share superseded',
+            : opGen !== this.screenShareOpGen
+              ? 'screen share superseded'
+              : 'screen share ended before starting',
         );
       }
 
@@ -4117,6 +4600,10 @@ export class JsCallController {
       this._syncLocalElements();
       return { needsReneg: Boolean(needsReneg), hasAudio: Boolean(hasAudio) };
     } finally {
+      this._unregisterPendingTrack(track);
+      if (screenAudioTrack && !screenAudioClaimed) {
+        this._unregisterPendingTrack(screenAudioTrack);
+      }
       if (prevScreen && prevScreen !== track) {
         stopTracks([prevScreen]);
       }
@@ -4140,18 +4627,62 @@ export class JsCallController {
 
   async stopScreenShare() {
     const stopGen = ++this.screenShareOpGen;
-    if (
-      !this.screenTrack &&
-      !this.screenAudioTrack &&
-      !this.screenAudioMixer &&
-      !this.pendingAudioMixer
-    ) {
+    // P1.3: Revoke ALL screen video and screen audio capture SYNCHRONOUSLY before waiting on
+    // `audioOpQueue` so a pending microphone `replaceTrack()` can never keep display audio live!
+    const hadAnything = Boolean(
+      this.screenTrack ||
+        this.screenAudioTrack ||
+        this.screenAudioMixer ||
+        this.pendingAudioMixer ||
+        this.pendingScreenTracks.size > 0 ||
+        this.pendingMixers.size > 0,
+    );
+    const prevScreen = this.screenTrack;
+    const prevScreenAudio = this.screenAudioTrack;
+    this.screenTrack = null;
+    this.screenAudioTrack = null;
+    replaceSingleStreamTrack(this.localScreenStream, null);
+    if (this.screenAudioMixer?.screenGain?.gain) {
+      try {
+        this.screenAudioMixer.screenGain.gain.value = 0;
+      } catch {
+        // Ignore.
+      }
+    }
+    if (this.pendingAudioMixer?.screenGain?.gain) {
+      try {
+        this.pendingAudioMixer.screenGain.gain.value = 0;
+      } catch {
+        // Ignore.
+      }
+    }
+    const pendingScreenTracksToStop = Array.from(this.pendingScreenTracks);
+    for (const t of pendingScreenTracksToStop) {
+      this._unregisterPendingTrack(t);
+    }
+    const pendingScreenMixerAudioTracks = [];
+    for (const m of this.pendingMixers) {
+      if (m?.screenGain?.gain) {
+        try {
+          m.screenGain.gain.value = 0;
+        } catch {
+          // Ignore.
+        }
+      }
+      if (m?.screenAudioTrack) {
+        pendingScreenMixerAudioTracks.push(m.screenAudioTrack);
+      }
+    }
+    stopTracks([
+      prevScreen,
+      prevScreenAudio,
+      this.pendingAudioMixer?.screenAudioTrack || null,
+      ...pendingScreenTracksToStop,
+      ...pendingScreenMixerAudioTracks,
+    ]);
+    if (!hadAnything) {
       return;
     }
-    const prevScreen = this.screenTrack;
-    this.screenTrack = null;
-    replaceSingleStreamTrack(this.localScreenStream, null);
-    stopTracks([prevScreen]);
 
     await this._teardownScreenAudioMixer(true);
 
@@ -4163,7 +4694,7 @@ export class JsCallController {
       this.screenSender
     ) {
       try {
-        await this.screenSender.replaceTrack(null);
+        await this._raceDisposed(this.screenSender.replaceTrack(null), 'stopScreenTrack');
       } catch {
         // Ignore if peer connection closed concurrently.
       }
@@ -4176,7 +4707,7 @@ export class JsCallController {
       ) {
         const screenTransceiver = this.pc
           .getTransceivers()
-          .find((t) => !t.stopped && t.sender === this.screenSender);
+          .find((t) => isUsableTransceiver(t, this.retiredTransceivers) && t.sender === this.screenSender);
         if (screenTransceiver) {
           // NEVER call `transceiver.stop()` so Slot 0 / Slot 1 indices stay permanent for the call.
           screenTransceiver.direction = 'recvonly';
@@ -4212,17 +4743,29 @@ export class JsCallController {
             : 'microphone switch superseded',
         );
       }
-      if (!track) {
-        throw new Error('no audio track returned');
+      if (!track || track.readyState !== 'live') {
+        stopTracks([track]);
+        throw new Error(!track ? 'no audio track returned' : 'microphone track ended before switch');
       }
+      this._registerPendingTrack(track);
+      this.liveMicTracks.add(track);
+      track.enabled = !this.audioMuted;
 
       try {
         await this._enqueueAudioSenderOp(async () => {
-          if (this.disposed || this.mediaStopped || !this.pc || opGen !== this.audioOpGen) {
+          if (
+            this.disposed ||
+            this.mediaStopped ||
+            !this.pc ||
+            opGen !== this.audioOpGen ||
+            track.readyState !== 'live'
+          ) {
             throw new Error(
               this.disposed || this.mediaStopped || !this.pc
                 ? 'call bridge was disposed while switching microphone'
-                : 'microphone switch superseded',
+                : opGen !== this.audioOpGen
+                  ? 'microphone switch superseded'
+                  : 'microphone track ended before switch',
             );
           }
 
@@ -4231,16 +4774,42 @@ export class JsCallController {
           let newMixer = null;
           let prevMixerToDispose = null;
           let senderMutated = false;
+          const hadScreenAudioBefore = Boolean(this.screenAudioTrack || this.screenAudioMixer);
+          let lostScreenAudioDuringSwitch = false;
           try {
             const currentScreenAudio =
               this.screenAudioTrack && this.screenAudioTrack.readyState === 'live'
                 ? this.screenAudioTrack
                 : null;
             if (currentScreenAudio) {
+              const ctx = getSharedAudioContext(true);
+              const ctxRunning = await this._ensureRunningAudioContext(ctx);
+              if (
+                this.disposed ||
+                this.mediaStopped ||
+                !this.pc ||
+                opGen !== this.audioOpGen
+              ) {
+                throw new Error(
+                  this.disposed || this.mediaStopped || !this.pc
+                    ? 'call bridge was disposed while switching microphone'
+                    : 'microphone switch superseded',
+                );
+              }
               track.enabled = !this.audioMuted;
-              newMixer = this._buildScreenAudioMixer(track, currentScreenAudio);
+              const liveScreenAudio =
+                this.screenAudioTrack === currentScreenAudio &&
+                currentScreenAudio.readyState === 'live'
+                  ? currentScreenAudio
+                  : null;
+              newMixer =
+                ctxRunning && liveScreenAudio
+                  ? this._buildScreenAudioMixer(track, liveScreenAudio)
+                  : null;
               if (newMixer) {
                 this.pendingAudioMixer = newMixer;
+                this._registerPendingMixer(newMixer);
+                this._registerPendingTrack(newMixer.mixedTrack, true);
                 await this._attachOrReplaceAudioTrack(newMixer.mixedTrack);
                 senderMutated = true;
               } else {
@@ -4248,6 +4817,9 @@ export class JsCallController {
                   senderMutated = true;
                 }
                 await this._teardownScreenAudioMixerUnlocked(false);
+                if (hadScreenAudioBefore && this.screenTrack && this.screenTrack.readyState === 'live') {
+                  lostScreenAudioDuringSwitch = true;
+                }
                 track.enabled = !this.audioMuted;
                 this.pendingAudioTrack = track;
                 await this._attachOrReplaceAudioTrack(track);
@@ -4259,6 +4831,9 @@ export class JsCallController {
                   senderMutated = true;
                 }
                 await this._teardownScreenAudioMixerUnlocked(false);
+                if (hadScreenAudioBefore && this.screenTrack && this.screenTrack.readyState === 'live') {
+                  lostScreenAudioDuringSwitch = true;
+                }
               }
               track.enabled = !this.audioMuted;
               this.pendingAudioTrack = track;
@@ -4266,11 +4841,19 @@ export class JsCallController {
               senderMutated = true;
             }
 
-            if (this.disposed || this.mediaStopped || !this.pc || opGen !== this.audioOpGen) {
+            if (
+              this.disposed ||
+              this.mediaStopped ||
+              !this.pc ||
+              opGen !== this.audioOpGen ||
+              track.readyState !== 'live'
+            ) {
               throw new Error(
                 this.disposed || this.mediaStopped || !this.pc
                   ? 'call bridge was disposed while switching microphone'
-                  : 'microphone switch superseded',
+                  : opGen !== this.audioOpGen
+                    ? 'microphone switch superseded'
+                    : 'microphone track ended during switch',
               );
             }
 
@@ -4285,21 +4868,39 @@ export class JsCallController {
               if (this.pendingAudioMixer === staleMixer) {
                 this.pendingAudioMixer = null;
               }
+              this._unregisterPendingMixer(staleMixer);
+              this._unregisterPendingTrack(staleMixer.mixedTrack);
               this._disposeMixerNodes(staleMixer);
               await this._teardownScreenAudioMixerUnlocked(false);
+              if (hadScreenAudioBefore && this.screenTrack && this.screenTrack.readyState === 'live') {
+                lostScreenAudioDuringSwitch = true;
+              }
               track.enabled = !this.audioMuted;
               this.pendingAudioTrack = track;
               await this._attachOrReplaceAudioTrack(track);
               senderMutated = true;
-              if (this.disposed || this.mediaStopped || !this.pc || opGen !== this.audioOpGen) {
+              if (
+                this.disposed ||
+                this.mediaStopped ||
+                !this.pc ||
+                opGen !== this.audioOpGen ||
+                track.readyState !== 'live'
+              ) {
                 throw new Error(
                   this.disposed || this.mediaStopped || !this.pc
                     ? 'call bridge was disposed while switching microphone'
-                    : 'microphone switch superseded',
+                    : opGen !== this.audioOpGen
+                      ? 'microphone switch superseded'
+                      : 'microphone track ended during switch',
                 );
               }
             }
 
+            this._unregisterPendingTrack(track);
+            if (newMixer) {
+              this._unregisterPendingMixer(newMixer);
+              this._unregisterPendingTrack(newMixer.mixedTrack);
+            }
             const prev = this.localAudioTrack;
             this.pendingAudioTrack = null;
             this.pendingAudioMixer = null;
@@ -4313,21 +4914,20 @@ export class JsCallController {
             this.selectedAudioDeviceId = actualAudioId || deviceId || null;
             if (prev && prev !== track) {
               this.localStream.removeTrack(prev);
+              this.liveMicTracks.delete(prev);
               prevToStop = prev;
             }
             if (!this.localStream.getTrackById(track.id)) {
               this.localStream.addTrack(track);
             }
+            this._wireLocalAudioTrackLifecycle(track);
             committed = true;
             this._applyAudioMuteState();
             this._setupLocalAnalyser();
+            if (lostScreenAudioDuringSwitch && this.screenTrack && this.screenTrack.readyState === 'live') {
+              this._call('onScreenAudioEnded');
+            }
           } finally {
-            if (this.pendingAudioTrack === track) {
-              this.pendingAudioTrack = null;
-            }
-            if (newMixer && this.pendingAudioMixer === newMixer) {
-              this.pendingAudioMixer = null;
-            }
             if (prevMixerToDispose) {
               this._disposeMixerNodes(prevMixerToDispose);
             }
@@ -4335,6 +4935,20 @@ export class JsCallController {
               stopTracks([prevToStop]);
             }
             if (!committed || this.disposed || this.mediaStopped || opGen !== this.audioOpGen) {
+              // P1.2: Immediately mute the outgoing replacement track and pending mixer BEFORE
+              // awaiting sender restoration so a mute toggle during rollback can never leak audio!
+              try {
+                track.enabled = false;
+              } catch {
+                // Ignore.
+              }
+              if (newMixer?.micGain?.gain) {
+                try {
+                  newMixer.micGain.gain.value = 0;
+                } catch {
+                  // Ignore.
+                }
+              }
               if (senderMutated && !this.disposed && !this.mediaStopped && this.audioSender) {
                 const restoreTrack =
                   this.screenAudioMixer?.mixedTrack &&
@@ -4343,26 +4957,63 @@ export class JsCallController {
                     : this.localAudioTrack && this.localAudioTrack.readyState === 'live'
                       ? this.localAudioTrack
                       : null;
+                if (restoreTrack && restoreTrack === this.localAudioTrack) {
+                  restoreTrack.enabled = !this.audioMuted;
+                }
                 try {
-                  await this.audioSender.replaceTrack(restoreTrack);
+                  await this._raceDisposed(
+                    this.audioSender.replaceTrack(restoreTrack),
+                    'rollbackAudioSwitch',
+                  );
                 } catch {
                   // Ignore restore failure on closed peer connection.
                 }
-                this._applyAudioMuteState();
+                if (!this.disposed && !this.mediaStopped) {
+                  this._applyAudioMuteState();
+                }
+              }
+              if (this.pendingAudioTrack === track) {
+                this.pendingAudioTrack = null;
+              }
+              if (newMixer && this.pendingAudioMixer === newMixer) {
+                this.pendingAudioMixer = null;
               }
               if (newMixer && this.screenAudioMixer !== newMixer) {
+                this._unregisterPendingMixer(newMixer);
+                this._unregisterPendingTrack(newMixer.mixedTrack);
                 this._disposeMixerNodes(newMixer);
               }
+              this._unregisterPendingTrack(track);
+              this.liveMicTracks.delete(track);
               if (this.localAudioTrack === track) {
                 this.localStream.removeTrack(track);
                 this.localAudioTrack = null;
               }
               stopTracks([track]);
+              if (
+                lostScreenAudioDuringSwitch &&
+                !this.disposed &&
+                !this.mediaStopped &&
+                this.screenTrack &&
+                this.screenTrack.readyState === 'live' &&
+                !this.screenAudioTrack
+              ) {
+                this._call('onScreenAudioEnded');
+              }
+            } else {
+              if (this.pendingAudioTrack === track) {
+                this.pendingAudioTrack = null;
+              }
+              if (newMixer && this.pendingAudioMixer === newMixer) {
+                this.pendingAudioMixer = null;
+              }
             }
           }
         });
       } catch (err) {
+        this._unregisterPendingTrack(track);
         if (this.localAudioTrack !== track) {
+          this.liveMicTracks.delete(track);
           stopTracks([track]);
         }
         throw err;
@@ -4390,10 +5041,16 @@ export class JsCallController {
       );
       const wasVideoEnabled = this.videoEnabled;
 
-      // Audio-only / camera-off call: persist the preferred camera ID and inferred facing/mirroring
-      // without acquiring or attaching a camera track until video is actually enabled (so enabling
-      // video later properly performs SDP renegotiation when `videoSender` was not yet created).
-      if (!hadLiveLocalVideo && !wasVideoEnabled) {
+      // P3.4: Audio-only / camera-off call: whenever video is currently disabled, persist the
+      // preferred camera ID and inferred facing/mirroring (releasing any lingering disabled local
+      // camera track) without acquiring new camera hardware until video is actually re-enabled!
+      if (!wasVideoEnabled) {
+        if (hadLiveLocalVideo) {
+          this._releaseLocalCameraForSwitch();
+          if (this.videoSender) {
+            this.videoSender.replaceTrack(null).catch(() => {});
+          }
+        }
         const targetDeviceId = deviceId || null;
         let facingMode = prevFacing;
         if (
@@ -4471,6 +5128,9 @@ export class JsCallController {
           if (unused.length > 0) {
             stopTracks(unused);
           }
+          if (track) {
+            this._registerPendingTrack(track);
+          }
           if (this.disposed || this.mediaStopped || opGen !== this.cameraOpGen) {
             throw new Error(
               this.disposed || this.mediaStopped
@@ -4478,18 +5138,26 @@ export class JsCallController {
                 : 'camera switch superseded',
             );
           }
-          if (!track) {
-            throw new Error('no video track returned');
+          if (!track || track.readyState !== 'live') {
+            throw new Error(!track ? 'no video track returned' : 'camera track ended before switch');
           }
           track.enabled = this.videoEnabled;
           await this._attachOrReplaceCameraTrack(track);
-          if (this.disposed || this.mediaStopped || opGen !== this.cameraOpGen) {
+          if (
+            this.disposed ||
+            this.mediaStopped ||
+            opGen !== this.cameraOpGen ||
+            track.readyState !== 'live'
+          ) {
             throw new Error(
               this.disposed || this.mediaStopped
                 ? 'call bridge was disposed while switching camera'
-                : 'camera switch superseded',
+                : opGen !== this.cameraOpGen
+                  ? 'camera switch superseded'
+                  : 'camera track ended during switch',
             );
           }
+          this._unregisterPendingTrack(track);
           const prev = this.localVideoTrack;
           this.localVideoTrack = track;
           if (prev && prev !== track) {
@@ -4506,6 +5174,9 @@ export class JsCallController {
           committed = true;
           this._syncLocalElements();
         } finally {
+          if (track) {
+            this._unregisterPendingTrack(track);
+          }
           if (prevToStop) {
             stopTracks([prevToStop]);
           }
@@ -4679,16 +5350,32 @@ export class JsCallController {
                 if (altId) {
                   stopTracks([candidate]);
                 } else {
+                  // P2 #3: Single-camera restore path uses the same pending-track registration and
+                  // liveness checks as the primary flip branch so `stopMediaAndKeys()` synchronously
+                  // stops the track and an ended track is never committed as live local camera.
+                  if (candidate.readyState !== 'live') {
+                    stopTracks([candidate]);
+                    throw new Error('camera track ended before flip');
+                  }
                   track = candidate;
+                  this._registerPendingTrack(track);
                   track.enabled = wasVideoEnabled;
                   await this._attachOrReplaceCameraTrack(track);
-                  if (this.disposed || this.mediaStopped || opGen !== this.cameraOpGen) {
+                  if (
+                    this.disposed ||
+                    this.mediaStopped ||
+                    opGen !== this.cameraOpGen ||
+                    track.readyState !== 'live'
+                  ) {
                     throw new Error(
                       this.disposed || this.mediaStopped
                         ? 'call bridge was disposed while flipping camera'
-                        : 'camera flip superseded',
+                        : opGen !== this.cameraOpGen
+                          ? 'camera flip superseded'
+                          : 'camera track ended during flip',
                     );
                   }
+                  this._unregisterPendingTrack(track);
                   const prev = this.localVideoTrack;
                   this.localVideoTrack = track;
                   if (prev && prev !== track) {
@@ -4752,19 +5439,32 @@ export class JsCallController {
                 : 'camera flip superseded',
             );
           }
-          if (!track) {
-            throw new Error('No alternate camera is available on this device.');
+          if (!track || track.readyState !== 'live') {
+            throw new Error(
+              !track
+                ? 'No alternate camera is available on this device.'
+                : 'camera track ended before flip',
+            );
           }
+          this._registerPendingTrack(track);
 
           track.enabled = this.videoEnabled;
           await this._attachOrReplaceCameraTrack(track);
-          if (this.disposed || this.mediaStopped || opGen !== this.cameraOpGen) {
+          if (
+            this.disposed ||
+            this.mediaStopped ||
+            opGen !== this.cameraOpGen ||
+            track.readyState !== 'live'
+          ) {
             throw new Error(
               this.disposed || this.mediaStopped
                 ? 'call bridge was disposed while flipping camera'
-                : 'camera flip superseded',
+                : opGen !== this.cameraOpGen
+                  ? 'camera flip superseded'
+                  : 'camera track ended during flip',
             );
           }
+          this._unregisterPendingTrack(track);
           const prev = this.localVideoTrack;
           this.localVideoTrack = track;
           if (prev && prev !== track) {
@@ -4782,6 +5482,9 @@ export class JsCallController {
           this._syncLocalElements();
           return JSON.stringify(info);
         } finally {
+          if (track) {
+            this._unregisterPendingTrack(track);
+          }
           if (prevToStop) {
             stopTracks([prevToStop]);
           }
@@ -5031,73 +5734,98 @@ export class JsCallController {
   }
 
   async setAudioOutputDevice(deviceId) {
-    if (this.disposed || typeof document === 'undefined') {
+    if (this.disposed || this.mediaStopped || typeof document === 'undefined') {
       return;
     }
     if (!canSetAudioOutput()) {
       throw new Error('Selecting audio output device is not supported in this browser.');
     }
     const target = deviceId || '';
-    const seen = new Set();
-    const elements = [];
-    for (const id of [
-      this.remoteAudioElementId,
-      this.remoteCameraElementId,
-      this.remoteScreenElementId,
-    ]) {
-      if (!id || seen.has(id)) {
-        continue;
+    const opGen = ++this.sinkOpGen;
+    this.desiredAudioOutputDeviceId = target || null;
+
+    await this._enqueueSinkOp(async () => {
+      if (this.disposed || this.mediaStopped || opGen !== this.sinkOpGen) {
+        return;
       }
-      seen.add(id);
-      const el = document.getElementById(id);
-      if (el && typeof el.setSinkId === 'function') {
-        elements.push(el);
-      }
-    }
-    if (elements.length === 0) {
-      if (
-        target &&
-        typeof navigator !== 'undefined' &&
-        navigator.mediaDevices &&
-        typeof navigator.mediaDevices.enumerateDevices === 'function'
-      ) {
-        let outputs = null;
-        try {
-          const devices = await navigator.mediaDevices.enumerateDevices();
-          outputs = devices.filter((d) => d.kind === 'audiooutput');
-        } catch {
-          outputs = null;
+
+      // P2.10: Identify the actual audible element(s) separately from muted video elements so a
+      // muted `<video>` accepting `setSinkId()` can NEVER mask failure on `#call-remote-audio`!
+      const audibleElements = [];
+      const auxiliaryElements = [];
+      const seen = new Set();
+      const pushEl = (id, bucket) => {
+        if (!id || seen.has(id)) {
+          return;
         }
-        if (outputs && outputs.length > 0 && !outputs.some((d) => d.deviceId === target)) {
-          throw new Error('Requested audio output device is not available.');
+        seen.add(id);
+        const el = document.getElementById(id);
+        if (el && typeof el.setSinkId === 'function') {
+          bucket.push(el);
         }
+      };
+      if (this.remoteAudioElementId) {
+        pushEl(this.remoteAudioElementId, audibleElements);
+        pushEl(this.remoteCameraElementId, auxiliaryElements);
+        pushEl(this.remoteScreenElementId, auxiliaryElements);
+      } else {
+        // Legacy single-element mode: remote camera element carries unmuted audio.
+        pushEl(this.remoteCameraElementId, audibleElements);
+        pushEl(this.remoteScreenElementId, auxiliaryElements);
       }
-      if (!this.disposed) {
-        this.selectedAudioOutputDeviceId = target || null;
-      }
-      return;
-    }
-    let succeeded = 0;
-    let firstError = null;
-    for (const el of elements) {
-      try {
-        await el.setSinkId(target);
-        this.appliedSinkByElement.set(el, target || null);
-        succeeded += 1;
-      } catch (err) {
-        if (!firstError) {
-          firstError = err;
+
+      if (audibleElements.length === 0) {
+        if (
+          target &&
+          typeof navigator !== 'undefined' &&
+          navigator.mediaDevices &&
+          typeof navigator.mediaDevices.enumerateDevices === 'function'
+        ) {
+          let outputs = null;
+          try {
+            const devices = await navigator.mediaDevices.enumerateDevices();
+            outputs = devices.filter((d) => d.kind === 'audiooutput');
+          } catch {
+            outputs = null;
+          }
+          if (this.disposed || this.mediaStopped || opGen !== this.sinkOpGen) {
+            return;
+          }
+          if (outputs && outputs.length > 0 && !outputs.some((d) => d.deviceId === target)) {
+            throw new Error('Requested audio output device is not available.');
+          }
         }
+        if (!this.disposed && !this.mediaStopped && opGen === this.sinkOpGen) {
+          this.confirmedAudioOutputDeviceId = target;
+          this.selectedAudioOutputDeviceId = target || null;
+        }
+        return;
       }
-    }
-    if (this.disposed) {
-      return;
-    }
-    if (succeeded > 0) {
+
+      for (const el of audibleElements) {
+        await this._raceDisposed(el.setSinkId(target), 'setAudioOutputDevice');
+        if (this.disposed || this.mediaStopped || opGen !== this.sinkOpGen) {
+          return;
+        }
+        this.appliedSinkByElement.set(el, target);
+      }
+      // P2 #6: Commit the confirmed output IMMEDIATELY once audible routing succeeds so any
+      // concurrent DOM element refresh cannot see the previous speaker ID while auxiliary muted
+      // elements are still updating.
+      this.confirmedAudioOutputDeviceId = target;
       this.selectedAudioOutputDeviceId = target || null;
-    } else if (firstError) {
-      throw firstError;
-    }
+
+      for (const el of auxiliaryElements) {
+        try {
+          await this._raceDisposed(el.setSinkId(target), 'setAuxAudioOutputDevice');
+          if (!this.disposed && !this.mediaStopped && opGen === this.sinkOpGen) {
+            this.appliedSinkByElement.set(el, target);
+          }
+        } catch {
+          // Muted auxiliary video elements are best-effort once audible routing succeeded.
+        }
+      }
+    });
   }
 
   async getStats() {
@@ -5105,13 +5833,12 @@ export class JsCallController {
       throw new Error('call bridge is disposed');
     }
     const [workerStats, pcReport] = await Promise.all([
-      this._workerRequest({ type: 'getStats' }).catch(() => ({
-        encrypted: 0,
-        decrypted: 0,
-        dropped: 0,
-        activeSendEpoch: null,
-      })),
-      this.pc.getStats(),
+      this._workerRequest(
+        { type: 'getStats' },
+        [],
+        (msg) => msg.type === 'stats',
+      ),
+      this._raceDisposed(this.pc.getStats(), 'getStats'),
     ]);
 
     let audioBytesSent = 0;
@@ -5216,15 +5943,25 @@ export class JsCallController {
     this.cameraOpGen += 1;
     this.audioOpGen += 1;
     this.screenShareOpGen += 1;
+    this.negotiationGen += 1;
+    this.pipOpGen += 1;
+    this.sinkOpGen += 1;
+    this.keyClearGen += 1;
     this.makingOffer = false;
     this.ignoreOffer = false;
-    this.pendingAudioMixer = null;
-    this.pendingAudioTrack = null;
+    this.acceptedRemoteUfrag = null;
+    this.pendingRemoteEocUfrag = null;
+
+    // P1.5: Synchronously abort any pending WebRTC / replaceTrack / setSinkId promises so an
+    // unsettled browser operation cannot stall the Rust signaling drain or teardown!
+    this._cancelPendingOps('call bridge media stopped');
 
     this._deactivateCallMediaSession();
     this.callbacks = {};
 
-    js_stop_all_ringtones();
+    // P3-1: Stop only the ringtone owned by THIS controller so a draining bridge's delayed
+    // disposal can never silence a replacement incoming call's ringtone.
+    this.stopRingtone();
     this._releaseWakeLock();
 
     if (this.speakingTimer !== null) {
@@ -5254,17 +5991,41 @@ export class JsCallController {
     // Do not close `sharedAudioCtx` — keep it gesture-unlocked for subsequent calls & voice notes.
     this.analyserCtx = null;
 
+    // P1.1: Synchronously dispose EVERY committed AND pending mixer BEFORE clearing references!
+    const pendingMixersToDispose = Array.from(this.pendingMixers);
+    this.pendingMixers.clear();
+    const pendingMixer = this.pendingAudioMixer;
+    this.pendingAudioMixer = null;
     const mixerToDispose = this.screenAudioMixer;
     this.screenAudioMixer = null;
-    this._disposeMixerNodes(mixerToDispose);
+    const pendingMixerAudioTracks = [];
+    for (const m of [mixerToDispose, pendingMixer, ...pendingMixersToDispose]) {
+      if (m?.screenAudioTrack) {
+        pendingMixerAudioTracks.push(m.screenAudioTrack);
+      }
+      this._disposeMixerNodes(m);
+    }
+
+    // P1.1: Synchronously stop EVERY committed AND pending capture track BEFORE clearing references!
+    const pendingTracksToStop = Array.from(this.pendingTracks);
+    this.pendingTracks.clear();
+    this.pendingScreenTracks.clear();
+    const liveMicsToStop = Array.from(this.liveMicTracks);
+    this.liveMicTracks.clear();
+    const pendingAudio = this.pendingAudioTrack;
+    this.pendingAudioTrack = null;
 
     stopTracks([
       this.localAudioTrack,
       this.localVideoTrack,
       this.screenTrack,
       this.screenAudioTrack,
+      pendingAudio,
       this.remoteCameraTrack,
       this.remoteScreenTrack,
+      ...pendingTracksToStop,
+      ...liveMicsToStop,
+      ...pendingMixerAudioTracks,
       ...this.localStream.getTracks(),
       ...this.localCameraStream.getTracks(),
       ...this.localScreenStream.getTracks(),
@@ -5284,9 +6045,13 @@ export class JsCallController {
     this.remoteCameraStream = null;
     this.remoteScreenStream = null;
     this.remoteAudioStream = null;
+    this.remoteLegacyCombinedStream = null;
     this.lastRemoteAudioTrackIds = '';
     this.autoplayBlocked = false;
     this.lastCodecHints.clear();
+    this.transformOwners.clear();
+    this.intentionallyStoppedTransforms.clear();
+    this.ignoredRemoteUfrags.clear();
 
     if (typeof document !== 'undefined') {
       for (const id of [
@@ -5321,7 +6086,7 @@ export class JsCallController {
       this.worker.onerror = null;
       this.worker.onmessageerror = null;
       try {
-        this.worker.postMessage({ type: 'clearKeys' });
+        this.worker.postMessage({ type: 'clearKeys', shutdown: true });
       } catch {
         // Ignore.
       }
@@ -5348,6 +6113,7 @@ export class JsCallController {
       this.pc.ondatachannel = null;
     }
     this.pendingRemoteCandidates = [];
+    this.pendingRemoteEoc = false;
   }
 
   waitControlFlush(timeoutMs) {
@@ -5447,6 +6213,7 @@ export class JsCallController {
 // (`crate::voice::VOICE_MIME_CANDIDATES` / `normalize_voice_mime`).
 // ---------------------------------------------------------------------------
 const VOICE_MAX_DURATION_MS = 600000;
+const VOICE_MAX_RECORDED_BYTES = 50 * 1024 * 1024;
 const VOICE_FINALIZE_TIMEOUT_MS = 3000;
 const VOICE_WAVEFORM_BARS = 40;
 const VOICE_TICK_MS = 100;
@@ -5454,28 +6221,34 @@ const VOICE_TICK_MS = 100;
 let activeVoiceRec = null;
 let voiceRecSeq = 0;
 
-function pickVoiceMime(candidates) {
+function supportedVoiceMimes(candidates) {
   if (typeof globalThis.MediaRecorder !== 'function') {
-    return null;
+    return [];
   }
   const list = Array.isArray(candidates) ? candidates : [];
   if (list.length === 0) {
-    return null;
+    return [];
   }
   const hasIsType = typeof globalThis.MediaRecorder.isTypeSupported === 'function';
   if (!hasIsType) {
-    return list[1] || list[0];
+    return list.filter((m) => typeof m === 'string' && m.length > 0);
   }
+  const supported = [];
   for (const mime of list) {
     try {
-      if (typeof mime === 'string' && globalThis.MediaRecorder.isTypeSupported(mime)) {
-        return mime;
+      if (typeof mime === 'string' && mime.length > 0 && globalThis.MediaRecorder.isTypeSupported(mime)) {
+        supported.push(mime);
       }
     } catch {
       // Probe next candidate.
     }
   }
-  return null;
+  return supported;
+}
+
+function pickVoiceMime(candidates) {
+  const supported = supportedVoiceMimes(candidates);
+  return supported.length > 0 ? supported[0] : null;
 }
 
 function downsampleVoicePeaks(samples, targetBars) {
@@ -5509,15 +6282,19 @@ function voiceMonotonicNow() {
   return Date.now();
 }
 
-function releaseVoiceResources(rec) {
+function releaseVoiceMonitorResources(rec) {
   if (rec.timer !== null) {
     clearInterval(rec.timer);
     rec.timer = null;
   }
-  if (rec.stopWatchdog !== null) {
-    clearTimeout(rec.stopWatchdog);
-    rec.stopWatchdog = null;
+  if (
+    rec.onVisibilityChange &&
+    typeof document !== 'undefined' &&
+    typeof document.removeEventListener === 'function'
+  ) {
+    document.removeEventListener('visibilitychange', rec.onVisibilityChange);
   }
+  rec.onVisibilityChange = null;
   if (rec.source) {
     try {
       rec.source.disconnect();
@@ -5530,6 +6307,14 @@ function releaseVoiceResources(rec) {
   rec.analyserBuf = null;
   // Keep `sharedAudioCtx` open and gesture-unlocked across recordings and calls.
   rec.audioCtx = null;
+}
+
+function releaseVoiceResources(rec) {
+  releaseVoiceMonitorResources(rec);
+  if (rec.stopWatchdog !== null) {
+    clearTimeout(rec.stopWatchdog);
+    rec.stopWatchdog = null;
+  }
   if (rec.stream) {
     stopTracks(rec.stream.getTracks());
     rec.stream = null;
@@ -5549,7 +6334,12 @@ export function js_voice_make_file(blob, filename, mime) {
 }
 
 export function js_voice_is_recording() {
-  return Boolean(activeVoiceRec && !activeVoiceRec.cancelled && !activeVoiceRec.maxFired);
+  return Boolean(
+    activeVoiceRec &&
+      !activeVoiceRec.cancelled &&
+      !activeVoiceRec.maxFired &&
+      !activeVoiceRec.unexpectedStop,
+  );
 }
 
 export function js_voice_is_paused() {
@@ -5557,6 +6347,7 @@ export function js_voice_is_paused() {
     activeVoiceRec &&
       !activeVoiceRec.cancelled &&
       !activeVoiceRec.maxFired &&
+      !activeVoiceRec.unexpectedStop &&
       !activeVoiceRec.stopPromise &&
       activeVoiceRec.paused,
   );
@@ -5717,35 +6508,68 @@ function finalizeVoiceRecording(rec) {
           }
         }
       }
-      const fallbackMime = rec.fallbackMime || 'audio/mp4';
-      const blob = new Blob(rec.chunks);
-      const waveform = downsampleVoicePeaks(rec.samples, VOICE_WAVEFORM_BARS);
-      rec.chunks.length = 0;
-      rec.samples.length = 0;
-      releaseVoiceResources(rec);
-      rec.recorder = null;
-      if ((timedOut || failedStop || blob.size === 0) && activeVoiceRec === rec) {
-        activeVoiceRec = null;
-      }
-      if (blob.size === 0) {
-        rec.resolveStop = null;
-        rec.rejectStop = null;
-        reject(
-          new Error(
-            timedOut
-              ? 'Voice recording timed out while finishing.'
-              : failedStop
-                ? 'Voice recorder failed while stopping.'
-                : 'Recorded voice message was empty.',
-          ),
-        );
-        return;
-      }
+      const fallbackMime = rec.fallbackMime || '';
       const done = rec.resolveStop;
+      const fail = rec.rejectStop;
       rec.resolveStop = null;
       rec.rejectStop = null;
+      let blob = null;
+      let waveform = null;
+      try {
+        blob = new Blob(rec.chunks);
+        waveform = downsampleVoicePeaks(rec.samples, VOICE_WAVEFORM_BARS);
+      } catch (err) {
+        if (activeVoiceRec === rec) {
+          activeVoiceRec = null;
+        }
+        if (fail) {
+          fail(err instanceof Error ? err : new Error(String(err || 'Voice finalization failed.')));
+        }
+        return;
+      } finally {
+        rec.chunks.length = 0;
+        rec.samples.length = 0;
+        releaseVoiceResources(rec);
+        rec.recorder = null;
+      }
+      const effectiveObservedMime =
+        observedMime || (typeof blob.type === 'string' && blob.type.trim() ? blob.type.trim() : '');
+      // P2 #8: Enforce the 50 MiB size cap even on single terminal chunks emitted after `stop()`.
+      if (rec.exceededMaxBytes || blob.size > VOICE_MAX_RECORDED_BYTES) {
+        if (activeVoiceRec === rec) {
+          activeVoiceRec = null;
+        }
+        if (fail) {
+          fail(new Error('Voice recording exceeded the 50 MiB size limit.'));
+        }
+        return;
+      }
+      if (blob.size === 0) {
+        if (activeVoiceRec === rec) {
+          activeVoiceRec = null;
+        }
+        if (fail) {
+          fail(
+            new Error(
+              timedOut
+                ? 'Voice recording timed out while finishing.'
+                : failedStop
+                  ? 'Voice recorder failed while stopping.'
+                  : 'Recorded voice message was empty.',
+            ),
+          );
+        }
+        return;
+      }
       if (done) {
-        done({ blob, observedMime, fallbackMime, durationMs, waveform, stopStatus });
+        done({
+          blob,
+          observedMime: effectiveObservedMime,
+          fallbackMime,
+          durationMs,
+          waveform,
+          stopStatus,
+        });
       }
     };
 
@@ -5769,8 +6593,8 @@ function finalizeVoiceRecording(rec) {
       if (rec.cancelled) {
         return;
       }
-      rec.stoppedCleanly = true;
-      finish('complete');
+      rec.stoppedCleanly = !rec.unexpectedStop;
+      finish(rec.unexpectedStop ? 'stop_error' : 'complete');
     };
     rec.stopWatchdog = setTimeout(() => {
       rec.stopWatchdog = null;
@@ -5807,8 +6631,8 @@ export async function js_voice_start(candidates, onTick, onMaxReached, onError) 
   // Synchronously unlock the shared AudioContext inside the user tap before `getUserMedia` awaits.
   js_unlock_audio_context();
   js_voice_cancel_active();
-  const selectedMime = pickVoiceMime(candidates);
-  if (!selectedMime) {
+  const candidateList = supportedVoiceMimes(candidates);
+  if (candidateList.length === 0) {
     throw new Error('Voice recording is not supported in this browser.');
   }
   if (
@@ -5820,7 +6644,7 @@ export async function js_voice_start(candidates, onTick, onMaxReached, onError) 
   }
   const rec = {
     id: ++voiceRecSeq,
-    fallbackMime: selectedMime,
+    fallbackMime: '',
     actualMime: '',
     cancelled: false,
     paused: false,
@@ -5833,8 +6657,11 @@ export async function js_voice_start(candidates, onTick, onMaxReached, onError) 
     analyserBuf: null,
     recorder: null,
     chunks: [],
+    recordedBytes: 0,
+    exceededMaxBytes: false,
     samples: [],
     timer: null,
+    onVisibilityChange: null,
     stopWatchdog: null,
     stopPromise: null,
     resolveStop: null,
@@ -5844,8 +6671,65 @@ export async function js_voice_start(candidates, onTick, onMaxReached, onError) 
     unexpectedStop: false,
     stoppedCleanly: false,
     maxFired: false,
+    interruptedNotified: false,
   };
   activeVoiceRec = rec;
+
+  const notifyErrorOnce = (msg) => {
+    if (rec.interruptedNotified) {
+      return;
+    }
+    rec.interruptedNotified = true;
+    if (typeof onError === 'function') {
+      try {
+        onError(String(msg));
+      } catch {
+        // Ignore callback errors.
+      }
+    }
+  };
+
+  const triggerMaxReached = (unexpected = false) => {
+    if (rec.maxFired || rec.cancelled) {
+      return;
+    }
+    rec.maxFired = true;
+    void finalizeVoiceRecording(rec).catch(() => {});
+    if (typeof onMaxReached === 'function') {
+      try {
+        onMaxReached(Boolean(unexpected));
+      } catch {
+        // Ignore callback errors.
+      }
+    }
+  };
+
+  const handleUnexpectedVoiceStop = () => {
+    if (rec.cancelled || rec.unexpectedStop || rec.stopRequested) {
+      return;
+    }
+    rec.unexpectedStop = true;
+    rec.paused = false;
+    rec.accumulatedMs = computeVoiceElapsedMs(rec);
+    rec.segmentStartedAt = null;
+    if (rec.recorder) {
+      rec.recorder.ondataavailable = null;
+      rec.recorder.onstop = null;
+      rec.recorder.onerror = null;
+      rec.recorder = null;
+    }
+    // P2.11: Immediately release microphone tracks, analyser nodes, and timers on unexpected stop.
+    releaseVoiceResources(rec);
+    if (rec.chunks.length > 0) {
+      triggerMaxReached(true);
+    } else {
+      if (activeVoiceRec === rec) {
+        activeVoiceRec = null;
+      }
+      rec.samples.length = 0;
+      notifyErrorOnce('Voice recording stopped unexpectedly.');
+    }
+  };
 
   let stream;
   try {
@@ -5864,17 +6748,51 @@ export async function js_voice_start(candidates, onTick, onMaxReached, onError) 
 
   for (const track of stream.getAudioTracks()) {
     track.onended = () => {
-      if (rec.cancelled || activeVoiceRec !== rec || rec.stopPromise) {
+      if (
+        rec.cancelled ||
+        activeVoiceRec !== rec ||
+        rec.stopRequested ||
+        rec.unexpectedStop
+      ) {
         return;
       }
-      js_voice_cancel_active();
-      if (typeof onError === 'function') {
-        try {
-          onError('Microphone capture was interrupted.');
-        } catch {
-          // Ignore callback errors.
-        }
-      }
+      // P2 #8: When microphone capture ends unexpectedly, retain `recorder.ondataavailable` and
+      // `recorder.onstop` so any terminal audio chunk flushed by the browser can be recovered
+      // into preview (`stopStatus: 'stop_error'`) instead of destructively discarding it!
+      rec.unexpectedStop = true;
+      rec.paused = false;
+      rec.accumulatedMs = computeVoiceElapsedMs(rec);
+      rec.segmentStartedAt = null;
+      releaseVoiceMonitorResources(rec);
+      const pendingFinal = finalizeVoiceRecording(rec);
+      pendingFinal.then(
+        (res) => {
+          if (rec.cancelled) {
+            return;
+          }
+          if (res && res.blob && res.blob.size > 0) {
+            triggerMaxReached(true);
+          } else {
+            if (activeVoiceRec === rec) {
+              activeVoiceRec = null;
+            }
+            notifyErrorOnce('Microphone capture was interrupted.');
+          }
+        },
+        (err) => {
+          if (rec.cancelled) {
+            return;
+          }
+          if (activeVoiceRec === rec) {
+            activeVoiceRec = null;
+          }
+          const msg =
+            err instanceof Error && err.message && err.message.includes('50 MiB')
+              ? err.message
+              : 'Microphone capture was interrupted.';
+          notifyErrorOnce(msg);
+        },
+      );
     };
   }
 
@@ -5896,72 +6814,120 @@ export async function js_voice_start(candidates, onTick, onMaxReached, onError) 
       }
     }
 
-    let recorder;
-    try {
-      recorder = new MediaRecorder(stream, {
-        mimeType: selectedMime,
-        audioBitsPerSecond: 32000,
-      });
-    } catch {
-      try {
-        recorder = new MediaRecorder(stream, { mimeType: selectedMime });
-      } catch {
-        recorder = new MediaRecorder(stream);
-      }
+    // P2.13: Try Rust's ordered candidate list across BOTH constructor AND synchronous `start()`,
+    // detaching handlers from failed recorders and reusing the same live microphone stream.
+    const startAttempts = [];
+    for (const mime of candidateList) {
+      startAttempts.push({ options: { mimeType: mime, audioBitsPerSecond: 32000 }, fallback: mime });
+      startAttempts.push({ options: { mimeType: mime }, fallback: mime });
     }
-    rec.recorder = recorder;
-    if (typeof recorder.mimeType === 'string' && recorder.mimeType.trim()) {
-      rec.actualMime = recorder.mimeType.trim();
-    }
-    recorder.ondataavailable = (event) => {
-      if (!rec.cancelled && event.data && event.data.size > 0) {
-        if (!rec.actualMime && typeof event.data.type === 'string' && event.data.type.trim()) {
-          rec.actualMime = event.data.type.trim();
-        }
-        rec.chunks.push(event.data);
-      }
-    };
-    recorder.onstop = () => {
-      if (rec.cancelled) {
-        return;
-      }
-      if (!rec.stopRequested) {
-        rec.unexpectedStop = true;
-        rec.accumulatedMs = computeVoiceElapsedMs(rec);
-        rec.segmentStartedAt = null;
-        if (rec.timer !== null) {
-          clearInterval(rec.timer);
-          rec.timer = null;
-        }
-        return;
-      }
-      rec.stoppedCleanly = true;
-      if (typeof rec.finishStop === 'function') {
-        rec.finishStop('complete');
-      }
-    };
-    recorder.onerror = (event) => {
-      if (rec.cancelled) {
-        return;
-      }
-      const msg = event?.error?.message || 'Voice recording failed.';
-      js_voice_cancel_active();
-      if (typeof onError === 'function') {
-        try {
-          onError(String(msg));
-        } catch {
-          // Ignore callback errors.
-        }
-      }
-    };
+    startAttempts.push({ options: null, fallback: '' });
 
-    rec.paused = false;
-    rec.accumulatedMs = 0;
-    rec.segmentStartedAt = voiceMonotonicNow();
-    // Omit timeslice to avoid Safari fMP4 fragmentation (data emits cleanly on `recorder.stop()`).
-    recorder.start();
-    if (!rec.actualMime && typeof recorder.mimeType === 'string' && recorder.mimeType.trim()) {
-      rec.actualMime = recorder.mimeType.trim();
+    let startedRecorder = null;
+    let lastStartErr = null;
+    for (const attempt of startAttempts) {
+      let candidateRecorder = null;
+      try {
+        candidateRecorder = attempt.options
+          ? new MediaRecorder(stream, attempt.options)
+          : new MediaRecorder(stream);
+        candidateRecorder.ondataavailable = (event) => {
+          if (!rec.cancelled && event.data && event.data.size > 0) {
+            if (
+              !rec.actualMime &&
+              typeof event.data.type === 'string' &&
+              event.data.type.trim()
+            ) {
+              rec.actualMime = event.data.type.trim();
+            }
+            rec.chunks.push(event.data);
+            rec.recordedBytes += event.data.size;
+            if (rec.recordedBytes > VOICE_MAX_RECORDED_BYTES) {
+              rec.exceededMaxBytes = true;
+            }
+            if (
+              (rec.recordedBytes >= VOICE_MAX_RECORDED_BYTES ||
+                computeVoiceElapsedMs(rec) >= VOICE_MAX_DURATION_MS) &&
+              !rec.maxFired &&
+              !rec.stopRequested
+            ) {
+              triggerMaxReached(false);
+            }
+          }
+        };
+        candidateRecorder.onstop = () => {
+          if (rec.cancelled) {
+            return;
+          }
+          if (!rec.stopRequested) {
+            handleUnexpectedVoiceStop();
+            return;
+          }
+          rec.stoppedCleanly = !rec.unexpectedStop;
+          if (typeof rec.finishStop === 'function') {
+            rec.finishStop(rec.unexpectedStop ? 'stop_error' : 'complete');
+          }
+        };
+        candidateRecorder.onerror = (event) => {
+          if (rec.cancelled) {
+            return;
+          }
+          const msg = event?.error?.message || 'Voice recording failed.';
+          js_voice_cancel_active();
+          notifyErrorOnce(msg);
+        };
+        rec.paused = false;
+        rec.accumulatedMs = 0;
+        rec.segmentStartedAt = voiceMonotonicNow();
+        // Omit timeslice to avoid Safari fMP4 fragmentation (data emits cleanly on `recorder.stop()`).
+        candidateRecorder.start();
+        rec.fallbackMime = attempt.fallback;
+        if (
+          typeof candidateRecorder.mimeType === 'string' &&
+          candidateRecorder.mimeType.trim()
+        ) {
+          rec.actualMime = candidateRecorder.mimeType.trim();
+        }
+        startedRecorder = candidateRecorder;
+        break;
+      } catch (err) {
+        lastStartErr = err;
+        if (candidateRecorder) {
+          candidateRecorder.ondataavailable = null;
+          candidateRecorder.onstop = null;
+          candidateRecorder.onerror = null;
+          try {
+            if (candidateRecorder.state !== 'inactive') {
+              candidateRecorder.stop();
+            }
+          } catch {
+            // Ignore cleanup failure on unstarted recorder.
+          }
+        }
+      }
+    }
+    if (!startedRecorder) {
+      throw lastStartErr || new Error('Voice recording could not start in this browser.');
+    }
+    rec.recorder = startedRecorder;
+
+    if (
+      typeof document !== 'undefined' &&
+      typeof document.addEventListener === 'function'
+    ) {
+      rec.onVisibilityChange = () => {
+        if (rec.cancelled || activeVoiceRec !== rec || rec.paused || rec.stopPromise) {
+          return;
+        }
+        if (rec.recorder && rec.recorder.state === 'inactive' && !rec.stopRequested) {
+          handleUnexpectedVoiceStop();
+          return;
+        }
+        if (computeVoiceElapsedMs(rec) >= VOICE_MAX_DURATION_MS && !rec.maxFired) {
+          triggerMaxReached(false);
+        }
+      };
+      document.addEventListener('visibilitychange', rec.onVisibilityChange);
     }
 
     const sampleLevel = () => {
@@ -5987,13 +6953,7 @@ export async function js_voice_start(candidates, onTick, onMaxReached, onError) 
         return;
       }
       if (rec.recorder && rec.recorder.state === 'inactive' && !rec.stopRequested) {
-        rec.unexpectedStop = true;
-        rec.accumulatedMs = computeVoiceElapsedMs(rec);
-        rec.segmentStartedAt = null;
-        if (rec.timer !== null) {
-          clearInterval(rec.timer);
-          rec.timer = null;
-        }
+        handleUnexpectedVoiceStop();
         return;
       }
       const elapsedMs = computeVoiceElapsedMs(rec);
@@ -6007,15 +6967,7 @@ export async function js_voice_start(candidates, onTick, onMaxReached, onError) 
         }
       }
       if (elapsedMs >= VOICE_MAX_DURATION_MS && !rec.maxFired) {
-        rec.maxFired = true;
-        void finalizeVoiceRecording(rec).catch(() => {});
-        if (typeof onMaxReached === 'function') {
-          try {
-            onMaxReached();
-          } catch {
-            // Ignore callback errors.
-          }
-        }
+        triggerMaxReached(false);
       }
     }, VOICE_TICK_MS);
   } catch (err) {
@@ -6045,16 +6997,17 @@ extern "C" {
     fn js_check_capabilities() -> String;
     fn js_is_pip_supported() -> bool;
     fn js_enumerate_devices() -> Promise;
-    fn js_play_ringtone(incoming: bool);
+    fn js_play_ringtone(incoming: bool) -> u32;
     fn js_stop_all_ringtones();
     fn js_unlock_audio_context();
     fn js_resume_audio_context();
     pub(crate) fn js_voice_is_supported(candidates: &js_sys::Array) -> bool;
+    #[wasm_bindgen(catch)]
     pub(crate) fn js_voice_make_file(
         blob: &web_sys::Blob,
         filename: &str,
         mime: &str,
-    ) -> web_sys::File;
+    ) -> Result<web_sys::File, JsValue>;
     pub(crate) fn js_voice_is_recording() -> bool;
     pub(crate) fn js_voice_pause() -> bool;
     pub(crate) fn js_voice_resume() -> bool;
@@ -6089,11 +7042,17 @@ extern "C" {
         defer_send_activation: bool,
     ) -> Promise;
 
-    #[wasm_bindgen(method, js_name = activateSendEpoch)]
-    fn activate_send_epoch(this: &JsCallController, epoch: u32);
+    #[wasm_bindgen(method, js_name = activateSendEpoch, catch)]
+    fn activate_send_epoch(this: &JsCallController, epoch: u32) -> Result<(), JsValue>;
 
-    #[wasm_bindgen(method, js_name = clearKeys)]
-    fn clear_keys(this: &JsCallController);
+    #[wasm_bindgen(method, js_name = clearKeys, catch)]
+    fn clear_keys(this: &JsCallController) -> Result<(), JsValue>;
+
+    #[wasm_bindgen(method, js_name = playRingtone, catch)]
+    fn play_ringtone(this: &JsCallController, incoming: bool) -> Result<(), JsValue>;
+
+    #[wasm_bindgen(method, js_name = stopRingtone, catch)]
+    fn stop_ringtone(this: &JsCallController) -> Result<(), JsValue>;
 
     #[wasm_bindgen(method, js_name = startLocalMedia)]
     fn start_local_media(
@@ -6134,6 +7093,7 @@ extern "C" {
         candidate: &str,
         sdp_mid: Option<&str>,
         sdp_mline_index: Option<u32>,
+        username_fragment: Option<&str>,
     ) -> Promise;
 
     #[wasm_bindgen(method, js_name = sendControlBytes, catch)]
@@ -6148,11 +7108,18 @@ extern "C" {
     #[wasm_bindgen(method, js_name = togglePictureInPicture)]
     fn toggle_picture_in_picture(this: &JsCallController, video_el_id: &str) -> Promise;
 
-    #[wasm_bindgen(method, js_name = exitPipIfDetached)]
-    fn exit_pip_if_detached(this: &JsCallController, unmounting_el_id: Option<&str>);
+    #[wasm_bindgen(method, js_name = exitPipIfDetached, catch)]
+    fn exit_pip_if_detached(
+        this: &JsCallController,
+        unmounting_el_id: Option<&str>,
+    ) -> Result<(), JsValue>;
 
-    #[wasm_bindgen(method, js_name = syncMediaSessionState)]
-    fn sync_media_session_state(this: &JsCallController, audio_muted: bool, video_enabled: bool);
+    #[wasm_bindgen(method, js_name = syncMediaSessionState, catch)]
+    fn sync_media_session_state(
+        this: &JsCallController,
+        audio_muted: bool,
+        video_enabled: bool,
+    ) -> Result<(), JsValue>;
 
     #[wasm_bindgen(method, js_name = startScreenShare)]
     fn start_screen_share(this: &JsCallController) -> Promise;
@@ -6178,8 +7145,8 @@ extern "C" {
     #[wasm_bindgen(method, js_name = getSelectedAudioOutputDeviceId)]
     fn get_selected_audio_output_device_id(this: &JsCallController) -> String;
 
-    #[wasm_bindgen(method, js_name = resumeMedia)]
-    fn resume_media(this: &JsCallController);
+    #[wasm_bindgen(method, js_name = resumeMedia, catch)]
+    fn resume_media(this: &JsCallController) -> Result<(), JsValue>;
 
     #[wasm_bindgen(method, js_name = needsIceRestart)]
     fn needs_ice_restart(this: &JsCallController, allow_supersede_offer: bool) -> bool;
@@ -6190,7 +7157,7 @@ extern "C" {
     #[wasm_bindgen(method, js_name = onForegroundReturn)]
     fn on_foreground_return(this: &JsCallController) -> bool;
 
-    #[wasm_bindgen(method, js_name = attachMediaStreams)]
+    #[wasm_bindgen(method, js_name = attachMediaStreams, catch)]
     fn attach_media_streams(
         this: &JsCallController,
         remote_camera_el_id: Option<&str>,
@@ -6198,17 +7165,17 @@ extern "C" {
         local_camera_el_id: Option<&str>,
         local_screen_el_id: Option<&str>,
         remote_audio_el_id: Option<&str>,
-    );
+    ) -> Result<(), JsValue>;
 
-    #[wasm_bindgen(method, js_name = attachLocalVideo)]
-    fn attach_local_video(this: &JsCallController, element_id: &str);
+    #[wasm_bindgen(method, js_name = attachLocalVideo, catch)]
+    fn attach_local_video(this: &JsCallController, element_id: &str) -> Result<(), JsValue>;
 
-    #[wasm_bindgen(method, js_name = attachRemoteMedia)]
+    #[wasm_bindgen(method, js_name = attachRemoteMedia, catch)]
     fn attach_remote_media(
         this: &JsCallController,
         video_element_id: Option<&str>,
         audio_element_id: Option<&str>,
-    );
+    ) -> Result<(), JsValue>;
 
     #[wasm_bindgen(method, js_name = setAudioOutputDevice)]
     fn set_audio_output_device(this: &JsCallController, device_id: &str) -> Promise;
@@ -6216,3338 +7183,26 @@ extern "C" {
     #[wasm_bindgen(method, js_name = getStats)]
     fn get_stats(this: &JsCallController) -> Promise;
 
-    #[wasm_bindgen(method, js_name = stopMediaAndKeys)]
-    fn stop_media_and_keys(this: &JsCallController);
+    #[wasm_bindgen(method, js_name = stopMediaAndKeys, catch)]
+    fn stop_media_and_keys(this: &JsCallController) -> Result<(), JsValue>;
 
     #[wasm_bindgen(method, js_name = waitControlFlush)]
     fn wait_control_flush(this: &JsCallController, timeout_ms: u32) -> Promise;
 
-    #[wasm_bindgen(method)]
-    fn dispose(this: &JsCallController);
-}
-
-/// Detect whether this browser supports fail-closed E2EE WebRTC calling.
-pub fn check_capabilities() -> CallCapabilities {
-    #[cfg(target_arch = "wasm32")]
-    {
-        parse_capabilities_json(&js_check_capabilities())
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        CallCapabilities {
-            supported: false,
-            transform_mode: TransformMode::Unsupported,
-            screen_share_supported: false,
-            can_set_audio_output: false,
-            reason: Some("WebRTC is only available in a browser environment.".to_string()),
-        }
-    }
-}
-
-/// Detect whether this browser supports Picture-in-Picture (`document.pictureInPictureEnabled`
-/// or Safari `HTMLVideoElement.prototype.webkitSetPresentationMode`).
-pub fn is_pip_supported() -> bool {
-    #[cfg(target_arch = "wasm32")]
-    {
-        js_is_pip_supported()
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        false
-    }
-}
-
-/// Synchronously unlock/resume the shared Web Audio context inside a user gesture (for iOS Safari
-/// ringtones, speaking levels, and voice recording waveform analysers).
-pub fn unlock_audio_context() {
-    #[cfg(target_arch = "wasm32")]
-    js_unlock_audio_context();
-}
-
-/// Best-effort resume of an existing shared Web Audio context (e.g. after returning to foreground
-/// from iOS Safari `'interrupted'` or `'suspended'` state).
-pub fn resume_audio_context() {
-    #[cfg(target_arch = "wasm32")]
-    js_resume_audio_context();
-}
-
-/// Enumerate available microphones, cameras, and audio output devices.
-pub async fn enumerate_devices() -> Result<Vec<MediaDeviceInfo>, String> {
-    #[cfg(target_arch = "wasm32")]
-    {
-        let raw = JsFuture::from(js_enumerate_devices())
-            .await
-            .map_err(js_error)?
-            .as_string()
-            .unwrap_or_else(|| "[]".to_string());
-        parse_devices_json(&raw)
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        Ok(Vec::new())
-    }
-}
-
-/// Start playing the synthesized incoming-call chime (usable before a [`CallBridge`] is created).
-pub fn play_incoming_ringtone() {
-    #[cfg(target_arch = "wasm32")]
-    js_play_ringtone(true);
-}
-
-/// Start playing the synthesized outgoing ringback tone.
-pub fn play_outgoing_ringback() {
-    #[cfg(target_arch = "wasm32")]
-    js_play_ringtone(false);
-}
-
-/// Synchronously stop any active incoming ringtone or outgoing ringback tone.
-pub fn stop_all_ringtones() {
-    #[cfg(target_arch = "wasm32")]
-    js_stop_all_ringtones();
-}
-
-#[cfg(target_arch = "wasm32")]
-struct ClosureBag {
-    _on_ice_candidate: Closure<dyn FnMut(String)>,
-    _on_connection_state: Closure<dyn FnMut(String)>,
-    _on_ice_connection_state: Closure<dyn FnMut(String)>,
-    _on_remote_track: Closure<dyn FnMut(bool, bool, bool)>,
-    _on_control_open: Closure<dyn FnMut()>,
-    _on_control_close: Closure<dyn FnMut()>,
-    _on_control_message: Closure<dyn FnMut(Uint8Array)>,
-    _on_screen_share_ended: Closure<dyn FnMut()>,
-    _on_screen_audio_ended: Closure<dyn FnMut()>,
-    _on_local_video_ended: Closure<dyn FnMut()>,
-    _on_autoplay_blocked: Closure<dyn FnMut(bool)>,
-    _on_speaking_levels: Closure<dyn FnMut(f32, f32, bool, bool)>,
-    _on_media_session_action: Closure<dyn FnMut(String)>,
-    _on_pip_state_changed: Closure<dyn FnMut(bool)>,
-    _on_error: Closure<dyn FnMut(String)>,
-}
-
-#[cfg(target_arch = "wasm32")]
-struct ActiveBridge {
-    controller: JsCallController,
-    closures: ClosureBag,
-}
-
-#[cfg(all(test, not(target_arch = "wasm32")))]
-#[allow(clippy::type_complexity)]
-pub(crate) struct TestCallBridgeMock {
-    pub(crate) needs_ice_restart: Cell<bool>,
-    pub(crate) needs_ice_restart_supersede: Cell<bool>,
-    pub(crate) needs_ice_restart_calls: RefCell<Vec<bool>>,
-    pub(crate) install_keys_ok: Cell<bool>,
-    pub(crate) install_keys_gate:
-        RefCell<Option<futures_channel::oneshot::Receiver<Result<(), String>>>>,
-    pub(crate) installed_keys: RefCell<Vec<(u32, bool)>>,
-    pub(crate) activated_send_epochs: RefCell<Vec<u32>>,
-    pub(crate) start_local_media_calls:
-        RefCell<Vec<(bool, bool, Option<String>, Option<String>, Option<String>)>>,
-    pub(crate) start_local_media_result: RefCell<Result<(), String>>,
-    pub(crate) offer_result: RefCell<Result<String, String>>,
-    pub(crate) create_offer_gate:
-        RefCell<Option<futures_channel::oneshot::Receiver<Result<String, String>>>>,
-    pub(crate) rollback_local_offer_calls: Cell<usize>,
-    pub(crate) rollback_local_offer_result: RefCell<Result<(), String>>,
-    pub(crate) set_audio_muted_calls: RefCell<Vec<bool>>,
-    pub(crate) answer_result: RefCell<Result<String, String>>,
-    pub(crate) handle_answer_result: RefCell<Result<(), String>>,
-    pub(crate) handle_answer_calls: RefCell<Vec<String>>,
-    pub(crate) updated_ice_servers: RefCell<Vec<(String, bool)>>,
-    pub(crate) update_ice_servers_result: RefCell<Result<(), String>>,
-    pub(crate) send_control_ok: Cell<bool>,
-    pub(crate) offers_created: RefCell<Vec<(bool, bool)>>,
-    pub(crate) glare_offers_handled: RefCell<Vec<(String, bool)>>,
-    pub(crate) recover_rolled_back_video_result: Cell<bool>,
-    pub(crate) recover_rolled_back_video_calls: Cell<usize>,
-    pub(crate) set_video_enabled_result: RefCell<Result<bool, String>>,
-    pub(crate) set_video_enabled_calls: RefCell<Vec<bool>>,
-    pub(crate) toggle_pip_calls: RefCell<Vec<String>>,
-    pub(crate) toggle_pip_result: RefCell<Result<bool, String>>,
-    pub(crate) exit_pip_if_detached_calls: RefCell<Vec<Option<String>>>,
-    pub(crate) media_session_sync_calls: RefCell<Vec<(bool, bool)>>,
-    pub(crate) start_screen_share_result: RefCell<Result<ScreenShareStartResult, String>>,
-    pub(crate) stop_screen_share_result: RefCell<Result<(), String>>,
-    pub(crate) stop_screen_share_calls: Cell<usize>,
-    pub(crate) switch_audio_device_result: RefCell<Result<(), String>>,
-    pub(crate) switch_video_device_result: RefCell<Result<(), String>>,
-    pub(crate) set_audio_output_device_result: RefCell<Result<(), String>>,
-    pub(crate) flip_camera_result: RefCell<Result<CameraInfo, String>>,
-    pub(crate) attached_media_streams: RefCell<
-        Vec<(
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-        )>,
-    >,
-    pub(crate) control_frames_sent: RefCell<Vec<Vec<u8>>>,
-    pub(crate) resume_media_calls: Cell<usize>,
-    pub(crate) disposed: Cell<bool>,
-}
-
-#[cfg(all(test, not(target_arch = "wasm32")))]
-impl Default for TestCallBridgeMock {
-    fn default() -> Self {
-        Self {
-            needs_ice_restart: Cell::new(false),
-            needs_ice_restart_supersede: Cell::new(false),
-            needs_ice_restart_calls: RefCell::new(Vec::new()),
-            install_keys_ok: Cell::new(true),
-            install_keys_gate: RefCell::new(None),
-            installed_keys: RefCell::new(Vec::new()),
-            activated_send_epochs: RefCell::new(Vec::new()),
-            start_local_media_calls: RefCell::new(Vec::new()),
-            start_local_media_result: RefCell::new(Ok(())),
-            offer_result: RefCell::new(Ok("v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n".into())),
-            create_offer_gate: RefCell::new(None),
-            rollback_local_offer_calls: Cell::new(0),
-            rollback_local_offer_result: RefCell::new(Ok(())),
-            set_audio_muted_calls: RefCell::new(Vec::new()),
-            answer_result: RefCell::new(Ok("v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n".into())),
-            handle_answer_result: RefCell::new(Ok(())),
-            handle_answer_calls: RefCell::new(Vec::new()),
-            updated_ice_servers: RefCell::new(Vec::new()),
-            update_ice_servers_result: RefCell::new(Ok(())),
-            send_control_ok: Cell::new(true),
-            offers_created: RefCell::new(Vec::new()),
-            glare_offers_handled: RefCell::new(Vec::new()),
-            recover_rolled_back_video_result: Cell::new(false),
-            recover_rolled_back_video_calls: Cell::new(0),
-            set_video_enabled_result: RefCell::new(Ok(false)),
-            set_video_enabled_calls: RefCell::new(Vec::new()),
-            toggle_pip_calls: RefCell::new(Vec::new()),
-            toggle_pip_result: RefCell::new(Ok(true)),
-            exit_pip_if_detached_calls: RefCell::new(Vec::new()),
-            media_session_sync_calls: RefCell::new(Vec::new()),
-            start_screen_share_result: RefCell::new(Ok(ScreenShareStartResult::default())),
-            stop_screen_share_result: RefCell::new(Ok(())),
-            stop_screen_share_calls: Cell::new(0),
-            switch_audio_device_result: RefCell::new(Ok(())),
-            switch_video_device_result: RefCell::new(Ok(())),
-            set_audio_output_device_result: RefCell::new(Ok(())),
-            flip_camera_result: RefCell::new(Ok(CameraInfo::default())),
-            attached_media_streams: RefCell::new(Vec::new()),
-            control_frames_sent: RefCell::new(Vec::new()),
-            resume_media_calls: Cell::new(0),
-            disposed: Cell::new(false),
-        }
-    }
+    #[wasm_bindgen(method, catch)]
+    fn dispose(this: &JsCallController) -> Result<(), JsValue>;
 }
 
 /// Active WebRTC + E2EE Encoded Transform controller for a single 1:1 call.
 ///
-/// Calling [`CallBridge::dispose`] (or dropping the bridge) synchronously stops all ringtones,
-/// media tracks, audio analysers, clears & terminates the encryption worker, closes the
+/// Calling [`CallBridge::dispose`] (or dropping the bridge) synchronously stops this bridge's
+/// ringtone, media tracks, audio analysers, clears & terminates the encryption worker, closes the
 /// `RTCPeerConnection` and `RTCDataChannel`, and detaches media DOM elements.
 pub struct CallBridge {
     #[cfg(target_arch = "wasm32")]
     disposed: Cell<bool>,
     #[cfg(target_arch = "wasm32")]
-    inner: RefCell<Option<ActiveBridge>>,
+    inner: RefCell<Option<lifecycle::ActiveBridge>>,
     #[cfg(all(test, not(target_arch = "wasm32")))]
     test_mock: Option<Rc<TestCallBridgeMock>>,
-}
-
-#[cfg(all(test, not(target_arch = "wasm32")))]
-thread_local! {
-    static NEXT_TEST_BRIDGE_MOCK: RefCell<Option<Rc<TestCallBridgeMock>>> = const { RefCell::new(None) };
-}
-
-#[cfg(all(test, not(target_arch = "wasm32")))]
-impl CallBridge {
-    /// Construct an in-memory mock [`CallBridge`] for native unit tests.
-    pub(crate) fn new_test_mock() -> (Rc<Self>, Rc<TestCallBridgeMock>) {
-        let mock = Rc::new(TestCallBridgeMock::default());
-        let bridge = Rc::new(Self {
-            test_mock: Some(Rc::clone(&mock)),
-        });
-        (bridge, mock)
-    }
-
-    /// Stage `mock` so the next [`CallBridge::new`] call on this thread returns a mock bridge
-    /// instead of failing with a non-wasm32 error (for testing full async setup paths natively).
-    pub(crate) fn set_next_test_mock(mock: Option<Rc<TestCallBridgeMock>>) {
-        NEXT_TEST_BRIDGE_MOCK.with(|slot| {
-            *slot.borrow_mut() = mock;
-        });
-    }
-}
-
-impl CallBridge {
-    /// Create a new fail-closed WebRTC call controller backed by `call-crypto-worker.js`.
-    pub fn new(
-        ice_servers_json: &str,
-        relay_only: bool,
-        callbacks: CallBridgeCallbacks,
-    ) -> Result<Self, String> {
-        #[cfg(target_arch = "wasm32")]
-        {
-            let worker_url = resolve_worker_script(CALL_CRYPTO_WORKER_KEY)?;
-
-            let on_ice_candidate = {
-                let cb = callbacks.on_ice_candidate;
-                Closure::<dyn FnMut(String)>::new(move |json: String| {
-                    if json.is_empty() {
-                        cb(None);
-                    } else {
-                        cb(parse_ice_candidate_json(&json));
-                    }
-                })
-            };
-            let on_connection_state = {
-                let cb = callbacks.on_connection_state;
-                Closure::<dyn FnMut(String)>::new(move |state: String| {
-                    cb(ConnectionState::from_wire(&state));
-                })
-            };
-            let on_ice_connection_state = {
-                let cb = callbacks.on_ice_connection_state;
-                Closure::<dyn FnMut(String)>::new(move |state: String| {
-                    cb(IceConnectionState::from_wire(&state));
-                })
-            };
-            let on_remote_track = {
-                let cb = callbacks.on_remote_track;
-                Closure::<dyn FnMut(bool, bool, bool)>::new(
-                    move |has_audio: bool, has_video: bool, has_screen: bool| {
-                        cb(RemoteMediaState {
-                            has_audio,
-                            has_video,
-                            has_screen,
-                        });
-                    },
-                )
-            };
-            let on_control_open = {
-                let cb = callbacks.on_control_open;
-                Closure::<dyn FnMut()>::new(move || cb())
-            };
-            let on_control_close = {
-                let cb = callbacks.on_control_close;
-                Closure::<dyn FnMut()>::new(move || cb())
-            };
-            let on_control_message = {
-                let cb = callbacks.on_control_message;
-                Closure::<dyn FnMut(Uint8Array)>::new(move |bytes: Uint8Array| {
-                    cb(bytes.to_vec());
-                })
-            };
-            let on_screen_share_ended = {
-                let cb = callbacks.on_screen_share_ended;
-                Closure::<dyn FnMut()>::new(move || cb())
-            };
-            let on_screen_audio_ended = {
-                let cb = callbacks.on_screen_audio_ended;
-                Closure::<dyn FnMut()>::new(move || cb())
-            };
-            let on_local_video_ended = {
-                let cb = callbacks.on_local_video_ended;
-                Closure::<dyn FnMut()>::new(move || cb())
-            };
-            let on_autoplay_blocked = {
-                let cb = callbacks.on_autoplay_blocked;
-                Closure::<dyn FnMut(bool)>::new(move |blocked: bool| cb(blocked))
-            };
-            let on_speaking_levels = {
-                let cb = callbacks.on_speaking_levels;
-                Closure::<dyn FnMut(f32, f32, bool, bool)>::new(
-                    move |local_level: f32,
-                          remote_level: f32,
-                          local_speaking: bool,
-                          remote_speaking: bool| {
-                        cb(SpeakingLevels {
-                            local_level,
-                            remote_level,
-                            local_speaking,
-                            remote_speaking,
-                        });
-                    },
-                )
-            };
-            let on_media_session_action = {
-                let cb = callbacks.on_media_session_action;
-                Closure::<dyn FnMut(String)>::new(move |action: String| cb(action))
-            };
-            let on_pip_state_changed = {
-                let cb = callbacks.on_pip_state_changed;
-                Closure::<dyn FnMut(bool)>::new(move |active: bool| cb(active))
-            };
-            let on_error = {
-                let cb = callbacks.on_error;
-                Closure::<dyn FnMut(String)>::new(move |err: String| cb(err))
-            };
-
-            let cb_obj = Object::new();
-            let set_cb = |name: &str, f: &Function| -> Result<(), String> {
-                Reflect::set(&cb_obj, &JsValue::from_str(name), f)
-                    .map(|_| ())
-                    .map_err(js_error)
-            };
-            set_cb("onIceCandidate", on_ice_candidate.as_ref().unchecked_ref())?;
-            set_cb(
-                "onConnectionState",
-                on_connection_state.as_ref().unchecked_ref(),
-            )?;
-            set_cb(
-                "onIceConnectionState",
-                on_ice_connection_state.as_ref().unchecked_ref(),
-            )?;
-            set_cb("onRemoteTrack", on_remote_track.as_ref().unchecked_ref())?;
-            set_cb("onControlOpen", on_control_open.as_ref().unchecked_ref())?;
-            set_cb("onControlClose", on_control_close.as_ref().unchecked_ref())?;
-            set_cb(
-                "onControlMessage",
-                on_control_message.as_ref().unchecked_ref(),
-            )?;
-            set_cb(
-                "onScreenShareEnded",
-                on_screen_share_ended.as_ref().unchecked_ref(),
-            )?;
-            set_cb(
-                "onScreenAudioEnded",
-                on_screen_audio_ended.as_ref().unchecked_ref(),
-            )?;
-            set_cb(
-                "onLocalVideoEnded",
-                on_local_video_ended.as_ref().unchecked_ref(),
-            )?;
-            set_cb(
-                "onAutoplayBlocked",
-                on_autoplay_blocked.as_ref().unchecked_ref(),
-            )?;
-            set_cb(
-                "onSpeakingLevels",
-                on_speaking_levels.as_ref().unchecked_ref(),
-            )?;
-            set_cb(
-                "onMediaSessionAction",
-                on_media_session_action.as_ref().unchecked_ref(),
-            )?;
-            set_cb(
-                "onPipStateChanged",
-                on_pip_state_changed.as_ref().unchecked_ref(),
-            )?;
-            set_cb("onError", on_error.as_ref().unchecked_ref())?;
-
-            let controller =
-                JsCallController::new(&worker_url, ice_servers_json, relay_only, cb_obj.as_ref())
-                    .map_err(js_error)?;
-
-            Ok(Self {
-                disposed: Cell::new(false),
-                inner: RefCell::new(Some(ActiveBridge {
-                    controller,
-                    closures: ClosureBag {
-                        _on_ice_candidate: on_ice_candidate,
-                        _on_connection_state: on_connection_state,
-                        _on_ice_connection_state: on_ice_connection_state,
-                        _on_remote_track: on_remote_track,
-                        _on_control_open: on_control_open,
-                        _on_control_close: on_control_close,
-                        _on_control_message: on_control_message,
-                        _on_screen_share_ended: on_screen_share_ended,
-                        _on_screen_audio_ended: on_screen_audio_ended,
-                        _on_local_video_ended: on_local_video_ended,
-                        _on_autoplay_blocked: on_autoplay_blocked,
-                        _on_speaking_levels: on_speaking_levels,
-                        _on_media_session_action: on_media_session_action,
-                        _on_pip_state_changed: on_pip_state_changed,
-                        _on_error: on_error,
-                    },
-                })),
-            })
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            #[cfg(test)]
-            if let Some(mock) = NEXT_TEST_BRIDGE_MOCK.with(|slot| slot.borrow_mut().take()) {
-                let _ = (ice_servers_json, relay_only, callbacks);
-                return Ok(Self {
-                    test_mock: Some(mock),
-                });
-            }
-            let _ = (ice_servers_json, relay_only, callbacks);
-            Err("WebRTC call bridge is only available on wasm32.".to_string())
-        }
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    fn with_controller<T>(&self, f: impl FnOnce(&JsCallController) -> T) -> Result<T, String> {
-        if self.disposed.get() {
-            return Err("call bridge is disposed".to_string());
-        }
-        let guard = self.inner.borrow();
-        let active = guard
-            .as_ref()
-            .ok_or_else(|| "call bridge is disposed".to_string())?;
-        Ok(f(&active.controller))
-    }
-
-    /// Install directional AES-256-GCM media keys for `epoch` into `call-crypto-worker.js`,
-    /// immediately activating outbound encryption under `epoch`.
-    pub async fn install_keys(
-        &self,
-        epoch: u32,
-        send_key: &[u8; 32],
-        send_iv: &[u8; 12],
-        recv_key: &[u8; 32],
-        recv_iv: &[u8; 12],
-    ) -> Result<(), String> {
-        self.install_keys_with_options(epoch, send_key, send_iv, recv_key, recv_iv, false)
-            .await
-    }
-
-    /// Install directional AES-256-GCM media keys for `epoch` into `call-crypto-worker.js`,
-    /// waiting for the worker's non-extractable `CryptoKey` installation confirmation.
-    ///
-    /// When `defer_send_activation` is `true`, inbound decryption for `epoch` activates
-    /// immediately while outbound encryption stays on the previous epoch until the first
-    /// authenticated inbound frame of `epoch` arrives or [`Self::activate_send_epoch`] runs.
-    pub async fn install_keys_with_options(
-        &self,
-        epoch: u32,
-        send_key: &[u8; 32],
-        send_iv: &[u8; 12],
-        recv_key: &[u8; 32],
-        recv_iv: &[u8; 12],
-        defer_send_activation: bool,
-    ) -> Result<(), String> {
-        #[cfg(target_arch = "wasm32")]
-        {
-            let promise = self.with_controller(|c| {
-                c.install_keys(
-                    epoch,
-                    send_key,
-                    send_iv,
-                    recv_key,
-                    recv_iv,
-                    defer_send_activation,
-                )
-            })?;
-            JsFuture::from(promise).await.map_err(js_error)?;
-            Ok(())
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            #[cfg(test)]
-            if let Some(ref mock) = self.test_mock {
-                mock.installed_keys
-                    .borrow_mut()
-                    .push((epoch, defer_send_activation));
-                let gate = mock.install_keys_gate.borrow_mut().take();
-                if let Some(rx) = gate {
-                    return rx
-                        .await
-                        .unwrap_or_else(|_| Err("mock install_keys gate dropped".to_string()));
-                }
-                if mock.install_keys_ok.get() {
-                    return Ok(());
-                }
-                return Err("mock worker key install failed".to_string());
-            }
-            let _ = (
-                epoch,
-                send_key,
-                send_iv,
-                recv_key,
-                recv_iv,
-                defer_send_activation,
-            );
-            Err("WebRTC call bridge is only available on wasm32.".to_string())
-        }
-    }
-
-    /// Promote a staged deferred send epoch in `call-crypto-worker.js` to active outbound
-    /// encryption (e.g. fallback timer when the peer is muted during a rekey).
-    pub fn activate_send_epoch(&self, epoch: u32) {
-        #[cfg(target_arch = "wasm32")]
-        {
-            let _ = self.with_controller(|c| c.activate_send_epoch(epoch));
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            #[cfg(test)]
-            if let Some(ref mock) = self.test_mock {
-                mock.activated_send_epochs.borrow_mut().push(epoch);
-                return;
-            }
-            let _ = epoch;
-        }
-    }
-
-    /// Immediately wipe all media encryption/decryption keys in the worker.
-    pub fn clear_keys(&self) {
-        #[cfg(target_arch = "wasm32")]
-        {
-            let _ = self.with_controller(JsCallController::clear_keys);
-        }
-    }
-
-    /// Capture local microphone and/or camera tracks (using `ideal` constraints for preferred
-    /// devices), add them to `RTCPeerConnection`, attach outbound E2EE transforms, and best-effort
-    /// apply `audio_output_device_id` when supported.
-    pub async fn start_local_media(
-        &self,
-        audio: bool,
-        video: bool,
-        audio_device_id: Option<&str>,
-        video_device_id: Option<&str>,
-        audio_output_device_id: Option<&str>,
-    ) -> Result<(), String> {
-        #[cfg(target_arch = "wasm32")]
-        {
-            let promise = self.with_controller(|c| {
-                c.start_local_media(
-                    audio,
-                    video,
-                    audio_device_id,
-                    video_device_id,
-                    audio_output_device_id,
-                )
-            })?;
-            JsFuture::from(promise).await.map_err(js_error)?;
-            Ok(())
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            #[cfg(test)]
-            if let Some(ref mock) = self.test_mock {
-                mock.start_local_media_calls.borrow_mut().push((
-                    audio,
-                    video,
-                    audio_device_id.map(str::to_string),
-                    video_device_id.map(str::to_string),
-                    audio_output_device_id.map(str::to_string),
-                ));
-                return mock.start_local_media_result.borrow().clone();
-            }
-            let _ = (
-                audio,
-                video,
-                audio_device_id,
-                video_device_id,
-                audio_output_device_id,
-            );
-            Err("WebRTC call bridge is only available on wasm32.".to_string())
-        }
-    }
-
-    /// Refresh `RTCPeerConnection` ICE servers via `setConfiguration`, preserving
-    /// `iceTransportPolicy` (`"relay"` when `relay_only == true`) and legacy encoded-stream mode.
-    pub fn update_ice_servers(
-        &self,
-        ice_servers_json: &str,
-        relay_only: bool,
-    ) -> Result<(), String> {
-        #[cfg(target_arch = "wasm32")]
-        {
-            self.with_controller(|c| c.update_ice_servers(ice_servers_json, relay_only))?
-                .map_err(js_error)
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            #[cfg(test)]
-            if let Some(ref mock) = self.test_mock {
-                mock.updated_ice_servers
-                    .borrow_mut()
-                    .push((ice_servers_json.to_string(), relay_only));
-                return mock.update_ice_servers_result.borrow().clone();
-            }
-            let _ = (ice_servers_json, relay_only);
-            Err("WebRTC call bridge is only available on wasm32.".to_string())
-        }
-    }
-
-    /// Create an SDP offer and set it as local description.
-    ///
-    /// Pass `create_control_channel == true` **only** for the initial Initiator offer so the
-    /// Responder never creates a duplicate `"e2ee-call-ctrl"` DataChannel during renegotiation or
-    /// ICE restart.
-    pub async fn create_offer(
-        &self,
-        ice_restart: bool,
-        create_control_channel: bool,
-    ) -> Result<String, String> {
-        #[cfg(target_arch = "wasm32")]
-        {
-            let promise =
-                self.with_controller(|c| c.create_offer(ice_restart, create_control_channel))?;
-            let value = JsFuture::from(promise).await.map_err(js_error)?;
-            value
-                .as_string()
-                .ok_or_else(|| "createOffer returned non-string SDP".to_string())
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            #[cfg(test)]
-            if let Some(ref mock) = self.test_mock {
-                mock.offers_created
-                    .borrow_mut()
-                    .push((ice_restart, create_control_channel));
-                let gate = mock.create_offer_gate.borrow_mut().take();
-                if let Some(rx) = gate {
-                    return rx
-                        .await
-                        .unwrap_or_else(|_| Err("mock create_offer gate dropped".to_string()));
-                }
-                return mock.offer_result.borrow().clone();
-            }
-            let _ = (ice_restart, create_control_channel);
-            Err("WebRTC call bridge is only available on wasm32.".to_string())
-        }
-    }
-
-    /// Roll back an unsent/failed local SDP offer (`have-local-offer` -> `stable`) and clean up
-    /// any newly orphaned unassociated video transceivers so subsequent renegotiations and ICE
-    /// restarts are never stranded.
-    pub async fn rollback_local_offer(&self) -> Result<(), String> {
-        #[cfg(target_arch = "wasm32")]
-        {
-            let promise = self.with_controller(JsCallController::rollback_local_offer)?;
-            JsFuture::from(promise).await.map_err(js_error)?;
-            Ok(())
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            #[cfg(test)]
-            if let Some(ref mock) = self.test_mock {
-                mock.rollback_local_offer_calls
-                    .set(mock.rollback_local_offer_calls.get() + 1);
-                return mock.rollback_local_offer_result.borrow().clone();
-            }
-            Err("WebRTC call bridge is only available on wasm32.".to_string())
-        }
-    }
-
-    /// Apply a remote SDP offer, attach inbound E2EE transforms, flush queued ICE candidates, and
-    /// return the local SDP answer.
-    pub async fn handle_offer_and_create_answer(&self, sdp: &str) -> Result<String, String> {
-        self.handle_offer_and_create_answer_with_glare(sdp, false)
-            .await
-    }
-
-    /// Apply a remote SDP offer with optional polite rollback on glare (`have-local-offer`), attach
-    /// inbound E2EE transforms, flush queued ICE candidates, and return the local SDP answer.
-    pub async fn handle_offer_and_create_answer_with_glare(
-        &self,
-        sdp: &str,
-        polite: bool,
-    ) -> Result<String, String> {
-        #[cfg(target_arch = "wasm32")]
-        {
-            let promise =
-                self.with_controller(|c| c.handle_offer_and_create_answer(sdp, polite))?;
-            let value = JsFuture::from(promise).await.map_err(js_error)?;
-            value
-                .as_string()
-                .ok_or_else(|| "createAnswer returned non-string SDP".to_string())
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            #[cfg(test)]
-            if let Some(ref mock) = self.test_mock {
-                mock.glare_offers_handled
-                    .borrow_mut()
-                    .push((sdp.to_string(), polite));
-                return mock.answer_result.borrow().clone();
-            }
-            let _ = (sdp, polite);
-            Err("WebRTC call bridge is only available on wasm32.".to_string())
-        }
-    }
-
-    /// Apply a remote SDP answer, attach inbound E2EE transforms, and flush queued ICE candidates.
-    pub async fn handle_answer(&self, sdp: &str) -> Result<(), String> {
-        #[cfg(target_arch = "wasm32")]
-        {
-            let promise = self.with_controller(|c| c.handle_answer(sdp))?;
-            JsFuture::from(promise).await.map_err(js_error)?;
-            Ok(())
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            #[cfg(test)]
-            if let Some(ref mock) = self.test_mock {
-                mock.handle_answer_calls.borrow_mut().push(sdp.to_string());
-                return mock.handle_answer_result.borrow().clone();
-            }
-            let _ = sdp;
-            Err("WebRTC call bridge is only available on wasm32.".to_string())
-        }
-    }
-
-    /// Add a remote trickle ICE candidate (buffering until `setRemoteDescription` completes).
-    pub async fn add_ice_candidate(
-        &self,
-        candidate: &str,
-        sdp_mid: Option<&str>,
-        sdp_mline_index: Option<u32>,
-    ) -> Result<(), String> {
-        #[cfg(target_arch = "wasm32")]
-        {
-            let promise =
-                self.with_controller(|c| c.add_ice_candidate(candidate, sdp_mid, sdp_mline_index))?;
-            JsFuture::from(promise).await.map_err(js_error)?;
-            Ok(())
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let _ = (candidate, sdp_mid, sdp_mline_index);
-            Err("WebRTC call bridge is only available on wasm32.".to_string())
-        }
-    }
-
-    /// Send an encrypted binary control message over the ordered `"e2ee-call-ctrl"` DataChannel.
-    pub fn send_control_bytes(&self, bytes: &[u8]) -> Result<(), String> {
-        #[cfg(target_arch = "wasm32")]
-        {
-            self.with_controller(|c| c.send_control_bytes(bytes))?
-                .map_err(js_error)
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            #[cfg(test)]
-            if let Some(ref mock) = self.test_mock {
-                if mock.send_control_ok.get() {
-                    mock.control_frames_sent.borrow_mut().push(bytes.to_vec());
-                    return Ok(());
-                }
-                return Err("mock control data channel closed".to_string());
-            }
-            let _ = bytes;
-            Err("WebRTC call bridge is only available on wasm32.".to_string())
-        }
-    }
-
-    /// Mute or unmute the local microphone track without renegotiation.
-    pub fn set_audio_muted(&self, muted: bool) -> Result<(), String> {
-        #[cfg(target_arch = "wasm32")]
-        {
-            self.with_controller(|c| c.set_audio_muted(muted))?
-                .map_err(js_error)
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            #[cfg(test)]
-            if let Some(ref mock) = self.test_mock {
-                mock.set_audio_muted_calls.borrow_mut().push(muted);
-                return Ok(());
-            }
-            let _ = muted;
-            Err("WebRTC call bridge is only available on wasm32.".to_string())
-        }
-    }
-
-    /// Enable or disable local camera video.
-    ///
-    /// Returns `Ok(true)` if a brand-new video sender was added (caller should run SDP
-    /// renegotiation via [`CallBridge::create_offer`]), or `Ok(false)` when toggling/replacing on
-    /// an existing video sender.
-    pub async fn set_video_enabled(&self, enabled: bool) -> Result<bool, String> {
-        #[cfg(target_arch = "wasm32")]
-        {
-            let promise = self.with_controller(|c| c.set_video_enabled(enabled))?;
-            let value = JsFuture::from(promise).await.map_err(js_error)?;
-            Ok(value.as_bool().unwrap_or(false))
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            #[cfg(test)]
-            if let Some(ref mock) = self.test_mock {
-                mock.set_video_enabled_calls.borrow_mut().push(enabled);
-                return mock.set_video_enabled_result.borrow().clone();
-            }
-            let _ = enabled;
-            Err("WebRTC call bridge is only available on wasm32.".to_string())
-        }
-    }
-
-    /// Toggle browser Picture-in-Picture on `<video id=video_el_id>` through this call controller
-    /// so manual toggles coordinate cleanly with Auto-PiP and `pip_active` notifications.
-    pub async fn toggle_picture_in_picture(&self, video_el_id: &str) -> Result<bool, String> {
-        #[cfg(target_arch = "wasm32")]
-        {
-            let promise = self.with_controller(|c| c.toggle_picture_in_picture(video_el_id))?;
-            let value = JsFuture::from(promise).await.map_err(js_error)?;
-            Ok(value.as_bool().unwrap_or(false))
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            #[cfg(test)]
-            if let Some(ref mock) = self.test_mock {
-                mock.toggle_pip_calls
-                    .borrow_mut()
-                    .push(video_el_id.to_string());
-                return mock.toggle_pip_result.borrow().clone();
-            }
-            let _ = video_el_id;
-            Err("Picture-in-Picture is only available in a browser environment.".to_string())
-        }
-    }
-
-    /// Exit any active browser Picture-in-Picture session whose `<video>` element is detached
-    /// or about to unmount (e.g. minimizing `#call-remote-video` or expanding `#call-mini-video`).
-    pub fn exit_pip_if_detached(&self, unmounting_el_id: Option<&str>) {
-        #[cfg(target_arch = "wasm32")]
-        {
-            let _ = self.with_controller(|c| c.exit_pip_if_detached(unmounting_el_id));
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            #[cfg(test)]
-            if let Some(ref mock) = self.test_mock {
-                mock.exit_pip_if_detached_calls
-                    .borrow_mut()
-                    .push(unmounting_el_id.map(str::to_string));
-                return;
-            }
-            let _ = unmounting_el_id;
-        }
-    }
-
-    /// Re-synchronize `navigator.mediaSession` microphone/camera active states with authoritative
-    /// Rust call state (e.g. after rollback or failed mid-call camera toggle).
-    pub fn sync_media_session_state(&self, audio_muted: bool, video_enabled: bool) {
-        #[cfg(target_arch = "wasm32")]
-        {
-            let _ =
-                self.with_controller(|c| c.sync_media_session_state(audio_muted, video_enabled));
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            #[cfg(test)]
-            if let Some(ref mock) = self.test_mock {
-                mock.media_session_sync_calls
-                    .borrow_mut()
-                    .push((audio_muted, video_enabled));
-                return;
-            }
-            let _ = (audio_muted, video_enabled);
-        }
-    }
-
-    /// Start screen sharing via `getDisplayMedia` on dedicated Slot 1 (`STREAM_SCREEN = 3`)
-    /// without disturbing camera Slot 0 (`STREAM_VIDEO = 2`), optionally mixing captured
-    /// tab/system audio with local microphone audio.
-    pub async fn start_screen_share(&self) -> Result<ScreenShareStartResult, String> {
-        #[cfg(target_arch = "wasm32")]
-        {
-            let promise = self.with_controller(JsCallController::start_screen_share)?;
-            let value = JsFuture::from(promise).await.map_err(js_error)?;
-            let needs_reneg = Reflect::get(&value, &JsValue::from_str("needsReneg"))
-                .ok()
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let has_audio = Reflect::get(&value, &JsValue::from_str("hasAudio"))
-                .ok()
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            Ok(ScreenShareStartResult {
-                needs_reneg,
-                has_audio,
-            })
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            #[cfg(test)]
-            if let Some(ref mock) = self.test_mock {
-                return mock.start_screen_share_result.borrow().clone();
-            }
-            Err("WebRTC call bridge is only available on wasm32.".to_string())
-        }
-    }
-
-    /// Stop an active screen share on Slot 1, tear down any screen-audio mixer, and set Slot 1
-    /// back to `recvonly` while leaving camera Slot 0 completely untouched.
-    pub async fn stop_screen_share(&self) -> Result<(), String> {
-        #[cfg(target_arch = "wasm32")]
-        {
-            let promise = self.with_controller(JsCallController::stop_screen_share)?;
-            JsFuture::from(promise).await.map_err(js_error)?;
-            Ok(())
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            #[cfg(test)]
-            if let Some(ref mock) = self.test_mock {
-                mock.stop_screen_share_calls
-                    .set(mock.stop_screen_share_calls.get() + 1);
-                return mock.stop_screen_share_result.borrow().clone();
-            }
-            Err("WebRTC call bridge is only available on wasm32.".to_string())
-        }
-    }
-
-    /// Enumerate available audio/video input and output devices.
-    pub async fn enumerate_devices(&self) -> Result<Vec<MediaDeviceInfo>, String> {
-        enumerate_devices().await
-    }
-
-    /// Switch the active microphone to `device_id` using `replaceTrack` (transform stays intact).
-    pub async fn switch_audio_device(&self, device_id: &str) -> Result<(), String> {
-        #[cfg(target_arch = "wasm32")]
-        {
-            let promise = self.with_controller(|c| c.switch_audio_device(device_id))?;
-            JsFuture::from(promise).await.map_err(js_error)?;
-            Ok(())
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            #[cfg(test)]
-            if let Some(ref mock) = self.test_mock {
-                let _ = device_id;
-                return mock.switch_audio_device_result.borrow().clone();
-            }
-            let _ = device_id;
-            Err("WebRTC call bridge is only available on wasm32.".to_string())
-        }
-    }
-
-    /// Switch the active camera to `device_id` using `replaceTrack` (transform stays intact).
-    pub async fn switch_video_device(&self, device_id: &str) -> Result<(), String> {
-        #[cfg(target_arch = "wasm32")]
-        {
-            let promise = self.with_controller(|c| c.switch_video_device(device_id))?;
-            JsFuture::from(promise).await.map_err(js_error)?;
-            Ok(())
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            #[cfg(test)]
-            if let Some(ref mock) = self.test_mock {
-                let _ = device_id;
-                return mock.switch_video_device_result.borrow().clone();
-            }
-            let _ = device_id;
-            Err("WebRTC call bridge is only available on wasm32.".to_string())
-        }
-    }
-
-    /// Flip between front (`"user"`) and rear (`"environment"`) cameras (releasing active camera
-    /// hardware first for iOS/Android single-camera locks, falling back to alternate desktop
-    /// cameras, and restoring the previous camera on failure).
-    pub async fn flip_camera(&self) -> Result<CameraInfo, String> {
-        #[cfg(target_arch = "wasm32")]
-        {
-            let promise = self.with_controller(JsCallController::flip_camera)?;
-            let raw = JsFuture::from(promise)
-                .await
-                .map_err(js_error)?
-                .as_string()
-                .ok_or_else(|| "flipCamera returned non-string camera metadata".to_string())?;
-            parse_camera_info_json(&raw)
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            #[cfg(test)]
-            if let Some(ref mock) = self.test_mock {
-                return mock.flip_camera_result.borrow().clone();
-            }
-            Err("WebRTC call bridge is only available on wasm32.".to_string())
-        }
-    }
-
-    /// Inspect the currently active local camera's detected `facing_mode`, `device_id`, and
-    /// `mirrored` preference.
-    pub fn camera_info(&self) -> CameraInfo {
-        #[cfg(target_arch = "wasm32")]
-        {
-            self.with_controller(JsCallController::get_camera_info)
-                .ok()
-                .and_then(|raw| parse_camera_info_json(&raw).ok())
-                .unwrap_or_default()
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            CameraInfo::default()
-        }
-    }
-
-    /// Inspect the currently active microphone's reported `deviceId`, if known.
-    pub fn selected_audio_device_id(&self) -> Option<String> {
-        #[cfg(target_arch = "wasm32")]
-        {
-            self.with_controller(JsCallController::get_selected_audio_device_id)
-                .ok()
-                .filter(|s| !s.is_empty())
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            None
-        }
-    }
-
-    /// Inspect the currently active audio output (speaker) `deviceId`, if set.
-    pub fn selected_audio_output_device_id(&self) -> Option<String> {
-        #[cfg(target_arch = "wasm32")]
-        {
-            self.with_controller(JsCallController::get_selected_audio_output_device_id)
-                .ok()
-                .filter(|s| !s.is_empty())
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            None
-        }
-    }
-
-    /// Synchronously unlock the shared `AudioContext`, re-acquire Screen Wake Lock, and re-trigger
-    /// `.play()` on attached local/remote media elements (called from a user tap when Safari/iOS
-    /// blocked audio autoplay).
-    pub fn resume_media(&self) {
-        #[cfg(target_arch = "wasm32")]
-        {
-            let _ = self.with_controller(JsCallController::resume_media);
-        }
-        #[cfg(all(test, not(target_arch = "wasm32")))]
-        if let Some(ref mock) = self.test_mock {
-            mock.resume_media_calls
-                .set(mock.resume_media_calls.get() + 1);
-        }
-    }
-
-    /// Whether the underlying `RTCPeerConnection` is currently `disconnected`/`failed` with
-    /// `signalingState === "stable"` and eligible for an ICE restart offer.
-    pub fn needs_ice_restart(&self) -> bool {
-        self.needs_ice_restart_with_options(false)
-    }
-
-    /// Whether the underlying `RTCPeerConnection` is currently `disconnected`/`failed` and
-    /// eligible for an ICE restart offer. When `allow_supersede_offer` is `true`, also permits
-    /// superseding an unanswered local offer in `have-local-offer`.
-    pub fn needs_ice_restart_with_options(&self, allow_supersede_offer: bool) -> bool {
-        #[cfg(target_arch = "wasm32")]
-        {
-            self.with_controller(|c| c.needs_ice_restart(allow_supersede_offer))
-                .unwrap_or(false)
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            #[cfg(test)]
-            if let Some(ref mock) = self.test_mock {
-                mock.needs_ice_restart_calls
-                    .borrow_mut()
-                    .push(allow_supersede_offer);
-                return if allow_supersede_offer {
-                    mock.needs_ice_restart.get() || mock.needs_ice_restart_supersede.get()
-                } else {
-                    mock.needs_ice_restart.get()
-                };
-            }
-            let _ = allow_supersede_offer;
-            false
-        }
-    }
-
-    /// After polite SDP rollback, ensure any active local camera or screen-share track is still
-    /// attached to a sending video transceiver; returns `Ok(true)` if a follow-up renegotiation
-    /// offer is needed once signaling is `stable`.
-    pub async fn recover_rolled_back_video(&self) -> Result<bool, String> {
-        #[cfg(target_arch = "wasm32")]
-        {
-            let promise = self.with_controller(JsCallController::recover_rolled_back_video)?;
-            let value = JsFuture::from(promise).await.map_err(js_error)?;
-            Ok(value.as_bool().unwrap_or(false))
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            #[cfg(test)]
-            if let Some(ref mock) = self.test_mock {
-                mock.recover_rolled_back_video_calls
-                    .set(mock.recover_rolled_back_video_calls.get() + 1);
-                return Ok(mock.recover_rolled_back_video_result.get());
-            }
-            Ok(false)
-        }
-    }
-
-    /// Recover browser media resources after returning to the foreground (`visibilitychange`):
-    /// resumes suspended/interrupted `AudioContext`, re-acquires Screen Wake Lock, replays paused
-    /// Safari `<video>`/`<audio>`, and returns `true` if ICE needs restart.
-    pub fn on_foreground_return(&self) -> bool {
-        #[cfg(target_arch = "wasm32")]
-        {
-            self.with_controller(JsCallController::on_foreground_return)
-                .unwrap_or(false)
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            false
-        }
-    }
-
-    /// Bind all simultaneous call media streams (remote camera, remote screen, local camera,
-    /// local screen, and remote audio) to DOM elements by `id`. `None` or `Some("")` detaches that
-    /// stream without resetting unrelated elements.
-    pub fn attach_media_streams(
-        &self,
-        remote_camera_el: Option<&str>,
-        remote_screen_el: Option<&str>,
-        local_camera_el: Option<&str>,
-        local_screen_el: Option<&str>,
-        remote_audio_el: Option<&str>,
-    ) -> Result<(), String> {
-        #[cfg(target_arch = "wasm32")]
-        {
-            self.with_controller(|c| {
-                c.attach_media_streams(
-                    remote_camera_el,
-                    remote_screen_el,
-                    local_camera_el,
-                    local_screen_el,
-                    remote_audio_el,
-                )
-            })
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            #[cfg(test)]
-            if let Some(ref mock) = self.test_mock {
-                let norm = |v: Option<&str>| v.filter(|s| !s.is_empty()).map(str::to_string);
-                mock.attached_media_streams.borrow_mut().push((
-                    norm(remote_camera_el),
-                    norm(remote_screen_el),
-                    norm(local_camera_el),
-                    norm(local_screen_el),
-                    norm(remote_audio_el),
-                ));
-                return Ok(());
-            }
-            let _ = (
-                remote_camera_el,
-                remote_screen_el,
-                local_camera_el,
-                local_screen_el,
-                remote_audio_el,
-            );
-            Err("WebRTC call bridge is only available on wasm32.".to_string())
-        }
-    }
-
-    /// Bind the active local video (camera or screen share) stream to `<video id=element_id>`.
-    pub fn attach_local_video(&self, element_id: &str) -> Result<(), String> {
-        #[cfg(target_arch = "wasm32")]
-        {
-            self.with_controller(|c| c.attach_local_video(element_id))
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let _ = element_id;
-            Err("WebRTC call bridge is only available on wasm32.".to_string())
-        }
-    }
-
-    /// Bind the remote `MediaStream` to `<video>` and/or `<audio>` elements by DOM `id`.
-    pub fn attach_remote_media(
-        &self,
-        video_element_id: Option<&str>,
-        audio_element_id: Option<&str>,
-    ) -> Result<(), String> {
-        #[cfg(target_arch = "wasm32")]
-        {
-            self.with_controller(|c| c.attach_remote_media(video_element_id, audio_element_id))
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let _ = (video_element_id, audio_element_id);
-            Err("WebRTC call bridge is only available on wasm32.".to_string())
-        }
-    }
-
-    /// Route remote call audio output to `device_id` on browsers supporting `HTMLMediaElement.setSinkId`.
-    pub async fn set_audio_output_device(&self, device_id: &str) -> Result<(), String> {
-        #[cfg(target_arch = "wasm32")]
-        {
-            let promise = self.with_controller(|c| c.set_audio_output_device(device_id))?;
-            JsFuture::from(promise).await.map_err(js_error)?;
-            Ok(())
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            #[cfg(test)]
-            if let Some(ref mock) = self.test_mock {
-                let _ = device_id;
-                return mock.set_audio_output_device_result.borrow().clone();
-            }
-            let _ = device_id;
-            Err("WebRTC call bridge is only available on wasm32.".to_string())
-        }
-    }
-
-    /// Query combined E2EE frame transform counters and WebRTC `RTCPeerConnection.getStats()`.
-    pub async fn get_stats(&self) -> Result<CallStats, String> {
-        #[cfg(target_arch = "wasm32")]
-        {
-            let promise = self.with_controller(JsCallController::get_stats)?;
-            let raw = JsFuture::from(promise)
-                .await
-                .map_err(js_error)?
-                .as_string()
-                .ok_or_else(|| "getStats returned non-string JSON".to_string())?;
-            parse_stats_json(&raw)
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            Err("WebRTC call bridge is only available on wasm32.".to_string())
-        }
-    }
-
-    /// Play the synthesized incoming ringtone (`incoming == true`) or outgoing ringback tone.
-    pub fn play_ringtone(&self, incoming: bool) {
-        if incoming {
-            play_incoming_ringtone();
-        } else {
-            play_outgoing_ringback();
-        }
-    }
-
-    /// Stop any active synthesized ringtone or ringback tone.
-    pub fn stop_ringtone(&self) {
-        stop_all_ringtones();
-    }
-
-    /// Synchronously stop local/remote media tracks, analysers, ringtones, callbacks, and media
-    /// encryption worker keys while keeping the `RTCDataChannel` and `RTCPeerConnection` open
-    /// briefly so a queued `CallHangup` control frame can flush before [`Self::dispose`].
-    pub fn stop_media_and_keys(&self) {
-        #[cfg(target_arch = "wasm32")]
-        {
-            stop_all_ringtones();
-            let _ = self.with_controller(JsCallController::stop_media_and_keys);
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            stop_all_ringtones();
-        }
-    }
-
-    /// Wait up to `timeout_ms` for the remote peer to close the control `RTCDataChannel` after
-    /// receiving a queued `CallHangup` frame. Returns `true` if the peer closed cleanly, or
-    /// `false` on timeout/disposal (signaling the caller to send a `mailbox.v3` hangup backup).
-    pub async fn wait_control_flush(&self, timeout_ms: u32) -> bool {
-        #[cfg(target_arch = "wasm32")]
-        {
-            let Ok(promise) = self.with_controller(|c| c.wait_control_flush(timeout_ms)) else {
-                return false;
-            };
-            JsFuture::from(promise)
-                .await
-                .ok()
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let _ = timeout_ms;
-            false
-        }
-    }
-
-    /// Synchronously tear down all browser call resources (safe to invoke from `pagehide`, vault
-    /// lock, hangup, or inside a bridge callback). Idempotent.
-    pub fn dispose(&self) {
-        #[cfg(target_arch = "wasm32")]
-        {
-            if self.disposed.replace(true) {
-                return;
-            }
-            stop_all_ringtones();
-            if let Some(active) = self.inner.borrow_mut().take() {
-                active.controller.dispose();
-                // Defer dropping JS-bound Rust closures until the next microtask so calling
-                // `dispose()` from inside a bridge callback never triggers a recursive borrow.
-                let closures = active.closures;
-                spawn_local(async move {
-                    drop(closures);
-                });
-            }
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            #[cfg(test)]
-            if let Some(ref mock) = self.test_mock {
-                mock.disposed.set(true);
-            }
-            stop_all_ringtones();
-        }
-    }
-}
-
-impl Drop for CallBridge {
-    fn drop(&mut self) {
-        self.dispose();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn capabilities_json_enforces_fail_closed_transform_requirement() {
-        let supported = parse_capabilities_json(
-            r#"{"supported":true,"transformMode":"script_transform","screenShareSupported":true,"canSetAudioOutput":true,"reason":null}"#,
-        );
-        assert!(supported.supported);
-        assert_eq!(supported.transform_mode, TransformMode::ScriptTransform);
-        assert!(supported.screen_share_supported);
-        assert!(supported.can_set_audio_output);
-        assert_eq!(supported.reason, None);
-
-        let legacy = parse_capabilities_json(
-            r#"{"supported":true,"transformMode":"legacy_encoded_streams","screenShareSupported":false,"canSetAudioOutput":false,"reason":null}"#,
-        );
-        assert!(legacy.supported);
-        assert_eq!(legacy.transform_mode, TransformMode::LegacyEncodedStreams);
-        assert!(!legacy.screen_share_supported);
-        assert!(!legacy.can_set_audio_output);
-
-        // Even if `supported: true` were somehow set, `unsupported` transform forces fail-closed.
-        let unsupported = parse_capabilities_json(
-            r#"{"supported":true,"transformMode":"unsupported","screenShareSupported":true,"reason":"no transform"}"#,
-        );
-        assert!(!unsupported.supported);
-        assert_eq!(unsupported.transform_mode, TransformMode::Unsupported);
-        assert!(!unsupported.can_set_audio_output);
-        assert_eq!(unsupported.reason.as_deref(), Some("no transform"));
-
-        let malformed = parse_capabilities_json("{not-json");
-        assert!(!malformed.supported);
-        assert_eq!(malformed.transform_mode, TransformMode::Unsupported);
-        assert!(!malformed.can_set_audio_output);
-    }
-
-    #[test]
-    fn camera_facing_and_info_parsers_disable_mirroring_for_rear_camera() {
-        assert_eq!(
-            infer_camera_facing(Some("environment"), "Front Camera", "user"),
-            ("environment".to_string(), false)
-        );
-        assert_eq!(
-            infer_camera_facing(Some("user"), "Back Camera", "environment"),
-            ("user".to_string(), true)
-        );
-        assert_eq!(
-            infer_camera_facing(None, "Back Triple Camera", "user"),
-            ("environment".to_string(), false)
-        );
-        assert_eq!(
-            infer_camera_facing(None, "camera2 0, facing back", "user"),
-            ("environment".to_string(), false)
-        );
-        assert_eq!(
-            infer_camera_facing(None, "Rear Camera", "user"),
-            ("environment".to_string(), false)
-        );
-        assert_eq!(
-            infer_camera_facing(None, "FaceTime HD Camera", "environment"),
-            ("user".to_string(), true)
-        );
-        // Unknown label falls back to `fallback_facing`.
-        assert_eq!(
-            infer_camera_facing(None, "USB Webcam", "user"),
-            ("user".to_string(), true)
-        );
-        assert_eq!(
-            infer_camera_facing(None, "USB Webcam", "environment"),
-            ("environment".to_string(), false)
-        );
-
-        let rear = parse_camera_info_json(
-            r#"{"facingMode":"environment","deviceId":"cam-rear-1","mirrored":false}"#,
-        )
-        .expect("rear camera json");
-        assert_eq!(rear.facing_mode, "environment");
-        assert_eq!(rear.device_id.as_deref(), Some("cam-rear-1"));
-        assert!(!rear.mirrored);
-
-        let front = parse_camera_info_json(r#"{"facingMode":"user","deviceId":""}"#)
-            .expect("front camera json");
-        assert_eq!(front.facing_mode, "user");
-        assert_eq!(front.device_id, None);
-        assert!(front.mirrored);
-
-        assert!(parse_camera_info_json("bad-json").is_err());
-    }
-
-    #[test]
-    fn ice_candidate_devices_and_stats_json_parsers_handle_valid_and_empty_inputs() {
-        let cand = parse_ice_candidate_json(
-            r#"{"candidate":"candidate:1 1 UDP 2122252543 127.0.0.1 54321 typ host","sdpMid":"0","sdpMLineIndex":0}"#,
-        )
-        .expect("valid candidate");
-        assert_eq!(cand.sdp_mid.as_deref(), Some("0"));
-        assert_eq!(cand.sdp_mline_index, Some(0));
-        assert!(cand.candidate.contains("typ host"));
-
-        assert!(parse_ice_candidate_json(r#"{"candidate":""}"#).is_none());
-        assert!(parse_ice_candidate_json("invalid").is_none());
-
-        let devices = parse_devices_json(
-            r#"[
-                {"deviceId":"mic-1","kind":"audioinput","label":"USB Mic"},
-                {"deviceId":"cam-1","kind":"videoinput","label":"Webcam"},
-                {"deviceId":"spk-1","kind":"audiooutput","label":"Headphones"},
-                {"deviceId":"ign-1","kind":"unknown","label":"Ignored"}
-            ]"#,
-        )
-        .expect("valid devices");
-        assert_eq!(devices.len(), 3);
-        assert_eq!(devices[0].kind, MediaDeviceKind::AudioInput);
-        assert_eq!(devices[1].kind, MediaDeviceKind::VideoInput);
-        assert_eq!(devices[2].kind, MediaDeviceKind::AudioOutput);
-
-        let stats = parse_stats_json(
-            r#"{
-                "encryptedFrames": 42,
-                "decryptedFrames": 40,
-                "droppedFrames": 2,
-                "activeSendEpoch": 1,
-                "audioBytesSent": 1000,
-                "audioBytesReceived": 900,
-                "videoBytesSent": 50000,
-                "videoBytesReceived": 48000,
-                "videoFramesDecoded": 120,
-                "videoFramesEncoded": 125,
-                "roundTripTimeMs": 14.5,
-                "candidatePairType": "host/host"
-            }"#,
-        )
-        .expect("valid stats");
-        assert_eq!(stats.encrypted_frames, 42);
-        assert_eq!(stats.decrypted_frames, 40);
-        assert_eq!(stats.dropped_frames, 2);
-        assert_eq!(stats.active_send_epoch, Some(1));
-        assert_eq!(stats.video_frames_decoded, 120);
-        assert_eq!(stats.round_trip_time_ms, Some(14.5));
-        assert_eq!(stats.candidate_pair_type.as_deref(), Some("host/host"));
-    }
-
-    #[test]
-    fn connection_state_enums_normalize_strings() {
-        assert_eq!(
-            ConnectionState::from_wire("connected"),
-            ConnectionState::Connected
-        );
-        assert_eq!(
-            ConnectionState::from_wire("failed"),
-            ConnectionState::Failed
-        );
-        assert_eq!(ConnectionState::from_wire("unknown"), ConnectionState::New);
-
-        assert_eq!(
-            IceConnectionState::from_wire("completed"),
-            IceConnectionState::Completed
-        );
-        assert_eq!(
-            IceConnectionState::from_wire("checking"),
-            IceConnectionState::Checking
-        );
-        assert_eq!(
-            IceConnectionState::from_wire("disconnected"),
-            IceConnectionState::Disconnected
-        );
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn js_call_controller_audio_mixer_glare_and_rollback_harness() {
-        use std::io::Write;
-        use std::process::{Command, Stdio};
-
-        const SRC: &str = include_str!("bridge.rs");
-        const START_MARKER: &str = concat!("#[wasm_bindgen(", "inline_js = r#\"\n");
-        const END_MARKER: &str = concat!("\n\"#", ")]");
-
-        let start = SRC
-            .find(START_MARKER)
-            .expect("bridge.rs must contain inline_js start marker")
-            + START_MARKER.len();
-        let rest = &SRC[start..];
-        let end = rest
-            .find(END_MARKER)
-            .expect("bridge.rs must contain inline_js end marker");
-        let inline_js = &rest[..end];
-
-        let harness = r#"
-import assert from 'node:assert/strict';
-
-function deferred() {
-  let resolve;
-  let reject;
-  const promise = new Promise((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}
-
-async function flushMicrotasks(rounds = 8) {
-  for (let i = 0; i < rounds; i += 1) {
-    await Promise.resolve();
-  }
-}
-
-class FakeTrack {
-  constructor(kind, id, deviceId = null) {
-    this.kind = kind;
-    this.id = id;
-    this.label = id;
-    this.enabled = true;
-    this.readyState = 'live';
-    this._deviceId = deviceId;
-    this.onended = null;
-    this.onmute = null;
-    this.onunmute = null;
-  }
-  getSettings() {
-    return this._deviceId ? { deviceId: this._deviceId } : {};
-  }
-  stop() {
-    this.readyState = 'ended';
-  }
-  fireEnded() {
-    this.readyState = 'ended';
-    if (typeof this.onended === 'function') {
-      this.onended();
-    }
-  }
-}
-
-class FakeMediaStream {
-  constructor(tracks = []) {
-    this._tracks = [...tracks];
-  }
-  getTracks() {
-    return [...this._tracks];
-  }
-  getAudioTracks() {
-    return this._tracks.filter((t) => t.kind === 'audio');
-  }
-  getVideoTracks() {
-    return this._tracks.filter((t) => t.kind === 'video');
-  }
-  getTrackById(id) {
-    return this._tracks.find((t) => t.id === id) || null;
-  }
-  addTrack(track) {
-    if (!this._tracks.includes(track)) {
-      this._tracks.push(track);
-    }
-  }
-  removeTrack(track) {
-    this._tracks = this._tracks.filter((t) => t !== track);
-  }
-}
-
-let mixedCounter = 0;
-class FakeAudioContext {
-  constructor() {
-    this.state = 'running';
-    this.sampleRate = 48000;
-    this.currentTime = 0;
-    this.destination = {};
-  }
-  resume() {
-    this.state = 'running';
-    return Promise.resolve();
-  }
-  createBuffer() {
-    return {};
-  }
-  createBufferSource() {
-    return { buffer: null, connect() {}, start() {} };
-  }
-  createAnalyser() {
-    return {
-      fftSize: 256,
-      getFloatTimeDomainData() {},
-    };
-  }
-  createMediaStreamSource(stream) {
-    return {
-      stream,
-      track: stream.getAudioTracks()[0] || null,
-      disconnected: false,
-      connect() {},
-      disconnect() {
-        this.disconnected = true;
-      },
-    };
-  }
-  createGain() {
-    return {
-      gain: { value: 1 },
-      disconnected: false,
-      connect() {},
-      disconnect() {
-        this.disconnected = true;
-      },
-    };
-  }
-  createMediaStreamDestination() {
-    mixedCounter += 1;
-    const mixedTrack = new FakeTrack('audio', `mixed-${mixedCounter}`);
-    return {
-      stream: new FakeMediaStream([mixedTrack]),
-    };
-  }
-}
-
-class FakeWorker {
-  constructor() {
-    this.onmessage = null;
-    this.onerror = null;
-    this.onmessageerror = null;
-  }
-  postMessage(msg) {
-    if (msg && msg.requestId !== undefined) {
-      queueMicrotask(() => {
-        this.onmessage?.({ data: { type: 'ok', requestId: msg.requestId } });
-      });
-    }
-  }
-  terminate() {}
-}
-
-class FakeRTCRtpScriptTransform {
-  constructor(worker, options) {
-    this.worker = worker;
-    this.options = options;
-  }
-}
-
-class FakeSender {
-  constructor(track, kind, pc) {
-    this.track = track || null;
-    this._kind = kind || track?.kind || 'audio';
-    this.transform = null;
-    this._pc = pc;
-  }
-  async replaceTrack(nextTrack) {
-    if (this._pc._replaceTrackHook) {
-      await this._pc._replaceTrackHook(this, nextTrack);
-    }
-    this.track = nextTrack;
-  }
-  getParameters() {
-    return { codecs: [] };
-  }
-}
-
-class FakeReceiver {
-  constructor(kind) {
-    this.track = new FakeTrack(kind, `remote-${kind}`);
-    this.transform = null;
-  }
-  getParameters() {
-    return { codecs: [] };
-  }
-}
-
-class FakeTransceiver {
-  constructor(kind, sender, direction = 'sendrecv', createdByAddTrack = false) {
-    this.mid = null;
-    this.direction = direction;
-    this.currentDirection = null;
-    this.stopped = false;
-    this.sender = sender;
-    this.receiver = new FakeReceiver(kind);
-    this._kind = kind;
-    this._createdByAddTrack = createdByAddTrack;
-  }
-  stop() {
-    this.stopped = true;
-  }
-}
-
-class FakeRTCPeerConnection {
-  constructor() {
-    this.signalingState = 'stable';
-    this.iceConnectionState = 'connected';
-    this.connectionState = 'connected';
-    this.localDescription = null;
-    this.remoteDescription = null;
-    this._transceivers = [];
-    this._nextMid = 0;
-    this._replaceTrackHook = null;
-    this._createOfferHook = null;
-    this._rejectIce = false;
-    this._setRemoteCalls = 0;
-    this._rollbackCalls = 0;
-    this._pendingLocalMids = new Set();
-  }
-  getTransceivers() {
-    return this._transceivers;
-  }
-  addTrack(track) {
-    const sender = new FakeSender(track, track.kind, this);
-    const t = new FakeTransceiver(track.kind, sender, 'sendrecv', true);
-    this._transceivers.push(t);
-    return sender;
-  }
-  addTransceiver(trackOrKind, init = {}) {
-    const isTrack = typeof trackOrKind !== 'string';
-    const kind = isTrack ? trackOrKind.kind : trackOrKind;
-    const track = isTrack ? trackOrKind : null;
-    const sender = new FakeSender(track, kind, this);
-    const t = new FakeTransceiver(kind, sender, init.direction || 'sendrecv', false);
-    this._transceivers.push(t);
-    return t;
-  }
-  removeTrack(sender) {
-    sender.track = null;
-  }
-  createDataChannel(label) {
-    return { label, readyState: 'open', send() {}, close() {} };
-  }
-  _buildSdp() {
-    const lines = ['v=0'];
-    for (const t of this._transceivers) {
-      if (t.stopped) continue;
-      if (t.mid === null) {
-        t.mid = String(this._nextMid++);
-        this._pendingLocalMids.add(t.mid);
-      }
-      lines.push(`m=${t._kind} 9 UDP/TLS/RTP/SAVPF 96`);
-      lines.push(`a=mid:${t.mid}`);
-    }
-    return lines.join('\r\n') + '\r\n';
-  }
-  _parseMids(sdp) {
-    const sections = [];
-    let cur = null;
-    for (const raw of sdp.split(/\r?\n/)) {
-      if (raw.startsWith('m=')) {
-        cur = { kind: raw.slice(2).split(' ')[0], mid: null };
-        sections.push(cur);
-      } else if (cur && raw.startsWith('a=mid:')) {
-        cur.mid = raw.slice(6).trim();
-      }
-    }
-    return sections;
-  }
-  async createOffer() {
-    if (this._createOfferHook) {
-      await this._createOfferHook();
-    }
-    return { type: 'offer', sdp: this._buildSdp() };
-  }
-  async createAnswer() {
-    return { type: 'answer', sdp: this._buildSdp() };
-  }
-  async setLocalDescription(desc) {
-    if (desc.type === 'rollback') {
-      this._rollbackCalls += 1;
-      for (const t of this._transceivers) {
-        if (this._pendingLocalMids.has(t.mid)) {
-          t.mid = null;
-          t.currentDirection = null;
-        }
-      }
-      this._pendingLocalMids.clear();
-      this.localDescription = null;
-      this.signalingState = 'stable';
-      return;
-    }
-    this.localDescription = desc;
-    if (desc.type === 'offer') {
-      this.signalingState = 'have-local-offer';
-    } else if (desc.type === 'answer') {
-      this._pendingLocalMids.clear();
-      for (const t of this._transceivers) {
-        if (!t.stopped && t.mid !== null) {
-          t.currentDirection = t.direction;
-        }
-      }
-      this.signalingState = 'stable';
-    }
-  }
-  async setRemoteDescription(desc) {
-    this._setRemoteCalls += 1;
-    this.remoteDescription = desc;
-    const sections = this._parseMids(desc.sdp || '');
-    for (const sec of sections) {
-      const existing = this._transceivers.find((t) => !t.stopped && t.mid === sec.mid);
-      if (!existing) {
-        // JSEP 5.10: only transceivers created by `addTrack` are reusable for incoming m-lines;
-        // `addTransceiver` transceivers remain unassociated (`mid === null`) after rollback.
-        const unassoc = this._transceivers.find(
-          (t) => !t.stopped && t.mid === null && t._kind === sec.kind && t._createdByAddTrack,
-        );
-        if (unassoc) {
-          unassoc.mid = sec.mid;
-        } else {
-          const sender = new FakeSender(null, sec.kind, this);
-          const t = new FakeTransceiver(sec.kind, sender, 'recvonly');
-          t.mid = sec.mid;
-          this._transceivers.push(t);
-        }
-      }
-    }
-    if (desc.type === 'offer') {
-      this.signalingState = 'have-remote-offer';
-    } else if (desc.type === 'answer') {
-      this._pendingLocalMids.clear();
-      for (const t of this._transceivers) {
-        if (!t.stopped && t.mid !== null) {
-          t.currentDirection = t.direction;
-        }
-      }
-      this.signalingState = 'stable';
-    }
-  }
-  async addIceCandidate(init) {
-    if (this._rejectIce && init !== null) {
-      throw new Error('OperationError: candidate for ignored offer');
-    }
-  }
-  close() {
-    this.signalingState = 'closed';
-  }
-}
-
-// Install browser globals for JsCallController.
-FakeSender.prototype.transform = null;
-FakeReceiver.prototype.transform = null;
-globalThis.MediaStream = FakeMediaStream;
-globalThis.AudioContext = FakeAudioContext;
-globalThis.Worker = FakeWorker;
-globalThis.RTCPeerConnection = FakeRTCPeerConnection;
-globalThis.RTCRtpSender = FakeSender;
-globalThis.RTCRtpReceiver = FakeReceiver;
-globalThis.RTCRtpScriptTransform = FakeRTCRtpScriptTransform;
-if (!globalThis.crypto || !globalThis.crypto.subtle) {
-  Object.defineProperty(globalThis, 'crypto', {
-    configurable: true,
-    value: { subtle: {} },
-  });
-}
-
-let nextUserMedia = null;
-let nextDisplayMedia = null;
-Object.defineProperty(globalThis, 'navigator', {
-  configurable: true,
-  value: {
-    mediaDevices: {
-      getUserMedia: async () => {
-        if (!nextUserMedia) throw new Error('unexpected getUserMedia');
-        return await nextUserMedia();
-      },
-      getDisplayMedia: async () => {
-        if (!nextDisplayMedia) throw new Error('unexpected getDisplayMedia');
-        return await nextDisplayMedia();
-      },
-      enumerateDevices: async () => [],
-    },
-  },
-});
-
-async function makeController() {
-  const ctrl = new JsCallController('/worker.js', '[]', false, {});
-  const mic1 = new FakeTrack('audio', 'mic-1', 'dev-mic-1');
-  nextUserMedia = async () => new FakeMediaStream([mic1]);
-  await ctrl.startLocalMedia(true, false, 'dev-mic-1', null, null);
-  return { ctrl, mic1 };
-}
-
-// ---------------------------------------------------------------------------
-// Test 1 (#1 / H1 / Opus L1): Mute pressed while switchAudioDevice awaits replaceTrack
-// ---------------------------------------------------------------------------
-{
-  const { ctrl, mic1 } = await makeController();
-  const mic2 = new FakeTrack('audio', 'mic-2', 'dev-mic-2');
-  nextUserMedia = async () => new FakeMediaStream([mic2]);
-
-  const gate = deferred();
-  ctrl.pc._replaceTrackHook = async (sender, track) => {
-    if (track === mic2) {
-      await gate.promise;
-    }
-  };
-
-  const switchPromise = ctrl.switchAudioDevice('dev-mic-2');
-  await flushMicrotasks();
-  // User presses Mute while `replaceTrack(mic2)` is still pending!
-  ctrl.setAudioMuted(true);
-  assert.equal(mic2.enabled, false, 'pending raw replacement mic must mute immediately');
-
-  gate.resolve();
-  await switchPromise;
-
-  assert.equal(ctrl.audioMuted, true);
-  assert.equal(ctrl.localAudioTrack, mic2);
-  assert.equal(ctrl.audioSender.track, mic2);
-  assert.equal(mic2.enabled, false, 'committed mic must stay disabled when muted mid-switch');
-  assert.equal(mic1.readyState, 'ended', 'old mic stopped after commit');
-  ctrl.dispose();
-}
-
-// ---------------------------------------------------------------------------
-// Test 1b (#1 / H1 mixed path): Mute pressed while mixed switchAudioDevice awaits replaceTrack
-// ---------------------------------------------------------------------------
-{
-  const { ctrl, mic1 } = await makeController();
-  const scrVid = new FakeTrack('video', 'scr-vid-h1m');
-  const scrAud = new FakeTrack('audio', 'scr-aud-h1m');
-  nextDisplayMedia = async () => new FakeMediaStream([scrVid, scrAud]);
-  const startRes = await ctrl.startScreenShare();
-  assert.equal(startRes.hasAudio, true);
-  assert.equal(ctrl.screenAudioMixer.micGain.gain.value, 1);
-
-  const mic2 = new FakeTrack('audio', 'mic-2-h1m', 'dev-mic-2');
-  nextUserMedia = async () => new FakeMediaStream([mic2]);
-  const mixGate = deferred();
-  ctrl.pc._replaceTrackHook = async (sender, track) => {
-    if (sender === ctrl.audioSender && track && track.id.startsWith('mixed-')) {
-      await mixGate.promise;
-    }
-  };
-
-  const switchPromise = ctrl.switchAudioDevice('dev-mic-2');
-  await flushMicrotasks();
-  assert.ok(ctrl.pendingAudioMixer, 'pendingAudioMixer tracked during mixed replaceTrack');
-  ctrl.setAudioMuted(true);
-  assert.equal(
-    ctrl.pendingAudioMixer.micGain.gain.value,
-    0,
-    'pending mixed replacement micGain must mute immediately before replaceTrack resolves',
-  );
-
-  mixGate.resolve();
-  await switchPromise;
-  assert.equal(ctrl.audioMuted, true);
-  assert.equal(ctrl.localAudioTrack, mic2);
-  assert.equal(ctrl.screenAudioMixer.micGain.gain.value, 0, 'committed mixer micGain stays 0');
-  assert.equal(mic2.enabled, true, 'mixed mic stays enabled behind zeroed micGain');
-  assert.equal(mic1.readyState, 'ended');
-  ctrl.dispose();
-}
-
-// ---------------------------------------------------------------------------
-// Test 2 (#1 / H2): Muted user starting screen share with audio never enables raw mic early
-// ---------------------------------------------------------------------------
-{
-  const { ctrl, mic1 } = await makeController();
-  ctrl.setAudioMuted(true);
-  assert.equal(mic1.enabled, false);
-  assert.equal(ctrl.audioSender.track, mic1);
-
-  const scrVid = new FakeTrack('video', 'scr-vid-1');
-  const scrAud = new FakeTrack('audio', 'scr-aud-1');
-  nextDisplayMedia = async () => new FakeMediaStream([scrVid, scrAud]);
-
-  const mixGate = deferred();
-  let observedMicEnabledBeforeMixCommit = null;
-  let observedMicGainBeforeMixCommit = null;
-  ctrl.pc._replaceTrackHook = async (sender, track) => {
-    if (sender === ctrl.audioSender && track && track.id.startsWith('mixed-')) {
-      observedMicEnabledBeforeMixCommit = mic1.enabled;
-      observedMicGainBeforeMixCommit = ctrl.pendingAudioMixer?.micGain?.gain?.value;
-      await mixGate.promise;
-    }
-  };
-
-  const sharePromise = ctrl.startScreenShare();
-  await flushMicrotasks();
-  assert.equal(
-    observedMicEnabledBeforeMixCommit,
-    false,
-    'raw mic MUST remain disabled while replaceTrack(mixedTrack) is in flight',
-  );
-  assert.equal(observedMicGainBeforeMixCommit, 0, 'micGain must initialize to 0 while muted');
-  assert.equal(mic1.enabled, false, 'raw mic still disabled while awaiting replaceTrack');
-
-  mixGate.resolve();
-  const res = await sharePromise;
-  assert.equal(res.hasAudio, true);
-  assert.equal(ctrl.audioSender.track, ctrl.screenAudioMixer.mixedTrack);
-  assert.equal(ctrl.screenAudioMixer.micGain.gain.value, 0, 'micGain stays 0 after commit');
-  assert.equal(mic1.enabled, true, 'mic enabled only after mixedTrack is active on audioSender');
-  ctrl.dispose();
-}
-
-// ---------------------------------------------------------------------------
-// Test 3 (#1 / H3): stopScreenShare / track.onended during mixer setup restores raw mic & mute
-// ---------------------------------------------------------------------------
-{
-  const { ctrl, mic1 } = await makeController();
-  const scrVid = new FakeTrack('video', 'scr-vid-h3');
-  const scrAud = new FakeTrack('audio', 'scr-aud-h3');
-  nextDisplayMedia = async () => new FakeMediaStream([scrVid, scrAud]);
-
-  const mixGate = deferred();
-  let obsoleteMixedTrack = null;
-  ctrl.pc._replaceTrackHook = async (sender, track) => {
-    if (sender === ctrl.audioSender && track && track.id.startsWith('mixed-')) {
-      obsoleteMixedTrack = track;
-      await mixGate.promise;
-    }
-  };
-
-  const sharePromise = ctrl.startScreenShare();
-  await flushMicrotasks();
-
-  // Browser fires `track.onended` while `_setupScreenAudioMixer` is awaiting `replaceTrack`!
-  scrVid.fireEnded();
-  await flushMicrotasks();
-
-  mixGate.resolve();
-  await assert.rejects(sharePromise, /superseded/);
-  // Wait for queued teardown inside `audioOpQueue` to settle completely.
-  await ctrl.audioOpQueue;
-
-  assert.equal(ctrl.screenTrack, null);
-  assert.equal(ctrl.screenAudioTrack, null);
-  assert.equal(ctrl.screenAudioMixer, null);
-  assert.equal(scrAud.readyState, 'ended', 'obsolete display audio track must be stopped');
-  assert.equal(obsoleteMixedTrack.readyState, 'ended', 'obsolete mixed track must be stopped');
-  assert.equal(ctrl.audioSender.track, mic1, 'raw mic must be restored onto audioSender');
-
-  ctrl.setAudioMuted(true);
-  assert.equal(mic1.enabled, false, 'subsequent mute must disable restored raw mic');
-  ctrl.dispose();
-}
-
-// ---------------------------------------------------------------------------
-// Test 4 (#1 / Gemini H1): Overlapping startScreenShare & switchAudioDevice (both orders)
-// ---------------------------------------------------------------------------
-{
-  // Order A: startScreenShare mixer replaceTrack pending while switchAudioDevice runs
-  const { ctrl, mic1 } = await makeController();
-  const scrVid = new FakeTrack('video', 'scr-vid-oa');
-  const scrAud = new FakeTrack('audio', 'scr-aud-oa');
-  nextDisplayMedia = async () => new FakeMediaStream([scrVid, scrAud]);
-
-  const firstMixGate = deferred();
-  let firstMixedTrack = null;
-  ctrl.pc._replaceTrackHook = async (sender, track) => {
-    if (sender === ctrl.audioSender && track && track.id.startsWith('mixed-') && !firstMixedTrack) {
-      firstMixedTrack = track;
-      await firstMixGate.promise;
-    }
-  };
-
-  const sharePromise = ctrl.startScreenShare();
-  await flushMicrotasks();
-
-  const mic2 = new FakeTrack('audio', 'mic-2-oa', 'dev-mic-2');
-  nextUserMedia = async () => new FakeMediaStream([mic2]);
-  const switchPromise = ctrl.switchAudioDevice('dev-mic-2');
-  await flushMicrotasks();
-
-  firstMixGate.resolve();
-  await Promise.all([sharePromise, switchPromise]);
-
-  assert.equal(ctrl.localAudioTrack, mic2);
-  assert.equal(ctrl.screenAudioTrack, scrAud);
-  assert.ok(ctrl.screenAudioMixer, 'mixer must be rebuilt with new mic2 + live scrAud');
-  assert.notEqual(ctrl.screenAudioMixer.mixedTrack, firstMixedTrack);
-  assert.equal(firstMixedTrack.readyState, 'ended', 'first mixer disposed cleanly');
-  assert.equal(ctrl.audioSender.track, ctrl.screenAudioMixer.mixedTrack);
-  assert.equal(ctrl.screenAudioMixer.micSource.track, mic2);
-  assert.equal(mic1.readyState, 'ended');
-
-  // Mute must mute mic2 via the active rebuilt mixer's micGain!
-  ctrl.setAudioMuted(true);
-  assert.equal(ctrl.screenAudioMixer.micGain.gain.value, 0);
-
-  // Order B: stopScreenShare while switchAudioDevice(mic3) is awaiting mixer replaceTrack
-  const mic3 = new FakeTrack('audio', 'mic-3-oa', 'dev-mic-3');
-  nextUserMedia = async () => new FakeMediaStream([mic3]);
-  const switchGate = deferred();
-  ctrl.pc._replaceTrackHook = async (sender, track) => {
-    if (sender === ctrl.audioSender && track && track.id.startsWith('mixed-')) {
-      await switchGate.promise;
-    }
-  };
-  const switch3Promise = ctrl.switchAudioDevice('dev-mic-3');
-  await flushMicrotasks();
-  const stopPromise = ctrl.stopScreenShare();
-  await flushMicrotasks();
-
-  switchGate.resolve();
-  await Promise.all([switch3Promise, stopPromise]);
-
-  assert.equal(ctrl.localAudioTrack, mic3);
-  assert.equal(mic2.readyState, 'ended');
-  assert.equal(mic3.readyState, 'live');
-  assert.equal(ctrl.screenAudioMixer, null);
-  assert.equal(ctrl.audioSender.track, mic3, 'teardown must restore NEW mic3, never stopped mic2');
-  assert.equal(mic3.enabled, false, 'mute state preserved on restored raw mic3');
-  ctrl.dispose();
-}
-
-// ---------------------------------------------------------------------------
-// Test 4c (#1 / Gemini H1 reverse order): switchAudioDevice replaceTrack pending while
-// startScreenShare queues _setupScreenAudioMixer behind it
-// ---------------------------------------------------------------------------
-{
-  const { ctrl, mic1 } = await makeController();
-  const mic2 = new FakeTrack('audio', 'mic-2-rev', 'dev-mic-2');
-  nextUserMedia = async () => new FakeMediaStream([mic2]);
-
-  const switchGate = deferred();
-  ctrl.pc._replaceTrackHook = async (sender, track) => {
-    if (sender === ctrl.audioSender && track === mic2) {
-      await switchGate.promise;
-    }
-  };
-  const switchPromise = ctrl.switchAudioDevice('dev-mic-2');
-  await flushMicrotasks();
-
-  const scrVid = new FakeTrack('video', 'scr-vid-rev');
-  const scrAud = new FakeTrack('audio', 'scr-aud-rev');
-  nextDisplayMedia = async () => new FakeMediaStream([scrVid, scrAud]);
-  const sharePromise = ctrl.startScreenShare();
-  await flushMicrotasks();
-
-  switchGate.resolve();
-  await Promise.all([switchPromise, sharePromise]);
-
-  assert.equal(ctrl.localAudioTrack, mic2);
-  assert.equal(mic1.readyState, 'ended');
-  assert.equal(mic2.readyState, 'live');
-  assert.equal(ctrl.screenAudioMixer.micSource.track, mic2, 'mixer must feed live mic2, never stopped mic1');
-  assert.equal(ctrl.audioSender.track, ctrl.screenAudioMixer.mixedTrack);
-  ctrl.dispose();
-}
-
-// ---------------------------------------------------------------------------
-// Test 5 (#2 / H5): Impolite peer ignores colliding offer (both have-local-offer & makingOffer),
-// polite peer rolls back, cleans orphans, and recovers simultaneous dual screen share
-// ---------------------------------------------------------------------------
-{
-  const { ctrl: impolite } = await makeController();
-  const { ctrl: polite } = await makeController();
-
-  // Initial audio-only negotiation to reach `stable`.
-  const initOffer = await impolite.createOffer(false, true);
-  const initAnswer = await polite.handleOfferAndCreateAnswer(initOffer, true);
-  await impolite.handleAnswer(initAnswer);
-  assert.equal(impolite.pc.signalingState, 'stable');
-  assert.equal(polite.pc.signalingState, 'stable');
-
-  // Verify `makingOffer === true` collision check on impolite peer:
-  const offerGate = deferred();
-  impolite.pc._createOfferHook = () => offerGate.promise;
-  const sVidImp = new FakeTrack('video', 'imp-scr');
-  nextDisplayMedia = async () => new FakeMediaStream([sVidImp]);
-  await impolite.startScreenShare();
-  const impOfferPromise = impolite.createOffer(false, false);
-  await flushMicrotasks();
-  assert.equal(impolite.makingOffer, true);
-
-  const sVidPol = new FakeTrack('video', 'pol-scr');
-  nextDisplayMedia = async () => new FakeMediaStream([sVidPol]);
-  await polite.startScreenShare();
-  const polOffer = await polite.createOffer(false, false);
-  assert.equal(polite.pc.signalingState, 'have-local-offer');
-
-  // Colliding offer arriving while impolite peer has `makingOffer === true` is ignored!
-  const remoteCallsBefore = impolite.pc._setRemoteCalls;
-  const ignoredWhileMaking = await impolite.handleOfferAndCreateAnswer(polOffer, false);
-  assert.equal(ignoredWhileMaking, '', 'impolite peer must return empty sentinel during makingOffer');
-  assert.equal(impolite.ignoreOffer, true);
-  assert.equal(impolite.pc._setRemoteCalls, remoteCallsBefore);
-
-  offerGate.resolve();
-  impolite.pc._createOfferHook = null;
-  const impOffer = await impOfferPromise;
-  assert.equal(impolite.makingOffer, false);
-  assert.equal(impolite.pc.signalingState, 'have-local-offer');
-
-  // Colliding offer arriving while impolite peer is in `have-local-offer` is ALSO ignored!
-  const ignoredInHaveLocalOffer = await impolite.handleOfferAndCreateAnswer(polOffer, false);
-  assert.equal(ignoredInHaveLocalOffer, '', 'impolite peer must ignore offer in have-local-offer');
-  assert.equal(impolite.pc.signalingState, 'have-local-offer');
-  assert.equal(impolite.pc._setRemoteCalls, remoteCallsBefore);
-
-  // Candidates for the ignored offer must suppress addIceCandidate errors per Perfect Negotiation.
-  impolite.pc._rejectIce = true;
-  await impolite.addIceCandidate('candidate:stale', '0', 0);
-  impolite.pc._rejectIce = false;
-
-  // Polite peer receives impolite's offer in `have-local-offer`: rolls back, accepts, answers!
-  const polAnswer = await polite.handleOfferAndCreateAnswer(impOffer, true);
-  assert.ok(polAnswer.length > 0, 'polite peer must answer after rollback');
-  assert.equal(polite.pc._rollbackCalls, 1);
-  assert.equal(polite.pc.signalingState, 'stable');
-
-  // Impolite peer applies polite's answer -> resets `ignoreOffer` and reaches `stable`!
-  await impolite.handleAnswer(polAnswer);
-  assert.equal(impolite.ignoreOffer, false);
-  assert.equal(impolite.pc.signalingState, 'stable');
-
-  // Polite peer recovers its rolled-back screen share and renegotiates cleanly!
-  const needsFollowup = await polite.recoverRolledBackVideo();
-  assert.equal(needsFollowup, true, 'polite peer must detect rolled-back screen track');
-  const polOffer2 = await polite.createOffer(false, false);
-  const impAnswer2 = await impolite.handleOfferAndCreateAnswer(polOffer2, false);
-  assert.ok(impAnswer2.length > 0, 'impolite peer accepts follow-up offer once stable');
-  await polite.handleAnswer(impAnswer2);
-  assert.equal(impolite.pc.signalingState, 'stable');
-  assert.equal(polite.pc.signalingState, 'stable');
-  assert.equal(impolite.screenSender.track, sVidImp);
-  assert.equal(polite.screenSender.track, sVidPol);
-
-  impolite.dispose();
-  polite.dispose();
-}
-
-// ---------------------------------------------------------------------------
-// Test 6 (#5 / M4): rollbackLocalOffer returns have-local-offer -> stable & cleans orphans
-// ---------------------------------------------------------------------------
-{
-  const { ctrl } = await makeController();
-  const sVid = new FakeTrack('video', 'scr-rollback');
-  nextDisplayMedia = async () => new FakeMediaStream([sVid]);
-  await ctrl.startScreenShare();
-
-  await ctrl.createOffer(false, false);
-  assert.equal(ctrl.pc.signalingState, 'have-local-offer');
-
-  await ctrl.rollbackLocalOffer();
-  assert.equal(ctrl.pc.signalingState, 'stable', 'rollbackLocalOffer must restore stable state');
-  assert.equal(ctrl.ignoreOffer, false);
-  const liveOrphans = ctrl.pc
-    .getTransceivers()
-    .filter((t) => t._kind === 'video' && !t.stopped && (t.mid === null || t.mid === undefined));
-  assert.equal(liveOrphans.length, 0, 'unassociated video transceivers must be cleaned up');
-
-  // Subsequent createOffer succeeds cleanly now that signalingState is stable again.
-  const nextSdp = await ctrl.createOffer(false, false);
-  assert.ok(nextSdp.length > 0);
-  ctrl.dispose();
-}
-
-console.log('ALL_BRIDGE_JS_TESTS_PASSED');
-"#;
-
-        let mut child = Command::new("node")
-            .args(["--input-type=module", "-"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("node must be available to run bridge.rs JS harness tests");
-        {
-            let stdin = child.stdin.as_mut().expect("child stdin");
-            stdin
-                .write_all(inline_js.as_bytes())
-                .expect("write inline_js to node");
-            stdin.write_all(b"\n").expect("write newline to node");
-            stdin
-                .write_all(harness.as_bytes())
-                .expect("write harness to node");
-        }
-        let output = child.wait_with_output().expect("wait for node harness");
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            output.status.success() && stdout.contains("ALL_BRIDGE_JS_TESTS_PASSED"),
-            "bridge.rs Node.js harness failed (status {:?})\nstdout:\n{}\nstderr:\n{}",
-            output.status,
-            stdout,
-            stderr
-        );
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn js_call_controller_mediasession_and_pip_cross_platform_harness() {
-        use std::io::Write;
-        use std::process::{Command, Stdio};
-
-        const SRC: &str = include_str!("bridge.rs");
-        const START_MARKER: &str = concat!("#[wasm_bindgen(", "inline_js = r#\"\n");
-        const END_MARKER: &str = concat!("\n\"#", ")]");
-
-        let start = SRC
-            .find(START_MARKER)
-            .expect("bridge.rs must contain inline_js start marker")
-            + START_MARKER.len();
-        let rest = &SRC[start..];
-        let end = rest
-            .find(END_MARKER)
-            .expect("bridge.rs must contain inline_js end marker");
-        let inline_js = &rest[..end];
-
-        let harness = r#"
-import assert from 'node:assert/strict';
-
-async function flushMicrotasks(rounds = 8) {
-  for (let i = 0; i < rounds; i += 1) {
-    await Promise.resolve();
-  }
-}
-
-class FakeTrack {
-  constructor(kind, id) {
-    this.kind = kind;
-    this.id = id;
-    this.label = id;
-    this.enabled = true;
-    this.readyState = 'live';
-    this.onended = null;
-    this.onmute = null;
-    this.onunmute = null;
-  }
-  getSettings() {
-    return { deviceId: `dev-${this.id}` };
-  }
-  stop() {
-    this.readyState = 'ended';
-  }
-}
-
-class FakeMediaStream {
-  constructor(tracks = []) {
-    this._tracks = [...tracks];
-  }
-  getTracks() {
-    return [...this._tracks];
-  }
-  getAudioTracks() {
-    return this._tracks.filter((t) => t.kind === 'audio');
-  }
-  getVideoTracks() {
-    return this._tracks.filter((t) => t.kind === 'video');
-  }
-  getTrackById(id) {
-    return this._tracks.find((t) => t.id === id) || null;
-  }
-  addTrack(track) {
-    if (!this._tracks.includes(track)) {
-      this._tracks.push(track);
-    }
-  }
-  removeTrack(track) {
-    this._tracks = this._tracks.filter((t) => t !== track);
-  }
-}
-
-class FakeAudioContext {
-  constructor() {
-    this.state = 'running';
-    this.sampleRate = 48000;
-    this.currentTime = 0;
-    this.destination = {};
-  }
-  resume() {
-    return Promise.resolve();
-  }
-  createBuffer() {
-    return {};
-  }
-  createBufferSource() {
-    return { buffer: null, connect() {}, start() {} };
-  }
-  createAnalyser() {
-    return { fftSize: 256, getFloatTimeDomainData() {} };
-  }
-  createMediaStreamSource() {
-    return { connect() {}, disconnect() {} };
-  }
-}
-
-class FakeWorker {
-  constructor() {
-    this.onmessage = null;
-    this.onerror = null;
-    this.onmessageerror = null;
-  }
-  postMessage() {}
-  terminate() {}
-}
-
-class FakeRTCRtpScriptTransform {
-  constructor(worker, options) {
-    this.worker = worker;
-    this.options = options;
-  }
-}
-
-class FakeSender {
-  constructor(track, kind) {
-    this.track = track || null;
-    this._kind = kind || track?.kind || 'audio';
-    this.transform = null;
-  }
-  async replaceTrack(next) {
-    this.track = next;
-  }
-  getParameters() {
-    return { codecs: [] };
-  }
-}
-
-class FakeReceiver {
-  constructor(kind) {
-    this.track = new FakeTrack(kind, `remote-${kind}`);
-    this.transform = null;
-  }
-  getParameters() {
-    return { codecs: [] };
-  }
-}
-
-class FakeTransceiver {
-  constructor(kind, sender, direction = 'sendrecv') {
-    this.mid = null;
-    this.direction = direction;
-    this.currentDirection = direction;
-    this.stopped = false;
-    this.sender = sender;
-    this.receiver = new FakeReceiver(kind);
-    this._kind = kind;
-  }
-  stop() {
-    this.stopped = true;
-  }
-}
-
-class FakeRTCPeerConnection {
-  constructor() {
-    this.signalingState = 'stable';
-    this.iceConnectionState = 'connected';
-    this.connectionState = 'connected';
-    this.localDescription = null;
-    this.remoteDescription = null;
-    this._transceivers = [];
-  }
-  getTransceivers() {
-    return this._transceivers;
-  }
-  addTrack(track) {
-    const sender = new FakeSender(track, track.kind);
-    this._transceivers.push(new FakeTransceiver(track.kind, sender, 'sendrecv'));
-    return sender;
-  }
-  addTransceiver(trackOrKind, init = {}) {
-    const isTrack = typeof trackOrKind !== 'string';
-    const kind = isTrack ? trackOrKind.kind : trackOrKind;
-    const track = isTrack ? trackOrKind : null;
-    const sender = new FakeSender(track, kind);
-    const t = new FakeTransceiver(kind, sender, init.direction || 'sendrecv');
-    this._transceivers.push(t);
-    return t;
-  }
-  removeTrack(sender) {
-    sender.track = null;
-  }
-  close() {
-    this.signalingState = 'closed';
-  }
-}
-
-FakeSender.prototype.transform = null;
-FakeReceiver.prototype.transform = null;
-globalThis.MediaStream = FakeMediaStream;
-globalThis.AudioContext = FakeAudioContext;
-globalThis.Worker = FakeWorker;
-globalThis.RTCPeerConnection = FakeRTCPeerConnection;
-globalThis.RTCRtpSender = FakeSender;
-globalThis.RTCRtpReceiver = FakeReceiver;
-globalThis.RTCRtpScriptTransform = FakeRTCRtpScriptTransform;
-if (!globalThis.crypto || !globalThis.crypto.subtle) {
-  Object.defineProperty(globalThis, 'crypto', {
-    configurable: true,
-    value: { subtle: {} },
-  });
-}
-
-class FakeEventTarget {
-  constructor() {
-    this._listeners = new Map();
-  }
-  addEventListener(type, fn) {
-    if (!this._listeners.has(type)) {
-      this._listeners.set(type, new Set());
-    }
-    this._listeners.get(type).add(fn);
-  }
-  removeEventListener(type, fn) {
-    this._listeners.get(type)?.delete(fn);
-  }
-  dispatch(type) {
-    const set = this._listeners.get(type);
-    if (!set) return;
-    for (const fn of [...set]) {
-      fn({ type, target: this });
-    }
-  }
-  listenerCount(type) {
-    return this._listeners.get(type)?.size || 0;
-  }
-}
-
-class FakeVideoElement extends FakeEventTarget {
-  constructor(id, opts = {}) {
-    super();
-    this.id = id;
-    this.hidden = Boolean(opts.hidden);
-    this.isConnected = opts.isConnected ?? true;
-    this.disablePictureInPicture = Boolean(opts.disablePictureInPicture);
-    this.srcObject = opts.srcObject || null;
-    this.readyState = opts.readyState ?? 2;
-    this.videoWidth = opts.videoWidth ?? 640;
-    this.playsInline = false;
-    this.muted = true;
-    this.paused = false;
-    this._playCalls = 0;
-    this._parentHidden = Boolean(opts.parentHidden);
-    this._requestPipError = null;
-    this._requestPipGate = null;
-    this._requestPipCalls = 0;
-    this.webkitPresentationMode = 'inline';
-    this._webkitModeCalls = [];
-    this._webkitSupported = opts.webkitSupported ?? false;
-    this._webkitSilentRefuse = Boolean(opts.webkitSilentRefuse);
-    if (opts.hasStandardPip) {
-      this.requestPictureInPicture = async () => {
-        this._requestPipCalls += 1;
-        if (this._requestPipGate) {
-          const gate = this._requestPipGate;
-          this._requestPipGate = null;
-          await gate;
-        }
-        if (this._requestPipError) {
-          throw this._requestPipError;
-        }
-        globalThis.document.pictureInPictureElement = this;
-        this.dispatch('enterpictureinpicture');
-        return { width: 320, height: 180 };
-      };
-    }
-    if (opts.hasWebkitPip) {
-      this.webkitSupportsPresentationMode = (mode) =>
-        mode === 'picture-in-picture' ? Boolean(this._webkitSupported) : true;
-      this.webkitSetPresentationMode = (mode) => {
-        this._webkitModeCalls.push(mode);
-        if (this._webkitSilentRefuse && mode === 'picture-in-picture') {
-          return;
-        }
-        this.webkitPresentationMode = mode;
-        this.dispatch('webkitpresentationmodechanged');
-      };
-    }
-  }
-  closest(selector) {
-    if (selector === '[hidden]' && (this.hidden || this._parentHidden)) {
-      return this;
-    }
-    return null;
-  }
-  play() {
-    this._playCalls += 1;
-    this.paused = false;
-    return Promise.resolve();
-  }
-}
-
-class FakeDocument extends FakeEventTarget {
-  constructor(opts = {}) {
-    super();
-    this.pictureInPictureEnabled = Boolean(opts.pictureInPictureEnabled);
-    this.pictureInPictureElement = null;
-    this.visibilityState = 'visible';
-    this._elements = new Map();
-    this._exitPipCalls = 0;
-    this._probeFactory = opts.probeFactory || null;
-    if (opts.hasExitPip !== false) {
-      this.exitPictureInPicture = async () => {
-        this._exitPipCalls += 1;
-        const prev = this.pictureInPictureElement;
-        this.pictureInPictureElement = null;
-        if (prev) {
-          prev.dispatch('leavepictureinpicture');
-        }
-      };
-    }
-  }
-  register(el) {
-    el.isConnected = true;
-    this._elements.set(el.id, el);
-  }
-  unregister(id) {
-    const el = this._elements.get(id);
-    if (el) {
-      el.isConnected = false;
-      this._elements.delete(id);
-    }
-  }
-  getElementById(id) {
-    return this._elements.get(id) || null;
-  }
-  createElement(tag) {
-    if (tag === 'video' && this._probeFactory) {
-      return this._probeFactory();
-    }
-    return new FakeVideoElement('probe');
-  }
-  setVisibility(state) {
-    this.visibilityState = state;
-    this.dispatch('visibilitychange');
-  }
-}
-
-let nextUserMedia = null;
-function installProfile({
-  documentObj,
-  mediaSessionObj,
-  mediaMetadataCtor,
-  htmlVideoProto,
-}) {
-  globalThis.document = documentObj;
-  globalThis.MediaMetadata = mediaMetadataCtor;
-  globalThis.HTMLVideoElement = htmlVideoProto ? { prototype: htmlVideoProto } : undefined;
-  Object.defineProperty(globalThis, 'navigator', {
-    configurable: true,
-    value: {
-      mediaSession: mediaSessionObj,
-      mediaDevices: {
-        getUserMedia: async (constraints) => {
-          if (nextUserMedia) {
-            return await nextUserMedia(constraints);
-          }
-          const tracks = [];
-          if (constraints?.audio) tracks.push(new FakeTrack('audio', 'mic-default'));
-          if (constraints?.video) tracks.push(new FakeTrack('video', 'cam-default'));
-          return new FakeMediaStream(tracks);
-        },
-        enumerateDevices: async () => [],
-      },
-    },
-  });
-}
-
-// ===========================================================================
-// Profile 1: Chrome / Edge Desktop
-// ===========================================================================
-{
-  const handlers = new Map();
-  const micActiveLog = [];
-  const camActiveLog = [];
-  const ms = {
-    metadata: null,
-    playbackState: 'none',
-    setActionHandler(action, fn) {
-      handlers.set(action, fn);
-    },
-    setMicrophoneActive(active) {
-      micActiveLog.push(Boolean(active));
-    },
-    setCameraActive(active) {
-      camActiveLog.push(Boolean(active));
-    },
-  };
-  class FakeMediaMetadata {
-    constructor(init) {
-      this.title = init.title;
-      this.artist = init.artist;
-    }
-  }
-
-  const doc = new FakeDocument({ pictureInPictureEnabled: true });
-  const remoteVideoTrack = new FakeTrack('video', 'rem-cam-1');
-  const remoteAudioTrack = new FakeTrack('audio', 'rem-aud-1');
-  const remoteVideoEl = new FakeVideoElement('call-remote-video', {
-    hasStandardPip: true,
-    srcObject: new FakeMediaStream([remoteVideoTrack]),
-    readyState: 2,
-  });
-  const miniVideoEl = new FakeVideoElement('call-mini-video', {
-    hasStandardPip: true,
-    srcObject: new FakeMediaStream([new FakeTrack('video', 'mini-cam-1')]),
-    readyState: 2,
-  });
-  const remoteAudioEl = new FakeVideoElement('call-remote-audio');
-  doc.register(remoteVideoEl);
-  doc.register(miniVideoEl);
-  doc.register(remoteAudioEl);
-
-  installProfile({
-    documentObj: doc,
-    mediaSessionObj: ms,
-    mediaMetadataCtor: FakeMediaMetadata,
-    htmlVideoProto: {},
-  });
-
-  assert.equal(js_is_pip_supported(), true, 'Chrome desktop supports standard PiP');
-
-  const actionsReceived = [];
-  const pipChanges = [];
-  const ctrl = new JsCallController('/worker.js', '[]', false, {
-    onMediaSessionAction: (action) => actionsReceived.push(action),
-    onPipStateChanged: (active) => pipChanges.push(active),
-  });
-  await ctrl.startLocalMedia(true, true, null, null, null);
-  ctrl.remoteStream.addTrack(remoteAudioTrack);
-  ctrl.remoteCameraTrack = remoteVideoTrack;
-  ctrl.remoteCameraStream = remoteVideoEl.srcObject;
-  ctrl.attachMediaStreams('call-remote-video', null, null, null, 'call-remote-audio');
-
-  // Privacy-safe metadata and playbackState.
-  assert.ok(ms.metadata instanceof FakeMediaMetadata);
-  assert.equal(ms.metadata.title, 'ratchetx2 · Encrypted call');
-  assert.equal(ms.metadata.artist, 'Pure-PQC E2EE');
-  assert.equal(ms.playbackState, 'playing');
-
-  // All 6 MediaSession handlers registered (including L4 play/pause guards).
-  for (const action of [
-    'play',
-    'pause',
-    'togglemicrophone',
-    'togglecamera',
-    'hangup',
-    'enterpictureinpicture',
-  ]) {
-    assert.equal(typeof handlers.get(action), 'function', `Chrome registers ${action}`);
-  }
-  assert.equal(micActiveLog.at(-1), true, 'initial mic active');
-  assert.equal(camActiveLog.at(-1), true, 'initial camera active');
-
-  // L4: `play` resumes paused remote audio via `resumeMedia()`; `pause` is a no-op that never
-  // pauses `#call-remote-audio` or mutates playbackState.
-  remoteAudioEl.paused = true;
-  const playCallsBefore = remoteAudioEl._playCalls;
-  handlers.get('play')();
-  assert.ok(remoteAudioEl._playCalls > playCallsBefore, 'MediaSession play invokes resumeMedia()');
-  assert.equal(remoteAudioEl.paused, false);
-  handlers.get('pause')();
-  assert.equal(remoteAudioEl.paused, false, 'MediaSession pause must not pause live call audio');
-  assert.equal(ms.playbackState, 'playing');
-  assert.deepEqual(actionsReceived, [], 'play/pause do not emit call action callbacks');
-
-  // Action handlers forward to Rust callback.
-  handlers.get('togglemicrophone')();
-  handlers.get('togglecamera')();
-  handlers.get('hangup')();
-  assert.deepEqual(actionsReceived, ['togglemicrophone', 'togglecamera', 'hangup']);
-
-  // Mute/unmute and camera toggles keep MediaSession indicators synced.
-  ctrl.setAudioMuted(true);
-  assert.equal(micActiveLog.at(-1), false);
-  ctrl.setAudioMuted(false);
-  assert.equal(micActiveLog.at(-1), true);
-  await ctrl.setVideoEnabled(false);
-  assert.equal(camActiveLog.at(-1), false);
-  await ctrl.setVideoEnabled(true);
-  assert.equal(camActiveLog.at(-1), true);
-  ctrl.syncMediaSessionState(true, false);
-  assert.equal(micActiveLog.at(-1), false);
-  assert.equal(camActiveLog.at(-1), false);
-  ctrl.syncMediaSessionState(false, true);
-  assert.equal(micActiveLog.at(-1), true);
-  assert.equal(camActiveLog.at(-1), true);
-
-  // Auto-PiP picks `#call-remote-video` while tab is hidden, and `visibilitychange -> visible` auto-exits it.
-  doc.setVisibility('hidden');
-  handlers.get('enterpictureinpicture')();
-  await flushMicrotasks();
-  assert.equal(doc.pictureInPictureElement, remoteVideoEl);
-  assert.equal(ctrl.autoEnteredPip, true);
-  assert.equal(pipChanges.at(-1), true);
-
-  doc.setVisibility('visible');
-  await flushMicrotasks();
-  assert.equal(doc.pictureInPictureElement, null, 'visibilitychange -> visible auto-exits auto-PiP');
-  assert.equal(ctrl.autoEnteredPip, false);
-  assert.equal(pipChanges.at(-1), false);
-
-  // Auto-PiP falls back to `#call-mini-video` when `#call-remote-video` is hidden.
-  remoteVideoEl.hidden = true;
-  doc.setVisibility('hidden');
-  handlers.get('enterpictureinpicture')();
-  await flushMicrotasks();
-  assert.equal(doc.pictureInPictureElement, miniVideoEl, 'auto-PiP falls back to #call-mini-video');
-  assert.equal(ctrl.autoEnteredPip, true);
-  assert.equal(pipChanges.at(-1), true);
-
-  // Closing OS PiP window via native `leavepictureinpicture` clears `pipActive` & `autoEnteredPip`.
-  doc.pictureInPictureElement = null;
-  miniVideoEl.dispatch('leavepictureinpicture');
-  assert.equal(ctrl.autoEnteredPip, false);
-  assert.equal(pipChanges.at(-1), false);
-
-  // L1: Tab returns to `visible` while `requestPictureInPicture()` is still pending ->
-  // auto-PiP immediately exits upon resolution and never stays open over a visible tab.
-  remoteVideoEl.hidden = false;
-  doc.setVisibility('hidden');
-  let releaseAutoGate;
-  remoteVideoEl._requestPipGate = new Promise((resolve) => {
-    releaseAutoGate = resolve;
-  });
-  const exitCallsBeforeL1 = doc._exitPipCalls;
-  const pendingAuto = ctrl._enterAutoPictureInPicture();
-  // User returns to the tab before `requestPictureInPicture()` resolves.
-  doc.setVisibility('visible');
-  releaseAutoGate();
-  await pendingAuto;
-  await flushMicrotasks();
-  assert.equal(doc.pictureInPictureElement, null, 'L1: auto-PiP racing visible tab exits immediately');
-  assert.ok(doc._exitPipCalls > exitCallsBeforeL1, 'L1: exitPictureInPicture invoked');
-  assert.equal(ctrl.autoEnteredPip, false);
-  assert.equal(ctrl.pipActive, false);
-
-  // L2: Manual PiP request pending while tab is hidden blocks concurrent auto-PiP so manual PiP
-  // is never misclassified as auto-entered.
-  let releaseManualGate;
-  remoteVideoEl._requestPipGate = new Promise((resolve) => {
-    releaseManualGate = resolve;
-  });
-  const callsBeforeL2 = remoteVideoEl._requestPipCalls;
-  const pendingManual = ctrl.togglePictureInPicture('call-remote-video');
-  assert.equal(ctrl.pipRequestPending, true, 'L2: pipRequestPending set during manual toggle');
-  assert.equal(remoteVideoEl._requestPipCalls, callsBeforeL2 + 1);
-  doc.setVisibility('hidden');
-  await ctrl._enterAutoPictureInPicture();
-  assert.equal(
-    remoteVideoEl._requestPipCalls,
-    callsBeforeL2 + 1,
-    'L2: auto-PiP skips while manual pipRequestPending is true',
-  );
-  releaseManualGate();
-  assert.equal(await pendingManual, true);
-  assert.equal(ctrl.pipRequestPending, false);
-  assert.equal(ctrl.autoEnteredPip, false);
-  assert.equal(ctrl.pipActive, true);
-  assert.equal(doc.pictureInPictureElement, remoteVideoEl);
-  doc.setVisibility('visible');
-  await flushMicrotasks();
-  assert.equal(
-    doc.pictureInPictureElement,
-    remoteVideoEl,
-    'L2: manual PiP stays open after visibilitychange -> visible',
-  );
-  assert.equal(await ctrl.togglePictureInPicture('call-remote-video'), false);
-  assert.equal(doc.pictureInPictureElement, null);
-
-  // Auto-PiP swallows `NotAllowedError` cleanly without unhandled rejection.
-  doc.setVisibility('hidden');
-  remoteVideoEl._requestPipError = Object.assign(new Error('denied'), { name: 'NotAllowedError' });
-  await ctrl._enterAutoPictureInPicture();
-  assert.equal(doc.pictureInPictureElement, null);
-  assert.equal(ctrl.autoEnteredPip, false);
-  assert.equal(ctrl.pipActive, false);
-  remoteVideoEl._requestPipError = null;
-
-  // Audio-only / no metadata (`readyState === 0`) skips auto-PiP cleanly.
-  remoteVideoEl.readyState = 0;
-  miniVideoEl.hidden = true;
-  await ctrl._enterAutoPictureInPicture();
-  assert.equal(doc.pictureInPictureElement, null);
-  remoteVideoEl.readyState = 2;
-  miniVideoEl.hidden = false;
-  doc.setVisibility('visible');
-
-  // Manual PiP toggle sets `autoEnteredPip = false` and NEVER auto-exits on `visibilitychange -> visible`!
-  const enteredManual = await ctrl.togglePictureInPicture('call-remote-video');
-  assert.equal(enteredManual, true);
-  assert.equal(ctrl.autoEnteredPip, false);
-  assert.equal(doc.pictureInPictureElement, remoteVideoEl);
-  assert.equal(pipChanges.at(-1), true);
-
-  // Triggering `enterpictureinpicture` while already in manual PiP is a no-op (keeps `autoEnteredPip = false`).
-  doc.setVisibility('hidden');
-  await ctrl._enterAutoPictureInPicture();
-  assert.equal(ctrl.autoEnteredPip, false);
-
-  doc.setVisibility('visible');
-  await flushMicrotasks();
-  assert.equal(
-    doc.pictureInPictureElement,
-    remoteVideoEl,
-    'manual PiP MUST stay open across visibilitychange -> visible',
-  );
-  assert.equal(ctrl.pipActive, true);
-
-  // M1-a: Minimizing via `exitPipIfDetached('call-remote-video')` exits PiP before unmount so
-  // minimized view never holds a frozen detached PiP window or blocks Auto-PiP to `#call-mini-video`.
-  ctrl.exitPipIfDetached('call-remote-video');
-  await flushMicrotasks();
-  assert.equal(doc.pictureInPictureElement, null, 'M1-a: minimize exits PiP on unmounting element');
-  assert.equal(ctrl.pipActive, false);
-  assert.equal(pipChanges.at(-1), false);
-
-  doc.unregister('call-remote-video');
-  doc.setVisibility('hidden');
-  await ctrl._enterAutoPictureInPicture();
-  assert.equal(
-    doc.pictureInPictureElement,
-    miniVideoEl,
-    'M1-a: Auto-PiP to #call-mini-video works cleanly after minimize exited #call-remote-video PiP',
-  );
-  doc.setVisibility('visible');
-  await flushMicrotasks();
-  assert.equal(doc.pictureInPictureElement, null);
-
-  // M1-b: `attachMediaStreams` exits PiP when `pipVideoEl` is detached or no longer in `activeIds`.
-  doc.register(remoteVideoEl);
-  ctrl.attachMediaStreams('call-remote-video', null, null, null, 'call-remote-audio');
-  assert.equal(await ctrl.togglePictureInPicture('call-remote-video'), true);
-  assert.equal(doc.pictureInPictureElement, remoteVideoEl);
-  doc.unregister('call-remote-video');
-  ctrl.attachMediaStreams('call-mini-video', null, null, null, 'call-remote-audio');
-  await flushMicrotasks();
-  assert.equal(
-    doc.pictureInPictureElement,
-    null,
-    'M1-b: attachMediaStreams exits PiP on detached/unused element',
-  );
-  assert.equal(ctrl.pipActive, false);
-
-  // M1-c: Even if an old detached call element survived in PiP across unmount/remount, clicking
-  // `togglePictureInPicture('call-remote-video')` on the new element ALWAYS exits instead of re-entering!
-  doc.register(remoteVideoEl);
-  ctrl.attachMediaStreams('call-remote-video', null, null, null, 'call-remote-audio');
-  assert.equal(await ctrl.togglePictureInPicture('call-remote-video'), true);
-  assert.equal(doc.pictureInPictureElement, remoteVideoEl);
-  remoteVideoEl.isConnected = false;
-  const remountedRemoteVideoEl = new FakeVideoElement('call-remote-video', {
-    hasStandardPip: true,
-    srcObject: new FakeMediaStream([remoteVideoTrack]),
-    readyState: 2,
-  });
-  doc.register(remountedRemoteVideoEl);
-  const exitedDetached = await ctrl.togglePictureInPicture('call-remote-video');
-  assert.equal(exitedDetached, false, 'M1-c: toggle exits detached call PiP instead of re-entering');
-  assert.equal(doc.pictureInPictureElement, null);
-  assert.equal(remountedRemoteVideoEl._requestPipCalls, 0);
-  assert.equal(ctrl.pipActive, false);
-
-  // Also exiting when another call element (`#call-mini-video`) is in PiP exits cleanly.
-  assert.equal(await ctrl.togglePictureInPicture('call-mini-video'), true);
-  assert.equal(doc.pictureInPictureElement, miniVideoEl);
-  assert.equal(
-    await ctrl.togglePictureInPicture('call-remote-video'),
-    false,
-    'M1-c: toggle exits any active call video element in PiP',
-  );
-  assert.equal(doc.pictureInPictureElement, null);
-  assert.equal(remountedRemoteVideoEl._requestPipCalls, 0);
-  doc.register(remoteVideoEl);
-
-  // Draining Call 1's delayed `dispose()` MUST NEVER wipe Call 2's MediaSession or PiP!
-  // Scenario A: Call 1 stops media (enters draining_bridges), Call 2 starts immediately, Call 1 disposes 300 ms later.
-  ctrl.stopMediaAndKeys();
-  assert.equal(ms.metadata, null);
-  assert.equal(ms.playbackState, 'none');
-  for (const action of [
-    'play',
-    'pause',
-    'togglemicrophone',
-    'togglecamera',
-    'hangup',
-    'enterpictureinpicture',
-  ]) {
-    assert.equal(handlers.get(action), null, `Call 1 teardown cleared ${action}`);
-  }
-  assert.equal(micActiveLog.at(-1), false);
-  assert.equal(camActiveLog.at(-1), false);
-  assert.equal(doc.listenerCount('visibilitychange'), 0, 'visibilitychange listener cleaned up');
-
-  const call2Actions = [];
-  const ctrl2 = new JsCallController('/worker.js', '[]', false, {
-    onMediaSessionAction: (a) => call2Actions.push(a),
-  });
-  await ctrl2.startLocalMedia(true, true, null, null, null);
-  await ctrl2.togglePictureInPicture('call-remote-video');
-  assert.equal(doc.pictureInPictureElement, remoteVideoEl);
-  assert.equal(ms.playbackState, 'playing');
-
-  // Delayed Call 1 dispose while Call 2 is active.
-  ctrl.dispose();
-  assert.equal(ms.playbackState, 'playing', 'Call 1 delayed dispose must not wipe Call 2 playbackState');
-  assert.equal(ms.metadata?.title, 'ratchetx2 · Encrypted call');
-  assert.equal(typeof handlers.get('togglemicrophone'), 'function');
-  assert.equal(typeof handlers.get('pause'), 'function');
-  assert.equal(doc.pictureInPictureElement, remoteVideoEl, 'Call 1 delayed dispose must not exit Call 2 PiP');
-  handlers.get('togglemicrophone')();
-  assert.deepEqual(call2Actions, ['togglemicrophone']);
-
-  // Scenario B: Call 3 takes over BEFORE Call 2 disposes -> Call 2's `dispose()` must NOT wipe Call 3!
-  const call3Actions = [];
-  const ctrl3 = new JsCallController('/worker.js', '[]', false, {
-    onMediaSessionAction: (a) => call3Actions.push(a),
-  });
-  await ctrl3.startLocalMedia(true, false, null, null, null);
-  ctrl2.dispose();
-  assert.equal(ms.playbackState, 'playing', 'superseded Call 2 dispose must not wipe Call 3');
-  assert.equal(typeof handlers.get('hangup'), 'function');
-  handlers.get('hangup')();
-  assert.deepEqual(call3Actions, ['hangup']);
-
-  ctrl3.dispose();
-  assert.equal(ms.metadata, null);
-  assert.equal(ms.playbackState, 'none');
-  assert.equal(doc.listenerCount('visibilitychange'), 0);
-}
-
-// ===========================================================================
-// Profile 2: Safari (macOS / iOS) — WebRTC MediaSession actions throw TypeError
-// while play/pause succeed; webkitSetPresentationMode PiP supported
-// ===========================================================================
-{
-  const attemptedActions = [];
-  const safariHandlers = new Map();
-  const ms = {
-    metadata: null,
-    playbackState: 'none',
-    setActionHandler(action, fn) {
-      attemptedActions.push([action, fn !== null]);
-      if (action === 'play' || action === 'pause') {
-        safariHandlers.set(action, fn);
-        return;
-      }
-      throw new TypeError(`Unsupported MediaSessionAction: ${action}`);
-    },
-    // Safari omits setMicrophoneActive / setCameraActive.
-  };
-  class FakeMediaMetadata {
-    constructor(init) {
-      this.title = init.title;
-      this.artist = init.artist;
-    }
-  }
-
-  const doc = new FakeDocument({
-    pictureInPictureEnabled: false,
-    hasExitPip: false,
-    probeFactory: () => new FakeVideoElement('probe', { hasWebkitPip: true, webkitSupported: true }),
-  });
-  const safariVideo = new FakeVideoElement('call-remote-video', {
-    hasWebkitPip: true,
-    webkitSupported: true,
-    srcObject: new FakeMediaStream([new FakeTrack('video', 'safari-vid')]),
-    readyState: 2,
-  });
-  doc.register(safariVideo);
-
-  installProfile({
-    documentObj: doc,
-    mediaSessionObj: ms,
-    mediaMetadataCtor: FakeMediaMetadata,
-    htmlVideoProto: { webkitSetPresentationMode() {} },
-  });
-
-  assert.equal(js_is_pip_supported(), true, 'Safari with webkitSupportsPresentationMode=true supports PiP');
-
-  const safariPipChanges = [];
-  const ctrl = new JsCallController('/worker.js', '[]', false, {
-    onPipStateChanged: (active) => safariPipChanges.push(active),
-  });
-  // Must NOT throw even though all 4 WebRTC setActionHandler calls throw TypeError!
-  await ctrl.startLocalMedia(true, true, null, null, null);
-  assert.equal(attemptedActions.length, 6, 'all 6 MediaSession actions attempted individually');
-  assert.equal(typeof safariHandlers.get('play'), 'function', 'Safari registers play');
-  assert.equal(typeof safariHandlers.get('pause'), 'function', 'Safari registers pause');
-  assert.equal(ms.metadata?.title, 'ratchetx2 · Encrypted call');
-  assert.equal(ms.playbackState, 'playing');
-
-  // Mute/camera toggle must not throw without setMicrophoneActive/setCameraActive.
-  ctrl.setAudioMuted(true);
-  await ctrl.setVideoEnabled(false);
-
-  // L3: Safari silent refusal MUST leave `pipActive === false` until `webkitpresentationmodechanged`!
-  safariVideo._webkitSilentRefuse = true;
-  assert.equal(
-    await ctrl.togglePictureInPicture('call-remote-video'),
-    false,
-    'L3: Safari silent refusal returns false (non-optimistic)',
-  );
-  assert.equal(ctrl.pipActive, false);
-  assert.deepEqual(safariPipChanges, [], 'L3: no optimistic onPipStateChanged(true) on silent refusal');
-
-  doc.setVisibility('hidden');
-  await ctrl._enterAutoPictureInPicture();
-  assert.equal(ctrl.pipActive, false, 'L3: auto-PiP silent refusal leaves pipActive false');
-  assert.equal(ctrl.autoEnteredPip, false, 'L3: autoEnteredPip stays false until event confirms');
-  assert.deepEqual(safariPipChanges, []);
-
-  // Once Safari fires `webkitpresentationmodechanged` with `'picture-in-picture'`, state updates
-  // and `pendingAutoPip` is promoted to `autoEnteredPip`.
-  safariVideo.webkitPresentationMode = 'picture-in-picture';
-  safariVideo.dispatch('webkitpresentationmodechanged');
-  assert.equal(ctrl.pipActive, true);
-  assert.equal(ctrl.autoEnteredPip, true);
-  assert.equal(ctrl.pendingAutoPip, false);
-  assert.equal(safariPipChanges.at(-1), true);
-  doc.setVisibility('visible');
-  assert.equal(safariVideo.webkitPresentationMode, 'inline');
-  assert.equal(ctrl.autoEnteredPip, false);
-  assert.equal(safariPipChanges.at(-1), false);
-  safariVideo._webkitSilentRefuse = false;
-
-  // Manual Safari PiP toggle uses webkitSetPresentationMode & tracks webkitpresentationmodechanged.
-  assert.equal(await ctrl.togglePictureInPicture('call-remote-video'), true);
-  assert.equal(safariVideo.webkitPresentationMode, 'picture-in-picture');
-  assert.equal(safariPipChanges.at(-1), true);
-  assert.equal(ctrl.autoEnteredPip, false);
-
-  // Manual Safari PiP stays open on visibilitychange -> visible.
-  doc.setVisibility('visible');
-  assert.equal(safariVideo.webkitPresentationMode, 'picture-in-picture');
-
-  // M1 on Safari: remounting `#call-remote-video` while old element is in webkit PiP exits cleanly.
-  safariVideo.isConnected = false;
-  const safariRemounted = new FakeVideoElement('call-remote-video', {
-    hasWebkitPip: true,
-    webkitSupported: true,
-    srcObject: safariVideo.srcObject,
-    readyState: 2,
-  });
-  doc.register(safariRemounted);
-  assert.equal(
-    await ctrl.togglePictureInPicture('call-remote-video'),
-    false,
-    'M1 Safari: toggle exits old webkit PiP instead of re-entering',
-  );
-  assert.equal(safariVideo.webkitPresentationMode, 'inline');
-  assert.equal(safariRemounted._webkitModeCalls.length, 0);
-  assert.equal(safariPipChanges.at(-1), false);
-  doc.register(safariVideo);
-
-  // OS Safari PiP close fires webkitpresentationmodechanged -> updates pip_active to false!
-  assert.equal(await ctrl.togglePictureInPicture('call-remote-video'), true);
-  safariVideo.webkitPresentationMode = 'inline';
-  safariVideo.dispatch('webkitpresentationmodechanged');
-  assert.equal(safariPipChanges.at(-1), false);
-
-  // Auto-PiP on Safari enters via webkitSetPresentationMode while hidden and auto-exits on visible.
-  doc.setVisibility('hidden');
-  await ctrl._enterAutoPictureInPicture();
-  assert.equal(safariVideo.webkitPresentationMode, 'picture-in-picture');
-  assert.equal(ctrl.autoEnteredPip, true);
-  assert.equal(safariPipChanges.at(-1), true);
-  doc.setVisibility('visible');
-  assert.equal(safariVideo.webkitPresentationMode, 'inline');
-  assert.equal(ctrl.autoEnteredPip, false);
-  assert.equal(safariPipChanges.at(-1), false);
-
-  ctrl.dispose();
-  assert.equal(safariHandlers.get('play'), null, 'Safari dispose clears play');
-  assert.equal(safariHandlers.get('pause'), null, 'Safari dispose clears pause');
-  assert.equal(ms.metadata, null);
-  assert.equal(ms.playbackState, 'none');
-}
-
-// ===========================================================================
-// Profile 3: Firefox — WebRTC MediaSession actions throw TypeError, no PiP API
-// ===========================================================================
-{
-  const ms = {
-    metadata: null,
-    playbackState: 'none',
-    setActionHandler(action) {
-      throw new TypeError(`'${action}' is not a valid value for enumeration MediaSessionAction`);
-    },
-  };
-  const doc = new FakeDocument({ pictureInPictureEnabled: false, hasExitPip: false });
-  const ffVideo = new FakeVideoElement('call-remote-video', {
-    srcObject: new FakeMediaStream([new FakeTrack('video', 'ff-vid')]),
-    readyState: 2,
-  });
-  doc.register(ffVideo);
-
-  installProfile({
-    documentObj: doc,
-    mediaSessionObj: ms,
-    mediaMetadataCtor: undefined,
-    htmlVideoProto: {},
-  });
-
-  assert.equal(js_is_pip_supported(), false, 'Firefox reports js_is_pip_supported() === false');
-
-  const ctrl = new JsCallController('/worker.js', '[]', false, {});
-  await ctrl.startLocalMedia(true, true, null, null, null);
-  ctrl.setAudioMuted(true);
-  await ctrl.setVideoEnabled(false);
-  await ctrl._enterAutoPictureInPicture();
-  await assert.rejects(
-    () => ctrl.togglePictureInPicture('call-remote-video'),
-    /not supported/i,
-  );
-  ctrl.dispose();
-  assert.equal(ms.playbackState, 'none');
-}
-
-// ===========================================================================
-// Profile 4: iOS WebView (PiP disabled) — webkitSetPresentationMode exists on
-// prototype, but webkitSupportsPresentationMode('picture-in-picture') === false
-// ===========================================================================
-{
-  const doc = new FakeDocument({
-    pictureInPictureEnabled: false,
-    hasExitPip: false,
-    probeFactory: () => new FakeVideoElement('probe', { hasWebkitPip: true, webkitSupported: false }),
-  });
-  const webviewVideo = new FakeVideoElement('call-remote-video', {
-    hasWebkitPip: true,
-    webkitSupported: false,
-    srcObject: new FakeMediaStream([new FakeTrack('video', 'wv-vid')]),
-    readyState: 2,
-  });
-  doc.register(webviewVideo);
-
-  installProfile({
-    documentObj: doc,
-    mediaSessionObj: undefined,
-    mediaMetadataCtor: undefined,
-    htmlVideoProto: { webkitSetPresentationMode() {} },
-  });
-
-  assert.equal(
-    js_is_pip_supported(),
-    false,
-    'iOS WebView with webkitSupportsPresentationMode("picture-in-picture") === false must report false',
-  );
-
-  const ctrl = new JsCallController('/worker.js', '[]', false, {});
-  await ctrl.startLocalMedia(true, true, null, null, null);
-  await ctrl._enterAutoPictureInPicture();
-  assert.equal(webviewVideo._webkitModeCalls.length, 0);
-  await assert.rejects(
-    () => ctrl.togglePictureInPicture('call-remote-video'),
-    /not supported/i,
-  );
-  ctrl.dispose();
-}
-
-console.log('ALL_MEDIASESSION_PIP_CROSS_PLATFORM_TESTS_PASSED');
-"#;
-
-        let mut child = Command::new("node")
-            .args(["--input-type=module", "-"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("node must be available to run MediaSession/PiP harness tests");
-        {
-            let stdin = child.stdin.as_mut().expect("child stdin");
-            stdin
-                .write_all(inline_js.as_bytes())
-                .expect("write inline_js to node");
-            stdin.write_all(b"\n").expect("write newline to node");
-            stdin
-                .write_all(harness.as_bytes())
-                .expect("write MediaSession/PiP harness to node");
-        }
-        let output = child.wait_with_output().expect("wait for node harness");
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            output.status.success()
-                && stdout.contains("ALL_MEDIASESSION_PIP_CROSS_PLATFORM_TESTS_PASSED"),
-            "bridge.rs MediaSession/PiP cross-platform harness failed (status {:?})\nstdout:\n{}\nstderr:\n{}",
-            output.status,
-            stdout,
-            stderr
-        );
-    }
 }

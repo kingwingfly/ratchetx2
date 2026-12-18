@@ -222,6 +222,7 @@ pub fn end_reason_to_outcome(reason: CallEndReason, was_connected: bool) -> Call
 pub struct IceBatcher {
     pending: Vec<CallIceCandidate>,
     end_of_candidates: bool,
+    last_ufrag: Option<String>,
 }
 
 impl IceBatcher {
@@ -229,6 +230,11 @@ impl IceBatcher {
     /// ICE candidates never outrace Offer/Answer on `mailbox.v3` and `>= 16`-candidate bursts are
     /// never dropped).
     pub fn buffer_candidate(&mut self, candidate: CallIceCandidate) {
+        if let Some(ufrag) = candidate.username_fragment.as_deref()
+            && !ufrag.is_empty()
+        {
+            self.last_ufrag = Some(ufrag.to_string());
+        }
         self.pending.push(candidate);
     }
 
@@ -239,12 +245,23 @@ impl IceBatcher {
         self.end_of_candidates = true;
     }
 
+    /// Latest non-empty ICE `usernameFragment` seen in this generation, used to scope outgoing
+    /// end-of-candidates notices (`P2 #4`).
+    pub fn last_ufrag(&self) -> Option<&str> {
+        self.last_ufrag.as_deref()
+    }
+
     /// Push a newly gathered candidate. Returns an immediately ready batch if [`CALL_ICE_BATCH_MAX`]
     /// was reached, otherwise `None` (caller should arm the 150ms debounce timer).
     pub fn push_candidate(
         &mut self,
         candidate: CallIceCandidate,
     ) -> Option<(Vec<CallIceCandidate>, bool)> {
+        if let Some(ufrag) = candidate.username_fragment.as_deref()
+            && !ufrag.is_empty()
+        {
+            self.last_ufrag = Some(ufrag.to_string());
+        }
         self.pending.push(candidate);
         if self.pending.len() >= CALL_ICE_BATCH_MAX {
             let batch: Vec<_> = self.pending.drain(..CALL_ICE_BATCH_MAX).collect();
@@ -301,6 +318,7 @@ pub(crate) struct IncomingCallState {
     pub(crate) received_at_ms: u64,
     pub(crate) pending_ice: Vec<CallIceCandidate>,
     pub(crate) pending_ice_end_of_candidates: bool,
+    pub(crate) pending_ice_eoc_ufrag: Option<String>,
     pub(crate) ring_timeout: Option<Timeout>,
 }
 
@@ -431,6 +449,7 @@ pub(crate) struct ActiveCallState {
     pub(crate) disconnect_timeout: Option<Timeout>,
     pub(crate) pending_remote_ice: Vec<CallIceCandidate>,
     pub(crate) pending_remote_ice_end_of_candidates: bool,
+    pub(crate) pending_remote_ice_eoc_ufrag: Option<String>,
     pub(crate) ice_restart_in_flight: bool,
     pub(crate) ice_restart_offer_sent: bool,
     pub(crate) ice_restart_gen: u64,
@@ -973,6 +992,7 @@ impl CallManager {
             disconnect_timeout: None,
             pending_remote_ice: std::mem::take(&mut incoming.pending_ice),
             pending_remote_ice_end_of_candidates: incoming.pending_ice_end_of_candidates,
+            pending_remote_ice_eoc_ufrag: incoming.pending_ice_eoc_ufrag,
             ice_restart_in_flight: false,
             ice_restart_offer_sent: false,
             ice_restart_gen: 0,
@@ -1267,6 +1287,34 @@ impl CallManager {
         let _ = ui.call.try_set(snap);
     }
 
+    /// Handle unexpected OS termination of the local microphone track, marking the active call
+    /// muted in UI state and returning peer media-state context if state changed (`P2 #7`).
+    pub(crate) fn apply_local_audio_ended(
+        &self,
+        seq: u64,
+        ui: &Ui,
+    ) -> Option<(AccountId, [u8; CALL_ID_LENGTH], bool, bool)> {
+        let (snap, media_info) = {
+            let mut state = self.inner.borrow_mut();
+            let active = state.active.as_mut()?;
+            if active.seq != seq {
+                return None;
+            }
+            let changed = !active.audio_muted;
+            active.audio_muted = true;
+            active.local_speaking = false;
+            let info = (
+                active.peer,
+                active.call_id,
+                active.video_enabled,
+                active.screen_sharing,
+            );
+            (Some(active.to_ui()), changed.then_some(info))
+        };
+        let _ = ui.call.try_set(snap);
+        media_info
+    }
+
     /// Handle unexpected OS termination of the local camera track (e.g. mobile backgrounding),
     /// clearing `video_enabled` and returning peer media-state context if state changed.
     pub(crate) fn apply_local_video_ended(
@@ -1511,6 +1559,7 @@ mod tests {
             ),
             sdp_mid: "0".to_string(),
             sdp_mline_index: Some(0),
+            username_fragment: Some("ufrag-test".to_string()),
         };
         let mut batcher = IceBatcher::default();
         for i in 0..(CALL_ICE_BATCH_MAX - 1) {
@@ -1562,6 +1611,7 @@ mod tests {
             ),
             sdp_mid: "0".to_string(),
             sdp_mline_index: Some(0),
+            username_fragment: None,
         };
 
         // Fast LAN/localhost case: candidates and end-of-candidates arrive while `!offer_sent`.
@@ -1601,6 +1651,7 @@ mod tests {
             ),
             sdp_mid: "0".to_string(),
             sdp_mline_index: Some(0),
+            username_fragment: None,
         };
 
         // Buffer 22 candidates + mark_finished before `offer_sent = true` -> chunks of 16 and 6.
@@ -1829,6 +1880,7 @@ mod tests {
             disconnect_timeout: None,
             pending_remote_ice: Vec::new(),
             pending_remote_ice_end_of_candidates: false,
+            pending_remote_ice_eoc_ufrag: None,
             ice_restart_in_flight: false,
             ice_restart_offer_sent: false,
             ice_restart_gen: 0,
@@ -1942,6 +1994,7 @@ mod tests {
             candidate: "candidate:1 1 UDP 2122252543 127.0.0.1 55555 typ host".into(),
             sdp_mid: "0".into(),
             sdp_mline_index: Some(0),
+            username_fragment: Some("ufrag-accept".into()),
         };
         {
             let mut st = mgr.inner.borrow_mut();
@@ -1962,6 +2015,7 @@ mod tests {
                 received_at_ms: 1_700_000_000_000,
                 pending_ice: vec![cand.clone()],
                 pending_ice_end_of_candidates: true,
+                pending_ice_eoc_ufrag: Some("ufrag-accept".into()),
                 ring_timeout: Some(Timeout::new(CALL_RING_TIMEOUT_MS, || {})),
             });
         }
@@ -2132,6 +2186,7 @@ mod tests {
                 received_at_ms: 1_700_000_000_000,
                 pending_ice: Vec::new(),
                 pending_ice_end_of_candidates: false,
+                pending_ice_eoc_ufrag: None,
                 ring_timeout: None,
             });
         }
@@ -2198,6 +2253,7 @@ mod tests {
                 received_at_ms: 1_700_000_000_000,
                 pending_ice: Vec::new(),
                 pending_ice_end_of_candidates: false,
+                pending_ice_eoc_ufrag: None,
                 ring_timeout: None,
             });
         }
@@ -2227,8 +2283,10 @@ mod tests {
                             candidate: format!("candidate:{i}"),
                             sdp_mid: "0".into(),
                             sdp_mline_index: Some(0),
+                            username_fragment: None,
                         }],
                         end_of_candidates: false,
+                        username_fragment: None,
                     })),
                 },
                 earlier_session: false,

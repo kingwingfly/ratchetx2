@@ -31,6 +31,9 @@ pub const MAX_CALL_ICE_CANDIDATES: usize = 64;
 pub const MAX_CALL_ICE_CANDIDATE_BYTES: usize = 1_024;
 /// Maximum UTF-8 byte length of a single [`CallIceCandidate::sdp_mid`] tag.
 pub const MAX_CALL_SDP_MID_BYTES: usize = 128;
+/// Maximum UTF-8 byte length of a [`CallIceCandidate::username_fragment`] or
+/// [`CallIce::username_fragment`] ICE generation tag.
+pub const MAX_CALL_ICE_UFRAG_BYTES: usize = 128;
 /// Maximum encoded protobuf byte length accepted by [`CallSignal::from_bytes`] (128 KiB).
 pub const MAX_CALL_SIGNAL_ENCODED_BYTES: usize = 128 * 1024;
 /// Maximum byte length of quantized peak bars in [`AttachmentPointer::waveform`].
@@ -175,22 +178,30 @@ impl fmt::Debug for CallAnswer {
 }
 
 impl fmt::Debug for CallIceCandidate {
-    /// Redacts ICE candidate and media identification strings.
+    /// Redacts ICE candidate, media identification, and username fragment strings.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CallIceCandidate")
             .field("candidate_len", &self.candidate.len())
             .field("sdp_mid_len", &self.sdp_mid.len())
             .field("sdp_mline_index", &self.sdp_mline_index)
+            .field(
+                "username_fragment_len",
+                &self.username_fragment.as_ref().map(String::len),
+            )
             .finish_non_exhaustive()
     }
 }
 
 impl fmt::Debug for CallIce {
-    /// Redacts ICE candidate payloads.
+    /// Redacts ICE candidate payloads and username fragment strings.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CallIce")
             .field("candidates_count", &self.candidates.len())
             .field("end_of_candidates", &self.end_of_candidates)
+            .field(
+                "username_fragment_len",
+                &self.username_fragment.as_ref().map(String::len),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -278,9 +289,20 @@ impl CallSignal {
                 if ice.candidates.len() > MAX_CALL_ICE_CANDIDATES {
                     return Err(ErrorKind::LimitExceeded.into());
                 }
+                if ice
+                    .username_fragment
+                    .as_ref()
+                    .is_some_and(|u| u.len() > MAX_CALL_ICE_UFRAG_BYTES)
+                {
+                    return Err(ErrorKind::LimitExceeded.into());
+                }
                 for candidate in &ice.candidates {
                     if candidate.candidate.len() > MAX_CALL_ICE_CANDIDATE_BYTES
                         || candidate.sdp_mid.len() > MAX_CALL_SDP_MID_BYTES
+                        || candidate
+                            .username_fragment
+                            .as_ref()
+                            .is_some_and(|u| u.len() > MAX_CALL_ICE_UFRAG_BYTES)
                     {
                         return Err(ErrorKind::LimitExceeded.into());
                     }
@@ -550,12 +572,15 @@ mod test {
                     candidate: "candidate:1 1 UDP 2122252543 192.0.2.1 54400 typ host".into(),
                     sdp_mid: "0".into(),
                     sdp_mline_index: Some(0),
+                    username_fragment: Some("ufrag1".into()),
                 }],
                 end_of_candidates: false,
+                username_fragment: None,
             }),
             CallPayload::Ice(CallIce {
                 candidates: vec![],
                 end_of_candidates: true,
+                username_fragment: Some("ufrag1".into()),
             }),
             CallPayload::Ringing(CallRinging { video: false }),
             CallPayload::Reject(CallReject {
@@ -729,7 +754,7 @@ mod test {
             ErrorKind::Malformed
         );
 
-        // ICE candidate count, candidate length, and sdp_mid length limits.
+        // ICE candidate count, candidate length, sdp_mid length, and username_fragment limits.
         let too_many_ice = CallSignal {
             call_id: call_id.clone(),
             sent_at_ms: 1,
@@ -739,10 +764,12 @@ mod test {
                         candidate: "candidate:1".into(),
                         sdp_mid: "0".into(),
                         sdp_mline_index: Some(0),
+                        username_fragment: None,
                     };
                     MAX_CALL_ICE_CANDIDATES + 1
                 ],
                 end_of_candidates: false,
+                username_fragment: None,
             })),
         };
         assert_eq!(
@@ -758,8 +785,10 @@ mod test {
                     candidate: "c".repeat(MAX_CALL_ICE_CANDIDATE_BYTES + 1),
                     sdp_mid: "0".into(),
                     sdp_mline_index: Some(0),
+                    username_fragment: None,
                 }],
                 end_of_candidates: false,
+                username_fragment: None,
             })),
         };
         assert_eq!(
@@ -775,12 +804,47 @@ mod test {
                     candidate: "candidate:1".into(),
                     sdp_mid: "m".repeat(MAX_CALL_SDP_MID_BYTES + 1),
                     sdp_mline_index: None,
+                    username_fragment: None,
                 }],
                 end_of_candidates: false,
+                username_fragment: None,
             })),
         };
         assert_eq!(
             long_mid.validate().unwrap_err().kind(),
+            ErrorKind::LimitExceeded
+        );
+
+        let long_ufrag = CallSignal {
+            call_id: call_id.clone(),
+            sent_at_ms: 1,
+            payload: Some(CallPayload::Ice(CallIce {
+                candidates: vec![CallIceCandidate {
+                    candidate: "candidate:1".into(),
+                    sdp_mid: "0".into(),
+                    sdp_mline_index: Some(0),
+                    username_fragment: Some("u".repeat(MAX_CALL_ICE_UFRAG_BYTES + 1)),
+                }],
+                end_of_candidates: false,
+                username_fragment: None,
+            })),
+        };
+        assert_eq!(
+            long_ufrag.validate().unwrap_err().kind(),
+            ErrorKind::LimitExceeded
+        );
+
+        let long_batch_ufrag = CallSignal {
+            call_id: call_id.clone(),
+            sent_at_ms: 1,
+            payload: Some(CallPayload::Ice(CallIce {
+                candidates: vec![],
+                end_of_candidates: true,
+                username_fragment: Some("u".repeat(MAX_CALL_ICE_UFRAG_BYTES + 1)),
+            })),
+        };
+        assert_eq!(
+            long_batch_ufrag.validate().unwrap_err().kind(),
             ErrorKind::LimitExceeded
         );
 
