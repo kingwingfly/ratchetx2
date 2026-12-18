@@ -4,7 +4,7 @@ use crate::engine::attachments::machine::{
     AttemptEvent, HARD_MAX_PENDING_ATTACHMENT_DELETES, enqueue_pending_delete,
 };
 use crate::engine::{Engine, VaultStore};
-use crate::state::{Delivery, Step, UploadPauseReason, UploadState};
+use crate::state::{Delivery, Step, UploadPauseReason};
 use crate::util::describe;
 use crate::vault::{
     HistoryEntry, Outgoing, OutgoingRecord, PendingAttachmentDelete, ZeroizingHistoryEntry,
@@ -786,20 +786,17 @@ impl<V: VaultStore> Engine<V> {
     fn reconcile_interrupted_upload_card(&self, aid: [u8; 16], peer: AccountId, msg: String) {
         let mut rearm_waiting = false;
         let mut rearm_uploading = false;
-        if !self.shutting_down.get() && !crate::glue::lock_released() {
-            self.ui.uploads.update(|uploads| {
-                if let Some(view) = uploads.iter_mut().find(|u| u.attempt_id == aid) {
-                    if !matches!(view.state, UploadState::Paused(_)) {
-                        view.state = UploadState::Paused(msg);
-                        view.pause_reason = Some(UploadPauseReason::Error);
-                    }
-                    if view.awaiting_allocation {
-                        rearm_waiting = true;
-                    } else {
-                        rearm_uploading = true;
-                    }
-                }
-            });
+        if !self.shutting_down.get()
+            && !crate::glue::lock_released()
+            && let Some(awaiting_allocation) =
+                self.ui
+                    .pause_upload_if_active(&aid, msg, UploadPauseReason::Error)
+        {
+            if awaiting_allocation {
+                rearm_waiting = true;
+            } else {
+                rearm_uploading = true;
+            }
         }
         if self.uploads.has_upload_file(&aid) {
             if rearm_waiting {

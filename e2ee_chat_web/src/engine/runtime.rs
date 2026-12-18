@@ -12,8 +12,8 @@ use super::streaming::Stream;
 use super::{CHUNKS_DECRYPTED_KEPT, ChunkOf, DecryptedChunk, Sending, StartChatError};
 use crate::preview;
 use crate::state::{
-    Body, Delivery, Dialog, MessageRow, MessageView, PendingNewChat, SignInFlow,
-    SignInSuccessAction, Ui,
+    Body, Delivery, Dialog, MessageRow, MessageView, MessagesChangeKind, PendingNewChat,
+    SignInFlow, SignInSuccessAction, Ui,
 };
 use crate::transport::MAX_RETRY_AFTER_MS;
 use crate::util::{CancelSignal, jittered_delay_ms, monotonic_now_ms};
@@ -1606,10 +1606,21 @@ impl SendQueue {
         self.draining.set(false);
     }
 
-    pub(super) fn purge_peer_sending(&self, peer: &AccountId) {
-        self.sending
-            .borrow_mut()
-            .retain(|item| item.peer() != *peer);
+    /// Remove queued sends belonging to `peer`, returning how many draft-tracked text sends were
+    /// purged so their reserved failed-draft recovery slots can be released (`P2 #8`).
+    pub(super) fn purge_peer_sending(&self, peer: &AccountId) -> usize {
+        let mut purged_drafts = 0usize;
+        self.sending.borrow_mut().retain(|item| {
+            if item.peer() == *peer {
+                if matches!(item, Sending::ContentTracked(t) if t.draft.is_some()) {
+                    purged_drafts += 1;
+                }
+                false
+            } else {
+                true
+            }
+        });
+        purged_drafts
     }
 
     pub(super) fn request_wake(&self) {
@@ -2625,6 +2636,10 @@ impl OpenTracker {
         self.deleted_generation = None;
     }
 
+    pub(super) fn generation(&self) -> u64 {
+        self.generation
+    }
+
     pub(super) fn is_current(&self, generation: u64) -> bool {
         self.generation == generation
     }
@@ -2649,18 +2664,37 @@ impl OpenTracker {
 
 /// Currently displayed chat tracking: open/close generation tracker, displayed history window for
 /// idempotent read receipts, per-row reactive signals, and monotonic deleted-peer sequence counter.
-#[derive(Default)]
 pub(super) struct OpenChatState {
     /// Monotonic generation and target peer (`None` for chat list) for [`super::Engine::open`],
     /// [`super::Engine::close_chat`], and open-chat deletion.
     open_tracker: Cell<OpenTracker>,
     /// Exact set of history entries currently rendered on screen for the open chat.
     displayed_history: RefCell<Option<DisplayedHistory>>,
+    /// Whether reads must await positive viewport visibility from `<Messages>`'s
+    /// `IntersectionObserver`. Defaults to `true` on `wasm32` (browser sessions fail closed and
+    /// never acknowledge unseen rows before observers mount) and `false` in headless native tests
+    /// unless explicitly enabled (`P1 #1`).
+    viewport_tracking_active: Cell<bool>,
+    /// History indices currently intersecting the `.messages` scroll viewport for the open chat.
+    visible_indices: RefCell<HashSet<u64>>,
     /// Per-row reactive signals for the currently displayed chat, enabling O(1) delivery and
     /// remote-attachment updates without scanning `ui.messages` per row.
     displayed_rows: RefCell<DisplayedRows>,
     /// Monotonic counter tagging `Ui::deleted_peer` notifications.
     deleted_peer_seq: Cell<u64>,
+}
+
+impl Default for OpenChatState {
+    fn default() -> Self {
+        Self {
+            open_tracker: Cell::new(OpenTracker::default()),
+            displayed_history: RefCell::new(None),
+            viewport_tracking_active: Cell::new(cfg!(target_arch = "wasm32")),
+            visible_indices: RefCell::new(HashSet::new()),
+            displayed_rows: RefCell::new(DisplayedRows::default()),
+            deleted_peer_seq: Cell::new(0),
+        }
+    }
 }
 
 impl OpenChatState {
@@ -2742,22 +2776,120 @@ impl OpenChatState {
         displayed.pending_entries.extend_from_slice(entries);
     }
 
+    pub(super) fn set_viewport_read_tracking(&self, active: bool) {
+        self.viewport_tracking_active.set(active);
+        if !active {
+            self.visible_indices.borrow_mut().clear();
+        }
+    }
+
+    pub(super) fn is_viewport_read_tracking(&self) -> bool {
+        self.viewport_tracking_active.get()
+    }
+
+    pub(super) fn clear_visible_indices_for(
+        &self,
+        peer: AccountId,
+        expected_open_gen: Option<u64>,
+    ) {
+        if let Some(gen_id) = expected_open_gen
+            && self.open_tracker.get().generation() != gen_id
+        {
+            return;
+        }
+        let matches_peer = self
+            .displayed_history
+            .borrow()
+            .as_ref()
+            .is_none_or(|d| d.peer == peer);
+        if matches_peer {
+            self.visible_indices.borrow_mut().clear();
+        }
+    }
+
+    /// Update the set of `[data-index]` rows currently intersecting `.messages` for `peer`,
+    /// validating both `peer` and `expected_open_gen` before mutating visibility (`P1 #1`,
+    /// `P2 #4`). Returns `true` if any pending unread entry (or unavailable-history reconciliation)
+    /// is now eligible for acknowledgement.
+    pub(super) fn update_visible_indices(
+        &self,
+        peer: AccountId,
+        expected_open_gen: Option<u64>,
+        added: &[u64],
+        removed: &[u64],
+    ) -> bool {
+        if let Some(gen_id) = expected_open_gen
+            && self.open_tracker.get().generation() != gen_id
+        {
+            return false;
+        }
+        let slot = self.displayed_history.borrow();
+        let Some(displayed) = slot.as_ref().filter(|d| d.peer == peer) else {
+            return false;
+        };
+        let mut visible = self.visible_indices.borrow_mut();
+        for &idx in removed {
+            visible.remove(&idx);
+        }
+        for &idx in added {
+            visible.insert(idx);
+        }
+        if displayed
+            .pending_entries
+            .iter()
+            .any(|entry| visible.contains(&entry.index))
+        {
+            return true;
+        }
+        displayed.history_loaded
+            && displayed.loaded_start == 0
+            && displayed.has_unavailable
+            && displayed.pending_entries.is_empty()
+            && !visible.is_empty()
+    }
+
     pub(super) fn take_pending_entries(
         &self,
         peer: &AccountId,
     ) -> Option<(Vec<DisplayedEntry>, bool)> {
         let mut slot = self.displayed_history.borrow_mut();
         let displayed = slot.as_mut().filter(|d| d.peer == *peer)?;
-        Some((
-            std::mem::take(&mut displayed.pending_entries),
-            displayed.history_loaded && displayed.loaded_start == 0 && displayed.has_unavailable,
-        ))
+        if !self.viewport_tracking_active.get() {
+            return Some((
+                std::mem::take(&mut displayed.pending_entries),
+                displayed.history_loaded
+                    && displayed.loaded_start == 0
+                    && displayed.has_unavailable,
+            ));
+        }
+        let visible = self.visible_indices.borrow();
+        let mut ready = Vec::new();
+        let mut remaining = Vec::new();
+        for entry in displayed.pending_entries.drain(..) {
+            if visible.contains(&entry.index) {
+                ready.push(entry);
+            } else {
+                remaining.push(entry);
+            }
+        }
+        displayed.pending_entries = remaining;
+        let reconcile_unavailable = displayed.history_loaded
+            && displayed.loaded_start == 0
+            && displayed.has_unavailable
+            && displayed.pending_entries.is_empty()
+            && !visible.is_empty();
+        if ready.is_empty() && !reconcile_unavailable {
+            return None;
+        }
+        Some((ready, reconcile_unavailable))
     }
 
     /// Clear `ui.messages` FIRST, then dispose every per-row reactive signal owned by the previous
     /// chat so mounted Leptos views never observe disposed signals.
     pub(super) fn clear_displayed_messages(&self, ui: &Ui) {
+        self.visible_indices.borrow_mut().clear();
         let _ = ui.messages.try_set(vec![]);
+        ui.record_messages_change(MessagesChangeKind::Reset);
         let old = {
             let mut displayed = self.displayed_rows.borrow_mut();
             displayed.peer = None;
@@ -2831,10 +2963,22 @@ impl OpenChatState {
             }
         }
         displayed.peer = Some(peer);
+        if !same_peer {
+            self.visible_indices.borrow_mut().clear();
+        } else {
+            self.visible_indices
+                .borrow_mut()
+                .retain(|idx| next_rows.contains_key(idx));
+        }
         displayed.rows = next_rows;
         drop(displayed);
 
         ui.messages.set(rows);
+        ui.record_messages_change(if same_peer && !open_peer {
+            MessagesChangeKind::Refresh
+        } else {
+            MessagesChangeKind::Reset
+        });
         if open_peer {
             ui.open.set(Some(peer));
         }
@@ -3013,6 +3157,7 @@ impl OpenChatState {
     pub(super) fn close(&self, ui: &Ui) {
         self.cancel_pending_open();
         *self.displayed_history.borrow_mut() = None;
+        self.visible_indices.borrow_mut().clear();
         ui.has_older_messages.set(false);
         ui.open.set(None);
         self.clear_displayed_messages(ui);
@@ -3044,6 +3189,8 @@ impl OpenChatState {
 
     pub(super) fn clear_on_teardown(&self, ui: &Ui) {
         *self.displayed_history.borrow_mut() = None;
+        self.viewport_tracking_active.set(false);
+        self.visible_indices.borrow_mut().clear();
         self.cancel_pending_open();
         self.clear_displayed_messages(ui);
     }

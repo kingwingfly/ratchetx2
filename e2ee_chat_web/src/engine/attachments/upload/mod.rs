@@ -23,7 +23,6 @@ use crate::engine::{Engine, Inner, RETRY_MIN, VaultStore, WAITS_SIGN_IN};
 use crate::state::{UploadPauseReason, UploadState, UploadView};
 use crate::util::jittered_delay_ms;
 use crate::vault::{HistoryEntry, Outgoing, PendingUpload, ZeroizingKind, content_kind_digest_of};
-use leptos::prelude::Update;
 use pq_identity::AccountId;
 use session::attachment::{self, CHUNK_SIZE};
 use zeroize::{Zeroize, ZeroizeOnDrop};
@@ -490,12 +489,7 @@ impl<V: VaultStore> Engine<V> {
         let Some(view) = upload_view_of(peer, pending, state, pause_reason) else {
             return;
         };
-        self.ui.uploads.update(|uploads| {
-            match uploads.iter_mut().find(|u| u.attempt_id == view.attempt_id) {
-                Some(existing) => *existing = view,
-                None => uploads.push(view),
-            }
-        });
+        self.ui.upsert_upload(view);
     }
 
     /// Transition an already-displayed `Running`/`Checking`/`Retrying` card to `Paused(msg)` when
@@ -509,23 +503,14 @@ impl<V: VaultStore> Engine<V> {
         if self.shutting_down.get() || crate::glue::lock_released() {
             return;
         }
-        self.ui.uploads.update(|uploads| {
-            if let Some(existing) = uploads.iter_mut().find(|u| u.attempt_id == *attempt_id)
-                && !matches!(existing.state, UploadState::Paused(_))
-            {
-                existing.state = UploadState::Paused(msg);
-                existing.pause_reason = Some(reason);
-            }
-        });
+        let _ = self.ui.pause_upload_if_active(attempt_id, msg, reason);
     }
 
     pub(in crate::engine) fn remove_upload_view(&self, attempt_id: &[u8; 16]) {
         if self.shutting_down.get() || crate::glue::lock_released() {
             return;
         }
-        self.ui.uploads.update(|uploads| {
-            uploads.retain(|u| u.attempt_id != *attempt_id);
-        });
+        self.ui.remove_upload(attempt_id);
     }
 }
 

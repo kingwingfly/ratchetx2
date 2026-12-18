@@ -23,8 +23,9 @@ use crate::kdf_worker::KdfCancelToken;
 use crate::notify::CloseHandle;
 use crate::signer::{RootCell, SignerError};
 use crate::state::{
-    Body, ContactView, Delivery, Dialog, Link, Me, MessageView, PendingNewChat, Phase, SignIn,
-    SignInSuccessAction, Ui, UnavailableReason, merge_ordered_rows, order, order_rows,
+    Body, ContactView, Delivery, Dialog, FailedDraft, Link, Me, MessageView, MessagesChangeKind,
+    PendingNewChat, Phase, SignIn, SignInSuccessAction, Ui, UnavailableReason,
+    is_chat_pane_unobscured, merge_ordered_rows, order, order_rows,
 };
 use crate::transport::{Connect, Fetch};
 use crate::util::{describe, now, root_pk_from_invite, root_pk_to_url, short, size_u64, sleep};
@@ -318,12 +319,54 @@ pub struct VoiceSendError {
     pub waveform: Vec<u8>,
 }
 
+/// Immutable destination snapshot captured when a user starts an attachment drag or opens the
+/// native file picker so mid-gesture navigation, conversation recreation, or vault lock/reopen
+/// can never misdirect files to another chat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AttachmentTarget {
+    pub peer: AccountId,
+    pub conversation_gen: u64,
+    pub vault_gen: u64,
+}
+
+/// Correlation metadata for a text submission so local validation or IndexedDB persistence
+/// failures restore the text safely without overwriting anything typed afterward.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboundDraftMeta {
+    pub id: u64,
+    pub conversation_gen: u64,
+    pub text: String,
+}
+
+/// Labels for an outbound shared-contact card so success/failure notifications reflect durable
+/// local outbox acceptance rather than mere in-memory queue admission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboundShareMeta {
+    pub subject_label: String,
+    pub recipient_label: String,
+}
+
+/// Boxed payload for [`Sending::ContentTracked`] to keep the `Sending` queue enum compact.
+#[derive(Debug, PartialEq)]
+pub struct TrackedContent {
+    pub peer: AccountId,
+    pub conversation_gen: u64,
+    pub content: Kind,
+    pub draft: Option<OutboundDraftMeta>,
+    pub share: Option<OutboundShareMeta>,
+}
+
 /// What was sent, waiting its turn to go: a message, or a file, which is read, or starts
 /// uploading, first.
 #[derive(Debug, PartialEq)]
 pub enum Sending {
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     Content(AccountId, Kind),
-    File(AccountId, web_sys::File),
+    ContentTracked(Box<TrackedContent>),
+    FileForGen {
+        target: AttachmentTarget,
+        file: web_sys::File,
+    },
     #[allow(dead_code)] // Consumed by Phase 2b voice-message UI.
     VoiceNote {
         peer: AccountId,
@@ -336,7 +379,11 @@ pub enum Sending {
 impl Sending {
     pub(super) fn peer(&self) -> AccountId {
         match self {
-            Self::Content(peer, _) | Self::File(peer, _) | Self::VoiceNote { peer, .. } => *peer,
+            #[cfg(all(test, not(target_arch = "wasm32")))]
+            Self::Content(peer, _) => *peer,
+            Self::ContentTracked(tracked) => tracked.peer,
+            Self::VoiceNote { peer, .. } => *peer,
+            Self::FileForGen { target, .. } => target.peer,
         }
     }
 }
@@ -877,7 +924,8 @@ impl<V: VaultStore> Engine<V> {
         let _ = self.ui.open.try_set(None);
         let _ = self.ui.has_older_messages.try_set(false);
         let _ = self.ui.deleted_peer.try_set(None);
-        let _ = self.ui.uploads.try_set(vec![]);
+        self.ui.clear_uploads();
+        self.ui.clear_volatile_session_state();
         let _ = self.ui.held.try_set(HashSet::new());
         let _ = self.ui.gone.try_set(HashSet::new());
         let _ = self.ui.dialog.try_set(None);
@@ -949,6 +997,65 @@ impl<V: VaultStore> Engine<V> {
         }
     }
 
+    /// Current monotonic vault session generation (bumped on lock, reset, and `pagehide`).
+    pub fn current_vault_gen(&self) -> u64 {
+        self.vault_gen()
+    }
+
+    /// Current monotonic open-chat generation (bumped on open, close, and active-peer deletion).
+    pub fn current_open_gen(&self) -> u64 {
+        self.open_chat.tracker().generation()
+    }
+
+    /// Enable or disable per-message viewport-visibility tracking (`IntersectionObserver` in the
+    /// browser; disabled in headless host tests unless explicitly toggled).
+    pub fn set_viewport_read_tracking(&self, active: bool) {
+        self.open_chat.set_viewport_read_tracking(active);
+    }
+
+    /// Clear tracked visible message indices when `<Messages>` unmounts without disabling
+    /// browser viewport-visibility gating (`P1 #1`).
+    pub fn clear_visible_message_indices_for_gen(&self, peer: AccountId, open_gen: u64) {
+        self.open_chat
+            .clear_visible_indices_for(peer, Some(open_gen));
+    }
+
+    /// Record `[data-index]` rows entering or leaving `.messages` viewport for `(peer, open_gen)`,
+    /// returning `true` if any pending unread entry is now eligible for acknowledgement.
+    pub fn update_visible_message_indices_for_gen(
+        &self,
+        peer: AccountId,
+        open_gen: u64,
+        added: &[u64],
+        removed: &[u64],
+    ) -> bool {
+        self.open_chat
+            .update_visible_indices(peer, Some(open_gen), added, removed)
+    }
+
+    /// Test helper updating visible message indices for `peer` regardless of open generation.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub fn update_visible_message_indices(
+        &self,
+        peer: AccountId,
+        added: &[u64],
+        removed: &[u64],
+    ) -> bool {
+        self.open_chat
+            .update_visible_indices(peer, None, added, removed)
+    }
+
+    /// Whether the currently open chat pane is unobscured (visible tab, unlocked, no modal/viewer/
+    /// expanded call overlay).
+    pub fn is_open_chat_unobscured(&self) -> bool {
+        self.is_open_chat_visible()
+    }
+
+    /// Reconcile unread messages for the currently open chat once its pane becomes unobscured.
+    pub fn notify_open_chat_revealed(&self) {
+        self.schedule_mark_open_chat_read();
+    }
+
     /// Send `what` once everything sent before it went: messages go in the order they were
     /// sent, as the ratchet numbers them in the order it encrypts them. Sending each at once
     /// would not keep that order, as a file waits to be read, an attachment for its upload to
@@ -980,48 +1087,131 @@ impl<V: VaultStore> Engine<V> {
             let Some(next) = self.queue.pop_front() else {
                 break;
             };
-            let sent = match next {
-                Sending::Content(peer, content) => self.send(peer, content).await,
-                Sending::File(peer, file) => self.send_file(peer, file).await,
+            match next {
+                #[cfg(all(test, not(target_arch = "wasm32")))]
+                Sending::Content(peer, content) => {
+                    let sent = self.send(peer, content).await;
+                    if !self.is_live(vgen) {
+                        break;
+                    }
+                    if let Err(e) = sent {
+                        self.ui.notify(e);
+                    }
+                }
+                Sending::ContentTracked(tracked) => {
+                    let TrackedContent {
+                        peer,
+                        conversation_gen,
+                        content,
+                        draft,
+                        share,
+                    } = *tracked;
+                    let had_draft = draft.is_some();
+                    let sent = self
+                        .send_returning_index_for_gen(peer, Some(conversation_gen), content)
+                        .await;
+                    if !self.is_live(vgen) {
+                        break;
+                    }
+                    if had_draft {
+                        self.ui.release_draft_recovery_slots(1);
+                    }
+                    match sent {
+                        Ok(_) => {
+                            if let Some(meta) = share {
+                                self.ui.notify(format!(
+                                    "Shared {} with {}.",
+                                    meta.subject_label, meta.recipient_label
+                                ));
+                            }
+                        }
+                        Err(err) => {
+                            if let Some(meta) = draft {
+                                if self
+                                    .ui
+                                    .contact(&peer)
+                                    .is_some_and(|c| c.conversation_gen == meta.conversation_gen)
+                                {
+                                    self.ui.push_failed_draft(FailedDraft {
+                                        id: meta.id,
+                                        peer,
+                                        conversation_gen: meta.conversation_gen,
+                                        text: meta.text,
+                                        error: err.clone(),
+                                    });
+                                }
+                                self.ui.notify(err);
+                            } else if let Some(meta) = share {
+                                self.ui.notify(format!(
+                                    "Could not share {} with {}: {err}",
+                                    meta.subject_label, meta.recipient_label
+                                ));
+                            } else {
+                                self.ui.notify(err);
+                            }
+                        }
+                    }
+                }
+                Sending::FileForGen { target, file } => {
+                    let sent = if target.vault_gen != vgen {
+                        Err("The vault session changed before the file could be attached.".into())
+                    } else {
+                        self.send_file_with_voice_for_gen(
+                            target.peer,
+                            Some(target.conversation_gen),
+                            file,
+                            None,
+                        )
+                        .await
+                    };
+                    if !self.is_live(vgen) {
+                        break;
+                    }
+                    if let Err(e) = sent {
+                        self.ui.notify(e);
+                    }
+                }
                 Sending::VoiceNote {
                     peer,
                     file,
                     duration_ms,
                     waveform,
                 } => {
-                    self.send_file_with_voice(
-                        peer,
-                        file,
-                        Some(VoiceNoteMeta {
-                            duration_ms,
-                            waveform,
-                        }),
-                    )
-                    .await
+                    let sent = self
+                        .send_file_with_voice(
+                            peer,
+                            file,
+                            Some(VoiceNoteMeta {
+                                duration_ms,
+                                waveform,
+                            }),
+                        )
+                        .await;
+                    if !self.is_live(vgen) {
+                        break;
+                    }
+                    if let Err(e) = sent {
+                        self.ui.notify(e);
+                    }
                 }
-            };
-            if !self.is_live(vgen) {
-                break;
-            }
-            if let Err(e) = sent {
-                self.ui.notify(e);
             }
         }
-    }
-
-    /// Send `file` to `peer`: all files (including 0-byte files) route unconditionally through
-    /// the chunked encrypted attachment path (`attachment.v1`) so mailbox envelopes stay bounded.
-    async fn send_file(
-        self: &Rc<Self>,
-        peer: AccountId,
-        file: web_sys::File,
-    ) -> Result<(), String> {
-        self.send_file_with_voice(peer, file, None).await
     }
 
     async fn send_file_with_voice(
         self: &Rc<Self>,
         peer: AccountId,
+        file: web_sys::File,
+        voice: Option<VoiceNoteMeta>,
+    ) -> Result<(), String> {
+        self.send_file_with_voice_for_gen(peer, None, file, voice)
+            .await
+    }
+
+    async fn send_file_with_voice_for_gen(
+        self: &Rc<Self>,
+        peer: AccountId,
+        expected_conversation_gen: Option<u64>,
         file: web_sys::File,
         voice: Option<VoiceNoteMeta>,
     ) -> Result<(), String> {
@@ -1034,8 +1224,13 @@ impl<V: VaultStore> Engine<V> {
                 size_u64(MAX_FILE_SIZE as u64)
             ));
         }
-        self.send_attachment_with_voice(peer, ChunkSource::File(file), voice)
-            .await
+        self.send_attachment_with_voice_for_gen(
+            peer,
+            expected_conversation_gen,
+            ChunkSource::File(file),
+            voice,
+        )
+        .await
     }
 
     /// Queue a recorded voice message for FIFO delivery to `peer` over the existing encrypted
@@ -1226,6 +1421,8 @@ impl<V: VaultStore> Engine<V> {
         }
         self.start_waiting_uploads().await;
         if self.is_live(vgen) && self.startup.sign_out_gen() == sign_out_gen {
+            self.ui
+                .set_server_sign_in_state(Ok(Some(signed_in.clone())));
             self.wake();
         }
         Ok(signed_in)
@@ -1247,6 +1444,7 @@ impl<V: VaultStore> Engine<V> {
                     handle.close();
                 }
                 self.ui.live.set(false);
+                self.ui.set_server_sign_in_state(Ok(None));
                 self.startup.on_signed_out();
                 Ok(())
             }
@@ -1873,7 +2071,8 @@ impl Engine<Vault> {
         }
         self.ui.me.set(None);
         self.ui.clear_contacts();
-        self.ui.uploads.set(vec![]);
+        self.ui.clear_uploads();
+        self.ui.clear_volatile_session_state();
         self.ui.held.set(HashSet::new());
         self.ui.dialog.set(None);
         self.ui.phase.set(Phase::Locked);
@@ -2104,11 +2303,22 @@ impl Engine<Vault> {
 impl<V: VaultStore> Engine<V> {
     /// Save `content` for `peer`, then push it, encrypted as its turn comes. What the user sends
     /// goes through [`Engine::queue`], to go in order.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     async fn send(&self, peer: AccountId, content: Kind) -> Result<(), String> {
         self.send_returning_index(peer, content).await.map(drop)
     }
 
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     async fn send_returning_index(&self, peer: AccountId, content: Kind) -> Result<u64, String> {
+        self.send_returning_index_for_gen(peer, None, content).await
+    }
+
+    async fn send_returning_index_for_gen(
+        &self,
+        peer: AccountId,
+        expected_conversation_gen: Option<u64>,
+        content: Kind,
+    ) -> Result<u64, String> {
         let vgen = self.vault_gen();
         let index = {
             let mut guard = self.lock_inner().await;
@@ -2116,6 +2326,12 @@ impl<V: VaultStore> Engine<V> {
                 return Err("locked".into());
             }
             let inner = guard.as_mut().ok_or("locked")?;
+            if let Some(expected_gen) = expected_conversation_gen {
+                let actual = inner.contact(&peer).map(|c| c.state.conversation_gen);
+                if actual != Some(expected_gen) {
+                    return Err("That chat changed before the message could be sent.".into());
+                }
+            }
             let view = inner.add(&peer, content, false).await?;
             if !self.is_live(vgen) {
                 return Err("locked".into());
@@ -2191,16 +2407,48 @@ impl<V: VaultStore> Engine<V> {
         self.open_chat.record_displayed_entries(peer, entries);
     }
 
-    /// Whether the currently open chat pane is visible to the user (browser tab visible AND not
-    /// obscured by the full-viewport expanded [`ActiveCallOverlay`]).
+    /// Whether the currently open chat pane is visible to the user (browser tab visible, unlocked,
+    /// and not obscured by a modal dialog, media viewer, or expanded [`ActiveCallOverlay`]).
     pub(super) fn is_open_chat_visible(&self) -> bool {
-        if !is_page_visible() {
-            return false;
-        }
-        self.ui
+        let unlocked = self
+            .ui
+            .phase
+            .try_with_untracked(|p| *p == Phase::Unlocked)
+            .unwrap_or(false);
+        let has_dialog = self
+            .ui
+            .dialog
+            .try_with_untracked(Option::is_some)
+            .unwrap_or(false);
+        let has_viewer = self
+            .ui
+            .viewer
+            .try_with_untracked(Option::is_some)
+            .unwrap_or(false);
+        let has_opening = self
+            .ui
+            .opening
+            .try_with_untracked(Option::is_some)
+            .unwrap_or(false);
+        let has_streaming = self
+            .ui
+            .streaming
+            .try_with_untracked(Option::is_some)
+            .unwrap_or(false);
+        let call_expanded = self
+            .ui
             .call
             .try_with_untracked(|c| c.as_ref().is_some_and(|c| !c.minimized))
-            != Some(true)
+            .unwrap_or(false);
+        is_chat_pane_unobscured(
+            is_page_visible(),
+            unlocked,
+            has_dialog,
+            has_viewer,
+            has_opening,
+            has_streaming,
+            call_expanded,
+        )
     }
 
     /// Reconcile unread messages for the currently open chat when a full-viewport call overlay is
@@ -2241,8 +2489,9 @@ impl<V: VaultStore> Engine<V> {
         {
             return;
         }
-        let can_ack_now =
-            self.is_open_chat_visible() && inner.contacts.iter().any(|c| c.peer == *peer);
+        let can_ack_now = self.is_open_chat_visible()
+            && !self.open_chat.is_viewport_read_tracking()
+            && inner.contacts.iter().any(|c| c.peer == *peer);
         if can_ack_now {
             if inner
                 .contact(peer)
@@ -2597,6 +2846,7 @@ impl<V: VaultStore> Engine<V> {
             self.ui.messages.update(|messages| {
                 merge_ordered_rows(messages, added_rows, &me, &peer);
             });
+            self.ui.record_messages_change(MessagesChangeKind::Prepend);
         }
         self.open_chat.extend_earlier_history(
             peer,
@@ -2866,7 +3116,10 @@ impl<V: VaultStore> Engine<V> {
 
     /// Purge in-flight queued sends and viewer attachment opening state for a deleted `peer`.
     pub(super) fn purge_peer_transient_state(&self, peer: &AccountId) {
-        self.queue.purge_peer_sending(peer);
+        let purged_drafts = self.queue.purge_peer_sending(peer);
+        if purged_drafts > 0 {
+            self.ui.release_draft_recovery_slots(purged_drafts);
+        }
         self.media.cancel_peer_openings(peer);
         if self
             .ui
@@ -3047,9 +3300,8 @@ impl<V: VaultStore> Engine<V> {
                 }) {
                     self.ui.streaming.set(None);
                 }
-                self.ui.uploads.update(|uploads| {
-                    uploads.retain(|upload| upload.peer != peer);
-                });
+                self.ui.remove_uploads_for_peer(&peer);
+                self.ui.clear_drafts_for_peer(&peer);
                 self.ui.held.update(|held| held.retain(|(p, _)| *p != peer));
                 self.ui.gone.update(|gone| gone.retain(|(p, _)| *p != peer));
                 self.queue.clear_peer_sign_in_wait(&peer);
@@ -4619,8 +4871,12 @@ impl<V: VaultStore> Engine<V> {
         let me = inner.client.account_id();
         let added_rows = self.open_chat.upsert_new_rows(*peer, views);
         if !added_rows.is_empty() {
+            let has_outgoing = added_rows.iter().any(|r| r.outgoing);
             self.ui.messages.update(|messages| {
                 merge_ordered_rows(messages, added_rows, &me, peer);
+            });
+            self.ui.record_messages_change(MessagesChangeKind::Append {
+                outgoing: has_outgoing,
             });
             if has_file_view {
                 self.ui.files_revision.update(|v| {
@@ -4659,6 +4915,7 @@ impl<V: VaultStore> Engine<V> {
                 .map(|row| (row.index, row))
                 .collect();
             let place_map: HashMap<u64, u64> = place_updates.into_iter().collect();
+            let mut reordered = false;
             self.ui.messages.update(|messages| {
                 let mut order_dirty = false;
                 for message in messages.iter_mut() {
@@ -4677,8 +4934,12 @@ impl<V: VaultStore> Engine<V> {
                 }
                 if order_dirty {
                     order_rows(messages, &me, peer);
+                    reordered = true;
                 }
             });
+            if reordered {
+                self.ui.record_messages_change(MessagesChangeKind::Reorder);
+            }
         }
         for signals in disposed_signals {
             signals.dispose();

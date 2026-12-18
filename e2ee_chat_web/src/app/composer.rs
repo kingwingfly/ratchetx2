@@ -1,16 +1,18 @@
+use std::cell::Cell;
+
 use leptos::{ev, html, prelude::*, task::spawn_local};
 use pq_identity::AccountId;
 use wasm_bindgen::JsCast;
 
 use crate::{
-    content,
+    engine::AttachmentTarget,
     icon::{Icon, icon},
-    state::{Phase, format_duration_ms},
+    state::{FailedDraft, Phase, format_duration_ms},
     util::hex,
 };
 
 use super::{
-    common::{send, send_files_to},
+    common::{capture_writable_attachment_target, send_files_to_target, send_tracked_text},
     engine,
     media::release,
     ui,
@@ -19,6 +21,54 @@ use super::{
         VoiceShortcutAction, file_blob_url, push_live_level, voice_recording_shortcut_action,
     },
 };
+
+/// Allocate a session-monotonic correlation ID for draft failure recovery (`P2 #3`).
+fn next_draft_id() -> u64 {
+    thread_local! {
+        static NEXT_DRAFT_ID: Cell<u64> = const { Cell::new(0) };
+    }
+    NEXT_DRAFT_ID.with(|cell| {
+        let next = cell.get().wrapping_add(1).max(1);
+        cell.set(next);
+        next
+    })
+}
+
+/// Merge a restored failed draft into `current` without overwriting text typed afterward (`P2 #3`).
+pub(super) fn merge_restored_draft(failed_text: &str, current: &str) -> String {
+    if current.trim().is_empty() {
+        failed_text.to_string()
+    } else if failed_text.trim().is_empty() {
+        current.to_string()
+    } else {
+        format!("{failed_text}\n\n{current}")
+    }
+}
+
+/// Whether a composer `<textarea>` keydown event should submit the message as a bare `Enter`
+/// (`P2 #9`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn should_submit_composer_keydown(
+    autofocus_enabled: bool,
+    key: &str,
+    default_prevented: bool,
+    repeat: bool,
+    is_composing: bool,
+    shift: bool,
+    ctrl: bool,
+    alt: bool,
+    meta: bool,
+) -> bool {
+    autofocus_enabled
+        && key == "Enter"
+        && !default_prevented
+        && !repeat
+        && !is_composing
+        && !shift
+        && !ctrl
+        && !alt
+        && !meta
+}
 
 /// Lifecycle state of the in-composer voice message recorder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,13 +142,34 @@ pub(super) fn is_touch_device() -> bool {
 #[component]
 pub(super) fn Composer(
     peer: AccountId,
+    label: Signal<String>,
     disabled: Signal<bool>,
     placeholder: Signal<&'static str>,
 ) -> impl IntoView {
     let ui = ui();
-    let text = RwSignal::new(String::new());
+    let current_conv_gen = move || ui.contact(&peer).map_or(0, |c| c.conversation_gen);
+    let initial_conv_gen = current_conv_gen();
+    let text = RwSignal::new(ui.draft(peer, initial_conv_gen));
+    let draft_conv_gen = StoredValue::new(initial_conv_gen);
+    let picker_target = StoredValue::new(None::<AttachmentTarget>);
     let textarea = NodeRef::<html::Textarea>::new();
     let file_input = NodeRef::<html::Input>::new();
+
+    // Re-sync composer draft if the conversation generation changes for this peer (e.g. recreate).
+    Effect::new(move || {
+        let next_gen = current_conv_gen();
+        if draft_conv_gen.get_value() != next_gen {
+            draft_conv_gen.set_value(next_gen);
+            text.set(ui.draft(peer, next_gen));
+        }
+    });
+    let set_draft_text = move |next: String| {
+        text.set(next.clone());
+        let conv_gen = current_conv_gen();
+        if conv_gen != 0 {
+            ui.set_draft(peer, conv_gen, next);
+        }
+    };
 
     let rec_phase = RwSignal::new(RecorderPhase::Idle);
     let rec_elapsed_ms = RwSignal::new(0u32);
@@ -560,45 +631,89 @@ pub(super) fn Composer(
         }
     });
 
-    // Typing goes to the composer when a chat opens on devices with a physical keyboard;
-    // skip on portable/touch devices so the virtual keyboard does not pop up automatically.
-    Effect::new(move || {
+    // Typing goes to the composer when a chat opens (or becomes writable after request acceptance)
+    // on devices with a physical keyboard, provided the user has not intentionally moved focus to
+    // another interactive control or modal (`P2 #9`).
+    let focused_once = StoredValue::new(false);
+    Effect::new(move |prev_disabled: Option<bool>| {
+        let is_disabled = disabled.get();
+        let idle = rec_phase.get() == RecorderPhase::Idle;
+        let dialog_open = ui.dialog.with(Option::is_some);
+        let becoming_writable = prev_disabled == Some(true) && !is_disabled;
+        let initial_focus = !focused_once.get_value() && !is_disabled;
         if autofocus_allowed()
-            && !disabled.get_untracked()
-            && rec_phase.get() == RecorderPhase::Idle
-            && let Some(textarea) = textarea.get()
+            && !is_disabled
+            && idle
+            && !dialog_open
+            && (initial_focus || becoming_writable)
+            && let Some(ta) = textarea.get()
         {
-            let _ = textarea.focus();
+            let active_elsewhere = document().active_element().is_some_and(|active| {
+                !active.is_same_node(Some(ta.as_ref()))
+                    && document()
+                        .body()
+                        .is_none_or(|body| !active.is_same_node(Some(body.as_ref())))
+                    && active.tag_name() != "HTML"
+                    && !active.class_list().contains("chat-item")
+            });
+            if !active_elsewhere {
+                let _ = ta.focus();
+                focused_once.set_value(true);
+            }
         }
+        is_disabled
     });
 
-    let submit = move || {
+    let submit_text = move |raw: String, clear_composer: bool| -> bool {
         if disabled.get_untracked() {
-            return;
+            return false;
         }
-        let message = text.get_untracked();
-        let trimmed = message.trim();
+        let trimmed = raw.trim();
         if trimmed.is_empty() {
-            return;
+            return false;
         }
         if trimmed.len() > crate::engine::MAX_TEXT_BYTES {
             ui.notify(format!(
                 "Message is too long (maximum {} KiB).",
                 crate::engine::MAX_TEXT_BYTES / 1024
             ));
-            return;
+            return false;
         }
-        if send(peer, content::Kind::Text(trimmed.to_string())) {
-            text.set(String::new());
+        let Some(conv_gen) = ui
+            .contact(&peer)
+            .filter(|c| !c.request)
+            .map(|c| c.conversation_gen)
+        else {
+            ui.notify("That chat is no longer available.");
+            return false;
+        };
+        let draft_id = next_draft_id();
+        if send_tracked_text(peer, conv_gen, draft_id, trimmed.to_string()) {
+            if clear_composer {
+                set_draft_text(String::new());
+            }
+            true
+        } else {
+            false
         }
     };
 
+    let submit = move || {
+        let _ = submit_text(text.get_untracked(), true);
+    };
+
     let on_keydown = move |event: ev::KeyboardEvent| {
-        if autofocus_allowed()
-            && event.key() == "Enter"
-            && !event.shift_key()
-            && !event.is_composing()
-        {
+        if should_submit_composer_keydown(
+            autofocus_allowed(),
+            &event.key(),
+            event.default_prevented(),
+            event.repeat(),
+            event.is_composing(),
+            event.shift_key(),
+            event.ctrl_key(),
+            event.alt_key(),
+            event.meta_key(),
+        ) {
             event.prevent_default();
             submit();
         }
@@ -606,15 +721,32 @@ pub(super) fn Composer(
 
     let on_files_change = move |event: ev::Event| {
         let input: web_sys::HtmlInputElement = event_target(&event);
-        if ui.open.get_untracked() == Some(peer)
-            && disabled.try_get_untracked() == Some(false)
-            && let Some(files) = input.files()
-        {
-            send_files_to(peer, files);
+        let captured = picker_target.try_update_value(Option::take).flatten();
+        if let Some(target) = captured {
+            let matches_live =
+                capture_writable_attachment_target(ui, engine().current_vault_gen(), Some(peer))
+                    .is_some_and(|(live, _)| live == target);
+            if matches_live && disabled.try_get_untracked() == Some(false) {
+                if let Some(files) = input.files() {
+                    send_files_to_target(target, files);
+                }
+            } else {
+                ui.notify("That chat changed before the selected files could be attached.");
+            }
         }
         // So that picking the same file again sends it again.
         input.set_value("");
     };
+
+    let failed_for_chat = Memo::new(move |_| {
+        let conv_gen = current_conv_gen();
+        ui.failed_drafts.with(|list| {
+            list.iter()
+                .filter(|d| d.peer == peer && d.conversation_gen == conv_gen)
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+    });
 
     let rows = move || text.with(|text| text.split('\n').count().clamp(1, 6));
     let composer_mode = Memo::new(move |_| match rec_phase.get() {
@@ -626,11 +758,99 @@ pub(super) fn Composer(
         | RecorderPhase::Stopping
         | RecorderPhase::Finishing => ComposerMode::Recording,
     });
+    let composer_aria_label = move || {
+        let who = label.get();
+        if who.is_empty() {
+            "Message".to_string()
+        } else {
+            format!("Message to {who}")
+        }
+    };
+    let shortcut_hint = move || {
+        if autofocus_allowed() {
+            "Press Enter to send, Shift+Enter for a new line."
+        } else {
+            "Press Send to send your message."
+        }
+    };
 
     view! {
+        <Show when=move || !failed_for_chat.with(Vec::is_empty)>
+            <div class="draft-recovery-list" role="region" aria-label="Unsent messages">
+                <For
+                    each=move || failed_for_chat.get()
+                    key=|item: &FailedDraft| item.id
+                    children=move |item: FailedDraft| {
+                        let id = item.id;
+                        let saved_text = item.text.clone();
+                        let saved_for_restore = saved_text.clone();
+                        let saved_for_retry = saved_text.clone();
+                        let err = item.error.clone();
+                        let preview = crate::util::sanitize_preview_text(&saved_text, 80);
+                        view! {
+                            <div class="draft-recovery" role="alert">
+                                <div class="draft-recovery-copy">
+                                    <strong>"Message not saved"</strong>
+                                    <span class="draft-recovery-error">{err}</span>
+                                    <span class="draft-recovery-preview">{preview}</span>
+                                </div>
+                                <div class="draft-recovery-actions">
+                                    <button
+                                        type="button"
+                                        class="btn small"
+                                        on:click=move |_| {
+                                            ui.remove_failed_draft(id);
+                                            let merged = merge_restored_draft(
+                                                &saved_for_restore,
+                                                &text.get_untracked(),
+                                            );
+                                            set_draft_text(merged);
+                                            if let Some(ta) = textarea.try_get_untracked().flatten() {
+                                                let _ = ta.focus();
+                                            }
+                                        }
+                                    >
+                                        "Restore"
+                                    </button>
+                                    <button
+                                        type="button"
+                                        class="btn primary small"
+                                        disabled=disabled
+                                        on:click=move |_| {
+                                            // Release this card's recovery slot before reserving a
+                                            // fresh one so retrying when at capacity still succeeds.
+                                            let removed = ui.remove_failed_draft(id);
+                                            if !submit_text(saved_for_retry.clone(), false)
+                                                && let Some(prev) = removed
+                                            {
+                                                ui.push_failed_draft(prev);
+                                            }
+                                        }
+                                    >
+                                        "Retry"
+                                    </button>
+                                    <button
+                                        type="button"
+                                        class="btn icon small quiet"
+                                        title="Dismiss unsent message"
+                                        aria-label="Dismiss unsent message"
+                                        on:click=move |_| {
+                                            ui.remove_failed_draft(id);
+                                        }
+                                    >
+                                        {icon(Icon::Close)}
+                                    </button>
+                                </div>
+                            </div>
+                        }
+                    }
+                />
+            </div>
+        </Show>
         {move || match composer_mode.get() {
             ComposerMode::Text => view! {
                 <div class="composer">
+                    <span id="composer-hint" class="sr-only">{shortcut_hint}</span>
                     <button
                         type="button"
                         class="btn icon"
@@ -638,8 +858,15 @@ pub(super) fn Composer(
                         aria-label="Attach files"
                         disabled=disabled
                         on:click=move |_| {
-                            if let Some(input) = file_input.get_untracked() {
-                                input.click();
+                            if let Some((target, _)) = capture_writable_attachment_target(
+                                ui,
+                                engine().current_vault_gen(),
+                                Some(peer),
+                            ) {
+                                picker_target.set_value(Some(target));
+                                if let Some(input) = file_input.get_untracked() {
+                                    input.click();
+                                }
                             }
                         }
                     >
@@ -654,10 +881,12 @@ pub(super) fn Composer(
                                 matches_media("(pointer: coarse)"),
                             )
                         }
+                        aria-label=composer_aria_label
+                        aria-describedby="composer-hint"
                         placeholder=move || placeholder.get()
                         disabled=disabled
                         prop:value=move || text.get()
-                        on:input=move |event| text.set(event_target_value(&event))
+                        on:input=move |event| set_draft_text(event_target_value(&event))
                         on:keydown=on_keydown
                     ></textarea>
                     <button

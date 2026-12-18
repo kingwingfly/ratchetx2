@@ -3,24 +3,28 @@ use pq_identity::{AccountId, RootPublicKey};
 use crate::util::{hex, root_pk_to_text, root_pk_to_url};
 
 use super::machine::{
-    BackGoal, ChatEntry, ChatHistory, CursorState, HistoryOp, MAX_ENTRIES, PendingBack,
-    PendingNavigation, Reservation, ReservationOwner, Transition, UiAction, UnpushedStartup,
+    BACK_RECOVERY_GRACE_MS, BackAbortReason, BackGoal, ChatEntry, ChatHistory, CursorState,
+    HistoryOp, MAX_ENTRIES, PendingBack, PendingNavigation, Reservation, ReservationOwner,
+    Transition, UiAction, UnpushedStartup,
 };
 
 struct HistoryHarness {
     history: ChatHistory,
+    now_ms: u64,
 }
 
 impl HistoryHarness {
     fn new(session: &str) -> Self {
         Self {
             history: ChatHistory::new(session.to_string(), None, String::new()),
+            now_ms: 1_000,
         }
     }
 
     fn reloaded(session: &str, state: Option<&str>, hash: &str) -> Self {
         Self {
             history: ChatHistory::new(session.to_string(), state, hash.to_string()),
+            now_ms: 1_000,
         }
     }
 
@@ -82,7 +86,10 @@ impl HistoryHarness {
     }
 
     fn tag_frag(&mut self, hash: &str) -> String {
-        match self.history.on_popstate(None, hash, false, |_| true) {
+        match self
+            .history
+            .on_popstate(None, hash, false, self.now_ms, |_| true)
+        {
             Transition {
                 history: Some(HistoryOp::Tag(tag)),
                 ui: UiAction::None,
@@ -93,11 +100,13 @@ impl HistoryHarness {
     }
 
     fn pop(&mut self, state: Option<&str>, hash: &str) -> Transition {
-        self.history.on_popstate(state, hash, false, |_| true)
+        self.history
+            .on_popstate(state, hash, false, self.now_ms, |_| true)
     }
 
     fn pop_peer(&mut self, state: Option<&str>, hash: &str, only: AccountId) -> Transition {
-        self.history.on_popstate(state, hash, false, |p| *p == only)
+        self.history
+            .on_popstate(state, hash, false, self.now_ms, |p| *p == only)
     }
 
     fn assert_pop_back(&mut self, state: Option<&str>, hash: &str) {
@@ -138,9 +147,20 @@ impl HistoryHarness {
         hash: &str,
         peer: AccountId,
     ) -> String {
+        self.abort_back_replace_with(attempt, BackAbortReason::FailedSync, state, hash, peer)
+    }
+
+    fn abort_back_replace_with(
+        &mut self,
+        attempt: u64,
+        reason: BackAbortReason,
+        state: Option<&str>,
+        hash: &str,
+        peer: AccountId,
+    ) -> String {
         match self
             .history
-            .on_back_aborted(attempt, state, hash, |p| *p == peer)
+            .on_back_aborted(attempt, reason, state, hash, self.now_ms, |p| *p == peer)
         {
             Transition {
                 history: Some(HistoryOp::Replace(tok)),
@@ -351,12 +371,12 @@ fn chat_history_deleting_open_chat_pops_entry_without_trapping_forward() {
     ));
     assert_eq!(
         h.history
-            .on_popstate(Some(&list_token), "", false, |_| false),
+            .on_popstate(Some(&list_token), "", false, h.now_ms, |_| false),
         HistoryHarness::transition(UiAction::Close, false)
     );
     assert_eq!(
         h.history
-            .on_popstate(Some(&chat_token), "", false, |_| false),
+            .on_popstate(Some(&chat_token), "", false, h.now_ms, |_| false),
         HistoryHarness::transition(UiAction::Close, false)
     );
     let _ = h.open_replace(bob, "");
@@ -517,17 +537,24 @@ fn chat_history_reuses_pre_reload_slot_reconciles_locked_back_and_honors_back_af
     let (tag_list, _) = locked_back.open_push(alice, "");
     assert_eq!(tag_list, None);
 
-    // Slow `history.back()` timeout closes UI directly; late popstate and Forward still work.
+    // Slow `history.back()` timeout closes UI directly; late popstate reconciles cleanly and
+    // Forward still works.
     let mut slow = HistoryHarness::new("sess-slow");
     let (list_token, alice_token) = slow.open_push(alice, "");
     let list_token = list_token.expect("list tag");
     let attempt = slow.close_back();
     assert_eq!(
-        slow.history
-            .on_back_aborted(attempt, Some(&alice_token), "", |_| true),
+        slow.history.on_back_aborted(
+            attempt,
+            BackAbortReason::TimedOut,
+            Some(&alice_token),
+            "",
+            slow.now_ms,
+            |_| true,
+        ),
         HistoryHarness::transition(UiAction::Close, false)
     );
-    assert_eq!(slow.pop(Some(&list_token), "").ui, UiAction::Close);
+    assert_eq!(slow.pop(Some(&list_token), "").ui, UiAction::None);
     assert_eq!(
         slow.pop_peer(Some(&alice_token), "", alice),
         HistoryHarness::transition(UiAction::Open(alice), false)
@@ -768,7 +795,7 @@ fn chat_history_handles_pre_reload_fragments_and_startup_modal_back_edges() {
     assert_eq!(
         unres
             .history
-            .on_popstate(Some(&unres_list), "", true, |_| true),
+            .on_popstate(Some(&unres_list), "", true, unres.now_ms, |_| true),
         HistoryHarness::transition(UiAction::Close, true)
     );
 
@@ -779,9 +806,13 @@ fn chat_history_handles_pre_reload_fragments_and_startup_modal_back_edges() {
     close_startup.close_back();
     let startup_res = close_startup.reserve_unpushed("");
     assert_eq!(
-        close_startup
-            .history
-            .on_popstate(Some(&close_list), "", true, |_| true),
+        close_startup.history.on_popstate(
+            Some(&close_list),
+            "",
+            true,
+            close_startup.now_ms,
+            |_| true,
+        ),
         HistoryHarness::transition(UiAction::Close, false)
     );
     assert!(
@@ -976,5 +1007,229 @@ fn chat_history_typed_reservation_owner_and_unpushed_startup_transitions() {
         h.pop(Some("unrelated-app-state"), "#section").ui,
         UiAction::Close
     );
+    assert_eq!(h.history.cursor_state(), CursorState::List);
+}
+
+#[test]
+fn chat_history_reconciles_delayed_back_after_timeout_without_breaking_genuine_back() {
+    let alice = AccountId::from_bytes([0xa1; 32]);
+    let bob = AccountId::from_bytes([0xb2; 32]);
+    let carol = AccountId::from_bytes([0xc3; 32]);
+
+    // 1. Genuine browser Back *inside* the grace window after an ignored programmatic Back timed
+    //    out and deferred peer B replaced A in place: because `popstate(list)` is ambiguous, we
+    //    preserve native navigation (closing B without re-pushing B or discarding Forward) (`P2 #5`).
+    let mut h = HistoryHarness::new("sess-genuine-back-inside-grace");
+    let (list_tok, alice_tok) = h.open_push(alice, "");
+    let list_tok = list_tok.expect("list tag");
+    let attempt = h.close_back();
+    assert_eq!(h.history.user_open(bob, "").ui, UiAction::None);
+    let bob_tok = h.abort_back_replace_with(
+        attempt,
+        BackAbortReason::TimedOut,
+        Some(&alice_tok),
+        "",
+        bob,
+    );
+    h.now_ms += 200; // Well inside `BACK_RECOVERY_GRACE_MS`.
+    assert_eq!(
+        h.pop_peer(Some(&list_tok), "", bob),
+        HistoryHarness::transition(UiAction::Close, false),
+        "genuine Back inside grace must close B rather than re-pushing B"
+    );
+    // Forward back onto B still works because the Forward stack was preserved.
+    assert_eq!(
+        h.pop_peer(Some(&bob_tok), "", bob),
+        HistoryHarness::transition(UiAction::Open(bob), false),
+    );
+
+    // 2. Timeout recovery followed by another user navigation (B -> C): genuine Back closes C.
+    let mut h2 = HistoryHarness::new("sess-delayed-nav");
+    let (list_tok2, alice_tok2) = h2.open_push(alice, "");
+    let list_tok2 = list_tok2.expect("list tag");
+    let attempt2 = h2.close_back();
+    assert_eq!(h2.history.user_open(bob, "").ui, UiAction::None);
+    let _ = h2.abort_back_replace_with(
+        attempt2,
+        BackAbortReason::TimedOut,
+        Some(&alice_tok2),
+        "",
+        bob,
+    );
+    let _carol_tok = h2.open_replace(carol, "");
+    assert_eq!(
+        h2.pop_peer(Some(&list_tok2), "", carol),
+        HistoryHarness::transition(UiAction::Close, false),
+        "genuine Back after another user navigation must close C"
+    );
+
+    // 3. Delayed intermediate fragment hops (`list -> A -> #frag1 -> #frag2`, Close times out on
+    //    #frag2 and closes UI): delayed hops onto #frag1 and A must continue unwinding to list
+    //    rather than reopening A (`P2 #6`).
+    let mut hf = HistoryHarness::new("sess-delayed-frag-hops");
+    let (list_tokf, alice_tokf) = hf.open_push(alice, "");
+    let list_tokf = list_tokf.expect("list tag");
+    let frag1_tok = hf.tag_frag("#section-1");
+    let frag2_tok = hf.tag_frag("#section-2");
+    let attemptf = hf.close_back();
+    assert_eq!(
+        hf.history.on_back_aborted(
+            attemptf,
+            BackAbortReason::TimedOut,
+            Some(&frag2_tok),
+            "#section-2",
+            hf.now_ms,
+            |_| true,
+        ),
+        HistoryHarness::transition(UiAction::Close, false)
+    );
+    hf.now_ms += 100;
+    // Delayed first hop lands on `#section-1` -> continues unwinding, never reopens Alice.
+    let hop1 = hf.pop(Some(&frag1_tok), "#section-1");
+    assert!(
+        matches!(
+            hop1,
+            Transition {
+                history: Some(HistoryOp::Back(_)),
+                ui: UiAction::None,
+                ..
+            }
+        ),
+        "delayed hop onto intermediate fragment must continue unwinding, got {hop1:?}"
+    );
+    // Next hop lands on `alice_tokf` -> continues unwinding once more to list, never reopens Alice.
+    let hop2 = hf.pop(Some(&alice_tokf), "");
+    assert!(
+        matches!(
+            hop2,
+            Transition {
+                history: Some(HistoryOp::Back(_)),
+                ui: UiAction::None,
+                ..
+            }
+        ),
+        "delayed hop onto underlying chat entry must continue unwinding, got {hop2:?}"
+    );
+    // Final hop lands on list -> settles cleanly at `CursorState::List`.
+    let settled = hf.pop(Some(&list_tokf), "");
+    assert_eq!(settled.history, None);
+    assert_eq!(hf.history.cursor_state(), CursorState::List);
+
+    // Single-fragment variant (`list -> A -> #frag1`): delayed hop onto A unwinds instead of reopening A.
+    let mut hf1 = HistoryHarness::new("sess-delayed-frag-1");
+    let (list_f1, alice_f1) = hf1.open_push(alice, "");
+    let list_f1 = list_f1.expect("list tag");
+    let frag_only = hf1.tag_frag("#frag");
+    let attempt_f1 = hf1.close_back();
+    assert_eq!(
+        hf1.history.on_back_aborted(
+            attempt_f1,
+            BackAbortReason::TimedOut,
+            Some(&frag_only),
+            "#frag",
+            hf1.now_ms,
+            |_| true,
+        ),
+        HistoryHarness::transition(UiAction::Close, false)
+    );
+    hf1.now_ms += 100;
+    let hop_a = hf1.pop(Some(&alice_f1), "");
+    assert!(
+        matches!(
+            hop_a,
+            Transition {
+                history: Some(HistoryOp::Back(_)),
+                ui: UiAction::None,
+                ..
+            }
+        ),
+        "delayed first hop landing on A after fragment Close timeout must NOT reopen A, got {hop_a:?}"
+    );
+    let _ = hf1.pop(Some(&list_f1), "");
+    assert_eq!(hf1.history.cursor_state(), CursorState::List);
+
+    // 4. Delayed Back while UI is on list followed by a newly opened startup dialog inside grace:
+    //    preserves the startup dialog (`dismiss_startup: false`) and unpushed reservation, while a
+    //    later genuine Back dismisses it.
+    let mut h4 = HistoryHarness::new("sess-delayed-startup");
+    let (list_tok4, alice_tok4) = h4.open_push(alice, "");
+    let list_tok4 = list_tok4.expect("list tag");
+    let attempt4 = h4.close_back();
+    assert_eq!(
+        h4.history.on_back_aborted(
+            attempt4,
+            BackAbortReason::TimedOut,
+            Some(&alice_tok4),
+            "",
+            h4.now_ms,
+            |_| true,
+        ),
+        HistoryHarness::transition(UiAction::Close, false)
+    );
+    let res = h4.reserve_unpushed("");
+    assert!(h4.history.is_reservation_owned(Some(res)));
+    h4.now_ms += 250;
+    let delayed = h4
+        .history
+        .on_popstate(Some(&list_tok4), "", true, h4.now_ms, |_| true);
+    assert_eq!(
+        delayed,
+        HistoryHarness::transition(UiAction::None, false),
+        "delayed Back must not dismiss a newly opened startup dialog"
+    );
+    assert!(
+        h4.history.is_reservation_owned(Some(res)),
+        "unpushed startup reservation must survive delayed Back reconciliation"
+    );
+    let genuine = h4
+        .history
+        .on_popstate(Some(&list_tok4), "", true, h4.now_ms, |_| true);
+    assert!(
+        genuine.dismiss_startup,
+        "subsequent genuine Back must dismiss the startup dialog"
+    );
+
+    // 5. Monotonic expiration deadline enforces expiry even before the JS grace timer fires (`P2 #5`).
+    let mut h5 = HistoryHarness::new("sess-monotonic-deadline");
+    let (list_tok5, alice_tok5) = h5.open_push(alice, "");
+    let list_tok5 = list_tok5.expect("list tag");
+    let attempt5 = h5.close_back();
+    assert_eq!(
+        h5.history.on_back_aborted(
+            attempt5,
+            BackAbortReason::TimedOut,
+            Some(&alice_tok5),
+            "",
+            h5.now_ms,
+            |_| true,
+        ),
+        HistoryHarness::transition(UiAction::Close, false)
+    );
+    let _res5 = h5.reserve_unpushed("");
+    h5.now_ms += BACK_RECOVERY_GRACE_MS + 1;
+    let expired = h5
+        .history
+        .on_popstate(Some(&list_tok5), "", true, h5.now_ms, |_| true);
+    assert!(
+        expired.dismiss_startup,
+        "popstate arriving after monotonic deadline must bypass stale recovery even without timer"
+    );
+}
+
+#[test]
+fn chat_history_bounds_failed_list_tag_fingerprints_and_falls_back_conservatively() {
+    let alice = AccountId::from_bytes([0xd4; 32]);
+    let mut h = HistoryHarness::new("sess-failed-hashes");
+    for i in 0..(MAX_ENTRIES + 20) {
+        h.history.on_list_tag_failed(&format!("#hash-{i}"));
+    }
+    assert_eq!(h.history.failed_hash_count(), MAX_ENTRIES);
+    assert!(h.history.failed_hashes_overflowed());
+
+    // Once overflowed, an untagged `null`-state `popstate` with a non-empty hash must be treated
+    // conservatively as returning to the chat list rather than a `#fragment` above the chat.
+    let _ = h.open_push(alice, "");
+    let t = h.pop(None, "#unknown-later-hash");
+    assert_eq!(t.ui, UiAction::Close);
     assert_eq!(h.history.cursor_state(), CursorState::List);
 }

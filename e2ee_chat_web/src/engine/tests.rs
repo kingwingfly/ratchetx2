@@ -8963,6 +8963,113 @@ mod cert_rotation_recovery_tests {
         assert_eq!(alice_engine.scheduled_mark_read_peer.take(), Some(bob_id));
         futures::executor::block_on(alice_engine.mark_read(bob_id));
         assert_eq!(alice_unread(), (0, 0));
+
+        // 4. Open Settings dialog obscures the open chat: incoming messages stay unread until
+        //    Settings closes, and when viewport read tracking is active, off-screen indices remain
+        //    unread until `IntersectionObserver` reports them visible (`P2 #4`).
+        use leptos::prelude::{Set, WithUntracked};
+        alice_engine
+            .ui
+            .dialog
+            .set(Some(crate::state::Dialog::Settings));
+        assert!(!alice_engine.is_open_chat_visible());
+        alice_engine.set_viewport_read_tracking(true);
+        mailbox_queue.borrow_mut().clear();
+        futures::executor::block_on(
+            bob_engine.send(alice_id, Kind::Text("hidden behind settings".into())),
+        )
+        .unwrap();
+        let updated3 = futures::executor::block_on(alice_engine.receive_mailbox()).unwrap();
+        assert_eq!(updated3, vec![bob_id]);
+        assert_eq!(alice_unread(), (1, 1));
+        futures::executor::block_on(alice_engine.mark_read(bob_id));
+        assert_eq!(alice_unread(), (1, 1));
+
+        // Closing Settings reveals the chat, but the new index is NOT intersecting the viewport
+        // yet (user scrolled away), so it still stays unread until observed intersecting.
+        alice_engine.ui.dialog.set(None);
+        assert!(alice_engine.is_open_chat_visible());
+        futures::executor::block_on(alice_engine.mark_read(bob_id));
+        assert_eq!(alice_unread(), (1, 1));
+
+        let newest_idx = alice_engine
+            .ui
+            .messages
+            .with_untracked(|rows| rows.iter().map(|r| r.index).max().unwrap());
+        assert!(alice_engine.update_visible_message_indices(bob_id, &[newest_idx], &[]));
+        futures::executor::block_on(alice_engine.mark_read(bob_id));
+        assert_eq!(alice_unread(), (0, 0));
+
+        // 5. Opening a chat with viewport read tracking already active BEFORE `open()` must NOT
+        //    acknowledge unseen messages prematurely, must reject stale open-generation updates,
+        //    and same-peer history refresh must emit `Refresh` rather than `Reset` (`P1 #1`, `P2 #4`, `P2 #11`).
+        alice_engine.close_chat();
+        mailbox_queue.borrow_mut().clear();
+        futures::executor::block_on(
+            bob_engine.send(alice_id, Kind::Text("unread before open 1".into())),
+        )
+        .unwrap();
+        futures::executor::block_on(
+            bob_engine.send(alice_id, Kind::Text("unread before open 2".into())),
+        )
+        .unwrap();
+        let _ = futures::executor::block_on(alice_engine.receive_mailbox()).unwrap();
+        assert_eq!(alice_unread(), (2, 2));
+
+        let stale_open_gen = alice_engine.current_open_gen();
+        assert_eq!(
+            futures::executor::block_on(alice_engine.open(Some(bob_id))),
+            crate::engine::OpenOutcome::Opened
+        );
+        assert_eq!(
+            alice_engine.ui.messages_change.get_untracked().kind,
+            crate::state::MessagesChangeKind::Reset
+        );
+        assert_eq!(
+            alice_unread(),
+            (2, 2),
+            "opening a chat with viewport tracking enabled must wait for positive row visibility"
+        );
+        let live_open_gen = alice_engine.current_open_gen();
+        assert_ne!(live_open_gen, stale_open_gen);
+        let last_two: Vec<u64> = alice_engine
+            .ui
+            .messages
+            .with_untracked(|rows| rows.iter().rev().take(2).map(|r| r.index).collect());
+        assert!(
+            !alice_engine.update_visible_message_indices_for_gen(
+                bob_id,
+                stale_open_gen,
+                &last_two,
+                &[]
+            ),
+            "stale open_gen visibility updates must be rejected without mutating visible_indices"
+        );
+        futures::executor::block_on(alice_engine.mark_read(bob_id));
+        assert_eq!(alice_unread(), (2, 2));
+
+        // Only reporting the newest row visible acknowledges just that row, leaving the off-screen
+        // older unread message unacknowledged until scrolled into view.
+        assert!(alice_engine.update_visible_message_indices_for_gen(
+            bob_id,
+            live_open_gen,
+            &[last_two[0]],
+            &[]
+        ));
+        futures::executor::block_on(alice_engine.mark_read(bob_id));
+        assert_eq!(alice_unread(), (1, 1));
+
+        // Same-peer refresh preserves scroll follow by emitting `MessagesChangeKind::Refresh`.
+        let refreshed = futures::executor::block_on(async {
+            let mut guard = alice_engine.lock_inner().await;
+            let inner = guard.as_mut().unwrap();
+            alice_engine.show_history(inner, &bob_id).await
+        });
+        assert!(refreshed);
+        assert_eq!(
+            alice_engine.ui.messages_change.get_untracked().kind,
+            crate::state::MessagesChangeKind::Refresh
+        );
     }
 
     #[test]

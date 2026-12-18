@@ -12,7 +12,7 @@ use crate::{
 };
 
 use super::{
-    common::{ConfirmGuard, close_dialog, extension},
+    common::{ConfirmGuard, close_dialog, extension, ignore_repeated_activation},
     engine,
     media::{MediaThumb, Source, cancel_pending_previews, inline_media},
     ui,
@@ -389,7 +389,7 @@ pub(super) fn FileBrowser(peer: AccountId) -> impl IntoView {
     };
     view! {
         <div class="files">
-            <h2>"Files"</h2>
+            <h2 id=super::common::MODAL_HEADING_ID tabindex="-1">"Files"</h2>
             <p>
                 {format!(
                     "What you and {label} sent each other, newest first, sorted by what they are."
@@ -620,6 +620,7 @@ fn DeleteFromServer(
             title=what.clone()
             aria-label=what
             disabled=move || deleting.get()
+            on:keydown=ignore_repeated_activation
             on:click=click
         >
             {icon(Icon::Delete)}

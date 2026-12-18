@@ -31,9 +31,24 @@ use std::rc::Rc;
 impl<V: VaultStore> Engine<V> {
     /// Send `file` to `peer` through the encrypted chunked attachment pipeline, attaching optional
     /// encrypted voice-note metadata (`voice_note`, `duration_ms`, `waveform`).
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(in crate::engine) async fn send_attachment_with_voice(
         self: &Rc<Self>,
         peer: AccountId,
+        file: ChunkSource,
+        voice: Option<VoiceNoteMeta>,
+    ) -> Result<(), String> {
+        self.send_attachment_with_voice_for_gen(peer, None, file, voice)
+            .await
+    }
+
+    /// Send `file` to `peer` through the encrypted chunked attachment pipeline, verifying optional
+    /// `expected_conversation_gen` before staging so mid-gesture conversation changes cannot
+    /// misdirect attachments.
+    pub(in crate::engine) async fn send_attachment_with_voice_for_gen(
+        self: &Rc<Self>,
+        peer: AccountId,
+        expected_conversation_gen: Option<u64>,
         file: ChunkSource,
         voice: Option<VoiceNoteMeta>,
     ) -> Result<(), String> {
@@ -60,6 +75,9 @@ impl<V: VaultStore> Engine<V> {
                 .iter()
                 .find(|c| c.peer == peer)
                 .ok_or("no such chat")?;
+            if expected_conversation_gen.is_some_and(|g| contact.state.conversation_gen != g) {
+                return Err("That chat changed before the file could be attached.".into());
+            }
             if contact.state.request {
                 return Err("accept the request first".into());
             }

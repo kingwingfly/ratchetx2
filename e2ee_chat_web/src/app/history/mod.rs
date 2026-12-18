@@ -13,7 +13,7 @@ mod tests;
 
 use std::{cell::RefCell, time::Duration};
 
-use leptos::{ev, prelude::*, task::spawn_local};
+use leptos::{ev, leptos_dom::helpers::TimeoutHandle, prelude::*, task::spawn_local};
 use pq_identity::AccountId;
 use wasm_bindgen::JsValue;
 
@@ -23,7 +23,9 @@ use crate::{
     util::hex,
 };
 
-use self::machine::{ChatEntry, ChatHistory, HistoryOp, UiAction};
+use self::machine::{
+    BACK_RECOVERY_GRACE_MS, BackAbortReason, ChatEntry, ChatHistory, HistoryOp, UiAction,
+};
 use super::{engine, media::cancel_pending_previews, ui};
 
 pub(super) use self::machine::Reservation;
@@ -31,6 +33,9 @@ pub(super) use self::machine::Reservation;
 /// Time to wait for `popstate` after a programmatic `history.back()` before assuming the browser
 /// silently ignored it (e.g. Chromium history rate-limiting) and recovering directly.
 const BACK_SETTLE_TIMEOUT: Duration = Duration::from_millis(500);
+/// Bounded grace window after timeout recovery during which a delayed `popstate` from a
+/// closed/unwinding programmatic `history.back()` is reconciled before ordinary navigation.
+const BACK_RECOVERY_GRACE: Duration = Duration::from_millis(BACK_RECOVERY_GRACE_MS);
 
 fn fallback_session_bytes(now_ms: u64, mono_ms: u64, counter: u64) -> [u8; 8] {
     let mut z = now_ms
@@ -81,6 +86,21 @@ thread_local! {
         current_history_state().as_deref(),
         current_location_hash(),
     ));
+    static BACK_SETTLE_TIMER: RefCell<Option<TimeoutHandle>> = const { RefCell::new(None) };
+    static BACK_RECOVERY_TIMER: RefCell<Option<TimeoutHandle>> = const { RefCell::new(None) };
+}
+
+fn clear_history_timers() {
+    BACK_SETTLE_TIMER.with(|slot| {
+        if let Some(handle) = slot.borrow_mut().take() {
+            handle.clear();
+        }
+    });
+    BACK_RECOVERY_TIMER.with(|slot| {
+        if let Some(handle) = slot.borrow_mut().take() {
+            handle.clear();
+        }
+    });
 }
 
 fn is_closing() -> bool {
@@ -202,33 +222,72 @@ fn execute_history_op(
             });
             None
         }
-        HistoryOp::Back(attempt) => recover_aborted_back(*attempt, ui),
+        HistoryOp::Back(attempt) => recover_aborted_back(*attempt, BackAbortReason::FailedSync, ui),
     }
 }
 
 fn schedule_back_recovery(attempt: u64, ui: Ui) {
-    set_timeout(
-        move || {
-            if is_closing() {
-                return;
-            }
-            if let Some(action) = recover_aborted_back(attempt, ui) {
-                execute_ui_action(action, false, ui);
-            }
-        },
-        BACK_SETTLE_TIMEOUT,
-    );
+    BACK_SETTLE_TIMER.with(|slot| {
+        if let Some(prev) = slot.borrow_mut().take() {
+            prev.clear();
+        }
+        if let Ok(handle) = set_timeout_with_handle(
+            move || {
+                BACK_SETTLE_TIMER.with(|s| {
+                    let _ = s.borrow_mut().take();
+                });
+                if is_closing() {
+                    return;
+                }
+                if let Some(action) = recover_aborted_back(attempt, BackAbortReason::TimedOut, ui) {
+                    execute_ui_action(action, false, ui);
+                }
+                schedule_back_recovery_expiry(attempt);
+            },
+            BACK_SETTLE_TIMEOUT,
+        ) {
+            *slot.borrow_mut() = Some(handle);
+        }
+    });
 }
 
-fn recover_aborted_back(attempt: u64, ui: Ui) -> Option<UiAction> {
+fn schedule_back_recovery_expiry(attempt: u64) {
+    BACK_RECOVERY_TIMER.with(|slot| {
+        if let Some(prev) = slot.borrow_mut().take() {
+            prev.clear();
+        }
+        if let Ok(handle) = set_timeout_with_handle(
+            move || {
+                BACK_RECOVERY_TIMER.with(|s| {
+                    let _ = s.borrow_mut().take();
+                });
+                if is_closing() {
+                    return;
+                }
+                CHAT_HISTORY.with(|history| {
+                    history.borrow_mut().on_back_recovery_expired(attempt);
+                });
+            },
+            BACK_RECOVERY_GRACE,
+        ) {
+            *slot.borrow_mut() = Some(handle);
+        }
+    });
+}
+
+fn recover_aborted_back(attempt: u64, reason: BackAbortReason, ui: Ui) -> Option<UiAction> {
     let raw = current_history_state();
     let hash = current_location_hash();
+    let now_ms = crate::util::monotonic_now_ms();
     let transition = CHAT_HISTORY.with(|history| {
-        history
-            .borrow_mut()
-            .on_back_aborted(attempt, raw.as_deref(), &hash, |peer| {
-                ui.contact(peer).is_some()
-            })
+        history.borrow_mut().on_back_aborted(
+            attempt,
+            reason,
+            raw.as_deref(),
+            &hash,
+            now_ms,
+            |peer| ui.contact(peer).is_some(),
+        )
     });
     if let Some(op) = transition.history.as_ref()
         && !matches!(op, HistoryOp::Back(_))
@@ -294,7 +353,7 @@ pub(super) fn install(ui: Ui) {
     let initial_hash = current_location_hash();
     tag_current_list_entry(ui, &initial_hash);
 
-    let _ = window_event_listener(ev::popstate, move |event: ev::PopStateEvent| {
+    let popstate_listener = window_event_listener(ev::popstate, move |event: ev::PopStateEvent| {
         if is_closing() {
             return;
         }
@@ -309,12 +368,15 @@ pub(super) fn install(ui: Ui) {
         let startup_dialog_open = ui.dialog.with_untracked(|dialog| {
             matches!(dialog, Some(Dialog::NewChat { .. } | Dialog::SignIn))
         });
+        let now_ms = crate::util::monotonic_now_ms();
         let transition = CHAT_HISTORY.with(|history| {
-            history
-                .borrow_mut()
-                .on_popstate(raw.as_deref(), &hash, startup_dialog_open, |peer| {
-                    ui.contact(peer).is_some()
-                })
+            history.borrow_mut().on_popstate(
+                raw.as_deref(),
+                &hash,
+                startup_dialog_open,
+                now_ms,
+                |peer| ui.contact(peer).is_some(),
+            )
         });
         let recovery = execute_history_op(
             transition.history.as_ref(),
@@ -327,6 +389,10 @@ pub(super) fn install(ui: Ui) {
             transition.dismiss_startup,
             ui,
         );
+    });
+    on_cleanup(move || {
+        popstate_listener.remove();
+        clear_history_timers();
     });
 
     Effect::new(move |prev_open: Option<Option<AccountId>>| {

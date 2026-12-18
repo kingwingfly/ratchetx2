@@ -1527,6 +1527,114 @@ impl fmt::Debug for FileView {
     }
 }
 
+/// Maximum failed-draft recovery cards retained in volatile memory per unlocked session.
+pub const MAX_FAILED_DRAFTS: usize = 16;
+
+/// Vault-scoped status for asynchronous Settings operations so closing or reopening Settings
+/// preserves ongoing work, prevents stale sign-in displays, and never drops completion errors.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SettingsOpsState {
+    /// Monotonic generation identifying the latest manual operational-key rotation/revocation.
+    pub rotation_op_id: u64,
+    /// Human-readable progress line for an active manual key rotation or compromise revocation.
+    pub rotation_status: Option<String>,
+    /// Failure message from the most recent manual key rotation or compromise revocation.
+    pub rotation_error: Option<String>,
+    /// Whether a server sign-out request is currently in flight.
+    pub sign_out_busy: bool,
+    /// Whether persisting `relay_only` to the vault is currently in flight.
+    pub relay_only_busy: bool,
+    /// Whether a browser PWA install prompt is currently active.
+    pub install_busy: bool,
+    /// Cached server sign-in status observed on this origin (`None` until fetched or invalidated).
+    pub server_sign_in: Option<Result<Option<SignIn>, String>>,
+    /// Monotonic token invalidating in-flight `/auth` status checks when sign-in/sign-out mutates.
+    pub server_sign_in_gen: u64,
+}
+
+impl SettingsOpsState {
+    /// Whether any interactive Settings mutation is currently in progress.
+    pub fn is_busy(&self, cert_rotating: bool) -> bool {
+        cert_rotating
+            || self.rotation_status.is_some()
+            || self.sign_out_busy
+            || self.relay_only_busy
+            || self.install_busy
+    }
+}
+
+/// Volatile record of a text message that was admitted to the send queue but failed local
+/// validation or IndexedDB persistence, enabling one-click Restore or Retry without data loss.
+#[derive(Clone, PartialEq, Eq)]
+pub struct FailedDraft {
+    pub id: u64,
+    pub peer: AccountId,
+    pub conversation_gen: u64,
+    pub text: String,
+    pub error: String,
+}
+
+impl fmt::Debug for FailedDraft {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FailedDraft")
+            .field("id", &self.id)
+            .field("peer", &short(&self.peer))
+            .field("conversation_gen", &self.conversation_gen)
+            .field("text_len", &self.text.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Structural classification of the latest `Ui::messages` mutation so scroll anchoring reacts
+/// without scanning every displayed row.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MessagesChangeKind {
+    #[default]
+    Reset,
+    Refresh,
+    Append {
+        outgoing: bool,
+    },
+    Prepend,
+    Reorder,
+}
+
+/// Monotonic change descriptor paired with `Ui::messages`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MessagesChange {
+    pub seq: u64,
+    pub kind: MessagesChangeKind,
+}
+
+/// Whether the active chat transcript is genuinely visible and unobscured by browser tab hiding,
+/// lock screens, modal dialogs, media viewers, or an expanded call overlay.
+#[allow(clippy::too_many_arguments)]
+pub fn is_chat_pane_unobscured(
+    page_visible: bool,
+    unlocked: bool,
+    has_dialog: bool,
+    has_viewer: bool,
+    has_opening: bool,
+    has_streaming: bool,
+    call_expanded: bool,
+) -> bool {
+    page_visible
+        && unlocked
+        && !has_dialog
+        && !has_viewer
+        && !has_opening
+        && !has_streaming
+        && !call_expanded
+}
+
+/// Upload completion percentage clamped to `0..=100` without overflowing for large files.
+pub fn upload_percent(done: u64, size: u64) -> u64 {
+    if size == 0 {
+        return 0;
+    }
+    ((u128::from(done) * 100) / u128::from(size)).min(100) as u64
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Ui {
     pub phase: RwSignal<Phase>,
@@ -1537,8 +1645,17 @@ pub struct Ui {
     pub live: RwSignal<bool>,
     /// The user is away, so the client neither listens nor polls but rarely.
     pub away: RwSignal<bool>,
-    /// The attachments being uploaded, or paused.
+    /// The attachments being uploaded, or paused (canonical list; mutate via `Ui` upload helpers).
     pub uploads: RwSignal<Vec<UploadView>>,
+    /// Synchronized `attempt_id -> index into uploads` map for O(1) progress and pause updates.
+    pub uploads_slots: RwSignal<HashMap<[u8; 16], usize>>,
+    /// Ordered upload identifiers `(attempt_id, peer, conversation_gen)` that only notify on add/remove.
+    pub upload_order: RwSignal<Vec<([u8; 16], AccountId, u64)>>,
+    /// Keyed per-attempt reactive upload signals updated only when visible upload state changes.
+    pub uploads_index: RwSignal<HashMap<[u8; 16], RwSignal<UploadView>>>,
+    /// O(1) lookup set of `(peer, conversation_gen, history_index)` held messages awaiting file
+    /// upload (as opposed to awaiting server sign-in).
+    pub held_waiting_file: RwSignal<HashSet<(AccountId, u64, u64)>>,
     /// The messages held until this browser signs in to the server, by chat and history entry,
     /// which can be cancelled.
     pub held: RwSignal<HashSet<(AccountId, u64)>>,
@@ -1552,6 +1669,14 @@ pub struct Ui {
     /// Independent reactive signal reflecting whether an operational key rotation/revocation is
     /// currently running, updated synchronously without requiring `Engine::inner`.
     pub cert_rotating: RwSignal<bool>,
+    /// Vault-scoped Settings operation state surviving modal dismissal and reopen.
+    pub settings_ops: RwSignal<SettingsOpsState>,
+    /// Volatile unsent message drafts keyed by `(peer, conversation_gen)`, cleared on lock/delete.
+    pub drafts: RwSignal<HashMap<(AccountId, u64), String>>,
+    /// Volatile failed text submissions awaiting user Restore/Retry/Dismiss, cleared on lock/delete.
+    pub failed_drafts: RwSignal<Vec<FailedDraft>>,
+    /// Number of in-flight draft-tracked text submissions holding reserved recovery capacity.
+    pub pending_draft_sends: RwSignal<usize>,
     pub contacts: RwSignal<Vec<ContactView>>,
     /// Ordered contact peer IDs for sidebar rendering; only notifies when list order/membership changes.
     pub contact_order: RwSignal<Vec<AccountId>>,
@@ -1562,6 +1687,8 @@ pub struct Ui {
     pub open: RwSignal<Option<AccountId>>,
     /// The messages of the chat on screen.
     pub messages: RwSignal<Vec<MessageRow>>,
+    /// Explicit structural change descriptor for the latest `messages` update.
+    pub messages_change: RwSignal<MessagesChange>,
     /// Whether the currently open chat has earlier history pages before the oldest displayed entry.
     pub has_older_messages: RwSignal<bool>,
     /// Monotonic deletion notification `(seq, peer)` so browser history invalidates deleted-chat
@@ -1626,16 +1753,25 @@ impl Ui {
             live: RwSignal::new(false),
             away: RwSignal::new(false),
             uploads: RwSignal::new(vec![]),
+            uploads_slots: RwSignal::new(HashMap::new()),
+            upload_order: RwSignal::new(vec![]),
+            uploads_index: RwSignal::new(HashMap::new()),
+            held_waiting_file: RwSignal::new(HashSet::new()),
             held: RwSignal::new(HashSet::new()),
             gone: RwSignal::new(HashSet::new()),
             files_revision: RwSignal::new(0),
             me: RwSignal::new(None),
             cert_rotating: RwSignal::new(false),
+            settings_ops: RwSignal::new(SettingsOpsState::default()),
+            drafts: RwSignal::new(HashMap::new()),
+            failed_drafts: RwSignal::new(vec![]),
+            pending_draft_sends: RwSignal::new(0),
             contacts: RwSignal::new(vec![]),
             contact_order: RwSignal::new(vec![]),
             contacts_index: RwSignal::new(HashMap::new()),
             open: RwSignal::new(None),
             messages: RwSignal::new(vec![]),
+            messages_change: RwSignal::new(MessagesChange::default()),
             has_older_messages: RwSignal::new(false),
             deleted_peer: RwSignal::new(None),
             log: RwSignal::new(vec![]),
@@ -1783,6 +1919,471 @@ impl Ui {
             .try_with(|map| map.get(peer).copied())
             .flatten()?;
         sig.try_get()
+    }
+
+    /// Record a structural mutation of `messages` for scroll anchoring.
+    pub fn record_messages_change(&self, kind: MessagesChangeKind) {
+        let _ = self.messages_change.try_update(|cur| {
+            cur.seq = cur.seq.wrapping_add(1).max(1);
+            cur.kind = kind;
+        });
+    }
+
+    fn upload_waits_file(view: &UploadView) -> bool {
+        view.awaiting_allocation && view.pause_reason != Some(UploadPauseReason::SignIn)
+    }
+
+    fn sync_held_waiting_file(&self, key: (AccountId, u64, u64), waiting: bool) {
+        let needs_change = self
+            .held_waiting_file
+            .try_with_untracked(|set| set.contains(&key) != waiting)
+            .unwrap_or(false);
+        if needs_change {
+            let _ = self.held_waiting_file.try_update(|set| {
+                if waiting {
+                    set.insert(key);
+                } else {
+                    set.remove(&key);
+                }
+            });
+        }
+    }
+
+    /// Insert or replace an `UploadView` while keeping `upload_order`, per-attempt reactive
+    /// signals, and `held_waiting_file` synchronized without waking unrelated upload rows.
+    pub fn upsert_upload(&self, view: UploadView) {
+        let aid = view.attempt_id;
+        let waiting = Self::upload_waits_file(&view);
+        let held_key = (view.peer, view.conversation_gen, view.history_index);
+        let mut prev_held_key: Option<(AccountId, u64, u64)> = None;
+        let mut inserted_slot: Option<usize> = None;
+        let existing_slot = self
+            .uploads_slots
+            .try_with_untracked(|slots| slots.get(&aid).copied())
+            .flatten();
+        let _ = self.uploads.try_update_untracked(|uploads| {
+            if let Some(existing) = existing_slot
+                .and_then(|slot| uploads.get_mut(slot))
+                .filter(|u| u.attempt_id == aid)
+            {
+                let old_key = (
+                    existing.peer,
+                    existing.conversation_gen,
+                    existing.history_index,
+                );
+                if old_key != held_key {
+                    prev_held_key = Some(old_key);
+                }
+                *existing = view.clone();
+            } else {
+                inserted_slot = Some(uploads.len());
+                uploads.push(view.clone());
+            }
+        });
+        if let Some(slot) = inserted_slot {
+            let _ = self.uploads_slots.try_update_untracked(|slots| {
+                slots.insert(aid, slot);
+            });
+        }
+        if let Some(old_key) = prev_held_key {
+            self.sync_held_waiting_file(old_key, false);
+        }
+        self.sync_held_waiting_file(held_key, waiting);
+        let existing_sig = self
+            .uploads_index
+            .try_with_untracked(|map| map.get(&aid).copied())
+            .flatten();
+        if let Some(sig) = existing_sig {
+            let changed = sig.try_with_untracked(|cur| cur != &view).unwrap_or(true);
+            if changed {
+                let _ = sig.try_set(view);
+            }
+        } else {
+            let order_entry = (aid, view.peer, view.conversation_gen);
+            let _ = self.uploads_index.try_update(|map| {
+                map.insert(aid, RwSignal::new(view));
+            });
+            if inserted_slot.is_some() {
+                let _ = self.upload_order.try_update(|order| {
+                    if !order.iter().any(|(id, _, _)| *id == aid) {
+                        order.push(order_entry);
+                    }
+                });
+            }
+        }
+    }
+
+    /// Advance byte progress for a running upload in O(1), notifying its per-attempt reactive
+    /// signal only when the displayed whole percentage changes.
+    pub fn update_upload_done(&self, attempt_id: &[u8; 16], done: u64) {
+        let Some(slot) = self
+            .uploads_slots
+            .try_with_untracked(|slots| slots.get(attempt_id).copied())
+            .flatten()
+        else {
+            return;
+        };
+        let mut updated_view: Option<UploadView> = None;
+        let mut pct_changed = false;
+        let _ = self.uploads.try_update_untracked(|uploads| {
+            if let Some(view) = uploads
+                .get_mut(slot)
+                .filter(|u| u.attempt_id == *attempt_id)
+                && matches!(view.state, UploadState::Running)
+            {
+                let next_done = view.done.max(done);
+                if next_done != view.done {
+                    let prev_pct = upload_percent(view.done, view.size);
+                    let next_pct = upload_percent(next_done, view.size);
+                    view.done = next_done;
+                    if next_pct != prev_pct {
+                        pct_changed = true;
+                        updated_view = Some(view.clone());
+                    }
+                }
+            }
+        });
+        if pct_changed
+            && let Some(next_view) = updated_view
+            && let Some(sig) = self
+                .uploads_index
+                .try_with_untracked(|map| map.get(attempt_id).copied())
+                .flatten()
+        {
+            let _ = sig.try_set(next_view);
+        }
+    }
+
+    /// Pause an already-displayed non-paused upload card in O(1) and return
+    /// `Some(awaiting_allocation)` if the card exists.
+    pub fn pause_upload_if_active(
+        &self,
+        attempt_id: &[u8; 16],
+        msg: String,
+        reason: UploadPauseReason,
+    ) -> Option<bool> {
+        let slot = self
+            .uploads_slots
+            .try_with_untracked(|slots| slots.get(attempt_id).copied())
+            .flatten()?;
+        let mut updated_view: Option<UploadView> = None;
+        let mut awaiting_allocation: Option<bool> = None;
+        let _ = self.uploads.try_update_untracked(|uploads| {
+            if let Some(view) = uploads
+                .get_mut(slot)
+                .filter(|u| u.attempt_id == *attempt_id)
+            {
+                awaiting_allocation = Some(view.awaiting_allocation);
+                if !matches!(view.state, UploadState::Paused(_)) {
+                    view.state = UploadState::Paused(msg);
+                    view.pause_reason = Some(reason);
+                    updated_view = Some(view.clone());
+                }
+            }
+        });
+        if let Some(next_view) = updated_view {
+            let held_key = (
+                next_view.peer,
+                next_view.conversation_gen,
+                next_view.history_index,
+            );
+            self.sync_held_waiting_file(held_key, Self::upload_waits_file(&next_view));
+            if let Some(sig) = self
+                .uploads_index
+                .try_with_untracked(|map| map.get(attempt_id).copied())
+                .flatten()
+            {
+                let _ = sig.try_set(next_view);
+            }
+        }
+        awaiting_allocation
+    }
+
+    /// Remove a single upload attempt and dispose its per-attempt reactive signal cleanly.
+    pub fn remove_upload(&self, attempt_id: &[u8; 16]) {
+        let Some(pos) = self
+            .uploads_slots
+            .try_with_untracked(|slots| slots.get(attempt_id).copied())
+            .flatten()
+        else {
+            return;
+        };
+        let mut removed_key: Option<(AccountId, u64, u64)> = None;
+        let mut still_has_key = false;
+        let mut shifted_ids: Vec<([u8; 16], usize)> = Vec::new();
+        let _ = self.uploads.try_update_untracked(|uploads| {
+            if uploads
+                .get(pos)
+                .is_some_and(|u| u.attempt_id == *attempt_id)
+            {
+                let removed = uploads.remove(pos);
+                let key = (
+                    removed.peer,
+                    removed.conversation_gen,
+                    removed.history_index,
+                );
+                still_has_key = uploads.iter().any(|u| {
+                    (u.peer, u.conversation_gen, u.history_index) == key
+                        && Self::upload_waits_file(u)
+                });
+                shifted_ids.extend(
+                    uploads[pos..]
+                        .iter()
+                        .enumerate()
+                        .map(|(offset, u)| (u.attempt_id, pos + offset)),
+                );
+                removed_key = Some(key);
+            }
+        });
+        if let Some(key) = removed_key {
+            let _ = self.uploads_slots.try_update_untracked(|slots| {
+                slots.remove(attempt_id);
+                for (id, next_slot) in shifted_ids {
+                    slots.insert(id, next_slot);
+                }
+            });
+            if !still_has_key {
+                self.sync_held_waiting_file(key, false);
+            }
+            let _ = self
+                .upload_order
+                .try_update(|order| order.retain(|(id, _, _)| id != attempt_id));
+            let mut removed_sig = None;
+            let _ = self.uploads_index.try_update(|map| {
+                removed_sig = map.remove(attempt_id);
+            });
+            if let Some(sig) = removed_sig {
+                sig.dispose();
+            }
+        }
+    }
+
+    /// Remove every upload belonging to `peer` (e.g. when deleting the chat) and dispose signals.
+    pub fn remove_uploads_for_peer(&self, peer: &AccountId) {
+        let mut removed_ids: Vec<[u8; 16]> = Vec::new();
+        let mut rebuilt_slots: Vec<([u8; 16], usize)> = Vec::new();
+        let _ = self.uploads.try_update_untracked(|uploads| {
+            uploads.retain(|u| {
+                if u.peer == *peer {
+                    removed_ids.push(u.attempt_id);
+                    false
+                } else {
+                    true
+                }
+            });
+            if !removed_ids.is_empty() {
+                rebuilt_slots.extend(
+                    uploads
+                        .iter()
+                        .enumerate()
+                        .map(|(slot, u)| (u.attempt_id, slot)),
+                );
+            }
+        });
+        if removed_ids.is_empty() {
+            return;
+        }
+        let _ = self.uploads_slots.try_update_untracked(|slots| {
+            slots.clear();
+            for (id, slot) in rebuilt_slots {
+                slots.insert(id, slot);
+            }
+        });
+        let _ = self
+            .held_waiting_file
+            .try_update(|set| set.retain(|(p, _, _)| p != peer));
+        let _ = self
+            .upload_order
+            .try_update(|order| order.retain(|(_, p, _)| p != peer));
+        let mut removed_sigs = Vec::with_capacity(removed_ids.len());
+        let _ = self.uploads_index.try_update(|map| {
+            for id in &removed_ids {
+                if let Some(sig) = map.remove(id) {
+                    removed_sigs.push(sig);
+                }
+            }
+        });
+        for sig in removed_sigs {
+            sig.dispose();
+        }
+    }
+
+    /// Clear all uploads and dispose per-attempt signals cleanly (lock / teardown).
+    pub fn clear_uploads(&self) {
+        let _ = self.uploads.try_update_untracked(Vec::clear);
+        let _ = self.uploads_slots.try_update_untracked(HashMap::clear);
+        let _ = self.upload_order.try_set(vec![]);
+        let _ = self.held_waiting_file.try_set(HashSet::new());
+        let mut removed = Vec::new();
+        let _ = self.uploads_index.try_update(|map| {
+            removed.extend(map.drain().map(|(_, sig)| sig));
+        });
+        for sig in removed {
+            sig.dispose();
+        }
+    }
+
+    /// Look up a single upload attempt's live reactive state in O(1).
+    pub fn upload(&self, attempt_id: &[u8; 16]) -> Option<UploadView> {
+        let sig = self
+            .uploads_index
+            .try_with(|map| map.get(attempt_id).copied())
+            .flatten()?;
+        sig.try_get()
+    }
+
+    /// Read the volatile unsent draft for `(peer, conversation_gen)`.
+    pub fn draft(&self, peer: AccountId, conversation_gen: u64) -> String {
+        self.drafts
+            .try_with_untracked(|map| map.get(&(peer, conversation_gen)).cloned())
+            .flatten()
+            .unwrap_or_default()
+    }
+
+    /// Update or clear the volatile unsent draft for `(peer, conversation_gen)`.
+    pub fn set_draft(&self, peer: AccountId, conversation_gen: u64, text: String) {
+        let _ = self.drafts.try_update(|map| {
+            if text.is_empty() {
+                map.remove(&(peer, conversation_gen));
+            } else {
+                map.insert((peer, conversation_gen), text);
+            }
+        });
+    }
+
+    /// Reserve one failed-draft recovery slot before admitting a tracked text send so persistent
+    /// storage failures can never silently evict another unsaved message (`P2 #8`).
+    pub fn try_reserve_draft_recovery_slot(&self) -> bool {
+        let failed = self
+            .failed_drafts
+            .try_with_untracked(Vec::len)
+            .unwrap_or(MAX_FAILED_DRAFTS);
+        let mut reserved = false;
+        let _ = self.pending_draft_sends.try_update_untracked(|pending| {
+            if failed.saturating_add(*pending) < MAX_FAILED_DRAFTS {
+                *pending += 1;
+                reserved = true;
+            }
+        });
+        reserved
+    }
+
+    /// Release `count` previously reserved draft recovery slots when tracked sends commit, fail,
+    /// or are purged on peer deletion.
+    pub fn release_draft_recovery_slots(&self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let _ = self.pending_draft_sends.try_update_untracked(|pending| {
+            *pending = pending.saturating_sub(count);
+        });
+    }
+
+    /// Record a failed message submission so the user can Restore or Retry it without losing text.
+    /// If recovery capacity is somehow full, preserves the overflow text inside the conversation's
+    /// volatile draft rather than silently evicting another unsaved message.
+    pub fn push_failed_draft(&self, draft: FailedDraft) {
+        let mut overflow: Option<(AccountId, u64, String)> = None;
+        let _ = self.failed_drafts.try_update(|list| {
+            if list.iter().any(|existing| existing.id == draft.id) {
+                return;
+            }
+            if list.len() < MAX_FAILED_DRAFTS {
+                list.push(draft);
+            } else {
+                overflow = Some((draft.peer, draft.conversation_gen, draft.text));
+            }
+        });
+        if let Some((peer, conv_gen, text)) = overflow {
+            let _ = self.drafts.try_update(|map| {
+                let entry = map.entry((peer, conv_gen)).or_default();
+                if entry.trim().is_empty() {
+                    *entry = text;
+                } else {
+                    entry.push_str("\n\n");
+                    entry.push_str(&text);
+                }
+            });
+        }
+    }
+
+    /// Remove a failed-draft recovery item by correlation ID.
+    pub fn remove_failed_draft(&self, id: u64) -> Option<FailedDraft> {
+        let mut removed = None;
+        let _ = self.failed_drafts.try_update(|list| {
+            if let Some(pos) = list.iter().position(|d| d.id == id) {
+                removed = Some(list.remove(pos));
+            }
+        });
+        removed
+    }
+
+    /// Scrub all volatile drafts and failed-draft items for `peer` (e.g. on chat deletion).
+    pub fn clear_drafts_for_peer(&self, peer: &AccountId) {
+        let _ = self
+            .drafts
+            .try_update(|map| map.retain(|(p, _), _| p != peer));
+        let _ = self
+            .failed_drafts
+            .try_update(|list| list.retain(|d| d.peer != *peer));
+    }
+
+    /// Scrub all volatile drafts, failed drafts, and Settings op state on lock / teardown.
+    pub fn clear_volatile_session_state(&self) {
+        let _ = self.settings_ops.try_set(SettingsOpsState::default());
+        let _ = self.drafts.try_set(HashMap::new());
+        let _ = self.failed_drafts.try_set(vec![]);
+        let _ = self.pending_draft_sends.try_set(0);
+    }
+
+    /// Start a versioned `/auth` status probe for Settings, returning its unique probe generation
+    /// unless a sign-out is already in flight (`P2 #12`).
+    pub fn begin_server_sign_in_probe(&self) -> Option<u64> {
+        let mut started = None;
+        let _ = self.settings_ops.try_update_untracked(|ops| {
+            if !ops.sign_out_busy {
+                ops.server_sign_in_gen = ops.server_sign_in_gen.wrapping_add(1).max(1);
+                started = Some(ops.server_sign_in_gen);
+            }
+        });
+        started
+    }
+
+    /// Commit the result of a Settings `/auth` probe only if no newer probe, sign-in, or sign-out
+    /// has superseded `probe_gen` (`P2 #12`).
+    pub fn finish_server_sign_in_probe(
+        &self,
+        probe_gen: u64,
+        status: Result<Option<SignIn>, String>,
+    ) {
+        let _ = self.settings_ops.try_update(|ops| {
+            if ops.server_sign_in_gen == probe_gen && !ops.sign_out_busy {
+                ops.server_sign_in = Some(status);
+            }
+        });
+    }
+
+    /// Whether an interactive Settings operation (rotation, sign-out, relay toggle, install) is active.
+    pub fn is_settings_busy(&self) -> bool {
+        let rotating = self.cert_rotating.try_get_untracked().unwrap_or(false);
+        self.settings_ops
+            .try_with_untracked(|ops| ops.is_busy(rotating))
+            .unwrap_or(rotating)
+    }
+
+    /// Reactive variant of [`Self::is_settings_busy`] for UI controls.
+    pub fn settings_busy_tracked(&self) -> bool {
+        let rotating = self.cert_rotating.get();
+        self.settings_ops.with(|ops| ops.is_busy(rotating))
+    }
+
+    /// Record an updated server sign-in status (e.g. after `sign_in` or `sign_out`), bumping
+    /// `server_sign_in_gen` so stale background `/auth` checks never overwrite fresher state.
+    pub fn set_server_sign_in_state(&self, status: Result<Option<SignIn>, String>) {
+        let _ = self.settings_ops.try_update(|ops| {
+            ops.server_sign_in_gen = ops.server_sign_in_gen.wrapping_add(1).max(1);
+            ops.server_sign_in = Some(status);
+        });
     }
 }
 
@@ -2519,6 +3120,143 @@ mod tests {
                 total_bytes <= MAX_ACTIVITY_LOG_BYTES,
                 "total_bytes={total_bytes}"
             );
+        });
+    }
+
+    #[test]
+    fn ui_upload_index_volatile_drafts_and_settings_ops_stay_synchronized() {
+        let owner = Owner::new();
+        owner.with(|| {
+            let ui = Ui::new();
+            let peer = AccountId::from_bytes([0x42; 32]);
+            let other = AccountId::from_bytes([0x43; 32]);
+            let aid = [0xAA; 16];
+
+            // 1. Indexed uploads + held_waiting_file + percent-gated byte updates (`P2 #12`).
+            ui.upsert_upload(UploadView {
+                attempt_id: aid,
+                peer,
+                conversation_gen: 7,
+                history_index: 3,
+                awaiting_allocation: true,
+                pause_reason: None,
+                name: "report.pdf".into(),
+                done: 0,
+                size: 1_000,
+                state: UploadState::Running,
+            });
+            assert_eq!(ui.upload_order.get_untracked(), vec![(aid, peer, 7)]);
+            assert!(
+                ui.held_waiting_file
+                    .with_untracked(|s| s.contains(&(peer, 7, 3)))
+            );
+
+            // Sub-percent tick (0% -> 0%) updates canonical vec without churning per-attempt signal.
+            ui.update_upload_done(&aid, 5);
+            assert_eq!(ui.uploads.with_untracked(|u| u[0].done), 5);
+            assert_eq!(ui.upload(&aid).unwrap().done, 0);
+
+            // Crossing into 1% updates per-attempt signal immediately.
+            ui.update_upload_done(&aid, 15);
+            assert_eq!(ui.upload(&aid).unwrap().done, 15);
+
+            // Pausing on SignIn clears held_waiting_file so pending status switches to sign-in.
+            assert_eq!(
+                ui.pause_upload_if_active(&aid, "sign in".into(), UploadPauseReason::SignIn),
+                Some(true)
+            );
+            assert!(
+                !ui.held_waiting_file
+                    .with_untracked(|s| s.contains(&(peer, 7, 3)))
+            );
+
+            // Second upload exercises O(1) slot shifting when the first upload is removed.
+            let aid2 = [0xBB; 16];
+            ui.upsert_upload(UploadView {
+                attempt_id: aid2,
+                peer: other,
+                conversation_gen: 1,
+                history_index: 9,
+                awaiting_allocation: false,
+                pause_reason: None,
+                name: "deck.pdf".into(),
+                done: 0,
+                size: 1_000,
+                state: UploadState::Running,
+            });
+            ui.remove_upload(&aid);
+            assert_eq!(ui.upload_order.get_untracked(), vec![(aid2, other, 1)]);
+            assert!(ui.upload(&aid).is_none());
+            ui.update_upload_done(&aid2, 200);
+            assert_eq!(ui.upload(&aid2).unwrap().done, 200);
+            ui.remove_uploads_for_peer(&other);
+            assert!(ui.upload_order.with_untracked(Vec::is_empty));
+            assert!(ui.uploads_slots.with_untracked(HashMap::is_empty));
+
+            // 2. Volatile drafts + recovery slot reservation + non-evicting overflow (`P2 #8`).
+            ui.set_draft(peer, 7, "hello draft".into());
+            ui.set_draft(other, 1, "other draft".into());
+            for i in 0..MAX_FAILED_DRAFTS {
+                assert!(ui.try_reserve_draft_recovery_slot());
+                ui.release_draft_recovery_slots(1);
+                ui.push_failed_draft(FailedDraft {
+                    id: (i + 1) as u64,
+                    peer,
+                    conversation_gen: 7,
+                    text: format!("unsaved-{i}"),
+                    error: "quota exceeded".into(),
+                });
+            }
+            assert!(
+                !ui.try_reserve_draft_recovery_slot(),
+                "must reject new reservations once recovery capacity is full"
+            );
+            // Direct overflow push preserves unsaved text in conversation draft instead of evicting.
+            ui.push_failed_draft(FailedDraft {
+                id: 999,
+                peer: other,
+                conversation_gen: 1,
+                text: "overflow-saved".into(),
+                error: "quota exceeded".into(),
+            });
+            assert_eq!(ui.failed_drafts.with_untracked(Vec::len), MAX_FAILED_DRAFTS);
+            assert_eq!(ui.draft(other, 1), "other draft\n\noverflow-saved");
+            assert_eq!(ui.draft(peer, 7), "hello draft");
+            ui.clear_drafts_for_peer(&peer);
+            assert_eq!(ui.draft(peer, 7), "");
+            assert!(ui.failed_drafts.with_untracked(Vec::is_empty));
+            assert!(ui.try_reserve_draft_recovery_slot());
+            ui.release_draft_recovery_slots(1);
+
+            // 3. Vault-scoped Settings ops, rotation_status busy check, and concurrent `/auth`
+            //    probe ordering (`P2 #12`, `P3`).
+            ui.settings_ops
+                .update(|ops| ops.rotation_status = Some("Signing…".into()));
+            assert!(
+                ui.is_settings_busy(),
+                "rotation_status must mark Settings busy even before cert_rotating flips"
+            );
+            ui.settings_ops.update(|ops| ops.rotation_status = None);
+            assert!(!ui.is_settings_busy());
+
+            let probe1 = ui.begin_server_sign_in_probe().unwrap();
+            let probe2 = ui.begin_server_sign_in_probe().unwrap();
+            assert!(probe2 > probe1);
+            ui.finish_server_sign_in_probe(probe2, Ok(None));
+            ui.finish_server_sign_in_probe(probe1, Err("stale slow timeout".into()));
+            assert_eq!(
+                ui.settings_ops.with_untracked(|o| o.server_sign_in.clone()),
+                Some(Ok(None)),
+                "stale older probe must never overwrite newer probe result"
+            );
+
+            ui.settings_ops.update(|ops| ops.sign_out_busy = true);
+            assert!(ui.is_settings_busy());
+            assert!(ui.begin_server_sign_in_probe().is_none());
+            ui.set_server_sign_in_state(Ok(None));
+            ui.clear_volatile_session_state();
+            assert!(!ui.is_settings_busy());
+            assert_eq!(ui.draft(other, 1), "");
         });
     }
 }

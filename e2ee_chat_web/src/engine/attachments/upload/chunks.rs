@@ -15,7 +15,6 @@ use crate::transport::{Fetch, MAX_RETRY_AFTER_MS};
 use crate::util::{describe, monotonic_now_ms, sanitize_filename, sleep};
 use crate::vault::PendingUpload;
 use futures_util::future::{Either, select};
-use leptos::prelude::*;
 use pq_identity::AccountId;
 use session::ErrorKind;
 use session::attachment::Upload;
@@ -279,7 +278,7 @@ impl<V: VaultStore> Engine<V> {
             //    admission (`P2-4`), and smooth byte-level progress updates to `ui.uploads`.
             let base_done = u64::from(index) * session::attachment::CHUNK_SIZE as u64;
             let total_size = pending.size;
-            let ui_uploads = self.ui.uploads;
+            let ui = self.ui;
             let shutting_down = self.shutting_down.clone();
             let progress: crate::transport::Progress = Rc::new(move |sent, of| {
                 if shutting_down.get() || crate::glue::lock_released() {
@@ -290,13 +289,7 @@ impl<V: VaultStore> Engine<V> {
                     .checked_div(of)
                     .unwrap_or(0);
                 let done = base_done.saturating_add(part).min(total_size);
-                ui_uploads.update(|uploads| {
-                    if let Some(view) = uploads.iter_mut().find(|u| u.attempt_id == attempt_id)
-                        && matches!(view.state, UploadState::Running)
-                    {
-                        view.done = view.done.max(done);
-                    }
-                });
+                ui.update_upload_done(&attempt_id, done);
             });
             let client = Fetch::reporting_without_refused_hook(&server, progress);
             let mut wait = RETRY_MIN;

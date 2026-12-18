@@ -32,16 +32,22 @@ use super::{
     },
     chat::{security_badge_parts, upload_percent},
     common::{
-        avatar_letters, extension, initials, invited_server_from_hash, make_contact,
-        validate_invited_server,
+        ConfirmPolicy, avatar_letters, extension, initials, invited_server_from_hash, make_contact,
+        validate_invited_server, writable_share_recipients,
     },
-    composer::{composer_enterkeyhint, should_autofocus_composer},
-    dialogs::effective_invite_server,
+    composer::{
+        composer_enterkeyhint, merge_restored_draft, should_autofocus_composer,
+        should_submit_composer_keydown,
+    },
+    dialogs::{effective_invite_server, is_point_outside_rect, next_listbox_index},
     files::file_status_suffix,
     media::duration,
     pdf::{MAX_PDF_PAGES, cap_pdf_pages, pdf_aspect_ratio},
     settings::should_notify_theme_save_error,
-    sidebar::{ChatItemMeta, ChatItemSubtitle, KindBadge, chat_item_meta, last_message_badge},
+    sidebar::{
+        ChatItemMeta, ChatItemSubtitle, KindBadge, chat_item_meta, format_unread_label,
+        last_message_badge,
+    },
     viewer::{
         EnhancePlan, MAX_ENHANCE_BLOCKS, plan_enhance_block, preview_fragment_candidates,
         sanitize_archive_path,
@@ -3327,5 +3333,165 @@ fn settings_theme_toast_suppression_aria_and_submit_invariants() {
         settings_src[submit_start..submit_start + submit_end]
             .contains("!actions_disabled.get_untracked()"),
         "Settings submit handler must guard close_dialog() with !actions_disabled.get_untracked()"
+    );
+}
+
+#[test]
+fn round6a_confirm_policy_draft_recovery_composer_listbox_and_visibility_contracts() {
+    use crate::state::is_chat_pane_unobscured;
+
+    // 1. Fail-closed ConfirmPolicy (`P1 #1`).
+    let mut confirm = ConfirmPolicy::default();
+    assert!(!confirm.is_armed());
+    assert!(!confirm.consume());
+    assert!(
+        !confirm.arm(false),
+        "must fail closed when auto-disarm timeout cannot be installed"
+    );
+    assert!(!confirm.is_armed());
+    assert!(confirm.arm(true));
+    assert!(confirm.is_armed());
+    confirm.disarm();
+    assert!(!confirm.is_armed());
+    assert!(confirm.arm(true));
+    assert!(confirm.consume());
+    assert!(!confirm.is_armed());
+    assert!(
+        !confirm.consume(),
+        "second repeated activation must never re-confirm"
+    );
+
+    // 2. Non-destructive draft merge (`P2 #3`).
+    assert_eq!(merge_restored_draft("first try", ""), "first try");
+    assert_eq!(merge_restored_draft("first try", "   "), "first try");
+    assert_eq!(
+        merge_restored_draft("first try", "typed after"),
+        "first try\n\ntyped after"
+    );
+
+    // 3. Bare-Enter composer submission checks (`P2 #9`).
+    assert!(should_submit_composer_keydown(
+        true, "Enter", false, false, false, false, false, false, false
+    ));
+    assert!(!should_submit_composer_keydown(
+        false, "Enter", false, false, false, false, false, false, false
+    ));
+    assert!(!should_submit_composer_keydown(
+        true, "Enter", true, false, false, false, false, false, false
+    ));
+    assert!(!should_submit_composer_keydown(
+        true, "Enter", false, true, false, false, false, false, false
+    ));
+    assert!(!should_submit_composer_keydown(
+        true, "Enter", false, false, true, false, false, false, false
+    ));
+    assert!(!should_submit_composer_keydown(
+        true, "Enter", false, false, false, true, false, false, false
+    ));
+    assert!(!should_submit_composer_keydown(
+        true, "Enter", false, false, false, false, true, false, false
+    ));
+    assert!(!should_submit_composer_keydown(
+        true, "Enter", false, false, false, false, false, true, false
+    ));
+    assert!(!should_submit_composer_keydown(
+        true, "Enter", false, false, false, false, false, false, true
+    ));
+
+    // 4. Share-contact listbox keyboard navigation & lightweight candidates (`P2 #10`).
+    assert_eq!(next_listbox_index(0, None, "ArrowDown"), None);
+    assert_eq!(next_listbox_index(3, None, "ArrowDown"), Some(0));
+    assert_eq!(next_listbox_index(3, Some(0), "ArrowDown"), Some(1));
+    assert_eq!(next_listbox_index(3, Some(2), "ArrowDown"), Some(2));
+    assert_eq!(next_listbox_index(3, Some(2), "ArrowUp"), Some(1));
+    assert_eq!(next_listbox_index(3, Some(0), "ArrowUp"), Some(0));
+    assert_eq!(next_listbox_index(3, Some(1), "Home"), Some(0));
+    assert_eq!(next_listbox_index(3, Some(0), "End"), Some(2));
+    assert_eq!(next_listbox_index(3, Some(1), "Escape"), None);
+
+    let alice = make_contact(1, "Alice");
+    let bob = make_contact(2, "Bob");
+    let mut req = make_contact(3, "Carol");
+    req.request = true;
+    let recipients = writable_share_recipients(&[alice.clone(), bob.clone(), req], alice.peer);
+    assert_eq!(recipients.len(), 1);
+    assert_eq!(recipients[0].peer, bob.peer);
+    assert_eq!(recipients[0].label_lower, "bob");
+
+    // 5. Modal backdrop hit-testing (`P2 #8`) and unread label (`P2 #9`).
+    assert!(is_point_outside_rect(5.0, 50.0, 10.0, 100.0, 10.0, 100.0));
+    assert!(is_point_outside_rect(105.0, 50.0, 10.0, 100.0, 10.0, 100.0));
+    assert!(!is_point_outside_rect(50.0, 50.0, 10.0, 100.0, 10.0, 100.0));
+    assert_eq!(format_unread_label(1), "1 unread message");
+    assert_eq!(format_unread_label(4), "4 unread messages");
+
+    // 6. Shared chat-pane visibility guard (`P2 #4`).
+    assert!(is_chat_pane_unobscured(
+        true, true, false, false, false, false, false
+    ));
+    assert!(!is_chat_pane_unobscured(
+        false, true, false, false, false, false, false
+    ));
+    assert!(!is_chat_pane_unobscured(
+        true, false, false, false, false, false, false
+    ));
+    assert!(!is_chat_pane_unobscured(
+        true, true, true, false, false, false, false
+    ));
+    assert!(!is_chat_pane_unobscured(
+        true, true, false, true, false, false, false
+    ));
+    assert!(!is_chat_pane_unobscured(
+        true, true, false, false, false, false, true
+    ));
+
+    // 7. Invalidated file drag gesture cannot acquire a new destination mid-drag (`P1 #2`).
+    let target_a = crate::engine::AttachmentTarget {
+        vault_gen: 1,
+        peer: alice.peer,
+        conversation_gen: 1,
+    };
+    let target_b = crate::engine::AttachmentTarget {
+        vault_gen: 1,
+        peer: bob.peer,
+        conversation_gen: 1,
+    };
+    let mut drag = super::DragGestureState::default();
+    drag.on_dragenter(Some((target_a, "Alice".into())));
+    assert_eq!(drag.captured(), Some((target_a, "Alice")));
+    // Chat switches to B mid-drag -> invalidate without resetting depth.
+    drag.invalidate_active();
+    assert_eq!(drag.captured(), None);
+    // Nested dragenter over an element in B MUST NOT re-capture B.
+    drag.on_dragenter(Some((target_b, "Bob".into())));
+    assert_eq!(drag.captured(), None);
+    assert!(!drag.on_dragover(Some(target_b)));
+    assert_eq!(drag.on_drop(Some(target_b)), None);
+    // After drop (or dragleave back to depth 0), a fresh drag over B captures cleanly.
+    drag.on_dragenter(Some((target_b, "Bob".into())));
+    assert_eq!(drag.captured(), Some((target_b, "Bob")));
+    assert_eq!(drag.on_drop(Some(target_b)), Some(target_b));
+
+    // 8. IntersectionObserver batch collapsing prevents enter-then-exit desync (`P2 #4`).
+    let mut visible = std::collections::BTreeSet::new();
+    let (added, removed) = super::chat::collapse_visibility_batch(
+        &mut visible,
+        [(5, true), (5, false), (6, true), (7, false)],
+    );
+    assert_eq!(added, vec![6]);
+    assert!(removed.is_empty());
+    assert!(!visible.contains(&5));
+    assert!(visible.contains(&6));
+
+    // 9. Incoming batch announcement covers multi-message bursts cleanly (`P3`).
+    let m1 = crate::state::Body::Text("hello".into());
+    let m2 = crate::state::Body::Text("are you there?".into());
+    assert_eq!(
+        super::chat::format_incoming_batch_announcement("Alice", &[&m1]),
+        Some("Alice: hello".into())
+    );
+    assert_eq!(
+        super::chat::format_incoming_batch_announcement("Alice", &[&m1, &m2]),
+        Some("2 new messages from Alice. Latest: Alice: are you there?".into())
     );
 }

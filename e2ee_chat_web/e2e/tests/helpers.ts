@@ -269,6 +269,9 @@ export async function sendFiles(
   page: Page,
   files: string | string[] | { name: string; mimeType: string; buffer: Buffer }[],
 ): Promise<void> {
-  const input = page.locator('.composer input[type="file"]');
-  await input.setInputFiles(files);
+  const [chooser] = await Promise.all([
+    page.waitForEvent('filechooser'),
+    page.getByRole('button', { name: 'Attach files', exact: true }).click(),
+  ]);
+  await chooser.setFiles(files);
 }

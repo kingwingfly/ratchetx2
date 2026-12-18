@@ -53,14 +53,14 @@ pub(super) fn Sidebar() -> impl IntoView {
                 </Show>
             </nav>
             <div class="sidebar-foot">
-                <span class="avatar">
+                <span class="avatar" aria-hidden="true">
                     {move || {
                         me().map(|me| avatar_letters(&me.name, &me.account_id))
                             .unwrap_or_default()
                     }}
                 </span>
                 <div class="whoami">
-                    <strong>
+                    <strong dir="auto">
                         {move || {
                             me().map(|me| if me.name.is_empty() { "you".into() } else { me.name })
                         }}
@@ -259,6 +259,15 @@ pub(super) fn chat_item_meta(contact: &ContactView) -> ChatItemMeta {
     }
 }
 
+/// Descriptive accessible label for a chat's unread count badge (`P2 #9`).
+pub(super) fn format_unread_label(count: u32) -> String {
+    if count == 1 {
+        "1 unread message".to_string()
+    } else {
+        format!("{count} unread messages")
+    }
+}
+
 #[component]
 fn ChatItem(peer: AccountId) -> impl IntoView {
     let ui = ui();
@@ -292,11 +301,12 @@ fn ChatItem(peer: AccountId) -> impl IntoView {
             class:ringing=ringing
             class:in-call=in_call
             class:active=move || ui.open.get() == Some(peer)
+            aria-current=move || (ui.open.get() == Some(peer)).then_some("true")
             on:click=move |_| history::navigate(Some(peer))
         >
-            <span class="avatar">{letters}</span>
+            <span class="avatar" aria-hidden="true">{letters}</span>
             <span class="chat-text">
-                <span class="chat-name">{label}</span>
+                <span class="chat-name" dir="auto">{label}</span>
                 <span
                     class="chat-sub"
                     title=move || meta.with(|m| m.as_ref().map(|m| subtitle_tooltip(&m.subtitle)))
@@ -334,7 +344,7 @@ fn ChatItem(peer: AccountId) -> impl IntoView {
                                                 </span>
                                             }
                                         })}
-                                        {text.map(|text| view! { <span class="chat-sub-text">{text}</span> })}
+                                        {text.map(|text| view! { <span class="chat-sub-text" dir="auto">{text}</span> })}
                                     }
                                     .into_any()
                                 }
@@ -367,7 +377,14 @@ fn ChatItem(peer: AccountId) -> impl IntoView {
                     }
                     .into_any()
                 } else if unread.get() != 0 {
-                    view! { <span class="badge">{unread}</span> }.into_any()
+                    let count = unread.get();
+                    view! {
+                        <span class="badge">
+                            <span aria-hidden="true">{count}</span>
+                            <span class="sr-only">{format_unread_label(count)}</span>
+                        </span>
+                    }
+                    .into_any()
                 } else {
                     view! { <span class="chat-when">{when}</span> }.into_any()
                 }

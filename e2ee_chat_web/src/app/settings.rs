@@ -1,15 +1,18 @@
-use leptos::{ev, prelude::*, task::spawn_local};
+use leptos::{ev, html, prelude::*, task::spawn_local};
 
 use crate::{
     engine::{origin, same_server},
     icon::{Icon, icon},
-    state::{Dialog, SignIn, Ui},
+    state::{Dialog, Ui},
     theme::{DarkTheme, LightTheme, ResolvedTheme, ThemeMode, ThemePreference},
     util::{day, full_date},
 };
 
 use super::{
-    common::{ConfirmGuard, act_while, close_dialog},
+    common::{
+        ConfirmGuard, DestructiveConfirm, MODAL_HEADING_ID, close_dialog,
+        ignore_repeated_activation,
+    },
     engine, ui,
 };
 
@@ -179,6 +182,34 @@ fn AppearanceSection() -> impl IntoView {
         pref.mode == ThemeMode::Fixed && pref.fixed.is_liquid_glass()
     };
     let lg_selected = move || lg_selected_light() || lg_selected_dark() || lg_selected_fixed();
+    let lg_aria_pressed = move || {
+        let pref = ui.theme.get();
+        match pref.mode {
+            ThemeMode::Auto => {
+                let light = pref.auto_light == LightTheme::LiquidGlassLight;
+                let dark = pref.auto_dark == DarkTheme::LiquidGlassDark;
+                match (light, dark) {
+                    (true, true) => "true",
+                    (false, false) => "false",
+                    _ => "mixed",
+                }
+            }
+            ThemeMode::Fixed => {
+                if pref.fixed.is_liquid_glass() {
+                    "true"
+                } else {
+                    "false"
+                }
+            }
+        }
+    };
+    let lg_trigger_title = move || {
+        if is_auto() {
+            "Assign Liquid Glass to both Light and Dark appearances"
+        } else {
+            "Use Liquid Glass theme"
+        }
+    };
 
     let lg_chip_light_active = move || {
         let pref = ui.theme.get();
@@ -222,7 +253,7 @@ fn AppearanceSection() -> impl IntoView {
                         <strong>
                             {move || ui.theme.get().resolve(ui.os_dark.get()).label()}
                         </strong>
-                        <small>
+                        <small aria-hidden=move || picker_open.get().then_some("true")>
                             {move || ui.theme.get().mode_hint_text(ui.os_dark.get())}
                         </small>
                     </span>
@@ -286,9 +317,8 @@ fn AppearanceSection() -> impl IntoView {
                                     type="button"
                                     class="theme-card-trigger"
                                     data-testid="theme-select-liquid-glass"
-                                    aria-pressed=move || {
-                                        if lg_selected() { "true" } else { "false" }
-                                    }
+                                    title=lg_trigger_title
+                                    aria-pressed=lg_aria_pressed
                                     on:click=move |_| {
                                         let next = ui
                                             .theme
@@ -416,18 +446,21 @@ pub(super) fn Settings() -> impl IntoView {
     let server_url = me.server.clone();
     let can_sign_in_here = same_server(&server_url, &origin());
 
-    let busy = RwSignal::new(false);
-    let relay_busy = RwSignal::new(false);
-    let installing = RwSignal::new(false);
-    let rotating = RwSignal::new(false);
-    let rotation_status = RwSignal::new(String::new());
-    let rotation_error = RwSignal::new(String::new());
     let confirm_revoke = ConfirmGuard::new();
+    let revoke_trigger_ref = NodeRef::<html::Button>::new();
 
-    let is_rotating = Memo::new(move |_| rotating.get() || ui.cert_rotating.get());
-    let actions_disabled = Signal::derive(move || {
-        busy.get() || relay_busy.get() || installing.get() || is_rotating.get()
+    let is_rotating = Memo::new(move |_| {
+        ui.cert_rotating.get() || ui.settings_ops.with(|ops| ops.rotation_status.is_some())
     });
+    let rotation_status = Signal::derive(move || {
+        ui.settings_ops
+            .with(|ops| ops.rotation_status.clone().unwrap_or_default())
+    });
+    let rotation_error = Signal::derive(move || {
+        ui.settings_ops
+            .with(|ops| ops.rotation_error.clone().unwrap_or_default())
+    });
+    let actions_disabled = Signal::derive(move || ui.settings_busy_tracked());
 
     let toggle_relay_only = move |event: ev::Event| {
         let input: web_sys::HtmlInputElement = event_target(&event);
@@ -437,19 +470,28 @@ pub(super) fn Settings() -> impl IntoView {
         }
         let next = input.checked();
         let engine = engine();
-        act_while(relay_busy, async move {
-            match engine.set_relay_only(next).await {
+        let vgen = engine.current_vault_gen();
+        ui.settings_ops.update(|ops| ops.relay_only_busy = true);
+        spawn_local(async move {
+            let result = engine.set_relay_only(next).await;
+            if engine.current_vault_gen() != vgen {
+                return;
+            }
+            let _ = engine
+                .ui()
+                .settings_ops
+                .try_update(|ops| ops.relay_only_busy = false);
+            match result {
                 Ok(()) => {
                     engine.ui().notify(if next {
                         "Relay-only calls enabled: media will route strictly through TURN."
                     } else {
                         "Relay-only calls disabled: direct peer-to-peer connections are allowed."
                     });
-                    Ok(())
                 }
                 Err(err) => {
                     input.set_checked(engine.ui().relay_only.get_untracked());
-                    Err(err)
+                    engine.ui().notify(err);
                 }
             }
         });
@@ -459,11 +501,18 @@ pub(super) fn Settings() -> impl IntoView {
         if actions_disabled.get_untracked() || !ui.install_available.get_untracked() {
             return;
         }
-        installing.set(true);
         let engine = engine();
+        let vgen = engine.current_vault_gen();
+        ui.settings_ops.update(|ops| ops.install_busy = true);
         spawn_local(async move {
             let outcome = crate::glue::prompt_install().await;
-            let _ = installing.try_set(false);
+            if engine.current_vault_gen() != vgen {
+                return;
+            }
+            let _ = engine
+                .ui()
+                .settings_ops
+                .try_update(|ops| ops.install_busy = false);
             if outcome == Some(true) {
                 engine.ui().notify("Installed ratchetx2 chat.");
             }
@@ -471,79 +520,124 @@ pub(super) fn Settings() -> impl IntoView {
     };
 
     // Whether this browser is signed in to the server (only possible on the server's own origin).
-    let signed_in = RwSignal::new(None::<Result<Option<SignIn>, String>>);
-    if can_sign_in_here {
+    // Cached in vault-scoped `ui.settings_ops` with a unique per-probe generation so concurrent
+    // open/close cycles and sign-out mutations can never overwrite newer results (`P2 #12`).
+    if can_sign_in_here && let Some(probe_gen) = ui.begin_server_sign_in_probe() {
+        let engine = engine();
+        let vgen = engine.current_vault_gen();
         spawn_local(async move {
-            signed_in.try_set(Some(engine().signed_in().await));
+            let checked = engine.signed_in().await;
+            if engine.current_vault_gen() != vgen {
+                return;
+            }
+            engine.ui().finish_server_sign_in_probe(probe_gen, checked);
         });
     }
     let sign_out = move |_| {
+        if actions_disabled.get_untracked() {
+            return;
+        }
         let engine = engine();
-        act_while(busy, async move {
-            engine.sign_out().await?;
-            signed_in.try_set(Some(Ok(None)));
-            engine
+        let vgen = engine.current_vault_gen();
+        ui.settings_ops.update(|ops| {
+            ops.sign_out_busy = true;
+            ops.server_sign_in_gen = ops.server_sign_in_gen.wrapping_add(1).max(1);
+        });
+        spawn_local(async move {
+            let result = engine.sign_out().await;
+            if engine.current_vault_gen() != vgen {
+                return;
+            }
+            let _ = engine
                 .ui()
-                .notify("Signed out: messages and files wait for the next sign-in.");
-            Ok(())
+                .settings_ops
+                .try_update(|ops| ops.sign_out_busy = false);
+            match result {
+                Ok(()) => {
+                    engine
+                        .ui()
+                        .notify("Signed out: messages and files wait for the next sign-in.");
+                }
+                Err(err) => {
+                    engine.ui().notify(err);
+                }
+            }
         });
     };
+
+    let run_rotation =
+        move |compromise_revoke: bool, status_msg: &'static str, ok_msg: &'static str| {
+            if actions_disabled.get_untracked() {
+                return;
+            }
+            let engine = engine();
+            let vgen = engine.current_vault_gen();
+            let mut op_id = 0u64;
+            ui.settings_ops.update(|ops| {
+                ops.rotation_op_id = ops.rotation_op_id.wrapping_add(1).max(1);
+                op_id = ops.rotation_op_id;
+                ops.rotation_error = None;
+                ops.rotation_status = Some(status_msg.to_string());
+            });
+            spawn_local(async move {
+                let res = engine.rotate_operational_key(compromise_revoke, true).await;
+                if engine.current_vault_gen() != vgen {
+                    return;
+                }
+                let _ = engine.ui().settings_ops.try_update(|ops| {
+                    if ops.rotation_op_id == op_id {
+                        ops.rotation_status = None;
+                        if let Err(ref e) = res {
+                            ops.rotation_error = Some(e.clone());
+                        }
+                    }
+                });
+                match res {
+                    Ok(()) => {
+                        engine.ui().notify(ok_msg);
+                    }
+                    Err(e) => {
+                        // Surface the error outside the dialog too if Settings is no longer open
+                        // (e.g. preempted by SignInDialog).
+                        let settings_still_open = engine
+                            .ui()
+                            .dialog
+                            .try_with_untracked(|d| matches!(d, Some(Dialog::Settings)))
+                            == Some(true);
+                        if !settings_still_open {
+                            engine.ui().notify(e);
+                        }
+                    }
+                }
+            });
+        };
 
     let rotate_graceful = move |_| {
         if actions_disabled.get_untracked() {
             return;
         }
         confirm_revoke.disarm();
-        rotation_error.set(String::new());
-        rotation_status.set("Signing new operational key off-thread (SLH-DSA-SHA2-256f)…".into());
-        rotating.set(true);
-        let engine = engine();
-        spawn_local(async move {
-            let res = engine.rotate_operational_key(false, true).await;
-            let _ = rotating.try_set(false);
-            let _ = rotation_status.try_set(String::new());
-            match res {
-                Ok(()) => {
-                    engine
-                        .ui()
-                        .notify("Rotated operational signing key and published updated manifest.");
-                }
-                Err(e) => {
-                    let _ = rotation_error.try_set(e);
-                }
-            }
-        });
+        run_rotation(
+            false,
+            "Signing new operational key off-thread (SLH-DSA-SHA2-256f)…",
+            "Rotated operational signing key and published updated manifest.",
+        );
     };
 
-    let revoke_compromised = move |_| {
+    let arm_revoke = move |_| {
         if actions_disabled.get_untracked() {
             return;
         }
-        if !confirm_revoke.confirm_or_arm() {
-            return;
-        }
-        rotation_error.set(String::new());
-        rotation_status.set(
-            "Revoking previous operational key and signing replacement (SLH-DSA-SHA2-256f)…".into(),
-        );
-        rotating.set(true);
-        let engine = engine();
-        spawn_local(async move {
-            let res = engine.rotate_operational_key(true, true).await;
-            let _ = rotating.try_set(false);
-            let _ = rotation_status.try_set(String::new());
-            match res {
-                Ok(()) => {
-                    engine.ui().notify(
-                        "Revoked compromised operational key and published new signing certificate.",
-                    );
-                }
-                Err(e) => {
-                    let _ = rotation_error.try_set(e);
-                }
-            }
-        });
+        let _ = confirm_revoke.arm();
     };
+
+    let execute_revoke = Callback::new(move |()| {
+        run_rotation(
+            true,
+            "Revoking previous operational key and signing replacement (SLH-DSA-SHA2-256f)…",
+            "Revoked compromised operational key and published new signing certificate.",
+        );
+    });
 
     let submit = move |event: ev::SubmitEvent| {
         event.prevent_default();
@@ -568,7 +662,19 @@ pub(super) fn Settings() -> impl IntoView {
             }
             .into_any();
         }
-        match signed_in.get() {
+        let signing_out = ui.settings_ops.with(|ops| ops.sign_out_busy);
+        if signing_out {
+            return view! {
+                <div class="settings-server-row">
+                    <div class="settings-copy">
+                        <span class="settings-muted">"Signing out…"</span>
+                    </div>
+                </div>
+            }
+            .into_any();
+        }
+        let current_sign_in = ui.settings_ops.with(|ops| ops.server_sign_in.clone());
+        match current_sign_in {
             None => view! {
                 <div class="settings-server-row">
                     <div class="settings-copy">
@@ -625,7 +731,7 @@ pub(super) fn Settings() -> impl IntoView {
     view! {
         <form class="settings-form" on:submit=submit>
             <div class="settings-header">
-                <h2>"Settings"</h2>
+                <h2 id=MODAL_HEADING_ID tabindex="-1">"Settings"</h2>
                 <button
                     type="button"
                     class="btn icon quiet settings-close"
@@ -703,36 +809,67 @@ pub(super) fn Settings() -> impl IntoView {
                             </div>
                         </div>
                         <div class="settings-block">
-                            <Show when=move || is_rotating.get()>
-                                <p class="error working" role="status" aria-live="polite" aria-busy="true">
+                            <p
+                                class="progress-status"
+                                class:error=move || is_rotating.get()
+                                class:working=move || is_rotating.get()
+                                role="status"
+                                aria-live="polite"
+                                aria-atomic="true"
+                                hidden=move || !is_rotating.get()
+                            >
+                                <Show when=move || is_rotating.get()>
                                     <span class="kdf-spinner" aria-hidden="true"></span>
-                                    <span>
-                                        {move || {
-                                            let msg = rotation_status.get();
-                                            if msg.is_empty() {
-                                                "Rotating operational signing key off-thread…".to_string()
-                                            } else {
-                                                msg
-                                            }
-                                        }}
-                                    </span>
-                                </p>
-                            </Show>
-                            <Show when=move || !rotation_error.with(String::is_empty)>
-                                <p class="error" role="alert">
-                                    {move || rotation_error.get()}
-                                </p>
-                            </Show>
-                            <Show when=move || confirm_revoke.is_armed()>
-                                <div class="isolated-confirm" role="alert">
-                                    <p>
-                                        "Compromise revocation immediately invalidates every earlier \
-                                         operational certificate, rejecting even in-flight chat requests \
-                                         signed by the previous key, and installs a fresh signed prekey \
-                                         generation. Click again to confirm."
-                                    </p>
-                                </div>
-                            </Show>
+                                </Show>
+                                <span>
+                                    {move || {
+                                        if !is_rotating.get() {
+                                            return String::new();
+                                        }
+                                        let msg = rotation_status.get();
+                                        if msg.is_empty() {
+                                            "Rotating operational signing key off-thread…".to_string()
+                                        } else {
+                                            msg
+                                        }
+                                    }}
+                                </span>
+                            </p>
+                            <p
+                                class="progress-error"
+                                class:error=move || {
+                                    !is_rotating.get() && !rotation_error.with(String::is_empty)
+                                }
+                                role="alert"
+                                aria-live="assertive"
+                                aria-atomic="true"
+                                hidden=move || {
+                                    is_rotating.get() || rotation_error.with(String::is_empty)
+                                }
+                            >
+                                {move || {
+                                    if is_rotating.get() {
+                                        String::new()
+                                    } else {
+                                        rotation_error.get()
+                                    }
+                                }}
+                            </p>
+                            <DestructiveConfirm
+                                guard=confirm_revoke
+                                desc_id="settings-revoke-confirm-desc"
+                                description=Signal::stored(
+                                    "Compromise revocation immediately invalidates every earlier \
+                                     operational certificate, rejecting even in-flight chat requests \
+                                     signed by the previous key, and installs a fresh signed prekey \
+                                     generation."
+                                        .to_string(),
+                                )
+                                confirm_label=Signal::stored("Confirm revoke compromised key")
+                                disabled=actions_disabled
+                                on_confirm=execute_revoke
+                                return_focus_to=revoke_trigger_ref
+                            />
                             <div class="banner-actions">
                                 <button
                                     type="button"
@@ -742,20 +879,18 @@ pub(super) fn Settings() -> impl IntoView {
                                 >
                                     "Rotate key"
                                 </button>
-                                <button
-                                    type="button"
-                                    class="btn danger small"
-                                    disabled=move || actions_disabled.get()
-                                    on:click=revoke_compromised
-                                >
-                                    {move || {
-                                        if confirm_revoke.is_armed() {
-                                            "Confirm revoke compromised key"
-                                        } else {
-                                            "Revoke compromised key"
-                                        }
-                                    }}
-                                </button>
+                                <Show when=move || !confirm_revoke.is_armed()>
+                                    <button
+                                        type="button"
+                                        class="btn danger small"
+                                        node_ref=revoke_trigger_ref
+                                        disabled=move || actions_disabled.get()
+                                        on:keydown=ignore_repeated_activation
+                                        on:click=arm_revoke
+                                    >
+                                        "Revoke compromised key"
+                                    </button>
+                                </Show>
                             </div>
                         </div>
                     </div>

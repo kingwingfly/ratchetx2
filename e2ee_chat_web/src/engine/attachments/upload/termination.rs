@@ -5,7 +5,7 @@ use crate::engine::attachments::machine::{
     enqueue_pending_delete, transition_attempt,
 };
 use crate::engine::{Engine, Inner, VaultStore};
-use crate::state::{Delivery, UploadPauseReason, UploadState};
+use crate::state::{Delivery, UploadPauseReason};
 use crate::util::describe;
 use crate::vault::{
     HistoryEntry, Outgoing, OutgoingRecord, PendingAttachmentDelete, UploadMutation,
@@ -78,20 +78,19 @@ impl<V: VaultStore> Engine<V> {
         {
             let mut rearm_waiting = false;
             let mut rearm_uploading = false;
-            if !self.shutting_down.get() && !crate::glue::lock_released() {
-                self.ui.uploads.update(|uploads| {
-                    if let Some(view) = uploads.iter_mut().find(|u| u.attempt_id == attempt_id) {
-                        if !matches!(view.state, UploadState::Paused(_)) {
-                            view.state = UploadState::Paused(msg.clone());
-                            view.pause_reason = Some(UploadPauseReason::Error);
-                        }
-                        if view.awaiting_allocation {
-                            rearm_waiting = true;
-                        } else {
-                            rearm_uploading = true;
-                        }
-                    }
-                });
+            if !self.shutting_down.get()
+                && !crate::glue::lock_released()
+                && let Some(awaiting_allocation) = self.ui.pause_upload_if_active(
+                    &attempt_id,
+                    msg.clone(),
+                    UploadPauseReason::Error,
+                )
+            {
+                if awaiting_allocation {
+                    rearm_waiting = true;
+                } else {
+                    rearm_uploading = true;
+                }
             }
             if self.uploads.has_upload_file(&attempt_id) {
                 if rearm_waiting {
