@@ -133,6 +133,7 @@ test.describe('Chrome PWA installability, core app-shell cache, badging, and lau
 
   test('precaches core app shell (excluding preview workers) and unlocks local vault history offline', async ({
     browser,
+    browserName,
   }) => {
     const aliceCtx = await browser.newContext();
     const bobCtx = await browser.newContext();
@@ -188,9 +189,11 @@ test.describe('Chrome PWA installability, core app-shell cache, badging, and lau
       // Alice's browser context completely offline, reload strictly from `e2ee-shell-*` CacheStorage,
       // and unlock using the cached `vault_kdf` Argon2id worker.
       await lockVault(alicePage);
-      const aliceCdp = await aliceCtx.newCDPSession(alicePage);
-      await aliceCdp.send('Network.enable');
-      await aliceCdp.send('Network.setCacheDisabled', { cacheDisabled: true });
+      if (browserName === 'chromium') {
+        const aliceCdp = await aliceCtx.newCDPSession(alicePage);
+        await aliceCdp.send('Network.enable');
+        await aliceCdp.send('Network.setCacheDisabled', { cacheDisabled: true });
+      }
       await aliceCtx.setOffline(true);
       await alicePage.reload({ waitUntil: 'domcontentloaded' });
       await unlockVault(alicePage, TEST_PASSPHRASE);

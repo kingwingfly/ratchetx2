@@ -22,13 +22,6 @@ pub(super) struct Stream {
     pub(super) clock: u64,
 }
 
-/// Maximum byte span assembled into a single bounded multi-chunk `206 Partial Content` response
-/// when an explicit `Range: bytes=start-end` (or suffix range) spans multiple 2 MiB chunks
-/// (e.g. Safari/iOS AVFoundation requesting `bytes=0-<size-1>` on a >2 MiB voice note or a
-/// cross-chunk MP4 `moov` box). Requests larger than this cap stay single-chunk incremental so
-/// very large videos never exhaust mobile WASM memory.
-pub(super) const MAX_MULTI_CHUNK_RANGE_BYTES: u64 = 16 * 1024 * 1024;
-
 /// Outcome of verifying whether all kept chunks for an attachment are intact and match its
 /// cryptographic metadata (`R36-P2-7`, `R36-P3-3`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,11 +107,12 @@ impl<V: VaultStore> Engine<V> {
         }
     }
 
-    /// The bytes of the stream `token` for `range`, assembling bounded multi-chunk spans when an
-    /// explicit `Range: bytes=start-end` (or suffix range) crosses chunk boundaries (up to
-    /// [`MAX_MULTI_CHUNK_RANGE_BYTES`], preventing Safari AVFoundation stalls on >2 MiB voice
-    /// notes), or returning the starting chunk for open-ended / `Whole` requests; with total size,
-    /// resolved start offset, and MIME type, or the HTTP error that says why not.
+    /// Returns the starting single-chunk byte slice of `token` for `range`, together with the total
+    /// stream size, resolved start offset, and MIME type (or the HTTP error explaining why not).
+    ///
+    /// Always serves at most one 2 MiB chunk per IPC reply so `media-worker.js` streams multi-chunk
+    /// explicit or suffix `206 Partial Content` ranges incrementally via `ReadableStream.pull()`
+    /// with bounded WASM RAM, immediate time-to-first-byte, and per-chunk cancellation.
     pub(super) async fn media_range(
         &self,
         token: &str,
@@ -171,72 +165,28 @@ impl<V: VaultStore> Engine<V> {
         };
         let first_index = u32::try_from(start / CHUNK_SIZE as u64)
             .map_err(|_| MediaError::OutOfRange { size })?;
-        let multi_end = end.and_then(|explicit_end| {
+        let chunk = match self.stream_chunk(token, first_index, aborted).await {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => return Err(MediaError::Status(GONE)),
+            // E.g. its sender cancelled it.
+            Err(_) => return Err(MediaError::Status(502)),
+        };
+        let chunk_base = u64::from(first_index) * CHUNK_SIZE as u64;
+        let from = start - chunk_base;
+        let available = size.saturating_sub(chunk_base).min(chunk.len() as u64);
+        let to = end.map_or(available, |explicit_end| {
             let clamped = explicit_end.min(size - 1);
-            let requested_len = clamped.saturating_sub(start).saturating_add(1);
-            (requested_len <= MAX_MULTI_CHUNK_RANGE_BYTES).then_some(clamped)
+            from.saturating_add(clamped - start)
+                .saturating_add(1)
+                .min(available)
         });
-        let last_index = match multi_end {
-            Some(end_inclusive) => u32::try_from(end_inclusive / CHUNK_SIZE as u64)
-                .map_err(|_| MediaError::OutOfRange { size })?,
-            None => first_index,
-        };
-
-        let bytes = if first_index == last_index {
-            let chunk = match self.stream_chunk(token, first_index, aborted).await {
-                Ok(Some(chunk)) => chunk,
-                Ok(None) => return Err(MediaError::Status(GONE)),
-                // E.g. its sender cancelled it.
-                Err(_) => return Err(MediaError::Status(502)),
-            };
-            let chunk_base = u64::from(first_index) * CHUNK_SIZE as u64;
-            let from = start - chunk_base;
-            let available = size.saturating_sub(chunk_base).min(chunk.len() as u64);
-            let to = end.map_or(available, |explicit_end| {
-                let clamped = explicit_end.min(size - 1);
-                from.saturating_add(clamped - start)
-                    .saturating_add(1)
-                    .min(available)
-            });
-            Zeroizing::new(
-                chunk
-                    .get(from as usize..to as usize)
-                    .filter(|bytes| !bytes.is_empty())
-                    .ok_or(MediaError::OutOfRange { size })?
-                    .to_vec(),
-            )
-        } else {
-            let end_inclusive = multi_end.expect("multi-chunk path requires bounded end");
-            let total_len = usize::try_from(end_inclusive - start + 1)
-                .map_err(|_| MediaError::OutOfRange { size })?;
-            let mut assembled = Zeroizing::new(Vec::with_capacity(total_len));
-            for index in first_index..=last_index {
-                if aborted() {
-                    return Err(MediaError::Status(GONE));
-                }
-                let chunk = match self.stream_chunk(token, index, aborted).await {
-                    Ok(Some(chunk)) => chunk,
-                    Ok(None) => return Err(MediaError::Status(GONE)),
-                    Err(_) => return Err(MediaError::Status(502)),
-                };
-                let chunk_base = u64::from(index) * CHUNK_SIZE as u64;
-                let slice_start = start.saturating_sub(chunk_base);
-                let available = size.saturating_sub(chunk_base).min(chunk.len() as u64);
-                let slice_end = end_inclusive
-                    .saturating_sub(chunk_base)
-                    .saturating_add(1)
-                    .min(available);
-                let part = chunk
-                    .get(slice_start as usize..slice_end as usize)
-                    .filter(|bytes| !bytes.is_empty())
-                    .ok_or(MediaError::OutOfRange { size })?;
-                assembled.extend_from_slice(part);
-            }
-            if assembled.len() != total_len {
-                return Err(MediaError::Status(502));
-            }
-            assembled
-        };
+        let bytes = Zeroizing::new(
+            chunk
+                .get(from as usize..to as usize)
+                .filter(|bytes| !bytes.is_empty())
+                .ok_or(MediaError::OutOfRange { size })?
+                .to_vec(),
+        );
         let mime = self
             .media
             .stream_mime(token)

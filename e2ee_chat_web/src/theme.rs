@@ -814,4 +814,40 @@ mod tests {
             "Always uses Terminal Forest regardless of OS appearance."
         );
     }
+
+    #[test]
+    fn init_js_boot_themes_match_rust_definitions() {
+        let init_js = include_str!("../init.js");
+        assert!(
+            init_js.contains(&format!(
+                "const THEME_STORAGE_KEY = \"{THEME_STORAGE_KEY}\";"
+            )),
+            "init.js THEME_STORAGE_KEY drifted from theme::THEME_STORAGE_KEY"
+        );
+        for theme in ResolvedTheme::ALL {
+            let entry = format!("\"{}\": \"{}\"", theme.as_slug(), theme.theme_color());
+            assert!(
+                init_js.contains(&entry),
+                "init.js THEME_COLORS missing or mismatched for {}: expected `{entry}`",
+                theme.as_slug()
+            );
+            let set_marker = if theme.is_dark() {
+                "const DARK_THEMES = new Set(["
+            } else {
+                "const LIGHT_THEMES = new Set(["
+            };
+            let start = init_js
+                .find(set_marker)
+                .expect("init.js theme polarity set");
+            let end = init_js[start..]
+                .find("]);")
+                .expect("init.js theme polarity set closing");
+            let block = &init_js[start..start + end];
+            assert!(
+                block.contains(&format!("\"{}\"", theme.as_slug())),
+                "init.js polarity set missing `{}`",
+                theme.as_slug()
+            );
+        }
+    }
 }

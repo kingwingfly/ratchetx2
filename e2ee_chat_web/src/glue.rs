@@ -726,8 +726,12 @@ pub fn start_copy_png(bytes: &[u8]) -> Option<Promise> {
 /// Register the service worker that streams media, `media-worker.js`, if the browser has them.
 pub fn register_media_worker() {
     if let Ok(Some(container)) = navigator().optional_service_worker() {
-        // Unregistered, it does nothing; its promise only tells so.
-        let _ = container.register("/media-worker.js");
+        let promise = container.register("/media-worker.js");
+        // Consume rejection explicitly so restricted contexts (private windows, blocked SWs) do
+        // not surface unhandled promise rejections.
+        spawn_local(async move {
+            let _ = JsFuture::from(promise).await;
+        });
     }
 }
 
@@ -787,18 +791,20 @@ impl MediaRequest {
         if self.aborted.get() {
             return;
         }
-        self.replied = true;
         let message: MediaReplyMsg = Object::new().unchecked_into();
         let transfer = Array::new();
+        let mut js_view: Option<Uint8Array> = None;
         match reply {
             Ok((size, start, mime, bytes)) => {
                 // Moved to the service worker rather than copied.
-                let buffer = Uint8Array::from(bytes).buffer();
+                let view = Uint8Array::from(bytes);
+                let buffer = view.buffer();
                 message.set_size(size as f64);
                 message.set_start(start as f64);
                 message.set_mime(mime);
                 message.set_bytes(&buffer);
                 transfer.push(&buffer);
+                js_view = Some(view);
             }
             Err(MediaError::Status(status)) => message.set_error(status),
             Err(MediaError::OutOfRange { size }) => {
@@ -806,9 +812,20 @@ impl MediaRequest {
                 message.set_size(size as f64);
             }
         }
-        let _ = self
+        if self
             .reply
-            .post_message_with_transferable(&message, &transfer);
+            .post_message_with_transferable(&message, &transfer)
+            .is_ok()
+        {
+            self.replied = true;
+        } else if let Some(view) = js_view {
+            // Transfer failed: wipe the still-attached JS buffer before `Drop` notifies abort and
+            // closes the port.
+            let len = view.byte_length();
+            if len > 0 {
+                view.fill(0, 0, len);
+            }
+        }
     }
 }
 

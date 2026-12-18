@@ -4054,9 +4054,8 @@ mod cert_rotation_recovery_tests {
     }
 
     #[test]
-    fn media_range_streams_bounded_multi_chunk_explicit_and_suffix_ranges() {
+    fn media_range_streams_single_chunk_slices_for_backpressure_and_pulls() {
         use super::super::contact::Contact;
-        use super::super::streaming::MAX_MULTI_CHUNK_RANGE_BYTES;
         use crate::glue::{MediaError, MediaRange};
         use session::attachment::{self, CHUNK_SIZE};
 
@@ -4147,8 +4146,9 @@ mod cert_rotation_recovery_tests {
         assert_eq!((size, start, mime.as_str()), (total_size, 0, "audio/mp4"));
         assert_eq!(probe.as_slice(), &chunk0[..2]);
 
-        // 2. Safari AVFoundation full explicit range `bytes=0-<size-1>` across all 3 chunks!
-        let (size, start, _, full) = futures::executor::block_on(engine.media_range(
+        // 2. Full explicit range `bytes=0-<size-1>` returns chunk 0 immediately for TTFB &
+        //    backpressure, then `media-worker.js::createChunkedStream` pulls subsequent chunks.
+        let (size, start, _, first) = futures::executor::block_on(engine.media_range(
             token,
             &MediaRange::From {
                 start: 0,
@@ -4157,18 +4157,43 @@ mod cert_rotation_recovery_tests {
             &never_aborted,
         ))
         .ok()
-        .expect("full multi-chunk range");
+        .expect("first chunk of full range");
         assert_eq!(size, total_size);
         assert_eq!(start, 0);
-        assert_eq!(full.len() as u64, total_size);
-        assert_eq!(&full[..CHUNK_SIZE], chunk0.as_slice());
-        assert_eq!(&full[CHUNK_SIZE..CHUNK_SIZE * 2], chunk1.as_slice());
-        assert_eq!(&full[CHUNK_SIZE * 2..], chunk2.as_slice());
+        assert_eq!(first.as_slice(), chunk0.as_slice());
 
-        // 3. Explicit range crossing chunk 0 -> chunk 1 boundary (`[CHUNK_SIZE-64 .. CHUNK_SIZE+63]`).
+        // Simulate `createChunkedStream` pulling chunk 1 and chunk 2 incrementally.
+        let (_, pull1_start, _, pull1) = futures::executor::block_on(engine.media_range(
+            token,
+            &MediaRange::From {
+                start: first.len() as u64,
+                end: None,
+            },
+            &never_aborted,
+        ))
+        .ok()
+        .expect("second chunk pull");
+        assert_eq!(pull1_start, CHUNK_SIZE as u64);
+        assert_eq!(pull1.as_slice(), chunk1.as_slice());
+
+        let (_, pull2_start, _, pull2) = futures::executor::block_on(engine.media_range(
+            token,
+            &MediaRange::From {
+                start: (first.len() + pull1.len()) as u64,
+                end: None,
+            },
+            &never_aborted,
+        ))
+        .ok()
+        .expect("third chunk pull");
+        assert_eq!(pull2_start, (CHUNK_SIZE * 2) as u64);
+        assert_eq!(pull2.as_slice(), chunk2.as_slice());
+
+        // 3. Cross-boundary range (`[CHUNK_SIZE-64 .. CHUNK_SIZE+63]`) serves the chunk-0 tail
+        //    first, then `createChunkedStream` pulls chunk 1 and clamps to `endExclusive`.
         let cross_start = (CHUNK_SIZE - 64) as u64;
         let cross_end = (CHUNK_SIZE + 63) as u64;
-        let (_, start, _, cross) = futures::executor::block_on(engine.media_range(
+        let (_, start, _, cross0) = futures::executor::block_on(engine.media_range(
             token,
             &MediaRange::From {
                 start: cross_start,
@@ -4177,25 +4202,45 @@ mod cert_rotation_recovery_tests {
             &never_aborted,
         ))
         .ok()
-        .expect("cross-boundary range");
+        .expect("cross-boundary first chunk");
         assert_eq!(start, cross_start);
-        assert_eq!(cross.len(), 128);
-        assert_eq!(&cross[..64], &chunk0[CHUNK_SIZE - 64..]);
-        assert_eq!(&cross[64..], &chunk1[..64]);
+        assert_eq!(cross0.as_slice(), &chunk0[CHUNK_SIZE - 64..]);
+        let (_, next_start, _, cross1) = futures::executor::block_on(engine.media_range(
+            token,
+            &MediaRange::From {
+                start: cross_start + cross0.len() as u64,
+                end: None,
+            },
+            &never_aborted,
+        ))
+        .ok()
+        .expect("cross-boundary next chunk");
+        assert_eq!(next_start, CHUNK_SIZE as u64);
+        assert_eq!(&cross1[..64], &chunk1[..64]);
 
-        // 4. Suffix range crossing chunk 1 -> chunk 2 boundary.
+        // 4. Suffix range crossing chunk 1 -> chunk 2 returns chunk-1 suffix first, then pulls chunk 2.
         let suffix_len = (tail_len + 100) as u64;
-        let (_, start, _, suffix_bytes) = futures::executor::block_on(engine.media_range(
+        let (_, start, _, suffix0) = futures::executor::block_on(engine.media_range(
             token,
             &MediaRange::Suffix(suffix_len),
             &never_aborted,
         ))
         .ok()
-        .expect("cross-chunk suffix range");
+        .expect("cross-chunk suffix first chunk");
         assert_eq!(start, total_size - suffix_len);
-        assert_eq!(suffix_bytes.len() as u64, suffix_len);
-        assert_eq!(&suffix_bytes[..100], &chunk1[CHUNK_SIZE - 100..]);
-        assert_eq!(&suffix_bytes[100..], chunk2.as_slice());
+        assert_eq!(suffix0.as_slice(), &chunk1[CHUNK_SIZE - 100..]);
+        let (_, suffix_next_start, _, suffix1) = futures::executor::block_on(engine.media_range(
+            token,
+            &MediaRange::From {
+                start: start + suffix0.len() as u64,
+                end: None,
+            },
+            &never_aborted,
+        ))
+        .ok()
+        .expect("cross-chunk suffix second chunk");
+        assert_eq!(suffix_next_start, (CHUNK_SIZE * 2) as u64);
+        assert_eq!(suffix1.as_slice(), chunk2.as_slice());
 
         // 5. Open-ended `Range: bytes=0-` and `Whole` stay single-chunk for incremental streaming.
         let (_, _, _, open_bytes) = futures::executor::block_on(engine.media_range(
@@ -4244,38 +4289,6 @@ mod cert_rotation_recovery_tests {
             )),
             Err(MediaError::OutOfRange { size }) if size == total_size
         ));
-
-        // 8. Oversized explicit range exceeding `MAX_MULTI_CHUNK_RANGE_BYTES` stays single-chunk.
-        let huge_chunks = ((MAX_MULTI_CHUNK_RANGE_BYTES / CHUNK_SIZE as u64) + 2) as u32;
-        let huge_size = u64::from(huge_chunks) * CHUNK_SIZE as u64;
-        let huge_id = [0x88u8; 16];
-        let huge_ct0 = attachment::encrypt_chunk(&key, &huge_id, 0, false, &chunk0);
-        futures::executor::block_on(vault.put_chunk(&bob_id, &huge_id, 0, &huge_ct0)).unwrap();
-        let huge_pointer = AttachmentPointer {
-            id: huge_id.to_vec(),
-            key: key.to_vec(),
-            size: huge_size,
-            name: "big-video.mp4".into(),
-            mime: "video/mp4".into(),
-            expires: 0,
-            voice_note: false,
-            duration_ms: 0,
-            waveform: Vec::new(),
-        };
-        let huge_url = futures::executor::block_on(engine.stream(bob_id, 1, &huge_pointer, 0))
-            .expect("huge stream url");
-        let huge_token = huge_url.strip_prefix("/media/").expect("media prefix");
-        let (_, _, _, bounded_chunk0) = futures::executor::block_on(engine.media_range(
-            huge_token,
-            &MediaRange::From {
-                start: 0,
-                end: Some(huge_size - 1),
-            },
-            &never_aborted,
-        ))
-        .ok()
-        .expect("oversized range stays single-chunk");
-        assert_eq!(bounded_chunk0.len(), CHUNK_SIZE);
     }
 
     #[test]

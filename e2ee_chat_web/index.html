@@ -41,5 +41,20 @@
     <link rel="modulepreload" href="/e2ee_chat_web.js" />
     <script type="module" src="/init.js"></script>
   </head>
-  <body></body>
+  <body>
+    <noscript>
+      <main class="boot-error" role="alert">
+        <section class="boot-error-card">
+          <h1>JavaScript is required</h1>
+          <p>Enable JavaScript to run ratchetx2 end-to-end encrypted chat.</p>
+        </section>
+      </main>
+    </noscript>
+    <div id="boot-fallback" class="boot-fallback" role="status" aria-live="polite">
+      <div class="boot-error-card">
+        <h1>Starting ratchetx2…</h1>
+        <p>If the application does not load, reload this page to fetch the latest verified bundle.</p>
+      </div>
+    </div>
+  </body>
 </html>

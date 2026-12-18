@@ -360,6 +360,17 @@ function tokenizeJs(src, label) {
     'return', 'throw', 'case', 'default', 'delete', 'void', 'typeof',
     'yield', 'await', 'in', 'instanceof', 'new', 'of', 'else', 'do',
   ]);
+  const exprBraceKeywords = new Set([
+    'return', 'throw', 'case', 'delete', 'void', 'typeof',
+    'yield', 'await', 'in', 'instanceof', 'of',
+  ]);
+  const exprBracePunct = new Set([
+    '=', '(', '[', ',', ':', '?', '!', '~', '+', '-', '*', '/', '%', '&', '|', '^', '<', '>',
+    '=>', '==', '!=', '===', '!==', '<=', '>=', '&&', '||', '??', '**',
+    '<<', '>>', '>>>', '+=', '-=', '*=', '/=', '%=', '&=', '|=', '^=', '<<=', '>>=', '>>>=',
+    '**=', '&&=', '||=', '??=', '...',
+  ]);
+  const braceKindStack = [];
   const regexDisallowPunct = new Set([')', ']', '++', '--']);
   const memberPunct = new Set(['.', '?.', '#']);
   const punct3 = new Set(['===', '!==', '>>>', '...', '<<=', '>>=', '**=', '&&=', '||=', '??=']);
@@ -378,11 +389,28 @@ function tokenizeJs(src, label) {
     (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch === '_' || ch === '$' || code >= 0x80;
   const isIdentPart = (ch, code) => isIdentStart(ch, code) || (ch >= '0' && ch <= '9');
 
+  function opensExprBrace() {
+    const prev = lastToken();
+    if (!prev) return false;
+    if (prev.type === 'template_head') return true;
+    if (prev.type === 'punct') return exprBracePunct.has(prev.value);
+    if (prev.type === 'ident') {
+      const beforePrev = tokens.length >= 2 ? tokens[tokens.length - 2] : null;
+      if (beforePrev && beforePrev.type === 'punct' && memberPunct.has(beforePrev.value)) {
+        return false;
+      }
+      return exprBraceKeywords.has(prev.value);
+    }
+    return false;
+  }
+
   function regexAllowed() {
     const prev = lastToken();
     if (!prev) return true;
     if (prev.type === 'punct') {
-      return prev.value === ')' ? Boolean(prev.afterControl) : !regexDisallowPunct.has(prev.value);
+      if (prev.value === ')') return Boolean(prev.afterControl);
+      if (prev.value === '}') return !prev.isExpr;
+      return !regexDisallowPunct.has(prev.value);
     }
     if (prev.type === 'ident') {
       const beforePrev = tokens.length >= 2 ? tokens[tokens.length - 2] : null;
@@ -433,7 +461,7 @@ function tokenizeJs(src, label) {
     return out;
   }
 
-  function scanTemplateChunk(start) {
+  function scanTemplateChunk(start, isOpening) {
     while (i < len) {
       const ch = src[i];
       if (ch === '\\') {
@@ -442,7 +470,18 @@ function tokenizeJs(src, label) {
       }
       if (ch === '`') {
         i++;
-        tokens.push({ type: 'template_tail', start, end: i, braceDepth });
+        if (isOpening) {
+          tokens.push({
+            type: 'template_nosub',
+            quote: '`',
+            value: decodeStringLiteral(src.slice(start, i)),
+            start,
+            end: i,
+            braceDepth,
+          });
+        } else {
+          tokens.push({ type: 'template_tail', start, end: i, braceDepth });
+        }
         return;
       }
       if (ch === '$' && src[i + 1] === '{') {
@@ -536,10 +575,11 @@ function tokenizeJs(src, label) {
       continue;
     }
     if (ch === '`') {
-      scanTemplateChunk(i++);
+      scanTemplateChunk(i++, true);
       continue;
     }
     if (ch === '{') {
+      braceKindStack.push(opensExprBrace() ? 'expr' : 'block');
       tokens.push({ type: 'punct', value: '{', start: i, end: i + 1, braceDepth });
       braceDepth++;
       i++;
@@ -550,11 +590,12 @@ function tokenizeJs(src, label) {
       if (templateBraceStack.length > 0 && templateBraceStack[templateBraceStack.length - 1] === braceDepth) {
         templateBraceStack.pop();
         braceDepth--;
-        scanTemplateChunk(start);
+        scanTemplateChunk(start, false);
         continue;
       }
       braceDepth--;
-      tokens.push({ type: 'punct', value: '}', start, end: i, braceDepth });
+      const kind = braceKindStack.length > 0 ? braceKindStack.pop() : 'block';
+      tokens.push({ type: 'punct', value: '}', start, end: i, braceDepth, isExpr: kind === 'expr' });
       continue;
     }
     if (ch === '(') {
@@ -631,7 +672,7 @@ function extractEsmSpecifiers(tokens) {
       tok.value === 'import' &&
       isPunct(i + 1, '(') &&
       i + 2 < n &&
-      tokens[i + 2].type === 'string' &&
+      (tokens[i + 2].type === 'string' || tokens[i + 2].type === 'template_nosub') &&
       (isPunct(i + 3, ')') || isPunct(i + 3, ','))
     ) {
       specs.push({ kind: 'dynamic-import', token: tokens[i + 2] });

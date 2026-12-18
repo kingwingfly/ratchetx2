@@ -69,7 +69,72 @@ function applyBootTheme() {
   }
 }
 
+const MAIN_JS_URL = "./e2ee_chat_web.js";
+const MAIN_WASM_URL = "./e2ee_chat_web_bg.wasm";
+const MAIN_WASM_SRI = "__MAIN_WASM_SRI__";
+
+function clearBootFallback() {
+  const fallback = document.getElementById("boot-fallback");
+  if (fallback) {
+    fallback.remove();
+  }
+}
+
+function showBootFailure() {
+  clearBootFallback();
+  if (!document.body || document.getElementById("boot-error")) {
+    return;
+  }
+  const main = document.createElement("main");
+  main.id = "boot-error";
+  main.className = "boot-error";
+  main.setAttribute("role", "alert");
+
+  const card = document.createElement("section");
+  card.className = "boot-error-card";
+
+  const title = document.createElement("h1");
+  title.textContent = "Unable to start ratchetx2";
+
+  const detail = document.createElement("p");
+  detail.textContent =
+    "The application bundle could not be loaded or verified. Check your connection or reload to fetch the latest version.";
+
+  const reload = document.createElement("button");
+  reload.type = "button";
+  reload.className = "boot-error-reload";
+  reload.textContent = "Reload";
+  reload.addEventListener("click", () => {
+    window.location.reload();
+  });
+
+  card.append(title, detail, reload);
+  main.append(card);
+  document.body.append(main);
+}
+
+async function boot() {
+  const hasWasmSri = /^sha(256|384|512)-[A-Za-z0-9+/]+=*$/.test(MAIN_WASM_SRI);
+  // Start the integrity-verified WASM fetch in parallel with the JS module import to reduce
+  // cold-start latency while enforcing SRI on the compiled WASM bytes in production builds.
+  const wasmPromise = hasWasmSri
+    ? fetch(MAIN_WASM_URL, {
+        integrity: MAIN_WASM_SRI,
+        credentials: "same-origin",
+      }).then((response) => {
+        if (!response.ok) {
+          throw new Error(`WASM fetch failed: HTTP ${response.status}`);
+        }
+        return response;
+      })
+    : Promise.resolve(MAIN_WASM_URL);
+
+  const [mod, wasmInput] = await Promise.all([import(MAIN_JS_URL), wasmPromise]);
+  await mod.default({ module_or_path: wasmInput });
+  clearBootFallback();
+}
+
 applyBootTheme();
-import("./e2ee_chat_web.js").then(({ default: init }) =>
-  init({ module_or_path: "./e2ee_chat_web_bg.wasm" }),
-);
+boot().catch(() => {
+  showBootFailure();
+});

@@ -885,9 +885,17 @@ function preferVp8CodecOnTransceiver(transceiver) {
     }
     const mimeOf = (codec) =>
       typeof codec?.mimeType === 'string' ? codec.mimeType.trim().toLowerCase() : '';
-    const isHevc = (codec) => {
+    const isUnsupportedE2eeVideoCodec = (codec) => {
       const m = mimeOf(codec);
-      return m === 'video/h265' || m === 'video/hevc';
+      // Exclude HEVC/H.265 (2-byte NAL headers) and AV1 (variable-length OBU framing) because
+      // codec-specific RTP packetizers reject encrypted payloads after byte 0/1.
+      return (
+        m === 'video/h265' ||
+        m === 'video/hevc' ||
+        m === 'video/av1' ||
+        m === 'video/av01' ||
+        m === 'video/av1x'
+      );
     };
     const isRtx = (codec) => mimeOf(codec) === 'video/rtx';
     const isAuxCodec = (codec) => {
@@ -910,7 +918,7 @@ function preferVp8CodecOnTransceiver(transceiver) {
     for (const codec of caps.codecs) {
       if (isRtx(codec)) {
         totalRtxCount += 1;
-      } else if (isHevc(codec) && typeof codec?.payloadType === 'number') {
+      } else if (isUnsupportedE2eeVideoCodec(codec) && typeof codec?.payloadType === 'number') {
         excludedPayloadTypes.add(codec.payloadType);
       }
     }
@@ -918,12 +926,12 @@ function preferVp8CodecOnTransceiver(transceiver) {
     const vp8 = [];
     const rest = [];
     let hasPairedRtx = false;
-    let excludedHevc = false;
+    let excludedUnsupported = false;
     for (let i = 0; i < caps.codecs.length; i += 1) {
       const codec = caps.codecs[i];
       const mime = mimeOf(codec);
-      if (isHevc(codec)) {
-        excludedHevc = true;
+      if (isUnsupportedE2eeVideoCodec(codec)) {
+        excludedUnsupported = true;
         const next = caps.codecs[i + 1];
         if (next && isRtx(next)) {
           const apt = aptFromFmtp(next);
@@ -968,7 +976,7 @@ function preferVp8CodecOnTransceiver(transceiver) {
         vp8.push(rest.splice(rtxIdx, 1)[0]);
       }
     }
-    if (vp8.length > 0 || excludedHevc) {
+    if (vp8.length > 0 || excludedUnsupported) {
       transceiver.setCodecPreferences([...vp8, ...rest]);
     }
   } catch {
@@ -1131,9 +1139,14 @@ export class JsCallController {
     this.transformMode = caps.transformMode;
     this.callbacks = callbacks || {};
     this.nextReqId = 1;
+    this.nextTransformId = 1;
     this.pendingWorkerReqs = new Map();
     this.transformedSenders = new WeakSet();
     this.transformedReceivers = new WeakSet();
+    this.senderTransformIds = new WeakMap();
+    this.receiverTransformIds = new WeakMap();
+    this.transformOwners = new Map();
+    this.intentionallyStoppedTransforms = new Set();
     this.pendingRemoteCandidates = [];
     this.pendingRemoteSdp = null;
     this.makingOffer = false;
@@ -1544,12 +1557,16 @@ export class JsCallController {
     if (this.transformedSenders.has(sender)) {
       return;
     }
+    const transformId = this.nextTransformId++;
     if (this.transformMode === 'script_transform') {
       sender.transform = new RTCRtpScriptTransform(this.worker, {
         operation: 'encrypt',
         mediaKind,
+        transformId,
       });
       this.transformedSenders.add(sender);
+      this.senderTransformIds.set(sender, transformId);
+      this.transformOwners.set(transformId, { kind: 'sender', owner: sender });
       return;
     }
     if (this.transformMode === 'legacy_encoded_streams') {
@@ -1559,12 +1576,15 @@ export class JsCallController {
           type: 'legacyTransform',
           operation: 'encrypt',
           mediaKind,
+          transformId,
           readable: streams.readable,
           writable: streams.writable,
         },
         [streams.readable, streams.writable],
       );
       this.transformedSenders.add(sender);
+      this.senderTransformIds.set(sender, transformId);
+      this.transformOwners.set(transformId, { kind: 'sender', owner: sender });
       return;
     }
     throw new Error('No supported WebRTC Encoded Transform API available.');
@@ -1580,12 +1600,16 @@ export class JsCallController {
     if (this.transformedReceivers.has(receiver)) {
       return;
     }
+    const transformId = this.nextTransformId++;
     if (this.transformMode === 'script_transform') {
       receiver.transform = new RTCRtpScriptTransform(this.worker, {
         operation: 'decrypt',
         mediaKind,
+        transformId,
       });
       this.transformedReceivers.add(receiver);
+      this.receiverTransformIds.set(receiver, transformId);
+      this.transformOwners.set(transformId, { kind: 'receiver', owner: receiver });
       return;
     }
     if (this.transformMode === 'legacy_encoded_streams') {
@@ -1595,12 +1619,15 @@ export class JsCallController {
           type: 'legacyTransform',
           operation: 'decrypt',
           mediaKind,
+          transformId,
           readable: streams.readable,
           writable: streams.writable,
         },
         [streams.readable, streams.writable],
       );
       this.transformedReceivers.add(receiver);
+      this.receiverTransformIds.set(receiver, transformId);
+      this.transformOwners.set(transformId, { kind: 'receiver', owner: receiver });
       return;
     }
     throw new Error('No supported WebRTC Encoded Transform API available.');
@@ -2298,6 +2325,30 @@ export class JsCallController {
   _handleWorkerMessage(event) {
     const msg = event?.data;
     if (!msg || typeof msg !== 'object') {
+      return;
+    }
+    if (msg.type === 'transformError') {
+      const tid = msg.transformId;
+      const entry = tid != null ? this.transformOwners.get(tid) : null;
+      if (entry) {
+        this.transformOwners.delete(tid);
+        if (entry.kind === 'sender') {
+          this.transformedSenders.delete(entry.owner);
+          this.senderTransformIds.delete(entry.owner);
+        } else if (entry.kind === 'receiver') {
+          this.transformedReceivers.delete(entry.owner);
+          this.receiverTransformIds.delete(entry.owner);
+        }
+      }
+      const expectedTeardown =
+        this.disposed ||
+        this.mediaStopped ||
+        (tid != null && this.intentionallyStoppedTransforms.delete(tid));
+      if (!expectedTeardown) {
+        this._emitError(
+          `Call encryption stream failed (${msg.operation || 'transform'} ${msg.mediaKind || 'media'}).`,
+        );
+      }
       return;
     }
     const reqId = msg.requestId;
@@ -3682,6 +3733,14 @@ export class JsCallController {
       }
       try {
         if (typeof t.stop === 'function' && !t.stopped) {
+          const senderTid = t.sender ? this.senderTransformIds.get(t.sender) : null;
+          if (senderTid != null) {
+            this.intentionallyStoppedTransforms.add(senderTid);
+          }
+          const receiverTid = t.receiver ? this.receiverTransformIds.get(t.receiver) : null;
+          if (receiverTid != null) {
+            this.intentionallyStoppedTransforms.add(receiverTid);
+          }
           t.stop();
         }
       } catch {

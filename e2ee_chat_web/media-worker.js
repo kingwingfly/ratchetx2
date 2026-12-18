@@ -12,15 +12,22 @@
 // milliseconds.
 const PATIENCE = 120_000;
 
-// Populated by `scripts/post_build.sh` with a build hash and the exact content-hashed core
-// `/assets/*` URLs (excluding `preview_*` workers).
+// Populated by `scripts/post_build.sh` with a build hash (including this worker's own source),
+// exact content-hashed core `/assets/*` URLs (excluding `preview_*` workers), and expected
+// SHA-256 hex digests of unhashed entrypoints (`/` and `/manifest.webmanifest`).
 const APP_SHELL_VERSION = '__APP_SHELL_VERSION__';
 const APP_SHELL_ASSETS = [];
+const APP_SHELL_ENTRYPOINT_HASHES = {};
 const APP_SHELL_CACHE_PREFIX = 'e2ee-shell-';
 const APP_SHELL_CACHE = /^[0-9a-f]{8,}$/.test(APP_SHELL_VERSION)
   ? `${APP_SHELL_CACHE_PREFIX}${APP_SHELL_VERSION}`
   : null;
 const APP_SHELL_ASSET_SET = new Set(APP_SHELL_ASSETS);
+const HASHED_CORE_ASSET_RE =
+  /^\/assets\/(?:snippets\/[^/]+-[0-9a-f]{16}\/.+\.js|[A-Za-z0-9_.-]+-[0-9a-f]{8,}(?:_bg\.wasm|_loader\.js|\.(?:js|css|png)))$/;
+// Lazily verified once per worker lifetime so offline shell repair survives SW restarts.
+let shellVerifiedComplete = false;
+let shellRepairPromise = null;
 
 const SECURITY_HEADERS = {
   'Cache-Control': 'no-store',
@@ -43,27 +50,58 @@ function isCacheableResponse(response) {
   );
 }
 
-async function precacheAppShell() {
+async function sha256Hex(buffer) {
+  const digest = await crypto.subtle.digest('SHA-256', buffer);
+  const bytes = new Uint8Array(digest);
+  let hex = '';
+  for (let i = 0; i < bytes.byteLength; i += 1) {
+    hex += bytes[i].toString(16).padStart(2, '0');
+  }
+  return hex;
+}
+
+async function precacheAppShell({ isRepair = false } = {}) {
   if (!APP_SHELL_CACHE || APP_SHELL_ASSETS.length === 0 || typeof self.caches === 'undefined') {
     return;
   }
   let created = false;
   try {
+    const alreadyExists = await self.caches.has(APP_SHELL_CACHE);
     const existingNames = (await self.caches.keys()).filter(
       (name) => name.startsWith(APP_SHELL_CACHE_PREFIX) && name !== APP_SHELL_CACHE,
     );
     const existingCaches = await Promise.all(existingNames.map((name) => self.caches.open(name)));
     const cache = await self.caches.open(APP_SHELL_CACHE);
-    created = true;
+    created = !alreadyExists;
 
-    // Fetch unhashed entrypoints fresh so the cached snapshot matches this build's hashed assets
-    // atomically without ever mixing an older HTML shell with newer bundles.
     const entrypoints = ['/', '/manifest.webmanifest'];
+    // If an identically versioned cache already exists and is complete, leave it untouched so a
+    // failed reinstall can never corrupt or delete an active offline cache.
+    if (alreadyExists) {
+      const present = await Promise.all(
+        [...entrypoints, ...APP_SHELL_ASSETS].map((path) => cache.match(path)),
+      );
+      if (present.every(Boolean)) {
+        shellVerifiedComplete = true;
+        return;
+      }
+    }
+
+    // Fetch unhashed entrypoints fresh and verify their stamped SHA-256 digests so a mid-deploy
+    // race can never cache HTML/manifest from build B alongside hashed assets from build A.
     await Promise.all(
       entrypoints.map(async (path) => {
         const response = await fetch(new Request(path, { cache: 'no-cache' }));
         if (!isCacheableResponse(response)) {
           throw new Error(`cannot precache ${path}: HTTP ${response.status}`);
+        }
+        const expectedHash = APP_SHELL_ENTRYPOINT_HASHES[path];
+        if (typeof expectedHash === 'string' && /^[0-9a-f]{64}$/.test(expectedHash)) {
+          const buf = await response.clone().arrayBuffer();
+          const actualHash = await sha256Hex(buf);
+          if (actualHash !== expectedHash) {
+            throw new Error(`entrypoint digest mismatch for ${path}`);
+          }
         }
         await cache.put(path, response);
       }),
@@ -94,15 +132,34 @@ async function precacheAppShell() {
         await cache.put(path, response);
       }),
     );
+    shellVerifiedComplete = true;
   } catch (err) {
     if (created) {
       await self.caches.delete(APP_SHELL_CACHE).catch(() => {});
     }
+    if (isRepair) {
+      return;
+    }
     // On an update install, abort so the already-active healthy service worker stays in control.
-    // On first install, swallow so `/media/` streaming still activates cleanly.
+    // On first install, swallow so `/media/` streaming still activates cleanly; the next online
+    // navigation will check and repair the cache lazily even across SW idle restarts.
     if (self.registration && self.registration.active) {
       throw err;
     }
+    shellVerifiedComplete = false;
+  }
+}
+
+function scheduleShellRepair(event) {
+  if (shellVerifiedComplete || shellRepairPromise || !APP_SHELL_CACHE) {
+    return;
+  }
+  const repair = precacheAppShell({ isRepair: true }).finally(() => {
+    shellRepairPromise = null;
+  });
+  shellRepairPromise = repair;
+  if (event && typeof event.waitUntil === 'function') {
+    event.waitUntil(repair);
   }
 }
 
@@ -125,17 +182,32 @@ async function pruneOldShellCaches() {
   }
 }
 
-async function matchShellCache(path) {
+async function matchCurrentShellCache(path) {
+  if (!APP_SHELL_CACHE || typeof self.caches === 'undefined') {
+    return undefined;
+  }
+  try {
+    if (await self.caches.has(APP_SHELL_CACHE)) {
+      const cache = await self.caches.open(APP_SHELL_CACHE);
+      return await cache.match(path);
+    }
+  } catch {
+    // Ignore CacheStorage errors.
+  }
+  return undefined;
+}
+
+async function matchAnyShellAsset(path) {
   if (typeof self.caches === 'undefined') {
     return undefined;
   }
   try {
-    if (APP_SHELL_CACHE && (await self.caches.has(APP_SHELL_CACHE))) {
-      const cache = await self.caches.open(APP_SHELL_CACHE);
-      return await cache.match(path);
+    const currentHit = await matchCurrentShellCache(path);
+    if (currentHit) {
+      return currentHit;
     }
-    const names = (await self.caches.keys()).filter((name) =>
-      name.startsWith(APP_SHELL_CACHE_PREFIX),
+    const names = (await self.caches.keys()).filter(
+      (name) => name.startsWith(APP_SHELL_CACHE_PREFIX) && name !== APP_SHELL_CACHE,
     );
     for (const name of names) {
       const cache = await self.caches.open(name);
@@ -150,11 +222,48 @@ async function matchShellCache(path) {
   return undefined;
 }
 
-async function networkFirstShell(request, cacheKey) {
+async function networkFirstShell(request, cacheKey, event) {
   try {
-    return await fetch(request);
+    const response = await fetch(request);
+    if (response.status >= 500) {
+      const cached = await matchCurrentShellCache(cacheKey);
+      if (cached) {
+        return cached;
+      }
+      return response;
+    }
+    if (response.ok) {
+      scheduleShellRepair(event);
+    }
+    return response;
   } catch (err) {
-    const cached = await matchShellCache(cacheKey);
+    const cached = await matchCurrentShellCache(cacheKey);
+    if (cached) {
+      return cached;
+    }
+    throw err;
+  }
+}
+
+async function networkFirstHashedAsset(request, cacheKey, event) {
+  try {
+    const response = await fetch(request);
+    // Immutable content-hashed assets can return 404 after a newer deployment removes older files
+    // (or 5xx during transient outages): fall back to any exact hash match across shell caches so
+    // both existing pages and freshly reloaded tabs during waiting-SW handoff keep working.
+    if (response.status === 404 || response.status >= 500) {
+      const cached = await matchAnyShellAsset(cacheKey);
+      if (cached) {
+        return cached;
+      }
+      return response;
+    }
+    if (response.ok) {
+      scheduleShellRepair(event);
+    }
+    return response;
+  } catch (err) {
+    const cached = await matchAnyShellAsset(cacheKey);
     if (cached) {
       return cached;
     }
@@ -163,7 +272,19 @@ async function networkFirstShell(request, cacheKey) {
 }
 
 self.addEventListener('install', (event) => {
-  event.waitUntil(precacheAppShell().then(() => self.skipWaiting()));
+  // Activate immediately on first install so `/media/` streaming works right away. On updates,
+  // wait naturally until existing pages reload/close so open tabs keep their matching hashed
+  // asset cache without mid-session version skew.
+  const isFirstInstall = !self.registration || !self.registration.active;
+  event.waitUntil(
+    precacheAppShell().then(() => (isFirstInstall ? self.skipWaiting() : undefined)),
+  );
+});
+
+self.addEventListener('message', (event) => {
+  if (event.data && event.data.type === 'SKIP_WAITING') {
+    self.skipWaiting();
+  }
 });
 
 self.addEventListener('activate', (event) => {
@@ -187,15 +308,18 @@ self.addEventListener('fetch', (event) => {
     event.request.mode === 'navigate' &&
     (url.pathname === '/' || url.pathname === '/index.html')
   ) {
-    event.respondWith(networkFirstShell(event.request, '/'));
+    event.respondWith(networkFirstShell(event.request, '/', event));
     return;
   }
   if (url.pathname === '/manifest.webmanifest' && event.request.cache !== 'no-store') {
-    event.respondWith(networkFirstShell(event.request, '/manifest.webmanifest'));
+    event.respondWith(networkFirstShell(event.request, '/manifest.webmanifest', event));
     return;
   }
-  if (APP_SHELL_ASSET_SET.has(url.pathname)) {
-    event.respondWith(networkFirstShell(event.request, url.pathname));
+  if (
+    APP_SHELL_ASSET_SET.has(url.pathname) ||
+    (HASHED_CORE_ASSET_RE.test(url.pathname) && !url.pathname.includes('preview_'))
+  ) {
+    event.respondWith(networkFirstHashedAsset(event.request, url.pathname, event));
   }
 });
 
@@ -219,15 +343,21 @@ function fetchRange(page, msg, signal) {
       channel.port1.close();
       resolve(result);
     };
-    const onAbort = () => {
+    const notifyPageAbort = () => {
       try {
         channel.port1.postMessage({ aborted: true });
       } catch {
         // Port may already be closed or transferred.
       }
+    };
+    const onAbort = () => {
+      notifyPageAbort();
       finish({ aborted: true });
     };
-    const timer = setTimeout(() => finish({ error: 504 }), PATIENCE);
+    const timer = setTimeout(() => {
+      notifyPageAbort();
+      finish({ error: 504 });
+    }, PATIENCE);
     if (signal) {
       signal.addEventListener('abort', onAbort, { once: true });
     }
@@ -242,6 +372,9 @@ function fetchRange(page, msg, signal) {
 
 function errorResponse(status, size) {
   const headers = { ...SECURITY_HEADERS };
+  if (status === 405) {
+    headers.Allow = 'GET';
+  }
   if (status === 416 && size !== undefined) {
     headers['Content-Range'] = `bytes */${size}`;
   }
@@ -250,7 +383,17 @@ function errorResponse(status, size) {
 
 function parseRange(header) {
   const trimmed = header.trim();
-  const forward = /^bytes=(\d+)-(\d*)$/.exec(trimmed);
+  const eq = trimmed.indexOf('=');
+  if (eq === -1) {
+    return { invalid: true };
+  }
+  const unit = trimmed.slice(0, eq).trim().toLowerCase();
+  if (unit !== 'bytes') {
+    // RFC 9110 §14.1.2: unrecognized range units are ignored rather than returning 416.
+    return { unsupportedUnit: true };
+  }
+  const spec = trimmed.slice(eq + 1).trim();
+  const forward = /^(\d+)-(\d*)$/.exec(spec);
   if (forward) {
     const start = Number(forward[1]);
     const end = forward[2] ? Number(forward[2]) : undefined;
@@ -262,7 +405,7 @@ function parseRange(header) {
     }
     return { invalid: true };
   }
-  const suffix = /^bytes=-(\d+)$/.exec(trimmed);
+  const suffix = /^-(\d+)$/.exec(spec);
   if (suffix) {
     const length = Number(suffix[1]);
     if (Number.isSafeInteger(length) && length > 0) {
@@ -301,9 +444,14 @@ function createChunkedStream(page, token, firstBytes, initialOffset, endExclusiv
         }
         return;
       }
-      // Omit `end` so each pull transfers at most one 2 MiB chunk rather than triggering
-      // multi-chunk contiguous assembly in WASM RAM; `endExclusive` clamps the tail below.
-      const next = await fetchRange(page, { media: token, start: offset }, streamAbort.signal);
+      // Pass `end: endExclusive - 1` so Rust slices the final chunk to the exact remaining byte
+      // count (avoiding over-transferring up to 2 MiB for tiny cross-chunk tails), while Rust's
+      // single-chunk `media_range` still caps every IPC reply at one 2 MiB chunk.
+      const next = await fetchRange(
+        page,
+        { media: token, start: offset, end: endExclusive - 1 },
+        streamAbort.signal,
+      );
       if (next.aborted || streamAbort.signal.aborted) {
         cleanupAbort();
         controller.error(new DOMException('Aborted', 'AbortError'));
@@ -352,8 +500,9 @@ async function serve(request, clientId, token) {
     return errorResponse(404);
   }
   const rangeHeader = request.headers.get('Range');
-  if (rangeHeader !== null) {
-    const spec = parseRange(rangeHeader.trim());
+  const parsedRange = rangeHeader !== null ? parseRange(rangeHeader) : null;
+  if (parsedRange !== null && !parsedRange.unsupportedUnit) {
+    const spec = parsedRange;
     const reply = await fetchRange(page, { media: token, ...spec }, request.signal);
     if (reply.aborted) {
       return errorResponse(499);
