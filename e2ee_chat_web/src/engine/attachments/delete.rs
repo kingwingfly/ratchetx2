@@ -681,6 +681,11 @@ impl<V: VaultStore> Engine<V> {
         if outcome == RelayDeleteOutcome::TransientError {
             return DeleteSettleOutcome::StorageFailed;
         }
+        if outcome == RelayDeleteOutcome::Deleted
+            && self.warm_history_attachment_ids_index(vgen).await.is_err()
+        {
+            return DeleteSettleOutcome::StorageFailed;
+        }
         let mut guard = self.lock_inner().await;
         if !self.is_live(vgen) {
             return DeleteSettleOutcome::StorageFailed;

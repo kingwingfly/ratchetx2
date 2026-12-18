@@ -320,6 +320,86 @@ impl<V: VaultStore> Engine<V> {
         });
     }
 
+    /// Schedule a single-flight detached interactive flush for `peer` on `wasm32`, coalescing
+    /// bursty sends into at most one active task and one pending follow-up pass per peer while
+    /// preserving interactive sign-in semantics separately from [`Self::schedule_peer_flush`].
+    #[cfg(target_arch = "wasm32")]
+    pub(in crate::engine) fn schedule_interactive_peer_flush(&self, vgen: u64, peer: AccountId) {
+        self.schedule_interactive_peer_flush_with_delay(vgen, peer, 0, true);
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn schedule_interactive_peer_flush_with_delay(
+        &self,
+        vgen: u64,
+        peer: AccountId,
+        initial_delay_ms: i32,
+        allow_followup_on_error: bool,
+    ) {
+        if !self.is_live(vgen) || !self.queue.try_begin_interactive_flush(peer) {
+            return;
+        }
+        let Some(engine) = self.handle.upgrade() else {
+            self.queue.end_interactive_flush(&peer);
+            return;
+        };
+        leptos::task::spawn_local(async move {
+            let released_explicitly = std::rc::Rc::new(std::cell::Cell::new(false));
+            let _guard = {
+                let engine = engine.clone();
+                let released_explicitly = std::rc::Rc::clone(&released_explicitly);
+                scopeguard::guard((), move |()| {
+                    if !released_explicitly.get() && engine.is_live(vgen) {
+                        engine.queue.end_interactive_flush(&peer);
+                    }
+                })
+            };
+            if initial_delay_ms > 0 {
+                crate::util::sleep(initial_delay_ms).await;
+                if !engine.is_live(vgen) {
+                    return;
+                }
+            }
+            let mut retried_after_error = false;
+            loop {
+                if !engine.is_live(vgen) {
+                    return;
+                }
+                match engine.flush(&peer).await {
+                    Ok(_) => {
+                        retried_after_error = false;
+                        if engine.is_live(vgen) {
+                            engine.wake();
+                        }
+                    }
+                    Err(e) => {
+                        if !engine.is_live(vgen) {
+                            return;
+                        }
+                        if !retried_after_error && engine.queue.take_interactive_flush_dirty(&peer)
+                        {
+                            retried_after_error = true;
+                            continue;
+                        }
+                        engine.ui.link.set(crate::state::Link::Offline(e));
+                        engine.wake();
+                        released_explicitly.set(true);
+                        let has_fresh_dirty = engine.queue.finish_interactive_flush(&peer);
+                        if has_fresh_dirty && allow_followup_on_error && engine.is_live(vgen) {
+                            engine.schedule_interactive_peer_flush_with_delay(
+                                vgen, peer, 1_000, false,
+                            );
+                        }
+                        return;
+                    }
+                }
+                if !engine.is_live(vgen) || !engine.queue.take_interactive_flush_dirty(&peer) {
+                    return;
+                }
+            }
+        });
+    }
+
     async fn flush_with_mode_inner(
         &self,
         peer: &AccountId,
@@ -4955,7 +5035,7 @@ impl<V: VaultStore> Inner<V> {
                 .contact(peer)
                 .ok_or_else(|| "no such chat".to_string())?;
             let index = contact.next_history_index().map_err(str::to_string)?;
-            contact.mark_index_acked(index);
+            contact.mark_non_unread_index_acked(index);
             // Encrypted as it goes, once its place in the chat is known, see `flush`.
             let content_bytes = content.to_bytes();
             let content_digest = crate::vault::content_kind_digest(&content_bytes);

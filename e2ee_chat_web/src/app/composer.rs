@@ -268,21 +268,39 @@ pub(super) fn Composer(
                         ),
                     );
                 }
-                Ok(recorded) => {
-                    let _ = rec_phase.try_set(RecorderPhase::Idle);
-                    let _ = rec_elapsed_ms.try_set(0);
-                    let _ = rec_bars.try_set(vec![0u8; LIVE_WAVEFORM_BARS]);
+                Ok(mut recorded) => {
                     if recorded.duration_ms < MIN_VOICE_DURATION_MS || recorded.file.size() == 0.0 {
+                        let _ = rec_phase.try_set(RecorderPhase::Idle);
+                        let _ = rec_elapsed_ms.try_set(0);
+                        let _ = rec_bars.try_set(vec![0u8; LIVE_WAVEFORM_BARS]);
                         ui.notify("Voice message was too short to send.");
                         return;
                     }
-                    if let Err(err) = engine().send_voice_note(
+                    let waveform = std::mem::take(&mut recorded.waveform);
+                    match engine().send_voice_note(
                         peer,
                         recorded.file,
                         recorded.duration_ms,
-                        recorded.waveform,
+                        waveform,
                     ) {
-                        ui.notify(err);
+                        Ok(()) => {
+                            let _ = rec_phase.try_set(RecorderPhase::Idle);
+                            let _ = rec_elapsed_ms.try_set(0);
+                            let _ = rec_bars.try_set(vec![0u8; LIVE_WAVEFORM_BARS]);
+                        }
+                        Err(err) => {
+                            // Keep the recording intact in Preview so saturation never discards
+                            // the user's audio (`DR-14`).
+                            let restored = crate::voice::RecordedVoice {
+                                file: err.file,
+                                duration_ms: recorded.duration_ms,
+                                waveform: err.waveform,
+                                mime: recorded.mime,
+                                stop_status: recorded.stop_status,
+                            };
+                            enter_preview(restored, my_gen, None);
+                            ui.notify(err.message);
+                        }
                     }
                 }
                 Err(err) => {
@@ -307,32 +325,59 @@ pub(super) fn Composer(
             cancel_recording();
             return;
         }
-        let _ = rec_gen.try_update_value(|g| *g = g.wrapping_add(1));
-        let Some(prev) = preview_voice.try_update_value(Option::take).flatten() else {
+        let Some(mut prev) = preview_voice.try_update_value(Option::take).flatten() else {
             let _ = rec_phase.try_set(RecorderPhase::Idle);
             return;
         };
-        if ui
-            .active_voice_id
-            .try_with_untracked(|cur| cur.as_deref() == Some(prev.player_id.as_str()))
-            == Some(true)
-        {
-            let _ = ui.active_voice_id.try_set(None);
-        }
-        release(&prev.blob_url);
-        let _ = rec_phase.try_set(RecorderPhase::Idle);
-        let _ = rec_elapsed_ms.try_set(0);
-        let _ = rec_bars.try_set(vec![0u8; LIVE_WAVEFORM_BARS]);
-
-        let recorded = prev.recorded;
-        if recorded.duration_ms < MIN_VOICE_DURATION_MS || recorded.file.size() == 0.0 {
+        if prev.recorded.duration_ms < MIN_VOICE_DURATION_MS || prev.recorded.file.size() == 0.0 {
+            if ui
+                .active_voice_id
+                .try_with_untracked(|cur| cur.as_deref() == Some(prev.player_id.as_str()))
+                == Some(true)
+            {
+                let _ = ui.active_voice_id.try_set(None);
+            }
+            release(&prev.blob_url);
+            let _ = rec_phase.try_set(RecorderPhase::Idle);
+            let _ = rec_elapsed_ms.try_set(0);
+            let _ = rec_bars.try_set(vec![0u8; LIVE_WAVEFORM_BARS]);
             ui.notify("Voice message was too short to send.");
             return;
         }
-        if let Err(err) =
-            engine().send_voice_note(peer, recorded.file, recorded.duration_ms, recorded.waveform)
-        {
-            ui.notify(err);
+        let duration_ms = prev.recorded.duration_ms;
+        let mime = prev.recorded.mime;
+        let stop_status = prev.recorded.stop_status;
+        let waveform = std::mem::take(&mut prev.recorded.waveform);
+        match engine().send_voice_note(peer, prev.recorded.file, duration_ms, waveform) {
+            Ok(()) => {
+                let _ = rec_gen.try_update_value(|g| *g = g.wrapping_add(1));
+                if ui
+                    .active_voice_id
+                    .try_with_untracked(|cur| cur.as_deref() == Some(prev.player_id.as_str()))
+                    == Some(true)
+                {
+                    let _ = ui.active_voice_id.try_set(None);
+                }
+                release(&prev.blob_url);
+                let _ = rec_phase.try_set(RecorderPhase::Idle);
+                let _ = rec_elapsed_ms.try_set(0);
+                let _ = rec_bars.try_set(vec![0u8; LIVE_WAVEFORM_BARS]);
+            }
+            Err(err) => {
+                // Restore the preview intact when queue admission fails (`DR-14`).
+                let _ = preview_voice.try_set_value(Some(PreviewVoice {
+                    recorded: crate::voice::RecordedVoice {
+                        file: err.file,
+                        duration_ms,
+                        waveform: err.waveform,
+                        mime,
+                        stop_status,
+                    },
+                    blob_url: prev.blob_url,
+                    player_id: prev.player_id,
+                }));
+                ui.notify(err.message);
+            }
         }
     };
 
@@ -541,8 +586,9 @@ pub(super) fn Composer(
             ));
             return;
         }
-        text.set(String::new());
-        send(peer, content::Kind::Text(trimmed.to_string()));
+        if send(peer, content::Kind::Text(trimmed.to_string())) {
+            text.set(String::new());
+        }
     };
 
     let on_keydown = move |event: ev::KeyboardEvent| {

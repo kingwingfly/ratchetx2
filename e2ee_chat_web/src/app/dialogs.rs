@@ -809,20 +809,21 @@ fn ShareContact(subject: AccountId) -> impl IntoView {
             return;
         }
         let name = sanitize_shared_name(&shared_name.get_untracked());
-        send(
+        if send(
             recipient_peer,
             content::Kind::Contact(content::Contact {
                 key: subject_contact.root_pk.as_bytes().to_vec(),
                 name,
                 pq_pinned: true,
             }),
-        );
-        close_dialog();
-        ui.notify(format!(
-            "Shared {} with {}.",
-            subject_contact.label(),
-            recipient_contact.label(),
-        ));
+        ) {
+            close_dialog();
+            ui.notify(format!(
+                "Shared {} with {}.",
+                subject_contact.label(),
+                recipient_contact.label(),
+            ));
+        }
     };
 
     let intro = move || {

@@ -655,6 +655,15 @@ fn message_item(
             }
             .into_any();
         }
+        Body::Unavailable { corrupt } => {
+            let note = if *corrupt {
+                "A message could not be recovered from local storage (corrupt record)"
+            } else {
+                "A message is missing from local storage"
+            };
+            return view! { <div class="note evicted unavailable" data-index=index>{note}</div> }
+                .into_any();
+        }
         Body::Unknown => {
             let note = move || {
                 if outgoing {

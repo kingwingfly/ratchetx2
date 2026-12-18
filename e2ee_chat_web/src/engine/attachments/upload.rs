@@ -378,7 +378,12 @@ impl<V: VaultStore> Engine<V> {
 
         #[cfg(not(target_arch = "wasm32"))]
         {
-            // Reserve durable cleanup capacity and warm the attachment-ID collision index BEFORE
+            // Warm the vault-wide attachment-ID collision index in bounded lock-free pages before
+            // entering `Engine::inner` so large vaults never hold the global lock across a full scan.
+            self.warm_history_attachment_ids_index(vgen)
+                .await
+                .map_err(|e| describe(&e))?;
+            // Reserve durable cleanup capacity and ensure the attachment-ID collision index BEFORE
             // calling `StartUpload` so a later cancel or transient read error never orphans a relay
             // allocation (`R7-9`, `R7-10`).
             let alloc_slot = {
@@ -545,7 +550,7 @@ impl<V: VaultStore> Engine<V> {
                                 match next_idx {
                                     Err(e) => Err(CommitNewUploadErr::Storage(e.to_string())),
                                     Ok(index) => {
-                                        contact.mark_index_acked(index);
+                                        contact.mark_non_unread_index_acked(index);
                                         contact.state.last_activity = at;
                                         contact.record_last_message(&entry);
                                         contact.state.outbox.push(Outgoing {
@@ -783,7 +788,7 @@ impl<V: VaultStore> Engine<V> {
         let saved_last_message = contact.state.last_message.clone();
         let saved_outbox = contact.state.outbox.clone();
         let index = contact.next_history_index().map_err(str::to_string)?;
-        contact.mark_index_acked(index);
+        contact.mark_non_unread_index_acked(index);
         contact.state.last_activity = at;
         contact.record_last_message(&entry);
         contact.state.outbox.push(Outgoing {
@@ -1222,6 +1227,17 @@ impl<V: VaultStore> Engine<V> {
     ) -> Result<(), String> {
         if self.uploads.is_cancelling(&attempt_id) {
             return Ok(());
+        }
+        // Warm the attachment-ID collision index in bounded lock-free pages before locking `inner`.
+        if let Err(e) = self.warm_history_attachment_ids_index(vgen).await {
+            if !self.is_live(vgen) {
+                return Err("locked".into());
+            }
+            if self.uploads.has_upload_file(&attempt_id) {
+                self.uploads.mark_start_waiting_needed();
+                self.uploads.record_start_waiting_transient_failure(None);
+            }
+            return Err(describe(&e));
         }
         let (server, conv_gen, pending, file, staged_upload, alloc_slot) = {
             let mut guard = self.lock_inner().await;

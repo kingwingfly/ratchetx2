@@ -23,8 +23,8 @@ use crate::kdf_worker::KdfCancelToken;
 use crate::notify::CloseHandle;
 use crate::signer::{RootCell, SignerError};
 use crate::state::{
-    ContactView, Dialog, Link, Me, MessageView, PendingNewChat, Phase, SignIn, SignInSuccessAction,
-    Ui, UnavailableReason, order, order_rows,
+    Body, ContactView, Delivery, Dialog, Link, Me, MessageView, PendingNewChat, Phase, SignIn,
+    SignInSuccessAction, Ui, UnavailableReason, merge_ordered_rows, order, order_rows,
 };
 use crate::transport::{Connect, Fetch};
 use crate::util::{describe, root_pk_from_invite, root_pk_to_url, short, size_u64, sleep};
@@ -35,7 +35,10 @@ use crate::vault::{
 };
 use crate::{glue, transport};
 use attachments::{ChunkSource, upload::VoiceNoteMeta};
-use contact::{Contact, DisplayedEntry, FarewellMode, restore_contacts, stored_contacts};
+use contact::{
+    Contact, DisplayedEntry, FarewellMode, restore_contacts, stored_contacts,
+    stored_contacts_with_preserved,
+};
 use futures_util::future::{Either, select};
 use futures_util::lock::Mutex;
 use handshake::encrypt_session_farewells;
@@ -198,11 +201,18 @@ pub struct Engine<V = Vault> {
     /// Monotonic ms timestamp of the last manual operational key rotation click (rate-limiting).
     last_manual_cert_rotation_ms: Cell<u64>,
     /// Serializes `RevokeWriteTokenV3` and `RegisterWriteTokenV3` RPCs across `sync()` and
-    /// interactive flows (e.g. `accept_for_gen`) so a delayed cancellation revoke can never land
-    /// after a newer grant registration for the same peer slot. Strictly below `peer_flush_lock`
-    /// and strictly above `Engine::inner`, and disjoint from `publish_lock`, `inbox_lock`, and
-    /// `mailbox_lock`.
+    /// interactive flows (e.g. `accept_for_gen` and `finish_existing_contact_start_chat`) so a
+    /// delayed revoke or concurrent sync can never duplicate or reorder a grant registration for
+    /// the same peer slot. Strictly below `peer_flush_lock` and strictly above `Engine::inner`;
+    /// always dropped before calling `rotate_operational_key_for_reason`, and disjoint from
+    /// `publish_lock`, `inbox_lock`, and `mailbox_lock`.
     grant_sync_lock: Mutex<()>,
+    /// Monotonic identity generator for [`HistoryAttachmentIdBuilder`] instances (`DR-7`) so
+    /// delayed or cancelled workers from an aborted builder can never corrupt a replacement builder.
+    next_attachment_index_builder_id: Cell<u64>,
+    /// Builder IDs whose in-flight paged attachment-ID scan future was dropped while
+    /// `Engine::inner` was contended, telling only the matching builder to reset cleanly (`DR-7`).
+    aborted_attachment_index_builders: RefCell<HashSet<u64>>,
     /// Serializes appearance theme Vault saves outside `self.inner` so rapid Settings clicks
     /// coalesce onto the latest selection without racing or losing updates.
     theme_save_lock: Mutex<()>,
@@ -250,6 +260,7 @@ pub struct Engine<V = Vault> {
 struct LoadedHistoryPage {
     messages: Vec<MessageView>,
     loaded_start: u64,
+    has_unavailable: bool,
     entries: Vec<DisplayedEntry>,
 }
 
@@ -295,8 +306,17 @@ pub(crate) type ChunkOf = (AccountId, u64, bool, [u8; 16], [u8; 32], u64, u32);
 /// Shared decrypted stream chunk buffer, zeroized on drop when the last reference clears.
 pub type DecryptedChunk = Rc<Zeroizing<Vec<u8>>>;
 
+/// Failure returned by [`Engine::send_voice_note`], handing back the recorded audio file and
+/// waveform so callers can retain the recording in preview instead of losing it (`DR-14`).
+pub struct VoiceSendError {
+    pub message: String,
+    pub file: web_sys::File,
+    pub waveform: Vec<u8>,
+}
+
 /// What was sent, waiting its turn to go: a message, or a file, which is read, or starts
 /// uploading, first.
+#[derive(Debug, PartialEq)]
 pub enum Sending {
     Content(AccountId, Kind),
     File(AccountId, web_sys::File),
@@ -394,6 +414,9 @@ pub(super) struct Inner<V = Vault> {
     deferred_envelopes: Vec<DeferredEnvelope>,
     client: Client<Connect>,
     contacts: Vec<Contact>,
+    /// Rejected contact records from vault unlock preserved intact across subsequent snapshots so
+    /// unrelated saves never permanently delete recoverable contact metadata.
+    preserved_invalid_contacts: Vec<ContactState>,
     /// A non-rollbackable state change still needs a successful transaction.
     unsaved_state: bool,
     /// Inbox IDs to commit with their deferred ciphertext before they become eligible for ack.
@@ -416,10 +439,87 @@ pub(super) struct Inner<V = Vault> {
     in_flight_push: HashMap<AccountId, InFlightPush>,
     /// Vault-session-wide attachment-ID index across all live contacts' history
     /// entries and unsealed legacy outbox records (`R69-P1-2`, `R69-P2-9`, `R70-P3-2`). Populated
-    /// lazily once per unlocked session (left `None` on transient IDB errors) and updated
-    /// incrementally on every committed `save_with` / `promote_upload_with` / `forget_peer` with a
-    /// global refcount map so relay-assigned upload-ID collision lookups run in true `O(1)`.
+    /// lazily once per unlocked session in bounded lock-free pages and updated incrementally on
+    /// every committed `save_with` / `promote_upload_with` / `forget_peer` with a global refcount
+    /// map so relay-assigned upload-ID collision lookups run in true `O(1)`.
     history_attachment_ids: Option<HistoryAttachmentIdIndex>,
+    /// Resumable paged builder for [`Self::history_attachment_ids`], releasing `Engine::inner`
+    /// between history pages while reconciling concurrent commits and deletions.
+    history_attachment_ids_builder: Option<HistoryAttachmentIdBuilder>,
+}
+
+/// One bounded lock-free work unit for building [`Inner::history_attachment_ids`].
+#[derive(Clone, PartialEq, Eq)]
+enum AttachmentIndexScanUnit {
+    HistoryPage {
+        peer: AccountId,
+        conv_gen: u64,
+        is_preserved: bool,
+        start: u64,
+        end: u64,
+    },
+    LegacyOutboxBatch {
+        peer: AccountId,
+        conv_gen: u64,
+        is_preserved: bool,
+        indices: Vec<u64>,
+    },
+}
+
+impl AttachmentIndexScanUnit {
+    fn peer(&self) -> AccountId {
+        match self {
+            Self::HistoryPage { peer, .. } | Self::LegacyOutboxBatch { peer, .. } => *peer,
+        }
+    }
+
+    fn invalidation_key(&self) -> (AccountId, u64, bool) {
+        match self {
+            Self::HistoryPage {
+                peer,
+                conv_gen,
+                is_preserved,
+                ..
+            }
+            | Self::LegacyOutboxBatch {
+                peer,
+                conv_gen,
+                is_preserved,
+                ..
+            } => (*peer, *conv_gen, *is_preserved),
+        }
+    }
+}
+
+/// Resumable incremental scan state for [`Inner::history_attachment_ids`].
+struct HistoryAttachmentIdBuilder {
+    /// Unique monotonic generation identifying this builder instance (`DR-7`).
+    id: u64,
+    index: HistoryAttachmentIdIndex,
+    /// Pending history pages and legacy unsealed outbox batches across live and preserved contacts.
+    pending: std::collections::VecDeque<AttachmentIndexScanUnit>,
+    /// Number of scan futures currently executing outside `Engine::inner`.
+    active_chunks: usize,
+    /// `(peer, conversation_gen, is_preserved)` identities deleted while the scan was in progress.
+    invalidated_peers: HashSet<(AccountId, u64, bool)>,
+}
+
+fn attachment_id_from_history_entry(entry: &HistoryEntry) -> Option<[u8; 16]> {
+    let Kind::Attachment(ptr) = entry.content.as_ref()?.kind.as_ref()? else {
+        return None;
+    };
+    <[u8; 16]>::try_from(ptr.id.as_slice()).ok()
+}
+
+fn attachment_id_from_outgoing_record(rec: &OutgoingRecord) -> Option<[u8; 16]> {
+    if rec.content.is_empty() {
+        return None;
+    }
+    let kind = crate::vault::ZeroizingKind::from_bytes(&rec.content);
+    let Kind::Attachment(ptr) = kind.as_ref().and_then(|k| k.as_ref())? else {
+        return None;
+    };
+    <[u8; 16]>::try_from(ptr.id.as_slice()).ok()
 }
 
 /// Companion per-peer and global-refcount index of persisted attachment IDs (`R70-P3-2`) so
@@ -438,17 +538,6 @@ impl HistoryAttachmentIdIndex {
         peer_map.entry(id).or_default().insert(history_index);
         if inserted_id {
             *self.counts.entry(id).or_insert(0) += 1;
-        }
-    }
-
-    fn insert_peer_entries(&mut self, peer: AccountId, entries: HashMap<[u8; 16], HashSet<u64>>) {
-        if entries.is_empty() {
-            return;
-        }
-        for (id, indices) in entries {
-            for history_index in indices {
-                self.insert(peer, id, history_index);
-            }
         }
     }
 
@@ -559,6 +648,8 @@ impl<V: VaultStore> Engine<V> {
             cert_rotating: Cell::new(false),
             last_manual_cert_rotation_ms: Cell::new(0),
             grant_sync_lock: Mutex::new(()),
+            next_attachment_index_builder_id: Cell::new(1),
+            aborted_attachment_index_builders: RefCell::new(HashSet::new()),
             theme_save_lock: Mutex::new(()),
             theme_save_seq: Cell::new(0),
             theme_desired: Cell::new(None),
@@ -690,6 +781,7 @@ impl<V: VaultStore> Engine<V> {
         crate::signer::cancel_active();
         self.cert_rotating.set(false);
         self.last_manual_cert_rotation_ms.set(0);
+        self.aborted_attachment_index_builders.borrow_mut().clear();
 
         // 3. Synchronously close the live notification WebSocket without awaiting `self.inner`.
         if let Some(handle) = self.ws_close.borrow_mut().take() {
@@ -716,6 +808,7 @@ impl<V: VaultStore> Engine<V> {
         //    `document.title` to generic `"E2EE Chat"` (no unread counts or peer names).
         self.open_chat.clear_on_teardown(&self.ui);
         let _ = self.ui.me.try_set(None);
+        let _ = self.ui.cert_rotating.try_set(false);
         self.ui.clear_contacts();
         let _ = self.ui.open.try_set(None);
         let _ = self.ui.has_older_messages.try_set(false);
@@ -796,10 +889,19 @@ impl<V: VaultStore> Engine<V> {
     /// sent, as the ratchet numbers them in the order it encrypts them. Sending each at once
     /// would not keep that order, as a file waits to be read, an attachment for its upload to
     /// start, and each waits for the lock, all of which let what was sent later go first.
-    pub fn queue(self: &Rc<Self>, what: Sending) {
-        if self.queue.enqueue(what) {
-            let engine = self.clone();
-            spawn_local(async move { engine.drain().await });
+    ///
+    /// Returns `Err((what, reason))` without consuming `what` when the bounded send queue is
+    /// saturated so callers can preserve drafts, recordings, or partial multi-file selections
+    /// (`DR-14`).
+    pub fn queue(self: &Rc<Self>, what: Sending) -> Result<(), (Box<Sending>, &'static str)> {
+        match self.queue.enqueue(what) {
+            Ok(true) => {
+                let engine = self.clone();
+                spawn_local(async move { engine.drain().await });
+                Ok(())
+            }
+            Ok(false) => Ok(()),
+            Err(rejected) => Err(rejected),
         }
     }
 
@@ -881,32 +983,52 @@ impl<V: VaultStore> Engine<V> {
         file: web_sys::File,
         duration_ms: u32,
         waveform: Vec<u8>,
-    ) -> Result<(), String> {
+    ) -> Result<(), VoiceSendError> {
         if waveform.len() > MAX_VOICE_WAVEFORM_BYTES {
-            return Err(format!(
-                "Voice waveform exceeds maximum of {MAX_VOICE_WAVEFORM_BYTES} samples."
-            ));
+            return Err(VoiceSendError {
+                message: format!(
+                    "Voice waveform exceeds maximum of {MAX_VOICE_WAVEFORM_BYTES} samples."
+                ),
+                file,
+                waveform,
+            });
         }
         let bytes = file.size() as u64;
         if bytes > MAX_FILE_SIZE as u64 {
-            return Err(format!(
-                "{} is {}; files go up to {}.",
-                file.name(),
-                size_u64(bytes),
-                size_u64(MAX_FILE_SIZE as u64)
-            ));
+            return Err(VoiceSendError {
+                message: format!(
+                    "{} is {}; files go up to {}.",
+                    file.name(),
+                    size_u64(bytes),
+                    size_u64(MAX_FILE_SIZE as u64)
+                ),
+                file,
+                waveform,
+            });
         }
-        let engine = self
-            .handle
-            .upgrade()
-            .ok_or_else(|| "engine unavailable".to_string())?;
-        engine.queue(Sending::VoiceNote {
+        let Some(engine) = self.handle.upgrade() else {
+            return Err(VoiceSendError {
+                message: "engine unavailable".to_string(),
+                file,
+                waveform,
+            });
+        };
+        match engine.queue(Sending::VoiceNote {
             peer,
             file,
             duration_ms,
             waveform,
-        });
-        Ok(())
+        }) {
+            Ok(()) => Ok(()),
+            Err((rejected, msg)) => match *rejected {
+                Sending::VoiceNote { file, waveform, .. } => Err(VoiceSendError {
+                    message: msg.to_string(),
+                    file,
+                    waveform,
+                }),
+                _ => unreachable!("queue returns the exact rejected Sending variant"),
+            },
+        }
     }
 
     /// The signals it keeps up to date.
@@ -1599,7 +1721,7 @@ impl Engine<Vault> {
                 return Err(VaultOpenError::Cancelled);
             }
         }
-        let (mut contacts, warnings) = restore_contacts(
+        let (mut contacts, preserved_invalid, warnings) = restore_contacts(
             std::mem::take(&mut state.contacts),
             &client.root_pk(),
             &address,
@@ -1628,6 +1750,7 @@ impl Engine<Vault> {
             contacts,
             deferred,
         );
+        inner.preserved_invalid_contacts = preserved_invalid;
         if pruned > 0
             || pruned_deferred > 0
             || modified_deferred
@@ -1941,22 +2064,11 @@ impl<V: VaultStore> Engine<V> {
         if !self.is_live(vgen) {
             return Err("locked".into());
         }
-        // Saved durably to IndexedDB: on wasm32, schedule the peer flush detached so a stalled
-        // `PushV2` never blocks `Engine::drain` from persisting later submitted messages.
+        // Saved durably to IndexedDB: on wasm32, coalesce interactive flushes per peer so a stalled
+        // `PushV3` never blocks `Engine::drain` or spawns unbounded detached flush futures.
         #[cfg(target_arch = "wasm32")]
         {
-            if let Some(engine) = self.handle.upgrade() {
-                spawn_local(async move {
-                    if let Err(e) = engine.flush(&peer).await
-                        && engine.is_live(vgen)
-                    {
-                        engine.ui.link.set(Link::Offline(e));
-                    }
-                    if engine.is_live(vgen) {
-                        engine.wake();
-                    }
-                });
-            }
+            self.schedule_interactive_peer_flush(vgen, peer);
             Ok(index)
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -2056,11 +2168,13 @@ impl<V: VaultStore> Engine<V> {
     /// retain them in `displayed_history` so `mark_read` / quarantine clearance reconciles them.
     async fn acknowledge_appended_displayed(
         &self,
+        vgen: u64,
         inner: &mut Inner<impl VaultStore>,
         peer: &AccountId,
         entries: &[DisplayedEntry],
     ) {
-        if self.ui.open.get_untracked() != Some(*peer) || entries.is_empty() {
+        if !self.is_live(vgen) || self.ui.open.get_untracked() != Some(*peer) || entries.is_empty()
+        {
             return;
         }
         let can_ack_now =
@@ -2070,6 +2184,7 @@ impl<V: VaultStore> Engine<V> {
                 .contact(peer)
                 .is_some_and(|contact| contact.acknowledge_entries(entries))
                 && let Err(e) = inner.save_state().await
+                && self.is_live(vgen)
             {
                 self.ui.notify(describe(&e));
             }
@@ -2091,10 +2206,10 @@ impl<V: VaultStore> Engine<V> {
         let Some(contact) = inner.contact(peer) else {
             return false;
         };
-        let Some(entries) = self.open_chat.take_pending_entries(peer) else {
+        let Some((entries, has_unavailable)) = self.open_chat.take_pending_entries(peer) else {
             return false;
         };
-        contact.acknowledge_entries(&entries)
+        contact.acknowledge_entries_with_unavailable(&entries, has_unavailable)
     }
 
     /// Show the chat with `peer`, or the chat list.
@@ -2157,6 +2272,7 @@ impl<V: VaultStore> Engine<V> {
                     peer,
                     history_loaded: true,
                     loaded_start: page.loaded_start,
+                    has_unavailable: page.has_unavailable,
                     pending_entries: page.entries,
                 });
                 (page.messages, has_older)
@@ -2166,6 +2282,7 @@ impl<V: VaultStore> Engine<V> {
                     peer,
                     history_loaded: false,
                     loaded_start: 0,
+                    has_unavailable: false,
                     pending_entries: Vec::new(),
                 });
                 (vec![], false)
@@ -2231,7 +2348,7 @@ impl<V: VaultStore> Engine<V> {
                         page.entries.len(),
                     ));
                 }
-                Ok(page.entries)
+                Ok((page.entries, page.corrupt_indices))
             }
             Err(e) => Err(e),
         };
@@ -2240,22 +2357,73 @@ impl<V: VaultStore> Engine<V> {
             return LoadedHistory::Missing;
         };
         match history {
-            Ok(history) => {
+            Ok((history, corrupt_indices)) => {
+                let expected_count =
+                    usize::try_from(before.saturating_sub(loaded_start)).unwrap_or(usize::MAX);
+                let mut has_unavailable = !corrupt_indices.is_empty();
                 let mut entries = Vec::with_capacity(history.len());
                 let mut messages = Vec::with_capacity(history.len());
-                for (index, entry) in history {
-                    let (counts_unread, clock) = handshake::entry_read_tracking(&entry);
-                    entries.push(DisplayedEntry {
-                        index,
-                        counts_unread,
-                        clock,
-                    });
-                    messages.push(contact.message_at(index, entry, server_now));
+                if history.len() == expected_count && corrupt_indices.is_empty() {
+                    for (index, entry) in history {
+                        let (counts_unread, clock) = handshake::entry_read_tracking(&entry);
+                        entries.push(DisplayedEntry {
+                            index,
+                            counts_unread,
+                            clock,
+                        });
+                        messages.push(contact.message_at(index, entry, server_now));
+                    }
+                } else {
+                    has_unavailable = true;
+                    let corrupt_set: HashSet<u64> = corrupt_indices.into_iter().collect();
+                    let first_nonzero_place = history
+                        .iter()
+                        .find_map(|(_, e)| (e.place > 0).then_some(e.place))
+                        .unwrap_or(1);
+                    let mut intact: std::collections::BTreeMap<u64, HistoryEntry> =
+                        history.into_iter().collect();
+                    let mut last_place = 0u64;
+                    for index in loaded_start..before {
+                        if let Some(entry) = intact.remove(&index) {
+                            if entry.place > 0 {
+                                last_place = entry.place;
+                            }
+                            let (counts_unread, clock) = handshake::entry_read_tracking(&entry);
+                            entries.push(DisplayedEntry {
+                                index,
+                                counts_unread,
+                                clock,
+                            });
+                            messages.push(contact.message_at(index, entry, server_now));
+                        } else {
+                            let placeholder_place = if last_place > 0 {
+                                last_place
+                            } else {
+                                first_nonzero_place.saturating_sub(1).max(1)
+                            };
+                            entries.push(DisplayedEntry {
+                                index,
+                                counts_unread: false,
+                                clock: None,
+                            });
+                            messages.push(MessageView {
+                                index,
+                                place: placeholder_place,
+                                outgoing: false,
+                                at: 0,
+                                body: Body::Unavailable {
+                                    corrupt: corrupt_set.contains(&index),
+                                },
+                                delivery: Delivery::Received,
+                            });
+                        }
+                    }
                 }
                 order(&mut messages, &inner.client.account_id(), peer);
                 LoadedHistory::Loaded(LoadedHistoryPage {
                     messages,
                     loaded_start,
+                    has_unavailable,
                     entries,
                 })
             }
@@ -2309,6 +2477,7 @@ impl<V: VaultStore> Engine<V> {
                     peer: *peer,
                     history_loaded: true,
                     loaded_start: page.loaded_start,
+                    has_unavailable: page.has_unavailable,
                     pending_entries: page.entries,
                 });
                 self.ui.has_older_messages.set(has_older);
@@ -2362,12 +2531,15 @@ impl<V: VaultStore> Engine<V> {
         let prepended = !added_rows.is_empty();
         if prepended {
             self.ui.messages.update(|messages| {
-                messages.extend(added_rows);
-                order_rows(messages, &me, &peer);
+                merge_ordered_rows(messages, added_rows, &me, &peer);
             });
         }
-        self.open_chat
-            .extend_earlier_history(peer, page.loaded_start, page.entries);
+        self.open_chat.extend_earlier_history(
+            peer,
+            page.loaded_start,
+            page.has_unavailable,
+            page.entries,
+        );
         self.ui.has_older_messages.set(has_older);
         let read = self.acknowledge_displayed_window(inner, &peer);
         if read && let Err(e) = inner.save_state().await {
@@ -2791,6 +2963,7 @@ impl<V: VaultStore> Engine<V> {
                 }
 
                 self.queue.clear_approval_backoff(&peer);
+                self.queue.clear_carried_backoff(&peer);
                 self.queue.prune_peer_flush_lock(&peer);
                 self.call.teardown_peer(&peer, &self.ui);
                 self.schedule_mark_open_chat_read();
@@ -3187,13 +3360,31 @@ impl<V: VaultStore> Inner<V> {
         self.state.pending_attachment_deletes =
             std::mem::take(&mut state.pending_attachment_deletes);
         self.in_flight_push.remove(peer);
+        let forgotten_preserved_gens: Vec<u64> = self
+            .preserved_invalid_contacts
+            .iter()
+            .filter(|c| c.peer.as_slice() == peer.as_bytes())
+            .map(|c| c.conversation_gen)
+            .collect();
         self.contacts.retain(|contact| contact.peer != *peer);
+        self.preserved_invalid_contacts
+            .retain(|contact| contact.peer.as_slice() != peer.as_bytes());
         self.deferred_initials = deferred.entries;
         self.carried_deferred_timestamps = deferred.carried_timestamps;
         self.deferred_envelopes = deferred.envelopes;
         self.record_persisted_attachment_ids(&[], &[], Some(peer));
         if let Some(index) = self.history_attachment_ids.as_mut() {
             index.remove_peer(peer);
+        }
+        if let Some(builder) = self.history_attachment_ids_builder.as_mut() {
+            builder.index.remove_peer(peer);
+            builder.pending.retain(|unit| unit.peer() != *peer);
+            builder
+                .invalidated_peers
+                .insert((*peer, forgotten_gen, false));
+            for gen_id in forgotten_preserved_gens {
+                builder.invalidated_peers.insert((*peer, gen_id, true));
+            }
         }
         self.finish_state_save(std::mem::take(&mut state.pending_inbox_acks));
         self.saved_late.extend(
@@ -3244,6 +3435,7 @@ impl<V: VaultStore> Inner<V> {
             deferred_envelopes: deferred.envelopes,
             client,
             contacts,
+            preserved_invalid_contacts: Vec::new(),
             last_server_opks: None,
             relay_opk_queue: None,
             relay_claimed_opks: HashSet::new(),
@@ -3258,6 +3450,7 @@ impl<V: VaultStore> Inner<V> {
             saved_late: vec![],
             in_flight_push: HashMap::new(),
             history_attachment_ids: None,
+            history_attachment_ids_builder: None,
         }
     }
 
@@ -3513,7 +3706,10 @@ impl<V: VaultStore> Inner<V> {
     fn app_state(&self) -> GuardedAppState {
         let mut state = GuardedAppState::new(AppState {
             client: Some(self.client.state().into()),
-            contacts: stored_contacts(&self.contacts),
+            contacts: stored_contacts_with_preserved(
+                &self.contacts,
+                &self.preserved_invalid_contacts,
+            ),
             opk_fallback_probe_pending: self.opk_fallback_probe_pending,
             opk_fallback_probe_cooldown_until: self.opk_fallback_probe_cooldown_until,
             ..self.state.clone()
@@ -3638,27 +3834,28 @@ impl<V: VaultStore> Inner<V> {
         Ok(())
     }
 
-    /// Incrementally update `history_attachment_ids` (if populated) after a committed vault
-    /// transaction writes `self.unsaved` + `entries` and `self.unsaved_outbox` + `outgoing`
-    /// (`R69-P1-2`, `R69-P2-9`).
+    /// Incrementally update `history_attachment_ids` (or any active incremental scan builder)
+    /// after a committed vault transaction writes `self.unsaved` + `entries` and
+    /// `self.unsaved_outbox` + `outgoing` (`R69-P1-2`, `R69-P2-9`).
     fn record_persisted_attachment_ids(
         &mut self,
         entries: &[(AccountId, u64, HistoryEntry)],
         outgoing: &[(AccountId, u64, Option<OutgoingRecord>)],
         skip_peer: Option<&AccountId>,
     ) {
-        let Some(index) = self.history_attachment_ids.as_mut() else {
+        let target = if let Some(index) = self.history_attachment_ids.as_mut() {
+            index
+        } else if let Some(builder) = self.history_attachment_ids_builder.as_mut() {
+            &mut builder.index
+        } else {
             return;
         };
         for (peer, idx, entry) in self.unsaved.iter().chain(entries.iter()) {
             if skip_peer.is_some_and(|sp| sp == peer) {
                 continue;
             }
-            if let Some(Kind::Attachment(ptr)) =
-                entry.content.as_ref().and_then(|c| c.kind.as_ref())
-                && let Ok(id) = <[u8; 16]>::try_from(ptr.id.as_slice())
-            {
-                index.insert(*peer, id, *idx);
+            if let Some(id) = attachment_id_from_history_entry(entry) {
+                target.insert(*peer, id, *idx);
             }
         }
         for (peer, idx, rec_opt) in self.unsaved_outbox.iter().chain(outgoing.iter()) {
@@ -3666,15 +3863,111 @@ impl<V: VaultStore> Inner<V> {
                 continue;
             }
             if let Some(rec) = rec_opt
-                && !rec.content.is_empty()
+                && let Some(id) = attachment_id_from_outgoing_record(rec)
             {
-                let kind = crate::vault::ZeroizingKind::from_bytes(&rec.content);
-                if let Some(Kind::Attachment(ptr)) = kind.as_ref().and_then(|k| k.as_ref())
-                    && let Ok(id) = <[u8; 16]>::try_from(ptr.id.as_slice())
-                {
-                    index.insert(*peer, id, *idx);
-                }
+                target.insert(*peer, id, *idx);
             }
+        }
+    }
+
+    /// Build the ordered list of bounded history-page and legacy-outbox scan units across ALL live
+    /// and preserved contacts so [`Self::ensure_history_attachment_ids_index`] and
+    /// [`Engine::warm_history_attachment_ids_index`] share identical coverage (`DR-8`).
+    fn collect_attachment_index_scan_units(
+        &self,
+    ) -> std::collections::VecDeque<AttachmentIndexScanUnit> {
+        let mut units = std::collections::VecDeque::new();
+        let mut covered_history: HashMap<AccountId, u64> = HashMap::new();
+        let mut covered_outbox: HashSet<(AccountId, u64)> = HashSet::new();
+
+        let push_legacy_outbox_batches =
+            |units: &mut std::collections::VecDeque<AttachmentIndexScanUnit>,
+             peer: AccountId,
+             conv_gen: u64,
+             is_preserved: bool,
+             outbox: &[crate::vault::Outgoing],
+             covered_outbox: &mut HashSet<(AccountId, u64)>| {
+                let mut indices: Vec<u64> = outbox
+                    .iter()
+                    .filter(|o| !o.non_attachment && o.attachment_id.is_empty())
+                    .map(|o| o.history_index)
+                    .filter(|&idx| covered_outbox.insert((peer, idx)))
+                    .collect();
+                indices.sort_unstable();
+                for chunk in indices.chunks(HISTORY_SHOWN as usize) {
+                    units.push_back(AttachmentIndexScanUnit::LegacyOutboxBatch {
+                        peer,
+                        conv_gen,
+                        is_preserved,
+                        indices: chunk.to_vec(),
+                    });
+                }
+            };
+
+        for c in &self.contacts {
+            let bound = self.history_scan_bound(&c.peer);
+            if bound > 0 {
+                units.push_back(AttachmentIndexScanUnit::HistoryPage {
+                    peer: c.peer,
+                    conv_gen: c.state.conversation_gen,
+                    is_preserved: false,
+                    start: 0,
+                    end: bound,
+                });
+                covered_history.insert(c.peer, bound);
+            }
+            push_legacy_outbox_batches(
+                &mut units,
+                c.peer,
+                c.state.conversation_gen,
+                false,
+                &c.state.outbox,
+                &mut covered_outbox,
+            );
+        }
+
+        for raw in &self.preserved_invalid_contacts {
+            let Ok(peer) = AccountId::from_slice(raw.peer.as_slice()) else {
+                continue;
+            };
+            let bound = self
+                .vault
+                .history_upper_bound(&peer)
+                .unwrap_or(raw.history_len);
+            let already = covered_history.get(&peer).copied().unwrap_or(0);
+            if bound > already {
+                units.push_back(AttachmentIndexScanUnit::HistoryPage {
+                    peer,
+                    conv_gen: raw.conversation_gen,
+                    is_preserved: true,
+                    start: already,
+                    end: bound,
+                });
+                covered_history.insert(peer, bound);
+            }
+            push_legacy_outbox_batches(
+                &mut units,
+                peer,
+                raw.conversation_gen,
+                true,
+                &raw.outbox,
+                &mut covered_outbox,
+            );
+        }
+
+        units
+    }
+
+    fn scan_unit_contact_still_valid(&self, unit: &AttachmentIndexScanUnit) -> bool {
+        let (peer, conv_gen, is_preserved) = unit.invalidation_key();
+        if is_preserved {
+            self.preserved_invalid_contacts.iter().any(|raw| {
+                raw.peer.as_slice() == peer.as_bytes() && raw.conversation_gen == conv_gen
+            })
+        } else {
+            self.contacts
+                .iter()
+                .any(|c| c.peer == peer && c.state.conversation_gen == conv_gen)
         }
     }
 
@@ -3682,63 +3975,69 @@ impl<V: VaultStore> Inner<V> {
     /// attachment `id` (`R69-P1-2`).
     pub(super) fn has_unsaved_attachment_id(&self, id: &[u8; 16]) -> bool {
         if self.unsaved.iter().any(|(_, _, entry)| {
-            matches!(
-                entry.content.as_ref().and_then(|c| c.kind.as_ref()),
-                Some(Kind::Attachment(ptr)) if ptr.id.as_slice() == id.as_slice()
-            )
+            attachment_id_from_history_entry(entry).is_some_and(|eid| &eid == id)
         }) {
             return true;
         }
         self.unsaved_outbox.iter().any(|(_, _, rec_opt)| {
             rec_opt.as_ref().is_some_and(|rec| {
-                !rec.content.is_empty()
-                    && matches!(
-                        crate::vault::ZeroizingKind::from_bytes(&rec.content)
-                            .as_ref()
-                            .and_then(|k| k.as_ref()),
-                        Some(Kind::Attachment(ptr)) if ptr.id.as_slice() == id.as_slice()
-                    )
+                attachment_id_from_outgoing_record(rec).is_some_and(|eid| &eid == id)
             })
         })
     }
 
     /// Lazily build (once per unlocked vault session) and return the vault-wide attachment-ID
     /// index across ALL live and isolated contacts' history entries and unsealed legacy outbox
-    /// records (`R69-P1-2`, `R69-P1-3`, `R69-P2-9`). Leaves `self.history_attachment_ids` as
-    /// `None` if ANY transient IDB error occurs so callers never rely on a partial index.
+    /// records (`R69-P1-2`, `R69-P1-3`, `R69-P2-9`, `DR-8`). Leaves `self.history_attachment_ids`
+    /// as `None` if ANY transient IDB error occurs so callers never rely on a partial index.
     pub(super) async fn ensure_history_attachment_ids_index(
         &mut self,
     ) -> crate::vault::Result<&HistoryAttachmentIdIndex> {
         if self.history_attachment_ids.is_none() {
-            let peers: Vec<AccountId> = self.contacts.iter().map(|c| c.peer).collect();
+            let units = self.collect_attachment_index_scan_units();
             let mut index = HistoryAttachmentIdIndex::default();
-            for peer in peers {
-                let mut ids: HashMap<[u8; 16], HashSet<u64>> = HashMap::new();
-                let mut end = self.history_scan_bound(&peer);
-                while end > 0 {
-                    let start = end.saturating_sub(HISTORY_SHOWN);
-                    let page = self
-                        .vault
-                        .history_for_recovery(&peer, end, HISTORY_SHOWN)
-                        .await?;
-                    for (idx, entry) in page.entries {
-                        let guard = crate::vault::ZeroizingHistoryEntry::new(entry);
-                        if let Some(Kind::Attachment(ptr)) = guard
-                            .as_ref()
-                            .and_then(|e| e.content.as_ref())
-                            .and_then(|c| c.kind.as_ref())
-                            && let Ok(id) = <[u8; 16]>::try_from(ptr.id.as_slice())
-                        {
-                            ids.entry(id).or_default().insert(idx);
+            for unit in units {
+                match unit {
+                    AttachmentIndexScanUnit::HistoryPage {
+                        peer,
+                        start,
+                        mut end,
+                        ..
+                    } => {
+                        while end > start {
+                            let slice_start = end.saturating_sub(HISTORY_SHOWN).max(start);
+                            let page = self
+                                .vault
+                                .history_for_recovery(&peer, end, end.saturating_sub(slice_start))
+                                .await?;
+                            for (idx, entry) in page.entries {
+                                let guard = crate::vault::ZeroizingHistoryEntry::new(entry);
+                                if let Some(id) =
+                                    guard.as_ref().and_then(attachment_id_from_history_entry)
+                                {
+                                    index.insert(peer, id, idx);
+                                }
+                            }
+                            end = slice_start;
                         }
                     }
-                    end = start;
-                }
-                if !ids.is_empty() {
-                    index.insert_peer_entries(peer, ids);
+                    AttachmentIndexScanUnit::LegacyOutboxBatch { peer, indices, .. } => {
+                        for idx in indices {
+                            match self.vault.outgoing(&peer, idx).await {
+                                Ok(rec) => {
+                                    if let Some(id) = attachment_id_from_outgoing_record(&rec) {
+                                        index.insert(peer, id, idx);
+                                    }
+                                }
+                                Err(crate::vault::Error::Corrupt(_)) => {}
+                                Err(e) => return Err(e),
+                            }
+                        }
+                    }
                 }
             }
             self.history_attachment_ids = Some(index);
+            self.history_attachment_ids_builder = None;
         }
         Ok(self.history_attachment_ids.as_ref().unwrap())
     }
@@ -3817,6 +4116,236 @@ impl<V: VaultStore> Inner<V> {
 }
 
 impl<V: VaultStore> Engine<V> {
+    /// Warm `Inner::history_attachment_ids` in bounded [`HISTORY_SHOWN`]-record pages while
+    /// releasing `Engine::inner` between every page, so the first upload or delete settlement on
+    /// a large vault never holds the global engine lock across the entire vault scan.
+    ///
+    /// Progress is preserved across transient storage errors (resuming from the failed page) and
+    /// reconciled with concurrent history commits and contact deletions.
+    pub(super) async fn warm_history_attachment_ids_index(
+        &self,
+        vgen: u64,
+    ) -> crate::vault::Result<()> {
+        loop {
+            let step = {
+                let mut guard = self.lock_inner().await;
+                if !self.is_live(vgen) {
+                    return Err(crate::vault::Error::Storage("locked".into()));
+                }
+                let Some(inner) = guard.as_mut() else {
+                    return Err(crate::vault::Error::Storage("locked".into()));
+                };
+                if inner.history_attachment_ids.is_some() {
+                    return Ok(());
+                }
+                if let Some(current_id) =
+                    inner.history_attachment_ids_builder.as_ref().map(|b| b.id)
+                {
+                    let mut aborted = self.aborted_attachment_index_builders.borrow_mut();
+                    let was_aborted = aborted.remove(&current_id);
+                    aborted.retain(|&id| id > current_id);
+                    if was_aborted {
+                        inner.history_attachment_ids_builder = None;
+                    }
+                }
+                if inner.history_attachment_ids_builder.is_none() {
+                    let builder_id = self.next_attachment_index_builder_id.get();
+                    self.next_attachment_index_builder_id
+                        .set(builder_id.wrapping_add(1).max(1));
+                    let pending = inner.collect_attachment_index_scan_units();
+                    inner.history_attachment_ids_builder = Some(HistoryAttachmentIdBuilder {
+                        id: builder_id,
+                        index: HistoryAttachmentIdIndex::default(),
+                        pending,
+                        active_chunks: 0,
+                        invalidated_peers: HashSet::new(),
+                    });
+                }
+                let builder = inner
+                    .history_attachment_ids_builder
+                    .as_mut()
+                    .expect("builder initialized above");
+                let builder_id = builder.id;
+                if let Some(unit) = builder.pending.pop_front() {
+                    let leased = match unit {
+                        AttachmentIndexScanUnit::HistoryPage {
+                            peer,
+                            conv_gen,
+                            is_preserved,
+                            start,
+                            end,
+                        } => {
+                            let slice_start = end.saturating_sub(HISTORY_SHOWN).max(start);
+                            if slice_start > start {
+                                builder
+                                    .pending
+                                    .push_front(AttachmentIndexScanUnit::HistoryPage {
+                                        peer,
+                                        conv_gen,
+                                        is_preserved,
+                                        start,
+                                        end: slice_start,
+                                    });
+                            }
+                            AttachmentIndexScanUnit::HistoryPage {
+                                peer,
+                                conv_gen,
+                                is_preserved,
+                                start: slice_start,
+                                end,
+                            }
+                        }
+                        batch @ AttachmentIndexScanUnit::LegacyOutboxBatch { .. } => batch,
+                    };
+                    builder.active_chunks = builder.active_chunks.saturating_add(1);
+                    Some((Rc::clone(&inner.vault), builder_id, leased))
+                } else if builder.active_chunks == 0 {
+                    let finished = inner
+                        .history_attachment_ids_builder
+                        .take()
+                        .expect("builder checked above");
+                    inner.history_attachment_ids = Some(finished.index);
+                    return Ok(());
+                } else {
+                    None
+                }
+            };
+            let Some((vault, builder_id, unit)) = step else {
+                sleep(1).await;
+                continue;
+            };
+            // Cancel-safety guard bound to `(vgen, builder_id)`: if this future is dropped
+            // mid-`.await`, return the unit only to the exact same builder or mark only `builder_id`
+            // aborted so delayed workers from an older builder can never corrupt a replacement
+            // builder (`DR-7`).
+            let chunk_completed = Rc::new(Cell::new(false));
+            let _cancel_guard = {
+                let chunk_completed = Rc::clone(&chunk_completed);
+                let unit_for_cancel = unit.clone();
+                scopeguard::guard((), move |()| {
+                    if !chunk_completed.get() && self.is_live(vgen) {
+                        if let Some(mut guard) = self.inner.try_lock() {
+                            if let Some(inner) = guard.as_mut()
+                                && let Some(builder) = inner.history_attachment_ids_builder.as_mut()
+                                && builder.id == builder_id
+                            {
+                                builder.active_chunks = builder.active_chunks.saturating_sub(1);
+                                if !builder
+                                    .invalidated_peers
+                                    .contains(&unit_for_cancel.invalidation_key())
+                                {
+                                    builder.pending.push_front(unit_for_cancel);
+                                }
+                            }
+                        } else {
+                            self.aborted_attachment_index_builders
+                                .borrow_mut()
+                                .insert(builder_id);
+                        }
+                    }
+                })
+            };
+
+            let scan_res: crate::vault::Result<Vec<(u64, [u8; 16])>> = match &unit {
+                AttachmentIndexScanUnit::HistoryPage {
+                    peer, start, end, ..
+                } => vault
+                    .history_for_recovery(peer, *end, end.saturating_sub(*start))
+                    .await
+                    .map(|page| {
+                        page.entries
+                            .into_iter()
+                            .filter_map(|(idx, entry)| {
+                                let guard = crate::vault::ZeroizingHistoryEntry::new(entry);
+                                guard
+                                    .as_ref()
+                                    .and_then(attachment_id_from_history_entry)
+                                    .map(|id| (idx, id))
+                            })
+                            .collect()
+                    }),
+                AttachmentIndexScanUnit::LegacyOutboxBatch { peer, indices, .. } => {
+                    let mut found = Vec::new();
+                    let mut err: Option<crate::vault::Error> = None;
+                    for &idx in indices {
+                        match vault.outgoing(peer, idx).await {
+                            Ok(rec) => {
+                                if let Some(id) = attachment_id_from_outgoing_record(&rec) {
+                                    found.push((idx, id));
+                                }
+                            }
+                            Err(crate::vault::Error::Corrupt(_)) => {}
+                            Err(e) => {
+                                err = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    match err {
+                        Some(e) => Err(e),
+                        None => Ok(found),
+                    }
+                }
+            };
+
+            let mut guard = self.lock_inner().await;
+            chunk_completed.set(true);
+            if !self.is_live(vgen) {
+                return Err(crate::vault::Error::Storage("locked".into()));
+            }
+            let Some(inner) = guard.as_mut() else {
+                return Err(crate::vault::Error::Storage("locked".into()));
+            };
+            if inner.history_attachment_ids.is_some() {
+                inner.history_attachment_ids_builder = None;
+                return Ok(());
+            }
+            let still_same_contact = inner.scan_unit_contact_still_valid(&unit);
+            let inv_key = unit.invalidation_key();
+            let peer = unit.peer();
+            match scan_res {
+                Ok(found) => {
+                    if let Some(builder) = inner.history_attachment_ids_builder.as_mut()
+                        && builder.id == builder_id
+                    {
+                        builder.active_chunks = builder.active_chunks.saturating_sub(1);
+                        if still_same_contact && !builder.invalidated_peers.contains(&inv_key) {
+                            for (idx, id) in found {
+                                builder.index.insert(peer, id, idx);
+                            }
+                        }
+                        if builder.pending.is_empty() && builder.active_chunks == 0 {
+                            let finished = inner
+                                .history_attachment_ids_builder
+                                .take()
+                                .expect("builder present");
+                            inner.history_attachment_ids = Some(finished.index);
+                            return Ok(());
+                        }
+                    }
+                }
+                Err(e) => {
+                    if let Some(builder) = inner.history_attachment_ids_builder.as_mut()
+                        && builder.id == builder_id
+                    {
+                        builder.active_chunks = builder.active_chunks.saturating_sub(1);
+                        if !builder.invalidated_peers.contains(&inv_key) {
+                            builder.pending.push_front(unit);
+                        }
+                    }
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    pub(super) fn set_cert_rotating(&self, active: bool) {
+        self.cert_rotating.set(active);
+        if !self.shutting_down.get() && !crate::glue::lock_released() {
+            let _ = self.ui.cert_rotating.try_set(active);
+        }
+    }
+
     pub(super) fn refresh_me(&self, inner: &Inner<impl VaultStore>) {
         if self.shutting_down.get() || crate::glue::lock_released() {
             return;
@@ -3894,8 +4423,7 @@ impl<V: VaultStore> Engine<V> {
         let added_rows = self.open_chat.upsert_new_rows(*peer, views);
         if !added_rows.is_empty() {
             self.ui.messages.update(|messages| {
-                messages.extend(added_rows);
-                order_rows(messages, &me, peer);
+                merge_ordered_rows(messages, added_rows, &me, peer);
             });
             if has_file_view {
                 self.ui.files_revision.update(|v| {

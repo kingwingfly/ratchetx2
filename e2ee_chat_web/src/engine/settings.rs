@@ -7,7 +7,7 @@ use super::{
 use crate::state::Phase;
 use crate::theme::{ThemePreference, apply_preference, write_stored_preference};
 use crate::transport::Fetch;
-use crate::util::{describe, monotonic_now_ms, now};
+use crate::util::{describe, monotonic_now_ms};
 use crate::vault::{SECURITY_ALERT_NONE, ThemeState};
 use bytes::Bytes;
 use leptos::prelude::*;
@@ -51,6 +51,17 @@ pub(super) enum CertRecoveryNeed {
     /// (`publish_lock`, `inbox_lock`, `grant_sync_lock`, `mailbox_lock`) BEFORE calling
     /// [`Engine::rotate_operational_key_for_reason`].
     RotateThenRetry(CertRotationReason),
+}
+
+/// Outcome of reconciling a `GetManifestV3 -> NotFound` response against any local owner journal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AbsentManifestOutcome {
+    /// An expired unlanded genesis publish was cleanly cleared locally.
+    Cleared { cert_seq: u64 },
+    /// A live local owner journal entry was resumed and accepted by the relay.
+    Resumed { cert_seq: u64, cert_promoted: bool },
+    /// No local owner journal entry was pending.
+    NoPending,
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -190,7 +201,16 @@ impl<V: VaultStore> Engine<V> {
             }
         }
 
-        self.cert_rotating.set(true);
+        self.set_cert_rotating(true);
+        let _rotating_guard = scopeguard::guard((), |()| {
+            self.set_cert_rotating(false);
+            if self.is_live(vgen)
+                && let Some(guard) = self.inner.try_lock()
+                && let Some(inner) = guard.as_ref()
+            {
+                self.refresh_me(inner);
+            }
+        });
         {
             let guard = self.lock_inner().await;
             if self.is_live(vgen)
@@ -199,19 +219,10 @@ impl<V: VaultStore> Engine<V> {
                 self.refresh_me(inner);
             }
         }
-        let _rotating_guard = scopeguard::guard((), |()| {
-            self.cert_rotating.set(false);
-            if self.is_live(vgen)
-                && let Some(guard) = self.inner.try_lock()
-                && let Some(inner) = guard.as_ref()
-            {
-                self.refresh_me(inner);
-            }
-        });
 
         // Phase 1: Reconcile our own manifest with the relay outside `self.inner` so any
-        // previously staged `pending_cert` that already landed is promoted first and we never
-        // equivocate on `cert_seq` after a vault restore.
+        // previously staged `pending_cert` or interrupted genesis publish that already landed (or
+        // expired locally) is reconciled first and we never equivocate on `cert_seq`.
         let (server, audience, account_id, should_probe_manifest) = {
             let guard = self.lock_inner().await;
             if !self.is_live(vgen) {
@@ -223,6 +234,7 @@ impl<V: VaultStore> Engine<V> {
                 inner.audience.clone(),
                 inner.client.account_id(),
                 inner.client.has_pending_cert()
+                    || inner.client.pending_mutation().is_some()
                     || inner.client.prekey_generation() > 0
                     || matches!(
                         reason,
@@ -289,7 +301,42 @@ impl<V: VaultStore> Engine<V> {
                     }
                 }
                 Err(e) if e.kind() == ErrorKind::NotFound => {
-                    force_new_generation = true;
+                    // Serialize absent-manifest journal recovery under `publish_lock` (respecting
+                    // Lock DAG `cert_rotation_lock -> publish_lock -> Engine::inner`) so an
+                    // interrupted genesis publish is cleared or resumed before staging a rotation.
+                    let outcome = {
+                        let _pub_guard = self.publish_lock.lock().await;
+                        if !self.is_live(vgen) {
+                            return Err("locked".into());
+                        }
+                        self.reconcile_absent_manifest_v3(vgen, &audience).await?
+                    };
+                    match outcome {
+                        AbsentManifestOutcome::Cleared { .. }
+                        | AbsentManifestOutcome::NoPending => {
+                            force_new_generation = true;
+                        }
+                        AbsentManifestOutcome::Resumed {
+                            cert_seq,
+                            cert_promoted,
+                        } => {
+                            if cert_promoted && !manual {
+                                let guard = self.lock_inner().await;
+                                if !self.is_live(vgen) {
+                                    return Err("locked".into());
+                                }
+                                let satisfied = guard.as_ref().is_some_and(|inner| {
+                                    !inner.client.needs_cert_renewal()
+                                        && inner.client.has_initial_runway()
+                                        && !inner.client.has_pending_cert()
+                                });
+                                if satisfied {
+                                    return Ok(());
+                                }
+                            }
+                            server_cert_seq = Some(cert_seq);
+                        }
+                    }
                 }
                 Err(e) => {
                     self.check_protocol_error(ProtocolRpcScope::CoreV3, &e);
@@ -434,17 +481,20 @@ impl<V: VaultStore> Engine<V> {
                 if !current {
                     return Ok(());
                 }
+                let (_, uploaded_opk_ids) = super::handshake::extract_publish_opk_ids(&request);
+                let published_at = request
+                    .manifest
+                    .as_ref()
+                    .map(|m| m.issued_at)
+                    .filter(|&t| t > 0)
+                    .unwrap_or_else(|| inner.client.clock().now());
+                inner.record_owner_opk_receipt(
+                    resp.remaining_opks,
+                    &uploaded_opk_ids,
+                    installed_new_gen,
+                    Some(published_at),
+                );
                 inner.state.needs_publish = false;
-                inner.state.used_one_time_prekeys = 0;
-                inner.last_server_opks = Some(resp.remaining_opks);
-                inner.accepted_opks_since_baseline.clear();
-                if installed_new_gen {
-                    inner.state.published_at = now();
-                    inner.relay_opk_queue = None;
-                    inner.relay_claimed_opks.clear();
-                    inner.opk_fallback_probe_pending = false;
-                    inner.opk_fallback_probe_cooldown_until = 0;
-                }
                 if refill_after_recovery {
                     inner
                         .client
@@ -463,7 +513,7 @@ impl<V: VaultStore> Engine<V> {
                     return Err("locked".into());
                 }
                 self.startup.on_publish_succeeded();
-                self.cert_rotating.set(false);
+                self.set_cert_rotating(false);
                 self.refresh_me(inner);
                 self.close_ws_for_notify_key_reload();
                 if compromise_revoke {
@@ -512,7 +562,7 @@ impl<V: VaultStore> Engine<V> {
                         describe(&e)
                     ));
                 }
-                self.cert_rotating.set(false);
+                self.set_cert_rotating(false);
                 self.refresh_me(inner);
                 Err(describe(&e))
             }
@@ -590,7 +640,20 @@ impl<V: VaultStore> Engine<V> {
             return Err("locked".into());
         }
         let transport = Fetch::client_without_refused_hook(&server);
-        let refill = matches!(request, session::OwnerRequest::Refill(_));
+        let (installed_new_gen, uploaded_opk_ids, mark_published, manifest_issued_at) =
+            match &request {
+                session::OwnerRequest::Publish(r) => {
+                    let (installed, ids) = super::handshake::extract_publish_opk_ids(r);
+                    let issued_at = r.manifest.as_ref().map(|m| m.issued_at).filter(|&t| t > 0);
+                    (installed, ids, true, issued_at)
+                }
+                session::OwnerRequest::Refill(r) => (
+                    false,
+                    super::handshake::extract_opk_batch_ids(r.batch.as_ref()),
+                    false,
+                    None,
+                ),
+            };
         let receipt = match request {
             session::OwnerRequest::Publish(r) => {
                 session::transmit_publish_v3_with(&transport, &r).await
@@ -600,34 +663,55 @@ impl<V: VaultStore> Engine<V> {
             }
         }
         .map_err(|e| describe(&e))?;
-        let mut guard = self.lock_inner().await;
-        if !self.is_live(vgen) {
-            return Err("locked".into());
-        }
-        let inner = guard.as_mut().ok_or("locked")?;
-        let applied = inner
-            .client
-            .apply_mutation_receipt(&receipt)
-            .map_err(|e| describe(&e))?;
-        if applied {
-            inner.last_server_opks = Some(receipt.remaining_opks);
-            inner.state.used_one_time_prekeys = 0;
-            inner.accepted_opks_since_baseline.clear();
-            inner.relay_claimed_opks.clear();
-            inner.relay_opk_queue = None;
-            if !refill {
-                inner.state.published_at = now();
-                inner.state.needs_publish = false;
+        let mut near_expiry_wake = false;
+        let (_applied, should_refill) = {
+            let mut guard = self.lock_inner().await;
+            if !self.is_live(vgen) {
+                return Err("locked".into());
             }
-            if recovery_install {
-                inner
-                    .client
-                    .prepare_refill_v3(&inner.audience, ONE_TIME_PREKEYS)
-                    .map_err(|e| describe(&e))?;
+            let inner = guard.as_mut().ok_or("locked")?;
+            let applied = inner
+                .client
+                .apply_mutation_receipt(&receipt)
+                .map_err(|e| describe(&e))?;
+            if applied {
+                let published_at = mark_published
+                    .then(|| manifest_issued_at.unwrap_or_else(|| inner.client.clock().now()));
+                inner.record_owner_opk_receipt(
+                    receipt.remaining_opks,
+                    &uploaded_opk_ids,
+                    installed_new_gen,
+                    published_at,
+                );
+                if mark_published
+                    && inner.state.published_at > 0
+                    && inner
+                        .client
+                        .clock()
+                        .now()
+                        .saturating_sub(inner.state.published_at)
+                        >= super::handshake::MANIFEST_RENEW_MANDATORY_AGE
+                {
+                    inner.state.needs_publish = true;
+                    near_expiry_wake = true;
+                }
+                if recovery_install {
+                    inner
+                        .client
+                        .prepare_refill_v3(&inner.audience, ONE_TIME_PREKEYS)
+                        .map_err(|e| describe(&e))?;
+                }
+                inner.save_state().await.map_err(|e| describe(&e))?;
+                if mark_published && self.is_live(vgen) {
+                    self.startup.on_publish_succeeded();
+                }
             }
-            inner.save_state().await.map_err(|e| describe(&e))?;
+            (applied, applied && recovery_install)
+        };
+        if near_expiry_wake && self.is_live(vgen) {
+            self.wake();
         }
-        Ok((Some(receipt), applied && recovery_install))
+        Ok((Some(receipt), should_refill))
     }
 
     /// Verify public discovery, fetch the active-key owner snapshot, and apply it to the live vault.
@@ -668,33 +752,113 @@ impl<V: VaultStore> Engine<V> {
         let result = Fetch::client_without_refused_hook(server)
             .get_own_state_v3(request.clone())
             .await;
-        let (outcome, pending) = {
+        let (outcome, pending, near_expiry_wake) = {
             let mut guard = self.lock_inner().await;
             if !self.is_live(vgen) {
                 return Err("locked".into());
             }
             let inner = guard.as_mut().ok_or("locked")?;
+            let mut near_expiry_wake = false;
             let outcome = match result {
                 Ok(view) => {
-                    let current_query = inner
-                        .client
-                        .pending_mutation()
-                        .map_or(&[][..], |p| p.operation_id.as_slice())
-                        == request.operation_id.as_ref();
+                    let remaining_opks: u32 = view
+                        .batches
+                        .iter()
+                        .map(|b| b.remaining_leaves.count_ones())
+                        .sum();
+                    let prev_generation = inner.client.prekey_generation();
+                    let queried_pending = inner.client.pending_mutation().and_then(|p| {
+                        (!request.operation_id.is_empty()
+                            && p.operation_id.as_slice() == request.operation_id.as_ref())
+                        .then(|| match &p.operation {
+                            session::OwnerMutation::PublishSpk(req)
+                            | session::OwnerMutation::Rotate { update: req, .. } => {
+                                let (installed, ids) =
+                                    super::handshake::extract_publish_opk_ids(req);
+                                let issued_at = req
+                                    .manifest
+                                    .as_ref()
+                                    .map(|m| m.issued_at)
+                                    .filter(|&t| t > 0);
+                                (true, installed, ids, issued_at)
+                            }
+                            session::OwnerMutation::Refill(req) => (
+                                false,
+                                false,
+                                super::handshake::extract_opk_batch_ids(req.batch.as_ref()),
+                                None,
+                            ),
+                        })
+                    });
+                    let had_matching_receipt = !request.operation_id.is_empty()
+                        && view.receipt.as_ref().is_some_and(|r| {
+                            r.operation_id.as_ref() == request.operation_id.as_ref()
+                        });
                     let outcome = inner.client.apply_owner_snapshot_with_refill(
                         &request,
                         &view,
                         ONE_TIME_PREKEYS,
                     );
-                    if current_query && outcome.is_ok() {
-                        inner.last_server_opks = Some(
-                            view.batches
-                                .iter()
-                                .map(|b| b.remaining_leaves.count_ones())
-                                .sum(),
-                        );
-                        inner.state.used_one_time_prekeys = 0;
-                        inner.accepted_opks_since_baseline.clear();
+                    if let Ok(ref reconcile_outcome) = outcome {
+                        let landed = had_matching_receipt
+                            && matches!(
+                                reconcile_outcome,
+                                ReconcileOutcome::PendingCertPromoted { .. }
+                                    | ReconcileOutcome::ActiveMatchesServer {
+                                        publish_landed: true,
+                                        ..
+                                    }
+                            );
+                        let public_issued_at = public
+                            .manifest
+                            .as_ref()
+                            .map(|m| m.issued_at)
+                            .filter(|&t| t > 0);
+                        let gen_changed = view.generation != prev_generation;
+                        if let Some((
+                            was_publish,
+                            installed_new_gen,
+                            uploaded_opk_ids,
+                            req_issued_at,
+                        )) = queried_pending
+                        {
+                            if landed {
+                                let published_at = was_publish.then(|| {
+                                    req_issued_at
+                                        .or(public_issued_at)
+                                        .unwrap_or_else(|| inner.client.clock().now())
+                                });
+                                inner.record_owner_opk_receipt(
+                                    remaining_opks,
+                                    &uploaded_opk_ids,
+                                    installed_new_gen,
+                                    published_at,
+                                );
+                                if was_publish && self.is_live(vgen) {
+                                    self.startup.on_publish_succeeded();
+                                }
+                            } else {
+                                inner.reconcile_owner_snapshot_baseline(
+                                    remaining_opks,
+                                    public_issued_at,
+                                    gen_changed,
+                                );
+                            }
+                        } else {
+                            inner.reconcile_owner_snapshot_baseline(
+                                remaining_opks,
+                                public_issued_at,
+                                gen_changed,
+                            );
+                        }
+                        let server_now = inner.client.clock().now();
+                        if inner.state.published_at > 0
+                            && server_now.saturating_sub(inner.state.published_at)
+                                >= super::handshake::MANIFEST_RENEW_MANDATORY_AGE
+                        {
+                            inner.state.needs_publish = true;
+                            near_expiry_wake = true;
+                        }
                     }
                     outcome
                 }
@@ -705,13 +869,20 @@ impl<V: VaultStore> Engine<V> {
             }
             .map_err(|e| describe(&e))?;
             inner.save_state().await.map_err(|e| describe(&e))?;
-            (outcome, inner.client.pending_mutation().is_some())
+            (
+                outcome,
+                inner.client.pending_mutation().is_some(),
+                near_expiry_wake,
+            )
         };
         if matches!(outcome, ReconcileOutcome::RotationRequired { .. }) {
             return Ok(outcome);
         }
         if pending {
             self.resume_owner_mutation(vgen).await?;
+        }
+        if near_expiry_wake && self.is_live(vgen) {
+            self.wake();
         }
         let guard = self.lock_inner().await;
         if !self.is_live(vgen) {
@@ -766,50 +937,95 @@ impl<V: VaultStore> Engine<V> {
                     .await
             }
             Err(e) if e.kind() == session::protocol::ErrorKind::NotFound => {
-                let recovered_clear = {
-                    let mut guard = self.lock_inner().await;
-                    if !self.is_live(vgen) {
-                        return Err("locked".into());
+                match self.reconcile_absent_manifest_v3(vgen, &audience).await? {
+                    AbsentManifestOutcome::Cleared { cert_seq } => {
+                        Ok(ReconcileOutcome::ActiveMatchesServer {
+                            cert_seq,
+                            publish_landed: false,
+                            has_unlanded_pending_cert: false,
+                        })
                     }
-                    let inner = guard.as_mut().ok_or("locked")?;
-                    if inner.client.has_expired_pending_publish() {
-                        let recovered = inner
-                            .client
-                            .recover_unlanded_genesis_publish(&audience)
-                            .map_err(|e| describe(&e))?;
-                        if recovered {
-                            inner.save_state().await.map_err(|e| describe(&e))?;
-                            inner
-                                .client
-                                .pending_mutation()
-                                .is_none()
-                                .then_some(inner.client.active_cert_seq())
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                };
-                if let Some(cert_seq) = recovered_clear {
-                    return Ok(ReconcileOutcome::ActiveMatchesServer {
+                    AbsentManifestOutcome::Resumed {
                         cert_seq,
-                        publish_landed: false,
-                        has_unlanded_pending_cert: false,
-                    });
+                        cert_promoted,
+                    } => {
+                        if cert_promoted {
+                            Ok(ReconcileOutcome::PendingCertPromoted { cert_seq })
+                        } else {
+                            Ok(ReconcileOutcome::ActiveMatchesServer {
+                                cert_seq,
+                                publish_landed: true,
+                                has_unlanded_pending_cert: false,
+                            })
+                        }
+                    }
+                    AbsentManifestOutcome::NoPending => Err(describe(&session::Error::from(e))),
                 }
-                let r = self
-                    .resume_owner_mutation(vgen)
-                    .await?
-                    .ok_or_else(|| describe(&session::Error::from(e)))?;
-                Ok(ReconcileOutcome::ActiveMatchesServer {
-                    cert_seq: r.cert_seq,
-                    publish_landed: true,
-                    has_unlanded_pending_cert: false,
-                })
             }
             Err(e) => Err(describe(&session::Error::from(e))),
         }
+    }
+
+    /// Reconcile an absent relay manifest (`GetManifestV3 -> NotFound`):
+    /// clears an expired unlanded genesis publish (or rebuilds an expired genesis rotation
+    /// manifest if its candidate cert is still fresh), resumes any remaining live journal entry,
+    /// or reports [`AbsentManifestOutcome::NoPending`] when no journal entry is staged.
+    async fn reconcile_absent_manifest_v3(
+        &self,
+        vgen: u64,
+        audience: &str,
+    ) -> Result<AbsentManifestOutcome, String> {
+        let (previous_seq, previous_gen, cleared_cert_seq, has_pending) = {
+            let mut guard = self.lock_inner().await;
+            if !self.is_live(vgen) {
+                return Err("locked".into());
+            }
+            let inner = guard.as_mut().ok_or("locked")?;
+            let prev_seq = inner.client.active_cert_seq();
+            let prev_gen = inner.client.notify_key_gen();
+            let mut cleared = None;
+            if inner.client.has_expired_pending_publish() {
+                let recovered = inner
+                    .client
+                    .recover_unlanded_genesis_publish(audience)
+                    .map_err(|e| describe(&e))?;
+                if recovered {
+                    inner.save_state().await.map_err(|e| describe(&e))?;
+                    if inner.client.pending_mutation().is_none() {
+                        cleared = Some(inner.client.active_cert_seq());
+                    }
+                }
+            }
+            (
+                prev_seq,
+                prev_gen,
+                cleared,
+                inner.client.pending_mutation().is_some(),
+            )
+        };
+        if let Some(cert_seq) = cleared_cert_seq {
+            return Ok(AbsentManifestOutcome::Cleared { cert_seq });
+        }
+        if !has_pending {
+            return Ok(AbsentManifestOutcome::NoPending);
+        }
+        let Some(receipt) = self.resume_owner_mutation(vgen).await? else {
+            return Ok(AbsentManifestOutcome::NoPending);
+        };
+        let guard = self.lock_inner().await;
+        if !self.is_live(vgen) {
+            return Err("locked".into());
+        }
+        if let Some(inner) = guard.as_ref()
+            && previous_gen != inner.client.notify_key_gen()
+        {
+            self.close_ws_for_notify_key_reload();
+            self.refresh_me(inner);
+        }
+        Ok(AbsentManifestOutcome::Resumed {
+            cert_seq: receipt.cert_seq,
+            cert_promoted: receipt.cert_seq > previous_seq,
+        })
     }
 
     /// Inspect a `StaleCertSeq` (`error.needs_resign()`) or `CertExpired`

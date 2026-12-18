@@ -2719,6 +2719,22 @@ impl<V: VaultStore> Engine<V> {
                             .await;
                     }
                 }
+                InboundCallItem::ControlOverflow { seq, peer } => {
+                    self.ui.log(format!(
+                        "call control channel overflowed for {}; tearing down active call to avoid epoch desync",
+                        crate::util::short(&peer)
+                    ));
+                    self.fail_active_call(
+                        vgen,
+                        seq,
+                        CallEndReason::Failed,
+                        Some(
+                            "Call control channel overflowed; ended call to keep encryption in sync."
+                                .to_string(),
+                        ),
+                    )
+                    .await;
+                }
             }
         }
     }
@@ -5340,7 +5356,7 @@ impl<V: VaultStore> Engine<V> {
                 }
                 let at = now();
                 let index = contact.next_history_index().map_err(str::to_string)?;
-                contact.mark_index_acked(index);
+                contact.mark_non_unread_index_acked(index);
                 let place = contact.state.clock.saturating_add(1);
                 contact.state.clock = place;
                 contact.state.last_activity = at;

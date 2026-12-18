@@ -300,6 +300,76 @@ pub fn order_rows(messages: &mut [MessageRow], me: &AccountId, peer: &AccountId)
     });
 }
 
+/// Merge `incoming` rows into an already-ordered `messages` vector in display order, avoiding
+/// quadratic full-list sorts on ordered live appends (`O(K)`) and earlier-page prepends (`O(N+K)`).
+pub fn merge_ordered_rows(
+    messages: &mut Vec<MessageRow>,
+    mut incoming: Vec<MessageRow>,
+    me: &AccountId,
+    peer: &AccountId,
+) {
+    if incoming.is_empty() {
+        return;
+    }
+    let mine_first = me < peer;
+    let key = |m: &MessageRow| message_order_key(m.place, m.outgoing, mine_first, m.index);
+    if incoming.len() > 1 && !incoming.is_sorted_by_key(key) {
+        incoming.sort_by_key(key);
+    }
+    if messages.is_empty() {
+        *messages = incoming;
+        return;
+    }
+    // Append fast path (typical live receive/send).
+    if let (Some(tail), Some(first)) = (messages.last(), incoming.first())
+        && key(tail) <= key(first)
+    {
+        messages.extend(incoming);
+        return;
+    }
+    // Prepend fast path (typical `load_earlier` history page).
+    if let (Some(last_in), Some(head)) = (incoming.last(), messages.first())
+        && key(last_in) <= key(head)
+    {
+        let existing = std::mem::take(messages);
+        incoming.reserve(existing.len());
+        incoming.extend(existing);
+        *messages = incoming;
+        return;
+    }
+    // General two-pointer linear merge when both slices are ordered, falling back to sort if not.
+    if !messages.is_sorted_by_key(key) {
+        messages.extend(incoming);
+        messages.sort_by_key(key);
+        return;
+    }
+    let existing = std::mem::take(messages);
+    let mut merged = Vec::with_capacity(existing.len() + incoming.len());
+    let mut left = existing.into_iter().peekable();
+    let mut right = incoming.into_iter().peekable();
+    loop {
+        match (left.peek(), right.peek()) {
+            (Some(l), Some(r)) => {
+                if key(l) <= key(r) {
+                    merged.push(left.next().unwrap());
+                } else {
+                    merged.push(right.next().unwrap());
+                }
+            }
+            (Some(_), None) => {
+                merged.extend(left);
+                break;
+            }
+            (None, Some(_)) => {
+                merged.extend(right);
+                break;
+            }
+            (None, None) => break,
+        }
+    }
+    *messages = merged;
+}
+
 /// How far a message got: one received, or one this client sent, which goes from pending on,
 /// one [`Step`] at a time. Kept in the history as a number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, prost::Enumeration)]
@@ -395,6 +465,10 @@ pub enum Body {
     Evicted,
     /// Local call summary recorded in encrypted chat history.
     CallLog(CallLogView),
+    /// A history slot whose local vault record is missing or could not be recovered.
+    Unavailable {
+        corrupt: bool,
+    },
     /// A kind of message this client cannot show.
     Unknown,
 }
@@ -416,6 +490,10 @@ impl fmt::Debug for Body {
             Self::Deleted => f.write_str("Deleted"),
             Self::Evicted => f.write_str("Evicted"),
             Self::CallLog(log) => f.debug_tuple("CallLog").field(log).finish(),
+            Self::Unavailable { corrupt } => f
+                .debug_struct("Unavailable")
+                .field("corrupt", corrupt)
+                .finish(),
             Self::Unknown => f.write_str("Unknown"),
         }
     }
@@ -1450,6 +1528,9 @@ pub struct Ui {
     /// placeholder, or retired, so an open `Dialog::Files` reloads fresh pointers and delete targets.
     pub files_revision: RwSignal<u64>,
     pub me: RwSignal<Option<Me>>,
+    /// Independent reactive signal reflecting whether an operational key rotation/revocation is
+    /// currently running, updated synchronously without requiring `Engine::inner`.
+    pub cert_rotating: RwSignal<bool>,
     pub contacts: RwSignal<Vec<ContactView>>,
     /// Ordered contact peer IDs for sidebar rendering; only notifies when list order/membership changes.
     pub contact_order: RwSignal<Vec<AccountId>>,
@@ -1528,6 +1609,7 @@ impl Ui {
             gone: RwSignal::new(HashSet::new()),
             files_revision: RwSignal::new(0),
             me: RwSignal::new(None),
+            cert_rotating: RwSignal::new(false),
             contacts: RwSignal::new(vec![]),
             contact_order: RwSignal::new(vec![]),
             contacts_index: RwSignal::new(HashMap::new()),

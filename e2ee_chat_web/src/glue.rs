@@ -694,18 +694,23 @@ pub async fn take_lock(name: &str) -> LockStatus {
         return LockStatus::HeldElsewhere;
     }
     match request_lock_if_available(&locks, name, unavailable).await {
-        LockStatus::HeldElsewhere if !lock_released() => match request_lock_with_signal(
-            &locks,
-            name,
-            Some(LOCK_RELOAD_GRACE_MS),
-            false,
-            LockStatus::HeldElsewhere,
-        )
-        .await
-        {
-            SignalWaitResult::Status(status) => status,
-            SignalWaitResult::AbortedInactive => LockStatus::HeldElsewhere,
-        },
+        LockStatus::HeldElsewhere if !lock_released() => {
+            if !is_tab_active() {
+                return LockStatus::HeldElsewhere;
+            }
+            match request_lock_with_signal(
+                &locks,
+                name,
+                Some(LOCK_RELOAD_GRACE_MS),
+                true,
+                LockStatus::HeldElsewhere,
+            )
+            .await
+            {
+                SignalWaitResult::Status(status) => status,
+                SignalWaitResult::AbortedInactive => LockStatus::HeldElsewhere,
+            }
+        }
         status => status,
     }
 }

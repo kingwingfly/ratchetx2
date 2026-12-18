@@ -376,18 +376,46 @@ pub(super) fn invited_server() -> Option<String> {
     }
 }
 
-/// Send `content` to `peer`, after what was sent before it.
-pub(super) fn send(peer: AccountId, content: content::Kind) {
-    engine().queue(Sending::Content(peer, content));
+/// Send `content` to `peer`, after what was sent before it. Returns `true` if admitted to the
+/// bounded send queue, or `false` after notifying the user if the queue is saturated (`DR-14`).
+pub(super) fn send(peer: AccountId, content: content::Kind) -> bool {
+    match engine().queue(Sending::Content(peer, content)) {
+        Ok(()) => true,
+        Err((_, err)) => {
+            ui().notify(err);
+            false
+        }
+    }
 }
 
 /// Send `files` to `peer`, in their order, after what was sent before them: the small
-/// ones in their messages, the others as attachments.
-pub(super) fn send_files_to(peer: AccountId, files: FileList) {
+/// ones in their messages, the others as attachments. Reports partial admission cleanly when the
+/// bounded send queue saturates mid-selection (`DR-14`).
+pub(super) fn send_files_to(peer: AccountId, files: FileList) -> usize {
     let engine = engine();
+    let total = files.length() as usize;
+    let mut queued = 0usize;
+    let mut last_err: Option<&'static str> = None;
     for file in (0..files.length()).filter_map(|i| files.get(i)) {
-        engine.queue(Sending::File(peer, file));
+        match engine.queue(Sending::File(peer, file)) {
+            Ok(()) => queued += 1,
+            Err((_, err)) => {
+                last_err = Some(err);
+                break;
+            }
+        }
     }
+    if let Some(err) = last_err {
+        let rejected = total.saturating_sub(queued);
+        if queued > 0 {
+            ui().notify(format!(
+                "Queued {queued} of {total} file(s); {rejected} could not be queued yet. {err}"
+            ));
+        } else {
+            ui().notify(err);
+        }
+    }
+    queued
 }
 
 /// Closes the page's dialog.

@@ -424,9 +424,7 @@ pub(super) fn Settings() -> impl IntoView {
     let rotation_error = RwSignal::new(String::new());
     let confirm_revoke = ConfirmGuard::new();
 
-    let is_rotating = Memo::new(move |_| {
-        rotating.get() || ui.me.with(|m| m.as_ref().is_some_and(|m| m.cert_rotating))
-    });
+    let is_rotating = Memo::new(move |_| rotating.get() || ui.cert_rotating.get());
     let actions_disabled = Signal::derive(move || {
         busy.get() || relay_busy.get() || installing.get() || is_rotating.get()
     });

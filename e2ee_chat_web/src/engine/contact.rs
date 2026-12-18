@@ -242,18 +242,6 @@ fn acked_ranges_contain(ranges: &[IndexRange], index: u64) -> bool {
         .is_some_and(|r| r.start <= index && index < r.end)
 }
 
-/// Bound `ranges` to at most [`EVENTS_KEPT`] disjoint intervals by coalescing the oldest gap(s)
-/// so alternating acked/unacked entries cannot grow `AppState` unboundedly.
-fn cap_acked_ranges(ranges: &mut Vec<IndexRange>) {
-    if ranges.len() <= EVENTS_KEPT {
-        return;
-    }
-    let excess = ranges.len() - EVENTS_KEPT;
-    let merged_end = ranges[excess].end;
-    ranges[0].end = merged_end;
-    ranges.drain(1..=excess);
-}
-
 fn coalesce_acked_ranges(ranges: &mut Vec<IndexRange>) {
     if ranges.len() <= 1 {
         return;
@@ -270,7 +258,6 @@ fn coalesce_acked_ranges(ranges: &mut Vec<IndexRange>) {
         }
     }
     ranges.truncate(write + 1);
-    cap_acked_ranges(ranges);
 }
 
 pub(super) fn insert_acked_range(ranges: &mut Vec<IndexRange>, start: u64, end: u64) {
@@ -280,7 +267,6 @@ pub(super) fn insert_acked_range(ranges: &mut Vec<IndexRange>, start: u64, end: 
     if let Some(last) = ranges.last_mut() {
         if start > last.end {
             ranges.push(IndexRange { start, end });
-            cap_acked_ranges(ranges);
             return;
         }
         if start >= last.start {
@@ -301,7 +287,6 @@ fn merge_acked_batch(ranges: &mut Vec<IndexRange>, batch: Vec<IndexRange>) {
     }
     if ranges.is_empty() {
         *ranges = batch;
-        cap_acked_ranges(ranges);
         return;
     }
     // Fast path: the entire sorted batch lies at or after the tail range.
@@ -317,7 +302,6 @@ fn merge_acked_batch(ranges: &mut Vec<IndexRange>, batch: Vec<IndexRange>) {
                 ranges.push(range);
             }
         }
-        cap_acked_ranges(ranges);
         return;
     }
     ranges.extend(batch);
@@ -427,7 +411,7 @@ impl Contact {
     /// Record an evicted (undecryptable-aged) message distinctly in history.
     pub(super) fn add_evicted(&mut self) -> Result<(u64, HistoryEntry), &'static str> {
         let index = self.next_history_index()?;
-        self.mark_index_acked(index);
+        self.mark_non_unread_index_acked(index);
         let place = place_of(0, &self.state);
         self.state.clock = self.state.clock.max(place);
         self.state.peer_last = place;
@@ -472,7 +456,7 @@ impl Contact {
         match &content.kind {
             Some(Kind::Hello(hello)) => {
                 self.state.hello_name = super::sanitize_shared_name(&hello.name);
-                self.mark_index_acked(index);
+                self.mark_non_unread_index_acked(index);
             }
             _ if !open => self.state.unread = self.state.unread.saturating_add(1),
             _ => self.mark_index_acked(index),
@@ -551,10 +535,30 @@ impl Contact {
         true
     }
 
-    /// Record that history entry `index` does not require future unread acknowledgment (outgoing,
-    /// greeting, evicted, or already displayed).
+    /// Record that an already-displayed incoming history entry `index` has been acknowledged.
     pub(super) fn mark_index_acked(&mut self, index: u64) {
         insert_acked_range(&mut self.state.acked_ranges, index, index.saturating_add(1));
+    }
+
+    /// Record a non-unread history entry (outgoing, greeting, call log, evicted) in `acked_ranges`
+    /// ONLY when it extends the contiguous tail interval, avoiding disjoint `[index, index+1)`
+    /// fragmentation behind unread gaps.
+    pub(super) fn mark_non_unread_index_acked(&mut self, index: u64) {
+        let end = index.saturating_add(1);
+        match self.state.acked_ranges.last_mut() {
+            None if index == 0 => self.state.acked_ranges.push(IndexRange { start: 0, end }),
+            Some(last) if index >= last.start && index <= last.end => {
+                last.end = last.end.max(end);
+            }
+            _ => {}
+        }
+    }
+
+    fn all_history_acked(&self) -> bool {
+        self.state.history_len > 0
+            && self.state.acked_ranges.len() == 1
+            && self.state.acked_ranges[0].start == 0
+            && self.state.acked_ranges[0].end >= self.state.history_len
     }
 
     /// Mark the active session's greeting as confirmed delivered and drop any superseded fallback
@@ -585,27 +589,41 @@ impl Contact {
     /// Idempotently acknowledge `entries` that are actually displayed on screen, keyed by their
     /// history indices in [`ContactState::acked_ranges`].
     ///
-    /// - Entries whose indices were already acknowledged are skipped so reopening or reloading the
-    ///   same partial page never double-decrements `unread` (even for zero-clock messages).
+    /// - Entries whose indices were already acknowledged do not double-decrement `unread`, while
+    ///   still reconciling any lingering `unseen` clock (self-healing legacy vaults).
     /// - Newly acknowledged unread entries decrement `unread` independently of the `EVENTS_KEPT`
     ///   cap on `unseen`, while queuing read receipts strictly for displayed clocks present in
     ///   `unseen`.
     /// - `unread` is never decremented below `unseen.len()`, preventing staged/undisplayed entries
     ///   from losing their unread badge.
     pub(super) fn acknowledge_entries(&mut self, entries: &[DisplayedEntry]) -> bool {
+        self.acknowledge_entries_with_unavailable(entries, false)
+    }
+
+    /// Like [`Self::acknowledge_entries`], and when `has_unavailable` is true and the entire
+    /// `[0..history_len)` range has now been displayed and covered by `acked_ranges`, clears any
+    /// orphaned `unseen` clocks belonging to missing/corrupt local history records WITHOUT emitting
+    /// read receipts for messages never shown.
+    pub(super) fn acknowledge_entries_with_unavailable(
+        &mut self,
+        entries: &[DisplayedEntry],
+        has_unavailable: bool,
+    ) -> bool {
         let had_unread = self.state.unread > 0 || !self.state.unseen.is_empty();
         let mut changed = false;
         let mut acked_unread = 0u32;
         let mut new_ranges: Vec<IndexRange> = Vec::new();
+        let mut seen_in_call: HashSet<u64> = HashSet::new();
         for entry in entries {
-            if acked_ranges_contain(&self.state.acked_ranges, entry.index)
-                || acked_ranges_contain(&new_ranges, entry.index)
-            {
+            if !seen_in_call.insert(entry.index) {
                 continue;
             }
-            insert_acked_range(&mut new_ranges, entry.index, entry.index.saturating_add(1));
-            if entry.counts_unread {
-                acked_unread = acked_unread.saturating_add(1);
+            let already_acked = acked_ranges_contain(&self.state.acked_ranges, entry.index);
+            if !already_acked {
+                insert_acked_range(&mut new_ranges, entry.index, entry.index.saturating_add(1));
+                if entry.counts_unread {
+                    acked_unread = acked_unread.saturating_add(1);
+                }
             }
             if let Some(clock) = entry.clock
                 && let Some(pos) = self.state.unseen.iter().rposition(|&c| c == clock)
@@ -613,6 +631,9 @@ impl Contact {
                 self.state.unseen.remove(pos);
                 self.tell_read(clock);
                 changed = true;
+                if already_acked && entry.counts_unread {
+                    acked_unread = acked_unread.saturating_add(1);
+                }
             }
         }
         let any_newly_acked = !new_ranges.is_empty();
@@ -631,15 +652,18 @@ impl Contact {
                 changed = true;
             }
         }
-        if self.state.unread > 0
-            && self.state.unseen.is_empty()
-            && self.state.history_len > 0
-            && self.state.acked_ranges.len() == 1
-            && self.state.acked_ranges[0].start == 0
-            && self.state.acked_ranges[0].end >= self.state.history_len
-        {
-            self.state.unread = 0;
-            changed = true;
+        if self.all_history_acked() {
+            if has_unavailable && !self.state.unseen.is_empty() {
+                // Every intact record in [0..history_len) has been viewed; remaining clocks
+                // correspond to missing/corrupt local history records and must be dismissed
+                // locally without sending read receipts.
+                self.state.unseen.clear();
+                changed = true;
+            }
+            if self.state.unread > 0 && self.state.unseen.is_empty() {
+                self.state.unread = 0;
+                changed = true;
+            }
         }
         if had_unread && any_newly_acked {
             changed = true;
@@ -1015,12 +1039,16 @@ pub(super) fn record_deleted_attachment_in_state(
 
 /// Restore contacts from Vault v4, validating every contact's 64-byte `root_pk`, derived 32-byte
 /// `AccountId`, and 128-byte role-ordered AD session binding against `me_root_pk`.
+///
+/// Rejected records are returned alongside active contacts so subsequent state saves preserve
+/// them intact in `STATE` instead of silently deleting recoverable contact metadata.
 pub(super) fn restore_contacts(
     raw: Vec<ContactState>,
     me_root_pk: &RootPublicKey,
     address: &str,
-) -> (Vec<Contact>, Vec<String>) {
+) -> (Vec<Contact>, Vec<ContactState>, Vec<String>) {
     let mut contacts = Vec::new();
+    let mut preserved_invalid = Vec::new();
     let mut warnings = Vec::new();
     let mut active_peers = HashSet::new();
     for mut state in raw {
@@ -1050,11 +1078,12 @@ pub(super) fn restore_contacts(
                     None if !state.name.is_empty() => state.name.clone(),
                     None => "unknown".into(),
                 };
+                preserved_invalid.push(state);
                 warnings.push(format!("Skipped corrupt contact {label}: {reason}"));
             }
         }
     }
-    (contacts, warnings)
+    (contacts, preserved_invalid, warnings)
 }
 
 pub(super) fn stored_contacts(active: &[Contact]) -> Vec<ContactState> {
@@ -1065,4 +1094,17 @@ pub(super) fn stored_contacts(active: &[Contact]) -> Vec<ContactState> {
             ..c.state.clone()
         })
         .collect()
+}
+
+/// Serialize active contacts alongside any preserved rejected contact records. Preserved records
+/// remain intact across unrelated saves (even when a rejected duplicate shares an account ID with
+/// a live contact at unlock) and are removed only on explicit `forget_peer` or brand-new contact
+/// creation (`DR-9`).
+pub(super) fn stored_contacts_with_preserved(
+    active: &[Contact],
+    preserved: &[ContactState],
+) -> Vec<ContactState> {
+    let mut out = stored_contacts(active);
+    out.extend(preserved.iter().cloned());
+    out
 }

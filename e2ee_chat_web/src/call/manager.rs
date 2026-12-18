@@ -69,6 +69,16 @@ pub const CALL_CONNECTED_FAIL_GRACE_MS: i32 = 250;
 pub const MAX_BUFFERED_REMOTE_ICE: usize = 128;
 /// Maximum outbound control signals buffered while an epoch-`N` rekey answer is installing.
 pub const MAX_PENDING_OUTBOUND_CONTROL: usize = 64;
+/// Maximum inbound call signaling items queued while the sequential drain pump runs.
+pub const MAX_INBOUND_CALL_SIGNALS: usize = 256;
+/// Maximum cumulative payload bytes queued in the inbound call signaling FIFO (4 MiB).
+pub const MAX_INBOUND_CALL_SIGNAL_BYTES: usize = 4 * 1024 * 1024;
+/// Reserved slots within [`MAX_INBOUND_CALL_SIGNALS`] protected exclusively for ordered active-call
+/// DataChannel control frames (`DR-16`).
+pub const RESERVED_ACTIVE_CONTROL_SLOTS: usize = 32;
+/// Reserved bytes within [`MAX_INBOUND_CALL_SIGNAL_BYTES`] protected exclusively for ordered
+/// active-call DataChannel control frames (`DR-16`).
+pub const RESERVED_ACTIVE_CONTROL_BYTES: usize = 512 * 1024;
 
 /// Deterministic outcome when two peers transmit `CallOffer` to each other simultaneously.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -566,13 +576,61 @@ pub(crate) enum InboundCallItem {
         peer: AccountId,
         bytes: Vec<u8>,
     },
+    /// Explicit teardown marker emitted when the active call's ordered control stream itself
+    /// overflows the queue cap, preventing silent encryption-epoch desynchronization (`DR-16`).
+    ControlOverflow { seq: u64, peer: AccountId },
 }
 
 impl InboundCallItem {
     pub(crate) fn peer(&self) -> &AccountId {
         match self {
-            Self::MailboxSignal { peer, .. } | Self::ControlFrame { peer, .. } => peer,
+            Self::MailboxSignal { peer, .. }
+            | Self::ControlFrame { peer, .. }
+            | Self::ControlOverflow { peer, .. } => peer,
         }
+    }
+
+    pub(crate) fn approx_bytes(&self) -> usize {
+        match self {
+            Self::MailboxSignal { signal, .. } => {
+                use prost::Message as _;
+                signal.encoded_len().max(64)
+            }
+            Self::ControlFrame { bytes, .. } => bytes.len().max(64),
+            Self::ControlOverflow { .. } => 64,
+        }
+    }
+
+    pub(crate) fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            Self::MailboxSignal {
+                signal: CallSignal {
+                    payload: Some(
+                        crate::content::CallPayload::Hangup(_)
+                            | crate::content::CallPayload::Reject(_)
+                    ),
+                    ..
+                },
+                ..
+            } | Self::ControlOverflow { .. }
+        )
+    }
+
+    fn is_protected_control(&self, active: Option<&ActiveCallState>) -> bool {
+        match self {
+            Self::ControlFrame { seq, peer, .. } | Self::ControlOverflow { seq, peer } => {
+                active.is_none_or(|a| a.seq == *seq && a.peer == *peer)
+            }
+            Self::MailboxSignal { .. } => false,
+        }
+    }
+
+    fn is_obsolete_control(&self, active: Option<&ActiveCallState>) -> bool {
+        matches!(
+            self,
+            Self::ControlFrame { .. } | Self::ControlOverflow { .. }
+        ) && !self.is_protected_control(active)
     }
 }
 
@@ -582,6 +640,7 @@ pub(crate) struct CallManagerInner {
     pub(crate) active: Option<ActiveCallState>,
     pub(crate) incoming: Option<IncomingCallState>,
     pub(crate) signal_queue: VecDeque<InboundCallItem>,
+    pub(crate) signal_queue_bytes: usize,
     pub(crate) draining_signals: bool,
     /// Bridges whose media/worker/UI are already stopped while briefly flushing a queued
     /// `CallHangup` over `RTCDataChannel` before final `dispose()`, tagged by peer so
@@ -630,6 +689,138 @@ impl CallManager {
             .is_some_and(|i| i.seq == seq)
     }
 
+    fn remove_queued_at(state: &mut CallManagerInner, pos: usize) {
+        if let Some(removed) = state.signal_queue.remove(pos) {
+            state.signal_queue_bytes = state
+                .signal_queue_bytes
+                .saturating_sub(removed.approx_bytes());
+        }
+    }
+
+    fn push_bounded_signal(state: &mut CallManagerInner, item: InboundCallItem) {
+        let active_peer = state.active.as_ref().map(|a| a.peer);
+        let active_seq = state.active.as_ref().map(|a| a.seq);
+        let incoming_peer = state.incoming.as_ref().map(|i| i.peer);
+
+        // Drop control frames belonging to an already-replaced/ended call immediately.
+        if let InboundCallItem::ControlFrame { seq, peer, .. } = &item {
+            if let (Some(aseq), Some(apeer)) = (active_seq, active_peer)
+                && (*seq != aseq || *peer != apeer)
+            {
+                return;
+            }
+            // If this call already recorded an explicit control-stream overflow, ignore further
+            // ordered frames until teardown executes.
+            if state.signal_queue.iter().any(|existing| {
+                matches!(
+                    existing,
+                    InboundCallItem::ControlOverflow { seq: eseq, peer: epeer }
+                        if *eseq == *seq && *epeer == *peer
+                )
+            }) {
+                return;
+            }
+        }
+
+        let item_bytes = item.approx_bytes();
+        let is_control = matches!(item, InboundCallItem::ControlFrame { .. });
+        let is_terminal = item.is_terminal();
+
+        // Reserve headroom for active-call ordered control frames so bursty mailbox signaling
+        // cannot crowd out or drop encrypted DataChannel rekey/control traffic (`DR-16`).
+        let (max_slots, max_bytes) = if !is_control && state.active.is_some() {
+            (
+                MAX_INBOUND_CALL_SIGNALS.saturating_sub(RESERVED_ACTIVE_CONTROL_SLOTS),
+                MAX_INBOUND_CALL_SIGNAL_BYTES.saturating_sub(RESERVED_ACTIVE_CONTROL_BYTES),
+            )
+        } else {
+            (MAX_INBOUND_CALL_SIGNALS, MAX_INBOUND_CALL_SIGNAL_BYTES)
+        };
+
+        let mut overflowed_control: Option<(u64, AccountId)> = None;
+        if item_bytes > max_bytes {
+            if let InboundCallItem::ControlFrame { seq, peer, .. } = item {
+                overflowed_control = Some((seq, peer));
+            } else {
+                return;
+            }
+        } else {
+            while state.signal_queue.len() >= max_slots
+                || state.signal_queue_bytes.saturating_add(item_bytes) > max_bytes
+            {
+                let active = state.active.as_ref();
+                let is_unrelated_mailbox = |existing: &InboundCallItem| -> bool {
+                    matches!(existing, InboundCallItem::MailboxSignal { .. })
+                        && !existing.is_terminal()
+                        && Some(*existing.peer()) != active_peer
+                        && Some(*existing.peer()) != incoming_peer
+                };
+                // Eviction priority:
+                // 1. Obsolete control frames from ended calls.
+                // 2. Non-terminal mailbox signals from unrelated peers.
+                // 3. Any non-terminal mailbox signal.
+                // 4. For active control frames or terminal mailbox signals, any non-protected
+                //    mailbox signal (never evicting active-call ordered control frames).
+                let drop_pos = state
+                    .signal_queue
+                    .iter()
+                    .position(|existing| existing.is_obsolete_control(active))
+                    .or_else(|| state.signal_queue.iter().position(is_unrelated_mailbox))
+                    .or_else(|| {
+                        state.signal_queue.iter().position(|existing| {
+                            matches!(existing, InboundCallItem::MailboxSignal { .. })
+                                && !existing.is_terminal()
+                        })
+                    })
+                    .or_else(|| {
+                        (is_control || is_terminal).then(|| {
+                            state.signal_queue.iter().position(|existing| {
+                                matches!(existing, InboundCallItem::MailboxSignal { .. })
+                            })
+                        })?
+                    });
+                match drop_pos {
+                    Some(pos) => Self::remove_queued_at(state, pos),
+                    None => {
+                        if let InboundCallItem::ControlFrame { seq, peer, .. } = item {
+                            overflowed_control = Some((seq, peer));
+                            break;
+                        }
+                        return;
+                    }
+                }
+            }
+            if overflowed_control.is_none() {
+                state.signal_queue_bytes = state.signal_queue_bytes.saturating_add(item_bytes);
+                state.signal_queue.push_back(item);
+                return;
+            }
+        }
+
+        if let Some((seq, peer)) = overflowed_control {
+            // Ordered active-call control stream overflowed despite evicting all non-control
+            // signaling: drop queued frames for this call and enqueue an explicit teardown marker
+            // so the call ends cleanly instead of silently desyncing its encryption epoch.
+            state.signal_queue.retain(|existing| {
+                !matches!(
+                    existing,
+                    InboundCallItem::ControlFrame { seq: eseq, peer: epeer, .. }
+                        if *eseq == seq && *epeer == peer
+                )
+            });
+            state.signal_queue_bytes = state
+                .signal_queue
+                .iter()
+                .map(InboundCallItem::approx_bytes)
+                .sum();
+            let marker = InboundCallItem::ControlOverflow { seq, peer };
+            state.signal_queue_bytes = state
+                .signal_queue_bytes
+                .saturating_add(marker.approx_bytes());
+            state.signal_queue.push_back(marker);
+        }
+    }
+
     /// Enqueue incoming `mailbox.v3` signaling messages (with decrypting session provenance) into
     /// the ordered FIFO queue; returns `true` if the caller should start the single-flight drain
     /// pump.
@@ -638,19 +829,18 @@ impl CallManager {
             return false;
         }
         let mut state = self.inner.borrow_mut();
-        state
-            .signal_queue
-            .extend(
-                signals
-                    .into_iter()
-                    .map(|received| InboundCallItem::MailboxSignal {
-                        peer: received.peer,
-                        signal: received.signal,
-                        earlier_session: received.earlier_session,
-                        handshake_id: received.handshake_id,
-                    }),
+        for received in signals {
+            Self::push_bounded_signal(
+                &mut state,
+                InboundCallItem::MailboxSignal {
+                    peer: received.peer,
+                    signal: received.signal,
+                    earlier_session: received.earlier_session,
+                    handshake_id: received.handshake_id,
+                },
             );
-        if state.draining_signals {
+        }
+        if state.signal_queue.is_empty() || state.draining_signals {
             false
         } else {
             state.draining_signals = true;
@@ -666,10 +856,11 @@ impl CallManager {
             return false;
         }
         let mut state = self.inner.borrow_mut();
-        state
-            .signal_queue
-            .push_back(InboundCallItem::ControlFrame { seq, peer, bytes });
-        if state.draining_signals {
+        Self::push_bounded_signal(
+            &mut state,
+            InboundCallItem::ControlFrame { seq, peer, bytes },
+        );
+        if state.signal_queue.is_empty() || state.draining_signals {
             false
         } else {
             state.draining_signals = true;
@@ -678,7 +869,10 @@ impl CallManager {
     }
 
     pub(crate) fn pop_inbound(&self) -> Option<InboundCallItem> {
-        self.inner.borrow_mut().signal_queue.pop_front()
+        let mut state = self.inner.borrow_mut();
+        let item = state.signal_queue.pop_front()?;
+        state.signal_queue_bytes = state.signal_queue_bytes.saturating_sub(item.approx_bytes());
+        Some(item)
     }
 
     pub(crate) fn finish_draining_signals(&self) {
@@ -1199,6 +1393,11 @@ impl CallManager {
         let (mut active_to_drop, incoming_dropped, draining) = {
             let mut state = self.inner.borrow_mut();
             state.signal_queue.retain(|item| item.peer() != peer);
+            state.signal_queue_bytes = state
+                .signal_queue
+                .iter()
+                .map(InboundCallItem::approx_bytes)
+                .sum();
             let active = if state.active.as_ref().is_some_and(|a| a.peer == *peer) {
                 state.active.take()
             } else {
@@ -1245,6 +1444,7 @@ impl CallManager {
             let mut state = self.inner.borrow_mut();
             let _ = state.alloc_seq();
             state.signal_queue.clear();
+            state.signal_queue_bytes = 0;
             state.draining_signals = false;
             (
                 state.active.take(),
@@ -1970,6 +2170,110 @@ mod tests {
                 .unwrap()
                 .connect_timeout
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn call_queue_reserves_headroom_for_active_control_frames_and_signals_overflow() {
+        let mgr = CallManager::default();
+        let active_peer = AccountId::from_bytes([0x11; 32]);
+        let other_peer = AccountId::from_bytes([0x22; 32]);
+        let call_id = [0x33; CALL_ID_LENGTH];
+        {
+            let mut st = mgr.inner.borrow_mut();
+            let seq = st.alloc_seq();
+            st.incoming = Some(IncomingCallState {
+                seq,
+                call_id,
+                call_id_hex: call_id_hex(&call_id),
+                peer: active_peer,
+                peer_label: "Peer".into(),
+                offer: CallOffer {
+                    video: false,
+                    sdp: "v=0\r\n".into(),
+                    kem_encapsulation_key: vec![0xAB; 1568],
+                    nonce: vec![0xCD; 32],
+                },
+                handshake_id: [0x12; session::HANDSHAKE_ID_LENGTH],
+                received_at_ms: 1_700_000_000_000,
+                pending_ice: Vec::new(),
+                pending_ice_end_of_candidates: false,
+                ring_timeout: None,
+            });
+        }
+        let AcceptIncomingOutcome::Staged(staged) =
+            mgr.accept_incoming_atomically(false, false, false, false, false, |_| {
+                Timeout::new(CALL_CONNECT_TIMEOUT_MS, || {})
+            })
+        else {
+            panic!("expected staged accept");
+        };
+        let seq = staged.seq;
+
+        // 1. Enqueue 2 active-call ordered ControlFrames, then flood with 300 unrelated mailbox
+        //    signals (exceeding MAX_INBOUND_CALL_SIGNALS). Active control frames MUST NEVER be
+        //    evicted AND mailbox signals must leave RESERVED_ACTIVE_CONTROL_SLOTS headroom.
+        assert!(mgr.enqueue_control_frame(seq, active_peer, vec![0xAA; 128]));
+        assert!(!mgr.enqueue_control_frame(seq, active_peer, vec![0xBB; 128]));
+        let mut flood = Vec::new();
+        for i in 0..300u32 {
+            flood.push(ReceivedMailboxCallSignal {
+                peer: other_peer,
+                signal: CallSignal {
+                    call_id: call_id.to_vec(),
+                    sent_at_ms: u64::from(i),
+                    payload: Some(CallPayload::Ice(crate::content::CallIce {
+                        candidates: vec![crate::content::CallIceCandidate {
+                            candidate: format!("candidate:{i}"),
+                            sdp_mid: "0".into(),
+                            sdp_mline_index: Some(0),
+                        }],
+                        end_of_candidates: false,
+                    })),
+                },
+                earlier_session: false,
+                handshake_id: None,
+            });
+        }
+        let _ = mgr.enqueue_mailbox_signals(flood);
+        {
+            let st = mgr.inner.borrow();
+            let control_frames: Vec<&Vec<u8>> = st
+                .signal_queue
+                .iter()
+                .filter_map(|item| match item {
+                    InboundCallItem::ControlFrame { bytes, .. } => Some(bytes),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                control_frames.len(),
+                2,
+                "active control frames must survive mailbox flood"
+            );
+            assert_eq!(control_frames[0].as_slice(), &[0xAA; 128]);
+            assert_eq!(control_frames[1].as_slice(), &[0xBB; 128]);
+            assert!(
+                st.signal_queue.len() <= MAX_INBOUND_CALL_SIGNALS - RESERVED_ACTIVE_CONTROL_SLOTS,
+                "mailbox signals must respect reserved active control slot headroom"
+            );
+        }
+
+        // 2. Active-call ControlFrames can use the full queue capacity (evicting mailbox signals),
+        //    and overflowing the ordered active control stream itself emits `ControlOverflow`.
+        for i in 0..MAX_INBOUND_CALL_SIGNALS {
+            let _ = mgr.enqueue_control_frame(seq, active_peer, vec![(i % 251) as u8; 128]);
+        }
+        let mut saw_overflow = false;
+        while let Some(item) = mgr.pop_inbound() {
+            if matches!(item, InboundCallItem::ControlOverflow { seq: s, peer: p } if s == seq && p == active_peer)
+            {
+                saw_overflow = true;
+            }
+        }
+        assert!(
+            saw_overflow,
+            "overflowing the active ordered control stream must emit an explicit ControlOverflow marker"
         );
     }
 }

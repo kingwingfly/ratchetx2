@@ -131,6 +131,12 @@ impl Drop for AllocationSlotGuard {
     }
 }
 
+/// Maximum sender-preview `ChunkSource` handles retained in memory within an unlocked session
+/// (LRU-evicted oldest-first; evicted outgoing previews fall back to encrypted relay streaming).
+pub(super) const MAX_PREVIEW_FILES: usize = 64;
+/// Maximum queued outbound sends waiting in [`SendQueue`] before applying backpressure.
+pub(super) const MAX_QUEUED_SENDS: usize = 256;
+
 /// Minimal in-memory upload runtime state.
 ///
 /// Authoritative durability lives strictly in `Vault` (`PendingUpload` keyed by immutable
@@ -145,9 +151,11 @@ pub(super) struct UploadRegistry {
     /// immutable `attempt_id` together with owning `peer`.
     upload_files: RefCell<HashMap<[u8; 16], (AccountId, ChunkSource)>>,
     /// Decoupled sender preview cache for reading/streaming our own outgoing attachments without
-    /// re-downloading chunks from the relay. Evicting a broken preview handle NEVER touches
-    /// `upload_files` or `paused_for_sign_in`.
+    /// re-downloading chunks from the relay. Bounded by [`MAX_PREVIEW_FILES`] via LRU order;
+    /// evicting a preview handle NEVER touches `upload_files` or `paused_for_sign_in`.
     preview_files: RefCell<HashMap<PreviewFileKey, ChunkSource>>,
+    /// Oldest-to-newest access order for [`Self::preview_files`].
+    preview_files_lru: RefCell<VecDeque<PreviewFileKey>>,
     /// Single-flight guard for in-flight `DeleteAttachment` RPCs, keyed by `relay_id`.
     in_flight_deletes: RefCell<HashSet<[u8; 16]>>,
     /// Set when a drain skips a row whose `relay_id` already has an in-flight delete, so the
@@ -317,11 +325,30 @@ impl UploadRegistry {
     }
 
     pub(super) fn insert_preview_file(&self, key: PreviewFileKey, file: ChunkSource) {
-        self.preview_files.borrow_mut().insert(key, file);
+        let mut map = self.preview_files.borrow_mut();
+        let mut order = self.preview_files_lru.borrow_mut();
+        if let Some(pos) = order.iter().position(|existing| existing == &key) {
+            order.remove(pos);
+        }
+        order.push_back(key);
+        map.insert(key, file);
+        while map.len() > MAX_PREVIEW_FILES {
+            if let Some(oldest) = order.pop_front() {
+                map.remove(&oldest);
+            } else {
+                break;
+            }
+        }
     }
 
     pub(super) fn get_preview_file(&self, key: &PreviewFileKey) -> Option<ChunkSource> {
-        self.preview_files.borrow().get(key).cloned()
+        let found = self.preview_files.borrow().get(key).cloned()?;
+        let mut order = self.preview_files_lru.borrow_mut();
+        if let Some(pos) = order.iter().position(|existing| existing == key) {
+            order.remove(pos);
+        }
+        order.push_back(*key);
+        Some(found)
     }
 
     pub(super) fn remove_preview_file_if_same(
@@ -335,6 +362,9 @@ impl UploadRegistry {
             .is_some_and(|existing| existing.is_same_handle(file))
         {
             map.remove(key);
+            self.preview_files_lru
+                .borrow_mut()
+                .retain(|existing| existing != key);
             true
         } else {
             false
@@ -345,6 +375,9 @@ impl UploadRegistry {
         self.preview_files
             .borrow_mut()
             .retain(|(p, _, id, _), _| !(p == peer && id == relay_id));
+        self.preview_files_lru
+            .borrow_mut()
+            .retain(|(p, _, id, _)| !(p == peer && id == relay_id));
     }
 
     pub(super) fn try_begin_delete(&self, relay_id: [u8; 16]) -> bool {
@@ -672,6 +705,9 @@ impl UploadRegistry {
         self.preview_files
             .borrow_mut()
             .retain(|(p, _, _, _), _| p != peer);
+        self.preview_files_lru
+            .borrow_mut()
+            .retain(|(p, _, _, _)| p != peer);
         self.paused_for_sign_in
             .borrow_mut()
             .retain(|_, p| p != peer);
@@ -693,6 +729,7 @@ impl UploadRegistry {
         self.active.borrow_mut().clear();
         self.upload_files.borrow_mut().clear();
         self.preview_files.borrow_mut().clear();
+        self.preview_files_lru.borrow_mut().clear();
         self.in_flight_deletes.borrow_mut().clear();
         self.delete_drain_dirty.set(false);
         self.delete_drain_running.set(false);
@@ -1088,6 +1125,13 @@ pub(super) struct SendQueue {
     /// Per-peer exponential backoff for empty-outbox `CONFIRMED`-greeting manifest SPK-rotation
     /// probes so polling stays bounded without delaying outbound `flush()` when the user writes.
     confirmed_probe_backoff: RefCell<HashMap<AccountId, (u64, u64)>>,
+    /// Per-peer monotonic backoff after transient carried-initial manifest verification failures
+    /// (`5s -> 15s -> 30s -> 60s`), replacing permanent prefix suppression so transient outages
+    /// retry cleanly once connectivity returns.
+    carried_retry_backoff: RefCell<HashMap<AccountId, (u64, u64)>>,
+    /// Per-recipient monotonic backoff after recipient-specific temporary farewell failures (e.g.
+    /// `MailboxFull`), allowing unrelated recipients' farewells to drain immediately.
+    farewell_backoff: RefCell<HashMap<Vec<u8>, (u64, u64)>>,
     /// Per-peer serialization mutexes for outbox flushes (`ClaimBundle`, `RegisterWriteToken`,
     /// `SendInitialV2`, `PushV2`, `push_events`), stored as `Weak` handles so an in-flight flush's
     /// mutex remains uniquely shared across concurrent delete+recreate cycles and is pruned cleanly
@@ -1097,6 +1141,10 @@ pub(super) struct SendQueue {
     active_bg_flushes: RefCell<HashSet<AccountId>>,
     /// Peers whose active detached background flush should execute one more pass before exiting.
     dirty_bg_flushes: RefCell<HashSet<AccountId>>,
+    /// Peers that currently have a single-flight detached interactive flush task running (wasm32).
+    active_interactive_flushes: RefCell<HashSet<AccountId>>,
+    /// Peers whose active detached interactive flush should execute one more pass before exiting.
+    dirty_interactive_flushes: RefCell<HashSet<AccountId>>,
     /// Single-flight guard + dirty flag for detached farewell draining (`say_farewells`) on wasm32.
     farewells_draining: Cell<bool>,
     farewells_dirty: Cell<bool>,
@@ -1110,11 +1158,19 @@ pub(super) struct SendQueue {
 }
 
 impl SendQueue {
-    /// Push `item` onto the FIFO send queue and return `true` if the caller must spawn a drain
-    /// task (transitions `draining` from `false` -> `true`).
-    pub(super) fn enqueue(&self, item: Sending) -> bool {
-        self.sending.borrow_mut().push_back(item);
-        !self.draining.replace(true)
+    /// Push `item` onto the bounded FIFO send queue and return `Ok(true)` if the caller must spawn
+    /// a drain task (transitions `draining` from `false` -> `true`), or `Err((item, msg))` if
+    /// saturated (`DR-14`).
+    pub(super) fn enqueue(&self, item: Sending) -> Result<bool, (Box<Sending>, &'static str)> {
+        let mut queue = self.sending.borrow_mut();
+        if queue.len() >= MAX_QUEUED_SENDS {
+            return Err((
+                Box::new(item),
+                "Too many messages are queued to send; wait for pending sends to finish.",
+            ));
+        }
+        queue.push_back(item);
+        Ok(!self.draining.replace(true))
     }
 
     pub(super) fn pop_front(&self) -> Option<Sending> {
@@ -1257,6 +1313,85 @@ impl SendQueue {
         delay
     }
 
+    pub(super) fn is_carried_backed_off(&self, peer: &AccountId) -> bool {
+        self.carried_retry_backoff
+            .borrow()
+            .get(peer)
+            .is_some_and(|&(next_try, _)| monotonic_now_ms() < next_try)
+    }
+
+    /// Record or advance per-peer carried-initial retry backoff (`5s -> 15s -> 30s -> 60s`).
+    pub(super) fn record_carried_backoff(&self, peer: &AccountId) -> u64 {
+        let mut map = self.carried_retry_backoff.borrow_mut();
+        let delay = match map.get(peer).map(|&(_, prev)| prev) {
+            None => 5_000,
+            Some(5_000) => 15_000,
+            Some(15_000) => 30_000,
+            Some(_) => 60_000,
+        };
+        map.insert(*peer, (monotonic_now_ms().saturating_add(delay), delay));
+        delay
+    }
+
+    pub(super) fn clear_carried_backoff(&self, peer: &AccountId) {
+        self.carried_retry_backoff.borrow_mut().remove(peer);
+    }
+
+    pub(super) fn is_farewell_backed_off(&self, recipient: &[u8]) -> bool {
+        self.farewell_backoff
+            .borrow()
+            .get(recipient)
+            .is_some_and(|&(next_try, _)| monotonic_now_ms() < next_try)
+    }
+
+    /// Record or advance per-recipient farewell retry backoff (`15s -> 30s -> 60s -> 5m`).
+    pub(super) fn record_farewell_backoff(&self, recipient: Vec<u8>) -> u64 {
+        let mut map = self.farewell_backoff.borrow_mut();
+        let delay = match map.get(&recipient).map(|&(_, prev)| prev) {
+            None => 15_000,
+            Some(15_000) => 30_000,
+            Some(30_000) => 60_000,
+            Some(_) => 300_000,
+        };
+        map.insert(recipient, (monotonic_now_ms().saturating_add(delay), delay));
+        delay
+    }
+
+    pub(super) fn clear_farewell_backoff(&self, recipient: &[u8]) {
+        self.farewell_backoff.borrow_mut().remove(recipient);
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub(super) fn try_begin_interactive_flush(&self, peer: AccountId) -> bool {
+        if self.active_interactive_flushes.borrow().contains(&peer) {
+            self.dirty_interactive_flushes.borrow_mut().insert(peer);
+            false
+        } else {
+            self.active_interactive_flushes.borrow_mut().insert(peer);
+            self.dirty_interactive_flushes.borrow_mut().remove(&peer);
+            true
+        }
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub(super) fn take_interactive_flush_dirty(&self, peer: &AccountId) -> bool {
+        self.dirty_interactive_flushes.borrow_mut().remove(peer)
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub(super) fn end_interactive_flush(&self, peer: &AccountId) {
+        self.active_interactive_flushes.borrow_mut().remove(peer);
+        self.dirty_interactive_flushes.borrow_mut().remove(peer);
+    }
+
+    /// Release single-flight ownership of an interactive flush for `peer`, returning `true` if a
+    /// fresh interactive flush request arrived before exit and was not yet consumed (`DR-18`).
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub(super) fn finish_interactive_flush(&self, peer: &AccountId) -> bool {
+        self.active_interactive_flushes.borrow_mut().remove(peer);
+        self.dirty_interactive_flushes.borrow_mut().remove(peer)
+    }
+
     /// Try to claim single-flight ownership of a detached background flush for `peer`.
     /// Returns `true` if the caller should spawn a background flush task, or `false` if one is
     /// already running (marking `peer` dirty so the running task runs one more pass on exit).
@@ -1380,9 +1515,13 @@ impl SendQueue {
         self.waits_sign_in.borrow_mut().clear();
         self.approval_backoff.borrow_mut().clear();
         self.confirmed_probe_backoff.borrow_mut().clear();
+        self.carried_retry_backoff.borrow_mut().clear();
+        self.farewell_backoff.borrow_mut().clear();
         self.peer_flush_locks.borrow_mut().clear();
         self.active_bg_flushes.borrow_mut().clear();
         self.dirty_bg_flushes.borrow_mut().clear();
+        self.active_interactive_flushes.borrow_mut().clear();
+        self.dirty_interactive_flushes.borrow_mut().clear();
         self.farewells_draining.set(false);
         self.farewells_dirty.set(false);
         self.active_bg_greetings.borrow_mut().clear();
@@ -2029,6 +2168,8 @@ pub(super) struct DisplayedHistory {
     pub(super) history_loaded: bool,
     /// Oldest history index boundary loaded so far (`0` means the start of history is reached).
     pub(super) loaded_start: u64,
+    /// Whether any loaded page in the displayed window contained missing or corrupt history slots.
+    pub(super) has_unavailable: bool,
     /// Displayed entries whose unread/receipt state has not yet been acknowledged on screen.
     pub(super) pending_entries: Vec<DisplayedEntry>,
 }
@@ -2143,6 +2284,7 @@ impl OpenChatState {
         &self,
         peer: AccountId,
         loaded_start: u64,
+        has_unavailable: bool,
         entries: Vec<DisplayedEntry>,
     ) {
         if let Some(displayed) = self
@@ -2152,6 +2294,7 @@ impl OpenChatState {
             .filter(|d| d.peer == peer)
         {
             displayed.loaded_start = loaded_start;
+            displayed.has_unavailable |= has_unavailable;
             displayed.pending_entries.extend(entries);
         }
     }
@@ -2167,16 +2310,23 @@ impl OpenChatState {
                 peer: *peer,
                 history_loaded: false,
                 loaded_start: 0,
+                has_unavailable: false,
                 pending_entries: Vec::new(),
             }),
         };
         displayed.pending_entries.extend_from_slice(entries);
     }
 
-    pub(super) fn take_pending_entries(&self, peer: &AccountId) -> Option<Vec<DisplayedEntry>> {
+    pub(super) fn take_pending_entries(
+        &self,
+        peer: &AccountId,
+    ) -> Option<(Vec<DisplayedEntry>, bool)> {
         let mut slot = self.displayed_history.borrow_mut();
         let displayed = slot.as_mut().filter(|d| d.peer == *peer)?;
-        Some(std::mem::take(&mut displayed.pending_entries))
+        Some((
+            std::mem::take(&mut displayed.pending_entries),
+            displayed.history_loaded && displayed.loaded_start == 0 && displayed.has_unavailable,
+        ))
     }
 
     /// Clear `ui.messages` FIRST, then dispose every per-row reactive signal owned by the previous
@@ -2648,8 +2798,14 @@ mod tests {
         assert!(!queue.is_approval_backed_off(&peer_a));
 
         // FIFO enqueue / draining / wake / teardown.
-        assert!(queue.enqueue(Sending::Content(peer_a, Kind::Text("1".into()))));
-        assert!(!queue.enqueue(Sending::Content(peer_b, Kind::Text("2".into()))));
+        assert_eq!(
+            queue.enqueue(Sending::Content(peer_a, Kind::Text("1".into()))),
+            Ok(true)
+        );
+        assert_eq!(
+            queue.enqueue(Sending::Content(peer_b, Kind::Text("2".into()))),
+            Ok(false)
+        );
         queue.request_wake();
         assert!(queue.take_wake());
         assert!(!queue.take_wake());
@@ -2731,6 +2887,7 @@ mod tests {
             peer: peer_a,
             history_loaded: true,
             loaded_start: 10,
+            has_unavailable: false,
             pending_entries: vec![],
         });
         assert_eq!(open_chat.loaded_start_for(peer_a), Some(10));
@@ -2766,6 +2923,7 @@ mod tests {
             peer: peer_b,
             history_loaded: true,
             loaded_start: 0,
+            has_unavailable: false,
             pending_entries: vec![],
         });
         open_chat.clear_on_teardown(&ui);
